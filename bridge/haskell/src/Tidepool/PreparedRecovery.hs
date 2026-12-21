@@ -33,9 +33,9 @@ import GHC.Unit.Types (Module, unitString)
 import GHC.Utils.Outputable (ppr, showSDocUnsafe)
 import Tidepool.ExecutionProjection
   ( PreparedReachability(..), ProjectionContext(..), PreparedReachUpdate(..), updatePreparedReachability, preparedReachabilityAfter
-  , PreparedReferenceWorklist, emptyPreparedReferenceWorklist, discoverPreparedReferences
-  , ReferenceFact, emptyPreparedReachability
-  , preparedModuleRecoveryFacts, preparedUnitRecoveryFacts, prepareHomeSeedIndex, indexedPreparedSeedUniques
+  , PreparedReferenceWorklist, discoverPreparedReferences
+  , PreparedHomeSelection, prepareHomeSelection, homeRecoveryBasis, indexedHomeModules
+  , ReferenceFact, preparedUnitRecoveryFacts, prepareHomeIndex, indexedPreparedSeedUniques
   , preparedTargetReferences, preparedRootIdentity, topBinders )
 import Tidepool.ExecutionSchema (SymbolIdentity)
 import Tidepool.FatIface
@@ -177,14 +177,14 @@ newPreparedRecovery env cache ownerCache bodyCache baseContext home = do
 newPreparedRecoveryWithPackageRoots :: HscEnv -> FatIfaceCache -> OwnerInterfaceCache
   -> PreparedBodyCache -> ProjectionContext
   -> [PreparedModule] -> [Id] -> IO (SymbolIdentity -> IO PreparedRecovery)
-newPreparedRecoveryWithPackageRoots = newPreparedRecoveryUsing Nothing (const (pure ())) Nothing Nothing (\_ _ _ -> pure [])
+newPreparedRecoveryWithPackageRoots = newPreparedRecoveryWithDemand Nothing (\_ _ _ -> pure [])
 
 -- | All recovery jobs use the request's existing allowance. Module contexts
 -- are acquired by its coordinator before lowering tasks enter the executor.
 newPreparedRecoveryWithExecutor :: CompilerExecutor -> HscEnv -> FatIfaceCache -> OwnerInterfaceCache
   -> PreparedBodyCache -> ProjectionContext
   -> [PreparedModule] -> [Id] -> IO (SymbolIdentity -> IO PreparedRecovery)
-newPreparedRecoveryWithExecutor executor = newPreparedRecoveryUsing Nothing (const (pure ())) Nothing (Just executor) (\_ _ _ -> pure [])
+newPreparedRecoveryWithExecutor executor = newPreparedRecoveryWithDemand (Just executor) (\_ _ _ -> pure [])
 
 -- The demand owner projects only a quiescent component selection and returns
 -- canonical package roots from actual executable globals. Root growth stays
@@ -194,25 +194,26 @@ newPreparedRecoveryWithDemand :: Maybe CompilerExecutor
   -> HscEnv -> FatIfaceCache -> OwnerInterfaceCache -> PreparedBodyCache
   -> ProjectionContext -> [PreparedModule] -> [Id]
   -> IO (SymbolIdentity -> IO PreparedRecovery)
-newPreparedRecoveryWithDemand = newPreparedRecoveryUsing Nothing (const (pure ())) Nothing
+newPreparedRecoveryWithDemand executor demand env cache ownerCache bodyCache context home =
+  newPreparedRecoveryUsing Nothing (const (pure ())) Nothing executor demand env cache ownerCache bodyCache
+    (prepareHomeSelection context (prepareHomeIndex home))
 
 newPreparedRecoveryWithDemandAndReuse :: PackagePreparationContext -> (SymbolIdentity -> IO ()) -> Maybe ReuseContext -> Maybe CompilerExecutor
   -> (SymbolIdentity -> [Id] -> RecoveredClosure -> IO [Id])
   -> HscEnv -> FatIfaceCache -> OwnerInterfaceCache -> PreparedBodyCache
-  -> ProjectionContext -> [PreparedModule] -> [Id]
+  -> PreparedHomeSelection -> [Id]
   -> IO (SymbolIdentity -> IO PreparedRecovery)
 newPreparedRecoveryWithDemandAndReuse packages = newPreparedRecoveryUsing (Just packages)
 
 newPreparedRecoveryUsing :: Maybe PackagePreparationContext -> (SymbolIdentity -> IO ()) -> Maybe ReuseContext -> Maybe CompilerExecutor
   -> (SymbolIdentity -> [Id] -> RecoveredClosure -> IO [Id]) -> HscEnv -> FatIfaceCache -> OwnerInterfaceCache
-  -> PreparedBodyCache -> ProjectionContext
-  -> [PreparedModule] -> [Id] -> IO (SymbolIdentity -> IO PreparedRecovery)
-newPreparedRecoveryUsing packages checkDependency reuse executor demand env cache ownerCache bodyCache baseContext home initialRoots = do
+  -> PreparedBodyCache -> PreparedHomeSelection -> [Id] -> IO (SymbolIdentity -> IO PreparedRecovery)
+newPreparedRecoveryUsing packages checkDependency reuse executor demand env cache ownerCache bodyCache selection initialRoots = do
   timing <- readTimingEnabled
   checking <- isJust <$> lookupEnv "TIDEPOOL_RECOVERY_CHECK"
-  let factsOf = preparedModuleRecoveryFacts baseContext
-      homeFacts = [(prepared, factsOf prepared) | prepared <- home]
-      homeSeedIndex = prepareHomeSeedIndex home
+  let (baseContext,homeIndex,homeReach,homeReferences) = homeRecoveryBasis selection
+      home = indexedHomeModules homeIndex
+      homeOwners = Set.fromList (map pmModule home)
       definingEnvironment owner = case packages of
         Just fixed | not (isHomeUnit (hsc_home_unit env) (moduleUnit owner)) -> packagePreparationEnvironment fixed
         _ -> env
@@ -231,15 +232,14 @@ newPreparedRecoveryUsing packages checkDependency reuse executor demand env cach
     Nothing -> newPreparedComponentUnitsPreparer env ownerCache bodyCache
     Just fixed -> newPreparedComponentUnitsPreparerWithPackages fixed env ownerCache bodyCache
   pure $ \entry -> do
-    let homeOwners = Set.fromList (map pmModule home)
-        run roots carriedAttempts carriedDemand carriedModules carriedFailures carriedReach = do
+    let run roots carriedAttempts carriedDemand carriedModules carriedFailures carriedReach = do
           rootState <- newIORef roots
           let contextFor selectedRoots = baseContext
                 { projectionEntry = entry
                 , projectionAuxiliaryRoots = projectionAuxiliaryRoots baseContext
                     ++ map preparedRootIdentity selectedRoots }
               seedsFor context selectedRoots = nonDetEltsUniqSet (addListToUniqSet
-                (indexedPreparedSeedUniques context homeSeedIndex) (map varUnique selectedRoots))
+                (indexedPreparedSeedUniques context homeIndex) (map varUnique selectedRoots))
           factHits <- newIORef (0 :: Int)
           spent <- newIORef (Spent 0 0 0 0 0 0 0)
           state <- newIORef RecoveryState
@@ -251,9 +251,9 @@ newPreparedRecoveryUsing packages checkDependency reuse executor demand env cach
             , recoveryDirty = Set.empty
             , recoveryVersions = Map.map (const 0) carriedDemand
             , recoveryRunning = Set.empty
-            , recoveryNewUnits = homeFacts
+            , recoveryNewUnits = []
             , recoveryRebuild = not (Map.null carriedModules)
-            , recoveryReferences = emptyPreparedReferenceWorklist
+            , recoveryReferences = homeReferences
             , recoveryLiveUnits = Map.empty
             , recoverySelections = Map.empty
             }
@@ -326,20 +326,22 @@ newPreparedRecoveryUsing packages checkDependency reuse executor demand env cach
                     seedList = case change of
                       UnitsChanged | not (recoveryRebuild current) -> []
                       _ -> seedsFor context selectedRoots
-                    entries = homeFacts ++
-                      [(preparedUnitModule unit,facts) | units <- Map.elems (recoveryLiveUnits current)
+                    entries = [(preparedUnitModule unit,facts) | units <- Map.elems (recoveryLiveUnits current)
                         , (unit,facts) <- Map.elems units]
-                    additions = if recoveryRebuild current then entries else recoveryNewUnits current
-                    modules = map fst entries
+                    -- Replacement discards package facts and visits together.
+                    -- HOME remains fixed throughout this recovery factory.
+                    (priorReach,priorReferences,additions) = if recoveryRebuild current
+                      then (homeReach,homeReferences,entries)
+                      else (recoveryReach current,recoveryReferences current,recoveryNewUnits current)
+                    modules = home ++ map fst entries
                 (advance, reachMs) <- timeSection $ do
                   let admittedFacts = [facts | (_,(_,facts)) <- additions]
-                      update = if recoveryRebuild current then ReplacePreparedFacts admittedFacts else AdmitPreparedFacts admittedFacts
-                  evaluate (updatePreparedReachability seedList update (recoveryReach current))
+                  evaluate (updatePreparedReachability seedList (AdmitPreparedFacts admittedFacts) priorReach)
                 let reach = preparedReachabilityAfter advance
                 (references, refsMs) <- timeSection $ do
                   let referenceAdditions = [(prepared,references) | (prepared,(references,_)) <- additions]
                       (frontier,nextReferences) = discoverPreparedReferences context advance referenceAdditions
-                        (recoveryReferences current)
+                        priorReferences
                   modifyIORef' state (\latest -> latest { recoveryReferences=nextReferences })
                   refs <- evaluate (includeRoots selectedRoots reach frontier)
                   _ <- evaluate (length refs)
@@ -512,7 +514,7 @@ newPreparedRecoveryUsing packages checkDependency reuse executor demand env cach
                 [(preparedRootIdentity root, root) | root <- finalRoots ++ extra]))
               (recoveryAttempted settled) (recoveryDemand settled)
               (recoveryPrepared settled) (recoveryFailures settled) (recoveryReach settled)))
-    run initialRoots Set.empty Map.empty Map.empty [] emptyPreparedReachability
+    run initialRoots Set.empty Map.empty Map.empty [] homeReach
 
 -- Only the coordinator mutates demand, reachability and incorporation. Exact
 -- versions fence late completions when another task grows an owner's body set.

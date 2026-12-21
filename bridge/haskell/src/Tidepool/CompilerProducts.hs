@@ -26,7 +26,7 @@ module Tidepool.CompilerProducts
   , prepareOriginalProductsWithCache, prepareOriginalProductsWithCacheAndReuse
   , OriginalProductWorklist, observeOriginalProjectionWithRecovery, prepareOriginalProductsWithWorklist
   , CurrentOriginalInventory, admitCurrentOriginalProducts, preparedCurrentOriginalInventory
-  , preparedProductInventory, currentOriginalBinders, currentNativeInventory
+  , preparedProductInventory, currentOriginalBinders, currentNativeInventory, currentOriginalHomeIndex
   , currentReconciledOriginalProducts, currentOriginalGroupMetadata, lookupStageGroupMetadata, selectStageGroupMetadata
   ) where
 
@@ -104,11 +104,12 @@ import Tidepool.ExecutionProjection
   , preparedModuleProductGroupMetadata, SettledModuleGroups, settledModuleProductRows, encodeSettledModuleProduct, preparedModuleProductOmissions, resolveTextPackageUnit
   , rawOriginalProductOwner
   , OriginalProjectionCache, newOriginalProjectionCache, originalProjectionRowOwner, originalProjectionRowRetention, projectCachedOriginalHomeModuleProducts
-  , lookupCachedOriginalHomeModuleProducts
+  , lookupCachedOriginalHomeModuleProducts, lookupCachedOriginalWithTops, projectCachedOriginalWithTops
   , rawOriginalProductDemands
   , rawProjectionObservation, observeRawOriginalGroupWork
   , settleOriginalHomeModuleProducts, settleOriginalHomeModuleProductsWithoutOwners
-  , RawModuleProducts, preparedTopIdentityBindings, preparedRootIdentity
+  , RawModuleProducts, preparedRootIdentity
+  , PreparedHomeIndex, prepareHomeIndex, indexedHomeNames
   , PreparedPackageTarget
   , packageTargetName, packageTargetGroups, packageTargetImports, packageTargetHomeImports, packageTargetPriorHomeImports, packageTargetOriginalImports
   , projectedPackageModule
@@ -750,7 +751,11 @@ data CurrentOriginalInventory = CurrentOriginalInventory
     -- Already admitted native originals are imports, never fresh emitted groups.
   , currentOriginalExternalNames :: Map.Map Name SymbolIdentity
   , currentNativeInventory :: !NativeInventory.StageNativeInventory
+  , admittedHomeIndex :: !PreparedHomeIndex
   }
+
+currentOriginalHomeIndex :: CurrentOriginalInventory -> PreparedHomeIndex
+currentOriginalHomeIndex = admittedHomeIndex
 
 currentOriginalGroupMetadata :: CurrentOriginalInventory
   -> Map.Map PriorHomeGroup ([IssuedConstructor], [Effect.YieldSite])
@@ -808,8 +813,9 @@ admitCurrentOriginalProducts originalInterfaces outDir prepared productContext =
             maybe (pure Nothing) (sealCheckedTypeWitness originalInterfaces) witness
           pure site { Effect.ysInputTypeWitnesses = witnesses }
         pure (coordinate,(constructors,sealedSites))
+      let homeIndex = prepareHomeIndex (preparedProductModules admittedContext)
       nativeInventory <- sealAdmittedNativeInventory prepared admittedContext finalized
-        products >>= either throwIO pure
+        homeIndex products >>= either throwIO pure
       publishRowDonors
       let inventory = CurrentOriginalInventory
             { currentOriginalAvailability = availability
@@ -820,6 +826,7 @@ admitCurrentOriginalProducts originalInterfaces outDir prepared productContext =
             , currentOriginalExternalNames = Map.filter (`Set.member` preparedExternalBinders productContext)
                 externalNames
             , currentNativeInventory = nativeInventory
+            , admittedHomeIndex = homeIndex
             }
       pure admittedContext {preparedCurrentOriginalInventory = Just inventory}
 
@@ -827,9 +834,9 @@ admitCurrentOriginalProducts originalInterfaces outDir prepared productContext =
 -- namespace index resolves fresh inputs; recorded historical edges keep their
 -- exact destination instead of passing through that index again.
 sealAdmittedNativeInventory :: PreparedPipelineResult -> PreparedProductContext -> FinalizedModuleArtifacts
-  -> [ObservedOriginalProduct]
+  -> PreparedHomeIndex -> [ObservedOriginalProduct]
   -> IO (Either NativeInventoryError NativeInventory.StageNativeInventory)
-sealAdmittedNativeInventory prepared context finalized products = do
+sealAdmittedNativeInventory prepared context finalized homeIndex products = do
   worldIdentity <- traverse worldStageProductIdentity (preparedStageInputs context)
   let identityDigests = case worldIdentity of
         Just identity -> Just (worldProductIdentityDigests identity)
@@ -925,7 +932,7 @@ sealAdmittedNativeInventory prepared context finalized products = do
       { NativeInventory.inventoryInputBasis = basis
       , NativeInventory.inventoryGroups = groups
       , NativeInventory.inventorySelectedBindings = selected
-      , NativeInventory.inventoryCurrentNames = preparedTopIdentityBindings (preparedProductModules context)
+      , NativeInventory.inventoryCurrentNames = indexedHomeNames homeIndex
       , NativeInventory.inventoryHomeUnits = homeUnits
       , NativeInventory.inventoryNativeModules = Set.fromList
           (map NativeInventory.emittedModuleOwner emitted ++ map moduleKey (Map.keys (NativeInventory.inputBasisImportedModules basis)))
@@ -1192,7 +1199,9 @@ newOriginalProductWorklist pipelineBasis completedRaw cache executor reuse env e
   rawRef <- newIORef Map.empty
   knownRef <- newIORef external
   let lookupCanonical = basisRecoverableCanonicalSource basis
-  canonicalPreparer <- newPreparedCanonicalModuleTaskPreparerWithLookup env cache lookupCanonical
+  canonicalPreparer <- newPreparedCanonicalModuleTaskPreparerWithLookup env cache lookupCanonical $ \receiver version ->
+    forM_ sourceInputs $ \(WorldStageInputs stage _ _ _ _ _ _) ->
+      inheritCompiledWorldCanonicalRecovery stage receiver version
   let canonicalVersion = maybe (const Nothing) originalVersionLookup exact
       ownerVersion selected owner =
         let unit = unitString (moduleUnit owner)
@@ -1208,10 +1217,7 @@ newOriginalProductWorklist pipelineBasis completedRaw cache executor reuse env e
       acquireOriginal siblings owner producer missing = do
         _ <- either throwIO pure (homeModuleProjectionScope basis owner)
         case lookupCanonical owner of
-          Just input -> do
-            forM_ sourceInputs $ \(WorldStageInputs stage _ _ _ _ _ _) ->
-              forM_ (canonicalOriginalVersion input) (inheritCompiledWorldCanonicalRecovery stage)
-            canonicalPreparer siblings owner
+          Just _ -> canonicalPreparer siblings owner
           Nothing -> acquirePrior siblings owner producer missing
       acquirePrior siblings owner producer missing = do
         local <- case sourceInputs of
@@ -1264,9 +1270,9 @@ newOriginalProductWorklist pipelineBasis completedRaw cache executor reuse env e
             versionStamp = case version of
               Just (ReuseModule _ _ _ stamp) -> Just stamp
               _ -> Nothing
-        (hit,raw) <- timeTaskDetailPhase timing "prepared_graph" "raw_projection_task_service" reuse Nothing
+        (hit,result@(raw,_)) <- timeTaskDetailPhase timing "prepared_graph" "raw_projection_task_service" reuse Nothing
           (TaskOwner (pmModule prepared) versionStamp Nothing WholeModuleTask) $
-          projectCachedOriginalHomeModuleProducts basis completedRaw env selected context prepared
+          projectCachedOriginalWithTops basis completedRaw env selected context prepared
         report RawProjection (if hit then ReuseHit else ReuseMiss)
           (if hit then Matched else Recovery) version (if hit then Just 0 else Nothing)
         observeRawOriginalGroupWork timing reuse
@@ -1274,11 +1280,10 @@ newOriginalProductWorklist pipelineBasis completedRaw cache executor reuse env e
         unless hit (report RawProjection ReuseWork Recovery version Nothing)
         atomicModifyIORef' workRef (\(projected,hits) ->
           (if hit then (projected,hits + 1) else (projected + 1,hits),()))
-        pure raw
-      completed prepared raw = do
+        pure result
+      completed prepared (raw,tops) = do
         modifyIORef' modulesRef (Map.insert (pmModule prepared) prepared)
-        modifyIORef' knownRef (`Set.union` Set.fromList
-          (Map.elems (preparedTopIdentityBindings [prepared])))
+        modifyIORef' knownRef (`Set.union` tops)
         modifyIORef' rawRef (Map.insert (rawOriginalProductOwner raw) raw)
         modules <- readIORef modulesRef
         attempted <- readIORef attemptedRef
@@ -1351,7 +1356,7 @@ newOriginalProductWorklist pipelineBasis completedRaw cache executor reuse env e
         pure ()
       observe prepared = lower interfaces prepared >> pure ()
       complete prepared = do
-        captured <- lookupCachedOriginalHomeModuleProducts basis completedRaw env interfaces context prepared
+        captured <- lookupCachedOriginalWithTops basis completedRaw env interfaces context prepared
         raw <- maybe (fail "native completion has no worker-published original projection") pure captured
         completed prepared raw
       finish = do

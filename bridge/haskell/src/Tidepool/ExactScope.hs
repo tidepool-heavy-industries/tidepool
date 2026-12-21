@@ -33,7 +33,7 @@ module Tidepool.ExactScope
   , scopeExecutionNativeOwners
   , scopeAvailableOriginalProducts, scopeAvailableNativeGroupObservations, scopeHistoricalNativeGroups, scopeHistoricalSourceRequirements, originalCarrier, scopeNativeOriginalResolution
   , originalGroupFromProjected
-  , WorldInputFacts, CapturedWorldSources, WorldSourceRoot
+  , WorldInputFacts, WorldInputPayload, worldInputsPayload, CapturedWorldSources, WorldSourceRoot
   , WorldBinding, WorldBindingRow, worldInputsBindingScope, worldInputsBindings
   , WorldTypeClosureEntry, readWorldTypeInputs, mergeWorldTypeInputs
   , worldTypeEntryArtifact, worldTypeEntryVerifiedInterface, worldTypeEntryInterface, worldTypeEntryPackages, worldTypeEntryEvidence, worldTypeEntryInterfaceBody, worldTypeCanonicalInterfaceAdmission
@@ -86,6 +86,7 @@ import GHC.Unit.Home (homeUnitAsUnit)
 import GHC.Unit.Module (Module, mkModuleName, moduleName, moduleNameString, moduleUnit)
 import GHC.Unit.Module.Location (ml_hs_file)
 import GHC.Unit.Types (unitString)
+import Data.Unique (Unique, newUnique)
 import Data.Word (Word32, Word64)
 import Numeric (showHex)
 import System.Directory (doesFileExist)
@@ -2550,13 +2551,25 @@ decodeInterfaceRow = do
 
 -- Logical world inputs contain only immutable bytes and authenticated facts.
 -- The request interface decoder remains owned by the compiler universe.
-data WorldInputFacts = WorldInputFacts
-  { worldInputsIdentity :: !(String)
-  , worldInputsIdentityBytes :: !(BS.ByteString)
-  , worldInputsCompilerIdentityBytes :: !(BS.ByteString)
-  , worldInputsProducer :: !(BS.ByteString)
-  , worldInputsProfile :: !(BS.ByteString)
-  , worldInputsSources :: !(CapturedWorldSources)
+data WorldInputFacts = WorldInputFacts !String !BS.ByteString !WorldInputPayload
+
+worldInputsIdentity :: WorldInputFacts -> String
+worldInputsIdentity (WorldInputFacts identity _ _) = identity
+
+worldInputsIdentityBytes :: WorldInputFacts -> BS.ByteString
+worldInputsIdentityBytes (WorldInputFacts _ bytes _) = bytes
+
+worldInputsPayload :: WorldInputFacts -> WorldInputPayload
+worldInputsPayload (WorldInputFacts _ _ payload) = payload
+
+-- This owner is issued at acquisition, never recovered from a digest. It
+-- travels with the entire immutable selection, including its physical custody.
+data WorldInputPayload = WorldInputPayload
+  { payloadOwner :: !Unique
+  , payloadCompilerIdentityBytes :: !(BS.ByteString)
+  , payloadProducer :: !(BS.ByteString)
+  , payloadProfile :: !(BS.ByteString)
+  , payloadSources :: !(CapturedWorldSources)
   , worldInputsBaseRows :: !(Map.Map InterfaceOwner WorldAdmittedRow)
   , worldInputsVisibleRows :: !(Map.Map InterfaceOwner WorldAdmittedRow)
   , worldInputsDependencyRows :: !(Map.Map WorldArtifactBinding WorldDependencyEntry)
@@ -2568,12 +2581,32 @@ data WorldInputFacts = WorldInputFacts
   , worldInputsRowCharge :: !((Integer,Int))
   , worldInputsBindingRows :: !(Map.Map BS.ByteString (WorldBindingRow,BS.ByteString,Integer,Int))
   , worldInputsBindingSemanticUsers :: !(Map.Map BS.ByteString Int)
-  , worldInputsBindingScope :: !(Word64)
-  , worldInputsBindings :: !(Map.Map String WorldBinding)
+  , payloadBindingScope :: !(Word64)
+  , payloadBindings :: !(Map.Map String WorldBinding)
   , worldInputsBindingCharge :: !((Integer,Int))
   , worldInputsPrimary :: !(WorldPrimaryFacts)
   , ownedWorldInputsLexicalSurface :: !(WorldLexicalSurface)
   }
+
+instance Eq WorldInputPayload where
+  a == b = payloadOwner a == payloadOwner b
+
+instance Ord WorldInputPayload where
+  compare a b = compare (payloadOwner a) (payloadOwner b)
+
+worldInputsProducer, worldInputsProfile, worldInputsCompilerIdentityBytes :: WorldInputFacts -> BS.ByteString
+worldInputsProducer = payloadProducer . worldInputsPayload
+worldInputsProfile = payloadProfile . worldInputsPayload
+worldInputsCompilerIdentityBytes = payloadCompilerIdentityBytes . worldInputsPayload
+
+worldInputsSources :: WorldInputFacts -> CapturedWorldSources
+worldInputsSources = payloadSources . worldInputsPayload
+
+worldInputsBindingScope :: WorldInputFacts -> Word64
+worldInputsBindingScope = payloadBindingScope . worldInputsPayload
+
+worldInputsBindings :: WorldInputFacts -> Map.Map String WorldBinding
+worldInputsBindings = payloadBindings . worldInputsPayload
 
 worldInputsCompilerIdentity :: WorldInputFacts -> String
 worldInputsCompilerIdentity = hexBytes . worldInputsCompilerIdentityBytes
@@ -2645,7 +2678,7 @@ worldObservationInputType (WorldObservationScaffold _ _ _ _ input) = input
 data WorldDeclarationSurface = WorldDeclarationSurface ScopeInterfaceInput (Maybe [DeclarationExport])
 
 worldInputsLexicalSurface :: WorldInputFacts -> WorldLexicalSurface
-worldInputsLexicalSurface = ownedWorldInputsLexicalSurface
+worldInputsLexicalSurface = ownedWorldInputsLexicalSurface . worldInputsPayload
 
 -- Complete source statements, already rendered by the publication owner.
 -- Template specifications without the import keyword are a distinct syntax.
@@ -2705,13 +2738,16 @@ readWorldBindingInputs :: ExactInputOwner -> HscEnv -> WorldInputFacts -> [Strin
   -> IO (Either String ([(String,WorldBinding)],[(VerifiedExactInterface,ArtifactBytes)],
       Map.Map InterfaceOwner WorldTypeClosureEntry))
 readWorldBindingInputs owner env facts occurrences = do
-  let selected = [(name,value) | name <- occurrences,Just value <- [Map.lookup name (worldInputsBindings facts)]]
+  let payload = worldInputsPayload facts
+      selected = [(name,value) | name <- occurrences,Just value <- [Map.lookup name (payloadBindings payload)]]
+      dependency key = case Map.lookup key (worldInputsDependencyRows payload) of
+        Just (WorldDependencyEntry row _) -> Just row
+        Nothing -> Nothing
   if length selected /= length occurrences
     then pure (Left "world value demand contains an unbound occurrence")
     else fmap (\(captured,types) -> (selected,captured,types)) <$>
-      readWorldSelectedBindingInputs owner env facts (worldInputsCustody facts) (worldInputsVisibleRows facts) (\key -> case Map.lookup key (worldInputsDependencyRows facts) of
-        Just (WorldDependencyEntry row _) -> Just row
-        Nothing -> Nothing) (map snd selected)
+      readWorldSelectedBindingInputs owner env facts (worldInputsCustody payload)
+        (worldInputsVisibleRows payload) dependency (map snd selected)
 
 -- Selected operands and namespace demands use the same checked-row reader. The
 -- row manifest selects its TYPE closure from the corresponding owned custody.
@@ -2914,18 +2950,19 @@ readWorldTypeInputs :: ExactInputOwner -> HscEnv -> WorldInputFacts -> [Interfac
   -> IO (Either String (Map.Map InterfaceOwner WorldTypeClosureEntry))
 readWorldTypeInputs owner env facts roots = case walk Map.empty roots of
   Left reason -> pure (Left reason)
-  Right rows -> readManifestWorldTypeInputs owner env facts (worldInputsCustody facts) (Map.elems rows)
+  Right rows -> readManifestWorldTypeInputs owner env facts (worldInputsCustody payload) (Map.elems rows)
   where
+    payload = worldInputsPayload facts
     walk selected [] = Right selected
     walk selected (key:rest) | Map.member key selected = walk selected rest
     walk selected (key:rest) = do
       association <- maybe (Left "demanded type lacks its exact Context association") Right
-        (Map.lookup key (worldPrimarySelected (worldInputsPrimary facts)))
+        (Map.lookup key (worldSelectedPrimary facts))
       let ScopeInterfaceInput (artifact,_,_) _ = worldPrimaryRow association
       unless ((exactUnit artifact,exactModule artifact) == key)
         (Left "world demanded type has another selected interface owner")
       let binding = worldPrimaryInterfaceBinding association
-      admitted@(WorldAdmittedRow _ _ semantic _ _) <- case Map.lookup key (worldInputsBaseRows facts) of
+      admitted@(WorldAdmittedRow _ _ semantic _ _) <- case Map.lookup key (worldInputsBaseRows payload) of
         Just row -> Right row
         Nothing -> Left "world TYPE primary association lost its admitted row"
       walk (Map.insert key (binding,semantic,admitted) selected) (exactRequirements artifact ++ rest)
@@ -3000,16 +3037,17 @@ readManifestWorldTypeInputs (ExactInputOwner _ state) env facts custody contribu
           (Left "world checked value type input has another owner")
       pure selected
 
+    payload = worldInputsPayload facts
     checked = foldM insert Map.empty contributions
     insert rows value@(binding,semantic,admitted) = do
       let ScopeInterfaceInput input _ = worldAdmittedInput admitted
       let key = rowOwner input
       _ <- insertWorldTypeAssociation (Map.map (\(held,expected,_) -> (held,expected)) (Map.restrictKeys rows (Set.singleton key)))
         (key,(binding,semantic))
-      forM_ (Map.lookup key (worldPrimarySelected (worldInputsPrimary facts))) $ \primary -> do
+      forM_ (Map.lookup key (worldSelectedPrimary facts)) $ \primary -> do
         unless (worldPrimaryInterfaceBinding primary == binding)
           (Left "world TYPE dependency conflicts with selected primary binding")
-        case Map.lookup key (worldInputsBaseRows facts) of
+        case Map.lookup key (worldInputsBaseRows payload) of
           Just (WorldAdmittedRow _ _ expected _ _) -> unless (expected == semantic)
             (Left "world TYPE dependency conflicts with selected primary semantics")
           Nothing -> Left "world TYPE primary association lost its admitted row"
@@ -3057,53 +3095,54 @@ hydrateWorldDeclarationInputs owner initialInputs initialEnv facts = do
               then Right (hydrated,closure,VerifiedWorldDeclarationSurface artifact exports (Map.elems entries) (hydratedExactInputs ownerInputs) : verified)
               else Left "world declaration exports differ from its selected exact interface"
 
+worldSelectedPrimary :: WorldInputFacts -> Map.Map InterfaceOwner WorldPrimaryAssociation
+worldSelectedPrimary = worldPrimarySelected . worldInputsPrimary . worldInputsPayload
+
 -- The Rust-issued primary role and acquired binding selected this row at cold
 -- admission. A passive row with the same module name is never a substitute.
 worldHasSelectedPrimary :: WorldInputFacts -> (String,String) -> Bool
-worldHasSelectedPrimary facts key = Map.member key (worldPrimarySelected (worldInputsPrimary facts))
+worldHasSelectedPrimary facts key = Map.member key (worldSelectedPrimary facts)
 
 worldHasSelectedSource :: WorldInputFacts -> (String,String) -> Bool
-worldHasSelectedSource facts key = case Map.lookup key (worldPrimarySelected (worldInputsPrimary facts)) of
+worldHasSelectedSource facts key = case Map.lookup key (worldSelectedPrimary facts) of
   Just association -> case worldPrimaryRow association of
     ScopeInterfaceInput _ (ModuleInterfaceEvidence proof) -> isSourceOriginal (canonicalOrigin proof)
     _ -> False
   _ -> False
 
--- Resolve only demanded selected primary owners and their exact TYPE closure.
--- This is canonical source/type custody; Original/native execution remains a
--- Conservative backing charge: receiving allowances count every retained
--- encoded body/path, even when a separate world happens to have equal bytes.
--- Equal seals alone do not establish physical sharing between acquisitions.
+-- A single World must fit on its own, even if all siblings are evicted.
 worldInputsRetainedCharge :: WorldInputFacts -> (Integer,Int)
 worldInputsRetainedCharge facts =
-  let WorldInputCharges (bytes,entries) (sources,files) = worldInputCharges facts
-  in (bytes+sources,entries+files)
+  let WorldInputCharges (bytes,entries) (shared,rows) (sources,files) = worldInputCharges facts
+  in (bytes+shared+sources,entries+rows+files)
 
--- Successors inherit the captured source object with the backing lease.
--- Custody and logical indexes remain per realization.
+-- Each realization owns its demand index. An unchanged successor inherits
+-- the payload, while even a changed successor inherits the source lease.
 data WorldInputCharges = WorldInputCharges
   { realizationCharge :: !(Integer,Int)
+  , payloadCharge :: !(Integer,Int)
   , capturedSourceCharge :: !(Integer,Int)
   }
 
 worldInputCharges :: WorldInputFacts -> WorldInputCharges
 worldInputCharges facts = WorldInputCharges
-  (requestInputBytes custody + bindingBytes + demandBytes + primaryBytes + lexicalBytes + frontierBytes + rowBytes
-    ,requestInputCount custody + bindingEntries + demandEntries + primaryEntries + lexicalEntries + frontierEntries + rowEntries)
-  (worldInputsSourceCharge facts)
+  (demandBytes,demandEntries)
+  (requestInputBytes custody + bindingBytes + primaryBytes + lexicalBytes + frontierBytes + rowBytes
+    ,requestInputCount custody + bindingEntries + primaryEntries + lexicalEntries + frontierEntries + rowEntries)
+  (worldInputsSourceCharge payload)
   where
-    custody = worldInputsCustody facts
-    (bindingBytes,bindingEntries) = worldInputsBindingCharge facts
+    payload = worldInputsPayload facts
+    custody = worldInputsCustody payload
+    (bindingBytes,bindingEntries) = worldInputsBindingCharge payload
     -- Reserve the encoded binding basis again for the NameCache-bound demand
-    -- index. Each alias adds a GRE and a reverse-association entry; referenced
-    -- binding rows remain shared. This is conservative input accounting, not
-    -- a measurement of GHC heap size, and is settled before cache admission.
+    -- index. Even an empty HAMT charges its encoded root. Each alias adds a
+    -- GRE and a reverse-association entry, sharing the binding rows.
     demandBytes = bindingBytes
     demandEntries = 2 * Map.size (worldInputsBindings facts)
-    (primaryBytes,primaryEntries) = worldPrimaryRetainedCharge (worldInputsPrimary facts)
+    (primaryBytes,primaryEntries) = worldPrimaryRetainedCharge (worldInputsPrimary payload)
     (lexicalBytes,lexicalEntries) = worldLexicalCharge (worldInputsLexicalSurface facts)
-    VerifiedWorldFrontier _ _ _ _ (frontierBytes,frontierEntries) = worldInputsFrontier facts
-    (rowBytes,rowEntries) = worldInputsRowCharge facts
+    VerifiedWorldFrontier _ _ _ _ (frontierBytes,frontierEntries) = worldInputsFrontier payload
+    (rowBytes,rowEntries) = worldInputsRowCharge payload
 
 data CapturedWorldSources = CapturedWorldSources
   { worldSourceOrigin :: BS.ByteString
@@ -3119,14 +3158,15 @@ newtype WorldSourceRoot = WorldSourceRoot { worldSourceFiles :: Map.Map FilePath
 -- Equal owner-issued selected-primary roots select the same compiler rows.
 -- The opaque runtime commitment remains independent of this projection.
 worldInputsSamePrimary :: WorldInputFacts -> WorldInputFacts -> Bool
-worldInputsSamePrimary left right = case (worldInputsFrontier left,worldInputsFrontier right) of
+worldInputsSamePrimary left right = case (frontier left,frontier right) of
   (VerifiedWorldFrontier _ _ _ [a,_,_] _,VerifiedWorldFrontier _ _ _ [b,_,_] _) -> a == b
   _ -> False
+  where frontier = worldInputsFrontier . worldInputsPayload
 
 worldInputsSourceModuleHints :: WorldInputFacts -> Set.Set String
 worldInputsSourceModuleHints facts = Set.fromList
   [exactModule iface
-  | association <- Map.elems (worldPrimarySelected (worldInputsPrimary facts))
+  | association <- Map.elems (worldSelectedPrimary facts)
   , ScopeInterfaceInput (iface,_,_) (ModuleInterfaceEvidence proof) <- [worldPrimaryRow association]
   , isSourceOriginal (canonicalOrigin proof)]
 
@@ -3196,7 +3236,8 @@ readWorldInputsWithOwner (ExactInputOwner _ state) path = acquire `catch` classi
           sourceEntries = toInteger (length (worldSourceRoots sources))
             + sum [toInteger (Map.size files) | WorldSourceRoot files <- worldSourceRoots sources]
       when (sourceEntries > toInteger (maxBound :: Int)) (worldCorrupt "compiler world source count exceeds host range")
-      let facts = WorldInputFacts (hexBytes identity) identity
+      owner <- newUnique
+      let facts = WorldInputFacts (hexBytes identity) identity $ WorldInputPayload owner
             (worldCompilerIdentity domainSeal producer profile bindingScope associationRoot bindingRoot lexicalRoot) producer profile sources
             base visible dependencyFacts (worldVisibleSemantic visible) custody users verified
             (toInteger (BS.length sourceBytes),fromInteger sourceEntries) rowCharge bindingRows
@@ -3408,19 +3449,20 @@ checkedWorldCharge (bytes,entries) (more,count) = do
 
 validateWorldRetainedCharge :: WorldInputFacts -> IO ()
 validateWorldRetainedCharge facts = do
-  let custody = worldInputsCustody facts
-      VerifiedWorldFrontier _ _ _ _ frontier = worldInputsFrontier facts
-      charges = [(requestInputBytes custody,requestInputCount custody),worldInputsBindingCharge facts
-        ,worldPrimaryRetainedCharge (worldInputsPrimary facts),worldLexicalCharge (worldInputsLexicalSurface facts)
-        ,frontier,worldInputsSourceCharge facts,worldInputsRowCharge facts
-        ,(fst (worldInputsBindingCharge facts),0)]
+  let payload = worldInputsPayload facts
+      custody = worldInputsCustody payload
+      VerifiedWorldFrontier _ _ _ _ frontier = worldInputsFrontier payload
+      charges = [(requestInputBytes custody,requestInputCount custody),worldInputsBindingCharge payload
+        ,worldPrimaryRetainedCharge (worldInputsPrimary payload),worldLexicalCharge (worldInputsLexicalSurface facts)
+        ,frontier,worldInputsSourceCharge payload,worldInputsRowCharge payload
+        ,(fst (worldInputsBindingCharge payload),0)]
       demandEntries = 2 * toInteger (Map.size (worldInputsBindings facts))
   (bytes,entries) <- foldM checkedWorldCharge (0,0) charges
   unless (toInteger entries + demandEntries <= toInteger (maxBound :: Int))
     (worldCorrupt "compiler world retained entry count exceeds host range")
   limit <- requestCaptureByteLimit
   let backing = requestInputBytes custody + fst frontier
-        + fst (worldInputsSourceCharge facts) + fst (worldInputsRowCharge facts)
+        + fst (worldInputsSourceCharge payload) + fst (worldInputsRowCharge payload)
   when (backing > limit)
     (worldCorrupt ("compiler world captured backing exceeds receiving byte budget: observed " ++ show backing ++ ", limit " ++ show limit))
   _ <- evaluate bytes
@@ -3448,57 +3490,67 @@ readWorldSuccessorWithOwner (ExactInputOwner _ state) previous path = acquire `c
           && profile == worldInputsProfile previous && scope == worldInputsBindingScope previous
           && domainSeal == worldSourceDomainSha256 (worldInputsSources previous))
         (worldCorrupt "world successor differs from captured source, profile, producer or scope")
-      let VerifiedWorldFrontier _ _ _ oldRoots _ = worldInputsFrontier previous
+      let prior = worldInputsPayload previous
+          VerifiedWorldFrontier _ _ _ oldRoots _ = worldInputsFrontier prior
       (oldAssociations,oldBindings,oldLexical) <- case oldRoots of
         [a,b,c] -> pure (a,b,c)
         _ -> worldCorrupt "world predecessor lost its fixed semantic roots"
-      verified <- advanceVerifiedWorldFrontier (worldInputsFrontier previous)
+      verified <- advanceVerifiedWorldFrontier (worldInputsFrontier prior)
         [associations,bindings,lexicalRoot] blocks
       let frontier = worldFrontierBodies verified
           -- Old changed HAMT paths remain available only during comparison.
           comparison = foldl' (\allBlocks (cid,_) -> case Map.lookup cid frontier of
             Just body -> Map.insert cid body allBlocks
-            Nothing -> allBlocks) (worldFrontierBodies (worldInputsFrontier previous)) blocks
+            Nothing -> allBlocks) (worldFrontierBodies (worldInputsFrontier prior)) blocks
       (newRows,incoming,_) <- admitWorldRows state producer acquisition
         ([row | (_,Just row) <- primaryChanges ++ visibleChanges] ++ [row | (_,Just row) <- dependencyChanges])
       let (primaryAdmitted,otherAdmitted) = splitAt (length [() | (_,Just _) <- primaryChanges]) newRows
           (visibleAdmitted,dependencyAdmitted) = splitAt (length [() | (_,Just _) <- visibleChanges]) otherAdmitted
       dependencyIncoming <- indexWorldDependencies [key | (key,Just _) <- dependencyChanges] dependencyAdmitted
-      (base,removedBase,addedBase) <- applyWorldRows (worldInputsBaseRows previous) primaryChanges primaryAdmitted
-      (visible,removedVisible,addedVisible) <- applyWorldRows (worldInputsVisibleRows previous) visibleChanges visibleAdmitted
+      (base,removedBase,addedBase) <- applyWorldRows (worldInputsBaseRows prior) primaryChanges primaryAdmitted
+      (visible,removedVisible,addedVisible) <- applyWorldRows (worldInputsVisibleRows prior) visibleChanges visibleAdmitted
       let semantic = foldl' (\rows (WorldAdmittedRow _ _ key _ _) -> Map.delete key rows)
-            (worldInputsVisibleSemantic previous) removedVisible
+            (worldInputsVisibleSemantic prior) removedVisible
           nextSemantic = foldl' (\rows (WorldAdmittedRow _ input key _ _) -> Map.insert key input rows) semantic addedVisible
       (aliasChanges,nodeCharge) <- worldHamtChanges comparison oldBindings bindings
         (T.unpack <$> worldBindingText) (E.encodeString . T.pack) decodeWorldBindingValue
       (nextBindings,nextRows,semanticUsers,bindingCharge) <- applyWorldBindings frontier nextSemantic
-        (worldInputsBindings previous) (worldInputsBindingRows previous) (worldInputsBindingSemanticUsers previous) (worldInputsBindingCharge previous)
+        (worldInputsBindings previous) (worldInputsBindingRows prior) (worldInputsBindingSemanticUsers prior) (worldInputsBindingCharge prior)
         nodeCharge aliasChanges
-      validateChangedVisibleRows nextSemantic (worldInputsBindingRows previous) nextRows semanticUsers removedVisible addedVisible aliasChanges
+      validateChangedVisibleRows nextSemantic (worldInputsBindingRows prior) nextRows semanticUsers removedVisible addedVisible aliasChanges
       let changedCIDs = Set.fromList [cid | (before,after) <- Map.elems aliasChanges
             ,(_,_,_,_,cid) <- maybe [] pure before ++ maybe [] pure after]
       (dependencyFacts,removedDependencies,addedDependencies) <- advanceWorldDependencies
-        (worldInputsDependencyRows previous) dependencyIncoming dependencyChanges
-        (worldInputsBindingRows previous) nextRows changedCIDs
+        (worldInputsDependencyRows prior) dependencyIncoming dependencyChanges
+        (worldInputsBindingRows prior) nextRows changedCIDs
       let removed = removedBase ++ removedVisible ++ removedDependencies
           added = addedBase ++ addedVisible ++ addedDependencies
-      (custody,users) <- editWorldCustody (worldInputsCustody previous) (worldInputsCustodyUsers previous)
+      (custody,users) <- editWorldCustody (worldInputsCustody prior) (worldInputsCustodyUsers prior)
         incoming removed added
       rowCharge <- foldM (\cost (WorldAdmittedRow _ _ _ (bytes,count) _) -> checkedWorldCharge cost (-bytes,-count))
-        (worldInputsRowCharge previous) removed
+        (worldInputsRowCharge prior) removed
         >>= \cost -> checkedWorldCharge cost
           (64 * toInteger (length addedDependencies-length removedDependencies),length addedDependencies-length removedDependencies)
         >>= \cost -> foldM (\next (WorldAdmittedRow _ _ _ charge _) -> checkedWorldCharge next charge) cost added
       primaryFacts <- advanceWorldPrimary comparison oldAssociations associations
-        (worldInputsPrimary previous) base removedBase addedBase
+        (worldInputsPrimary prior) base removedBase addedBase
       lexical <- if lexicalRoot == oldLexical && associations == oldAssociations
         then pure (worldInputsLexicalSurface previous)
         else readWorldLexicalSurface frontier lexicalRoot primaryFacts
-      let identity = SHA.hash restoration
-          facts = WorldInputFacts (hexBytes identity) identity
+      -- Preserve the predecessor object itself only after checking the full
+      -- acquisition and all three roots. An empty block delta alone can
+      -- redirect a root to another already held block.
+      payload <- if oldRoots == [associations,bindings,lexicalRoot] && null blocks
+          && null primaryChanges && null visibleChanges && null dependencyChanges
+        then pure prior
+        else do
+          owner <- newUnique
+          pure (WorldInputPayload owner
             (worldCompilerIdentity domainSeal producer profile scope associations bindings lexicalRoot) producer profile (worldInputsSources previous)
-            base visible dependencyFacts nextSemantic custody users verified (worldInputsSourceCharge previous) rowCharge nextRows semanticUsers
-            scope nextBindings bindingCharge primaryFacts lexical
+            base visible dependencyFacts nextSemantic custody users verified (worldInputsSourceCharge prior) rowCharge nextRows semanticUsers
+            scope nextBindings bindingCharge primaryFacts lexical)
+      let identity = SHA.hash restoration
+          facts = WorldInputFacts (hexBytes identity) identity payload
       validateWorldRetainedCharge facts
       timing <- readTimingEnabled
       emitCount timing "world.successor.changed_aliases" (toInteger (Map.size aliasChanges))
@@ -3978,7 +4030,7 @@ worldOriginalReferenceFor :: WorldInputFacts -> Module -> Maybe WorldOriginalRef
 worldOriginalReferenceFor facts owner = do
   let unit = unitString (moduleUnit owner)
       name = moduleNameString (moduleName owner)
-  association <- Map.lookup (unit,name) (worldPrimarySelected (worldInputsPrimary facts))
+  association <- Map.lookup (unit,name) (worldSelectedPrimary facts)
   case worldPrimaryBinding association of
     WorldOriginal interface original -> Just (WorldOriginalReference (T.pack unit) (T.pack name) interface original)
     WorldInterfaceOnly _ -> Nothing
@@ -4005,7 +4057,7 @@ data WorldPrimaryFacts = WorldPrimaryFacts
   }
 
 worldInputsPrimaryIsEmpty :: WorldInputFacts -> Bool
-worldInputsPrimaryIsEmpty = Map.null . worldPrimarySelected . worldInputsPrimary
+worldInputsPrimaryIsEmpty = Map.null . worldSelectedPrimary
 
 readWorldLexicalSurface :: Map.Map BS.ByteString BS.ByteString -> BS.ByteString
   -> WorldPrimaryFacts -> IO WorldLexicalSurface

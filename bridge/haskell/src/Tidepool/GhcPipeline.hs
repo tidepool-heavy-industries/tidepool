@@ -264,7 +264,7 @@ import Tidepool.HomeProducts.Internal
 import Tidepool.HomeProducts
   ( CandidateCoreFailure(..), CanonicalOriginalInputs, CanonicalOriginalInput, captureCanonicalOriginalInputs
   , lookupCanonicalOriginalInput, canonicalOriginalHome, canonicalOriginalProof
-  , canonicalOriginalPackages, canonicalOriginalVersion, OriginalVersion, originalVersionOwner, AdmittedFinalizedOriginal
+  , canonicalOriginalPackages, OriginalVersion, originalVersionOwner, AdmittedFinalizedOriginal
   , admittedOriginalModule, admittedOriginalProof
   , materializeCanonicalOriginalView )
 import Tidepool.HomeProducts
@@ -314,7 +314,7 @@ import Tidepool.Timing
 import Tidepool.PreparedJson (JsonSourceOrigins, captureCompletedJsonSourceOrigins)
 import Tidepool.PreparedStg (PackagePreparationContext, newPackagePreparationContext, packagePreparationEnvironment, samePackagePreparationContext,
   PreparedBodySnapshot, freezePreparedBodyCache, thawPreparedBodyCache, restrictPreparedBodySnapshot, packagePreparedBodySnapshot, PreparedModule, PreparedModuleTask, pmModule, preparedUsesSiteAuthority, resolvePreparedSiteEnvironment, preparedSiteDependenciesMatch, preparedSiteDependenciesEquivalent, acquirePreparedModuleWithSiteEnvironment, runPreparedModuleTask
-  , newPreparedCanonicalModuleTaskPreparer, PreparedBodyReuse(..), PreparedBodyCache, newPreparedBodyCache, mergePreparedBodyCaches, inheritPreparedBodyOwner, inheritPureOriginalVersion, preparedBodyHasOriginalVersion, evictPreparedBodyMatching)
+  , newPreparedCanonicalModuleTaskPreparer, PreparedBodyReuse(..), PreparedBodyCache, newPreparedBodyCache, mergePreparedBodyCaches, inheritPreparedBodyOwner, OriginalReceiver, inheritOriginalVersion, preparedBodyHasOriginalVersion, evictPreparedBodyMatching)
 import Tidepool.FatIface
   ( FatIfaceSnapshot, freezeFatIfaceCache, thawFatIfaceCache, selectFatIfaceSnapshot, restrictFatIfaceSnapshot
   , OwnerInterfaceSnapshot, freezeOwnerInterfaceCache, thawOwnerInterfaceCache, selectOwnerInterfaceSnapshot, restrictOwnerInterfaceSnapshot
@@ -323,7 +323,7 @@ import Tidepool.FatIface
 import Tidepool.PreparedBuiltins (nullaryWorkerConstructor)
 import Tidepool.ExecutionProjection
   ( OriginalProjectionSnapshot, freezeOriginalProjectionCache, thawOriginalProjectionCache, restrictOriginalProjectionSnapshot
-  , OriginalProjectionCache, newOriginalProjectionCacheWithRowOwner, emptyOriginalProjectionCacheLike, mergeOriginalProjectionCaches, inheritOriginalProjectionOwner, evictOriginalProjectionMatching
+  , OriginalProjectionCache, newOriginalProjectionCacheWithRowOwner, emptyOriginalProjectionCacheLike, mergeOriginalProjectionCaches, inheritOriginalProjectionOwner, inheritReboundOriginalProjections, evictOriginalProjectionMatching
   , preparedRootIdentity )
 import Tidepool.CompilerExecution
   ( CompilerExecutionGrant, serialCompilerExecutionGrant, compilerModuleJobs
@@ -378,7 +378,7 @@ import Tidepool.ExactScope
   , scopeAvailableOriginalProducts
   , ExactInputOwner, newExactInputOwner, readExactScopeWithOwner, validateExactScopeRequest
   , exactInputRetentionLimits, optionalInputByteLimit, originalImageCountLimit, commitWorldInputRetention
-  , WorldInputFacts, WorldBinding, CapturedWorldSources, readWorldInputsWithOwner, readWorldSuccessorWithOwner, WorldSuccessorInputs, worldSuccessorFacts, worldSuccessorChangedAliases, worldInputsIdentity, worldInputsIdentityBytes, worldInputsProducer, worldInputsProfile
+  , WorldInputFacts, WorldInputPayload, worldInputsPayload, WorldBinding, CapturedWorldSources, readWorldInputsWithOwner, readWorldSuccessorWithOwner, WorldSuccessorInputs, worldSuccessorFacts, worldSuccessorChangedAliases, worldInputsIdentity, worldInputsIdentityBytes, worldInputsProducer, worldInputsProfile
   , worldInputsCompilerIdentity, worldInputsCompilerIdentityBytes, worldInputsSources, worldSourceRoots, worldSourceFiles, worldSourceDomainSha256, worldInputsSourceModuleHints, worldInputsSamePrimary, worldInputsRetainedCharge, worldInputCharges, WorldInputCharges(..), worldInputsBindings, worldInputsBindingScope
   , worldInputsLexicalSurface, worldLexicalImportLines, worldLexicalDeclaration, worldDeclarationInterface
   , worldLexicalObservation, WorldObservationScaffold, worldObservationRequestTypes, worldObservationInputType
@@ -2526,8 +2526,8 @@ sealWorldCanonicalRecovery (PendingWorldDependencies _ _ _ _ _ recovery _ pendin
   let WorldDependencyAdditions sources known = actual
   writeIORef pending (Just (WorldDependencyAdditions sources (mergeWorldCanonicalRecovery additions known)))
 
-inheritWorldCanonicalRecovery :: HscEnv -> WorldCanonicalCandidates -> RecoveryWorkspace -> OriginalVersion -> IO ()
-inheritWorldCanonicalRecovery env (WorldCanonicalCandidates (WorldCanonicalRecovery roots) (WorldCanonicalRecovery sibling)) current version =
+inheritWorldCanonicalRecovery :: OriginalReceiver -> WorldCanonicalCandidates -> RecoveryWorkspace -> OriginalVersion -> IO ()
+inheritWorldCanonicalRecovery receiver (WorldCanonicalCandidates (WorldCanonicalRecovery roots) (WorldCanonicalRecovery sibling)) current version =
   case Map.lookup version roots of
     Just local -> do
       HomeRecoverySlice owner packages snapshot <- validate local
@@ -2538,11 +2538,15 @@ inheritWorldCanonicalRecovery env (WorldCanonicalCandidates (WorldCanonicalRecov
       timing <- readTimingEnabled
       emitCount timing "world.cell.inherited_raw_projection_alternatives" (fromIntegral added)
     Nothing -> forM_ (Map.lookup version sibling) $ \candidate -> do
-      HomeRecoverySlice _ _ (RecoverySnapshot _ _ prepared _) <- validate candidate
-      inherited <- inheritPureOriginalVersion env bodies prepared version
-      when inherited $ do
-        timing <- readTimingEnabled
-        emitCount timing "world.cell.sibling_canonical_bodies" 1
+      HomeRecoverySlice _ _ (RecoverySnapshot _ _ prepared raw) <- validate candidate
+      inherited <- inheritOriginalVersion receiver bodies prepared version
+      timing <- readTimingEnabled
+      case inherited of
+        Nothing -> emitCount timing "world.cell.sibling_body_skips" 1
+        Just rebound -> do
+          added <- inheritReboundOriginalProjections (compilerOriginalProjections current) raw rebound
+          emitCount timing "world.cell.sibling_canonical_bodies" 1
+          emitCount timing "world.cell.sibling_projection_offers" (fromIntegral added)
   where
     bodies = compilerPreparedBodies current
     validate slice@(HomeRecoverySlice owner packages _) = do
@@ -2597,9 +2601,9 @@ data WorldBackingSize = WorldBackingSize !Integer !Int !Integer !Int deriving Eq
 indexedBackingCharge :: WorldBackingSize -> (Integer,Int)
 indexedBackingCharge (WorldBackingSize bytes nodes captured files) = (bytes+captured,nodes+files)
 
--- Each logical World reserves its encoded input basis conservatively. Equal
--- payloads are not proof of physical sharing; only the existing backing lease
--- account below de-duplicates storage across authenticated successors.
+-- Payloads and materialized sources have separate lifetimes. An edited
+-- successor has a new payload even when its directory lease is unchanged.
+-- Only authenticated inheritance can put two Worlds under one payload key.
 data CachedCompilerWorld = CachedCompilerWorld !Integer !Integer !Int HeldCompilerWorld
 data CompilerWorldCache = CompilerWorldCache
   { cachedCompilerWorlds :: Map.Map String CachedCompilerWorld
@@ -2607,13 +2611,14 @@ data CompilerWorldCache = CompilerWorldCache
   , nextCompilerWorldTicket :: !Integer
   , compilerWorldRetainedBytes :: !Integer
   , compilerWorldRetainedNodes :: !Int
+  , compilerWorldPayloadOwners :: !(Map.Map WorldInputPayload Int)
   , compilerWorldBackingAccounts :: Map.Map FilePath WorldBackingAccounting
   , compilerWorldLiveBackingBytes :: !Integer
   , compilerWorldLiveBackingNodes :: !Int
   }
 
 emptyCompilerWorldCache :: CompilerWorldCache
-emptyCompilerWorldCache = CompilerWorldCache Map.empty Map.empty 0 0 0 Map.empty 0 0
+emptyCompilerWorldCache = CompilerWorldCache Map.empty Map.empty 0 0 0 Map.empty Map.empty 0 0
 
 lookupCompilerWorld :: String -> CompilerWorldCache -> Maybe HeldCompilerWorld
 lookupCompilerWorld root cache =
@@ -2681,19 +2686,24 @@ releaseWorldBackingAccounting materialized removed cache =
 removeCompilerWorld :: String -> CompilerWorldCache -> CompilerWorldCache
 removeCompilerWorld root cache = case Map.lookup root (cachedCompilerWorlds cache) of
   Nothing -> cache
-  Just (CachedCompilerWorld ticket charge entries (HeldCompilerWorld _ _ materialized _)) ->
-    case Map.lookup key (compilerWorldBackingAccounts cache) of
-      Just (WorldBackingAccounting live resident size) | resident > 0 ->
+  Just (CachedCompilerWorld ticket charge entries (HeldCompilerWorld facts _ materialized _)) ->
+    case (Map.lookup key (compilerWorldBackingAccounts cache),Map.lookup payload owners) of
+      (Just (WorldBackingAccounting live resident size),Just count) | resident > 0 && count > 0 ->
         let (bytes,nodes) = if resident == 1 then indexedBackingCharge size else (0,0)
+            (shared,rows) = if count == 1 then payloadCharge (worldInputCharges facts) else (0,0)
         in cache
         {cachedCompilerWorlds=Map.delete root (cachedCompilerWorlds cache)
         ,cachedCompilerWorldOrder=Map.delete ticket (cachedCompilerWorldOrder cache)
-        ,compilerWorldRetainedBytes=compilerWorldRetainedBytes cache-charge-bytes
-        ,compilerWorldRetainedNodes=compilerWorldRetainedNodes cache-entries-nodes
+        ,compilerWorldRetainedBytes=compilerWorldRetainedBytes cache-charge-shared-bytes
+        ,compilerWorldRetainedNodes=compilerWorldRetainedNodes cache-entries-rows-nodes
+        ,compilerWorldPayloadOwners=if count == 1 then Map.delete payload owners else Map.insert payload (count-1) owners
         ,compilerWorldBackingAccounts=Map.insert key (WorldBackingAccounting live (resident-1) size)
           (compilerWorldBackingAccounts cache)}
       _ -> throw WorldQueryCorrupt
-    where key = worldMaterializationKey materialized
+    where
+      key = worldMaterializationKey materialized
+      payload = worldInputsPayload facts
+      owners = compilerWorldPayloadOwners cache
 
 admitCompilerWorld :: Integer -> String -> HeldCompilerWorld -> CompilerWorldCache
   -> (CompilerWorldCache,[HeldCompilerWorld])
@@ -2707,15 +2717,20 @@ admitCompilerWorld byteLimit root world@(HeldCompilerWorld facts _ materialized 
         {cachedCompilerWorlds=Map.insert root (CachedCompilerWorld ticket charge entries world) (cachedCompilerWorlds cache)
         ,cachedCompilerWorldOrder=Map.insert ticket root (cachedCompilerWorldOrder cache)
         ,nextCompilerWorldTicket=ticket+1
-        ,compilerWorldRetainedBytes=compilerWorldRetainedBytes cache+charge+backingBytes
-        ,compilerWorldRetainedNodes=compilerWorldRetainedNodes cache+entries+backingNodes
+        ,compilerWorldRetainedBytes=compilerWorldRetainedBytes cache+charge+shared+backingBytes
+        ,compilerWorldRetainedNodes=compilerWorldRetainedNodes cache+entries+rows+backingNodes
+        ,compilerWorldPayloadOwners=Map.insertWith (+) payload 1 owners
         ,compilerWorldBackingAccounts=Map.insert key (WorldBackingAccounting live (resident+1) size)
           (compilerWorldBackingAccounts cache)}
       Nothing -> throw WorldQueryCorrupt
   where
     ticket = nextCompilerWorldTicket cache
     key = worldMaterializationKey materialized
-    (raw,rawEntries) = realizationCharge (worldInputCharges facts)
+    payload = worldInputsPayload facts
+    owners = compilerWorldPayloadOwners cache
+    charges = worldInputCharges facts
+    (shared,rows) = if Map.member payload owners then (0,0) else payloadCharge charges
+    (raw,rawEntries) = realizationCharge charges
     (charge,entries) = (raw,rawEntries+1)
     trim evicted selected
       | compilerWorldRetainedBytes selected <= byteLimit = (selected,reverse evicted)
@@ -8474,9 +8489,9 @@ runCompileCycle selection cycleState retained incarnation timing requestIdentity
             Just inputs -> do
               cache <- maybe newPreparedBodyCache (pure . compilerPreparedBodies) canonicalRecovery
               Just <$> newPreparedCanonicalModuleTaskPreparer canonicalEnvironmentForTasks cache inputs
+                (\receiver version -> forM_ canonicalRecovery $ \recovery ->
+                  inheritWorldCanonicalRecovery receiver (cycleCanonicalRecovery cycleState) recovery version)
           let prepareCanonical summary input = do
-                forM_ (canonicalOriginalVersion input) $ \version -> forM_ canonicalRecovery $ \recovery ->
-                  liftIO (inheritWorldCanonicalRecovery canonicalEnvironmentForTasks (cycleCanonicalRecovery cycleState) recovery version)
                 prepare <- maybe (liftIO (throwIO WorldCellCorrupt)) pure canonicalPrepare
                 siblings <- liftIO (readIORef preparedSiblingsRef)
                 result <- liftIO (prepare siblings (ms_mod summary))
@@ -10178,11 +10193,11 @@ withCompiledWorldNativeCoordinates :: CompiledWorldStage
 withCompiledWorldNativeCoordinates (CompiledWorldStage _ _ _ (WorldNativeCoordinates admission world inputs stage _) _ guard _) use =
   guard >> use admission world inputs stage
 
-inheritCompiledWorldCanonicalRecovery :: CompiledWorldStage -> OriginalVersion -> IO ()
-inheritCompiledWorldCanonicalRecovery (CompiledWorldStage prepared completion _ _ recovery guard _) version = do
+inheritCompiledWorldCanonicalRecovery :: CompiledWorldStage -> OriginalReceiver -> OriginalVersion -> IO ()
+inheritCompiledWorldCanonicalRecovery (CompiledWorldStage _ completion _ _ recovery guard _) receiver version = do
   guard
   let PendingWorldDependencies _ _ _ _ roots _ _ _ = worldCompilerCompletionDependencies completion
-  inheritWorldCanonicalRecovery (prHscEnv (pprPipelineResult prepared)) roots recovery version
+  inheritWorldCanonicalRecovery receiver roots recovery version
 
 requireSameCompiledWorldStage :: CompiledWorldStage -> CompiledWorldStage -> IO ()
 requireSameCompiledWorldStage first second = withCompiledWorldStage first $ \_ actual ->

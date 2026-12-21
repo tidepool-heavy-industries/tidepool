@@ -16,7 +16,8 @@ module Tidepool.PreparedStg
   , RecoveredModuleFailure(..)
   , prepareRecoveredModule
   , prepareRecoveredBodies
-  , PreparedBodyCache, newPreparedBodyCache, copyPreparedBodyCache, mergePreparedBodyCaches, selectPreparedBodyCaches, inheritPreparedBodyOwner, inheritPureOriginalVersion, preparedBodyHasOriginalVersion, evictPreparedBodyMatching
+  , PreparedBodyCache, newPreparedBodyCache, copyPreparedBodyCache, mergePreparedBodyCaches, selectPreparedBodyCaches, inheritPreparedBodyOwner, preparedBodyHasOriginalVersion, evictPreparedBodyMatching
+  , OriginalReceiver, ReboundOriginal, reboundOriginalBodies, inheritOriginalVersion
   , PreparedBodySnapshot, freezePreparedBodyCache, thawPreparedBodyCache, restrictPreparedBodySnapshot, packagePreparedBodySnapshot
   , PreparedBodyReuse(..), newPreparedOriginalModuleTaskPreparer, newPreparedCanonicalModuleTaskPreparer, newPreparedCanonicalModuleTaskPreparerWithLookup
   , newPreparedBodyPreparer, newPreparedBodyTaskPreparer, PreparedBodyTask, runPreparedBodyTask
@@ -104,6 +105,7 @@ import Tidepool.PreparedSites
   , resolvePreparedSiblings, PreparedSiteEnvironment, PreparedSiteDependencies
   , resolvePreparedSiteEnvironment, acquirePreparedSitesWithDependencies, completePreparedSites )
 import Tidepool.PreparedSites qualified as Sites
+import Tidepool.TypeSyntaxIdentity (encodeTypeSyntaxIdentity)
 import Tidepool.PreparedFacts (PreparedReferenceGroups, preparedReferenceGroups)
 import Tidepool.PreparedStg.Internal
 import Tidepool.FinalizedModule (FinalizedModule, finalizedTidyGuts, finalizedHomeModInfo)
@@ -541,26 +543,55 @@ inheritPreparedBodyOwner target source owner = do
   forM_ originals $ \entries -> modifyMVar_ (cachedOriginalModules target) $ \current -> pure
     (Map.insertWith (Map.unionWith mergeOriginalAlternatives) owner entries current)
 
--- An independent World may borrow one exact, authority-independent original.
--- Leave all site-sensitive alternatives, recovered subsets and component caches
--- with their issuing World. Ordinary acquisition still checks the current proof.
-inheritPureOriginalVersion :: HscEnv -> PreparedBodyCache -> PreparedBodySnapshot -> OriginalVersion -> IO Bool
-inheritPureOriginalVersion env target (PreparedBodySnapshot _ originals _) version =
-  case lookupOwnerEntry owner version originals >>= pureBody of
-    Nothing -> pure False
-    Just (PreparedOriginalAlternative original prepared) -> do
-      -- The issuer's resolver snapshots its whole selected interface set.
-      -- Rebind the immutable STG to the receiving compiler's own selection.
-      resolver <- captureIdentityResolver env (Just (hm_iface (finalizedHomeModInfo original)))
-      current <- evaluate prepared {preparedIdentityResolver=resolver}
-      let alternative = PreparedOriginalAlternative original current
-      modifyMVar_ (cachedOriginalModules target) (pure . insertOriginalAlternative owner version alternative)
-      pure True
+-- Issued by the same acquisition that checks the current canonical proof.
+-- Imported siblings must be those actually available at this demand.
+data OriginalReceiver = OriginalReceiver HscEnv PreparedSiteEnvironment (Map String Id)
+
+-- Only a verified transfer can associate a donor projection with a fresh
+-- prepared allocation. Stable names have no authority outside this pairing.
+data ReboundOriginal = ReboundOriginal !(StableName PreparedModule) !PreparedModule
+
+reboundOriginalBodies :: ReboundOriginal -> (StableName PreparedModule,PreparedModule)
+reboundOriginalBodies (ReboundOriginal source current) = (source,current)
+
+inheritOriginalVersion :: OriginalReceiver -> PreparedBodyCache -> PreparedBodySnapshot
+  -> OriginalVersion -> IO (Maybe ReboundOriginal)
+inheritOriginalVersion (OriginalReceiver env sites siblings) target (PreparedBodySnapshot _ originals _) version =
+  case lookupOwnerEntry owner version originals of
+    Nothing -> pure Nothing
+    Just alternatives -> tryBodies (Sites.orderedAlternatives alternatives)
   where
     owner = originalVersionOwner version
-    pureBody entries = listToMaybe
-      [entry | entry@(PreparedOriginalAlternative _ body) <- Sites.orderedAlternativeCandidates Nothing entries
-      , not (preparedUsesSiteAuthority body)]
+    tryBodies [] = pure Nothing
+    tryBodies (PreparedOriginalAlternative original prepared:rest)
+      | not (preparedSiteDependenciesMatch sites siblings prepared) = tryBodies rest
+      | otherwise = do
+          resolver <- captureIdentityResolver env (Just (hm_iface (finalizedHomeModInfo original)))
+          -- The numeric identities embedded in STG also depend on the exact
+          -- type syntax of each site. Unverifiable observations miss closed.
+          let graph = pmTypeGraph prepared
+              sameSyntax site =
+                let roots = Sites.psWireNode site : Sites.psInputNodes site
+                in case encodeTypeSyntaxIdentity (pmIdentityResolver prepared) graph roots of
+                  Left _ -> False
+                  Right prior -> case encodeTypeSyntaxIdentity resolver graph roots of
+                    Right actual -> prior == actual
+                    Left _ -> False
+          if not (all sameSyntax (pmPreparedSites prepared)) then tryBodies rest else do
+            token <- evaluate prepared >>= makeStableName
+            carrier <- evaluate $ if preparedUsesSiteAuthority prepared
+              then Sites.preparedSiteRequestAuthority sites else Nothing
+            current <- evaluate prepared {preparedIdentityResolver=resolver,preparedRequestSiteTyCon=carrier}
+            let alternative = PreparedOriginalAlternative original current
+            -- Never publish a projection key for an allocation that an
+            -- equivalent, already admitted receiver body would displace.
+            modifyMVar (cachedOriginalModules target) $ \known ->
+              let available = maybe [] Sites.orderedAlternatives (lookupOwnerEntry owner version known)
+                  matches (PreparedOriginalAlternative _ body) =
+                    preparedSiteDependenciesMatch sites siblings body
+              in if any matches available then pure (known,Nothing)
+                 else pure (insertOriginalAlternative owner version alternative known,
+                            Just (ReboundOriginal token current))
 
 preparedBodyHasOriginalVersion :: PreparedBodyCache -> OriginalVersion -> IO Bool
 preparedBodyHasOriginalVersion cache version =
@@ -639,25 +670,25 @@ newPreparedOriginalModuleTaskPreparer :: HscEnv -> PreparedBodyCache -> ExactSco
     -> IO (Maybe (AdmittedFinalizedOriginal,PreparedBodyReuse,PreparedModuleTask)))
 newPreparedOriginalModuleTaskPreparer env cache scope = do
   admittedScope <- admitOriginalRecoveryScope env scope
-  newPreparedOriginalTaskPreparer env cache
+  newPreparedOriginalTaskPreparer env cache (\_ _ -> pure ())
     (originalVersionInRecoveryScope admittedScope)
     (recoverAdmittedFinalizedOriginalWithPrevious admittedScope)
 
 -- World acquisition supplies the same opaque input used by its compiler
 -- loader. Only reached executable demand enters the existing recovery cache.
 newPreparedCanonicalModuleTaskPreparer :: HscEnv -> PreparedBodyCache
-  -> CanonicalOriginalInputs
+  -> CanonicalOriginalInputs -> (OriginalReceiver -> OriginalVersion -> IO ())
   -> IO (Map String Id -> Module
     -> IO (Maybe (AdmittedFinalizedOriginal,PreparedBodyReuse,PreparedModuleTask)))
 newPreparedCanonicalModuleTaskPreparer env cache inputs =
   newPreparedCanonicalModuleTaskPreparerWithLookup env cache (lookupCanonicalOriginalInput inputs)
 
 newPreparedCanonicalModuleTaskPreparerWithLookup :: HscEnv -> PreparedBodyCache
-  -> (Module -> Maybe CanonicalOriginalInput)
+  -> (Module -> Maybe CanonicalOriginalInput) -> (OriginalReceiver -> OriginalVersion -> IO ())
   -> IO (Map String Id -> Module
     -> IO (Maybe (AdmittedFinalizedOriginal,PreparedBodyReuse,PreparedModuleTask)))
-newPreparedCanonicalModuleTaskPreparerWithLookup env cache lookupInput =
-  newPreparedOriginalTaskPreparer env cache
+newPreparedCanonicalModuleTaskPreparerWithLookup env cache lookupInput inherit =
+  newPreparedOriginalTaskPreparer env cache inherit
     (\owner -> lookupInput owner >>= canonicalOriginalVersion)
     (\owner previous -> case lookupInput owner of
       Nothing -> pure Nothing
@@ -666,16 +697,18 @@ newPreparedCanonicalModuleTaskPreparerWithLookup env cache lookupInput =
 -- Both acquisition routes share version selection, site validation, decoded
 -- Core alternatives and body preparation. Neither cache hit changes custody.
 newPreparedOriginalTaskPreparer :: HscEnv -> PreparedBodyCache
+  -> (OriginalReceiver -> OriginalVersion -> IO ())
   -> (Module -> Maybe OriginalVersion)
   -> (Module -> Maybe (OriginalVersion,FinalizedModule)
       -> IO (Maybe (OriginalVersion,AdmittedFinalizedOriginal)))
   -> IO (Map String Id -> Module
     -> IO (Maybe (AdmittedFinalizedOriginal,PreparedBodyReuse,PreparedModuleTask)))
-newPreparedOriginalTaskPreparer env cache versionFor recover = do
+newPreparedOriginalTaskPreparer env cache inherit versionFor recover = do
   disabled <- bodyReuseDisabled
   siteEnvironment <- resolvePreparedSiteEnvironment env
   pure $ \siblings owner -> do
     let key = versionFor owner
+    forM_ key (inherit (OriginalReceiver env siteEnvironment siblings))
     alternatives <- maybe (pure Sites.emptyOrderedAlternatives) (\version -> fromMaybe Sites.emptyOrderedAlternatives . lookupOwnerEntry owner version
       <$> readMVar (cachedOriginalModules cache)) key
     let previous = (,) <$> key <*> ((\(PreparedOriginalAlternative original _) -> original)

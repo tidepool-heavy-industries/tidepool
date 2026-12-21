@@ -10,7 +10,7 @@ module Tidepool.CertifiedProducts
   , ItemPackageSelection, selectItemPackage, encodeCertifiedItemProductsWithInputs
   , issuePackageLinkIndex, historicalHomeGroups
   , validatePriorNativeInputs, certifiedStageNativeStore, nativeGlobalWitness, historicalNativeRecords, candidateNativeGlobalWitness, certifiedContextBinders, certifiedBinderInputClosure, certifiedOriginalReference, validatePriorHomeGroups
-  , resolvePackageGlobal, captureSelectedPackageWitnesses, homeInterfaceUsageOwners, readyNativeProductSourceSha256
+  , resolvePackageGlobal, resolvePackageGlobals, captureSelectedPackageWitnesses, homeInterfaceUsageOwners, readyNativeProductSourceSha256
   , PackageOccurrence, PackageLinks, PackageLinkIndex
   , emptyPackageLinks, emptyPackageLinkIndex, encodePackageLinks
   , validatePackageTargetRoots
@@ -2050,16 +2050,13 @@ packageWiredGlobals owner iface =
 
 type PackageGlobalLookup = OccName -> IO (MaybeErr () TyThing)
 
--- One certification uses one environment and checks each defining interface
--- around its read. Only a successful lookup of the full symbol can witness
--- another use. Each use still contributes its own row and publication check.
-newPackageWitnessResolver :: Bool -> HscEnv
-  -> IO (PackageWitnessResolver, IO (Integer, Integer, Integer, Integer))
-newPackageWitnessResolver timing env = do
+-- Catalogs belong to one environment and one operation. Never carry a
+-- declaration lookup across a recovery frontier or into publication.
+type PackageCatalogLoader = Module -> IO (Either String (PackageGlobalLookup, PackageImportRoot))
+
+newPackageCatalogLoader :: HscEnv -> IO (PackageCatalogLoader, IO (Integer,Integer))
+newPackageCatalogLoader env = do
   catalogs <- newIORef Map.empty
-  witnesses <- newIORef Map.empty
-  requests <- newIORef 0
-  resolutions <- newIORef 0
   let load owner = do
         interfaces <- readIORef catalogs
         case Map.lookup owner interfaces of
@@ -2074,7 +2071,23 @@ newPackageWitnessResolver timing env = do
                 pure ((canonicalPackageGlobal env catalog, witness) <$ unchanged)
             modifyIORef' catalogs (Map.insert owner value)
             pure value
-      resolve identity = do
+      counts = do
+        interfaces <- readIORef catalogs
+        pure (fromIntegral (Map.size interfaces),
+          fromIntegral (length [() | Right _ <- Map.elems interfaces]))
+  pure (load,counts)
+
+-- One certification uses one environment and checks each defining interface
+-- around its read. Only a successful lookup of the full symbol can witness
+-- another use. Each use still contributes its own row and publication check.
+newPackageWitnessResolver :: Bool -> HscEnv
+  -> IO (PackageWitnessResolver, IO (Integer, Integer, Integer, Integer))
+newPackageWitnessResolver timing env = do
+  (load,catalogCounts) <- newPackageCatalogLoader env
+  witnesses <- newIORef Map.empty
+  requests <- newIORef 0
+  resolutions <- newIORef 0
+  let resolve identity = do
         when timing $ modifyIORef' requests (+ 1)
         known <- readIORef witnesses
         case Map.lookup identity known of
@@ -2087,12 +2100,36 @@ newPackageWitnessResolver timing env = do
                 modifyIORef' witnesses (Map.insert identity witness)
                 pure (Right witness)
       counts = do
-        interfaces <- readIORef catalogs
+        (owners,built) <- catalogCounts
         requested <- readIORef requests
         resolved <- readIORef resolutions
-        pure (requested, resolved, fromIntegral (Map.size interfaces),
-          fromIntegral (length [() | Right _ <- Map.elems interfaces]))
+        pure (requested, resolved, owners,built)
   pure (resolve, counts)
+
+-- Recovery consumes the actual canonical Id for each root in request order.
+-- Recheck each selected owner once after all lookup-induced interface loads.
+resolvePackageGlobals :: HscEnv -> [SymbolIdentity] -> IO (Either String [Id])
+resolvePackageGlobals env identities = do
+  (load,counts) <- newPackageCatalogLoader env
+  let go selected acc [] = do
+        checked <- foldM validate (Right ()) (Map.elems selected)
+        pure (reverse acc <$ checked)
+      go selected acc (identity:rest) =
+        resolvePackageGlobalUsing load identity >>= \case
+          Left reason -> pure (Left reason)
+          Right (identifier,witness) -> go
+            (Map.insert (symbolOwner identity) (identity,witness) selected) (identifier:acc) rest
+      validate failure@(Left _) _ = pure failure
+      validate (Right ()) (identity,witness) =
+        validatePackageImportRoot env witness >>= \case
+          Left reason -> pure (Left (packageRefusal identity reason))
+          Right () -> pure (Right ())
+  result <- go Map.empty [] identities
+  timing <- readTimingEnabled
+  when timing $ do
+    (owners,_) <- counts
+    emitCount timing "prepared_recover_package_owner_loads" owners
+  pure result
 
 -- Recovery and certification share one canonical package owner. The Id comes
 -- from the exact interface's structural declaration, including implicit tops.
@@ -2124,7 +2161,7 @@ loadPackageInterface env owner = do
           pure (Right (iface, witness))
         _ -> pure (Left "selected package interface is unavailable or changed")
 
-resolvePackageGlobalUsing :: (Module -> IO (Either String (PackageGlobalLookup, PackageImportRoot)))
+resolvePackageGlobalUsing :: PackageCatalogLoader
   -> PackageGlobalResolver
 resolvePackageGlobalUsing load identity
   | symbolNamespace identity /= "value" =

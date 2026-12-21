@@ -134,7 +134,7 @@ import Tidepool.ExactScope
   , worldObservationFragment, worldObservationImports, worldObservationRequestTypes, worldObservationInputType
   , worldInputsSources, worldSourceDomainSha256
   , worldSourceRoots, worldSourceFiles, worldOriginalReferenceFor
-  , readWorldSuccessorWithOwner, worldSuccessorFacts, worldSuccessorChangedAliases
+  , readWorldSuccessorWithOwner, worldSuccessorFacts, worldSuccessorChangedAliases, worldInputsPayload
   , readWorldBindingInputs, worldBindingSymbol, worldBindingRow, worldBindingRowFactCID, worldBindingRowInterface
   , worldCellOperandIdentity, WorldCellOperandExposure(..), readWorldCellOperandWithOwner, worldCellOperandInterface, worldCellOperandTypes, worldCellOperandBinding, mergeWorldTypeInputs
   , readWorldInputsWithOwner, readWorldStringMap, WorldInputFacts, worldInputsIdentity, worldInputsIdentityBytes, worldInputsCompilerIdentity, worldInputsCompilerIdentityBytes, worldInputsBindings, worldInputsBindingScope, worldInputsRetainedCharge, worldInputsPrimaryIsEmpty, worldHasSelectedPrimary, worldHasSelectedSource, readWorldTypeInputs, worldTypeEntryArtifact, worldTypeEntryInterface, worldTypeEntryPackages, worldTypeEntryEvidence, ExactInterfaceEvidence(..), canonicalOrigin, isSourceOriginal, hydrateWorldDeclarationInputs, verifiedWorldDeclarationInterface, verifiedWorldDeclarationExports, verifiedWorldDeclarationTypeInputs, WorldInputsFailure(..), WorldInputsFailureCause(..) )
@@ -4255,10 +4255,15 @@ worldCanonicalOriginalReuse = withTiming $ withScratch $ \work ->
           siblingRef <- scopedEnsureWorld compiler (ExactInputsRequest siblingIdentity (CompleteExactInputs siblingPath))
             >>= requireReady
           (sibling,evidence,diagnostics) <- captureDiagnosticsWithCounters
-            (("world.cell.sibling_canonical_bodies",64):nativeCounters)
+            ([("world.cell.sibling_canonical_bodies",64),("world.cell.sibling_projection_offers",64)
+              ,("original_rebound_group_hits",64)] ++ nativeCounters)
             (prepare compiler siblingIdentity siblingRef rootB "native-sibling" 131)
           requireProducts expected sibling `onException` hPutStrLn stderr diagnostics
           borrowed <- observed evidence "world.cell.sibling_canonical_bodies"
+          offered <- observed evidence "world.cell.sibling_projection_offers"
+          rawHits <- observed evidence "original_rebound_group_hits"
+          unless (sum offered > 0 && sum rawHits > 0)
+            (fail ("canonical sibling missed compatible projected groups: " ++ show (offered,rawHits)))
           decoded <- observed evidence "finalized_core_admitted_seeds"
           fresh <- observed evidence "world.cell.source_frontends.main:FreshCanonicalBridge"
           siblingHeaders <- observed evidence parsedHeader
@@ -5983,35 +5988,73 @@ worldResidencyHistories handles work producer profile parcel scopePath = do
     case sizes of
       [first,second] -> pure (first,second)
       _ -> fail "residency history lost an actual acquisition"
-  -- Change only the opaque runtime commitment. The successor inherits
-  -- the exact capture and directory, but still reserves its own logical rows.
+  -- The empty binding root is still reserved for every realization's
+  -- demand index. Count its encoded bytes independently of the cache.
   owner <- newExactInputOwner
   original <- readWorldInputsWithOwner owner firstPath
-  TList (_:_:TBytes receipt:TString sourceFile:_) <- BS.readFile firstPath >>= decode
-  TList (tag:version:_:fields) <- decode receipt
-  newPrimary <- worldFixtureCID "passive successor"
-  sources <- BS.readFile (T.unpack sourceFile)
-  let next = encode (TList (tag:version:TBytes newPrimary:fields))
-      path = work </> "passive-successor.cbor"
+  independent <- readWorldInputsWithOwner owner firstPath
+  TList [_,_,TBytes receipt,_,_,_,_,_,_,_,TList blocks] <- BS.readFile firstPath >>= decode
+  TList [tag,version,_,domain,producerTerm,profileTerm,scope,association,TBytes bindings,lexical] <- decode receipt
+  bindingBytes <- case [BS.length body | TList [TBytes cid,TBytes body] <- blocks,cid == bindings] of
+    [bytes] | bytes > 0 && Map.null (worldInputsBindings original) -> pure (toInteger bytes)
+    _ -> fail "residency control needs one encoded empty binding root"
+  let exact = firstBytes + bindingBytes
       noInputs = TList [TString "continue-originals",TList [],TList []]
-      exact = firstBytes + fst (worldInputsRetainedCharge original) - toInteger (BS.length sources)
-  BS.writeFile path (encode (TList [TString "TPCWSUCC6",TBytes next,TList [],TList [],TList [],TList [],noInputs]))
-  successor <- worldSuccessorFacts <$> readWorldSuccessorWithOwner owner original path
-  let nextRoot = worldInputsIdentity successor
-  unless (nextRoot /= firstRoot && worldInputsCompilerIdentity successor == worldInputsCompilerIdentity original)
-    (fail "passive successor changed compiler inputs")
+      successor label selected offered = do
+        primary <- worldFixtureCID (BS8.pack label)
+        let next = encode (TList [tag,version,TBytes primary,domain,producerTerm,profileTerm,scope,association,TBytes bindings,selected])
+            path = work </> (label ++ ".cbor")
+        BS.writeFile path (encode (TList [TString "TPCWSUCC6",TBytes next,TList offered,TList [],TList [],TList [],noInputs]))
+        facts <- worldSuccessorFacts <$> readWorldSuccessorWithOwner owner original path
+        pure (path,worldInputsIdentity facts,facts)
+  (path,nextRoot,next) <- successor "passive-successor" lexical []
+  (forkPath,forkRoot,_) <- successor "passive-fork" lexical []
+  let imports = encode (TList [TString "TPCWLEX2",TList [TString "import qualified Data.List as L"],TNull,TNull])
+  changedRoot <- worldFixtureCID imports
+  (_,_,changed) <- successor "lexical-change" (TBytes changedRoot) [TList [TBytes changedRoot,TBytes imports]]
+  priorObject <- evaluate (worldInputsPayload original) >>= makeStableName
+  nextObject <- evaluate (worldInputsPayload next) >>= makeStableName
+  unless (nextRoot /= firstRoot && worldInputsCompilerIdentity next == worldInputsCompilerIdentity original
+      && priorObject == nextObject && worldInputsPayload next == worldInputsPayload original
+      && worldInputsPayload independent /= worldInputsPayload original
+      && worldInputsPayload changed /= worldInputsPayload original)
+    (fail "World payload ownership must follow exact passive inheritance")
   forM_ [exact,exact-1] $ \limit ->
     withFixtureEnvironment "TIDEPOOL_RETAINED_ORIGINAL_INPUT_BYTES" (show limit) $
       withResidentCompilerScopes [] $ \runScope -> do
         first <- runScope (pure ()) $ \compiler ->
           scopedEnsureWorld compiler (ExactInputsRequest firstRoot (CompleteExactInputs firstPath)) >>= ready firstRoot retained
+        before <- directories
         second <- runScope (pure ()) $ \compiler ->
           scopedEnsureWorld compiler (ExactInputsRequest nextRoot (SuccessorExactInputs firstRoot first path)) >>= ready nextRoot retained
-        runScope (pure ()) $ \compiler -> do
-          prior <- scopedEnsureWorld compiler (ExactInputsRequest firstRoot (ResidentExactInputs first))
-          if limit == exact then void (ready firstRoot retained prior) else requireMiss firstRoot prior
-        runScope (pure ()) $ \compiler ->
-          void (scopedEnsureWorld compiler (ExactInputsRequest nextRoot (ResidentExactInputs second)) >>= ready nextRoot retained)
+        unless (first /= second) (fail "a passive successor reused its predecessor's realization")
+        let check root reference present = runScope (pure ()) $ \compiler -> do
+              prior <- scopedEnsureWorld compiler (ExactInputsRequest root (ResidentExactInputs reference))
+              if present then do
+                actual <- ready root retained prior
+                unless (actual == reference) (fail "resident lookup replaced a World realization")
+              else requireMiss root prior
+        check firstRoot first (limit == exact)
+        check nextRoot second True
+        -- Fork from the original when both fit. Otherwise advance from its
+        -- sole remaining child. Only the oldest realization can be evicted.
+        let (parentRoot,parent) = if limit == exact then (firstRoot,first) else (nextRoot,second)
+        third <- runScope (pure ()) $ \compiler ->
+          scopedEnsureWorld compiler (ExactInputsRequest forkRoot (SuccessorExactInputs parentRoot parent forkPath)) >>= ready forkRoot retained
+        check firstRoot first False
+        check nextRoot second (limit == exact)
+        check forkRoot third True
+        shared <- directories
+        unless (shared == before) (fail "passive fork lost its inherited source backing")
+        -- A new complete acquisition with equal compiler inputs pays in
+        -- full, forcing the last passive payload and directory to retire.
+        replacement <- runScope (pure ()) $ \compiler ->
+          scopedEnsureWorld compiler (ExactInputsRequest firstRoot (CompleteExactInputs firstPath)) >>= ready firstRoot retained
+        check forkRoot third False
+        check firstRoot replacement True
+        after <- directories
+        unless (Set.size (shared Set.\\ after) == 1 && Set.size (after Set.\\ shared) == 1)
+          (fail "last passive owner did not release exactly one backing")
   let allowance = max firstBytes secondBytes
   unless (allowance < firstBytes + secondBytes)
     (fail "FIFO control does not require eviction")

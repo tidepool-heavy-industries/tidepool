@@ -154,7 +154,7 @@ import Tidepool.CompilerProducts
   , writeCertifiedProductsKeepingWithOriginals, certifiedOriginalProducts
   , validateStagedNativeInputs, stagedOriginalBinders, writeCertifiedSegmentProducts, publishStagedOriginalProducts, validateStagedPriorHomeGroups
   , exactProgramProductVersionFromDigest )
-import Tidepool.CertifiedProducts (encodeCertifiedProducts, resolvePackageGlobal, captureSelectedPackageWitnesses)
+import Tidepool.CertifiedProducts (encodeCertifiedProducts, resolvePackageGlobal, resolvePackageGlobals, captureSelectedPackageWitnesses)
 import Tidepool.FinalizedModuleArtifacts
   ( captureFinalizedModuleArtifacts, emptyFinalizedModuleArtifacts, finalizedLocalAdmissions, localFinalizedInterface
   , localFinalizedCore, localFinalizedSourceSha256, revalidateLocalFinalizedAdmissionWith, encodeFinalizedModuleArtifacts )
@@ -174,6 +174,7 @@ import Tidepool.PreparedStg
   ( filterPreparedBindings, newPreparedBodyCache, PreparedBodyReuse(..), pmIdentityResolver, pmSitedSiblings, newPreparedOriginalModuleTaskPreparer
   , acquirePreparedModuleWithSiteEnvironment, resolvePreparedSiteEnvironment
   , runPreparedModuleTask, copyPreparedBodyCache, selectPreparedBodyCaches
+  , freezePreparedBodyCache, inheritOriginalVersion, newPreparedCanonicalModuleTaskPreparer
   , preparedSiteDependenciesEquivalent )
 import Tidepool.GhcPipeline
   ( PreparedModuleObserver(..), PreparedModuleCompletionInputs(..) )
@@ -212,7 +213,7 @@ import Tidepool.DependencyEvidence
   , selectedFreshHomeRequirements, encodeDependencyEvidence, validateDependencyEvidence )
 import Tidepool.ExactHydration
   ( CheckedTemplateInterface(..), CheckedTemplateImports(..), newOriginalInterfaceArtifacts, newOriginalInterfaceArtifactsWithSessionCaptures, originalInterfaceBytes, originalInterfaceBody, ExactIfaceArtifact(..), freshExactState, noCheckedValueImports, CheckedValueImportAuthority, noGeneratedScaffoldImports, projectExactLexicalGraph, exactInterfaceSummary
-  , runExactInterfaceOperation, readCheckedValueImportAuthority, readExactIfaceArtifacts, hydrateExactScope
+  , runExactInterfaceOperation, readCheckedValueImportAuthority, readExactIfaceArtifacts, hydrateExactScope, freshExactContext
   , readVerifiedExactIfaceClosure, readVerifiedExactIfaceClosureWithCheckedValues
   , selectVerifiedExactInterfaces, selectVerifiedValueInterfaces, checkedValueImportAuthorityFromVerified
   , selectCapturedInterfaceInputs, hydrateInterfaceInputs, hydratedClosureAsCapturedInputs, hydratedExactInputs, hydratedExactEnvironment, InterfaceInputFailure(..), PhaseHomeOperation(..), PhaseHomeConflictReason(..), ChangedSessionAllocation(..)
@@ -230,7 +231,7 @@ import Tidepool.ExactHydration (captureGeneratedScaffoldSource, parseCapturedGen
 import Tidepool.ImportSyntax (captureImportSyntax, matchDriverImports, beginImportRefinement)
 import Tidepool.ExactHydration (newPackageFinderFacts, forkExactContextWithPackageFacts, retainClosedHomeContext, serializeOriginalInterface, ExactContextForkFailure(..))
 import Tidepool.ExtractUtil (getLibdir)
-import Tidepool.HomeProducts (hydrateCandidateHomeProducts, admittedOriginalProof, admittedOriginalInterface)
+import Tidepool.HomeProducts (hydrateCandidateHomeProducts, admittedOriginalProof, admittedOriginalInterface, captureCanonicalOriginalInputs)
 import Tidepool.GhcPipeline
   ( PipelineSelection(..), PreparedPipelineResult, pprPipelineResult, pprModules, pprProductInterfaces
   , pprFinalizedModules, pprPackageImports, pprCandidateAdmissions, pprOriginalBindings, pprAcceptedCandidates
@@ -248,7 +249,7 @@ import Tidepool.ModuleCandidates (ModuleCandidate(..), CandidateGroup(..), Candi
   , candidateNativeCensusPath, candidateNativeCensusSha256
   , candidateCoreDescriptor, captureCandidateManifest, readCapturedModuleCandidatesWithGraphs)
 import Tidepool.OriginalProductRoots (reconcileOriginalProducts, unrecoveredExactProducts)
-import Tidepool.PackageWitness (PackageImportEvidence(..), PackageImportRoot(..), encodePackageImports, emptyPackageImports, readPackageImports, revalidatePackageImports
+import Tidepool.PackageWitness (PackageImportEvidence(..), PackageImportRoot(..), encodePackageImports, emptyPackageImports, decodeCapturedPackageImports, readPackageImports, revalidatePackageImports
   , packageImportRoot, validatePackageImportRoot, withPackageRootObservations
   , packageImportRootWithin, validatePackageImportRootWithin)
 import Tidepool.PreparedStg (pmModule, pmCoverage, pmBindings, pmOriginalTopNames, pmYieldSites, pmSiteRejections)
@@ -4779,6 +4780,38 @@ candidateRequestSitedSiblingsAt work = do
   let siblingsB = Map.insert "Tidepool.Actors.Internal.Agent.request" alternative siblingsA
   (coldHit,coldIdentity,cold) <- acquireFull fullBodies siblingsA
   (warmHit,warmIdentity,_) <- acquireFull fullBodies siblingsA
+  -- One committed A version can lend its body only to the receiver that
+  -- observes the same helper. B must acquire and elaborate its own site.
+  donor <- freezePreparedBodyCache fullBodies
+  fresh <- freshExactContext fullEnv
+  let exactRows = scopeInterfaces fullScope
+  captured <- readScopedInterfaceClosure fresh fullScope [iface | (iface,_,_) <- exactRows] []
+    >>= either fail pure
+  installed <- hydrateInterfaceInputs fresh captured
+  proofs <- forM exactRows $ \(iface,path,seal) -> do
+    proof <- maybe (fail "site control lost its canonical certificate") pure
+      (Map.lookup (exactUnit iface,exactModule iface) (scopeModuleInterfaceProofs fullScope))
+    packageBytes <- scopeOriginalBytes fullScope path seal
+    packages <- either fail pure (decodeCapturedPackageImports iface packageBytes)
+    pure (proof,packages)
+  canonical <- captureCanonicalOriginalInputs (scopeProducerSha256 fullScope) installed proofs
+  forM_ [(siblingsA,True),(siblingsB,False)] $ \(supplied,expectedReuse) -> do
+    targetBodies <- newPreparedBodyCache
+    transfer <- newPreparedCanonicalModuleTaskPreparer (hydratedExactEnvironment installed) targetBodies canonical $ \receiver version -> do
+      inherited <- inheritOriginalVersion receiver targetBodies donor version
+      unless (isJust inherited == expectedReuse)
+        (fail "canonical sibling selection ignored the current typed helper")
+      repeated <- inheritOriginalVersion receiver targetBodies donor version
+      when (isJust repeated) (fail "duplicate transfer issued a second projection key")
+    transfer supplied fullOwner >>= \case
+      Just (_,observation,task) -> do
+        output <- runPreparedModuleTask task
+        current <- evaluate output >>= makeStableName
+        unless ((observation == PreparedBodyReused) == expectedReuse && current /= coldIdentity
+            && preparedSiteDependenciesEquivalent cold output == expectedReuse
+            && length (pmYieldSites output) == 1 && null (pmSiteRejections output))
+          (fail "canonical sibling did not rebind or reprepare the selected typed body")
+      Nothing -> fail "canonical sibling lost the admitted typed owner"
   (changedHit,changedIdentity,changed) <- acquireFull fullBodies siblingsB
   (changedAgainHit,changedAgainIdentity,_) <- acquireFull fullBodies siblingsB
   (restoredHit,restoredIdentity,_) <- acquireFull fullBodies siblingsA
@@ -8128,6 +8161,15 @@ verifyPackageAndRetainedWitnesses prepared = withScratch $ \component -> do
   withTiming $ do
     let repeatedImplicit = replicate 32 implicit
         ordered = identities ++ repeatedImplicit
+    (batch, batchLog) <- captureDiagnostics
+      (resolvePackageGlobals producer ordered >>= either fail pure)
+    unless (map preparedRootIdentity batch == ordered
+        && count "prepared_recover_package_owner_loads" batchLog == 3
+        && all ((== implicitName) . idName) (drop 5 batch)) $
+      fail "recovery did not resolve ordered roots through one catalog per defining owner"
+    resolvePackageGlobals producer (ordered ++ [synthetic]) >>= \case
+      Left _ -> pure ()
+      Right _ -> fail "a prior successful owner lookup admitted an absent package binder"
     (forward, forwardLog) <- captureDiagnostics
       (encode (map (`global` Nothing) ordered) >>= either fail pure)
     (backward, backwardLog) <- captureDiagnostics
@@ -8250,6 +8292,9 @@ verifyChangedPackageInterface producer identity encodeIn global = withScratch $ 
       encode >>= \case
         Left _ -> pure ()
         Right _ -> fail "fresh structural certification reused an owner after origin drift"
+      resolvePackageGlobals environment [identity,identity] >>= \case
+        Left _ -> pure ()
+        Right _ -> fail "fresh recovery batch reused a changed interface"
       resolvePackageGlobal environment identity >>= \case
         Left _ -> pure ()
         Right _ -> fail "fresh package lookup reused a changed interface")

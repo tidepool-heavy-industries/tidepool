@@ -63,7 +63,7 @@ import Tidepool.CompilerProducts
   , prepareOriginalProductsWithCacheAndReuse, prepareOriginalProductsWithWorklist
   , prepareCompilerProjectionContext, requireOriginalExecutableGlobals, admitCurrentOriginalProducts, retainPreparedPackageTargets
   , preparedCurrentOriginalInventory, preparedProductInventory, currentOriginalBinders
-  , currentNativeInventory
+  , currentNativeInventory, currentOriginalHomeIndex
   , currentOriginalGroupMetadata, lookupStageGroupMetadata )
 import Tidepool.StageNativeInventory (TargetOutputRoots(..), targetProjectionScope, targetOriginalBindings, requiredAdmittedOriginalPackageDemand
   , inventoryOriginalBindings, inventoryOriginalBinders, NativeInventoryError(..)
@@ -80,7 +80,7 @@ import Tidepool.ExecutionProjection
   ( ProjectionContext(..), ProjectionError(..), prepareComponentProjectionWithReachability
   , PreparedCandidate, PreparedPackageProjection, projectSelectedCandidateWithHostBindings, candidateGlobals
   , finalizePreparedCandidate, preparedTopIdentities, preparedModuleProductOutcomes
-  , preparedRootIdentity, PreparedPackageTarget, preparePackageProjector, projectPreparedPackageProjection
+  , preparedRootIdentity, PreparedPackageTarget, prepareHomeIndex, prepareHomeSelection, projectPreparedPackageProjection
   , packageProjectionGlobals, packageProjectionDemandSeeds, attachPreparedPackageDemand
   , packageTargetProgram, packageTargetConstructors, packageTargetGroups, projectedPackageModule, projectedPackageInterfaceSha256, projectedPackageEncoding
   , projectedPackageConstructors, projectedPackageYieldSites
@@ -90,12 +90,12 @@ import Tidepool.ConstructorIdentity (IssuedConstructor)
 import qualified Tidepool.EffectSchema
 import Tidepool.CheckedCell (sealCheckedTypeWitness, CheckedSignature, captureCheckedSignature, encodeCheckedSignature
   , captureCheckedTypeWitness, encodeCheckedTypeWitness, validateOriginalInputTypeWitness)
-import Tidepool.CertifiedProducts (resolvePackageGlobal)
+import Tidepool.CertifiedProducts (resolvePackageGlobals)
 import Tidepool.ModuleCandidates (ModuleCandidate(..), CandidateGroup(..))
 import Tidepool.WorkerServer (NativeDemandExchange)
 import Tidepool.DependencyPlan
 import Tidepool.PreparedStg (PreparedModule, pmModule, pmYieldSites, pmIdentityResolver
-  , preparedComponentVersion, preparedComponentModules, capturePreparedPackageInterfaces, packagePreparationEnvironment)
+  , preparedComponentVersion, capturePreparedPackageInterfaces, packagePreparationEnvironment)
 import Tidepool.FatIface (fatOriginalOwner)
 import Tidepool.ArtifactBytes (ArtifactBytes, artifactSha256)
 import Tidepool.PackageWitness (PackageImportEvidence(..), PackageImportRoot(..))
@@ -844,16 +844,16 @@ prepareArtifactsWithProjectionIntent prior project originalInterfaces outDir com
             , binder <- originalBinders group]
            ++ [binder | candidate <- candidates, group <- candidateGroups candidate
             , binder <- candidateGroupBinders group])]
-    (originalModules,productContext,originalBindings,admittedOriginalBinders,
+    (homeIndex,productContext,originalBindings,admittedOriginalBinders,
       originalGroupMetadata,originalPackageGlobals) <- case intent of
       PortableExecutable -> do
         unless (isNothing exactScope && null candidates && Map.null retainedGenerations
             && null hostBindings) $
           fail "portable output cannot consume retained native or host-binding inputs"
-        pure (modules,Nothing,Map.empty,Set.empty,Map.empty
+        pure (prepareHomeIndex modules,Nothing,Map.empty,Set.empty,Map.empty
           ,const (Right emptyOriginalExternalDemand))
       NativeOriginals -> do
-        (originalModules,rawProductContext) <- timePhase timing "prepared_original_demand" $
+        (_,rawProductContext) <- timePhase timing "prepared_original_demand" $
           prepareCompilationOriginals completion prior (contextFor firstTarget) externalOriginalBinders
         productContext <- measureCompilerTimingPhase projectionTiming ProductCertification $ admitCurrentOriginalProducts originalInterfaces outDir prepared
           (withWorldStageInputs prior rawProductContext)
@@ -880,10 +880,10 @@ prepareArtifactsWithProjectionIntent prior project originalInterfaces outDir com
           Left failure -> throwIO failure
         let originalPackageGlobals seeds = rootAdmission >>
               requiredAdmittedOriginalPackageDemand stage (Map.keysSet retainedGenerations) seeds
-        pure (originalModules,Just productContext,originalBindings,admittedOriginalBinders,
+        pure (currentOriginalHomeIndex inventory,Just productContext,originalBindings,admittedOriginalBinders,
           currentOriginalGroupMetadata inventory,originalPackageGlobals)
     let withOriginals context = context {projectionCurrentOriginals = originalBindings}
-        packageProjector = preparePackageProjector (withOriginals firstContext)
+        homeSelection = prepareHomeSelection (withOriginals firstContext) homeIndex
     finalProjections <- newIORef Map.empty
     finalDependencySelections <- newIORef Map.empty
     nativeUseObligations <- newIORef Map.empty
@@ -913,9 +913,8 @@ prepareArtifactsWithProjectionIntent prior project originalInterfaces outDir com
                   homeComponents = filter isHome (closureComponentSelections recovered)
                   packageComponents = filter (not . isHome) (closureComponentSelections recovered)
               NativeProjection <$> project (projectPreparedPackageProjection hscEnv hostBindings
-                (symbolOccurrence entry) packageProjector
-                (closureHomeModules recovered ++ concatMap preparedComponentModules homeComponents)
-                packageComponents (closureReachability recovered))
+                (symbolOccurrence entry) homeSelection homeComponents packageComponents
+                (closureReachability recovered))
           let globals = case pending of
                 PortableCandidate candidate -> candidateGlobals candidate
                 NativeProjection projection -> packageProjectionGlobals projection
@@ -1015,16 +1014,16 @@ prepareArtifactsWithProjectionIntent prior project originalInterfaces outDir com
             modifyIORef' finalDependencySelections (Map.insert entry terminals)
             modifyIORef' finalProjections (Map.insert entry final)
             pure []
-          else forM additions $ \identity -> do
-            (identifier,_) <- resolvePackageGlobal hscEnv identity >>= either (ioError . userError) pure
-            when (preparedRootIdentity identifier /= identity) $
+          else do
+            identifiers <- resolvePackageGlobals hscEnv additions >>= either (ioError . userError) pure
+            unless (map preparedRootIdentity identifiers == additions) $
               ioError (userError "package recovery root differs from canonical original global")
-            pure identifier
+            pure identifiers
     let checkDependency identity = forM_ (preparedCompilationWorldInputs completion >>= worldCellDependencyBasis) $ \basis ->
           requireUnambiguousDependencySymbols basis (Set.singleton identity)
     recover <- newPreparedRecoveryWithDemandAndReuse (compilerPackagePreparation recoveryCaches) checkDependency (Just (pprReuseContext prepared)) (Just executor) demandPackages
       hscEnv (compilerFatIface recoveryCaches) (compilerOwnerIface recoveryCaches)
-      (compilerPreparedBodies recoveryCaches) (withOriginals (contextFor firstTarget)) originalModules []
+      (compilerPreparedBodies recoveryCaches) homeSelection []
     artifacts <- forM targets $ \target -> do
       let context = withOriginals (contextFor target)
       -- The same component ledger closes ordinary dependencies and exact

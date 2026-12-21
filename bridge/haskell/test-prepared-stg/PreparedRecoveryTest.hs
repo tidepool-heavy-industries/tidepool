@@ -619,7 +619,7 @@ data SeedOperation
 verifySeedIndexHistories :: ProjectionContext -> [PreparedModule] -> [Id] -> IO ()
 verifySeedIndexHistories base home packageIds = do
   totals <- newIORef (0, Map.empty)
-  let index = Projection.prepareHomeSeedIndex home
+  let index = Projection.prepareHomeIndex home
       issued = preparedTopIdentityBindings home
       identifiers = concatMap (take 3 . concatMap (Projection.topBinders . fst) . pmBindings) home
       identities = [issued Map.! varName binder | binder <- identifiers]
@@ -773,7 +773,7 @@ seedIndexProperty = bracket scratch removePathForcibly $ \directory -> do
       verifyStrictReachBenchmark context home package
       (scanned, scanMs) <- timeSection (observe (\query -> preparedSeedUniques query home))
       (indexed, indexMs) <- timeSection $ do
-        let index = Projection.prepareHomeSeedIndex home
+        let index = Projection.prepareHomeIndex home
         observe (\query -> Projection.indexedPreparedSeedUniques query index)
       assert (scanned == indexed) "seed benchmark changed selected uniques"
       putStrLn ("seed-index A/B: home-tops=" ++ show (length identities)
@@ -864,6 +864,30 @@ verifyRecursiveMemberCut context prepared = do
   assert (remaining == Set.singleton (marker second) && null cutEdges && siblingEdges == secondEdges)
     "retaining the first recursive binder changed the sibling or leaked the retained body"
 
+  -- Compare the admitted HOME view against full module fact extraction.
+  -- A fully imported group must still define every member. Cutting just
+  -- the first member must preserve the group's second outgoing edge.
+  let index = Projection.prepareHomeIndex [prepared]
+      names = Projection.indexedHomeNames index
+      keys = Set.fromList . map getKey . nonDetEltsUniqSet
+      markers binders = Set.fromList [name binder | binder <- binders, name binder `elem` ["fst","snd"]]
+  forM_ [[], [first], [first,second]] $ \imports -> do
+    let selected = context
+          { projectionEntry = names Map.! varName second
+          , projectionCurrentOriginals = Map.restrictKeys names (Set.fromList (map varName imports)) }
+        (_,_,baseline,ledger) = Projection.homeRecoveryBasis (Projection.prepareHomeSelection selected index)
+        seeds = nonDetEltsUniqSet (Projection.indexedPreparedSeedUniques selected index)
+        advance = updatePreparedReachability seeds (AdmitPreparedFacts []) baseline
+        actual = Projection.preparedReachabilityAfter advance
+        expected = admitReachFacts (nonDetEltsUniqSet (preparedSeedUniques selected [prepared]))
+          [preparedModuleReachFacts selected prepared] emptyPreparedReachability
+        (outgoing,_) = Projection.discoverPreparedReferences selected advance [] ledger
+        expectedMarkers = Set.fromList [marker binder | binder <- [first,second], binder `notElem` imports]
+    assert (keys (admittedTops actual) == keys (admittedTops expected)
+          && keys (reachedUniques actual) == keys (reachedUniques expected)
+          && markers outgoing == expectedMarkers)
+      "indexed HOME import selection changed a recursive group's definitions, reachability or references"
+
 -- Generated replacement histories exercise the production reach update owner.
 -- The independent oracle always scans the current adjacency from all roots.
 data ReachOperation = AdmitNode Int [Int] | ReplaceArena [(Int,[Int])] | AddRoot Int
@@ -884,7 +908,7 @@ verifyReferenceHistories base home = do
   let units = [prepared { preparedBindings = [binding] }
         | prepared <- home, binding <- pmBindings prepared]
       identities = either (error . show) id (preparedTopIdentities home)
-      index = Projection.prepareHomeSeedIndex home
+      index = Projection.prepareHomeIndex home
       reachFacts selected = map (preparedModuleReachFacts base) selected
       referenceFacts selected = [(prepared, Projection.preparedModuleReferenceFacts base prepared)
         | prepared <- selected]
@@ -1425,9 +1449,9 @@ scenario = do
           && length [() | (_,groups) <- projectedHomes, group <- groups
                 , projectionEntry context `elem` projectedBinders group] == 1)
         "fresh HOME projection lost an owner or its unique entry group"
-      let projector = Projection.preparePackageProjector context
+      let projector = Projection.prepareHomeSelection context (Projection.prepareHomeIndex homes)
           projectTarget name = projectPreparedPackageProjection hsc [] name projector
-            homes (closureComponentSelections closure) (closureReachability closure)
+            [] (closureComponentSelections closure) (closureReachability closure)
           missing = entry {symbolOccurrence = "absentPreparedEntry"}
       case projectTarget (symbolOccurrence missing) of
         Left (MissingPreparedEntry requested) | requested == missing -> pure ()
@@ -1448,6 +1472,28 @@ scenario = do
         "separated target still embeds its package export bodies"
       assert (projectionEntry context `Set.member` targetDefinitions)
         "separating package code lost the actual target entry"
+
+      -- All tops in the dependency are terminal. Its private names and
+      -- module identity must still resolve, and its bodies must stay absent.
+      let index = Projection.prepareHomeIndex homes
+          homeImports = preparedTopIdentityBindings [home]
+          importedContext = context {projectionCurrentOriginals = homeImports}
+          imports = Projection.prepareHomeSelection importedContext index
+          (_,_,baseReach,_) = Projection.homeRecoveryBasis imports
+          importedReach = admitReachFacts
+            (nonDetEltsUniqSet (Projection.indexedPreparedSeedUniques importedContext index))
+            (map (preparedModuleReachFacts importedContext) (concatMap preparedComponentModules
+              (closureComponentSelections closure))) baseReach
+      projected <- either (fail . show) pure (projectPreparedPackageProjection hsc []
+        (symbolOccurrence entry) imports [] (closureComponentSelections closure) importedReach
+          >>= \candidate -> attachPreparedPackageDemand candidate emptyOriginalExternalDemand Map.empty)
+      let importedProgram = packageTargetProgram projected
+          globals = map globalIdentity (programGlobals importedProgram)
+          selectedHome = [symbol | symbol <- Map.elems homeImports, symbolOccurrence symbol == "homeValue"]
+      assert (case selectedHome of
+          [symbol] -> symbol `elem` globals && symbol `notElem` Projection.packageTargetImports projected
+            && symbol `Set.notMember` Projection.packageTargetLocalHomeBindings projected
+          _ -> False) "complete imported HOME owner failed to resolve as an external definition"
     liftIO $ verifyRecoveryPublication hsc context modules closure
     liftIO $ assertReachExpansion context closure
     liftIO $ assertRejectionBoundary context closure
