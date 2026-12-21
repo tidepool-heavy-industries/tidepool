@@ -345,7 +345,7 @@ import Tidepool.RetainedUnfoldings
 import Tidepool.DependencyEvidence
   ( DependencyEvidence(..), DependencySource(..), DependencyResolution(..)
   , DependencyModule(..), DependencyImport(..), DependencyQualifier(..), ProductAvailability(..)
-  , captureDependencySearchPath, dependencyCandidates, dependencyResolutionCandidates
+  , captureDependencySearchPath, dependencyCandidates, dependencyResolutionCandidates, revalidateDependencyResolutions
   , renderDependencyQualifier, sourceEvidenceWithFingerprint, selectedFreshHomeRequirements, revalidateDependencyEvidence )
 import Tidepool.ExactHydration.Phase.Internal
 import Tidepool.ExactHydration
@@ -11976,16 +11976,13 @@ selectCurrentSourceOriginals admitted resolved recipe sourceGraph = do
                 (relevantImports `Set.difference` validatedOriginalExactImports validation)
         (sources,complete) <- liftIO (captureDependencySources selectedGraph)
         unless complete $ liftIO (throwIO (ExecutionSourceChangedDuring root CurrentSourceSelectionIncomplete))
-        forM_ (filter relevant (dependencyResolutions current)) $ \resolution -> do
-          let negative = case dependencyResolutionSelected resolution of
-                Nothing -> dependencyResolutionCandidates resolution
-                Just chosen -> takeWhile (/= chosen) (dependencyResolutionCandidates resolution)
-          absent <- liftIO (and <$> mapM (fmap not . doesFileExist) negative)
-          unless absent $ liftIO (throwIO (ExecutionSourceResolutionChanged root))
+        let resolutions = filter relevant (dependencyResolutions current)
+        absent <- liftIO (revalidateDependencyResolutions resolutions)
+        unless absent $ liftIO (throwIO (ExecutionSourceResolutionChanged root))
         let evidence = current
               { dependencyCacheSafe=True, dependencySelectionComplete=True
               , dependencySources=sources, dependencyModules=selectedModules
-              , dependencyResolutions=filter relevant (dependencyResolutions current)
+              , dependencyResolutions=resolutions
               , dependencyPackages=Set.toAscList (Set.fromList
                   [dependencyImportName edge | node <- selectedModules, edge <- dependencyModuleImports node
                   , isNothing (dependencyImportSelected edge)

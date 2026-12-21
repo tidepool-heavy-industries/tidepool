@@ -17,7 +17,7 @@ module Tidepool.DependencyEvidence
   , ProductAvailability(..)
   , sourceEvidence
   , sourceEvidenceWithFingerprint
-  , revalidateDependencyEvidence, revalidateDependencySources
+  , revalidateDependencyEvidence, revalidateDependencySources, revalidateDependencyResolutions
   , validateDependencyEvidence, writeDependencyEvidence
   , WorldDependencyKey, worldDependencyKeyCharge, writeWorldDependencyEvidence, writeWorldSelectedEvidence
   , encodeDependencyEvidence
@@ -33,7 +33,14 @@ import qualified Data.ByteString.Lazy as BL
 import Data.Containers.ListUtils (nubOrd)
 import Data.List (foldl', isPrefixOf, nub, sort, stripPrefix)
 import qualified Data.Map.Strict as Map
-import Control.Monad (forM, unless)
+import Control.Monad (foldM, forM, unless)
+import Foreign.C.Error (eINTR, eNOENT, eNOTDIR, errnoToIOError, getErrno)
+import Foreign.Marshal.Alloc (allocaBytes)
+import GHC.IO.Encoding (getFileSystemEncoding)
+import System.IO (TextEncoding)
+import qualified System.OsPath.Posix as Posix
+import System.Posix.Internals (c_stat, s_isdir, sizeof_stat, st_mode)
+import System.Posix.PosixPath.FilePath (withFilePath)
 import Numeric (showHex)
 import System.Directory (makeAbsolute)
 import System.FilePath (addTrailingPathSeparator, hasTrailingPathSeparator, isAbsolute, isRelative, normalise, pathSeparator, splitDirectories, (</>))
@@ -115,13 +122,14 @@ data DependencyResolution = DependencyResolution
   , dependencyResolutionPaths :: [DependencyCandidate]
   } deriving (Eq)
 
--- Keep the original spelling for filesystem operations. The JSON writer can
--- reuse each escaped root and suffix without constructing their Cartesian
--- product as lists of characters.
-data PathPiece = PathPiece FilePath B.Builder
+-- Share each search root and suffix across their Cartesian product. The
+-- original spelling owns textual equality. JSON escaping and filesystem
+-- encoding are independent, and neither records any filesystem observation.
+data PathPiece = PathPiece FilePath B.Builder (Maybe Posix.PosixPath)
 
-pathPiece :: FilePath -> PathPiece
-pathPiece path = PathPiece path (jsonStringContentsUtf8 path)
+pathPiece :: TextEncoding -> FilePath -> PathPiece
+pathPiece encoding path = PathPiece path (jsonStringContentsUtf8 path)
+  (either (const Nothing) Just (Posix.encodeWith encoding path))
 
 data DependencyCandidate
   = LiteralCandidate FilePath
@@ -129,42 +137,50 @@ data DependencyCandidate
 
 candidatePath :: DependencyCandidate -> FilePath
 candidatePath (LiteralCandidate path) = path
-candidatePath (RootedCandidate (PathPiece root _) (PathPiece file _)) = root ++ file
+candidatePath (RootedCandidate (PathPiece root _ _) (PathPiece file _ _)) = root ++ file
+
+candidateMatches :: FilePath -> DependencyCandidate -> Bool
+candidateMatches path (LiteralCandidate file) = file == path
+candidateMatches path (RootedCandidate (PathPiece root _ _) (PathPiece file _ _)) =
+  stripPrefix root path == Just file
 
 dependencyResolutionCandidates :: DependencyResolution -> [FilePath]
 dependencyResolutionCandidates = map candidatePath . dependencyResolutionPaths
 
 -- A decoded path and its search-path representation carry the same evidence.
 instance Eq DependencyCandidate where
-  left == right = candidatePath left == candidatePath right
+  LiteralCandidate path == other = candidateMatches path other
+  other == LiteralCandidate path = candidateMatches path other
+  left@(RootedCandidate (PathPiece a _ _) (PathPiece b _ _))
+    == right@(RootedCandidate (PathPiece c _ _) (PathPiece d _ _))
+    | a == c = b == d
+    | otherwise = candidatePath left == candidatePath right
 
 encodeCandidate :: DependencyCandidate -> B.Builder
 encodeCandidate (LiteralCandidate path) = jsonStringUtf8 path
-encodeCandidate (RootedCandidate (PathPiece _ root) (PathPiece _ file)) = "\"" <> root <> file <> "\""
+encodeCandidate (RootedCandidate (PathPiece _ root _) (PathPiece _ file _)) = "\"" <> root <> file <> "\""
 
 -- | Ordered canonical root prefixes for the current compiler request. Distinct
 -- absolute directories produce distinct candidates for the same relative name.
-newtype DependencySearchPath = DependencySearchPath [PathPiece]
+data DependencySearchPath = DependencySearchPath TextEncoding [PathPiece]
 
 captureDependencySearchPath :: [FilePath] -> IO DependencySearchPath
 captureDependencySearchPath paths = do
   absolute <- mapM makeAbsolute (nubOrd paths)
   let roots = nubOrd (map (addTrailingPathSeparator . normalise) absolute)
-  pure (DependencySearchPath (map pathPiece roots))
+  encoding <- getFileSystemEncoding
+  pure (DependencySearchPath encoding (map (pathPiece encoding) roots))
 
 dependencyCandidates :: DependencySearchPath -> String -> Bool -> Maybe FilePath -> [DependencyCandidate]
-dependencyCandidates (DependencySearchPath roots) name boot selected =
+dependencyCandidates (DependencySearchPath encoding roots) name boot selected =
   case selected of
     Nothing -> candidates
-    Just path -> takeWhile (not . matches path) candidates ++ [LiteralCandidate path]
+    Just path -> takeWhile (not . candidateMatches path) candidates ++ [LiteralCandidate path]
   where
-    matches path (LiteralCandidate file) = file == path
-    matches path (RootedCandidate (PathPiece root _) (PathPiece file _)) =
-      stripPrefix root path == Just file
     relative = map (\c -> if c == '.' then pathSeparator else c) name
     extensions = if boot then [".hs-boot", ".lhs-boot"] else [".hs", ".lhs", ".hsig", ".lhsig"]
     files = [normalise (relative ++ ext) | ext <- extensions]
-    suffixes = map pathPiece files
+    suffixes = map (pathPiece encoding) files
     -- An absolute synthetic name ignores the search root under (</>).
     candidates
       | null roots = []
@@ -223,6 +239,30 @@ revalidateDependencySources :: [DependencySource] -> IO Bool
 revalidateDependencySources sources = and <$> forM sources (\expected -> do
   actual <- sourceEvidence (dependencySourcePath expected)
   pure (dependencySourceSha256 actual == dependencySourceSha256 expected))
+
+-- Follow links like Finder, checking all candidates before the selected
+-- source (or all of them for a package import). A directory cannot shadow
+-- a file. An inaccessible path does not establish absence. Use the pinned
+-- base stat wrapper so ordinary misses need no exception or path decoding.
+revalidateDependencyResolutions :: [DependencyResolution] -> IO Bool
+revalidateDependencyResolutions rows = allocaBytes sizeof_stat $ \status -> do
+  let check name candidate = do
+        result <- c_stat name status
+        if result == 0 then s_isdir <$> st_mode status else do
+          err <- getErrno
+          if err == eINTR then check name candidate
+          else if err == eNOENT || err == eNOTDIR then pure True
+          else ioError (errnoToIOError "revalidateDependencyResolutions" err Nothing (Just (candidatePath candidate)))
+      observe valid candidate = do
+        path <- case candidate of
+          RootedCandidate (PathPiece _ _ (Just root)) (PathPiece _ _ (Just suffix)) -> pure (root <> suffix)
+          _ -> Posix.encodeFS (candidatePath candidate)
+        missing <- withFilePath path (\name -> check name candidate)
+        pure $! valid && missing
+      row valid resolution = foldM observe valid $ case dependencyResolutionSelected resolution of
+        Nothing -> dependencyResolutionPaths resolution
+        Just selected -> takeWhile (not . candidateMatches selected) (dependencyResolutionPaths resolution)
+  foldM row True rows
 
 -- Publication keeps the consumed source receipts paired with these artifacts.
 validateDependencyEvidence :: DependencyEvidence -> IO ()
@@ -315,7 +355,7 @@ relativeWorldEvidence aliases generated evidence = do
       , normalise suffix == suffix, all (`notElem` [".",".."]) (splitDirectories suffix) =
           Right (prefix ++ suffix)
       | otherwise = Left "World dependency path leaves the captured source roots"
-    candidate (RootedCandidate (PathPiece root _) (PathPiece suffix _)) =
+    candidate (RootedCandidate (PathPiece root _ _) (PathPiece suffix _ _)) =
       -- These suffixes are produced by dependencyCandidates. Avoid expanding
       -- every absent candidate under a potentially long physical root.
       case Map.lookup root roots of

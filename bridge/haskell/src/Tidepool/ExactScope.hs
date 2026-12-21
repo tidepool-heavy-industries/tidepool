@@ -89,7 +89,6 @@ import GHC.Unit.Types (unitString)
 import Data.Unique (Unique, newUnique)
 import Data.Word (Word32, Word64)
 import Numeric (showHex)
-import System.Directory (doesFileExist)
 import System.FilePath (isAbsolute, normalise, hasTrailingPathSeparator, takeDirectory, splitDirectories, (</>))
 import Tidepool.BoundedRead (readFileAtMost, FileObservations, FileObservation(..), withFileObservations, observeFile, fileObservationTotals)
 import System.IO (IOMode(WriteMode), withBinaryFile)
@@ -138,8 +137,8 @@ import Tidepool.FinalizedModuleArtifacts
   , revalidateLocalFinalizedAdmission )
 import Tidepool.Timing (readTimingEnabled, readSummaryTimingEnabled, timeDetailPhase, emitCount, withValidationTiming)
 import Tidepool.DependencyEvidence
-  ( DependencyEvidence(..), DependencySource(..), DependencyModule(..), DependencyImport(..), DependencyResolution(..), encodeDependencyEvidence
-  , dependencyResolutionCandidates, WorldDependencyKey, worldDependencyKeyCharge, writeWorldSelectedEvidence
+  ( DependencyEvidence(..), DependencySource(..), DependencyModule(..), DependencyImport(..), encodeDependencyEvidence
+  , revalidateDependencyResolutions, WorldDependencyKey, worldDependencyKeyCharge, writeWorldSelectedEvidence
   , DependencyQualifier(..), renderDependencyQualifier, parseDependencyQualifier, revalidateDependencyEvidence, revalidateDependencySources )
 
 data ExactScope = ExactScope
@@ -1672,29 +1671,13 @@ writeWorldSourceSelection owner offers directory domain aliases (Just selected) 
   seals <- either fail pure (freshOutputSealsFromWrites [] [output])
   pure (encodeSelectionClaims selected <> descriptor,Just seals)
 
+-- Selected source bytes and the ordered negative lookups are independent
+-- obligations. Recheck both against the current filesystem at each boundary.
 revalidateSourceSelectedOriginals :: SourceSelectedOriginals -> IO Bool
-revalidateSourceSelectedOriginals = revalidateSourceResolutionEvidence . selectedOriginalEvidence
-
--- Source bytes and ordered negative lookup observations form the freshness
--- boundary for selected Originals, independently of their compiler owners.
-data SourceResolutionObservation = SourceResolutionObservation
-  [DependencySource] [(Maybe FilePath,[FilePath])]
-
-captureSourceResolutionObservation :: DependencyEvidence -> SourceResolutionObservation
-captureSourceResolutionObservation evidence = SourceResolutionObservation
-  (dependencySources evidence)
-  [(dependencyResolutionSelected row,dependencyResolutionCandidates row)
-    | row <- dependencyResolutions evidence]
-
-revalidateSourceResolutionEvidence :: DependencyEvidence -> IO Bool
-revalidateSourceResolutionEvidence = revalidateSourceResolutionObservation . captureSourceResolutionObservation
-
-revalidateSourceResolutionObservation :: SourceResolutionObservation -> IO Bool
-revalidateSourceResolutionObservation (SourceResolutionObservation sources resolutions) = do
-  unchanged <- revalidateDependencySources sources
-  absent <- and <$> forM resolutions (\(selected,candidates) ->
-    and <$> mapM (fmap not . doesFileExist)
-      (maybe candidates (\chosen -> takeWhile (/= chosen) candidates) selected))
+revalidateSourceSelectedOriginals selected = do
+  let evidence = selectedOriginalEvidence selected
+  unchanged <- revalidateDependencySources (dependencySources evidence)
+  absent <- revalidateDependencyResolutions (dependencyResolutions evidence)
   pure (unchanged && absent)
 
 instance Eq SourceSelectedOriginals where

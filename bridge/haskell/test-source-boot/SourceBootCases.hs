@@ -133,14 +133,14 @@ import GHC.Unit.Module (Module, ModuleName, mkModule, mkModuleName, moduleName, 
 import GHC.Unit.Types (unitString, unitIdString, stringToUnit, toUnitId, GenWithIsBoot(..), GenUnit(RealUnit), Definite(Definite))
 import Numeric (showHex)
 import System.Directory
-  ( copyFile, createDirectory, createDirectoryIfMissing, removeDirectoryRecursive
+  ( copyFile, createDirectory, createDirectoryIfMissing, createFileLink, removeDirectoryRecursive
   , removeFile, renameFile, listDirectory, doesFileExist, doesDirectoryExist, doesPathExist, getPermissions, setPermissions, executable
   , getModificationTime, setModificationTime, withCurrentDirectory, getCurrentDirectory, makeAbsolute, canonicalizePath )
 import System.Environment (setEnv, lookupEnv, unsetEnv)
 import System.Exit (ExitCode(..))
 import System.FilePath ((</>), (<.>), takeBaseName, takeDirectory, takeExtension, takeFileName, normalise, replaceExtension, addTrailingPathSeparator)
 import System.IO (hPutStrLn, hSetFileSize, withBinaryFile, IOMode(WriteMode), stderr, openBinaryTempFile, hClose)
-import System.IO.Error (isUserError, ioeGetErrorString)
+import System.IO.Error (isUserError, isDoesNotExistError, ioeGetErrorString, ioeGetFileName)
 import System.Process (readProcessWithExitCode)
 import System.Timeout (timeout)
 import Tidepool.CompilerProducts
@@ -275,7 +275,7 @@ import Tidepool.ExactScope
   , CanonicalOrigin(..), canonicalOrigin, isSourceOriginal
   , scopeModuleInterfaceProofs, scopeCanonicalInterfaces, admittedInterfaceSourceSha256, canonicalCoreArtifact, canonicalCorePath, canonicalCoreSha256
   , canonicalCertificatePath, canonicalCertificateSha256, canonicalRequirements
-  , ExactInterfaceEvidence(..), SourceSelectedOriginals(..)
+  , ExactInterfaceEvidence(..), SourceSelectedOriginals(..), revalidateSourceSelectedOriginals
   , extendSourceSelectedOriginals, validateCanonicalInterfaceProof, validateCandidateCanonicalInterfaceProof, canonicalSourceImports
   , validateCandidateNativeCensus, CandidateNativeCensusFailure(..)
   , originalGroupFromProjected, normalizeInterfaceEvidence
@@ -8424,6 +8424,66 @@ dependencyCandidateOrder = withScratch $ \work -> withCurrentDirectory work $ do
           fail ("dependency candidates differ for " ++ show (paths, name, boot, selected, actual, expected))
         unless (encode factored == encode literal) $
           fail ("factored dependency JSON differs for " ++ show (paths, name, boot, selected))
+
+-- Exercise the same selection through repeated admission and publication
+-- checks. The ordinary and boot searches must stop at their own chosen file.
+dependencyCandidateFreshness :: IO ()
+dependencyCandidateFreshness = withScratch $ \work -> do
+  let first = work </> "first-λ"
+      second = work </> "second"
+      later = work </> "later"
+      blocked = work </> "plain-file"
+      roots = [blocked,first,second,later]
+      owner = "Nested.Mü"
+      file root ext = root </> "Nested" </> "Mü" ++ ext
+  writeFile blocked "not a directory"
+  forM_ [first,second,later] $ \root -> createDirectoryIfMissing True (root </> "Nested")
+  search <- captureDependencySearchPath roots
+  nested <- captureDependencySearchPath [root </> "Nested" | root <- roots]
+  forM_ [False,True] $ \boot -> do
+    let suffix = if boot then "-boot" else ""
+        earlier = file first (".hs" ++ suffix)
+        chosen = file second (".lhs" ++ suffix)
+        laterPath = file later (".hs" ++ suffix)
+        paths = dependencyCandidates search owner boot Nothing
+        resolution = DependencyResolution DependencyUnqualified owner boot (Just chosen)
+        full = resolution paths
+        truncated = resolution (dependencyCandidates search owner boot (Just chosen))
+        literal = resolution (map LiteralCandidate (dependencyResolutionCandidates full))
+    unless (paths == dependencyCandidates nested "Mü" boot Nothing)
+      (fail "candidate equality depends on where the root suffix is split")
+    writeFile chosen "selected"
+    source <- sourceEvidence chosen
+    let selection row = SourceSelectedOriginals [] (DependencyEvidence True True [source] [row] [] [])
+        check expected = forM_ [full,truncated,literal] $ \row -> do
+          actual <- revalidateSourceSelectedOriginals (selection row)
+          unless (actual == expected) (fail ("source freshness disagrees with physical lookup, boot=" ++ show boot))
+        checkError path missing = forM_ [full,truncated,literal] $ \row -> do
+          actual <- try (revalidateSourceSelectedOriginals (selection row)) :: IO (Either IOException Bool)
+          case actual of
+            Left err | isDoesNotExistError err == missing && ioeGetFileName err == Just path -> pure ()
+            _ -> fail ("source lookup error lost the actual path: " ++ show (path,actual))
+    createFileLink laterPath laterPath
+    check True
+    removeFile laterPath
+    package <- revalidateSourceSelectedOriginals (selection (full {dependencyResolutionSelected=Nothing}))
+    when package (fail "a package import skipped a newly present home candidate")
+    createDirectory earlier
+    check True
+    removeDirectoryRecursive earlier
+    createFileLink chosen earlier
+    check False
+    removeFile earlier
+    check True
+    createFileLink earlier earlier
+    checkError earlier False
+    removeFile earlier
+    writeFile chosen "modified"
+    check False
+    removeFile chosen
+    checkError chosen True
+    writeFile chosen "selected"
+    check True
 
 -- File-backed Val transport compares the sidecar with the names in the
 -- rehydrated GHC binder type. Original rows are unnecessary for this receipt.

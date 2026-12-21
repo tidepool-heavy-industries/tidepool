@@ -165,6 +165,7 @@ tests = testGroup "source-boot"
   , testCase "wide value requirements match the hydrated nominal owners" wideValueRequirements
   , testCase "selected home instance edges" $ selectedHomeInstanceEdges
   , testCase "factored dependency candidates preserve ordered normalized paths" dependencyCandidateOrder
+  , testCase "selected source freshness follows physical candidates and lookup errors" dependencyCandidateFreshness
   , testCase "ordered resolution paths" $ resolutionPaths
   , testCase "request resolution search order history" resolutionSearchOrderHistory
   , testCase "original package cohort" $ withEffects $ \effects -> withScratch (originalPackageCohort effects)
