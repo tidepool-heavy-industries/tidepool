@@ -1186,23 +1186,63 @@ packageExpansionAuthority :: IO ()
 packageExpansionAuthority = withRootProjectionFixture $ \packages environment prepared context -> do
   let root = SymbolIdentity "ghc-internal" "GHC.Internal.List" "value" "reverse" Nothing
       entry = projectionEntry context
-      selection = Projection.prepareHomeSelection context (Projection.prepareHomeIndex [prepared])
+      index = Projection.prepareHomeIndex [prepared]
   (identifier,_) <- resolvePackageGlobal environment root >>= either fail pure
   cache <- newFatIfaceCache
   owners <- newOwnerInterfaceCache
   bodies <- newPreparedBodyCache
   slot <- newIORef Nothing
-  let recover live requested check = do
+  let recoverFor selected held live requested check = do
         let demand _ roots _ = pure [requested | null roots]
-        run <- newPreparedRecoveryWithDemandAndReuse packages slot check Nothing Nothing demand
-          environment cache owners live selection []
-        preparedRecoveryClosure <$> run entry
+        run <- newPreparedRecoveryWithDemandAndReuse packages held check Nothing Nothing demand
+          environment cache owners live (Projection.prepareHomeSelection selected index) []
+        preparedRecoveryClosure <$> run (projectionEntry selected)
+      recover = recoverFor context slot
       units = Map.unions . map preparedComponentUnitRows . closureComponentSelections
       allow _ = pure ()
   cold <- recover bodies identifier allow
   issued <- readIORef slot
   assert (isJust issued && not (Map.null (units cold)))
     ("no completed package expansion for dependency control: " ++ show (closureFailures cold))
+  -- An independent cold worklist with the same body cache must produce the
+  -- same raw closure, even when the entry changes and bare uses overlap.
+  let alternate = context { projectionEntry = entry {symbolOccurrence = "concreteAnswer"} }
+      observe closed = let reach = closureReachability closed
+                           keys = Set.fromList . map getKey . nonDetEltsUniqSet
+                       in (keys (admittedTops reach),keys (reachedUniques reach),closureFailures closed)
+      assemblies = mapM (evaluate >=> makeStableName) . closureComponentSelections
+      freshFor selected = do
+        empty <- newIORef Nothing
+        recoverFor selected empty bodies identifier allow
+  original <- assemblies cold
+  warm <- recoverFor alternate slot bodies identifier allow
+  reused <- assemblies warm
+  reference <- freshFor alternate
+  assert (original == reused && observe warm == observe reference && observe warm /= observe cold)
+    "shared package reach changed or leaked its consumer's HOME closure"
+  let retained = alternate {projectionRetainedGenerations = Map.singleton root 7}
+  withdrawn <- recoverFor retained slot bodies identifier allow
+  independent <- freshFor retained
+  assert (observe withdrawn == observe independent && observe withdrawn /= observe warm)
+    "newly retained package binder kept its outgoing dependencies"
+  restored <- recoverFor alternate slot bodies identifier allow
+  assert (observe restored == observe reference)
+    "withdrawn generation changed the restored package closure"
+  -- A later wave must rebuild the reference ledger from the shared units.
+  (extra,_) <- resolvePackageGlobal environment
+    (SymbolIdentity "ghc-internal" "GHC.Internal.Base" "value" "id" Nothing) >>= either fail pure
+  let extended held = do
+        let more _ roots _ = pure $ case roots of
+              [] -> [identifier]
+              [_] -> [extra]
+              _ -> []
+        run <- newPreparedRecoveryWithDemandAndReuse packages held allow Nothing Nothing more
+          environment cache owners bodies (Projection.prepareHomeSelection alternate index) []
+        preparedRecoveryClosure <$> run (projectionEntry alternate)
+  grown <- extended slot
+  restarted <- newIORef Nothing >>= extended
+  assert (observe grown == observe restarted && observe grown /= observe restored)
+    "continued recovery from a shared expansion differed from a fresh worklist"
   checked <- newIORef False
   refused <- try (recover bodies identifier (\symbol -> when (symbol == root)
     (writeIORef checked True >> fail "dependency withdrawn"))) :: IO (Either IOError RecoveredClosure)
@@ -1237,12 +1277,19 @@ packageGroupContextIsolation = withRootProjectionFixture $ \packages environment
   cache <- newFatIfaceCache
   owners <- newOwnerInterfaceCache
   bodies <- newPreparedBodyCache
-  selection <- lookupFatIfaceComponents environment cache owner [varName identifier] >>= \case
-    FatIfaceComponents selected -> pure selected
-    _ -> fail "monomorphic package root lacks its genuine defining component"
+  let select = lookupFatIfaceComponents environment cache owner [varName identifier] >>= \case
+        FatIfaceComponents selected -> pure selected
+        _ -> fail "monomorphic package root lacks its genuine defining component"
   acquire <- newPreparedComponentUnitsPreparerWithPackages packages environment owners bodies
-  task <- acquire Nothing selection >>= either (fail . show) pure
-  completed <- runPreparedComponentTask task >>= either (fail . show) pure
+  (completed,priorSelection) <- do
+    selection <- select
+    witness <- mkWeakPtr selection Nothing
+    task <- acquire Nothing selection >>= either (fail . show) pure
+    assembled <- runPreparedComponentTask task >>= either (fail . show) evaluate
+    pure (assembled,witness)
+  performGC
+  retainedSelection <- deRefWeak priorSelection
+  assert (isNothing retainedSelection) "prepared components still pin the Core selection"
   let modules = preparedComponentModules completed
       seeds = nonDetEltsUniqSet (preparedSeedUniques direct modules)
       reached = admitReachFacts seeds (map (preparedModuleReachFacts direct) modules)
@@ -1281,7 +1328,7 @@ packageGroupContextIsolation = withRootProjectionFixture $ \packages environment
     "private projection escaped into a previously frozen package checkpoint"
   freshCache <- newPreparedBodyCache
   prepareAgain <- newPreparedComponentUnitsPreparerWithPackages packages environment owners freshCache
-  freshTask <- prepareAgain Nothing selection >>= either (fail . show) pure
+  freshTask <- select >>= prepareAgain Nothing >>= either (fail . show) pure
   fresh <- runPreparedComponentTask freshTask >>= either (fail . show) pure
   let previousUnits = preparedComponentUnitRows completed
       freshUnits = preparedComponentUnitRows fresh

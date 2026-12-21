@@ -30,7 +30,7 @@ module Tidepool.PreparedStg
   , runPreparedUnitTask, finishPreparedComponentTask, preparedComponentUnitRows
   , PreparedUnit, preparedUnitModule, preparedUnitReferences, samePreparedUnit, preparedComponentUnits
   , preparedUnitProjections, retainPreparedUnitProjections, packageComponentsCurrent
-  , preparedComponentModules, preparedComponentVersion, preparedComponentInterfaceBody, capturePreparedPackageInterfaces, validatePreparedComponents
+  , preparedComponentModules, preparedComponentVersion, includesPreparedComponents, preparedComponentInterfaceBody, capturePreparedPackageInterfaces, validatePreparedComponents
   ) where
 
 import Control.Exception
@@ -841,11 +841,14 @@ runPreparedBodyTask (PreparedBodyTask action) = action
 
 -- | Each original private component keeps its own prepared body and evidence
 -- arena. Growing demand adds units without replacing completed siblings.
+-- The task owns the Core selection. Completed assemblies retain only the
+-- issuing version and exact ordinal rosters paired with their prepared units.
 data PreparedComponents = PreparedComponents
-  { componentsSelection :: FatIfaceSelection
-  , componentsContext :: OwnerInterfaceContext
-  , componentsWorkers :: PreparedUnit
-  , componentsBodies :: Map Int ([Int],PreparedUnit)
+  { componentsVersion :: !FatOriginalVersion
+  , componentsGroupCount :: !Int
+  , componentsContext :: !OwnerInterfaceContext
+  , componentsWorkers :: !PreparedUnit
+  , componentsBodies :: !(Map Int ([Int],PreparedUnit))
   }
 
 -- Within one compiler and profile, a group is addressed by this origin
@@ -978,10 +981,13 @@ finishPreparedComponentTask task completed = do
           _ -> Left (RecoveredModulePreparationFailure owner "component unit did not complete")
   workers <- lookupUnit ConstructorWorkers
   bodies <- forM (fatSelectionComponents selection) $ \component -> do
+    unless (fatComponentVersion component == version)
+      (Left (RecoveredModulePreparationFailure owner "component has a different defining version"))
     let ordinal = fatComponentOrdinal component
+        roster = fatComponentOrdinals component
     prepared <- lookupUnit (OriginalComponent ordinal)
-    pure (ordinal,(fatComponentOrdinals component,prepared))
-  pure (PreparedComponents selection context workers (Map.fromList bodies))
+    roster `seq` pure (ordinal,(roster,prepared))
+  pure (PreparedComponents version (fatSelectionPreparedGroupCount selection) context workers (Map.fromList bodies))
 
 runPreparedComponentTask :: PreparedComponentTask -> IO (Either RecoveredModuleFailure PreparedComponents)
 runPreparedComponentTask task = do
@@ -997,7 +1003,13 @@ preparedComponentUnits :: PreparedComponents -> [PreparedUnit]
 preparedComponentUnits selected = componentsWorkers selected : map snd (Map.elems (componentsBodies selected))
 
 preparedComponentVersion :: PreparedComponents -> FatOriginalVersion
-preparedComponentVersion = fatSelectionVersion . componentsSelection
+preparedComponentVersion = componentsVersion
+
+includesPreparedComponents :: PreparedComponents -> PreparedComponents -> Bool
+includesPreparedComponents larger smaller =
+  samePreparedUnit (componentsWorkers smaller) (componentsWorkers larger)
+    && Map.isSubmapOfBy (\(_,a) (_,b) -> samePreparedUnit a b)
+      (componentsBodies smaller) (componentsBodies larger)
 
 -- The retained bytes are the exact immutable input decoded for this context, never
 -- reconstructed from a later package lookup. HOME contexts have no package proof.
@@ -1012,7 +1024,7 @@ preparedComponentModules :: PreparedComponents -> [PreparedModule]
 preparedComponentModules = map preparedUnitModule . preparedComponentUnits
 
 validatePreparedComponents :: PreparedComponents -> IO ()
-validatePreparedComponents selected = checkComponentSelection (componentsSelection selected)
+validatePreparedComponents selected = checkComponentSelection (preparedComponentVersion selected) (componentsGroupCount selected)
   (preparedUnitModule (componentsWorkers selected)) (componentRows selected)
 
 newPreparedComponentUnitsPreparer :: HscEnv -> OwnerInterfaceCache -> PreparedBodyCache
@@ -1133,15 +1145,13 @@ preparedTopBinders (StgTopLifted (StgRec pairs)) = map fst pairs
 
 -- Every component retains its own graph and provenance. Validation checks
 -- the disjoint original roster and declaring context without flattening arenas.
-checkComponentSelection :: FatIfaceSelection -> PreparedModule -> [([Int],PreparedModule)]
+checkComponentSelection :: FatOriginalVersion -> Int -> PreparedModule -> [([Int],PreparedModule)]
   -> IO ()
-checkComponentSelection selection workers units = do
+checkComponentSelection version expectedCount workers units = do
   timing <- readTimingEnabled
   emitCount timing "prepared_recover_declaring_context_checks" (fromIntegral (1 + length units))
-  let version = fatSelectionVersion selection
-      owner = fatOriginalOwner version
+  let owner = fatOriginalOwner version
       rosters = map fst units
-      expected = Set.fromList (concatMap fatComponentOrdinals (fatSelectionComponents selection))
       supplied = concat rosters
       prepared = workers : map snd (sortOn (minimum . fst) units)
       names = concatMap (concatMap (map varName . preparedTopBinders . fst) . pmBindings) prepared
@@ -1161,10 +1171,11 @@ checkComponentSelection selection workers units = do
       && all (isJust . isDataConWorkId_maybe)
         (concatMap (preparedTopBinders . fst) (pmBindings workers))
       && Map.null (pmStableTopSpellings workers)
-      && all ((== version) . fatComponentVersion) (fatSelectionComponents selection)
       && all ((== owner) . pmModule) prepared
       && all ((== ExactBodySubset) . pmCoverage) prepared
-      && Set.fromList supplied == expected && length supplied == Set.size expected
+      -- finishPreparedComponentTask consumes each selected component directly.
+      -- Duplicate anchors overwrite a row and duplicate ordinals shrink the set.
+      && length supplied == expectedCount && Set.size (Set.fromList supplied) == expectedCount
       && length names == Set.size (Set.fromList names)
       && length spellings == Set.size (Set.fromList spellings)
       && tagsDisjoint

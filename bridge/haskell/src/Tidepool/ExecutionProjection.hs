@@ -54,7 +54,7 @@ module Tidepool.ExecutionProjection
   , preparedRootIdentity
   , PreparedReachability(..)
   , emptyPreparedReachability
-  , admitReachFacts
+  , admitReachFacts, closedPackageReach, attachPackageReach
   , PreparedReachUpdate(..), PreparedReachAdvance, preparedReachabilityAfter, updatePreparedReachability
   , PreparedReferenceWorklist, emptyPreparedReferenceWorklist
   , discoverPreparedReferences
@@ -132,10 +132,10 @@ import GHC.Types.Name (Name, isExternalName, nameModule_maybe, nameOccName)
 import GHC.Types.Name.Occurrence (occNameString)
 import GHC.Types.RepType
   (typePrimRep_maybe, runtimeRepPrimRep_maybe, dataConRuntimeRepStrictness, unwrapType)
-import GHC.Types.Unique.Set (UniqSet, addListToUniqSet, addOneToUniqSet, disjointUniqSets, elementOfUniqSet, emptyUniqSet, mkUniqSet, nonDetEltsUniqSet, unionUniqSets)
+import GHC.Types.Unique.Set (UniqSet, addListToUniqSet, addOneToUniqSet, disjointUniqSets, elementOfUniqSet, emptyUniqSet, intersectUniqSets, minusUniqSet, mkUniqSet, nonDetEltsUniqSet, unionUniqSets)
 import GHC.Types.Unique (Unique, getKey, getUnique)
 import GHC.Types.Unique.FM
-  (UniqFM, addToUFM, emptyUFM, listToUFM, lookupUFM, lookupUFM_Directly, plusUFM)
+  (UniqFM, addToUFM, emptyUFM, listToUFM, lookupUFM, lookupUFM_Directly, minusUFM, plusUFM)
 import GHC.Types.Var (Id, varName, varType, varUnique)
 import GHC.Types.Var.Env (VarEnv, emptyVarEnv, extendVarEnv, lookupVarEnv)
 import GHC.Types.Var.Set (dVarSetElems, isEmptyVarSet)
@@ -2337,6 +2337,27 @@ data PreparedReachability = PreparedReachability
 emptyPreparedReachability :: PreparedReachability
 emptyPreparedReachability =
   PreparedReachability emptyUniqSet emptyUniqSet emptyUFM
+
+-- Detach only package facts from a settled graph. Raw reach includes bare
+-- references: retain those belonging to reached package tops even when the
+-- old consumer also reached them directly. A difference of visited sets
+-- would lose them when the next consumer has different HOME edges.
+closedPackageReach :: PreparedReachability -> [Unique] -> PreparedReachability -> PreparedReachability
+closedPackageReach home roots settled = PreparedReachability definitions reached dependencies
+  where
+    definitions = admittedTops settled `minusUniqSet` admittedTops home
+    dependencies = topDependencies settled `minusUFM` topDependencies home
+    active = reachedUniques settled `intersectUniqSets` definitions
+    reached = foldl' addUses (addListToUniqSet active roots) (nonDetEltsUniqSet active)
+    addUses known top = addListToUniqSet known (fromMaybe [] (lookupUFM dependencies top))
+
+-- The recovery owner checks identical package inputs and no edge back to
+-- HOME before attaching. Both halves are then closed at their common roots.
+attachPackageReach :: PreparedReachability -> PreparedReachability -> PreparedReachability
+attachPackageReach current packages = PreparedReachability
+  (admittedTops current `unionUniqSets` admittedTops packages)
+  (reachedUniques current `unionUniqSets` reachedUniques packages)
+  (topDependencies current `plusUFM` topDependencies packages)
 
 -- | Admit the reach facts of newly prepared modules and re-close from @seeds@
 -- and from every admitted top the walk had already reached. Re-expanding those
