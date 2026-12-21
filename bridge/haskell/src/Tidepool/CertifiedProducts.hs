@@ -940,8 +940,8 @@ encodeCertifiedProducts env sourceRecipe interfaces finalized cached exact fresh
 -- group coordinates and retained type seals, never newly emitted module rows.
 -- Only the World issuer can identify the actual target and assign stable
 -- module versions to a dependency-closed subset of its completed output.
-type SupportIssuer = (Maybe ExactInputOwner, (T.Text,T.Text),
-  BS.ByteString -> [((T.Text,T.Text),T.Text)] -> Map.Map (T.Text,T.Text) T.Text)
+type SupportIssuer = (Maybe ExactInputOwner, (T.Text,T.Text), BS.ByteString,
+  BS.ByteString -> BS.ByteString -> [((T.Text,T.Text),T.Text)] -> Map.Map (T.Text,T.Text) T.Text)
 
 encodeCertifiedOriginalProductsWithPrior
   :: Maybe SupportIssuer -> FileOffer -> FilePath -> Maybe TargetCertificationContext -> Maybe OriginalInterfaceArtifacts
@@ -985,12 +985,14 @@ encodeCertifiedOriginalProductsWithCapture issuer offered outputRoot prior origi
   let withTypedSites = case validation of
         DataOnlyTargets _ _ -> False
         NativeTargets _ _ _ -> True
-      fresh :: [(Maybe Inventory.StageNativeInventory,(T.Text,T.Text,BS.ByteString,[ProjectedGroup]))]
+      fresh :: [(Maybe Inventory.StageNativeInventory,(T.Text,T.Text,T.Text,[ProjectedGroup]))]
       fresh = case validation of
-        DataOnlyTargets _ projected -> [(Nothing,row) | row <- projected]
+        DataOnlyTargets _ projected -> [(Nothing,(unit,name,digest iface,groups)) | (unit,name,iface,groups) <- projected]
         NativeTargets _ _ stage ->
-          [(Just inventory,moduleProductInput (Inventory.emittedModuleEncoding emitted))
-          | inventory <- maybe [] pure stage, emitted <- Inventory.inventoryEmittedModules inventory]
+          [(Just inventory,(unit,name,NativeKey.sha256HexText (Inventory.emittedInterfaceSeal
+            (Inventory.emittedModuleSeals emitted)),groups))
+          | inventory <- maybe [] pure stage, emitted <- Inventory.inventoryEmittedModules inventory
+          , let (unit,name,_,groups) = moduleProductInput (Inventory.emittedModuleEncoding emitted)]
       validationTargets = case validation of
         DataOnlyTargets _ _ -> []
         NativeTargets _ retainedTargets _ -> retainedTargets
@@ -1021,13 +1023,13 @@ encodeCertifiedOriginalProductsWithCapture issuer offered outputRoot prior origi
             pure Product
               { productOrigin = maybe FreshProduct (const RetainedCoreProduct) original, productUnit = unit, productModule = name
               , productVersion = Nothing, productSourceSha = sourceSha
-              , productIfaceSha = digest iface
+              , productIfaceSha = ifaceSha
               , productBytesSha = freshProductSha
               , productEvidenceSha = maybe freshEvidenceSha (T.pack . canonicalCertificateSha256) original
               , productInterfaces = []
               , productGroups = groups
               }
-        | (inventory,(unit, name, iface, projected)) <- fresh ]
+        | (inventory,(unit, name, ifaceSha, projected)) <- fresh ]
       freshProducts = [product | Right product <- freshProductResults]
       cachedProducts =
         [ Product
@@ -1298,11 +1300,11 @@ encodeCertifiedOriginalProductsWithCapture issuer offered outputRoot prior origi
               -- The target remains last in manifest order. A graph with a
               -- retained capture or an edge back to the target stays inline.
               split = case (issuer,kind,reverse products) of
-                (Just (cache,target,versions),SegmentOriginalFacts,lastProduct:rest)
+                (Just (cache,target,producer,versions),SegmentOriginalFacts,lastProduct:rest)
                   | key lastProduct == target, not (null rest), all freshOnly products
                   , null targets, let owners = Set.fromList (map key rest)
                   , all (all (closed owners)) [ws | (p,_,ws) <- moduleRows, key p /= target] ->
-                      Just (cache,versions,reverse rest,[lastProduct])
+                      Just (cache,producer,versions,reverse rest,[lastProduct])
                 _ -> Nothing
               moduleRowsWithMetadata =
                 [(key product, [(productGroupOrdinal group,references,metadata)])
@@ -1322,13 +1324,17 @@ encodeCertifiedOriginalProductsWithCapture issuer offered outputRoot prior origi
                 [encodeModule isSupport withTypedSites p
                    [(n,map ref ws,m) | (n,ws,m) <- rows p] | p <- selected]
           (inline,emittedSeals,additional,writes) <- case (outputRoot,split) of
-            (Just root,Just (cache,versions,support,delta)) -> do
+            (Just root,Just (cache,producer,versions,support,delta)) -> do
               let (ref,globals,coords) = dictionary support []
                   content = captureArtifactBytes (toStrictByteString (array [encodeRows True ref support,globals,coords]))
-                  facts = [((productUnit p,productModule p,productSourceSha p,productIfaceSha p,productInterfaces p),rows p) | p <- support]
-              (hit,body) <- reuseSupportEncoding cache facts content
+                  derived = versions producer (artifactDigestBytes content) [(key p,productSourceSha p) | p <- support]
+              facts <- forM support $ \p -> do
+                (_,iface,native,packagesSha) <- maybe (fail "missing World support seals") pure (Map.lookup (key p) stageSeals)
+                unless (iface == productIfaceSha p) (fail "World support interface differs from admitted seal")
+                pure ((productUnit p,productModule p,productSourceSha p,iface,productInterfaces p),
+                  (native,packagesSha),rows p)
+              (hit,(body,stable)) <- reuseSupportEncoding cache (producer,facts) (content,derived)
               let name = root </> (artifactSha256 body ++ ".support.cbor")
-                  stable = versions (artifactDigestBytes body) [(key p,productSourceSha p) | p <- support]
                   seals = Map.mapWithKey (\owner (v,i,n,k) -> (Map.findWithDefault v owner stable,i,n,k)) stageSeals
               unless (Map.keysSet stable == Set.fromList (map key support) && all (not . T.null) stable)
                 (fail "incomplete World support versions")

@@ -19,7 +19,7 @@ import Tidepool.ExecutionEncode
   ( encodeConstructorIdentity, encodeWireProgram, encodeProjectedGroup, encodeModuleProducts
   , prepareModuleProductEncoding, moduleProductInput, moduleProductBytes, moduleProductSize
   , encodeModuleProductInventory, moduleProductDigest, prepareProjectedGroupEncoding
-  , prepareSelectedModuleProductEncodingFromGroups, retainModuleProductDonor, reuseModuleProductDonor )
+  , ModuleProductGroups(..), prepareModuleProductEncodingFromGroups, retainModuleProductDonor, reuseModuleProductDonor )
 import Tidepool.ExecutionSchema
 
 assert :: Bool -> String -> IO ()
@@ -231,9 +231,10 @@ moduleProductEncodingChecks = do
     "retained encoding lost exact interface or original group order identity"
   let selected = map prepareProjectedGroupEncoding [firstGroup,secondGroup]
       iface = moduleProductBytes firstProduct
-      (_,_,saveDonor) = retainModuleProductDonor "u" "M" iface selected
+      (_,_,saveDonor) = retainModuleProductDonor "u" "M" iface (CompleteModuleGroups selected)
   donor <- saveDonor
   let reuse = reuseModuleProductDonor donor "u" "M" (moduleProductDigest firstProduct) (BS.length iface)
+        . CompleteModuleGroups
   matching <- reuse selected
   reversed <- reuse (reverse selected)
   narrowed <- reuse (take 1 selected)
@@ -252,7 +253,8 @@ moduleProductEncodingChecks = do
 
 selectedModuleProductEncodingChecks :: IO ()
 selectedModuleProductEncodingChecks = do
-  let make unit owner bytes = prepareSelectedModuleProductEncodingFromGroups unit owner bytes . NE.fromList
+  let slice = SelectedModuleGroups . NE.fromList
+      make unit owner bytes = prepareModuleProductEncodingFromGroups unit owner bytes . slice
       groups = [projectedGroup 7 representative, projectedGroup 2 evidenceRepresentative]
       leaves = map prepareProjectedGroupEncoding groups
       seed = prepareModuleProductEncoding ("u","M",BS.singleton 1,[])
@@ -260,7 +262,8 @@ selectedModuleProductEncodingChecks = do
       selected = make "ü" "λ" iface leaves
       expected = TList [TString "TPSLICE",TInt 1,TList
         [TList [TString "ü",TString "λ",TBytes iface,TList (map (TBytes . encodeProjectedGroup) groups)]]]
-      (complete,_,save) = retainModuleProductDonor "ü" "λ" iface leaves
+      (complete,_,save) = retainModuleProductDonor "ü" "λ" iface (CompleteModuleGroups leaves)
+      (_,_,saveSelected) = retainModuleProductDonor "ü" "λ" iface (slice leaves)
   assert (decode (moduleProductBytes selected) == expected
       && moduleProductInput selected == ("ü","λ",iface,groups)
       && encodeModuleProductInventory [selected] == moduleProductBytes selected)
@@ -273,9 +276,21 @@ selectedModuleProductEncodingChecks = do
     assert (moduleProductSize row == toInteger (BS.length (moduleProductBytes row)))
       "selected singleton size differs at a CBOR width boundary"
   donor <- save
-  reused <- reuseModuleProductDonor donor "ü" "λ" (moduleProductDigest seed) (BS.length iface) leaves
+  partial <- saveSelected
+  let reuse held = reuseModuleProductDonor held "ü" "λ" (moduleProductDigest seed) (BS.length iface)
+  reused <- reuse donor (CompleteModuleGroups leaves)
   assert (fmap moduleProductBytes reused == Just (legacyModuleProducts [("ü","λ",iface,groups)]))
     "complete donor returned selected framing for identical payloads"
+  hit <- reuse partial (slice leaves)
+  assert (fmap moduleProductInput hit == Just (moduleProductInput selected)
+      && fmap moduleProductBytes hit == Just (moduleProductBytes selected)
+      && fmap moduleProductDigest hit == Just (moduleProductDigest selected))
+    "selected donor changed the interface slice, semantic groups or sealed bytes"
+  misses <- sequence [reuse donor (slice leaves), reuse partial (CompleteModuleGroups leaves)
+    , reuse partial (slice (reverse leaves)), reuse partial (slice (take 1 leaves))
+    , reuse partial (slice (take 1 leaves ++ take 1 leaves))
+    , reuseModuleProductDonor partial "ü" "λ" (moduleProductDigest complete) (BS.length iface) (slice leaves)]
+  assert (all isNothing misses) "donor crossed coverage, ordered selection or interface identity"
   forM_ [[complete,selected],[selected,complete]] $ \rows -> do
     result <- try @ErrorCall (evaluate (encodeModuleProductInventory rows))
     case result of

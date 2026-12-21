@@ -536,40 +536,45 @@ data HeldRow = forall a. HeldRow !(StableName a) !ModuleProductDonor !Integer
 data RowEntries = RowEntries !Integer !Integer !Integer !(Map.Map RowOwner HeldRow) !(Map.Map Integer RowOwner)
   !HeldEncodings
 
--- Only the neutral encoding lives here. The worker still resolves every
--- reference for this preparation before comparing the complete ordered key.
+-- The support file omits the stage seals. Its derived module versions also
+-- bind the producer and each ordered native and package digest. The worker
+-- still resolves every witness and selects current groups before lookup.
 type SupportEncodingKey =
-  [((T.Text,T.Text,T.Text,T.Text,[(T.Text,T.Text,T.Text)]),
-    [(Word,[Schema.GlobalWitnessFor WorldOriginalReference],Maybe BS.ByteString)])]
-data HeldEncoding key = HeldEncoding !key !ArtifactBytes !Integer
+  (BS.ByteString,[((T.Text,T.Text,T.Text,T.Text,[(T.Text,T.Text,T.Text)]),
+    (T.Text,T.Text),[(Word,[Schema.GlobalWitnessFor WorldOriginalReference],Maybe BS.ByteString)])])
+type SupportEncoding = (ArtifactBytes, Map.Map RowOwner T.Text)
+data HeldEncoding key body = HeldEncoding !key !body !Integer
 data HeldEncodings = HeldEncodings
-  { heldSupport :: !(Maybe (HeldEncoding SupportEncodingKey))
-  , heldDependencies :: !(Maybe (HeldEncoding WorldDependencyKey))
-  , heldSelection :: !(Maybe (HeldEncoding WorldDependencyKey))
+  { heldSupport :: !(Maybe (HeldEncoding SupportEncodingKey SupportEncoding))
+  , heldDependencies :: !(Maybe (HeldEncoding WorldDependencyKey ArtifactBytes))
+  , heldSelection :: !(Maybe (HeldEncoding WorldDependencyKey ArtifactBytes))
   }
 
 -- Charge every occurrence including repeated references, list cells, boxed
 -- coordinates and up to four UTF-8 bytes per character. Traversing each field
 -- here also detaches lazy projections from the compiler environment.
-supportKeyCharge :: SupportEncodingKey -> Maybe Integer
-supportKeyCharge = foldM chargeModule 2048
+supportCharge :: SupportEncodingKey -> SupportEncoding -> Maybe Integer
+supportCharge (producer,modules) (body,versions) = do
+  keyBytes <- foldM chargeModule (2048 + toInteger (BS.length producer)) modules
+  pure (Map.foldlWithKey' chargeVersion (keyBytes + toInteger (BS.length (artifactBytes body))) versions)
   where
     text value = 64 + 4 * toInteger (T.length value)
-    chargeModule total ((unit,name,source,iface,requirements),groups) =
+    chargeVersion total (unit,name) version = total + 128 + text unit + text name + text version
+    chargeModule total ((unit,name,source,iface,requirements),(native,packages),groups) =
       let cost = foldl' (\n (u,m,s) -> n + 96 + text u + text m + text s)
-            (total + 128 + text unit + text name + text source + text iface) requirements
+            (total + 160 + text unit + text name + text source + text iface + text native + text packages) requirements
       in cost `seq` foldM chargeGroup cost groups
     chargeGroup total (ordinal,globals,metadata) =
       let cost = total + 160 + maybe 0 (toInteger . BS.length) metadata
       in ordinal `seq` cost `seq` foldM chargeWitness cost globals
-    chargeWitness total (Schema.NativeInputRow (SymbolIdentity u m ns ident parent) rep signature _ owner) = do
+    chargeWitness total (Schema.NativeInputRow (SymbolIdentity u m ns ident parent) rep signature evaluated owner) = do
       edge <- case owner of
         Schema.SourceOwner unit name Nothing ordinal -> ordinal `seq` Just (text unit + text name)
         Schema.PackageOwner unit name seal -> Just (text unit + text name + text seal)
         _ -> Nothing
       let cost = total + 256 + text u + text m + text ns + text ident + maybe 0 text parent
             + edge + chargeRep rep + maybe 0 chargeSignature signature
-      cost `seq` Just cost
+      evaluated `seq` cost `seq` Just cost
     chargeSignature (Schema.Signature args result) = 96 + reps args + case result of
       Schema.Returns results -> reps results
       _ -> 0
@@ -580,28 +585,31 @@ supportKeyCharge = foldM chargeModule 2048
       Schema.FloatRep width -> width `seq` 64
       _ -> 64
 
-reuseSupportEncoding :: Maybe ExactInputOwner -> SupportEncodingKey -> ArtifactBytes
-  -> IO (Bool,ArtifactBytes)
+reuseSupportEncoding :: Maybe ExactInputOwner -> SupportEncodingKey -> SupportEncoding
+  -> IO (Bool,SupportEncoding)
 reuseSupportEncoding = reuseEncoding heldSupport
-  (\entry held -> held {heldSupport=Just entry}) supportKeyCharge
+  (\entry held -> held {heldSupport=Just entry}) supportCharge
+
+dependencyCharge :: WorldDependencyKey -> ArtifactBytes -> Maybe Integer
+dependencyCharge key body = Just (worldDependencyKeyCharge key + toInteger (BS.length (artifactBytes body)))
 
 reuseWorldDependencyEncoding :: Maybe ExactInputOwner -> WorldDependencyKey -> ArtifactBytes
   -> IO (Bool,ArtifactBytes)
 reuseWorldDependencyEncoding = reuseEncoding heldDependencies
-  (\entry held -> held {heldDependencies=Just entry}) (Just . worldDependencyKeyCharge)
+  (\entry held -> held {heldDependencies=Just entry}) dependencyCharge
 
-reuseEncoding :: Eq key => (HeldEncodings -> Maybe (HeldEncoding key))
-  -> (HeldEncoding key -> HeldEncodings -> HeldEncodings) -> (key -> Maybe Integer)
-  -> Maybe ExactInputOwner -> key -> ArtifactBytes -> IO (Bool,ArtifactBytes)
+reuseEncoding :: Eq key => (HeldEncodings -> Maybe (HeldEncoding key body))
+  -> (HeldEncoding key body -> HeldEncodings -> HeldEncodings) -> (key -> body -> Maybe Integer)
+  -> Maybe ExactInputOwner -> key -> body -> IO (Bool,body)
 reuseEncoding _ _ _ Nothing _ fresh = pure (False,fresh)
-reuseEncoding lookupEntry insertEntry keyCharge (Just (ExactInputOwner _ ref)) key fresh = do
+reuseEncoding lookupEntry insertEntry entryCharge (Just (ExactInputOwner _ ref)) key fresh = do
   RetainedOriginalInputs _ _ _ _ (RowEntries _ _ _ _ _ held) <- readMVar ref
   case lookupEntry held of
     Just (HeldEncoding previous body _) | key == previous -> pure (True,body)
     _ -> do
       -- Never evaluate a new encoding or traverse a key under the owner lock.
-      forM_ (keyCharge key) $ \keyBytes -> do
-        charge <- evaluate (keyBytes + toInteger (BS.length (artifactBytes fresh)))
+      forM_ (entryCharge key fresh) $ \cost -> do
+        charge <- evaluate cost
         modifyMVarMasked ref $ \current@(RetainedOriginalInputs images decoder facts world
             (RowEntries allowance used next rows fifo old)) -> do
           let rowBytes = used - maybe 0 (\(HeldEncoding _ _ size) -> size) (lookupEntry old)
@@ -1678,7 +1686,7 @@ writeWorldSourceSelection owner offers directory domain aliases (Just selected) 
   timing <- readTimingEnabled
   let reuse key fresh = do
         result@(hit,_) <- reuseEncoding heldSelection (\entry held -> held {heldSelection=Just entry})
-          (Just . worldDependencyKeyCharge) owner key fresh
+          dependencyCharge owner key fresh
         emitCount timing "world_selected_evidence_reused" (if hit then 1 else 0)
         pure result
   (descriptor,output) <- writeWorldSelectedEvidence reuse offers directory domain aliases

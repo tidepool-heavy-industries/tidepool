@@ -153,7 +153,7 @@ import System.Environment (lookupEnv)
 import Tidepool.Timing (readTimingEnabled, timeModuleDetailPhase, emitModuleCounts, emitCount
   , ProjectionObservation, newProjectionObservation, ReuseContext, OriginalGroupWork(..), emitOriginalGroupWork)
 import Tidepool.ExecutionEncode
-  (ModuleProductEncoding, prepareModuleProductEncodingFromGroups, prepareSelectedModuleProductEncodingFromGroups, retainModuleProductDonor, reuseModuleProductDonor, ProjectedGroupEncoding, prepareProjectedGroupEncoding, projectedGroupEncodingInput, projectedGroupEncodingBytes, encodeTypeIdentity)
+  (ModuleProductEncoding, ModuleProductGroups(..), prepareModuleProductEncodingFromGroups, retainModuleProductDonor, reuseModuleProductDonor, ProjectedGroupEncoding, prepareProjectedGroupEncoding, projectedGroupEncodingInput, projectedGroupEncodingBytes, encodeTypeIdentity)
 import Tidepool.ExecutionSchema
 import Tidepool.ExecutionSchema qualified as Schema
 import Tidepool.PreparedFacts
@@ -1166,31 +1166,39 @@ settledModuleProductRows (PreparedModuleProducts outcomes) =
 encodeSettledModuleProduct :: Maybe OriginalProjectionCache -> SettledModuleGroups -> ArtifactBytes
   -> IO (Bool, ModuleProductEncoding, IO ())
 encodeSettledModuleProduct cache (SettledModuleGroups owner origin evidence) interface =
-  case (cache,origin) of
-    (_,Just (RawModuleProducts (OriginalModuleSemantics SelectedOriginal _ _) _)) ->
-      pure (False,prepareSelectedModuleProductEncodingFromGroups unit name bytes encoded,pure ())
-    (Just (OriginalProjectionCache (Just inputs) _), Just raw) -> do
-      token <- evaluate raw >>= makeStableName
-      previous <- lookupModuleRowDonor inputs key token
-      hit <- case previous of
-        Just donor -> reuseModuleProductDonor donor unit name (artifactDigestBytes interface) (BS.length bytes) groups
-        Nothing -> pure Nothing
-      case hit of
-        Just encoding -> pure (True,encoding,pure ())
-        Nothing -> do
-          let (fresh,charge,materialize) = retainModuleProductDonor unit name bytes groups
-              publish = do
-                (_,_,available) <- moduleRowRetention inputs
-                when (charge <= available) $ materialize >>= publishModuleRowDonor inputs key token
-          pure (False,fresh,publish)
-    _ -> pure (False,prepareModuleProductEncodingFromGroups unit name bytes groups,pure ())
+  case origin of
+    -- A selected roster is reassembled for each consumer. The first leaf
+    -- narrows lookup only. The encoder checks every surviving leaf in order,
+    -- coverage, owner and the interface before sharing the singleton.
+    Just (RawModuleProducts (OriginalModuleSemantics SelectedOriginal _ _) _) ->
+      issue (NE.head encoded) (SelectedModuleGroups encoded)
+    Just raw -> issue raw complete
+    Nothing -> freshRow complete
   where
     unit = Text.pack (unitString (moduleUnit owner))
     name = Text.pack (moduleNameString (moduleName owner))
     key = (unit,name)
     bytes = artifactBytes interface
     encoded = fmap projectedGroupEncoding evidence
-    groups = NE.toList encoded
+    complete = CompleteModuleGroups (NE.toList encoded)
+    freshRow groups = pure (False,prepareModuleProductEncodingFromGroups unit name bytes groups,pure ())
+    issue :: a -> ModuleProductGroups -> IO (Bool, ModuleProductEncoding, IO ())
+    issue anchor groups = case cache >>= originalProjectionRowOwner of
+      Nothing -> freshRow groups
+      Just inputs -> do
+        token <- evaluate anchor >>= makeStableName
+        previous <- lookupModuleRowDonor inputs key token
+        hit <- case previous of
+          Just donor -> reuseModuleProductDonor donor unit name (artifactDigestBytes interface) (BS.length bytes) groups
+          Nothing -> pure Nothing
+        case hit of
+          Just encoding -> pure (True,encoding,pure ())
+          Nothing -> do
+            let (fresh,charge,materialize) = retainModuleProductDonor unit name bytes groups
+                publish = do
+                  (_,_,available) <- moduleRowRetention inputs
+                  when (charge <= available) $ materialize >>= publishModuleRowDonor inputs key token
+            pure (False,fresh,publish)
 
 preparedModuleProductOmissions :: PreparedModuleProducts
   -> [(Module, [OriginalGroupOmission])]

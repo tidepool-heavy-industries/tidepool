@@ -3,6 +3,7 @@
 //! newly prepared products against the original canonical admission.
 
 use super::*;
+use crate::owned_input_arena::OwnedInputPayload;
 use std::path::Component;
 
 pub(crate) const FINALIZATION_PROFILE: &str = "tidepool-ghc-finalized-module-v1";
@@ -550,7 +551,7 @@ pub(crate) struct CanonicalFacts {
     package_imports: Arc<[u8]>,
     certificate: Arc<[u8]>,
     certificate_sha256: [u8; 32],
-    core: Option<Arc<[u8]>>,
+    core: Option<OwnedInputPayload>,
     origin: CanonicalOrigin,
     package_interfaces: PackageInterfaceCustody,
 }
@@ -563,13 +564,21 @@ impl PartialEq for CanonicalFacts {
             && self.certificate == other.certificate
             && self.interface == other.interface
             && self.package_imports == other.package_imports
-            && self.core == other.core
+            && self.core_payload_bytes() == other.core_payload_bytes()
             && self.origin == other.origin
             && self.home_units == other.home_units
     }
 }
 impl Eq for CanonicalFacts {}
 impl CanonicalFacts {
+    fn core_payload_bytes(&self) -> Option<&[u8]> {
+        self.core.as_ref().map(OwnedInputPayload::bytes)
+    }
+
+    pub(super) fn matches_version_source(&self, producer: &[u8; 32], source: &[u8; 32]) -> bool {
+        &self.producer_sha256 == producer && &self.receipt.source_sha256 == source
+    }
+
     pub(crate) fn record_metadata_differences(
         &self,
         other: &Self,
@@ -590,7 +599,10 @@ impl CanonicalFacts {
                 self.package_imports != other.package_imports,
                 Field::CanonicalPackages,
             ),
-            (self.core != other.core, Field::CanonicalCore),
+            (
+                self.core_payload_bytes() != other.core_payload_bytes(),
+                Field::CanonicalCore,
+            ),
             (self.origin != other.origin, Field::CanonicalOrigin),
             (
                 self.home_units != other.home_units,
@@ -623,7 +635,7 @@ impl CertifiedModuleInterface {
     ) -> Result<
         Vec<(
             crate::declaration_context::original_inputs::OriginalInputKind,
-            crate::owned_input_arena::OwnedInputPayload,
+            OwnedInputPayload,
         )>,
         crate::owned_input_arena::ArenaError,
     > {
@@ -631,43 +643,37 @@ impl CertifiedModuleInterface {
         let mut parts = vec![
             (
                 K::Interface,
-                self.interface.clone(),
-                self.interface_sha256(),
+                OwnedInputPayload::from_verified_bytes(
+                    self.interface.clone(),
+                    self.interface_sha256(),
+                )?,
             ),
             (
                 K::Packages,
-                self.package_imports.clone(),
-                self.package_imports_sha256(),
+                OwnedInputPayload::from_verified_bytes(
+                    self.package_imports.clone(),
+                    self.package_imports_sha256(),
+                )?,
             ),
             (
                 K::Certificate,
-                self.certificate.clone(),
-                self.certificate_sha256(),
+                OwnedInputPayload::from_verified_bytes(
+                    self.certificate.clone(),
+                    self.certificate_sha256(),
+                )?,
             ),
         ];
         if let Some(core) = &self.core {
-            parts.push((
-                K::Core,
-                core.clone(),
-                self.core_descriptor()
-                    .expect("certified Core descriptor")
-                    .sha256,
-            ));
+            parts.push((K::Core, core.clone()));
         }
         let length = parts
             .iter()
-            .try_fold(0u64, |n, (_, bytes, _)| n.checked_add(bytes.len() as u64))
+            .try_fold(0u64, |n, (_, payload)| n.checked_add(payload.len()))
             .ok_or(crate::owned_input_arena::ArenaError::RangeOverflow)?;
         if length > max_bytes {
             return Err(crate::owned_input_arena::ArenaError::RangeOutsideArena);
         }
-        parts
-            .into_iter()
-            .map(|(kind, bytes, seal)| {
-                crate::owned_input_arena::OwnedInputPayload::from_verified_bytes(bytes, seal)
-                    .map(|payload| (kind, payload))
-            })
-            .collect()
+        Ok(parts)
     }
 
     pub(crate) fn facts(&self) -> &Arc<CanonicalFacts> {
@@ -819,7 +825,7 @@ impl CertifiedModuleInterface {
     /// Materialization can retain Core without making it available through an
     /// interface capability. Preparation requires a separate admission owner.
     pub(crate) fn core_bytes(&self) -> Option<&[u8]> {
-        self.core.as_deref()
+        self.core_payload_bytes()
     }
 
     pub(crate) fn can_prepare_original_from_core(&self) -> bool {
@@ -855,8 +861,8 @@ impl CertifiedModuleInterface {
             || self.certificate_sha256() != accepted.dependency_witness_sha256
             || self.interface.as_ref() != interface
             || self.package_imports.as_ref() != package_imports
-            || core.len() as u64 != descriptor.bytes
-            || sha(core) != descriptor.sha256
+            || core.len() != descriptor.bytes
+            || *core.sha256() != descriptor.sha256
         {
             return Err(CertificationError::Mismatch(
                 "retained original promotion identity",
@@ -1375,7 +1381,11 @@ pub(super) fn issue_interfaces(
         let core = module
             .core
             .as_ref()
-            .map(|descriptor| capture(root, descriptor, CORE_LIMIT, validation))
+            .map(|descriptor| {
+                let bytes = capture(root, descriptor, CORE_LIMIT, validation)?;
+                OwnedInputPayload::from_verified_bytes(bytes, descriptor.sha256)
+                    .map_err(|_| CertificationError::Mismatch("finalized Core payload"))
+            })
             .transpose()?;
         let origin = match authored {
             Some(admission)
@@ -1532,6 +1542,13 @@ pub(super) fn recover_interface(
             "finalized certificate payload",
         ));
     }
+    let core = core
+        .zip(receipt.core.as_ref())
+        .map(|(bytes, descriptor)| {
+            OwnedInputPayload::from_verified_bytes(bytes.into(), descriptor.sha256)
+                .map_err(|_| CertificationError::Mismatch("finalized Core payload"))
+        })
+        .transpose()?;
     let obligations = crate::recovery_artifacts::decode_package_import_obligations(
         &package_imports,
         &receipt.unit,
@@ -1583,7 +1600,7 @@ pub(super) fn recover_interface(
             package_imports: package_imports.into(),
             certificate_sha256: sha(&certificate),
             certificate: certificate.into(),
-            core: core.map(Into::into),
+            core,
             origin,
             package_interfaces: selected_packages,
         }),
@@ -1728,7 +1745,7 @@ pub(super) fn fixture_origin(
         certificate,
         interface.interface.to_vec(),
         interface.package_imports.to_vec(),
-        interface.core.as_ref().map(|bytes| bytes.to_vec()),
+        interface.core_bytes().map(ToOwned::to_owned),
         interface.package_interfaces(),
         &mut PackageInterfaceValidation::default(),
     )
@@ -1916,7 +1933,8 @@ mod tests {
         let canonical_mutations: [fn(&mut CertifiedModuleInterface); 4] = [
             |module: &mut CertifiedModuleInterface| Arc::make_mut(&mut module.facts).core = None,
             |module: &mut CertifiedModuleInterface| {
-                Arc::make_mut(&mut module.facts).core = Some(b"changed Core".to_vec().into())
+                Arc::make_mut(&mut module.facts).core =
+                    Some(OwnedInputPayload::from_bytes(b"cOre".to_vec().into()).unwrap())
             },
             |module: &mut CertifiedModuleInterface| {
                 Arc::make_mut(&mut module.facts).producer_sha256 = [0; 32]
@@ -2292,10 +2310,10 @@ mod tests {
         .is_err());
         let cloned = module.clone();
         assert!(Arc::ptr_eq(&module.interface, &cloned.interface));
-        assert!(Arc::ptr_eq(
-            module.core.as_ref().unwrap(),
-            cloned.core.as_ref().unwrap()
-        ));
+        assert_eq!(
+            module.core.as_ref().unwrap().allocation(),
+            cloned.core.as_ref().unwrap().allocation()
+        );
     }
 
     #[test]
@@ -2349,10 +2367,10 @@ mod tests {
             copy.certificate_sha256(),
             sha(interface.certificate_bytes())
         );
-        assert!(Arc::ptr_eq(
-            interface.core.as_ref().unwrap(),
-            copy.core.as_ref().unwrap()
-        ));
+        assert_eq!(
+            interface.core.as_ref().unwrap().allocation(),
+            copy.core.as_ref().unwrap().allocation()
+        );
         assert_eq!(interface, copy);
         #[cfg(target_os = "linux")]
         {

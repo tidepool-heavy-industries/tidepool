@@ -11584,7 +11584,7 @@ fn validate_module_binding(
             .packages
             .keys()
             .any(|(unit, _)| interface.home_units().contains(unit))
-        || witness.finalized_module_sha256 != Some(sha(interface.certificate_bytes()))
+        || witness.finalized_module_sha256 != Some(interface.certificate_sha256())
         || interface.unit() != witness.owner.unit
         || interface.module() != witness.owner.module
         || interface.interface_sha256() != witness.owner.skinny_iface_sha256
@@ -15209,7 +15209,16 @@ fn certify_products_with_support(
     }
     let mut seen_modules = BTreeSet::new();
     let mut origin_counts = [[0_u64; 3]; 3];
+    // Pin one generation for the whole attempt. Its version can be reused
+    // before closure validation, but no witness or grant has transferred yet.
+    let previous_support =
+        support
+            .filter(|_| exact.is_some())
+            .and_then(|(previous, _, context, count)| {
+                previous.lookup(&context, count, &validation.inventory)
+            });
     let mut version_hash_singleton_bytes = 0_u64;
+    let mut version_reused_singleton_bytes = 0_u64;
     let mut fresh_modules = BTreeSet::new();
     validation
         .inventory
@@ -15280,34 +15289,47 @@ fn certify_products_with_support(
                 let product = framed.product();
                 let module_bytes = framed.framing();
                 let source_sha = ready_source_sha(final_evidence, &key.0, &key.1)?;
-                version_hash_singleton_bytes += module_bytes.len() as u64;
-                let version = if let Some(admission) = exact {
-                    crate::module_candidates::exact_module_version_for_product(
-                        endpoint_identity,
-                        &support
-                            .filter(|(_, _, _, n)| module_index < *n)
-                            .map(|(_, _, seal, _)| seal)
-                            .unwrap_or_else(|| admission.product_context_digest()),
-                        &key.0,
-                        &key.1,
-                        &source_sha,
-                        &product.interface,
-                        module_bytes,
-                        fresh_package_imports
-                            .get(&key)
-                            .ok_or(CertificationError::Mismatch("fresh package imports"))?,
-                    )
+                let packages = fresh_package_imports
+                    .get(&key)
+                    .ok_or(CertificationError::Mismatch("fresh package imports"))?;
+                let version = if let Some(version) =
+                    previous_support.as_ref().and_then(|generation| {
+                        generation.fresh_version(
+                            module_index,
+                            &producer_sha256,
+                            &source_sha,
+                            framed,
+                            packages,
+                        )
+                    }) {
+                    version_reused_singleton_bytes += module_bytes.len() as u64;
+                    version
                 } else {
-                    fresh_module_version(
-                        endpoint_identity,
-                        include,
-                        &source_sha,
-                        &product.interface,
-                        module_bytes,
-                        fresh_package_imports
-                            .get(&key)
-                            .ok_or(CertificationError::Mismatch("fresh package imports"))?,
-                    )?
+                    version_hash_singleton_bytes += module_bytes.len() as u64;
+                    if let Some(admission) = exact {
+                        crate::module_candidates::exact_module_version_for_product(
+                            endpoint_identity,
+                            &support
+                                .filter(|(_, _, _, n)| module_index < *n)
+                                .map(|(_, _, seal, _)| seal)
+                                .unwrap_or_else(|| admission.product_context_digest()),
+                            &key.0,
+                            &key.1,
+                            &source_sha,
+                            &product.interface,
+                            module_bytes,
+                            packages,
+                        )
+                    } else {
+                        fresh_module_version(
+                            endpoint_identity,
+                            include,
+                            &source_sha,
+                            &product.interface,
+                            module_bytes,
+                            packages,
+                        )?
+                    }
                 };
                 (
                     product,
@@ -15316,10 +15338,7 @@ fn certify_products_with_support(
                     *framed.interface_sha256(),
                     *framed.framing_sha256(),
                     module_bytes,
-                    fresh_package_imports
-                        .get(&key)
-                        .ok_or(CertificationError::Mismatch("fresh package imports"))?
-                        .as_slice(),
+                    packages.as_slice(),
                     fresh_digests.expect("fresh row has a product commitment").1,
                     source_sha,
                     version,
@@ -15481,7 +15500,7 @@ fn certify_products_with_support(
                     *framed.framing_sha256(),
                     module_bytes,
                     package_bytes.as_slice(),
-                    sha(canonical.certificate_bytes()),
+                    canonical.certificate_sha256(),
                     source_sha,
                     version,
                 )
@@ -15828,9 +15847,9 @@ fn certify_products_with_support(
         promoted.insert(
             (owner.unit.clone(), owner.module.clone()),
             retained_core::PromotedModule {
-                canonical_sha256: sha(canonical.certificate_bytes()),
+                canonical_sha256: canonical.certificate_sha256(),
                 product_sha256: owner.product_sha256,
-                package_sha256: sha(module.package_bytes),
+                package_sha256: canonical.package_imports_sha256(),
                 groups,
             },
         );
@@ -15939,27 +15958,25 @@ fn certify_products_with_support(
     let mut support_reuse = Vec::new();
     let mut support_encoding = None;
     let mut support_work = SupportWork::Fresh(0);
-    if let Some((previous, _, context, count)) = support {
+    if let Some(generation) = previous_support {
         let rows = module_bytes
-            .get(..count)
+            .get(..support_count)
             .ok_or(CertificationError::Mismatch("support module count"))?;
-        if let Some(generation) = previous.lookup(&context, count, &validation.inventory) {
-            if let Some(products) = generation.acquire(
-                rows,
-                &module_interfaces,
-                &completed_source,
-                SupportCarriers {
-                    validation,
-                    owners: rows.iter().map(|row| &row.owner).collect(),
-                    sources: &source_groups,
-                    packages: package_interfaces,
-                    witnesses: &receipt.packages,
-                },
-            )? {
-                validation.inventory.charge(generation.work.total())?;
-                support_encoding = Some(Arc::clone(&generation.encoding));
-                support_reuse = products;
-            }
+        if let Some(products) = generation.acquire(
+            rows,
+            &module_interfaces,
+            &completed_source,
+            SupportCarriers {
+                validation,
+                owners: rows.iter().map(|row| &row.owner).collect(),
+                sources: &source_groups,
+                packages: package_interfaces,
+                witnesses: &receipt.packages,
+            },
+        )? {
+            validation.inventory.charge(generation.work.total())?;
+            support_encoding = Some(Arc::clone(&generation.encoding));
+            support_reuse = products;
         }
     }
     let mut source_metadata = HomeSourceMetadata::default();
@@ -16342,7 +16359,7 @@ fn certify_products_with_support(
                     &receipt.packages,
                     &accepted.interface_requirements,
                     execution_source.map(|graph| graph.digest()),
-                    Some(sha(canonical_interface.certificate_bytes())),
+                    Some(canonical_interface.certificate_sha256()),
                     validation,
                 )?;
                 let certification = encode_home_witness_with_operation(&witness, &validation.inventory)?;
@@ -16392,6 +16409,7 @@ fn certify_products_with_support(
         tracing::debug!(target: "tidepool_toolchain::module_candidates",
             phase = "original_native_issuance_work",
             version_hash_singleton_bytes,
+            version_reused_singleton_bytes,
             inherited_reuses = issuance_work.inherited_reuses,
             new_issues = issuance_work.new_issues,
             copied_product_bytes = issuance_work.copied_product_bytes,
@@ -16755,6 +16773,32 @@ impl SupportCarriers<'_> {
 }
 
 impl SupportGeneration {
+    // Exact v2 hashes the raw fields, not their individual digests. The
+    // generation lookup fixes the semantic context and the ordered prefix.
+    // Only identical remaining inputs can reuse the issued version.
+    fn fresh_version(
+        &self,
+        index: usize,
+        producer: &[u8; 32],
+        source: &[u8; 32],
+        framed: &FramedModuleProduct,
+        packages: &[u8],
+    ) -> Option<ModuleVersion> {
+        if !matches!(self.work, SupportWork::Fresh(_)) {
+            return None;
+        }
+        let facts = self.facts.get(index)?;
+        let native = facts.native();
+        let [interface, body, imports, _] = &native.anchors;
+        (facts.canonical().matches_version_source(producer, source)
+            && native.owner.unit == framed.unit
+            && native.owner.module == framed.module
+            && interface.as_ref() == framed.interface.as_slice()
+            && body.as_ref() == framed.framing()
+            && imports.as_ref() == packages)
+            .then(|| native.owner.module_version.clone())
+    }
+
     fn acquire_retained(
         &self,
         indices: &[usize],
@@ -35057,6 +35101,32 @@ pub(crate) mod tests {
         assert!(prior.lookup(&[5; 32], 1, &operation).is_none());
         let generation = prior.lookup(&context, 1, &operation).unwrap();
         assert!(Arc::ptr_eq(&encoding, &generation.encoding));
+        let parse = |bytes: &[u8]| {
+            operation
+                .parse_module_products_with_framing(
+                    bytes,
+                    &crate::prepared_artifact::production_requirements().unwrap(),
+                )
+                .unwrap()
+                .pop()
+                .unwrap()
+        };
+        let framed = parse(product.product_bytes());
+        let changed = parse(&nonempty_sidecar(3));
+        let source_sha = sha(source.as_bytes());
+        let packages = product.package_imports_bytes();
+        let version = |index, producer, source, row, imports| {
+            generation.fresh_version(index, producer, source, row, imports)
+        };
+        assert_eq!(
+            version(0, &[19; 32], &source_sha, &framed, packages).as_ref(),
+            Some(&product.owner().module_version)
+        );
+        assert!(version(1, &[19; 32], &source_sha, &framed, packages).is_none());
+        assert!(version(0, &[20; 32], &source_sha, &framed, packages).is_none());
+        assert!(version(0, &[19; 32], &[0; 32], &framed, packages).is_none());
+        assert!(version(0, &[19; 32], &source_sha, &changed, packages).is_none());
+        assert!(version(0, &[19; 32], &source_sha, &framed, b"changed").is_none());
         let mut accepted = receipt(product.product_bytes(), &observations, source);
         accepted.groups = Arc::from([AcceptedGroup {
             original_ordinal: 7,

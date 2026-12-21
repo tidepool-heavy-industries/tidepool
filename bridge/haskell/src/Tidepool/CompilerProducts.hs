@@ -94,7 +94,7 @@ import Tidepool.ExactScope
   , ExactScopeValidationReason(..), revalidateExactScopesAtWithOutputs
   , originalCarrier, scopeHistoricalSourceRequirements, scopeAvailableNativeGroupObservations
   , FreshOutputSeals, freshOutputSealsFromWrites, freshOutputSealFacts, appendFreshOutputSeals, reuseWorldDependencyEncoding, writeWorldSourceSelection
-  , scopeInterfaceToken, canonicalProofInterfaceBody, canonicalProofOriginalBytes, CanonicalInterfaceProof, CanonicalInterfaceAdmission(..), captureRecompiledMetadata, originalGroupFromProjected, ExactInterfaceEvidence(..), sameCanonicalCertificate)
+  , scopeInterfaceToken, canonicalProofInterfaceBody, canonicalProofOriginalBody, CanonicalInterfaceProof, CanonicalInterfaceAdmission(..), captureRecompiledMetadata, originalGroupFromProjected, ExactInterfaceEvidence(..), sameCanonicalCertificate)
 import Tidepool.ExecutionEncode
   ( ModuleProductEncoding, moduleProductInput, moduleProductBytes, moduleProductDigest
   , encodeModuleProductInventory, encodePackageGroup
@@ -129,14 +129,14 @@ import Tidepool.ExecutionSource
   , executionSourceInheritedOwners, ExecutionSourceRef(..))
 import Tidepool.ExtractUtil (shaHex)
 import Tidepool.FinalizedModuleArtifacts
-  ( FinalizedModuleArtifacts, captureFinalizedModuleArtifacts, captureFinalizedModuleTypeInterfaces, finalizedTypeInterfaces
+  ( FinalizedModuleArtifacts, captureWithCompletedFinalizations, captureFinalizedModuleTypeInterfaces, finalizedTypeInterfaces
   , materializeFinalizedModuleArtifactsWithOutputs, LocalFinalizedAdmission
   , finalizedLocalAdmissions, localFinalizedCore, localFinalizedInterface, localFinalizedPackageBody, localFinalizedPackageEvidence
   )
 import Tidepool.GhcPipeline
   ( WorldProductIdentity, compiledWorldProductIdentity, worldProductIdentityDigests
   , NativeProductProvenance, nativeProductProducer, nativeProductProfile
-  , WorldCellRefusal(..), CompiledWorldStage, RecoveryWorkspace, WorldCompilerCompletion, withCompiledWorldStage, withCompiledWorldStageRecovery, withCompiledWorldInputs, withCompiledWorldNativeCoordinates, inheritCompiledWorldCanonicalRecovery, requireSameCompiledWorldStage, finishCompiledWorldStage, worldCompilerCompletionInputs, requireWorldProductInputs
+  , WorldCellRefusal(..), CompiledWorldStage, RecoveryWorkspace, WorldCompilerCompletion, compiledWorldFinalizations, withCompiledWorldStage, withCompiledWorldStageRecovery, withCompiledWorldInputs, withCompiledWorldNativeCoordinates, inheritCompiledWorldCanonicalRecovery, requireSameCompiledWorldStage, finishCompiledWorldStage, worldCompilerCompletionInputs, requireWorldProductInputs
   , PreparedPipelineResult, pprPipelineResult, pprModules, pprFrozenSiblings, pprProductInterfaces, pprFinalizedModules, pprNativeInputBasis
   , preparedJsonSourceOrigins, pprCanonicalOriginalInputs, pprAcquiredCanonicalOriginals, pprPackageImports, pprCandidateAdmissions, pprOriginalBindings, pprOriginalReferences, pprAcceptedCandidates, prHscEnv, prCanonicalInterfaceAdmissions
   , prInjectedSessionInterfaces, prProducedSessionInterfaces, prTargetTcGblEnv, PreparedModuleObserver(..)
@@ -343,8 +343,9 @@ completeWorldProducts (PendingWorldProducts inputs@(WorldStageInputs stage prior
     unless (needed `Set.isSubsetOf` Set.fromList
         (map worldCellInputReferenceBinding selected ++ map terminalBinding (finalizedSourceTerminals sources ++ native)))
       (throwIO WorldCellCorrupt)
-    let certified = case staged of StagedOriginalProducts issued _ _ _ _ -> certifiedSourceOriginals issued
-    completed <- finishCompiledWorldStage stage versions sources sourceOutputs certified
+    let StagedOriginalProducts issued _ _ _ _ = staged
+    completed <- finishCompiledWorldStage stage versions sources sourceOutputs
+      (certifiedSourceOriginals issued) (certifiedFinalizedArtifacts issued)
     pure (CompletedWorldProducts completed staged prior (CompletedWorldStageInputs needed selected sources native))
 
 -- One persistent map records only actual certified output binders. A later
@@ -742,7 +743,8 @@ preparedPriorOriginalProducts context = preparedStageInputs context >>= worldSta
 -- captured interface. A reused donor also returns the current settled groups.
 data ObservedOriginalProduct = ObservedOriginalProduct
   { originalProductEncoding :: ModuleProductEncoding
-  , originalPackageSidecar :: BS.ByteString
+  , originalProductInterface :: !ArtifactBytes
+  , originalPackageSidecar :: !ArtifactBytes
   , originalObservation :: Maybe ProjectionObservation
   }
 
@@ -785,7 +787,7 @@ admitCurrentOriginalProducts originalInterfaces outDir prepared productContext =
           freshOwners = freshSourceOwners (preparedFreshDependencies prepared)
           selectedContext = productContext
       finalized <- timeDetailPhase timing "module_products" "capture_finalization" $
-        capturePreparedFinalization originalInterfaces outDir prepared freshOwners
+        capturePreparedFinalization (preparedStageInputs selectedContext) originalInterfaces outDir prepared freshOwners
       let withheld = Set.fromList
             [owner | prepared' <- indexedHomeModules (preparedProductIndex selectedContext)
               , let owner = pmModule prepared'
@@ -964,8 +966,10 @@ sealAdmittedNativeInventory prepared context finalized homeIndex products = do
     borrowedIdentity key version iface native = NativeInventory.BorrowedBackingIdentity key
       <$> (Just <$> shape (Execution.parseSha256Hex version)) <*> shape (Execution.parseSha256Hex iface)
       <*> shape (Execution.parseSha256Hex native)
-    emittedModule identityDigests (ObservedOriginalProduct encoding packages observation) = do
-      let (unit,name,interfaceBytes,_) = moduleProductInput encoding
+    emittedModule identityDigests product = do
+      let encoding = originalProductEncoding product
+          packages = originalPackageSidecar product
+          (unit,name,_,_) = moduleProductInput encoding
           owner = mkModule (stringToUnit (T.unpack unit)) (mkModuleName (T.unpack name))
           retained = Map.lookup owner (preparedRetainedOriginals context)
       let dependencies = preparedFreshDependencies prepared
@@ -980,12 +984,12 @@ sealAdmittedNativeInventory prepared context finalized homeIndex products = do
             pure $! NativeInventory.EmittedVersionBasis producer semantic digest
         _ -> pure Nothing
       seals <- NativeInventory.EmittedModuleSeals versionBasis
-        <$> shape (Execution.parseSha256Hex (T.pack (shaHex interfaceBytes)))
+        <$> shape (Execution.parseSha256Hex (T.pack (artifactSha256 (originalProductInterface product))))
         <*> shape (Execution.parseSha256Hex (T.pack (digestHex (moduleProductDigest encoding))))
-        <*> shape (Execution.parseSha256Hex (T.pack (shaHex packages)))
+        <*> shape (Execution.parseSha256Hex (T.pack (artifactSha256 packages)))
       pure (NativeInventory.AdmittedEmittedModule (Execution.ModuleOwnerKey unit name)
         (if isJust retained then NativeInventory.RecoveredHomeModule else NativeInventory.CurrentHomeModule)
-        encoding seals packages (admittedOriginalProof <$> retained) observation)
+        encoding seals (artifactBytes packages) (admittedOriginalProof <$> retained) (originalObservation product))
     insertCurrent key known identity
       | Map.member identity known = Left (NativeInventoryBinderConflict identity)
       | otherwise = Right (Map.insert identity (NativeInventory.NativeHomeBinding key) known)
@@ -1037,9 +1041,9 @@ sealAdmittedNativeInventory prepared context finalized homeIndex products = do
       Execution.PackageOwner unit name seal -> NativeInventory.ExternalPackageInput . NativeInventory.CertifiedPackageEvidence
         . NativeInventory.CertifiedPackageOwner (Execution.ModuleOwnerKey unit name) <$> shape (Execution.parseSha256Hex seal)
 
-capturePreparedFinalization :: OriginalInterfaceArtifacts -> FilePath
+capturePreparedFinalization :: Maybe WorldStageInputs -> OriginalInterfaceArtifacts -> FilePath
   -> PreparedPipelineResult -> Set.Set (String,String) -> IO FinalizedModuleArtifacts
-capturePreparedFinalization originals directory prepared freshOwners = do
+capturePreparedFinalization inputs originals directory prepared freshOwners = do
   let environment = prHscEnv (pprPipelineResult prepared)
       allFinalized = pprFinalizedModules prepared
       evidence = preparedFreshDependencies prepared
@@ -1047,7 +1051,10 @@ capturePreparedFinalization originals directory prepared freshOwners = do
         let owner = mi_module (hm_iface (finalizedHomeModInfo original))
             (unit,name) = (unitString (moduleUnit owner),moduleNameString (moduleName owner))
         in (unit,name) `Set.member` freshOwners) allFinalized
-  captured <- captureFinalizedModuleArtifacts originals environment fresh
+  completed <- case inputs of
+    Just (WorldStageInputs stage _ _ _ _ _ _) -> compiledWorldFinalizations stage
+    Nothing -> pure Map.empty
+  captured <- captureWithCompletedFinalizations completed originals environment fresh
     (pprPackageImports prepared) evidence directory
   captureFinalizedModuleTypeInterfaces originals environment (Map.difference allFinalized fresh) captured
 
@@ -1784,7 +1791,7 @@ writeCertifiedProducts delivery includes originalInterfaces outDir prepared prod
     capturedFinalization <- case issued >>= preparedCurrentOriginalInventory of
       Just inventory -> pure (currentOriginalFinalized inventory)
       Nothing -> timeDetailPhase timing "module_products" "capture_finalization" $
-        capturePreparedFinalization originalInterfaces outDir prepared
+        capturePreparedFinalization Nothing originalInterfaces outDir prepared
           (freshSourceOwners dependencies)
     (finalized,finalizedOutputs) <- materializeFinalizedModuleArtifactsWithOutputs fileOffer outDir capturedFinalization
     let retained = maybe Map.empty preparedRetainedOriginals issued
@@ -1801,7 +1808,7 @@ writeCertifiedProducts delivery includes originalInterfaces outDir prepared prod
         freshEncodings = maybe [] currentOriginalProducts inventory
         freshProducts = map originalProductEncoding freshEncodings
         productPackages = Map.fromList
-          [((T.unpack unit,T.unpack name), originalPackageSidecar product)
+          [((T.unpack unit,T.unpack name), artifactBytes (originalPackageSidecar product))
           | product <- freshEncodings, let (unit,name,_,_) = moduleProductInput (originalProductEncoding product)]
     (productOutput,packageInventoryOutput,transport) <- timeDetailPhase timing "module_products" "write_products" $
       writeProductInventory delivery outDir freshEncodings
@@ -1884,15 +1891,16 @@ writeCertifiedProducts delivery includes originalInterfaces outDir prepared prod
       identity <- traverse worldStageProductIdentity (preparedStageInputs =<< issued)
       let target = tcg_mod (prTargetTcGblEnv (pprPipelineResult prepared))
           targetKey = (T.pack (unitString (moduleUnit target)),T.pack (moduleNameString (moduleName target)))
-          issuer = fmap (\world -> (rowOwner,targetKey,supportVersions (fst (worldProductIdentityDigests world)))) identity
+          issuer = fmap (\world -> (rowOwner,targetKey,fst (worldProductIdentityDigests world),supportVersions)) identity
           supportVersions producer seal members =
-            let bodies = Map.fromList [((u,n),(iface,encoding,productPackages Map.! (T.unpack u,T.unpack n)))
-                  | encoding <- freshProducts, let (u,n,iface,_) = moduleProductInput encoding]
+            let bodies = Map.fromList [((u,n),(iface,encoding,originalPackageSidecar product))
+                  | product <- freshEncodings, let encoding = originalProductEncoding product
+                  , let (u,n,iface,_) = moduleProductInput encoding]
                 context = SHA256.hash (BS.concat ("Tidepool World support v1\0" : seal :
-                  concat [[moduleProductDigest body,SHA256.hash packages]
+                  concat [[moduleProductDigest body,artifactDigestBytes packages]
                     | (owner,_) <- members, let (_,body,packages) = bodies Map.! owner]))
             in Map.fromList [(key,T.pack (productVersionFromDigests producer context
-                  (T.unpack u) (T.unpack n) (T.unpack source) iface (moduleProductBytes body) packages))
+                  (T.unpack u) (T.unpack n) (T.unpack source) iface (moduleProductBytes body) (artifactBytes packages)))
                 | (key@(u,n),source) <- members, let (iface,body,packages) = bodies Map.! key]
       certified <- encodeCertifiedOriginalProductsWithPrior issuer fileOffer outDir priorContext (Just originalInterfaces)
         capturedPackages packageLinks (pprOriginalReferences prepared) kind
@@ -2026,8 +2034,8 @@ admitModuleProducts originalInterfaces productContext finalized interfaces packa
       sidecar <- case Map.lookup owner retained of
         Just original -> do
           let (iface,path,seal) = admittedOriginalInterface original
-          captured <- canonicalProofOriginalBytes (admittedOriginalProof original) path seal
-          unless (shaHex captured == seal && artifactSha256 interface == exactSha256 iface)
+          captured <- canonicalProofOriginalBody (admittedOriginalProof original) path seal
+          unless (artifactSha256 captured == seal && artifactSha256 interface == exactSha256 iface)
             (fail "retained original interface or package capture changed")
           pure captured
         Nothing -> do
@@ -2042,8 +2050,8 @@ admitModuleProducts originalInterfaces productContext finalized interfaces packa
               && exactSha256 iface == artifactSha256 interface
               && localFinalizedPackageEvidence original == roots)
             (fail "fresh original package evidence differs from its captured finalization")
-          pure (artifactBytes (localFinalizedPackageBody original))
-      when (BS.length sidecar > 4 * 1024 * 1024) $
+          pure (localFinalizedPackageBody original)
+      when (BS.length (artifactBytes sidecar) > 4 * 1024 * 1024) $
         ioError (userError "direct package import witness exceeds four MiB")
       (reused,encoded,publish) <- encodeSettledModuleProduct (preparedRowCache productContext) groups interface
       let observation = do
@@ -2051,7 +2059,7 @@ admitModuleProducts originalInterfaces productContext finalized interfaces packa
             case filter ((== owner) . rawOriginalProductOwner) raw of
               [selected] -> rawProjectionObservation selected
               _ -> Nothing
-      pure (key, ProductReady, Just ((ObservedOriginalProduct encoded sidecar observation,groups),reused,publish))
+      pure (key, ProductReady, Just ((ObservedOriginalProduct encoded interface sidecar observation,groups),reused,publish))
 
 -- Interface-only captures emit the same valid inventory framing with no native
 -- rows. Product absence never prevents retaining the actual finalization.

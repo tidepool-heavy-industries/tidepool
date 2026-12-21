@@ -4116,22 +4116,28 @@ supportEncodingRetention :: IO ()
 supportEncodingRetention = do
   owner <- newExactInputOwner
   let hold = reuseSupportEncoding (Just owner)
-      key target sites =
-        [(("main","A","source","iface",[("main","B","seal")]),
+      inputs producer native packages target sites =
+        (producer,[(("main","A","source","iface",[("main","B","seal")]), (native,packages),
           [(0,[NativeInputRow (SymbolIdentity "main" "B" "value" "f" Nothing)
-              LiftedRefRep Nothing GuaranteedEvaluated (SourceOwner "main" "B" Nothing target)],sites)])]
+              LiftedRefRep Nothing GuaranteedEvaluated (SourceOwner "main" "B" Nothing target)],sites)])])
+      key = inputs "producer" "singleton" "packages"
       initial = key 0 Nothing
-      original = captureArtifactBytes "first"
-      changed = captureArtifactBytes "later"
+      original = (captureArtifactBytes "first",Map.singleton ("main","A") "first-version")
+      changed = (captureArtifactBytes "later",Map.singleton ("main","A") "later-version")
       allowance = optionalInputByteLimit (exactInputRetentionLimits owner)
       require label expected action = do
         actual <- action
         unless (actual == expected) (fail ("support encoding retention: " ++ label))
   require "cold" (False,original) (hold initial original)
   (_,charged,_) <- moduleRowRetention owner
-  unless (charged > toInteger (BS.length (artifactBytes original)) && charged <= allowance)
+  unless (charged > toInteger (BS.length (artifactBytes (fst original))) && charged <= allowance)
     (fail "support encoding omitted key charge")
   require "hit" (True,original) (hold initial (error "fresh encoding demanded on hit"))
+  forM_ [inputs "other" "singleton" "packages", inputs "producer" "changed" "packages",
+      inputs "producer" "singleton" "changed"] $ \altered -> do
+    let current = (fst original,snd changed)
+    require "changed version basis" (False,current) (hold (altered 0 Nothing) current)
+    require "restore version basis" (False,original) (hold initial original)
   require "changed edge" (False,changed) (hold (key 1 Nothing) changed)
   require "changed metadata" (False,original) (hold (key 1 (Just "site")) original)
   require "replacement" (False,original) (hold initial original)

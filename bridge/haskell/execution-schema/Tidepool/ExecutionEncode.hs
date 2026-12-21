@@ -8,8 +8,7 @@ module Tidepool.ExecutionEncode
   , ModuleProductEncoding, prepareModuleProductEncoding
   , moduleProductInput, moduleProductBytes, moduleProductDigest, moduleProductSize, encodeModuleProductInventory
   , ModuleProductDonor, retainModuleProductDonor, reuseModuleProductDonor, moduleProductDonorCharge
-  , ProjectedGroupEncoding, prepareProjectedGroupEncoding, prepareModuleProductEncodingFromGroups
-  , prepareSelectedModuleProductEncodingFromGroups
+  , ProjectedGroupEncoding, prepareProjectedGroupEncoding, ModuleProductGroups(..), prepareModuleProductEncodingFromGroups
   , projectedGroupEncodingInput, projectedGroupEncodingBytes, encodePackageGroup
   ) where
 
@@ -118,6 +117,15 @@ encodeModuleProducts = encodeModuleProductInventory . map prepareModuleProductEn
 -- A World selection keeps its own framing even if it happens to contain
 -- every group. Only complete products can populate ordinary archives.
 data ModuleProductFrame = CompleteModuleFrame | SelectedModuleFrame
+  deriving stock (Eq)
+
+data ModuleProductGroups
+  = CompleteModuleGroups [ProjectedGroupEncoding]
+  | SelectedModuleGroups (NE.NonEmpty ProjectedGroupEncoding)
+
+framedGroups :: ModuleProductGroups -> (ModuleProductFrame,[ProjectedGroupEncoding])
+framedGroups (CompleteModuleGroups groups) = (CompleteModuleFrame,groups)
+framedGroups (SelectedModuleGroups groups) = (SelectedModuleFrame,NE.toList groups)
 
 -- | The singleton frame and its digest are lazy until a consumer asks for
 -- bytes or an identity. The semantic input remains independently inspectable.
@@ -144,22 +152,12 @@ projectedGroupEncodingBytes :: ProjectedGroupEncoding -> ByteString
 projectedGroupEncodingBytes (ProjectedGroupEncoding _ bytes) = bytes
 
 prepareModuleProductEncodingFromGroups
-  :: Text -> Text -> ByteString -> [ProjectedGroupEncoding] -> ModuleProductEncoding
-prepareModuleProductEncodingFromGroups = prepareFramedModuleProduct CompleteModuleFrame
-
--- | Selected World HOME support is issued directly from the ordered groups.
--- Complete module donors always retain their original TPMOD framing.
-prepareSelectedModuleProductEncodingFromGroups
-  :: Text -> Text -> ByteString -> NE.NonEmpty ProjectedGroupEncoding -> ModuleProductEncoding
-prepareSelectedModuleProductEncodingFromGroups unit owner interface =
-  prepareFramedModuleProduct SelectedModuleFrame unit owner interface . NE.toList
-
-prepareFramedModuleProduct
-  :: ModuleProductFrame -> Text -> Text -> ByteString -> [ProjectedGroupEncoding] -> ModuleProductEncoding
-prepareFramedModuleProduct frame unit owner interface groups =
+  :: Text -> Text -> ByteString -> ModuleProductGroups -> ModuleProductEncoding
+prepareModuleProductEncodingFromGroups unit owner interface selected =
   ModuleProductEncoding (unit,owner,interface,map projectedGroupEncodingInput groups)
     singleton (SHA256.hash singleton) size frame
   where
+    (frame,groups) = framedGroups selected
     singleton = toStrictByteString (moduleProductPrefix frame 1 <> array
       [encodeString unit, encodeString owner, encodeBytes interface,
        list (encodeBytes . projectedGroupEncodingBytes) groups])
@@ -178,43 +176,46 @@ cborWidth len | len < 24 = 1
 
 -- | A donor contains only wire bytes, their digests and non-owning physical
 -- group identities. A restored result uses the current semantic groups.
-data ModuleProductDonor = ModuleProductDonor !Text !Text !ByteString !ByteString
+data ModuleProductDonor = ModuleProductDonor !ModuleProductFrame !Text !Text !ByteString !ByteString
   ![StableName ProjectedGroupEncoding] !ByteString !ByteString !Integer
 
 moduleProductDonorCharge :: ModuleProductDonor -> Integer
-moduleProductDonorCharge (ModuleProductDonor _ _ _ _ _ _ _ charge) = charge
+moduleProductDonorCharge (ModuleProductDonor _ _ _ _ _ _ _ _ charge) = charge
 
-retainModuleProductDonor :: Text -> Text -> ByteString -> [ProjectedGroupEncoding]
+retainModuleProductDonor :: Text -> Text -> ByteString -> ModuleProductGroups
   -> (ModuleProductEncoding, Integer, IO ModuleProductDonor)
-retainModuleProductDonor unit owner interface groups = (result, charge, publish)
+retainModuleProductDonor unit owner interface selected = (result, charge, publish)
   where
-    result = prepareModuleProductEncodingFromGroups unit owner interface groups
+    (frame,groups) = framedGroups selected
+    result = prepareModuleProductEncodingFromGroups unit owner interface selected
     -- Four bytes per name character cover UTF-8. Fixed and per-group
     -- allowances cover digest, map/queue nodes and the stable-name list.
-    charge = moduleProductSize result + 288
+    charge = moduleProductSize result + 296
       + 4 * (toInteger (Text.length unit) + toInteger (Text.length owner)) + 64 * toInteger (length groups)
     publish = do
       keys <- mapM (\group -> evaluate group >>= makeStableName) groups
       let bytes = moduleProductBytes result
           -- These are the exact fields preceding the actual interface in the
           -- singleton. Slicing here keeps one owned wire allocation.
-          prefix = toStrictByteString (moduleProductPrefix CompleteModuleFrame 1 <> encodeListLen 4
+          prefix = toStrictByteString (moduleProductPrefix frame 1 <> encodeListLen 4
             <> encodeString unit <> encodeString owner)
           len = BS.length interface
           iface = BS.take len (BS.drop (BS.length prefix + fromInteger (cborWidth (toInteger len))) bytes)
-      evaluate (ModuleProductDonor (Text.copy unit) (Text.copy owner) iface (SHA256.hash iface)
+      evaluate (ModuleProductDonor frame (Text.copy unit) (Text.copy owner) iface (SHA256.hash iface)
         keys bytes (moduleProductDigest result) charge)
 
 reuseModuleProductDonor :: ModuleProductDonor -> Text -> Text -> ByteString -> Int
-  -> [ProjectedGroupEncoding] -> IO (Maybe ModuleProductEncoding)
-reuseModuleProductDonor (ModuleProductDonor oldUnit oldOwner interface interfaceSeal keys bytes digest _)
-    unit owner currentSeal currentLength groups
-  | oldUnit /= unit || oldOwner /= owner || BS.length interface /= currentLength || interfaceSeal /= currentSeal = pure Nothing
+  -> ModuleProductGroups -> IO (Maybe ModuleProductEncoding)
+reuseModuleProductDonor (ModuleProductDonor oldFrame oldUnit oldOwner interface interfaceSeal keys bytes digest _)
+    unit owner currentSeal currentLength selected
+  | oldFrame /= frame || oldUnit /= unit || oldOwner /= owner
+      || BS.length interface /= currentLength || interfaceSeal /= currentSeal = pure Nothing
   | otherwise = do
       matched <- sameGroups keys groups
       pure (if matched then Just (ModuleProductEncoding
-        (unit,owner,interface,map projectedGroupEncodingInput groups) bytes digest (toInteger (BS.length bytes)) CompleteModuleFrame) else Nothing)
+        (unit,owner,interface,map projectedGroupEncodingInput groups) bytes digest (toInteger (BS.length bytes)) frame) else Nothing)
   where
+    (frame,groups) = framedGroups selected
     sameGroups [] [] = pure True
     sameGroups (previous:rest) (group:more) = do
       current <- evaluate group >>= makeStableName
@@ -223,7 +224,7 @@ reuseModuleProductDonor (ModuleProductDonor oldUnit oldOwner interface interface
 
 prepareModuleProductEncoding :: (Text, Text, ByteString, [ProjectedGroup]) -> ModuleProductEncoding
 prepareModuleProductEncoding (unit,owner,interface,groups) =
-  prepareModuleProductEncodingFromGroups unit owner interface (map prepareProjectedGroupEncoding groups)
+  prepareModuleProductEncodingFromGroups unit owner interface (CompleteModuleGroups (map prepareProjectedGroupEncoding groups))
 
 -- | Each row is already framed within its canonical singleton. Change only
 -- the outer list length when several products share the same output packet.

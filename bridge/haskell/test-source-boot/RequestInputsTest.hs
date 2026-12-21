@@ -213,7 +213,7 @@ import Tidepool.CompilerProducts (productVersionFromDigests, prepareCompilerProj
 import Tidepool.ExecutionProjection (ProjectionContext(..), ProjectionError(..), preparedModuleProductOutcomes, preparedTopIdentities, preparedTargetReferences)
 import System.Mem.StableName (makeStableName)
 import Tidepool.ExecutionEncode (moduleProductInput, moduleProductSize, prepareModuleProductEncoding,
-  moduleProductBytes, moduleProductDigest, retainModuleProductDonor)
+  moduleProductBytes, moduleProductDigest, ModuleProductGroups(..), retainModuleProductDonor)
 import Tidepool.WorldRowInventory (validateWorldRowSizes, writeWorldRowInventory)
 import Tidepool.StageNativeInventory
   ( NativeInventoryError(..), OriginalDemandSeed(..), emptyOriginalExternalDemand
@@ -2745,7 +2745,7 @@ ownedScopeInputReuse = withTiming $ withScratch $ \work ->
         interface <- scopeInterfaceBytes capturedProofScope iface
         let unit = T.pack (exactUnit iface)
             name = T.pack (exactModule iface)
-            (encoded,charge,createDonor) = retainModuleProductDonor unit name interface []
+            (encoded,charge,createDonor) = retainModuleProductDonor unit name interface (CompleteModuleGroups [])
             limit = sum imageSizes + charge + 4096
         donor <- createDonor
         token <- makeStableName encoded
@@ -4419,7 +4419,9 @@ worldCanonicalOriginalReuse = withTiming $ withScratch $ \work ->
             reusedHeader = "world.cell.source_headers_reused.main:FreshCanonicalBridge"
             preprocessed = "world.cell.source_headers_preprocessed.main:FreshCanonicalBridge"
             physicalReuse = "world.cell.source_headers_physical_reused.main:FreshCanonicalBridge"
-            nativeCounters = frontendCounters ++ [("world.cell.source_frontends.main:FreshCanonicalBridge",32)
+            encodings = "finalized_package_encoding_attempts"
+            captures = "finalized_module_capture_reuses"
+            nativeCounters = frontendCounters ++ [(encodings,64),(captures,64),("world.cell.source_frontends.main:FreshCanonicalBridge",32)
               ,(parsedHeader,32),(reusedHeader,32),(preprocessed,32),(physicalReuse,32)
               ,("finalized_core_admitted_seeds",64)
               ,("world.cell.canonical_body_cache_hits",64),("original_prepared_cache_hits",64)]
@@ -4459,6 +4461,15 @@ worldCanonicalOriginalReuse = withTiming $ withScratch $ \work ->
           warmSeeds <- observed warmEvidence "finalized_core_admitted_seeds"
           unless (sum bodyHits + sum preparedHits > 0 && sum warmSeeds == 0)
             (fail "repeated native World request did not reuse its decoded canonical body")
+          firstEncodings <- observed firstEvidence encodings
+          warmEncodings <- observed warmEvidence encodings
+          firstCaptures <- observed firstEvidence captures
+          warmCaptures <- observed warmEvidence captures
+          hPutStrLn stderr ("World finalized package encodings and reused captures (first, warm) "
+            ++ show ((sum firstEncodings,sum firstCaptures),(sum warmEncodings,sum warmCaptures)))
+          unless (sum warmEncodings < sum firstEncodings && sum warmCaptures > sum firstCaptures
+              && sum warmEncodings + sum warmCaptures == sum firstEncodings + sum firstCaptures)
+            (fail "warm World did not replace package encodings with matched completed captures")
           noSelectedFrontends names firstEvidence
           noSelectedFrontends names warmEvidence
           firstBridge <- observed firstEvidence "world.cell.source_frontends.main:FreshCanonicalBridge"
@@ -5334,21 +5345,25 @@ worldSelectedHomeSupport = withCapturedWorldContext $ \handles work producer pro
                     [(coverage,iface,groups)] -> (,,) coverage iface <$> traverse readGroup groups
                     _ -> fail (label ++ " lacks its unique support owner")
                 hits = "original_raw_cache_hits"
+                rows = "original_module_rows_reused"
                 projected = "original_support_new_groups"
+                encodings = "finalized_package_encoding_attempts"
+                captures = "finalized_module_capture_reuses"
                 roster = "checked_memo_roster_reuses"
                 committed = "world.cell.committed_driver_reused_modules"
                 prior = "world.cell.prior_source_preparations"
                 separateStage (_,PlannedPrologue _) = True
                 separateStage (_,PlannedDeclaration _) = True
                 separateStage _ = False
-            forM (zip [0 :: Int ..] requests) $ \(index,(label,statements,expectedHits,newGroups)) -> do
+            forM (zip [0 :: Int ..] requests) $ \(index,(label,statements,expectedHits,newGroups,expectedRows)) -> do
               let executableOffset = length (takeWhile separateStage statements)
                   stageCount = 1 + length (filter separateStage statements)
                   hasPrologue = case statements of
                     (_,PlannedPrologue _):_ -> True
                     _ -> False
               (result,counts,diagnostics) <- captureDiagnosticsWithCounters
-                [(hits,stageCount),(projected,1),(roster,stageCount),(prior,1),(committed,stageCount)]
+                [(hits,stageCount),(rows,stageCount),(projected,1),(roster,stageCount),(prior,1),(committed,stageCount)
+                ,(encodings,4*stageCount),(captures,4*stageCount)]
                 (issue index label statements stageCount executableOffset)
               let stageCounter offset counter = case capturedDiagnosticCounterValues counts counter of
                     Just values | length values == stageCount, value:_ <- drop offset values -> Just value
@@ -5358,6 +5373,13 @@ worldSelectedHomeSupport = withCapturedWorldContext $ \handles work producer pro
                 Just [] | not sameSupport -> pure ()
                 Just [n] | sameSupport && n >= 2 -> pure ()
                 other -> fail ("unexpected committed driver support for " ++ label ++ ": " ++ show other)
+              -- Both Selection and its validation-only import retain their
+              -- finalized captures. Only the new scaffold needs encoding.
+              when (stageCount == 1 && sameSupport && not (extra index)) $ do
+                let totals = (sum <$> capturedDiagnosticCounterValues counts encodings,
+                              sum <$> capturedDiagnosticCounterValues counts captures)
+                unless (totals == (Just 1,Just 2)) $
+                  fail ("unexpected warm HOME encodings and captures for " ++ label ++ " " ++ show totals)
               case stageCounter 0 roster of
                 Just 0 | index == 0 -> pure ()
                 Just n | index > 0 && n > 0 -> pure ()
@@ -5365,12 +5387,14 @@ worldSelectedHomeSupport = withCapturedWorldContext $ \handles work producer pro
               -- Each recipe has a new scaffold. Only the support owner
               -- can hit, and it must satisfy the entire current demand.
               unless (stageCounter executableOffset hits == Just expectedHits
+                  && (stageCount > 1 || stageCounter executableOffset rows == Just expectedRows)
                   && (not hasPrologue || capturedDiagnosticCounterValues counts prior == Just [1])
                   && capturedDiagnosticCounterValues counts projected == Just newGroups) $ do
                 hPutStrLn stderr diagnostics
                 fail ("unexpected projection reuse while preparing " ++ label)
               pure result
       entry = ("let answer = Selection.supportEntry True",PlannedBind 41)
+      repeatEntry = ("let second = Selection.supportEntry False",PlannedBind 42)
       sibling = ("let otherAnswer = Selection.independent False",PlannedBind 42)
       both = ("let paired = Selection.supportEntry (Selection.independent False)",PlannedBind 41)
       earlier = ("beforeSelection :: Bool\nbeforeSelection = True",PlannedDeclaration 40)
@@ -5380,20 +5404,19 @@ worldSelectedHomeSupport = withCapturedWorldContext $ \handles work producer pro
         ,("let otherAnswer = Prior.independent False",PlannedBind 42)]
   -- Compute the oracle in a separate compiler to avoid sharing any of
   -- the selected evidence with the eager projection under comparison.
-  [complete@(_,wholeIface,allRows)] <- runHistory [("oracle",[entry,sibling,later],0,[])]
-  [separate] <- runHistory [("disjoint-items",[entry,sibling],0,[3])]
-  [afterImport] <- runHistory [("imported-items",imported,0,[3])]
-  [afterDeclaration] <- runHistory [("declared-items",[earlier,entry,sibling],0,[])]
+  [complete@(_,wholeIface,allRows)] <- runHistory [("oracle",[entry,sibling,later],0,[],0)]
+  [separate] <- runHistory [("disjoint-items",[entry,sibling],0,[3],0)]
+  [afterImport] <- runHistory [("imported-items",imported,0,[3],0)]
+  [afterDeclaration] <- runHistory [("declared-items",[earlier,entry,sibling],0,[],0)]
   unless (afterDeclaration == complete)
     (fail "an earlier declaration was treated as an import prologue")
-  [first,joint,otherOnly,expanded,afterComplete] <- runHistory
-    [("first",[entry],0,[2]),("grow",[both],0,[1]),("later",[sibling],1,[0])
-    ,("complete",[entry,sibling,later],0,[]),("after-complete",[entry],1,[])]
-  -- Grow and then shrink the set of imported HOME modules. Both changes
-  -- require fresh discovery even when all executable selections still hit.
+  [first,repeated,joint,otherOnly,expanded,afterComplete] <- runHistory
+    [("first",[entry],0,[2],0),("repeat",[repeatEntry],1,[0],1)
+    ,("grow",[both],0,[1],0),("later",[sibling],1,[0],0)
+    ,("complete",[entry,sibling,later],0,[],0),("after-complete",[entry],1,[],0)]
   [reverseFirst,reverseJoint,reverseOther] <- runHistoryWith (== 1)
-    [("reverse",[sibling],0,[1]),("reverse-grow",[both],0,[2]),("reverse-later",[entry],1,[0])]
-  unless (complete == expanded && first == afterComplete && first == reverseOther
+    [("reverse",[sibling],0,[1],0),("reverse-grow",[both],0,[2],0),("reverse-later",[entry],1,[0],0)]
+  unless (complete == expanded && first == repeated && first == afterComplete && first == reverseOther
       && otherOnly == reverseFirst && joint == reverseJoint && joint == separate && joint == afterImport)
     (fail "HOME selection changed with demand order or worker history")
   let (whole,_,_) = complete

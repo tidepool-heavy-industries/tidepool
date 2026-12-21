@@ -4,7 +4,8 @@
 -- | Compiler-issued finalization byte owners and their dependency seals.
 -- Receipts name bounded materialized views without duplicating bodies inline.
 module Tidepool.FinalizedModuleArtifacts
-  ( FinalizedModuleArtifacts, captureFinalizedModuleArtifacts
+  ( FinalizedModuleArtifacts, captureFinalizedModuleArtifacts, captureWithCompletedFinalizations
+  , FinalizedModuleCapture, detachFinalizedModuleCapture
   , FinalizedArtifactFailure(..), FinalizedPayloadKind(..)
   , FinalizedPayloadUsage, emptyFinalizedPayloadUsage, chargeFinalizedPayload
   , captureFinalizedModuleTypeInterfaces, finalizedTypeInterfaces
@@ -19,6 +20,7 @@ module Tidepool.FinalizedModuleArtifacts
 import Codec.CBOR.Decoding qualified as D
 import Codec.CBOR.Read (deserialiseFromBytes)
 import Codec.CBOR.Encoding
+import Control.DeepSeq (force)
 import Control.Exception (Exception, IOException, bracket, evaluate, throwIO, try)
 import Control.Monad (forM, forM_, unless, when)
 import Data.ByteString qualified as BS
@@ -30,7 +32,7 @@ import Data.Set qualified as Set
 import Data.Text qualified as T
 import GHC.Driver.Env (HscEnv, hsc_all_home_unit_ids)
 import GHC.Unit.Home.ModInfo (HomeModInfo(..))
-import GHC.Unit.Module (ModuleName, moduleName, moduleUnit, moduleNameString, mkModule, mkModuleName)
+import GHC.Unit.Module (Module, ModuleName, moduleName, moduleUnit, moduleNameString, mkModule, mkModuleName)
 import GHC.Unit.Module.ModIface (mi_module)
 import GHC.Unit.Types (unitIdString, unitString, stringToUnit)
 import System.Directory (makeAbsolute, createDirectoryIfMissing, removeFile)
@@ -117,15 +119,15 @@ chargePayload budget kind bytes = do
 -- This identity pairs in-memory consumers with the exact compiler object that
 -- issued their files and the exact package facts used to encode its sidecar.
 -- A stable name retains neither that object nor its Core.
-data FinalizationIdentity = FinalizationIdentity (StableName FinalizedModule) PackageImportEvidence
+data FinalizationIdentity = FinalizationIdentity !(StableName FinalizedModule) !PackageImportEvidence
   deriving (Eq)
 
 instance Show FinalizationIdentity where
   show _ = "FinalizationIdentity"
 
 data CapturedModule = CapturedModule
-  T.Text T.Text T.Text ArtifactBytes ArtifactBytes (Maybe ArtifactBytes)
-  [(T.Text,T.Text,T.Text)] FinalizationIdentity
+  !T.Text !T.Text !T.Text !ArtifactBytes !ArtifactBytes !(Maybe ArtifactBytes)
+  ![(T.Text,T.Text,T.Text)] !FinalizationIdentity
   deriving (Eq, Show)
 
 data CapturedModules = CapturedModules FilePath [CapturedModule]
@@ -145,6 +147,14 @@ data FinalizedModuleArtifacts = FinalizedModuleArtifacts
 data LocalFinalizedAdmission = LocalFinalizedAdmission [T.Text] FilePath CapturedModule
   deriving (Eq, Show)
 
+-- Completed source versions can share these bytes across stages. Keep the
+-- home census and ordered requirements but detach the output directory.
+data FinalizedModuleCapture = FinalizedModuleCapture ![T.Text] !CapturedModule
+
+detachFinalizedModuleCapture :: LocalFinalizedAdmission -> FinalizedModuleCapture
+detachFinalizedModuleCapture (LocalFinalizedAdmission units _ row) =
+  FinalizedModuleCapture (force units) row
+
 -- Owner-free targets still carry the complete compiler home-unit census.
 emptyFinalizedModuleArtifacts :: HscEnv -> FinalizedModuleArtifacts
 emptyFinalizedModuleArtifacts env = FinalizedModuleArtifacts
@@ -156,7 +166,14 @@ captureFinalizedModuleArtifacts
   :: OriginalInterfaceArtifacts -> HscEnv -> Map.Map ModuleName FinalizedModule
   -> Map.Map ModuleName PackageImportEvidence -> DependencyEvidence -> FilePath
   -> IO FinalizedModuleArtifacts
-captureFinalizedModuleArtifacts originals env finalized packages evidence directory = do
+captureFinalizedModuleArtifacts = captureWithCompletedFinalizations Map.empty
+
+captureWithCompletedFinalizations
+  :: Map.Map Module FinalizedModuleCapture
+  -> OriginalInterfaceArtifacts -> HscEnv -> Map.Map ModuleName FinalizedModule
+  -> Map.Map ModuleName PackageImportEvidence -> DependencyEvidence -> FilePath
+  -> IO FinalizedModuleArtifacts
+captureWithCompletedFinalizations completed originals env finalized packages evidence directory = do
   absoluteDirectory <- normalise <$> makeAbsolute directory
   timing <- readTimingEnabled
   budget <- newIORef emptyFinalizedPayloadUsage
@@ -199,25 +216,8 @@ captureFinalizedModuleArtifacts originals env finalized packages evidence direct
     interfaceBody <- originalInterfaceBody originals owner
       >>= maybe (throwIO (MissingFinalizedInterface unit name)) pure
     roots <- maybe (throwIO (MissingFinalizedPackages unit name)) pure (Map.lookup (moduleName owner) packages)
-    forM_ (duplicates [(packageUnit root,packageModule root) | root <- packageInterfaces roots]) $
-      \(requiredUnit,requiredName) -> throwIO (InvalidFinalizedPackage requiredUnit requiredName)
-    forM_ (packageInterfaces roots) $ \root ->
-      when (T.pack (packageUnit root) `elem` homeUnits
-          || null (packageUnit root) || null (packageModule root)
-          || not (isAbsolute (packagePath root)) || not (validDigest (packageSha256 root))) $
-        throwIO (InvalidFinalizedPackage (packageUnit root) (packageModule root))
     let interfaceSHA = T.pack (artifactSha256 interfaceBody)
     chargePayload budget OriginalInterfacePayload (artifactLength interfaceBody)
-    emitCount timing "finalized_package_encoding_attempts" 1
-    sidecar <- evaluate (encodePackageImports (ExactIfaceArtifact unit name "" (T.unpack interfaceSHA) []) roots)
-    chargePayload budget OriginalPackagePayload (BS.length sidecar)
-    let package = captureArtifactBytes sidecar
-    emitCount timing "finalized_package_encoding_completions" 1
-    emitCount timing "finalized_package_encoded_bytes" (fromIntegral (artifactLength package))
-    core <- captureFinalizedCore original >>= \case
-      Right bytes -> chargePayload budget OriginalCorePayload (artifactLength bytes) >> pure (Just bytes)
-      Left refusal | isUnsupportedFinalizedCore refusal -> pure Nothing
-                   | otherwise -> throwIO refusal
     requirements <- forM (homeInterfaceUsageOwners env iface) $ \(requiredUnit,requiredName) -> do
       unless (T.pack requiredUnit `elem` homeUnits) $
         throwIO (MissingFinalizedDependency requiredUnit requiredName)
@@ -227,7 +227,37 @@ captureFinalizedModuleArtifacts originals env finalized packages evidence direct
         >>= maybe (throwIO (MissingFinalizedDependency requiredUnit requiredName)) pure
       unless (validDigest sha) $ throwIO (MissingFinalizedDependency requiredUnit requiredName)
       pure (T.pack requiredUnit,T.pack requiredName,T.pack sha)
-    pure (CapturedModule (T.pack unit) (T.pack name) source interfaceBody package core requirements (FinalizationIdentity identity roots))
+    let issued = FinalizationIdentity identity roots
+    case Map.lookup owner completed of
+      Just (FinalizedModuleCapture units row@(CapturedModule u n sha body sidecar core dependencies previous))
+        | previous == issued && units == homeUnits && u == T.pack unit && n == T.pack name
+        , sha == source && body == interfaceBody && dependencies == requirements -> do
+          chargePayload budget OriginalPackagePayload (artifactLength sidecar)
+          forM_ core (chargePayload budget OriginalCorePayload . artifactLength)
+          emitCount timing "finalized_module_capture_reuses" 1
+          pure row
+      _ -> do
+        -- A matched row already checked this ordered package inventory
+        -- against the same HOME census. Mixed-row conflicts are checked above.
+        forM_ (duplicates [(packageUnit root,packageModule root) | root <- packageInterfaces roots]) $
+          \(requiredUnit,requiredName) -> throwIO (InvalidFinalizedPackage requiredUnit requiredName)
+        forM_ (packageInterfaces roots) $ \root ->
+          when (T.pack (packageUnit root) `elem` homeUnits
+              || null (packageUnit root) || null (packageModule root)
+              || not (isAbsolute (packagePath root)) || not (validDigest (packageSha256 root))) $
+            throwIO (InvalidFinalizedPackage (packageUnit root) (packageModule root))
+        emitCount timing "finalized_package_encoding_attempts" 1
+        sidecar <- evaluate (encodePackageImports (ExactIfaceArtifact unit name "" (T.unpack interfaceSHA) []) roots)
+        chargePayload budget OriginalPackagePayload (BS.length sidecar)
+        let package = captureArtifactBytes sidecar
+        emitCount timing "finalized_package_encoding_completions" 1
+        emitCount timing "finalized_package_encoded_bytes" (fromIntegral (artifactLength package))
+        core <- captureFinalizedCore original >>= \case
+          Right bytes -> chargePayload budget OriginalCorePayload (artifactLength bytes) >> pure (Just bytes)
+          Left refusal | isUnsupportedFinalizedCore refusal -> pure Nothing
+                       | otherwise -> throwIO refusal
+        pure (CapturedModule (T.pack unit) (T.pack name) source interfaceBody package core
+          (force requirements) (FinalizationIdentity identity (force roots)))
   let rows = issuedRows
   let required = Set.fromList [(unit,name)
         | CapturedModule _ _ _ _ _ _ dependencies _ <- rows, (unit,name,_) <- dependencies]

@@ -75,9 +75,9 @@ import Tidepool.ExactScope
   , ExactScope, scopeManifestPath, scopeInterfaces, readExactScope, scopeModuleInterfaceProofs
   , canonicalCertificatePath, canonicalCertificateSha256, readScopedInterfaces, revalidateExactScope, captureCanonicalProofs, captureCanonicalMetadata, captureRecompiledMetadata, CanonicalInterfaceUse(..)
   , validateCanonicalInterfaceProof, admittedInterfaceCoreBytes, admittedInterfaceCoreBody, canonicalProofOriginalBytes, extendExactScopeInputs, ExactInterfaceEvidence(..) )
-import Tidepool.FinalizedModuleArtifacts (FinalizedPayloadKind(..), chargeFinalizedPayload, emptyFinalizedPayloadUsage, localFinalizedRequirements, localFinalizedSourceSha256, captureFinalizedModuleArtifacts, captureFinalizedModuleTypeInterfaces, emptyFinalizedModuleArtifacts, finalizedTypeInterfaces, materializeFinalizedModuleArtifactsWithOutputs, finalizedLocalAdmissions, materializeFinalizedModuleArtifacts, localFinalizedInterface, localFinalizedCore, localFinalizedCoreBody, localFinalizedInterfaceBody, localFinalizedPackageBody, localFinalizedPackageEvidence, matchesCapturedFinalization, revalidateLocalFinalizedAdmission, FinalizedModuleArtifacts, FinalizedArtifactFailure(..))
+import Tidepool.FinalizedModuleArtifacts (FinalizedPayloadKind(..), chargeFinalizedPayload, emptyFinalizedPayloadUsage, localFinalizedRequirements, localFinalizedSourceSha256, captureFinalizedModuleArtifacts, captureWithCompletedFinalizations, detachFinalizedModuleCapture, captureFinalizedModuleTypeInterfaces, emptyFinalizedModuleArtifacts, finalizedTypeInterfaces, materializeFinalizedModuleArtifactsWithOutputs, finalizedLocalAdmissions, materializeFinalizedModuleArtifacts, localFinalizedInterface, localFinalizedCore, localFinalizedCoreBody, localFinalizedInterfaceBody, localFinalizedPackageBody, localFinalizedPackageEvidence, matchesCapturedFinalization, revalidateLocalFinalizedAdmission, FinalizedModuleArtifacts, FinalizedArtifactFailure(..))
 import Tidepool.HomeProducts (AdmittedFinalizedOriginal, admitCompiledCanonicalOriginal, admittedOriginalModule, admittedOriginalProof, CandidateCoreFailure(..))
-import Tidepool.DependencyEvidence (DependencyEvidence(..), DependencyModule(..), ProductAvailability(..))
+import Tidepool.DependencyEvidence (DependencyEvidence(..), DependencySource(..), DependencyModule(..), ProductAvailability(..))
 import Tidepool.CompilerProducts (certifiedFinalizedArtifacts, newPreparedOriginalInterfaceArtifacts, retainTypeInterfaceCaptures, retainedTypeInterfaceBody)
 import Tidepool.GhcPipeline
   ( pprPipelineResult, pprFinalizedModules, pprPackageImports, preparedFreshDependencies, prHscEnv, prResultType, PipelineSelection(..)
@@ -89,7 +89,7 @@ import Tidepool.HomeProducts
   ( CandidateCoreFailure(..), materializeCandidateCompilerView
   , admittedCompilerInterface, validateCapturedAdmittedCore, validateAdmittedInterfaceRequirements
   , validateCandidateInterfaceRequirements )
-import Tidepool.PackageWitness (PackageImportEvidence(..), PackageImportRoot(..), encodePackageImports)
+import Tidepool.PackageWitness (PackageImportEvidence(..), PackageImportRoot(..), CompilerProvidedImport(..), encodePackageImports)
 import Tidepool.PreparedStg (pmBindings, prepareModule)
 import Tidepool.ModuleCandidates (candidateModule)
 import Tidepool.Session (SessionScope(..), emptySessionScope)
@@ -382,15 +382,44 @@ finalizedCoreChecks = bracket scratch removeDirectoryRecursive $ \work -> do
       "issued package body differs from the original codec and compiler facts"
     valid <- matchesCapturedFinalization admission original packages
     assert valid "genuine same-owner package facts did not match their capture"
-    let change facts = facts {packageInterfaces = case packageInterfaces facts of
+    let change transform facts = facts {packageInterfaces = case packageInterfaces facts of
           [] -> []
-          root:rest -> root {packagePath = packagePath root ++ ".changed"}:rest}
-        changedMap = Map.adjust change moduleName' packageMap
+          root:rest -> root {packagePath = transform (packagePath root)}:rest}
+        changedMap = Map.adjust (change (++ ".changed")) moduleName' packageMap
     changed <- maybe (fail "changed-map control lost its original module key") pure
       (Map.lookup moduleName' changedMap)
     assert (changed /= packages) "package-map refusal control did not change a real selected package"
     refused <- matchesCapturedFinalization admission original changed
     assert (not refused) "same finalized object accepted a changed current package map"
+    let completed = Map.singleton module' (detachFinalizedModuleCapture admission)
+        evidence = preparedFreshDependencies prepared
+        moved = work </> "relocated-capture"
+        reissue label expected current roots dependencies = do
+          (next,counts) <- withTiming $ captureDiagnostics $
+            captureWithCompletedFinalizations completed heldInterfaces env
+              (Map.singleton moduleName' current) (Map.singleton moduleName' roots) dependencies moved
+          row <- maybe (fail "reissued capture lost its owner") pure (Map.lookup key (finalizedLocalAdmissions next))
+          let (nextInterface,_,_) = localFinalizedInterface row
+          assert (takeDirectory (exactPath nextInterface) == moved
+              && localFinalizedPackageEvidence row == roots
+              && artifactBytes (localFinalizedPackageBody row) == encodePackageImports nextInterface roots
+              && captureCount "finalized_module_capture_reuses" counts == expected
+              && captureCount "finalized_package_encoding_attempts" counts == 1 - expected)
+            ("completed finalization reused the wrong inputs or destination for " ++ label)
+    reissue "unchanged" 1 original packages evidence
+    reissue "package path" 0 original changed evidence
+    let invalid = change (const "relative.hi") packages
+    invalidResult <- try (captureWithCompletedFinalizations completed heldInterfaces env
+      (Map.singleton moduleName' original) (Map.singleton moduleName' invalid) evidence moved)
+      :: IO (Either FinalizedArtifactFailure FinalizedModuleArtifacts)
+    assert (case invalidResult of Left InvalidFinalizedPackage{} -> True; _ -> False)
+      "completed capture hid an invalid package path"
+    reissue "compiler-provided imports" 0 original
+      packages {compilerProvided=case compilerProvided packages of [] -> [CompilerPrimitive]; _ -> []} evidence
+    reissue "source seal" 0 original packages
+      evidence {dependencySources=[row {dependencySourceSha256=replicate 64 '7'} | row <- dependencySources evidence]}
+    separate <- newFinalizedModule env (finalizedHomeModInfo original) (finalizedTidyGuts original)
+    reissue "distinct finalization" 0 separate packages evidence
   capture <- captureCompilerFixture (FixtureCompilerInput work source [work]) prepared
   scopePath <- writeGenuineMetadataScope work ["FinalizedCoreFixture"] capture
   scope <- requireRight =<< readExactScope scopePath
