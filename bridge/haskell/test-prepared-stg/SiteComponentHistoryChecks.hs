@@ -226,9 +226,24 @@ verifySiteComponentHistories directory = do
           redirectTemplate node = node
           changedSlots graph = graph { Wire.typeGraphNodes = fmap redirectTemplate (Wire.typeGraphNodes graph) }
           changedOrder graph = graph { Wire.typeGraphEdges = fmap reverse (Wire.typeGraphEdges graph) }
-      forM_ [changedSlots,changedOrder] $ \mutate ->
+          -- Moving a template past the end preserves the abstract graph,
+          -- but node slots on the wire are implicit list positions.
+          sparse graph = case [i | (i,Wire.TypeConstructorTemplate{}) <-
+                                 IntMap.toList (Wire.typeGraphNodes graph)] of
+            [] -> graph
+            old:_ ->
+              let end = IntMap.size (Wire.typeGraphNodes graph)
+                  move k = if k == old then end else k
+                  retarget (role,Wire.TypeNodeId k) =
+                    (role,Wire.TypeNodeId (fromIntegral (move (fromIntegral k))))
+              in graph
+                { Wire.typeGraphNodes = IntMap.mapKeys move (Wire.typeGraphNodes graph)
+                , Wire.typeGraphEdges = IntMap.mapKeys move (fmap (map retarget) (Wire.typeGraphEdges graph)) }
+      assert (isLeft (equivalent ((head jointGroups) { Wire.projectedBinders = [] } : jointGroups)))
+        "comparison missed an extra empty group"
+      forM_ [changedSlots,changedOrder,sparse] $ \mutate ->
         assert (isLeft (equivalent (map (alterSites mutate) jointGroups)))
-          "comparison missed redirected constructor slots or reordered type edges"
+          "comparison missed a changed constructor slot, edge order or sparse type graph"
       forM_ [first,firstB,grown,fromB] $ \result -> do
         actual <- requireRight (projected (preparedComponentModules result))
         assert (all (`elem` jointGroups) actual)
@@ -375,13 +390,14 @@ type PreparedGraph = (Set.Set Wire.SymbolIdentity,Map.Map Wire.SymbolIdentity [W
 sameGroups :: PreparedGraph -> PreparedGraph
   -> [Wire.ProjectedGroup] -> [Wire.ProjectedGroup] -> Either String ()
 sameGroups (privateA,stgA) (privateB,stgB) as bs = do
-  unless (unique as a && unique bs b) (Left "duplicate projected binder")
+  unless (length as == length bs && unique as a && unique bs b) (Left "invalid projected group roster")
   unless (public == Map.keysSet b Set.\\ privateB)
     (Left ("public anchor mismatch " ++ show (public,Map.keysSet b Set.\\ privateB)))
   walk Map.empty [(symbol,symbol) | symbol <- Set.toList public]
   where
     byBinder groups = Map.fromList [(name,g) | g <- groups, name <- Wire.projectedBinders g]
-    unique groups m = Map.size m == sum (map (length . Wire.projectedBinders) groups)
+    unique groups m = all (not . null . Wire.projectedBinders) groups
+      && Map.size m == sum (map (length . Wire.projectedBinders) groups)
     a = byBinder as
     b = byBinder bs
     public = Map.keysSet a Set.\\ privateA
@@ -480,7 +496,9 @@ sameTypes :: (Wire.ConstructorId -> Wire.ConstructorId -> Bool)
 sameTypes sameCtor roots a b =
   complete a && complete b && walk Map.empty Set.empty (zip roots roots)
   where
-    complete graph = IntMap.keys (Wire.typeGraphNodes graph) == IntMap.keys (Wire.typeGraphEdges graph)
+    complete graph =
+      let slots = [0 .. IntMap.size (Wire.typeGraphNodes graph) - 1]
+      in IntMap.keys (Wire.typeGraphNodes graph) == slots && IntMap.keys (Wire.typeGraphEdges graph) == slots
     row graph (Wire.TypeNodeId slot) =
       (,) <$> IntMap.lookup (fromIntegral slot) (Wire.typeGraphNodes graph)
           <*> IntMap.lookup (fromIntegral slot) (Wire.typeGraphEdges graph)

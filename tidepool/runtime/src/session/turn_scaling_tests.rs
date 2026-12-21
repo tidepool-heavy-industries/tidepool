@@ -2906,7 +2906,10 @@ fn guarded_integer_capture_rejects_wrong_native_result() {
 
 // Only the bounded diagnostic capture emits grants. Keep the timing series
 // free of per-occurrence traversal and serialization.
-fn report_integer_grants(program: &tidepool_toolchain::checked_cell::CellProgram) {
+fn report_integer_grants(
+    program: &tidepool_toolchain::checked_cell::CellProgram,
+    scaffolds: &mut BTreeSet<[u8; 32]>,
+) {
     use tidepool_toolchain::linked_native::NativeCodeGrant;
 
     let mut targets = program
@@ -2916,14 +2919,6 @@ fn report_integer_grants(program: &tidepool_toolchain::checked_cell::CellProgram
     let products = targets.next().unwrap();
     let target = products.linked_native_target().unwrap();
     assert!(targets.next().is_none());
-    // A precise link alone would also pass with every support body emitted.
-    let prepared = products
-        .original_execution_context()
-        .unwrap()
-        .recovery_products();
-    let [scaffold] = prepared.as_slice() else {
-        panic!("integer capture prepared {} HOME modules", prepared.len());
-    };
     let mut home = Vec::new();
     let mut packages = Vec::new();
     for code in target.acquired() {
@@ -2948,9 +2943,25 @@ fn report_integer_grants(program: &tidepool_toolchain::checked_cell::CellProgram
         }
     }
     assert_eq!(home.iter().filter(|row| row.3).count(), 1);
-    assert!(home
+    let entry = home.iter().find(|row| row.3).unwrap().4;
+    assert!(home.iter().all(|row| row.4 == entry));
+    // Recovery can retain earlier cells. Only this history's actual entry
+    // products may be present, even if additional bodies would go unlinked.
+    scaffolds.insert(entry);
+    let prepared = products
+        .original_execution_context()
+        .unwrap()
+        .recovery_products();
+    assert!(prepared
         .iter()
-        .all(|row| row.4 == scaffold.owner().product_sha256));
+        .any(|body| body.owner().product_sha256 == entry));
+    for body in prepared {
+        assert!(
+            scaffolds.contains(&body.owner().product_sha256),
+            "unexpected integer support module {}",
+            body.owner().module
+        );
+    }
     eprintln!(
         "resident-integer-grants {}",
         serde_json::json!({"home": home, "packages": packages})
@@ -2961,7 +2972,7 @@ fn report_integer_grants(program: &tidepool_toolchain::checked_cell::CellProgram
 fn resident_capture_cells(
     count: usize,
     durable: bool,
-    observe: fn(&tidepool_toolchain::checked_cell::CellProgram),
+    mut observe: impl FnMut(&tidepool_toolchain::checked_cell::CellProgram),
 ) {
     tidepool_testing::eval_harness::require_extract();
     assert_ne!(
@@ -3048,7 +3059,7 @@ fn resident_capture_cells(
                 AuthorityChecks::Configured,
                 &SourceImports::new(),
                 Some(42),
-                observe,
+                &mut observe,
             )
         });
     let warm_elapsed = warm_result.unwrap().0;
@@ -3095,7 +3106,7 @@ fn resident_capture_cells(
                     AuthorityChecks::Configured,
                     &SourceImports::new(),
                     Some(42),
-                    observe,
+                    &mut observe,
                 )
             });
         let elapsed = result.unwrap().0;
@@ -3135,7 +3146,10 @@ fn resident_warm_capture_cells_50() {
 #[test]
 #[ignore = "requires an admitted real resident compiler for a bounded baseline"]
 fn resident_capture_cells_2_baseline() {
-    resident_capture_cells(2, false, report_integer_grants);
+    let mut scaffolds = BTreeSet::new();
+    resident_capture_cells(2, false, |program| {
+        report_integer_grants(program, &mut scaffolds)
+    });
 }
 
 fn simple_cell_vertical(
