@@ -19,7 +19,7 @@ module Tidepool.DependencyEvidence
   , sourceEvidenceWithFingerprint
   , revalidateDependencyEvidence, revalidateDependencySources, revalidateDependencyResolutions
   , validateDependencyEvidence, writeDependencyEvidence
-  , WorldDependencyKey, worldDependencyKeyCharge, writeWorldDependencyEvidence, writeWorldSelectedEvidence
+  , WorldDependencyKey, worldDependencyKeyCharge, dependencyEvidenceCharge, writeWorldDependencyEvidence, writeWorldSelectedEvidence
   , encodeDependencyEvidence
   , selectedFreshHomeRequirements
   ) where
@@ -284,7 +284,10 @@ newtype WorldDependencyKey = WorldDependencyKey DependencyEvidence deriving Eq
 -- Charge boxed characters, list cells and records conservatively per
 -- occurrence. Force each field before retention to drop compiler closures.
 worldDependencyKeyCharge :: WorldDependencyKey -> Integer
-worldDependencyKeyCharge (WorldDependencyKey evidence) =
+worldDependencyKeyCharge (WorldDependencyKey evidence) = dependencyEvidenceCharge evidence
+
+dependencyEvidenceCharge :: DependencyEvidence -> Integer
+dependencyEvidenceCharge evidence =
   dependencyCacheSafe evidence `seq` dependencySelectionComplete evidence `seq`
     1024 + rows source (dependencySources evidence)
       + rows resolution (dependencyResolutions evidence)

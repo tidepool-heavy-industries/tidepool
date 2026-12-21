@@ -229,7 +229,7 @@ import Control.Exception
   ( Exception, SomeException, SomeAsyncException, fromException, finally, onException, bracket, mask, mask_, try, catch, throw, throwIO, IOException, evaluate )
 import Data.Maybe (fromMaybe, isJust, isNothing, catMaybes, mapMaybe)
 import Data.Bits ((.|.))
-import Data.List (find, isInfixOf, isPrefixOf, nub, nubBy, sort, sortOn, intercalate, foldl')
+import Data.List (find, insertBy, isInfixOf, isPrefixOf, nub, nubBy, sort, sortOn, intercalate, foldl')
 import Data.Containers.ListUtils (nubOrd)
 import Data.IORef (IORef, atomicModifyIORef', newIORef, modifyIORef', readIORef, writeIORef)
 import Numeric (showHex)
@@ -348,7 +348,8 @@ import Tidepool.DependencyEvidence
   ( DependencyEvidence(..), DependencySource(..), DependencyResolution(..)
   , DependencyModule(..), DependencyImport(..), DependencyQualifier(..), ProductAvailability(..)
   , captureDependencySearchPath, dependencyCandidates, dependencyResolutionCandidates, revalidateDependencyResolutions
-  , renderDependencyQualifier, sourceEvidenceWithFingerprint, selectedFreshHomeRequirements, revalidateDependencySources )
+  , renderDependencyQualifier, sourceEvidenceWithFingerprint, selectedFreshHomeRequirements, revalidateDependencySources
+  , dependencyEvidenceCharge )
 import Tidepool.ExactHydration.Phase.Internal
 import Tidepool.ExactHydration
   ( parseCapturedGeneratedImports, OriginalInterfaceArtifacts, originalInterfaceSha256, ExactIfaceArtifact(..), depanalSourceModules, PackageFinderFacts, newPackageFinderFacts, forkExactContextWithPackageFacts, retainClosedHomeContext, hydrateInterfaceInputs, hydrateInterfaceInputsForPhase, hydrateInterfaceInputsWithPriorForPhase, restoreCompletedInterfaceInputsForPhase, restoreHydratedInterfacePhase, bindHydratedInterfacePhase, bindAndMergeHydratedInterfacePhases, retainPhaseSelectedInterfaceInputs, installCompletedInterfaceInputsForPhase, advancePhaseHomeAuthority, advancePhaseAuthorityEnvironment, admitInjectedSessionPhase, hydratedExactEnvironment, hydratedExactInputs, hydratedExactInterfaces, hydratedOrdinaryInterfaces, restoreHydratedInterfaceEnvironment, hydratedInterfaceProduct, HydratedExactInterfaces, HydratedInterfaceClosure, emptyHydratedInterfaceClosure, hydratedClosureAsCapturedInputs, closureSelectionInputs, hydratedInterfaceProducts, selectHydratedInterfaceInputs, mergeHydratedInterfaceClosures, hydrateInterfaceInputsWithPrior, InterfaceInputFailure(..), PhaseHomeOperation(..), PhaseHomeConflictReason(..), phaseHomeMetadata, CapturedInterfaceInputs, capturedInterfaceInputs, captureCompletedInterfaceInputs, selectCapturedInterfaceInputs, selectCapturedInterfaceOwners, mergeCapturedInterfaceInputs, capturedSessionInterfaceFor, verifiedInterfaceProducts, verifiedExactInterface, verifiedExactInterfaceBody, exactInterfaceSummary, serializeOriginalInterface, exactHomeInstancesFor
@@ -2053,7 +2054,7 @@ worldQualifiedSourceGraph sources basis actual = do
             pure (known,added)
         _ -> throwIO WorldCellCorrupt
   (_,selected) <- foldM insert (initial,[]) additional
-  pure (mkModuleGraph (current ++ selected))
+  pure (if null selected then actual else mkModuleGraph (current ++ selected))
 
 observeCompletedWorldSourceGraph :: WS.WorldSources -> FilePath -> WorldImportBasis -> HscEnv -> ModuleGraph -> IO SourceGraphObservation
 observeCompletedWorldSourceGraph sources path basis environment schedulingGraph = do
@@ -2390,7 +2391,22 @@ data WorldSourceHeaders = WorldSourceHeaders
 -- The receiver still owns its imports, package checks, Finder and output paths.
 data WorldSupportNode = WorldSupportNode ![NodeKey] !WG.WorldSummary
 data SelectedWorldSupport = SelectedWorldSupport !WorldDependencyPolicy !(Set.Set ModuleName)
-  ![WorldSupportNode] !(Maybe HydratedInterfaceClosure)
+  ![WorldSupportNode] !(Maybe HydratedInterfaceClosure) !(Maybe DriverLayout)
+
+-- The ordered source and module rows exclude the mutable driver. Resolutions
+-- and packages include the driver's imports, so only the same qualified
+-- import list can use them. No generated source, flags or compiler graph
+-- survives in this projection.
+data DriverLayout = DriverLayout
+  { layoutDriverImports :: ![(PkgQual,ModuleName)]
+  , layoutDriverEdges :: ![NodeKey]
+  , layoutOccupiedNames :: !(Set.Set ModuleName)
+  , layoutImportEvidence :: ![DependencyImport]
+  , layoutDependencies :: !DependencyEvidence
+  , layoutPolicies :: !(Map.Map Module ModuleUnfoldingPolicy)
+  , layoutDependenciesByOwner :: !(Map.Map HomeDependency HomeDependencyDigest)
+  }
+
 data WorldSupportAttempt = WorldSupportAttempt !CompilerBootContext ![ModuleName] !(Maybe SelectedWorldSupport) !(IORef (Maybe SelectedWorldSupport))
 
 data WorldMaterialization = WorldMaterialization
@@ -3074,13 +3090,95 @@ worldGraph prefix inputs = WG.WorldSourceGraph
   }
   where namespace = worldNamespace inputs
 
+-- Only a closed, ordinary source graph has the same domain at admission and
+-- completion. Import discovery may have selected more primary owners after
+-- downsweep, including owners reached solely through support imports.
+plainWorldSources :: WorldSourceInputBasis -> Bool
+plainWorldSources inputs =
+  null (worldImportEntries imports) && Map.null (worldImportCandidates imports)
+    && null (worldImportValidatedSources imports) && Map.null prefix
+  where
+    imports = wsibImports inputs
+    WorldPrefixLexicalOwners prefix = wsibPrefix inputs
+
+driverImports :: ModSummary -> [(PkgQual,ModuleName)]
+driverImports summary = [(q,unLoc name) | (q,name) <- ms_textual_imps summary]
+
+-- Issued from the actual completed observation. Never project the driver's
+-- own name into a retained source, resolution, or support import.
+detachDriverLayout :: RetainedContext -> Map.Map HomeDependency HomeDependencyDigest
+  -> ModSummary -> SourceGraphObservation -> Maybe DriverLayout
+detachDriverLayout retainedPolicies digests target (SourceGraphObservation graph evidence [generated]) = do
+  let path = dependencySourcePath generated
+      imports = driverImports target
+      summaries = [summary | ModuleNode _ summary <- mgModSummaries' graph]
+      support = [node | node@(ModuleNode _ summary) <- mgModSummaries' graph,ms_mod summary /= owner]
+      -- The memo graph uses textual dependencies before package
+      -- discrimination. Exclude collisions with every spelling, even the
+      -- negative HOME probes and imports qualified to other packages.
+      occupied = Set.fromList (map ms_mod_name members ++
+        [unLoc name | summary <- summaries, (_,name) <- ms_textual_imps summary])
+      members = [summary | ModuleNode _ summary <- support]
+      policies = Map.fromList [(ms_mod summary,moduleUnfoldingPolicyFor (ms_mod summary) retainedPolicies)
+        | summary <- members]
+      supportDigests = Map.delete (HomeDependency (ms_mod_name target) OrdinaryHomeSource) digests
+      selected = zip summaries (dependencyModules evidence)
+      owner = ms_mod target
+      rows = sortOn fst [(mkNodeKey (ModuleNode [] summary),node)
+        | (summary,node) <- selected,ms_mod summary /= owner]
+      retained = evidence
+        { dependencySources = filter ((/= path) . dependencySourcePath) (dependencySources evidence)
+        , dependencyModules = map snd rows }
+  [driver] <- pure [node | (summary,node) <- selected,ms_mod summary == owner]
+  edges <- driverEdges support target
+  guard (ms_mod_name target `Set.notMember` occupied
+    && all (isNothing . parseSessionModule . moduleNameString . ms_mod_name) members
+    && Map.size supportDigests == length members)
+  guard (dependencyModuleSource driver == path
+    && length summaries == length (dependencyModules evidence)
+    && length summaries == length (dependencySources evidence)
+    && not (any ((== Just path) . dependencyResolutionSelected) (dependencyResolutions evidence)))
+  let detached = foldr (\(q,name) rest -> q `seq` name `seq` rest) () imports
+      detachedKeys = Map.foldrWithKey (\(HomeDependency name kind) digest rest ->
+        name `seq` kind `seq` digest `seq` rest) () supportDigests
+  -- Force the original rows before separating the driver's edges, then
+  -- force the two new spines. No selector thunk may keep a summary alive.
+  dependencyEvidenceCharge evidence `seq` length (dependencySources retained) `seq`
+    foldr seq () (dependencyModules retained) `seq` detached `seq`
+    detachedKeys `seq` foldr seq () edges `seq`
+    pure $! DriverLayout imports edges occupied (dependencyModuleImports driver) retained policies supportDigests
+detachDriverLayout _ _ _ _ = Nothing
+
+observeWorldDriver :: WS.WorldSources -> FilePath -> ModSummary -> ModuleGraph -> DriverLayout
+  -> IO SourceGraphObservation
+observeWorldDriver sources path target graph layout = do
+  (captured,complete) <- captureDependencySources (HeldInputs sources (Just path))
+    (mkModuleGraph [ModuleNode [] target])
+  generated <- case captured of
+    [row] | complete, dependencySourcePath row == path -> pure row
+    _ -> throwIO InterfaceSourceObservationIncomplete
+  let imports = layoutImportEvidence layout
+      support = layoutDependencies layout
+      owner = ms_mod target
+      node = DependencyModule (unitString (moduleUnit owner)) (moduleNameString (moduleName owner))
+        False path imports ProductInterfaceOnly
+      index = length (takeWhile ((/= mkNodeKey (ModuleNode [] target)) . mkNodeKey) (mgModSummaries' graph))
+      (before,after) = splitAt index (dependencyModules support)
+      evidence = support
+        { dependencySources = insertBy (\a b -> compare (dependencySourcePath a) (dependencySourcePath b))
+            generated (dependencySources support)
+        , dependencyModules = before ++ node : after }
+  pure (SourceGraphObservation graph evidence [generated])
+
 -- A driver may publish support only for a closed set of captured ordinary
 -- files. Force the detached owner names now so no thunk pins a driver graph.
-stageWorldSupport :: Maybe WorldSourceHeaders -> Maybe WorldSourceInputBasis -> Module -> ModuleGraph -> IO ()
-stageWorldSupport (Just basis) (Just inputs) target graph
+stageWorldSupport :: Maybe WorldSourceHeaders -> Maybe WorldSourceInputBasis -> ModSummary -> ModuleGraph
+  -> Maybe DriverLayout -> IO ()
+stageWorldSupport (Just basis) (Just inputs) driver graph layout
   | Just (WorldSupportAttempt _ _ _ output) <- worldSupportAttempt basis
   , Just headers <- worldHeaderTable basis = do
-      let nodes = mgModSummaries' graph
+      let target = ms_mod driver
+          nodes = mgModSummaries' graph
           members = [node | node@(ModuleNode _ summary) <- nodes, ms_mod summary /= target]
           names = Map.fromList [(mkNodeKey node,ms_mod_name summary) | node@(ModuleNode _ summary) <- members]
           -- A borrowed qualification may have excluded lexical bindings.
@@ -3111,23 +3209,23 @@ stageWorldSupport (Just basis) (Just inputs) target graph
           && all absent omitted) $ do
         support <- sequence <$> mapM detach members
         forM_ support $ \rows -> do
-          let selected = SelectedWorldSupport (worldHeaderPolicy basis) owners rows selectedHomes
+          let selected = SelectedWorldSupport (worldHeaderPolicy basis) owners rows selectedHomes layout
           selected `seq` writeIORef output (Just selected)
-stageWorldSupport _ _ _ _ = pure ()
+stageWorldSupport _ _ _ _ _ = pure ()
 
 -- Source, package configuration and all negative HOME lookups are sealed by
 -- the same closed worker policy. Only locations depend on the new operation.
-selectedWorldGraph :: Maybe WorldSourceHeaders -> [ModuleName] -> Ghc (Maybe ModuleGraph)
+selectedWorldGraph :: Maybe WorldSourceHeaders -> [ModuleName] -> Ghc (Maybe (ModuleGraph,Maybe DriverLayout))
 selectedWorldGraph (Just basis) excluded
-  | Just (WorldSupportAttempt _ required (Just (SelectedWorldSupport issued owners rows _)) _) <- worldSupportAttempt basis
+  | Just (WorldSupportAttempt _ required (Just (SelectedWorldSupport issued owners rows _ layout)) _) <- worldSupportAttempt basis
   , issued == worldHeaderPolicy basis
   , let WorldDependencyPolicy _ _ _ domain = issued
   , WS.sourceDomain (worldNamespace basis) == domain
   , isJust (worldHeaderTable basis)
   , all (`Set.member` owners) required, all (`Set.notMember` owners) excluded = do
       env <- getSession
-      pure $ Just $ mkModuleGraph [ModuleNode edges (WG.bindWorldSummary env summary)
-        | WorldSupportNode edges summary <- rows]
+      pure $ Just (mkModuleGraph [ModuleNode edges (WG.bindWorldSummary env summary)
+        | WorldSupportNode edges summary <- rows],layout)
 selectedWorldGraph _ _ = pure Nothing
 
 wholeGraphDiagnostics :: DynFlags -> Bool
@@ -3162,10 +3260,9 @@ qualifiedDriverGraph _ _ _ = pure Nothing
 -- GHC omits edges to excluded modules. Reconnect only a singleton driver
 -- whose actual ordinary imports reach exactly the qualified closure. Retain
 -- GHC's dependency order and its NodeKey ordering of the downsweep graph.
-joinQualifiedDriver :: ModuleGraph -> ModuleGraph -> Maybe ModuleGraph
-joinQualifiedDriver support driver = do
-  [target@(ModuleNode [] summary)] <- pure (mgModSummaries' driver)
-  let nodes = mgModSummaries' support
+driverEdges :: [ModuleGraphNode] -> ModSummary -> Maybe [NodeKey]
+driverEdges nodes summary = do
+  let target = ModuleNode [] summary
       edges = Map.fromList [(mkNodeKey node, Set.fromList (nodeDependencies False node)) | node <- nodes]
       imports = filter (`Map.member` edges) (sourceImportNodeKeys summary)
       shadowsTarget (ModuleNode _ source) = mkNodeKey target `elem` sourceImportNodeKeys source
@@ -3173,7 +3270,24 @@ joinQualifiedDriver support driver = do
   guard (ms_hsc_src summary == HsSrcFile && null (ms_srcimps summary)
     && Map.notMember (mkNodeKey target) edges && not (any shadowsTarget nodes)
     && dependencyClosure edges (Set.fromList imports) == Map.keysSet edges)
-  pure (mkModuleGraph (sortOn mkNodeKey (ModuleNode imports summary : nodes)))
+  pure imports
+
+-- Identical qualified edges into the same closed support still reach the
+-- same owners. A new driver name must not shadow any of their imports.
+-- installWorldDriverGraph subsequently checks each actual HOME resolution.
+joinQualifiedDriver :: ModuleGraph -> Maybe DriverLayout -> ModuleGraph
+  -> Maybe (ModuleGraph,Maybe DriverLayout)
+joinQualifiedDriver support offered driver = do
+  [ModuleNode [] summary] <- pure (mgModSummaries' driver)
+  let nodes = mgModSummaries' support
+      retained = do
+        layout <- offered
+        guard (ms_hsc_src summary == HsSrcFile && null (ms_srcimps summary)
+          && ms_mod_name summary `Set.notMember` layoutOccupiedNames layout
+          && driverImports summary == layoutDriverImports layout)
+        pure layout
+  imports <- maybe (driverEdges nodes summary) (pure . layoutDriverEdges) retained
+  pure (mkModuleGraph (sortOn mkNodeKey (ModuleNode imports summary : nodes)),retained)
 
 -- Captured summaries already use logical coordinates. Ordinary and generated
 -- files still enter through GHC's preprocessing pipeline.
@@ -3848,7 +3962,7 @@ runHeldWorldSource guard producer universe baseEnv timing attempt
   -- different knot. Hydration selects only overlaps from the receiving TYPE
   -- closure. The offer itself installs no HOME and grants no lexical access.
   initialInputs <- liftIO $ case supportAttempt of
-    Just (WorldSupportAttempt _ _ (Just (SelectedWorldSupport issued owners _ (Just homes))) _)
+    Just (WorldSupportAttempt _ _ (Just (SelectedWorldSupport issued owners _ (Just homes) _)) _)
       | issued == headerPolicy -> do
           emitCount timing "world.cell.committed_qualification_homes" (toInteger (Set.size owners))
           pure homes
@@ -6840,43 +6954,43 @@ runCompileCycle selection cycleState retained incarnation timing requestIdentity
           Just inputs | isJust headerBasis, isJust capturedTarget
             , null (mgModSummaries' (hsc_mod_graph previous)), not (wholeGraphDiagnostics (hsc_dflags previous)) ->
               case qualified of
-                Just graph -> pure (Just graph)
+                Just graph -> pure (Just (graph,Nothing))
                 Nothing | null (worldImportEntries (wsibImports inputs)), null excluded ->
                   selectedWorldGraph headerBasis excluded
                 _ -> pure Nothing
           _ -> pure Nothing
-    physicalGraph <- timeDetailPhase timing "ghc_setup" "source_downsweep" $ case held of
-      Nothing -> withSourcePreprocessing (checksPublicModule selection) path (Just warnRef)
+        discovered graph = (graph,Nothing)
+    (physicalGraph,offeredLayout) <- timeDetailPhase timing "ghc_setup" "source_downsweep" $ case held of
+      Nothing -> discovered <$> withSourcePreprocessing (checksPublicModule selection) path (Just warnRef)
         (depanalSourceModules excluded)
       Just inputs | capturedRoot -> do
         file <- maybe (liftIO (throwIO WorldQueryCorrupt)) pure (WS.lookupSource (worldNamespace inputs) path)
         let name = mkModuleName (map (\c -> if c == pathSeparator then '.' else c)
                      (dropExtension (WS.sourceRelative file)))
-        WG.loadWorldSourceGraph (worldGraph prefix inputs) excluded [name] (mkModuleGraph [])
+        discovered <$> WG.loadWorldSourceGraph (worldGraph prefix inputs) excluded [name] (mkModuleGraph [])
       Just inputs -> do
         let sourceGraph = worldGraph prefix inputs
         liftIO (WG.clearWorldSearch previous) >>= setSession
         driver <- withSourcePreprocessing True path (Just warnRef) (depanalSourceModules excluded)
         offered <- offer
         let counter = if isJust qualified then "world.cell.qualified_driver_" else "world.cell.committed_driver_"
-            join support = do
+            join (support,layout) = do
               let names = [ms_mod_name summary | ModuleNode _ summary <- mgModSummaries' support]
               guard (all (`notElem` excluded) names)
-              joined <- joinQualifiedDriver support driver
-              pure (joined,length names)
+              (joined,matched) <- joinQualifiedDriver support layout driver
+              pure (joined,length names,matched)
         liftIO $ forM_ offered $ \_ -> emitCount timing (counter ++ "attempts") 1
         case offered >>= join of
-          Just (graph,count) -> do
+          Just (graph,count,layout) -> do
             installed <- WG.installWorldDriverGraph sourceGraph excluded driver graph
             if installed then do
               liftIO (emitCount timing (counter ++ "reused_modules") (toInteger count))
-              pure graph
-            else WG.loadWorldSourceGraph sourceGraph excluded [] driver
-          Nothing -> WG.loadWorldSourceGraph sourceGraph excluded [] driver
+              pure (graph,layout)
+            else discovered <$> WG.loadWorldSourceGraph sourceGraph excluded [] driver
+          Nothing -> discovered <$> WG.loadWorldSourceGraph sourceGraph excluded [] driver
     modGraphDownsweep <- timeDetailPhase timing "ghc_setup" "source_locations" $
       stabilizeSourceLocations (capturedSource variant) physicalGraph
     targetOwner <- liftIO (targetModuleFor variant modGraphDownsweep path)
-    liftIO (stageWorldSupport headerBasis (pvWorldSources variant) targetOwner modGraphDownsweep)
     targetSummary <- case [summary | ModuleNode _ summary <- mgModSummaries' modGraphDownsweep
         , ms_mod summary == targetOwner, ms_hsc_src summary == HsSrcFile] of
       [summary] -> pure summary
@@ -6912,8 +7026,15 @@ runCompileCycle selection cycleState retained incarnation timing requestIdentity
         packageSource = maybe observationPackageSource worldPackageSource (pvWorldNamespace completedVariant)
         shippedSources = maybe PhysicalSources (CapturedSources . worldNamespace) (pvWorldNamespace variant)
     importEnvironment <- getSession
+    let driverLayout = do
+          layout <- offeredLayout
+          inputs <- completedWorldSources
+          guard (plainWorldSources inputs && layoutDriverImports layout == driverImports targetSummary)
+          pure layout
     sourceObservation <- timeDetailPhase timing "ghc_setup" "source_observation" $ liftIO $ case completedWorldSources of
       Nothing -> observeSourceGraph provenance importEnvironment modGraphRaw
+      Just inputs | Just layout <- driverLayout ->
+        observeWorldDriver (worldNamespace (wsibSourceHeaders inputs)) path targetSummary modGraphRaw layout
       Just inputs -> observeCompletedWorldSourceGraph (worldNamespace (wsibSourceHeaders inputs)) path (wsibImports inputs) importEnvironment modGraphRaw
     importContext <- case (pvExactScope completedVariant,pvWorldSources completedVariant) of
           (Just scope,Nothing) -> pure (FiniteImportContext scope)
@@ -7035,8 +7156,18 @@ runCompileCycle selection cycleState retained incarnation timing requestIdentity
           (moduleUnfoldingPolicyFor (ms_mod summary) retained,incarnationFor summary,
            [(owner,hexBytes bytes) | (owner,HomeDependencyDigest bytes) <-
              Map.toAscList (exactImportEnvironment summary)]))) summaryByDependency
-        (dependencyDigests, digestComputations) =
-          homeDependencyDigests dependencyGraph summaryPolicies
+        -- No support node can refer to this generated driver. The only
+        -- new digest would be its own, which no witness requests. Keep
+        -- diagnostic mode's complete digest inventory.
+        supportDigests = do
+          layout <- driverLayout
+          guard (not memoTrace && Map.null exactIdentities
+            && Map.foldrWithKey (\owner prior more -> moduleUnfoldingPolicyFor owner retained == prior && more)
+              True (layoutPolicies layout))
+          pure (layoutDependenciesByOwner layout)
+        (dependencyDigests, digestComputations) = case supportDigests of
+          Just known -> (known,0)
+          Nothing -> homeDependencyDigests dependencyGraph summaryPolicies
         directDependencyKeys modSum = Set.fromList
           ( importedDependencies OrdinaryHomeSource (ms_textual_imps modSum)
          ++ importedDependencies BootHomeSource (ms_srcimps modSum))
@@ -7061,6 +7192,13 @@ runCompileCycle selection cycleState retained incarnation timing requestIdentity
           | otherwise = Map.empty
         dependencyEdgeCount = sum
           [ length children | (_, children) <- Map.elems dependencyGraph ]
+    when (isNothing supportDigests) $ liftIO $
+      stageWorldSupport headerBasis (pvWorldSources variant) targetSummary modGraphDownsweep
+        (if Map.null exactIdentities && maybe False plainWorldSources completedWorldSources
+          then detachDriverLayout retained dependencyDigests targetSummary sourceObservation
+          else Nothing)
+    liftIO $ forM_ supportDigests $ \known ->
+      emitCount timing "world.cell.extended_driver_dependencies" (toInteger (Map.size known))
     when timing $ liftIO $ hPutStrLn stderr $
       "tidepool-dependency-witness nodes=" ++ show (Map.size dependencyGraph)
         ++ " direct_edges=" ++ show dependencyEdgeCount
@@ -9315,10 +9453,19 @@ runCompileCycle selection cycleState retained incarnation timing requestIdentity
                   , ownedPrTargetTcGblEnv = targetEnvironment
                   }
             dependencies <- liftIO $ measureCompilerTimingPhase workTiming CompletionEvidence $ do
-              captured <- captureDependencySources provenance sourceCaptureGraph
-              evidence <- dependencyEvidenceFor provenance hscFinal captured freshGraph
-                (zip (map (ms_mod_name . observationSummary) observations) moduleFacts)
-              pure evidence
+              let facts = zip (map (ms_mod_name . observationSummary) observations) moduleFacts
+              case (driverLayout,directDriver,worldSources) of
+                (Just _,Just _,Just (WorldSourceSelection Nothing _ _ _ _)) -> do
+                  let SourceGraphObservation _ observed mutable = sourceObservation
+                      complete = dependencyComplete True True (map observationSummary observations)
+                        facts (dependencyResolutions observed)
+                  unchanged <- revalidateDependencySources mutable
+                  unless unchanged (throwIO InterfaceSourceObservationChanged)
+                  emitCount timing "world.cell.extended_driver_sources" 1
+                  pure observed {dependencyCacheSafe=complete,dependencySelectionComplete=complete}
+                _ -> do
+                  captured <- captureDependencySources provenance sourceCaptureGraph
+                  dependencyEvidenceFor provenance hscFinal captured freshGraph facts
             productInterfaces <- liftIO (readIORef productInterfacesRef)
             finalizedModules <- liftIO (readIORef finalizedModulesRef)
             logger <- liftIO (readLogger "tidepool.compiler.finalized")
@@ -10157,7 +10304,6 @@ dependencyEvidenceFor inputs env (sources, sourcesComplete) graph moduleFacts = 
         DiskInputs -> False
         HeldInputs {} -> True
       graphSummaries = [summary | ModuleNode _ summary <- mgModSummaries' graph]
-      factsByName = Map.fromList moduleFacts
   summarySources <- forM graphSummaries $ \summary ->
     case ml_hs_file (ms_location summary) of
       Nothing -> pure Nothing
@@ -10220,7 +10366,28 @@ dependencyEvidenceFor inputs env (sources, sourcesComplete) graph moduleFacts = 
           ]
       , dependencyModuleProduct = if isBoot then ProductBoot else ProductInterfaceOnly
       }
-  let untrackedExecution summary =
+  let complete = dependencyComplete held sourcesComplete graphSummaries moduleFacts absoluteCandidates
+      packages = sort
+        [ moduleNameString imported
+        | (qualifier, imported, isBoot) <- allImports
+        , not isBoot
+        , isNothing (homeSelection qualifier imported False)
+        ]
+  pure DependencyEvidence
+    { dependencyCacheSafe = complete
+    , dependencySelectionComplete = complete
+    , dependencySources = sources
+    , dependencyResolutions = absoluteCandidates
+    , dependencyPackages = packages
+    , dependencyModules = moduleNodes
+    }
+
+-- Import and source rows can outlive a driver, but executable facts must
+-- come from this cycle's actual module selection.
+dependencyComplete :: Bool -> Bool -> [ModSummary] -> [(ModuleName, ModuleFacts)] -> [DependencyResolution] -> Bool
+dependencyComplete held sourcesComplete graphSummaries moduleFacts absoluteCandidates =
+  let factsByName = Map.fromList moduleFacts
+      untrackedExecution summary =
         let flags = ms_hspp_opts summary
         in hasUnconditionallyUntrackedCompileTimeExecution flags
           || if ms_hsc_src summary == HsBootFile
@@ -10239,20 +10406,7 @@ dependencyEvidenceFor inputs env (sources, sourcesComplete) graph moduleFacts = 
                   DependencyOtherUnit _ -> True
                   _ -> False)
              absoluteCandidates
-      packages = sort
-        [ moduleNameString imported
-        | (qualifier, imported, isBoot) <- allImports
-        , not isBoot
-        , isNothing (homeSelection qualifier imported False)
-        ]
-  pure DependencyEvidence
-    { dependencyCacheSafe = complete
-    , dependencySelectionComplete = complete
-    , dependencySources = sources
-    , dependencyResolutions = absoluteCandidates
-    , dependencyPackages = packages
-    , dependencyModules = moduleNodes
-    }
+  in complete
 
 
 -- ---------------------------------------------------------------------------
@@ -12586,7 +12740,7 @@ validateCanonicalSourceInputsWithViews interfaceViews
       offered <- if wholeGraphDiagnostics (hsc_dflags initial) then pure Nothing
         else selectedWorldGraph headers excluded
       case offered of
-        Just graph
+        Just (graph,_)
           | let actual = [(ownerKey (ms_mod summary),ml_hs_file (ms_location summary))
                           | ModuleNode _ summary <- mgModSummaries' graph]
           , sort actual == sort [(key,Just path) | (key,path) <- resolved] -> do

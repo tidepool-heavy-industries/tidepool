@@ -5598,10 +5598,11 @@ worldSelectedHomeSupport = withCapturedWorldContext $ \handles work producer pro
         ,"{-# NOINLINE laterOnly #-}", "laterOnly :: Bool -> Bool -> Bool", "laterOnly x y = if x then y else x"
         ,"{-# NOINLINE supportEntry #-}", "supportEntry :: Bool -> Bool"
         ,"supportEntry x = supportLeaf (supportLeaf x)"]
-      template extra = unlines
+      template extra package = unlines
         ["{-# LANGUAGE DataKinds, FlexibleContexts #-}","{-# OPTIONS_GHC -Wincomplete-patterns #-}","{{CELL_PRAGMAS}}"
         ,"module CellCheck where","import Prelude","import Control.Monad.Freer (Eff)"
-        ,"import qualified Selection",if extra then "import SelectionExtra ()" else "","{{CELL_IMPORTS}}"
+        ,"import qualified Selection",if extra then "import SelectionExtra ()" else ""
+        ,if package then "import Data.Maybe ()" else "","{{CELL_IMPORTS}}"
         ,"__tidepoolInEffectRow :: Eff '[] value -> Eff '[] value"
         ,"__tidepoolInEffectRow = id","{{CELL_DECLS}}"
         ,"__tidepool_cell_check :: Eff '[] ()"
@@ -5620,9 +5621,9 @@ worldSelectedHomeSupport = withCapturedWorldContext $ \handles work producer pro
             reference <- case ready of
               ExactInputsReady _ realization _ -> pure realization
               other -> fail ("selection fixture could not acquire its World: " ++ show other)
-            let issue index label statements stageCount executableOffset = do
+            let issue package index label statements stageCount executableOffset = do
                   let output = work </> label
-                      recipe = WorldCellRecipe (unlines (map fst statements)) (template (extra index)) []
+                      recipe = WorldCellRecipe (unlines (map fst statements)) (template (extra index) package) []
                       planRequest = WorldCellPlanRequest identity reference recipe Nothing (output </> "plan.cbor")
                   createDirectory output
                   planArgs <- decodeWorldArgs [WorldCellPlan planRequest]
@@ -5658,13 +5659,16 @@ worldSelectedHomeSupport = withCapturedWorldContext $ \handles work producer pro
                 roster = "checked_memo_roster_reuses"
                 committed = "world.cell.committed_driver_reused_modules"
                 direct = "world.cell.direct_driver_modules"
+                extended = "world.cell.extended_driver_sources"
+                digests = "world.cell.extended_driver_dependencies"
                 resolutions = "world.cell.demand_resolutions"
                 rebindings = "world.cell.demand_rebindings"
                 prior = "world.cell.prior_source_preparations"
                 separateStage (_,PlannedPrologue _) = True
                 separateStage (_,PlannedDeclaration _) = True
                 separateStage _ = False
-            results <- forM (zip [0 :: Int ..] requests) $ \(index,(label,statements,expectedHits,newGroups,expectedRows)) -> do
+                priorSingle = False : [not (any separateStage items) | (_,items,_,_,_) <- requests]
+            results <- forM (zip3 [0 :: Int ..] priorSingle requests) $ \(index,singleBefore,(label,statements,expectedHits,newGroups,expectedRows)) -> do
               let executableOffset = length (takeWhile separateStage statements)
                   stageCount = 1 + length (filter separateStage statements)
                   hasPrologue = case statements of
@@ -5673,12 +5677,17 @@ worldSelectedHomeSupport = withCapturedWorldContext $ \handles work producer pro
               (result,counts,diagnostics) <- captureDiagnosticsWithCounters
                 [(hits,stageCount),(rows,stageCount),(projected,1),(roster,stageCount),(prior,1),(committed,stageCount)
                 ,(encodings,4*stageCount),(captures,4*stageCount),(preparedHits,stageCount)
-                ,(direct,stageCount),(resolutions,stageCount),(rebindings,2*stageCount)]
-                (issue index label statements stageCount executableOffset)
+                ,(direct,stageCount),(extended,stageCount),(digests,stageCount)
+                ,(resolutions,stageCount),(rebindings,2*stageCount)]
+                (issue False index label statements stageCount executableOffset)
               let stageCounter offset counter = case capturedDiagnosticCounterValues counts counter of
                     Just values | length values == stageCount, value:_ <- drop offset values -> Just value
                     _ -> Nothing
               let sameSupport = index > 0 && extra index == extra (index - 1)
+              when (stageCount == 1 && (not sameSupport || singleBefore)) $
+                unless (capturedDiagnosticCounterValues counts extended == Just (if sameSupport then [1] else [])
+                    && capturedDiagnosticCounterValues counts digests == Just (if sameSupport then [2] else [])) $
+                  fail ("unexpected World driver evidence extension for " ++ label)
               when (stageCount == 1 && sameSupport) $
                 unless (stageCounter 0 direct == Just 2 && stageCounter 0 resolutions == Just 1
                     && capturedDiagnosticCounterValues counts rebindings == Just []) $
@@ -5713,8 +5722,9 @@ worldSelectedHomeSupport = withCapturedWorldContext $ \handles work producer pro
               pure (fst result)
             inspect issue
             pure results
-      checkDiagnostics issue = do
-        let warning = [("let answer = case Selection.supportEntry True of { True -> True }",PlannedBind 41)]
+      checkDiagnostics issueWithPackage = do
+        let issue = issueWithPackage False
+            warning = [("let answer = case Selection.supportEntry True of { True -> True }",PlannedBind 41)]
             bad = [("let answer = Selection.supportEntry (Just True)",PlannedBind 41)]
             forced action = withFixtureEnvironment "TIDEPOOL_DISABLE_SOURCE_REUSE" "1" action
             reject index label expected = do
@@ -5734,6 +5744,18 @@ worldSelectedHomeSupport = withCapturedWorldContext $ \handles work producer pro
         (_,warmWarnings) <- issue 1 "direct-warning" warning 1 0
         unless (any (isJust . dFile) coldWarnings && coldWarnings == warmWarnings) $
           fail ("driver warnings changed " ++ show (coldWarnings,warmWarnings))
+        -- An added package import preserves the HOME closure but changes
+        -- the resolution and package rows. The next identical use can share.
+        let changed label expected = do
+              let extended = "world.cell.extended_driver_sources"
+                  direct = "world.cell.direct_driver_modules"
+              (_,counts,_) <- captureDiagnosticsWithCounters [(extended,1),(direct,1)]
+                (issueWithPackage True 1 label [entry] 1 0)
+              unless (capturedDiagnosticCounterValues counts direct == Just [2]
+                  && capturedDiagnosticCounterValues counts extended == Just expected)
+                (fail ("package change reused a different World dependency layout for " ++ label))
+        changed "new-package" []
+        changed "same-package" [1]
       entry = ("let answer = Selection.supportEntry True",PlannedBind 41)
       repeatEntry = ("let second = Selection.supportEntry False",PlannedBind 42)
       sibling = ("let otherAnswer = Selection.independent False",PlannedBind 42)
@@ -5765,6 +5787,11 @@ worldSelectedHomeSupport = withCapturedWorldContext $ \handles work producer pro
     [("reverse",[sibling],0,[1],0),("reverse-grow",[both],0,[2],0),("reverse-later",[entry],1,[0],0)]
   coldProducts <- readUnofferedWorldProducts (work </> "first" </> "stage-0")
   warmProducts <- readUnofferedWorldProducts (work </> "direct-replay" </> "stage-0")
+  let dependencies label = BS.readFile (work </> label </> "stage-0" </> "dependencies.cbor")
+  coldDependencies <- dependencies "first"
+  warmDependencies <- dependencies "direct-replay"
+  unless (coldDependencies == warmDependencies) $
+    fail "extended World driver changed the dependency base, insertion order or target evidence"
   unless (coldProducts == warmProducts && first == replayed) $
     fail "the direct driver changed a module payload relative to cold Make"
   unless (complete == expanded && first == repeated && first == afterComplete && first == reverseOther
