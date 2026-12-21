@@ -17,7 +17,7 @@ module Tidepool.PreparedStg
   , prepareRecoveredModule
   , prepareRecoveredBodies
   , PreparedBodyCache, newPreparedBodyCache, copyPreparedBodyCache, mergePreparedBodyCaches, selectPreparedBodyCaches, inheritPreparedBodyOwner, preparedBodyHasOriginalVersion, evictPreparedBodyMatching
-  , OriginalReceiver, ReboundOriginal, reboundOriginalBodies, inheritOriginalVersion
+  , OriginalReceiver, ReboundOriginal, reboundOriginalBodies, OriginalInheritance(..), inheritOriginalVersion
   , PreparedBodySnapshot, freezePreparedBodyCache, thawPreparedBodyCache, restrictPreparedBodySnapshot, packagePreparedBodySnapshot
   , PreparedBodyReuse(..), newPreparedOriginalModuleTaskPreparer, newPreparedCanonicalModuleTaskPreparer, newPreparedCanonicalModuleTaskPreparerWithLookup
   , newPreparedBodyPreparer, newPreparedBodyTaskPreparer, PreparedBodyTask, runPreparedBodyTask
@@ -569,15 +569,22 @@ data ReboundOriginal = ReboundOriginal !(StableName PreparedModule) !PreparedMod
 reboundOriginalBodies :: ReboundOriginal -> (StableName PreparedModule,PreparedModule)
 reboundOriginalBodies (ReboundOriginal source current) = (source,current)
 
+-- Only a rejected donor can justify trying another. An already selected
+-- body must keep its own projection identity, even when it has no groups.
+data OriginalInheritance
+  = OriginalUnavailable
+  | OriginalAlreadyPresent
+  | OriginalInherited !ReboundOriginal
+
 inheritOriginalVersion :: OriginalReceiver -> PreparedBodyCache -> PreparedBodySnapshot
-  -> OriginalVersion -> IO (Maybe ReboundOriginal)
+  -> OriginalVersion -> IO OriginalInheritance
 inheritOriginalVersion (OriginalReceiver env sites siblings) target (PreparedBodySnapshot _ originals _) version =
   case lookupOwnerEntry owner version originals of
-    Nothing -> pure Nothing
+    Nothing -> pure OriginalUnavailable
     Just alternatives -> tryBodies (Sites.orderedAlternatives alternatives)
   where
     owner = originalVersionOwner version
-    tryBodies [] = pure Nothing
+    tryBodies [] = pure OriginalUnavailable
     tryBodies (PreparedOriginalAlternative original prepared:rest)
       | not (preparedSiteDependenciesMatch sites siblings prepared) = tryBodies rest
       | otherwise = do
@@ -604,9 +611,9 @@ inheritOriginalVersion (OriginalReceiver env sites siblings) target (PreparedBod
               let available = maybe [] Sites.orderedAlternatives (lookupOwnerEntry owner version known)
                   matches (PreparedOriginalAlternative _ body) =
                     preparedSiteDependenciesMatch sites siblings body
-              in if any matches available then pure (known,Nothing)
+              in if any matches available then pure (known,OriginalAlreadyPresent)
                  else pure (insertOriginalAlternative owner version alternative known,
-                            Just (ReboundOriginal token current))
+                            OriginalInherited (ReboundOriginal token current))
 
 preparedBodyHasOriginalVersion :: PreparedBodyCache -> OriginalVersion -> IO Bool
 preparedBodyHasOriginalVersion cache version =

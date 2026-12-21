@@ -316,7 +316,7 @@ import Tidepool.Timing
 import Tidepool.PreparedJson (JsonSourceOrigins, captureCompletedJsonSourceOrigins)
 import Tidepool.PreparedStg (PackagePreparationContext, newPackagePreparationContext, packagePreparationEnvironment, samePackagePreparationContext,
   PreparedBodySnapshot, freezePreparedBodyCache, thawPreparedBodyCache, restrictPreparedBodySnapshot, packagePreparedBodySnapshot, PreparedModule, PreparedModuleTask, pmModule, preparedUsesSiteAuthority, resolvePreparedSiteEnvironment, preparedSiteDependenciesMatch, preparedSiteDependenciesEquivalent, acquirePreparedModuleWithSiteEnvironment, runPreparedModuleTask
-  , newPreparedCanonicalModuleTaskPreparer, PreparedBodyReuse(..), PreparedBodyCache, newPreparedBodyCache, mergePreparedBodyCaches, inheritPreparedBodyOwner, OriginalReceiver, inheritOriginalVersion, preparedBodyHasOriginalVersion, evictPreparedBodyMatching)
+  , newPreparedCanonicalModuleTaskPreparer, PreparedBodyReuse(..), PreparedBodyCache, newPreparedBodyCache, mergePreparedBodyCaches, inheritPreparedBodyOwner, OriginalReceiver, OriginalInheritance(..), inheritOriginalVersion, preparedBodyHasOriginalVersion, evictPreparedBodyMatching)
 import Tidepool.FatIface
   ( FatIfaceSnapshot, freezeFatIfaceCache, thawFatIfaceCache, selectFatIfaceSnapshot, restrictFatIfaceSnapshot
   , OwnerInterfaceSnapshot, freezeOwnerInterfaceCache, thawOwnerInterfaceCache, selectOwnerInterfaceSnapshot, restrictOwnerInterfaceSnapshot
@@ -389,7 +389,7 @@ import Tidepool.ExactScope
   , worldObservationFragment, worldObservationImports
   , worldBindingSymbol, worldBindingSessionVar, worldBindingScope, worldBindingGeneration, worldBindingRow, worldBindingRowFactCID
   , WorldOriginalReference, worldOriginalReferenceFor
-  , worldBindingInterfaceArtifact, readWorldBindingInputs, worldHasSelectedSource, worldHasSelectedPrimary
+  , worldBindingInterfaceArtifact, readWorldBindingInputs, worldInputsPrimaryIsEmpty, worldHasSelectedSource, worldHasSelectedPrimary
   , WorldCellOperandInputs, readWorldCellOperandWithOwner, worldCellOperandExposure, WorldCellOperandExposure(..)
   , worldCellOperandBinding, worldCellOperandInterface, worldCellOperandBody, worldCellOperandPackages, worldCellOperandTypes, worldCellOperandCapturedInputs
   , WorldTypeClosureEntry, readWorldTypeInputs, mergeWorldTypeInputs, worldTypeEntryArtifact, worldTypeEntryEvidence, worldTypeEntryVerifiedInterface, worldTypeEntryInterface, worldTypeEntryPackages, worldTypeEntryInterfaceBody, worldTypeCanonicalInterfaceAdmission, VerifiedWorldDeclarationSurface, hydrateWorldDeclarationInputs, verifiedWorldDeclarationTypeInputs, verifiedWorldDeclarationInterface, verifiedWorldDeclarationExports
@@ -2403,26 +2403,27 @@ mergeWorldCanonicalRecovery :: WorldCanonicalRecovery -> WorldCanonicalRecovery 
 mergeWorldCanonicalRecovery (WorldCanonicalRecovery additions) (WorldCanonicalRecovery previous) =
   WorldCanonicalRecovery (Map.union additions previous)
 
--- The local selection owns publication. The newest other resident World
--- can offer committed canonical originals without scanning a long history.
--- A miss, incompatible policy or eviction simply leaves the offer empty.
-data WorldCanonicalCandidates = WorldCanonicalCandidates !WorldCanonicalRecovery !WorldCanonicalRecovery
+-- Snapshot only published slices. A later planning request has a ticket
+-- but no completed products. It cannot supersede an older donor. Retain
+-- neither the cache nor the mutable publication cells in a pending attempt.
+data WorldCanonicalCandidates = WorldCanonicalCandidates !WorldCanonicalRecovery ![WorldCanonicalRecovery]
 
 noWorldCanonicalCandidates :: WorldCanonicalCandidates
-noWorldCanonicalCandidates = WorldCanonicalCandidates emptyWorldCanonicalRecovery emptyWorldCanonicalRecovery
+noWorldCanonicalCandidates = WorldCanonicalCandidates emptyWorldCanonicalRecovery []
 
-committedCanonicalSibling :: CompilerWorldCache -> WorldDependencyPolicy -> IssuedWorldRealization
-  -> IO WorldCanonicalRecovery
-committedCanonicalSibling cache policy current = case
-    [prepared | (_,root) <- take 2 (Map.toDescList (cachedCompilerWorldOrder cache))
-    , Just (HeldCompilerWorld _ issued _ prepared) <- [lookupCompilerWorld root cache]
-    , issued /= current] of
-  [] -> pure emptyWorldCanonicalRecovery
-  prepared:_ -> do
-    WorldPreparedModules _ _ completed _ _ <- readIORef prepared
-    case completed of
-      Just (WorldCompletedDependencies donor _ recovery) | donor == policy -> pure recovery
-      _ -> pure emptyWorldCanonicalRecovery
+committedCanonicalSiblings :: CompilerWorldCache -> WorldDependencyPolicy -> IssuedWorldRealization
+  -> IO [WorldCanonicalRecovery]
+committedCanonicalSiblings cache policy current =
+  foldM collect [] (cachedCompilerWorldOrder cache)
+  where
+    collect donors root = case lookupCompilerWorld root cache of
+      Just (HeldCompilerWorld _ issued _ prepared) | issued /= current -> do
+        WorldPreparedModules _ _ completed _ _ <- readIORef prepared
+        case completed of
+          Just (WorldCompletedDependencies donor _ recovery@(WorldCanonicalRecovery versions))
+            | donor == policy, not (Map.null versions) -> pure (recovery:donors)
+          _ -> pure donors
+      _ -> pure donors
 
 data WorldCompletedDependencies = WorldCompletedDependencies WorldDependencyPolicy WorldModuleVersions !WorldCanonicalRecovery
 
@@ -2490,8 +2491,9 @@ beginHeldWorldDependencyAttempt timing universe
   unless (samePackagePreparationContext expectedPackages actualPackages) (throwIO WorldCellCorrupt)
   recovery <- selectCompilerRecoveryFromCheckpoint timing checkpoint []
   recoveryRef <- newIORef recovery
-  sibling <- committedCanonicalSibling (universeWorlds universe) policy reference
-  let candidates = WorldCanonicalCandidates canonicalRecovery sibling
+  siblings <- if worldInputsPrimaryIsEmpty facts then pure []
+    else committedCanonicalSiblings (universeWorlds universe) policy reference
+  let candidates = WorldCanonicalCandidates canonicalRecovery siblings
   pure (WorldDependencyAttempt (worldInputsIdentity facts) reference policy namespace versions candidates cache memo recoveryRef (universeInterpreter universe) (universeRecovery universe) checkpoint)
 
 worldDependencyCycle :: Bool -> WorldDependencyAttempt -> CompilerUniverse -> IORef InterpreterAttemptState -> CycleState
@@ -2639,7 +2641,7 @@ sealWorldCanonicalRecovery (PendingWorldDependencies _ _ _ _ _ recovery _ pendin
   writeIORef pending (Just (WorldDependencyAdditions captured (mergeWorldCanonicalRecovery additions known) Map.empty support))
 
 inheritWorldCanonicalRecovery :: OriginalReceiver -> WorldCanonicalCandidates -> RecoveryWorkspace -> OriginalVersion -> IO ()
-inheritWorldCanonicalRecovery receiver (WorldCanonicalCandidates (WorldCanonicalRecovery roots) (WorldCanonicalRecovery sibling)) current version =
+inheritWorldCanonicalRecovery receiver (WorldCanonicalCandidates (WorldCanonicalRecovery roots) siblings) current version =
   case Map.lookup version roots of
     Just local -> do
       HomeRecoverySlice owner packages snapshot <- validate local
@@ -2649,18 +2651,24 @@ inheritWorldCanonicalRecovery receiver (WorldCanonicalCandidates (WorldCanonical
         (compilerOriginalProjections current) (compilerOriginalProjections inherited) owner
       timing <- readTimingEnabled
       emitCount timing "world.cell.inherited_raw_projection_alternatives" (fromIntegral added)
-    Nothing -> forM_ (Map.lookup version sibling) $ \candidate -> do
+    Nothing -> trySiblings [slice | WorldCanonicalRecovery versions <- siblings
+      , Just slice <- [Map.lookup version versions]]
+  where
+    bodies = compilerPreparedBodies current
+    trySiblings [] = pure ()
+    trySiblings (candidate:rest) = do
       HomeRecoverySlice _ _ (RecoverySnapshot _ _ prepared raw) <- validate candidate
       inherited <- inheritOriginalVersion receiver bodies prepared version
       timing <- readTimingEnabled
       case inherited of
-        Nothing -> emitCount timing "world.cell.sibling_body_skips" 1
-        Just rebound -> do
+        OriginalUnavailable -> do
+          emitCount timing "world.cell.sibling_body_skips" 1
+          trySiblings rest
+        OriginalAlreadyPresent -> pure ()
+        OriginalInherited rebound -> do
           added <- inheritReboundOriginalProjections (compilerOriginalProjections current) raw rebound
           emitCount timing "world.cell.sibling_canonical_bodies" 1
           emitCount timing "world.cell.sibling_projection_offers" (fromIntegral added)
-  where
-    bodies = compilerPreparedBodies current
     validate slice@(HomeRecoverySlice owner packages _) = do
       unless (owner == originalVersionOwner version && samePackagePreparationContext packages (compilerPackagePreparation current))
         (throwIO WorldCellCorrupt)

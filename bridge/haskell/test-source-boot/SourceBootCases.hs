@@ -175,7 +175,7 @@ import Tidepool.PreparedStg
   ( filterPreparedBindings, newPreparedBodyCache, PreparedBodyReuse(..), pmIdentityResolver, pmSitedSiblings, newPreparedOriginalModuleTaskPreparer
   , acquirePreparedModuleWithSiteEnvironment, resolvePreparedSiteEnvironment
   , runPreparedModuleTask, copyPreparedBodyCache, selectPreparedBodyCaches
-  , freezePreparedBodyCache, inheritOriginalVersion, newPreparedCanonicalModuleTaskPreparer
+  , freezePreparedBodyCache, OriginalInheritance(..), inheritOriginalVersion, newPreparedCanonicalModuleTaskPreparer
   , preparedSiteDependenciesEquivalent )
 import Tidepool.GhcPipeline
   ( PreparedModuleObserver(..), PreparedModuleCompletionInputs(..) )
@@ -4854,10 +4854,11 @@ candidateRequestSitedSiblingsAt work = do
     targetBodies <- newPreparedBodyCache
     transfer <- newPreparedCanonicalModuleTaskPreparer (hydratedExactEnvironment installed) targetBodies canonical $ \receiver version -> do
       inherited <- inheritOriginalVersion receiver targetBodies donor version
-      unless (isJust inherited == expectedReuse)
-        (fail "canonical sibling selection ignored the current typed helper")
       repeated <- inheritOriginalVersion receiver targetBodies donor version
-      when (isJust repeated) (fail "duplicate transfer issued a second projection key")
+      case (expectedReuse,inherited,repeated) of
+        (True,OriginalInherited _,OriginalAlreadyPresent) -> pure ()
+        (False,OriginalUnavailable,OriginalUnavailable) -> pure ()
+        _ -> fail "canonical sibling ignored the typed helper or replaced an admitted projection key"
     transfer supplied fullOwner >>= \case
       Just (_,observation,task) -> do
         output <- runPreparedModuleTask task

@@ -4402,24 +4402,28 @@ worldCanonicalOriginalReuse = withTiming $ withScratch $ \work ->
     -- A second binding scope has independent World identity and no successor
     -- link. Its captured sources and issued canonical versions are identical.
     siblingPacket <- decode =<< BS.readFile packetPath
-    let siblingPath = rootB </> "sibling.cbor"
-    case siblingPacket of
-      TList [tag,version,TBytes receipt,source,toolchain,packages,rows,acquisition,TBytes visibility,primary,blocks] -> do
-        restoration <- decode receipt
-        bindings <- decode visibility
-        case (restoration,bindings) of
-          (TList fields,TList [TString "TPCWBIND4",TInt 0,bindingRoot]) | length fields == 10 -> do
-            let scoped = TList (take 6 fields ++ [TInt 1] ++ drop 7 fields)
-                visible = TList [TString "TPCWBIND4",TInt 1,bindingRoot]
-            BS.writeFile siblingPath $ encode $ TList
-              [tag,version,TBytes (encode scoped),source,toolchain,packages,rows,acquisition
-              ,TBytes (encode visible),primary,blocks]
-          _ -> fail "canonical sibling needs an empty initial binding scope"
-      _ -> fail "canonical sibling needs its complete World packet"
-    siblingFacts <- readWorldInputsWithOwner owner siblingPath
-    let siblingIdentity = worldInputsIdentity siblingFacts
-    unless (siblingIdentity /= identity && worldInputsBindingScope siblingFacts == 1)
-      (fail "canonical sibling did not select a distinct binding scope")
+    let siblingWorld scope = do
+          let siblingPath = rootB </> ("sibling-" ++ show scope ++ ".cbor")
+          case siblingPacket of
+            TList [tag,version,TBytes receipt,source,toolchain,packages,rows,acquisition,TBytes visibility,primary,blocks] -> do
+              restoration <- decode receipt
+              bindings <- decode visibility
+              case (restoration,bindings) of
+                (TList fields,TList [TString "TPCWBIND4",TInt 0,bindingRoot]) | length fields == 10 -> do
+                  let scoped = TList (take 6 fields ++ [TInt scope] ++ drop 7 fields)
+                      visible = TList [TString "TPCWBIND4",TInt scope,bindingRoot]
+                  BS.writeFile siblingPath $ encode $ TList
+                    [tag,version,TBytes (encode scoped),source,toolchain,packages,rows,acquisition
+                    ,TBytes (encode visible),primary,blocks]
+                _ -> fail "canonical sibling needs an empty initial binding scope"
+            _ -> fail "canonical sibling needs its complete World packet"
+          siblingFacts <- readWorldInputsWithOwner owner siblingPath
+          let siblingIdentity = worldInputsIdentity siblingFacts
+          unless (siblingIdentity /= identity && worldInputsBindingScope siblingFacts == fromIntegral scope)
+            (fail "canonical sibling did not select a distinct binding scope")
+          pure (siblingIdentity,siblingPath)
+    (siblingIdentity,siblingPath) <- siblingWorld 1
+    pending <- mapM siblingWorld [2,3,4]
     rooted <- canonicalizePath rootB
     withRootedCompilerEnvironment rooted $ do
       -- The packet keeps the same genuine A proof while changing only source
@@ -4524,6 +4528,16 @@ worldCanonicalOriginalReuse = withTiming $ withScratch $ \work ->
             (prepareWith True compiler identity reference rootB "native-sequential" 121)
           requireProducts expected sequential `onException` hPutStrLn stderr sequentialDiagnostics
           pure firstIdentity
+        -- Other agents can finish planning before this sibling prepares.
+        -- These newer realizations own no committed canonical products.
+        forM_ pending $ \(waiting,path) -> runScope (pure ()) $ \compiler -> do
+          reference <- scopedEnsureWorld compiler (ExactInputsRequest waiting (CompleteExactInputs path))
+            >>= requireReady
+          let recipe = WorldCellRecipe "let pending = True" "" []
+              planRequest = WorldCellPlanRequest waiting reference recipe Nothing (path ++ ".plan")
+          args <- decodeWorldArgs [WorldCellPlan planRequest]
+          _ <- (withBoundCompilerRequest (const (pure ())) compiler (admitFixtureRequest args) >=> finishCompletion) runBoundWorldCellPlan
+          pure ()
         runScope (pure ()) $ \compiler -> do
           siblingRef <- scopedEnsureWorld compiler (ExactInputsRequest siblingIdentity (CompleteExactInputs siblingPath))
             >>= requireReady
