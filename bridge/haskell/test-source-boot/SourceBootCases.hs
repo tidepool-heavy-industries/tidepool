@@ -1224,7 +1224,11 @@ canonicalCurrentSource = withTiming $ withScratch $ \work -> do
         [summary | ModuleNode _ summary <- mgModSummaries'
           (hsc_mod_graph (crHscEnv warm))]) $
       fail "ordinary-to-exact control lacks historical broader summary roots"
-    _ <- check compile purpose
+    (_,sourceDiagnostics) <- captureDiagnostics (check compile purpose)
+    -- Both canonical dependencies implicitly import the same Prelude.
+    unless (counterTotal "package_preflight.root_requests" sourceDiagnostics == 2
+        && counterTotal "package_preflight.physical_reads" sourceDiagnostics == 1)
+      (fail "canonical package admission must resolve both imports and read Prelude once")
     receipts <- listDirectory (work </> ".exact-compilations")
     let receiptPath = work </> ".exact-compilations" </> head receipts </> "receipt.cbor"
     receiptFacts <- readReceiptCodecFacts work receiptPath

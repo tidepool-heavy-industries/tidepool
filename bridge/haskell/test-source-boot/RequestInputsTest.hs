@@ -3751,6 +3751,14 @@ worldCarriedImportFixture fixtureCase = withTiming $ withScratch $ \work ->
                   let (artifact,_,_) = canonicalInterfaceInput proof
                   unless (row == (key,canonicalCertificateSha256 proof,exactSha256 artifact,canonicalSourceSha256 proof))
                     (fail "Bash source receipt changed its exact Original association")
+                let expectedSources = sort [(dependencyModuleSource node,sha)
+                      | ((unit,name),_,_,sha) <- sourceRows
+                      , node <- selectedEvidence,ownerKey node == (unit,name,False)]
+                    actualSources = [(dependencySourcePath row,dependencySourceSha256 row)
+                      | sourceSelection <- maybe [] pure (worldCellSourceSelection inputs)
+                      , row <- dependencySources (selectedOriginalEvidence sourceSelection)]
+                unless (length expectedSources == length sourceRows && actualSources == expectedSources)
+                  (fail "Bash selected receipt changed its ordered logical source paths or authenticated bytes")
                 commandQualifier <- recipeQualifier "Tidepool.Command.Types"
                 textQualifier <- recipeQualifier "Tidepool.Data.Text"
                 case expectation of
@@ -3774,6 +3782,18 @@ worldCarriedImportFixture fixtureCase = withTiming $ withScratch $ \work ->
                           [edge | node <- freshModules,ownerKey node == ("main","Tidepool.QQ.Bash",False)
                             ,edge <- dependencyModuleImports node])
                       (fail "Bash fresh/selected recipe edge leaked into the wrong receipt domain")
+                case expectation of
+                  FreshRecipePhysicalTextReceipt -> do
+                    text <- requireModule "selected-physical" selectedEvidence "Tidepool.Data.Text"
+                    let incoming = [dependencyResolutionSelected row
+                          | selectedSource <- maybe [] pure (worldCellSourceSelection inputs)
+                          , row <- dependencyResolutions (selectedOriginalEvidence selectedSource)
+                          , dependencyResolutionQualifier row == textQualifier
+                          , dependencyResolutionModule row == "Tidepool.Data.Text"
+                          , not (dependencyResolutionBoot row)]
+                    unless (incoming == [Just (dependencyModuleSource text)])
+                      (fail "the fresh Bash importer lost its incoming resolution for the selected Text root")
+                  _ -> pure ()
                 forM_ physical $ \name -> void (requireModule "selected-physical" selectedEvidence name)
                 forM_ sourceless $ \name -> unless
                   (all ((/= ("main",name,False)) . ownerKey) selectedEvidence
@@ -3804,7 +3824,7 @@ worldCarriedImportFixture fixtureCase = withTiming $ withScratch $ \work ->
                     moduleReceipts = (moduleFacts selectedEvidence,moduleFacts freshModules)
                     typeReceipt = sort [(exactUnit artifact,exactModule artifact,exactSha256 artifact,artifactSha256 body)
                       | (artifact,body) <- types]
-                    receipt = (sort sourceRows,exactImportReceipt,moduleReceipts,typeReceipt,Map.toAscList references)
+                    receipt = (worldCellSourceSelection inputs,exactImportReceipt,moduleReceipts,typeReceipt,Map.toAscList references)
                 previous <- readIORef first
                 case previous of
                   Nothing -> writeIORef first (Just receipt)
@@ -3823,7 +3843,8 @@ worldCarriedImportFixture fixtureCase = withTiming $ withScratch $ \work ->
                   (fail ("Bash control lost its selected Original premise: " ++ name))
               check label context omitted replacements extra expression expected inspect =
                 checkWithReceipt label context omitted replacements extra expression expected inspect (\_ _ -> pure ())
-              checkWithReceipt label context omitted replacements extra expression expected inspect inspectReceipt = do
+              checkWithReceipt = checkWithQualification Nothing
+              checkWithQualification reused label context omitted replacements extra expression expected inspect inspectReceipt = do
                 hPutStrLn stderr ("Bash input control starting: " ++ label)
                 let directory = rootB </> label
                 createDirectory directory
@@ -3839,10 +3860,14 @@ worldCarriedImportFixture fixtureCase = withTiming $ withScratch $ \work ->
                   -- These compiler-only invocations do not commit pending source
                   -- completions. Committed source reuse has its separate counted
                   -- CarriedType history; this pair checks repeated receipt identity.
-                  (outcome,diagnostics) <- captureDiagnostics $ try $
+                  let reusedCounter = "world.cell.reused_source_qualifications"
+                  (outcome,counters,diagnostics) <- captureDiagnosticsWithCounters [(reusedCounter,2)] $ try $
                     forM_ (if expected == BashInputAccepted then [0,1 :: Int] else [0]) $ \iteration -> do
                       let caseLabel = "attempt-" ++ show iteration
-                      void $ compileDeclarationWith (\completed -> do
+                          qualify = case reused of
+                            Nothing -> id
+                            Just _ -> withFixtureEnvironment "TIDEPOOL_DISABLE_SOURCE_REUSE" (if iteration == 0 then "1" else "0")
+                      qualify $ void $ compileDeclarationWith (\completed -> do
                         inspectReceipt selected completed
                         unless (all (`elem` omitted) ["Tidepool/Command/Types.hs","Tidepool/Data/Text.hs"]) $ do
                           finder <- initFinderCache
@@ -3861,7 +3886,10 @@ worldCarriedImportFixture fixtureCase = withTiming $ withScratch $ \work ->
                       missingOriginal name = not (null (rejection
                         ["literal Bash expansion input","literal Bash expansion lacks its selected Original; owner=main:" ++ name]))
                   case (expected,outcome) of
-                    (BashInputAccepted,Right ()) -> pure ()
+                    (BashInputAccepted,Right ()) -> forM_ reused $ \count ->
+                      unless (capturedDiagnosticCounterValues counters reusedCounter == Just [count])
+                        (fail ("canonical selection did not reuse the expected qualification: "
+                          ++ show (capturedDiagnosticCounterValues counters reusedCounter)))
                     (BashInputUnsupported,Left failure)
                       | (case fromException failure of
                           Just WorldCellUnsupported -> True
@@ -3923,7 +3951,7 @@ worldCarriedImportFixture fixtureCase = withTiming $ withScratch $ \work ->
           textScope <- readExactScope textScopePath >>= either fail pure
           mixedText <- lexical [directImport] textParcel
           physicalTextReceipts <- newIORef Nothing
-          checkWithReceipt "fresh-quoter-command-selected-text" mixedText [] [] [] direct BashInputAccepted (\selected ->
+          checkWithQualification (Just 1) "fresh-quoter-command-selected-text" mixedText [] [] [] direct BashInputAccepted (\selected ->
             unless (isJust (worldOriginalReferenceFor selected (actualOwner "Tidepool.Data.Text"))
                 && not (worldHasSelectedPrimary selected ("main","Tidepool.QQ.Bash"))
                 && not (worldHasSelectedPrimary selected ("main","Tidepool.Command.Types")))
@@ -4331,7 +4359,8 @@ worldCanonicalOriginalReuse = withTiming $ withScratch $ \work ->
               let projected = "original_support_new_groups"
                   offered = "original_rebound_group_offers"
                   rebound = "original_rebound_group_hits"
-                  counters = [(projected,64),(offered,64),(rebound,64)]
+                  headerHits = ["world.cell.canonical_headers_physical_reused.main:" ++ name | name <- names]
+                  counters = [(projected,64),(offered,64),(rebound,64)] ++ [(key,8) | key <- headerHits]
                     ++ [("world.cell.source_frontends.main:" ++ name,1) | name <- names]
               (result,evidence,diagnostics) <- captureDiagnosticsWithCounters counters $
                 prepareSlice compiler world reference rootB label generation expression
@@ -4347,27 +4376,32 @@ worldCanonicalOriginalReuse = withTiming $ withScratch $ \work ->
                     , group <- groups]
               unless (independent expected && not (independent rows))
                 (fail "canonical selection did not omit its unrelated exported group")
-              pure (rows,sum fresh,sum offers,sum reused)
+              replayed <- mapM (fmap sum . observed evidence) headerHits
+              pure (rows,sum fresh,sum offers,sum reused,replayed)
         (first,expanded) <- runScope (pure ()) $ \compiler -> do
           reference <- scopedEnsureWorld compiler (ExactInputsRequest identity (CompleteExactInputs packetPath))
             >>= requireReady
-          (cold,new,_,_) <- issue compiler identity reference "slice-cold" 141 narrow
-          (warm,additional,_,_) <- issue compiler identity reference "slice-warm" 151 narrow
+          (cold,new,_,_,coldHeaders) <- issue compiler identity reference "slice-cold" 141 narrow
+          (warm,additional,_,_,warmHeaders) <- issue compiler identity reference "slice-warm" 151 narrow
+          unless (all (== 0) coldHeaders && all (> 0) warmHeaders)
+            (fail ("canonical headers did not follow the held backing: " ++ show (coldHeaders,warmHeaders)))
           unless (new == 3 && additional == 0 && cold == warm)
             (fail ("canonical warm selection changed or reprojected groups: " ++ show (new,additional)))
-          (grown,added,_,_) <- issue compiler identity reference "slice-grown" 156 wide
+          (grown,added,_,_,_) <- issue compiler identity reference "slice-grown" 156 wide
           unless (added == 1 && grown /= cold)
             (fail ("canonical donor did not acquire one independent group: " ++ show added))
           pure (cold,grown)
         runScope (pure ()) $ \compiler -> do
           reference <- scopedEnsureWorld compiler (ExactInputsRequest siblingIdentity (CompleteExactInputs siblingPath))
             >>= requireReady
-          (sibling,fresh,offers,reused) <- issue compiler siblingIdentity reference "slice-sibling" 161 narrow
+          (sibling,fresh,offers,reused,siblingHeaders) <- issue compiler siblingIdentity reference "slice-sibling" 161 narrow
+          unless (all (== 0) siblingHeaders)
+            (fail "a separate materialization borrowed another World's canonical headers")
           unless (fresh == 2 && offers == 2 && reused == 1 && sibling == first)
             (fail ("canonical sibling lost selected group evidence: " ++ show (fresh,offers,reused,sibling == first)))
           -- Both relay and independent transferred, but only relay was reached.
           -- Growing the receiver must prepare independent once under its own resolver.
-          (grown,added,_,_) <- issue compiler siblingIdentity reference "slice-sibling-grown" 166 wide
+          (grown,added,_,_,_) <- issue compiler siblingIdentity reference "slice-sibling-grown" 166 wide
           unless (added == 1 && grown == expanded)
             (fail ("canonical sibling retained unconsumed offers: " ++ show (added,grown == expanded)))
       -- Ordinary startup completion and the World have independent source
