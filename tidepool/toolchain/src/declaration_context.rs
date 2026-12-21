@@ -28407,7 +28407,6 @@ mod tests {
             // This is untrusted group-demand DATA, not a source/product receipt
             // admission. The actual existing group issuer supplies the proof.
             let mut receipt = CertifiedReceipt {
-                package_products: Vec::new(),
                 package_links: crate::certified_products::PackageLinks::empty(),
                 modules: Vec::new(),
                 targets: BTreeMap::from([(
@@ -28578,7 +28577,6 @@ mod tests {
             .unwrap();
         let binder = group.binders().iter().next().unwrap().clone();
         CertifiedReceipt {
-            package_products: Vec::new(),
             package_links: crate::certified_products::PackageLinks::empty(),
             modules: Vec::new(),
             targets: BTreeMap::from([(
@@ -28633,7 +28631,6 @@ mod tests {
             ProductOrigin::Cached,
         ] {
             let mut receipt = CertifiedReceipt {
-                package_products: Vec::new(),
                 package_links: crate::certified_products::PackageLinks::empty(),
                 modules: vec![CertifiedModuleReceipt {
                     origin,

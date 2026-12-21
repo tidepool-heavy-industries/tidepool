@@ -798,9 +798,10 @@ impl CertifiedPackageCodeProduct {
         }
         validation
             .inventory
-            .reserve::<Arc<Self>>(receipt.package_products.len())?;
+            .reserve::<Arc<Self>>(receipt.package_links.products().len())?;
         receipt
-            .package_products
+            .package_links
+            .products()
             .iter()
             .map(|output| {
                 crate::host_work::checkpoint().map_err(CertificationError::Interrupted)?;

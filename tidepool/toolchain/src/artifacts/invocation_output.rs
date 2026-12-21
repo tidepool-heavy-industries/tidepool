@@ -706,7 +706,8 @@ fn capture_native_bundle<P: NativeOutputPurpose>(
         .map_err(|error| compiler_evidence_failure(error.into()))?;
     let mut files = BTreeMap::new();
     for path in receipt
-        .package_products
+        .package_links
+        .products()
         .iter()
         .map(|product| issuing_root.join(&product.relative_path))
         .chain(

@@ -388,7 +388,7 @@ impl PackageLinks {
         &self.home_roots
     }
 
-    fn products(&self) -> &[PackageProductOutput] {
+    pub(crate) fn products(&self) -> &[PackageProductOutput] {
         &self.products
     }
 }
@@ -1065,7 +1065,6 @@ pub(crate) struct SegmentItemReceipt {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CertifiedReceipt {
-    pub package_products: Vec<PackageProductOutput>,
     pub package_links: PackageLinks,
     pub modules: Vec<CertifiedModuleReceipt>,
     pub targets: BTreeMap<String, Vec<AcceptedGlobal>>,
@@ -3798,63 +3797,41 @@ fn decode_receipt_value_in(
     prior: Option<&crate::declaration_context::PriorProgramSourceWitness<'_>>,
     support: Option<Vec<CertifiedModuleReceipt>>,
 ) -> CertResult<DecodedReceiptPacket> {
-    // Version 15 is admitted only through the checked World stage below.
+    // Only the World stage reader can supply authenticated support.
     let payload = match &support {
-        Some(_) => &sized(&sized(value, 3)?[2], 11)?[..10],
+        Some(_) => sized(&sized(value, 3)?[2], 10)?,
         None => product_receipt_payload(value)?,
     };
     let version = number(&array(value)?[1])?;
-    let (
-        kind,
-        modules_value,
-        targets_value,
-        packages_value,
-        globals_value,
-        finalization_value,
-        recipe_value,
-        coordinates_value,
-        package_products_value,
-        package_links_value,
-    ) = match payload {
-        [tag, modules, targets, packages, globals, finalization, recipe, coordinates, package_products, package_links]
-            if string(tag)? == "ordinary" && support.is_none() =>
-        {
-            (
-                CompleteProductKind::Ordinary,
-                modules,
-                Some(targets),
-                packages,
-                globals,
-                finalization,
-                recipe,
-                coordinates,
-                package_products,
-                package_links,
-            )
-        }
-        [tag, root, modules, packages, globals, finalization, recipe, coordinates, package_products, package_links]
-            if string(tag)? == "segment-originals-manifest" && matches!(version, 14 | 15) =>
-        {
-            (
-                CompleteProductKind::WorldSegmentManifest(bytes32(root)?),
-                modules,
-                None,
-                packages,
-                globals,
-                finalization,
-                recipe,
-                coordinates,
-                package_products,
-                package_links,
-            )
-        }
+    let [tag, second, third, packages_value, globals_value, finalization_value, recipe_value, coordinates_value, penultimate, last] =
+        payload
+    else {
+        return Err(CertificationError::Receipt(
+            "complete product output variant",
+        ));
+    };
+    let (kind, modules_value, targets_value) = match (string(tag)?, version, support.is_some()) {
+        ("ordinary", 13 | 14, false) => (CompleteProductKind::Ordinary, second, Some(third)),
+        ("segment-originals-manifest", 14, false) | ("segment-originals-manifest", 16, true) => (
+            CompleteProductKind::WorldSegmentManifest(bytes32(second)?),
+            third,
+            None,
+        ),
         _ => {
             return Err(CertificationError::Receipt(
                 "complete product output variant",
             ))
         }
     };
-    let package_products = decode_package_product_outputs(package_products_value, operation)?;
+    // Finite v13/v14 receipts carry products twice. Continue checking both
+    // copies before accepting the stage. Live v16 ends in links + support.
+    let (legacy_products, package_links_value) = match &support {
+        Some(_) => (None, penultimate),
+        None => (
+            Some(decode_package_product_outputs(penultimate, operation)?),
+            last,
+        ),
+    };
     let mut coordinates = OwnerCoordinates::decode(coordinates_value)?;
     let mut dictionary =
         GlobalDictionary::decode_with_operation(globals_value, &mut coordinates, operation)?;
@@ -3925,7 +3902,7 @@ fn decode_receipt_value_in(
     let home_package_groups = index_home_package_groups(&modules)?;
     let package_links = decode_package_links(
         package_links_value,
-        &package_products,
+        legacy_products.as_deref(),
         match kind {
             CompleteProductKind::Ordinary => PackageLinkTargets::Exact(&targets),
             CompleteProductKind::WorldSegmentManifest(_) => match prior {
@@ -4026,7 +4003,6 @@ fn decode_receipt_value_in(
     Ok(DecodedReceiptPacket {
         kind,
         receipt: CertifiedReceipt {
-            package_products,
             package_links,
             modules,
             targets,
@@ -4353,13 +4329,13 @@ pub(crate) fn decode_world_segment_originals_with_operation(
     let value = operation.decode_value(bytes, limit)?;
     operation.charge_value_copies(&value, 3)?;
     let header = sized(&value, 3)?;
-    let support = if string(&header[0])? == "TPCERT" && number(&header[1])? == 15 {
-        let payload = sized(&header[2], 11)?;
+    let support = if string(&header[0])? == "TPCERT" && number(&header[1])? == 16 {
+        let payload = sized(&header[2], 10)?;
         if string(&payload[0])? != "segment-originals-manifest" {
             return Err(CertificationError::Receipt("World support receipt kind"));
         }
         let manifest = bytes32(&payload[1])?;
-        let reference = sized(&payload[10], 2)?;
+        let reference = sized(&payload[9], 2)?;
         let seal = bytes32(&reference[0])?;
         let path = namespace.join(format!("{}.support.cbor", hex(&seal)));
         let file = program
@@ -4600,14 +4576,14 @@ fn index_home_package_groups(
 /// authenticated against the exact receipt consumer.
 fn decode_package_links(
     value: &Value,
-    package_products: &[PackageProductOutput],
+    legacy_products: Option<&[PackageProductOutput]>,
     targets: PackageLinkTargets<'_>,
     home_package_groups: &BTreeMap<(String, String, u32), usize>,
     operation: &InventoryOperation,
 ) -> CertResult<PackageLinks> {
     let row = sized(value, 7)?;
     let version = number(&row[0])?;
-    if !matches!(version, 4 | 5) {
+    if version != 5 && !(version == 4 && legacy_products.is_some()) {
         return Err(CertificationError::Receipt("package links version"));
     }
     let stage_id = bytes32(&row[1])?;
@@ -4648,7 +4624,13 @@ fn decode_package_links(
         check_package_link_range(&occurrence.imports, occurrences.len())?;
     }
     // Every occurrence must be an authenticated package product envelope.
-    let product_envelopes = package_products
+    let products = decode_package_product_outputs(&row[6], operation)?;
+    if legacy_products.is_some_and(|outer| outer != products.as_slice()) {
+        return Err(CertificationError::Receipt(
+            "package links carry another stage product set",
+        ));
+    }
+    let product_envelopes = products
         .iter()
         .map(|output| output.sha256)
         .collect::<BTreeSet<_>>();
@@ -4756,12 +4738,6 @@ fn decode_package_links(
         for (_, link) in roots {
             check_package_link_range(std::slice::from_ref(link), occurrences.len())?;
         }
-    }
-    let products = decode_package_product_outputs(&row[6], operation)?;
-    if products != package_products {
-        return Err(CertificationError::Receipt(
-            "package links carry another stage product set",
-        ));
     }
     let links = PackageLinks {
         version: version as u8,
@@ -19506,7 +19482,6 @@ pub(crate) mod tests {
                 let mut manifest = manifest.clone();
                 Arc::make_mut(&mut manifest.home_roots).insert(key, links);
                 let receipt = CertifiedReceipt {
-                    package_products: Vec::new(),
                     package_links: manifest,
                     modules: Vec::new(),
                     targets: BTreeMap::new(),
@@ -19648,7 +19623,6 @@ pub(crate) mod tests {
             ],
         );
         let receipt = CertifiedReceipt {
-            package_products: Vec::new(),
             package_links: manifest,
             modules: Vec::new(),
             targets: BTreeMap::new(),
@@ -21685,7 +21659,6 @@ pub(crate) mod tests {
         selection.prior_program_products =
             vec![Arc::clone(&first), Arc::clone(&second), Arc::clone(&first)].into();
         let mut home_receipt = CertifiedReceipt {
-            package_products: Vec::new(),
             package_links: PackageLinks::empty_for_target("target"),
             source_recipe: WorkerExecutionSource::Ordinary,
             finalization: fixture_finalization(None, &[]),
@@ -35470,7 +35443,6 @@ pub(crate) mod tests {
                 contextual_native_availability: Vec::new(),
             },
             CertifiedReceipt {
-                package_products: Vec::new(),
                 package_links: PackageLinks::empty(),
                 source_recipe: WorkerExecutionSource::Ordinary,
                 finalization: fixture_finalization(
@@ -36078,7 +36050,6 @@ pub(crate) mod tests {
         let mut accepted = receipt(&bytes, &admitted, support_source);
         accepted.dependency_witness_sha256 = sha(&evidence_bytes);
         let mut fresh_receipt = CertifiedReceipt {
-            package_products: Vec::new(),
             package_links: PackageLinks::empty(),
             source_recipe: WorkerExecutionSource::Ordinary,
             finalization: fixture_finalization(Some(root.path()), &vec![accepted.clone()]),
@@ -36397,7 +36368,6 @@ pub(crate) mod tests {
         accepted.product_sha256 = bundle.owner.product_sha256;
         accepted.dependency_witness_sha256 = sha(&serde_json::to_vec(&bundle.evidence).unwrap());
         let cached_receipt = CertifiedReceipt {
-            package_products: Vec::new(),
             package_links: PackageLinks::empty(),
             source_recipe: if exact_mode {
                 WorkerExecutionSource::ExactUnavailable(SourceRecipeUnavailable::NoFreshOriginals)
@@ -36578,7 +36548,6 @@ pub(crate) mod tests {
                 bundle.original_module_interface.interface_sha256(),
             );
             let mixed = CertifiedReceipt {
-                package_products: Vec::new(),
                 package_links: PackageLinks::empty(),
                 source_recipe: WorkerExecutionSource::Ordinary,
                 finalization: fixture_finalization(
@@ -36839,7 +36808,6 @@ pub(crate) mod tests {
         }
         accepted.dependency_witness_sha256 = sha(&initial_evidence);
         let mut packet = CertifiedReceipt {
-            package_products: Vec::new(),
             package_links: PackageLinks::empty(),
             source_recipe: WorkerExecutionSource::Ordinary,
             finalization: fixture_finalization(Some(root.path()), &vec![accepted.clone()]),
@@ -38157,7 +38125,6 @@ pub(crate) mod tests {
         }
         accepted.dependency_witness_sha256 = sha(&initial_evidence);
         let mut packet = CertifiedReceipt {
-            package_products: Vec::new(),
             package_links: PackageLinks::empty(),
             source_recipe: WorkerExecutionSource::Ordinary,
             finalization: fixture_finalization(Some(root.path()), &vec![accepted.clone()]),
@@ -38254,7 +38221,6 @@ pub(crate) mod tests {
             marker_receipt.skinny_iface_sha256 = sha(&marker_interface);
             marker_receipt.dependency_witness_sha256 = sha(&marker_worker);
             let marker_packet = CertifiedReceipt {
-                package_products: Vec::new(),
                 package_links: PackageLinks::empty(),
                 source_recipe: WorkerExecutionSource::Ordinary,
                 finalization: fixture_finalization_from_products(
@@ -39010,7 +38976,6 @@ pub(crate) mod tests {
         let certified = certify_products(
             None,
             &CertifiedReceipt {
-                package_products: Vec::new(),
                 package_links: PackageLinks::empty(),
                 source_recipe: WorkerExecutionSource::Ordinary,
                 finalization: fixture_finalization(Some(directory.path()), &vec![accepted.clone()]),
@@ -39213,7 +39178,6 @@ pub(crate) mod tests {
         let mut types = receipt(&bytes, &evidence, types_source);
         types.module = "Types".into();
         let mut receipt = CertifiedReceipt {
-            package_products: Vec::new(),
             package_links: PackageLinks::empty(),
             source_recipe: WorkerExecutionSource::Ordinary,
             finalization: fixture_finalization(Some(directory.path()), &[accepted.clone(), types]),
@@ -39388,7 +39352,6 @@ pub(crate) mod tests {
         let mut accepted = receipt(&body, &worker, source);
         accepted.dependency_witness_sha256 = sha(&raw_evidence);
         let receipt = CertifiedReceipt {
-            package_products: Vec::new(),
             package_links: PackageLinks::empty(),
             source_recipe: WorkerExecutionSource::Ordinary,
             finalization: fixture_finalization(
@@ -39473,7 +39436,6 @@ pub(crate) mod tests {
             certify_products(
                 None,
                 &CertifiedReceipt {
-                    package_products: Vec::new(),
                     package_links: PackageLinks::empty(),
                     source_recipe: WorkerExecutionSource::Ordinary,
                     finalization: fixture_finalization(
@@ -39496,7 +39458,6 @@ pub(crate) mod tests {
         let certified = certify_products(
             None,
             &CertifiedReceipt {
-                package_products: Vec::new(),
                 package_links: PackageLinks::empty(),
                 source_recipe: WorkerExecutionSource::Ordinary,
                 finalization: fixture_finalization(Some(directory.path()), &vec![accepted.clone()]),
@@ -39546,7 +39507,6 @@ pub(crate) mod tests {
             certify_products(
                 None,
                 &CertifiedReceipt {
-                    package_products: Vec::new(),
                     package_links: PackageLinks::empty(),
                     source_recipe: WorkerExecutionSource::Ordinary,
                     finalization: fixture_finalization(
@@ -39580,7 +39540,6 @@ pub(crate) mod tests {
             certify_products(
                 None,
                 &CertifiedReceipt {
-                    package_products: Vec::new(),
                     package_links: PackageLinks::empty(),
                     source_recipe: WorkerExecutionSource::Ordinary,
                     finalization: fixture_finalization(
@@ -39613,7 +39572,6 @@ pub(crate) mod tests {
         assert!(certify_products(
             None,
             &CertifiedReceipt {
-                package_products: Vec::new(),
                 package_links: PackageLinks::empty(),
                 source_recipe: WorkerExecutionSource::Ordinary,
                 finalization: fixture_finalization(Some(directory.path()), &vec![changed.clone()]),
@@ -39684,6 +39642,79 @@ pub(crate) mod tests {
             &operation
         )
         .is_err());
+    }
+
+    #[test]
+    fn world_support_uses_one_stage_bound_package_product_table() {
+        let mut facts = empty_product_facts();
+        facts.as_array_mut().unwrap()[2] = value_array([value_array([
+            value_text("fresh"),
+            value_text("main"),
+            value_text("Fresh"),
+            Value::Null,
+            value_text(hex(&[1; 32])),
+            value_text(hex(&[2; 32])),
+            value_text(hex(&[3; 32])),
+            value_text(hex(&[4; 32])),
+            value_array([]),
+        ])]);
+        let products = [PackageProductOutput {
+            relative_path: PathBuf::from("pkg/envelope"),
+            sha256: [7; 32],
+        }];
+        let mut links = package_links_manifest(
+            &products,
+            vec![package_links_occurrence(0, [7; 32], value_array([]))],
+            vec![],
+            vec![],
+        );
+        links.as_array_mut().unwrap()[0] = Value::Integer(5.into());
+        let mut value = dictionary_receipt(&facts);
+        let payload = receipt_payload_mut(&mut value);
+        payload[0] = value_text("segment-originals-manifest");
+        payload.remove(2);
+        payload.insert(1, Value::Bytes(vec![3; 32]));
+        payload[8] = array(&links).unwrap()[6].clone();
+        payload[9] = links;
+        let header = value.as_array_mut().unwrap();
+        header[1] = Value::Integer(14.into());
+        let decode = |receipt: &Value, support| {
+            let operation = InventoryOperation::new(Default::default());
+            decode_receipt_value_in(receipt, None, &operation, None, support)
+                .map(|packet| packet.receipt)
+        };
+        let finite = decode(&value, None).unwrap();
+        assert_eq!(finite.package_links.products(), &products);
+        let header = value.as_array_mut().unwrap();
+        header[2].as_array_mut().unwrap()[8] = value_array([]);
+        assert!(matches!(
+            decode(&value, None),
+            Err(CertificationError::Receipt(
+                "package links carry another stage product set"
+            ))
+        ));
+        // The live reader supplies the resolved support rows separately.
+        let header = value.as_array_mut().unwrap();
+        header[1] = Value::Integer(16.into());
+        let payload = header[2].as_array_mut().unwrap();
+        payload.remove(8);
+        payload.push(value_array([
+            Value::Bytes(vec![9; 32]),
+            Value::Integer(1.into()),
+        ]));
+        assert!(decode(&value, None).is_err());
+        assert_eq!(decode(&value, Some(Vec::new())).unwrap(), finite);
+        let payload = value.as_array_mut().unwrap()[2].as_array_mut().unwrap();
+        let table = payload[8].as_array_mut().unwrap()[6]
+            .as_array_mut()
+            .unwrap();
+        table[0].as_array_mut().unwrap()[0] = value_text("pkg/changed");
+        assert!(matches!(
+            decode(&value, Some(Vec::new())),
+            Err(CertificationError::Receipt(
+                "package stage identity differs from its manifest"
+            ))
+        ));
     }
 
     #[test]
@@ -41010,7 +41041,6 @@ pub(crate) mod tests {
         assert_eq!(
             decode_receipt(&encoded).unwrap(),
             CertifiedReceipt {
-                package_products: Vec::new(),
                 package_links: PackageLinks {
                     stage_id: sha(&receipt_bytes(&package_stage)),
                     ..PackageLinks::empty_for_target("target")
@@ -42818,7 +42848,7 @@ pub(crate) mod tests {
         );
         let decoded = decode_package_links(
             &manifest,
-            &products,
+            Some(&products),
             PackageLinkTargets::Stage,
             &fresh_home_groups,
             &operation,
@@ -42865,7 +42895,7 @@ pub(crate) mod tests {
         let wire = package_links_value(&extended);
         let observed = decode_package_links(
             &wire,
-            &products,
+            Some(&products),
             PackageLinkTargets::Stage,
             &fresh_home_groups,
             &operation,
@@ -42878,7 +42908,7 @@ pub(crate) mod tests {
         assert!(matches!(
             decode_package_links(
                 &stale,
-                &products,
+                Some(&products),
                 PackageLinkTargets::Stage,
                 &fresh_home_groups,
                 &operation
@@ -42915,7 +42945,7 @@ pub(crate) mod tests {
         let decode = |value: &Value| {
             decode_package_links(
                 value,
-                &products,
+                Some(&products),
                 PackageLinkTargets::Stage,
                 &BTreeMap::new(),
                 &operation,
@@ -43036,7 +43066,7 @@ pub(crate) mod tests {
         assert!(matches!(
             decode_package_links(
                 &unknown_target,
-                &products,
+                Some(&products),
                 PackageLinkTargets::Exact(&targets),
                 &BTreeMap::new(),
                 &operation,
@@ -43076,7 +43106,7 @@ pub(crate) mod tests {
         assert!(matches!(
             decode_package_links(
                 &duplicate_home,
-                &products,
+                Some(&products),
                 PackageLinkTargets::Stage,
                 &BTreeMap::from([(("home".to_owned(), "Home".to_owned(), 7), 0)]),
                 &operation,

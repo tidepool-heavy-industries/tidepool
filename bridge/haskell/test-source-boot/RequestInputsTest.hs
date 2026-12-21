@@ -5810,8 +5810,12 @@ worldCellAdmissionParse = withCapturedWorldContext $ \handles work producer prof
                             case deserialiseFromBytes decodeTerm (BL.fromStrict receipt) of
                               Right (remaining,TList [TString "TPCERT",TInt version,TList
                                   (TString "segment-originals-manifest":fields)])
-                                | BL.null remaining, version `elem` [14,15]
-                                , TList []:TList [TInt 5,TBytes _,TList [],TList [],TList [],TList [],TList []]:_ <- drop 7 fields -> pure ()
+                                | BL.null remaining
+                                , let links = case (version,drop 7 fields) of
+                                        (14,[TList [],table]) -> Just table
+                                        (16,[table,TList [TBytes _,TInt _]]) -> Just table
+                                        _ -> Nothing
+                                , Just (TList [TInt 5,TBytes _,TList [],TList [],TList [],TList [],TList []]) <- links -> pure ()
                               _ -> fail ("declaration acquired an executable package target: " ++ label)
                             bytes <- BS.readFile (ownDirectory </> ("item-" ++ show ordinal) </> "world-item.cbor")
                             case deserialiseFromBytes decodeTerm (BL.fromStrict bytes) of

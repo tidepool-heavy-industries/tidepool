@@ -337,7 +337,6 @@ pub(super) fn issue_planned_original_with_retained_child(
     );
     accepted.dependency_witness_sha256 = sha(&evidence_bytes);
     let packet = CertifiedReceipt {
-        package_products: Vec::new(),
         package_links: PackageLinks::empty(),
         source_recipe: WorkerExecutionSource::ExactUnavailable(
             SourceRecipeUnavailable::IncompleteSourceEvidence,
@@ -508,7 +507,6 @@ fn issue_planned_original_with_groups(
         .collect();
     accepted.dependency_witness_sha256 = sha(&evidence_bytes);
     let packet = CertifiedReceipt {
-        package_products: Vec::new(),
         package_links: PackageLinks::empty(),
         source_recipe: WorkerExecutionSource::ExactUnavailable(
             SourceRecipeUnavailable::IncompleteSourceEvidence,

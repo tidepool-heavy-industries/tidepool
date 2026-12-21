@@ -933,7 +933,7 @@ encodeCertifiedProducts env sourceRecipe interfaces finalized cached exact fresh
           case sequence candidates of
             Left reason -> pure (Left reason)
             Right captured -> fmap (fmap (\(bytes,_,(),_) -> bytes)) $
-              encodeCertifiedOriginalProductsWithCapture Nothing mempty Nothing Nothing Nothing [] Map.empty issued Map.empty OrdinaryProductFacts Map.empty Map.empty Map.empty reconciled env sourceRecipe
+              encodeCertifiedOriginalProductsWithCapture Nothing mempty Nothing Nothing Nothing Map.empty issued Map.empty OrdinaryProductFacts Map.empty Map.empty Map.empty reconciled env sourceRecipe
                 interfaces finalized exact targets (DataOnlyTargets captured fresh) evidence (captureArtifactBytes productBytes) evidenceBytes
 
 -- Prior facts come from this same issuer's completed stage. They add imported
@@ -945,7 +945,7 @@ type SupportIssuer = (Maybe ExactInputOwner, (T.Text,T.Text),
 
 encodeCertifiedOriginalProductsWithPrior
   :: Maybe SupportIssuer -> FileOffer -> FilePath -> Maybe TargetCertificationContext -> Maybe OriginalInterfaceArtifacts
-  -> [(FilePath,BS.ByteString)] -> Map.Map (T.Text,T.Text) (FilePath,ArtifactBytes)
+  -> Map.Map (T.Text,T.Text) (FilePath,ArtifactBytes)
   -> PackageLinkIndex
   -> Map.Map SymbolIdentity WorldOriginalReference -> CertifiedProductKind
   -> Map.Map (T.Text,T.Text,Word) [Effect.YieldSite]
@@ -957,8 +957,8 @@ encodeCertifiedOriginalProductsWithPrior
   -> [(String, WireProgram)] -> [PreparedPackageTarget]
   -> DependencyEvidence -> ArtifactBytes -> BS.ByteString
   -> IO (Either String (BS.ByteString, Map.Map (String,String) String, TargetCertificationContext, [(FilePath,DeliveredArtifact)]))
-encodeCertifiedOriginalProductsWithPrior issuer offered outDir prior originalInterfaces packageProducts capturedPackages packageLinks currentReferences kind typedMetadata retained emittedSeals reconciled env sourceRecipe interfaces finalized cached exact inventory targets validationTargets =
-  encodeCertifiedOriginalProductsWithCapture issuer offered (Just outDir) prior originalInterfaces packageProducts capturedPackages packageLinks currentReferences kind typedMetadata retained emittedSeals reconciled env sourceRecipe interfaces finalized exact targets (NativeTargets cached validationTargets inventory)
+encodeCertifiedOriginalProductsWithPrior issuer offered outDir prior originalInterfaces capturedPackages packageLinks currentReferences kind typedMetadata retained emittedSeals reconciled env sourceRecipe interfaces finalized cached exact inventory targets validationTargets =
+  encodeCertifiedOriginalProductsWithCapture issuer offered (Just outDir) prior originalInterfaces capturedPackages packageLinks currentReferences kind typedMetadata retained emittedSeals reconciled env sourceRecipe interfaces finalized exact targets (NativeTargets cached validationTargets inventory)
 
 -- Only the standalone DATA wrapper can select this mode. Native certification
 -- always retains the opaque final package targets, independent of output paths.
@@ -970,7 +970,7 @@ data TargetValidation result where
 
 encodeCertifiedOriginalProductsWithCapture
   :: forall result. Maybe SupportIssuer -> FileOffer -> Maybe FilePath -> Maybe TargetCertificationContext -> Maybe OriginalInterfaceArtifacts
-  -> [(FilePath,BS.ByteString)] -> Map.Map (T.Text,T.Text) (FilePath,ArtifactBytes)
+  -> Map.Map (T.Text,T.Text) (FilePath,ArtifactBytes)
   -> PackageLinkIndex
   -> Map.Map SymbolIdentity WorldOriginalReference -> CertifiedProductKind
   -> Map.Map (T.Text,T.Text,Word) [Effect.YieldSite]
@@ -981,7 +981,7 @@ encodeCertifiedOriginalProductsWithCapture
   -> [(String, WireProgram)] -> TargetValidation result
   -> DependencyEvidence -> ArtifactBytes -> BS.ByteString
   -> IO (Either String (BS.ByteString, Map.Map (String,String) String, result, [(FilePath,DeliveredArtifact)]))
-encodeCertifiedOriginalProductsWithCapture issuer offered outputRoot prior originalInterfaces packageProducts capturedPackages packageLinks currentReferences kind typedMetadata retained stageSeals reconciled env sourceRecipe interfaces finalized exact targets validation evidence productBody evidenceBytes = do
+encodeCertifiedOriginalProductsWithCapture issuer offered outputRoot prior originalInterfaces capturedPackages packageLinks currentReferences kind typedMetadata retained stageSeals reconciled env sourceRecipe interfaces finalized exact targets validation evidence productBody evidenceBytes = do
   let withTypedSites = case validation of
         DataOnlyTargets _ _ -> False
         NativeTargets _ _ _ -> True
@@ -1380,15 +1380,18 @@ encodeCertifiedOriginalProductsWithCapture issuer offered outputRoot prior origi
                 [encodedModules, list id encodedPackages
                 ,encodedGlobals
                 ,encodeFinalizedModuleArtifacts finalized,encodeWorkerExecutionSource sourceRecipe
-                ,encodedCoordinates
-                ,list (\(path,seal) -> array [encodeString (T.pack path),encodeBytes seal]) packageProducts]
+                ,encodedCoordinates]
+                -- Finite receipts also carry the product table outside the
+                -- links. A live World stage uses the stage table once.
+                ++ [list (\(path,seal) -> array [encodeString (T.pack path),encodeBytes seal])
+                      (packageLinkIndexProducts packageLinks) | null additional]
               payload = case kind of
                 OrdinaryProductFacts -> array (encodeString "ordinary" :
                   encodedModules : list id encodedTargets : drop 1 originalFields ++ [encodedPackageLinks])
                 SegmentOriginalFacts -> array (encodeString "segment-originals-manifest"
                   : encodeBytes (artifactDigestBytes productBody) : originalFields ++ [encodedPackageLinks] ++ additional)
               certificateBytes = toStrictByteString $
-                array [encodeString "TPCERT",encodeWord (if not (null additional) then 15 else if withTypedSites then 14 else 13),payload]
+                array [encodeString "TPCERT",encodeWord (if not (null additional) then 16 else if withTypedSites then 14 else 13),payload]
               priorPackages = maybe Map.empty targetModulePackages prior
               currentPackages = Map.map Set.findMin packages
               packageConflicts = Map.intersectionWith (\(_,left) (_,right) -> left /= right) currentPackages priorPackages

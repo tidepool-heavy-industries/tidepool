@@ -1882,7 +1882,6 @@ writeCertifiedProducts delivery includes originalInterfaces outDir prepared prod
                   (T.unpack u) (T.unpack n) (T.unpack source) iface (moduleProductBytes body) packages))
                 | (key@(u,n),source) <- members, let (iface,body,packages) = bodies Map.! key]
       certified <- encodeCertifiedOriginalProductsWithPrior issuer fileOffer outDir priorContext (Just originalInterfaces)
-        [(path,artifactDigestBytes body) | (path,body) <- packageWrites]
         capturedPackages packageLinks (pprOriginalReferences prepared) kind
         (Map.fromList [((unit,name,ordinal),sites)
           | ((unit,name,_,ordinal),(_,sites)) <- Map.toAscList
