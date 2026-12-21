@@ -79,18 +79,34 @@ role, captured domain and ordered aliases. The host checks ordered searches
 and absent candidates when admitting the immutable evidence. It checks the
 current claims, source choices, import graph and roles on every request.
 
+Each request still rechecks the selected bytes and earlier physical
+candidates. Search roots and suffixes share their encoded paths. A failed
+lookup other than a missing path or a non-directory component propagates.
+When canonical qualification supplies an exact, diagnostic-free HOME
+closure for one isolated driver, the driver can join its own downsweep to
+those same summaries after confirming the current Finder owners. Other
+drivers retain the full downsweep.
+
 The compiler and host must upgrade together. Finite compilation and cold
 recovery continue to use their own self-contained evidence.
 
-When a single executable stage covers the entire submission, all its items
-share one complete scaffold. The worklist follows the union of their roots
+A submission can consist of one executable stage, optionally preceded
+by one checked import or pragma prologue. All the executable items share
+one complete scaffold. The worklist follows the union of their roots
 through lowered globals, keeping each reached recursive group intact and
 preserving original ordinals. This applies to fresh support and to support
 recovered from the admitted canonical interface and Core. Retained
 generations terminate the walk. Each item still acquires its own exact
-closure. A later stage can demand exports absent from the first stage, so
-multi-stage cells, declarations, prior-stage recovery and exact-input
-recovery still require whole products.
+closure. The host checks the prologue owner, reservation and stage
+membership before certifying a slice. A later stage can demand exports
+absent from the first stage, so prefixes with declarations, multiple
+executable stages, prior-stage recovery and exact-input recovery still
+require whole products.
+
+A verified rebind of the same prepared body can reuse its detached names,
+symbols and group ordinals even when no lowered groups can transfer.
+The receiving compilation resolves current identities, site evidence and
+group eligibility. A structural match alone grants no executable groups.
 
 A held HOME projection can supply an alternative to a sibling selection.
 Only reached groups enter the receiver's local projection. A prepared
@@ -140,8 +156,10 @@ so publish the compiler and host together under the matching producer.
 A later selection has its own seal.
 
 A World stage can separate a closed set of fresh support modules from its
-single fresh target. TPCERT15 names a digest and size for a support file in
-the same stage. Its group and witness indices are local to that file. The
+single fresh target. TPCERT16 names a digest and size for a support file in
+the same stage. The live receipt lists each package product once, inside
+its linkage table. Older finite receipts keep their two tables and readers
+check them for equality. Its group and witness indices are local to that file. The
 receiving stage binds each support row to its current manifest and dependency
 evidence. The support version context covers the ordered support certificate,
 native singleton seals and package sidecar seals. The target retains the full

@@ -752,10 +752,11 @@ single frontend issuer. Unavailable reasons are `no-fresh-originals`,
 
 Native product origins are `fresh`, `cached`, or `retained-core`. Retained
 Core is prepared from the original admitted canonical interface/Core pair.
-Selection is per executable stage. When the stage spans the entire cell,
-include the roots of every item in the worklist. The reader checks that
-every reserved item belongs to the same typed stage. Multi-stage cells,
-prior-stage recovery and exact-input recovery require whole products.
+For one executable stage, with or without a leading checked prologue,
+include every executable item root in the worklist. The reader checks
+the prologue identity and all stage reservations and item proofs.
+Prefixes containing declarations, multiple executable stages, prior-stage
+recovery and exact-input recovery require whole products.
 The retained owner keeps its original certificate, source identity, package
 imports and dependency seals. It grants neither current source selection nor
 a source execution recipe.

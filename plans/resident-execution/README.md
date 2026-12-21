@@ -55,8 +55,9 @@ the STG roster for each reached owner. Selected bytes still contribute to
 the module seal, so overlapping selections can have different certificates.
 B2 moves demand ahead of whole-module preparation. B3 and C1 must support
 adding groups under a stable original without changing earlier references.
-Multi-stage cells and prior-stage or exact-input recovery still exercise
-the whole-owner path.
+A checked import or pragma prologue can precede the executable stage.
+Prefixes with declarations, multiple executable stages and prior-stage
+or exact-input recovery still exercise the whole-owner path.
 
 The smallest useful deployment is one matched compiler and host passing a
 cold declaration, two disjoint first demands, cancellation and recovery.
