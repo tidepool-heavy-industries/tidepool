@@ -1898,12 +1898,33 @@ fn fresh_support_slices_link_distinct_exports_across_world_successors() {
 
     // One typed stage shares the two support groups. The first target has
     // no Text dependency and neither target needs the third export.
+    let bindings = "let leftNumber = ZZZ.plainNumber 7\nlet rightNumber = ZZZ.textNumber \"two\"";
+    let check_support = |stage: &crate::compiler_world::CheckedWorldCellStage, coverage| {
+        let support = stage
+            .module_products()
+            .products()
+            .iter()
+            .find(|row| row.module == "ZZZ")
+            .unwrap();
+        assert_eq!(support.coverage(), coverage);
+        let exports = support
+            .groups
+            .iter()
+            .flat_map(|group| group.binders())
+            .map(|binder| binder.occurrence.as_str())
+            .collect::<BTreeSet<_>>();
+        assert!(exports.contains("plainNumber") && exports.contains("textNumber"));
+        assert_eq!(
+            exports.contains("unusedNumber"),
+            coverage == ModuleProductCoverage::Complete
+        );
+    };
     let (prepared, admission) = settle(|| {
         let checked = prepare_checked_with_template(
             &endpoint,
             &world,
             &source,
-            "let leftNumber = ZZZ.plainNumber 7\nlet rightNumber = ZZZ.textNumber \"two\"".into(),
+            bindings.into(),
             None,
             &[(93, "leftNumber"), (94, "rightNumber")],
             template.clone(),
@@ -1912,53 +1933,44 @@ fn fresh_support_slices_link_distinct_exports_across_world_successors() {
             panic!("one executable stage for both bindings")
         };
         assert_eq!(stage.ordinals(), &[0, 1]);
-        let support = stage
-            .module_products()
-            .products()
-            .iter()
-            .find(|row| row.module == "ZZZ")
-            .unwrap();
-        assert_eq!(support.coverage(), ModuleProductCoverage::Selected);
-        let exports = support
-            .groups
-            .iter()
-            .flat_map(|group| group.binders())
-            .map(|binder| binder.occurrence.as_str())
-            .collect::<BTreeSet<_>>();
-        assert!(exports.contains("plainNumber") && exports.contains("textNumber"));
-        assert!(!exports.contains("unusedNumber"));
+        check_support(stage, ModuleProductCoverage::Selected);
         prepare_world_cell_program(checked)
     });
     let paired = prepared
         .seal(&admission)
         .expect("both executable items seal");
-    let mut next = Arc::clone(&world);
-    for (index, expected) in ["plainNumber", "textNumber"].into_iter().enumerate() {
-        let item = &paired.items()[index];
-        let products = item.native_products().unwrap();
-        assert_first_demand_closure(products);
-        let target = products.linked_native_target().unwrap();
-        let mut seen = BTreeSet::new();
-        let mut packages = 0;
-        for acquired in target.acquired() {
-            let NativeCodeBody::Home(home) = acquired.code().body() else {
-                continue;
-            };
-            if home.owner().module != "ZZZ" {
-                continue;
-            }
-            packages += package_children(&acquired).len();
-            for (symbol, _) in home.exported_values() {
-                if matches!(
-                    symbol.occurrence.as_str(),
-                    "plainNumber" | "textNumber" | "unusedNumber"
-                ) {
-                    seen.insert(symbol.occurrence.clone());
+    let check_targets = |program: &crate::checked_cell::CellProgram, first: usize| {
+        for (index, expected) in ["plainNumber", "textNumber"].into_iter().enumerate() {
+            let item = &program.items()[first + index];
+            let products = item.native_products().unwrap();
+            assert_first_demand_closure(products);
+            let target = products.linked_native_target().unwrap();
+            let mut seen = BTreeSet::new();
+            let mut packages = 0;
+            for acquired in target.acquired() {
+                let NativeCodeBody::Home(home) = acquired.code().body() else {
+                    continue;
+                };
+                if home.owner().module != "ZZZ" {
+                    continue;
+                }
+                packages += package_children(&acquired).len();
+                for (symbol, _) in home.exported_values() {
+                    if matches!(
+                        symbol.occurrence.as_str(),
+                        "plainNumber" | "textNumber" | "unusedNumber"
+                    ) {
+                        seen.insert(symbol.occurrence.clone());
+                    }
                 }
             }
+            assert_eq!(seen, BTreeSet::from([expected.to_owned()]));
+            assert_eq!(packages > 0, expected == "textNumber");
         }
-        assert_eq!(seen, BTreeSet::from([expected.to_owned()]));
-        assert_eq!(packages > 0, expected == "textNumber");
+    };
+    check_targets(&paired, 0);
+    let mut next = Arc::clone(&world);
+    for (index, item) in paired.items().iter().enumerate() {
         let row = item
             .native()
             .unwrap()
@@ -1974,6 +1986,106 @@ fn fresh_support_slices_link_distinct_exports_across_world_successors() {
         "unusedNumber",
     );
     assert_eq!(later.interface_bytes(), a.interface_bytes());
+
+    // A captured import can lend its canonical source for partial promotion.
+    // A declaration at the same ordinal must retain the whole owner.
+    use crate::cell_plan::WorldCellReservationRequest as Request;
+    for (prefix, slot, template, coverage) in [
+        (
+            "import qualified ZZZ",
+            Request::Prologue { declaration: 96 },
+            include_str!("../../tests/fixtures/world-native/CellTemplate.hs").to_owned(),
+            ModuleProductCoverage::Selected,
+        ),
+        (
+            "data Boundary = Boundary",
+            Request::Declaration { declaration: 96 },
+            template.clone(),
+            ModuleProductCoverage::Complete,
+        ),
+    ] {
+        let (prepared, admission) = settle(|| {
+            let plan = crate::compiler_world::plan_cell(
+                &endpoint,
+                &world,
+                Arc::new(tidepool_extract_cmd::WorldCellRecipe {
+                    source: format!("{prefix}\n{bindings}"),
+                    template,
+                    turn_templates: Vec::new(),
+                }),
+                None,
+            )?;
+            let checked = admit_checked_plan(
+                &endpoint,
+                &plan,
+                &source,
+                Some(slot),
+                &[(97, "leftNumber"), (98, "rightNumber")],
+            )?;
+            let [prior, stage] = checked.stages() else {
+                panic!("one prefix followed by the paired demands")
+            };
+            assert_eq!(prior.ordinals(), &[0]);
+            assert_eq!(stage.ordinals(), &[1, 2]);
+            check_support(stage, coverage);
+            let receiver = certified_products::FinalizationSource::world(&checked, stage).unwrap();
+            assert_eq!(
+                receiver
+                    .validate_selected_support_stage(stage.module_products())
+                    .is_ok(),
+                coverage == ModuleProductCoverage::Selected
+            );
+            assert!(receiver
+                .validate_selected_support_stage(prior.module_products())
+                .is_err());
+            assert!(
+                certified_products::FinalizationSource::world(&checked, prior)
+                    .unwrap()
+                    .validate_selected_support_stage(stage.module_products())
+                    .is_err()
+            );
+            let mut canonical = None;
+            prepare_world_cell_program_observing_home_contracts(checked, &mut |index, originals| {
+                if coverage != ModuleProductCoverage::Selected {
+                    return;
+                }
+                if index == 0 {
+                    canonical =
+                        originals.artifact_entries().iter().find_map(|entry| {
+                            match &entry.payload {
+                                crate::artifact_inventory::ArtifactPayload::Canonical(
+                                    interface,
+                                ) if interface.module() == "ZZZ" => Some(interface.clone()),
+                                _ => None,
+                            }
+                        });
+                    assert!(canonical.as_ref().unwrap().can_prepare_original_from_core());
+                } else {
+                    let receipt = originals
+                        .receipt()
+                        .modules
+                        .iter()
+                        .find(|row| row.module == "ZZZ")
+                        .unwrap();
+                    assert_eq!(
+                        receipt.origin,
+                        certified_products::ProductOrigin::RetainedCore
+                    );
+                    let issued = originals
+                        .recovery_products()
+                        .iter()
+                        .find(|product| product.owner().module == "ZZZ")
+                        .unwrap();
+                    assert_eq!(Some(issued.module_interface()), canonical.as_ref());
+                    assert!(!issued.original_native().is_complete());
+                }
+            })
+        });
+        let program = prepared
+            .seal(&admission)
+            .expect("prefix and two executable items");
+        check_targets(&program, 1);
+    }
 }
 
 #[test]
@@ -2675,14 +2787,28 @@ fn prepare_checked_with_template(
         }),
         operand,
     )?;
+    admit_checked_plan(endpoint, &plan, source, None, values)
+}
+
+fn admit_checked_plan(
+    endpoint: &AdmittedCompilerEndpoint,
+    plan: &Arc<crate::cell_plan::CompilerWorldCellPlan>,
+    source: &WorldSourceSelection,
+    prefix: Option<crate::cell_plan::WorldCellReservationRequest>,
+    values: &[(u64, &str)],
+) -> Result<Arc<CheckedWorldCellProgram>, CompileError> {
     if values.is_empty() {
+        assert!(prefix.is_none());
         assert!(!plan.items().is_empty());
         assert!(plan
             .items()
             .iter()
             .all(|item| item.kind() == crate::cell_plan::ParsedCellPlanKind::Expression));
     } else {
-        assert_eq!(plan.items().len(), values.len());
+        assert_eq!(
+            plan.items().len(),
+            values.len() + usize::from(prefix.is_some())
+        );
     }
     let origin = CompilerTransactionOrigin::current().expect("actual compiler transaction");
     let subject = WorldCellAdmissionSubject::for_source_transaction(
@@ -2693,7 +2819,7 @@ fn prepare_checked_with_template(
         1,
         [b"compiler-only physical selection control".to_vec()],
     )?;
-    let requests = if values.is_empty() {
+    let requests: Vec<_> = if values.is_empty() {
         plan.items()
             .iter()
             .map(|_| crate::cell_plan::WorldCellReservationRequest::Expression)
@@ -2720,6 +2846,7 @@ fn prepare_checked_with_template(
             )
             .collect()
     };
+    let requests = prefix.into_iter().chain(requests).collect();
     let reservation = plan.reserve(plan.issue_admission_token(subject, requests)?)?;
     crate::compiler_world::admit_world_cell_program(
         endpoint,
