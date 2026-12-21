@@ -4337,6 +4337,18 @@ worldCarriedImportFixture fixtureCase = withTiming $ withScratch $ \work ->
             [("Tidepool/Effects/Core.hs",originalCore <> "\n-- changed selected source\n")]
             [("FreshParent.hs",freshParentSource [parentImport,childImport])]
             parentUse (BashInputSourceRefused "Tidepool.Effects.Core") availablePremise
+          -- Repeated logical spans and payloads leave only the probe's
+          -- site identities to distinguish the two lexical scopes.
+          let repeatedSites secondScope = unlines
+                ["boundaryLiteral = ("
+                ,"{-# LINE 91 \"Repeated.hs\" #-}"
+                ,"  [bash|literal|], " ++ secondScope
+                ,"{-# LINE 91 \"Repeated.hs\" #-}"
+                ,"  [bash|literal|])"]
+          check "repeated-quoter-sites" directCarried omittedLibrary [] []
+            (repeatedSites "") BashInputAccepted allSelected
+          check "repeated-shadowed-quoter" directCarried omittedLibrary [] []
+            (repeatedSites "let bash = undefined in") BashInputUnsupported allSelected
           check "local-shadowed-quoter" directCarried omittedLibrary [] []
             "boundaryLiteral = let bash = undefined in [bash|literal|]" BashInputUnsupported allSelected
           foreignContext <- lexical [carriedLine,"import qualified Foreign"] parcel
