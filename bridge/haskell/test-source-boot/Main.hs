@@ -13,7 +13,7 @@ import RequestInputsTest (bufferedImportSyntaxBoundaries, bufferedImportRefineme
 import RequestInputsTest (sourceEvidenceEquality, worldDependencyEvidenceHistory, worldOperandIdentityVectors, worldProductIdentityVectors)
 import RequestInputsTest (worldValueTypeHistories, worldCapturedValueTypeHistories, worldHistoricalValueTypeSelections)
 import SourceBootFixtureSupport (withTiming, withScratch)
-import WorldSourceGraphTest (worldCapturedSourceGraph, worldDriverGrowth)
+import WorldSourceGraphTest (worldCapturedSourceGraph, worldDriverGrowth, worldExternalOptions)
 import CandidateExecutionSourcesTest (candidateExecutionSourcesTest)
 import ExecutionSourceDecodeTest (executionSourceDecodeChecks, executionSourceResolutionBudgetChecks)
 import FinalizedCoreTest (finalizedCoreChecks, wideFinalizedModuleArtifacts, finalizedPayloadBudgets, postloadProviderFrontendOnce, memoIngressSelectionHistory, snapshotExecutableHook, unownedUpToDateDependency, mixedCandidateLoads, canonicalLoadGraphHistories, agentPageDisplayFinalizationHistory)
@@ -54,6 +54,7 @@ tests = testGroup "source-boot"
   , testCase "artifact byte ownership" artifactByteOwnership
   , testCase "source evidence structural equality preserves rendered relation" sourceEvidenceEquality
   , testCase "World driver rejects a partial join after another HOME import" worldDriverGrowth
+  , testCase "World source graph refuses external compiler options" worldExternalOptions
   , testCase "World source graph follows GHC after scratch replacement" worldCapturedSourceGraph
   , testCase "World dependency base survives relocation and observes candidate changes" worldDependencyEvidenceHistory
   , testCase "request input custody histories" requestInputHistories

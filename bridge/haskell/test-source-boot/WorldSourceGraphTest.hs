@@ -1,8 +1,10 @@
-module WorldSourceGraphTest (worldCapturedSourceGraph, worldDriverGrowth) where
+module WorldSourceGraphTest (worldCapturedSourceGraph, worldDriverGrowth, worldExternalOptions) where
 
+import Control.Exception (tryJust)
 import Control.Monad (forM_, unless, void)
 import Control.Monad.IO.Class (liftIO)
 import qualified Data.ByteString as BS
+import qualified Data.ByteString.Char8 as BSC
 import qualified Data.Map.Strict as Map
 import GHC (GhcLink(NoLink), LoadHowMuch(LoadAllTargets), SuccessFlag(..), getSession
   , getSessionDynFlags, guessTarget, noBackend, runGhc, setSession, setSessionDynFlags, setTargets)
@@ -21,6 +23,7 @@ import GHC.Unit.Types (IsBootInterface(..))
 import GHC.Utils.Fingerprint (fingerprintByteString)
 import SourceBootFixtureSupport (withScratch)
 import System.Directory (createDirectory, removeFile)
+import System.IO.Error (isUserError)
 import System.FilePath ((</>))
 import Tidepool.ExactHydration (depanalSourceModules)
 import Tidepool.ExtractUtil (getLibdir)
@@ -100,6 +103,30 @@ worldCapturedSourceGraph = withScratch $ \root -> do
     case result of
       Succeeded -> pure ()
       Failed -> liftIO (fail "GHC could not load source buffers after scratch replacement")
+
+-- FileArgs accepts @files even in a source pragma. The installed flags
+-- would then depend on bytes outside the committed World source domain.
+worldExternalOptions :: IO ()
+worldExternalOptions = withScratch $ \root -> do
+  let owner = mkModuleName "OutsideOptions"
+      path = root </> "OutsideOptions.hs"
+      options = root </> "extra-options"
+      bytes = BSC.pack ("{-# OPTIONS_GHC @" ++ options ++ " #-}\nmodule OutsideOptions where\n")
+      resolve name NotBoot | name == owner = pure (Just (path,bytes,fingerprintByteString bytes))
+      resolve _ _ = pure Nothing
+  writeFile options "-Wno-orphans\n"
+  headers <- newWorldSourceHeaders
+  let inputs = WorldSourceGraph resolve (const [path]) (\_ _ _ -> pure ()) (Just headers)
+        "world.cell.source_headers_"
+  libdir <- getLibdir
+  result <- tryJust (\failure -> if isUserError failure then Just () else Nothing) $
+    runGhc (Just libdir) $ do
+      flags <- getSessionDynFlags
+      void (setSessionDynFlags flags {backend=noBackend,ghcLink=NoLink})
+      void (loadWorldSourceGraph inputs [] [owner] emptyMG)
+  count <- worldHeaderCount headers
+  unless (result == Left () && count == 0)
+    (fail "captured header accepted options from an external response file")
 
 -- The warm proposal reaches every old HOME node in both cases. Only checking
 -- additional imports against the closed namespace can distinguish the second.
