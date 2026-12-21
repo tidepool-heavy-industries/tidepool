@@ -1154,7 +1154,7 @@ fn real_world_package_item_keeps_exact_roots_for_a_later_cell() {
     assert!(Arc::ptr_eq(&issued, &repeat.final_packages));
     repeat
         .world
-        .assert_package_offer_bounds(&repeat.final_packages);
+        .assert_package_offer_bounds(first.world_program(), &repeat.final_packages);
     repeat
         .seal(&repeat_admission)
         .expect("warm package receipt seals");

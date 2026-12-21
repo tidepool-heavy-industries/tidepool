@@ -7090,6 +7090,7 @@ impl CheckedWorldCellProgram {
     #[cfg(test)]
     pub(crate) fn assert_package_offer_bounds(
         &self,
+        cold: &Self,
         issued: &[Arc<crate::certified_products::CertifiedPackageCodeProduct>],
     ) {
         let product = &issued[0];
@@ -7099,7 +7100,14 @@ impl CheckedWorldCellProgram {
             .held_package_relation(namespace)
             .expect("whole package transfer");
         assert!(relation.pins_products(issued));
+        let individual = &cold.output.package_sets[namespace];
+        assert!(matches!(individual, WorldPackageSet::Individual(_)));
+        assert_eq!(
+            individual.seal(),
+            self.output.package_sets[namespace].seal()
+        );
         let path = namespace.join(format!("package-products/{}.cbor", world_hex(digest)));
+        assert!(cold.captured_files().contains_key(&path));
         assert!(!self.captured_files().contains_key(&path));
         let next = WorldFileOffer::from_stage(namespace, self.captured_files(), issued, usize::MAX);
         let file = &next.0[digest];
@@ -10590,7 +10598,23 @@ mod answer_tests {
                 cold.last().unwrap().transferred,
                 warm.last().unwrap().transferred
             );
-            if self.common_files() != hot.common_files() {
+            let same_files = self
+                .common_files()
+                .iter()
+                .filter(|(path, _)| package_product_namespace(path).is_none())
+                .eq(hot
+                    .common_files()
+                    .iter()
+                    .filter(|(path, _)| package_product_namespace(path).is_none()));
+            let packages = |program: &CheckedWorldCellProgram| {
+                program
+                    .output
+                    .package_sets
+                    .iter()
+                    .map(|(stage, products)| (stage.clone(), products.seal()))
+                    .collect::<BTreeMap<_, _>>()
+            };
+            if !same_files || packages(self) != packages(hot) {
                 assert_ne!(
                     self.certificate_sha256(),
                     hot.certificate_sha256(),
