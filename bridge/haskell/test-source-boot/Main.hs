@@ -6,7 +6,7 @@ import SourceBootCases
 import CompilerRequestTest (workerRequestAdmissionBeforeEffects, nativeReceiptIdentityChecks, nativePackageOutputChecks, packageTargetRootDriftRefusal, originalUseClosureChecks, nativeOutputProvenanceChecks, completedRequestHistories, completedRequestCancellation, completedRequestRelease, completedRequestOwnerBoundaries, recoveryOutputPublicationHistory, completedRequestScopeRelease, checkedRequestOwnerBoundaries, compilerScopeCleanupFailure)
 import CompilerRequestTest (checkedPublicModuleHistories, worldAcquisitionDiagnostics, worldRequestSlotBoundaries, worldRequestBoundaries, worldMaterializationBoundaries)
 import BoundedReadTest (boundedReadChecks)
-import RequestInputsTest (diagnosticCounterCapture, ownedArenaRangeReads, artifactByteOwnership, requestInputHistories, requestInputBoundaries, retainedCompilationPublication, fixtureIssuerCountingHistories, ownedScopeInputReuse, capturedCanonicalPromotionRefusesReadableMissingInputs, compilerTimingControl, validationTimingControl, compilerTimingRoundtrip, compilerTaskAttemptHistories, freshOutputSealSetLaws, worldRowBudgetChecks, worldTransportRelease, worldCellPlanReacquisition, worldCellAdmissionParse, worldSelectedHomeSupport, worldResidencyBoundaries, worldRecoveryCustody, worldRejectionDiagnosticBoundaries)
+import RequestInputsTest (diagnosticCounterCapture, ownedArenaRangeReads, artifactByteOwnership, requestInputHistories, requestInputBoundaries, retainedCompilationPublication, fixtureIssuerCountingHistories, ownedScopeInputReuse, capturedCanonicalPromotionRefusesReadableMissingInputs, compilerTimingControl, validationTimingControl, compilerTimingRoundtrip, compilerTaskAttemptHistories, freshOutputSealSetLaws, worldRowBudgetChecks, worldTransportRelease, worldCellPlanReacquisition, worldCellAdmissionParse, worldSelectedHomeSupport, worldPackageRelationOffers, worldResidencyBoundaries, worldRecoveryCustody, worldRejectionDiagnosticBoundaries)
 import RequestInputsTest (candidateNativeCensusTransport, canonicalLoadFailureTransport)
 import RequestInputsTest (compilerServiceBootBoundaries, worldCanonicalOriginalReuse, worldCarriedImportTypes, worldCarriedLiteralBash, worldBashMixedInputs, worldImportProvenanceLaws)
 import RequestInputsTest (bufferedImportSyntaxBoundaries, bufferedImportRefinementLineage)
@@ -81,6 +81,7 @@ tests = testGroup "source-boot"
   , testCase "World parser plan survives realization replacement" worldCellPlanReacquisition
   , testCase "world cell admission parses one recipe" worldCellAdmissionParse
   , testCase "World selects transitive HOME groups" worldSelectedHomeSupport
+  , testCase "World package relation preserves ordered imports and stage roots across offers" worldPackageRelationOffers
   , testCase "World interface-only canonical body survives source relocation and cold reuse" worldCanonicalOriginalReuse
   , testCase "World carried imports keep exact types and global Names without source" worldCarriedImportTypes
   , testCase "World carried literal Bash keeps its original quoter without source" worldCarriedLiteralBash

@@ -3143,7 +3143,7 @@ fn certify_native_package_products(
     receipt: &certified_products::CertifiedReceipt,
     interfaces: &certified_products::PackageInterfaceCustody,
     validation: &mut crate::recovery_artifacts::PackageInterfaceValidation,
-) -> Result<Vec<Arc<certified_products::CertifiedPackageCodeProduct>>, CompileError> {
+) -> Result<Arc<[Arc<certified_products::CertifiedPackageCodeProduct>]>, CompileError> {
     output.validate_interfaces(receipt, validation)?;
     certified_products::CertifiedPackageCodeProduct::from_native_outputs(
         output,

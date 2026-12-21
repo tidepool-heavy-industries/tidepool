@@ -6077,12 +6077,25 @@ impl WorldCellOutputAdmission {
 pub(crate) struct WorldOutputFile {
     pub(crate) dependency_base:
         std::sync::OnceLock<Arc<crate::declaration_context::WorldDependencyBase>>,
+    pub(crate) package_relation:
+        std::sync::OnceLock<Arc<crate::certified_products::WorldPackageRelation>>,
     pub(crate) offered_package: Option<Arc<crate::certified_products::ParsedPackageBody>>,
     bytes: Arc<[u8]>,
     sha256: [u8; 32],
 }
 
 impl WorldOutputFile {
+    #[cfg(test)]
+    pub(crate) fn fixture(bytes: Vec<u8>) -> Self {
+        Self {
+            sha256: world_digest(&bytes),
+            bytes: bytes.into(),
+            dependency_base: Default::default(),
+            package_relation: Default::default(),
+            offered_package: None,
+        }
+    }
+
     fn offer_cost(&self) -> usize {
         self.bytes
             .len()
@@ -6141,6 +6154,7 @@ impl WorldFileOffer {
                     WorldOutputFile {
                         bytes: Arc::clone(file.bytes()),
                         sha256: file.sha256,
+                        package_relation: Default::default(),
                         offered_package: None,
                         dependency_base: Default::default(),
                     },
@@ -6179,6 +6193,29 @@ impl WorldFileOffer {
                 }
             }
         }
+        // The issued relation owns no additional envelope or interface bytes.
+        // Keep it only if every one of its pins also survived this publication.
+        for (path, source) in captured {
+            if !path.starts_with(namespace) {
+                continue;
+            }
+            let Some(relation) = source.package_relation.get() else {
+                continue;
+            };
+            let Some(rest) = relation
+                .retention_cost(&bodies, packages)
+                .and_then(|cost| remaining.checked_sub(cost))
+            else {
+                continue;
+            };
+            if let Some(file) = bodies
+                .get(source.sha256())
+                .filter(|file| Arc::ptr_eq(source.bytes(), file.bytes()))
+            {
+                remaining = rest;
+                let _ = file.package_relation.set(Arc::clone(relation));
+            }
+        }
         Self(Arc::new(bodies))
     }
 
@@ -6206,6 +6243,7 @@ impl WorldFileOffer {
                             | "finalized.packages.cbor"
                             | "finalized.value.hi"
                             | "finalized.value.packages.cbor"
+                            | "packages.cbor"
                             | "support.cbor"
                             | "dependencies.cbor"
                             | "selected.cbor"
@@ -8747,6 +8785,7 @@ fn admit_world_preparation_response(
         captured_files.insert(
             item_path,
             WorldOutputFile {
+                package_relation: Default::default(),
                 offered_package: None,
                 dependency_base: Default::default(),
                 bytes: item_bytes.into(),
@@ -9304,6 +9343,7 @@ fn capture_world_output(
             WorldOutputFile {
                 bytes: Arc::from(bytes),
                 sha256: digest,
+                package_relation: Default::default(),
                 offered_package: None,
                 dependency_base: Default::default(),
             }
@@ -10621,6 +10661,7 @@ mod answer_tests {
         let files = BTreeMap::from([(
             PathBuf::from("item-0/value.hi"),
             WorldOutputFile {
+                package_relation: Default::default(),
                 offered_package: None,
                 dependency_base: Default::default(),
                 bytes: Arc::from(&b"observed"[..]),
@@ -10702,6 +10743,7 @@ mod answer_tests {
         let wrong = BTreeMap::from([(
             PathBuf::from("item-0/value.hi"),
             WorldOutputFile {
+                package_relation: Default::default(),
                 offered_package: None,
                 dependency_base: Default::default(),
                 bytes: Arc::clone(&files[Path::new("item-0/value.hi")].bytes),
@@ -11469,6 +11511,7 @@ mod answer_tests {
         let file = WorldOutputFile {
             sha256: world_digest(&base),
             bytes: Arc::from(base),
+            package_relation: Default::default(),
             offered_package: None,
             dependency_base: Default::default(),
         };
@@ -11528,6 +11571,7 @@ mod answer_tests {
             let altered = WorldOutputFile {
                 sha256: world_digest(&bytes),
                 bytes: Arc::from(bytes),
+                package_relation: Default::default(),
                 offered_package: None,
                 dependency_base: Default::default(),
             };

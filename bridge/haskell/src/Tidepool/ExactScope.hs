@@ -20,7 +20,7 @@ module Tidepool.ExactScope
   , canonicalProofMatchesOwner
   , scopeIncludePaths
   , lookupModuleRowDonor, publishModuleRowDonor, moduleRowRetention
-  , SupportEncodingKey, reuseSupportEncoding, reuseWorldDependencyEncoding
+  , SupportEncodingKey, reuseSupportEncoding, reuseWorldPackageEncoding, reuseWorldDependencyEncoding
   , ExactInputOwner, newExactInputOwner, readExactScopeWithOwner
   , WorldInputReader, newWorldInputReader, worldIfaceDecoder
   , WorldPrimaryDecoder, newWorldPrimaryDecoder, newWorldAdmissionReader
@@ -125,7 +125,8 @@ import Tidepool.ExecutionSource
 import Tidepool.LocalNativeDeclaration
   ( LocalNativeDeclarationAdmission, localNativeOwner, localNativeProof )
 import Tidepool.PackageWitness
-  ( AdmittedPackageImports, PackageImportEvidence, decodeCapturedPackageImportsWithTiming, emptyAdmittedPackageImports, extendAdmittedPackageImportsWith, extendAdmittedPackageImportsWithFacts
+  ( PackageOccurrence(..), PackageRelation(..)
+  , AdmittedPackageImports, PackageImportEvidence, decodeCapturedPackageImportsWithTiming, emptyAdmittedPackageImports, extendAdmittedPackageImportsWith, extendAdmittedPackageImportsWithFacts
   , revalidateAdmittedPackageImports, validateAdmittedPackageSelection )
 import Tidepool.OwnedInputTransport (OriginalInputKind(..), OriginalInputImage(..), InputAcquisition(..), decodeInputAcquisition)
 import Tidepool.NativeOriginalCensus
@@ -553,7 +554,7 @@ newExactInputOwner = do
   -- RSS admission/rotation continues to own total GHC residency.
   let limit = min allowance retention
   ExactInputOwner limit <$> newMVar (RetainedOriginalInputs [] decoder emptyDecodedOriginalFacts 0
-    (RowEntries limit 0 0 Map.empty Map.empty (HeldEncodings Nothing Nothing Nothing)))
+    (RowEntries limit 0 0 Map.empty Map.empty (HeldEncodings Nothing Nothing Nothing Nothing)))
 
 -- The input owner retains row bytes only in the space left by World backing
 -- and original images. Stable names do not keep their GHC referents alive.
@@ -572,6 +573,7 @@ type SupportEncoding = (ArtifactBytes, Map.Map RowOwner T.Text)
 data HeldEncoding key body = HeldEncoding !key !body !Integer
 data HeldEncodings = HeldEncodings
   { heldSupport :: !(Maybe (HeldEncoding SupportEncodingKey SupportEncoding))
+  , heldPackage :: !(Maybe (HeldEncoding PackageRelation ArtifactBytes))
   , heldDependencies :: !(Maybe (HeldEncoding WorldDependencyKey ArtifactBytes))
   , heldSelection :: !(Maybe (HeldEncoding WorldDependencyKey ArtifactBytes))
   }
@@ -615,6 +617,23 @@ reuseSupportEncoding :: Maybe ExactInputOwner -> SupportEncodingKey -> SupportEn
   -> IO (Bool,SupportEncoding)
 reuseSupportEncoding = reuseEncoding heldSupport
   (\entry held -> held {heldSupport=Just entry}) supportCharge
+
+-- Retain the neutral table only. New grants, root selections and paths to
+-- captured interfaces belong to the current certification. Fold every key
+-- component before publication so no deferred row holds compiler state.
+reuseWorldPackageEncoding :: Maybe ExactInputOwner -> PackageRelation -> ArtifactBytes
+  -> IO (Bool,ArtifactBytes)
+reuseWorldPackageEncoding = reuseEncoding heldPackage
+  (\entry held -> held {heldPackage=Just entry}) charge
+  where
+    charge (PackageRelation rows products) body = Just $
+      foldl' productBytes (foldl' occurrenceBytes (1024 + bytes (artifactBytes body)) rows) products
+    bytes = toInteger . BS.length
+    text = (4 *) . toInteger . T.length
+    productBytes total (path,seal) = total + 192 + text path + bytes seal
+    occurrenceBytes total (PackageOccurrence envelope unit name iface version children) =
+      foldl' (\n child -> child `seq` (n + 48))
+        (total + 384 + bytes envelope + text unit + text name + bytes iface + bytes version) children
 
 dependencyCharge :: WorldDependencyKey -> ArtifactBytes -> Maybe Integer
 dependencyCharge key body = Just (worldDependencyKeyCharge key + toInteger (BS.length (artifactBytes body)))
@@ -666,6 +685,8 @@ removeRow owner entries@(RowEntries allowance used next rows fifo held) = case M
 
 trimRows :: Integer -> RowEntries -> RowEntries
 trimRows allowance entries@(RowEntries _ used next rows fifo held)
+  | used > allowance, Just (HeldEncoding _ _ charge) <- heldPackage held =
+      trimRows allowance (RowEntries allowance (used - charge) next rows fifo (held {heldPackage=Nothing}))
   | used > allowance, Just (HeldEncoding _ _ charge) <- heldSelection held =
       trimRows allowance (RowEntries allowance (used - charge) next rows fifo (held {heldSelection=Nothing}))
   | used > allowance, Just (HeldEncoding _ _ charge) <- heldDependencies held =

@@ -2,7 +2,7 @@
 {-# LANGUAGE ForeignFunctionInterface #-}
 {-# LANGUAGE PatternSynonyms #-}
 
-module RequestInputsTest (worldOperandIdentityVectors, worldProductIdentityVectors, canonicalLoadFailureTransport, candidateNativeCensusTransport, diagnosticCounterCapture, ownedArenaRangeReads, artifactByteOwnership, sourceEvidenceEquality, worldDependencyEvidenceHistory, requestInputHistories, requestInputBoundaries, retainedCompilationPublication, fixtureIssuerCountingHistories, ownedScopeInputReuse, capturedCanonicalPromotionRefusesReadableMissingInputs, compilerTimingControl, validationTimingControl, compilerTimingRoundtrip, compilerTaskAttemptHistories, freshOutputSealSetLaws, worldRowBudgetChecks, compilerServiceBootBoundaries, worldTransportRelease, worldCellPlanReacquisition, worldCellAdmissionParse, worldSelectedHomeSupport, worldCanonicalOriginalReuse, worldCarriedImportTypes, worldCarriedLiteralBash, worldBashMixedInputs, worldImportProvenanceLaws, worldResidencyBoundaries, worldRecoveryCustody, worldRejectionDiagnosticBoundaries, worldValueTypeHistories, worldCapturedValueTypeHistories, worldHistoricalValueTypeSelections, bufferedImportSyntaxBoundaries, bufferedImportRefinementLineage) where
+module RequestInputsTest (worldOperandIdentityVectors, worldProductIdentityVectors, canonicalLoadFailureTransport, candidateNativeCensusTransport, diagnosticCounterCapture, ownedArenaRangeReads, artifactByteOwnership, sourceEvidenceEquality, worldDependencyEvidenceHistory, requestInputHistories, requestInputBoundaries, retainedCompilationPublication, fixtureIssuerCountingHistories, ownedScopeInputReuse, capturedCanonicalPromotionRefusesReadableMissingInputs, compilerTimingControl, validationTimingControl, compilerTimingRoundtrip, compilerTaskAttemptHistories, freshOutputSealSetLaws, worldRowBudgetChecks, compilerServiceBootBoundaries, worldTransportRelease, worldCellPlanReacquisition, worldCellAdmissionParse, worldSelectedHomeSupport, worldPackageRelationOffers, worldCanonicalOriginalReuse, worldCarriedImportTypes, worldCarriedLiteralBash, worldBashMixedInputs, worldImportProvenanceLaws, worldResidencyBoundaries, worldRecoveryCustody, worldRejectionDiagnosticBoundaries, worldValueTypeHistories, worldCapturedValueTypeHistories, worldHistoricalValueTypeSelections, bufferedImportSyntaxBoundaries, bufferedImportRefinementLineage) where
 
 import Tidepool.GhcPipeline (WorldCellStageIdentity(..), encodeWorldCellStageIdentity, worldProductContextDigest, PhasePreparationWork(..), pprNativeInputBasis, pprAcceptedCandidates, scopedParserFlags)
 import Tidepool.RequestCompletion (finishCompletion, captureCompletion, completionResult, completionFailures, completionAsync, BodyOutcome(..), CleanupStage(CompilerScopeRestore), cleanupStage, cleanupException)
@@ -134,6 +134,7 @@ import Tidepool.ExactScope
   , newWorldPrimaryDecoder, newWorldAdmissionReader, worldInputsSamePrimary
   , newExactInputOwner, newWorldInputReader, worldIfaceDecoder, readExactScopeWithOwner, scopeInterfaceBytes, readScopedInterfaces, reuseWorldDependencyEncoding
   , exactInputRetentionLimits, optionalInputByteLimit, commitWorldInputRetention, publishModuleRowDonor, moduleRowRetention
+  , reuseWorldPackageEncoding
   , worldInputsLexicalSurface, worldLexicalImportLines, worldLexicalDeclaration
   , WorldObservationProfile(..), worldLexicalObservation, worldObservationProfile
   , worldObservationFragment, worldObservationImports, worldObservationRequestTypes, worldObservationInputType
@@ -183,7 +184,7 @@ import Tidepool.ImportAdmission
   ( compilationScope, compilationSourceSelection
   , writeCheckedExactCompilation, writeRetainedExactCompilation
   , ExactCompilationPublication(..), writeRetainedExactCompilationWithOutputsAndPublication )
-import Tidepool.PackageWitness (PackageImportRoot(..), PackageImportEvidence(..), decodeCapturedPackageImports)
+import Tidepool.PackageWitness (PackageOccurrence(..), PackageRelation(..), PackageImportRoot(..), PackageImportEvidence(..), decodeCapturedPackageImports)
 import Tidepool.PackageWitness (readCompilerPackageBoot, requireObservationPackageEnvironment, captureSupportedPackageProfileWith)
 import Tidepool.ArtifactBytes
 import Tidepool.RequestInputs
@@ -5344,8 +5345,8 @@ checkOfferedWorldItem compiler question = do
   held <- case initial of
     TList [TString "TPCWPREP10",_,_,_,_,_,TList common,_,_] -> do
       let payload path = any (\suffix -> T.isSuffixOf suffix path)
-            [".finalized.hi",".finalized.core",".finalized.packages.cbor",".finalized.certificate.cbor"
-            ,".finalized.value.hi",".finalized.value.packages.cbor",".dependencies.cbor",".selected.cbor"]
+            [".finalized.hi",".finalized.core",".finalized.certificate.cbor"
+            ,".finalized.value.hi",".packages.cbor",".dependencies.cbor",".selected.cbor"]
             || any (\prefix -> T.isPrefixOf prefix path)
               ["stage-0/package-interfaces/","stage-0/package-products/"]
       forM [(path,sha) | TList [TString path,TBytes sha] <- common, payload path] $ \(path,sha) -> do
@@ -5382,14 +5383,146 @@ checkOfferedWorldItem compiler question = do
     (fail "World row offer changed the item, semantic manifest or unoffered module bytes")
   receipt <- readCodecTerm (worldCellPrepareOutput question)
   case receipt of
-    TList [TString "TPCWPREP10",_,_,_,TList [TString "prepared",TList [TList [TInt 0,TInt 1,TBytes itemSha]]],_,TList common,_,_]
-      | itemSha == SHA.hash item -> do
+    TList [TString "TPCWPREP10",_,_,_,TList [TString "prepared",TList [TList [TInt 0,TInt generation,TBytes itemSha]]],_,TList common,_,_]
+      | [(0,PlannedBind expected)] <- worldCellPrepareSlots question
+      , toInteger generation == toInteger expected, itemSha == SHA.hash item -> do
           let actual = [(path,sha,size) | TList [TString path,TBytes sha,TInt size] <- common]
           unless (actual == held) (fail "World file offer changed names, seals, sizes or order")
           forM_ held $ \(path,_,_) -> do
             exists <- doesFileExist (directory </> T.unpack path)
             when exists (fail "World re-materialized a receiver-held file")
     _ -> fail "offered World receipt differs from the unoffered item's identity"
+
+-- Two occurrences may have the same envelope and distinct slot histories.
+-- A complete hit must leave the new encoding unevaluated.
+packageRelationRetention :: IO ()
+packageRelationRetention = do
+  owner <- newExactInputOwner
+  let hold = reuseWorldPackageEncoding (Just owner)
+      row = PackageOccurrence "envelope" "unit" "Module" "interface" "version" [1,0]
+      other = row {packageOccurrenceImports=[0,1]}
+      table = PackageRelation [row,other] [("package-products/a.cbor","seal")]
+      first = captureArtifactBytes "first"
+      second = captureArtifactBytes "second"
+      allowance = optionalInputByteLimit (exactInputRetentionLimits owner)
+      expect expected action = action >>= \actual ->
+        unless (actual == expected) (fail "package relation reuse crossed ordered facts or budget")
+  expect (False,first) (hold table first)
+  (_,charge,_) <- moduleRowRetention owner
+  unless (charge > toInteger (BS.length (artifactBytes first)) && charge <= allowance)
+    (fail "package relation did not charge its key and file together")
+  expect (True,first) (hold table (error "re-encoded a held package relation"))
+  forM_ [table {packageOccurrences=[other,row]},table {packageOccurrences=[row,row]}
+        ,table {packageOccurrences=[row {packageOccurrenceDefiningVersionSha256="changed"},other]}
+        ,table {packageProducts=[("package-products/a.cbor","changed")]}] $ \changed -> do
+    expect (False,second) (hold changed second)
+    expect (False,first) (hold table first)
+  commitWorldInputRetention owner allowance (pure ())
+  expect (False,second) (hold table second)
+  expect (False,second) (hold table second)
+  expect (0,0,0) (moduleRowRetention owner)
+
+-- Reconstruct every package owner and import slot from a single target's
+-- physical envelopes. The repeated request receives only the file offer.
+worldPackageRelationOffers :: IO ()
+worldPackageRelationOffers = withCapturedWorldContext $ \handles work producer profile parcel _ -> do
+  packageRelationRetention
+  generatedRoot <- lookupEnv "TIDEPOOL_TEST_EFFECTS_DIR" >>= maybe
+    (fail "missing declared generated effects source resource") pure
+  generated <- captureWorldSourceFiles generatedRoot generatedRoot
+  let support = BS8.unlines
+        ["module APackage where","import Data.List (reverse)"
+        ,"{-# NOINLINE backwards #-}","backwards :: [Int] -> [Int]","backwards = reverse"]
+      template = unlines
+        ["{-# LANGUAGE DataKinds, FlexibleContexts #-}","{{CELL_PRAGMAS}}"
+        ,"module CellCheck where","import Prelude","import Control.Monad.Freer (Eff)"
+        ,"import qualified APackage","{{CELL_IMPORTS}}"
+        ,"__tidepoolInEffectRow :: Eff '[] value -> Eff '[] value"
+        ,"__tidepoolInEffectRow = id","{{CELL_DECLS}}"
+        ,"__tidepool_cell_check :: Eff '[] ()"
+        ,"__tidepool_cell_check = do { {{CELL_BODY}} ; pure () }"]
+      output = work </> "package-relation"
+      stage = output </> "stage-0"
+      recipe = WorldCellRecipe "let answer = APackage.backwards [1,2]" template []
+  (packet,_) <- writeWorldCellAdmissionPacketWithSources handles work producer profile parcel
+    (("APackage.hs",support):generated)
+  facts <- newExactInputOwner >>= \owner -> readWorldInputsWithOwner owner packet
+  directory <- canonicalizePath work
+  createDirectory output
+  let identity = worldInputsIdentity facts
+  withRootedCompilerEnvironment directory $ withQuietStdout $
+    withResidentCompilerScopes [] $ \scopes -> scopes (pure ()) $ \compiler -> do
+      ExactInputsReady _ reference _ <- scopedEnsureWorld compiler
+        (ExactInputsRequest identity (CompleteExactInputs packet))
+      planArgs <- decodeWorldArgs [WorldCellPlan
+        (WorldCellPlanRequest identity reference recipe Nothing (work </> "plan.cbor"))]
+      plan <- (withBoundCompilerRequest (const (pure ())) compiler (admitFixtureRequest planArgs)
+        >=> finishCompletion) runBoundWorldCellPlan
+      let question = WorldCellPrepareRequest identity reference recipe Nothing plan
+            (BS.replicate 32 9) 17 [(0,PlannedBind 41)] output (output </> "prepared.cbor") [] []
+          reuse = "world_package_relation_reused"
+      args <- decodeWorldArgs [WorldCellPrepare question]
+      (_,counts,_) <- captureDiagnosticsWithCounters [(reuse,2)] $ do
+        (withBoundCompilerRequest (const (pure ())) compiler (admitFixtureRequest args)
+          >=> finishCompletion) $ \request -> do
+            completed <- prepareWorldCell request >>= either (fail . show) pure
+            mapM_ (commitPreparedWorldDependencies request) completed
+        TList [TString "TPCERT",TInt 16,TList fields] <- readCodecTerm (stage </> "certified-products.cbor")
+        let links = reverse fields
+        (bodySeal,size) <- case links of
+          _:TList [TInt 6,TBytes stageSeal,ref@(TList [TBytes sha,TInt len]),targets,homes,originals]:_ -> do
+            unless (stageSeal == SHA.hash (encode (TList [TInt 3,ref,targets,homes,originals])))
+              (fail "World package stage did not commit to its relation and current roots")
+            TList [TString "TPCERT",TInt 14,TList [TString "segment-item",_,_,TList
+              [TInt 3,TBytes itemSeal,_,target,roots,itemHomes,itemOriginals]]] <-
+              readCodecTerm (output </> "item-0" </> "certified-products.cbor")
+            unless (stageSeal == itemSeal && targets == TList [TList [target,roots]]
+                && homes == itemHomes && originals == itemOriginals)
+              (fail "item selection lost its stage commitment or exact package roots")
+            pure (sha,len)
+          _ -> fail "World support stage did not factor the package relation"
+        names <- listDirectory stage
+        [file] <- pure [name | name <- names, length name == 64 + length (".packages.cbor" :: String)
+                              , ".packages.cbor" `isSuffixOf` name]
+        body <- BS.readFile (stage </> file)
+        unless (file == digest body ++ ".packages.cbor" && SHA.hash body == bodySeal && BS.length body == size)
+          (fail "World package relation file differs from its descriptor")
+        TList [TString "TPCWPKG",TInt 1,TList rows,TList products] <- readCodecTerm (stage </> file)
+        envelopes <- sort <$> listDirectory (stage </> "package-products")
+        expected <- forM envelopes $ \name -> do
+          let path = "package-products" </> name
+          bytes <- BS.readFile (stage </> path)
+          pure (TList [TString (T.pack path),TBytes (SHA.hash bytes)])
+        let selected = Set.fromList [seal | TList (_:TBytes seal:_) <- rows]
+        unless (not (null rows) && products == expected
+            && selected == Set.fromList [seal | TList [_,TBytes seal] <- expected])
+          (fail "World package products differ from the complete physical inventory")
+        groups <- forM (zip [0..] rows) $ \(i,row) -> do
+          TList [TInt ordinal,TBytes seal,u,m,iface,version,TList imports] <- pure row
+          [path] <- pure [p | TList [TString p,TBytes sha] <- products, seal == sha]
+          TList [TString "TPPACKAGEGROUP1",TList [unit,name,TBytes actualProducer,TBytes actualProfile,hi,v],TBytes payload] <-
+            readCodecTerm (stage </> T.unpack path)
+          unless (i == ordinal && [u,m,iface,version] == [unit,name,hi,v]
+              && actualProducer == producer && actualProfile == profile)
+            (fail "World occurrence identity differs from its defining product")
+          case deserialiseFromBytes decodeTerm (BL.fromStrict payload) of
+            Right (rest,TList (TString "TPGRP":TInt 2:_:TList binders:_:_:_:_:_:_:TList globals:_))
+              | BL.null rest -> pure (i,binders,globals,imports)
+            _ -> fail "malformed package group in World product"
+        let exports = [(encode binder,i) | (i,binders,_,_) <- groups, binder <- binders]
+            owners = Map.fromList exports
+        unless (length exports == Map.size owners) (fail "one World target repeated a package binder")
+        forM_ groups $ \(_,_,globals,imports) -> do
+          required <- forM globals $ \input -> do
+            TList (binder:_) <- pure input
+            Just i <- pure (Map.lookup (encode binder) owners)
+            pure (TList [TString "local",TInt i])
+          unless (required == imports) (fail "package relation changed an ordered import slot")
+        checkOfferedWorldItem compiler question
+        exists <- doesFileExist (stage </> file)
+        when exists (fail "World rewrote its offered package relation")
+      unless (capturedDiagnosticCounterValues counts reuse == Just [0,1])
+        (fail "World package relation did not reuse its neutral encoding")
 
 -- A trailing declaration needs a previously unreached export. Its preceding
 -- executable stage supplies an independent complete inventory for comparison.

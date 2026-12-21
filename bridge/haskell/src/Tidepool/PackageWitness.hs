@@ -1,6 +1,7 @@
 -- | Exact package selections shared by authored compiler evidence and joins.
 module Tidepool.PackageWitness
   ( PackageImportRoot(..), PackageImportEvidence(..), CompilerProvidedImport(..)
+  , PackageOccurrence(..), PackageRelation(..)
   , emptyPackageImports, encodeCompilerProvidedImport, packageImportRoot, validatePackageImportRoot
   , sealPackageImports, readPackageImports, revalidatePackageImports, encodePackageImports, decodeCapturedPackageImports
   , decodeCapturedPackageImportsWithTiming
@@ -67,6 +68,24 @@ import System.Posix.Files (createLink)
 import Tidepool.ExactHydration (ExactIfaceArtifact(..))
 import Tidepool.Timing (readTimingEnabled, timeDetailPhase, emitCount)
 import Tidepool.BoundedRead (FileObservations, FileObservation(..), observeFile, withFileObservations, fileObservationTotals, readFileAtMost)
+
+-- The position identifies an occurrence, including separate demands that
+-- happen to share the same envelope and ordered import slots.
+data PackageOccurrence = PackageOccurrence
+  { packageOccurrenceEnvelopeSha256 :: !BS.ByteString
+  , packageOccurrenceUnit :: !T.Text
+  , packageOccurrenceModule :: !T.Text
+  , packageOccurrenceDefiningInterfaceSha256 :: !BS.ByteString
+  , packageOccurrenceDefiningVersionSha256 :: !BS.ByteString
+  , packageOccurrenceImports :: [Word32]
+  } deriving (Eq, Show)
+
+-- Relative product names and ordered occurrence facts are independent of
+-- the stage roots, file offers, and target-specific grants.
+data PackageRelation = PackageRelation
+  { packageOccurrences :: ![PackageOccurrence]
+  , packageProducts :: ![(T.Text,BS.ByteString)]
+  } deriving (Eq, Show)
 
 -- Directness is certified by the authored import evidence owner. This witness
 -- authenticates the actual selected package interface, including unused imports.

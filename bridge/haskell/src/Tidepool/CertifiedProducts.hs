@@ -11,8 +11,7 @@ module Tidepool.CertifiedProducts
   , issuePackageLinkIndex, historicalHomeGroups
   , validatePriorNativeInputs, certifiedStageNativeStore, nativeGlobalWitness, historicalNativeRecords, candidateNativeGlobalWitness, certifiedContextBinders, certifiedBinderInputClosure, certifiedOriginalReference, validatePriorHomeGroups
   , resolvePackageGlobal, resolvePackageGlobals, captureSelectedPackageWitnesses, homeInterfaceUsageOwners, readyNativeProductSourceSha256
-  , PackageOccurrence, PackageLinks, PackageLinkIndex
-  , emptyPackageLinks, emptyPackageLinkIndex, encodePackageLinks
+  , PackageLinkIndex, emptyPackageLinkIndex
   , validatePackageTargetRoots
   , OriginalUseClosureFailure(..), validateOriginalUseClosure, retainedInputClosureFromWitnesses
   , WitnessOwnerFor(..), CertifiedGroupFor(..), mergeCertifiedGroupObservations
@@ -77,7 +76,7 @@ import Tidepool.ExecutionProjection
   ( PreparedPackageTarget, packageTargetName, packageTargetProgram, packageTargetImports
   , packageTargetOriginalImports, packageTargetPriorHomeImports, packageTargetHistoricalHomeImports, packageTargetLocalHomeBindings )
 import Tidepool.ExactScope
-  ( ExactInputOwner, reuseSupportEncoding, ExactScope , scopeAvailableNativeGroupObservations, scopeHistoricalNativeGroups, scopeHistoricalSourceRequirements, originalCarrier, scopeNativeOriginalResolution, scopeProducts, scopeInterfaces, ExactProduct(..), ExactOriginalGroup(..), scopeValueInterfaces
+  ( ExactInputOwner, reuseSupportEncoding, reuseWorldPackageEncoding, ExactScope, scopeAvailableNativeGroupObservations, scopeHistoricalNativeGroups, scopeHistoricalSourceRequirements, originalCarrier, scopeNativeOriginalResolution, scopeProducts, scopeInterfaces, ExactProduct(..), ExactOriginalGroup(..), scopeValueInterfaces
   , WorldOriginalReference, worldOriginalReferenceOwner, worldOriginalReferenceBindings
   , CanonicalInterfaceProof, canonicalCertificateSha256, canonicalSourceSha256, originalGroupFromProjected
   , canonicalInterfaceInput, canonicalProofOriginalBody )
@@ -90,7 +89,7 @@ import Tidepool.OriginalProductRoots
 import Tidepool.ModuleCandidates
   ( CandidateGlobal(..), CandidateGroup(..), ModuleCandidate(..) )
 import Tidepool.PackageWitness
-  ( PackageImportRoot(..), PackageImportEvidence(..), packageImportRoot, validatePackageImportRoot
+  ( PackageOccurrence(..), PackageRelation(..), PackageImportRoot(..), PackageImportEvidence(..), packageImportRoot, validatePackageImportRoot
   , decodeCapturedPackageImports )
 import Tidepool.FatIface (readPackageInterface, readHomeInterface)
 import Tidepool.ExactHydration
@@ -106,51 +105,19 @@ import Tidepool.ArtifactBytes (ArtifactBytes, FileOffer, DeliveredArtifact, deli
 
 data CertifiedProductKind = OrdinaryProductFacts | SegmentOriginalFacts
 
--- One producer-issued package occurrence. Its identity is the row position,
--- never its envelope SHA: two rows may share an envelope only under distinct
--- ordered child histories, and their identity remains their distinct id.
-data PackageOccurrence = PackageOccurrence
-  { packageOccurrenceEnvelopeSha256 :: !BS.ByteString
-  , packageOccurrenceUnit :: !T.Text
-  , packageOccurrenceModule :: !T.Text
-  , packageOccurrenceDefiningInterfaceSha256 :: !BS.ByteString
-  , packageOccurrenceDefiningVersionSha256 :: !BS.ByteString
-  , packageOccurrenceImports :: [Word32]
-  } deriving (Eq, Show)
-
--- The complete frozen linkage manifest. Target roots name the original
--- projection key. HOME roots qualify that key once more by unit, module and
--- original ordinal so equal module names from separate projections never merge.
--- Original-use roots retain the occurrence choices for external native demand;
--- Rust joins these exact uses to its already acquired group and slot obligations.
 type HomePackageCoordinate = (T.Text, PriorHomeGroup)
-
-data PackageLinks = PackageLinks
-  { packageLinksStageId :: !BS.ByteString
-  , packageLinksOccurrences :: [PackageOccurrence]
-  , packageLinksTargetRoots :: Map.Map T.Text [Word32]
-  , packageLinksHomeRoots :: Map.Map HomePackageCoordinate [Word32]
-  , packageLinksOriginalRoots :: Map.Map (T.Text,WorldOriginalReference,SymbolIdentity) [(SymbolIdentity,Word32)]
-  , packageLinksProducts :: [(FilePath, BS.ByteString)]
-  } deriving (Eq, Show)
-
-emptyPackageLinks :: PackageLinks
-emptyPackageLinks = PackageLinks (packageLinkIndexStageId emptyPackageLinkIndex)
-  [] Map.empty Map.empty Map.empty []
 
 -- The stage owns one occurrence table. Each ordinary/item consumer retains its
 -- ordered links, and fresh HOME groups retain the links issued by their actual
 -- product projection.
 data PackageLinkIndex = PackageLinkIndex
-  { packageLinkIndexStageId :: !BS.ByteString
-  , packageLinkIndexOccurrences :: [PackageOccurrence]
+  { packageLinkIndexRelation :: !PackageRelation
   , packageLinkIndexTargetOwners :: Map.Map T.Text (Map.Map SymbolIdentity Word32)
   , packageLinkIndexTargetRoots :: Map.Map T.Text [Word32]
   , packageLinkIndexHomeRoots :: Map.Map HomePackageCoordinate [Word32]
   , packageLinkIndexExpectedHomeRoots :: Set.Set HomePackageCoordinate
   , packageLinkIndexPriorHomeGroups :: Map.Map T.Text (Map.Map PriorHomeGroup [SymbolIdentity])
   , packageLinkIndexOriginalRoots :: Map.Map (T.Text,WorldOriginalReference,SymbolIdentity) [(SymbolIdentity,Word32)]
-  , packageLinkIndexProducts :: [(FilePath, BS.ByteString)]
   } deriving (Eq, Show)
 
 -- Original-only captures still seal their empty stage through the package issuer.
@@ -207,33 +174,54 @@ issuePackageLinkIndex occurrenceFacts owners targetRoots homeRoots expected prio
   | otherwise =
       let occurrences = [PackageOccurrence envelope unit name interface version imports
                         | (envelope,unit,name,interface,version,imports) <- occurrenceFacts]
-          stageId = packageStageIdentity occurrences targetRoots homeRoots originalRoots products
-      in Right (PackageLinkIndex stageId occurrences owners targetRoots homeRoots expected priorHomeGroups originalRoots products)
+          relation = PackageRelation occurrences [(T.pack name,seal) | (name,seal) <- products]
+      in Right (PackageLinkIndex relation owners targetRoots homeRoots expected priorHomeGroups originalRoots)
 
-encodePackageLinks :: PackageLinks -> Encoding
-encodePackageLinks links = array
-  [ encodeWord 5
-  , encodeBytes (packageLinksStageId links)
-  , list encodeOccurrenceRow (zip [0 :: Word32 ..] (packageLinksOccurrences links))
-  , list encodeTargetRoots (Map.toAscList (packageLinksTargetRoots links))
-  , list encodeHomePackageRoot (Map.toAscList (packageLinksHomeRoots links))
-  , list encodeOriginalUseRoot (Map.toAscList (packageLinksOriginalRoots links))
-  , list encodeProduct (packageLinksProducts links)
-  ]
+encodePackageProducts :: PackageRelation -> Encoding
+encodePackageProducts = list (\(path,seal) -> array [encodeString path,encodeBytes seal]) . packageProducts
+
+-- The legacy stage seal uses implicit occurrence positions. Both wire forms
+-- transmit the explicit ordinal alongside the same ordered occurrence fields.
+encodeOccurrences :: Bool -> PackageRelation -> Encoding
+encodeOccurrences indexed relation = list row (zip [0 :: Word32 ..] (packageOccurrences relation))
   where
-    encodeOccurrenceRow (index, occurrence) = array
-      [ encodeWord (fromIntegral index)
-      , encodeBytes (packageOccurrenceEnvelopeSha256 occurrence)
+    row (index,occurrence) = array ([encodeWord (fromIntegral index) | indexed] ++
+      [ encodeBytes (packageOccurrenceEnvelopeSha256 occurrence)
       , encodeString (packageOccurrenceUnit occurrence)
       , encodeString (packageOccurrenceModule occurrence)
       , encodeBytes (packageOccurrenceDefiningInterfaceSha256 occurrence)
       , encodeBytes (packageOccurrenceDefiningVersionSha256 occurrence)
       , list encodeLink (packageOccurrenceImports occurrence)
+      ])
+
+encodePackageLinks :: Maybe (Maybe ExactInputOwner,FilePath) -> FileOffer -> PackageLinkIndex
+  -> IO (BS.ByteString,Encoding,[(FilePath,DeliveredArtifact)])
+encodePackageLinks destination offered index = case destination of
+  Nothing -> do
+    let seal = stage (encodeWord 2 : encodeOccurrences False relation : roots ++ [products])
+    pure (seal,array (encodeWord 5 : encodeBytes seal : occurrences : roots ++ [products]),[])
+  Just (owner,root) -> do
+    let fresh = captureArtifactBytes (toStrictByteString (array
+          [encodeString "TPCWPKG",encodeWord 1,occurrences,products]))
+    (hit,body) <- reuseWorldPackageEncoding owner relation fresh
+    let descriptor = array [encodeBytes (artifactDigestBytes body),encodeWord64 (fromIntegral (artifactLength body))]
+        seal = stage (encodeWord 3 : descriptor : roots)
+        path = root </> (artifactSha256 body ++ ".packages.cbor")
+    delivery <- deliverArtifact offered body (BS.writeFile path (artifactBytes body))
+    timing <- readTimingEnabled
+    emitCount timing "world_package_relation_reused" (if hit then 1 else 0)
+    pure (seal,array (encodeWord 6 : encodeBytes seal : descriptor : roots),[(path,delivery)])
+  where
+    relation = packageLinkIndexRelation index
+    occurrences = encodeOccurrences True relation
+    products = encodePackageProducts relation
+    stage = SHA256.hash . toStrictByteString . array
+    roots =
+      [ list (\(target,links) -> array [encodeString target,list encodeLink links])
+          (Map.toAscList (packageLinkIndexTargetRoots index))
+      , list encodeHomePackageRoot (Map.toAscList (packageLinkIndexHomeRoots index))
+      , list encodeOriginalUseRoot (Map.toAscList (packageLinkIndexOriginalRoots index))
       ]
-    encodeTargetRoots (target, roots) = array
-      [encodeString target, list encodeLink roots]
-    encodeProduct (path, seal) =
-      array [encodeString (T.pack path), encodeBytes seal]
 
 -- The stage digest, stage manifest, and item selection commit to identical HOME
 -- coordinates. Older versionless coordinates retain their original encoding.
@@ -267,35 +255,6 @@ encodeOriginalUse reference binder =
       binding (artifact,scope) = array [encodeBytes artifact,encodeBytes scope]
   in array [encodeString unit,encodeString name,binding interface,binding original,encodeReceiptIdentity binder]
 
-packageStageIdentity
-  :: [PackageOccurrence]
-  -> Map.Map T.Text [Word32]
-  -> Map.Map HomePackageCoordinate [Word32]
-  -> Map.Map (T.Text,WorldOriginalReference,SymbolIdentity) [(SymbolIdentity,Word32)]
-  -> [(FilePath, BS.ByteString)]
-  -> BS.ByteString
-packageStageIdentity occurrences targetRoots homeRoots originalRoots products = SHA256.hash
-  (toStrictByteString (array
-    [ encodeWord 2
-    , list encodeOccurrence occurrences
-    , list encodeTarget (Map.toAscList targetRoots)
-    , list encodeHomePackageRoot (Map.toAscList homeRoots)
-    , list encodeOriginalUseRoot (Map.toAscList originalRoots)
-    , list encodeProduct products
-    ]))
-  where
-    encodeOccurrence occurrence = array
-      [ encodeBytes (packageOccurrenceEnvelopeSha256 occurrence)
-      , encodeString (packageOccurrenceUnit occurrence)
-      , encodeString (packageOccurrenceModule occurrence)
-      , encodeBytes (packageOccurrenceDefiningInterfaceSha256 occurrence)
-      , encodeBytes (packageOccurrenceDefiningVersionSha256 occurrence)
-      , list encodeLink (packageOccurrenceImports occurrence)
-      ]
-    encodeTarget (target, roots) = array
-      [encodeString target, list encodeLink roots]
-    encodeProduct (path, seal) = array [encodeString (T.pack path),encodeBytes seal]
-
 validatePackageTargetRoots
   :: Map.Map T.Text [Word32]
   -> Map.Map T.Text [Word32]
@@ -313,6 +272,7 @@ data TargetCertificationContext = TargetCertificationContext
   , targetBinderAvailability :: Set.Set SymbolIdentity
   , targetInterfaceSeals :: Map.Map (T.Text,T.Text) T.Text
   , targetPackageLinkIndex :: PackageLinkIndex
+  , targetPackageStageId :: !BS.ByteString
   }
 
 certifiedStageNativeStore :: TargetCertificationContext -> CertifiedStageNativeStore
@@ -659,7 +619,7 @@ selectItemPackage context target = do
     (Left "item prior HOME package roots differ from its issued target")
   pure ItemPackageSelection
     { itemSelectionProgram = packageTargetProgram target
-    , itemSelectionStageSha256 = packageLinkIndexStageId index
+    , itemSelectionStageSha256 = targetPackageStageId context
     , itemSelectionTarget = name
     , itemSelectionTargetRoots = selectedRoots
     , itemSelectionHomeRoots = Map.fromList
@@ -1342,6 +1302,11 @@ encodeCertifiedOriginalProductsWithCapture issuer offered outputRoot prior origi
               emitCount timing "world_support_groups_reused" (if hit then fromIntegral (sum (map (length . rows) support)) else 0)
               pure (delta,seals,[array [encodeBytes (artifactDigestBytes body),encodeWord64 (fromIntegral (artifactLength body))]],[(name,delivery)])
             _ -> pure (products,stageSeals,[],[])
+          let relationDestination = case (outputRoot,split) of
+                (Just root,Just (owner,_,_,_,_)) -> Just (owner,root)
+                _ -> Nothing
+          (packageStageId,encodedPackageLinks,relationWrites) <-
+            encodePackageLinks relationDestination offered packageLinks
           let (encodeReference,encodedGlobals,encodedCoordinates) = dictionary inline (concatMap snd targetRowsReady)
               encodedModules = encodeRows False encodeReference inline
               encodedTargets =
@@ -1369,19 +1334,7 @@ encodeCertifiedOriginalProductsWithCapture issuer offered outputRoot prior origi
                 [coordinate | (_,coordinate) <- Set.toList expectedHomeRoots]
               -- Each demanded target HOME group carries its issued package
               -- roots, whether its native product rows are current or cached.
-              homeRoots = Map.restrictKeys
-                (packageLinkIndexHomeRoots packageLinks) expectedHomeRoots
-              targetRoots = case kind of
-                OrdinaryProductFacts -> packageLinkIndexTargetRoots packageLinks
-                SegmentOriginalFacts -> packageLinkIndexTargetRoots packageLinks
-              encodedPackageLinks = encodePackageLinks
-                (PackageLinks
-                  (packageLinkIndexStageId packageLinks)
-                  (packageLinkIndexOccurrences packageLinks)
-                  targetRoots
-                  homeRoots
-                  (packageLinkIndexOriginalRoots packageLinks)
-                  (packageLinkIndexProducts packageLinks))
+              homeRoots = packageLinkIndexHomeRoots packageLinks
               originalFields =
                 [encodedModules, list id encodedPackages
                 ,encodedGlobals
@@ -1389,8 +1342,7 @@ encodeCertifiedOriginalProductsWithCapture issuer offered outputRoot prior origi
                 ,encodedCoordinates]
                 -- Finite receipts also carry the product table outside the
                 -- links. A live World stage uses the stage table once.
-                ++ [list (\(path,seal) -> array [encodeString (T.pack path),encodeBytes seal])
-                      (packageLinkIndexProducts packageLinks) | null additional]
+                ++ [encodePackageProducts (packageLinkIndexRelation packageLinks) | null additional]
               payload = case kind of
                 OrdinaryProductFacts -> array (encodeString "ordinary" :
                   encodedModules : list id encodedTargets : drop 1 originalFields ++ [encodedPackageLinks])
@@ -1412,7 +1364,7 @@ encodeCertifiedOriginalProductsWithCapture issuer offered outputRoot prior origi
                   (Set.fromList [path | (path,delivery) <- packageInterfaceWrites, deliveredByHost delivery]))
                 (Set.unions [Map.keysSet originalReferences,Set.fromList (map fst binders),maybe Set.empty targetBinderAvailability prior])
                 (Map.union borrowedSeals (Map.union (Map.map Set.findMin interfaceSeals) previousSeals))
-                packageLinks
+                packageLinks packageStageId
           pure $ do
             sourceSeals <- renderNativeSourceSealResult $ admittedNativeSourceSeals exact cached
               >>= mergeNativeSourceSeals (maybe Map.empty targetNativeSourceSeals prior)
@@ -1431,7 +1383,7 @@ encodeCertifiedOriginalProductsWithCapture issuer offered outputRoot prior origi
             -- Only the native mode can issue the backed continuation context.
             context <- (case validation of
               DataOnlyTargets _ _ -> do
-                unless (Map.null originalReferences && null (packageLinkIndexOccurrences packageLinks)
+                unless (Map.null originalReferences && null (packageOccurrences (packageLinkIndexRelation packageLinks))
                     && Map.null (packageLinkIndexOriginalRoots packageLinks)
                     && maybe True (const False) prior)
                   (Left "DATA-only certification received native Original or package authority")
@@ -1530,7 +1482,7 @@ encodeCertifiedOriginalProductsWithCapture issuer offered outputRoot prior origi
             if Map.keysSet homeRoots /= expectedHomeRoots
               then Left "fresh HOME package roots were not consumed exactly"
               else Right ()
-            Right (certificateBytes,versions,context,writes ++ packageInterfaceWrites)
+            Right (certificateBytes,versions,context,writes ++ relationWrites ++ packageInterfaceWrites)
 
 -- Selection consumes the same witnesses that issue the item certificate.
 -- Compiler-only names outside this executable closure create no value demand.

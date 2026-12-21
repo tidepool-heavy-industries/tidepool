@@ -162,15 +162,23 @@ A later selection has its own seal.
 
 A World stage can separate a closed set of fresh support modules from its
 single fresh target. TPCERT16 names a digest and size for a support file in
-the same stage. The live receipt lists each package product once, inside
-its linkage table. Older finite receipts keep their two tables and readers
-check them for equality. Its group and witness indices are local to that file. The
+the same stage. Group and witness indices are local to that file. The
 receiving stage binds each support row to its current manifest and dependency
 evidence. The support version context covers the ordered support certificate,
 native singleton seals and package sidecar seals. The target retains the full
 World, plan, admission, stage and producer context. TPCERT14 carries the
 inline witnesses for other stages. Both forms can carry selected support.
-Transfer choices leave the logical receipt intact.
+
+The TPCERT16 package links v6 descriptor names a second common file,
+`<sha256>.packages.cbor`. This TPCWPKG v1 relation contains the ordered
+occurrences, including their ordered import slots, and the package product
+table. The compiler can reuse its encoding under the shared input byte
+allowance after comparing every occurrence and product. A v3 stage commitment
+binds the relation digest and length to the current target, HOME and Original
+use roots. Item selections bind that commitment. File offers change physical
+delivery only. Ordinary and segment-original receipts at TPCERT13 and
+TPCERT14 retain inline package links v5 and the separate product table
+checked for equality. Deploy the matched World reader and writer together.
 
 Decoded tables carry no authority. After successful program admission the
 World can retain one generation of immutable Original facts. Reacquisition

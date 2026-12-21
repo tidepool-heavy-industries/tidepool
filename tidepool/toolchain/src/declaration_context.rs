@@ -15655,7 +15655,7 @@ impl<'a> DecodedWorldSourceReceipt<'a> {
         stage_type_anchor_tests::assert_completed_current_stage_ceiling(&inputs, &originals);
         timing.advance("assemble_segment");
         let segment = WorldProgramSegment {
-            package_products: package_products.into(),
+            package_products,
             originals,
             inputs,
             stage: Arc::clone(&self.binding.stage),

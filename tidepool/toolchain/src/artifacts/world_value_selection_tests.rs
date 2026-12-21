@@ -1102,6 +1102,7 @@ fn real_world_package_item_keeps_exact_roots_for_a_later_cell() {
         let prepared = prepare_world_cell_program(checked)?;
         Ok((endpoint, world, source, prepared))
     });
+    let issued = Arc::clone(&prepared.final_packages);
     let first = prepared
         .seal(&admission)
         .expect("package-using World item reaches native END");
@@ -1126,6 +1127,26 @@ fn real_world_package_item_keeps_exact_roots_for_a_later_cell() {
         "a fresh World receipt should reuse admitted package parses"
     );
     assert_eq!(hits, repeat.final_packages.len() as u64);
+    use crate::host_work::HostWorkCounter;
+    let counts = observation.snapshot();
+    let rows = counts.get(HostWorkCounter::WorldPackageRelationRowReuse);
+    assert!(
+        rows > 0,
+        "the repeated stage must consume its held occurrence relation"
+    );
+    assert_eq!(
+        rows,
+        counts.get(HostWorkCounter::WorldPackageOccurrenceReuse)
+    );
+    assert_eq!(hits, counts.get(HostWorkCounter::WorldPackageProductReuse));
+    assert_eq!(
+        issued
+            .iter()
+            .map(|p| p.import_interfaces().len() as u64)
+            .sum::<u64>(),
+        counts.get(HostWorkCounter::WorldPackageImportReuse)
+    );
+    assert!(Arc::ptr_eq(&issued, &repeat.final_packages));
     repeat
         .world
         .assert_package_offer_bounds(&repeat.final_packages[0]);

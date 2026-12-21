@@ -778,6 +778,21 @@ impl CertifiedPackageCodeProduct {
         })
     }
 
+    pub(crate) fn check_link_provenance(
+        &self,
+        output: &crate::artifacts::invocation_output::CapturedNativeOutput<'_>,
+    ) -> CertResult<()> {
+        let owner = self.code().owner();
+        if &owner.compiler_sha256 != output.producer_sha256()
+            || &owner.profile_sha256 != output.profile_sha256()
+        {
+            return Err(CertificationError::Mismatch(
+                "package linkage differs from actual target compiler/profile",
+            ));
+        }
+        Ok(())
+    }
+
     /// Only an actual checked output can issue fresh package code. The worker
     /// declaration names captured bytes, while the captured native output supplies compiler
     /// and profile authority and the receipt supplies checked interface seals.
@@ -787,7 +802,7 @@ impl CertifiedPackageCodeProduct {
         receipt: &CertifiedReceipt,
         interfaces: &PackageInterfaceCustody,
         validation: &mut PackageInterfaceValidation,
-    ) -> CertResult<Vec<Arc<Self>>> {
+    ) -> CertResult<IssuedProducts> {
         if !Arc::ptr_eq(program.operation(), &validation.inventory)
             || relative_prefix.is_absolute()
             || relative_prefix
@@ -799,7 +814,15 @@ impl CertifiedPackageCodeProduct {
         validation
             .inventory
             .reserve::<Arc<Self>>(receipt.package_links.products().len())?;
-        receipt
+        let relation = receipt.package_links.world_relation();
+        if let Some(held) = relation.as_ref().and_then(|r| r.issued.get()) {
+            if held.acquire(program, relative_prefix, receipt, interfaces)? {
+                return Ok(Arc::clone(&held.products));
+            }
+        }
+        let operation = &validation.inventory;
+        let start = operation.work_usage()?.0;
+        let products: IssuedProducts = receipt
             .package_links
             .products()
             .iter()
@@ -814,7 +837,38 @@ impl CertifiedPackageCodeProduct {
                     validation,
                 )
             })
-            .collect()
+            .collect::<CertResult<Vec<_>>>()?
+            .into();
+        if let Some(relation) = relation.filter(|r| r.issued.get().is_none()) {
+            let operation = &validation.inventory;
+            let mut pins = BTreeMap::new();
+            let mut imports = 0;
+            for product in products.iter() {
+                crate::host_work::checkpoint().map_err(CertificationError::Interrupted)?;
+                imports += product.import_interfaces.len() as u64;
+                for token in std::iter::once(&product.defining_interface)
+                    .chain(product.import_interface_witnesses.iter())
+                {
+                    let owner = (token.unit.clone(), token.module.clone());
+                    if let std::collections::btree_map::Entry::Vacant(entry) = pins.entry(owner) {
+                        operation
+                            .reserve::<(CertifiedPackageInterface, [String; 2], [usize; 10])>(1)?;
+                        operation.charge((token.unit.len() + token.module.len()) * 2)?;
+                        entry.insert(Arc::clone(token));
+                    }
+                }
+            }
+            let _ = relation.issued.set(IssuedPackageRelation {
+                producer: *program.producer_sha256(),
+                profile: *program.profile_sha256(),
+                products: Arc::clone(&products),
+                interfaces: pins,
+                occurrence_products: Default::default(),
+                work: operation.work_usage()?.0 - start,
+                imports,
+            });
+        }
+        Ok(products)
     }
 
     fn issue(
@@ -1124,5 +1178,315 @@ mod storage_tests {
             .unwrap()
             .remove("defining_interface");
         assert!(serde_json::from_value::<RecoveryPackageCodeRef>(missing).is_err());
+    }
+}
+
+/// A v6 stage binds its fresh root coordinates to an ordered relation. Receipt
+/// custody must never keep a prior stage's unused products or grants alive.
+#[derive(Clone, Debug)]
+pub(super) struct WorldPackageReference {
+    digest: [u8; 32],
+    length: u64,
+    relation: std::sync::Weak<WorldPackageRelation>,
+}
+
+impl PartialEq for WorldPackageReference {
+    fn eq(&self, other: &Self) -> bool {
+        self.digest == other.digest && self.length == other.length
+    }
+}
+
+impl Eq for WorldPackageReference {}
+
+impl WorldPackageReference {
+    pub(super) fn new(relation: &Arc<WorldPackageRelation>) -> Self {
+        Self {
+            digest: relation.digest,
+            length: relation.length,
+            relation: Arc::downgrade(relation),
+        }
+    }
+
+    pub(super) fn encode(&self) -> Value {
+        value_array([
+            Value::Bytes(self.digest.to_vec()),
+            Value::Integer(self.length.into()),
+        ])
+    }
+}
+
+type PackageRows = (Arc<[PackageOccurrenceRow]>, Arc<[PackageProductOutput]>);
+type IssuedProducts = Arc<[Arc<CertifiedPackageCodeProduct>]>;
+
+/// Published with the exact file generation after successful final-stage
+/// sealing. The offer owner also checks requirements and inventory limits.
+#[derive(Debug)]
+pub(crate) struct WorldPackageRelation {
+    digest: [u8; 32],
+    length: u64,
+    occurrences: Arc<[PackageOccurrenceRow]>,
+    products: Arc<[PackageProductOutput]>,
+    work: usize,
+    issued: std::sync::OnceLock<IssuedPackageRelation>,
+}
+
+#[derive(Debug)]
+struct IssuedPackageRelation {
+    producer: [u8; 32],
+    profile: [u8; 32],
+    products: IssuedProducts,
+    interfaces: BTreeMap<(String, String), Arc<CertifiedPackageInterface>>,
+    occurrence_products: std::sync::OnceLock<IssuedProducts>,
+    work: usize,
+    imports: u64,
+}
+
+impl WorldPackageRelation {
+    pub(super) fn resolve(
+        descriptor: &Value,
+        namespace: &Path,
+        common_files: &BTreeMap<PathBuf, [u8; 32]>,
+        captured: &BTreeMap<PathBuf, crate::compiler_world::WorldOutputFile>,
+        receipt_bytes: usize,
+        operation: &InventoryOperation,
+    ) -> CertResult<Arc<Self>> {
+        let reference = sized(descriptor, 2)?;
+        let digest = bytes32(&reference[0])?;
+        let length = number(&reference[1])?;
+        let path = namespace.join(format!("{}.packages.cbor", hex(&digest)));
+        let file = captured.get(&path).ok_or(CertificationError::Receipt(
+            "missing World package relation",
+        ))?;
+        if common_files.get(&path) != Some(&digest)
+            || *file.sha256() != digest
+            || file.bytes().len() as u64 != length
+        {
+            return Err(CertificationError::Mismatch("World package relation"));
+        }
+        let limit = COMPILER_RECEIPT_BYTES_LIMIT.min(operation.limits().max_bytes);
+        let actual = receipt_bytes.saturating_add(file.bytes().len());
+        if actual > limit {
+            return Err(CertificationError::SizeLimit {
+                format: CertificationFormat::ProductReceipt,
+                actual,
+                limit,
+            });
+        }
+        crate::host_work::checkpoint().map_err(CertificationError::Interrupted)?;
+        if let Some(prior) = file.package_relation.get() {
+            operation.charge(prior.work)?;
+            crate::host_work::record_host_work(
+                crate::host_work::HostWorkCounter::WorldPackageRelationRowReuse,
+                prior.occurrences.len() as u64,
+            );
+            return Ok(Arc::clone(prior));
+        }
+        let start = operation.work_usage()?.0;
+        let value = operation.decode_value(file.bytes(), limit)?;
+        operation.charge_value_copies(&value, 3)?;
+        let body = sized(&value, 4)?;
+        if string(&body[0])? != "TPCWPKG" || number(&body[1])? != 1 {
+            return Err(CertificationError::Receipt(
+                "World package relation version",
+            ));
+        }
+        let (occurrences, products) = decode_package_relation(&body[2], &body[3], operation)?;
+        let parsed = Arc::new(Self {
+            digest,
+            length,
+            occurrences,
+            products,
+            work: operation.work_usage()?.0 - start,
+            issued: Default::default(),
+        });
+        let _ = file.package_relation.set(Arc::clone(&parsed));
+        Ok(parsed)
+    }
+
+    pub(super) fn bind(&self, reference: &Value) -> CertResult<PackageRows> {
+        let descriptor = sized(reference, 2)?;
+        if bytes32(&descriptor[0])? != self.digest || number(&descriptor[1])? != self.length {
+            return Err(CertificationError::Mismatch(
+                "World package relation descriptor",
+            ));
+        }
+        Ok((Arc::clone(&self.occurrences), Arc::clone(&self.products)))
+    }
+
+    pub(crate) fn retention_cost(
+        &self,
+        retained: &BTreeMap<[u8; 32], crate::compiler_world::WorldOutputFile>,
+        products: &[Arc<CertifiedPackageCodeProduct>],
+    ) -> Option<usize> {
+        let issued = self.issued.get()?;
+        if !issued.same_products(products) {
+            return None;
+        }
+        // Body bytes and all parse work are already charged by the offer.
+        let mut extra = issued.work.checked_add(std::mem::size_of_val(products))?;
+        for product in products {
+            let file = retained.get(product.envelope_sha256())?;
+            if !Arc::ptr_eq(file.bytes(), product.bytes()) || file.offered_package.is_none() {
+                return None;
+            }
+            extra = extra
+                .checked_sub(product.bytes().len())?
+                .checked_sub(product.body.parse_work)?;
+        }
+        for token in issued.interfaces.values() {
+            if !Arc::ptr_eq(retained.get(token.sha256())?.bytes(), token.bytes()) {
+                return None;
+            }
+        }
+        self.work
+            .checked_add(extra)?
+            .checked_add(std::mem::size_of::<(Self, [usize; 8])>())?
+            .checked_add(
+                self.occurrences
+                    .len()
+                    .checked_mul(std::mem::size_of::<Arc<CertifiedPackageCodeProduct>>())?,
+            )
+    }
+}
+
+impl IssuedPackageRelation {
+    fn same_products(&self, products: &[Arc<CertifiedPackageCodeProduct>]) -> bool {
+        std::ptr::eq(self.products.as_ref(), products)
+    }
+
+    fn acquire(
+        &self,
+        program: &crate::artifacts::invocation_output::CapturedNativeOutput<'_>,
+        prefix: &Path,
+        receipt: &CertifiedReceipt,
+        interfaces: &PackageInterfaceCustody,
+    ) -> CertResult<bool> {
+        if &self.producer != program.producer_sha256() || &self.profile != program.profile_sha256()
+        {
+            return Err(CertificationError::Mismatch(
+                "package code defining provenance",
+            ));
+        }
+        for (key, pin) in &self.interfaces {
+            crate::host_work::checkpoint().map_err(CertificationError::Interrupted)?;
+            if receipt.finalization.home_units.contains(&key.0)
+                || receipt.packages.get(key).map(|w| &w.sha256) != Some(pin.sha256())
+            {
+                return Err(CertificationError::Mismatch(
+                    "World package relation interface",
+                ));
+            }
+            let current = interfaces
+                .get(key)
+                .filter(|token| token.sha256() == pin.sha256())
+                .ok_or(CertificationError::Mismatch(
+                    "World package relation custody",
+                ))?;
+            if !Arc::ptr_eq(current.bytes(), pin.bytes()) {
+                return Ok(false);
+            }
+        }
+        for (output, product) in receipt
+            .package_links
+            .products()
+            .iter()
+            .zip(self.products.iter())
+        {
+            crate::host_work::checkpoint().map_err(CertificationError::Interrupted)?;
+            let bytes = program
+                .bytes(&prefix.join(&output.relative_path))
+                .map_err(|error| CertificationError::OriginalClosure(Box::new(error)))?;
+            if !Arc::ptr_eq(bytes, product.bytes()) {
+                return Ok(false);
+            }
+        }
+        program.operation().charge(self.work)?;
+        use crate::host_work::{record_host_work, HostWorkCounter};
+        record_host_work(
+            HostWorkCounter::WorldPackageBodyReuse,
+            self.products.len() as u64,
+        );
+        record_host_work(
+            HostWorkCounter::WorldPackageProductReuse,
+            self.products.len() as u64,
+        );
+        record_host_work(HostWorkCounter::WorldPackageImportReuse, self.imports);
+        Ok(true)
+    }
+}
+
+impl PackageLinks {
+    fn world_relation(&self) -> Option<Arc<WorldPackageRelation>> {
+        let relation = self.world.as_ref()?.relation.upgrade()?;
+        (Arc::ptr_eq(&self.products, &relation.products)
+            && Arc::ptr_eq(&self.occurrences, &relation.occurrences))
+        .then_some(relation)
+    }
+
+    /// Reconcile all rows once for the exact issuer and ordered product pins.
+    /// The acquiring target still closes and issues its own permission subset.
+    pub(crate) fn occurrence_products(
+        &self,
+        products: &[Arc<CertifiedPackageCodeProduct>],
+        output: &crate::artifacts::invocation_output::CapturedNativeOutput<'_>,
+    ) -> CertResult<IssuedProducts> {
+        let relation = self.world_relation();
+        let issued = relation
+            .as_ref()
+            .and_then(|r| r.issued.get())
+            .filter(|issued| {
+                &issued.producer == output.producer_sha256()
+                    && &issued.profile == output.profile_sha256()
+                    && issued.same_products(products)
+            });
+        if let Some(rows) = issued.and_then(|issued| issued.occurrence_products.get()) {
+            crate::host_work::checkpoint().map_err(CertificationError::Interrupted)?;
+            crate::host_work::record_host_work(
+                crate::host_work::HostWorkCounter::WorldPackageOccurrenceReuse,
+                rows.len() as u64,
+            );
+            return Ok(Arc::clone(rows));
+        }
+        let mut by_envelope = BTreeMap::new();
+        for product in products {
+            if by_envelope
+                .insert(*product.envelope_sha256(), product)
+                .is_some()
+            {
+                return Err(CertificationError::Mismatch(
+                    "captured output contains duplicate package envelope products",
+                ));
+            }
+        }
+        let mut occurrence_products = Vec::with_capacity(self.occurrences.len());
+        for row in self.occurrences() {
+            crate::host_work::checkpoint().map_err(CertificationError::Interrupted)?;
+            let product = by_envelope
+                .get(row.envelope_sha256())
+                .copied()
+                .ok_or_else(|| {
+                    CertificationError::Mismatch(
+                        "selected occurrence lacks its authenticated product",
+                    )
+                })?;
+            product.check_link_provenance(output)?;
+            let owner = product.code().owner();
+            if owner.unit != row.unit()
+                || owner.module != row.module()
+                || owner.interface_sha256 != *row.defining_interface_sha256()
+                || owner.defining_version_sha256 != *row.defining_version_sha256()
+                || product.code().globals().len() != row.imports().len()
+            {
+                return Err(CertificationError::Mismatch(
+                    "package occurrence differs from its captured product contract",
+                ));
+            }
+            occurrence_products.push(Arc::clone(product));
+        }
+        let rows: IssuedProducts = occurrence_products.into();
+        if let Some(issued) = issued {
+            let _ = issued.occurrence_products.set(Arc::clone(&rows));
+        }
+        Ok(rows)
     }
 }

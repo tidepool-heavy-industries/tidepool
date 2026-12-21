@@ -1221,17 +1221,6 @@ pub(crate) fn link_native_target(
     selection
         .require_output_operation(output.operation())
         .map_err(|error| CompileError::CompilerEvidence(Box::new(error)))?;
-    let check_product = |product: &crate::certified_products::CertifiedPackageCodeProduct| {
-        let owner = product.code().owner();
-        if &owner.compiler_sha256 != output.producer_sha256()
-            || &owner.profile_sha256 != output.profile_sha256()
-        {
-            return Err(failure(
-                "package linkage differs from actual target compiler/profile",
-            ));
-        }
-        Ok(())
-    };
     let manifest = Arc::clone(selection.native_manifest());
     let stage_id = *manifest.stage_id();
     let conflict_context = NativeOccurrenceConflictContext {
@@ -1240,38 +1229,9 @@ pub(crate) fn link_native_target(
         profile: *output.profile_sha256(),
     };
     let occurrences = selection.occurrences();
-    let mut by_envelope = BTreeMap::new();
-    for product in products {
-        if by_envelope
-            .insert(*product.envelope_sha256(), product)
-            .is_some()
-        {
-            return Err(failure(
-                "captured output contains duplicate package envelope products",
-            ));
-        }
-    }
-    let mut occurrence_products = Vec::new();
-    for row in occurrences {
-        crate::host_work::checkpoint()?;
-        let product = by_envelope
-            .get(row.envelope_sha256())
-            .copied()
-            .ok_or_else(|| failure("selected occurrence lacks its authenticated product"))?;
-        check_product(product)?;
-        let owner = product.code().owner();
-        if owner.unit != row.unit()
-            || owner.module != row.module()
-            || owner.interface_sha256 != *row.defining_interface_sha256()
-            || owner.defining_version_sha256 != *row.defining_version_sha256()
-            || product.code().globals().len() != row.imports().len()
-        {
-            return Err(failure(
-                "package occurrence differs from its captured product contract",
-            ));
-        }
-        occurrence_products.push(Arc::clone(product));
-    }
+    let occurrence_products = manifest
+        .occurrence_products(products, output)
+        .map_err(|error| CompileError::CompilerEvidence(Box::new(error)))?;
     enum DraftPackage {
         Fresh(u32),
         Held(AcquiredNativeCode),
@@ -1418,7 +1378,9 @@ pub(crate) fn link_native_target(
                                 "held HOME package slot lacks its exact package grant",
                             ));
                         };
-                        check_product(product)?;
+                        product
+                            .check_link_provenance(output)
+                            .map_err(|error| CompileError::CompilerEvidence(Box::new(error)))?;
                         crate::host_work::record_host_work(
                             crate::host_work::HostWorkCounter::NativeInheritedPackageContribution,
                             1,

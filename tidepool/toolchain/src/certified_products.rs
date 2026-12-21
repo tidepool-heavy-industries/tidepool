@@ -23,6 +23,8 @@ mod package_code;
 #[cfg(test)]
 pub(crate) use original_packages::assert_actual_world_original_package_refusals;
 pub(crate) use original_packages::CheckedOriginalPackageAssociations;
+use package_code::WorldPackageReference;
+pub(crate) use package_code::WorldPackageRelation;
 pub use package_code::{
     CertifiedPackageCodeProduct, CertifiedPackageInterface, RecoveryPackageCodeRef,
     RecoveryPackageInterfaceRef,
@@ -323,6 +325,8 @@ pub struct PackageProductOutput {
 /// Wire (one paired value, version 5):
 /// ```text
 /// [5, stage_id, occurrences, target_roots, home_roots, original_use_roots, package_products]
+/// [6, stage_id, [digest, length], target_roots, home_roots, original_use_roots]
+/// relation = ["TPCWPKG", 1, occurrences, package_products]
 /// occurrence = [id, envelope_sha256, unit, module,
 ///               defining_interface_sha256, defining_version_sha256, imports]
 /// link = ["local", occurrence]
@@ -334,6 +338,7 @@ pub struct PackageProductOutput {
 /// uses the same hex representation as a versioned Source witness.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct PackageLinks {
+    world: Option<WorldPackageReference>,
     version: u8,
     stage_id: [u8; 32],
     occurrences: Arc<[PackageOccurrenceRow]>,
@@ -349,6 +354,7 @@ impl PackageLinks {
     #[cfg(test)]
     pub(crate) fn empty() -> Self {
         Self {
+            world: None,
             version: 4,
             stage_id: [0; 32],
             occurrences: Arc::from([]),
@@ -362,6 +368,7 @@ impl PackageLinks {
     #[cfg(test)]
     pub(crate) fn empty_for_target(target: &str) -> Self {
         Self {
+            world: None,
             version: 4,
             stage_id: [0; 32],
             occurrences: Arc::from([]),
@@ -3786,7 +3793,7 @@ fn decode_receipt_packet_with_operation(
     }
     let value = operation.decode_value(bytes, limit)?;
     operation.charge_value_copies(&value, 3)?;
-    decode_receipt_value_in(&value, output_dir, operation, None, None)
+    decode_receipt_value_in(&value, output_dir, operation, None, None, None)
 }
 
 fn decode_receipt_value_in(
@@ -3795,6 +3802,7 @@ fn decode_receipt_value_in(
     operation: &InventoryOperation,
     prior: Option<&crate::declaration_context::PriorProgramSourceWitness<'_>>,
     support: Option<Vec<CertifiedModuleReceipt>>,
+    relation: Option<&Arc<WorldPackageRelation>>,
 ) -> CertResult<DecodedReceiptPacket> {
     // Only the World stage reader can supply authenticated support.
     let payload = match &support {
@@ -3901,6 +3909,7 @@ fn decode_receipt_value_in(
     let home_package_groups = index_home_package_groups(&modules)?;
     let package_links = decode_package_links(
         package_links_value,
+        relation,
         legacy_products.as_deref(),
         match kind {
             CompleteProductKind::Ordinary => PackageLinkTargets::Exact(&targets),
@@ -4328,6 +4337,7 @@ pub(crate) fn decode_world_segment_originals_with_operation(
     let value = operation.decode_value(bytes, limit)?;
     operation.charge_value_copies(&value, 3)?;
     let header = sized(&value, 3)?;
+    let mut relation = None;
     let support = if string(&header[0])? == "TPCERT" && number(&header[1])? == 16 {
         let payload = sized(&header[2], 10)?;
         if string(&payload[0])? != "segment-originals-manifest" {
@@ -4355,6 +4365,19 @@ pub(crate) fn decode_world_segment_originals_with_operation(
                 limit,
             });
         }
+        if let [Value::Integer(version), ..] = array(&payload[8])? {
+            if *version == 6.into() {
+                let descriptor = &sized(&payload[8], 6)?[2];
+                relation = Some(WorldPackageRelation::resolve(
+                    descriptor,
+                    namespace,
+                    program.common_files(),
+                    program.captured_files(),
+                    combined,
+                    operation,
+                )?);
+            }
+        }
         let rows = program
             .support_receipts()
             .resolve(file.bytes(), operation)?
@@ -4370,6 +4393,7 @@ pub(crate) fn decode_world_segment_originals_with_operation(
         operation,
         Some(prior),
         support.map(|(_, rows)| rows),
+        relation.as_ref(),
     )?;
     let mut inputs = decoded.bind_world_inventory(raw)?;
     inputs.support = summary;
@@ -4569,24 +4593,12 @@ fn index_home_package_groups(
     Ok(groups)
 }
 
-/// Decode the receipt-scoped occurrence/linkage manifest and refuse malformed
-/// linkage at this single typed boundary. Row ids are positions, every child
-/// and root is an in-range occurrence coordinate, and target/HOME roots are
-/// authenticated against the exact receipt consumer.
-fn decode_package_links(
-    value: &Value,
-    legacy_products: Option<&[PackageProductOutput]>,
-    targets: PackageLinkTargets<'_>,
-    home_package_groups: &BTreeMap<(String, String, u32), usize>,
+fn decode_package_relation(
+    occurrence_rows: &Value,
+    product_rows: &Value,
     operation: &InventoryOperation,
-) -> CertResult<PackageLinks> {
-    let row = sized(value, 7)?;
-    let version = number(&row[0])?;
-    if version != 5 && !(version == 4 && legacy_products.is_some()) {
-        return Err(CertificationError::Receipt("package links version"));
-    }
-    let stage_id = bytes32(&row[1])?;
-    let occurrences_value = array(&row[2])?;
+) -> CertResult<(Arc<[PackageOccurrenceRow]>, Arc<[PackageProductOutput]>)> {
+    let occurrences_value = array(occurrence_rows)?;
     operation.reserve::<PackageOccurrenceRow>(occurrences_value.len())?;
     let mut occurrences = Vec::with_capacity(occurrences_value.len());
     for (index, value) in occurrences_value.iter().enumerate() {
@@ -4623,12 +4635,7 @@ fn decode_package_links(
         check_package_link_range(&occurrence.imports, occurrences.len())?;
     }
     // Every occurrence must be an authenticated package product envelope.
-    let products = decode_package_product_outputs(&row[6], operation)?;
-    if legacy_products.is_some_and(|outer| outer != products.as_slice()) {
-        return Err(CertificationError::Receipt(
-            "package links carry another stage product set",
-        ));
-    }
+    let products = decode_package_product_outputs(product_rows, operation)?;
     let product_envelopes = products
         .iter()
         .map(|output| output.sha256)
@@ -4639,6 +4646,39 @@ fn decode_package_links(
                 "package occurrence envelope is not a package product",
             ));
         }
+    }
+    Ok((occurrences.into(), products.into()))
+}
+
+/// Decode the receipt-scoped occurrence/linkage manifest and refuse malformed
+/// linkage at this single typed boundary. Row ids are positions, every child
+/// and root is an in-range occurrence coordinate, and target/HOME roots are
+/// authenticated against the exact receipt consumer.
+fn decode_package_links(
+    value: &Value,
+    relation: Option<&Arc<WorldPackageRelation>>,
+    legacy_products: Option<&[PackageProductOutput]>,
+    targets: PackageLinkTargets<'_>,
+    home_package_groups: &BTreeMap<(String, String, u32), usize>,
+    operation: &InventoryOperation,
+) -> CertResult<PackageLinks> {
+    let row = sized(value, if relation.is_some() { 6 } else { 7 })?;
+    let version = number(&row[0])?;
+    if match relation {
+        Some(_) => version != 6 || legacy_products.is_some(),
+        None => version != 5 && !(version == 4 && legacy_products.is_some()),
+    } {
+        return Err(CertificationError::Receipt("package links version"));
+    }
+    let stage_id = bytes32(&row[1])?;
+    let (occurrences, products) = match relation {
+        Some(relation) => relation.bind(&row[2])?,
+        None => decode_package_relation(&row[2], &row[6], operation)?,
+    };
+    if legacy_products.is_some_and(|outer| outer != products.as_ref()) {
+        return Err(CertificationError::Receipt(
+            "package links carry another stage product set",
+        ));
     }
     let mut target_roots = BTreeMap::new();
     for entry in array(&row[3])? {
@@ -4739,13 +4779,14 @@ fn decode_package_links(
         }
     }
     let links = PackageLinks {
+        world: relation.map(WorldPackageReference::new),
         version: version as u8,
         stage_id,
-        occurrences: occurrences.into(),
+        occurrences,
         target_roots: Arc::new(target_roots),
         home_roots: Arc::new(home_roots),
         original_use_roots: Arc::new(original_use_roots),
-        products: products.into(),
+        products,
     };
     if package_stage_identity(&links, operation)? != stage_id {
         return Err(CertificationError::Receipt(
@@ -4765,18 +4806,7 @@ fn package_stage_identity(
             Value::Integer((link.occurrence() as u64).into()),
         ])
     };
-    let value = value_array([
-        Value::Integer(2.into()),
-        value_array(links.occurrences.iter().map(|occurrence| {
-            value_array([
-                Value::Bytes(occurrence.envelope_sha256.to_vec()),
-                value_text(&occurrence.unit),
-                value_text(&occurrence.module),
-                Value::Bytes(occurrence.defining_interface_sha256.to_vec()),
-                Value::Bytes(occurrence.defining_version_sha256.to_vec()),
-                value_array(occurrence.imports.iter().map(encode_link)),
-            ])
-        })),
+    let [targets, home, originals] = [
         value_array(links.target_roots.iter().map(|(target, roots)| {
             value_array([
                 value_text(target),
@@ -4787,13 +4817,39 @@ fn package_stage_identity(
             value_array([key.encode(), value_array(roots.iter().map(encode_link))])
         })),
         original_packages::encode_roots(&links.original_use_roots),
-        value_array(links.products.iter().map(|product| {
-            value_array([
-                value_text(&*product.relative_path.to_string_lossy()),
-                Value::Bytes(product.sha256.to_vec()),
-            ])
-        })),
-    ]);
+    ];
+    let value = if let Some(reference) = &links.world {
+        value_array([
+            Value::Integer(3.into()),
+            reference.encode(),
+            targets,
+            home,
+            originals,
+        ])
+    } else {
+        value_array([
+            Value::Integer(2.into()),
+            value_array(links.occurrences.iter().map(|occurrence| {
+                value_array([
+                    Value::Bytes(occurrence.envelope_sha256.to_vec()),
+                    value_text(&occurrence.unit),
+                    value_text(&occurrence.module),
+                    Value::Bytes(occurrence.defining_interface_sha256.to_vec()),
+                    Value::Bytes(occurrence.defining_version_sha256.to_vec()),
+                    value_array(occurrence.imports.iter().map(encode_link)),
+                ])
+            })),
+            targets,
+            home,
+            originals,
+            value_array(links.products.iter().map(|product| {
+                value_array([
+                    value_text(&*product.relative_path.to_string_lossy()),
+                    Value::Bytes(product.sha256.to_vec()),
+                ])
+            })),
+        ])
+    };
     let mut bytes = Vec::new();
     ciborium::ser::into_writer(&value, &mut bytes)
         .map_err(|_| CertificationError::Receipt("package stage identity encoding"))?;
@@ -39749,7 +39805,7 @@ pub(crate) mod tests {
         header[1] = Value::Integer(14.into());
         let decode = |receipt: &Value, support| {
             let operation = InventoryOperation::new(Default::default());
-            decode_receipt_value_in(receipt, None, &operation, None, support)
+            decode_receipt_value_in(receipt, None, &operation, None, support, None)
                 .map(|packet| packet.receipt)
         };
         let finite = decode(&value, None).unwrap();
@@ -42723,6 +42779,7 @@ pub(crate) mod tests {
             original_ordinal: 7,
         };
         let stage = PackageLinks {
+            world: None,
             version: 5,
             stage_id: [0; 32],
             occurrences: Arc::from([occurrence(0), occurrence(1)]),
@@ -42857,6 +42914,129 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn world_package_relation_binds_ordered_rows_and_current_roots() {
+        let legacy = package_links_manifest(
+            &[PackageProductOutput {
+                relative_path: "pkg/env".into(),
+                sha256: [7; 32],
+            }],
+            vec![
+                package_links_occurrence(0, [7; 32], value_array([])),
+                package_links_occurrence(
+                    1,
+                    [7; 32],
+                    value_array([package_links_local(0), package_links_local(1)]),
+                ),
+            ],
+            vec![value_array([
+                value_text("target"),
+                value_array([package_links_local(1)]),
+            ])],
+            vec![],
+        );
+        let rows = array(&legacy).unwrap();
+        let namespace = Path::new("stage-0");
+        let body = value_array([
+            value_text("TPCWPKG"),
+            Value::Integer(1.into()),
+            rows[2].clone(),
+            rows[6].clone(),
+        ]);
+        let file = crate::compiler_world::WorldOutputFile::fixture(receipt_bytes(&body));
+        let path = namespace.join(format!("{}.packages.cbor", hex(file.sha256())));
+        let descriptor = value_array([
+            Value::Bytes(file.sha256().to_vec()),
+            Value::Integer((file.bytes().len() as u64).into()),
+        ]);
+        let common = BTreeMap::from([(path.clone(), *file.sha256())]);
+        let captured = BTreeMap::from([(path, file)]);
+        let resolve = |files, operation: &InventoryOperation| {
+            WorldPackageRelation::resolve(&descriptor, namespace, files, &captured, 0, operation)
+        };
+        let op = || InventoryOperation::new(Default::default());
+        let cold = op();
+        let relation = resolve(&common, &cold).unwrap();
+        let warm = op();
+        let again = resolve(&common, &warm).unwrap();
+        assert!(Arc::ptr_eq(&relation, &again));
+        assert_eq!(warm.work_usage().unwrap(), cold.work_usage().unwrap());
+        assert!(resolve(&BTreeMap::new(), &op()).is_err());
+        assert!(WorldPackageRelation::resolve(
+            &descriptor,
+            namespace,
+            &common,
+            &BTreeMap::new(),
+            0,
+            &op()
+        )
+        .is_err());
+        let id = sha(&receipt_bytes(&value_array([
+            Value::Integer(3.into()),
+            descriptor.clone(),
+            rows[3].clone(),
+            rows[4].clone(),
+            rows[5].clone(),
+        ])));
+        let mut stage = value_array([
+            Value::Integer(6.into()),
+            Value::Bytes(id.to_vec()),
+            descriptor,
+            rows[3].clone(),
+            rows[4].clone(),
+            rows[5].clone(),
+        ]);
+        let decode = |stage: &Value| {
+            decode_package_links(
+                stage,
+                Some(&again),
+                None,
+                PackageLinkTargets::Stage,
+                &BTreeMap::new(),
+                &op(),
+            )
+        };
+        let full = decode_package_links(
+            &legacy,
+            None,
+            Some(&decode_package_product_outputs(&rows[6], &op()).unwrap()),
+            PackageLinkTargets::Stage,
+            &BTreeMap::new(),
+            &op(),
+        )
+        .unwrap();
+        let held = decode(&stage).unwrap();
+        assert_eq!(held.occurrences, full.occurrences);
+        assert_eq!(held.products, full.products);
+        assert_eq!(held.target_roots, full.target_roots);
+        assert_eq!(held.home_roots, full.home_roots);
+        assert_eq!(held.original_use_roots, full.original_use_roots);
+        assert_ne!(held.stage_id, full.stage_id);
+        let mut crossed = stage.clone();
+        crossed.as_array_mut().unwrap()[3] = value_array([]);
+        assert!(matches!(
+            decode(&crossed),
+            Err(CertificationError::Receipt(
+                "package stage identity differs from its manifest"
+            ))
+        ));
+        let mut changed = body;
+        changed.as_array_mut().unwrap()[2].as_array_mut().unwrap()[1]
+            .as_array_mut()
+            .unwrap()[6]
+            .as_array_mut()
+            .unwrap()
+            .reverse();
+        let seal = sha(&receipt_bytes(&changed));
+        stage.as_array_mut().unwrap()[2].as_array_mut().unwrap()[0] = Value::Bytes(seal.to_vec());
+        assert!(matches!(
+            decode(&stage),
+            Err(CertificationError::Mismatch(
+                "World package relation descriptor"
+            ))
+        ));
+    }
+
+    #[test]
     fn package_links_decoder_accepts_exact_links() {
         let operation = InventoryOperation::new(Default::default());
         let products = vec![
@@ -42917,6 +43097,7 @@ pub(crate) mod tests {
         );
         let decoded = decode_package_links(
             &manifest,
+            None,
             Some(&products),
             PackageLinkTargets::Stage,
             &fresh_home_groups,
@@ -42964,6 +43145,7 @@ pub(crate) mod tests {
         let wire = package_links_value(&extended);
         let observed = decode_package_links(
             &wire,
+            None,
             Some(&products),
             PackageLinkTargets::Stage,
             &fresh_home_groups,
@@ -42977,6 +43159,7 @@ pub(crate) mod tests {
         assert!(matches!(
             decode_package_links(
                 &stale,
+                None,
                 Some(&products),
                 PackageLinkTargets::Stage,
                 &fresh_home_groups,
@@ -43014,6 +43197,7 @@ pub(crate) mod tests {
         let decode = |value: &Value| {
             decode_package_links(
                 value,
+                None,
                 Some(&products),
                 PackageLinkTargets::Stage,
                 &BTreeMap::new(),
@@ -43135,6 +43319,7 @@ pub(crate) mod tests {
         assert!(matches!(
             decode_package_links(
                 &unknown_target,
+                None,
                 Some(&products),
                 PackageLinkTargets::Exact(&targets),
                 &BTreeMap::new(),
@@ -43175,6 +43360,7 @@ pub(crate) mod tests {
         assert!(matches!(
             decode_package_links(
                 &duplicate_home,
+                None,
                 Some(&products),
                 PackageLinkTargets::Stage,
                 &BTreeMap::from([(("home".to_owned(), "Home".to_owned(), 7), 0)]),
