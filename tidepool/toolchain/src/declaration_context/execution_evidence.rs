@@ -167,7 +167,7 @@ impl OriginalExecutionEvidence {
                 "ordinary execution evidence received exact source admission",
             ));
         }
-        let evidence = admission.completed();
+        let evidence = admission.completed().view();
         let generated = evidence
             .modules
             .iter()

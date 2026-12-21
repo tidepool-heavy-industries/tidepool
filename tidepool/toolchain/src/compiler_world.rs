@@ -11695,21 +11695,24 @@ mod answer_tests {
                 "imports":[{"qualifier":"none","module":"Module","boot":false,"selected":"0/Module.hs"}],"product":"ready"}],
             "resolutions":[], "packages":[]
         })).unwrap();
-        let mut bytes = Vec::new();
-        ciborium::ser::into_writer(
-            &world_array(vec![
-                world_text("TPCWDEPS2"),
-                world_blob(file.sha256),
-                Value::Integer((file.bytes.len() as u64).into()),
-                Value::Integer(1u64.into()),
-                Value::Integer(0u64.into()),
-                world_blob(target),
-                world_blob(domain.seal()),
-            ]),
-            &mut bytes,
-        )
-        .unwrap();
-        let descriptor = || WorldDependencyDescriptor::decode(&bytes, &operation).unwrap();
+        let stage = |source: u64, module: u64, target: &[u8]| {
+            let mut bytes = Vec::new();
+            ciborium::ser::into_writer(
+                &world_array(vec![
+                    world_text("TPCWDEPS2"),
+                    world_blob(file.sha256),
+                    Value::Integer((file.bytes.len() as u64).into()),
+                    Value::Integer(source.into()),
+                    Value::Integer(module.into()),
+                    world_blob(target),
+                    world_blob(domain.seal()),
+                ]),
+                &mut bytes,
+            )
+            .unwrap();
+            WorldDependencyDescriptor::decode(&bytes, &operation).unwrap()
+        };
+        let descriptor = || stage(1, 0, &target);
         let input = Path::new("/stage-0/Target.hs");
         let other_domain = sources(b"other", b"second");
         assert!(descriptor()
@@ -11820,15 +11823,31 @@ mod answer_tests {
         let (again, pin) = observed.scope(&next);
         assert_eq!(operation.work_usage().unwrap().0 - start, work);
         assert!(Arc::ptr_eq(&base, &pin));
-        assert!(pin.witnessed_inputs(&again));
+        assert!(again.belongs_to(&pin));
+        let first_rows = evidence.view();
+        let held_rows = again.view();
+        assert!(std::ptr::eq(
+            first_rows.sources.iter().next().unwrap(),
+            held_rows.sources.iter().next().unwrap()
+        ));
+        assert!(std::ptr::eq(
+            first_rows.modules.iter().nth(1).unwrap(),
+            held_rows.modules.iter().nth(1).unwrap()
+        ));
+        assert!(std::ptr::eq(first_rows.resolutions, held_rows.resolutions));
+        let document = evidence.clone().materialize();
+        assert_eq!(
+            serde_json::to_vec(&first_rows).unwrap(),
+            serde_json::to_vec(&document).unwrap()
+        );
         assert!(CompletedSourceEvidence::from_world(again, &other_domain, &pin, "target").is_err());
-        assert_eq!(evidence.sources[0].path, Path::new("0/Module.hs"));
-        assert_eq!(evidence.modules[0].module, "Target");
+        assert_eq!(document.sources[0].path, Path::new("0/Module.hs"));
+        assert_eq!(document.modules[0].module, "Target");
         assert_eq!(
             descriptor()
                 .diagnostic_sources(file.bytes(), &domain, &operation)
                 .unwrap(),
-            evidence.sources
+            document.sources
         );
         let mut corrupt = file.bytes().to_vec();
         corrupt[0] ^= 1;
@@ -11841,19 +11860,78 @@ mod answer_tests {
         assert_eq!(hashed(), b"first".len() as u64);
         checked.revalidate("target").unwrap();
         assert!(checked.revalidate("changed").is_err());
+        // The held proof covers only the immutable rows. Compare stage
+        // mutations with a cold admission over the same physical bytes.
+        let admit = |file: &WorldOutputFile, descriptor: WorldDependencyDescriptor| {
+            let (delta, base) = descriptor
+                .resolve(file, input, &domain, &operation)
+                .unwrap();
+            CompletedSourceEvidence::from_world(delta, &domain, &base, "target")
+        };
+        let held = &offered.0[file.sha256()];
+        for source in 0..=1 {
+            for module in 0..=1 {
+                let rows = admit(held, stage(source, module, &target)).unwrap();
+                let mut expected = document.clone();
+                expected.sources.swap(1, source as usize);
+                expected.modules.swap(0, module as usize);
+                assert_eq!(
+                    serde_json::to_vec(&rows).unwrap(),
+                    serde_json::to_vec(&expected).unwrap()
+                );
+            }
+        }
+        for (source, module) in [(2, 0), (0, 2)] {
+            assert!(stage(source, module, &target)
+                .resolve(held, input, &domain, &operation)
+                .is_err());
+        }
+        for (path, value) in [
+            (
+                "/sources/0/sha256",
+                serde_json::json!(world_hex(&world_digest(b"stale"))),
+            ),
+            ("/modules/0/module", serde_json::json!("Module")),
+            ("/modules/0/boot", serde_json::json!(true)),
+            ("/modules/0/imports/0/selected", serde_json::json!(null)),
+            ("/modules/0/imports/0/module", serde_json::json!("Missing")),
+            (
+                "/modules/0/imports/0/qualifier",
+                serde_json::json!("this:main"),
+            ),
+        ] {
+            let mut altered: serde_json::Value = serde_json::from_slice(&target).unwrap();
+            *altered.pointer_mut(path).unwrap() = value;
+            let bytes = serde_json::to_vec(&altered).unwrap();
+            let cold = WorldOutputFile {
+                dependency_base: Default::default(),
+                ..file.clone()
+            };
+            let expected = admit(&cold, stage(0, 0, &bytes)).unwrap_err();
+            assert_eq!(
+                admit(held, stage(0, 0, &bytes)).unwrap_err(),
+                expected,
+                "{path}"
+            );
+        }
+        let mut foreign: serde_json::Value = serde_json::from_slice(&target).unwrap();
+        foreign["modules"][0]["unit"] = "other".into();
+        assert!(stage(0, 0, &serde_json::to_vec(&foreign).unwrap())
+            .resolve(held, input, &domain, &operation)
+            .is_err());
         let mut shadow = next().0;
-        shadow.resolutions[1]
+        shadow.base_mut().resolutions[1]
             .candidates
             .push(PathBuf::from("1/Module.hs"));
         assert!(CompletedSourceEvidence::from_world(shadow, &domain, &pin, "target").is_err());
         let mut alias = next().0;
-        alias.resolutions[0].selected = Some("0/./Module.hs".into());
+        alias.base_mut().resolutions[0].selected = Some("0/./Module.hs".into());
         assert!(CompletedSourceEvidence::from_world(alias, &domain, &pin, "target").is_err());
         let mut alias = next().0;
-        alias.sources[0].path = "0//Module.hs".into();
+        alias.base_mut().sources[0].path = "0//Module.hs".into();
         assert!(CompletedSourceEvidence::from_world(alias, &domain, &pin, "target").is_err());
         let mut changed = next().0;
-        changed.sources[0].sha256 = world_hex(&world_digest(b"second"));
+        changed.base_mut().sources[0].sha256 = world_hex(&world_digest(b"second"));
         assert!(CompletedSourceEvidence::from_world(changed, &domain, &pin, "target").is_err());
         let exhausted = InventoryOperation::new(InventoryDecodeLimits {
             max_work: 0,

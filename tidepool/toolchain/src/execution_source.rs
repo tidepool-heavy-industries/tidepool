@@ -55,7 +55,7 @@ pub(crate) struct SourceSelectionContext<'a> {
     pub(crate) interfaces: &'a [crate::certified_products::CertifiedModuleInterface],
     pub(crate) exact_interfaces: &'a BTreeMap<ExactModuleIdentity, [u8; 32]>,
     pub(crate) include: &'a [PathBuf],
-    pub(crate) fresh: &'a DependencyEvidence,
+    pub(crate) fresh: crate::cache::DependencyView<'a>,
     pub(crate) roots: &'a [(ExactModuleIdentity, ImportQualifier, ExactModuleIdentity)],
     pub(crate) import_roles: &'a crate::declaration_context::RootSourceImportRoles,
     pub(crate) independent: &'a BTreeSet<ExactModuleIdentity>,

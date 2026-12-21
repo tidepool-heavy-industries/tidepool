@@ -2677,7 +2677,7 @@ pub enum CheckedNativeProof {
     ActivationPreview(Arc<crate::activation_preview::ExactCompiledActivationPreview>),
 }
 
-fn has_ready_home_module(evidence: &cache::DependencyEvidence) -> bool {
+fn has_ready_home_module(evidence: cache::DependencyView<'_>) -> bool {
     evidence
         .modules
         .iter()
@@ -2686,13 +2686,13 @@ fn has_ready_home_module(evidence: &cache::DependencyEvidence) -> bool {
 
 fn ensure_ready_module_inventory(
     modules: &[certified_products::CertifiedModuleReceipt],
-    evidence: &cache::DependencyEvidence,
+    evidence: cache::DependencyView<'_>,
 ) -> Result<(), CompileError> {
     let seen: std::collections::HashSet<_> = modules
         .iter()
         .map(|module| (module.unit.as_str(), module.module.as_str()))
         .collect();
-    for module in &evidence.modules {
+    for module in evidence.modules.iter() {
         if !module.boot
             && module.product == cache::ProductAvailability::Ready
             && !seen.contains(&(module.unit.as_str(), module.module.as_str()))
@@ -2916,7 +2916,7 @@ fn seal_turn_outputs_with_validation(
         || offer.exact.is_some()
         || !fresh_products.products().is_empty()
         || !prepared.globals().is_empty()
-        || has_ready_home_module(evidence);
+        || has_ready_home_module(evidence.view());
     let (physical_native_output, ordinary_receipt) = native_output;
     let captured_package_interfaces =
         certified_products::PackageInterfaceCustody::from_native_output(
@@ -2968,7 +2968,7 @@ fn seal_turn_outputs_with_validation(
         validation,
     )?;
     timing::record_inventory_work("products.certify.after", output_dir, &validation.inventory);
-    ensure_ready_module_inventory(&ordinary_receipt.modules, valid)?;
+    ensure_ready_module_inventory(&ordinary_receipt.modules, valid.view())?;
     if ordinary_receipt.targets.len() != 1 {
         return Err(CompileError::ExtractFailed(
             "turn target product receipt count".into(),
@@ -3114,7 +3114,11 @@ fn seal_turn_outputs_with_validation(
         let (_, publication) = module_candidates::prepare_publication(
             &offer.producer,
             &offer.include,
-            valid,
+            valid.ordinary().ok_or_else(|| {
+                CompileError::ExtractFailed(
+                    "candidate publication cannot use World evidence".into(),
+                )
+            })?,
             publication_products,
             source,
             version_origin,
@@ -4676,7 +4680,7 @@ fn compile_invocation_inner(
         };
         let exact = source_admission.exact();
         let evidence = Some(source_admission.completed());
-        let evidence_facts = evidence.map(|completed| &**completed);
+        let evidence_facts = evidence.and_then(|completed| completed.ordinary());
         let receipt = &native.receipt;
         let captured_package_interfaces =
             certified_products::PackageInterfaceCustody::from_native_output(
@@ -4725,7 +4729,7 @@ fn compile_invocation_inner(
                 &mut validation,
             )
             .map_err(compiler_evidence_failure)?;
-            ensure_ready_module_inventory(&receipt.modules, valid)?;
+            ensure_ready_module_inventory(&receipt.modules, valid.view())?;
             certified
         } else {
             if !fresh_products.products().is_empty()
@@ -4768,7 +4772,7 @@ fn compile_invocation_inner(
             let (products, publication) = module_candidates::prepare_publication(
                 &producer,
                 inv.include,
-                evidence.as_ref().ok_or_else(|| {
+                evidence_facts.ok_or_else(|| {
                     CompileError::ExtractFailed("candidate publication evidence unavailable".into())
                 })?,
                 fresh_products,
@@ -5626,7 +5630,7 @@ fn assemble_with_products(
                 )));
             }
         }
-        for module in &evidence.modules {
+        for module in evidence.modules.iter() {
             if module.product == cache::ProductAvailability::Ready
                 && !emitted.contains(&(&module.unit, &module.module))
             {
@@ -6636,9 +6640,9 @@ mod module_product_tests {
                 product: cache::ProductAvailability::Ready,
             }],
         };
-        assert!(has_ready_home_module(&evidence));
+        assert!(has_ready_home_module(evidence.view()));
         assert!(matches!(
-            ensure_ready_module_inventory(&[], &evidence),
+            ensure_ready_module_inventory(&[], evidence.view()),
             Err(CompileError::ExtractFailed(_))
         ));
         let owner = certified_products::CertifiedModuleReceipt {
@@ -6653,7 +6657,7 @@ mod module_product_tests {
             interface_requirements: BTreeMap::new(),
             groups: Default::default(),
         };
-        ensure_ready_module_inventory(&[owner], &evidence).unwrap();
+        ensure_ready_module_inventory(&[owner], evidence.view()).unwrap();
     }
 
     fn assembly_product(module: &str, ordinals: &[u32]) -> RawModuleProduct {
@@ -10487,7 +10491,8 @@ mod module_product_tests {
             if exact {
                 let admission = compiled.exact_source_admission.as_ref().unwrap();
                 assert!(
-                    !admission.evidence().cache_safe && !admission.evidence().selection_complete
+                    !admission.evidence().view().cache_safe
+                        && !admission.evidence().view().selection_complete
                 );
                 assert!(admission.evidence().revalidate(source).is_ok());
                 // The native test owns this completed quotation output; it

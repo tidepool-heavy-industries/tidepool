@@ -373,12 +373,123 @@ pub struct DependencyEvidence {
     pub modules: Vec<ModuleEvidence>,
 }
 
+/// A completed observation can borrow an immutable World document with one
+/// generated row inserted in each of its two ordered tables.
+#[derive(Debug, Clone, Copy, Eq, PartialEq, Serialize)]
+pub(crate) struct DependencyView<'a> {
+    pub version: u32,
+    pub cache_safe: bool,
+    pub selection_complete: bool,
+    pub sources: DependencyRows<'a, SourceEvidence>,
+    pub resolutions: &'a [ResolutionEvidence],
+    pub packages: &'a [String],
+    pub modules: DependencyRows<'a, ModuleEvidence>,
+}
+
+#[derive(Debug)]
+pub(crate) struct DependencyRows<'a, T> {
+    before: &'a [T],
+    generated: Option<&'a T>,
+    after: &'a [T],
+}
+impl<T> Copy for DependencyRows<'_, T> {}
+impl<T> Clone for DependencyRows<'_, T> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<'a, T> DependencyRows<'a, T> {
+    pub(crate) fn all(rows: &'a [T]) -> Self {
+        Self {
+            before: rows,
+            generated: None,
+            after: &[],
+        }
+    }
+    pub(crate) fn insert(rows: &'a [T], index: usize, generated: &'a T) -> Self {
+        let (before, after) = rows.split_at(index);
+        Self {
+            before,
+            generated: Some(generated),
+            after,
+        }
+    }
+    pub(crate) fn iter(&self) -> impl Iterator<Item = &'a T> + Clone {
+        self.before.iter().chain(self.generated).chain(self.after)
+    }
+    pub(crate) fn len(&self) -> usize {
+        self.before.len() + usize::from(self.generated.is_some()) + self.after.len()
+    }
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+impl<T: PartialEq> PartialEq for DependencyRows<'_, T> {
+    fn eq(&self, other: &Self) -> bool {
+        self.iter().eq(other.iter())
+    }
+}
+impl<T: Eq> Eq for DependencyRows<'_, T> {}
+impl<T: Serialize> Serialize for DependencyRows<'_, T> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeSeq;
+        let mut seq = serializer.serialize_seq(Some(self.len()))?;
+        for item in self.iter() {
+            seq.serialize_element(item)?;
+        }
+        seq.end()
+    }
+}
+
+impl DependencyEvidence {
+    pub(crate) fn view(&self) -> DependencyView<'_> {
+        DependencyView {
+            version: self.version,
+            cache_safe: self.cache_safe,
+            selection_complete: self.selection_complete,
+            sources: DependencyRows::all(&self.sources),
+            resolutions: &self.resolutions,
+            packages: &self.packages,
+            modules: DependencyRows::all(&self.modules),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(crate) enum DecodedDependencies {
+    Ordinary(DependencyEvidence),
+    World(crate::declaration_context::WorldDependencyDelta),
+}
+impl DecodedDependencies {
+    pub(crate) fn view(&self) -> DependencyView<'_> {
+        match self {
+            Self::Ordinary(rows) => rows.view(),
+            Self::World(delta) => delta.view(),
+        }
+    }
+}
+
 /// Validated observations from one completed compilation. This proves the
 /// consumed source bytes and import witnesses, not that executing source again
 /// would reproduce its result. Only the owning validator constructs this proof.
-#[derive(Debug, Clone, Eq, PartialEq, Serialize)]
-#[serde(transparent)]
-pub(crate) struct CompletedSourceEvidence(DependencyEvidence, #[serde(skip)] SourceObservation);
+#[derive(Debug, Clone)]
+pub(crate) struct CompletedSourceEvidence(DecodedDependencies);
+
+impl Serialize for CompletedSourceEvidence {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.view().serialize(serializer)
+    }
+}
+
+impl PartialEq for CompletedSourceEvidence {
+    fn eq(&self, other: &Self) -> bool {
+        std::mem::discriminant(&self.0) == std::mem::discriminant(&other.0)
+            && self.view() == other.view()
+    }
+}
+impl Eq for CompletedSourceEvidence {}
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 enum SourceObservation {
@@ -413,26 +524,22 @@ impl CompletedSourceEvidence {
         source: &str,
     ) -> Result<Self, DependencyEvidenceFailure> {
         evidence.validate_consumed_sources(source)?;
-        Ok(Self(evidence, SourceObservation::Filesystem))
+        Ok(Self(DecodedDependencies::Ordinary(evidence)))
     }
 
     /// World coordinates name immutable captured bytes even after worker retirement.
     /// The generated input is already identified by the checked stage receipt.
     pub(crate) fn from_world(
-        evidence: DependencyEvidence,
+        evidence: crate::declaration_context::WorldDependencyDelta,
         domain: &crate::compiler_world::CapturedCompilerSources,
         base: &crate::declaration_context::WorldDependencyBase,
         source: &str,
     ) -> Result<Self, DependencyEvidenceFailure> {
-        if !base.matches_fresh_domain(domain) || !base.witnessed_inputs(&evidence) {
+        if !base.matches_fresh_domain(domain) || !evidence.belongs_to(base) {
             return Err(DependencyEvidenceFailure::Header);
         }
-        evidence.validate_consumed_sources_with_work(
-            source,
-            &mut DependencyEvidenceWork::default(),
-            SourceObservation::CapturedWorld,
-        )?;
-        Ok(Self(evidence, SourceObservation::CapturedWorld))
+        evidence.validate_generated(source)?;
+        Ok(Self(DecodedDependencies::World(evidence)))
     }
 
     /// Check only the invocation text against this already authenticated target.
@@ -443,13 +550,15 @@ impl CompletedSourceEvidence {
         source: &str,
     ) -> Result<(), DependencyEvidenceFailure> {
         crate::host_work::checkpoint().map_err(|_| DependencyEvidenceFailure::Interrupted)?;
-        let (index, target) = self
-            .0
-            .sources
-            .iter()
-            .enumerate()
-            .find(|(_, item)| item.path == Path::new(GENERATED_SOURCE))
-            .ok_or(DependencyEvidenceFailure::GeneratedSourceMissing)?;
+        let (index, target) = match &self.0 {
+            DecodedDependencies::World(delta) => delta.generated_source(),
+            DecodedDependencies::Ordinary(document) => document
+                .sources
+                .iter()
+                .enumerate()
+                .find(|(_, item)| item.path == Path::new(GENERATED_SOURCE))
+                .ok_or(DependencyEvidenceFailure::GeneratedSourceMissing)?,
+        };
         validate_source_digest(
             index,
             target,
@@ -458,22 +567,29 @@ impl CompletedSourceEvidence {
     }
 
     pub(crate) fn revalidate(&self, source: &str) -> Result<(), DependencyEvidenceFailure> {
-        match self.1 {
-            SourceObservation::Filesystem => self.0.validate_consumed_sources(source),
-            SourceObservation::CapturedWorld => self.validate_expected_source(source),
+        match &self.0 {
+            DecodedDependencies::Ordinary(rows) => rows.validate_consumed_sources(source),
+            DecodedDependencies::World(_) => self.validate_expected_source(source),
         }
     }
 
-    pub(crate) fn into_evidence(self) -> DependencyEvidence {
-        self.0
+    pub(crate) fn view(&self) -> DependencyView<'_> {
+        self.0.view()
     }
-}
 
-impl std::ops::Deref for CompletedSourceEvidence {
-    type Target = DependencyEvidence;
+    pub(crate) fn ordinary(&self) -> Option<&DependencyEvidence> {
+        match &self.0 {
+            DecodedDependencies::Ordinary(rows) => Some(rows),
+            DecodedDependencies::World(_) => None,
+        }
+    }
 
-    fn deref(&self) -> &Self::Target {
-        &self.0
+    #[cfg(test)]
+    pub(crate) fn into_evidence(self) -> DependencyEvidence {
+        match self.0 {
+            DecodedDependencies::Ordinary(rows) => rows,
+            DecodedDependencies::World(delta) => delta.materialize(),
+        }
     }
 }
 
@@ -546,7 +662,7 @@ pub struct ResolutionEvidence {
     pub candidates: Vec<PathBuf>,
 }
 
-#[derive(Debug, Clone, Eq, Hash, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Eq, Hash, Ord, PartialOrd, PartialEq, Serialize, Deserialize)]
 #[serde(into = "String", try_from = "String")]
 pub enum ImportQualifier {
     Unqualified,
@@ -703,7 +819,10 @@ impl DependencyEvidence {
     #[cfg(test)]
     pub(crate) fn from_worker(bytes: &[u8], input: &Path, source: &str) -> Option<Self> {
         let completed = CompletedSourceEvidence::from_worker(bytes, input, source).ok()?;
-        completed.cache_safe.then(|| completed.into_evidence())
+        match completed.0 {
+            DecodedDependencies::Ordinary(rows) if rows.cache_safe => Some(rows),
+            _ => None,
+        }
     }
 
     fn normalize_worker_paths(mut self, input: &Path) -> Result<Self, DependencyEvidenceFailure> {
@@ -755,12 +874,13 @@ impl DependencyEvidence {
         if !self.cache_safe {
             return Err(DependencyEvidenceFailure::Header);
         }
-        self.validate_consumed_sources_with_work(source, work, SourceObservation::Filesystem)
+        self.view()
+            .validate_consumed_sources_with_work(source, work, SourceObservation::Filesystem)
     }
 
     fn validate_consumed_sources(&self, source: &str) -> Result<(), DependencyEvidenceFailure> {
         let mut work = DependencyEvidenceWork::default();
-        let result = self.validate_consumed_sources_with_work(
+        let result = self.view().validate_consumed_sources_with_work(
             source,
             &mut work,
             SourceObservation::Filesystem,
@@ -777,7 +897,148 @@ impl DependencyEvidence {
         });
         result
     }
+}
 
+fn validate_module(
+    module_index: usize,
+    module: &ModuleEvidence,
+    unique: bool,
+    contains: impl Fn(&PathBuf) -> bool,
+) -> Result<(), DependencyEvidenceFailure> {
+    if module.unit.is_empty()
+        || module.module.is_empty()
+        || !contains(&module.source)
+        || !unique
+        || module.boot != (module.product == ProductAvailability::Boot)
+    {
+        return Err(DependencyEvidenceFailure::Module {
+            index: module_index,
+        });
+    }
+    let mut imports = std::collections::HashSet::new();
+    for (import_index, imported) in module.imports.iter().enumerate() {
+        if imported.module.is_empty()
+            || !imported.qualifier.valid()
+            || (imported.qualifier.is_external_package() && imported.selected.is_some())
+            || !imports.insert((&imported.qualifier, &imported.module, imported.boot))
+            || imported
+                .selected
+                .as_ref()
+                .is_some_and(|path| !contains(path))
+        {
+            return Err(DependencyEvidenceFailure::Import {
+                module: module_index,
+                index: import_index,
+            });
+        }
+    }
+    Ok(())
+}
+
+/// After one complete check, only stage rows can vary. These indexes borrow
+/// the pinned document by position and never copy a path, module, or edge.
+#[derive(Clone, Debug)]
+pub(crate) struct CheckedWorldGraph {
+    sources: Vec<usize>,
+    modules: Vec<usize>,
+    resolutions: Vec<usize>,
+}
+
+impl CheckedWorldGraph {
+    pub(crate) fn issue(
+        base: &DependencyEvidence,
+        full: DependencyView<'_>,
+        source: &str,
+    ) -> Result<Self, DependencyEvidenceFailure> {
+        full.validate_consumed_sources_with_work(
+            source,
+            &mut DependencyEvidenceWork::default(),
+            SourceObservation::CapturedWorld,
+        )?;
+        let mut sources: Vec<_> = (0..base.sources.len()).collect();
+        sources.sort_unstable_by_key(|&i| &base.sources[i].path);
+        let mut modules: Vec<_> = (0..base.modules.len()).collect();
+        modules.sort_unstable_by_key(|&i| (&base.modules[i].module, base.modules[i].boot));
+        let mut resolutions: Vec<_> = (0..base.resolutions.len()).collect();
+        resolutions.sort_unstable_by_key(|&i| {
+            let row = &base.resolutions[i];
+            (&row.qualifier, &row.module, row.boot)
+        });
+        Ok(Self {
+            sources,
+            modules,
+            resolutions,
+        })
+    }
+
+    pub(crate) fn validate_generated(
+        &self,
+        base: &DependencyEvidence,
+        (source_index, target): (usize, &SourceEvidence),
+        (module_index, module): (usize, &ModuleEvidence),
+        source: &str,
+    ) -> Result<(), DependencyEvidenceFailure> {
+        crate::host_work::checkpoint().map_err(|_| DependencyEvidenceFailure::Interrupted)?;
+        if target.sha256.len() != 64 {
+            return Err(DependencyEvidenceFailure::Source {
+                index: source_index,
+                reason: SourceWitnessFailure::Malformed,
+            });
+        }
+        validate_source_digest(
+            source_index,
+            target,
+            hex_digest(&Sha256::digest(source.as_bytes())),
+        )?;
+        // The checked base and generated module have the same home unit.
+        let collision = self
+            .modules
+            .binary_search_by_key(&(&module.module, module.boot), |&i| {
+                let row = &base.modules[i];
+                (&row.module, row.boot)
+            })
+            .ok()
+            .map(|slot| self.modules[slot]);
+        validate_module(
+            module_index,
+            module,
+            collision.is_none_or(|i| i >= module_index),
+            |path| {
+                path == &target.path
+                    || self
+                        .sources
+                        .binary_search_by_key(&path, |&i| &base.sources[i].path)
+                        .is_ok()
+            },
+        )?;
+        // The full validator reports the second owner in insertion order.
+        if let Some(later) = collision {
+            return Err(DependencyEvidenceFailure::Module { index: later + 1 });
+        }
+        for (index, imported) in module.imports.iter().enumerate() {
+            let selected = self
+                .resolutions
+                .binary_search_by_key(
+                    &(&imported.qualifier, &imported.module, imported.boot),
+                    |&i| {
+                        let row = &base.resolutions[i];
+                        (&row.qualifier, &row.module, row.boot)
+                    },
+                )
+                .ok()
+                .map(|slot| &base.resolutions[self.resolutions[slot]].selected);
+            if selected != Some(&imported.selected) {
+                return Err(DependencyEvidenceFailure::ImportResolution {
+                    module: module_index,
+                    index,
+                });
+            }
+        }
+        Ok(())
+    }
+}
+
+impl DependencyView<'_> {
     fn validate_consumed_sources_with_work(
         &self,
         source: &str,
@@ -834,33 +1095,12 @@ impl DependencyEvidence {
         let mut modules = std::collections::HashSet::new();
         for (module_index, module) in self.modules.iter().enumerate() {
             crate::host_work::checkpoint().map_err(|_| DependencyEvidenceFailure::Interrupted)?;
-            if module.unit.is_empty()
-                || module.module.is_empty()
-                || !paths.contains(&module.source)
-                || !modules.insert((&module.unit, &module.module, module.boot))
-                || module.boot != (module.product == ProductAvailability::Boot)
-            {
-                return Err(DependencyEvidenceFailure::Module {
-                    index: module_index,
-                });
-            }
-            let mut imports = std::collections::HashSet::new();
-            for (import_index, imported) in module.imports.iter().enumerate() {
-                if imported.module.is_empty()
-                    || !imported.qualifier.valid()
-                    || (imported.qualifier.is_external_package() && imported.selected.is_some())
-                    || !imports.insert((&imported.qualifier, &imported.module, imported.boot))
-                    || imported
-                        .selected
-                        .as_ref()
-                        .is_some_and(|path| !paths.contains(path))
-                {
-                    return Err(DependencyEvidenceFailure::Import {
-                        module: module_index,
-                        index: import_index,
-                    });
-                }
-            }
+            validate_module(
+                module_index,
+                module,
+                modules.insert((&module.unit, &module.module, module.boot)),
+                |path| paths.contains(path),
+            )?;
         }
         let mut resolutions = std::collections::HashMap::new();
         for (index, resolution) in self.resolutions.iter().enumerate() {
@@ -1105,7 +1345,7 @@ mod tests {
         let bytes = serde_json::to_vec(&raw).unwrap();
         let completed = CompletedSourceEvidence::from_normalized(raw.clone(), "target").unwrap();
         assert_eq!(serde_json::to_vec(&completed).unwrap(), bytes);
-        assert!(!completed.valid("target"));
+        assert!(!completed.ordinary().unwrap().valid("target"));
         assert!(completed.revalidate("target").is_ok());
         assert!(completed.revalidate("changed target").is_err());
 

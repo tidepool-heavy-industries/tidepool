@@ -273,6 +273,7 @@ impl NativeAuthoredDeclarationAdmission {
     ) -> Result<Self, CompileError> {
         let mut matching = source
             .evidence()
+            .view()
             .modules
             .iter()
             .filter(|row| row.unit == owner.unit && row.module == owner.module && !row.boot);
@@ -1195,7 +1196,7 @@ fn certify_authored_declaration_inner(
         compiled.exact_source_admission(),
         compiled.evidence(),
     )?;
-    let evidence = &compiled.evidence().modules;
+    let evidence = &compiled.evidence().view().modules;
     let source_canonical = std::fs::canonicalize(source_path)?;
     let candidates = evidence
         .iter()
@@ -1230,7 +1231,7 @@ fn certify_authored_declaration_inner(
     let source_imports = match compiled.exact_source_admission() {
         Some(admission) => admission.consumed_home_adjacency().clone(),
         None => crate::declaration_context::consumed_source_home_imports(
-            compiled.evidence(),
+            compiled.evidence().view(),
             &Default::default(),
         )?,
     };
@@ -3664,6 +3665,7 @@ mod authored_tests {
         assert!(
             g2_admission
                 .evidence()
+                .view()
                 .modules
                 .iter()
                 .all(|row| row.unit != transitive_support.unit
@@ -5581,7 +5583,7 @@ mod authored_tests {
         assert!(admitted
             .witness()
             .matches_source(admitted.witness().source_path(), downstream));
-        assert!(admitted.evidence().valid(downstream));
+        assert!(admitted.evidence().ordinary().unwrap().valid(downstream));
         let mut raw_evidence: serde_json::Value =
             serde_json::from_slice(&admitted.evidence_bytes()).unwrap();
         raw_evidence["cache_safe"] = false.into();

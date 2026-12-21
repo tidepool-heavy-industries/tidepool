@@ -258,7 +258,10 @@ impl ValidatedInputPackages {
         Self::supported(Self::decode(
             bytes,
             source.worker_bytes(),
-            source.completed(),
+            source
+                .completed()
+                .ordinary()
+                .ok_or(CompileInputError::DependencyMismatch)?,
         ))
     }
 
@@ -708,7 +711,9 @@ pub(crate) fn seal(
     native_sites: crate::checked_cell::SelectedNativeSites,
     issued: &crate::artifacts::AdmittedNativeTargetProducts,
 ) -> Result<Option<SealedOriginalCompileInput>, CompileError> {
-    let evidence = admission.completed();
+    let evidence = admission.completed().ordinary().ok_or_else(|| {
+        CompileError::ExtractFailed("ordinary compile input received a World observation".into())
+    })?;
     if admission.exact().is_some() {
         return Err(CompileError::ExtractFailed(
             "ordinary compile input received exact source admission".into(),
@@ -730,7 +735,7 @@ pub(crate) fn seal(
     {
         return Ok(None);
     }
-    let completed = evidence.validate_expected_source(source);
+    let completed = admission.completed().validate_expected_source(source);
     if producer.is_empty()
         || completed.is_err()
         || !package_interfaces.matches_target(prepared)

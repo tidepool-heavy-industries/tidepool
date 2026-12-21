@@ -61,7 +61,7 @@ impl<'a, 'validation> ValidatedAuthoredClosure<'a, 'validation> {
     pub(super) fn admit(
         originals: &'a crate::certified_products::SelectedOriginalClosure,
         toolchain_identity_sha256: [u8; 32],
-        evidence: &[crate::cache::ModuleEvidence],
+        evidence: &crate::cache::DependencyRows<'_, crate::cache::ModuleEvidence>,
         source_admission: Option<&ExactSourceAdmission>,
         source_imports: &BTreeMap<ExactModuleIdentity, Vec<ExactModuleIdentity>>,
         context: Option<&Arc<ExactDeclarationContext>>,
@@ -610,7 +610,7 @@ fn certify_admitted_planned_declaration(
     }
     let inventory: PlannedInventory = serde_json::from_slice(inventory_json)
         .map_err(|error| contract(format!("invalid planned inventory receipt: {error}")))?;
-    let evidence = &source_admission.evidence().modules;
+    let evidence = &source_admission.evidence().view().modules;
     let candidates = evidence
         .iter()
         .filter(|row| row.module == module_name)
@@ -1628,7 +1628,7 @@ mod tests {
             ValidatedAuthoredClosure::admit(
                 &originals,
                 [1; 32],
-                &evidence,
+                &crate::cache::DependencyRows::all(&evidence),
                 None,
                 &BTreeMap::from([(owner.clone(), vec![])]),
                 None,
@@ -1645,7 +1645,7 @@ mod tests {
                 let mut facts = ValidatedAuthoredClosure::admit(
                     &originals,
                     [1; 32],
-                    &evidence,
+                    &crate::cache::DependencyRows::all(&evidence),
                     None,
                     &BTreeMap::from([(owner.clone(), vec![])]),
                     None,
@@ -1713,7 +1713,7 @@ mod tests {
         let imported = ValidatedAuthoredClosure::admit(
             &originals,
             [1; 32],
-            &imported_evidence,
+            &crate::cache::DependencyRows::all(&imported_evidence),
             None,
             &imports,
             None,
@@ -1947,7 +1947,7 @@ mod tests {
             ValidatedAuthoredClosure::admit(
                 &originals,
                 [1; 32],
-                &evidence,
+                &crate::cache::DependencyRows::all(&evidence),
                 None,
                 &BTreeMap::from([(owner.clone(), vec![])]),
                 None,
@@ -1978,7 +1978,7 @@ mod tests {
         let retained = ValidatedAuthoredClosure::admit(
             &originals,
             [1; 32],
-            &evidence,
+            &crate::cache::DependencyRows::all(&evidence),
             None,
             &BTreeMap::from([(owner.clone(), vec![])]),
             None,

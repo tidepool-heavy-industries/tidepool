@@ -675,7 +675,7 @@ fn source_boot_candidate_packet_producer(context: FixtureProducerContext) {
             &source,
         )
         .expect("actual consumed source and resolution evidence");
-        let evidence = source_admission.completed();
+        let evidence = source_admission.completed().ordinary().unwrap();
         let pending = certify_products(
             None,
             &receipt,
@@ -717,7 +717,7 @@ fn source_boot_candidate_packet_producer(context: FixtureProducerContext) {
             let manifest = publish_fixture_candidates(
                 producer,
                 &include,
-                &evidence,
+                evidence,
                 parsed,
                 &source,
                 certified,

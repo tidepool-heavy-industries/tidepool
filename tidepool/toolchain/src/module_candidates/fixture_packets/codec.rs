@@ -528,9 +528,10 @@ fn receipt_facts(root: &Path, path: &Path) {
         "receipt_facts",
         &ReceiptFacts {
             source_path: receipt.source_path,
-            cache_safe: receipt.evidence.cache_safe,
+            cache_safe: receipt.evidence.view().cache_safe,
             native_ready: receipt
                 .evidence
+                .view()
                 .modules
                 .iter()
                 .filter(|module| module.product.has_native_product())

@@ -72,7 +72,7 @@ impl CanonicalSourceImport {
 
 fn source_imports_from_evidence(
     node: &crate::cache::ModuleEvidence,
-    evidence: &DependencyEvidence,
+    evidence: &crate::cache::DependencyView<'_>,
     exact_imports: &[CanonicalSourceImport],
 ) -> CertResult<Vec<CanonicalSourceImport>> {
     let mut imports = BTreeMap::new();
@@ -713,7 +713,7 @@ impl CertifiedModuleInterface {
     /// canonical and group certification.
     pub(crate) fn validate_source_observation(
         &self,
-        evidence: &DependencyEvidence,
+        evidence: &crate::cache::DependencyView<'_>,
         module: &crate::cache::ModuleEvidence,
         exact_imports: &[CanonicalSourceImport],
     ) -> CertResult<()> {
@@ -1291,7 +1291,7 @@ pub(super) fn issue_interfaces(
     envelope: &FinalizationEnvelope,
     root: &FinalizationSource<'_>,
     producer: [u8; 32],
-    evidence: &DependencyEvidence,
+    evidence: &crate::cache::DependencyView<'_>,
     inherited: &BTreeMap<(String, String), [u8; 32]>,
     authored: Option<&crate::declaration_join::NativeAuthoredDeclarationAdmission>,
     exact_source_imports: &BTreeMap<
@@ -2114,7 +2114,7 @@ mod tests {
             &envelope,
             &FinalizationSource::directory(root.path()),
             [7; 32],
-            &evidence,
+            &evidence.view(),
             &BTreeMap::new(),
             None,
             &exact,
@@ -2142,7 +2142,7 @@ mod tests {
                 &envelope,
                 &FinalizationSource::directory(root.path()),
                 [7; 32],
-                &missing_interface,
+                &missing_interface.view(),
                 &BTreeMap::new(),
                 None,
                 &exact,
@@ -2160,7 +2160,7 @@ mod tests {
                 &envelope,
                 &FinalizationSource::directory(root.path()),
                 [7; 32],
-                &changed_source,
+                &changed_source.view(),
                 &BTreeMap::new(),
                 None,
                 &exact,
@@ -2176,7 +2176,7 @@ mod tests {
                 &envelope,
                 &FinalizationSource::directory(root.path()),
                 [0; 32],
-                &evidence,
+                &evidence.view(),
                 &BTreeMap::new(),
                 None,
                 &exact,
@@ -2194,7 +2194,7 @@ mod tests {
                 &changed_profile,
                 &FinalizationSource::directory(root.path()),
                 [7; 32],
-                &evidence,
+                &evidence.view(),
                 &BTreeMap::new(),
                 None,
                 &exact,

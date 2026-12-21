@@ -52,7 +52,9 @@ pub use finalized_module::{
     FinalizedModuleReceipt,
 };
 
-use crate::cache::{DependencyEvidence, ProductAvailability};
+#[cfg(test)]
+use crate::cache::DependencyEvidence;
+use crate::cache::ProductAvailability;
 use crate::module_candidates::CandidateInventory;
 use crate::prepared_artifact::BoundPackageProgram;
 use crate::recovery_artifacts::PackageInterfaceValidation;
@@ -5498,7 +5500,7 @@ fn hex(bytes: &[u8]) -> String {
 
 fn validate_selected_fresh_support(
     accepted: &CertifiedModuleReceipt,
-    evidence: &DependencyEvidence,
+    evidence: &crate::cache::DependencyView<'_>,
     root: &crate::declaration_join::ExactModuleIdentity,
 ) -> CertResult<()> {
     let mut rows = evidence
@@ -5550,7 +5552,7 @@ fn validate_retained_support_promotion(
 }
 
 fn ready_source_sha(
-    evidence: &DependencyEvidence,
+    evidence: &crate::cache::DependencyView<'_>,
     unit: &str,
     module: &str,
 ) -> CertResult<[u8; 32]> {
@@ -11566,7 +11568,7 @@ impl OriginalSourceAdmission {
         canonical: &CertifiedModuleInterface,
         evidence: Arc<crate::cache::CompletedSourceEvidence>,
     ) -> CertResult<Self> {
-        let source_sha256 = ready_source_sha(&evidence, &owner.unit, &owner.module)?;
+        let source_sha256 = ready_source_sha(&evidence.view(), &owner.unit, &owner.module)?;
         let admission = Self {
             owner: owner.clone(),
             evidence,
@@ -14530,7 +14532,7 @@ fn validate_exact_cached_closure(
         receipt,
         context,
         &metadata,
-        evidence,
+        &evidence.view(),
         exact_imports,
         &mut PackageInterfaceValidation::default(),
     )
@@ -14541,7 +14543,7 @@ fn validate_exact_cached_closure_with_validation(
     receipt: &CertifiedReceipt,
     context: &crate::declaration_context::ExactDeclarationContext,
     metadata: &crate::artifact_inventory::CompilerArtifactMetadata,
-    evidence: &DependencyEvidence,
+    evidence: &crate::cache::DependencyView<'_>,
     exact_imports: &BTreeMap<
         crate::declaration_join::ExactModuleIdentity,
         Vec<crate::declaration_join::ExactModuleIdentity>,
@@ -14992,6 +14994,7 @@ fn certify_products_with_support(
             input: fresh_input_path.to_path_buf(),
             failure: Box::new(failure),
         })?;
+    let final_evidence = &final_evidence.view();
     if let Some(admission) = authored {
         let owner = admission.owner();
         let rows = final_evidence
@@ -15506,7 +15509,7 @@ fn certify_products_with_support(
                         .evidence
                         .json_sha256()
                         .ok_or(CertificationError::Mismatch("dependency witness encoding"))?,
-                    ready_source_sha(&bundle.evidence, &key.0, &key.1)?,
+                    ready_source_sha(&bundle.evidence.view(), &key.0, &key.1)?,
                     bundle.owner.module_version.clone(),
                 )
             }
@@ -16231,7 +16234,11 @@ fn certify_products_with_support(
                     include,
                     source_path: fresh_input_path,
                     source: final_target_source,
-                    evidence: final_evidence,
+                    evidence: completed_source
+                        .ordinary()
+                        .ok_or(CertificationError::Mismatch(
+                            "ordinary source graph received a World observation",
+                        ))?,
                     exact_imports: exact.map_or(&empty_imports, |admission| {
                         admission.source().exact_imports()
                     }),
@@ -19019,24 +19026,24 @@ pub(crate) mod tests {
             unit: accepted.unit.clone(),
             module: "Entry".into(),
         };
-        assert!(validate_selected_fresh_support(&accepted, &evidence, &root).is_err());
+        assert!(validate_selected_fresh_support(&accepted, &evidence.view(), &root).is_err());
         let path = PathBuf::from("/owned/Fresh.hs");
         evidence.modules[0].source = path.clone();
         evidence.sources[0].path = path;
-        validate_selected_fresh_support(&accepted, &evidence, &root).unwrap();
+        validate_selected_fresh_support(&accepted, &evidence.view(), &root).unwrap();
         root.module.clone_from(&accepted.module);
-        assert!(validate_selected_fresh_support(&accepted, &evidence, &root).is_err());
+        assert!(validate_selected_fresh_support(&accepted, &evidence.view(), &root).is_err());
         root.module = "Entry".into();
         for origin in [ProductOrigin::RetainedCore, ProductOrigin::Cached] {
             accepted.origin = origin;
-            assert!(validate_selected_fresh_support(&accepted, &evidence, &root).is_err());
+            assert!(validate_selected_fresh_support(&accepted, &evidence.view(), &root).is_err());
         }
         accepted.origin = ProductOrigin::Fresh;
         evidence.modules.push(evidence.modules[0].clone());
-        assert!(validate_selected_fresh_support(&accepted, &evidence, &root).is_err());
+        assert!(validate_selected_fresh_support(&accepted, &evidence.view(), &root).is_err());
         evidence.modules.truncate(1);
         evidence.modules[0].product = ProductAvailability::InterfaceOnly;
-        assert!(validate_selected_fresh_support(&accepted, &evidence, &root).is_err());
+        assert!(validate_selected_fresh_support(&accepted, &evidence.view(), &root).is_err());
     }
 
     #[test]
@@ -37227,6 +37234,7 @@ pub(crate) mod tests {
             let exact = (&request).product_admission(&admission);
             assert!(admission
                 .evidence()
+                .view()
                 .modules
                 .iter()
                 .all(|module| module.module != "Fresh"));

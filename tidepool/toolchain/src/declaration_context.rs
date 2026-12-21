@@ -568,12 +568,14 @@ impl SourceLexicalScope {
         support: &crate::artifact_inventory::CompilerSourceSupport,
     ) -> Result<(), CompileError> {
         let modules = evidence
+            .view()
             .modules
             .iter()
             .filter(|row| !row.boot)
             .map(|row| (identity(&row.unit, &row.module), row))
             .collect::<BTreeMap<_, _>>();
         let sources = evidence
+            .view()
             .sources
             .iter()
             .map(|row| (&row.path, &row.sha256))
@@ -11754,7 +11756,7 @@ impl<'a> MatchedExactProductAdmission<'a> {
 /// This helper carries no admission authority; its original issuer validates
 /// the evidence and interface custody before retaining the lexical surface.
 pub(crate) fn consumed_source_home_imports(
-    evidence: &crate::cache::DependencyEvidence,
+    evidence: crate::cache::DependencyView<'_>,
     exact_imports: &BTreeMap<ExactModuleIdentity, Vec<ExactModuleIdentity>>,
 ) -> Result<BTreeMap<ExactModuleIdentity, Vec<ExactModuleIdentity>>, CompileError> {
     let source_paths = evidence
@@ -11763,7 +11765,7 @@ pub(crate) fn consumed_source_home_imports(
         .map(|source| &source.path)
         .collect::<BTreeSet<_>>();
     let mut selected_owners = BTreeMap::new();
-    for node in &evidence.modules {
+    for node in evidence.modules.iter() {
         if selected_owners
             .insert((&node.unit, &node.module, node.boot, &node.source), node)
             .is_some()
@@ -13211,11 +13213,14 @@ impl ProductInputFacts<'_> {
             selection_evidence,
             import_roles,
         } = decoded;
-        let evidence = match (&compilation_binding, world_sources) {
-            (SourceCompilationBinding::World(_), Some((domain, base))) => {
-                crate::cache::CompletedSourceEvidence::from_world(evidence, domain, base, &source)
-            }
-            (SourceCompilationBinding::Exact(_), None) => {
+        use crate::cache::DecodedDependencies;
+        let evidence = match (&compilation_binding, world_sources, evidence) {
+            (
+                SourceCompilationBinding::World(_),
+                Some((domain, base)),
+                DecodedDependencies::World(evidence),
+            ) => crate::cache::CompletedSourceEvidence::from_world(evidence, domain, base, &source),
+            (SourceCompilationBinding::Exact(_), None, DecodedDependencies::Ordinary(evidence)) => {
                 crate::cache::CompletedSourceEvidence::from_worker_evidence(
                     evidence,
                     &source_path,
@@ -13251,6 +13256,7 @@ impl ProductInputFacts<'_> {
         }
         exact_owners.extend(self.checked_values.owners());
         let source_owners: BTreeSet<_> = evidence
+            .view()
             .modules
             .iter()
             .map(|module| SourceModuleNode {
@@ -13353,6 +13359,7 @@ impl ProductInputFacts<'_> {
                 let mut scaffold_import = false;
                 for (index, authority) in self.scaffold_imports.iter().enumerate() {
                     let permitted = evidence
+                        .view()
                         .modules
                         .iter()
                         .find(|module| {
@@ -13581,7 +13588,7 @@ impl ProductInputFacts<'_> {
                 interfaces: &canonical,
                 exact_interfaces: &exact_interfaces,
                 include,
-                fresh: &evidence,
+                fresh: evidence.view(),
                 roots: &source_selection_roots,
                 import_roles: &roles,
                 independent: &independent,
@@ -13613,12 +13620,12 @@ impl ProductInputFacts<'_> {
             }?
         };
         if let SourceCompilationBinding::World(binding) = &compilation_binding {
-            for module in &evidence.modules {
+            for module in evidence.view().modules.iter() {
                 let owner = identity(&module.unit, &module.module);
                 if let Some(prior) = self.prior_program_source(binding, context, &owner) {
                     prior
                         .validate_source_observation(
-                            &evidence,
+                            &evidence.view(),
                             module,
                             &exact_source_imports[&owner],
                         )
@@ -13682,7 +13689,7 @@ pub(crate) struct DecodedExactCompilationReceipt {
     source_sha256: [u8; 32],
     source: String,
     evidence_bytes: Vec<u8>,
-    pub(crate) evidence: crate::cache::DependencyEvidence,
+    pub(crate) evidence: crate::cache::DecodedDependencies,
     edges: Vec<ExactReceiptModule>,
     pub(crate) claims: Vec<crate::execution_source::SourceSelectedOriginalClaim>,
     selection_evidence: Option<SelectionEvidence>,
@@ -15052,11 +15059,14 @@ pub(crate) fn assert_world_repeated_source_refusals(
                     return;
                 }
                 controls += 1;
-                let first = first_evidence.as_ref().unwrap();
+                let first = first_evidence.as_ref().unwrap().view();
+                let crate::cache::DecodedDependencies::World(delta) = &mut next.source.evidence
+                else {
+                    panic!("World support expected")
+                };
+                let rows = &delta.base.evidence;
                 let repeated =
-                    next.source
-                        .evidence
-                        .modules
+                    rows.modules
                         .iter()
                         .position(|module| {
                             first.modules.iter().any(|prior| {
@@ -15064,7 +15074,7 @@ pub(crate) fn assert_world_repeated_source_refusals(
                             })
                         })
                         .expect("actual mixed history repeats source support");
-                assert!(next.source.evidence.modules.iter().any(|module| {
+                assert!(rows.modules.iter().any(|module| {
                     module.product == crate::cache::ProductAvailability::Ready
                         && first.modules.iter().any(|prior| {
                             prior.unit == module.unit
@@ -15074,15 +15084,17 @@ pub(crate) fn assert_world_repeated_source_refusals(
                 }));
                 // Corrupt only the decoded observation. The stage product receipt
                 // commits to the captured dependency descriptor, which stays intact.
-                let module = &mut next.source.evidence.modules[repeated];
+                if matches!(observation, Observation::Unchanged) {
+                    return;
+                }
+                let rows = delta.base_mut();
+                let module = &mut rows.modules[repeated];
                 match observation {
                     Observation::Unchanged => {}
                     Observation::ChangedSource => {
                         // Keep the observation valid in this immutable domain.
                         // A different captured body must still fail the prior owner.
-                        module.source = next
-                            .source
-                            .evidence
+                        module.source = rows
                             .sources
                             .iter()
                             .find(|source| {
@@ -15101,16 +15113,13 @@ pub(crate) fn assert_world_repeated_source_refusals(
                             .expect("actual support imports a package");
                         imported.qualifier =
                             crate::cache::ImportQualifier::OtherUnit("foreign-package".into());
-                        next.source
-                            .evidence
-                            .resolutions
-                            .push(crate::cache::ResolutionEvidence {
-                                qualifier: imported.qualifier.clone(),
-                                module: imported.module.clone(),
-                                boot: imported.boot,
-                                selected: None,
-                                candidates: vec![],
-                            });
+                        rows.resolutions.push(crate::cache::ResolutionEvidence {
+                            qualifier: imported.qualifier.clone(),
+                            module: imported.module.clone(),
+                            boot: imported.boot,
+                            selected: None,
+                            candidates: vec![],
+                        });
                     }
                     Observation::Boot => {
                         module.boot = true;
@@ -15125,6 +15134,9 @@ pub(crate) fn assert_world_repeated_source_refusals(
                             .boot = true;
                     }
                 }
+                // Keep the forged observation internally consistent so that the
+                // prior-owner check, rather than the pin check, must refuse it.
+                next.dependency_base = Arc::clone(&delta.base);
             },
         );
         assert_eq!(
@@ -15407,7 +15419,7 @@ impl<'a> DecodedWorldSourceReceipt<'a> {
             insert(&mut roots, &claim.owner)?;
         }
         let mut excluded = BTreeSet::new();
-        for module in &self.source.evidence.modules {
+        for module in self.source.evidence.view().modules.iter() {
             crate::host_work::checkpoint()?;
             charge(operation.charge(1))?;
             let owner = (module.unit.as_str(), module.module.as_str());
@@ -15690,12 +15702,12 @@ fn dependency_document(
 }
 
 pub(crate) struct WorldDependencyDescriptor {
-    pub(crate) domain: [u8; 32],
+    domain: [u8; 32],
     pub(crate) base_digest: [u8; 32],
     pub(crate) base_len: usize,
     source_index: usize,
     module_index: usize,
-    pub(crate) target: crate::cache::DependencyEvidence,
+    target: crate::cache::DependencyEvidence,
 }
 
 impl WorldDependencyDescriptor {
@@ -15785,7 +15797,7 @@ impl WorldDependencyDescriptor {
         input: &Path,
         domain: &crate::compiler_world::CapturedCompilerSources,
         operation: &tidepool_repr::execution_schema::InventoryOperation,
-    ) -> Result<(crate::cache::DependencyEvidence, Arc<WorldDependencyBase>), CompileError> {
+    ) -> Result<(WorldDependencyDelta, Arc<WorldDependencyBase>), CompileError> {
         let parsed = WorldDependencyBase::resolve(
             WorldDependencyInput::Fresh {
                 input,
@@ -15806,16 +15818,87 @@ impl WorldDependencyDescriptor {
         operation
             .charge(parsed.cost)
             .map_err(|error| compiler_evidence_failure(error.into()))?;
-        let mut evidence = parsed.evidence.clone();
         validate_world_coordinates(&self.target, domain, true)?;
-        evidence
-            .sources
-            .insert(self.source_index, self.target.sources.remove(0));
-        evidence
-            .modules
-            .insert(self.module_index, self.target.modules.remove(0));
-        validate_world_units(&evidence, &evidence.modules[self.module_index].unit)?;
-        Ok((evidence, parsed))
+        let home = &self.target.modules[0].unit;
+        if let Some(owner) = parsed.evidence.modules.first() {
+            if owner.unit != *home {
+                return Err(failure("World evidence has another home unit"));
+            }
+        } else {
+            validate_world_units(&parsed.evidence, home)?;
+        }
+        let delta = WorldDependencyDelta {
+            base: Arc::clone(&parsed),
+            source_index: self.source_index,
+            module_index: self.module_index,
+            source: self.target.sources.remove(0),
+            module: self.target.modules.remove(0),
+        };
+        Ok((delta, parsed))
+    }
+}
+
+/// The generated rows are the only stage-owned part of a fresh observation.
+/// The two positions are checked against this exact base at descriptor resolution.
+#[derive(Clone, Debug)]
+pub(crate) struct WorldDependencyDelta {
+    base: Arc<WorldDependencyBase>,
+    source_index: usize,
+    module_index: usize,
+    source: crate::cache::SourceEvidence,
+    module: crate::cache::ModuleEvidence,
+}
+
+impl WorldDependencyDelta {
+    pub(crate) fn generated_source(&self) -> (usize, &crate::cache::SourceEvidence) {
+        (self.source_index, &self.source)
+    }
+
+    pub(crate) fn validate_generated(
+        &self,
+        source: &str,
+    ) -> Result<(), crate::cache::DependencyEvidenceFailure> {
+        if let Some(graph) = self.base.checked_graph.get() {
+            return graph.validate_generated(
+                &self.base.evidence,
+                self.generated_source(),
+                (self.module_index, &self.module),
+                source,
+            );
+        }
+        let graph =
+            crate::cache::CheckedWorldGraph::issue(&self.base.evidence, self.view(), source)?;
+        let _ = self.base.checked_graph.set(graph);
+        Ok(())
+    }
+
+    pub(crate) fn belongs_to(&self, base: &WorldDependencyBase) -> bool {
+        std::ptr::eq(self.base.as_ref(), base)
+    }
+
+    pub(crate) fn view(&self) -> crate::cache::DependencyView<'_> {
+        use crate::cache::DependencyRows;
+        let base = &self.base.evidence;
+        crate::cache::DependencyView {
+            sources: DependencyRows::insert(&base.sources, self.source_index, &self.source),
+            modules: DependencyRows::insert(&base.modules, self.module_index, &self.module),
+            ..base.view()
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn base_mut(&mut self) -> &mut crate::cache::DependencyEvidence {
+        let base = Arc::make_mut(&mut self.base);
+        base.checked_graph.take();
+        &mut base.evidence
+    }
+
+    #[cfg(test)]
+    pub(crate) fn materialize(self) -> crate::cache::DependencyEvidence {
+        let mut document = self.base.evidence.clone();
+        document.sources.insert(self.source_index, self.source);
+        document.modules.insert(self.module_index, self.module);
+        document
     }
 }
 
@@ -15826,8 +15909,10 @@ enum WorldDependencyInput<'a> {
 
 /// A byte pin retains source and ordered search proofs for exactly one immutable
 /// domain. Reuse still requires this stage's target, claims and import graph.
+#[cfg_attr(test, derive(Clone))]
 #[derive(Debug)]
 pub(crate) struct WorldDependencyBase {
+    checked_graph: std::sync::OnceLock<crate::cache::CheckedWorldGraph>,
     domain: [u8; 32],
     evidence: crate::cache::DependencyEvidence,
     cost: usize,
@@ -15867,12 +15952,10 @@ impl WorldDependencyBase {
         if evidence.cache_safe != selected || evidence.selection_complete != selected {
             return Err(failure("invalid World dependency base"));
         }
-        if selected {
-            let owner = evidence
-                .modules
-                .first()
-                .ok_or_else(|| failure("empty World selected evidence"))?;
+        if let Some(owner) = evidence.modules.first() {
             validate_world_units(&evidence, &owner.unit)?;
+        } else if selected {
+            return Err(failure("empty World selected evidence"));
         }
         let mut validation_work = 0usize;
         let mut seen = BTreeSet::new();
@@ -15920,6 +16003,7 @@ impl WorldDependencyBase {
             operation,
         )?;
         let parsed = Arc::new(WorldDependencyBase {
+            checked_graph: Default::default(),
             domain: source_domain,
             evidence,
             cost: dependency_decode_charge(length)?,
@@ -15979,32 +16063,6 @@ impl WorldDependencyBase {
 
     fn matches_domain(&self, domain: &crate::compiler_world::CapturedCompilerSources) -> bool {
         self.domain == *domain.seal()
-    }
-
-    pub(crate) fn witnessed_inputs(&self, evidence: &crate::cache::DependencyEvidence) -> bool {
-        // Path equality discards spelling differences such as "0/./A.hs".
-        fn source(row: &crate::cache::SourceEvidence) -> (&std::ffi::OsStr, &str) {
-            (row.path.as_os_str(), row.sha256.as_str())
-        }
-        self.evidence.sources.iter().map(source).eq(evidence
-            .sources
-            .iter()
-            .filter(|row| row.path.as_os_str() != crate::cache::GENERATED_SOURCE)
-            .map(source))
-            && self.evidence.resolutions.len() == evidence.resolutions.len()
-            && self
-                .evidence
-                .resolutions
-                .iter()
-                .zip(&evidence.resolutions)
-                .all(|(seen, row)| {
-                    seen.qualifier == row.qualifier
-                        && seen.module == row.module
-                        && seen.boot == row.boot
-                        && seen.selected.as_deref().map(Path::as_os_str)
-                            == row.selected.as_deref().map(Path::as_os_str)
-                        && row.candidates.is_empty()
-                })
     }
 
     pub(crate) fn retention_cost(&self) -> usize {
@@ -16202,7 +16260,7 @@ pub(crate) fn decode_world_source_receipt<'a>(
         source_sha256,
         source,
         &evidence_bytes,
-        evidence,
+        crate::cache::DecodedDependencies::World(evidence),
         &header[8],
         &header[9],
         |descriptor| {
@@ -16371,7 +16429,10 @@ fn decode_exact_compilation_receipt_with_operation(
         source_sha256,
         source,
         string(&header[7])?.as_bytes(),
-        dependency_document(string(&header[7])?.as_bytes(), operation)?,
+        crate::cache::DecodedDependencies::Ordinary(dependency_document(
+            string(&header[7])?.as_bytes(),
+            operation,
+        )?),
         &header[8],
         &header[9],
         |value| {
@@ -16399,7 +16460,7 @@ fn decode_compilation_source_payload(
     source_sha256: [u8; 32],
     source: String,
     evidence_bytes: &[u8],
-    evidence: crate::cache::DependencyEvidence,
+    evidence: crate::cache::DecodedDependencies,
     import_rows: &Value,
     source_selection: &Value,
     decode_selection: impl FnOnce(&Value) -> Result<SelectionEvidence, CompileError>,
@@ -17278,7 +17339,7 @@ impl ExactDeclarationContext {
                 .collect::<Vec<_>>();
             Ok((scope.project_roots(&roots)?, roots))
         } else {
-            let imports = consumed_source_home_imports(evidence, &BTreeMap::new())?;
+            let imports = consumed_source_home_imports(evidence.view(), &BTreeMap::new())?;
             let roots = imports
                 .get(authored.owner())
                 .ok_or_else(|| failure("authored source scope lacks its completed source root"))?;
@@ -17311,6 +17372,7 @@ impl ExactDeclarationContext {
         }
         let evidence = admission.completed();
         let targets = evidence
+            .view()
             .modules
             .iter()
             .filter(|row| !row.boot && row.source == Path::new(crate::cache::GENERATED_SOURCE))
@@ -17324,7 +17386,7 @@ impl ExactDeclarationContext {
         let support = crate::artifact_inventory::CompilerSourceSupport::close_complete_output(
             output.compiler_inputs(),
         )?;
-        let imports = consumed_source_home_imports(evidence, &BTreeMap::new())?;
+        let imports = consumed_source_home_imports(evidence.view(), &BTreeMap::new())?;
         let lexical = crate::declaration_join::source_lexical_surface(
             std::slice::from_ref(&target),
             &imports,
@@ -34189,7 +34251,10 @@ mod tests {
         assert!(bytes.len() < crate::certified_products::COMPILER_RECEIPT_BYTES_LIMIT);
         let admission = request.validate_receipt(&receipt, None, &context).unwrap();
         assert_eq!(admission.selected_originals.len(), 1);
-        assert_eq!(admission.evidence.resolutions[0].candidates.len(), 2052);
+        assert_eq!(
+            admission.evidence.view().resolutions[0].candidates.len(),
+            2052
+        );
 
         let restricted = InventoryOperation::new(InventoryDecodeLimits {
             max_bytes: bytes.len() - 1,
@@ -34624,8 +34689,14 @@ mod tests {
         fields[7] = text(serde_json::to_string(&evidence).unwrap());
         write_receipt(&receipt, &value);
         let admitted = request.validate_receipt(&receipt, None, &context).unwrap();
-        assert!(!admitted.evidence.cache_safe && !admitted.evidence.selection_complete);
-        assert!(!admitted.evidence.valid("module Consumer where\n"));
+        assert!(
+            !admitted.evidence.view().cache_safe && !admitted.evidence.view().selection_complete
+        );
+        assert!(!admitted
+            .evidence
+            .ordinary()
+            .unwrap()
+            .valid("module Consumer where\n"));
         assert!(admitted
             .evidence
             .revalidate("module Consumer where\n")
@@ -38147,7 +38218,7 @@ let selection = crate::certified_products::CertifiedSourceSelection::from_compil
         let admission = support_admission(directory.path());
         let mut evidence = Arc::unwrap_or_clone(admission.evidence).into_evidence();
         evidence.modules.push(evidence.modules[0].clone());
-        assert!(consumed_source_home_imports(&evidence, &admission.exact_imports).is_err());
+        assert!(consumed_source_home_imports(evidence.view(), &admission.exact_imports).is_err());
         assert!(crate::cache::CompletedSourceEvidence::from_normalized(
             evidence,
             "module Target where\n",
@@ -40116,6 +40187,7 @@ let selection = crate::certified_products::CertifiedSourceSelection::from_compil
         .unwrap();
         assert!(distinct
             .evidence
+            .view()
             .modules
             .iter()
             .any(|module| module.unit == "other"));

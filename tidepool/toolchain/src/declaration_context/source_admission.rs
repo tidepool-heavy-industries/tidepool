@@ -168,6 +168,7 @@ impl RootSourceImportRoles {
             Ok::<_, CompileError>(())
         };
         let node = evidence
+            .view()
             .modules
             .iter()
             .find(|node| !node.boot && node.unit == root.unit && node.module == root.module)
@@ -292,7 +293,7 @@ impl ReceiptSourceClaims {
     ) -> Result<Self, CompileError> {
         // Bound the new owned maps and traversal before allocating them. Source
         // bytes and decoded receipt facts were charged by their existing owner.
-        for module in evidence.modules.iter().filter(|node| !node.boot) {
+        for module in evidence.view().modules.iter().filter(|node| !node.boot) {
             operation
                 .reserve::<(ExactModuleIdentity, Vec<ExactModuleIdentity>)>(3)
                 .and_then(|_| {
@@ -332,7 +333,7 @@ impl ReceiptSourceClaims {
                 charge_owner(operation, child, 1)?;
             }
         }
-        let mut adjacency = consumed_source_home_imports(evidence, exact_imports)?;
+        let mut adjacency = consumed_source_home_imports(evidence.view(), exact_imports)?;
         for (owner, original) in selected {
             if adjacency
                 .insert(owner.clone(), original.imports().to_vec())
@@ -414,7 +415,7 @@ pub(super) fn authenticated_compilation_root(
     evidence: &crate::cache::CompletedSourceEvidence,
     source_path: &Path,
 ) -> Result<ExactModuleIdentity, CompileError> {
-    let mut owners = evidence.modules.iter().filter(|node| {
+    let mut owners = evidence.view().modules.iter().filter(|node| {
         !node.boot
             && (node.source == Path::new(crate::cache::GENERATED_SOURCE)
                 || node.source == source_path)
@@ -809,7 +810,7 @@ mod selection_tests {
             interfaces: &interfaces,
             exact_interfaces: &exact,
             include: &include,
-            fresh: &fresh,
+            fresh: fresh.view(),
             roots: &roots,
             import_roles: &import_roles,
             independent: &independent,
@@ -894,7 +895,7 @@ mod selection_tests {
             vec![claim()],
             &evidence,
             SourceSelectionContext {
-                fresh: &adjacent,
+                fresh: adjacent.view(),
                 roots: &unrooted,
                 ..context()
             },
@@ -1190,7 +1191,7 @@ mod selection_tests {
             interfaces: &interfaces,
             exact_interfaces: &exact,
             include: &includes,
-            fresh: &fresh,
+            fresh: fresh.view(),
             roots: &roots,
             import_roles: &import_roles,
             independent: &independent,
@@ -1417,7 +1418,7 @@ mod selection_tests {
             interfaces: &interfaces,
             exact_interfaces: &exact,
             include: &includes,
-            fresh: &fresh,
+            fresh: fresh.view(),
             roots: &roots,
             import_roles: &import_roles,
             independent: &independent,
@@ -1438,7 +1439,7 @@ mod selection_tests {
             claims(),
             &evidence,
             SourceSelectionContext {
-                fresh: &without_b,
+                fresh: without_b.view(),
                 ..context()
             }
         )
@@ -1448,7 +1449,7 @@ mod selection_tests {
             claims(),
             &evidence,
             SourceSelectionContext {
-                fresh: &without_b,
+                fresh: without_b.view(),
                 independent: &admitted,
                 ..context()
             }
@@ -1462,7 +1463,7 @@ mod selection_tests {
         let source_less = BTreeSet::from([key("B")]);
         let admitted_context = || SourceSelectionContext {
             exact_interfaces: &exact_home,
-            fresh: &without_b,
+            fresh: without_b.view(),
             independent: &admitted,
             source_less: &source_less,
             ..context()
