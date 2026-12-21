@@ -6,6 +6,11 @@ Keep values, closures, native execution, effects and publication in Rust.
 Optimize elapsed time through the next model request, then contention across
 actors. GHCi provides a language and latency reference.
 
+[Follow a cell through the compiler, runtime and next request](usage.md).
+The measurements cover private integers, staged declarations and effects,
+50 warm displays, the history matrix and eight concurrent actors. They
+include the worker placement split and commands for repeating the runs.
+
 **Start with [the executable comparison](evidence.md).** It measures which
 bodies could be avoided. It gives no permission to omit a body. The compiler
 must also establish future publication and recovery obligations.
