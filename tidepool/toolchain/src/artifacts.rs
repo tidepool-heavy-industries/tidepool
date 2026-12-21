@@ -11987,6 +11987,20 @@ pub(crate) mod test_support {
     pub(crate) use super::world_value_selection_tests::prepare_checked_value_fixture;
     pub(crate) use super::world_value_selection_tests::prepare_checked_value_historical_pair_fixture;
 
+    // The generated pattern failure arm needs the same MonadFail surface
+    // as authored action binds, even for an irrefutable variable pattern.
+    pub(crate) fn bind_cell_template() -> String {
+        include_str!("../tests/fixtures/world-native/CellTemplate.hs")
+            .replace(
+                "{{CELL_PRAGMAS}}",
+                "{-# LANGUAGE FlexibleInstances #-}\n{{CELL_PRAGMAS}}",
+            )
+            .replace(
+                "{{CELL_DECLS}}",
+                "instance MonadFail (Eff effects) where fail = Prelude.error\n{{CELL_DECLS}}",
+            )
+    }
+
     /// These callers declare an owned-resident compiler, so the isolated runner
     /// owns the input tree through case settlement, independently of automatic
     /// compiler capture. Local drop, unwind and cancellation cannot erase it.

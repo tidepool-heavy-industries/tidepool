@@ -1771,9 +1771,10 @@ impl CertifiedSegmentOriginals {
         issue(&self.receipt)
             .expect("the actual decoded manifest authenticates before mutation controls");
         let refuses = |receipt: &CertifiedReceipt, expected| {
+            let refusal = issue(receipt).err();
             assert!(
-                matches!(issue(receipt), Err(CertificationError::Mismatch(actual)) if actual == expected),
-                "raw HOME annotation must refuse at its semantic ingress: {expected}"
+                matches!(&refusal, Some(CertificationError::Mismatch(actual)) if *actual == expected),
+                "expected HOME mismatch {expected:?}, got {refusal:?}"
             );
         };
         for (owner, ordinal, artifact, prior) in unused {
@@ -1819,7 +1820,8 @@ impl CertifiedSegmentOriginals {
             refuses(
                 &absent,
                 if prior {
-                    "prior Source original ordinal"
+                    // A prior offer must contain this exact ordinal to be selected.
+                    "prior HOME lacks its exact program issuer"
                 } else {
                     "HOME current physical ordinal"
                 },
@@ -2961,20 +2963,18 @@ fn retain_authenticated_original_native(
     }
     let groups = groups
         .into_iter()
-        .map(|group| {
-            let metadata = witness
-                .site_metadata
-                .get(&group.group.original_ordinal())
-                .cloned();
-            if let Some(metadata) = &metadata {
+        .map(|mut group| {
+            let metadata = witness.site_metadata.get(&group.group.original_ordinal());
+            if let Some(metadata) = metadata {
                 metadata.validate_for(&group.group)?;
             }
-            if group.site_metadata.is_some() && group.site_metadata != metadata {
-                return Err(CertificationError::Mismatch("original typed-site receipt"));
+            if group.site_metadata.as_ref() != metadata {
+                if group.site_metadata.is_some() {
+                    return Err(CertificationError::Mismatch("original typed-site receipt"));
+                }
+                Arc::make_mut(&mut group).site_metadata = metadata.cloned();
             }
-            let mut group = Arc::unwrap_or_clone(group);
-            group.site_metadata = metadata;
-            Ok(Arc::new(group))
+            Ok(group)
         })
         .collect::<CertResult<Vec<_>>>()?;
     let mut group_positions = BTreeMap::new();
@@ -15777,19 +15777,21 @@ fn certify_products_with_support(
             let start = groups.len();
             groups.extend(product.original_native().groups.iter().cloned());
             module.groups.clear();
-            authenticated.push((module, start..groups.len()));
+            authenticated.push((module, start..groups.len(), None));
             continue;
         }
         let owner = &module.owner;
         let origin = module.receipt.origin;
-        let native = if origin == ProductOrigin::Cached {
+        // A promotion can re-encounter a recovered original. Its receipt
+        // describes this event, but the selected rows belong to that issuer.
+        let inherited = if origin == ProductOrigin::Cached || sharing.0.contains(owner) {
             available_originals
                 .iter()
                 .find(|product| product.owner() == owner)
-                .map(|product| product.original_native())
         } else {
             None
         };
+        let native = inherited.map(|product| product.original_native());
         let start = groups.len();
         for MatchedGroup {
             group,
@@ -15837,7 +15839,7 @@ fn certify_products_with_support(
                 imports: imports.into(),
             }));
         }
-        authenticated.push((module, start..groups.len()));
+        authenticated.push((module, start..groups.len(), inherited));
         if index + 1 == support_count {
             support_work = SupportWork::Fresh(validation.inventory.work_usage()?.0 - support_start);
         }
@@ -15923,6 +15925,7 @@ fn certify_products_with_support(
                     receipt: accepted,
                     ..
                 },
+                _,
                 _,
             ) in &authenticated
             {
@@ -16080,7 +16083,7 @@ fn certify_products_with_support(
         .into_iter()
         .enumerate()
         .map(
-            |(index, (MatchedModule { owner, receipt: accepted, interface, product_bytes, package_bytes, .. }, range))| {
+            |(index, (MatchedModule { owner, receipt: accepted, interface, product_bytes, package_bytes, .. }, range, inherited))| {
                 let position = partition.as_ref().and_then(|(_, _, indices)| indices.binary_search(&index).ok());
                 if let Some((position, product)) = position.and_then(|i| support_reuse.get(i).map(|product| (i, product))) {
                     if execution_graph.is_some() {
@@ -16105,25 +16108,23 @@ fn certify_products_with_support(
                     || canonical_interface.source_sha256() != source_sha {
                     return Err(CertificationError::Mismatch("native canonical producer/source"));
                 }
-                if origin == ProductOrigin::Cached || sharing.0.contains(&owner) {
-                    if let Some(product) = available_originals.iter().find(|product| product.owner() == &owner) {
-                        if product.interface_bytes() != interface || product.product_bytes() != product_bytes
-                            || product.package_imports_bytes() != package_bytes
-                            || product.module_interface().facts() != canonical_interface.facts() {
-                            return Err(CertificationError::Mismatch("shared original native bytes"));
-                        }
-                        issuance_work.inherited_reuses += 1;
-                        if origin == ProductOrigin::RetainedCore {
-                            return Ok(product.clone());
-                        }
-                        let admission = OriginalSourceAdmission::admit(&owner, canonical_interface, Arc::clone(&completed_source))?;
-                        if product.source_admission().is_some_and(|evidence| Arc::ptr_eq(evidence.evidence(), &completed_source))
-                            && admission.matches(product.owner(), product.module_interface()) {
-                            return Ok(product.clone());
-                        }
-                        return crate::recovery_artifacts::CertifiedRecoveryProduct::from_source_admission(product.clone(), admission)
-                            .map_err(|_| CertificationError::Mismatch("shared original current source"));
+                if let Some(product) = inherited {
+                    if product.interface_bytes() != interface || product.product_bytes() != product_bytes
+                        || product.package_imports_bytes() != package_bytes
+                        || product.module_interface().facts() != canonical_interface.facts() {
+                        return Err(CertificationError::Mismatch("shared original native bytes"));
                     }
+                    issuance_work.inherited_reuses += 1;
+                    if origin == ProductOrigin::RetainedCore {
+                        return Ok(product.clone());
+                    }
+                    let admission = OriginalSourceAdmission::admit(&owner, canonical_interface, Arc::clone(&completed_source))?;
+                    if product.source_admission().is_some_and(|evidence| Arc::ptr_eq(evidence.evidence(), &completed_source))
+                        && admission.matches(product.owner(), product.module_interface()) {
+                        return Ok(product.clone());
+                    }
+                    return crate::recovery_artifacts::CertifiedRecoveryProduct::from_source_admission(product.clone(), admission)
+                        .map_err(|_| CertificationError::Mismatch("shared original current source"));
                 }
                 let original = groups[range].to_vec();
                 let execution_source = match origin {
@@ -16380,7 +16381,11 @@ impl SupportWork {
     }
 }
 
-type AuthenticatedModule<'a> = (MatchedModule<'a>, std::ops::Range<usize>);
+type AuthenticatedModule<'a> = (
+    MatchedModule<'a>,
+    std::ops::Range<usize>,
+    Option<&'a crate::recovery_artifacts::CertifiedRecoveryProduct>,
+);
 
 fn retained_support_partition(
     rows: &[AuthenticatedModule<'_>],
@@ -16397,7 +16402,7 @@ fn retained_support_partition(
     let mut indices = Vec::with_capacity(promoted.len());
     let mut digest = Sha256::new();
     digest.update(b"Tidepool promoted World support v1\0");
-    for (index, (row, range)) in rows.iter().enumerate() {
+    for (index, (row, range, _)) in rows.iter().enumerate() {
         if row.receipt.origin != ProductOrigin::RetainedCore {
             continue;
         }
@@ -16575,7 +16580,7 @@ impl SupportGeneration {
         let mut acquired = Vec::with_capacity(indices.len());
         for (index, facts) in indices.iter().zip(&self.facts) {
             crate::host_work::checkpoint().map_err(CertificationError::Interrupted)?;
-            let (row, range) = &rows[*index];
+            let (row, range, _) = &rows[*index];
             let native = facts.native();
             // Equal singleton bytes authenticate the groups at these ordinals.
             // Normalized imports and typed sites come from the current receipt.
@@ -36673,6 +36678,10 @@ pub(crate) mod tests {
                 .collect::<Vec<_>>();
             assert_eq!(selected.len(), 2);
             for (group, ordinal) in selected.iter().zip([7, 11]) {
+                assert!(std::ptr::eq(
+                    group.as_ref(),
+                    current.original_native().group(ordinal).unwrap(),
+                ));
                 assert_eq!(group.origin, ProductOrigin::RetainedCore);
                 assert_eq!(group.group().original_ordinal(), ordinal);
                 assert_eq!(

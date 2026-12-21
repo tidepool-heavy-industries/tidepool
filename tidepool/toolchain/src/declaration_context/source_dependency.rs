@@ -395,18 +395,7 @@ mod tests {
                         &world,
                         Arc::new(tidepool_extract_cmd::WorldCellRecipe {
                             source: text.into(),
-                            // Bind desugaring uses the authored surface's pure-failure instance.
-                            template: include_str!(
-                                "../../tests/fixtures/world-native/CellTemplate.hs"
-                            )
-                            .replace(
-                                "{{CELL_PRAGMAS}}",
-                                "{-# LANGUAGE FlexibleInstances #-}\n{{CELL_PRAGMAS}}",
-                            )
-                            .replace(
-                                "{{CELL_DECLS}}",
-                                "instance MonadFail (Eff effects) where fail = Prelude.error\n{{CELL_DECLS}}",
-                            ),
+                            template: crate::artifacts::test_support::bind_cell_template(),
                             turn_templates: Vec::new(),
                         }),
                         None,

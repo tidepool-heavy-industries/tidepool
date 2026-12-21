@@ -1689,11 +1689,59 @@ fn real_host_json_interfaces_reuse_prepared_type_backing_and_compile_a_consumer(
     assert!(consumer.items()[0].native().is_some());
 }
 
+fn assert_first_demand_closure(products: &SealedTurnProducts) {
+    use crate::linked_native::NativeOccurrenceId;
+
+    let target = products.linked_native_target().unwrap();
+    // Start with the code an entry can actually call. The linker starts with
+    // the whole selected HOME set, which would hide a spurious selection here.
+    let mut pending = Vec::from_iter(target.entry_occurrence());
+    for import in target.imports() {
+        if let LinkedNativeTargetImport::Code { acquired, .. } = import {
+            pending.push(acquired.occurrence());
+        }
+    }
+    let mut reached = BTreeSet::new();
+    while let Some(id) = pending.pop() {
+        if !reached.insert(id) {
+            continue;
+        }
+        let node = target.get(id).expect("reachable code has an acquisition");
+        for import in node.imports() {
+            if let AcquiredNativeImport::Code { acquired, .. } = import {
+                pending.push(acquired.occurrence());
+            }
+        }
+    }
+    assert_eq!(
+        target
+            .acquired()
+            .map(|code| code.occurrence())
+            .collect::<BTreeSet<_>>(),
+        reached,
+        "acquired code must be reachable from the entry or its imported slots"
+    );
+
+    // Held heads can also reach historical children. Check every scoped
+    // selection without equating physical group counts and linked occurrences.
+    let sources = products.native_source_products().unwrap();
+    for row in sources.groups() {
+        let id = NativeOccurrenceId::Home(row.binding());
+        let code = target.get(id).expect("selected HOME binding is linked");
+        let NativeCodeGrant::Home { product, .. } = code.grant() else {
+            panic!("selected HOME binding has a HOME grant")
+        };
+        assert!(
+            product.same_issuance(row.group()),
+            "issuer changed for {id:?}"
+        );
+    }
+}
+
 #[test]
 #[ignore = "requires the declared rooted compiler service"]
 fn prior_source_home_links_bind_first_packagefree_and_packageful_targets() {
     let mut ingress = Vec::new();
-    let mut manifest_stages = BTreeMap::new();
     let ((prepared, checked), admission) = settle(|| {
         // Typed declaration stages import Display in their generated scaffold.
         let (endpoint, world, source) = open_world_with_primary_and_module(
@@ -1701,7 +1749,7 @@ fn prior_source_home_links_bind_first_packagefree_and_packageful_targets() {
             include_bytes!("../../tests/fixtures/world-native/PriorSourceModule.hs"),
             Some(capture_declared_scaffold_sources()?),
         )?;
-        let template = include_str!("../../tests/fixtures/world-native/CellTemplate.hs").replace(
+        let template = test_support::bind_cell_template().replace(
             "{{CELL_IMPORTS}}",
             "import qualified Module\n{{CELL_IMPORTS}}",
         );
@@ -1797,7 +1845,6 @@ fn prior_source_home_links_bind_first_packagefree_and_packageful_targets() {
                 let [ordinal] = checked.stages()[stage].ordinals() else {
                     panic!("one real checked item per first-demand fixture stage")
                 };
-                manifest_stages.insert(*ordinal, *originals.package_links().stage_id());
                 if checked
                     .item(*ordinal)
                     .expect("actual checked stage item")
@@ -1821,12 +1868,12 @@ fn prior_source_home_links_bind_first_packagefree_and_packageful_targets() {
     for (item_ordinal, controls) in ingress {
         ordered_refusals += controls.ordered_refusals;
         count_refusals += controls.count_refusals;
+        let products = program.items()[item_ordinal]
+            .native_products()
+            .expect("annotation controls belong to an executable stage");
+        assert_first_demand_closure(products);
+        let target = products.linked_native_target().unwrap();
         for (group, prior) in controls.unused {
-            let target = program.items()[item_ordinal]
-                .native_products()
-                .expect("unused annotation control belongs to an executable stage")
-                .linked_native_target()
-                .unwrap();
             assert!(
                 !target.acquired().any(|acquired| matches!(acquired.grant(), NativeCodeGrant::Home { binding, .. }
                     if binding.binding.artifact() == group.artifact && binding.original_ordinal == group.original_ordinal)),
@@ -1852,7 +1899,7 @@ fn prior_source_home_links_bind_first_packagefree_and_packageful_targets() {
     // Raw unused annotations above enter the actual issuer, while this complete
     // native history uses the producer's original transport. This is not a
     // transport mutation or an injected-prior end-to-end metamorphic control.
-    for (index, packageful) in [(2, false), (4, true)] {
+    for (index, expected, packageful) in [(2, "plainNumber", false), (4, "textNumber", true)] {
         let products = program.items()[index].native_products().unwrap();
         let target = products.linked_native_target().unwrap();
         let actual_binder = products
@@ -1867,6 +1914,7 @@ fn prior_source_home_links_bind_first_packagefree_and_packageful_targets() {
                 _ => None,
             })
             .expect("target carries its actual prior Source binder");
+        assert_eq!(actual_binder.occurrence, expected);
         assert!(
             target
                 .acquired()
@@ -1915,25 +1963,6 @@ fn prior_source_home_links_bind_first_packagefree_and_packageful_targets() {
         .linked_native_target()
         .unwrap();
     assert!(!first.acquired().any(|acquired| matches!(acquired.code().body(), NativeCodeBody::Home(body) if body.owner().module == "Module")), "initial target does not demand later bodies");
-    let mut previous = Vec::<Arc<crate::linked_native::LinkedNativeTarget>>::new();
-    let mut borrowed_cohorts = 0;
-    for (item_ordinal, manifest_stage) in manifest_stages {
-        let Some(products) = program.items()[item_ordinal].native_products() else {
-            continue;
-        };
-        let target = products
-            .linked_native_target()
-            .expect("actual executable stage target");
-        for prior in &previous {
-            borrowed_cohorts += crate::linked_native::tests::assert_borrowed_cohort_witnesses(
-                prior,
-                target,
-                manifest_stage,
-            );
-        }
-        previous.push(Arc::clone(target));
-    }
-    assert!(borrowed_cohorts > 0, "actual stages must share a package-bearing HOME head while the incoming package manifest changes");
     let request = checked.native_demand_completion();
     let stage = &checked.stages()[0];
     let unknown = Arc::new(stage.as_ref().clone());
@@ -1957,6 +1986,7 @@ fn prior_source_home_links_bind_first_packagefree_and_packageful_targets() {
 #[ignore = "requires the declared rooted compiler service"]
 fn same_stage_home_package_history_is_coherent_for_later_demand() {
     for reverse in [false, true] {
+        let mut later_manifest = None;
         let (prepared, admission) = settle(|| {
             let (endpoint, world, source) = open_world_with_primary_and_module(
                 None,
@@ -2037,7 +2067,13 @@ fn same_stage_home_package_history_is_coherent_for_later_demand() {
             assert_eq!(checked.stages()[2].ordinals(), &[3]);
             assert!(checked.runtime_binding_demand().existing().is_empty());
             assert!(checked.runtime_binding_demand().prior_stage().is_empty());
-            prepare_world_cell_program(checked)
+            prepare_world_cell_program_observing_home_contracts(checked, &mut |stage, originals| {
+                if stage == 2 {
+                    assert!(later_manifest
+                        .replace(*originals.package_links().stage_id())
+                        .is_none());
+                }
+            })
         });
         let program = prepared
             .seal(&admission)
@@ -2049,6 +2085,16 @@ fn same_stage_home_package_history_is_coherent_for_later_demand() {
                 .linked_native_target()
                 .unwrap()
         });
+        // The later target shares the leaf across a declaration boundary.
+        // Check its complete grant chain against the new manifest.
+        assert!(
+            crate::linked_native::tests::assert_borrowed_cohort_witnesses(
+                targets[0],
+                targets[2],
+                later_manifest.expect("later demand supplied its stage manifest"),
+            ) > 0,
+            "later demand must borrow a package-bearing HOME group across manifests"
+        );
         let mut shared_package_homes = 0;
         for first in targets[0].acquired() {
             let NativeCodeGrant::Home { binding, product } = first.grant() else {
