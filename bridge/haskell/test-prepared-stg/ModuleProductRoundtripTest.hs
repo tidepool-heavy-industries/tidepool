@@ -28,10 +28,12 @@ import GHC.Iface.Recomp (MaybeValidated(..), checkOldIface)
 import GHC.Types.Id (idName)
 import GHC.Types.Name (nameOccName)
 import GHC.Types.Name.Occurrence (occNameString)
+import GHC.Types.Unique (getKey)
+import GHC.Types.Var (varUnique)
 import GHC.Types.Unique.Set (nonDetEltsUniqSet)
 import GHC.Unit.Finder (addHomeModuleToFinder)
 import GHC.Unit.Home.ModInfo (HomeModInfo(..), lookupHpt)
-import GHC.Unit.Module (mkModuleName, moduleNameString, moduleUnit)
+import GHC.Unit.Module (Module, mkModuleName, moduleNameString, moduleUnit)
 import GHC.Unit.Module.Graph (ModuleGraphNode(..), mgModSummaries', mkModuleGraph)
 import GHC.Unit.Module.ModIface (mi_extra_decls, mi_final_exts, mi_flag_hash, mi_opt_hash)
 import GHC.Unit.Types (moduleName, unitString, GenWithIsBoot(..))
@@ -44,6 +46,7 @@ import Tidepool.ExecutionProjection
   ( ProjectionContext(..), ProjectionError(..), ProjectedGroup(..), ProjectedGroupBody(..)
   , projectPreparedModuleGroups, projectPreparedModuleGroupsSelected, topBinders
   , projectOriginalHomeModuleProducts, preparedModuleProductOutcomes
+  , prepareHomeIndex, preparedModuleReachFacts
   , prepareHomeSelection, homeRecoveryBasis, indexedPreparedSeedUniques, admitReachFacts
   , projectPreparedPackageProjection, packageProjectionGlobals, packageProjectionDemandSeeds
   , prepareProjection, projectSelected )
@@ -55,7 +58,7 @@ import Tidepool.GhcPipeline
   ( prHscEnv, PipelineSelection(..), pprPipelineResult, pprModules, pprProductInterfaces, pprFinalizedModules
   , pprAcceptedCandidates, runPipelineSelected )
 import Tidepool.PreparedSites (SiteRejection(..))
-import Tidepool.PreparedStg (pmModule, pmBindings, pmSiteRejections)
+import Tidepool.PreparedStg (pmModule, pmBindings, pmSiteRejections, preparedBindingGroups)
 import Tidepool.RetainedUnfoldings (scopeRetainedSummaryHscEnv)
 import Tidepool.ModuleCandidates (candidateModule)
 import Tidepool.Test.GenuineCandidate
@@ -287,6 +290,49 @@ verifyModuleProductInterfaceRoundtrip work = do
     _ <- typecheckModule parsed
     pure ()
 
+-- Shadow the scheduler before any catalogue product exists. The complete
+-- roster fixes identities and ordinals. Only a reached group forces its
+-- references, including the dependencies of every recursive peer.
+type CatalogueGroup = (String, String, Word)
+
+catalogueKey :: Module -> Word32 -> CatalogueGroup
+catalogueKey owner ordinal = (unitString (moduleUnit owner),
+  moduleNameString (moduleName owner),fromIntegral ordinal)
+
+projectCatalogueDemand :: [PreparedModule] -> ProjectionContext
+  -> Either ProjectionError (Map.Map CatalogueGroup ProjectedGroup)
+projectCatalogueDemand modules context = do
+  case Set.toList (Set.fromList [key | root <- seeds [], Just (key,_) <- [resolve root]]) of
+    [] -> Left (MissingPreparedEntry (projectionEntry context))
+    [_] -> pure ()
+    _ -> Left (InvalidPreparedIdentity "ambiguous catalogue entry")
+  let selected = close Set.empty (seeds (projectionAuxiliaryRoots context))
+  projected <- mapM (lower selected) modules
+  let rows = Map.fromList (concat projected)
+  unless (sum (map length projected) == Map.size rows && Map.keysSet rows == selected) $
+    Left (InvalidPreparedRepresentation "projection changed demanded HOME ordinals")
+  pure rows
+  where
+    index = prepareHomeIndex modules
+    seeds auxiliaries = nonDetEltsUniqSet (indexedPreparedSeedUniques
+      (context { projectionAuxiliaryRoots = auxiliaries }) index)
+    owners = Map.fromList
+      [(getKey (varUnique binder), (catalogueKey (pmModule prepared) ordinal, edges))
+      | prepared <- modules, (ordinal, group) <- preparedBindingGroups prepared
+      , let edges = concatMap snd (preparedModuleReachFacts context group)
+      , (binding,_) <- pmBindings group, binder <- topBinders binding]
+    resolve unique = Map.lookup (getKey unique) owners
+    close seen [] = seen
+    close seen (unique:rest) = case resolve unique of
+      Just (key,edges) | Set.notMember key seen -> close (Set.insert key seen) (edges ++ rest)
+      _ -> close seen rest
+    lower selected prepared = do
+      let ordinals = Set.fromList [ordinal | (ordinal,_) <- preparedBindingGroups prepared
+            , Set.member (catalogueKey (pmModule prepared) ordinal) selected]
+      groups <- if Set.null ordinals then pure []
+        else projectPreparedModuleGroupsSelected context prepared (Just ordinals)
+      pure [(catalogueKey (pmModule prepared) (projectedOriginalOrdinal group),group) | group <- groups]
+
 verifyOriginalProductCatalogue :: FilePath -> IO ()
 verifyOriginalProductCatalogue work = do
   let directory = work </> "original-product-catalogue"
@@ -331,8 +377,9 @@ verifyOriginalProductCatalogue work = do
         (program, _) <- prepareProjection (contextFor modul occurrence) modules
           >>= projectSelected
         pure program
-      products = projectOriginalHomeModuleProducts (pprNativeInputBasis result) (prHscEnv (pprPipelineResult result))
-        (pprProductInterfaces result) context mempty (pprModules result)
+      eager selection = projectOriginalHomeModuleProducts (pprNativeInputBasis result)
+        (prHscEnv (pprPipelineResult result)) (pprProductInterfaces result) selection mempty (pprModules result)
+      products = eager context
       productA = case [groups | (owner, Right groups) <- preparedModuleProductOutcomes products
           , moduleNameString (moduleName owner) == "ModuleProductCatalogA"] of
         [groups] -> groups
@@ -341,6 +388,32 @@ verifyOriginalProductCatalogue work = do
         case selectedProgram (pprModules result) modul occurrence of
           Left (RejectedTypedSite _) -> pure ()
           other -> ioError (userError (label ++ " was not rejected: " ++ show other))
+  let targetContext = contextFor "ModuleProductCatalogB" "consumeSafe"
+      predict selection = projectCatalogueDemand (pprModules result) (selection
+        { projectionCurrentOriginals = Inventory.basisOriginalBindings (pprNativeInputBasis result) })
+      helper = contextFor "ModuleProductCatalogA" "safeValue"
+      sibling = contextFor "ModuleProductCatalogB" "independentValue"
+      absent = contextFor "ModuleProductCatalogB" "missingEntry"
+      rejected = contextFor "ModuleProductCatalogB" "consumeDependentProgress"
+  predicted <- either (fail . show) pure (predict targetContext)
+  external <- either (fail . show) pure (predict helper)
+  separate <- either (fail . show) pure (predict sibling)
+  let joint = targetContext { projectionAuxiliaryRoots = [projectionEntry sibling, projectionEntry helper] }
+  together <- either (fail . show) pure (predict joint)
+  let combined = Map.union predicted separate
+      changed left right = Map.keys (Map.differenceWith
+        (\actual expected -> if actual == expected then Nothing else Just actual) left right)
+  unless (Map.size separate == 1 && Map.disjoint separate predicted
+      && Map.keysSet together == Map.keysSet combined) $
+    fail ("an independent auxiliary changed the entry closure or its original coordinates "
+      ++ show (Map.keys predicted, Map.keys separate, changed together combined, changed combined together,
+        map (map Schema.symbolOccurrence . projectedBinders) (Map.elems separate)))
+  unless (predict absent == Left (MissingPreparedEntry (projectionEntry absent))
+      && predict (targetContext { projectionAuxiliaryRoots = [projectionEntry absent] }) == Right predicted) $
+    fail "catalogue discovery confused a missing entry with an absent auxiliary"
+  case predict (targetContext { projectionAuxiliaryRoots = [projectionEntry rejected] }) of
+    Left (RejectedTypedSite _) -> pure ()
+    _ -> fail "catalogue discovery missed an unsupported auxiliary dependency"
   originalInterfaces <- newOriginalInterfaceArtifacts (prHscEnv (pprPipelineResult result))
     (pprFinalizedModules result) [] directory
   (originalModules, originalContext) <- Products.prepareOriginalProducts (pprNativeInputBasis result)
@@ -349,7 +422,6 @@ verifyOriginalProductCatalogue work = do
   admitted <- Products.admitCurrentOriginalProducts originalInterfaces directory result originalContext
   inventory <- maybe (ioError (userError "catalogue did not issue its current original inventory")) pure
     (Products.preparedCurrentOriginalInventory admitted)
-  let targetContext = contextFor "ModuleProductCatalogB" "consumeSafe"
   targetScope <- either (ioError . userError . show) pure (Inventory.targetProjectionScope
     (Products.currentNativeInventory inventory) (Inventory.ExecutableOutputRoots (projectionEntry targetContext) [] []))
   let currentContext = targetContext { projectionCurrentOriginals = Inventory.targetOriginalBindings targetScope }
@@ -397,8 +469,7 @@ verifyOriginalProductCatalogue work = do
   let native = Products.currentNativeInventory inventory
       packageDemand retained identities = Inventory.requiredAdmittedOriginalPackageDemand native retained
         (map Inventory.ExternalOriginalReference identities)
-      coordinate owner group = (unitString (moduleUnit owner),moduleNameString (moduleName owner),
-        fromIntegral (projectedOriginalOrdinal group))
+      coordinate owner = catalogueKey owner . projectedOriginalOrdinal
   (safe,expectedGroup) <- case [(identity,coordinate (pmModule moduleA) group)
       | identity <- currentSafe, group <- productA, identity `elem` projectedBinders group] of
     [found] -> pure found
@@ -429,6 +500,26 @@ verifyOriginalProductCatalogue work = do
           close (Set.insert key seen) (map Schema.globalIdentity globals ++ rest)
         _ -> close seen rest
       expectedGroups = close Set.empty [entry]
+      eagerRows output = Map.fromList
+        [(coordinate owner group,group) | (owner, Right groups) <- preparedModuleProductOutcomes output
+        , group <- groups]
+      expectedRows = Map.restrictKeys (eagerRows products) expectedGroups
+      jointRows = Map.restrictKeys (eagerRows (eager joint)) (close Set.empty [entry,projectionEntry sibling])
+  -- Auxiliary roots carry their answer types. Equal coordinates alone do
+  -- not authorize reuse across a change of role, even for a known helper.
+  unless (together == jointRows && changed together combined == Set.toAscList
+      (Set.insert expectedGroup (Map.keysSet separate))
+      && all (\key -> projectedTypes (projectedBody (together Map.! key))
+                   /= projectedTypes (projectedBody (combined Map.! key))) (changed together combined)) $
+    fail ("auxiliary type evidence disagrees with the matched catalogue "
+      ++ show (changed together jointRows, changed together combined))
+  unless (Map.keysSet external == Inventory.originalExternalHomeGroups accepted
+      && Map.keysSet predicted == expectedGroups && predicted == expectedRows
+      && Map.keysSet separate == close Set.empty [projectionEntry sibling]
+      && separate == Map.restrictKeys (eagerRows products) (Map.keysSet separate)) $
+    fail ("pre-projection HOME demand disagrees with eager products "
+      ++ show (Map.keysSet predicted,expectedGroups,Map.keysSet external,
+        Inventory.originalExternalHomeGroups accepted, changed predicted expectedRows))
   unless (entryGroup `Set.member` expectedGroups
       && any (\group -> length (projectedBinders group) > 1
           && coordinate (pmModule moduleA) group `Set.member` expectedGroups) productA

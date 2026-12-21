@@ -13,9 +13,17 @@ swarm-build --disk-growth-gib 3 -- just --set native_profile production test-nat
 swarm-build --disk-growth-gib 3 -- just --set native_profile production test-native //bridge/haskell:planned_declaration_test --pattern '/certified original declaration lifecycle/'
 ```
 
-Use the catalogue's independent walk from `consumeSafe` through `safeValue`
-to the private recursive pair. Compare the proposed selection with the
-exact closure of the issued group edges, including generated workers.
+The catalogue now predicts groups before original projection. It uses
+the complete prepared roster and forces references only for reached groups.
+It compares selected lowering against the eager closure from `consumeSafe`
+through `safeValue` to the private recursive pair. It also demands an
+unrelated sibling and makes the existing helper an auxiliary. Both acquire
+answer-type evidence. Preserve this role in projection reuse keys and
+compare complete groups under matching roles.
+
+This check uses executable lowering on fresh prepared modules. Extend it
+to the actual Original HOME scope, retained owners and publication roots
+before switching production issuance.
 Drop one transitive edge and add an unrelated group in separate controls.
 Verify both differences are detected. The declaration case exercises implicit
 instance, default method and pattern synonym implementations.
