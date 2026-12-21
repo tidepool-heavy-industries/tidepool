@@ -1,30 +1,50 @@
 # Integration order
 
-## Foundation
+## Decide what to remove next
 
-Run the [three comparisons](evidence.md) on one source revision. Record the
-object ID, patch digest, target, selected and executed counts, artifact
-identity and reports. The coordinator owns the shared contracts, generated
-target registrations, build qualification and integration branch. Give
-parallel implementers separate worktrees with the same source inputs.
+Start from the [warm support comparison](evidence.md#warm-support-reuse).
+The full producer can now reuse the checked graph. The remaining reasons
+to change the producer include preparation, certification, retained state
+and cold cost. Establish which of these still scales with unused code.
 
-## Parallel work on the full producer
+Run these comparisons in parallel before committing to a wire change.
 
-* B1 derives demand alongside current issuance in tests. B2 prepares a
-  single component in isolation. Agree on how to identify its generated
-  bindings before using filtered output.
-* B3 and C1 produce one set of positive and negative format vectors.
-  Start the certification comparison as soon as B1 has a shadow selection.
-  The [warm control](evidence.md) spends about half a second in original
-  certification with 23 raw cache hits. Compare work over the same eager
-  inputs as sibling count grows, without waiting for B2 to change GHC
-  preparation. Exercise identity, ordered imports, empty coverage and
-  scope conflicts on both sides. C1 can measure repeated admission using today's carriers.
-* C2 compares incremental and fresh successor histories. C3 measures the
-  existing installer. V owns the common mutation cases and end-to-end
-  control. Close optional optimization work early if B removes its cost.
-  Successor parity, independent verification, cancellation and cold first
-  demand remain required before switching the consumer.
+1. **V and C2** rerun the hosted display on the joined build. Separate time
+   in the worker, queueing, sealing and delivery. Vary binding count and
+   message count independently, then together. Compare the private control,
+   a display that actually uses support and a declaration with a later first
+   demand. Check that a graph hit survives a real display. Reproduce any
+   refusal before treating the long-context case as a latency result.
+2. **B1 and B3** hold the selected closure fixed and add unrelated siblings.
+   Measure the work in `encodeCertifiedOriginalProductsWithCapture` on a
+   warm receipt hit. Separate repeated module checks, canonical package
+   resolution, target validation and stage commitments. Compare with a
+   changed owner and fresh issuance. If unchanged owners dominate, move
+   their invariant checks to issuance and rebind only request-specific
+   choices. If package resolution dominates, follow the existing resolver
+   and its evidence through publication first.
+3. **B2** resolve the [private name discrepancy](epics/B2-preparation/)
+   using the defining component and its generated bindings. Check the
+   actual qualified edges, layouts and sites in both growth orders against
+   eager preparation. Block partial issuance on any unresolved reference.
+   Keep this experiment on the compiler side until the coordinate is stable.
+
+Use the measured scaling and time saved through the next request to rank
+the joins below. If the fixed cost of a fresh target dominates even with
+few siblings, compare the four physical requests with one resident operation
+that preserves their independent checks, cancellation and publication order.
+If unused bodies dominate, prioritize the matched B3/C1 change. Require
+the cold append and recovery histories in either case.
+
+## Coordination
+
+B3 and C1 share positive and negative vectors for identity, ordered
+imports, empty coverage and scope conflicts. C2 compares incremental
+and fresh successor histories. C3 measures the existing installer.
+V owns the common mutation cases and end-to-end control. Record the
+source revision, patch digest, target, executed count, artifact identity
+and report for each comparison. Retire proposed optimizations when the
+producer change removes their cost.
 
 The coordinator owns changes to `CompilerRequest.hs`, `GhcPipeline.hs`,
 `certified_products.rs` and `compiler_world.rs`. B1 owns

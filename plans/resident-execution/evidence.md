@@ -147,6 +147,52 @@ isolate the latency effect of version derivation. Certification still
 resolves package owners and processes the full set of group witnesses.
 Measure those costs separately when comparing selective issuance.
 
+## Warm support reuse
+
+Repeat the private integer capture above twice per build. Compare the four
+warm results for each implementation, excluding both cold starts. The source
+inputs match `10effb1363` and `d0f3e8fdb4` respectively. The captured
+production binaries had these SHA-256 digests.
+
+| Input | Runtime test executable | Extractor worker |
+| --- | --- | --- |
+| Earlier | `73595e08880d02ec22d7e263db9f96ba65b9dd0da25919e1b10d571a20f7faca` | `e294f92093b27e89117786446914a597aff16d47763041f849aec999349e9bb8` |
+| With index and graph reuse | `22f334d2063b111e2eebd284c02b47fd476649a8873448e8e6e35707f2d4ec59` | `6c267b04671ac38546fc4ae4ecf089fcc86c5b43d9522cdd5637ee20608b11c0` |
+
+| Median per warm turn | Earlier | With reuse |
+| --- | ---: | ---: |
+| Compile cycle allocation, MB | 308.1 | 307.7 |
+| Projection allocation, MB | 346.8 | 216.2 |
+| Certification after projection, MB | 286.0 | 285.4 |
+| Preparation allocation including projection, MB | 1,176.2 | 1,050.8 |
+| Original groups with reused proofs | 14,084 | 14,084 |
+| Original groups with reused availability graph | 0 | 14,084 |
+| Scope proof dependency edges visited | 30,758 | 28 |
+| Exact selection nodes visited | 50,075 | 5,284 |
+| Current cohort issuance, ms | 469 | 142 |
+| Cell sealing including issuance, ms | 1,205 | 646 |
+| Private integer turn, ms | 3,848 | 2,125 |
+
+Each warm preparation used 23 cached rosters and one fresh roster. Closing
+support over three additional TYPE-only owners still gave zero graph hits
+in the intermediate run. A diagnostic trace showed a cold scope with 49
+carriers. The warm request inherited 26 interfaces and issued the other
+23 carriers in a different scope. Issuing the closed interfaces first
+preserves the exact Original identities across that transition. All four
+warm requests then reused the graph. Both captures agreed with the linked
+grants on all three stages and rejected all twelve mutations per capture.
+Each stage still made 14,098 HOME groups available and linked two HOME
+groups and thirteen package occurrences.
+
+The timings are small, sequential samples on a shared host. Earlier turns
+ranged from 3.02 to 4.22 s, later ones from 2.02 to 2.19 s. Each correlation
+dropped nine host events but included one completed `cell.seal` measurement.
+Use its own counters. Complete host attribution and the effect on hosted
+latency remain open. The four later preparation requests took 1.25–1.39 s.
+Their `module_products` / `certify` intervals alone took 538–561 ms and
+allocated 285–288 MB. Removing all of that interval would still leave over
+a second on this workload.
+
 ## Hosted baseline
 
 The prior 50-display one-worker run on the pre-test patch measured 3.803 s
