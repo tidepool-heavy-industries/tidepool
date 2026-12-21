@@ -4424,6 +4424,7 @@ worldCanonicalOriginalReuse = withTiming $ withScratch $ \work ->
           pure (siblingIdentity,siblingPath)
     (siblingIdentity,siblingPath) <- siblingWorld 1
     pending <- mapM siblingWorld [2,3,4]
+    (partialIdentity,partialPath) <- siblingWorld 5
     rooted <- canonicalizePath rootB
     withRootedCompilerEnvironment rooted $ do
       -- The packet keeps the same genuine A proof while changing only source
@@ -4538,6 +4539,20 @@ worldCanonicalOriginalReuse = withTiming $ withScratch $ \work ->
           args <- decodeWorldArgs [WorldCellPlan planRequest]
           _ <- (withBoundCompilerRequest (const (pure ())) compiler (admitFixtureRequest args) >=> finishCompletion) runBoundWorldCellPlan
           pure ()
+        -- A newer committed sibling can donate CanonicalPartial but has
+        -- never compiled CanonicalPartialConsumer. Each demand must find
+        -- its own body, including when later plans have no products.
+        runScope (pure ()) $ \compiler -> do
+          reference <- scopedEnsureWorld compiler (ExactInputsRequest partialIdentity (CompleteExactInputs partialPath))
+            >>= requireReady
+          let roots = "world.cell.canonical_recovery_roots"
+          (partial,evidence,diagnostics) <- captureDiagnosticsWithCounters [(roots,4)] $
+            issueCanonicalWith 1 compiler partialIdentity reference (rootB </> "native-partial") 126
+              ["import qualified CanonicalPartial"] "let answer = CanonicalPartial.partial (Just 7)"
+              [(0,PlannedBind 126)] (const (pure ()))
+          either (fail . show) pure partial `onException` hPutStrLn stderr diagnostics
+          retained <- observed evidence roots
+          unless (retained == [1]) (fail ("unexpected partial donor roots: " ++ show retained))
         runScope (pure ()) $ \compiler -> do
           siblingRef <- scopedEnsureWorld compiler (ExactInputsRequest siblingIdentity (CompleteExactInputs siblingPath))
             >>= requireReady
@@ -4916,7 +4931,8 @@ worldCanonicalOriginalReuse = withTiming $ withScratch $ \work ->
           readUnofferedModuleProducts (directory </> ("stage-" ++ show ordinal)) >>=
             selectedRows ["CanonicalPartial","CanonicalPartialConsumer","FreshCanonicalBridge"] . map snd
         pure (Map.unionsWith (++) rows)
-    issueCanonical compiler identity reference directory generation imports source slots readProducts = do
+    issueCanonical compiler = issueCanonicalWith 2 compiler
+    issueCanonicalWith canonicalCount compiler identity reference directory generation imports source slots readProducts = do
       let template = unlines $
             ["{-# LANGUAGE DataKinds, FlexibleContexts, FlexibleInstances, UndecidableInstances, GADTs, StandaloneDeriving #-}"
             ,"{{CELL_PRAGMAS}}","module CellCheck where","import Prelude"
@@ -4942,7 +4958,7 @@ worldCanonicalOriginalReuse = withTiming $ withScratch $ \work ->
             let work = map preparedCompilationPhasePreparationWork completed
                 expected = case (slots,imports) of
                   ([(_,PlannedBind _)],[_]) -> work == [PhasePreparationWork
-                    { passiveCandidateObservations=0, passiveCanonicalObservations=2
+                    { passiveCandidateObservations=0, passiveCanonicalObservations=canonicalCount
                     , checkedPhasePreparations=1, makePhasePreparations=0, passivePhasePreparations=0 }]
                   _ -> sum (map passiveCanonicalObservations work) > 0
                     && all ((== 0) . passivePhasePreparations) work
