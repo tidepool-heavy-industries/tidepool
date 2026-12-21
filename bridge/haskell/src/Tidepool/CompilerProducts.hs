@@ -109,7 +109,8 @@ import Tidepool.ExecutionProjection
   , rawProjectionObservation, observeRawOriginalGroupWork
   , settleOriginalHomeModuleProducts, settleOriginalHomeModuleProductsWithoutOwners
   , RawModuleProducts, preparedRootIdentity
-  , PreparedHomeIndex, prepareHomeIndex, indexedHomeNames
+  , PreparedHomeIndex, prepareHomeIndex, indexedHomeNames, indexedHomeModules
+  , indexedOriginalModule, indexedOriginalRaw, indexedOriginalSymbols, assembleOriginalHomeIndex, forceHomeNames
   , PreparedPackageTarget
   , packageTargetName, packageTargetGroups, packageTargetImports, packageTargetHomeImports, packageTargetPriorHomeImports, packageTargetOriginalImports
   , projectedPackageModule
@@ -596,7 +597,7 @@ data PreparedProductContext = PreparedProductContext
   { preparedProductInventory :: PreparedModuleProducts
   , preparedNativeInputBasis :: !StageNativeInputBasis
   , preparedRetainedOriginals :: Map.Map Module AdmittedFinalizedOriginal
-  , preparedProductModules :: [PreparedModule]
+  , preparedProductIndex :: PreparedHomeIndex
   , preparedRawProducts :: Maybe [RawModuleProducts]
   , preparedRowCache :: Maybe OriginalProjectionCollector
   , preparedExternalBinders :: Set.Set SymbolIdentity
@@ -781,7 +782,7 @@ admitCurrentOriginalProducts originalInterfaces outDir prepared productContext =
       finalized <- timeDetailPhase timing "module_products" "capture_finalization" $
         capturePreparedFinalization originalInterfaces outDir prepared freshOwners
       let withheld = Set.fromList
-            [owner | prepared' <- preparedProductModules selectedContext
+            [owner | prepared' <- indexedHomeModules (preparedProductIndex selectedContext)
               , let owner = pmModule prepared'
                     key = (unitString (moduleUnit owner),moduleNameString (moduleName owner))
               , Map.notMember owner (preparedRetainedOriginals selectedContext)
@@ -813,7 +814,7 @@ admitCurrentOriginalProducts originalInterfaces outDir prepared productContext =
             maybe (pure Nothing) (sealCheckedTypeWitness originalInterfaces) witness
           pure site { Effect.ysInputTypeWitnesses = witnesses }
         pure (coordinate,(constructors,sealedSites))
-      let homeIndex = prepareHomeIndex (preparedProductModules admittedContext)
+      let homeIndex = preparedProductIndex admittedContext
       nativeInventory <- sealAdmittedNativeInventory prepared admittedContext finalized
         homeIndex products >>= either throwIO pure
       publishRowDonors
@@ -1197,7 +1198,6 @@ newOriginalProductWorklist pipelineBasis completedRaw cache executor reuse env e
   modulesRef <- newIORef Map.empty
   admittedRef <- newIORef acquired
   attemptedRef <- newIORef Set.empty
-  rawRef <- newIORef Map.empty
   knownRef <- newIORef external
   let lookupCanonical = basisRecoverableCanonicalSource basis
   canonicalPreparer <- newPreparedCanonicalModuleTaskPreparerWithLookup env cache lookupCanonical $ \receiver version ->
@@ -1271,21 +1271,21 @@ newOriginalProductWorklist pipelineBasis completedRaw cache executor reuse env e
             versionStamp = case version of
               Just (ReuseModule _ _ _ stamp) -> Just stamp
               _ -> Nothing
-        (hit,result@(raw,_)) <- timeTaskDetailPhase timing "prepared_graph" "raw_projection_task_service" reuse Nothing
+        (hit,result) <- timeTaskDetailPhase timing "prepared_graph" "raw_projection_task_service" reuse Nothing
           (TaskOwner (pmModule prepared) versionStamp Nothing WholeModuleTask) $
           projectCachedOriginalWithTops basis completedRaw env selected context prepared
         report RawProjection (if hit then ReuseHit else ReuseMiss)
           (if hit then Matched else Recovery) version (if hit then Just 0 else Nothing)
         observeRawOriginalGroupWork timing reuse
-          (if hit then RawProjectionReused else RawProjectionAcquired) raw
+          (if hit then RawProjectionReused else RawProjectionAcquired) (indexedOriginalRaw result)
         unless hit (report RawProjection ReuseWork Recovery version Nothing)
         atomicModifyIORef' workRef (\(projected,hits) ->
           (if hit then (projected,hits + 1) else (projected + 1,hits),()))
         pure result
-      completed prepared (raw,tops) = do
-        modifyIORef' modulesRef (Map.insert (pmModule prepared) prepared)
-        modifyIORef' knownRef (`Set.union` tops)
-        modifyIORef' rawRef (Map.insert (rawOriginalProductOwner raw) raw)
+      completed row = do
+        let raw = indexedOriginalRaw row
+        modifyIORef' modulesRef (Map.insert (pmModule (indexedOriginalModule row)) row)
+        modifyIORef' knownRef (`Set.union` indexedOriginalSymbols row)
         modules <- readIORef modulesRef
         attempted <- readIORef attemptedRef
         known <- readIORef knownRef
@@ -1302,7 +1302,7 @@ newOriginalProductWorklist pipelineBasis completedRaw cache executor reuse env e
           forM_ (worldCellDependencyBasis facts) $ \basis ->
             requireUnambiguousDependencySymbols basis missing
         modifyIORef' attemptedRef (`Set.union` Set.fromList pending)
-        let siblings = Map.unions (frozenSiblings : map pmSitedSiblings (Map.elems modules))
+        let siblings = Map.unions (frozenSiblings : map (pmSitedSiblings . indexedOriginalModule) (Map.elems modules))
         acquired <- fmap (Map.fromList . mapMaybe id) $ forM pending $ \owner -> do
           original <- acquireOriginal siblings owner (rawOriginalProductOwner raw) missing
           let version = ownerVersion interfaces owner
@@ -1351,21 +1351,23 @@ newOriginalProductWorklist pipelineBasis completedRaw cache executor reuse env e
                   (if observation == PreparedBodyDisabled then CacheDisabled else Recovery)
                   (ownerVersion selected owner) Nothing
               _ -> pure ()
-            product' <- lower selected original
-            pure (original,product'))
-          (\_ (original,product') -> completed original product') tasks
+            lower selected original)
+          (\_ -> completed) tasks
         pure ()
       observe prepared = lower interfaces prepared >> pure ()
       complete prepared = do
         captured <- lookupCachedOriginalWithTops basis completedRaw env interfaces context prepared
         raw <- maybe (fail "native completion has no worker-published original projection") pure captured
-        completed prepared raw
+        completed raw
       finish = do
-        modules <- Map.elems <$> readIORef modulesRef
+        rows <- Map.elems <$> readIORef modulesRef
+        let (homeIndex,assembled) = assembleOriginalHomeIndex rows
+            modules = indexedHomeModules homeIndex
+            raw = map indexedOriginalRaw rows
+        emitCount timing "original_indexed_module_rosters" (fromIntegral assembled)
         unless (sourceOwners `Set.isSubsetOf` Set.fromList (map pmModule modules))
           (fail "original product settlement still has queued source owners")
         admitted <- readIORef admittedRef
-        raw <- Map.elems <$> readIORef rawRef
         let (products,_) = settleOriginalHomeModuleProducts env external raw
         (projected,hits) <- readIORef workRef
         emitCount timing "original_raw_projected_modules" projected
@@ -1377,14 +1379,13 @@ newOriginalProductWorklist pipelineBasis completedRaw cache executor reuse env e
         reported <- atomicModifyIORef' reportedRef (\previous -> (True,previous))
         unless reported $ forM_ reuse $ \identity ->
           forM_ [OriginalRecovery,PreparedBody,RawProjection] (emitReuseComplete timing identity)
-        pure (modules,PreparedProductContext products basis admitted modules (Just raw) (Just completedRaw) external Nothing Nothing emptyPreparedPackageOutputs)
+        pure (modules,PreparedProductContext products basis admitted homeIndex (Just raw) (Just completedRaw) external Nothing Nothing emptyPreparedPackageOutputs)
       samePhysical left right = do
         first <- evaluate left >>= makeStableName
         second <- evaluate right >>= makeStableName
         pure (first == second)
       matches selectedEnv selectedExact selectedInterfaces selectedContext selectedExternal initial = do
         recorded <- readIORef modulesRef
-        originals <- readIORef rawRef
         admitted <- readIORef admittedRef
         let owners = Set.fromList (map pmModule initial)
             selectedVersion = maybe (const Nothing) originalVersionLookup selectedExact
@@ -1397,14 +1398,11 @@ newOriginalProductWorklist pipelineBasis completedRaw cache executor reuse env e
         if selectedExternal /= external || owners /= sourceOwners
             || not (all sameVersion (Map.keys admitted)) then pure False else do
           sameSource <- fmap and $ forM initial $ \prepared ->
-            maybe (pure False) (samePhysical prepared) (Map.lookup (pmModule prepared) recorded)
-          sameRaw <- fmap and $ forM (Map.elems recorded) $ \prepared ->
-            case Map.lookup (pmModule prepared) originals of
-              Nothing -> pure False
-              Just oldRaw -> do
-                selectedRaw <- lookupCachedOriginalHomeModuleProducts basis completedRaw selectedEnv
-                  selected selectedContext prepared
-                maybe (pure False) (`samePhysical` oldRaw) selectedRaw
+            maybe (pure False) (samePhysical prepared . indexedOriginalModule) (Map.lookup (pmModule prepared) recorded)
+          sameRaw <- fmap and $ forM (Map.elems recorded) $ \row -> do
+            selectedRaw <- lookupCachedOriginalHomeModuleProducts basis completedRaw selectedEnv
+              selected selectedContext (indexedOriginalModule row)
+            maybe (pure False) (samePhysical (indexedOriginalRaw row)) selectedRaw
           pure (sameSource && sameRaw)
       fallback = prepareOriginalProductsUsingCollectorWithReuse basis
         (Just completedRaw) (Just cache) executor reuse sourceInputs acquired
@@ -1518,7 +1516,7 @@ writeCertifiedProductsKeeping
   -> [(String, WireProgram)] -> IO CertifiedOriginalProducts
 writeCertifiedProductsKeeping includes originalInterfaces outDir prepared productContext targets =
   writeCertifiedProductsKeepingWithOriginals includes originalInterfaces outDir prepared
-    (fmap (\products -> PreparedProductContext products (pprNativeInputBasis prepared) Map.empty (pprModules prepared) Nothing Nothing Set.empty Nothing Nothing emptyPreparedPackageOutputs) productContext) targets
+    (fmap (\products -> PreparedProductContext products (pprNativeInputBasis prepared) Map.empty (prepareHomeIndex (pprModules prepared)) Nothing Nothing Set.empty Nothing Nothing emptyPreparedPackageOutputs) productContext) targets
 
 writeCertifiedProductsKeepingWithOriginals
   :: [FilePath] -> OriginalInterfaceArtifacts -> FilePath -> PreparedPipelineResult -> Maybe PreparedProductContext
@@ -1796,10 +1794,7 @@ writeCertifiedProducts delivery includes originalInterfaces outDir prepared prod
           (Map.intersection currentNames nativeNames)
     -- Retain only Name and small identity facts, never lazy projections from
     -- the preparation's Id/details owner. The GHC details knots stay untouched.
-    _ <- evaluate (Map.foldl' (\() identity ->
-      symbolUnit identity `seq` symbolModule identity `seq` symbolNamespace identity `seq`
-        symbolOccurrence identity `seq` maybe () (\parent -> parent `seq` ()) (symbolRecordParent identity))
-      () nativeNames)
+    _ <- evaluate (forceHomeNames nativeNames)
     let owner = tcg_mod (prTargetTcGblEnv (pprPipelineResult prepared))
     sourceOriginals <- capturePreparedSourceOriginals originalInterfaces prepared
       (unitString (moduleUnit owner),moduleNameString (moduleName owner)) finalized finalDependencies

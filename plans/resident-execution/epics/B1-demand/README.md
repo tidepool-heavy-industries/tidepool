@@ -31,8 +31,12 @@ evidence cannot populate the complete-module cache.
 
 Extend discovery to imported owners and declaration publication roots.
 Compare lowered metadata as well as wire groups before switching issuance.
-Drop one transitive edge and add an unrelated group in separate controls.
-Verify both differences are detected. The declaration case exercises implicit
+The catalogue detects both a dropped transitive edge with every body
+present and an extra unrelated group. The production worklist now carries
+the complete per-owner name and seed indexes with the projection. A warm
+hit can supply them directly. Compare `original_indexed_module_rosters`
+with raw hits plus misses. Overlapping namespaces, duplicate names or
+component-issued spellings require ordered reconstruction. The declaration case exercises implicit
 instance, default method and pattern synonym implementations.
 
 ## Break the cycle

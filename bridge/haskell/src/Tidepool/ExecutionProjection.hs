@@ -26,6 +26,8 @@ module Tidepool.ExecutionProjection
   , OriginalProjectionCache, newOriginalProjectionCache, newOriginalProjectionCacheWithRowOwner, emptyOriginalProjectionCacheLike, originalProjectionRowOwner, originalProjectionRowRetention, copyOriginalProjectionCache, mergeOriginalProjectionCaches, selectOriginalProjectionCaches
   , inheritOriginalProjectionOwner, inheritReboundOriginalProjections, evictOriginalProjectionMatching, projectCachedOriginalHomeModuleProducts
   , lookupCachedOriginalHomeModuleProducts, lookupCachedOriginalWithTops, projectCachedOriginalWithTops
+  , IndexedOriginal, indexedOriginalModule, indexedOriginalRaw, indexedOriginalSymbols
+  , assembleOriginalHomeIndex, forceHomeNames
   , rawOriginalProductOwner, rawOriginalProductBinders, rawOriginalProductDemands
   , rawProjectionObservation, observeRawOriginalGroupWork
   , settleOriginalHomeModuleProducts, settleOriginalHomeModuleProductsWithoutOwners
@@ -129,7 +131,7 @@ import GHC.Types.RepType
 import GHC.Types.Unique.Set (UniqSet, addListToUniqSet, addOneToUniqSet, disjointUniqSets, elementOfUniqSet, emptyUniqSet, mkUniqSet, nonDetEltsUniqSet, unionUniqSets)
 import GHC.Types.Unique (Unique, getKey, getUnique)
 import GHC.Types.Unique.FM
-  (UniqFM, addToUFM, emptyUFM, listToUFM, lookupUFM)
+  (UniqFM, addToUFM, emptyUFM, listToUFM, lookupUFM, plusUFM)
 import GHC.Types.Var (Id, varName, varType, varUnique)
 import GHC.Types.Var.Env (VarEnv, emptyVarEnv, extendVarEnv, lookupVarEnv)
 import GHC.Types.Var.Set (dVarSetElems, isEmptyVarSet)
@@ -453,7 +455,7 @@ data OriginalProjectionEntry = OriginalProjectionEntry
 -- satisfy a subsequent lookup by the native completion worklist.
 type ReboundGroups = Map Word32 ([SymbolIdentity], ProjectedGroupEvidence)
 data OriginalProjectionResult
-  = CompleteProjection RawModuleProducts
+  = CompleteProjection RawModuleProducts !ModuleTops
   | SiblingProjection !ReboundGroups
 
 type OriginalProjectionAlternatives = OrderedAlternatives Int OriginalProjectionEntry
@@ -569,7 +571,7 @@ inheritReboundOriginalProjections (OriginalProjectionCache _ target) (OriginalPr
           singletonOriginalProjection (OriginalProjectionEntry identity names symbols tops context homes True
             (Right ()) (SiblingProjection checked))
         | OriginalProjectionEntry old names symbols tops context homes True (Right ())
-            (CompleteProjection (RawModuleProducts (OriginalModuleSemantics issued groups) _)) <-
+            (CompleteProjection (RawModuleProducts (OriginalModuleSemantics issued groups) _) _) <-
               orderedAlternativeCandidates (hashStableName source) known
         , old == source, issued == owner
         , let checked = Map.fromList (mapMaybe group groups), not (Map.null checked)]
@@ -598,6 +600,7 @@ data OriginalProjectionInputs = OriginalProjectionInputs
   , projectionInputReferencedSymbols :: Set SymbolIdentity
   , projectionInputTopSymbols :: Set SymbolIdentity
   , projectionInputTopIdentities :: VarEnv SymbolIdentity
+  , projectionInputTopNames :: Map Name SymbolIdentity
   }
 
 originalProjectionInputs :: PreparedModule -> OriginalProjectionInputs
@@ -607,6 +610,7 @@ originalProjectionInputs prepared = OriginalProjectionInputs
   , projectionInputReferencedSymbols = symbols
   , projectionInputTopSymbols = tops
   , projectionInputTopIdentities = homeTopIdentities index
+  , projectionInputTopNames = identities
   }
   where
     facts = extractPreparedFacts (pmModule prepared) (map fst (pmBindings prepared))
@@ -630,17 +634,17 @@ normalizeOriginalProjectionContext names symbols tops context = context
 lookupCachedOriginalHomeModuleProducts :: StageNativeInputBasis -> OriginalProjectionCache -> HscEnv
   -> Map ModuleName ModIface -> ProjectionContext -> PreparedModule -> IO (Maybe RawModuleProducts)
 lookupCachedOriginalHomeModuleProducts basis cache env interfaces context prepared =
-  fmap fst <$> lookupCachedOriginalWithTops basis cache env interfaces context prepared
+  fmap indexedOriginalRaw <$> lookupCachedOriginalWithTops basis cache env interfaces context prepared
 
 -- Even rejected and executable-only modules own complete top censuses.
 -- Product outcomes alone cannot reconstruct the worklist's known definitions.
 lookupCachedOriginalWithTops :: StageNativeInputBasis -> OriginalProjectionCache -> HscEnv
   -> Map ModuleName ModIface -> ProjectionContext -> PreparedModule
-  -> IO (Maybe (RawModuleProducts,Set SymbolIdentity))
+  -> IO (Maybe IndexedOriginal)
 lookupCachedOriginalWithTops basis cache env interfaces context prepared = do
   result <- lookupOriginalProjection basis cache env interfaces context prepared
   pure $ case result of
-    Just (CompleteProjection raw,tops) -> Just (raw,tops)
+    Just (CompleteProjection raw index,tops) -> Just (IndexedOriginal prepared raw tops index)
     _ -> Nothing
 
 lookupOriginalProjection :: StageNativeInputBasis -> OriginalProjectionCache -> HscEnv
@@ -663,16 +667,16 @@ lookupOriginalProjection basis (OriginalProjectionCache _ entries) env interface
 projectCachedOriginalHomeModuleProducts :: StageNativeInputBasis -> OriginalProjectionCache -> HscEnv
   -> Map ModuleName ModIface -> ProjectionContext -> PreparedModule -> IO (Bool,RawModuleProducts)
 projectCachedOriginalHomeModuleProducts basis cache env interfaces context prepared = do
-  (hit,(raw,_)) <- projectCachedOriginalWithTops basis cache env interfaces context prepared
-  pure (hit,raw)
+  (hit,result) <- projectCachedOriginalWithTops basis cache env interfaces context prepared
+  pure (hit,indexedOriginalRaw result)
 
 projectCachedOriginalWithTops :: StageNativeInputBasis -> OriginalProjectionCache -> HscEnv
   -> Map ModuleName ModIface -> ProjectionContext -> PreparedModule
-  -> IO (Bool,(RawModuleProducts,Set SymbolIdentity))
+  -> IO (Bool,IndexedOriginal)
 projectCachedOriginalWithTops basis cache@(OriginalProjectionCache _ entries) env interfaces targetContext prepared = do
   hit <- lookupOriginalProjection basis cache env interfaces targetContext prepared
   case hit of
-    Just (CompleteProjection raw,tops) -> pure (True,(raw,tops))
+    Just (CompleteProjection raw index,tops) -> pure (True,IndexedOriginal prepared raw tops index)
     Just (SiblingProjection groups,_) -> project groups
     Nothing -> project Map.empty
  where
@@ -690,6 +694,7 @@ projectCachedOriginalWithTops basis cache@(OriginalProjectionCache _ entries) en
     let RawModuleProducts semantics _ = projectOriginalHomeModuleInputs basis env interfaces normalized inputs
           (WholeModuleProjection reusable)
     raw <- forceRawModuleProducts (RawModuleProducts semantics observation)
+    index <- evaluate (detachModuleTops inputs)
     when (enabled && not (Map.null reusable)) $ case semantics of
       OriginalModuleSemantics _ groups ->
         emitCount enabled "original_rebound_group_hits" (fromIntegral (length
@@ -697,8 +702,8 @@ projectCachedOriginalWithTops basis cache@(OriginalProjectionCache _ entries) en
       _ -> pure ()
     modifyMVar_ entries (pure . Map.insertWith mergeOriginalProjectionAlternatives owner
       (singletonOriginalProjection (OriginalProjectionEntry identity names symbols tops normalized homes hasInterface
-        (() <$ homeModuleProjectionScope basis owner) (CompleteProjection raw))))
-    pure (False,(raw,tops))
+        (() <$ homeModuleProjectionScope basis owner) (CompleteProjection raw index))))
+    pure (False,IndexedOriginal prepared raw tops index)
 
 originalProjectionBasis :: StageNativeInputBasis -> ProjectionContext -> PreparedModule
   -> (OriginalProjectionInputs, ProjectionContext)
@@ -1911,10 +1916,60 @@ data PreparedHomeIndex = PreparedHomeIndex
   , homeModuleDefinitions :: [(PreparedModule, UniqSet Unique)]
   , homeTopIdentities :: VarEnv SymbolIdentity
   , homeNameIdentities :: Map Name SymbolIdentity
-  , homeSeedIndex :: Map SymbolIdentity (UniqSet Unique)
+  , homeSeedIndexes :: [Map SymbolIdentity (UniqSet Unique)]
   , homeStableSpellings :: Map Name Text
   , homeDefiningOwners :: Set Module
   }
+
+-- Only the request-local pair owns a PreparedModule. Detached cache entries
+-- must not retain the module's resolver or lazy references to its Ids.
+data ModuleTops = ModuleTops
+  !(VarEnv SymbolIdentity) !(Map Name SymbolIdentity) (UniqSet Unique)
+  (Map SymbolIdentity (UniqSet Unique))
+
+data IndexedOriginal = IndexedOriginal
+  !PreparedModule !RawModuleProducts !(Set SymbolIdentity) !ModuleTops
+
+indexedOriginalModule :: IndexedOriginal -> PreparedModule
+indexedOriginalModule (IndexedOriginal prepared _ _ _) = prepared
+
+indexedOriginalRaw :: IndexedOriginal -> RawModuleProducts
+indexedOriginalRaw (IndexedOriginal _ raw _ _) = raw
+
+indexedOriginalSymbols :: IndexedOriginal -> Set SymbolIdentity
+indexedOriginalSymbols (IndexedOriginal _ _ symbols _) = symbols
+
+forceHomeNames :: Map Name SymbolIdentity -> ()
+forceHomeNames = Map.foldl' (\() identity ->
+  symbolUnit identity `seq` symbolModule identity `seq` symbolNamespace identity `seq`
+    symbolOccurrence identity `seq` maybe () (\parent -> parent `seq` ()) (symbolRecordParent identity)) ()
+
+detachModuleTops :: OriginalProjectionInputs -> ModuleTops
+detachModuleTops inputs =
+  let !names = projectionInputTopNames inputs
+  in forceHomeNames names `seq` ModuleTops (projectionInputTopIdentities inputs) names
+       (mkUniqSet (map getUnique (Map.keys names))) (indexHomeSeeds names)
+
+-- Internal spellings reserve suffixes within the defining module's local
+-- namespace. External names are fixed in the separate value namespace.
+-- Overlap, shared uniques or stable spellings require ordered assignment.
+assembleOriginalHomeIndex :: [IndexedOriginal] -> (PreparedHomeIndex, Int)
+assembleOriginalHomeIndex rows
+  | any (not . Map.null . pmStableTopSpellings) home
+      || Set.size namespaces /= length home
+      || Map.size names /= sum (map Map.size byName) = (prepareHomeIndex home, 0)
+  | otherwise = (PreparedHomeIndex home definitions identities names seeds Map.empty
+      (Set.fromList (map pmModule home)), length home)
+  where
+    home = map indexedOriginalModule rows
+    namespaces = Set.fromList [(unitString (moduleUnit owner),moduleNameString (moduleName owner))
+      | owner <- map pmModule home]
+    indexes = [index | IndexedOriginal _ _ _ index <- rows]
+    byName = [entries | ModuleTops _ entries _ _ <- indexes]
+    names = Map.unions byName
+    definitions = [(prepared,us) | IndexedOriginal prepared _ _ (ModuleTops _ _ us _) <- rows]
+    identities = foldl' plusUFM emptyVarEnv [ids | ModuleTops ids _ _ _ <- indexes]
+    seeds = [table | ModuleTops _ _ _ table <- indexes]
 
 indexedHomeModules :: PreparedHomeIndex -> [PreparedModule]
 indexedHomeModules = homeModulesInOrder
@@ -1923,7 +1978,7 @@ indexedHomeNames :: PreparedHomeIndex -> Map Name SymbolIdentity
 indexedHomeNames = homeNameIdentities
 
 prepareHomeIndex :: [PreparedModule] -> PreparedHomeIndex
-prepareHomeIndex home = PreparedHomeIndex home definitions identities names seeds spellings owners
+prepareHomeIndex home = PreparedHomeIndex home definitions identities names [indexHomeSeeds names] spellings owners
   where
     spellings = Map.unions (map pmStableTopSpellings home)
     owners = Set.fromList (map pmModule home)
@@ -1934,8 +1989,10 @@ prepareHomeIndex home = PreparedHomeIndex home definitions identities names seed
       [(varName binder,symbol) | prepared <- home
         , (binding,_) <- pmBindings prepared, binder <- topBinders binding
         , Just symbol <- [lookupVarEnv identities binder]]
-    seeds = Map.fromListWith unionUniqSets
-      [(symbol,mkUniqSet [getUnique name]) | (name,symbol) <- Map.toList names]
+
+indexHomeSeeds :: Map Name SymbolIdentity -> Map SymbolIdentity (UniqSet Unique)
+indexHomeSeeds names = Map.fromListWith unionUniqSets
+  [(symbol,mkUniqSet [getUnique name]) | (name,symbol) <- Map.toList names]
 
 -- Local spellings collide only within a defining owner. The ordinary
 -- component path adds disjoint owners. If an owner or a stable spelling
@@ -1954,8 +2011,8 @@ extendHomeIdentities index additions
 
 indexedPreparedSeedUniques :: ProjectionContext -> PreparedHomeIndex -> UniqSet Unique
 indexedPreparedSeedUniques context index = foldl' unionUniqSets emptyUniqSet
-  [ Map.findWithDefault emptyUniqSet root (homeSeedIndex index)
-  | root <- projectionEntry context : projectionAuxiliaryRoots context
+  [ uniques | root <- projectionEntry context : projectionAuxiliaryRoots context
+  , seeds <- homeSeedIndexes index, Just uniques <- [Map.lookup root seeds]
   ]
 
 -- | 'selectPreparedTarget''s reachable closure over top uniques instead of

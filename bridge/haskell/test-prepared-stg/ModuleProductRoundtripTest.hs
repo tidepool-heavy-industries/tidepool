@@ -6,7 +6,7 @@ module ModuleProductRoundtripTest
 
 import Tidepool.GhcPipeline (pprNativeInputBasis)
 import Tidepool.PreparedStg.Internal (PreparedModule(..))
-import Control.Monad (forM_, unless)
+import Control.Monad ((>=>), forM_, unless)
 import Control.Monad.IO.Class (liftIO)
 import Crypto.Hash.SHA256 qualified as SHA256
 import Data.ByteString qualified as BS
@@ -41,12 +41,16 @@ import Language.Haskell.Syntax.ImpExp (IsBootInterface(..))
 import System.Directory (copyFile, createDirectoryIfMissing, getFileSize, renameFile)
 import System.FilePath ((</>), takeDirectory)
 import Numeric (showHex)
+import Tidepool.CompilerExecution (withCompilerExecutor, serialCompilerExecutionGrant)
+import Tidepool.RequestCompletion (finishCompletion)
 import Tidepool.ExtractUtil (getLibdir)
 import Tidepool.ExecutionProjection
   ( ProjectionContext(..), ProjectionError(..), ProjectedGroup(..), ProjectedGroupBody(..)
   , projectPreparedModuleGroups, projectPreparedModuleGroupsSelected, topBinders
   , projectOriginalHomeModuleProducts, projectSelectedOriginalHomeGroups, preparedModuleProductOutcomes
   , prepareHomeIndex, preparedModuleReachFacts, preparedRootIdentity, projectedGroupWire
+  , indexedHomeNames, preparedTopIdentityBindings, preparedSeedUniques
+  , projectCachedOriginalWithTops, assembleOriginalHomeIndex
   , prepareHomeSelection, homeRecoveryBasis, indexedPreparedSeedUniques, admitReachFacts
   , projectPreparedPackageProjection, packageProjectionGlobals, packageProjectionDemandSeeds
   , prepareProjection, projectSelected )
@@ -341,6 +345,22 @@ projectCatalogueDemand modules context projectHome = do
           Left (InvalidPreparedRepresentation "fresh catalogue differs between Original and executable projection")
         pure [(catalogueKey (pmModule prepared) (projectedOriginalOrdinal group),group) | group <- groups]
 
+-- Recompute from emitted globals independently of prepared STG references
+-- and the inventory resolver. All binders of a recursive group share a row.
+catalogueClosure :: Map.Map CatalogueGroup ProjectedGroup -> [Schema.SymbolIdentity]
+  -> Map.Map CatalogueGroup ProjectedGroup
+catalogueClosure rows = close Map.empty
+  where
+    suppliers = Map.fromList [(binder,(key,group)) | (key,group) <- Map.toList rows
+      , binder <- projectedBinders group]
+    close seen [] = seen
+    close seen (identity:rest) = case Map.lookup identity suppliers of
+      Just (key,group) | Map.notMember key seen ->
+        let children = [Schema.globalIdentity global | global <- projectedGlobals (projectedBody group)
+              , Schema.globalRequiredGeneration global == Nothing]
+        in close (Map.insert key group seen) (children ++ rest)
+      _ -> close seen rest
+
 verifyOriginalProductCatalogue :: FilePath -> IO ()
 verifyOriginalProductCatalogue work = do
   let directory = work </> "original-product-catalogue"
@@ -419,7 +439,9 @@ verifyOriginalProductCatalogue work = do
       Left (InvalidPreparedRepresentation _) -> pure ()
       _ -> fail "a filtered view issued an original HOME coordinate"
   separate <- either (fail . show) pure (predict sibling)
-  let joint = targetContext { projectionAuxiliaryRoots = [projectionEntry sibling, projectionEntry helper] }
+  let withSibling = targetContext { projectionAuxiliaryRoots = [projectionEntry sibling] }
+      joint = targetContext { projectionAuxiliaryRoots = [projectionEntry sibling, projectionEntry helper] }
+  extended <- either (fail . show) pure (predict withSibling)
   together <- either (fail . show) pure (predict joint)
   let combined = Map.union predicted separate
       changed left right = Map.keys (Map.differenceWith
@@ -437,9 +459,29 @@ verifyOriginalProductCatalogue work = do
     _ -> fail "catalogue discovery missed an unsupported auxiliary dependency"
   originalInterfaces <- newOriginalInterfaceArtifacts (prHscEnv (pprPipelineResult result))
     (pprFinalizedModules result) [] directory
-  (originalModules, originalContext) <- Products.prepareOriginalProducts (pprNativeInputBasis result)
-    (prHscEnv (pprPipelineResult result)) Nothing (pprProductInterfaces result)
-    context Set.empty (pprModules result)
+  -- Mix a cached defining owner with a fresh target in the same admission.
+  collector <- Products.newOriginalProjectionCollector
+  let env = prHscEnv (pprPipelineResult result)
+      indexed prepared = projectCachedOriginalWithTops (pprNativeInputBasis result)
+        collector env (pprProductInterfaces result) context prepared
+  (cold,_) <- indexed moduleA
+  (originalModules, originalContext) <-
+    (withCompilerExecutor (const (pure ())) serialCompilerExecutionGrant >=> finishCompletion) $ \executor ->
+      Products.prepareOriginalProductsWithCollector (pprNativeInputBasis result) collector executor
+        env Nothing (pprProductInterfaces result) context Set.empty (pprModules result)
+  warm <- mapM indexed [moduleA,moduleB]
+  unless (not cold && all fst warm) $
+    fail "catalogue did not retain both the primed and newly projected owners"
+  -- Even rejected owners need the complete definition census. The assigned
+  -- namespace and the unique map must both be disjoint for composition.
+  let checkAssignment expected modules = do
+        rows <- mapM (fmap snd . indexed) modules
+        let (assembled,count) = assembleOriginalHomeIndex rows
+        unless (count == expected && indexedHomeNames assembled == preparedTopIdentityBindings modules) $
+          fail ("HOME identity assignment disagrees with ordered construction " ++ show (count,expected))
+  checkAssignment 2 [moduleA,moduleB]
+  checkAssignment 0 [moduleA,filterPreparedBindings (const False) moduleA]
+  checkAssignment 0 [moduleA,moduleB {preparedBindings=pmBindings moduleA}]
   admitted <- Products.admitCurrentOriginalProducts originalInterfaces directory result originalContext
   inventory <- maybe (ioError (userError "catalogue did not issue its current original inventory")) pure
     (Products.preparedCurrentOriginalInventory admitted)
@@ -504,32 +546,31 @@ verifyOriginalProductCatalogue work = do
   -- entry's certified dependencies still follow their original owners.
   let index = Products.currentOriginalHomeIndex inventory
       entry = projectionEntry currentContext
+      uniqueKeys = Set.fromList . map getKey . nonDetEltsUniqSet
+  unless (indexedHomeNames index == preparedTopIdentityBindings originalModules) $
+    fail "admitted HOME bindings differ from the complete original roster"
+  forM_ [targetContext,helper,joint,absent,rejected] $ \selection -> do
+    let actual = uniqueKeys (indexedPreparedSeedUniques selection index)
+        expected = uniqueKeys (preparedSeedUniques selection originalModules)
+    unless (actual == expected && Set.null expected == (selection == absent)) $
+      fail ("admitted HOME seeds differ from full scan "
+        ++ show (projectionEntry selection,projectionAuxiliaryRoots selection,actual,expected))
   entryGroup <- case [coordinate owner group
       | (owner, Right groups) <- preparedModuleProductOutcomes products, owner == pmModule moduleB
       , group <- groups, entry `elem` projectedBinders group] of
     [found] -> pure found
     _ -> fail "target lost its defining original group"
-  -- Compute the fixture closure from complete projected edges independently
-  -- of the inventory resolver. Keep all binders of a recursive group together.
-  let suppliers = Map.fromList
-        [(identity, (coordinate owner group, projectedGlobals (projectedBody group)))
-        | (owner, Right groups) <- preparedModuleProductOutcomes products
-        , group <- groups, identity <- projectedBinders group]
-      close seen [] = seen
-      close seen (identity:rest) = case Map.lookup identity suppliers of
-        Just (key, globals) | key `Set.notMember` seen ->
-          close (Set.insert key seen) (map Schema.globalIdentity globals ++ rest)
-        _ -> close seen rest
-      expectedGroups = close Set.empty [entry]
-      eagerRows output = Map.fromList
+  let eagerRows output = Map.fromList
         [(coordinate owner group,group) | (owner, Right groups) <- preparedModuleProductOutcomes output
         , group <- groups]
-      expectedRows = Map.restrictKeys (eagerRows products) expectedGroups
-      jointRows = Map.restrictKeys (eagerRows (eager joint)) (close Set.empty [entry,projectionEntry sibling])
-  let retainedContext = targetContext { projectionRetainedGenerations = Map.singleton safe 7 }
-      retainedEntry = Map.restrictKeys (eagerRows (eager retainedContext)) (Set.singleton entryGroup)
+      baseline = catalogueClosure (eagerRows products)
+      expectedRows = baseline [entry]
+      expectedGroups = Map.keysSet expectedRows
+      jointRows = catalogueClosure (eagerRows (eager joint)) (entry : projectionAuxiliaryRoots joint)
+      retainedContext = targetContext { projectionRetainedGenerations = Map.singleton safe 7 }
+      retainedEntry = catalogueClosure (eagerRows (eager retainedContext)) [entry]
   retainedRows <- either (fail . show) pure (predict retainedContext)
-  unless (retainedRows == retainedEntry
+  unless (Map.keys retainedRows == [entryGroup] && retainedRows == retainedEntry
       && [Schema.globalRequiredGeneration global | group <- Map.elems retainedRows
           , global <- projectedGlobals (projectedBody group), Schema.globalIdentity global == safe] == [Just 7]) $
     fail ("catalogue traversed a retained reference or lost its generation "
@@ -542,18 +583,40 @@ verifyOriginalProductCatalogue work = do
                    /= projectedTypes (projectedBody (combined Map.! key))) (changed together combined)) $
     fail ("auxiliary type evidence disagrees with the matched catalogue "
       ++ show (changed together jointRows, changed together combined))
-  unless (Map.keysSet external == Inventory.originalExternalHomeGroups accepted
-      && Map.keysSet predicted == expectedGroups && predicted == expectedRows
-      && Map.keysSet separate == close Set.empty [projectionEntry sibling]
-      && separate == Map.restrictKeys (eagerRows products) (Map.keysSet separate)) $
+  -- Keep the emitted inventory distinct from the rows reachable through
+  -- its edges. Losing a reference can strand an otherwise valid group.
+  let discrepancies rows =
+        (expectedGroups `Set.difference` Map.keysSet (catalogueClosure rows [entry]),
+         Map.keysSet rows `Set.difference` expectedGroups)
+  unless (discrepancies predicted == (Set.empty,Set.empty) && predicted == expectedRows
+      && external == baseline [safe] && Map.keysSet external == Inventory.originalExternalHomeGroups accepted
+      && separate == baseline [projectionEntry sibling]) $
     fail ("pre-projection HOME demand disagrees with eager products "
-      ++ show (Map.keysSet predicted,expectedGroups,Map.keysSet external,
+      ++ show (discrepancies predicted,Map.keysSet external,
         Inventory.originalExternalHomeGroups accepted, changed predicted expectedRows))
-  unless (entryGroup `Set.member` expectedGroups
-      && any (\group -> length (projectedBinders group) > 1
-          && coordinate (pmModule moduleA) group `Set.member` expectedGroups) productA
-      && Inventory.originalExternalHomeGroups accepted == close Set.empty [safe]) $
-    fail ("expected consumeSafe to reach safeValue and the recursive group " ++ show expectedGroups)
+
+  -- Adding the independent auxiliary must leave every earlier row intact.
+  -- For the original entry alone the very same selection has one extra row.
+  unless (discrepancies extended == (Set.empty,Map.keysSet separate)
+      && Map.restrictKeys extended expectedGroups == predicted) $
+    fail ("independent demand altered the entry closure " ++ show (discrepancies extended))
+
+  (recursive,peers) <- case [(key,projectedBinders group) | (key,group) <- Map.toList (baseline [safe])
+      , length (projectedBinders group) > 1] of
+    [pair] -> pure pair
+    _ -> fail "expected safeValue to reach one recursive group"
+  -- Remove its incoming edge below the entry while keeping every group.
+  -- Row counts and the entry's own imports are unchanged.
+  let entersPair global = Schema.globalIdentity global `elem` peers
+  (source,body) <- case [(key,projectedBody group) | (key,group) <- Map.toList predicted
+      , key /= entryGroup, key /= recursive, global <- projectedGlobals (projectedBody group)
+      , entersPair global] of
+    [edge] -> pure edge
+    _ -> fail "expected one transitive reference into the recursive group"
+  let severed = Map.adjust (\group -> group { projectedBody = body
+        { projectedGlobals = filter (not . entersPair) (projectedGlobals body) } }) source predicted
+  unless (discrepancies severed == (Set.singleton recursive,Set.empty)) $
+    fail ("lost transitive edge escaped detection " ++ show (discrepancies severed))
   forM_ [Nothing, Just 7] $ \generation -> do
     let generations = maybe Map.empty (Map.singleton safe) generation
         selected = currentContext { projectionRetainedGenerations = generations }
