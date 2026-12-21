@@ -73,7 +73,7 @@ import Tidepool.Binders
 import Tidepool.TurnSource
   ( extractModuleName, spliceTemplate, generatedScaffoldModuleName, renameScaffoldModuleHeader
   , captureCompilerDefaultRecipe, qualifyCompilerDefault, preambleDefaultDeclaration, preambleImportMarker, preambleDefaultMarker
-  , ImportOrigin(..), importRenderingSource, literalImportRendering )
+  , ImportOrigin(..), importRenderingSource, importRenderingOrigins, literalImportRendering )
 import Test.QuickCheck qualified as QC
 import Tidepool.SessionArtifacts (mkBoundBinders)
 import Tidepool.DiagJson (Diag (..), DiagSeverity(..), DependencyLoadFailure(..), diagsFromSourceError)
@@ -3817,6 +3817,17 @@ prologuePlans flags = do
         assertEqual "package qualifier retains parsed module" (mkModuleName "Data.Map.Strict") owner
       other -> fail ("package-qualified authored import lost its intent: " ++ show other)
     Left failure -> fail (renderCellSplitError failure)
+  let authoredImports = ["import qualified Data.List as L" ++ show i | i <- [1..24 :: Int]]
+  batch <- analyzeCellWithFlags flags checkTemplate (unlines authoredImports)
+    >>= either (fail . renderCellSplitError) pure
+  let rendering = locatedImportsRendering (prologueImports (cellPlanPrologue batch))
+      starts = scanl (+) 0 [length row + 1 | row <- authoredImports]
+  assertEqual "import order" (unlines authoredImports) (importRenderingSource rendering)
+  assertEqual "ordered import origins"
+    [(first,end,AuthoredCurrent) | (first,end) <- zip starts (drop 1 starts)]
+    (importRenderingOrigins rendering)
+  assertEqual "import source ordinals" [0..length authoredImports-1]
+    (map cellAnalysisSourceOrdinal (concatMap cellAnalysisSourceItems (cellPlanItems batch)))
   importOnly <- analyzeCellWithFlags flags checkTemplate "import Data.List\n"
   case importOnly of
     Right (CellSourcePlan { cellPlanItems = [item] }) -> do

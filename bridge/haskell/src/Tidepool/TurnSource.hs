@@ -18,7 +18,7 @@ module Tidepool.TurnSource
   , preambleDefaultDeclaration, preambleImportMarker, preambleDefaultMarker, importQualifierNamespaces
   , PreparedDeclarationTemplate, prepareDeclarationTemplate, renderPreparedDeclaration
   , ImportOrigin(..)
-  , ImportRendering, literalImportRendering, appendImportRendering
+  , ImportRendering, literalImportRendering, appendImportRendering, concatImportRenderings
   , AuthoredImports, InheritedImports, ProtectedImports
   , authoredImportsRendering, inheritedImportsRendering, protectedImportsRendering
   , replaceImportRendering, importRenderingSource, importRenderingOrigins
@@ -99,27 +99,39 @@ moveSite start end width site@(first,last',origin)
   | otherwise = Left "source rendering edit crosses an issued occurrence"
   where delta = width - (end-start)
 
+shiftSites :: Int -> [(Int, Int, RenderingSite)] -> [(Int, Int, RenderingSite)]
+shiftSites offset sites = [(start+offset,end+offset,site) | (start,end,site) <- sites]
+
+-- Shift each occurrence once by the size of its preceding pieces.
+concatImportRenderings :: [ImportRendering] -> ImportRendering
+concatImportRenderings pieces =
+  ImportRendering (concatMap importRenderingSource pieces) (gather 0 pieces)
+  where
+    gather _ [] = []
+    gather offset (ImportRendering source sites : rest) =
+      offset `seq` (shiftSites offset sites ++ gather (offset + length source) rest)
+
 appendImportRendering :: ImportRendering -> ImportRendering -> ImportRendering
 appendImportRendering (ImportRendering left before) (ImportRendering right after) =
   ImportRendering (left ++ right)
-    (before ++ [(start + length left, end + length left, origin) | (start,end,origin) <- after])
+    (before ++ shiftSites (length left) after)
 
 replaceImportRendering :: String -> ImportRendering -> ImportRendering -> Either String ImportRendering
 replaceImportRendering marker (ImportRendering replacement added) (ImportRendering source existing) = do
   let (before, after) = T.breakOn (T.pack marker) (T.pack source)
       suffix = T.drop (length marker) after
-      start = length (T.unpack before)
+      start = T.length before
       end = start + length marker
   if null marker || T.null after || T.pack marker `T.isInfixOf` suffix
     then Left "checked recipe marker is missing or duplicated"
     else do
       moved <- mapM (moveSite start end (length replacement)) existing
       pure (ImportRendering (T.unpack before ++ replacement ++ T.unpack suffix)
-        (moved ++ [(first+start,last'+start,origin) | (first,last',origin) <- added]))
+        (moved ++ shiftSites start added))
 
 spliceImportRendering :: ImportRendering -> String -> String -> Either String ImportRendering
 spliceImportRendering (ImportRendering template origins) body binders = do
-  let boundaries = [length (T.unpack before) | marker <- ["{{TURN_STMT}}","{{TURN}}","{{BINDERS}}"]
+  let boundaries = [T.length before | marker <- ["{{TURN_STMT}}","{{TURN}}","{{BINDERS}}"]
         , let (before,after) = T.breakOn (T.pack marker) (T.pack template), not (T.null after)]
   if any (\(_,end,_) -> any (< end) boundaries) origins
     then Left "authored body insertion precedes an issued import occurrence"
@@ -203,7 +215,7 @@ qualifyCompilerDefaultRendering (PrimitiveCompilerDefault templateNamespaces) im
       primitive alias name = "import qualified " ++ show (unitString (moduleUnit (nameModule name)))
         ++ " " ++ moduleNameString (moduleName (nameModule name)) ++ " as " ++ moduleNameString alias ++ "\n"
       qualified alias name = moduleNameString alias ++ "." ++ occNameString (nameOccName name)
-      imports = foldl appendImportRendering (literalImportRendering "")
+      imports = concatImportRenderings
         (map (protectedImportsRendering . ProtectedImports)
           [primitive intAlias intTyConName, primitive doubleAlias doubleTyConName
           ,"import qualified \"text\" Data.Text as " ++ moduleNameString textAlias ++ "\n"])

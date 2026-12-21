@@ -122,7 +122,7 @@ import Tidepool.TurnSource
   , importQualifierNamespaces
   , generatedScaffoldModuleName, checkingModuleRendering, fillCheckingModule
   , ImportRendering, literalImportRendering
-  , appendImportRendering, replaceImportRendering, importRenderingSource
+  , appendImportRendering, concatImportRenderings, replaceImportRendering, importRenderingSource
   , qualifyCompilerDefaultRendering, prepareDeclarationTemplateWithImports
   , renderPreparedDeclarationWithImports, preparedDeclarationImportOffset )
 
@@ -498,14 +498,14 @@ collectPrologue
   -> Either CellSplitError (SourcePrologue, [CellAnalysisSourceItem], [CellSourceItem])
 collectPrologue flags = go emptyPrologue [] False
   where
-    go prologue headers _ [] = Right (prologue, reverse headers, [])
+    go prologue headers _ [] = finish prologue headers []
     go prologue headers seenImport items@(item : rest) =
       case firstToken item of
         Just (L sourceSpan (ITblockComment raw _))
           | not seenImport, Just kind <- pragmaKind raw ->
               let pragma = LocatedPragma kind (spanToCellSpan sourceSpan) raw
-               in go prologue { prologuePragmas = prologuePragmas prologue ++ [pragma] }
-                    (headerItem item (length headers) : headers) seenImport rest
+               in go prologue { prologuePragmas = pragma : prologuePragmas prologue }
+                    (item : headers) seenImport rest
           | otherwise -> finish prologue headers items
         Just (L _ ITimport) ->
           case unP Parser.parseImport
@@ -522,15 +522,19 @@ collectPrologue flags = go emptyPrologue [] False
                     (AuthoredSourceImport (unLoc (ideclName (unLoc parsed)))
                       (ideclPkgQual (unLoc parsed)))
                     (importQualifierNamespaces (unLoc parsed))
-               in go prologue { prologueImports = prologueImports prologue ++ [imported] }
-                    (headerItem item (length headers) : headers) True rest
+               in go prologue { prologueImports = imported : prologueImports prologue }
+                    (item : headers) True rest
         _ -> finish prologue headers items
 
     finish prologue headers items =
       case mapMaybe latePrologueItem items of
         late : _ -> Left (CellPrologueFailure (cellSourceSpan late)
           "cell pragmas and imports must precede declarations and statements")
-        [] -> Right (prologue, reverse headers, items)
+        [] -> Right
+          ( prologue { prologuePragmas = reverse (prologuePragmas prologue)
+                     , prologueImports = reverse (prologueImports prologue) }
+          , zipWith headerItem (reverse headers) [0..]
+          , items )
 
     latePrologueItem item = case firstToken item of
       Just (L _ ITimport) -> Just item
@@ -942,7 +946,7 @@ renderDeclarationForTemplate template source =
   importRenderingSource . fst <$> renderDeclarationForTemplateWithImports template source
 
 locatedImportsRendering :: [LocatedImport] -> ImportRendering
-locatedImportsRendering = foldl appendImportRendering (literalImportRendering "") . map render
+locatedImportsRendering = concatImportRenderings . map render
   where
     render imported = case locatedImportIntent imported of
       AuthoredSourceImport _ _ -> authoredImportsRendering (AuthoredImports source)
