@@ -643,13 +643,33 @@ async fn notebook_cell_relocates_same_cell_types_and_rejects_before_installation
                     assert!(missing.to_string().contains("not in scope"), "{missing}");
                 }
 
-                committed(root.as_ref(), "shadowed <- pure (1 :: Int)\n").await;
+                committed(
+                    root.as_ref(),
+                    "callbackDetail :: Int -> Int -> Int\ncallbackDetail n key = 10 * n + key\nshadowed <- pure (1 :: Int)\n",
+                )
+                .await;
+                let preview = campaign
+                    .drive_actor_output(
+                        &store,
+                        committed(
+                            root.as_ref(),
+                            &tidepool_testing::fixture_source(
+                                "exomonad/host/src/actor_host/notebook_explicit_display_shadowing.hs",
+                            ),
+                        ),
+                    )
+                    .await;
+                let page = explicit_display_output(&preview);
+                assert_eq!(page["text"], "preview", "{preview}");
+                let identity = explicit_display_identity(page);
+                let key = page["expansions"][0][0].as_i64().unwrap();
+                assert_eq!(key, 1);
                 let shadowed = campaign
                     .drive_actor_output(
                         &store,
                         committed(
                             root.as_ref(),
-                            "shadowed <- pure (2 :: Int)\n_ <- display shadowed\n",
+                            "callbackDetail :: Int -> Int -> Int\ncallbackDetail n key = 100 * n + key\nshadowed <- pure (2 :: Int)\n_ <- display shadowed\n_ <- display (callbackDetail shadowed 1)\n",
                         ),
                     )
                     .await;
@@ -657,6 +677,28 @@ async fn notebook_cell_relocates_same_cell_types_and_rejects_before_installation
                     explicit_display_output(&shadowed)["text"],
                     "2",
                     "{shadowed}"
+                );
+                assert_eq!(explicit_display_texts(&shadowed), ["2", "201"], "{shadowed}");
+
+                // The key arrives only on expansion. Looking up either the declaration
+                // or the captured value again would produce 101, 21 or 201.
+                tidepool_extract_cmd::reset_extract_spawn_count();
+                let expanded = campaign
+                    .drive_actor_output(&store, root.expand_display_boxed(identity, key))
+                    .await
+                    .unwrap();
+                assert_eq!(tidepool_extract_cmd::extract_spawn_count(), 0);
+                assert_eq!(explicit_display_identity(explicit_display_output(&expanded)), identity);
+                let origin = super::test_campaign::actor_output_origin(
+                    &super::runtime_namespace(campaign.session_root.path()),
+                    campaign.actor.identity(),
+                );
+                assert_eq!(
+                    super::test_campaign::retained_committed_expansion_display_text(
+                        &store, &origin, &expanded,
+                    ),
+                    "11",
+                    "{expanded}"
                 );
             })
         })

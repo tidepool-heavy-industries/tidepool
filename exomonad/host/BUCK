@@ -6901,6 +6901,13 @@ export_file(
 )
 
 export_file(
+    name = "haskell_test_fixture_7372632f6163746f725f686f73742f6e6f7465626f6f6b5f6578706c696369745f646973706c61795f736861646f77696e672e6873",
+    src = "src/actor_host/notebook_explicit_display_shadowing.hs",
+    out = "notebook_explicit_display_shadowing.hs",
+    visibility = ["PUBLIC"],
+)
+
+export_file(
     name = "haskell_test_fixture_7372632f6163746f725f686f73742f6e6f7465626f6f6b5f6578706c696369745f646973706c61795f7369626c696e67732e6873",
     src = "src/actor_host/notebook_explicit_display_siblings.hs",
     out = "notebook_explicit_display_siblings.hs",

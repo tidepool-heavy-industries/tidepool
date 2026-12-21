@@ -405,6 +405,7 @@
     "exomonad/host/src/actor_host/notebook_display_custom.hs",
     "exomonad/host/src/actor_host/notebook_display_generic.hs",
     "exomonad/host/src/actor_host/notebook_explicit_display_budget_failure.hs",
+    "exomonad/host/src/actor_host/notebook_explicit_display_shadowing.hs",
     "exomonad/host/src/actor_host/notebook_explicit_display_siblings.hs",
     "exomonad/host/src/actor_host/notebook_explicit_display_untrusted_callback.hs",
     "exomonad/host/src/actor_host/notebook_identity_original.hs",

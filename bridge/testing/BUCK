@@ -522,6 +522,7 @@ filegroup(
         "exomonad/host/src/actor_host/notebook_display_custom.hs": "//exomonad/host:haskell_test_fixture_7372632f6163746f725f686f73742f6e6f7465626f6f6b5f646973706c61795f637573746f6d2e6873",
         "exomonad/host/src/actor_host/notebook_display_generic.hs": "//exomonad/host:haskell_test_fixture_7372632f6163746f725f686f73742f6e6f7465626f6f6b5f646973706c61795f67656e657269632e6873",
         "exomonad/host/src/actor_host/notebook_explicit_display_budget_failure.hs": "//exomonad/host:haskell_test_fixture_7372632f6163746f725f686f73742f6e6f7465626f6f6b5f6578706c696369745f646973706c61795f6275646765745f6661696c7572652e6873",
+        "exomonad/host/src/actor_host/notebook_explicit_display_shadowing.hs": "//exomonad/host:haskell_test_fixture_7372632f6163746f725f686f73742f6e6f7465626f6f6b5f6578706c696369745f646973706c61795f736861646f77696e672e6873",
         "exomonad/host/src/actor_host/notebook_explicit_display_siblings.hs": "//exomonad/host:haskell_test_fixture_7372632f6163746f725f686f73742f6e6f7465626f6f6b5f6578706c696369745f646973706c61795f7369626c696e67732e6873",
         "exomonad/host/src/actor_host/notebook_explicit_display_untrusted_callback.hs": "//exomonad/host:haskell_test_fixture_7372632f6163746f725f686f73742f6e6f7465626f6f6b5f6578706c696369745f646973706c61795f756e747275737465645f63616c6c6261636b2e6873",
         "exomonad/host/src/actor_host/notebook_identity_original.hs": "//exomonad/host:haskell_test_fixture_7372632f6163746f725f686f73742f6e6f7465626f6f6b5f6964656e746974795f6f726967696e616c2e6873",
