@@ -1,5 +1,8 @@
 # Where does an interactive cell spend its time?
 
+The [group selection and GC measurements](selection.md) compare the next
+compiler revision against this baseline.
+
 At `f2ca518d25`, a private integer took **576 and 849 ms** on two warm
 turns. A hosted display still took **3.59 s median** across 50 turns.
 With eight actors sharing two workers the median rose to **16.90 s**.
