@@ -37,6 +37,7 @@ def witness(owner):
 A = ("source", "u", "A", None)
 B = ("package", "pkg", "B", "seal")
 USE_A, USE_B = witness(("source", 0, 0)), witness(("package", 1))
+EMPTY_LINKS = (5, sha256(bytes.fromhex("86028080808080")).digest(), (), (), (), (), ())
 
 
 def stage(directory, split, transfer=False, source=A):
@@ -63,12 +64,103 @@ def stage(directory, split, transfer=False, source=A):
                   (USE_A, USE_B), (A, B))
     modules, witnesses, coordinates = tables
     fields = ("segment-originals-manifest", sha256(manifest).digest(), modules,
-              (("pkg", "B", "path", "seal"),), witnesses, final, (), coordinates, (), (), *tail)
+              (("pkg", "B", "path", "seal"),), witnesses, final, (), coordinates, (), EMPTY_LINKS, *tail)
     (directory / "certified-products.cbor").write_bytes(cbor(("TPCERT", 15 if split else 14, fields)))
     return directory
 
 
 class ExecutionDemandTests(unittest.TestCase):
+    def test_package_relation_cold_and_held_grants_are_stage_specific(self):
+        rows = ((0, b"x", "p", "X", b"h", b"v", (("local", 1), ("local", 1))),
+                (1, b"y", "p", "Y", b"h", b"v", ()))
+        products = (("x", b"x"), ("y", b"y"))
+        relation = cbor(("TPCWPKG", 1, rows, products))
+        seal = sha256(relation).digest()
+        ref = seal, len(relation)
+        roots = (("local", 0),)
+        support_body = cbor(((module("A", (None, None), ()),), (), ()))
+        support_ref = sha256(support_body).digest(), len(support_body)
+
+        def singleton(owner):
+            name = ("u", owner, "value", "x", (0,))
+            group = cbor(("TPGRP", 2, 0, (name,), *((),) * 11, (2, (), ()), (), (), ()))
+            return cbor(("TPMOD", 1, (("u", owner, b"iface", (group,)),)))
+
+        bodies = {name: singleton(name) for name in ("A", "B")}
+        manifest = cbor(("TPMODMAN", 1, tuple(
+            ("u", name, len(body), sha256(body).digest()) for name, body in bodies.items())))
+        seals = sha256(manifest).hexdigest(), sha256(b"{}").hexdigest()
+        symbol = ("u", "B", "value", "x", (0,))
+        bindings = ((0, (symbol, (0, ()))),)
+        program = cbor(("TPSTG", 19, *((),) * 9, bindings, 0, (), (), (), ()))
+        with tempfile.TemporaryDirectory() as temp:
+            paths, grants = [], []
+            for cold, target in [(True, "alpha"), (False, "omega")]:
+                path = Path(temp) / target / "stage-0"
+                item = path.parent / "item-0"
+                path.mkdir(parents=True)
+                item.mkdir()
+                paths.append(path)
+                if cold:
+                    (path / (support_ref[0].hex() + ".support.cbor")).write_bytes(support_body)
+                    (path / (seal.hex() + ".packages.cbor")).write_bytes(relation)
+                # Independent canonical [3, [digest, size], [[target, [["local", 0]]]], [], []].
+                payload = (bytes.fromhex("8503825820") + seal + bytes([24, len(relation)])
+                           + bytes.fromhex("818265") + target.encode() + bytes.fromhex("8182656c6f63616c008080"))
+                stage_id = sha256(payload).digest()
+                links = (6, stage_id, ref, ((target, roots),), (), ())
+                fields = ("segment-originals-manifest", sha256(manifest).digest(),
+                          (module("B", seals, ()),), (), (),
+                          ("tidepool-ghc-finalized-module-v2", (), (), ()), (), (), links, support_ref)
+                (path / "module-product-manifest.cbor").write_bytes(manifest)
+                (path / "module-product-pack.cbor").write_bytes(cbor(
+                    ("TPMODPACK", 1, tuple(bodies.values()) if cold else ())))
+                (path / "module-package-imports.cbor").write_bytes(cbor(
+                    ("TPPKGBUNDLES", 1, (("u", "A", b"a"), ("u", "B", b"b")))))
+                (path / "dependencies.cbor").write_bytes(b"{}")
+                (path / "certified-products.cbor").write_bytes(cbor(("TPCERT", 16, fields)))
+                (item / "__prepared.prepared.cbor").write_bytes(program)
+                selection = (3, stage_id, sha256(program).digest(), target, roots, (), ())
+                (item / "certified-products.cbor").write_bytes(cbor(
+                    ("TPCERT", 14, ("segment-item", (), (), selection))))
+                grants.append("resident-integer-grants " + json.dumps({
+                    "home": [["u", "B", 0, True, list(sha256(bodies["B"]).digest())]],
+                    "packages": [[list(stage_id), i] for i in range(2)],
+                }) + "\n")
+            trace = Path(temp) / "stderr"
+            trace.write_text("".join(grants))
+            cold, warm = support.report(paths, linked_trace=trace)["stages"]
+            self.assertEqual([s["package_relation_file_bytes"] for s in (cold, warm)], [len(relation), 0])
+            self.assertEqual(warm["execution_demand"]["linked_package"], 2)
+            self.assertEqual(warm["execution_demand"]["predicted_package_occurrences"], [0, 1])
+            trace.write_text(grants[0] * 2)
+            with self.assertRaisesRegex(ValueError, "disagree"):
+                support.report(paths, linked_trace=trace)
+            with self.assertRaisesRegex(ValueError, "stage commitment"):
+                support.check_package_stage((*links[:3], (), (), ()), path, {})
+            with self.assertRaisesRegex(ValueError, "preceding transfer"):
+                support.check_package_stage(links, path, {("support", *ref): paths[0]})
+            (path / (seal.hex() + ".packages.cbor")).write_bytes(bytes(len(relation)))
+            with self.assertRaisesRegex(ValueError, "packages commitment"):
+                support.report(paths, demand=True)
+
+    def test_relation_rejects_wrong_lengths_versions_and_occurrence_positions(self):
+        row = (0, b"x", "p", "X", b"h", b"v", ())
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp)
+            for version, rows, extra, reason in [
+                (1, (row,), 1, "packages commitment"),
+                (2, (row,), 0, "unsupported package relation"),
+                (1, (row, row), 0, "invalid package index"),
+            ]:
+                body = cbor(("TPCWPKG", version, rows, ()))
+                seal = sha256(body).digest()
+                (path / (seal.hex() + ".packages.cbor")).write_bytes(body)
+                ref = (seal, len(body) + extra)
+                stage_id = sha256(support.commitment_cbor((3, ref, (), (), ()))).digest()
+                with self.subTest(reason=reason), self.assertRaisesRegex(ValueError, reason):
+                    support.check_package_stage((6, stage_id, ref, (), (), ()), path, {})
+
     def test_recursive_local_roots_and_external_edges_have_distinct_closures(self):
         def symbol(name):
             return ("home", "M", "value", name, (1, "Record"))
@@ -337,7 +429,7 @@ class WorldSupportTests(unittest.TestCase):
             warm = stage(root / "warm", True)
             certificate = warm / "certified-products.cbor"
             magic, _, fields = support.decode(certificate.read_bytes())
-            links = (5, b"stage", (), (), (), (), ())
+            links = EMPTY_LINKS
             certificate.write_bytes(cbor((magic, 16, fields[:8] + (links, fields[10]))))
             backing = {}
             previous = support.Stage(cold, backing)

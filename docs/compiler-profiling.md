@@ -486,8 +486,12 @@ Compare these observations on the same driver, worker and source domain.
 Use `python3 scripts/world-support-report.py STAGE0 STAGE1 ...` on retained
 World stage directories in execution order, starting with the cold transfer.
 The report expands local witness indices before comparing groups and computes
-the support context from the transmitted facts. Compare actual file sizes and
-logical group counts separately. On a detailed run, `world_support_groups_reused`
+the support context from the transmitted facts. For package links v6 it checks
+the current stage commitment and resolves the package relation by role, digest
+and length from this stage or an earlier transfer. Compare logical
+`package_relation_bytes` with physical `package_relation_file_bytes`.
+The worker counter `world_package_relation_reused` records an encoding hit
+independently of file delivery. On a detailed run, `world_support_groups_reused`
 counts groups that avoided encoding. In operation timings, compare
 `WorldProjectedGroupReuse` (singleton projection) with
 `WorldSupportReceiptModuleReuse` (decoded module tables),

@@ -2,7 +2,8 @@
 """Compare retained World stage directories in caller-supplied execution order.
 
 Pass stage directories (each containing certified-products.cbor) from a single
-resident capture. Include the initial transfer before any host-held support.
+resident capture. Include the initial transfers before host-held support or
+package relations.
 The report measures repeated compiler output. It cannot establish that source
 admission or an exact runtime binding is reusable.
 """
@@ -92,22 +93,31 @@ def expand(modules, witnesses, coordinates):
         yield row[:8] + (groups, row[9])
 
 
-def support_table(directory, reference, backing):
+def common_table(directory, reference, backing, role):
+    if not isinstance(reference, tuple) or len(reference) != 2:
+        raise ValueError(f"invalid {role} commitment")
     digest, size = reference
-    if not isinstance(digest, bytes) or len(digest) != 32 or type(size) is not int:
-        raise ValueError("invalid support commitment")
-    path = directory / (digest.hex() + ".support.cbor")
+    if (not isinstance(digest, bytes) or len(digest) != 32
+            or type(size) is not int or size < 0):
+        raise ValueError(f"invalid {role} commitment")
+    path = directory / f"{digest.hex()}.{role}.cbor"
+    key = role, digest, size
     try:
         data = path.read_bytes()
     except FileNotFoundError:
-        if digest not in backing:
+        if key not in backing:
             raise ValueError(f"no preceding transfer for {path}") from None
-        data = backing[digest].read_bytes()
-    else:
-        backing[digest] = path
+        path = backing[key]
+        data = path.read_bytes()
     if len(data) != size or sha256(data).digest() != digest:
-        raise ValueError(f"support commitment mismatch in {directory}")
-    modules, witnesses, coordinates = decode(data)
+        raise ValueError(f"{role} commitment mismatch in {directory}")
+    table = decode(data)
+    backing[key] = path
+    return table
+
+
+def support_table(directory, reference, backing):
+    modules, witnesses, coordinates = common_table(directory, reference, backing, "support")
     owners = {r[1:3] for r in modules}
     if not owners:
         raise ValueError("empty support")
@@ -160,7 +170,12 @@ class Stage:
             for row in support_table(directory, support_ref, backing):
                 support.append(row[1:3])
                 modules.append(row[:6] + digests + row[8:])
-        self.links = fields[8 if version == 16 else 9]
+        links = fields[8 if version == 16 else 9]
+        if links[:1] == (6,) and version != 16:
+            raise ValueError("package relation outside World support certificate")
+        self.links = check_package_stage(links, directory, backing)
+        relation = links[2] if links[0] == 6 else None
+        transferred = relation and backing[("packages", *relation)].parent == directory
         self.support = set(support)
         self.modules = index((r[1:3], r) for r in modules)
         if {k for k, r in self.modules.items() if r[0] != "cached"} != self.bodies.keys():
@@ -189,6 +204,10 @@ class Stage:
             "certificate_version": version,
             "certificate_sha256": sha256(certificate).hexdigest(),
             "certificate_bytes": len(certificate),
+            "package_link_version": self.links[0],
+            "package_relation_seal": relation[0].hex() if relation else None,
+            "package_relation_bytes": relation[1] if relation else 0,
+            "package_relation_file_bytes": relation[1] if transferred else 0,
             "support_file_bytes": sum(p.stat().st_size for p in directory.glob("*.support.cbor")),
             "support_modules": len(support),
             "support_context_sha256": context,
@@ -386,7 +405,7 @@ def home_demand(groups, uses, witnesses, packages, bindings, entry_id, additions
 
 
 def commitment_cbor(value):
-    """Canonical unsigned integers, byte/text strings and arrays in packageStageIdentity."""
+    """Canonical package-stage fields, including optional symbol parents."""
     def header(major, n):
         if 0 <= n < 24:
             return bytes([major * 32 + n])
@@ -395,6 +414,8 @@ def commitment_cbor(value):
                 return bytes([major * 32 + 24 + i]) + n.to_bytes(width, "big")
         raise ValueError("invalid commitment integer")
 
+    if value is None:
+        return b"\xf6"
     if type(value) is int:
         return header(0, value)
     if isinstance(value, bytes):
@@ -407,14 +428,30 @@ def commitment_cbor(value):
     raise ValueError("unsupported package commitment field")
 
 
-def check_package_stage(links):
-    _, stage_id, occurrences, *tables = links
-    for i, row in enumerate(occurrences):
-        if len(row) != 7 or row[0] != i:
-            raise ValueError("invalid package index")
-    payload = (2, tuple(row[1:] for row in occurrences), *tables)
+def check_package_stage(links, directory=None, backing=None):
+    """Verify the issuing stage before expanding local package ordinals."""
+    if links[:1] == (5,) and len(links) == 7:
+        _, stage_id, occurrences, *tables = links
+        payload = (2, tuple(row[1:] for row in occurrences), *tables)
+    elif links[:1] == (6,) and len(links) == 6:
+        if directory is None or backing is None:
+            raise ValueError("package relation requires stage transfer history")
+        _, stage_id, reference, *roots = links
+        payload = (3, reference, *roots)
+    else:
+        raise ValueError("unsupported package links")
     if sha256(commitment_cbor(payload)).digest() != stage_id:
         raise ValueError("package stage commitment mismatch")
+    if links[0] == 6:
+        magic, version, occurrences, products = common_table(directory, reference, backing, "packages")
+        if ((magic, version) != ("TPCWPKG", 1) or type(version) is not int
+                or not isinstance(occurrences, tuple) or not isinstance(products, tuple)):
+            raise ValueError("unsupported package relation")
+        links = (6, stage_id, occurrences, *roots, products)
+    for i, row in enumerate(occurrences):
+        if not isinstance(row, tuple) or len(row) != 7 or type(row[0]) is not int or row[0] != i:
+            raise ValueError("invalid package index")
+    return links
 
 
 def compare_grants(demand, issued):
@@ -431,7 +468,7 @@ def compare_grants(demand, issued):
 def package_closure(stage_links, selection, selected):
     version, stage_id, rows, targets, home, originals, _ = stage_links
     item_version, parent, _, target, roots, item_home, item_originals = selection
-    if (version, item_version) != (5, 3) or stage_id != parent:
+    if version not in (5, 6) or item_version != 3 or stage_id != parent:
         raise ValueError("package stage mismatch")
     if originals or item_originals or index(targets) != {target: roots} or home != item_home:
         raise ValueError("expected a single current package selection")
@@ -469,7 +506,6 @@ def execution_demand(stage, directory, transfers):
             or selection[2] != sha256(program).digest()):
         raise ValueError("unsupported item or program commitment mismatch")
     groups = materialized(stage, directory, transfers)
-    check_package_stage(stage.links)
     demand = home_demand(
         groups, target[7], witnesses, stage.packages, target[11], target[12], additions
     )
