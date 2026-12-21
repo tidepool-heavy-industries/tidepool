@@ -1665,12 +1665,15 @@ impl ArtifactBindingNode {
 }
 type ProvisionalRows = BTreeMap<InventoryNodeKey, BTreeSet<(InventoryNodeKey, ArtifactDependency)>>;
 
+type CohortScope<'a> = (&'a BTreeSet<ArtifactId>, ImmutableScopeProofRef);
+
 /// The current compiler selection supplies the exact support artifact census.
 /// Keep its complete local component separate so a new target need not change
 /// every carrier, group binding and serialized offer. This applies to both the
 /// initial carrier admission and the subsequent native group admission.
 struct CohortScopes<'a> {
-    support: Option<(&'a BTreeSet<ArtifactId>, ImmutableScopeProofRef)>,
+    interfaces: Option<CohortScope<'a>>,
+    support: Option<CohortScope<'a>>,
     remaining: Option<Arc<ScopeProofV3>>,
 }
 
@@ -1713,27 +1716,32 @@ impl<'a> CohortScopes<'a> {
         edges.next().is_none()
     }
 
-    fn issue<'p>(
+    fn issue<'p, I: Iterator<Item = &'p ImmutableScopeProofRef>>(
         mut rows: ProvisionalRows,
         provisional: ArtifactSelectionId,
         support: Option<&'a BTreeSet<ArtifactId>>,
-        prior: impl Iterator<Item = &'p ImmutableScopeProofRef>,
+        interfaces: Option<&'a BTreeSet<ArtifactId>>,
+        prior: impl Fn() -> I,
     ) -> Self {
-        let support = support.and_then(|ids| {
+        let is_closed = |ids: &BTreeSet<ArtifactId>| {
+            rows.iter().all(|(node, edges)| {
+                node.selection() != provisional
+                    || !ids.contains(&node.artifact())
+                    || edges.iter().all(|(target, _)| {
+                        target.selection() != provisional || ids.contains(&target.artifact())
+                    })
+            })
+        };
+        // Preserve one joint scope if the support closure escapes. Only
+        // independently closed TYPE rows can be issued before their Originals.
+        let support = support.filter(|ids| is_closed(ids));
+        let interfaces = support.and_then(|ids| {
+            interfaces.filter(|types| !types.is_empty() && types.is_subset(ids) && is_closed(types))
+        });
+        let mut issue_closed = |ids: &'a BTreeSet<ArtifactId>| {
             let local = |node: InventoryNodeKey| {
                 node.selection() == provisional && ids.contains(&node.artifact())
             };
-            // Native closure alone does not guarantee TYPE closure. A local
-            // edge out of support requires one joint scope. Already bound
-            // dependencies retain their exact prior identities in either case.
-            if rows.iter().any(|(node, edges)| {
-                local(*node)
-                    && edges
-                        .iter()
-                        .any(|(target, _)| target.selection() == provisional && !local(*target))
-            }) {
-                return None;
-            }
             let mut closed = ProvisionalRows::new();
             rows.retain(|node, edges| {
                 if local(*node) {
@@ -1744,7 +1752,10 @@ impl<'a> CohortScopes<'a> {
                 }
             });
             let mut seen = BTreeSet::new();
-            let proof = prior
+            if closed.is_empty() {
+                return None;
+            }
+            let proof = prior()
                 .filter(|owner| seen.insert(owner.proof().selection))
                 .find(|owner| Self::matches(&closed, provisional, owner.proof()))
                 .cloned()
@@ -1768,8 +1779,13 @@ impl<'a> CohortScopes<'a> {
                 }
             }
             Some((ids, proof))
-        });
+        };
+        // A successor can inherit the TYPE rows alone. Bind their exact
+        // scope into Original edges on the first admission as well.
+        let interfaces = interfaces.and_then(&mut issue_closed);
+        let support = support.and_then(issue_closed);
         Self {
+            interfaces,
             support,
             remaining: ScopeProofV3::issue(&rows, provisional).map(Arc::new),
         }
@@ -1780,7 +1796,7 @@ impl<'a> CohortScopes<'a> {
             LogicalNodeKey::Artifact(id) => id,
             LogicalNodeKey::Group(group) => group.artifact,
         };
-        if let Some((ids, proof)) = &self.support {
+        for (ids, proof) in self.interfaces.iter().chain(&self.support) {
             if ids.contains(&id) {
                 return Some(proof.proof().selection);
             }
@@ -1789,12 +1805,16 @@ impl<'a> CohortScopes<'a> {
     }
 
     fn proofs(&self) -> impl Iterator<Item = ImmutableScopeProofRef> + '_ {
-        self.support.iter().map(|(_, proof)| proof.clone()).chain(
-            self.remaining
-                .iter()
-                .cloned()
-                .map(ImmutableScopeProofRef::from_issued),
-        )
+        self.interfaces
+            .iter()
+            .chain(&self.support)
+            .map(|(_, proof)| proof.clone())
+            .chain(
+                self.remaining
+                    .iter()
+                    .cloned()
+                    .map(ImmutableScopeProofRef::from_issued),
+            )
     }
 }
 
@@ -5565,24 +5585,40 @@ impl ArtifactInventory {
             | ArtifactRootIntent::CurrentCohort { selection, .. } => Some(*selection),
             _ => None,
         };
-        let prior = support
-            .and_then(|selection| selection.support_encoding_base())
-            .into_iter()
-            .flat_map(|base| base.offers.values())
-            .flat_map(|offer| {
-                use crate::exact_context::NativeOfferSnapshotBody;
-                match &offer.body {
-                    NativeOfferSnapshotBody::Full(selection)
-                    | NativeOfferSnapshotBody::Empty(selection)
-                    | NativeOfferSnapshotBody::Partial(selection) => {
-                        selection.snapshot().scopes.values()
+        let prior = || {
+            support
+                .and_then(|selection| selection.support_encoding_base())
+                .into_iter()
+                .flat_map(|base| base.offers.values())
+                .flat_map(|offer| {
+                    use crate::exact_context::NativeOfferSnapshotBody;
+                    match &offer.body {
+                        NativeOfferSnapshotBody::Full(selection)
+                        | NativeOfferSnapshotBody::Empty(selection)
+                        | NativeOfferSnapshotBody::Partial(selection) => {
+                            selection.snapshot().scopes.values()
+                        }
                     }
-                }
+                })
+        };
+        let support_ids = support.and_then(|selection| selection.support_artifacts());
+        let interfaces = support_ids
+            .filter(|_| matches!(root_intent, ArtifactRootIntent::Certified(_)))
+            .map(|ids| {
+                ids.iter()
+                    .copied()
+                    .filter(|id| {
+                        planning_entries.get(id).is_some_and(|entry| {
+                            matches!(entry.payload, ArtifactPayload::Canonical(_))
+                        })
+                    })
+                    .collect()
             });
         let scopes = CohortScopes::issue(
             provisional_plan,
             provisional,
-            support.and_then(|selection| selection.support_artifacts()),
+            support_ids,
+            interfaces.as_ref(),
             prior,
         );
         let resolve_target =
@@ -11286,7 +11322,8 @@ mod tests {
                 rows(target, reverse),
                 provisional,
                 Some(&ids),
-                std::iter::empty(),
+                None,
+                std::iter::empty,
             );
             let proofs = scopes
                 .proofs()
@@ -11300,12 +11337,9 @@ mod tests {
         assert_eq!(first.support, next.support);
         assert_ne!(first.remaining, next.remaining);
         let prior = &first.support.as_ref().unwrap().1;
-        let warm = CohortScopes::issue(
-            rows(3, false),
-            provisional,
-            Some(&ids),
-            std::iter::once(prior),
-        );
+        let warm = CohortScopes::issue(rows(3, false), provisional, Some(&ids), None, || {
+            std::iter::once(prior)
+        });
         assert!(Arc::ptr_eq(
             prior.proof(),
             warm.support.as_ref().unwrap().1.proof()
@@ -11316,7 +11350,9 @@ mod tests {
             group,
             BTreeSet::from([(group, ArtifactDependency::Interface)]),
         );
-        let changed = CohortScopes::issue(changed, provisional, Some(&ids), std::iter::once(prior));
+        let changed = CohortScopes::issue(changed, provisional, Some(&ids), None, || {
+            std::iter::once(prior)
+        });
         assert_ne!(first.support, changed.support);
         let stable = first.scope(group.logical()).unwrap();
         assert_eq!(first.scope(carrier.logical()), Some(stable));

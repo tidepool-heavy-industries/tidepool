@@ -23,15 +23,30 @@ reordered selected slots after envelope authentication succeeds. Run
 [the separate borrowing history](../V-verification/) for a HOME head
 that is actually shared across manifests.
 
+## Reuse on the full producer
+
+The [private turn comparison](../../evidence.md) distinguishes proof reuse
+from reuse of the checked availability graph. In each completed warm
+`cell.seal`, compare `WorldSupportProofGroupReuse` with
+`WorldSupportGraphGroupReuse` and `ScopeProofDependencyEdgeVisit`.
+A held graph can miss even when every Original and interface is unchanged.
+
+Exercise that boundary through
+`certified_products::tests::current_cohort_dependencies_keep_required_owners_in_completed_target`.
+A cold stage issues a closed TYPE scope including required interface-only
+sources. The Original carriers depend on that exact scope. A warm stage
+can inherit just those TYPE bindings and supply its Originals again.
+Check that the graph survives this transition and that a changed source
+with identical interface bytes forces fresh issuance. Historical bindings
+keep their issuing scope. An edge escaping the local support set requires
+joint issuance.
+
 ## Implementation boundary
 
-1. Trace `certified_products.rs::certify_products_with_support` through
-   `OriginalNativeWitness`, `artifact_inventory/native_availability.rs` and
-   `artifact_inventory/compiler_projection.rs::link_native_target` under
-   `tidepool/toolchain/src`. Split work by first authentication, retained
-   fact reuse, current owner checks and actual selected edges. The existing
-   `SupportFacts` can retain one generation. Measure repeated visits on a hit
-   before proposing any change to retention.
+1. Keep the single generation owned by `SupportFacts`. Measure residual
+   work in `issue_current_cohort` and `maintain_native_facts` separately
+   from actual target linkage. Check both a hit and a changed owner before
+   extending the retention policy.
 2. Agree the matched format with B3 and the coordinator. Carry source and
    outline identity, original ordinal, complete recursive group, ordered
    import witnesses, package slots, sites and representation facts into

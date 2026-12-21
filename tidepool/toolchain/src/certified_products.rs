@@ -6960,6 +6960,75 @@ impl CertifiedSourceSelection {
         Some(self.compiler_rows.native_fact_base())
     }
 
+    /// Keep the exact TYPE dependencies of a native cohort in its scope.
+    /// An interface-only source can contribute a carrier, never an Original.
+    /// The split is independent of whether the World retains this generation.
+    fn partition_support<'a>(
+        &mut self,
+        originals: impl IntoIterator<
+            Item = (
+                crate::artifact_inventory::ArtifactId,
+                &'a CertifiedModuleInterface,
+            ),
+        >,
+        finalized: &'a [CertifiedModuleInterface],
+        mut encoding: Option<Arc<SupportEncoding>>,
+        operation: &InventoryOperation,
+    ) -> CertResult<()> {
+        use crate::artifact_inventory::{ArtifactEntry, ArtifactId};
+        operation
+            .reserve::<(ArtifactId, &CertifiedModuleInterface, [usize; 5])>(finalized.len())?;
+        let mut current = finalized
+            .iter()
+            .filter(|canonical| {
+                matches!(canonical.origin(), CanonicalOrigin::SourceOriginal { .. })
+            })
+            .map(|canonical| (ArtifactEntry::canonical_artifact_id(canonical), canonical))
+            .collect::<BTreeMap<_, _>>();
+        let mut artifacts = BTreeSet::new();
+        let mut pending = Vec::new();
+        for (original, canonical) in originals {
+            operation.reserve::<(ArtifactId, &CertifiedModuleInterface, [usize; 4])>(2)?;
+            artifacts.insert(original);
+            let id = ArtifactEntry::canonical_artifact_id(canonical);
+            current.insert(id, canonical);
+            artifacts.insert(id);
+            pending.push(canonical);
+        }
+        while let Some(canonical) = pending.pop() {
+            crate::host_work::checkpoint().map_err(CertificationError::Interrupted)?;
+            for (owner, seal) in canonical.requirements() {
+                operation.charge(1)?;
+                let Some(row) = self.modules.get(owner) else {
+                    encoding = None;
+                    continue;
+                };
+                let id = row.interface();
+                let Some(&child) = current.get(&id).filter(|c| c.interface_sha256() == *seal)
+                else {
+                    encoding = None;
+                    continue;
+                };
+                if artifacts.contains(&id) {
+                    continue;
+                }
+                // Another native producer cannot be added by a TYPE edge.
+                if row.native().is_some() {
+                    encoding = None;
+                    continue;
+                }
+                operation.reserve::<(ArtifactId, &CertifiedModuleInterface, [usize; 4])>(1)?;
+                artifacts.insert(id);
+                pending.push(child);
+            }
+        }
+        self.support = Some(Arc::new(SupportPartition {
+            artifacts,
+            encoding,
+        }));
+        Ok(())
+    }
+
     pub(crate) fn support_classification(&self) -> Option<&SupportEncoding> {
         self.support.as_ref()?.encoding.as_deref()
     }
@@ -16285,22 +16354,18 @@ fn certify_products_with_support(
                 &validation.inventory,
             );
         }
-        // The split depends on certified membership, including on a cold
-        // issue or when the World declines to retain this generation.
-        let mut artifacts = BTreeSet::new();
-        for index in indices {
-            let product = &recovery_products[index];
-            artifacts.insert(groups.originals[product.owner()]);
-            artifacts.insert(
-                crate::artifact_inventory::ArtifactEntry::canonical_artifact_id(
+        source_selection.partition_support(
+            indices.into_iter().map(|i| {
+                let product = &recovery_products[i];
+                (
+                    groups.originals[product.owner()],
                     product.module_interface(),
-                ),
-            );
-        }
-        source_selection.support = Some(Arc::new(SupportPartition {
-            artifacts,
-            encoding: support_encoding,
-        }));
+                )
+            }),
+            &module_interfaces,
+            support_encoding,
+            &validation.inventory,
+        )?;
         tracing::debug!(target: "tidepool_toolchain::module_candidates",
             phase = "world_support_facts", support_modules = count,
             reused_modules = support_reuse.len(), issued_modules = issuance_work.new_issues,
@@ -29782,8 +29847,35 @@ pub(crate) mod tests {
         use crate::declaration_context::{ExactCompileContext, ExactDeclarationContext};
         let bytes = b"current-cohort-owner-obligations";
         let producer = CanonicalProducerIdentity::from_producer_bytes(bytes);
+        // A support Original imports a TYPE-only source. Its canonical
+        // interface has no native output in this compilation.
+        let type_source = |source| {
+            fixture_finalized_product_with_source(
+                original_groups_fixture_with_interface(
+                    "CohortType",
+                    vec![(7, vec![])],
+                    76,
+                    &BTreeMap::new(),
+                    b"cohort type".to_vec(),
+                ),
+                producer.sha256(),
+                source,
+            )
+        };
+        let type_product = type_source([1; 32]);
+        let changed_product = type_source([2; 32]);
+        let type_interface = type_product.module_interface();
+        let changed_interface = changed_product.module_interface();
+        assert_eq!(
+            type_interface.interface_sha256(),
+            changed_interface.interface_sha256()
+        );
+        assert_ne!(
+            ArtifactEntry::canonical_artifact_id(type_interface),
+            ArtifactEntry::canonical_artifact_id(changed_interface)
+        );
         let children = ["CohortLeft", "CohortRight"].map(|module| {
-            fixture_finalized_product(
+            fixture_finalized_product_with_requirements(
                 original_groups_fixture_with_interface(
                     module,
                     vec![(7, vec![])],
@@ -29792,6 +29884,15 @@ pub(crate) mod tests {
                     module.as_bytes().to_vec(),
                 ),
                 producer.sha256(),
+                (module == "CohortLeft").then(|| {
+                    BTreeMap::from([(
+                        (
+                            type_interface.unit().to_owned(),
+                            type_interface.module().to_owned(),
+                        ),
+                        type_interface.interface_sha256(),
+                    )])
+                }),
             )
         });
         let imports = children.each_ref().map(|child| PendingImportOwner::Source {
@@ -29820,24 +29921,32 @@ pub(crate) mod tests {
         };
         let all = encoding();
         let children_only = encoding();
+        let context = Arc::new(
+            ExactDeclarationContext::new(&[], &[], vec![])
+                .unwrap()
+                .admit_producer(producer.sha256())
+                .unwrap(),
+        );
+        let mut inherited_types = None;
         let mut cold_graph = None;
         let mut cold_work = 0;
-        for (reverse, reuse, mixed) in [
-            (false, None, false),
-            (true, None, false),
-            (false, Some(&all), false),
-            (true, Some(&all), false),
-            (false, Some(&children_only), true),
-            (true, Some(&children_only), true),
+        for (reverse, reuse, mixed, changed) in [
+            (false, None, false, false),
+            (true, None, false, false),
+            (false, Some(&all), false, false),
+            (true, Some(&all), false, false),
+            (false, Some(&children_only), true, false),
+            (true, Some(&children_only), true, false),
+            (true, Some(&children_only), true, true),
         ] {
+            let type_interface = if changed {
+                changed_interface
+            } else {
+                type_interface
+            };
+            let type_only = ArtifactEntry::canonical(type_interface.clone());
             let root = tempfile::tempdir().unwrap();
-            let context = Arc::new(
-                ExactDeclarationContext::new(&[], &[], vec![])
-                    .unwrap()
-                    .admit_producer(producer.sha256())
-                    .unwrap(),
-            );
-            let request = ExactCompileContext::new(context)
+            let request = ExactCompileContext::new(Arc::clone(&context))
                 .prepare_compilation(root.path(), bytes)
                 .unwrap();
             let mut validation = PackageInterfaceValidation::default();
@@ -29846,6 +29955,9 @@ pub(crate) mod tests {
                 &validation.inventory,
             )
             .unwrap();
+            selection
+                .admit_interface(&type_only, &validation.inventory)
+                .unwrap();
             let mut current = products
                 .iter()
                 .map(|product| product.product.clone())
@@ -29871,6 +29983,7 @@ pub(crate) mod tests {
             let canonical = current
                 .iter()
                 .map(|product| product.module_interface().clone())
+                .chain(std::iter::once(type_interface.clone()))
                 .collect::<Vec<_>>();
             let output =
                 crate::declaration_context::certified_product_artifact_view_with_validation(
@@ -29900,7 +30013,7 @@ pub(crate) mod tests {
                         .clone()
                 })
                 .collect::<Vec<_>>();
-            let produced = current
+            let mut produced = current
                 .iter()
                 .zip(&entries)
                 .flat_map(|(product, original)| {
@@ -29928,14 +30041,36 @@ pub(crate) mod tests {
                 .unwrap();
             let inventory = output.inventory();
             if let Some(encoding) = reuse {
-                selection.support = Some(Arc::new(SupportPartition {
-                    artifacts: produced
-                        .iter()
-                        .filter(|entry| !mixed || entry.descriptor.owner.module != "CohortParent")
-                        .map(|entry| entry.descriptor.id)
-                        .collect(),
-                    encoding: Some(Arc::clone(encoding)),
-                }));
+                let originals = current
+                    .iter()
+                    .zip(&entries)
+                    .filter(|(_, entry)| !mixed || entry.descriptor.owner.module != "CohortParent")
+                    .map(|(product, entry)| (entry.descriptor.id, product.module_interface()));
+                if mixed && reverse {
+                    // Even a previously captured graph must not fill a missing
+                    // finalization from the wider physical inventory.
+                    let mut missing = selection.clone();
+                    missing
+                        .partition_support(
+                            originals.clone(),
+                            &[],
+                            Some(Arc::clone(encoding)),
+                            &validation.inventory,
+                        )
+                        .unwrap();
+                    assert!(missing.support_classification().is_none());
+                }
+                selection
+                    .partition_support(
+                        originals,
+                        &canonical,
+                        Some(Arc::clone(encoding)),
+                        &validation.inventory,
+                    )
+                    .unwrap();
+                let ids = selection.support_artifacts().unwrap();
+                assert!(ids.contains(&type_only.descriptor.id));
+                assert_eq!(ids.len(), if mixed { 5 } else { 7 });
             }
             // An Original supplies its own canonical interface. The reverse
             // direction would let interface custody stand in for a producer.
@@ -29957,16 +30092,28 @@ pub(crate) mod tests {
                     "a refused stage published support"
                 );
             }
-            let baseline = if mixed {
+            let baseline = if mixed && reverse && !changed {
+                inherited_types
+                    .take()
+                    .expect("cold stage issued support TYPE bindings")
+            } else if mixed {
                 inventory.empty_view()
             } else {
                 output.clone()
             };
+            let type_entry = acquired
+                .iter()
+                .find(|entry| entry.descriptor.id == type_only.descriptor.id)
+                .unwrap();
+            produced.push(Arc::clone(type_entry));
             let expected: BTreeSet<_> = produced.iter().map(|entry| entry.descriptor.id).collect();
             // Keep the producer roster identical across the graph cost comparison.
             // The no-support control also exercises implicit canonical acquisition.
             let supplied = if reverse && reuse.is_none() {
                 entries
+                    .into_iter()
+                    .chain(std::iter::once(Arc::clone(type_entry)))
+                    .collect()
             } else {
                 produced
             };
@@ -29983,13 +30130,46 @@ pub(crate) mod tests {
                     cold_work = work;
                 }
             }
+            if mixed && !reverse {
+                // A warm World retains the TYPE closure while the next
+                // compilation supplies all Original producers afresh.
+                let physical = bound.captured_stage().issued_artifacts();
+                let ids = selection.support_artifacts().unwrap();
+                let namespace = physical
+                    .capture_graph_selection()
+                    .bindings
+                    .into_iter()
+                    .filter(|binding| {
+                        ids.contains(&binding.artifact)
+                            && matches!(
+                                &physical
+                                    .observed_payload(&binding.artifact)
+                                    .unwrap()
+                                    .payload,
+                                crate::artifact_inventory::ArtifactPayload::Canonical(_)
+                            )
+                    })
+                    .map(|binding| (binding.artifact, binding))
+                    .collect::<BTreeMap<_, _>>();
+                assert_eq!(namespace.len(), 3);
+                let retained = physical
+                    .select_acquired_compiler_bindings(
+                        &namespace,
+                        std::iter::empty(),
+                        &validation.inventory,
+                    )
+                    .unwrap();
+                assert_eq!(retained.artifact_ids().len(), 3);
+                assert!(retained.selected_native_groups().is_empty());
+                inherited_types = Some(retained);
+            }
             let restored = observed_work
                 .snapshot()
                 .get(crate::host_work::HostWorkCounter::WorldSupportGraphGroupReuse);
             assert_eq!(
                 restored,
                 match (reuse.is_some(), reverse, mixed) {
-                    (true, true, true) => 2,
+                    (true, true, true) if !changed => 2,
                     (true, true, false) => 3,
                     _ => 0,
                 }
@@ -30001,13 +30181,21 @@ pub(crate) mod tests {
                 .map(|entry| entry.descriptor.id)
                 .collect();
             assert_eq!(acquired, expected);
+            let type_owner = (
+                type_interface.unit().to_owned(),
+                type_interface.module().to_owned(),
+            );
+            assert!(matches!(
+                bound.captured_stage().source_selection().modules.get(&type_owner),
+                Some(ReceiptSourceSelection::InterfaceOnly { interface }) if *interface == type_only.descriptor.id
+            ));
             if let Some(encoding) = reuse {
                 let local = encoding.local.get().expect("closed cohort was captured");
                 assert_eq!(local.rows.len(), if mixed { 2 } else { 3 });
                 assert!(local.graph.is_some(), "closed graph retained");
                 assert_eq!(
                     local.hits.load(std::sync::atomic::Ordering::Relaxed),
-                    usize::from(reverse)
+                    usize::from(reverse) + usize::from(changed)
                 );
             }
             let observations = source_target_observations(&[(parent, 5)]);
@@ -30031,7 +30219,13 @@ pub(crate) mod tests {
             {
                 let view = bound;
                 let graph = view.capture_graph_selection();
-                if reverse {
+                if changed {
+                    assert_ne!(
+                        cold_graph.as_ref(),
+                        Some(&graph),
+                        "changed TYPE certificate reused a foreign scope"
+                    );
+                } else if reverse {
                     assert_eq!(
                         cold_graph.as_ref(),
                         Some(&graph),
