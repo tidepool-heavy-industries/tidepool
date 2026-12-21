@@ -15080,6 +15080,8 @@ pub(crate) fn assert_world_repeated_source_refusals(
                                 && prior.product == crate::cache::ProductAvailability::InterfaceOnly
                         })
                 }));
+                // Corrupt only the decoded observation. The stage product receipt
+                // commits to the captured dependency descriptor, which stays intact.
                 let module = &mut next.source.evidence.modules[repeated];
                 match observation {
                     Observation::Unchanged => {}
@@ -15131,7 +15133,6 @@ pub(crate) fn assert_world_repeated_source_refusals(
                             .boot = true;
                     }
                 }
-                next.source.evidence_bytes = serde_json::to_vec(&next.source.evidence).unwrap();
             },
         );
         assert_eq!(
