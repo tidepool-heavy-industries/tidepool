@@ -476,7 +476,7 @@ fn configured_startup_controls(modes: &[&str], persistent: bool) {
     for &mode in modes {
         let owner = directory.join(mode);
         let record = directory.join(format!("{mode}-source.json"));
-        // The executable deliberately is not a TPSPF001 package profile. Its
+        // The executable deliberately is not a TPSPF002 package profile. Its
         // valid immutable digest lets acquisition succeed before profile decode.
         let record_bytes=serde_json::to_vec(&serde_json::json!({"schema":2,"kind":"compiler-service-package-source","source_id":hex(&[2;32]),"profile_id":hex(&[3;32]),"provider_guard_store_path":python_object,"profile_store_path":python,"profile_sha256":hex(&python_sha),"acquisition_roots":[python_object],"fixture_mode":mode})).unwrap();
         fs::write(&record, &record_bytes).unwrap();

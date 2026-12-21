@@ -81,7 +81,7 @@ class LocalRuntimeTests(unittest.TestCase):
                   "nix_closure": {"roots": [str(self.tools)]}}
         (args.output / "compiler-service-source.json").write_text(json.dumps(source))
         (args.output / "compiler-service-source.bin").write_text(str(args.output))
-        (args.output / "compiler-package-profile-v1").write_bytes(b"original package profile")
+        (args.output / "compiler-package-profile-v2").write_bytes(b"original package profile")
         (args.output / "qualification.py").write_bytes(SCRIPT.read_bytes())
         authority = args.output / "compiler-deployment.json"
         authority.write_text(json.dumps({"schema": 2, "frontend_path": str(args.frontend), "worker_path": str(args.worker)}))
@@ -117,7 +117,7 @@ class LocalRuntimeTests(unittest.TestCase):
         self.assertEqual(reopened, launch)
         self.assertEqual(len(self.declarations), issued, "reopen must never redeclare")
         self.assertTrue(self.root_checks, "reopen checks registered durable roots")
-        self.assertTrue((self.run / "compiler-service/compiler-package-profile-v1").is_file())
+        self.assertTrue((self.run / "compiler-service/compiler-package-profile-v2").is_file())
         self.assertTrue((self.run / "compiler-service/qualification.py").is_file())
 
     def test_wrong_running_host_refuses_before_creating_run_inputs(self):
@@ -149,7 +149,7 @@ class LocalRuntimeTests(unittest.TestCase):
 
     def test_run_refuses_binary_profile_and_service_config_mutations(self):
         self.retain()
-        for relative in ("bin/exomonad", "compiler-service/compiler-package-profile-v1",
+        for relative in ("bin/exomonad", "compiler-service/compiler-package-profile-v2",
                          "compiler-service/compiler-service-source.bin", "runtime/web/index.html"):
             target = self.run / relative
             original = target.read_bytes()

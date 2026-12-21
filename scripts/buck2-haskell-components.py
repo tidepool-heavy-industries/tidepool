@@ -418,6 +418,8 @@ def render(metadata=None):
                 "TIDEPOOL_AUTHORED_FIXTURE_CONTRACT": RuntimeInput(literal("$(location //tidepool/toolchain:tidepool_toolchain_unit_tests_binary_execution_contract)"), RuntimeInputRole.FILE),
                 "TIDEPOOL_TEST_SYSTEMD_RUN": RuntimeInput(literal("$(location toolchains//:exomonad_runtime_tools)/bin/systemd-run"), RuntimeInputRole.EXECUTABLE),
                 "TIDEPOOL_TEST_SYSTEMCTL": RuntimeInput(literal("$(location toolchains//:exomonad_runtime_tools)/bin/systemctl"), RuntimeInputRole.EXECUTABLE),
+                "TIDEPOOL_TEST_NIX_STORE": RuntimeInput(literal("$(location toolchains//:exomonad_runtime_tools)/bin/nix-store"), RuntimeInputRole.EXECUTABLE),
+                "TIDEPOOL_TEST_PACKAGE_PROFILE": RuntimeInput(literal("$(location //build/package:compiler_service_deployment)/compiler-package-profile-v2"), RuntimeInputRole.FILE),
                 "TIDEPOOL_COMPILER_SERVICE_DEPLOYMENT": RuntimeInput(literal("$(location //build/package:compiler_service_deployment)/compiler-deployment.json"), RuntimeInputRole.FILE),
                 "TIDEPOOL_COMPILER_SERVICE_SOURCE_CONFIG": RuntimeInput(literal("$(location //build/package:compiler_service_deployment)/compiler-service-source.bin"), RuntimeInputRole.FILE),
                 "TIDEPOOL_TEST_REUSE_REPORT": RuntimeInput(literal("$(location //scripts:compiler_reuse_report)"), RuntimeInputRole.FILE),

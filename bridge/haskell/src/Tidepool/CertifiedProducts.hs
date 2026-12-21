@@ -89,7 +89,8 @@ import Tidepool.OriginalProductRoots
 import Tidepool.ModuleCandidates
   ( CandidateGlobal(..), CandidateGroup(..), ModuleCandidate(..) )
 import Tidepool.PackageWitness
-  ( PackageOccurrence(..), PackageRelation(..), PackageImportRoot(..), PackageImportEvidence(..), packageImportRoot, validatePackageImportRoot
+  ( PackageOccurrence(..), PackageRelation(..), PackageImportRoot(..), PackageImportEvidence(..), PackageRootSource, observationPackageSource
+  , packageImportRootUsing, validatePackageImportRootUsing
   , decodeCapturedPackageImports )
 import Tidepool.FatIface (readPackageInterface, readHomeInterface)
 import Tidepool.ExactHydration
@@ -272,6 +273,7 @@ data TargetCertificationContext = TargetCertificationContext
   , targetBinderAvailability :: Set.Set SymbolIdentity
   , targetInterfaceSeals :: Map.Map (T.Text,T.Text) T.Text
   , targetPackageLinkIndex :: PackageLinkIndex
+  , targetPackageSource :: !PackageRootSource
   , targetPackageStageId :: !BS.ByteString
   }
 
@@ -893,7 +895,7 @@ encodeCertifiedProducts env sourceRecipe interfaces finalized cached exact fresh
           case sequence candidates of
             Left reason -> pure (Left reason)
             Right captured -> fmap (fmap (\(bytes,_,(),_) -> bytes)) $
-              encodeCertifiedOriginalProductsWithCapture Nothing mempty Nothing Nothing Nothing Map.empty issued Map.empty OrdinaryProductFacts Map.empty Map.empty Map.empty reconciled env sourceRecipe
+              encodeCertifiedOriginalProductsWithCapture observationPackageSource Nothing mempty Nothing Nothing Nothing Map.empty issued Map.empty OrdinaryProductFacts Map.empty Map.empty Map.empty reconciled env sourceRecipe
                 interfaces finalized exact targets (DataOnlyTargets captured fresh) evidence (captureArtifactBytes productBytes) evidenceBytes
 
 -- Prior facts come from this same issuer's completed stage. They add imported
@@ -904,7 +906,7 @@ type SupportIssuer = (Maybe ExactInputOwner, (T.Text,T.Text), BS.ByteString,
   BS.ByteString -> BS.ByteString -> [((T.Text,T.Text),T.Text)] -> Map.Map (T.Text,T.Text) T.Text)
 
 encodeCertifiedOriginalProductsWithPrior
-  :: Maybe SupportIssuer -> FileOffer -> FilePath -> Maybe TargetCertificationContext -> Maybe OriginalInterfaceArtifacts
+  :: PackageRootSource -> Maybe SupportIssuer -> FileOffer -> FilePath -> Maybe TargetCertificationContext -> Maybe OriginalInterfaceArtifacts
   -> Map.Map (T.Text,T.Text) (FilePath,ArtifactBytes)
   -> PackageLinkIndex
   -> Map.Map SymbolIdentity WorldOriginalReference -> CertifiedProductKind
@@ -917,8 +919,8 @@ encodeCertifiedOriginalProductsWithPrior
   -> [(String, WireProgram)] -> [PreparedPackageTarget]
   -> DependencyEvidence -> ArtifactBytes -> BS.ByteString
   -> IO (Either String (BS.ByteString, Map.Map (String,String) String, TargetCertificationContext, [(FilePath,DeliveredArtifact)]))
-encodeCertifiedOriginalProductsWithPrior issuer offered outDir prior originalInterfaces capturedPackages packageLinks currentReferences kind typedMetadata retained emittedSeals reconciled env sourceRecipe interfaces finalized cached exact inventory targets validationTargets =
-  encodeCertifiedOriginalProductsWithCapture issuer offered (Just outDir) prior originalInterfaces capturedPackages packageLinks currentReferences kind typedMetadata retained emittedSeals reconciled env sourceRecipe interfaces finalized exact targets (NativeTargets cached validationTargets inventory)
+encodeCertifiedOriginalProductsWithPrior packageSource issuer offered outDir prior originalInterfaces capturedPackages packageLinks currentReferences kind typedMetadata retained emittedSeals reconciled env sourceRecipe interfaces finalized cached exact inventory targets validationTargets =
+  encodeCertifiedOriginalProductsWithCapture packageSource issuer offered (Just outDir) prior originalInterfaces capturedPackages packageLinks currentReferences kind typedMetadata retained emittedSeals reconciled env sourceRecipe interfaces finalized exact targets (NativeTargets cached validationTargets inventory)
 
 -- Only the standalone DATA wrapper can select this mode. Native certification
 -- always retains the opaque final package targets, independent of output paths.
@@ -929,7 +931,7 @@ data TargetValidation result where
     -> Maybe Inventory.StageNativeInventory -> TargetValidation TargetCertificationContext
 
 encodeCertifiedOriginalProductsWithCapture
-  :: forall result. Maybe SupportIssuer -> FileOffer -> Maybe FilePath -> Maybe TargetCertificationContext -> Maybe OriginalInterfaceArtifacts
+  :: forall result. PackageRootSource -> Maybe SupportIssuer -> FileOffer -> Maybe FilePath -> Maybe TargetCertificationContext -> Maybe OriginalInterfaceArtifacts
   -> Map.Map (T.Text,T.Text) (FilePath,ArtifactBytes)
   -> PackageLinkIndex
   -> Map.Map SymbolIdentity WorldOriginalReference -> CertifiedProductKind
@@ -941,7 +943,7 @@ encodeCertifiedOriginalProductsWithCapture
   -> [(String, WireProgram)] -> TargetValidation result
   -> DependencyEvidence -> ArtifactBytes -> BS.ByteString
   -> IO (Either String (BS.ByteString, Map.Map (String,String) String, result, [(FilePath,DeliveredArtifact)]))
-encodeCertifiedOriginalProductsWithCapture issuer offered outputRoot prior originalInterfaces capturedPackages packageLinks currentReferences kind typedMetadata retained stageSeals reconciled env sourceRecipe interfaces finalized exact targets validation evidence productBody evidenceBytes = do
+encodeCertifiedOriginalProductsWithCapture packageSource issuer offered outputRoot prior originalInterfaces capturedPackages packageLinks currentReferences kind typedMetadata retained stageSeals reconciled env sourceRecipe interfaces finalized exact targets validation evidence productBody evidenceBytes = do
   let withTypedSites = case validation of
         DataOnlyTargets _ _ -> False
         NativeTargets _ _ _ -> True
@@ -963,7 +965,7 @@ encodeCertifiedOriginalProductsWithCapture issuer offered outputRoot prior origi
       cachedWithPackages = [(candidate,packages) | (_,candidate,packages) <- cachedInputs]
   packageRef <- newIORef []
   timing <- readTimingEnabled
-  (resolveWitness, resolutionCounts) <- newPackageWitnessResolver timing env
+  (resolveWitness, resolutionCounts) <- newPackageWitnessResolver packageSource timing env
   let resolvePackage identity = case Map.lookup (symbolUnit identity,symbolModule identity) capturedPackages of
         Just (path,body) -> pure (Right (PackageImportRoot
           (T.unpack (symbolUnit identity)) (T.unpack (symbolModule identity)) path (artifactSha256 body)))
@@ -1364,7 +1366,7 @@ encodeCertifiedOriginalProductsWithCapture issuer offered outputRoot prior origi
                   (Set.fromList [path | (path,delivery) <- packageInterfaceWrites, deliveredByHost delivery]))
                 (Set.unions [Map.keysSet originalReferences,Set.fromList (map fst binders),maybe Set.empty targetBinderAvailability prior])
                 (Map.union borrowedSeals (Map.union (Map.map Set.findMin interfaceSeals) previousSeals))
-                packageLinks packageStageId
+                packageLinks packageSource packageStageId
           pure $ do
             sourceSeals <- renderNativeSourceSealResult $ admittedNativeSourceSeals exact cached
               >>= mergeNativeSourceSeals (maybe Map.empty targetNativeSourceSeals prior)
@@ -1529,7 +1531,7 @@ certifyItemProducts env context selection = do
   let program = itemSelectionProgram selection
   packageRef <- newIORef []
   timing <- readTimingEnabled
-  (resolveWitness,_) <- newPackageWitnessResolver timing env
+  (resolveWitness,_) <- newPackageWitnessResolver (targetPackageSource context) timing env
   let resolvePackage identity = case Map.lookup (symbolUnit identity,symbolModule identity) (targetModulePackages context) of
         Just (path,seal) -> pure (Right (PackageImportRoot
           (T.unpack (symbolUnit identity)) (T.unpack (symbolModule identity)) path (T.unpack seal)))
@@ -2027,19 +2029,19 @@ type PackageGlobalLookup = OccName -> IO (MaybeErr () TyThing)
 -- declaration lookup across a recovery frontier or into publication.
 type PackageCatalogLoader = Module -> IO (Either String (PackageGlobalLookup, PackageImportRoot))
 
-newPackageCatalogLoader :: HscEnv -> IO (PackageCatalogLoader, IO (Integer,Integer))
-newPackageCatalogLoader env = do
+newPackageCatalogLoader :: PackageRootSource -> HscEnv -> IO (PackageCatalogLoader, IO (Integer,Integer))
+newPackageCatalogLoader source env = do
   catalogs <- newIORef Map.empty
   let load owner = do
         interfaces <- readIORef catalogs
         case Map.lookup owner interfaces of
           Just value -> pure value
           Nothing -> do
-            loaded <- loadPackageInterface env owner
+            loaded <- loadPackageInterface source env owner
             value <- case loaded of
               Left reason -> pure (Left reason)
               Right (iface, witness) -> do
-                unchanged <- validatePackageImportRoot env witness
+                unchanged <- validatePackageImportRootUsing source env witness
                 let catalog = packageDeclarationCatalog owner iface
                 pure ((canonicalPackageGlobal env catalog, witness) <$ unchanged)
             modifyIORef' catalogs (Map.insert owner value)
@@ -2053,10 +2055,10 @@ newPackageCatalogLoader env = do
 -- One certification uses one environment and checks each defining interface
 -- around its read. Only a successful lookup of the full symbol can witness
 -- another use. Each use still contributes its own row and publication check.
-newPackageWitnessResolver :: Bool -> HscEnv
+newPackageWitnessResolver :: PackageRootSource -> Bool -> HscEnv
   -> IO (PackageWitnessResolver, IO (Integer, Integer, Integer, Integer))
-newPackageWitnessResolver timing env = do
-  (load,catalogCounts) <- newPackageCatalogLoader env
+newPackageWitnessResolver source timing env = do
+  (load,catalogCounts) <- newPackageCatalogLoader source env
   witnesses <- newIORef Map.empty
   requests <- newIORef 0
   resolutions <- newIORef 0
@@ -2081,9 +2083,9 @@ newPackageWitnessResolver timing env = do
 
 -- Recovery consumes the actual canonical Id for each root in request order.
 -- Recheck each selected owner once after all lookup-induced interface loads.
-resolvePackageGlobals :: HscEnv -> [SymbolIdentity] -> IO (Either String [Id])
-resolvePackageGlobals env identities = do
-  (load,counts) <- newPackageCatalogLoader env
+resolvePackageGlobals :: PackageRootSource -> HscEnv -> [SymbolIdentity] -> IO (Either String [Id])
+resolvePackageGlobals source env identities = do
+  (load,counts) <- newPackageCatalogLoader source env
   let go selected acc [] = do
         checked <- foldM validate (Right ()) (Map.elems selected)
         pure (reverse acc <$ checked)
@@ -2094,7 +2096,7 @@ resolvePackageGlobals env identities = do
             (Map.insert (symbolOwner identity) (identity,witness) selected) (identifier:acc) rest
       validate failure@(Left _) _ = pure failure
       validate (Right ()) (identity,witness) =
-        validatePackageImportRoot env witness >>= \case
+        validatePackageImportRootUsing source env witness >>= \case
           Left reason -> pure (Left (packageRefusal identity reason))
           Right () -> pure (Right ())
   result <- go Map.empty [] identities
@@ -2109,22 +2111,22 @@ resolvePackageGlobals env identities = do
 resolvePackageGlobal :: HscEnv -> PackageGlobalResolver
 resolvePackageGlobal env identity = do
   let load owner = do
-        found <- loadPackageInterface env owner
+        found <- loadPackageInterface observationPackageSource env owner
         pure $ fmap (\(iface, witness) ->
           (canonicalPackageGlobalOnce env owner iface, witness)) found
   selected <- resolvePackageGlobalUsing load identity
   case selected of
     Left reason -> pure (Left reason)
     Right (identifier, witness) -> do
-      unchanged <- validatePackageImportRoot env witness
+      unchanged <- validatePackageImportRootUsing observationPackageSource env witness
       pure $ case unchanged of
         Left reason -> Left (packageRefusal identity reason)
         Right () -> Right (identifier, witness)
 
-loadPackageInterface :: HscEnv -> Module
+loadPackageInterface :: PackageRootSource -> HscEnv -> Module
   -> IO (Either String (ModIface, PackageImportRoot))
-loadPackageInterface env owner = do
-  found <- packageImportRoot env owner
+loadPackageInterface source env owner = do
+  found <- packageImportRootUsing source env owner
   case found of
     Left reason -> pure (Left reason)
     Right witness -> do

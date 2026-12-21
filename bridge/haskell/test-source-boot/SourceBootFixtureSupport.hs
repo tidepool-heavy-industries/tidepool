@@ -1,6 +1,6 @@
 {-# LANGUAGE ScopedTypeVariables #-}
 module SourceBootFixtureSupport
-  ( rootedProfilePath, rootedProfileSha256, rootedProfileIdentity, withRootedCompilerEnvironment, withQuietStdout
+  ( rootedProfileIdentity, withRootedCompilerEnvironment, withQuietStdout
   , writeExecutionScope, finalizedCoreBindings, hasIntResultLiteral, hasPreparedIntResultLiteral, withTiming
   , CapturedCompilerFixture, capturePreparedFixture, captureDiagnostics
   , CapturedDiagnosticCounters, capturedDiagnosticCounterValues, DiagnosticCounterCaptureFailure(..)
@@ -42,8 +42,9 @@ import Numeric (showHex)
 import System.Directory
   ( getTemporaryDirectory, removeFile, createDirectory, removeDirectoryRecursive
   , listDirectory, doesDirectoryExist, doesFileExist, pathIsSymbolicLink, removePathForcibly, canonicalizePath )
-import System.Environment (lookupEnv, setEnv, unsetEnv)
-import System.FilePath ((</>), makeRelative)
+import System.Environment (getEnv, lookupEnv, setEnv, unsetEnv)
+import System.Process (readProcess)
+import System.FilePath ((</>), makeRelative, takeDirectory)
 import System.IO
   ( openTempFile, hClose, hFlush, hPutStr, hPutStrLn, hSeek, hFileSize, withBinaryFile
   , Handle, IOMode(ReadMode), SeekMode(AbsoluteSeek), stderr, stdout )
@@ -409,12 +410,6 @@ preparedNames :: PreparedPipelineResult -> [String]
 preparedNames = map (moduleNameString . moduleName . pmModule) . pprModules
 
 
-rootedProfilePath :: String
-rootedProfilePath = "/nix/store/bfa5qsshnhgxihzxf2klvzxx0d2pass9-compiler-package-profile-v1"
-
-rootedProfileSha256 :: String
-rootedProfileSha256 = "6722c5a9ea70c599d76a874dc6c4c014d1264abd700537293f9f347ab6d745ce"
-
 rootedProfileIdentity :: String
 rootedProfileIdentity = "15663ac19c31058a9203f6404f72cad491923a1f34209bc68cff3bbbf3111880"
 
@@ -425,6 +420,15 @@ withRootedCompilerEnvironment worldDirectory action = bracket
     unsetEnv "LD_LIBRARY_PATH"
     unsetEnv "LD_PRELOAD"
     unsetEnv "LD_AUDIT"
+    -- Use the actual deployment profile and the immutable carrier that boot
+    -- will authenticate. Scratch copies are not a rooted service profile.
+    declaration <- getEnv "TIDEPOOL_TEST_PACKAGE_PROFILE"
+    nixStore <- getEnv "TIDEPOOL_TEST_NIX_STORE"
+    rootedProfileSha256 <- digest <$> BS.readFile declaration
+    installed <- readProcess (takeDirectory nixStore </> "nix-store") ["--add-fixed","sha256",declaration] ""
+    rootedProfilePath <- case lines installed of
+      [path] -> pure path
+      _ -> fail "expected one immutable compiler package profile"
     setEnv "TIDEPOOL_COMPILER_PACKAGE_PROFILE" rootedProfilePath
     setEnv "TIDEPOOL_COMPILER_PACKAGE_PROFILE_SHA256" rootedProfileSha256
     setEnv "TIDEPOOL_COMPILER_SERVICE_EPOCH" (replicate 64 '0')

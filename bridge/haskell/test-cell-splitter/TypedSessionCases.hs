@@ -187,7 +187,7 @@ acquirePrefixFixture = do
       purpose <- typedSegmentFixturePurpose flags source target "TypedSessionDelayedCapture"
       prepared <- withResidentPipelineSelectedRequests includes $ \runRequest -> do
         observed <- newIORef Nothing
-        let complete sources initial admitted typed = do
+        let complete packageSource sources initial admitted typed = do
               let items = pendingSegmentItems typed
                   actual = [(plannedItemOrdinal (typedItemPlan item), map (occurrence . typedCaptureIdentifier)
                     (typedItemCaptures item)) | item <- items]
@@ -196,7 +196,7 @@ acquirePrefixFixture = do
               let delayed = typedCaptureIdentifier (head (typedItemCaptures (items !! 3)))
               unless (delayed `elem` map typedInputCapture (typedItemInputs (items !! 5)))
                 (fail "later reader does not depend on the original delayed capture")
-              batch <- prepareTypedSegmentSessionBindings sources initial admitted typed (root </> "stage")
+              batch <- prepareTypedSegmentSessionBindings packageSource sources initial admitted typed (root </> "stage")
               let snapshots = typedSegmentSessionInterfaces batch
                   unit = T.pack (unitString (homeUnitAsUnit (hsc_home_unit initial)))
                   owners = [(unit, T.pack (moduleNameString (renderSessionModule (SessionModule ValMod (Generation generation)))))
@@ -272,10 +272,10 @@ typedSessionHydrationPublicationChecks = bracket temporary removeDirectoryRecurs
   withResidentPipelineSelectedRequests includes $ \runRequest -> do
     let acquire staging afterHydration = runRequest (pure ()) $ \compiler -> do
           observed <- newIORef Nothing
-          let complete sources initial admitted typed = do
-                prepared <- prepareTypedSegmentSessionBindings sources initial admitted typed staging
+          let complete packageSource sources initial admitted typed = do
+                prepared <- prepareTypedSegmentSessionBindings packageSource sources initial admitted typed staging
                 verifyBatch owners typed prepared
-                writeIORef observed (Just (sources, initial, admitted, typed, prepared))
+                writeIORef observed (Just (packageSource, sources, initial, admitted, typed, prepared))
                 afterHydration prepared
                 pure (typedSegmentSessionEnvironment prepared,
                   typedSegmentSessionGlobals prepared, typedSegmentSessionInterfaces prepared)
@@ -287,7 +287,7 @@ typedSessionHydrationPublicationChecks = bracket temporary removeDirectoryRecurs
             _ -> fail "Session control did not receive two compiler-issued items"
           readIORef observed >>= maybe (fail "typed preparation callback did not execute") pure
 
-    (sources, initial, admitted, typed, prepared) <- acquire (root </> "positive-stage") (const (pure ()))
+    (packageSource, sources, initial, admitted, typed, prepared) <- acquire (root </> "positive-stage") (const (pure ()))
     verifyOutputProjection root prepared
     verifySigmaTransport initial (root </> "sigma-transport")
     forM_ owners (assertNoSessionFinder initial)
@@ -305,7 +305,7 @@ typedSessionHydrationPublicationChecks = bracket temporary removeDirectoryRecurs
     case refused of Left _ -> pure (); Right _ -> fail "corrupt second interface hydrated"
     forM_ owners (assertNoSessionFinder initial)
     forM_ owners (assertNoSessionFinder firstHydrated)
-    recovered <- prepareTypedSegmentSessionBindings sources initial admitted typed (root </> "decoder-retry")
+    recovered <- prepareTypedSegmentSessionBindings packageSource sources initial admitted typed (root </> "decoder-retry")
     verifyBatch owners typed recovered
 
     -- Refusal and cancellation occur after both actual hydrations, inside
@@ -319,7 +319,7 @@ typedSessionHydrationPublicationChecks = bracket temporary removeDirectoryRecurs
       (\_ -> throwIO ThreadKilled))) :: IO (Either AsyncException ())
     unless (cancelledCompletion == Left ThreadKilled)
       (fail "hydration cancellation did not propagate")
-    (_, _, _, retryTyped, retryPrepared) <- acquire (root </> "request-retry") (const (pure ()))
+    (_, _, _, _, retryTyped, retryPrepared) <- acquire (root </> "request-retry") (const (pure ()))
     verifyBatch owners retryTyped retryPrepared
 
     -- An unrelated real thin interface is already present. Neither a

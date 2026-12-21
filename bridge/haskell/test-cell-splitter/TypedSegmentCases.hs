@@ -208,8 +208,8 @@ typedSegmentNativePreparation = bracket temporary removeDirectoryRecursive $ \ro
       source <- either fail pure (prepareTypedSegmentSource template sourcePlan (replicate 64 'c') slots)
       let path = root </> "TypedPrepared" ++ show index ++ ".hs"
           plan = preparedTypedSegmentPlan source
-          prepare sources environment admissions segment = do
-            batch <- prepareTypedSegmentSessionBindings sources environment admissions segment
+          prepare packageSource sources environment admissions segment = do
+            batch <- prepareTypedSegmentSessionBindings packageSource sources environment admissions segment
               (root </> "stage" ++ show index)
             pure (typedSegmentSessionEnvironment batch, typedSegmentSessionGlobals batch,
               typedSegmentSessionInterfaces batch)
@@ -336,9 +336,9 @@ typedSegmentRecordMetadataProperty = bracket temporary removeDirectoryRecursive 
         (prepareTypedSegmentSource template sourcePlan (replicate 64 'a') slots)
       let path = root </> owner ++ ".hs"
           plan = preparedTypedSegmentPlan source
-          prepare sources environment admissions segment = do
+          prepare packageSource sources environment admissions segment = do
             assertTypedSegmentItemRootsRegistered environment segment
-            batch <- prepareTypedSegmentSessionBindings sources environment admissions segment
+            batch <- prepareTypedSegmentSessionBindings packageSource sources environment admissions segment
               (root </> "metadata-stage" ++ show index)
             pure (typedSegmentSessionEnvironment batch, typedSegmentSessionGlobals batch,
               typedSegmentSessionInterfaces batch)

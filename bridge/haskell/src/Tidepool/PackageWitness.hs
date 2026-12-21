@@ -8,7 +8,9 @@ module Tidepool.PackageWitness
   , AdmittedPackageImports, emptyAdmittedPackageImports, extendAdmittedPackageImports
   , revalidateAdmittedPackageImports, validateAdmittedPackageSelection, extendAdmittedPackageImportsWith
   , extendAdmittedPackageImportsWithFacts
-  , PackageRootObservations, withPackageRootObservations
+  , PackageRootSource, observationPackageSource, servicePackageSource
+  , packageImportRootUsing, validatePackageImportRootUsing
+  , PackageRootObservations, withPackageRootObservations, withPackageRootObservationsUsing
   , packageImportRootWithin, validatePackageImportRootWithin
   , packageInputClosure
   , captureSupportedPackageProfileWith, supportedPackageProfileIdentity
@@ -22,6 +24,7 @@ import Codec.CBOR.Decoding
 import Codec.CBOR.Encoding
 import Codec.CBOR.Read (deserialiseFromBytes)
 import Codec.CBOR.Write (toStrictByteString)
+import Control.Concurrent.MVar (MVar, newMVar, modifyMVar)
 import Control.Exception (IOException, try, bracket, evaluate)
 import Control.DeepSeq (NFData(..))
 import Control.Monad (replicateM, unless, when, foldM, forM, forM_)
@@ -61,7 +64,7 @@ import GHC.Unit.Module.Location (ml_hi_file)
 import GHC.Unit.Types (unitString, unitIdString, stringToUnit, toUnitId, GenWithIsBoot(..))
 import Numeric (showHex)
 import System.Directory (removeFile, canonicalizePath)
-import System.FilePath (isAbsolute, takeDirectory, splitDirectories, (</>))
+import System.FilePath (isAbsolute, takeDirectory, splitDirectories, takeFileName, takeExtension, (</>))
 import System.Environment (lookupEnv)
 import System.IO (openBinaryTempFile, hClose, stdout, hFlush)
 import System.Posix.Files (createLink)
@@ -132,16 +135,16 @@ extendAdmittedPackageImports = extendAdmittedPackageImportsWith (\path bound -> 
 extendAdmittedPackageImportsWith :: (FilePath -> Int -> IO BS.ByteString) -> AdmittedPackageImports
   -> [(ExactIfaceArtifact, FilePath, String)] -> IO (Either String AdmittedPackageImports)
 extendAdmittedPackageImportsWith readInput initial witnesses = do
-  extendAdmittedPackageImportsWithFacts
+  extendAdmittedPackageImportsWithFacts ObservePackages
     (\(iface,path,sha) -> readAuthenticatedPackageImportsWith readInput path sha iface)
     initial witnesses
 
--- A retained owner may share decoded sidecar facts. Installed package bytes
--- still authenticate freshly, and each environment resolves its selection.
-extendAdmittedPackageImportsWithFacts :: ( (ExactIfaceArtifact,FilePath,String)
+-- Every selected root still authenticates its own witness. A retained owner
+-- may share decoded sidecar facts and qualified installed-file observations.
+extendAdmittedPackageImportsWithFacts :: PackageRootSource -> ((ExactIfaceArtifact,FilePath,String)
   -> IO (Either String PackageImportEvidence)) -> AdmittedPackageImports
   -> [(ExactIfaceArtifact,FilePath,String)] -> IO (Either String AdmittedPackageImports)
-extendAdmittedPackageImportsWithFacts readFacts initial witnesses = do
+extendAdmittedPackageImportsWithFacts source readFacts initial witnesses = do
   result <- foldM authenticate (Right initial) witnesses
   case result of
     Right _ | not (null witnesses) -> do
@@ -158,10 +161,16 @@ extendAdmittedPackageImportsWithFacts readFacts initial witnesses = do
         Right evidence -> do
           let fresh = [root | root <- packageInterfaces evidence
                 , Map.notMember (packageUnit root,packageModule root) selected]
+          timing <- readTimingEnabled
           checked <- try (mapM (\root -> do
-            bytes <- readFileAtMost (packagePath root) (32 * 1024 * 1024 + 1)
-            when (BS.length bytes > 32 * 1024 * 1024) (fail "installed package interface exceeds 32 MiB")
-            unless (digest bytes == packageSha256 root) (fail "selected package interface bytes changed")) fresh) :: IO (Either IOException [()])
+            let bound = 32 * 1024 * 1024
+                withinLimit size = when (size > bound) (fail "installed package interface exceeds 32 MiB")
+            actual <- observePackageLeaf timing source (packageUnit root) (packagePath root) $ do
+              bytes <- readFileAtMost (packagePath root) (bound + 1)
+              withinLimit (BS.length bytes)
+              pure (FileObservation (digest bytes) (BS.length bytes))
+            withinLimit (observedByteCount actual)
+            unless (observedSha256 actual == packageSha256 root) (fail "selected package interface bytes changed")) fresh) :: IO (Either IOException [()])
           pure $ do
             either (Left . show) (const (Right ())) checked
             staged <- foldM insertRoot selected (packageInterfaces evidence)
@@ -214,36 +223,82 @@ encodeCompilerProvidedImport CompilerPrimitive = encodeListLen 3
   <> encodeString (T.pack (unitString (moduleUnit gHC_PRIM)))
   <> encodeString (T.pack (moduleNameString (moduleName gHC_PRIM)))
 
+-- Only the verified service profile can qualify a literal installed route.
+-- The table bounds retention to the booted universe's declared leaves. Neither
+-- Finder results nor failed reads are retained by this owner.
+data PackageRootSource
+  = ObservePackages
+  | RootedPackages !(Map.Map (T.Text,T.Text) (MVar (Maybe FileObservation)))
+
+observationPackageSource :: PackageRootSource
+observationPackageSource = ObservePackages
+
+servicePackageSource :: Maybe ServicePackageAssociation -> PackageRootSource
+servicePackageSource Nothing = ObservePackages
+servicePackageSource (Just (ServicePackageAssociation _ _ _ _ _ source)) = source
+
 packageImportRoot :: HscEnv -> Module -> IO (Either String PackageImportRoot)
-packageImportRoot env owner
-  | isHomeUnit (hsc_home_unit env) (moduleUnit owner) = pure (Left "package root refers to the home unit")
-  | otherwise = do
-      timing <- readTimingEnabled
-      timeDetailPhase timing "package_imports" "root" (resolve timing)
- where
-  resolve timing = do
+packageImportRoot = packageImportRootUsing ObservePackages
+
+packageImportRootUsing :: PackageRootSource -> HscEnv -> Module -> IO (Either String PackageImportRoot)
+packageImportRootUsing source env owner = do
+  timing <- readTimingEnabled
+  resolvePackageRoot timing source env owner $ \path -> do
+    bytes <- BS.readFile path
+    sha <- measuredDigest timing "package_root" bytes
+    pure (FileObservation sha (BS.length bytes))
+
+-- Always resolve in the consuming environment, including HOME exclusion.
+-- Different imports can share one immutable file without sharing a selection.
+resolvePackageRoot :: Bool -> PackageRootSource -> HscEnv -> Module
+  -> (FilePath -> IO FileObservation) -> IO (Either String PackageImportRoot)
+resolvePackageRoot timing source env owner readRoot =
+  timeDetailPhase timing "package_imports" "root" $ do
     selected <- selectedPackageInterface env owner
     case selected of
-      Right path -> do
-        captured <- try (BS.readFile path) :: IO (Either IOException BS.ByteString)
-        case captured of
-          Left _ -> pure (Left "selected package interface is unavailable")
-          Right bytes -> do
-            sha <- measuredDigest timing "package_root" bytes
-            pure (Right (PackageImportRoot (unitString (moduleUnit owner))
-              (moduleNameString (moduleName owner)) path sha))
       Left reason -> pure (Left reason)
+      Right path -> do
+        captured <- try (observePackageLeaf timing source unit path (readRoot path)) :: IO (Either IOException FileObservation)
+        pure $ case captured of
+          Left _ -> Left "selected package interface is unavailable"
+          Right actual -> Right (PackageImportRoot unit (moduleNameString (moduleName owner))
+            path (observedSha256 actual))
+  where
+    unit = unitString (moduleUnit owner)
 
--- One read-only operation shares physical observations, never resolver answers.
--- Discard this owner before loading interfaces, compiler effects or publication.
--- Exact expected witnesses remain separate, including conflicting alternatives.
-data PackageRootObservations = PackageRootObservations HscEnv FileObservations
+-- A bounded reader must reject truncation before returning a leaf, and
+-- reapply its byte limit when a previous unbounded observation is reused.
+observePackageLeaf :: Bool -> PackageRootSource -> String -> FilePath
+  -> IO FileObservation -> IO FileObservation
+observePackageLeaf _ ObservePackages _ _ readRoot = readRoot
+observePackageLeaf timing (RootedPackages leaves) unit path readRoot =
+  case Map.lookup (T.pack unit,T.pack path) leaves of
+    Nothing -> do
+      emitCount timing "package_source.unqualified" 1
+      readRoot
+    Just cell -> modifyMVar cell $ \known -> case known of
+      Just current -> do
+        emitCount timing "package_source.reused" 1
+        pure (known,current)
+      Nothing -> do
+        current <- readRoot
+        -- A lazy digest would retain the complete interface bytes.
+        _ <- evaluate (rnf (observedSha256 current,observedByteCount current))
+        emitCount timing "package_source.acquired" 1
+        pure (Just current,current)
+
+-- Operation-scoped observations end before interface loading or compiler
+-- effects. Only source-backed leaves can survive the operation.
+data PackageRootObservations = PackageRootObservations PackageRootSource HscEnv FileObservations
 
 withPackageRootObservations :: HscEnv -> (PackageRootObservations -> IO a) -> IO a
-withPackageRootObservations env action = withFileObservations $ \observations -> do
+withPackageRootObservations = withPackageRootObservationsUsing ObservePackages
+
+withPackageRootObservationsUsing :: PackageRootSource -> HscEnv -> (PackageRootObservations -> IO a) -> IO a
+withPackageRootObservationsUsing source env action = withFileObservations $ \observations -> do
   timing <- readTimingEnabled
   result <- timeDetailPhase timing "package_preflight" "read_only" $
-    action (PackageRootObservations env observations)
+    action (PackageRootObservations source env observations)
   when timing $ do
     -- These totals count successful physical observations, not failed IO attempts.
     (reads,bytes) <- fileObservationTotals observations
@@ -252,19 +307,10 @@ withPackageRootObservations env action = withFileObservations $ \observations ->
   pure result
 
 packageImportRootWithin :: PackageRootObservations -> Module -> IO (Either String PackageImportRoot)
-packageImportRootWithin (PackageRootObservations env observations) owner = do
+packageImportRootWithin (PackageRootObservations source env observations) owner = do
   timing <- readTimingEnabled
   emitCount timing "package_preflight.root_requests" 1
-  timeDetailPhase timing "package_imports" "root" $ do
-    selected <- selectedPackageInterface env owner
-    case selected of
-      Left reason -> pure (Left reason)
-      Right path -> do
-        captured <- try (observeFile observations path Nothing) :: IO (Either IOException FileObservation)
-        pure $ case captured of
-          Left _ -> Left "selected package interface is unavailable"
-          Right actual -> Right (PackageImportRoot (unitString (moduleUnit owner))
-            (moduleNameString (moduleName owner)) path (observedSha256 actual))
+  resolvePackageRoot timing source env owner (\path -> observeFile observations path Nothing)
 
 validatePackageImportRootWithin :: PackageRootObservations -> PackageImportRoot -> IO (Either String ())
 validatePackageImportRootWithin observations expected = do
@@ -286,8 +332,11 @@ selectedPackageInterface env owner
         _ -> Left "package interface does not resolve in the matched compiler"
 
 validatePackageImportRoot :: HscEnv -> PackageImportRoot -> IO (Either String ())
-validatePackageImportRoot env expected = do
-  actual <- packageImportRoot env (mkModule (stringToUnit (packageUnit expected)) (mkModuleName (packageModule expected)))
+validatePackageImportRoot = validatePackageImportRootUsing ObservePackages
+
+validatePackageImportRootUsing :: PackageRootSource -> HscEnv -> PackageImportRoot -> IO (Either String ())
+validatePackageImportRootUsing source env expected = do
+  actual <- packageImportRootUsing source env (mkModule (stringToUnit (packageUnit expected)) (mkModuleName (packageModule expected)))
   pure $ case actual of
     Right witness | witness == expected -> Right ()
     _ -> Left "package selection or interface bytes differ from the certified import root"
@@ -646,16 +695,16 @@ data CompilerPackageBoot
   | RootedPackageBoot BS.ByteString [FilePath] FilePath FilePath ServicePackageAssociation
 
 data ServicePackageAssociation = ServicePackageAssociation
-  BS.ByteString BS.ByteString BS.ByteString BS.ByteString BS.ByteString
+  BS.ByteString BS.ByteString BS.ByteString BS.ByteString BS.ByteString !PackageRootSource
   -- worker instance, service epoch, source identity, profile identity, facts SHA
 
 servicePackageWorkerInstance :: ServicePackageAssociation -> BS.ByteString
-servicePackageWorkerInstance (ServicePackageAssociation worker _ _ _ _) = worker
+servicePackageWorkerInstance (ServicePackageAssociation worker _ _ _ _ _) = worker
 
 servicePackageProfile :: ServicePackageAssociation -> BS.ByteString
-servicePackageProfile (ServicePackageAssociation _ _ _ profile _) = profile
+servicePackageProfile (ServicePackageAssociation _ _ _ profile _ _) = profile
 
-data SupportedPackageFacts = SupportedPackageFacts FilePath FilePath [FilePath]
+data SupportedPackageFacts = SupportedPackageFacts FilePath FilePath [FilePath] (Map.Map String [FilePath])
 
 readCompilerPackageBoot :: IO CompilerPackageBoot
 readCompilerPackageBoot = do
@@ -679,14 +728,14 @@ readCompilerPackageBoot = do
       unless (BS.length bytes <= maxSupportedPackageProfileBytes)
         (fail "compiler service profile exceeds 16 MiB control-input budget")
       unless (SHA.hash bytes == expectedSha) (fail "compiler service profile digest differs")
-      (expected,objects) <- either fail pure (decodePackageProfileWrapper bytes)
+      (expected,objects,SupportedPackageFacts expectedLibdir globalDB paths _,leaves) <-
+        either fail pure (decodePackageProfileWrapper bytes)
       unless (supportedPackageProfileIdentity expected == profile)
         (fail "compiler service profile identity differs")
       forM_ objects $ \object -> do
         canonical <- canonicalAbsolute object
         unless (canonical == object && nixStoreObject object)
           (fail "compiler service closure object is not a canonical Nix object")
-      SupportedPackageFacts expectedLibdir globalDB paths <- either fail pure (decodeSupportedPackageFacts expected)
       declaredLibdir <- lookupEnv "TIDEPOOL_GHC_LIBDIR" >>= maybe
         (fail "rooted compiler requires TIDEPOOL_GHC_LIBDIR") pure
       unless (isAbsolute declaredLibdir && coveredBy objects declaredLibdir
@@ -710,7 +759,9 @@ readCompilerPackageBoot = do
         canonical <- canonicalAbsolute input
         unless (coveredBy objects input && coveredBy objects canonical)
           (fail "compiler service profile input is outside its retained closure")
+      routes <- traverse (const (newMVar Nothing)) leaves
       let association = ServicePackageAssociation workerBytes epochBytes sourceBytes profileBytes (SHA.hash expected)
+            (RootedPackages routes)
       pure (RootedPackageBoot expected objects libdir globalDB association)
     _ -> fail "compiler service boot fields must be supplied together"
 
@@ -739,7 +790,7 @@ validateCompilerPackageBoot (RootedPackageBoot expected objects _ _ association)
         (fail "fresh GHC package input target is not retained")
   actual <- captureSupportedPackageProfileWith libdir env
   unless (actual == expected) (fail "fresh GHC package facts differ from retained service profile")
-  SupportedPackageFacts actualLibdir globalDB paths <- either fail pure (decodeSupportedPackageFacts actual)
+  SupportedPackageFacts actualLibdir globalDB paths _ <- either fail pure (decodeSupportedPackageFacts actual)
   unless (all (coveredBy objects) (actualLibdir:globalDB:paths))
     (fail "fresh GHC package facts escape retained service closure")
   pure (Just association)
@@ -752,7 +803,7 @@ compilerPackageBootLibdir (RootedPackageBoot _ _ libdir _ _) = pure libdir
 
 emitCompilerPackageBootAcknowledgement :: Maybe ServicePackageAssociation -> IO ()
 emitCompilerPackageBootAcknowledgement Nothing = pure ()
-emitCompilerPackageBootAcknowledgement (Just (ServicePackageAssociation worker epoch source profile facts)) = do
+emitCompilerPackageBootAcknowledgement (Just (ServicePackageAssociation worker epoch source profile facts _)) = do
   BS.hPut stdout ("TPBOOT01" <> worker <> epoch <> source <> profile <> facts)
   hFlush stdout
 
@@ -831,14 +882,30 @@ profileEnd = do
   remaining <- get
   unless (BS.null remaining) (profileReject "trailing compiler package profile bytes")
 
-decodePackageProfileWrapper :: BS.ByteString -> Either String (BS.ByteString,[FilePath])
+-- The deployment qualifier checks the complete alias route, including each
+-- leaf. Retain the literal import directory from the matching unit. Replacing
+-- it with the canonical target would qualify a different Finder selection.
+decodePackageProfileWrapper :: BS.ByteString
+  -> Either String (BS.ByteString,[FilePath],SupportedPackageFacts,Map.Map (T.Text,T.Text) ())
 decodePackageProfileWrapper = evalStateT $ do
   magic <- profileTake 8
-  unless (magic == "TPSPF001") (profileReject "unsupported compiler service profile wrapper")
+  unless (magic == "TPSPF002") (profileReject "unsupported compiler service profile wrapper")
   expected <- profileFrame
   objects <- profileList 4 profileString
+  facts@(SupportedPackageFacts _ _ _ imports) <- either profileReject pure (decodeSupportedPackageFacts expected)
+  rows <- profileList 17 ((,,) <$> profileString <*> profileWord <*> profileString)
   profileEnd
-  pure (expected,objects)
+  unless (and (zipWith (<) rows (drop 1 rows))) (profileReject "package routes must be unique and sorted")
+  leaves <- forM rows $ \(unit,index,suffix) -> do
+    paths <- maybe (profileReject "unknown package route unit") pure (Map.lookup unit imports)
+    unless (index < toInteger (length paths)) (profileReject "invalid package route directory")
+    unless (takeExtension suffix == ".hi" && takeFileName suffix /= ".hi"
+        && '\\' `notElem` suffix && all (\part -> part `notElem` ["",".",".."])
+        (T.splitOn "/" (T.pack suffix))) (profileReject "invalid package route suffix")
+    pure ((T.pack unit,T.pack (paths !! fromInteger index </> suffix)),())
+  let table = Map.fromList leaves
+  unless (Map.size table == length rows) (profileReject "duplicate selected package route")
+  pure (expected,objects,facts,table)
 
 decodeSupportedPackageFacts :: BS.ByteString -> Either String SupportedPackageFacts
 decodeSupportedPackageFacts = evalStateT $ do
@@ -852,8 +919,8 @@ decodeSupportedPackageFacts = evalStateT $ do
     identity <- profileString
     _abi <- profileText
     paths <- replicateM 4 (profileList 4 profileString)
-    pure (identity,concat paths)
+    pure (identity,paths)
   unless (map fst units == Set.toAscList (Set.fromList (map fst units)))
     (profileReject "compiler package units must be unique and sorted")
   profileEnd
-  pure (SupportedPackageFacts libdir globalDB (concatMap snd units))
+  pure (SupportedPackageFacts libdir globalDB (concatMap (concat . snd) units) (Map.fromList [(unit,dirs) | (unit,dirs:_) <- units]))

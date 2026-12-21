@@ -82,7 +82,8 @@ import Tidepool.CheckedCell (resolveCheckedSignature
   , captureCheckedTypeWitness, sealCheckedTypeWitness, encodeCheckedTypeWitness
   , validateOriginalInputTypeWitness, validateCheckedTypeWitnessBytes)
 import Tidepool.DeclarationJoin (HostBindingInterfaceInput(..), BindingInterfacePurpose(..))
-import Tidepool.PackageWitness (PackageImportEvidence(..), CompilerProvidedImport(..), encodePackageImports, packageImportRoot)
+import Tidepool.PackageWitness (PackageImportEvidence(..), CompilerProvidedImport(..), encodePackageImports
+  , PackageRootSource, observationPackageSource, packageImportRootUsing)
 import qualified Crypto.Hash.SHA256 as SHA256
 import Numeric (showHex)
 import Tidepool.TypePolicy (rootTyConOfType, stabilizeEffectRows)
@@ -225,9 +226,9 @@ typedSegmentSessionBindingRepresentations (PreparedTypedSegmentBindings _ _ repr
 -- Complete the batch transport before returning any hydrated global. The
 -- staging root belongs to this request; it must not be the public session root.
 prepareTypedSegmentSessionBindings
-  :: ShippedSources -> HscEnv -> Map.Map (String, String) CanonicalInterfaceAdmission
+  :: PackageRootSource -> ShippedSources -> HscEnv -> Map.Map (String, String) CanonicalInterfaceAdmission
   -> PendingTypedSegment -> FilePath -> IO PreparedTypedSegmentBindings
-prepareTypedSegmentSessionBindings sources initial admitted segment stagingRoot = do
+prepareTypedSegmentSessionBindings packageSource sources initial admitted segment stagingRoot = do
   let items = pendingSegmentItems segment
       captures = concatMap typedItemCaptures items
       persisted capture = stabilizeEffectRows (typedCaptureType capture)
@@ -257,7 +258,7 @@ prepareTypedSegmentSessionBindings sources initial admitted segment stagingRoot 
       iface <- mkThinSessionIfaceWithFixities initial owner
         [(occurrence capture, persisted capture) | capture <- selected] fixities
       writeSessionIface initial stagingRoot owner iface
-      writeSessionBindingEvidence initial stagingRoot owner (map persisted selected)
+      writeSessionBindingEvidence packageSource initial stagingRoot owner (map persisted selected)
     (env, reversed) <- foldM (hydrateItem persisted representation itemModule) (initial, []) items
     pure (PreparedTypedSegmentBindings env (reverse reversed)
       [value | capture <- captures, Just value <- [representation capture]]))
@@ -428,7 +429,7 @@ writeNativeSessionBindings hsc generation root bindings fixities = do
       binders = [binder | (binder, _, _) <- built]
   iface <- mkThinSessionIfaceWithFixities hsc sessionModule [(occ, ty) | (_, occ, ty) <- built] fixities
   writeSessionIface hsc root sessionModule iface
-  writeSessionBindingEvidence hsc root sessionModule [persisted | (_, _, persisted, _) <- bindings]
+  writeSessionBindingEvidence observationPackageSource hsc root sessionModule [persisted | (_, _, persisted, _) <- bindings]
   forM_ binders $ \(BoundBinder name varId moduleName tier displayType rootHead hostAuthority) ->
     hPutStrLn stderr $ "  Wrote session iface: " ++ moduleName ++ " (" ++ name
       ++ " :: " ++ displayType ++ ", " ++ show tier ++ ", root " ++ show rootHead
@@ -437,8 +438,8 @@ writeNativeSessionBindings hsc generation root bindings fixities = do
 
 -- The same interface writer seals package and nominal type requirements for
 -- both legacy single-item binding and the typed segment batch.
-writeSessionBindingEvidence :: HscEnv -> FilePath -> SessionModule -> [Type] -> IO ()
-writeSessionBindingEvidence hsc root sessionModule persistedTypes = do
+writeSessionBindingEvidence :: PackageRootSource -> HscEnv -> FilePath -> SessionModule -> [Type] -> IO ()
+writeSessionBindingEvidence packageSource hsc root sessionModule persistedTypes = do
   let path = sessionHiPath root sessionModule
       owners = nub [owner | ty <- persistedTypes
         , constructor <- nonDetEltsUniqSet (tyConsOfType ty)
@@ -447,7 +448,7 @@ writeSessionBindingEvidence hsc root sessionModule persistedTypes = do
       requirements = [(unitString (moduleUnit owner), moduleNameString (moduleName owner))
         | owner <- owners, moduleUnit owner == home]
   roots <- forM [owner | owner <- owners, moduleUnit owner /= home, owner /= gHC_PRIM] $ \owner ->
-    packageImportRoot hsc owner >>= either fail pure
+    packageImportRootUsing packageSource hsc owner >>= either fail pure
   bytes <- BS.readFile path
   let digest = concatMap (\byte -> let rendered = showHex byte "" in
         replicate (2 - length rendered) '0' ++ rendered) (BS.unpack (SHA256.hash bytes))

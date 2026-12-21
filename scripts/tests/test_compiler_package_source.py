@@ -73,7 +73,7 @@ class CompilerServicePackageTests(unittest.TestCase):
         worker.write_bytes(b'worker')
         body = self.profile_body(libdir)
         output = root / 'declaration'
-        fixed = '/nix/store/' + 'a' * 32 + '-compiler-package-profile-v1'
+        fixed = '/nix/store/' + 'a' * 32 + '-compiler-package-profile-v2'
         commands = []
         alias = root / 'immutable-alias-fixture'
         alias.symlink_to(tools, target_is_directory=True)
@@ -86,7 +86,7 @@ class CompilerServicePackageTests(unittest.TestCase):
         original_root_present = qualification._package_root_present
 
         def read_hash(path):
-            return original_hash(output / 'compiler-package-profile-v1' if str(path) == fixed else path)
+            return original_hash(output / 'compiler-package-profile-v2' if str(path) == fixed else path)
 
         def run(command, **kwargs):
             commands.append(command)
@@ -198,7 +198,9 @@ class CompilerServicePackageTests(unittest.TestCase):
                              list(qualification.hashlib.sha256(config).digest()))
             self.assertIn(bytes.fromhex(provider.record['python_sha256']), config)
             self.assertIn(bytes.fromhex(provider.record['provider_sha256']), config)
-            profile = (provider.output / 'compiler-package-profile-v1').read_bytes()
+            profile = (provider.output / 'compiler-package-profile-v2').read_bytes()
+            self.assertEqual(profile[:8], b'TPSPF002')
+            self.assertEqual(profile[-4:], struct.pack('<I', 0))
             self.assertNotIn(bytes.fromhex(provider.record['source_id']), profile)
             acquire = provider.acquire_args()
             wire = qualification.acquire_compiler_service_source(acquire)
@@ -701,7 +703,7 @@ class CompilerServicePackageTests(unittest.TestCase):
     def test_changed_profile_refuses_before_service_side_effects(self):
         with tempfile.TemporaryDirectory() as temporary, self.declared_provider(Path(temporary)) as provider:
             acquire = provider.acquire_args()
-            (provider.output / 'compiler-package-profile-v1').write_bytes(b'changed')
+            (provider.output / 'compiler-package-profile-v2').write_bytes(b'changed')
             outcome = json.loads(qualification.acquire_compiler_service_source(acquire)[12:])
             self.assertIn('input changed: profile_path', outcome['primary'])
             self.assertEqual(outcome['settlement'], 'no_roots_issued')
@@ -744,6 +746,93 @@ class CompilerServicePackageTests(unittest.TestCase):
                 qualification._package_nix_roots(root / '..')
             with self.assertRaisesRegex(ValueError, 'non-directory'):
                 qualification._package_nix_roots(root / 'file/../settings')
+
+    def test_interface_routes_bind_unit_import_ordinal_and_every_alias_owner(self):
+        with tempfile.TemporaryDirectory() as temp:
+            store = Path(temp) / 'store'
+            package, transit, target = (store / name for name in ('package', 'transit', 'target'))
+            imports = package / 'interfaces'
+            for directory in (imports, transit, target):
+                directory.mkdir(parents=True)
+            leaf = target / 'X.hi'
+            leaf.write_bytes(b'opaque interface')
+            (imports / 'Z.hi').write_bytes(b'other interface')
+            (transit / 'alias').symlink_to('../target')
+            (imports / 'A').symlink_to('../../transit/alias')
+            (imports / 'A.hi').symlink_to('A/X.hi')
+            # An unretained intermediary and a mutable intermediary can both
+            # return to the very same retained file.
+            omitted = store / 'omitted'
+            omitted.mkdir()
+            for via in [omitted / 'X.hi', Path(temp) / 'X.hi']:
+                via.symlink_to(leaf)
+                (imports / (via.parent.name + '.hi')).symlink_to(via)
+            (imports / 'Back').symlink_to('.')
+            (imports / 'Loop.hi').symlink_to('Loop.hi')
+            (imports / 'Missing.hi').symlink_to('absent.hi')
+            (imports / 'Slash.hi').symlink_to(str(leaf) + '/.')
+            (imports / 'Other.dyn_hi').symlink_to(leaf)
+            (imports / '.hi').symlink_to(leaf)
+            (imports / 'Bad\\Name.hi').symlink_to(leaf)
+            os.mkfifo(imports / 'Pipe.hi')
+            facts = {'units': [
+                {'unit_id': 'a', 'import_dirs': [str(imports / '../interfaces'), str(target)]},
+                {'unit_id': 'b', 'import_dirs': [str(imports)]}]}
+            objects = sorted(map(str, [package, transit, target]))
+            with patch.object(qualification, '_NIX_STORE', store):
+                wrapper = qualification._package_profile_wrapper(b'facts', facts, objects)
+                # A cached prefix in another qualification cannot authorize a
+                # route whose intermediate owner has since been left out.
+                self.assertEqual(list(qualification._package_interface_suffixes(imports, {package, target})),
+                                 ['Z.hi'])
+            reader = qualification._PackageProfileReader(wrapper)
+            self.assertEqual((reader.take(8), reader.text()), (b'TPSPF002', 'facts'))
+            self.assertEqual([reader.text() for _ in range(reader.count(5))], objects)
+            rows = [(reader.text(), struct.unpack('<I', reader.take(4))[0], reader.text())
+                    for _ in range(reader.count(14))]
+            reader.finish()
+            self.assertEqual(rows, [
+                ('a', 0, 'A.hi'), ('a', 0, 'A/X.hi'), ('a', 0, 'Z.hi'), ('a', 1, 'X.hi'),
+                ('b', 0, 'A.hi'), ('b', 0, 'A/X.hi'), ('b', 0, 'Z.hi')])
+
+    def test_interface_routes_reject_duplicate_unit_path_across_distinct_ordinals(self):
+        with tempfile.TemporaryDirectory() as temp:
+            store = Path(temp)
+            package = store / 'package'
+            child = package / 'Nested'
+            child.mkdir(parents=True)
+            (child / 'Leaf.hi').write_bytes(b'interface')
+            with patch.object(qualification, '_NIX_STORE', store):
+                for other in (package, child):
+                    facts = {'units': [{'unit_id': 'unit', 'import_dirs': [str(package), str(other)]}]}
+                    with self.subTest(other=other), self.assertRaisesRegex(ValueError, 'duplicate package route for unit'):
+                        qualification._package_profile_wrapper(b'facts', facts, [str(package)])
+
+    def test_interface_route_link_limit_includes_the_import_prefix(self):
+        with tempfile.TemporaryDirectory() as temp:
+            store = Path(temp)
+            package = store / 'package'
+            imports = package / 'imports'
+            imports.mkdir(parents=True)
+            (package / 'start').symlink_to('imports')
+            (package / '0').write_bytes(b'interface')
+            for index in range(1, 40):
+                (package / str(index)).symlink_to(str(index - 1))
+            (imports / 'Forty.hi').symlink_to('../38')
+            (imports / 'FortyOne.hi').symlink_to('../39')
+            with patch.object(qualification, '_NIX_STORE', store):
+                routes = qualification._package_interface_suffixes(package / 'start', {package})
+                self.assertEqual(list(routes), ['Forty.hi'])
+
+    def test_profile_budget_stops_route_collection_before_sorting(self):
+        facts = {'units': [{'unit_id': 'unit', 'import_dirs': ['/test']}]}
+        def suffixes(*_):
+            yield 'A.hi'
+            self.fail('read another route after exhausting the profile budget')
+        with patch.object(qualification, 'PACKAGE_PROFILE_LIMIT', 44), \
+                patch.object(qualification, '_package_interface_suffixes', side_effect=suffixes):
+            with self.assertRaisesRegex(ValueError, 'at least 45 bytes; bound 44'):
+                qualification._package_profile_wrapper(b'facts', facts, [])
 
 
 class OwnedServiceReportTests(unittest.TestCase):

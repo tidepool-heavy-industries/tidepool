@@ -250,7 +250,7 @@ import Tidepool.ModuleCandidates (ModuleCandidate(..), CandidateGroup(..), Candi
   , candidateNativeCensusPath, candidateNativeCensusSha256
   , candidateCoreDescriptor, captureCandidateManifest, readCapturedModuleCandidatesWithGraphs)
 import Tidepool.OriginalProductRoots (reconcileOriginalProducts, unrecoveredExactProducts)
-import Tidepool.PackageWitness (PackageImportEvidence(..), PackageImportRoot(..), encodePackageImports, emptyPackageImports, decodeCapturedPackageImports, readPackageImports, revalidatePackageImports
+import Tidepool.PackageWitness (observationPackageSource, PackageImportEvidence(..), PackageImportRoot(..), encodePackageImports, emptyPackageImports, decodeCapturedPackageImports, readPackageImports, revalidatePackageImports
   , packageImportRoot, validatePackageImportRoot, withPackageRootObservations
   , packageImportRootWithin, validatePackageImportRootWithin)
 import Tidepool.PreparedStg (pmModule, pmCoverage, pmBindings, pmOriginalTopNames, pmYieldSites, pmSiteRejections)
@@ -8250,12 +8250,12 @@ verifyPackageAndRetainedWitnesses prepared = withScratch $ \component -> do
     let repeatedImplicit = replicate 32 implicit
         ordered = identities ++ repeatedImplicit
     (batch, batchLog) <- captureDiagnostics
-      (resolvePackageGlobals producer ordered >>= either fail pure)
+      (resolvePackageGlobals observationPackageSource producer ordered >>= either fail pure)
     unless (map preparedRootIdentity batch == ordered
         && count "prepared_recover_package_owner_loads" batchLog == 3
         && all ((== implicitName) . idName) (drop 5 batch)) $
       fail "recovery did not resolve ordered roots through one catalog per defining owner"
-    resolvePackageGlobals producer (ordered ++ [synthetic]) >>= \case
+    resolvePackageGlobals observationPackageSource producer (ordered ++ [synthetic]) >>= \case
       Left _ -> pure ()
       Right _ -> fail "a prior successful owner lookup admitted an absent package binder"
     (forward, forwardLog) <- captureDiagnostics
@@ -8380,7 +8380,7 @@ verifyChangedPackageInterface producer identity encodeIn global = withScratch $ 
       encode >>= \case
         Left _ -> pure ()
         Right _ -> fail "fresh structural certification reused an owner after origin drift"
-      resolvePackageGlobals environment [identity,identity] >>= \case
+      resolvePackageGlobals observationPackageSource environment [identity,identity] >>= \case
         Left _ -> pure ()
         Right _ -> fail "fresh recovery batch reused a changed interface"
       resolvePackageGlobal environment identity >>= \case

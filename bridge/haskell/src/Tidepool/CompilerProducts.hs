@@ -140,7 +140,7 @@ import Tidepool.GhcPipeline
   , NativeProductProvenance, nativeProductProducer, nativeProductProfile
   , WorldCellRefusal(..), CompiledWorldStage, RecoveryWorkspace, WorldCompilerCompletion, compiledWorldFinalizations, withCompiledWorldStage, withCompiledWorldStageRecovery, withCompiledWorldInputs, withCompiledWorldNativeCoordinates, inheritCompiledWorldCanonicalRecovery, requireSameCompiledWorldStage, finishCompiledWorldStage, worldCompilerCompletionInputs, requireWorldProductInputs
   , PreparedPipelineResult, pprPipelineResult, pprModules, pprFrozenSiblings, pprProductInterfaces, pprFinalizedModules, pprNativeInputBasis
-  , preparedJsonSourceOrigins, pprCanonicalOriginalInputs, pprAcquiredCanonicalOriginals, pprPackageImports, pprCandidateAdmissions, pprOriginalBindings, pprOriginalReferences, pprAcceptedCandidates, prHscEnv, prShippedSources, prCanonicalInterfaceAdmissions
+  , preparedJsonSourceOrigins, pprCanonicalOriginalInputs, pprAcquiredCanonicalOriginals, pprPackageSource, pprPackageImports, pprCandidateAdmissions, pprOriginalBindings, pprOriginalReferences, pprAcceptedCandidates, prHscEnv, prShippedSources, prCanonicalInterfaceAdmissions
   , prInjectedSessionInterfaces, prProducedSessionInterfaces, prTargetTcGblEnv, PreparedModuleObserver(..)
   , PreparedModuleCompletionInputs(..), PreparedSourceRoute(..), preparedSourceRoute
   , acquireCompiledWorldSourceBody, acquireWorldSourceOriginal, worldSourceOriginalFinalization, worldSourceOriginalPackages, capturePreparedSourceOriginals
@@ -1925,7 +1925,7 @@ writeCertifiedProducts delivery includes originalInterfaces outDir prepared prod
             in Map.fromList [(key,T.pack (productVersionFromDigests producer context
                   (T.unpack u) (T.unpack n) (T.unpack source) iface (moduleProductBytes body) (artifactBytes packages)))
                 | (key@(u,n),source) <- members, let (iface,body,packages) = bodies Map.! key]
-      certified <- encodeCertifiedOriginalProductsWithPrior issuer fileOffer outDir priorContext (Just originalInterfaces)
+      certified <- encodeCertifiedOriginalProductsWithPrior (pprPackageSource prepared) issuer fileOffer outDir priorContext (Just originalInterfaces)
         capturedPackages packageLinks (pprOriginalReferences prepared) kind
         (Map.fromList [((unit,name,ordinal),sites)
           | ((unit,name,_,ordinal),(_,sites)) <- Map.toAscList

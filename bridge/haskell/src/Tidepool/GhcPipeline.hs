@@ -8,7 +8,7 @@ module Tidepool.GhcPipeline
   , CheckedPublicModuleResult, checkedPublicModuleIdentity, checkedPublicModuleEvidence
   , WorldModulePolicyFailure(..), WorldModulePolicy(..)
   , PhasePreparationWork(..), pprPhasePreparationWork
-  , pprPackageImports, pprCandidateAdmissions, pprOriginalBindings, pprOriginalReferences, pprReuseContext
+  , pprPackageSource, pprPackageImports, pprCandidateAdmissions, pprOriginalBindings, pprOriginalReferences, pprReuseContext
   , AdmittedSourceCandidate, pprNativeInputBasis, pprAcceptedCandidates, preparedCandidateOriginal, preparedCandidateProof, preparedCandidateRoots, revalidatePreparedCandidateInputs, PreparedSegmentProductsResult(..), TypedSegmentPreparation, CheckedEnvironmentResult(..)
   , PreparedDependencies, PreparedSourceRoute(..), preparedSourceRoute
   , preparedFreshDependencies, preparedExactCompilation, preparedHomeRequirements
@@ -412,7 +412,8 @@ import Tidepool.ExecutionSource
   , executionSourceGraphsFit
   , executionNodeIdentity, executionNodeModule, executionNodeSourceSha256, executionNodeRequirements )
 import Tidepool.PackageWitness
-  ( PackageImportEvidence(..), CompilerProvidedImport(..), emptyPackageImports, packageImportRoot, decodeCapturedPackageImports
+  ( PackageImportEvidence(..), CompilerProvidedImport(..), emptyPackageImports, packageImportRootUsing, decodeCapturedPackageImports
+  , PackageRootSource, observationPackageSource, servicePackageSource, withPackageRootObservationsUsing
   , validatePackageImportRoot
   , withPackageRootObservations, packageImportRootWithin, validatePackageImportRootWithin )
 import Tidepool.PackageWitness
@@ -446,7 +447,7 @@ data PipelineSelection result where
 
 -- The Session owner emits and hydrates all captures as one private batch. The
 -- returned actual globals replace earlier capture parameters before simplify.
-type TypedSegmentPreparation = ShippedSources -> HscEnv -> Map.Map (String,String) CanonicalInterfaceAdmission
+type TypedSegmentPreparation = PackageRootSource -> ShippedSources -> HscEnv -> Map.Map (String,String) CanonicalInterfaceAdmission
   -> PendingTypedSegment -> IO (HscEnv, [(Id,Id)], [CapturedSessionInterface])
 
 data PreparedSegmentProductsResult = PreparedSegmentProductsResult
@@ -537,6 +538,7 @@ data PreparedPipelineResult = PreparedPipelineResult
   , ownedPprDependencies :: PreparedDependencies
   , ownedPprProductInterfaces :: Map.Map ModuleName ModIface
   , ownedPprFinalizedModules :: Map.Map ModuleName FinalizedModule
+  , ownedPprPackageSource :: !PackageRootSource
   , ownedPprPackageImports :: Map.Map ModuleName PackageImportEvidence
   , ownedPprNativeInputBasis :: StageNativeInputBasis
   , ownedPprCandidateAdmissions :: [AdmittedSourceCandidate]
@@ -582,6 +584,9 @@ pprCanonicalOriginalInputs = ownedPprCanonicalOriginalInputs
 
 pprAcquiredCanonicalOriginals :: PreparedPipelineResult -> Map.Map Module AdmittedFinalizedOriginal
 pprAcquiredCanonicalOriginals = ownedPprAcquiredCanonicalOriginals
+
+pprPackageSource :: PreparedPipelineResult -> PackageRootSource
+pprPackageSource = ownedPprPackageSource
 
 pprPackageImports :: PreparedPipelineResult -> Map.Map ModuleName PackageImportEvidence
 pprPackageImports = ownedPprPackageImports
@@ -2377,6 +2382,7 @@ data WorldSourceHeaders = WorldSourceHeaders
   , worldHeaderTable :: !(Maybe WG.WorldSourceHeaders)
   , worldSupportAttempt :: !(Maybe WorldSupportAttempt)
   , worldHeaderPolicy :: !WorldDependencyPolicy
+  , worldPackageSource :: !PackageRootSource
   }
 
 -- Detached topology only. Summaries, Finder entries, HPT selection, physical
@@ -2570,7 +2576,7 @@ stageHeldWorldDependencies executor
   evictCompilerRecovery recovery (== target)
   _ <- evaluate (Map.size additions)
   support <- case wsibSourceHeaders <$> pvWorldSources variant of
-    Just (WorldSourceHeaders _ _ (Just (WorldSupportAttempt _ _ proposal)) _) -> readIORef proposal
+    Just (WorldSourceHeaders _ _ (Just (WorldSupportAttempt _ _ proposal)) _ _) -> readIORef proposal
     _ -> pure Nothing
   pending <- newIORef (Just (WorldDependencyAdditions additions emptyWorldCanonicalRecovery reusable support))
   pure (PendingWorldDependencies executor identity reference policy canonicalRecovery recovery packageOwner pending)
@@ -3292,7 +3298,8 @@ runWorldPublicModule producer universe baseEnv timing
             CheckedPublicModuleResult target compiled evidence _ <- runCompileCycle
               (WithCompilerExecution grant executor CheckedPublicModule) cycle (retainedContext Set.empty)
               Nothing timing identity start resources variant
-                {pvCompilerProducer=producer,pvSourceRoute=PublicRoute (WorldSourceHeaders namespace (Just headers) Nothing policy)} (WS.sourceLabel source)
+                {pvCompilerProducer=producer,pvSourceRoute=PublicRoute (WorldSourceHeaders namespace (Just headers) Nothing policy
+                    (servicePackageSource (universePackageAssociation universe)))} (WS.sourceLabel source)
             selected <- liftIO (validateWorldHomeEvidence namespace compiled evidence)
             let owner = mi_module (hm_iface target)
             unless (moduleNameString (moduleName owner) == requested
@@ -3723,7 +3730,8 @@ withHeldWorldInputFailures operation action = reifyGhc $ \session ->
 
 newHeldWorldReader :: CompilerUniverse -> HeldCompilerWorld -> IO WorldInputReader
 newHeldWorldReader universe (HeldCompilerWorld _ _ backing _) =
-  newWorldAdmissionReader (universeOriginalInputs universe) (worldBackingPrimary backing)
+  newWorldAdmissionReader (servicePackageSource (universePackageAssociation universe))
+    (universeOriginalInputs universe) (worldBackingPrimary backing)
 
 runHeldWorldSource :: IO () -> Maybe CompilerProducerIdentity -> CompilerUniverse -> HscEnv -> Bool -> IORef InterpreterAttemptState
   -> HeldCompilerWorld -> CompilerExecutionGrant -> CompilerExecutor -> WorldSourceOperation result -> Ghc result
@@ -3857,6 +3865,7 @@ runHeldWorldSource guard producer universe baseEnv timing attempt
   headerPolicy <- liftIO (worldDependencyPolicy universe facts)
   disabled <- liftIO sourceReuseDisabledForRequest
   let sourceInputs = WorldSourceHeaders namespace (if disabled then Nothing else Just headers) Nothing headerPolicy
+        (servicePackageSource (universePackageAssociation universe))
   pendingImports <- withHeldWorldSourceRefusal $ liftIO
     (readWorldImportBasis sourceInputs reader current facts verifiedDeclarations
       capturedRequests parsedDemand)
@@ -6681,14 +6690,14 @@ requireProduct _ Nothing = liftIO $ ioError $ userError
 
 -- Resolved direct imports include unused, instance-only and compiler-inserted
 -- package imports; interface dependencies alone do not retain that boundary.
-directPackageImports :: HscEnv -> TcGblEnv -> IO PackageImportEvidence
-directPackageImports env tcg = do
+directPackageImports :: PackageRootSource -> HscEnv -> TcGblEnv -> IO PackageImportEvidence
+directPackageImports source env tcg = do
   let imported = Map.keys (imp_mods (tcg_imports tcg))
       selected = [owner | owner <- imported
         , not (isHomeUnit (hsc_home_unit env) (moduleUnit owner))
         , owner /= gHC_PRIM]
   roots <- forM selected $ \owner -> do
-    witness <- packageImportRoot env owner
+    witness <- packageImportRootUsing source env owner
     either (ioError . userError . ("direct package import unavailable: " ++)) pure witness
   pure (PackageImportEvidence (Set.toAscList (Set.fromList roots))
     [CompilerPrimitive | gHC_PRIM `elem` imported])
@@ -6902,6 +6911,7 @@ runCompileCycle selection cycleState retained incarnation timing requestIdentity
       setSession (hydratedExactEnvironment hydrated)
       pure inputs {wsibImports=completed,wsibHydratedImports=hydrated}
     let completedVariant = variant {pvSourceRoute=maybe (pvSourceRoute variant) CellRoute completedWorldSources}
+        packageSource = maybe observationPackageSource worldPackageSource (pvWorldNamespace completedVariant)
         shippedSources = maybe PhysicalSources (CapturedSources . worldNamespace) (pvWorldNamespace variant)
     importEnvironment <- getSession
     sourceObservation <- timeDetailPhase timing "ghc_setup" "source_observation" $ liftIO $ case completedWorldSources of
@@ -6944,7 +6954,7 @@ runCompileCycle selection cycleState retained incarnation timing requestIdentity
               let roots = [stabilizeEffectRows (typedCaptureType captured)
                     | item <- pendingSegmentItems segment, captured <- typedItemCaptures item]
               admitted <- if hostBindingOriginsRequired roots then originAdmissions else pure Map.empty
-              prepare shippedSources env admitted segment)
+              prepare packageSource shippedSources env admitted segment)
               `catch` \(failure :: SomeException) -> do
                 recordLoadFailure loadFailureOwner (TypedTargetPreparation targetName)
                   (case fromException failure :: Maybe SomeAsyncException of
@@ -8283,7 +8293,7 @@ runCompileCycle selection cycleState retained incarnation timing requestIdentity
               traceNativeUses "load.after_simplify" (mg_module simplified) (mg_binds simplified)
               (tidy, details) <- hscTidy typedEnv simplified
               traceNativeUses "load.after_tidy" (cg_module tidy) (cg_binds tidy)
-              roots <- directPackageImports env tcg
+              roots <- directPackageImports packageSource env tcg
               files <- readIORef (tcg_dependent_files tcg)
               bindingFacts <- evaluate (captureSourceBindingFacts (mg_binds simplified))
               output <- evaluate (ModuleOutput (mg_module simplified) bindingFacts)
@@ -8624,7 +8634,7 @@ runCompileCycle selection cycleState retained incarnation timing requestIdentity
                     (capturedBindingDisplay evalUserBinder tcGblEnv)
                     (capturedCellBinderPins hscEnv tcGblEnv)
                     (foldr (<|>) Nothing [capturedBindingType name tcGblEnv | name <- pepResultBinders plan])))
-                packageRoots <- liftIO (directPackageImports hscEnv tcGblEnv)
+                packageRoots <- liftIO (directPackageImports packageSource hscEnv tcGblEnv)
                 when (ms_mod_name modSum == targetModName') $ liftIO $ hPutStrLn stderr $
                   "tidepool-target phase=desugar module=" ++ targetModName
                 dependentFiles <- liftIO (readIORef (tcg_dependent_files tcGblEnv))
@@ -9505,6 +9515,7 @@ runCompileCycle selection cycleState retained incarnation timing requestIdentity
               , ownedPprDependencies = capturedDependencies
               , ownedPprProductInterfaces = productInterfaces
               , ownedPprFinalizedModules = finalizedModules
+              , ownedPprPackageSource = packageSource
               , ownedPprPackageImports = packageRoots
               , ownedPprNativeInputBasis = nativeInputs
               , ownedPprCandidateAdmissions = []
@@ -9536,6 +9547,7 @@ runCompileCycle selection cycleState retained incarnation timing requestIdentity
               , ownedPprDependencies = capturedDependencies
               , ownedPprProductInterfaces = productInterfaces
               , ownedPprFinalizedModules = finalizedModules
+              , ownedPprPackageSource = packageSource
               , ownedPprPackageImports = packageRoots
               , ownedPprNativeInputBasis = nativeInputs
               , ownedPprCandidateAdmissions = Map.elems acceptedCandidates
@@ -12377,10 +12389,10 @@ captureHeldWorldSourceSelection headers reuse facts accumulated imported (WorldP
         pure (checked,keys,Nothing)
       Just (batch,sources) -> do
         -- Keep the driver's Finder and check its current package selections.
-        -- No package file observation or temporary canonical view crosses phases.
+        -- Only boot-qualified package seals can cross phases.
         let packages = Map.fromList [(root,key) | (key,entry) <- Map.toList (Map.restrictKeys typeEntries demanded)
               , root <- packageInterfaces (worldTypeEntryPackages entry)]
-        liftIO $ withPackageRootObservations environment $ \observations ->
+        liftIO $ withPackageRootObservationsUsing (worldPackageSource headers) environment $ \observations ->
           forM_ (Map.toAscList packages) $ \(root,key) ->
             validatePackageImportRootWithin observations root >>= either
               (const (throwIO (ExecutionSourcePackageChanged key))) pure
@@ -12687,7 +12699,8 @@ validateCanonicalSourceInputsWithViews interfaceViews
   -- Share physical package reads only while resolving these imports. Each
   -- occurrence checks its own selected owner and its importer's proof. Close
   -- the observation before checkOldIface can load another interface.
-  qualifiedImports <- liftIO $ withPackageRootObservations env $ \observations ->
+  qualifiedImports <- liftIO $ withPackageRootObservationsUsing
+    (maybe observationPackageSource worldPackageSource headers) env $ \observations ->
     forM sourceChecks $ \(key,summary,logical,sourceProof,originalImports,packageProof) -> do
       resolved <- forM [(boot,edge) | (boot,edges) <-
           [(False,ms_textual_imps summary),(True,ms_srcimps summary)], edge <- edges] $ \(boot,(qualifier,name)) -> do

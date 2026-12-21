@@ -1036,7 +1036,7 @@ prepareArtifactsWithProjectionIntent prior project originalInterfaces outDir com
             modifyIORef' finalProjections (Map.insert entry final)
             pure []
           else do
-            identifiers <- resolvePackageGlobals hscEnv additions >>= either (ioError . userError) pure
+            identifiers <- resolvePackageGlobals (pprPackageSource prepared) hscEnv additions >>= either (ioError . userError) pure
             unless (map preparedRootIdentity identifiers == additions) $
               ioError (userError "package recovery root differs from canonical original global")
             pure identifiers
@@ -1439,8 +1439,8 @@ prepareWorldCellQuestion bound question = withCompilerTiming WorldPreparation $ 
             writeIORef preparedBatch Nothing
             let stagingRoot = stageDirectory </> "typed-session-" ++ show index
                 typedPlan = preparedTypedSegmentPlan authored
-                prepare sources environment admissions typed = do
-                  batch <- prepareTypedSegmentSessionBindings sources environment admissions typed stagingRoot
+                prepare packageSource sources environment admissions typed = do
+                  batch <- prepareTypedSegmentSessionBindings packageSource sources environment admissions typed stagingRoot
                   writeIORef preparedBatch (Just batch)
                   pure (typedSegmentSessionEnvironment batch,typedSegmentSessionGlobals batch,typedSegmentSessionInterfaces batch)
             completed <- compilePreparedWorldSegmentRequest bound

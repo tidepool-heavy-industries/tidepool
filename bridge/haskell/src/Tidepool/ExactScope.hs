@@ -125,7 +125,7 @@ import Tidepool.ExecutionSource
 import Tidepool.LocalNativeDeclaration
   ( LocalNativeDeclarationAdmission, localNativeOwner, localNativeProof )
 import Tidepool.PackageWitness
-  ( PackageOccurrence(..), PackageRelation(..)
+  ( PackageRootSource, observationPackageSource, PackageOccurrence(..), PackageRelation(..)
   , AdmittedPackageImports, PackageImportEvidence, decodeCapturedPackageImportsWithTiming, emptyAdmittedPackageImports, extendAdmittedPackageImportsWith, extendAdmittedPackageImportsWithFacts
   , revalidateAdmittedPackageImports, validateAdmittedPackageSelection )
 import Tidepool.OwnedInputTransport (OriginalInputKind(..), OriginalInputImage(..), InputAcquisition(..), decodeInputAcquisition)
@@ -508,12 +508,15 @@ data RetainedOriginalInputs = RetainedOriginalInputs
 
 -- An admission shares physical decodes across independently selected TYPE
 -- closures. The custody and semantic rows still come from each demand.
-data WorldInputReader = WorldInputReader !(MVar RetainedOriginalInputs) !RequestIfaceDecoder
+data WorldInputReader = WorldInputReader !(MVar RetainedOriginalInputs) !PackageRootSource !RequestIfaceDecoder
 
 newWorldInputReader :: ExactInputOwner -> IO WorldInputReader
-newWorldInputReader (ExactInputOwner _ state) = do
+newWorldInputReader = newWorldInputReaderUsing observationPackageSource
+
+newWorldInputReaderUsing :: PackageRootSource -> ExactInputOwner -> IO WorldInputReader
+newWorldInputReaderUsing source (ExactInputOwner _ state) = do
   RetainedOriginalInputs _ decoder _ _ _ <- readMVar state
-  WorldInputReader state <$> newAdmissionIfaceDecoder decoder
+  WorldInputReader state source <$> newAdmissionIfaceDecoder decoder
 
 -- A held primary selection keeps only raw ModIface decodes of interfaces
 -- already charged to that World. The original-image decoder below it has a
@@ -531,14 +534,14 @@ newWorldPrimaryDecoder owner facts = do
   _ <- pruneRequestIfaceDecoder seals (worldIfaceDecoder reader)
   pure (Just (WorldPrimaryDecoder reader))
 
-newWorldAdmissionReader :: ExactInputOwner -> Maybe WorldPrimaryDecoder -> IO WorldInputReader
-newWorldAdmissionReader owner@(ExactInputOwner _ state) retained = case retained of
-  Just (WorldPrimaryDecoder (WorldInputReader prior decoder)) | state == prior ->
-    WorldInputReader state <$> newAdmissionIfaceDecoder decoder
-  _ -> newWorldInputReader owner
+newWorldAdmissionReader :: PackageRootSource -> ExactInputOwner -> Maybe WorldPrimaryDecoder -> IO WorldInputReader
+newWorldAdmissionReader source owner@(ExactInputOwner _ state) retained = case retained of
+  Just (WorldPrimaryDecoder (WorldInputReader prior _ decoder)) | state == prior ->
+    WorldInputReader state source <$> newAdmissionIfaceDecoder decoder
+  _ -> newWorldInputReaderUsing source owner
 
 worldIfaceDecoder :: WorldInputReader -> RequestIfaceDecoder
-worldIfaceDecoder (WorldInputReader _ decoder) = decoder
+worldIfaceDecoder (WorldInputReader _ _ decoder) = decoder
 
 newExactInputOwner :: IO ExactInputOwner
 newExactInputOwner = do
@@ -1936,7 +1939,7 @@ readExactScopeWithOwner (ExactInputOwner retentionLimit state) path = do
            matches <- either fail pure (admitNativeDependencies census history resolutions)
            let historical = [(nativeCensusOwner source,groups) | (_,(source,groups)) <- history]
            selectedProducts <- selectedCensusProducts nativeDescriptors census
-           roots <- extendAdmittedPackageImportsWithFacts (\(iface,artifact,sha) -> do
+           roots <- extendAdmittedPackageImportsWithFacts observationPackageSource (\(iface,artifact,sha) -> do
              payload <- readVerified artifact (4 * 1024 * 1024) sha
              _ <- readVerified (exactPath iface) (32 * 1024 * 1024) (exactSha256 iface)
              Right <$> memoOriginalFact counts timing "original_inputs.packages" packagesState
@@ -2992,7 +2995,7 @@ worldCellOperandCapturedInputs (WorldCellOperandInputs _ _ _ _ _ inputs) = input
 
 readWorldCellOperandWithOwner :: WorldInputReader -> HscEnv -> WorldInputFacts -> FilePath -> BS.ByteString -> BS.ByteString
   -> IO WorldCellOperandInputs
-readWorldCellOperandWithOwner owner@(WorldInputReader state _) env facts path expectedSHA expectedIdentity = acquire `catch` classify
+readWorldCellOperandWithOwner owner@(WorldInputReader state _ _) env facts path expectedSHA expectedIdentity = acquire `catch` classify
   where
     classify (failure :: IOException) = throwIO (WorldInputsFailure
       (if isUserError failure then WorldInputsCorrupt else WorldInputsUnavailable) (show failure))
@@ -3102,18 +3105,18 @@ worldTypeEntryInterfaceBody :: WorldTypeClosureEntry -> ArtifactBytes
 worldTypeEntryInterfaceBody (WorldTypeClosureEntry _ _ _ _ _ body) = body
 
 -- Selection borrows facts from the exact admitted row. Its immutable token
--- still authenticates the offered seal; installed bytes and the current package
--- selection are checked freshly before these facts become available to callers.
-readWorldPackageInputsWithCustody :: HscEnv -> RequestOriginalInputs -> Map.Map InterfaceOwner WorldAdmittedRow
+-- still authenticates the offered seal. Check installed bytes against the
+-- compiler source and require the current environment to select each path.
+readWorldPackageInputsWithCustody :: PackageRootSource -> HscEnv -> RequestOriginalInputs -> Map.Map InterfaceOwner WorldAdmittedRow
   -> IO (Either String (Map.Map InterfaceOwner PackageImportEvidence))
-readWorldPackageInputsWithCustody env custody rows = do
+readWorldPackageInputsWithCustody source env custody rows = do
   packages <- Map.traverseWithKey (\_ (WorldAdmittedRow _ (ScopeInterfaceInput (_,path,sha) _) _ _ evidence) -> do
     _ <- capturedRequestInputToken custody path sha
     pure evidence) rows
   let inputs = Map.map (\row -> case worldAdmittedInput row of ScopeInterfaceInput input _ -> input) rows
       readFacts row = pure $ maybe (Left "world package proof lost its selected owner") Right
         (Map.lookup (rowOwner row) packages)
-  admitted <- extendAdmittedPackageImportsWithFacts readFacts emptyAdmittedPackageImports (Map.elems inputs)
+  admitted <- extendAdmittedPackageImportsWithFacts source readFacts emptyAdmittedPackageImports (Map.elems inputs)
   case admitted of
     Left reason -> pure (Left reason)
     Right selection -> do
@@ -3149,12 +3152,12 @@ readWorldTypeInputs owner env facts roots = case walk Map.empty roots of
 readManifestWorldTypeInputs :: WorldInputReader -> HscEnv -> WorldInputFacts -> RequestOriginalInputs
   -> [(WorldArtifactBinding,BS.ByteString,WorldAdmittedRow)]
   -> IO (Either String (Map.Map InterfaceOwner WorldTypeClosureEntry))
-readManifestWorldTypeInputs (WorldInputReader _ decoder) env facts custody contributions = case checked >>= validate of
+readManifestWorldTypeInputs (WorldInputReader _ source decoder) env facts custody contributions = case checked >>= validate of
   Left reason -> pure (Left reason)
   Right selected -> do
     let admittedRows = Map.map (\(_,_,row) -> row) selected
         rows = Map.map worldAdmittedInput admittedRows
-    packages <- readWorldPackageInputsWithCustody env custody admittedRows
+    packages <- readWorldPackageInputsWithCustody source env custody admittedRows
     case packages of
       Left reason -> pure (Left reason)
       Right packageFacts -> do

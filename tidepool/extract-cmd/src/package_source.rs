@@ -119,8 +119,13 @@ impl<'a> Decoder<'a> {
     fn hash(&mut self) -> io::Result<[u8; 32]> {
         self.take(32)?.try_into().map_err(invalid)
     }
+    fn word(&mut self) -> io::Result<u32> {
+        Ok(u32::from_le_bytes(
+            self.take(4)?.try_into().map_err(invalid)?,
+        ))
+    }
     fn frame(&mut self) -> io::Result<&'a [u8]> {
-        let count = u32::from_le_bytes(self.take(4)?.try_into().map_err(invalid)?) as usize;
+        let count = self.word()? as usize;
         self.take(count)
     }
     fn path(&mut self) -> io::Result<PathBuf> {
@@ -145,6 +150,38 @@ impl<'a> Decoder<'a> {
             Err(invalid("trailing package source control bytes"))
         }
     }
+}
+
+// The service authenticates the whole envelope. The worker interprets the
+// closure and exact route membership. Its boot commitment covers GHC facts.
+fn profile_commitment(bytes: &[u8], seal: [u8; 32], identity: [u8; 32]) -> io::Result<[u8; 32]> {
+    if digest(bytes) != seal {
+        return Err(invalid("immutable service profile digest differs"));
+    }
+    let mut decoder = Decoder(bytes);
+    if decoder.take(8)? != b"TPSPF002" {
+        return Err(invalid("unsupported immutable service profile version"));
+    }
+    let facts = decoder.frame()?;
+    if !facts.starts_with(b"TPGHC002") {
+        return Err(invalid("unsupported GHC profile facts version"));
+    }
+    let mut profile_identity = Sha256::new();
+    profile_identity.update(b"Tidepool GHC supported package profile v2\0");
+    profile_identity.update(facts);
+    if <[u8; 32]>::from(profile_identity.finalize()) != identity {
+        return Err(invalid("immutable profile identity differs"));
+    }
+    for _ in 0..decoder.word()? {
+        decoder.frame()?;
+    }
+    for _ in 0..decoder.word()? {
+        decoder.frame()?;
+        decoder.word()?;
+        decoder.frame()?;
+    }
+    decoder.end()?;
+    Ok(digest(facts))
 }
 
 fn capture_provider(file: &File, expected: &[u8; 32]) -> io::Result<File> {
@@ -604,23 +641,7 @@ impl ConfiguredSource {
             return Err(invalid("service profile must be an immutable Nix object"));
         }
         let profile_bytes = read_bounded(&File::open(&profile_path)?)?;
-        if digest(&profile_bytes) != profile_sha {
-            return Err(invalid("immutable service profile digest differs"));
-        }
-        let mut profile_decoder = Decoder(&profile_bytes);
-        if profile_decoder.take(8)? != b"TPSPF001" {
-            return Err(invalid("unsupported immutable service profile version"));
-        }
-        let facts = profile_decoder.frame()?;
-        if !facts.starts_with(b"TPGHC002") {
-            return Err(invalid("unsupported GHC profile facts version"));
-        }
-        let mut profile_identity = Sha256::new();
-        profile_identity.update(b"Tidepool GHC supported package profile v2\0");
-        profile_identity.update(facts);
-        if <[u8; 32]>::from(profile_identity.finalize()) != self.profile {
-            return Err(invalid("immutable profile identity differs"));
-        }
+        let commitment = profile_commitment(&profile_bytes, profile_sha, self.profile)?;
         Ok(ServicePackageSource {
             configuration: Arc::clone(self),
             epoch,
@@ -628,7 +649,7 @@ impl ConfiguredSource {
             receipt_sha,
             profile_path,
             profile_sha,
-            commitment: digest(facts),
+            commitment,
             acquisition: AcquisitionObservation::NotConfigured,
             _owner: None,
         })
@@ -1135,6 +1156,37 @@ pub(crate) struct WorkerPackageBootReceipt {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn profile_routes_are_sealed_separately_from_ghc_boot_facts() {
+        let facts = b"TPGHC002";
+        let identity = digest(b"Tidepool GHC supported package profile v2\0TPGHC002");
+        let mut profile = b"TPSPF002\x08\0\0\0TPGHC002\x01\0\0\0\x0c\0\0\0/nix/store/a".to_vec();
+        let mut legacy = profile.clone();
+        legacy[7] = b'1';
+        assert!(profile_commitment(&legacy, digest(&legacy), identity).is_err());
+        assert!(profile_commitment(&profile, digest(&profile), identity).is_err());
+
+        profile.extend_from_slice(&0_u32.to_le_bytes());
+        let empty_seal = digest(&profile);
+        assert_eq!(
+            profile_commitment(&profile, empty_seal, identity).unwrap(),
+            digest(facts)
+        );
+        profile.truncate(profile.len() - 4);
+        profile.extend_from_slice(b"\x01\0\0\0\x01\0\0\0u\0\0\0\0\x04\0\0\0A.hi");
+        let seal = digest(&profile);
+        assert_eq!(
+            profile_commitment(&profile, seal, identity).unwrap(),
+            digest(facts)
+        );
+        assert!(profile_commitment(&profile, seal, [0; 32]).is_err());
+        assert!(profile_commitment(&profile, empty_seal, identity).is_err());
+        let truncated = &profile[..profile.len() - 1];
+        assert!(profile_commitment(truncated, digest(truncated), identity).is_err());
+        profile.push(0);
+        assert!(profile_commitment(&profile, digest(&profile), identity).is_err());
+    }
 
     fn pending_retirement() -> (tempfile::TempDir, PathBuf) {
         let owner = tempfile::tempdir().unwrap();

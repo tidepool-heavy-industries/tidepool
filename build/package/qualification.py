@@ -403,40 +403,150 @@ def package_profile_facts(body: bytes) -> dict:
     return result
 
 
-def _package_nix_roots(path: Path) -> list[Path]:
-    """Retain each immutable alias owner as well as its target; no mutable hops."""
-    pending = path.parts
-    if pending[:3] != ("/", "nix", "store") or len(pending) < 4:
-        raise ValueError(f"supported package path is outside immutable Nix storage: {path}")
-    pending, current, roots, links = list(pending[3:]), Path("/nix/store"), set(), 0
-    while pending:
-        component = pending.pop(0)
-        if component == "..":
-            if current == Path("/nix/store"):
-                raise ValueError(f"supported package alias crosses mutable storage: {path}")
-            current = current.parent
-            continue
-        current /= component
-        roots.add(Path(*current.parts[:4]))
-        info = current.lstat()
-        if stat.S_ISLNK(info.st_mode):
-            links += 1
-            if links > 40:  # Linux pathname-resolution symlink limit.
-                raise ValueError(f"supported package path exceeds symlink resolution limit: {path}")
-            target = Path(os.readlink(current))
-            if target.is_absolute():
-                if target.parts[:3] != ("/", "nix", "store") or len(target.parts) < 4:
-                    raise ValueError(f"supported package alias crosses mutable storage: {current}")
-                pending = list(target.parts[3:]) + pending
-                current = Path("/nix/store")
-            else:
-                pending = list(target.parts) + pending
+_NIX_STORE = Path("/nix/store")
+
+
+class _PackageNixRoutes:
+    """Discover alias owners, or restrict a walk to one captured closure."""
+    def __init__(self, closure: set[Path] | None = None):
+        self.closure = closure
+        self.roots: set[Path] = set()
+        # Only non-symlink directory edges proved in this immutable closure.
+        # Every symlink hop still counts against the whole route.
+        self.directories: dict[tuple[Path, str], Path] = {}
+
+    def resolve(self, path: Path) -> Path:
+        """Check every prefix before following it, including owners hidden by '..'."""
+        pending = path.parts
+        depth = len(_NIX_STORE.parts)
+        if pending[:depth] != _NIX_STORE.parts or len(pending) <= depth:
+            raise ValueError(f"supported package path is outside immutable Nix storage: {path}")
+        pending, current, links = list(pending[depth:]), _NIX_STORE, 0
+        while pending:
+            component = pending.pop(0)
+            if component in ("", "."):
+                continue
+            if component == "..":
+                if current == _NIX_STORE:
+                    raise ValueError(f"supported package alias crosses mutable storage: {path}")
                 current = current.parent
-        elif pending and not stat.S_ISDIR(info.st_mode):
-            raise ValueError(f"supported package path traverses a non-directory: {current}")
-    if len(current.parts) < 4:
-        raise ValueError(f"supported package path names the whole Nix store: {path}")
-    return sorted(roots)
+                continue
+            edge = current, component
+            if edge in self.directories:
+                current = self.directories[edge]
+                continue
+            current = current / component
+            if edge[0] == _NIX_STORE:
+                if self.closure is not None and current not in self.closure:
+                    raise ValueError(f"unsupported package alias outside retained closure: {current}")
+                self.roots.add(current)
+            info = current.lstat()
+            if stat.S_ISLNK(info.st_mode):
+                links += 1
+                if links > 40:  # Linux pathname-resolution symlink limit.
+                    raise ValueError(f"supported package path exceeds symlink resolution limit: {path}")
+                # A trailing slash or '/.' requires the preceding component to be
+                # a directory. Path.parts would silently discard that constraint.
+                target = os.readlink(current)
+                if target.startswith("/"):
+                    if not target.startswith(str(_NIX_STORE) + "/"):
+                        raise ValueError(f"supported package alias crosses mutable storage: {current}")
+                    target = target[len(str(_NIX_STORE)) + 1:]
+                    current = _NIX_STORE
+                else:
+                    current = current.parent
+                pending = target.split("/") + pending
+            elif stat.S_ISDIR(info.st_mode):
+                self.directories[edge] = current
+            elif pending:
+                raise ValueError(f"supported package path traverses a non-directory: {current}")
+        if current == _NIX_STORE:
+            raise ValueError(f"supported package path names the whole Nix store: {path}")
+        return current
+
+
+def _package_nix_roots(path: Path) -> list[Path]:
+    routes = _PackageNixRoutes()
+    routes.resolve(path)
+    return sorted(routes.roots)
+
+
+def _package_interface_suffixes(directory: Path, closure: set[Path]):
+    """Qualify lexical GHC routes. Unproved leaves remain observation-only."""
+    routes = _PackageNixRoutes(closure)
+
+    def descend(physical: Path, prefix: Path, ancestors: set[Path]):
+        with os.scandir(physical) as entries:
+            for entry in entries:
+                if "\\" in entry.name:
+                    continue
+                suffix = prefix / entry.name
+                child = physical / entry.name
+                try:
+                    entry.name.encode("utf-8")
+                    # Extend a checked directory directly for regular entries.
+                    # A new alias must satisfy the limit for the *whole* route.
+                    if entry.is_symlink():
+                        child = routes.resolve(directory / suffix)
+                        mode = child.lstat().st_mode
+                    else:
+                        mode = entry.stat(follow_symlinks=False).st_mode
+                except (ValueError, OSError):
+                    continue
+                if stat.S_ISDIR(mode):
+                    if child not in ancestors:
+                        yield from descend(child, suffix, ancestors | {child})
+                elif stat.S_ISREG(mode) and entry.name.endswith(".hi") and entry.name != ".hi":
+                    yield str(suffix)
+
+    physical = routes.resolve(directory)
+    yield from descend(physical, Path(), {physical})
+
+
+def _package_profile_wrapper(body: bytes, facts: dict, objects: list[str]) -> bytes:
+    """The profile bound covers the capture, closure and route membership together."""
+    wrapper = bytearray(b"TPSPF002")
+
+    def reserve(size):
+        total = len(wrapper) + size
+        if total > PACKAGE_PROFILE_LIMIT:
+            raise ValueError(f"package profile wrapper requires at least {total} bytes; bound {PACKAGE_PROFILE_LIMIT}")
+
+    reserve(len(body) + 8)
+    wrapper.extend(_package_frame(body))
+    wrapper.extend(struct.pack("<I", len(objects)))
+    for value in objects:
+        frame = _package_frame(value)
+        reserve(len(frame))
+        wrapper.extend(frame)
+    closure = set(map(Path, objects))
+    reserve(4)
+    count_offset = len(wrapper)
+    wrapper.extend(struct.pack("<I", 0))
+    count = 0
+    for unit in facts["units"]:  # GHC supplies sorted unique unit IDs.
+        selected = set()
+        for ordinal, directory in enumerate(unit["import_dirs"]):
+            key = _package_frame(unit["unit_id"]) + struct.pack("<I", ordinal)
+            suffixes, pending_bytes = [], 0
+            for suffix in _package_interface_suffixes(Path(directory), closure):
+                encoded = suffix.encode()
+                pending_bytes += len(key) + 4 + len(encoded)
+                reserve(pending_bytes)
+                if len(unit["import_dirs"]) > 1:
+                    # Finder returns the literal path. Repeated or nested
+                    # import directories must not give that path two rows.
+                    path = os.path.join(directory, suffix)
+                    if path in selected:
+                        raise ValueError(f"duplicate package route for {unit['unit_id']}: {path}")
+                    selected.add(path)
+                suffixes.append(encoded)
+            for suffix in sorted(suffixes):
+                wrapper.extend(key)
+                wrapper.extend(_package_frame(suffix))
+            count += len(suffixes)
+    struct.pack_into("<I", wrapper, count_offset, count)
+    return bytes(wrapper)
 
 
 def _package_profile_paths(facts: dict) -> list[Path]:
@@ -534,24 +644,21 @@ def declare_compiler_service_source(args) -> Path:
         raise ValueError("provider Python requires one canonical Nix object")
     provider_guard = str(python_roots[0])
     roots = sorted({provider_guard, *(str(root) for path in selected for root in _package_nix_roots(path))})
-    # TPSPF001 admits canonical top-level objects; aliases within those objects
+    # TPSPF002 admits canonical top-level objects; aliases within those objects
     # retain their source and target roots through the single route validator.
     if any(Path(root).resolve(strict=True) != Path(root) for root in roots):
         raise ValueError("supported package profile requires canonical top-level Nix objects")
     closure = nix_metadata(tools, roots)
     if any(Path(root).resolve(strict=True) != Path(root) for root in closure["closure"]):
         raise ValueError("supported package profile requires canonical top-level closure objects")
-    wrapper = (b"TPSPF001" + _package_frame(body) + struct.pack("<I", len(closure["closure"]))
-               + b"".join(_package_frame(path) for path in closure["closure"]))
-    if len(wrapper) > PACKAGE_PROFILE_LIMIT:
-        raise ValueError(f"package profile wrapper has {len(wrapper)} bytes; bound {PACKAGE_PROFILE_LIMIT}")
-    profile = output / "compiler-package-profile-v1"
+    wrapper = _package_profile_wrapper(body, facts, closure["closure"])
+    profile = output / "compiler-package-profile-v2"
     profile.write_bytes(wrapper)
     profile_hash = sha256(profile)
     profile_store = _package_subprocess(
         [str(tools / "bin/nix-store"), "--print-fixed-path", "sha256", profile_hash, profile.name],
         stdout_only=True, text=True, timeout=60).strip()
-    if not re.fullmatch(r"/nix/store/[a-z0-9]{32}-compiler-package-profile-v1", profile_store):
+    if not re.fullmatch(r"/nix/store/[a-z0-9]{32}-compiler-package-profile-v2", profile_store):
         raise ValueError("Nix did not predict the immutable package profile path")
     provider = output / "qualification.py"
     shutil.copyfile(Path(__file__).resolve(), provider)

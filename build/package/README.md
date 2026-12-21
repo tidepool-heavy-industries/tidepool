@@ -82,6 +82,15 @@ profile, source record and launch configuration. The declared configuration is
 an expectation; actual service acquisition, worker boot and readiness issue the
 runtime association.
 
+The immutable `TPSPF002` profile seals the GHC capture, the Nix closure and a
+sorted table of regular `.hi` routes. Each row names the exact GHC unit, its
+zero-based import directory index and the relative interface suffix. Declaration
+checks every alias hop against the same closure before including a route. An
+unqualified leaf remains observation-only. The worker hashes selected interface
+bytes on demand. The 16 MiB control-file limit covers the entire profile. The
+GHC facts identity is unchanged, while the service source seal covers the whole
+profile. Regenerate older declarations before starting a new service.
+
 Each compiler epoch retains its separate acquisition plan, immutable imported
 profile and registered roots through the existing acquire/settle/release protocol.
 Do not move or reuse those roots as run-retention receipts. The run's roots live

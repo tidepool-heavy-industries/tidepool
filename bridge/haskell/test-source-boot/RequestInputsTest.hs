@@ -157,7 +157,7 @@ import Tidepool.ExtractRequest
   , RequestField(..), workerArgv, workerRequestFromArgv )
 import Tidepool.TypedSegment (typedSegmentPlanItems, TypedItemPlan(..), TypedItemPlacement(..), TypedItemBody(..))
 import Tidepool.GhcPipeline
-  ( CompilerScope, PipelineSelection(..), CompilePurpose(..), pprPipelineResult, prHscEnv, prWarningDiagnostics, runPipelineSessionSelected
+  ( CompilerScope, PipelineSelection(..), CompilePurpose(..), pprPipelineResult, pprPackageSource, prHscEnv, prWarningDiagnostics, runPipelineSessionSelected
   , scopedCompile, scopedEnsureWorld, scopedReadExactScope, scopedCompileWorldCell, scopedPrepareWorldCellStage, scopedValidateWorldCell
   , compiledWorldProductIdentity, worldProductIdentityDigests
   , completedCompilerWorldStage, compilerPreparedBodies, compilerOriginalProjections, withCompiledWorldStage
@@ -184,7 +184,8 @@ import Tidepool.ImportAdmission
   ( compilationScope, compilationSourceSelection
   , writeCheckedExactCompilation, writeRetainedExactCompilation
   , ExactCompilationPublication(..), writeRetainedExactCompilationWithOutputsAndPublication )
-import Tidepool.PackageWitness (PackageOccurrence(..), PackageRelation(..), PackageImportRoot(..), PackageImportEvidence(..), decodeCapturedPackageImports)
+import Tidepool.PackageWitness (PackageOccurrence(..), PackageRelation(..), observationPackageSource, PackageImportRoot(..), PackageImportEvidence(..), decodeCapturedPackageImports
+  , PackageRootSource, packageImportRoot, validatePackageImportRootUsing)
 import Tidepool.PackageWitness (readCompilerPackageBoot, requireObservationPackageEnvironment, captureSupportedPackageProfileWith)
 import Tidepool.ArtifactBytes
 import Tidepool.RequestInputs
@@ -240,7 +241,7 @@ import CodecFixtureSupport
   , ScopeCodecField(..), ScopeCodecAcquisition(..), replaceScopeCodecAcquisition, scopeCodecTerm )
 import SourceBootFixtureSupport (withScratch, withTiming, digest, capturePreparedFixture, captureDiagnostics, captureDiagnosticsWithCounters, capturedDiagnosticCounterValues
   , CapturedDiagnosticCounters, DiagnosticCounterCaptureFailure(..), requireUserError
-  , rootedProfileIdentity, rootedProfilePath, rootedProfileSha256, withRootedCompilerEnvironment, withQuietStdout)
+  , rootedProfileIdentity, withRootedCompilerEnvironment, withQuietStdout)
 
 -- These controls prove syntax correspondence, not source permission. The disk
 -- target is invalid Haskell throughout: only GHC's targetContents path can
@@ -2184,7 +2185,7 @@ semanticWorldInputControls published interfaceOnlyParcel handles work scopePath 
         -- Remove original-image retention to isolate the primary decoder.
         liftIO (commitWorldInputRetention worker 0 (pure ()))
         primaryDecoder <- liftIO (newWorldPrimaryDecoder worker facts)
-        owner <- liftIO (newWorldAdmissionReader worker primaryDecoder)
+        owner <- liftIO (newWorldAdmissionReader observationPackageSource worker primaryDecoder)
         result <- liftIO (hydrateWorldDeclarationInputs owner emptyHydratedInterfaceClosure environment facts)
         liftIO $ case result of
           Right (current,_,[verified]) | accept
@@ -2196,13 +2197,13 @@ semanticWorldInputControls published interfaceOnlyParcel handles work scopePath 
                   readCapturedExactIfaceArtifacts (worldIfaceDecoder owner) (const (pure (captureArtifactBytes BS.empty)))
                     current (map worldTypeEntryArtifact (Map.elems entries))
                 (_,cold) <- newWorldInputReader worker >>= select
-                (_,retained) <- newWorldAdmissionReader worker primaryDecoder >>= select
+                (_,retained) <- newWorldAdmissionReader observationPackageSource worker primaryDecoder >>= select
                 other <- newExactInputOwner
-                (_,replaced) <- newWorldAdmissionReader other primaryDecoder >>= select
+                (_,replaced) <- newWorldAdmissionReader observationPackageSource other primaryDecoder >>= select
                 let names = hsc_NC current
                 fresh <- newMVar =<< readMVar (nsNames names)
                 let changedIssuer = current {hsc_NC=names {nsNames=fresh}}
-                changedReader <- newWorldAdmissionReader worker primaryDecoder
+                changedReader <- newWorldAdmissionReader observationPackageSource worker primaryDecoder
                 (_,changed) <- captureDiagnostics (readWorldTypeInputs changedReader changedIssuer facts [key] >>= either fail pure)
                 unless (Map.member key entries && counterValues "package_proof.union_extensions" warm == [1]
                     && counterValues "package_proof.union_extensions" retained == [1])
@@ -3216,6 +3217,33 @@ data BashRecipeReceiptExpectation
   | FreshRecipePhysicalTextReceipt
   | FreshRecipeSourcelessTextReceipt
 
+-- Exercise the source held by a real World result. A warm immutable leaf
+-- cannot endorse either a contradictory witness or a different Finder path.
+-- The alternate path itself must remain mutable between validations.
+checkRootedPackageSelection :: FilePath -> PackageRootSource -> HscEnv -> IO ()
+checkRootedPackageSelection alternate source environment = do
+  owner <- findImportedModule environment (mkModuleName "Prelude") NoPkgQual >>= \found ->
+    case found of
+      Found _ selected -> pure selected
+      _ -> fail "rooted package control could not select Prelude"
+  expected <- packageImportRoot environment owner >>= either fail pure
+  let validate = validatePackageImportRootUsing source
+      refuse env witness = validate env witness >>= \checked -> case checked of
+        Left _ -> pure ()
+        Right () -> fail "rooted package control accepted stale evidence"
+  validate environment expected >>= either fail pure
+  refuse environment expected {packageSha256=replicate 64 '0'}
+  (_,location) <- readPackageInterface environment owner >>= either (fail . show) pure
+  BS.readFile (packagePath expected) >>= BS.writeFile alternate
+  finder <- initFinderCache
+  addModuleToFinder finder (GWIB owner NotBoot) (location {ml_hi_file=alternate})
+  let isolated = environment {hsc_FC=finder}
+      moved = expected {packagePath=alternate}
+  refuse isolated expected
+  validate isolated moved >>= either fail pure
+  BS.writeFile alternate "changed"
+  refuse isolated moved
+
 worldCarriedImportFixture :: CarriedImportFixtureCase -> IO ()
 worldCarriedImportFixture fixtureCase = withTiming $ withScratch $ \work ->
   bracket (newIORef []) (\owners -> readIORef owners >>= mapM_ hClose) $ \handles -> do
@@ -3382,6 +3410,8 @@ worldCarriedImportFixture fixtureCase = withTiming $ withScratch $ \work ->
                   bindings = pprOriginalBindings prepared
                   references = pprOriginalReferences prepared
                   targetOwner = tcg_mod (prTargetTcGblEnv pipeline)
+              when (generation == 119 && fixtureCase == CarriedBashCase) $
+                checkRootedPackageSelection (work </> "alternate-package.hi") (pprPackageSource prepared) environment
               targetFinalized <- maybe (fail "literal Bash lost its finalized target") pure
                 (Map.lookup (moduleName targetOwner) (pprFinalizedModules prepared))
               let core = cg_binds (finalizedTidyGuts targetFinalized)
@@ -4494,7 +4524,10 @@ worldCanonicalOriginalReuse = withTiming $ withScratch $ \work ->
             reusedHeader = "world.cell.source_headers_reused.main:FreshCanonicalBridge"
             encodings = "finalized_package_encoding_attempts"
             captures = "finalized_module_capture_reuses"
-            nativeCounters = (scanned,64) : frontendCounters ++ [(encodings,64),(captures,64),("world.cell.source_frontends.main:FreshCanonicalBridge",32)
+            packageCounters = [(name,512) | name <- ["package_preflight.root_requests"
+              ,"package_preflight.physical_reads","package_source.reused","package_source.acquired"
+              ,"package_source.unqualified"]]
+            nativeCounters = (scanned,64) : frontendCounters ++ packageCounters ++ [(encodings,64),(captures,64),("world.cell.source_frontends.main:FreshCanonicalBridge",32)
               ,(parsedHeader,32),(reusedHeader,32)
               ,("finalized_core_admitted_seeds",64)
               ,("world.cell.canonical_body_cache_hits",64),("original_prepared_cache_hits",64)]
@@ -4540,6 +4573,17 @@ worldCanonicalOriginalReuse = withTiming $ withScratch $ \work ->
           (warm,warmEvidence,warmDiagnostics) <- captureDiagnosticsWithCounters nativeCounters
             (prepare compiler identity reference rootB "native-warm" 91)
           requireProducts expected warm `onException` hPutStrLn stderr warmDiagnostics
+          -- Every import must still select its current owner. A repeated
+          -- request on this rooted boot needs no installed-file observations.
+          let total counter = sum <$> observed warmEvidence counter
+          requests <- total "package_preflight.root_requests"
+          hits <- total "package_source.reused"
+          reads <- total "package_preflight.physical_reads"
+          acquired <- total "package_source.acquired"
+          unqualified <- total "package_source.unqualified"
+          unless (requests > 0 && hits >= requests && reads + acquired + unqualified == 0)
+            (fail ("repeated World package witness work (requests,hits,reads,acquired,unqualified): "
+               ++ show (requests,hits,reads,acquired,unqualified)))
           bodyHits <- observed warmEvidence "world.cell.canonical_body_cache_hits"
           preparedHits <- observed warmEvidence "original_prepared_cache_hits"
           warmSeeds <- observed warmEvidence "finalized_core_admitted_seeds"
@@ -4650,13 +4694,16 @@ worldCanonicalOriginalReuse = withTiming $ withScratch $ \work ->
         ready <- scopedEnsureWorld compiler (ExactInputsRequest identity (CompleteExactInputs packetPath))
         reference <- requireReady ready
         let coldCounters = [("world.cell.source_frontends.main:" ++ name,1) | name <- names]
-              ++ [(scanned,64),("world.cell.sibling_canonical_bodies",64),("finalized_core_admitted_seeds",64)]
+              ++ [("package_source.acquired",512),(scanned,64),("world.cell.sibling_canonical_bodies",64),("finalized_core_admitted_seeds",64)]
         (cold,coldEvidence,coldDiagnostics) <- captureDiagnosticsWithCounters coldCounters
           (prepare compiler identity reference rootB "native-cold" 101)
         requireProducts expected cold `onException` hPutStrLn stderr coldDiagnostics
         coldIdentity <- freshInterface cold
         unless (firstIdentity == coldIdentity)
           (fail "identical captured sources changed interface across independent World materializations")
+        coldPackages <- observed coldEvidence "package_source.acquired"
+        unless (sum coldPackages > 0)
+          (fail "independent rooted boot inherited an earlier universe's package observations")
         coldScans <- observed coldEvidence scanned
         coldDonations <- observed coldEvidence "world.cell.sibling_canonical_bodies"
         unless (coldScans == [0] && null coldDonations)
@@ -6422,8 +6469,8 @@ worldCellAdmissionParse = withCapturedWorldContext $ \handles work producer prof
                                 (fail "metadata control lost its actual successor stage") pure
                               successorSource <- maybe (fail "metadata control lost its typed successor plan") pure
                                 (heldWorldCellStageTypedSource successorIssued)
-                              let prepareSuccessor sources environment admissions segment = do
-                                    batch <- prepareTypedSegmentSessionBindings sources environment admissions segment
+                              let prepareSuccessor packageSource sources environment admissions segment = do
+                                    batch <- prepareTypedSegmentSessionBindings packageSource sources environment admissions segment
                                       (metadataDirectory </> "successor-typed-session")
                                     pure (typedSegmentSessionEnvironment batch, typedSegmentSessionGlobals batch,
                                       typedSegmentSessionInterfaces batch)
@@ -7193,11 +7240,6 @@ rawWorldHex (a:b:rest) = case readHex [a,b] of
   _ -> fail "world producer has malformed SHA"
 rawWorldHex _ = fail "world producer has an odd SHA length"
 
--- The production package profile matched to this checkout's declared GHC
--- libdir. The preparation test bootstraps that same profile through the
--- resident compiler service rather than fabricating boot metadata.
-
-
 compilerTimingControl :: IO ()
 compilerTimingControl = bracket
   ((,) <$> lookupEnv "TIDEPOOL_TIMING_SUMMARY" <*> lookupEnv "TIDEPOOL_TIMING")
@@ -7477,8 +7519,8 @@ compilerTimingRoundtrip = withTiming $ withScratch $ \work -> do
     completedBatch <- newIORef Nothing
     let path = work </> "TelemetryTyped.hs"
         plan = preparedTypedSegmentPlan source
-        prepare sources environment admissions segment = do
-          batch <- prepareTypedSegmentSessionBindings sources environment admissions segment (work </> "typed-stage")
+        prepare packageSource sources environment admissions segment = do
+          batch <- prepareTypedSegmentSessionBindings packageSource sources environment admissions segment (work </> "typed-stage")
           writeIORef completedBatch (Just batch)
           pure (typedSegmentSessionEnvironment batch, typedSegmentSessionGlobals batch,
             typedSegmentSessionInterfaces batch)

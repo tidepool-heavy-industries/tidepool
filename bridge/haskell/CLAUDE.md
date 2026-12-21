@@ -167,6 +167,9 @@ Supported package observation uses `--capture-supported-package-profile-v2`
 and `TPGHC002`. Preserve raw expanded database and unit directory paths: their
 source qualifier owns kernel-order alias validation and retention. Canonical
 targets alone erase mutable intermediate paths and cannot issue a rooted boot.
+The `TPSPF002` wrapper also qualifies installed interfaces by unit, raw import
+directory ordinal and relative path. Keep its authenticated route table separate
+from the GHC facts identity.
 
 ## Toolchain resolution and deployment
 
@@ -490,17 +493,21 @@ These labels carry no selection authority. Reject external file usages during
 recompilation checks and keep this distinction in filesystem trace assertions.
 
 Installed packages belong to the matched pinned immutable compiler universe.
-Their exact resolution is checked in each consuming environment, with fresh
-interface seal observations at admission and terminal publication. Package
-objects and shared libraries are not request snapshots. Current source selection,
+Resolve every import in the consuming environment and check its full witness.
+A rooted World worker can reuse the digest and length of a successfully read
+interface for its boot lifetime only at the exact qualified unit and path.
+Keep unqualified files and observation-mode workers on fresh operation-local
+reads. Reapply byte limits on reuse. Package objects and shared libraries
+are outside request snapshots. Current source selection,
 source/dependency and negative-candidate checks remain fresh. Prepared candidate
 results retain the issuer's opaque admission through certification and program
 retention. Captured originals remain available from their immutable byte owner;
 terminal publication does not reopen their origin or materialization paths.
 Retention and checked receipt publication capture source evidence before one
 terminal proof over their required scopes. That proof shares current scope,
-package/import and newly materialized output observations; no observations
-survive into publication, cancellation recovery or further compiler work.
+package/import and newly materialized output observations. Discard all
+operation-local observations before publication, cancellation recovery or
+further compiler work.
 `CertifiedOriginalProducts` retains the final fresh dependency evidence after
 native output readiness is established. Ordinary, staged and retained publication
 issue that evidence directly; the earlier prepared interface inventory cannot
