@@ -26,6 +26,24 @@ smallest additional measurement that distinguishes competing explanations.
 
 ## Measure host preparation and compiler residence
 
+The hosted display benchmarks emit `hosted-campaign-phases` after
+shutdown. Join the recorded operation IDs and physical compiler requests
+to the same daemon epoch. Setup, warmup seeds, measured waves, replies and
+shutdown each have a disjoint wall interval or sum of intervals. For
+concurrent cells the interval runs from the first issue to the last display.
+`between_waves_ns` covers the remaining time, including placement and
+verification. The launch operation can span child waves. Attribute its
+compiler work by request ID and its elapsed time by the actual wave clock.
+
+A daemon reservation may be released before any dequeue. Account for that
+release separately. A measured compiler request still requires its own
+dequeue and terminal outcome. With full tracing, join the dequeue's worker
+PID and transaction ordinal to the worker's request ordinal. Compare
+`worker_response` events for `encode_started`, `encoded`, `put_returned`
+and `flush_returned` with the daemon's waiting and first positive read
+events. A partial status header can account for that first read. A missing
+event alone does not identify where a worker blocked.
+
 Normal run traces include compact INFO `invocation_summary` records (schema 2)
 for `cell.prepare` and `cell.seal`. They distinguish preparation before END from
 post-END sealing, retain sequential phase totals and unaccounted wall time, and
@@ -469,14 +487,29 @@ scoring whole displays.
 Compare these observations on the same driver, worker and source domain.
 
 * Pair `exact_iface_decode_reads` with `exact_iface_decode_reuse` by owner.
-  A live admission can share a decode across consumers of the same sealed
-  input in one NameCache. Each consumer still supplies its own input token.
+  The selected primary can lend a decode across matching World successors
+  in one NameCache. Each consumer still supplies its own input token.
 * `world.cell.committed_driver_reused_modules` counts a successful join with
-  previously committed topology. `world.cell.qualified_driver_reused_modules`
-  counts a join with this operation's canonical qualification. That
-  qualification may itself borrow topology. Never add these counts to
+  a committed graph. `world.cell.qualified_driver_reused_modules` counts a
+  join with this operation's canonical qualification. That qualification
+  may itself borrow the graph. Avoid adding these counts to
   `world.cell.committed_qualification_reused_modules` as distinct modules.
-  Header reuse measures syntax, independently of frontend or body reuse.
+  A retained graph skips header processing entirely.
+  `world.cell.committed_qualification_homes` counts allocations offered
+  before declaration hydration. Only actual overlap selects them.
+* `world.cell.direct_driver_modules` counts the checked support roster
+  underneath a fresh driver that bypassed Make. Compare actual target
+  frontends, demand resolutions, rebindings and post-load work.
+* `world.cell.sibling_tickets_examined` covers one scan at first local
+  miss. `world.cell.sibling_donor_rank.*` counts the chosen ticket's
+  position among other Worlds, including pending plans. Correlate a
+  contribution with that stage's projection work.
+* Compare `package_source.acquired`, `package_source.reused` and
+  `package_source.unqualified` on the same worker. These measure digest
+  observations. Decoding the contents of a package interface for GHC is a
+  separate operation. Compare recovery's
+  `prepared_recover_package_expansion_hits` with actual plan and unit work
+  after the first demand. Changed roots can still require another expansion.
 * Compare `finalized_package_encoding_attempts` with
   `finalized_module_capture_reuses` for the same set of finalized owners.
   Count generated drivers, validation-only imports, and body promotions

@@ -87,10 +87,40 @@ Publication and completion recheck the generated target on disk. The
 captured namespace owns support bytes and negative lookups for the life of
 the World. Exact requests outside a World keep physical candidate lists
 and filesystem checks.
-When canonical qualification supplies an exact, diagnostic-free HOME
-closure for one isolated driver, the driver can join its own downsweep to
-those same summaries after confirming the current Finder owners. Other
-drivers retain the full downsweep.
+
+Successful dependency publication can retain one closed support graph.
+Each member pairs its immutable source and resolved, diagnostic-free header
+with the actual ordered HOME edges. A receiving stage binds its own output
+locations. The new driver's ordinary imports must still select and reach
+that exact set. An extra source, a boot edge or a diagnostic that needs the
+whole graph takes the ordinary discovery path. Captured modules cannot
+use external response files for compiler options.
+
+A successor with the same authenticated primary selection can also borrow
+its predecessor's interface decoder. A closed canonical selection may retain
+its exact HOME allocations when GHC tied the details in the worker boot
+context. This keeps the previous target, temporary Finder and diagnostic
+hooks out of lazy interface details. Hydration selects overlapping inputs
+before checking declarations. Current lexical imports, package choices,
+interface compatibility and body demand are checked separately.
+
+For an ordinary single generated target, a complete checked memo roster
+and the same installed HOME details allow the existing deferred frontend
+to run directly. This leaves no Make mutation or post-load barriers.
+A partial roster or a different allocation goes through Make. Both paths
+check the target under the same plugin policy and diagnostics.
+
+A canonical body miss can borrow from a committed sibling under the same
+worker, producer, profile and captured source domain. The first local miss
+takes a stage-local snapshot of eligible donors. Each exact version selects
+its own compatible donor. A newer incomplete plan cannot hide one. Raw
+projections come from the selected donor and still need site checks.
+
+For package recovery the checkpoint can carry one completed package-only
+extension. The first projection establishes current demand. Matching roots,
+types, reachability, retained generations and live body authorities let
+recovery attach that extension before the final projection. Work staged by
+a failed output writer stays private.
 
 The compiler and host must upgrade together. Finite compilation and cold
 recovery continue to use their own self-contained evidence.
