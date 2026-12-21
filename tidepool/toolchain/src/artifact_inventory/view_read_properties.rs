@@ -812,7 +812,7 @@ proptest! {
             check_read_projection(&selected)?;
         }
 
-        // Exercise parent-linked same-inventory merging and cross-inventory
+        // Exercise same-inventory merging and cross-inventory
         // admission of identical content IDs from an independent graph.
         let same_merged = peer.merge_fixture_selections(&extended).unwrap();
         check_read_projection(&same_merged)?;
@@ -1054,8 +1054,13 @@ fn empty_observation_preserves_inherited_roots_and_separate_native_custody() {
         empty.merge_fixture_selections(&inherited).unwrap(),
         inherited.merge_fixture_selections(&empty).unwrap(),
     ] {
-        assert!(Arc::ptr_eq(&merged.lease, &inherited.lease));
         check_empty_observation(&merged, false).unwrap();
+        assert_eq!(merged.selection_snapshot(), inherited.selection_snapshot());
+        assert_eq!(merged.lease.payloads.len(), inherited.lease.payloads.len());
+        for (id, entry) in &inherited.lease.payloads {
+            assert!(Arc::ptr_eq(entry, &merged.lease.payloads[id]));
+        }
+        check_scoped_projection_closure(&merged).unwrap();
     }
 
     let native = all
@@ -1229,6 +1234,7 @@ fn same_inventory_merge_keeps_custody_after_peer_read_caches_drop() {
     let right = all
         .select_roots(vec![entries[1].descriptor.id])
         .expect("right selected root belongs to the view");
+    drop(entries);
     check_read_projection(&left).unwrap();
     check_read_projection(&right).unwrap();
 
@@ -1236,6 +1242,12 @@ fn same_inventory_merge_keeps_custody_after_peer_read_caches_drop() {
     let right_reads = Arc::downgrade(&right.reads);
     let left_lease = Arc::downgrade(&left.lease);
     let right_lease = Arc::downgrade(&right.lease);
+    let acquisitions = [&left, &right]
+        .into_iter()
+        .flat_map(|view| view.lease.payloads.iter())
+        .map(|(id, entry)| (*id, Arc::downgrade(entry)))
+        .collect::<Vec<_>>();
+    let caches = [&left, &right].map(|view| Arc::downgrade(&view.lease.materialization.cache));
     let merged = left
         .merge_fixture_selections(&right)
         .expect("same-inventory merge succeeds");
@@ -1247,17 +1259,30 @@ fn same_inventory_merge_keeps_custody_after_peer_read_caches_drop() {
     drop(right);
     assert!(left_reads.upgrade().is_none());
     assert!(right_reads.upgrade().is_none());
-    assert!(left_lease.upgrade().is_some());
-    assert!(right_lease.upgrade().is_some());
+    assert!(left_lease.upgrade().is_none());
+    assert!(right_lease.upgrade().is_none());
 
     drop(all);
     drop(empty);
+    // The merged view owns the original payload and file-cache handles
+    // independently of both retired issuing views.
+    for (id, entry) in &acquisitions {
+        assert!(Arc::ptr_eq(
+            &entry.upgrade().unwrap(),
+            &merged.lease.payloads[id]
+        ));
+    }
+    assert!(caches.iter().all(|cache| cache.upgrade().is_some()));
     assert_eq!(
         inventory.node_count(),
         exhaustive_oracle(&merged).closure.len()
     );
     check_read_projection(&merged).unwrap();
     drop(merged);
+    assert!(acquisitions
+        .iter()
+        .all(|(_, entry)| entry.upgrade().is_none()));
+    assert!(caches.iter().all(|cache| cache.upgrade().is_none()));
     assert_eq!(inventory.node_count(), 0);
     let state = inventory.0.lock().expect("inventory lock");
     assert!(state.payload_count() == 0);
