@@ -3,7 +3,7 @@
 module Tidepool.FatIface.Internal
   ( LoadCache, newLoadCache, copyLoadCache, mergeLoadCaches, selectLoadCaches
   , CompletedLoads, freezeLoadCache, thawLoadCache, selectCompletedLoads, restrictCompletedLoads
-  , evictLoadCache, lookupLoadCache, lookupCompletedLoadCache
+  , evictLoadCache, lookupLoadCache, lookupCompletedLoadCache, adjustCompletedLoad, mergeLoadCachesWith
   , privateComponents, withCapturedIface
   , OwnerInterfaceContext(..), issueOwnerInterfaceContext
   ) where
@@ -95,6 +95,14 @@ lookupCompletedLoadCache (LoadCache ref) key = withMVar ref $ \entries ->
     Just (Cached value) -> Just value
     _ -> Nothing
 
+-- Only an already completed value may acquire additional immutable evidence.
+-- Never insert an evicted key or settle a concurrent loader.
+adjustCompletedLoad :: Ord key => LoadCache key value -> key -> (value -> value) -> IO ()
+adjustCompletedLoad (LoadCache ref) key revise = modifyMVar_ ref $ \entries ->
+  case Map.lookup key entries of
+    Just (Cached old) -> evaluate (Map.insert key (Cached $! revise old) entries)
+    _ -> pure entries
+
 -- | Canonical weakly connected components for a directed adjacency map.
 -- Vertices are the map keys; references outside that census are ignored here
 -- and must be rejected by the caller that owns the source graph.
@@ -132,9 +140,16 @@ copyLoadCache (LoadCache ref) = do
 -- | Select completed entries from each source before combining them. Earlier
 -- sources win duplicate keys; in-flight ownership is never transferred.
 mergeLoadCaches :: Ord key => [(LoadCache key value, key -> Bool)] -> IO (LoadCache key value)
-mergeLoadCaches sources = do
+mergeLoadCaches = mergeLoadCachesWith const
+
+mergeLoadCachesWith :: Ord key => (value -> value -> value)
+  -> [(LoadCache key value, key -> Bool)] -> IO (LoadCache key value)
+mergeLoadCachesWith combine sources = do
   selected <- mapM (\(LoadCache ref, keep) -> completedEntries keep <$> readMVar ref) sources
-  LoadCache <$> newMVar (Map.unions selected)
+  LoadCache <$> newMVar (Map.unionsWith merge selected)
+  where
+    merge (Cached left) (Cached right) = Cached $! combine left right
+    merge earlier _ = earlier
 
 -- | Resolve only the requested keys. Historical maps may contain many other
 -- owners; selection neither visits their entries nor transfers loading cells.

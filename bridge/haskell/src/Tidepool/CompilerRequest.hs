@@ -931,9 +931,10 @@ prepareArtifactsWithProjectionIntent prior project originalInterfaces outDir com
                     (moduleUnit (fatOriginalOwner (preparedComponentVersion component)))
                   homeComponents = filter isHome (closureComponentSelections recovered)
                   packageComponents = filter (not . isHome) (closureComponentSelections recovered)
-              NativeProjection <$> project (projectPreparedPackageProjection hscEnv hostBindings
+              projected <- projectPreparedPackageProjection (compilerPreparedBodies recoveryCaches) hscEnv hostBindings
                 (symbolOccurrence entry) homeSelection homeComponents packageComponents
-                (closureReachability recovered))
+                (closureReachability recovered)
+              NativeProjection <$> project projected
           let globals = case pending of
                 PortableCandidate candidate -> candidateGlobals candidate
                 NativeProjection projection -> packageProjectionGlobals projection

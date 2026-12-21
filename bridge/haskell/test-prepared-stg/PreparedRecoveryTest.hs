@@ -89,7 +89,7 @@ import Tidepool.ExecutionEncode (projectedGroupEncodingInput, projectedGroupEnco
 import Tidepool.ExecutionSchema
   ( Architecture(..), Endianness(..), Group(..), HeapBinding(..)
   , GlobalDecl(..), HeapRhs(..), SymbolIdentity(..), ConstructorIdentity(..), TypeIdentity(..), TypeVersion(..), TargetDescriptor(..)
-  , TopBinding(..), WireProgram(..), ProjectedGroup(..), ConstructorDecl(..) )
+  , TopBinding(..), WireProgram(..), ProjectedGroup(..), ProjectedGroupBody(..), ConstructorDecl(..) )
 import Tidepool.FatIface
   ( newFatIfaceCache, newOwnerInterfaceCache, lookupFatIfaceComponents
   , FatIfaceComponentLookup(..), fatSelectionComponents
@@ -107,10 +107,11 @@ import Tidepool.CertifiedProducts (resolvePackageGlobal)
 import Tidepool.PreparedStg
   ( PreparedCoverage(..), pmModule, pmIdentityResolver, pmCoverage, pmBindings, pmSiteRejections, RecoveredModuleFailure(..)
   , newPreparedBodyCache, freezePreparedBodyCache, restrictPreparedBodySnapshot, thawPreparedBodyCache
-  , newPackagePreparationContext, newPreparedComponentUnitsPreparerWithPackages, PackagePreparationFailure(..)
+  , PackagePreparationContext, newPackagePreparationContext, newPreparedComponentUnitsPreparerWithPackages, PackagePreparationFailure(..)
+  , mergePreparedBodyCaches, packagePreparedBodySnapshot
   , prepareModule, acquirePreparedModule, runPreparedModuleTask
   , prepareRecoveredBodies, newPreparedComponentUnitsPreparer, runPreparedComponentTask, preparedComponentModules
-  , preparedComponentUnitRows, preparedUnitReferences, preparedUnitModule
+  , preparedComponentUnitRows, preparedUnitReferences, preparedUnitModule, samePreparedUnit
   , preparedExpectedEntry, capturePreparedPackageInterfaces )
 import Tidepool.PreparedSites (SiteRejection(..))
 import Tidepool.Timing (timeSection)
@@ -1180,10 +1181,10 @@ verifyContextHistories owner first second = do
       QC.counterexample (show operations) (QC.ioProperty (history False operations)))
   unless (QC.isSuccess result) (fail "retained declaring-context histories diverged")
 
--- Each comparison reuses one real defining component and one reached group
--- census. Only the consuming target's roots change; package ownership does not.
+-- Changing the consuming roots preserves the same package group. A second
+-- preparation with the same version and declaring context is a distinct owner.
 packageGroupContextIsolation :: IO ()
-packageGroupContextIsolation = withRootProjectionFixture $ \environment _ context -> do
+packageGroupContextIsolation = withRootProjectionFixture $ \packages environment _ context -> do
   let owner = mkModule (stringToUnit "ghc-internal") (mkModuleName "GHC.Internal.Show")
       root = SymbolIdentity "ghc-internal" "GHC.Internal.Show" "value" "itos" Nothing
       concrete = (projectionEntry context) { symbolOccurrence = "concreteAnswer" }
@@ -1200,15 +1201,16 @@ packageGroupContextIsolation = withRootProjectionFixture $ \environment _ contex
   selection <- lookupFatIfaceComponents environment cache owner [varName identifier] >>= \case
     FatIfaceComponents selected -> pure selected
     _ -> fail "monomorphic package root lacks its genuine defining component"
-  acquire <- newPreparedComponentUnitsPreparer environment owners bodies
+  acquire <- newPreparedComponentUnitsPreparerWithPackages packages environment owners bodies
   task <- acquire Nothing selection >>= either (fail . show) pure
   completed <- runPreparedComponentTask task >>= either (fail . show) pure
   let modules = preparedComponentModules completed
       seeds = nonDetEltsUniqSet (preparedSeedUniques direct modules)
       reached = admitReachFacts seeds (map (preparedModuleReachFacts direct) modules)
         emptyPreparedReachability
-      products selected = do
-        rows <- either (fail . show) pure (projectPreparedPackageGroups selected [completed] reached)
+      project cache' selected = projectPreparedPackageGroups cache' selected [completed] reached
+      products cache' selected = project cache' selected >>= either (fail . show) observe
+      observe rows = do
         let exact = [(projectedBinders group,(projectedPackageDefiningVersion product,
                     projectedPackageInterfaceSha256 product,projectedGroupEncodingBytes encoding))
               | product <- rows,let encoding = projectedPackageEncoding product
@@ -1216,12 +1218,59 @@ packageGroupContextIsolation = withRootProjectionFixture $ \environment _ contex
         assert (not (null exact) && length exact == Map.size (Map.fromList exact)
             && any (elem root . fst) exact)
           "standalone package control lost its actual monomorphic root"
-        pure (Map.fromList exact)
+        physical <- forM rows $ \group -> evaluate (projectedGroupEncodingInput (projectedPackageEncoding group))
+          >>= makeStableName
+        pure (Map.fromList exact,physical,rows)
       bodyHashes = Map.map (\(_,_,bytes) -> shaHex bytes)
   assert (not (null seeds)) "monomorphic package control selected zero roots"
-  transitiveProducts <- products transitive
-  directProducts <- products direct
-  entryProducts <- products entryOnly
+  ownerSnapshot <- freezeOwnerInterfaceCache owners
+  let checkpoint cache' = packagePreparedBodySnapshot packages ownerSnapshot <$> freezePreparedBodyCache cache'
+  before <- checkpoint bodies
+  (transitiveProducts,first,rows) <- products bodies transitive
+  let groupBodies = [projectedBody (projectedGroupEncodingInput (projectedPackageEncoding row)) | row <- rows]
+  assert (any (not . null . projectedConstructorReplies) groupBodies)
+    "package reuse fixture did not select constructor reply evidence"
+  (directProducts,second,_) <- products bodies direct
+  assert (first == second) "changed target roots re-lowered an already issued package group"
+  untouched <- thawPreparedBodyCache before
+  merged <- mergePreparedBodyCaches [(untouched,const True),(bodies,const True)]
+  retained <- checkpoint merged >>= thawPreparedBodyCache
+  (entryProducts,third,_) <- products retained entryOnly
+  assert (first == third) "package checkpoint discarded projected groups added to existing units"
+  (literalProducts,literal,_) <- products untouched direct
+  assert (literalProducts == directProducts && first /= literal)
+    "private projection escaped into a previously frozen package checkpoint"
+  freshCache <- newPreparedBodyCache
+  prepareAgain <- newPreparedComponentUnitsPreparerWithPackages packages environment owners freshCache
+  freshTask <- prepareAgain Nothing selection >>= either (fail . show) pure
+  fresh <- runPreparedComponentTask freshTask >>= either (fail . show) pure
+  let previousUnits = preparedComponentUnitRows completed
+      freshUnits = preparedComponentUnitRows fresh
+      freshModules = preparedComponentModules fresh
+      freshReach = admitReachFacts (nonDetEltsUniqSet (preparedSeedUniques direct freshModules))
+        (map (preparedModuleReachFacts direct) freshModules) emptyPreparedReachability
+  assert (Map.keysSet previousUnits == Map.keysSet freshUnits
+      && not (and (Map.intersectionWith samePreparedUnit previousUnits freshUnits)))
+    "independent preparation did not exercise equal keys with distinct physical units"
+  (freshProducts,distinct,_) <- projectPreparedPackageGroups bodies direct [fresh] freshReach
+    >>= either (fail . show) observe
+  assert (freshProducts == directProducts && first /= distinct)
+    "independent preparation borrowed an earlier unit's projection or changed its bytes"
+  (_,afterMiss,_) <- products bodies direct
+  assert (afterMiss == first) "a different physical unit displaced the retained projection"
+  let changed = direct { projectionProfile = "different-profile" }
+  (different,_,_) <- products retained changed
+  assert (different /= directProducts) "changed projection profile reused the old package envelope"
+  let globals = [globalIdentity global | body <- groupBodies, global <- projectedGlobals body]
+  imported <- case globals of
+    [] -> fail "package generation control lacks an import"
+    symbol:_ -> pure symbol
+  let captures = direct { projectionRetainedGenerations = Map.singleton imported 7 }
+  expected <- project freshCache captures
+  actual <- project bodies captures
+  case (expected,actual) of
+    (Left failure@InvalidPreparedRepresentation{},Left refusal) | refusal == failure -> pure ()
+    _ -> fail "cached package group concealed a retained generation"
   assert (transitiveProducts == directProducts && transitiveProducts == entryProducts)
     ("consuming roots changed standalone package bytes: transitive=" ++ show (bodyHashes transitiveProducts)
       ++ "; direct=" ++ show (bodyHashes directProducts) ++ "; entry=" ++ show (bodyHashes entryProducts))
@@ -1232,7 +1281,7 @@ packageGroupContextIsolation = withRootProjectionFixture $ \environment _ contex
     ++ "; hashes=" ++ show (bodyHashes transitiveProducts))
 
 auxiliaryAnswerEvidence :: IO ()
-auxiliaryAnswerEvidence = withRootProjectionFixture $ \_ prepared context -> do
+auxiliaryAnswerEvidence = withRootProjectionFixture $ \_ _ prepared context -> do
   let symbol name = (projectionEntry context) { symbolOccurrence = name }
       project roots = either (fail . show) pure (projectPreparedTarget
         (context { projectionAuxiliaryRoots = map symbol roots }) [prepared])
@@ -1253,7 +1302,7 @@ auxiliaryAnswerEvidence = withRootProjectionFixture $ \_ prepared context -> do
     assert ("PolymorphicAnswer" `Set.notMember` names concrete)
       ("polymorphic answer was interned beside a concrete root: " ++ show roots)
 
-withRootProjectionFixture :: (HscEnv -> PreparedModule -> ProjectionContext -> IO a) -> IO a
+withRootProjectionFixture :: (PackagePreparationContext -> HscEnv -> PreparedModule -> ProjectionContext -> IO a) -> IO a
 withRootProjectionFixture action = bracket newDirectory removePathForcibly $ \directory -> do
   let source = directory </> "ProjectionRootIsolation.hs"
   copyFile "test-prepared-stg/ProjectionRootIsolation.hs" source
@@ -1262,6 +1311,7 @@ withRootProjectionFixture action = bracket newDirectory removePathForcibly $ \di
     flags <- getSessionDynFlags
     _ <- setSessionDynFlags (updOptLevel 0 flags)
       { importPaths = [directory], backend = noBackend, ghcLink = NoLink }
+    packages <- getSession >>= liftIO . newPackagePreparationContext
     target <- guessTarget source Nothing Nothing
     setTargets [target]
     load LoadAllTargets >>= \case
@@ -1288,7 +1338,7 @@ withRootProjectionFixture action = bracket newDirectory removePathForcibly $ \di
           , projectionEntry = entry, projectionAuxiliaryRoots = []
           , projectionFormattingAuthority = Nothing, projectionTimeAuthority = Nothing
           , projectionJsonAuthority = Nothing, projectionTextUnit = Nothing }
-    liftIO (action environment prepared context)
+    liftIO (action packages environment prepared context)
   where
     newDirectory = do
       (path,handle) <- openTempFile "/tmp" "tidepool-root-projection"
@@ -1393,12 +1443,12 @@ scenario = do
           , projectionJsonAuthority = Nothing
           , projectionTextUnit = selectedText
           }
+    bodyCache <- liftIO newPreparedBodyCache
     closure <- liftIO $ do
       verifyRecursiveMemberCut context caller
       verifyReferenceHistories context modules
       cache <- newFatIfaceCache
       ownerCache <- newOwnerInterfaceCache
-      bodyCache <- newPreparedBodyCache
       recover <- newPreparedRecovery hsc cache ownerCache bodyCache context modules
       first <- recover entry
       let fstUnits = [prepared | prepared <- closureModules first, recoveredFst prepared]
@@ -1451,13 +1501,13 @@ scenario = do
                 , projectionEntry context `elem` projectedBinders group] == 1)
         "fresh HOME projection lost an owner or its unique entry group"
       let projector = Projection.prepareHomeSelection context (Projection.prepareHomeIndex homes)
-          projectTarget name = projectPreparedPackageProjection hsc [] name projector
+          projectTarget name = projectPreparedPackageProjection bodyCache hsc [] name projector
             [] (closureComponentSelections closure) (closureReachability closure)
           missing = entry {symbolOccurrence = "absentPreparedEntry"}
-      case projectTarget (symbolOccurrence missing) of
+      projectTarget (symbolOccurrence missing) >>= \case
         Left (MissingPreparedEntry requested) | requested == missing -> pure ()
         _ -> fail "shared package projection reused its initial entry for a different target"
-      projection <- either (fail . show) pure (projectTarget (symbolOccurrence entry))
+      projection <- projectTarget (symbolOccurrence entry) >>= either (fail . show) pure
       paired <- either (fail . show) pure (attachPreparedPackageDemand projection emptyOriginalExternalDemand Map.empty)
       assert (null (Projection.packageTargetHomeImports paired))
         "fresh embedded HOME bodies require no external HOME coordinate"
@@ -1485,9 +1535,10 @@ scenario = do
             (nonDetEltsUniqSet (Projection.indexedPreparedSeedUniques importedContext index))
             (map (preparedModuleReachFacts importedContext) (concatMap preparedComponentModules
               (closureComponentSelections closure))) baseReach
-      projected <- either (fail . show) pure (projectPreparedPackageProjection hsc []
+      selected <- projectPreparedPackageProjection bodyCache hsc []
         (symbolOccurrence entry) imports [] (closureComponentSelections closure) importedReach
-          >>= \candidate -> attachPreparedPackageDemand candidate emptyOriginalExternalDemand Map.empty)
+      projected <- either (fail . show) pure
+        (selected >>= \candidate -> attachPreparedPackageDemand candidate emptyOriginalExternalDemand Map.empty)
       let importedProgram = packageTargetProgram projected
           globals = map globalIdentity (programGlobals importedProgram)
           selectedHome = [symbol | symbol <- Map.elems homeImports, symbolOccurrence symbol == "homeValue"]
@@ -1599,8 +1650,8 @@ scenario = do
             let seeds = nonDetEltsUniqSet (preparedSeedUniques selectedContext prepared)
                 reach = admitReachFacts seeds (map (preparedModuleReachFacts selectedContext) prepared)
                   emptyPreparedReachability
-            products <- either (fail . show) pure
-              (projectPreparedPackageGroups selectedContext [completed] reach)
+            products <- projectPreparedPackageGroups bodies selectedContext [completed] reach
+              >>= either (fail . show) pure
             let rows = [(projectedBinders (projectedGroupEncodingInput (projectedPackageEncoding product)),
                          (projectedPackageDefiningVersion product, projectedPackageInterfaceSha256 product,
                           projectedGroupEncodingBytes (projectedPackageEncoding product)))

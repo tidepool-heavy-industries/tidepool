@@ -68,6 +68,7 @@ module Tidepool.ExecutionProjection
 import Control.Exception (evaluate)
 import Control.Concurrent.MVar (MVar, newMVar, readMVar, modifyMVar, modifyMVar_)
 import Control.Monad (foldM, forM, forM_, unless, when)
+import Control.Monad.Except (ExceptT, liftEither, runExceptT, throwError)
 import Control.Monad.State.Strict
 import Data.Bits (shiftR)
 import Tidepool.ArtifactBytes (ArtifactBytes, artifactBytes, artifactDigestBytes)
@@ -166,8 +167,10 @@ import Tidepool.PreparedStg
   , ReboundOriginal, reboundOriginalBodies
   , pmIdentityResolver, pmTypeGraph, pmPreparedSites, pmSiteRejections, pmRequestSiteTyCon, pmStableTopSpellings, pmOriginalTopNames
   , preparedBindingGroups, emptyPreparedBindingView, filterPreparedBindings, preparedRejectsIntrinsic, preparedExpectedEntry
-  , PreparedUnit, preparedUnitReferences
+  , PreparedUnit, preparedUnitReferences, preparedUnitModule, preparedComponentUnits
+  , PreparedBodyCache, preparedUnitProjections, retainPreparedUnitProjections, preparedUsesSiteAuthority
   , PreparedComponents, preparedComponentModules, preparedComponentVersion, preparedComponentInterfaceBody )
+import Tidepool.PreparedStg.Internal (PackageGroupDonor(..), PackageAuthorities(..), PackageSymbolUse(..))
 import Tidepool.PreparedSites (SiteRejection(..))
 import Tidepool.PreparedSites (PreparedSite(..), requestReplyIndex)
 import Tidepool.PreparedSites
@@ -182,7 +185,7 @@ import Tidepool.HostBindingAuthority
   ( HostBindingRepresentation, hostBindingRepresentationConstructors
   , hostBindingRepresentationJsonAuthority )
 import Tidepool.PreparedJson
-  ( JsonAuthority, JsonSpec(..), classifyJson, jsonAuthorityLayout, jsonValueLayoutForType )
+  ( JsonAuthority, JsonSpec(..), classifyJson, jsonAuthorityLayout, jsonAuthorityModules, jsonValueLayoutForType )
 import System.Mem.StableName (StableName, makeStableName, hashStableName)
 
 data ProjectionContext = ProjectionContext
@@ -1293,8 +1296,8 @@ projectGroups strategy purpose context inherited identities codeOrdinal prepared
       [(ordinal,groupBinderSymbols item,fst <$> projectOne emptyReplyRecipeCache ordinal item onlyGroup)
       | (ordinal,item,onlyGroup) <- surviving]
   where
-    -- The receiver's surviving list determines order and demand. Borrowed
-    -- groups have no reply recipes, so the recipe accumulator stays local.
+    -- The receiver's surviving list determines order and demand. A borrowed
+    -- group brings its complete arena but never another traversal's recipes.
     projectNext recipes (ordinal, _, _)
       | Just (binders,group) <- Map.lookup ordinal inherited =
           (recipes,(ordinal,binders,Right group))
@@ -1402,30 +1405,82 @@ projectedPackageYieldSites = projectedGroupYieldSites . projectedPackageEvidence
 -- canonical preparation's complete-owner spellings keep private names stable
 -- when later demand adds a sibling component. Group-local ordinals are not part
 -- of package code identity; the exact binders and body identify the product.
-projectPreparedPackageGroups :: ProjectionContext -> [PreparedComponents]
-  -> PreparedReachability -> Either ProjectionError [ProjectedPackageGroup]
-projectPreparedPackageGroups context components reach =
-  projectPreparedPackageGroupsWithIdentities context components reach
+projectPreparedPackageGroups :: PreparedBodyCache -> ProjectionContext -> [PreparedComponents]
+  -> PreparedReachability -> IO (Either ProjectionError [ProjectedPackageGroup])
+projectPreparedPackageGroups cache context components reach =
+  runExceptT $ projectPreparedPackageGroupsWithIdentities cache context components reach
     (buildTopIdentityMap (concatMap preparedComponentModules components))
 
-projectPreparedPackageGroupsWithIdentities :: ProjectionContext -> [PreparedComponents]
-  -> PreparedReachability -> VarEnv SymbolIdentity -> Either ProjectionError [ProjectedPackageGroup]
-projectPreparedPackageGroupsWithIdentities context components reach identities = do
+projectPreparedPackageGroupsWithIdentities :: PreparedBodyCache -> ProjectionContext -> [PreparedComponents]
+  -> PreparedReachability -> VarEnv SymbolIdentity -> ExceptT ProjectionError IO [ProjectedPackageGroup]
+projectPreparedPackageGroupsWithIdentities cache context components reach identities = do
   unless (length owners == Set.size (Set.fromList owners))
-    (Left (InvalidPreparedRepresentation "package projection repeats a defining owner"))
-  concat <$> traverse projectComponent components
+    (throwError (InvalidPreparedRepresentation "package projection repeats a defining owner"))
+  rows <- concat <$> traverse projectComponent components
+  liftIO $ do
+    timing <- readTimingEnabled
+    when timing $ do
+      let reused = [group | (True,group) <- rows]
+      emitCount True "package_projection.lowered_groups" (fromIntegral (length rows - length reused))
+      emitCount True "package_projection.reused_groups" (fromIntegral (length reused))
+      emitCount True "package_projection.reused_bytes" (sum
+        [fromIntegral (BS.length (projectedGroupEncodingBytes (projectedPackageEncoding group))) | group <- reused])
+  pure (map snd rows)
   where
     -- Shared package definitions cannot borrow the consuming target's answer roots.
     packageContext = context
       { projectionEntry = SymbolIdentity "" "" "value" "" Nothing
       , projectionAuxiliaryRoots = [] }
     owners = map (fatOriginalOwner . preparedComponentVersion) components
+    envelope = ProgramEnvelope schemaVersion (projectionProfile context) (projectionToolchain context)
+      executionAbiVersion (projectionTarget context)
+    authorities = PackageAuthorities (projectionFormattingAuthority context)
+      (projectionTimeAuthority context) (strictMap jsonAuthorityModules (projectionJsonAuthority context))
+      (strictMap (\(TextUnitAuthority unit) -> unit) (projectionTextUnit context))
+    strictMap _ Nothing = Nothing
+    strictMap f (Just value) = Just $! f value
+    -- projectReference checks raw spellings before resolving globals, while
+    -- internGlobal consults generations at the assigned spelling. Neither
+    -- lookup may acquire a generation or an Original through a cached result.
+    matches (PackageSymbolUse name raw mapped) =
+      lookupUFM_Directly identities (getUnique name) == mapped
+      && Map.notMember name (projectionCurrentOriginals context)
+      && Map.notMember raw (projectionRetainedGenerations context)
+      && maybe True (\symbol -> Map.notMember symbol (projectionRetainedGenerations context)) mapped
+    reuse (PackageGroupDonor prior uses encoding issued)
+      | prior == authorities, projectedEnvelope (projectedBody group) == envelope
+      , all matches uses =
+          Just (projectedBinders group, ProjectedGroupEvidence encoding issued [] mempty [])
+      | otherwise = Nothing
+      where group = projectedGroupEncodingInput encoding
+    -- A single physical unit already retains its exact resolver, carrier and
+    -- private spelling view. Never move static replies to a different unit.
+    -- JSON layouts can retain HOME constructors, so keep those request-local.
+    donor prepared binding evidence
+      | not (preparedUsesSiteAuthority prepared)
+      , null (pmSiteRejections prepared), null (pmPreparedSites prepared)
+      , null (projectedGroupYieldSites evidence), null (projectedSites body)
+      , all (staticReply . snd) (projectedConstructorReplies body)
+      , isNothing (projectedJsonLayout body)
+      , all matches uses =
+          BS.length (projectedGroupEncodingBytes encoding) `seq`
+            foldr seq () issued `seq` Just (PackageGroupDonor authorities uses encoding issued)
+      | otherwise = Nothing
+      where
+        encoding = projectedGroupEncoding evidence
+        issued = projectedGroupConstructors evidence
+        body = projectedBody (projectedGroupEncodingInput encoding)
+        facts = extractPreparedFacts (pmModule prepared) [binding]
+        uses = [PackageSymbolUse (varName binder) (idSymbol "value" binder) (lookupVarEnv identities binder)
+               | binder <- topBinders binding ++ preparedReferencedIds facts ++ concatMap snd (preparedClosureCaptures facts)]
+        staticReply (StaticReply _) = True
+        staticReply _ = False
     reached binding = any ((`elementOfUniqSet` reachedUniques reach) . varUnique)
       (topBinders binding)
     projectComponent component = do
       interfaceBody <- maybe
-        (Left (InvalidPreparedRepresentation "package group lacks its defining interface byte witness"))
-        Right (preparedComponentInterfaceBody component)
+        (throwError (InvalidPreparedRepresentation "package group lacks its defining interface byte witness"))
+        pure (preparedComponentInterfaceBody component)
       let version = preparedComponentVersion component
           owner = fatOriginalOwner version
           (interface, core) = fatOriginalFingerprints version
@@ -1436,19 +1491,27 @@ projectPreparedPackageGroupsWithIdentities context components reach identities =
             <> CBOR.encodeString (Text.pack (show interface))
             <> CBOR.encodeString (Text.pack (show core))
       concat <$> traverse (projectModuleGroups owner definingVersion interfaceBody)
-        (preparedComponentModules component)
-    projectModuleGroups owner definingVersion interfaceBody prepared = do
-      let selected = Set.fromList
-            [ ordinal | (ordinal, one) <- preparedBindingGroups prepared
-            , (binding, _) <- pmBindings one, reached binding ]
-      forM (projectPreparedModuleGroupResultsWithIdentities ExecutableTarget packageContext Map.empty
-          identities (const 0) prepared (Just selected)) $ \(_, _, outcome) -> do
-        evidence <- outcome
+        (preparedComponentUnits component)
+    projectModuleGroups owner definingVersion interfaceBody unit = do
+      let prepared = preparedUnitModule unit
+          selected = Map.fromDistinctAscList
+            [ (ordinal,binding) | (ordinal, (binding,_)) <- zip [0..] (pmBindings prepared), reached binding ]
+      known <- liftIO (preparedUnitProjections cache unit)
+      let inherited = Map.mapMaybe reuse (Map.restrictKeys known (Map.keysSet selected))
+      groups <- forM (projectPreparedModuleGroupResultsWithIdentities ExecutableTarget packageContext inherited
+          identities (const 0) prepared (Just (Map.keysSet selected))) $ \(ordinal, _, outcome) -> do
+        evidence <- liftEither outcome
         let group = projectedGroupWire evidence
         unless (all (isNothing . globalRequiredGeneration)
             (projectedGlobals (projectedBody group)))
-          (Left (InvalidPreparedRepresentation "package code captures a runtime generation"))
-        pure (ProjectedPackageGroup owner definingVersion interfaceBody evidence)
+          (throwError (InvalidPreparedRepresentation "package code captures a runtime generation"))
+        pure (ordinal,ProjectedPackageGroup owner definingVersion interfaceBody evidence)
+      let additions = Map.fromDistinctAscList
+            [(ordinal,saved) | (ordinal,group) <- groups, Map.notMember ordinal inherited
+            , Just binding <- [Map.lookup ordinal selected]
+            , Just saved <- [donor prepared binding (projectedPackageEvidence group)]]
+      liftIO (retainPreparedUnitProjections cache unit additions)
+      pure [(Map.member ordinal inherited,group) | (ordinal,group) <- groups]
 
 -- Target code and imported package definitions are one final projection.
 -- Only exports from these exact products may replace known local package tops.
@@ -1570,12 +1633,12 @@ homeRecoveryBasis (PreparedHomeSelection context index _ views facts) =
 originalImportSymbols :: ProjectionContext -> Set SymbolIdentity
 originalImportSymbols = Set.fromList . Map.elems . projectionCurrentOriginals
 
-projectPreparedPackageProjection :: HscEnv -> [HostBindingRepresentation] -> Text
+projectPreparedPackageProjection :: PreparedBodyCache -> HscEnv -> [HostBindingRepresentation] -> Text
   -> PreparedHomeSelection
   -> [PreparedComponents] -> [PreparedComponents] -> PreparedReachability
-  -> Either ProjectionError PreparedPackageProjection
-projectPreparedPackageProjection env hostBindings targetName
-    (PreparedHomeSelection basis index originalIdentities views _) extraHome components reach = do
+  -> IO (Either ProjectionError PreparedPackageProjection)
+projectPreparedPackageProjection cache env hostBindings targetName
+    (PreparedHomeSelection basis index originalIdentities views _) extraHome components reach = runExceptT $ do
   let context = basis {projectionEntry = (projectionEntry basis) {symbolOccurrence = targetName}}
       recoveredHome = concatMap preparedComponentModules extraHome
       home = indexedHomeModules index ++ recoveredHome
@@ -1605,15 +1668,15 @@ projectPreparedPackageProjection env hostBindings targetName
         isNothing (globalRequiredGeneration global)
           && isPackageImportIdentity (globalIdentity global)
   unless (all ((`Set.notMember` packageOwners) . pmModule) home)
-    (Left (InvalidPreparedRepresentation "package target repeats a defining owner as local code"))
-  products <- projectPreparedPackageGroupsWithIdentities context components reach identities
+    (throwError (InvalidPreparedRepresentation "package target repeats a defining owner as local code"))
+  products <- projectPreparedPackageGroupsWithIdentities cache context components reach identities
   let exports = concatMap (projectedBinders . projectedGroupWire . projectedPackageEvidence) products
       imported = Set.fromList exports
   unless (length exports == Set.size imported)
-    (Left (InvalidPreparedRepresentation "package products repeat an exported binder"))
+    (throwError (InvalidPreparedRepresentation "package products repeat an exported binder"))
   PreparedProjection checkedContext selected checkedIdentities <-
-    finishProjection context modules identities selectedHome
-  candidate <- projectPreparedCandidateWithImports (WholeProgramScope originalIdentities imported) hostBindings
+    liftEither (finishProjection context modules identities selectedHome)
+  candidate <- liftEither $ projectPreparedCandidateWithImports (WholeProgramScope originalIdentities imported) hostBindings
     checkedContext selected checkedIdentities
   let localHomeBindings = Set.fromList
         [identity | identity <- candidateBindingIdentities candidate, isHomeUnit (symbolOwner identity)]

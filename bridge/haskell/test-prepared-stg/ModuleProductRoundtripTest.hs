@@ -64,7 +64,7 @@ import Tidepool.GhcPipeline
   ( prHscEnv, PipelineSelection(..), pprPipelineResult, pprModules, pprProductInterfaces, pprFinalizedModules
   , pprAcceptedCandidates, runPipelineSelected )
 import Tidepool.PreparedSites (SiteRejection(..))
-import Tidepool.PreparedStg (pmModule, pmBindings, pmSiteRejections, preparedBindingGroups, filterPreparedBindings)
+import Tidepool.PreparedStg (pmModule, pmBindings, pmSiteRejections, preparedBindingGroups, filterPreparedBindings, newPreparedBodyCache)
 import Tidepool.RetainedUnfoldings (scopeRetainedSummaryHscEnv)
 import Tidepool.ModuleCandidates (candidateModule)
 import Tidepool.Test.GenuineCandidate
@@ -638,7 +638,8 @@ verifyOriginalProductCatalogue work = do
                  (\count -> bodies reach == count && count < bodies full) expectedBodies) $
           fail ("target HOME recovery lost its census, closure or body cut "
             ++ show (projectionAuxiliaryRoots selected,bodies reach,bodies full))
-        pure (projectPreparedPackageProjection env [] (Schema.symbolOccurrence entry) selection [] [] reach)
+        cache <- newPreparedBodyCache
+        projectPreparedPackageProjection cache env [] (Schema.symbolOccurrence entry) selection [] [] reach
       auxiliary root = targetContext {projectionAuxiliaryRoots = [projectionEntry root]}
   blocked <- projectScope (auxiliary rejected) Nothing
   case blocked of

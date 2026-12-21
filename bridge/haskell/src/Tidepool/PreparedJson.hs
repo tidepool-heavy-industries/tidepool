@@ -5,7 +5,7 @@ module Tidepool.PreparedJson
   , classifyJson, resolveJsonAuthority, resolveJsonAuthorityWithCanonicalInterfaces
   , JsonSourceOrigins, JsonSourceOriginFailure(..), captureCompletedJsonSourceOrigins
   , resolveJsonAuthorityWithCompletedSources
-  , jsonAuthorityLayout, jsonValueLayoutForType
+  , jsonAuthorityLayout, jsonAuthorityModules, jsonValueLayoutForType
   ) where
 
 import Control.Monad (void, forM_, unless)
@@ -166,6 +166,11 @@ instance Show JsonAuthority where
 
 jsonAuthorityLayout :: JsonAuthority -> JsonLayout DataCon
 jsonAuthorityLayout (JsonAuthority _ _ _ layout) = layout
+
+-- Negative classification depends on these owners. Keeping them separately
+-- avoids retaining a HOME constructor graph with unrelated package groups.
+jsonAuthorityModules :: JsonAuthority -> (Module, Unit, Module)
+jsonAuthorityModules (JsonAuthority owner textUnit eitherOwner _) = (owner,textUnit,eitherOwner)
 
 resolveJsonAuthority :: HscEnv -> IO (Maybe JsonAuthority)
 resolveJsonAuthority env = resolveJsonAuthorityWithCanonicalInterfaces env Map.empty

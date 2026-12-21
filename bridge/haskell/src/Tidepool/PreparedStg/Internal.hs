@@ -1,6 +1,9 @@
 -- | Compiler-owned prepared representation. Structural projection tests may
 -- inspect malformed IR here; this data issues no source or execution admission.
-module Tidepool.PreparedStg.Internal (PreparedModule(..), PreparedCoverage(..), BindingRoster(..), PreparedEntryContext(..)) where
+module Tidepool.PreparedStg.Internal
+  ( PreparedModule(..), PreparedCoverage(..), BindingRoster(..), PreparedEntryContext(..)
+  , PackageGroupDonor(..), PackageAuthorities(..), PackageSymbolUse(..)
+  ) where
 
 import Data.Map.Strict (Map)
 import Data.Set (Set)
@@ -11,12 +14,30 @@ import GHC.Stg.Syntax (CgStgTopBinding)
 import GHC.Types.Name (Name)
 import GHC.Types.Var (Id)
 import GHC.Types.Var.Set (IdSet)
-import GHC.Unit.Types (Module)
-import Tidepool.ConstructorIdentity (IdentityResolver)
+import GHC.Unit.Types (Module, Unit)
+import Tidepool.ConstructorIdentity (IdentityResolver, IssuedConstructor)
+import Tidepool.ExecutionEncode (ProjectedGroupEncoding)
+import Tidepool.ExecutionSchema (SymbolIdentity)
+import Tidepool.PreparedFormatting (FormattingAuthority)
+import Tidepool.PreparedTime (TimeAuthority)
 import Tidepool.FatIface (OwnerInterfaceContext)
 import Tidepool.EffectSchema (YieldSite)
 import Tidepool.PreparedSites (PreparedSite, SiteRejection, PreparedSiteDependencies)
 import Tidepool.TypePolicy (TypeGraph)
+
+-- Only a completed pure package unit can retain one of these projections.
+-- The unit owns the exact resolver and STG. The consuming target owns all
+-- occurrence indices, selected roots and interface obligations.
+data PackageGroupDonor = PackageGroupDonor !PackageAuthorities ![PackageSymbolUse]
+  !ProjectedGroupEncoding ![IssuedConstructor]
+
+data PackageAuthorities = PackageAuthorities !(Maybe FormattingAuthority)
+  !(Maybe TimeAuthority) !(Maybe (Module, Unit, Module)) !(Maybe Unit)
+  deriving stock (Eq)
+
+-- Resolution distinguishes an unassigned Name from an assigned symbol even
+-- if the raw external spelling is identical.
+data PackageSymbolUse = PackageSymbolUse !Name !SymbolIdentity !(Maybe SymbolIdentity)
 
 -- | A missing top in a complete source module is a producer defect. A package
 -- body subset can still reference unavailable package bodies; those remain

@@ -28,7 +28,8 @@ module Tidepool.PreparedStg
   , runPreparedUnitTaskWithTiming
   , preparedUnitTaskKey, preparedComponentTaskKnown, preparedComponentTaskPending
   , runPreparedUnitTask, finishPreparedComponentTask, preparedComponentUnitRows
-  , PreparedUnit, preparedUnitModule, preparedUnitReferences, samePreparedUnit
+  , PreparedUnit, preparedUnitModule, preparedUnitReferences, samePreparedUnit, preparedComponentUnits
+  , preparedUnitProjections, retainPreparedUnitProjections
   , preparedComponentModules, preparedComponentVersion, preparedComponentInterfaceBody, capturePreparedPackageInterfaces, validatePreparedComponents
   ) where
 
@@ -450,10 +451,10 @@ packagePreparationEnvironment (PackagePreparationContext _ environment) = enviro
 samePackagePreparationContext :: PackagePreparationContext -> PackagePreparationContext -> Bool
 samePackagePreparationContext (PackagePreparationContext first _) (PackagePreparationContext second _) = first == second
 
-data CompletedFatComponent = CompletedFatComponent (Maybe Unique) PreparedUnit
+data CompletedFatComponent = CompletedFatComponent (Maybe Unique) PreparedUnit !(Map Word32 PackageGroupDonor)
 
 completedFatUnit :: CompletedFatComponent -> PreparedUnit
-completedFatUnit (CompletedFatComponent _ unit) = unit
+completedFatUnit (CompletedFatComponent _ unit _) = unit
 
 data PreparedBodyCache = PreparedBodyCache
   { cachedExactBodies :: MVar (Map Module (Map PreparedBodyKey PreparedVariants))
@@ -492,7 +493,7 @@ packagePreparedBodySnapshot (PackagePreparationContext universe environment) own
   PreparedBodySnapshot Map.empty Map.empty (Map.mapWithKey select
     (Map.filterWithKey (\owner _ -> not (isHomeUnit (hsc_home_unit environment) (moduleUnit owner))) components))
   where
-    select owner = Shared.selectCompletedLoads (\(PreparedUnitKey (PreparedUnitOrigin version _) issuer) (CompletedFatComponent origin unit) ->
+    select owner = Shared.selectCompletedLoads (\(PreparedUnitKey (PreparedUnitOrigin version _) issuer) (CompletedFatComponent origin unit _) ->
       origin == Just universe && not (preparedUsesSiteAuthority (preparedUnitModule unit))
         && case lookupOwnerInterfaceSnapshot owners owner of
           Just context -> Shared.ownerInterfaceIdentity context == issuer
@@ -614,8 +615,15 @@ preparedBodyHasOriginalVersion cache version =
 mergeComponentBuckets :: [Map Module (Shared.LoadCache PreparedUnitKey CompletedFatComponent)]
   -> IO (Map Module (Shared.LoadCache PreparedUnitKey CompletedFatComponent))
 mergeComponentBuckets sources = mapM
-  (Shared.mergeLoadCaches . map (\cache -> (cache,const True)))
+  (Shared.mergeLoadCachesWith combine . map (\cache -> (cache,const True)))
   (Map.unionsWith (++) (map (Map.map pure) sources))
+  where
+    -- The earlier source chooses the unit. Later checkpoints may have
+    -- projected additional ordinals of that very same preparation.
+    combine first@(CompletedFatComponent origin unit known) (CompletedFatComponent other next additions)
+      | origin == other && samePreparedUnit unit next =
+          CompletedFatComponent origin unit (Map.union additions known)
+      | otherwise = first
 
 selectOwnerBuckets :: Set.Set Module -> Map Module value -> Map Module value
 selectOwnerBuckets owners entries = Map.fromAscList
@@ -839,6 +847,24 @@ samePreparedUnit :: PreparedUnit -> PreparedUnit -> Bool
 samePreparedUnit (PreparedUnit key _ identity _ _ _) (PreparedUnit key' _ identity' _ _ _) =
   key == key' && identity == identity'
 
+preparedUnitProjections :: PreparedBodyCache -> PreparedUnit -> IO (Map Word32 PackageGroupDonor)
+preparedUnitProjections cache unit = do
+  buckets <- readMVar (cachedFatComponents cache)
+  case Map.lookup (pmModule (preparedUnitModule unit)) buckets of
+    Nothing -> pure Map.empty
+    Just bucket -> Shared.lookupCompletedLoadCache bucket (preparedUnitKey unit) >>= \case
+      Just (CompletedFatComponent _ issued groups) | samePreparedUnit unit issued -> pure groups
+      _ -> pure Map.empty
+
+retainPreparedUnitProjections :: PreparedBodyCache -> PreparedUnit -> Map Word32 PackageGroupDonor -> IO ()
+retainPreparedUnitProjections cache unit additions = unless (Map.null additions) $ do
+  buckets <- readMVar (cachedFatComponents cache)
+  forM_ (Map.lookup (pmModule (preparedUnitModule unit)) buckets) $ \bucket ->
+    Shared.adjustCompletedLoad bucket (preparedUnitKey unit) $ \prior@(CompletedFatComponent origin issued known) ->
+      if samePreparedUnit unit issued && not (preparedUsesSiteAuthority (preparedUnitModule issued))
+        then CompletedFatComponent origin issued (Map.union additions known)
+        else prior
+
 issuePreparedUnit :: Maybe Unique -> PreparedUnitKey -> (PreparedModule -> PreparedModule)
   -> PreparedModule -> IO PreparedUnit
 issuePreparedUnit scope key view raw = do
@@ -922,8 +948,10 @@ runPreparedComponentTask task = do
 
 preparedComponentUnitRows :: PreparedComponents -> Map PreparedUnitKey PreparedUnit
 preparedComponentUnitRows selected = Map.fromList
-  [ (preparedUnitKey unit,unit)
-  | unit <- componentsWorkers selected : map snd (Map.elems (componentsBodies selected)) ]
+  [ (preparedUnitKey unit,unit) | unit <- preparedComponentUnits selected ]
+
+preparedComponentUnits :: PreparedComponents -> [PreparedUnit]
+preparedComponentUnits selected = componentsWorkers selected : map snd (Map.elems (componentsBodies selected))
 
 preparedComponentVersion :: PreparedComponents -> FatOriginalVersion
 preparedComponentVersion = fatSelectionVersion . componentsSelection
@@ -938,8 +966,7 @@ componentRows = map (\(roster,unit) -> (roster,preparedUnitModule unit))
   . Map.elems . componentsBodies
 
 preparedComponentModules :: PreparedComponents -> [PreparedModule]
-preparedComponentModules selected = preparedUnitModule (componentsWorkers selected)
-  : map snd (componentRows selected)
+preparedComponentModules = map preparedUnitModule . preparedComponentUnits
 
 validatePreparedComponents :: PreparedComponents -> IO ()
 validatePreparedComponents selected = checkComponentSelection (componentsSelection selected)
@@ -1021,7 +1048,7 @@ newPreparedComponentUnitsPreparerUsing packages env owners stable = do
                     if disabled then issue else completedFatUnit <$> Shared.lookupLoadCache bucket (key unit)
                       (CompletedFatComponent (case packageContext of
                         Just (PackagePreparationContext identity _) -> Just identity
-                        Nothing -> Nothing) <$> issue))) acquired
+                        Nothing -> Nothing) <$> issue <*> pure Map.empty))) acquired
                 _ -> do
                   acquired <- acquireSite workers (Just version) owner bindings
                   pure $ fmap (\task -> Right (wrap unit $ do
