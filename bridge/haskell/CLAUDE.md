@@ -248,7 +248,7 @@ manifest order into a separately sealed pack. Both endpoints verify the
 physical transfer. The logical stage certificate binds the ordered manifest,
 so the host obtains the same stage identity with a full or empty offer.
 Field 60 also carries a separate sorted offer for finalized payloads,
-package interfaces, package products and World support and dependency
+package interfaces, package products and World support, dependency and selection
 tables. A two-element common file reference
 names a physical output. A three-element reference additionally identifies
 the length of a digest-matched body held by the host. Both consume the full
@@ -256,7 +256,7 @@ logical inventory budget. Package and source evidence still belong to the
 current stage. The program-wide
 union of selected references is derived only for native preparation. A transitive reference may reuse only an exact earlier selected
 capture, preserving its original witness. The table grants no runtime
-value permission. The private `TPCWSOURCE5` receipt carries the same closed stage
+value permission. The private `TPCWSOURCE6` receipt carries the same closed stage
 identity and the completion's ordered materialized root aliases as transport
 DATA. Their positions map back to the captured source domain;
 they neither identify logical worlds nor authorize later filesystem reads.
@@ -266,10 +266,15 @@ rows with their insertion positions, and the digest and length of one
 `<sha256>.dependencies.cbor` file. Both parts carry v4 JSON evidence. The base
 holds the remaining rows, ordered resolutions including negative candidates,
 and package names. Paths use `<zero-based alias ordinal>/<suffix>` or
-`@generated-source`. The input owner may reuse a base encoding after comparing
-all ordered facts under its shared byte allowance. Every publication rechecks
-the consumed sources and issues the descriptor against the current completion.
+`@generated-source`. The receipt keeps current selected Original claims beside
+`null` for an empty selection or a `TPCWSELECT1` descriptor binding digest, length
+and source domain. Its `<sha256>.selected.cbor` holds complete v4 JSON evidence
+with only alias-relative paths. Both bodies use the common file offer. The
+input owner may reuse their encodings independently after comparing all
+ordered facts under its shared byte allowance. Every publication checks
+consumed sources and selected negative candidates against the current completion.
 Ordinary and exact compilation retain their physical `dependencies.json`.
+Exact source selections still embed their physical evidence.
 The matched `TPCWORLD` version 6 carrier exports three compiler roots:
 selected primary rows, occurrences and lexical surface. Its `TPCWREST` version 6
 commitment binds these roots, the captured source seal, producer, profile and

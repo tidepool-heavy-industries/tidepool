@@ -52,7 +52,7 @@ import Tidepool.CompilerExecution
 import Tidepool.CompilerProducts
   ( writeCertifiedSegmentItemProductsWithInputs
   , CertifiedOriginalProducts, writeCertifiedProductsKeepingWithOriginals, newPreparedOriginalInterfaceArtifacts
-  , CompletedWorldProducts, stageWorldProducts, pendingWorldNative, worldStageProductIdentity
+  , CompletedWorldProducts, stageWorldProducts, pendingWorldNative, pendingWorldSourceSelection, worldStageProductIdentity
   , completeWorldProducts
   , WorldStageInputs, exchangeWorldNativeDemand, bindWorldStageInputsWithNativeDemand, requireWorldStageInputs, withWorldStageBasis, worldStagePriorOriginals, withWorldStageBindings, withWorldStageCompilation, newPreparedWorldInterfaceArtifacts
   , stagedOriginalEntryOrdinal, stagedOriginalOutputFiles, stagedRowPackReference, publishStagedOriginalProducts
@@ -1655,13 +1655,13 @@ prepareWorldCellQuestion bound question = withCompilerTiming WorldPreparation $ 
             moduleRow ((unit,name,boot),edges) = encodeListLen 4
               <> text unit <> text name <> encodeBool boot
               <> encodeListLen (fromIntegral (length edges)) <> foldMap importRow edges
-            sourceEnvelope = toStrictByteString (encodeListLen 12 <> text "TPCWSOURCE5"
+            sourceEnvelope = toStrictByteString (encodeListLen 12 <> text "TPCWSOURCE6"
               <> encodeBytes base <> encodeBytes planDigest <> encodeBytes admission
               <> identity
               <> fileRef sourceName <> fileRef (stageName "dependencies.cbor") <> fileRef (stageName "module-package-imports.cbor")
               <> encodeListLen (fromIntegral (length (worldCellExactImports inputFacts)))
               <> foldMap moduleRow (worldCellExactImports inputFacts)
-              <> encodeSourceSelectedOriginals (worldCellSourceSelection inputFacts)
+              <> pendingWorldSourceSelection pendingProducts
               <> encodeListLen (fromIntegral (length (worldCellSourceRootAliases inputFacts)))
               <> foldMap text (worldCellSourceRootAliases inputFacts)
               <> encodeListLen (fromIntegral (length (worldCellSourceImportRoles inputFacts)))

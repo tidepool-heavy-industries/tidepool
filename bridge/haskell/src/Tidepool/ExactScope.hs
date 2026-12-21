@@ -5,7 +5,7 @@
 
 module Tidepool.ExactScope
   ( ExactScope, scopeManifestPath, scopeRequestSha256, scopeProducerSha256, scopeSemanticSha256, scopeLexical, scopeProducts, scopeRecipeOriginals, scopeExecutionGraphs, scopeExecutionOwners, scopePurpose, scopeRequestTypes, scopeSourceSelectedOwners, scopePublishedSourceOriginals, scopeCompletedSourceOriginals, scopeInterfaces, scopeInterfaceEvidence
-  , extendExactScopeInputs, extendExactScopeGeneration, ExactScopePurpose(..), ExactScopeOriginal(..), ExactProduct(..), ExactOriginalGroup(..), SourceSelectedOriginals(..), encodeSourceSelectedOriginals, revalidateSourceSelectedOriginals
+  , extendExactScopeInputs, extendExactScopeGeneration, ExactScopePurpose(..), ExactScopeOriginal(..), ExactProduct(..), ExactOriginalGroup(..), SourceSelectedOriginals(..), encodeSourceSelectedOriginals, writeWorldSourceSelection, revalidateSourceSelectedOriginals
   , ActivationPreviewAdmission(..), scopeActivationPreview
   , ExactInterfaceEvidence(..), CanonicalOrigin(..), CanonicalInterfaceProof, CanonicalSourceImport, bindCanonicalProofInputs, CanonicalCoreArtifact
   , CanonicalInterfaceAdmission(ModuleInterfaceAdmission, LocalInterfaceAdmission), scopeCanonicalInterfaces, scopeSourceOriginalInterfaces, scopeModuleInterfaceProofs
@@ -98,7 +98,7 @@ import System.Environment (lookupEnv)
 import Text.Read (readMaybe)
 import Tidepool.ExactHydration (ExactIfaceArtifact(..), checkedValueOwner, CheckedTemplateInterface(..), RequestIfaceDecoder, newRequestIfaceDecoder, pruneRequestIfaceDecoder, CapturedInterfaceInputs, readCapturedExactIfaceArtifacts, readCapturedExactIfaceClosureWithCheckedValues, selectVerifiedExactInterfaceProducts, VerifiedExactInterface, verifiedExactInterface, verifiedExactInterfaceBody, capturedInterfaceInputs, hydratedExactEnvironment, hydratedExactInputs, admitCheckedValueInterface, admitCheckedValueInputs, HydratedInterfaceClosure, mergeHydratedInterfaceClosures, hydrateInterfaceInputsWithPrior)
 import GHC.Unit.Module.ModIface (ModIface)
-import Tidepool.ArtifactBytes (ArtifactBytes, captureArtifactBytes, DeliveredArtifact, deliveredBody, deliveredByHost, artifactBytes, artifactDigestBytes, artifactSha256, checkArtifactSeal)
+import Tidepool.ArtifactBytes (ArtifactBytes, captureArtifactBytes, FileOffer, DeliveredArtifact, deliveredBody, deliveredByHost, artifactBytes, artifactDigestBytes, artifactSha256, checkArtifactSeal)
 import Tidepool.RequestInputs (RequestOriginalInputs, RequestInputReader, RequestInputTokenReader, withCapturedRequestInputTokens, capturedRequestInputToken, requestInputRetained, requestInputCount, retainRequestEncodedBytes, captureRequestInputs, captureRequestInputTokens, mergeRequestInputs, aliasRequestInputs, capturedRequestInput, CapturedOriginalContent, emptyCapturedOriginalContent, OriginalInputReference(..), continueRequestInputs, selectedOriginalContent, capturedOriginalContentBytes, capturedOriginalContentKeys, mergeCapturedOriginalContent, requestCaptureByteLimit, requestInputBytes, requestInputBodies, transferRequestInputBodies, editDirectRequestInputBodies)
 import Tidepool.Session (Generation(..), SessionModule(..), SessionModuleKind(..), parseSessionModule, isReservedSessionModuleName, sessionModuleString)
 import Tidepool.DeclarationJoin (DeclarationExport(..), decodeDeclarationExports, interfaceExports, normalizeDeclarationExports)
@@ -139,7 +139,7 @@ import Tidepool.FinalizedModuleArtifacts
 import Tidepool.Timing (readTimingEnabled, readSummaryTimingEnabled, timeDetailPhase, emitCount, withValidationTiming)
 import Tidepool.DependencyEvidence
   ( DependencyEvidence(..), DependencySource(..), DependencyModule(..), DependencyImport(..), DependencyResolution(..), encodeDependencyEvidence
-  , dependencyResolutionCandidates, WorldDependencyKey, worldDependencyKeyCharge
+  , dependencyResolutionCandidates, WorldDependencyKey, worldDependencyKeyCharge, writeWorldSelectedEvidence
   , DependencyQualifier(..), renderDependencyQualifier, parseDependencyQualifier, revalidateDependencyEvidence, revalidateDependencySources )
 
 data ExactScope = ExactScope
@@ -513,7 +513,7 @@ newExactInputOwner = do
   -- RSS admission/rotation continues to own total GHC residency.
   let limit = min allowance retention
   ExactInputOwner limit <$> newMVar (RetainedOriginalInputs [] decoder emptyDecodedOriginalFacts 0
-    (RowEntries limit 0 0 Map.empty Map.empty (HeldEncodings Nothing Nothing)))
+    (RowEntries limit 0 0 Map.empty Map.empty (HeldEncodings Nothing Nothing Nothing)))
 
 -- The input owner retains row bytes only in the space left by World backing
 -- and original images. Stable names do not keep their GHC referents alive.
@@ -531,6 +531,7 @@ data HeldEncoding key = HeldEncoding !key !ArtifactBytes !Integer
 data HeldEncodings = HeldEncodings
   { heldSupport :: !(Maybe (HeldEncoding SupportEncodingKey))
   , heldDependencies :: !(Maybe (HeldEncoding WorldDependencyKey))
+  , heldSelection :: !(Maybe (HeldEncoding WorldDependencyKey))
   }
 
 -- Charge every occurrence including repeated references, list cells, boxed
@@ -617,6 +618,8 @@ removeRow owner entries@(RowEntries allowance used next rows fifo held) = case M
 
 trimRows :: Integer -> RowEntries -> RowEntries
 trimRows allowance entries@(RowEntries _ used next rows fifo held)
+  | used > allowance, Just (HeldEncoding _ _ charge) <- heldSelection held =
+      trimRows allowance (RowEntries allowance (used - charge) next rows fifo (held {heldSelection=Nothing}))
   | used > allowance, Just (HeldEncoding _ _ charge) <- heldDependencies held =
       trimRows allowance (RowEntries allowance (used - charge) next rows fifo (held {heldDependencies=Nothing}))
   | used > allowance, Just (HeldEncoding _ _ charge) <- heldSupport held =
@@ -1639,16 +1642,35 @@ data SourceSelectedOriginals = SourceSelectedOriginals
   , selectedOriginalEvidence :: DependencyEvidence
   }
 
--- The same source-selection payload is used by exact and held-world receipts.
--- Encoding preserves issuing evidence; it does not authenticate caller facts.
+-- Both receipts preserve the current claims. Exact compilation embeds its
+-- physical evidence. A live World separately delivers the slot-relative body.
 encodeSourceSelectedOriginals :: Maybe SourceSelectedOriginals -> E.Encoding
 encodeSourceSelectedOriginals Nothing = E.encodeListLen 2 <> E.encodeListLen 0 <> E.encodeNull
-encodeSourceSelectedOriginals (Just selected) = E.encodeListLen 2
+encodeSourceSelectedOriginals (Just selected) = encodeSelectionClaims selected
+  <> E.encodeString (TE.decodeUtf8 (encodeDependencyEvidence (selectedOriginalEvidence selected)))
+
+encodeSelectionClaims :: SourceSelectedOriginals -> E.Encoding
+encodeSelectionClaims selected = E.encodeListLen 2
   <> E.encodeListLen (fromIntegral (length (selectedOriginalRows selected)))
   <> foldMap (\((unit,name),certificate,interfaceSha,sourceSha) -> E.encodeListLen 5
       <> text unit <> text name <> text certificate <> text interfaceSha <> text sourceSha) (selectedOriginalRows selected)
-  <> E.encodeString (TE.decodeUtf8 (encodeDependencyEvidence (selectedOriginalEvidence selected)))
   where text = E.encodeString . T.pack
+
+writeWorldSourceSelection :: Maybe ExactInputOwner -> FileOffer -> FilePath -> BS.ByteString -> [FilePath]
+  -> Maybe SourceSelectedOriginals -> IO (E.Encoding,Maybe FreshOutputSeals)
+writeWorldSourceSelection _ _ _ _ _ Nothing = pure (encodeSourceSelectedOriginals Nothing,Nothing)
+writeWorldSourceSelection owner offers directory domain aliases (Just selected) = do
+  when (null (selectedOriginalRows selected)) (fail "World source selection lacks claims")
+  timing <- readTimingEnabled
+  let reuse key fresh = do
+        result@(hit,_) <- reuseEncoding heldSelection (\entry held -> held {heldSelection=Just entry})
+          (Just . worldDependencyKeyCharge) owner key fresh
+        emitCount timing "world_selected_evidence_reused" (if hit then 1 else 0)
+        pure result
+  (descriptor,output) <- writeWorldSelectedEvidence reuse offers directory domain aliases
+    (selectedOriginalEvidence selected)
+  seals <- either fail pure (freshOutputSealsFromWrites [] [output])
+  pure (encodeSelectionClaims selected <> descriptor,Just seals)
 
 revalidateSourceSelectedOriginals :: SourceSelectedOriginals -> IO Bool
 revalidateSourceSelectedOriginals = revalidateSourceResolutionEvidence . selectedOriginalEvidence

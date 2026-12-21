@@ -19,7 +19,7 @@ module Tidepool.DependencyEvidence
   , sourceEvidenceWithFingerprint
   , revalidateDependencyEvidence, revalidateDependencySources
   , validateDependencyEvidence, writeDependencyEvidence
-  , WorldDependencyKey, worldDependencyKeyCharge, writeWorldDependencyEvidence
+  , WorldDependencyKey, worldDependencyKeyCharge, writeWorldDependencyEvidence, writeWorldSelectedEvidence
   , encodeDependencyEvidence
   , selectedFreshHomeRequirements
   ) where
@@ -262,46 +262,53 @@ worldDependencyKeyCharge (WorldDependencyKey evidence) =
     edge (DependencyImport q name boot selected) =
       boot `seq` text (renderDependencyQualifier q) + text name + maybe 0 text selected
 
--- The ordinal names an alias in the completion's original order. Require
--- component boundaries and preserve every candidate, including absences.
+generatedMarker :: FilePath
+generatedMarker = "@generated-source"
+
 worldDependencyParts :: [FilePath] -> (FilePath,BS.ByteString) -> DependencyEvidence
   -> Either String (WorldDependencyKey,Int,Int,DependencyEvidence)
 worldDependencyParts aliases (generated,sha) evidence = do
   unless (not (dependencyCacheSafe evidence || dependencySelectionComplete evidence))
     (Left "World evidence cannot authorize ordinary dependency reuse")
+  relative <- relativeWorldEvidence aliases (Just generated) evidence
+  (si,source,support) <- extract dependencySourcePath (dependencySources relative)
+  (mi,target,modules) <- extract dependencyModuleSource (dependencyModules relative)
+  unless (BS.length sha == 32 && dependencySourceSha256 source == renderDigest sha)
+    (Left "World generated dependency differs from its source snapshot")
+  let base = relative {dependencySources=support,dependencyModules=modules}
+      delta = relative {dependencySources=[source],dependencyModules=[target],
+        dependencyResolutions=[],dependencyPackages=[]}
+  pure (WorldDependencyKey base,si,mi,delta)
+  where
+    extract :: (a -> FilePath) -> [a] -> Either String (Int,a,[a])
+    extract field xs = case break ((== generatedMarker) . field) xs of
+      (before,row:after) | all ((/= generatedMarker) . field) after ->
+        Right (length before,row,before ++ after)
+      _ -> Left "World dependencies lack a unique generated target"
+
+-- The ordinal names an alias in the completion's original order. Require
+-- component boundaries and preserve every candidate, including absences.
+-- Only fresh evidence can refer to a generated target outside these roots.
+relativeWorldEvidence :: [FilePath] -> Maybe FilePath -> DependencyEvidence -> Either String DependencyEvidence
+relativeWorldEvidence aliases generated evidence = do
   unless (all isAbsolute aliases && Map.size roots == length aliases
       && not (or (zipWith isPrefixOf ordered (drop 1 ordered))))
     (Left "World source aliases are ambiguous")
-  (si,source,support) <- extract dependencySourcePath (dependencySources evidence)
-  (mi,target,modules) <- extract dependencyModuleSource (dependencyModules evidence)
-  unless (BS.length sha == 32 && dependencySourceSha256 source == renderDigest sha)
-    (Left "World generated dependency differs from its source snapshot")
-  baseSources <- forM support $ \row -> do
+  sources <- forM (dependencySources evidence) $ \row -> do
     file <- relative (dependencySourcePath row)
     pure row {dependencySourcePath=file}
-  baseModules <- mapM moduleRow modules
+  modules <- mapM moduleRow (dependencyModules evidence)
   resolutions <- forM (dependencyResolutions evidence) $ \row -> do
     selected <- traverse relative (dependencyResolutionSelected row)
     candidates <- mapM candidate (dependencyResolutionPaths row)
     pure row {dependencyResolutionSelected=selected,dependencyResolutionPaths=candidates}
-  targetModule <- moduleRow target
-  let base = evidence {dependencySources=baseSources,dependencyModules=baseModules,
-        dependencyResolutions=resolutions}
-      delta = evidence {dependencySources=[source {dependencySourcePath=marker}],
-        dependencyModules=[targetModule],dependencyResolutions=[],dependencyPackages=[]}
-  pure (WorldDependencyKey base,si,mi,delta)
+  pure evidence {dependencySources=sources,dependencyModules=modules,dependencyResolutions=resolutions}
   where
-    marker = "@generated-source"
     roots = Map.fromList [(addTrailingPathSeparator alias,show i ++ "/")
       | (i,alias) <- zip [0 :: Int ..] aliases]
     ordered = Map.keys roots
-    extract :: (a -> FilePath) -> [a] -> Either String (Int,a,[a])
-    extract field xs = case break ((== generated) . field) xs of
-      (before,row:after) | all ((/= generated) . field) after ->
-        Right (length before,row,before ++ after)
-      _ -> Left "World dependencies lack a unique generated target"
     relative path
-      | path == generated = Right marker
+      | Just path == generated = Right generatedMarker
       | Just (root,prefix) <- Map.lookupLE path roots
       , Just suffix <- stripPrefix root path
       , not (null suffix || hasTrailingPathSeparator suffix), isRelative suffix
@@ -322,24 +329,42 @@ worldDependencyParts aliases (generated,sha) evidence = do
         pure edge {dependencyImportSelected=selected}
       pure row {dependencyModuleSource=path,dependencyModuleImports=imports}
 
+type ReuseWorldEncoding = WorldDependencyKey -> ArtifactBytes -> IO (Bool,ArtifactBytes)
+
+writeWorldDependencyBody :: ReuseWorldEncoding -> FileOffer -> FilePath -> String -> WorldDependencyKey
+  -> IO (E.Encoding,(FilePath,DeliveredArtifact))
+writeWorldDependencyBody reuse offered directory suffix key@(WorldDependencyKey evidence) = do
+  (_,body) <- reuse key (captureArtifactBytes (encodeDependencyEvidence evidence))
+  let file = directory </> (artifactSha256 body ++ suffix)
+      reference = E.encodeBytes (artifactDigestBytes body) <> E.encodeInt (artifactLength body)
+  output <- deliverArtifact offered body (BS.writeFile file (artifactBytes body))
+  pure (reference,(file,output))
+
+writeWorldSelectedEvidence :: ReuseWorldEncoding -> FileOffer -> FilePath -> BS.ByteString -> [FilePath]
+  -> DependencyEvidence -> IO (E.Encoding,(FilePath,DeliveredArtifact))
+writeWorldSelectedEvidence reuse offered directory domain aliases evidence = do
+  unless (BS.length domain == 32) (fail "World selection source domain is malformed")
+  unless (dependencyCacheSafe evidence && dependencySelectionComplete evidence)
+    (fail "World source selection lacks complete dependency evidence")
+  relative <- either fail pure (relativeWorldEvidence aliases Nothing evidence)
+  (reference,output) <- writeWorldDependencyBody reuse offered directory ".selected.cbor" (WorldDependencyKey relative)
+  pure (E.encodeListLen 4 <> E.encodeString "TPCWSELECT1" <> reference <> E.encodeBytes domain,output)
+
 writeWorldDependencyEvidence
-  :: (WorldDependencyKey -> ArtifactBytes -> IO (Bool,ArtifactBytes))
+  :: ReuseWorldEncoding
   -> FileOffer -> FilePath -> BS.ByteString -> [FilePath] -> (FilePath,BS.ByteString)
   -> DependencyEvidence -> IO (BS.ByteString,(FilePath,DeliveredArtifact))
 writeWorldDependencyEvidence reuse offered directory domain aliases generated evidence = do
   validateDependencyEvidence evidence
   unless (BS.length domain == 32) (fail "World dependency source domain is malformed")
-  (key@(WorldDependencyKey base),si,mi,target) <- either fail pure
+  (key,si,mi,target) <- either fail pure
     (worldDependencyParts aliases generated evidence)
-  (_,body) <- reuse key (captureArtifactBytes (encodeDependencyEvidence base))
-  let file = directory </> (artifactSha256 body ++ ".dependencies.cbor")
-      descriptor = toStrictByteString (E.encodeListLen 7 <> E.encodeString "TPCWDEPS1"
-        <> E.encodeBytes (artifactDigestBytes body) <> E.encodeInt (artifactLength body)
+  (reference,output) <- writeWorldDependencyBody reuse offered directory ".dependencies.cbor" key
+  let descriptor = toStrictByteString (E.encodeListLen 7 <> E.encodeString "TPCWDEPS1" <> reference
         <> E.encodeInt si <> E.encodeInt mi <> E.encodeBytes (encodeDependencyEvidence target)
         <> E.encodeBytes domain)
-  output <- deliverArtifact offered body (BS.writeFile file (artifactBytes body))
   BS.writeFile (directory </> "dependencies.cbor") descriptor
-  pure (descriptor,(file,output))
+  pure (descriptor,output)
 
 -- The exact UTF-8 representation is signed by product certificates and embedded
 -- in exact-source receipts. Keep field order and escaping stable.

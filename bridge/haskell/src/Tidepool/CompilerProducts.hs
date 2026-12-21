@@ -10,7 +10,7 @@ module Tidepool.CompilerProducts
   , certifiedRetainedOriginals, PreparedProductContext, prepareOriginalProducts, prepareOriginalProductsWithExecutor
   , requireOriginalExecutableGlobals, retainPreparedPackageTargets
   , writeCertifiedProductsKeepingWithOriginals
-  , PendingWorldProducts, stageWorldProducts, pendingWorldNative, worldStageProductIdentity
+  , PendingWorldProducts, stageWorldProducts, pendingWorldNative, pendingWorldSourceSelection, worldStageProductIdentity
   , CompletedWorldProducts, completeWorldProducts, completedWorldNative, completedWorldPredecessor
   , WorldStageInputs, bindWorldStageInputs, bindWorldStageInputsWithNativeDemand, requireWorldStageInputs, exchangeWorldNativeDemand, worldStagePriorOriginals, withWorldStageBindings, withPreparedWorldStageInputs, withWorldStageCompilation, withWorldStageBasis, newPreparedWorldInterfaceArtifacts
   , StagedOriginalProducts, stagedOriginalEntryOrdinal, stagedFinalizedArtifacts, stagedOriginalOutputFiles, stagedRowPackReference
@@ -93,7 +93,7 @@ import Tidepool.ExactScope
   ( WorldOriginalReference, WorldInputFacts, worldInputsProducer, worldInputsProfile, ExactScope , scopeProducerSha256, scopeSemanticSha256, scopeProducts, scopeRecipeOriginals, scopeExecutionOwners, scopeInterfaces, ExactScopeOriginal(..), ExactProduct(..), ExactOriginalGroup(..), scopeValueInterfaces
   , ExactScopeValidationReason(..), revalidateExactScopesAtWithOutputs
   , originalCarrier, scopeHistoricalSourceRequirements, scopeAvailableNativeGroupObservations
-  , FreshOutputSeals, freshOutputSealsFromWrites, freshOutputSealFacts, appendFreshOutputSeals, reuseWorldDependencyEncoding
+  , FreshOutputSeals, freshOutputSealsFromWrites, freshOutputSealFacts, appendFreshOutputSeals, reuseWorldDependencyEncoding, writeWorldSourceSelection
   , scopeInterfaceToken, canonicalProofInterfaceBody, canonicalProofOriginalBytes, CanonicalInterfaceProof, CanonicalInterfaceAdmission(..), captureRecompiledMetadata, originalGroupFromProjected, ExactInterfaceEvidence(..), canonicalCertificateBytes, canonicalCertificatePath)
 import Tidepool.ExecutionEncode
   ( ModuleProductEncoding, moduleProductInput, moduleProductBytes, moduleProductDigest
@@ -146,7 +146,7 @@ import Tidepool.GhcPipeline
   , preparedCandidateOriginal, preparedCandidateProof, preparedCandidateRoots
   , revalidatePreparedCandidateInputs )
 import Tidepool.GhcPipeline (WorldCellInputs, worldCellSingleExecutableStage, worldCellTypeInterfaces, worldCellDependencyBasis
-  , worldCellSourceSnapshot, worldCellSourceRootAliases
+  , worldCellSourceSnapshot, worldCellSourceRootAliases, worldCellSourceSelection
   , WorldCellInputReference, worldCellInputReferenceBinding, selectWorldCellExecutionInputReferences)
 import Tidepool.ModuleCandidates (ModuleCandidate(..), CandidateGroup(..), CandidateGlobal(..), candidateExecutionSources)
 import qualified Tidepool.NativeOriginalCensus as Native
@@ -297,10 +297,13 @@ certifiedSourceOriginals = Map.map (\(SourceOriginalCapture proof _) -> proof) .
 -- Writing products leaves the compiler cursor at the actual compiled stage.
 -- Only the terminal seal may advance it, after exact execution/publication
 -- inputs and SOURCE decisions have been selected from this operation.
-data PendingWorldProducts = PendingWorldProducts !WorldStageInputs !StagedOriginalProducts ![OriginalVersion]
+data PendingWorldProducts = PendingWorldProducts !WorldStageInputs !StagedOriginalProducts ![OriginalVersion] !Encoding
 
 pendingWorldNative :: PendingWorldProducts -> StagedOriginalProducts
-pendingWorldNative (PendingWorldProducts _ native _) = native
+pendingWorldNative (PendingWorldProducts _ native _ _) = native
+
+pendingWorldSourceSelection :: PendingWorldProducts -> Encoding
+pendingWorldSourceSelection (PendingWorldProducts _ _ _ selection) = selection
 
 data CompletedWorldProducts = CompletedWorldProducts !WorldCompilerCompletion !StagedOriginalProducts
   !(Maybe CompletedWorldProducts) !CompletedWorldStageInputs
@@ -317,20 +320,28 @@ completedWorldPredecessor (CompletedWorldProducts completion _ _ _) = completion
 stageWorldProducts :: [(BS.ByteString,Word64)] -> FileOffer -> OriginalInterfaceArtifacts -> FilePath -> WorldStageInputs
   -> PreparedProductContext -> IO PendingWorldProducts
 stageWorldProducts offered files interfaces directory inputs@(WorldStageInputs stage _ _ _ _ _ _) products =
-  withPreparedWorldStageInputs inputs $ \prepared _ _ -> do
+  withPreparedWorldStageInputs inputs $ \prepared world _ -> do
     case preparedStageInputs products of
       Just (WorldStageInputs issued _ _ _ _ _ _) -> requireSameCompiledWorldStage stage issued
       Nothing -> fail "World certification lacks its bound stage inputs"
-    staged <- writeCertifiedSegmentProducts offered files
+    StagedOriginalProducts certified path bytes outputs additions <- writeCertifiedSegmentProducts offered files
       (importPaths (hsc_dflags (prHscEnv (pprPipelineResult prepared)))) interfaces directory prepared products
-    let versions = [version | owner <- Map.keys (preparedRetainedOriginals products)
+    domain <- case preparedSourceRoute prepared of
+      PreparedWorldSource _ sha -> pure sha
+      _ -> throwIO WorldCellCorrupt
+    (selection,selectedOutput) <- writeWorldSourceSelection (originalProjectionRowOwner =<< preparedRowCache products)
+      files directory domain (worldCellSourceRootAliases world) (worldCellSourceSelection world)
+    let current = stagedSemanticSeals outputs
+    seals <- either fail pure (maybe (Right current) (appendFreshOutputSeals current) selectedOutput)
+    let staged = StagedOriginalProducts certified path bytes (outputs {stagedSemanticSeals=seals}) additions
+        versions = [version | owner <- Map.keys (preparedRetainedOriginals products)
           , Just input <- [lookupStageCanonical inputs owner]
           , Just version <- [canonicalOriginalVersion input]]
-    pure (PendingWorldProducts inputs staged versions)
+    pure (PendingWorldProducts inputs staged versions selection)
 
 completeWorldProducts :: PendingWorldProducts -> Set.Set (SymbolIdentity,Word64)
   -> [WorldCellInputReference] -> [DependencyTerminal] -> IO CompletedWorldProducts
-completeWorldProducts (PendingWorldProducts inputs@(WorldStageInputs stage prior _ _ _ _ _) staged versions) needed references native =
+completeWorldProducts (PendingWorldProducts inputs@(WorldStageInputs stage prior _ _ _ _ _) staged versions _) needed references native =
   withPreparedWorldStageInputs inputs $ \prepared current _ -> do
     selected <- either throwIO pure (selectWorldCellExecutionInputReferences needed references)
     let basis = worldCellDependencyBasis current
