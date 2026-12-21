@@ -5065,7 +5065,7 @@ impl CompilerSourceSupport {
             "exact.compiler_support.narrow",
             "retain_acquired_rows",
         );
-        Self::complete_resolved(
+        let result = Self::complete_resolved(
             ResolvedCompilerInputs {
                 projection,
                 artifacts,
@@ -5077,8 +5077,10 @@ impl CompilerSourceSupport {
             Some(&self.native_fact_owner),
             self.native_closures.clone(),
             &mut timing,
-        )?
-        .close()
+        )
+        .and_then(SupportDraft::close);
+        timing.finish(result.is_ok());
+        result
     }
 
     fn resolve_input_policy(&self) -> Result<Self, CompileError> {
@@ -7321,15 +7323,17 @@ impl CompilerSourceSupport {
             "exact.compiler_support.extend_interfaces",
             "retain_selected_rows",
         );
-        Self::complete_resolved(
+        let result = Self::complete_resolved(
             inputs,
             self.native_offers.iter().cloned(),
             self.native_availability.clone(),
             Some(&self.native_fact_owner),
             self.native_closures.clone(),
             &mut timing,
-        )?
-        .close()
+        )
+        .and_then(SupportDraft::close);
+        timing.finish(result.is_ok());
+        result
     }
 
     #[tracing::instrument(
@@ -10006,6 +10010,42 @@ mod tests {
             let observed = type_query_work::take();
             proptest::prop_assert_eq!(full.len(), entries.len());
             proptest::prop_assert_eq!(observed.iterated_rows, entries.len());
+        }
+    }
+
+    #[test]
+    fn narrowing_and_extending_interfaces_finish_observed_phases() {
+        let inventory = ArtifactInventory::default();
+        let entries = vec![
+            Arc::new(crate::artifact_inventory::tests::entry("First", &[])),
+            Arc::new(crate::artifact_inventory::tests::entry("Second", &[])),
+        ];
+        let first = entries[0].descriptor.id;
+        let projection = CompilerInputProjection::from_issued_entries(&entries).unwrap();
+        let view = inventory
+            .admit_shared(&inventory.empty_view(), entries)
+            .unwrap();
+        let support = CompilerSourceSupport::new(projection, view, [], Default::default()).unwrap();
+        let observation = crate::host_work::HostWorkObservation::new();
+        observation.scope(|| {
+            let narrowed = support.select_support_roots(vec![first]).unwrap();
+            narrowed
+                .extend_interfaces(&support.selected_interfaces().unwrap())
+                .unwrap();
+        });
+
+        let phases: Vec<serde_json::Value> =
+            serde_json::from_str(&observation.summary_json().0).unwrap();
+        for sequence in [
+            "exact.compiler_support.narrow",
+            "exact.compiler_support.extend_interfaces",
+        ] {
+            let phase = phases
+                .iter()
+                .find(|p| p["sequence"] == sequence && p["phase"] == "assemble_support")
+                .unwrap_or_else(|| panic!("missing final phase for {sequence}"));
+            assert!(phase["count"].as_u64().unwrap() > 0);
+            assert_eq!(phase["count"], phase["complete"], "{phase}");
         }
     }
 
