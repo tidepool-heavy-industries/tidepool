@@ -52,6 +52,8 @@ import Tidepool.ExecutionProjection
   , prepareHomeIndex, preparedModuleReachFacts, preparedRootIdentity, projectedGroupWire
   , indexedHomeNames, preparedTopIdentityBindings, preparedSeedUniques
   , projectCachedOriginalWithTops, assembleOriginalHomeIndex
+  , beginSupportSelection, extendSupportSelection, finishSupportSelection
+  , indexedOriginalRaw, settleOriginalHomeModuleProducts
   , prepareHomeSelection, prepareTargetHomeSelection, homeRecoveryBasis
   , PreparedReachability(..), indexedPreparedSeedUniques, admitReachFacts
   , projectPreparedPackageProjection, packageProjectionGlobals, packageProjectionDemandSeeds
@@ -577,6 +579,25 @@ verifyOriginalProductCatalogue work = do
           , global <- projectedGlobals (projectedBody group), Schema.globalIdentity global == safe] == [Just 7]) $
     fail ("catalogue traversed a retained reference or lost its generation "
       ++ show (Map.keys retainedRows, Map.keys retainedEntry))
+  -- The same physical roster can serve both contexts. Its old eligibility
+  -- and lowered globals cannot decide a new retained-generation request.
+  support <- Products.newOriginalProjectionCollector
+  let checkSupport cache selection expectedHit expected = do
+        plan <- beginSupportSelection (pprNativeInputBasis result) cache env
+          (pprProductInterfaces result) selection moduleB
+          >>= maybe (fail "catalogue lost eligible support module") pure
+        let (reached,_) = extendSupportSelection (Set.singleton entry) plan
+        (hit,row) <- finishSupportSelection reached
+        let (settled,_) = settleOriginalHomeModuleProducts env (Set.singleton safe) [indexedOriginalRaw row]
+        case preparedModuleProductOutcomes settled of
+          [(owner,Right [group])] | owner == pmModule moduleB, hit == expectedHit
+            , Just group == Map.lookup entryGroup expected -> pure ()
+          _ -> fail ("indexed support disagrees with eager projection, observed hit " ++ show hit)
+  checkSupport support targetContext False expectedRows
+  checkSupport support targetContext True expectedRows
+  checkSupport support retainedContext False retainedRows
+  checkSupport support retainedContext True retainedRows
+  checkSupport collector targetContext True expectedRows
   -- Auxiliary roots carry their answer types. Equal coordinates alone do
   -- not authorize reuse across a change of role, even for a known helper.
   unless (together == jointRows && changed together combined == Set.toAscList

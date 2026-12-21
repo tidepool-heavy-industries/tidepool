@@ -454,9 +454,14 @@ observeRawOriginalGroupWork True context stage raw = case rawOriginalProductGrou
 -- Raw facts retain exact prepared compiler objects and projection authority.
 -- Home-unit classification and interface ownership also affect projection;
 -- neither a nominal owner nor a request identifier admits a hit.
-data OriginalProjectionEntry = OriginalProjectionEntry
-  (StableName PreparedModule) (Set Name) (Set SymbolIdentity) (Set SymbolIdentity)
-  ProjectionContext (Set UnitId) Bool (Either NativeInventoryError ()) OriginalProjectionResult
+data OriginalProjectionEntry
+  = OriginalProjectionEntry !(StableName PreparedModule) !OriginalStructure
+      ProjectionContext (Set UnitId) Bool (Either NativeInventoryError ()) OriginalProjectionResult
+  | ReboundStructure !(StableName PreparedModule) !OriginalStructure
+
+entryStructure :: OriginalProjectionEntry -> (StableName PreparedModule, OriginalStructure)
+entryStructure (OriginalProjectionEntry body structure _ _ _ _ _) = (body,structure)
+entryStructure (ReboundStructure body structure) = (body,structure)
 
 -- A transfer can supply some groups without deciding the receiver's
 -- eligibility, missing groups, or failures. Only a complete projection can
@@ -468,30 +473,32 @@ availableGroups groups = [(ordinal,binders,Right evidence)
   | (ordinal,(binders,evidence)) <- Map.toAscList groups]
 
 data OriginalProjectionResult
-  = CompleteProjection RawModuleProducts !ModuleTops
+  = CompleteProjection RawModuleProducts
   | SiblingProjection !ReboundGroups
-  | SupportProjection !ReboundGroups !ModuleTops
+  | SupportProjection !ReboundGroups
 
 type OriginalProjectionAlternatives = OrderedAlternatives Int OriginalProjectionEntry
 
 sameOriginalProjectionKey :: OriginalProjectionEntry -> OriginalProjectionEntry -> Bool
 sameOriginalProjectionKey
-    (OriginalProjectionEntry body names symbols tops context homes interface eligibility _)
-    (OriginalProjectionEntry oldBody oldNames oldSymbols oldTops oldContext oldHomes oldInterface oldEligibility _) =
-  body == oldBody && names == oldNames && symbols == oldSymbols && tops == oldTops
-    && context == oldContext && homes == oldHomes && interface == oldInterface
+    (OriginalProjectionEntry body _ context homes interface eligibility _)
+    (OriginalProjectionEntry oldBody _ oldContext oldHomes oldInterface oldEligibility _) =
+  body == oldBody && context == oldContext && homes == oldHomes && interface == oldInterface
     && eligibility == oldEligibility
+sameOriginalProjectionKey (ReboundStructure body _) (ReboundStructure oldBody _) = body == oldBody
+sameOriginalProjectionKey _ _ = False
 
 -- Stable-name hashes narrow physical candidates only. Collisions still check
 -- the complete physical, source-selection and projection-authority key.
 singletonOriginalProjection :: OriginalProjectionEntry -> OriginalProjectionAlternatives
-singletonOriginalProjection entry@(OriginalProjectionEntry body names symbols tops context homes interface eligibility _) =
-  -- Detach every key, including rejected and empty projections. A suspended
-  -- lookup can otherwise keep the issuing HscEnv or input basis alive.
-  names `seq` symbols `seq` tops `seq` homes `seq` interface `seq` eligibility `seq`
-    projectionCurrentOriginals context `seq` projectionRetainedGenerations context `seq`
-    length (projectionAuxiliaryRoots context) `seq`
-    singletonOrderedAlternative (Just (hashStableName body)) entry
+singletonOriginalProjection entry = case entry of
+  ReboundStructure{} -> singleton
+  OriginalProjectionEntry _ _ context homes interface eligibility _ ->
+    homes `seq` interface `seq` eligibility `seq`
+      projectionCurrentOriginals context `seq` projectionRetainedGenerations context `seq`
+      length (projectionAuxiliaryRoots context) `seq` singleton
+  where
+    singleton = singletonOrderedAlternative (Just (hashStableName (fst (entryStructure entry)))) entry
 
 mergeOriginalProjectionAlternatives :: OriginalProjectionAlternatives
   -> OriginalProjectionAlternatives -> OriginalProjectionAlternatives
@@ -538,7 +545,8 @@ restrictOriginalProjectionSnapshot owners (OriginalProjectionSnapshot store entr
           local -> Just (foldr mergeOriginalProjectionAlternatives emptyOrderedAlternatives
             (map singletonOriginalProjection local))
       where alternatives = orderedAlternatives known
-    issued (OriginalProjectionEntry _ _ _ _ _ _ _ _ SiblingProjection{}) = False
+    issued ReboundStructure{} = False
+    issued (OriginalProjectionEntry _ _ _ _ _ _ SiblingProjection{}) = False
     issued _ = True
 
 copyOriginalProjectionCache :: OriginalProjectionCache -> IO OriginalProjectionCache
@@ -594,25 +602,35 @@ inheritReboundOriginalProjections (OriginalProjectionCache _ target) (OriginalPr
             let accepted = evidence {projectedGroupConstructors=constructors'}
             accepted `seq` pure (ordinal,(binders,accepted))
       group _ = Nothing
-      -- A local selection certifies individual groups. Never transfer its
-      -- detached roster or forward an unconsumed sibling offer.
-      donorGroups (CompleteProjection (RawModuleProducts (OriginalModuleSemantics WholeOriginal issued groups) _) _)
+      -- Only a locally issued result can donate. A structural offer never
+      -- forwards an earlier receiver's unconsumed projections or failures.
+      donorGroups (CompleteProjection (RawModuleProducts (OriginalModuleSemantics WholeOriginal issued groups) _))
         | issued == owner = groups
-      donorGroups (SupportProjection saved _) = availableGroups saved
+      donorGroups (SupportProjection saved) = availableGroups saved
       donorGroups _ = []
-  identity <- evaluate prepared >>= makeStableName
-  let incoming = foldr mergeOriginalProjectionAlternatives emptyOrderedAlternatives
-        -- Force the donor's lookup inputs before detaching the entry. Lazy
-        -- set builders can otherwise keep the entire issuing HscEnv alive.
-        [names `seq` symbols `seq` tops `seq` homes `seq` length (projectionAuxiliaryRoots context) `seq`
-          singletonOriginalProjection (OriginalProjectionEntry identity names symbols tops context homes True
-            (Right ()) (SiblingProjection checked))
-        | OriginalProjectionEntry old names symbols tops context homes True (Right ()) result <-
+      donors =
+        [entry | entry@(OriginalProjectionEntry old _ _ _ _ _ result) <-
             orderedAlternativeCandidates (hashStableName source) known
-        , old == source
+        , old == source, case result of SiblingProjection{} -> False; _ -> True]
+  identity <- evaluate prepared >>= makeStableName
+  let offers =
+        [singletonOriginalProjection (OriginalProjectionEntry identity structure context homes True
+            (Right ()) (SiblingProjection checked))
+        | null (pmPreparedSites prepared)
+        , OriginalProjectionEntry _ structure context homes True (Right ()) result <- donors
         , let checked = Map.fromList (mapMaybe group (donorGroups result)), not (Map.null checked)]
-  if null (pmPreparedSites prepared) then inheritProjectionAlternatives target owner incoming
-    else pure 0
+  case offers of
+    [] -> do
+      forM_ (listToMaybe donors) $ \entry -> do
+        enabled <- readTimingEnabled
+        emitCount enabled "original_structure_only_offers" 1
+        let (_,structure) = entryStructure entry
+        _ <- inheritProjectionAlternatives target owner
+          (singletonOriginalProjection (ReboundStructure identity structure))
+        pure ()
+      pure 0
+    _ -> inheritProjectionAlternatives target owner
+      (foldr mergeOriginalProjectionAlternatives emptyOrderedAlternatives offers)
 
 inheritProjectionAlternatives :: MVar (Map Module OriginalProjectionAlternatives) -> Module
   -> OriginalProjectionAlternatives -> IO Int
@@ -628,35 +646,41 @@ evictOriginalProjectionMatching :: OriginalProjectionCache -> (Module -> Bool) -
 evictOriginalProjectionMatching (OriginalProjectionCache _ entries) stale =
   modifyMVar_ entries (pure . Map.filterWithKey (\owner _ -> not (stale owner)))
 
--- The cache key and raw lowering consume one summary of the same prepared
--- object. Fields stay lazy until the existing key/projection forcing boundary.
-data OriginalProjectionInputs = OriginalProjectionInputs
-  { projectionInputPreparedModule :: PreparedModule
-  , projectionInputReferencedNames :: Set Name
-  , projectionInputReferencedSymbols :: Set SymbolIdentity
-  , projectionInputTopSymbols :: Set SymbolIdentity
-  , projectionInputTopIdentities :: VarEnv SymbolIdentity
-  , projectionInputTopNames :: Map Name SymbolIdentity
+-- The verified resolver rebind changes neither the STG nor its top spellings.
+-- Keep just their names, symbols and positions. No Id, binding, resolver,
+-- eligibility decision or projection result lives in this index.
+data OriginalStructure = OriginalStructure
+  { structureNames :: !(Set Name)
+  , structureSymbols :: !(Set SymbolIdentity)
+  , structureTops :: !(Set SymbolIdentity)
+  , structureIndex :: !ModuleTops
+  , structureOrdinals :: !(Map SymbolIdentity [Word32])
   }
 
-originalProjectionInputs :: PreparedModule -> OriginalProjectionInputs
-originalProjectionInputs prepared = OriginalProjectionInputs
-  { projectionInputPreparedModule = prepared
-  , projectionInputReferencedNames = names
-  , projectionInputReferencedSymbols = symbols
-  , projectionInputTopSymbols = tops
-  , projectionInputTopIdentities = homeTopIdentities index
-  , projectionInputTopNames = identities
-  }
+originalStructure :: PreparedModule -> OriginalStructure
+originalStructure prepared =
+  forceHomeNames identities `seq` Set.foldl' (\() -> forceSymbol) () symbols `seq`
+    Map.foldl' (\() -> foldl' (\() n -> n `seq` ()) ()) () ordinals `seq`
+    OriginalStructure names symbols tops index ordinals
   where
     facts = extractPreparedFacts (pmModule prepared) (map fst (pmBindings prepared))
     identifiers = preparedReferencedIds facts ++ concatMap snd (preparedClosureCaptures facts)
       ++ [binder | (binding,_) <- pmBindings prepared, binder <- topBinders binding]
-    index = prepareHomeIndex [prepared]
-    identities = indexedHomeNames index
+    home = prepareHomeIndex [prepared]
+    identities = indexedHomeNames home
     names = Set.fromList (map varName identifiers)
     symbols = Set.fromList (Map.elems identities ++ map (idSymbol "value") identifiers)
     tops = Set.fromList (Map.elems identities)
+    index = detachModuleTops (homeTopIdentities home) identities
+    -- The old Map.fromList over surviving groups picked the last eligible
+    -- definition. Try candidates in that order using this request's scope.
+    ordinals = Map.fromListWith (++)
+      [(symbol,[ordinal]) | (ordinal,(binding,_)) <- zip [0..] (pmBindings prepared)
+        , binder <- topBinders binding, Just symbol <- [lookupVarEnv (homeTopIdentities home) binder]]
+
+normalizeStructure :: OriginalStructure -> ProjectionContext -> ProjectionContext
+normalizeStructure structure = normalizeOriginalProjectionContext
+  (structureNames structure) (structureSymbols structure) (structureTops structure)
 
 normalizeOriginalProjectionContext :: Set Name -> Set SymbolIdentity -> Set SymbolIdentity
   -> ProjectionContext -> ProjectionContext
@@ -678,27 +702,37 @@ lookupCachedOriginalWithTops :: StageNativeInputBasis -> OriginalProjectionCache
   -> Map ModuleName ModIface -> ProjectionContext -> PreparedModule
   -> IO (Maybe IndexedOriginal)
 lookupCachedOriginalWithTops basis cache env interfaces context prepared = do
-  result <- lookupOriginalProjection basis cache env interfaces context prepared
+  (result,structure) <- lookupOriginalProjection basis cache env interfaces context prepared
   pure $ case result of
-    Just (CompleteProjection raw index,tops) -> Just (IndexedOriginal prepared raw tops index)
+    Just (CompleteProjection raw) -> Just (indexedOriginal prepared raw structure)
     _ -> Nothing
+
+indexedOriginal :: PreparedModule -> RawModuleProducts -> OriginalStructure -> IndexedOriginal
+indexedOriginal prepared raw structure =
+  IndexedOriginal prepared raw (structureTops structure) (structureIndex structure)
 
 lookupOriginalProjection :: StageNativeInputBasis -> OriginalProjectionCache -> HscEnv
   -> Map ModuleName ModIface -> ProjectionContext -> PreparedModule
-  -> IO (Maybe (OriginalProjectionResult,Set SymbolIdentity))
+  -> IO (Maybe OriginalProjectionResult, OriginalStructure)
 lookupOriginalProjection basis (OriginalProjectionCache _ entries) env interfaces targetContext prepared = do
-  let context = targetContext {projectionCurrentOriginals = basisOriginalBindings basis}
   identity <- evaluate prepared >>= makeStableName
   let owner = pmModule prepared
       homes = hsc_all_home_unit_ids env
       hasInterface = maybe False ((== owner) . mi_module) (Map.lookup (moduleName owner) interfaces)
-      matches (OriginalProjectionEntry old names symbols tops oldContext oldHomes oldInterface oldEligibility _) =
-        identity == old && homes == oldHomes && hasInterface == oldInterface
-          && (() <$ homeModuleProjectionScope basis owner) == oldEligibility
-          && normalizeOriginalProjectionContext names symbols tops context == oldContext
+      context = targetContext {projectionCurrentOriginals = basisOriginalBindings basis}
   known <- Map.findWithDefault emptyOrderedAlternatives owner <$> readMVar entries
-  pure (listToMaybe [(result,tops) | entry@(OriginalProjectionEntry _ _ _ tops _ _ _ _ result)
-      <- orderedAlternativeCandidates (hashStableName identity) known, matches entry])
+  let candidates = [entry | entry <- orderedAlternativeCandidates (hashStableName identity) known
+                          , fst (entryStructure entry) == identity]
+      structure = maybe (originalStructure prepared) (snd . entryStructure) (listToMaybe candidates)
+      normalized = normalizeStructure structure context
+      hit = listToMaybe
+        [result | OriginalProjectionEntry _ _ oldContext oldHomes oldInterface oldEligibility result <- candidates
+          , homes == oldHomes, hasInterface == oldInterface
+          , (() <$ homeModuleProjectionScope basis owner) == oldEligibility, normalized == oldContext]
+  enabled <- readTimingEnabled
+  when enabled $ emitCount enabled
+    (if null candidates then "original_structure_misses" else "original_structure_hits") 1
+  pure (hit,structure)
 
 projectCachedOriginalHomeModuleProducts :: StageNativeInputBasis -> OriginalProjectionCache -> HscEnv
   -> Map ModuleName ModIface -> ProjectionContext -> PreparedModule -> IO (Bool,RawModuleProducts)
@@ -710,77 +744,69 @@ projectCachedOriginalWithTops :: StageNativeInputBasis -> OriginalProjectionCach
   -> Map ModuleName ModIface -> ProjectionContext -> PreparedModule
   -> IO (Bool,IndexedOriginal)
 projectCachedOriginalWithTops basis cache@(OriginalProjectionCache _ entries) env interfaces targetContext prepared = do
-  hit <- lookupOriginalProjection basis cache env interfaces targetContext prepared
+  (hit,structure) <- lookupOriginalProjection basis cache env interfaces targetContext prepared
   case hit of
-    Just (CompleteProjection raw index,tops) -> pure (True,IndexedOriginal prepared raw tops index)
-    Just (SiblingProjection groups,_) -> project groups
-    Just (SupportProjection groups _,_) -> project groups
-    Nothing -> project Map.empty
+    Just (CompleteProjection raw) -> pure (True,indexedOriginal prepared raw structure)
+    Just (SiblingProjection groups) -> project structure groups
+    Just (SupportProjection groups) -> project structure groups
+    Nothing -> project structure Map.empty
  where
-  project reusable = do
+  project structure reusable = do
     identity <- evaluate prepared >>= makeStableName
     let owner = pmModule prepared
         homes = hsc_all_home_unit_ids env
         hasInterface = maybe False ((== owner) . mi_module) (Map.lookup (moduleName owner) interfaces)
-        (inputs,normalized) = originalProjectionBasis basis targetContext prepared
-        names = projectionInputReferencedNames inputs
-        symbols = projectionInputReferencedSymbols inputs
-        tops = projectionInputTopSymbols inputs
+        normalized = normalizeStructure structure (targetContext {projectionCurrentOriginals = basisOriginalBindings basis})
     enabled <- readTimingEnabled
     observation <- newProjectionObservation enabled
-    let RawModuleProducts semantics _ = projectOriginalHomeModuleInputs basis env interfaces normalized inputs
+    let RawModuleProducts semantics _ = projectOriginalHomeModuleInputs basis env interfaces normalized prepared structure
           (WholeModuleProjection reusable)
     raw <- forceRawModuleProducts (RawModuleProducts semantics observation)
-    index <- evaluate (detachModuleTops inputs)
     when (enabled && not (Map.null reusable)) $ case semantics of
       OriginalModuleSemantics _ _ groups ->
         emitCount enabled "original_rebound_group_hits" (fromIntegral (length
           [() | (ordinal,_,Right _) <- groups, Map.member ordinal reusable]))
       _ -> pure ()
     modifyMVar_ entries (evaluate . Map.insertWith mergeOriginalProjectionAlternatives owner
-      (singletonOriginalProjection (OriginalProjectionEntry identity names symbols tops normalized homes hasInterface
-        (() <$ homeModuleProjectionScope basis owner) (CompleteProjection raw index))))
-    pure (False,IndexedOriginal prepared raw tops index)
+      (singletonOriginalProjection (OriginalProjectionEntry identity structure normalized homes hasInterface
+        (() <$ homeModuleProjectionScope basis owner) (CompleteProjection raw))))
+    pure (False,indexedOriginal prepared raw structure)
 
 originalProjectionBasis :: StageNativeInputBasis -> ProjectionContext -> PreparedModule
-  -> (OriginalProjectionInputs, ProjectionContext)
+  -> (OriginalStructure, ProjectionContext)
 originalProjectionBasis basis suppliedContext prepared =
-  let inputs = originalProjectionInputs prepared
-      context = normalizeOriginalProjectionContext
-        (projectionInputReferencedNames inputs) (projectionInputReferencedSymbols inputs)
-        (projectionInputTopSymbols inputs)
-        (suppliedContext {projectionCurrentOriginals = basisOriginalBindings basis})
-  in (inputs,context)
+  let structure = originalStructure prepared
+  in (structure, normalizeStructure structure (suppliedContext {projectionCurrentOriginals = basisOriginalBindings basis}))
 
 projectRawOriginalHomeModuleProducts :: StageNativeInputBasis -> HscEnv -> Map ModuleName ModIface
   -> ProjectionContext -> PreparedModule -> RawModuleProducts
 projectRawOriginalHomeModuleProducts basis env interfaces suppliedContext prepared =
   let (inputs,context) = originalProjectionBasis basis suppliedContext prepared
-  in projectOriginalHomeModuleInputs basis env interfaces context inputs (WholeModuleProjection Map.empty)
+  in projectOriginalHomeModuleInputs basis env interfaces context prepared inputs (WholeModuleProjection Map.empty)
 
 -- Only whole projections can satisfy complete-module requests. A demand
 -- roster indexes the same original ordinals but leaves each result suspended.
 data OriginalProjectionRequest result where
   WholeModuleProjection :: ReboundGroups -> OriginalProjectionRequest RawModuleProducts
-  SupportRoster :: OriginalProjectionRequest (Maybe [SupportGroup])
+  SupportRoster :: OriginalProjectionRequest (Maybe (LazyIntMap.IntMap (Maybe SupportGroup)))
   SelectedHomeGroups :: Set Word32 -> OriginalProjectionRequest (Either ProjectionError [ProjectedGroupEvidence])
 
 projectSelectedOriginalHomeGroups :: StageNativeInputBasis -> HscEnv -> Map ModuleName ModIface
   -> ProjectionContext -> PreparedModule -> Set Word32 -> Either ProjectionError [ProjectedGroupEvidence]
 projectSelectedOriginalHomeGroups basis env interfaces suppliedContext prepared ordinals =
   let (inputs,context) = originalProjectionBasis basis suppliedContext prepared
-  in projectOriginalHomeModuleInputs basis env interfaces context inputs (SelectedHomeGroups ordinals)
+  in projectOriginalHomeModuleInputs basis env interfaces context prepared inputs (SelectedHomeGroups ordinals)
 
 projectOriginalHomeModuleInputs :: StageNativeInputBasis -> HscEnv -> Map ModuleName ModIface
-  -> ProjectionContext -> OriginalProjectionInputs -> OriginalProjectionRequest result -> result
-projectOriginalHomeModuleInputs basis env interfaces context inputs request = case request of
+  -> ProjectionContext -> PreparedModule -> OriginalStructure -> OriginalProjectionRequest result -> result
+projectOriginalHomeModuleInputs basis env interfaces context prepared inputs request = case request of
   WholeModuleProjection reusable -> RawModuleProducts (case original of
     Left reason -> RejectedOriginalModule owner reason
     Right (Just purpose) -> OriginalModuleSemantics WholeOriginal owner (lower purpose reusable Nothing)
     Right Nothing -> ExecutableModuleSemantics owner executable) Nothing
   SupportRoster -> case original of
     Right (Just purpose) -> Just (projectGroups IndependentGroups purpose context Map.empty
-      (projectionInputTopIdentities inputs) id prepared Nothing)
+      identities id prepared Nothing)
     _ -> Nothing
   SelectedHomeGroups ordinals -> do
     purpose <- original >>= maybe (Left (InvalidPreparedRepresentation
@@ -791,7 +817,7 @@ projectOriginalHomeModuleInputs basis env interfaces context inputs request = ca
       Left (InvalidPreparedRepresentation "selected HOME ordinal is absent or imported")
     pure groups
   where
-    prepared = projectionInputPreparedModule inputs
+    ModuleTops identities _ _ _ = structureIndex inputs
     owner = pmModule prepared
     isHome modul = toUnitId (moduleUnit modul) `Set.member` hsc_all_home_unit_ids env
     original = do
@@ -809,7 +835,7 @@ projectOriginalHomeModuleInputs basis env interfaces context inputs request = ca
       pure purpose
     executable = traverse (\(_,_,result) -> result) (lower ExecutableTarget Map.empty Nothing)
     lower purpose inherited = projectPreparedModuleGroupResultsWithIdentities purpose context inherited
-      (projectionInputTopIdentities inputs) id prepared
+      identities id prepared
 
 -- Force the local lowering on its executor worker, before incorporation.
 -- Failed groups remain values; only infrastructure exceptions abort the batch.
@@ -951,17 +977,20 @@ data SupportSelection = SupportSelection
 beginSupportSelection :: StageNativeInputBasis -> OriginalProjectionCache -> HscEnv
   -> Map ModuleName ModIface -> ProjectionContext -> PreparedModule -> IO (Maybe SupportSelection)
 beginSupportSelection basis cache@(OriginalProjectionCache _ entries) env interfaces context prepared = do
-  previous <- lookupOriginalProjection basis cache env interfaces context prepared
-  let (inputs,normalized) = originalProjectionBasis basis context prepared
+  (previous,structure) <- lookupOriginalProjection basis cache env interfaces context prepared
+  let normalized = normalizeStructure structure (context {projectionCurrentOriginals = basisOriginalBindings basis})
       owner = pmModule prepared
       homes = hsc_all_home_unit_ids env
-      byBinder groups = Map.fromList
-        [(binder,group) | group@(_,binders,_) <- groups, binder <- binders]
-      (saved,index,tops,rebound) = case previous of
-        Just (SupportProjection groups roster,symbols) -> (groups,roster,symbols,False)
-        Just (SiblingProjection groups,symbols) -> (groups,detachModuleTops inputs,symbols,True)
-        _ -> (Map.empty,detachModuleTops inputs,projectionInputTopSymbols inputs,False)
-      reuse = byBinder (availableGroups saved)
+      resolve lookupGroup binder = listToMaybe
+        [group | ordinal <- Map.findWithDefault [] binder (structureOrdinals structure)
+               , Just group <- [lookupGroup ordinal]]
+      (saved,rebound) = case previous of
+        Just (SupportProjection groups) -> (groups,False)
+        Just (SiblingProjection groups) -> (groups,True)
+        _ -> (Map.empty,False)
+      reuse ordinal = do
+        (binders,evidence) <- Map.lookup ordinal saved
+        pure (ordinal,binders,Right evidence)
       publish groups = do
         let added = Map.difference groups saved
             hit = Map.null added
@@ -972,7 +1001,7 @@ beginSupportSelection basis cache@(OriginalProjectionCache _ entries) env interf
           emitCount enabled "original_rebound_group_offers" (fromIntegral (Map.size saved))
           emitCount enabled "original_rebound_group_hits" (fromIntegral (Map.size groups - Map.size added))
         observation <- if hit then pure Nothing else newProjectionObservation enabled
-        -- A fully reused sibling selection still needs a receiver-owned index.
+        -- Only reached sibling results become receiver-issued alternatives.
         when (rebound || not hit) $ do
           _ <- forceRawModuleProducts (raw added observation)
           identity <- evaluate prepared >>= makeStableName
@@ -981,28 +1010,25 @@ beginSupportSelection basis cache@(OriginalProjectionCache _ entries) env interf
           let retained = if rebound then Map.intersection saved groups else saved
               !available = Map.union retained (Map.fromList
                 [(ordinal,(binders,evidence)) | (ordinal,binders,Right evidence) <- Map.elems added])
-              names = projectionInputReferencedNames inputs
-              symbols = projectionInputReferencedSymbols inputs
-          _ <- evaluate index
           modifyMVar_ entries (evaluate . Map.insertWith mergeOriginalProjectionAlternatives owner
-            (singletonOriginalProjection (OriginalProjectionEntry identity names symbols tops normalized homes True
-              (Right ()) (SupportProjection available index))))
+            (singletonOriginalProjection (OriginalProjectionEntry identity structure normalized homes True
+              (Right ()) (SupportProjection available))))
         let token = if Map.size groups == Map.size added then observation else Nothing
-        pure (hit,IndexedOriginal prepared (raw groups token) tops index)
+        pure (hit,indexedOriginal prepared (raw groups token) structure)
   case previous of
-    Just (CompleteProjection raw roster,symbols) -> pure $ do
+    Just (CompleteProjection raw) -> pure $ do
       groups <- rawOriginalProductGroups raw
-      let complete = byBinder groups
-          select reached = pure (True,IndexedOriginal prepared
+      let complete = Map.fromDistinctAscList [(ordinal,group) | group@(ordinal,_,_) <- groups]
+          select reached = pure (True,indexedOriginal prepared
             (RawModuleProducts (OriginalModuleSemantics SelectedOriginal owner (Map.elems reached))
-              (rawProjectionObservation raw)) symbols roster)
-      pure (SupportSelection (\binder -> Map.lookup binder complete) Map.empty select)
+              (rawProjectionObservation raw)) structure)
+      pure (SupportSelection (resolve (`Map.lookup` complete)) Map.empty select)
     _ -> pure $ do
-      groups <- projectOriginalHomeModuleInputs basis env interfaces normalized inputs SupportRoster
-      let fresh = byBinder groups
-          lookupGroup binder = case Map.lookup binder reuse of
+      groups <- projectOriginalHomeModuleInputs basis env interfaces normalized prepared structure SupportRoster
+      let fresh ordinal = LazyIntMap.lookup (fromIntegral ordinal) groups >>= id
+          lookupGroup binder = case resolve reuse binder of
             Just group -> Just group
-            Nothing -> Map.lookup binder fresh
+            Nothing -> resolve fresh binder
       pure (SupportSelection lookupGroup Map.empty publish)
 
 extendSupportSelection :: Set SymbolIdentity -> SupportSelection -> (SupportSelection, Set SymbolIdentity)
@@ -1298,20 +1324,25 @@ projectPreparedModuleGroupResultsWithIdentities :: ProjectionPurpose -> Projecti
   -> [(Word32, [SymbolIdentity], Either ProjectionError ProjectedGroupEvidence)]
 projectPreparedModuleGroupResultsWithIdentities = projectGroups ShareReplyRecipes
 
-data GroupProjection = ShareReplyRecipes | IndependentGroups
+data GroupProjection result where
+  ShareReplyRecipes :: GroupProjection [SupportGroup]
+  IndependentGroups :: GroupProjection (LazyIntMap.IntMap (Maybe SupportGroup))
 
-projectGroups :: GroupProjection -> ProjectionPurpose -> ProjectionContext -> ReboundGroups
+projectGroups :: GroupProjection result -> ProjectionPurpose -> ProjectionContext -> ReboundGroups
   -> VarEnv SymbolIdentity -> (Word32 -> Word32) -> PreparedModule -> Maybe (Set Word32)
-  -> [SupportGroup]
+  -> result
 projectGroups strategy purpose context inherited identities codeOrdinal prepared selection =
   case strategy of
-    ShareReplyRecipes -> snd (mapAccumL projectNext emptyReplyRecipeCache surviving)
-    -- Threading the recipe cache through an on-demand roster would force
-    -- every preceding projection when looking up a late ordinal.
-    IndependentGroups ->
-      [(ordinal,groupBinderSymbols item,fst <$> projectOne emptyReplyRecipeCache ordinal item onlyGroup)
-      | (ordinal,item,onlyGroup) <- surviving]
+    ShareReplyRecipes -> snd (mapAccumL projectNext emptyReplyRecipeCache (mapMaybe surviving numbered))
+    -- The receiving module owns the views. Only demanded ordinals evaluate
+    -- current eligibility and lower evidence, with a fresh recipe cache.
+    IndependentGroups -> LazyIntMap.fromDistinctAscList
+      [(fromIntegral ordinal, independent row) | row@(ordinal,_) <- numbered]
   where
+    numbered = preparedBindingGroups prepared
+    independent row = do
+      (ordinal,item,onlyGroup) <- surviving row
+      pure (ordinal,groupBinderSymbols item,fst <$> projectOne emptyReplyRecipeCache ordinal item onlyGroup)
     -- The receiver's surviving list determines order and demand. A borrowed
     -- group brings its complete arena but never another traversal's recipes.
     projectNext recipes (ordinal, _, _)
@@ -1323,16 +1354,16 @@ projectGroups strategy purpose context inherited identities codeOrdinal prepared
         Left failure -> (recipes, (ordinal, groupBinderSymbols item, Left failure))
         Right (group, next) -> (next, (ordinal, groupBinderSymbols item, Right group))
     evidenceIndex = indexPreparedEvidence prepared
-    surviving =
-      [ (ordinal, item, onlyGroup)
-      | (ordinal, onlyGroup) <- preparedBindingGroups prepared
-      , item@(binding, _) <- pmBindings onlyGroup
-      , not (null (topBinders binding))
-      , case purpose of
-          ExecutableTarget -> keepPreparedTop context binding
-          OriginalHomeProduct scope _ -> either (const True) id (homeProjectionKeepsGroup scope
-            [(varName binder, retainedGenerationOf context binder) | binder <- topBinders binding])
-      , maybe True (Set.member ordinal) selection ]
+    surviving (ordinal,onlyGroup) = case pmBindings onlyGroup of
+      [item@(binding,_)]
+        | maybe True (Set.member ordinal) selection
+        , not (null (topBinders binding))
+        , keep binding -> Just (ordinal,item,onlyGroup)
+      _ -> Nothing
+    keep binding = case purpose of
+      ExecutableTarget -> keepPreparedTop context binding
+      OriginalHomeProduct scope _ -> either (const True) id (homeProjectionKeepsGroup scope
+        [(varName binder, retainedGenerationOf context binder) | binder <- topBinders binding])
     groupBinderSymbols (binding, _) =
       mapMaybe (lookupVarEnv identities) (topBinders binding)
     owner = (Text.pack (unitString (moduleUnit (pmModule prepared))),
@@ -2176,15 +2207,16 @@ indexedOriginalSymbols :: IndexedOriginal -> Set SymbolIdentity
 indexedOriginalSymbols (IndexedOriginal _ _ symbols _) = symbols
 
 forceHomeNames :: Map Name SymbolIdentity -> ()
-forceHomeNames = Map.foldl' (\() identity ->
-  symbolUnit identity `seq` symbolModule identity `seq` symbolNamespace identity `seq`
-    symbolOccurrence identity `seq` maybe () (\parent -> parent `seq` ()) (symbolRecordParent identity)) ()
+forceHomeNames = Map.foldl' (\() -> forceSymbol) ()
 
-detachModuleTops :: OriginalProjectionInputs -> ModuleTops
-detachModuleTops inputs =
-  let !names = projectionInputTopNames inputs
-  in forceHomeNames names `seq` ModuleTops (projectionInputTopIdentities inputs) names
-       (mkUniqSet (map getUnique (Map.keys names))) (indexHomeSeeds names)
+forceSymbol :: SymbolIdentity -> ()
+forceSymbol identity =
+  symbolUnit identity `seq` symbolModule identity `seq` symbolNamespace identity `seq`
+    symbolOccurrence identity `seq` maybe () (\parent -> parent `seq` ()) (symbolRecordParent identity)
+
+detachModuleTops :: VarEnv SymbolIdentity -> Map Name SymbolIdentity -> ModuleTops
+detachModuleTops identities names = ModuleTops identities names
+  (mkUniqSet (map getUnique (Map.keys names))) (indexHomeSeeds names)
 
 -- Internal spellings reserve suffixes within the defining module's local
 -- namespace. External names are fixed in the separate value namespace.
