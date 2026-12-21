@@ -16,7 +16,7 @@ import System.Directory (createDirectory, doesFileExist, getTemporaryDirectory, 
 import System.Environment (lookupEnv, getEnvironment, setEnv)
 import System.Exit (ExitCode(..))
 import System.IO (Handle, hClose, hFlush, openTempFile, stdin, stdout, stderr)
-import System.Process (ProcessHandle, CreateProcess(..), StdStream(..), createProcess, proc, terminateProcess, waitForProcess, readProcessWithExitCode)
+import System.Process (ProcessHandle, CreateProcess(..), StdStream(..), createProcess, getPid, proc, terminateProcess, waitForProcess, readProcessWithExitCode, withCreateProcess)
 import System.IO.Error (isFullError)
 import System.Timeout (timeout)
 import System.Posix.Files (setFileMode, createSymbolicLink)
@@ -292,6 +292,74 @@ expectFailure expected result = case result of
   Left failure | expected `isInfixOf` show failure -> pure ()
   Left failure -> fail ("unexpected child failure: " ++ show failure)
   Right _ -> fail ("child unexpectedly succeeded: " ++ expected)
+
+checkResponseProgress :: FilePath -> IO ()
+checkResponseProgress scratch = do
+  executable <- lookupEnv "TIDEPOOL_TEST_WORKER_RESPONSE_CHILD" >>= maybe
+    (fail "missing declared worker-response child executable") pure
+  inherited <- getEnvironment
+  forM_ ["off", "debug"] $ \level -> do
+    let child = (proc executable ["--worker",scratch])
+          { std_in = CreatePipe, std_out = CreatePipe, std_err = CreatePipe
+          , env = Just (("TIDEPOOL_LOG",level) : filter ((/= "TIDEPOOL_LOG") . fst) inherited) }
+    withCreateProcess child $ \incoming outgoing errors process -> do
+      input <- maybe (fail "missing worker stdin") pure incoming
+      output <- maybe (fail "missing worker stdout") pure outgoing
+      diagnostics <- maybe (fail "missing worker stderr") pure errors
+      pid <- getPid process >>= maybe (fail "missing worker pid") pure
+      let ack command = do
+            BS.hPut input (BS.singleton command)
+            hFlush input
+            exact output 1 >>= \reply -> unless (reply == BS.singleton 1) (fail "worker lost BEGIN/END")
+          isProgress = isInfixOf "\"target\":\"worker_response\""
+          next = do
+            row <- BSC.unpack <$> BSC.hGetLine diagnostics
+            if isProgress row then pure row else next
+          expect :: String -> String -> [Int] -> IO ()
+          expect owner event bytes = when (level == "debug") $ do
+            row <- next
+            let fields = ["\"event\":\"" ++ event ++ "\"", "\"worker_pid\":" ++ show pid ++ ",", owner]
+                  ++ ["\"frame_bytes\":" ++ show size ++ "}" | size <- bytes]
+            unless (all (\field -> field `isInfixOf` row) fields) (fail ("unexpected worker response progress " ++ row))
+          first = "\"transaction_ordinal\":1,\"request_ordinal\":1"
+          second = "\"transaction_ordinal\":1,\"request_ordinal\":2"
+          terminal = "\"transaction_ordinal\":2,\"request_ordinal\":1"
+          after owner size = forM_ ["put_returned","flush_returned"] $ \event -> expect owner event [size]
+          small owner tag = do
+            let size = 12 + tag + BS.length successReport + BS.length "complete-next-request"
+            expect owner "encode_started" []
+            expect owner "encoded" [size]
+            after owner size
+          ordinary code out err = unless (code == 0 && out == successReport && err == "complete-next-request")
+            (fail "worker progress entered the response payload")
+      completed <- timeout 10000000 $ do
+        ack 1
+        -- The aggregate exceeds the capacity of the pipe. Require both
+        -- early observations before reading even the response header.
+        BS.hPut input (BS.singleton 1 <> frame "." <> put32 1 <> frame "exact-aggregate")
+        hFlush input
+        expect first "encode_started" []
+        expect first "encoded" [limit + 12]
+        code <- word32 <$> exact output 4
+        out <- readFrame output
+        err <- readFrame output
+        unless (code == 0 && out == successReport && BS.length out + BS.length err == limit)
+          (fail "response progress changed the bounded frame")
+        after first (limit + 12)
+        beginSource input "next-request"
+        exact output 1 >>= \tag -> unless (tag == BS.singleton 0) (fail "lost native terminal tag")
+        readResponse output ordinary
+        small second 1
+        ack 0
+        ack 1
+        forRequest input output "next-request" ordinary
+        small terminal 0
+        ack 0
+        hClose input
+        trailing <- lines . BSC.unpack <$> BS.hGetContents diagnostics
+        when (any isProgress trailing) (fail "unexpected extra or disabled response progress")
+        waitForProcess process >>= \status -> unless (status == ExitSuccess) (fail "response worker failed")
+      maybe (fail "response progress was unavailable while the output pipe was blocked") pure completed
 
 checkTransactionGcDiagnostic :: FilePath -> IO ()
 checkTransactionGcDiagnostic scratch = do
@@ -903,12 +971,15 @@ forRequest :: Handle -> Handle -> String -> (Word32 -> BS.ByteString -> BS.ByteS
 forRequest input output label assertion = do
   BS.hPut input (BS.singleton 1 <> frame "." <> put32 1 <> frame (BSC.pack label))
   hFlush input
-  received <- timeout 10000000 $ do
-    code <- word32 <$> exact output 4
-    out <- readFrame output
-    err <- readFrame output
-    assertion code out err
+  received <- timeout 10000000 (readResponse output assertion)
   maybe (fail "worker response timed out") pure received
+
+readResponse :: Handle -> (Word32 -> BS.ByteString -> BS.ByteString -> IO ()) -> IO ()
+readResponse output assertion = do
+  code <- word32 <$> exact output 4
+  out <- readFrame output
+  err <- readFrame output
+  assertion code out err
 
 exact :: Handle -> Int -> IO BS.ByteString
 exact handle count = do

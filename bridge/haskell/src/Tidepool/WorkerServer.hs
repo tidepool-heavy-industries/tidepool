@@ -8,7 +8,7 @@ module Tidepool.WorkerServer
   , SourceDemandBorrow, borrowSourceDemand, exchangeSourceDemand
   ) where
 
-import Control.Exception (Exception, SomeException, mask, throwIO, try, finally, onException)
+import Control.Exception (Exception, SomeException, evaluate, mask, throwIO, try, finally, onException)
 import Control.Concurrent (ThreadId, myThreadId, MVar, newMVar, withMVar)
 import qualified Codec.CBOR.Decoding as D
 import Codec.CBOR.Read (deserialiseFromBytes)
@@ -37,6 +37,7 @@ import System.Posix.Process (getProcessID)
 import Tidepool.DiagJson (Diag(..), DiagSeverity(..), ReportOutcome(..), renderDiagsJson)
 import Tidepool.ExtractRequest (EnsureExactInputsOutcome(..), encodeEnsureExactInputsOutcomeWithin)
 import Tidepool.ExtractUtil (boundedUtf8, trySynchronous)
+import Tidepool.Logging (LogLevel(LogDebug), LogValue(LogInteger), readLogger, loggerEnabled, logEventTo)
 import Tidepool.RequestCompletion
 import Tidepool.WorkerDiagnostics (CaptureAssessment(..), renderCompletion)
 import GHC.IO.Handle (hDuplicate, hDuplicateTo)
@@ -278,12 +279,23 @@ withOutputChannels use = do
 runWorkerLoop :: ((RequestHandler -> IO ()) -> IO ()) -> IO ()
 runWorkerLoop withTransaction = withOutputChannels $ \channels@(OutputChannels protocol diagnostics) -> do
   gcDiagnostic <- (== Just "1") <$> lookupEnv "TIDEPOOL_TRANSACTION_GC_DIAGNOSTIC"
-  let go ordinal = do
+  logger <- readLogger "worker_response"
+  pid <- getProcessID
+  -- Captured diagnostics travel in the response itself. Keep progress on
+  -- the retained handle so a blocked pipe cannot hide the last boundary.
+  let progress transaction request event bytes = when (loggerEnabled logger LogDebug) $ do
+        logEventTo diagnostics logger LogDebug event
+          ([ ("worker_pid", LogInteger (fromIntegral pid))
+           , ("transaction_ordinal", LogInteger (fromIntegral transaction))
+           , ("request_ordinal", LogInteger (fromIntegral request))
+           ] ++ [("frame_bytes", LogInteger (fromIntegral size)) | Just size <- [bytes]])
+        void (trySynchronous (hFlush diagnostics))
+      go !ordinal = do
         command <- BS.hGet stdin 1
         if BS.null command then pure () else case BS.head command of
           1 -> do
             ended <- newIORef False
-            withTransaction (serveTransaction channels ended)
+            withTransaction (serveTransaction channels (progress ordinal) ended)
             orderlyEnd <- readIORef ended
             when (gcDiagnostic && orderlyEnd)
               (void (trySynchronous (observeTransactionGc diagnostics ordinal)))
@@ -293,15 +305,16 @@ runWorkerLoop withTransaction = withOutputChannels $ \channels@(OutputChannels p
           other -> throwIO (userError ("worker: unknown transaction command " ++ show other))
   go (1 :: Word64)
   where
-    serveTransaction channels@(OutputChannels protocol _) ended handler = do
+    serveTransaction channels@(OutputChannels protocol _) progress ended handler = do
       BS.hPut protocol (BS.singleton 1)
       hFlush protocol
-      requests channels ended handler
-    requests channels@(OutputChannels protocol _) ended handler = do
+      requests channels progress ended handler (1 :: Word64)
+    requests channels@(OutputChannels protocol _) progress ended handler !ordinal = do
       command <- hGetExactly stdin 1
+      let next = requests channels progress ended handler (ordinal + 1)
       case BS.head command of
         0 -> writeIORef ended True
-        1 -> serve Nothing >> requests channels ended handler
+        1 -> serve Nothing >> next
         6 -> do
           header <- hGetExactly stdin 144
           unless (BS.take 8 header == BSC.pack "TPNDX001") (fail "worker: invalid native exchange header")
@@ -310,7 +323,7 @@ runWorkerLoop withTransaction = withOutputChannels $ \channels@(OutputChannels p
           gate <- newMVar ()
           let exchange = NativeDemandExchange header thread stdin protocol state gate
           (serve (Just exchange) `finally` closeNativeExchange exchange)
-          requests channels ended handler
+          next
         other -> throwIO (userError ("worker: unknown request command " ++ show other))
       where
         serve native = do
@@ -328,9 +341,15 @@ runWorkerLoop withTransaction = withOutputChannels $ \channels@(OutputChannels p
                 fail "worker: terminal response exceeds cumulative native exchange budget"
               pure rendered) $ \(code, out, err) -> do
             emitPhase (phaseSink channels) WritingResponse
-            BS.hPut protocol (maybe BS.empty (const (BS.singleton 0)) native
+            progress ordinal "encode_started" Nothing
+            packet <- evaluate (maybe BS.empty (const (BS.singleton 0)) native
               <> encodeResponse (exitCodeToInt code) out err)
+            let mark event = progress ordinal event (Just (BS.length packet))
+            mark "encoded"
+            BS.hPut protocol packet
+            mark "put_returned"
             hFlush protocol
+            mark "flush_returned"
             emitPhase (phaseSink channels) ResponseWritten
             unless (null (completionFailures completed)) $
               finishCompletion completed >> pure ()

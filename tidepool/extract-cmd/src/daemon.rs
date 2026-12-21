@@ -2088,6 +2088,7 @@ fn service_transaction(
         worker_pid = worker.child.id(),
         worker_slot,
         admission_id = admission_id.0,
+        transaction_ordinal,
         compiler_workload,
         compiler_jobs = grant.jobs,
         compiler_capabilities = grant.capabilities,
@@ -4758,8 +4759,49 @@ impl SlotRetirement {
     }
 }
 
+// Observe the first positive read without splitting the worker's four-byte
+// status read. A partial header is evidence even if decoding never finishes.
+struct WorkerResponseReader<'a, R> {
+    reader: &'a mut R,
+    first: bool,
+}
+
+impl<R: Read> Read for WorkerResponseReader<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let count = self.reader.read(buf)?;
+        if self.first && count != 0 {
+            self.first = false;
+            trace_first_response_bytes(count);
+        }
+        Ok(count)
+    }
+}
+
+fn read_worker_response(
+    reader: &mut impl Read,
+    profile: CompilerTraceProfile,
+) -> Result<ReceivedCompilerDiagnostic, DaemonError> {
+    match profile {
+        CompilerTraceProfile::Minimal => decode_response(reader),
+        CompilerTraceProfile::Full => decode_response(&mut WorkerResponseReader {
+            reader,
+            first: true,
+        }),
+    }
+}
+
+fn trace_first_response_bytes(count: usize) {
+    tracing::debug!(
+        target: RAW_COMPILER_DETAIL_TARGET,
+        observed_ns = native_demand::monotonic_nanos().ok(),
+        bytes = count,
+        "first worker response bytes"
+    );
+}
+
 pub(crate) struct Worker {
     instance: [u8; 32],
+    trace_profile: CompilerTraceProfile,
     child: Child,
     stdin: Option<ChildStdin>,
     build_products_namespace: BuildProductsNamespace,
@@ -4876,6 +4918,7 @@ impl Worker {
         // Worker's bounded retirement and scratch-retention policy.
         let mut worker = Self {
             instance: worker_instance,
+            trace_profile: profile,
             stdin: child.stdin.take(),
             child,
             build_products_namespace: build_products_namespace.take(),
@@ -5031,6 +5074,14 @@ impl Worker {
             }
             None => send(stdin).map_err(FrontendError::Io)?,
         }
+        if self.trace_profile == CompilerTraceProfile::Full {
+            tracing::debug!(
+                target: RAW_COMPILER_DETAIL_TARGET,
+                observed_ns = native_demand::monotonic_nanos().ok(),
+                native_exchange = exchange.is_some(),
+                "waiting for worker output"
+            );
+        }
         Ok(diagnostics)
     }
 
@@ -5046,7 +5097,9 @@ impl Worker {
             )));
         }
         let diagnostics = self.start_request(cwd, request, None)?;
-        let response = decode_response(self.stdout()).map_err(daemon_frontend_error)?;
+        let profile = self.trace_profile;
+        let response =
+            read_worker_response(self.stdout(), profile).map_err(daemon_frontend_error)?;
         Self::finish_response(response, diagnostics)
     }
 
@@ -5079,6 +5132,7 @@ impl Worker {
         let control = exchange.control(None);
         control.checkpoint().map_err(FrontendError::Io)?;
         let diagnostics = self.start_request(cwd, request, Some(exchange))?;
+        let trace_profile = self.trace_profile;
         let mut protocol = native_demand::Protocol::relay(exchange.clone());
         protocol
             .budget
@@ -5090,6 +5144,10 @@ impl Worker {
             reader.read_exact(&mut tag).map_err(FrontendError::Io)?;
             match tag[0] {
                 TRANSACTION_OUTPUT => {
+                    // Intermediate demand tags are not terminal response bytes.
+                    if trace_profile == CompilerTraceProfile::Full {
+                        trace_first_response_bytes(tag.len());
+                    }
                     let response =
                         decode_response_with_budget(&mut reader, &mut protocol.budget.remaining)
                             .map_err(daemon_frontend_error)?;
@@ -8012,6 +8070,12 @@ tidepool-reuse-error: witness failed\n";
                     Some(profile),
                     Some(Path::new("/owned/compiler.jsonl")),
                 );
+                for mut reply in [&[][..], &[1, 2][..]] {
+                    assert!(matches!(
+                        read_worker_response(&mut reply, profile),
+                        Err(DaemonError::IncompleteResponse)
+                    ));
+                }
                 identify_request(
                     DaemonEpoch([3; 32]),
                     AdmissionId(7),
@@ -8032,6 +8096,15 @@ tidepool-reuse-error: witness failed\n";
                 .unwrap();
             assert_eq!(receipt["fields"]["profile"], profile.name());
             assert_eq!(receipt["fields"]["raw_detail"], profile.raw_detail());
+            let reads: Vec<_> = rows
+                .iter()
+                .filter(|row| row["fields"]["message"] == "first worker response bytes")
+                .map(|row| row["fields"]["bytes"].as_u64().unwrap())
+                .collect();
+            match profile {
+                CompilerTraceProfile::Full => assert_eq!(reads, [2]),
+                CompilerTraceProfile::Minimal => assert!(reads.is_empty()),
+            }
             assert!(rows.iter().any(|row| row["fields"]["message"]
                 == "compiler request identified"
                 && row["fields"]["admission_id"] == 7
@@ -8881,6 +8954,7 @@ tidepool-reuse-error: witness failed\n";
         let worker_bin = compile_sleepy_fake_worker(dir.path(), &argv, 0);
         let prepared = PreparedWorker::for_test(worker_bin).unwrap();
         let mut worker = Worker::spawn(&prepared).unwrap();
+        worker.trace_profile = CompilerTraceProfile::Full;
         let config = DaemonConfig {
             socket: dir.path().join("unused.sock"),
             rotate_after: None,
@@ -8900,20 +8974,20 @@ tidepool-reuse-error: witness failed\n";
             CapturedWriter::default(),
             trace.clone(),
             tracing_subscriber::EnvFilter::new("debug"),
-            compiler_trace_filter(None, Some("minimal")),
+            compiler_trace_filter(None, Some(worker.trace_profile.name())),
         );
         let mut served = 0;
         let mut followed_rotation = false;
         let mut early_replacements = 0;
         tracing::subscriber::with_default(subscriber, || {
-            for (admission, request_count) in [(41, 2), (42, 0)] {
+            for (transaction_ordinal, admission, request_count) in [(1, 41, 2), (2, 42, 0)] {
                 let (connection, mut client) = UnixStream::pair().unwrap();
                 let mut remaining = request_count;
                 service_transaction(
                     connection,
                     &mut worker,
                     0,
-                    admission,
+                    transaction_ordinal,
                     &prepared,
                     &config,
                     "run-test",
@@ -8972,8 +9046,9 @@ tidepool-reuse-error: witness failed\n";
             .filter(|row| row["fields"]["message"] == "compiler job dequeued")
             .collect();
         assert_eq!(queued.len(), 2);
-        for (row, admission) in queued.iter().zip([41, 42]) {
+        for (row, (ordinal, admission)) in queued.iter().zip([(1, 41), (2, 42)]) {
             assert_eq!(row["fields"]["admission_id"], admission);
+            assert_eq!(row["fields"]["transaction_ordinal"], ordinal);
             assert_eq!(row["fields"]["queue_ms"], 17);
             assert_eq!(row["fields"]["compiler_workload"], "foreground");
             assert_eq!(row["fields"]["compiler_jobs"], 2);
@@ -8985,6 +9060,35 @@ tidepool-reuse-error: witness failed\n";
             .filter(|row| row["fields"]["message"] == "compiler request finished")
             .collect();
         assert_eq!(finished.len(), 2);
+        for ordinal in [1, 2] {
+            let progress: Vec<_> = events
+                .iter()
+                .filter(|row| {
+                    row["span"]["request_ordinal"] == ordinal
+                        && row["target"] == RAW_COMPILER_DETAIL_TARGET
+                })
+                .collect();
+            assert_eq!(progress.len(), 2);
+            assert_eq!(
+                progress[0]["fields"]["message"],
+                "waiting for worker output"
+            );
+            assert_eq!(progress[0]["fields"]["native_exchange"], false);
+            assert_eq!(
+                progress[1]["fields"]["message"],
+                "first worker response bytes"
+            );
+            assert!(matches!(
+                progress[1]["fields"]["bytes"].as_u64(),
+                Some(1..=4)
+            ));
+            for event in &progress {
+                for key in ["daemon_epoch", "admission_id", "worker_pid"] {
+                    assert_eq!(event["span"][key], queued[0]["fields"][key]);
+                }
+                assert!(event["fields"]["observed_ns"].is_u64());
+            }
+        }
         let identified: Vec<_> = events
             .iter()
             .filter(|row| row["fields"]["message"] == "compiler request identified")
@@ -9277,6 +9381,7 @@ tidepool-reuse-error: witness failed\n";
         let stdin = child.stdin.take().unwrap();
         let mut worker = Worker {
             instance: boot_epoch().unwrap(),
+            trace_profile: CompilerTraceProfile::Minimal,
             child,
             stdin: Some(stdin),
             build_products_namespace: BuildProductsNamespace::direct().unwrap(),
@@ -9327,6 +9432,7 @@ tidepool-reuse-error: witness failed\n";
                 let mut child = children.pop().unwrap();
                 let mut worker = Worker {
                     instance: boot_epoch().unwrap(),
+                    trace_profile: CompilerTraceProfile::Minimal,
                     stdin: child.stdin.take(),
                     child,
                     build_products_namespace: BuildProductsNamespace::direct().unwrap(),
@@ -9411,6 +9517,7 @@ tidepool-reuse-error: witness failed\n";
             .unwrap();
         let mut worker = Worker {
             instance: boot_epoch().unwrap(),
+            trace_profile: CompilerTraceProfile::Minimal,
             stdin: child.stdin.take(),
             child,
             build_products_namespace: BuildProductsNamespace::direct().unwrap(),

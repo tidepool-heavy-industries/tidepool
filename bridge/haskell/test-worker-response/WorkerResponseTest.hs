@@ -5,7 +5,7 @@ import System.Directory (createDirectory, getTemporaryDirectory, removeFile, rem
 import System.IO (openTempFile, hClose)
 import Tidepool.Test.Runner (TestTree, runTests, testCase, testGroup)
 import WorkerResponseCases
-  ( check, checkTransactionGcDiagnostic, checkCaptureSamples, checkSourceBorrowing, checkSourceBorrowCancellation, checkSourceRefusal, checkRefusalTerminal, checkNativeExchangeFailures, checkPartialAcquisition, checkSourceFreeCleanup, checkCompilerClusterReuse
+  ( check, checkResponseProgress, checkTransactionGcDiagnostic, checkCaptureSamples, checkSourceBorrowing, checkSourceBorrowCancellation, checkSourceRefusal, checkRefusalTerminal, checkNativeExchangeFailures, checkPartialAcquisition, checkSourceFreeCleanup, checkCompilerClusterReuse
   , checkCompilerClusterCleanup, checkCompilerClusterCancellation )
 
 main :: IO ()
@@ -14,6 +14,7 @@ main = runTests tests
 tests :: TestTree
 tests = testGroup "worker-response"
   [ testCase "response bounds async unwind and next request" (withScratch check)
+  , testCase "response progress precedes draining the pipe and is opt-in" (withScratch checkResponseProgress)
   , testCase "transaction GC diagnostic is opt-in at orderly END" (withScratch checkTransactionGcDiagnostic)
   , testCase "capture refusal retains bounded raw stderr evidence and exhausted budgets" (withScratch checkCaptureSamples)
   , testCase "SOURCE borrow serializes tasks and rejects foreign thread stale request stage and native queries" (withScratch checkSourceBorrowing)
