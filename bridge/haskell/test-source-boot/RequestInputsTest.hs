@@ -5393,7 +5393,7 @@ checkOfferedWorldItem compiler question = do
   certificate <- BS.readFile (stage </> "certified-products.cbor")
   initial <- readCodecTerm (worldCellPrepareOutput question)
   held <- case initial of
-    TList [TString "TPCWPREP10",_,_,_,_,_,TList common,_,_] -> do
+    TList [TString "TPCWPREP11",_,_,_,_,_,TList common,_,_] -> do
       let payload path = any (\suffix -> T.isSuffixOf suffix path)
             [".finalized.hi",".finalized.core",".finalized.certificate.cbor"
             ,".finalized.value.hi",".packages.cbor",".dependencies.cbor",".selected.cbor"]
@@ -5433,11 +5433,18 @@ checkOfferedWorldItem compiler question = do
     (fail "World row offer changed the item, semantic manifest or unoffered module bytes")
   receipt <- readCodecTerm (worldCellPrepareOutput question)
   case receipt of
-    TList [TString "TPCWPREP10",_,_,_,TList [TString "prepared",TList [TList [TInt 0,TInt generation,TBytes itemSha]]],_,TList common,_,_]
+    TList [TString "TPCWPREP11",_,_,_,TList [TString "prepared",TList [TList [TInt 0,TInt generation,TBytes itemSha]]],_,TList common,_,_]
       | [(0,PlannedBind expected)] <- worldCellPrepareSlots question
       , toInteger generation == toInteger expected, itemSha == SHA.hash item -> do
           let actual = [(path,sha,size) | TList [TString path,TBytes sha,TInt size] <- common]
-          unless (actual == held) (fail "World file offer changed names, seals, sizes or order")
+              bundled = any (\(path,_,_) -> T.isSuffixOf ".packages.cbor" path && T.count "." path == 2) held
+              expectedFiles = [(path,sha,size) | (path,sha,size) <- held,
+                not (bundled && "stage-0/package-products/" `T.isPrefixOf` path)]
+          unless (actual == expectedFiles) (fail "World file offer changed names, seals, sizes or order")
+          when (bundled && any (\row -> case row of
+                  TList (TString path:_) -> "stage-0/package-products/" `T.isPrefixOf` path
+                  _ -> False) common)
+            (fail "held relation redundantly transferred package products")
           forM_ held $ \(path,_,_) -> do
             exists <- doesFileExist (directory </> T.unpack path)
             when exists (fail "World re-materialized a receiver-held file")
@@ -5953,7 +5960,7 @@ worldCellAdmissionParse = withCapturedWorldContext $ \handles work producer prof
                   when exists (fail "expression emitted a value interface artifact")
               manifest <- BS.readFile (work </> "rendered-expression-names.cbor")
               case deserialiseFromBytes decodeTerm (BL.fromStrict manifest) of
-                Right (remaining,TList [TString "TPCWPREP10",_,_,_
+                Right (remaining,TList [TString "TPCWPREP11",_,_,_
                   ,TList [TString "prepared",TList rows],_,_,_,_])
                   | BL.null remaining,length rows == 3
                   , and [case row of TList [TInt actual,TNull,TBytes _] -> actual == ordinal
@@ -6050,7 +6057,7 @@ worldCellAdmissionParse = withCapturedWorldContext $ \handles work producer prof
                             (fail "fresh World receipt supplied a derived backing version as an asserted version")
                     _ -> fail "World native certificate lost its actual base/source-domain recipe provenance"
                   itemSha <- case deserialiseFromBytes decodeTerm (BL.fromStrict output) of
-                    Right (remaining,TList [TString "TPCWPREP10",_,_,_
+                    Right (remaining,TList [TString "TPCWPREP11",_,_,_
                       ,TList [TString "prepared",TList [TList [TInt 0,TInt 1,TBytes sha]]]
                       ,_,TList common,TList [_]
                       ,TList [TList [identity@(TList [TString "exec",TString _]),TList [TInt 0]
@@ -6223,7 +6230,7 @@ worldCellAdmissionParse = withCapturedWorldContext $ \handles work producer prof
                             _ -> fail "unreached predecessor effect metadata leaked into the final target"
                         bytes <- BS.readFile (worldCellPrepareOutput ownPrepare)
                         case deserialiseFromBytes decodeTerm (BL.fromStrict bytes) of
-                          Right (remaining,TList [TString "TPCWPREP10",_,_,_
+                          Right (remaining,TList [TString "TPCWPREP11",_,_,_
                             ,TList [TString "prepared",TList completed],_,_,TList typed,TList stages])
                               | BL.null remaining -> do
                                 let stageKind entry = case entry of

@@ -466,6 +466,16 @@ impl<'a> CapturedNativeOutput<'a> {
         Ok(())
     }
 
+    pub(crate) fn held_package_relation(
+        &self,
+        namespace: &Path,
+    ) -> Option<&Arc<certified_products::WorldPackageRelation>> {
+        match &self.owner {
+            NativeOutputOwner::World(program) => program.held_package_relation(namespace),
+            NativeOutputOwner::Finite(..) => None,
+        }
+    }
+
     pub(crate) fn offered_package(
         &self,
         relative: &Path,

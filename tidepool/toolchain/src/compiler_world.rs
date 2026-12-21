@@ -6042,6 +6042,7 @@ struct WorldCellOutputAdmission {
     pub(crate) directory: Arc<tempfile::TempDir>,
     pub(crate) observations: Arc<[u8]>,
     pub(crate) common_files: BTreeMap<PathBuf, [u8; 32]>,
+    package_sets: BTreeMap<PathBuf, WorldPackageSet>,
     pub(crate) demanded_rows: Vec<Arc<CheckedValueArtifact>>,
     demanded_session_bindings: Vec<tidepool_repr::SessionVarId>,
     pub(crate) captured_files: BTreeMap<PathBuf, WorldOutputFile>,
@@ -6118,6 +6119,83 @@ fn world_stage_ordinal(namespace: &str) -> Option<usize> {
     n.parse().ok()
 }
 
+// Product paths in a World are canonical functions of their digest. A held
+// relation and the same sorted sequence of individually transferred envelopes
+// therefore commit to the same stage identity.
+enum WorldPackageSet {
+    Individual(blake3::Hasher),
+    Held(Arc<crate::certified_products::WorldPackageRelation>),
+}
+
+fn package_product_namespace(path: &Path) -> Option<&Path> {
+    let directory = path.parent()?;
+    (directory.file_name()? == "package-products")
+        .then(|| directory.parent())
+        .flatten()
+}
+
+fn package_relation_path(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|s| s.to_str())
+        .and_then(|s| s.split_once('.'))
+        .is_some_and(|(_, suffix)| suffix == "packages.cbor")
+}
+
+impl WorldPackageSet {
+    fn capture(
+        common: &BTreeMap<PathBuf, [u8; 32]>,
+        omitted: &BTreeMap<&Path, u64>,
+        captured: &BTreeMap<PathBuf, WorldOutputFile>,
+        operation: &tidepool_repr::execution_schema::InventoryOperation,
+    ) -> Result<BTreeMap<PathBuf, Self>, CompileError> {
+        let mut sets = BTreeMap::new();
+        let reject = || world_response_error(CompilerResponseRejection::ProvenanceMismatch);
+        for (path, digest) in common {
+            if let Some(namespace) = package_product_namespace(path) {
+                if !WorldFileOffer::eligible(path, digest) {
+                    return Err(reject());
+                }
+                let Self::Individual(hash) = sets
+                    .entry(namespace.to_owned())
+                    .or_insert_with(|| Self::Individual(blake3::Hasher::new()))
+                else {
+                    return Err(reject());
+                };
+                hash.update(digest);
+            } else if package_relation_path(path) && omitted.contains_key(path.as_path()) {
+                let namespace = path.parent().ok_or_else(reject)?;
+                let relation = captured
+                    .get(path)
+                    .and_then(|file| file.package_relation.get())
+                    .ok_or_else(reject)?;
+                let (_, charge) = relation.held_inventory().ok_or_else(reject)?;
+                operation
+                    .charge(charge)
+                    .map_err(|error| CompileError::CompilerEvidence(Box::new(error.into())))?;
+                if sets
+                    .insert(namespace.to_owned(), Self::Held(Arc::clone(relation)))
+                    .is_some()
+                {
+                    return Err(reject());
+                }
+            }
+        }
+        Ok(sets)
+    }
+
+    fn seal(&self) -> [u8; 32] {
+        match self {
+            Self::Individual(hash) => *hash.finalize().as_bytes(),
+            Self::Held(relation) => {
+                relation
+                    .held_inventory()
+                    .expect("checked package inventory")
+                    .0
+            }
+        }
+    }
+}
+
 /// Immutable bytes and bounded package or dependency parses. The receiving
 /// stage supplies its paths, roles, interface witnesses and execution authority.
 #[derive(Clone, Default)]
@@ -6159,6 +6237,38 @@ impl WorldFileOffer {
                         dependency_base: Default::default(),
                     },
                 );
+            }
+        }
+        // A grouped hit has no individual capture paths. Preserve partial
+        // transfers for a later, different relation using the exact products
+        // admitted by this stage, under the same retention budget.
+        if captured.iter().any(|(path, source)| {
+            path.starts_with(namespace)
+                && source
+                    .package_relation
+                    .get()
+                    .is_some_and(|r| r.pins_products(packages))
+        }) {
+            for product in packages {
+                let sha256 = *product.envelope_sha256();
+                if product.bytes().len() as u64
+                    > tidepool_extract_cmd::WorldCellPrepareRequest::MAX_OFFERED_BODY_BYTES
+                {
+                    continue;
+                }
+                if let std::collections::btree_map::Entry::Vacant(entry) = bodies.entry(sha256) {
+                    let file = WorldOutputFile {
+                        bytes: Arc::clone(product.bytes()),
+                        sha256,
+                        package_relation: Default::default(),
+                        offered_package: None,
+                        dependency_base: Default::default(),
+                    };
+                    if let Some(rest) = remaining.checked_sub(file.offer_cost()) {
+                        remaining = rest;
+                        entry.insert(file);
+                    }
+                }
             }
         }
         // Preserve file priority. Never inherit a proof from an earlier offer
@@ -6216,6 +6326,18 @@ impl WorldFileOffer {
                 let _ = file.package_relation.set(Arc::clone(relation));
             }
         }
+        // A relation offer promises its complete envelope inventory. Never
+        // advertise a bare descriptor after evicting a parse or interface.
+        for (path, source) in captured {
+            if path.starts_with(namespace)
+                && package_relation_path(path)
+                && bodies
+                    .get(source.sha256())
+                    .is_some_and(|file| file.package_relation.get().is_none())
+            {
+                bodies.remove(source.sha256());
+            }
+        }
         Self(Arc::new(bodies))
     }
 
@@ -6265,6 +6387,8 @@ impl WorldFileOffer {
             .get(reference.sha256())
             .filter(|file| {
                 Self::eligible(reference.relative(), reference.sha256())
+                    && (!package_relation_path(reference.relative())
+                        || file.package_relation.get().is_some())
                     && file.bytes.len() as u64 == len
                     && file.bytes.len() <= operation.limits().max_bytes
             })
@@ -6963,17 +7087,39 @@ impl CheckedWorldCellProgram {
     #[cfg(test)]
     pub(crate) fn assert_package_offer_bounds(
         &self,
-        product: &Arc<crate::certified_products::CertifiedPackageCodeProduct>,
+        issued: &[Arc<crate::certified_products::CertifiedPackageCodeProduct>],
     ) {
+        let product = &issued[0];
         let digest = product.envelope_sha256();
-        let (path, file) = self
-            .captured_files()
-            .iter()
-            .find(|(_, file)| file.sha256() == digest && Arc::ptr_eq(file.bytes(), product.bytes()))
-            .expect("warm package envelope");
+        let namespace = Path::new("stage-0");
+        let relation = self
+            .held_package_relation(namespace)
+            .expect("whole package transfer");
+        assert!(relation.pins_products(issued));
+        let path = namespace.join(format!("package-products/{}.cbor", world_hex(digest)));
+        assert!(!self.captured_files().contains_key(&path));
+        let next = WorldFileOffer::from_stage(namespace, self.captured_files(), issued, usize::MAX);
+        let file = &next.0[digest];
         assert!(file.offered_package.is_some());
-        let namespace = path.ancestors().nth(2).expect("package stage namespace");
-        let captured = BTreeMap::from([(path.clone(), file.clone())]);
+        let (key, group) = next
+            .0
+            .iter()
+            .find(|(_, file)| file.package_relation.get().is_some())
+            .unwrap();
+        assert!(Arc::ptr_eq(group.package_relation.get().unwrap(), relation));
+        let partial = WorldFileOffer::from_stage(namespace, self.captured_files(), &[], usize::MAX);
+        assert!(!partial.0.contains_key(key));
+        let relation_path = namespace.join(format!("{}.packages.cbor", world_hex(key)));
+        let both = BTreeMap::from([(relation_path.clone(), *key), (path.clone(), *digest)]);
+        let omitted = BTreeMap::from([(relation_path.as_path(), group.bytes.len() as u64)]);
+        assert!(WorldPackageSet::capture(
+            &both,
+            &omitted,
+            self.captured_files(),
+            &tidepool_repr::execution_schema::InventoryOperation::new(Default::default())
+        )
+        .is_err());
+        let captured = BTreeMap::from([(path, file.clone())]);
         let products = std::slice::from_ref(product);
         let cost = file.offer_cost() + product.parsed_body().retention_cost();
         for (current, allowance, expect_parse) in [
@@ -7200,6 +7346,16 @@ impl CheckedWorldCellProgram {
         &self.output.directory
     }
 
+    pub(crate) fn held_package_relation(
+        &self,
+        namespace: &Path,
+    ) -> Option<&Arc<crate::certified_products::WorldPackageRelation>> {
+        match self.output.package_sets.get(namespace)? {
+            WorldPackageSet::Held(relation) => Some(relation),
+            WorldPackageSet::Individual(_) => None,
+        }
+    }
+
     pub(crate) fn common_files(&self) -> &BTreeMap<PathBuf, [u8; 32]> {
         &self.output.common_files
     }
@@ -7341,7 +7497,7 @@ fn world_cell_output_certificate(
         digest.update(&(bytes.len() as u64).to_le_bytes());
         digest.update(bytes);
     };
-    frame(b"TidepoolCheckedWorldCellProgram9");
+    frame(b"TidepoolCheckedWorldCellProgram10");
     frame(reservation.admission_digest());
     frame(&output.plan_receipt_sha256);
     frame(logical.logical_id());
@@ -7437,11 +7593,21 @@ fn world_cell_output_certificate(
         frame(&producer);
         frame(&interface);
     }
+    for (namespace, set) in &output.package_sets {
+        frame(namespace.as_os_str().as_encoded_bytes());
+        frame(&set.seal());
+    }
     for (path, digest) in &output.common_files {
+        if package_product_namespace(path).is_some() {
+            continue;
+        }
         frame(path.as_os_str().as_encoded_bytes());
         frame(digest);
     }
     for (path, file) in &output.captured_files {
+        if package_product_namespace(path).is_some_and(|ns| output.package_sets.contains_key(ns)) {
+            continue;
+        }
         frame(path.as_os_str().as_encoded_bytes());
         frame(file.sha256());
     }
@@ -8527,7 +8693,7 @@ fn admit_world_preparation_response(
     let plan = reservation.plan();
     let base = plan.world().logical_id();
     let plan_digest = world_digest(plan.receipt());
-    if answer_text(&fields[0])? != "TPCWPREP10"
+    if answer_text(&fields[0])? != "TPCWPREP11"
         || answer_hash(&fields[1])? != *base
         || answer_hash(&fields[2])? != plan_digest
         || answer_hash(&fields[3])? != *reservation.admission_digest()
@@ -8827,6 +8993,12 @@ fn admit_world_preparation_response(
             &mut validation,
         )?;
     }
+    let package_sets = WorldPackageSet::capture(
+        &common_files,
+        &omitted,
+        &captured_files,
+        &validation.inventory,
+    )?;
     tracing::debug!(
         target: "exomonad_harness::timing",
         compile_request = %request_correlation,
@@ -8958,6 +9130,7 @@ fn admit_world_preparation_response(
         directory: capture.owner,
         observations: Arc::from(answer_blob(&fields[5])?),
         common_files,
+        package_sets,
         captured_files,
         validation,
         native_demands,
@@ -9948,7 +10121,7 @@ mod answer_tests {
         let read = |path: &Path| std::fs::read(program.directory().path().join(path)).unwrap();
         let preparation = answer_cbor(&read(Path::new("cell-prepared.cbor"))).unwrap();
         let fields = preparation.as_array().unwrap();
-        assert_eq!(fields[0].as_text(), Some("TPCWPREP10"));
+        assert_eq!(fields[0].as_text(), Some("TPCWPREP11"));
         let stages = fields[8].as_array().unwrap();
         assert_eq!(stages.len(), program.stages().len());
         stages
@@ -13455,6 +13628,11 @@ mod answer_tests {
         };
         let (cold, work) = run(&relative, None).unwrap();
         let offer = WorldFileOffer::from_stage(namespace, &cold, &[], usize::MAX);
+        let bare_relation = namespace.join(format!("{}.packages.cbor", world_hex(&digest)));
+        assert_response_rejection(
+            run(&bare_relation, Some((&offer, size))),
+            CompilerResponseRejection::ProvenanceMismatch,
+        );
         let cert = namespace.join(format!("{}.finalized.certificate.cbor", world_hex(&digest)));
         let cert_path = directory.owner.path().join(&cert);
         std::fs::write(&cert_path, original).unwrap();

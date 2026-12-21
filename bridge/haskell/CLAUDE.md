@@ -240,7 +240,7 @@ the actual item/native-group witnesses and published declaration runtime roots.
 Those roots include all published instance dictionaries, class defaults and
 pattern implementations; an unpublished unused helper creates no runtime value
 obligation. Earlier captures retain their original scope, seal and stage
-witness. `TPCWPREP10` reports executable typed plans, closed executable/original
+witness. `TPCWPREP11` reports executable typed plans, closed executable/original
 item proofs and an ordered stage table. Each stage carries its exact compiler
 input references separately from its selected runtime references and names its
 sealed source, ordered module manifest and certificate under
@@ -255,8 +255,12 @@ package interfaces, package products and World support, dependency and selection
 tables. A two-element common file reference
 names a physical output. A three-element reference additionally identifies
 the length of a digest-matched body held by the host. Both consume the full
-logical inventory budget. Package and source evidence still belong to the
-current stage. The program-wide
+logical inventory budget. A held `<sha256>.packages.cbor` supplies its whole
+ordered envelope inventory. That stage omits all individual package product
+references. The host offers this file only with the complete issued relation
+and every required byte pin. A fresh relation still allows partial reuse of
+individual envelopes. Package and source evidence belong to the current stage.
+The program-wide
 union of selected references is derived only for native preparation. A transitive reference may reuse only an exact earlier selected
 capture, preserving its original witness. The table grants no runtime
 value permission.

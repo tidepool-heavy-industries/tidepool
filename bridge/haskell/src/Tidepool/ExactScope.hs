@@ -29,7 +29,7 @@ module Tidepool.ExactScope
   , readExactScope, ExactScopeValidationReason(..), revalidateExactScope, revalidateExactScopesAt, validateExactScopeEnvironment, ExactScopeRequestFailure(..), validateExactScopeRequest, scopeValueInterfaces
   , scopeInterfaceBytes, scopeInterfaceToken, scopeOriginalBytes, readScopedInterfaces, readScopedInterfaceClosure, admittedInterfaceCoreBytes, admittedInterfaceCoreBody
   , extendSourceSelectedOriginals
-  , FreshOutputSeals, emptyFreshOutputSeals, freshOutputSealsFromWrites, writeFreshOutputStream, appendFreshOutputSeals, freshOutputSealFacts
+  , FreshOutputSeals, emptyFreshOutputSeals, freshOutputSealsFromWrites, chargeHeldProducts, writeFreshOutputStream, appendFreshOutputSeals, freshOutputSealFacts
   , revalidateExactScopesAtWithOutputs
   , extendExactExecutionSources, extendExactExecutionSourcesWithinBudget
   , scopeExecutionNativeOwners
@@ -311,7 +311,14 @@ data CanonicalInterfaceProof = CanonicalInterfaceProof
 -- Opaque terminal evidence issued alongside files by their materialization
 -- owner. Paths and expected bytes come from that same writer; callers cannot
 -- silently reconstruct a fresh-output set from the final scope inventory.
-newtype FreshOutputSeals = FreshOutputSeals [(FilePath,BS.ByteString,OutputLocation)]
+data FreshOutputSeals = FreshOutputSeals !Int !Integer [(FilePath,BS.ByteString,OutputLocation)]
+
+-- The held relation discharges the product paths but still consumes the
+-- logical publication budget, including when the module pack is appended.
+chargeHeldProducts :: [(FilePath,ArtifactBytes)] -> FreshOutputSeals -> Either String FreshOutputSeals
+chargeHeldProducts products = appendFreshOutputSeals (FreshOutputSeals (length products) bytes [])
+  where
+    bytes = sum [toInteger (BS.length (artifactBytes body)) | (_,body) <- products]
 
 data OutputLocation = Physical !Int | ReceiverHeld !Int deriving Eq
 
@@ -331,10 +338,10 @@ maxFreshOutputBytes :: Integer
 maxFreshOutputBytes = 4 * 1024 * 1024 * 1024
 
 emptyFreshOutputSeals :: FreshOutputSeals
-emptyFreshOutputSeals = FreshOutputSeals []
+emptyFreshOutputSeals = FreshOutputSeals 0 0 []
 
 freshOutputSealFacts :: FreshOutputSeals -> [(FilePath,(BS.ByteString,Maybe Word64))]
-freshOutputSealFacts (FreshOutputSeals outputs) =
+freshOutputSealFacts (FreshOutputSeals _ _ outputs) =
   [(path,(sha,heldSize location)) | (path,sha,location) <- outputs]
   where
     heldSize (Physical _) = Nothing
@@ -350,7 +357,7 @@ freshOutputSealsFromWrites raw captured
   | length unique > maxFreshOutputEntries = Left "fresh output inventory exceeds its entry bound"
   | totalBytes > maxFreshOutputBytes = Left "fresh output inventory exceeds its byte bound"
   | any (\(_, (bytes,_,_)) -> BS.null bytes) unique = Left "fresh output inventory contains an empty artifact"
-  | otherwise = Right (FreshOutputSeals [(path,sha,location) | (path,(_,sha,location)) <- unique])
+  | otherwise = Right (FreshOutputSeals 0 0 [(path,sha,location) | (path,(_,sha,location)) <- unique])
   where
     grouped = Map.fromListWith (++)
       ([(path,[(bytes,SHA.hash bytes,Physical (BS.length bytes))]) | (path,bytes) <- raw]
@@ -380,14 +387,14 @@ writeFreshOutputStream path expected bytes = do
       pure (next,updated)) (0,SHA.init) (BL.toChunks bytes)
   unless (written == expected) (fail "fresh output stream differed from its measured framing")
   seal <- evaluate (SHA.finalize context)
-  pure (FreshOutputSeals [(path,seal,Physical (fromInteger written))],seal)
+  pure (FreshOutputSeals 0 0 [(path,seal,Physical (fromInteger written))],seal)
 
 appendFreshOutputSeals :: FreshOutputSeals -> FreshOutputSeals -> Either String FreshOutputSeals
-appendFreshOutputSeals (FreshOutputSeals left) (FreshOutputSeals right)
+appendFreshOutputSeals (FreshOutputSeals n a left) (FreshOutputSeals m b right)
   | conflicts = Left "fresh output seals conflict for one path"
-  | length joined > maxFreshOutputEntries = Left "fresh output inventory exceeds its entry bound"
-  | totalBytes > maxFreshOutputBytes = Left "fresh output inventory exceeds its byte bound"
-  | otherwise = Right (FreshOutputSeals joined)
+  | n + m + length joined > maxFreshOutputEntries = Left "fresh output inventory exceeds its entry bound"
+  | a + b + totalBytes > maxFreshOutputBytes = Left "fresh output inventory exceeds its byte bound"
+  | otherwise = Right (FreshOutputSeals (n+m) (a+b) joined)
   where
     grouped = Map.fromListWith (++) [(path,[(sha,bound)]) | (path,sha,bound) <- left ++ right]
     consistent [] = Nothing
@@ -2609,7 +2616,7 @@ revalidateExactScopesAt reason env scopes = revalidateExactScopesAtWithOutputs r
 revalidateExactScopesAtWithOutputs
   :: ExactScopeValidationReason -> HscEnv -> [ExactScope]
   -> FreshOutputSeals -> IO (Either String ())
-revalidateExactScopesAtWithOutputs reason env scopes (FreshOutputSeals outputs) = do
+revalidateExactScopesAtWithOutputs reason env scopes (FreshOutputSeals _ _ outputs) = do
   timing <- readTimingEnabled
   summary <- readSummaryTimingEnabled
   totals <- newIORef Nothing

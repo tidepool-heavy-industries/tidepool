@@ -5,7 +5,7 @@
 module Tidepool.CertifiedProducts
   ( encodeReceiptIdentity
   , encodeCertifiedProducts
-  , CertifiedProductKind(..), TargetCertificationContext
+  , CertifiedProductKind(..), TargetCertificationContext, PackageDelivery(..), targetPackageDelivery
   , encodeCertifiedOriginalProductsWithPrior
   , ItemPackageSelection, selectItemPackage, encodeCertifiedItemProductsWithInputs
   , issuePackageLinkIndex, historicalHomeGroups
@@ -195,12 +195,16 @@ encodeOccurrences indexed relation = list row (zip [0 :: Word32 ..] (packageOccu
       , list encodeLink (packageOccurrenceImports occurrence)
       ])
 
+-- A receiver-held World relation supplies the entire ordered product table.
+-- Inline and freshly transferred relations still require each envelope.
+data PackageDelivery = IndividualProducts | HeldPackageRelation
+
 encodePackageLinks :: Maybe (Maybe ExactInputOwner,FilePath) -> FileOffer -> PackageLinkIndex
-  -> IO (BS.ByteString,Encoding,[(FilePath,DeliveredArtifact)])
+  -> IO (BS.ByteString,Encoding,[(FilePath,DeliveredArtifact)],PackageDelivery)
 encodePackageLinks destination offered index = case destination of
   Nothing -> do
     let seal = stage (encodeWord 2 : encodeOccurrences False relation : roots ++ [products])
-    pure (seal,array (encodeWord 5 : encodeBytes seal : occurrences : roots ++ [products]),[])
+    pure (seal,array (encodeWord 5 : encodeBytes seal : occurrences : roots ++ [products]),[],IndividualProducts)
   Just (owner,root) -> do
     let fresh = captureArtifactBytes (toStrictByteString (array
           [encodeString "TPCWPKG",encodeWord 1,occurrences,products]))
@@ -211,7 +215,8 @@ encodePackageLinks destination offered index = case destination of
     delivery <- deliverArtifact offered body (BS.writeFile path (artifactBytes body))
     timing <- readTimingEnabled
     emitCount timing "world_package_relation_reused" (if hit then 1 else 0)
-    pure (seal,array (encodeWord 6 : encodeBytes seal : descriptor : roots),[(path,delivery)])
+    pure (seal,array (encodeWord 6 : encodeBytes seal : descriptor : roots),[(path,delivery)],
+      if deliveredByHost delivery then HeldPackageRelation else IndividualProducts)
   where
     relation = packageLinkIndexRelation index
     occurrences = encodeOccurrences True relation
@@ -275,6 +280,7 @@ data TargetCertificationContext = TargetCertificationContext
   , targetPackageLinkIndex :: PackageLinkIndex
   , targetPackageSource :: !PackageRootSource
   , targetPackageStageId :: !BS.ByteString
+  , targetPackageDelivery :: !PackageDelivery
   }
 
 certifiedStageNativeStore :: TargetCertificationContext -> CertifiedStageNativeStore
@@ -1307,7 +1313,7 @@ encodeCertifiedOriginalProductsWithCapture packageSource issuer offered outputRo
           let relationDestination = case (outputRoot,split) of
                 (Just root,Just (owner,_,_,_,_)) -> Just (owner,root)
                 _ -> Nothing
-          (packageStageId,encodedPackageLinks,relationWrites) <-
+          (packageStageId,encodedPackageLinks,relationWrites,deliveryMode) <-
             encodePackageLinks relationDestination offered packageLinks
           let (encodeReference,encodedGlobals,encodedCoordinates) = dictionary inline (concatMap snd targetRowsReady)
               encodedModules = encodeRows False encodeReference inline
@@ -1366,7 +1372,7 @@ encodeCertifiedOriginalProductsWithCapture packageSource issuer offered outputRo
                   (Set.fromList [path | (path,delivery) <- packageInterfaceWrites, deliveredByHost delivery]))
                 (Set.unions [Map.keysSet originalReferences,Set.fromList (map fst binders),maybe Set.empty targetBinderAvailability prior])
                 (Map.union borrowedSeals (Map.union (Map.map Set.findMin interfaceSeals) previousSeals))
-                packageLinks packageSource packageStageId
+                packageLinks packageSource packageStageId deliveryMode
           pure $ do
             sourceSeals <- renderNativeSourceSealResult $ admittedNativeSourceSeals exact cached
               >>= mergeNativeSourceSeals (maybe Map.empty targetNativeSourceSeals prior)

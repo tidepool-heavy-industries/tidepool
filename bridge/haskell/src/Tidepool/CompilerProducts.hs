@@ -76,7 +76,7 @@ import System.Mem.StableName (StableName, makeStableName)
 import Tidepool.ArtifactBytes (ArtifactBytes, FileOffer, deliverArtifact, writtenArtifact, artifactBytes, artifactSha256, artifactDigestBytes, captureArtifactBytes)
 import qualified Crypto.Hash.SHA256 as SHA256
 import Tidepool.CertifiedProducts
-  ( CertifiedProductKind(..), TargetCertificationContext, certifiedStageNativeStore, nativeGlobalWitness, historicalNativeRecords, candidateNativeGlobalWitness, validatePriorNativeInputs, encodeCertifiedOriginalProductsWithPrior, certifiedContextBinders, certifiedBinderInputClosure, certifiedOriginalReference, validatePriorHomeGroups
+  ( CertifiedProductKind(..), TargetCertificationContext, PackageDelivery(..), targetPackageDelivery, certifiedStageNativeStore, nativeGlobalWitness, historicalNativeRecords, candidateNativeGlobalWitness, validatePriorNativeInputs, encodeCertifiedOriginalProductsWithPrior, certifiedContextBinders, certifiedBinderInputClosure, certifiedOriginalReference, validatePriorHomeGroups
   , selectItemPackage, encodeCertifiedItemProductsWithInputs, readyNativeProductSourceSha256
   , issuePackageLinkIndex, historicalHomeGroups
   , PackageLinkIndex, emptyPackageLinkIndex )
@@ -95,7 +95,7 @@ import Tidepool.ExactScope
   , ExactScopeValidationReason(..), revalidateExactScopesAtWithOutputs
   , originalCarrier, scopeHistoricalSourceRequirements, scopeAvailableNativeGroupObservations
   , SourceSelectedOriginals(selectedOriginalEvidence)
-  , FreshOutputSeals, freshOutputSealsFromWrites, freshOutputSealFacts, appendFreshOutputSeals, reuseWorldDependencyEncoding, writeWorldSourceSelection
+  , FreshOutputSeals, freshOutputSealsFromWrites, chargeHeldProducts, freshOutputSealFacts, appendFreshOutputSeals, reuseWorldDependencyEncoding, writeWorldSourceSelection
   , ShippedSources, scopeInterfaceToken, canonicalProofInterfaceBody, canonicalProofOriginalBody, CanonicalInterfaceProof, CanonicalInterfaceAdmission(..), captureRecompiledMetadata, originalGroupFromProjected, ExactInterfaceEvidence(..), sameCanonicalCertificate)
 import Tidepool.ExecutionEncode
   ( ModuleProductEncoding, moduleProductInput, moduleProductBytes, moduleProductDigest
@@ -1799,12 +1799,6 @@ writeCertifiedProducts delivery includes originalInterfaces outDir prepared prod
     let PreparedPackageOutputs packageWrites packageInterfaces packageLinks validationTargets =
           maybe emptyPreparedPackageOutputs preparedPackageOutputs issued
         capturedPackages = Map.map (\(path,body) -> (outDir </> path,body)) packageInterfaces
-    packageOutputs <- forM packageWrites $ \(relative,body) -> do
-      let path = outDir </> relative
-      output <- deliverArtifact fileOffer body $ do
-        createDirectoryIfMissing True (takeDirectory path)
-        BS.writeFile path (artifactBytes body)
-      pure (path,output)
     let dependencies = preparedFreshDependencies prepared
     capturedFinalization <- case issued >>= preparedCurrentOriginalInventory of
       Just inventory -> pure (currentOriginalFinalized inventory)
@@ -1969,10 +1963,22 @@ writeCertifiedProducts delivery includes originalInterfaces outDir prepared prod
           unless (sameCanonicalCertificate old proof)
             (fail "source original conflicts with its earlier captured identity")
           pure known) previousCaptures (Map.toAscList sourceOriginals)
-    outputSeals <- either fail pure $ freshOutputSealsFromWrites
+    let delivery = maybe IndividualProducts targetPackageDelivery targetContext
+    packageOutputs <- case delivery of
+      HeldPackageRelation -> pure []
+      IndividualProducts -> forM packageWrites $ \(relative,body) -> do
+        let path = outDir </> relative
+        output <- deliverArtifact fileOffer body $ do
+          createDirectoryIfMissing True (takeDirectory path)
+          BS.writeFile path (artifactBytes body)
+        pure (path,output)
+    files <- either fail pure $ freshOutputSealsFromWrites
       ([packageInventoryOutput,dependencyOutput] ++ executionOutput)
       ((fst productOutput,writtenArtifact (snd productOutput))
         : dependencyBases ++ finalizedOutputs ++ certificateOutputs ++ packageOutputs ++ packageInterfaceWrites)
+    outputSeals <- case delivery of
+      HeldPackageRelation -> either fail pure (chargeHeldProducts packageWrites files)
+      IndividualProducts -> pure files
     case kind of
       SegmentOriginalFacts -> pure ()
       OrdinaryProductFacts -> do

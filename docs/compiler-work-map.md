@@ -48,7 +48,7 @@ boundaries, not disjoint timing phases.
 missing configuration refuses. [CanonicalProducerIdentity](../tidepool/toolchain/src/artifact_inventory.rs)
 is SHA-256 of stable producer bytes, distinct from endpoint identity. The current
 matched readers accept TPCERT versions 13, 14 and 16 and TPHOMEOWNERS versions 6
-and 7. Live World preparation uses TPCWSOURCE7 and TPCWPREP10 over
+and 7. Live World preparation uses TPCWSOURCE7 and TPCWPREP11 over
 [worker request v33](../tidepool/extract-cmd/src/request.rs). The ordered stage
 manifest identifies every selected module singleton. The request pins which
 bodies the host can supply. The compiler writes the remaining bodies into a
@@ -209,6 +209,13 @@ use roots. Item selections bind that commitment. File offers change physical
 delivery only. Ordinary and segment-original receipts at TPCERT13 and
 TPCERT14 retain inline package links v5 and the separate product table
 checked for equality. Deploy the matched World reader and writer together.
+
+TPCWPREP11 makes a held package relation the sole delivery of that stage's
+product envelopes. The host can offer the relation only when all issued
+product and interface pins fit in one retention generation. The checked
+program commits to the sorted canonical envelope digests in either transfer
+mode. A partially retained generation can offer individual files. A stage
+cannot combine an offered relation with individual product references.
 
 Decoded tables carry no authority. After successful program admission the
 World can retain one generation of immutable Original facts. Reacquisition

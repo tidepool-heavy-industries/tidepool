@@ -1111,8 +1111,8 @@ fn real_world_package_item_keeps_exact_roots_for_a_later_cell() {
     let first = prepared
         .seal(&admission)
         .expect("package-using World item reaches native END");
-    // Recompile the package-using cell with a fresh value generation so that
-    // the worker must name the package envelopes again in its new receipt.
+    // A fresh value generation needs new roots but can borrow the entire
+    // envelope inventory through the retained relation.
     let observation = crate::host_work::HostWorkObservation::new();
     let (repeat, repeat_admission) = settle(|| {
         let checked = prepare_package_checked(
@@ -1154,7 +1154,7 @@ fn real_world_package_item_keeps_exact_roots_for_a_later_cell() {
     assert!(Arc::ptr_eq(&issued, &repeat.final_packages));
     repeat
         .world
-        .assert_package_offer_bounds(&repeat.final_packages[0]);
+        .assert_package_offer_bounds(&repeat.final_packages);
     repeat
         .seal(&repeat_admission)
         .expect("warm package receipt seals");

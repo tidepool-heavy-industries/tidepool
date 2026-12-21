@@ -815,10 +815,15 @@ impl CertifiedPackageCodeProduct {
             .inventory
             .reserve::<Arc<Self>>(receipt.package_links.products().len())?;
         let relation = receipt.package_links.world_relation();
-        if let Some(held) = relation.as_ref().and_then(|r| r.issued.get()) {
-            if held.acquire(program, relative_prefix, receipt, interfaces)? {
-                return Ok(Arc::clone(&held.products));
+        if let Some(held) = program.held_package_relation(relative_prefix) {
+            if !relation.as_ref().is_some_and(|r| Arc::ptr_eq(r, held)) {
+                return Err(CertificationError::Mismatch("World package delivery"));
             }
+            let issued = held.issued.get().ok_or(CertificationError::Mismatch(
+                "unissued World package relation",
+            ))?;
+            issued.acquire(program, receipt, interfaces)?;
+            return Ok(Arc::clone(&issued.products));
         }
         let operation = &validation.inventory;
         let start = operation.work_usage()?.0;
@@ -858,7 +863,21 @@ impl CertifiedPackageCodeProduct {
                     }
                 }
             }
+            let mut inventory = blake3::Hasher::new();
+            let mut capture_work = 0usize;
+            for (output, product) in relation.products.iter().zip(products.iter()) {
+                let canonical = format!("package-products/{}.cbor", hex(&output.sha256));
+                if output.relative_path != Path::new(&canonical) {
+                    return Err(CertificationError::Mismatch("World package product path"));
+                }
+                inventory.update(&output.sha256);
+                // The logical read, digest and Arc custody of each envelope.
+                capture_work = capture_work
+                    .saturating_add(product.bytes().len().saturating_mul(3).saturating_add(1));
+            }
             let _ = relation.issued.set(IssuedPackageRelation {
+                inventory: *inventory.finalize().as_bytes(),
+                capture_work,
                 producer: *program.producer_sha256(),
                 profile: *program.profile_sha256(),
                 products: Arc::clone(&products),
@@ -1232,6 +1251,8 @@ pub(crate) struct WorldPackageRelation {
 
 #[derive(Debug)]
 struct IssuedPackageRelation {
+    inventory: [u8; 32],
+    capture_work: usize,
     producer: [u8; 32],
     profile: [u8; 32],
     products: IssuedProducts,
@@ -1242,6 +1263,17 @@ struct IssuedPackageRelation {
 }
 
 impl WorldPackageRelation {
+    pub(crate) fn held_inventory(&self) -> Option<([u8; 32], usize)> {
+        let issued = self.issued.get()?;
+        Some((issued.inventory, issued.capture_work))
+    }
+
+    pub(crate) fn pins_products(&self, products: &[Arc<CertifiedPackageCodeProduct>]) -> bool {
+        self.issued
+            .get()
+            .is_some_and(|issued| issued.same_products(products))
+    }
+
     pub(super) fn resolve(
         descriptor: &Value,
         namespace: &Path,
@@ -1357,10 +1389,9 @@ impl IssuedPackageRelation {
     fn acquire(
         &self,
         program: &crate::artifacts::invocation_output::CapturedNativeOutput<'_>,
-        prefix: &Path,
         receipt: &CertifiedReceipt,
         interfaces: &PackageInterfaceCustody,
-    ) -> CertResult<bool> {
+    ) -> CertResult<()> {
         if &self.producer != program.producer_sha256() || &self.profile != program.profile_sha256()
         {
             return Err(CertificationError::Mismatch(
@@ -1383,21 +1414,7 @@ impl IssuedPackageRelation {
                     "World package relation custody",
                 ))?;
             if !Arc::ptr_eq(current.bytes(), pin.bytes()) {
-                return Ok(false);
-            }
-        }
-        for (output, product) in receipt
-            .package_links
-            .products()
-            .iter()
-            .zip(self.products.iter())
-        {
-            crate::host_work::checkpoint().map_err(CertificationError::Interrupted)?;
-            let bytes = program
-                .bytes(&prefix.join(&output.relative_path))
-                .map_err(|error| CertificationError::OriginalClosure(Box::new(error)))?;
-            if !Arc::ptr_eq(bytes, product.bytes()) {
-                return Ok(false);
+                return Err(CertificationError::Mismatch("World package interface pin"));
             }
         }
         program.operation().charge(self.work)?;
@@ -1411,7 +1428,7 @@ impl IssuedPackageRelation {
             self.products.len() as u64,
         );
         record_host_work(HostWorkCounter::WorldPackageImportReuse, self.imports);
-        Ok(true)
+        Ok(())
     }
 }
 
