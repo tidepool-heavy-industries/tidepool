@@ -7574,6 +7574,22 @@ mod module_product_tests {
                     native.source(),
                     &native.target_owned(),
                 )?;
+                let module = extract_module_name(native.source()).unwrap();
+                let generated = exact.admit_source_receipt_with_validation(
+                    &completed.directory().join(format!("{module}.hs")),
+                    native.source(),
+                    &mut Default::default(),
+                )?;
+                assert!(sealed
+                    .request()
+                    .matches(&exact.product_admission(&generated)));
+                // Keep the generated source and semantic context fixed. A seal
+                // for these products cannot authorize a different manifest.
+                let mut crossed = exact.clone();
+                crossed.request_sha256 = crate::checked_cell::hex(&[99; 32]);
+                assert!(!sealed
+                    .request()
+                    .matches(&crossed.product_admission(&generated)));
                 let operation = Arc::new(tidepool_repr::execution_schema::InventoryOperation::new(
                     Default::default(),
                 ));
