@@ -56,17 +56,20 @@ import Data.IORef (IORef, atomicModifyIORef', newIORef, readIORef)
 import qualified Data.Map.Strict as Map
 import System.IO.Unsafe (unsafePerformIO)
 import Control.Monad.IO.Class (MonadIO, liftIO)
+import qualified Data.ByteString as BS
 import Data.Char (toLower)
 import Data.Int (Int64)
 import Data.List (intercalate)
 import qualified Data.Set as Set
+import qualified Data.Text as Text
+import qualified Data.Text.Encoding as Encoding
 import Data.Word (Word64)
 import GHC.Clock (getMonotonicTimeNSec)
 import GHC.Types.Error (MessageClass(..), Severity(SevIgnore), mkLocMessage)
 import GHC.Utils.Logger (LogAction)
 import GHC.Utils.Outputable (renderWithContext, defaultSDocContext)
 import System.Environment (lookupEnv)
-import System.IO (Handle, hPutStrLn, stderr)
+import System.IO (Handle, stderr)
 import Tidepool.ExtractUtil (trySynchronous)
 import Tidepool.Json (jsonString)
 
@@ -177,10 +180,17 @@ privateLogHook (DiagnosticScope (Just write)) _ =
     MCDiagnostic {} -> write (renderWithContext defaultSDocContext (mkLocMessage category location message))
     _ -> write (renderWithContext defaultSDocContext message)
 
+-- The daemon writes to the same descriptor. Submit each UTF-8 record
+-- as one chunk, including its newline. Unbuffered text handles can split
+-- even a short progress record into character-sized writes.
+writeDiagnosticLine :: Handle -> DiagnosticSink
+writeDiagnosticLine handle line =
+  BS.hPut handle (Encoding.encodeUtf8 (Text.snoc (Text.pack line) '\n'))
+
 compilerDiagnostic :: DiagnosticSink
 compilerDiagnostic line = do
   write <- currentSink
-  maybe (hPutStrLn stderr) id write line
+  maybe (writeDiagnosticLine stderr) id write line
 
 -- | Emit through the request diagnostic channel. The level check precedes the
 -- clock read, rendering and exception boundary, so disabled trace sites are
@@ -195,7 +205,7 @@ logEvent logger level event fields =
 -- renderer.
 logEventTo :: MonadIO m => Handle -> Logger -> LogLevel -> String -> [LogField] -> m ()
 logEventTo handle logger level event fields =
-  whenEnabled logger level $ liftIO $ emit (hPutStrLn handle) logger level event fields
+  whenEnabled logger level $ liftIO $ emit (writeDiagnosticLine handle) logger level event fields
 
 logTrace :: MonadIO m => Logger -> String -> [LogField] -> m ()
 logTrace logger = logEvent logger LogTrace

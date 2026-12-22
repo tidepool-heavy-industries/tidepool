@@ -15,7 +15,7 @@ import Data.List (isInfixOf, isPrefixOf)
 import System.Directory (doesPathExist, getTemporaryDirectory, removeFile)
 import System.Environment (lookupEnv, setEnv, unsetEnv)
 import System.IO
-  ( Handle, IOMode(WriteMode), hClose, openTempFile, readFile', stderr, withFile )
+  ( Handle, IOMode(WriteMode), hClose, hSetEncoding, latin1, openTempFile, readFile', stderr, withFile )
 import Tidepool.ExtractUtil (trySynchronous)
 import Tidepool.Logging
 
@@ -29,6 +29,7 @@ runLoggingTests :: IO ()
 runLoggingTests = do
   checkLevels
   checkEmission
+  checkWireEncoding
   checkProducerShape
   checkEscaping
   checkBoundedValue
@@ -56,6 +57,18 @@ checkLevels = do
       && logLevelFromName "TRACE" == LogTrace
       && logLevelFromName "unknown" == LogOff)
     (fail "logging level parsing changed")
+
+-- Progress from multiple lanes shares a byte stream with the daemon.
+-- It must survive a non-UTF8 locale and include the newline in each record.
+checkWireEncoding :: IO ()
+checkWireEncoding = withScratch $ \path -> do
+  withFile path WriteMode $ \handle -> do
+    hSetEncoding handle latin1
+    logEventTo handle (newLogger "worker_response" LogDebug) LogDebug "ready"
+      [("module", LogText "λ")]
+  record <- BS.readFile path
+  unless ("\xce\xbb" `BS.isInfixOf` record && "\n" `BS.isSuffixOf` record && BS.count 10 record == 1)
+    (fail "worker progress must be one UTF-8 record independent of handle encoding")
 
 -- Observe the real emission path, not a re-implemented renderer: the record
 -- lands in a scratch sink and its encoding is checked there.
