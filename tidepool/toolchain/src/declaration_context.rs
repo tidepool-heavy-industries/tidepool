@@ -1771,8 +1771,7 @@ impl WorldPrimaryProgramSupport {
         mut self,
         issued: &Arc<ExactDeclarationContext>,
     ) -> Result<Self, CompileError> {
-        let completed = self.primary.with_native_completion_from(issued)?;
-        self.primary = completed.primary;
+        self.primary = self.primary.with_native_completion_from(issued)?;
         Ok(self)
     }
 }
@@ -5962,9 +5961,18 @@ impl WorldPrimaryInputs {
     /// Advance only immutable completion custody from an actually issued context.
     /// The receiver keeps its public compiler namespace and lexical policy.
     pub(crate) fn with_native_completion_from(
+        self,
+        issued: &Arc<ExactDeclarationContext>,
+    ) -> Result<Self, CompileError> {
+        Ok(self.native_completion_delta(issued)?.unwrap_or(self))
+    }
+
+    /// Only a new acquisition owner advances native support. Both outcomes
+    /// leave compiler roles unchanged, even for distinct owners of equal code.
+    pub(crate) fn native_completion_delta(
         &self,
         issued: &Arc<ExactDeclarationContext>,
-    ) -> Result<WorldPrimaryProgramSupport, CompileError> {
+    ) -> Result<Option<Self>, CompileError> {
         let primary = &self.context;
         if primary.owner.facts.producer == [0; 32]
             || primary.owner.facts.producer != issued.owner.facts.producer
@@ -5981,11 +5989,7 @@ impl WorldPrimaryInputs {
             .acquired_native_closures()
             .same_held_owners(self.inputs.source_support.acquired_native_closures())
         {
-            return Ok(WorldPrimaryProgramSupport {
-                primary: self.clone(),
-                changed_owners: Vec::new(),
-                promotion_qualifier_invocations: 0,
-            });
+            return Ok(None);
         }
         let mut facts = primary.owner.facts.clone();
         facts.compiler_support = support.clone();
@@ -6001,11 +6005,7 @@ impl WorldPrimaryInputs {
             native_selection,
             original_sources: Arc::clone(&self.inputs.original_sources),
         });
-        Ok(WorldPrimaryProgramSupport {
-            primary: WorldPrimaryInputs { inputs, context },
-            changed_owners: Vec::new(),
-            promotion_qualifier_invocations: 0,
-        })
+        Ok(Some(Self { inputs, context }))
     }
 
     pub(crate) fn with_type_interfaces(
@@ -14328,8 +14328,7 @@ impl WorldProgramSegment {
         }
         next.primary = next
             .primary
-            .with_native_completion_from(products.original_execution_evidence()?.context())?
-            .primary;
+            .with_native_completion_from(products.original_execution_evidence()?.context())?;
         next.private_input = Some(Arc::clone(&output.inputs));
         next.native_prefix = Some(Arc::clone(products));
         crate::host_work::checkpoint()?;

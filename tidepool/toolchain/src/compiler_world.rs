@@ -2255,8 +2255,7 @@ impl CompilerWorld {
             let empty = ExactDeclarationContext::empty();
             let primary = inputs
                 .capture_primary(scope_primary.unwrap_or(&empty), prior.producer)?
-                .with_native_completion_from(prior.primary_inputs.context())?
-                .primary;
+                .with_native_completion_from(prior.primary_inputs.context())?;
             let restoration = inputs.prepare_for(primary, prior.producer, prior.profile)?;
             return Ok(Arc::new(Self {
                 restoration,
@@ -2679,7 +2678,7 @@ impl crate::checked_cell::CellProgram {
         let advance = predecessor
             .restoration
             .primary_inputs
-            .with_native_completion_from(issued.compiler_context())?;
+            .native_completion_delta(issued.compiler_context())?;
         let world = predecessor.project_bindings_with_primary(
             predecessor.restoration.inputs.bindings.query_scope,
             additions
@@ -2692,7 +2691,7 @@ impl crate::checked_cell::CellProgram {
                 next_item: ordinal + 1,
                 total_items: program.items().len(),
             }),
-            Some(WorldPrimaryAdvance::NativeCompletion(advance)),
+            advance.map(WorldPrimaryAdvance::NativeCompletion),
         )?;
         Ok(CheckedWorldSuccessor { world })
     }
@@ -2701,26 +2700,11 @@ impl crate::checked_cell::CellProgram {
 /// Runtime completion can advance without changing the compiler namespace.
 /// Only a declaration also replaces the lexical surface.
 enum WorldPrimaryAdvance {
-    NativeCompletion(crate::declaration_context::WorldPrimaryProgramSupport),
+    NativeCompletion(crate::declaration_context::WorldPrimaryInputs),
     Declaration {
         advance: crate::declaration_context::WorldPrimaryProgramSupport,
         lexical: CompilerWorldLexicalSurface,
     },
-}
-
-impl WorldPrimaryAdvance {
-    fn support(&self) -> &crate::declaration_context::WorldPrimaryProgramSupport {
-        match self {
-            Self::NativeCompletion(advance) | Self::Declaration { advance, .. } => advance,
-        }
-    }
-
-    fn lexical(&self) -> Option<&CompilerWorldLexicalSurface> {
-        match self {
-            Self::NativeCompletion(_) => None,
-            Self::Declaration { lexical, .. } => Some(lexical),
-        }
-    }
 }
 
 /// A declaration delta prepared against one exact public World owner.
@@ -2810,37 +2794,30 @@ impl CompilerWorld {
             ));
         }
         self.validate_private_promotion(original_public, private, target_scope)?;
-        let declaration = declaration
-            .map(|declaration| {
-                if !checked_prefix {
-                    return Err(source_failure(
-                        "host-only publication cannot carry a declaration successor",
-                    ));
-                }
-                if !Arc::ptr_eq(&declaration.base, self) {
-                    return Err(source_failure(
-                        "declaration publication belongs to another World",
-                    ));
-                }
-                Ok(WorldPrimaryAdvance::Declaration {
-                    advance: declaration.advance.with_native_completion_from(
-                        private.restoration.primary_inputs.context(),
-                    )?,
-                    lexical: declaration.lexical,
-                })
+        let completed = private.restoration.primary_inputs.context();
+        let primary = if let Some(declaration) = declaration {
+            if !checked_prefix {
+                return Err(source_failure(
+                    "host-only publication cannot carry a declaration successor",
+                ));
+            }
+            if !Arc::ptr_eq(&declaration.base, self) {
+                return Err(source_failure(
+                    "declaration publication belongs to another World",
+                ));
+            }
+            Some(WorldPrimaryAdvance::Declaration {
+                advance: declaration.advance.with_native_completion_from(completed)?,
+                lexical: declaration.lexical,
             })
-            .transpose()?
-            .map_or_else(
-                || {
-                    self.restoration
-                        .primary_inputs
-                        .with_native_completion_from(private.restoration.primary_inputs.context())
-                        .map(WorldPrimaryAdvance::NativeCompletion)
-                },
-                Ok,
-            )?;
+        } else {
+            self.restoration
+                .primary_inputs
+                .native_completion_delta(completed)?
+                .map(WorldPrimaryAdvance::NativeCompletion)
+        };
         let changes = Self::private_binding_changes(private, self, visible_changes)?;
-        self.project_bindings_with_primary(target_scope, changes, None, Some(declaration))
+        self.project_bindings_with_primary(target_scope, changes, None, primary)
     }
 
     fn validate_private_promotion(
@@ -3191,19 +3168,30 @@ impl CompilerWorld {
         primary: Option<WorldPrimaryAdvance>,
     ) -> Result<Arc<Self>, CompileError> {
         let prior = &self.restoration;
-        let mut inputs = prior.inputs.clone();
-        let primary_inputs = primary.as_ref().map_or_else(
-            || prior.primary_inputs.clone(),
-            |advance| advance.support().primary.clone(),
-        );
-        if let Some(advance) = &primary {
-            if let Some(lexical) = advance.lexical() {
-                inputs.lexical = lexical.clone();
-            }
+        let delta = prior.inputs.bindings.advance(query_scope, changes)?;
+        if primary.is_none()
+            && delta.occurrences.is_empty()
+            && query_scope == prior.inputs.bindings.query_scope
+        {
+            // The settled frontier authenticates the wrapper. Only immutable
+            // inputs and the worker's revalidated residency hint are shared.
+            return Ok(Arc::new(Self {
+                restoration: Arc::clone(prior),
+                realization: Arc::clone(&self.realization),
+                position,
+            }));
         }
+        let mut inputs = prior.inputs.clone();
+        let primary_inputs = match &primary {
+            None => prior.primary_inputs.clone(),
+            Some(WorldPrimaryAdvance::NativeCompletion(completed)) => completed.clone(),
+            Some(WorldPrimaryAdvance::Declaration { advance, lexical }) => {
+                inputs.lexical = lexical.clone();
+                advance.primary.clone()
+            }
+        };
         let directory = Arc::new(crate::artifacts::compiler_scratch_directory()?);
         inputs.directory = directory.clone();
-        let delta = prior.inputs.bindings.advance(query_scope, changes)?;
         inputs.bindings = delta.bindings;
         if query_scope != prior.inputs.bindings.query_scope {
             let restoration = inputs.prepare_for(primary_inputs, prior.producer, prior.profile)?;
@@ -3232,8 +3220,7 @@ impl CompilerWorld {
         let mut primary_associations = prior.primary_associations.clone();
         let mut primary_changes = Vec::new();
         let mut lexical_root = prior.lexical_root;
-        if let Some(primary) = &primary {
-            let advance = primary.support();
+        if primary.is_some() {
             let mut runtime_materializer = Materializer::new(&prior.runtime_context_blocks);
             primary_root = runtime_materializer
                 .materialize_context(
@@ -3248,6 +3235,8 @@ impl CompilerWorld {
                 .runtime_context_blocks
                 .replace_roots(&runtime_staged, vec![*primary_root.root().cid()])
                 .map_err(|error| source_failure(error.to_string()))?;
+        }
+        if let Some(WorldPrimaryAdvance::Declaration { advance, .. }) = &primary {
             let mut associations = prior.primary_associations.facts().clone();
             let support = advance.primary.inputs().compiler_source_support();
             for (ordinal, owner) in advance.changed_owners.iter().enumerate() {
@@ -3273,11 +3262,9 @@ impl CompilerWorld {
             primary_associations = materializer
                 .materialize_map(Some(&prior.primary_associations), &associations)
                 .map_err(|error| source_failure(error.to_string()))?;
-            if primary.lexical().is_some() {
-                lexical_root = inputs
-                    .lexical
-                    .materialize(primary_inputs.context(), &mut materializer)?;
-            }
+            lexical_root = inputs
+                .lexical
+                .materialize(primary_inputs.context(), &mut materializer)?;
         }
         for owner in delta.rows {
             let selected = inputs.bindings.rows.get(&owner);
@@ -12338,7 +12325,11 @@ mod answer_tests {
         });
         let original_descriptor =
             observed_world_descriptor(&predecessor.restoration.descriptor).unwrap();
-        let next = predecessor.project_bindings(1, [], None).unwrap();
+        let same = predecessor.project_bindings(0, [], None).unwrap();
+        assert!(Arc::ptr_eq(&same.restoration, &predecessor.restoration));
+        assert!(Arc::ptr_eq(&same.realization, &predecessor.realization));
+        let next = same.project_bindings(1, [], None).unwrap();
+        assert!(!Arc::ptr_eq(&next.realization, &same.realization));
         assert_eq!(
             observed_world_descriptor(&predecessor.restoration.descriptor).unwrap(),
             original_descriptor
