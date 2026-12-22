@@ -2388,12 +2388,18 @@ universePackageFinder :: CompilerUniverse -> PackageFinderFacts
 universePackageFinder universe = case universeBoot universe of
   CompilerBootContext _ finder -> finder
 
--- Completed versions retain their actual HMI knots independently of the
--- active attempt. No last-operation environment becomes another HOME owner.
+-- An ordinary compile holds the exclusive compiler lease, but END on a
+-- lane borrowing only input bytes can still retire backing concurrently.
+-- Version commits replace just the two related maps. World accounting
+-- belongs to the index and never travels through a pending version write.
+data OrdinaryVersions = OrdinaryVersions
+  { ordinarySourceVersions :: !WorldModuleVersions
+  , ordinaryOriginalVersions :: !(Map.Map (Module, HomeDependencyDigest, Maybe String) CompletedOriginalVersion)
+  }
+
 data CompilerUniverse = CompilerUniverse
   { universeBoot :: CompilerBootContext
-  , universeSourceVersions :: Map.Map Module (Map.Map MemoSelectionKey (Map.Map MemoValidity CompletedModuleVersion))
-  , universeOriginalVersions :: Map.Map (Module, HomeDependencyDigest, Maybe String) CompletedOriginalVersion
+  , universeOrdinaryVersions :: !(IORef OrdinaryVersions)
   , universeRecovery :: PackageRecoveryOwner
   , universeInterpreter :: IORef CompilerInterpreterState
   , universeOriginalInputs :: ExactInputOwner
@@ -2602,9 +2608,9 @@ beginHeldWorldDependencyAttempt timing universe
   let candidates = WorldCanonicalCandidates canonicalRecovery siblings
   pure (WorldDependencyAttempt (worldInputsIdentity facts) reference policy namespace versions candidates cache memo recoveryRef (universeInterpreter universe) (universeRecovery universe) checkpoint)
 
-worldDependencyCycle :: Bool -> WorldDependencyAttempt -> CompilerUniverse -> IORef InterpreterAttemptState -> CycleState
-worldDependencyCycle timing (WorldDependencyAttempt _ reference policy _ versions candidates cache memo recoveryRef _ _ checkpoint) universe attempt =
-  TransactionCycle cache memo Nothing versions (universeSourceVersions universe)
+worldDependencyCycle :: Bool -> WorldDependencyAttempt -> WorldModuleVersions -> CompilerUniverse -> IORef InterpreterAttemptState -> CycleState
+worldDependencyCycle timing (WorldDependencyAttempt _ reference policy _ versions candidates cache memo recoveryRef _ _ checkpoint) seed universe attempt =
+  TransactionCycle cache memo Nothing versions seed
     (inheritWorldCanonicalRecovery (universeWorlds universe) policy reference candidates) activate
     (universeInterpreter universe) (universePackageFinder universe) attempt
   where
@@ -4180,7 +4186,8 @@ runHeldWorldSource guard producer universe baseEnv timing attempt
   identity <- liftIO newTimingRequestIdentity
   start <- monotonicTime
   resources <- beginResourceTiming timing
-  let cycle = worldDependencyCycle timing dependencies universe attempt
+  seed <- liftIO (ordinarySourceVersions <$> readIORef (universeOrdinaryVersions universe))
+  let cycle = worldDependencyCycle timing dependencies seed universe attempt
       discoverable name = Set.member (moduleNameString name) sourceHints && hasSource name
       withAliases = variant
         { pvCompilerProducer=producer
@@ -11403,7 +11410,8 @@ withCompilerUniverse mode baseIncludes useRequests = do
     originalInputs <- liftIO newExactInputOwner
     initialRecovery <- liftIO (newPackageRecoveryOwner originalInputs packagePreparation)
     worlds <- liftIO newCompilerWorldCache
-    universe <- liftIO (newIORef (CompilerUniverse boot Map.empty Map.empty initialRecovery interpreter originalInputs packageAssociation worlds worldDirectory))
+    ordinary <- liftIO (newIORef (OrdinaryVersions Map.empty Map.empty))
+    universe <- liftIO (newIORef (CompilerUniverse boot ordinary initialRecovery interpreter originalInputs packageAssociation worlds worldDirectory))
     -- The index owns backing retirement and publication. Borrowers can
     -- outlive eviction from the reuse index, including multiple borrowers
     -- of the same realization. No compilation runs under this lock.
@@ -11536,8 +11544,9 @@ withCompilerUniverse mode baseIncludes useRequests = do
                   requestIdentity <- newTimingRequestIdentity
                   writeIORef operationIdentity requestIdentity
                   writeIORef operationPurpose (compilePurposeLabel purpose)
+                  selected <- readIORef universe
                   reflectGhc
-                    (residentCompileOne requireReady producer selection retained universe active interpreterAttempt baseEnv baseFlags
+                    (residentCompileOne requireReady producer selection retained selected active interpreterAttempt baseEnv baseFlags
                       timing requestIdentity purpose mscope path includes products) session
                 readScope manifest = runGuarded (HoldAccess Exclusive) $ do
                   selected <- readIORef universe
@@ -12072,10 +12081,10 @@ sourceReuseAdmitted variant session = case pvExactScope variant of
 
 residentCompileOne
   :: IO () -> Maybe CompilerProducerIdentity -> PipelineSelection result -> Set.Set SymbolIdentity
-  -> IORef CompilerUniverse -> IORef (Maybe ActiveCompilerAttempt) -> IORef InterpreterAttemptState
+  -> CompilerUniverse -> IORef (Maybe ActiveCompilerAttempt) -> IORef InterpreterAttemptState
   -> HscEnv -> DynFlags -> Bool -> Word64 -> CompilePurpose -> Maybe SessionScope
   -> FilePath -> [FilePath] -> Maybe FilePath -> Ghc (CompletedCompilerResult result)
-residentCompileOne guard producer selection retained universeRef active interpreterAttempt baseEnv baseFlags timing requestIdentity requestedPurpose mscope path includes products = do
+residentCompileOne guard producer selection retained universe active interpreterAttempt baseEnv baseFlags timing requestIdentity requestedPurpose mscope path includes products = do
   purpose <- either (liftIO . throwIO) pure (normalizeCompilePurpose requestedPurpose)
   sessionT0 <- monotonicTime
   resources <- beginResourceTiming timing
@@ -12092,7 +12101,7 @@ residentCompileOne guard producer selection retained universeRef active interpre
       originals = exactModuleDigests (pvExactScope variant)
   paths <- liftIO (compileSearchPaths variant includes (importPaths baseFlags))
   candidates <- liftIO $ traverse captureCandidateManifest (candidateManifestFor selection)
-  universe <- liftIO (readIORef universeRef)
+  versions <- liftIO (readIORef (universeOrdinaryVersions universe))
   borrowed <- liftIO (forkExactContextWithPackageFacts (universePackageFinder universe)
     (universeBootEnvironment universe))
   initialEpoch <- liftIO (compilerInterpreterEpoch <$> readIORef (universeInterpreter universe))
@@ -12103,7 +12112,7 @@ residentCompileOne guard producer selection retained universeRef active interpre
         , (artifact,_,_) <- scopeInterfaces scope
         , let owner = mkModule (stringToUnit (exactUnit artifact)) (mkModuleName (exactModule artifact))
         , Just digest <- [Map.lookup (exactUnit artifact,exactModule artifact) originals]
-        , Just node <- [Map.lookup (owner,digest,localIncarnation owner) (universeOriginalVersions universe)]]
+        , Just node <- [Map.lookup (owner,digest,localIncarnation owner) (ordinaryOriginalVersions versions)]]
       initialHomes = foldr (\node homes ->
           let home =
                 if completedOriginalEpoch node == initialEpoch then completedOriginalHome node
@@ -12131,7 +12140,7 @@ residentCompileOne guard producer selection retained universeRef active interpre
   setSession (hscUpdateFlags flags attempt {hsc_targets=[]})
   result <- runCompileCycle selection
     (TransactionCycle cache memo candidates
-      (universeSourceVersions universe) Map.empty noWorldCanonicalRecovery
+      (ordinarySourceVersions versions) Map.empty noWorldCanonicalRecovery
       activateRecovery (universeInterpreter universe) (universePackageFinder universe) interpreterAttempt)
     policy incarnation timing requestIdentity sessionT0 resources variant path
   final <- getSession
@@ -12174,18 +12183,18 @@ residentCompileOne guard producer selection retained universeRef active interpre
           refreshedSources = Map.map (Map.map (Map.map (refreshModuleRecovery packages snapshot))) sourceNodes
           refreshedOriginals = Map.map (refreshOriginalRecovery packages snapshot) originalVersions
       _ <- evaluate (Map.size refreshedSources + Map.size refreshedOriginals)
-      current <- readIORef universeRef
-      let nextSources = mergeWorldModuleVersions refreshedSources (universeSourceVersions current)
+      current <- readIORef (universeOrdinaryVersions universe)
+      let nextSources = mergeWorldModuleVersions refreshedSources (ordinarySourceVersions current)
           nextOriginals = if admitted then Map.unionWith preferOriginalVersion
-              refreshedOriginals (universeOriginalVersions current)
-              else universeOriginalVersions current
+              refreshedOriginals (ordinaryOriginalVersions current)
+              else ordinaryOriginalVersions current
       _ <- evaluate (Map.size nextSources + Map.size nextOriginals)
-      next <- evaluate (current {universeSourceVersions=nextSources,universeOriginalVersions=nextOriginals})
-      emitCount timing "original_inputs.context_variants_before" (fromIntegral (Map.size (universeOriginalVersions current)))
+      next <- evaluate (OrdinaryVersions nextSources nextOriginals)
+      emitCount timing "original_inputs.context_variants_before" (fromIntegral (Map.size (ordinaryOriginalVersions current)))
       emitCount timing "original_inputs.context_variants_selected" (fromIntegral (Map.size refreshedOriginals))
       pure $ do
         packageCommit
-        writeIORef universeRef next
+        writeIORef (universeOrdinaryVersions universe) next
   pure (CompletedOrdinaryCompilerResult result recovery guard pending)
 
 -- Each key owns one immutable product. Upgrade incomplete acceleration once,

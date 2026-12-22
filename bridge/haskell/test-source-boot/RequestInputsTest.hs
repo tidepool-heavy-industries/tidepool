@@ -15,7 +15,7 @@ import Tidepool.WorldImportBasis
 import Tidepool.Identity (nameSymbolIdentity)
 
 import Control.Exception (AsyncException(ThreadKilled), Exception, IOException, SomeException, evaluate, bracket, bracket_, bracketOnError, onException, fromException, throwIO, try, finally, mask)
-import Control.Concurrent (ThreadId, forkIO, forkFinally, killThread, myThreadId, throwTo, newMVar, newEmptyMVar, putMVar, takeMVar, readMVar, tryReadMVar, threadDelay)
+import Control.Concurrent (ThreadId, forkIO, forkFinally, killThread, myThreadId, throwTo, newMVar, newEmptyMVar, putMVar, takeMVar, readMVar, tryPutMVar, tryReadMVar, threadDelay)
 import Control.Monad (filterM, (>=>), foldM, forM, forM_, unless, void, when)
 import qualified Data.ByteString.Char8 as BS8
 import qualified Data.ByteString as BS
@@ -7616,6 +7616,44 @@ worldResidencyHistories handles work producer profile parcel scopePath = do
       pure required
     after <- directories
     unless (before == after) (fail "active-only END left an unindexed physical World backing")
+    -- A lane holding only World inputs can reach END during an ordinary
+    -- compile. Pause after ordinary version selection, let END retire its
+    -- backing, then publish. The next lane must see only its own backing.
+    withConcurrentCompilerScopes [] $ \runScope -> do
+      acquired <- newEmptyMVar
+      retire <- newEmptyMVar
+      done <- newEmptyMVar
+      let active = \case
+            WorldActiveOnly{} -> True
+            _ -> False
+          holder = runScope (pure ()) $ \compiler -> do
+            void (scopedEnsureWorld compiler (ExactInputsRequest firstRoot (CompleteExactInputs firstPath))
+              >>= ready firstRoot active)
+            putMVar acquired (Right ())
+            takeMVar retire
+          finished result = do
+            void (tryPutMVar acquired (result :: Either SomeException ()))
+            putMVar done result
+          observe line = when ("tidepool-count name=original_inputs.context_variants_selected " `isPrefixOf` line) $ do
+            putMVar retire ()
+            readMVar done >>= either throwIO pure
+          check = do
+            readMVar acquired >>= either throwIO pure
+            withCompilerDiagnostics observe $ runScope (pure ()) $ \compiler ->
+              void (scopedCompile compiler CheckedEnvironment Set.empty GeneralCompile
+                Nothing (work </> "CanonicalSource.hs") [work] Nothing)
+            tryReadMVar done >>= \case
+              Just (Right ()) -> pure ()
+              _ -> fail "World END did not complete inside ordinary publication"
+            (_,events) <- captureDiagnostics $ runScope (pure ()) $ \compiler ->
+              void (scopedEnsureWorld compiler (ExactInputsRequest secondRoot (CompleteExactInputs secondPath))
+                >>= ready secondRoot active)
+            let actual = counterValues "worlds.live_backing_nodes" events
+            unless (any (> 0) actual && last actual == 0)
+              (fail ("ordinary publication resurrected World backing: " ++ show actual))
+      bracket (forkFinally holder finished)
+        (\tid -> killThread tid >> void (readMVar done)) $ \_ ->
+          timeout 60000000 check >>= maybe (fail "ordinary publication blocked World END") pure
     case sizes of
       [first,second] -> pure (first,second)
       _ -> fail "residency history lost an actual acquisition"
