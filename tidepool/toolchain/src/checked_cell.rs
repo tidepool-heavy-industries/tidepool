@@ -507,6 +507,15 @@ pub enum CheckedItemKind {
     Expression,
 }
 
+/// Required completion of a compiler-issued item. The author's syntax alone
+/// cannot distinguish a pure observation from an action whose result is ignored.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CheckedItemRequirement {
+    Declaration,
+    PureDiscard,
+    Executable,
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct CheckedItem {
     kind: CheckedItemKind,
@@ -926,10 +935,36 @@ impl CellProgram {
     pub fn validate_typed_entries(&self) -> Result<(), CompileError> {
         for plan in self.typed_segments() {
             for planned in plan.items() {
-                let native = self
+                let issued = self
                     .items
                     .get(planned.ordinal())
-                    .and_then(CellProgramItem::native)
+                    .ok_or_else(|| failure("normalized item has no checked product"))?;
+                let item = issued.checked_item();
+                if item.index() != planned.ordinal() || !Arc::ptr_eq(&item.cell, &self.checked) {
+                    return Err(failure(
+                        "normalized item belongs to another checked product",
+                    ));
+                }
+                if let crate::compiler_world::WorldItemProofKind::PureDiscard {
+                    segment_digest,
+                    entry,
+                    ..
+                } = item.proof_kind()
+                {
+                    if segment_digest != plan.digest()
+                        || entry != planned.entry()
+                        || issued.native().is_some()
+                        || issued.native_observations.is_some()
+                        || !matches!(planned.body(), CheckedTypedSegmentBody::Observation { .. })
+                    {
+                        return Err(failure(
+                            "pure discard differs from its normalized observation",
+                        ));
+                    }
+                    continue;
+                }
+                let native = issued
+                    .native()
                     .ok_or_else(|| failure("normalized item has no native entry"))?;
                 let proof = native.typed_entry();
                 if proof.plan_digest() != plan.digest()
@@ -2564,6 +2599,7 @@ impl<'a, T> IntoIterator for &'a CheckedPrefixSequence<T> {
 
 #[derive(Clone, Debug)]
 enum CompletedCheckedItem {
+    PureDiscard,
     Native(Arc<ExactCompiledItem>),
     Declaration(ExactCheckedItem),
 }
@@ -2571,7 +2607,7 @@ impl CompletedCheckedItem {
     fn native(&self) -> Option<&Arc<ExactCompiledItem>> {
         match self {
             Self::Native(item) => Some(item),
-            Self::Declaration(_) => None,
+            Self::Declaration(_) | Self::PureDiscard => None,
         }
     }
 }
@@ -3462,6 +3498,19 @@ impl ExactCompiledPrefix {
         Ok(next)
     }
 
+    /// Pure observations advance the ordered prefix without adding native
+    /// custody, value bindings or a declaration publication.
+    pub fn append_pure_discard(&self, item: ExactCheckedItem) -> Result<Self, CompileError> {
+        if item.index != self.next_item()
+            || !Arc::ptr_eq(&item.cell, &self.cell)
+            || item.requirement() != CheckedItemRequirement::PureDiscard
+        {
+            return Err(failure("pure discard is not the next checked observation"));
+        }
+        let mut next = self.clone();
+        next.completed.push(CompletedCheckedItem::PureDiscard);
+        Ok(next)
+    }
     pub fn completed_declaration(&self, index: usize) -> Option<&ExactCheckedItem> {
         match self.completed.get(index) {
             Some(CompletedCheckedItem::Declaration(item)) => Some(item),
@@ -3539,7 +3588,7 @@ impl ExactCompiledPrefix {
                 1,
             );
             match completed {
-                CompletedCheckedItem::Declaration(_) => {}
+                CompletedCheckedItem::Declaration(_) | CompletedCheckedItem::PureDiscard => {}
                 CompletedCheckedItem::Native(item) => {
                     for binder in &item.bound_binders {
                         crate::host_work::record_host_work(
@@ -3756,6 +3805,31 @@ impl ExactCheckedItem {
             .checked_item_observation(self.index)
             .expect("exact checked item belongs to its World output")
             .signatures
+    }
+    fn proof_kind(&self) -> &crate::compiler_world::WorldItemProofKind {
+        self.cell
+            .world
+            .item(self.index)
+            .expect("exact checked item belongs to its World output")
+            .kind()
+    }
+    pub fn requirement(&self) -> CheckedItemRequirement {
+        use crate::compiler_world::WorldItemProofKind;
+        match self.proof_kind() {
+            WorldItemProofKind::Executable(_) => CheckedItemRequirement::Executable,
+            WorldItemProofKind::PureDiscard { .. } => CheckedItemRequirement::PureDiscard,
+            WorldItemProofKind::Declaration(_) | WorldItemProofKind::Prologue(_) => {
+                CheckedItemRequirement::Declaration
+            }
+        }
+    }
+    pub fn pure_discard_warnings(&self) -> Option<&[String]> {
+        match self.proof_kind() {
+            crate::compiler_world::WorldItemProofKind::PureDiscard { warnings, .. } => {
+                Some(warnings)
+            }
+            _ => None,
+        }
     }
     pub fn expression_lift(&self) -> Result<Option<CheckedExpressionLift>, CompileError> {
         let Some(expression) = &self
@@ -4321,7 +4395,18 @@ pub(crate) fn admit_world_checked_items(
             crate::cell_plan::ParsedCellPlanKind::Bind => CheckedItemKind::Bind,
             crate::cell_plan::ParsedCellPlanKind::Expression => CheckedItemKind::Expression,
         };
-        if item.kind != kind
+        let pure = item
+            .expression
+            .as_ref()
+            .map(decode_expression_lift)
+            .transpose()?
+            == Some(CheckedExpressionLift::Pure);
+        if pure
+            != matches!(
+                proof.kind(),
+                crate::compiler_world::WorldItemProofKind::PureDiscard { .. }
+            )
+            || item.kind != kind
             || item.source != parsed.source()
             || item.binders != parsed.binders()
             || item.signatures != proof.signatures()
@@ -4380,7 +4465,8 @@ pub(crate) fn admit_world_cell(
                 let proof = match item.kind() {
                     crate::compiler_world::WorldItemProofKind::Declaration(proof)
                     | crate::compiler_world::WorldItemProofKind::Prologue(proof) => proof,
-                    crate::compiler_world::WorldItemProofKind::Executable(_) => {
+                    crate::compiler_world::WorldItemProofKind::Executable(_)
+                    | crate::compiler_world::WorldItemProofKind::PureDiscard { .. } => {
                         return Err(failure("World executable has a declaration certificate"))
                     }
                 };
@@ -4413,10 +4499,7 @@ pub(crate) fn admit_world_cell(
                     if *expected != ordinal || ordinal != items.len() {
                         return Err(failure("World executable is not the next reserved item"));
                     }
-                    items.push(crate::artifacts::ProgramItemAdmission {
-                        context,
-                        output: Some(output),
-                    });
+                    items.push(crate::artifacts::ProgramItemAdmission { context, output });
                 }
             }
         }

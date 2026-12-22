@@ -654,12 +654,60 @@ fn real_world_value_selection_preserves_physical_owner_and_item_prefix() {
             .seal(&admission)
             .expect("compiler-only TYPE capture seals without a runtime root");
         assert_eq!(program.items().len(), 1);
-        assert!(program.items()[0]
-            .native()
-            .expect("expression native evidence")
-            .value_interface_certificate()
-            .is_none());
+        let item = &program.items()[0];
+        assert_eq!(
+            item.checked_item().requirement(),
+            crate::checked_cell::CheckedItemRequirement::PureDiscard
+        );
+        assert!(item.checked_item().pure_discard_warnings().is_some());
+        assert!(item.native().is_none());
+        assert!(item.native_turn_bytes().is_none());
+        assert!(item.native_products().is_none());
+        program.validate_typed_entries().unwrap();
+        let files = program
+            .world_program()
+            .captured_files()
+            .keys()
+            .filter_map(|path| path.strip_prefix("item-0").ok())
+            .collect::<Vec<_>>();
+        assert_eq!(files, [std::path::Path::new("world-item.cbor")]);
     }
+
+    // The checked prefix keeps all three positions. Only the effectful
+    // observation in the middle owns a compiled entry.
+    let (prepared, admission) = settle(|| {
+        let template = include_str!("../../tests/fixtures/world-native/CellTemplate.hs")
+            .replace("{{CELL_DECLS}}", "instance TidepoolCellExpression (Eff '[] Int) where\n  __tidepoolCellExpression action = action >> pure ()\n{{CELL_DECLS}}");
+        let checked = prepare_checked_with_template(
+            &endpoint,
+            &world,
+            &source,
+            "(error \"discarded\" :: Int)\n(pure 1 :: Eff '[] Int)\n(2 :: Int)\n".into(),
+            None,
+            &[],
+            template,
+        )?;
+        checked.assert_rejects_reclassified_observation();
+        prepare_world_cell_program(checked)
+    });
+    let program = prepared.seal(&admission).unwrap();
+    program.validate_typed_entries().unwrap();
+    let [first, middle, last] = program.items() else {
+        panic!("three ordered observations")
+    };
+    let first = first.checked_item();
+    let last = last.checked_item();
+    let start = first.initial_prefix().unwrap();
+    assert!(start.append_pure_discard(last.clone()).is_err());
+    let step = start.append_pure_discard(first.clone()).unwrap();
+    assert!(step
+        .append_pure_discard(middle.checked_item().clone())
+        .is_err());
+    let step = step.append(Arc::clone(middle.native().unwrap())).unwrap();
+    assert_eq!(
+        step.append_pure_discard(last.clone()).unwrap().next_item(),
+        3
+    );
 }
 
 #[test]

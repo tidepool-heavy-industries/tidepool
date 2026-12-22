@@ -1025,9 +1025,15 @@ impl<'a> FinalizationSource<'a> {
                         || item.ordinal() != index
                         || item.proof().ordinal() != index as u64
                         || !Arc::ptr_eq(stage, item.proof().stage())
-                        || item
-                            .executable()
-                            .is_none_or(|proof| proof.segment_digest() != typed_digest)
+                        || match item.kind() {
+                            WorldItemProofKind::Executable(proof) => {
+                                proof.segment_digest() != typed_digest
+                            }
+                            WorldItemProofKind::PureDiscard { segment_digest, .. } => {
+                                !matches!(slot, Slot::Expression) || segment_digest != typed_digest
+                            }
+                            _ => true,
+                        }
                 })
         {
             return Err(mismatch());

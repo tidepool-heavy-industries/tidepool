@@ -6785,6 +6785,11 @@ impl WorldOriginalItemProof {
 #[derive(Debug)]
 pub(crate) enum WorldItemProofKind {
     Executable(WorldExecutableItemProof),
+    PureDiscard {
+        segment_digest: String,
+        entry: String,
+        warnings: Vec<String>,
+    },
     Declaration(WorldOriginalItemProof),
     Prologue(WorldOriginalItemProof),
 }
@@ -7072,6 +7077,39 @@ impl CheckedWorldCellProgram {
 
     pub(crate) fn observations(&self) -> &Arc<[u8]> {
         &self.output.observations
+    }
+
+    #[cfg(test)]
+    pub(crate) fn assert_rejects_reclassified_observation(&self) {
+        use ciborium::value::Value;
+        let admit = |bytes: &[u8]| {
+            crate::checked_cell::admit_world_checked_items(
+                bytes,
+                self.reservation(),
+                &self.output.segments,
+                &self.output.item_proofs,
+                &self.output.validation.inventory,
+            )
+        };
+        assert!(admit(self.observations()).is_ok());
+        for (index, forged) in [(0, "effectful"), (1, "pure")] {
+            let mut value: Value = ciborium::de::from_reader(self.observations().as_ref()).unwrap();
+            let mut lift = &mut value;
+            for field in [2, 4, index, 1] {
+                let Value::Array(fields) = lift else {
+                    panic!("cell observation row")
+                };
+                lift = &mut fields[field];
+            }
+            assert_ne!(*lift, Value::Text(forged.into()));
+            *lift = Value::Text(forged.into());
+            let mut bytes = Vec::new();
+            ciborium::ser::into_writer(&value, &mut bytes).unwrap();
+            assert!(
+                admit(&bytes).is_err(),
+                "the item proof must independently confirm the checked expression lift"
+            );
+        }
     }
 
     #[cfg(test)]
@@ -7514,6 +7552,21 @@ fn world_cell_output_certificate(
         }
         let Some(item) = item.executable() else {
             frame(&item.proof.stage.identity.identity_bytes());
+            if let WorldItemProofKind::PureDiscard {
+                segment_digest,
+                entry,
+                warnings,
+            } = item.kind()
+            {
+                frame(b"TPCWDISCARD1");
+                frame(segment_digest.as_bytes());
+                frame(entry.as_bytes());
+                frame(&(warnings.len() as u64).to_le_bytes());
+                for warning in warnings {
+                    frame(warning.as_bytes());
+                }
+                continue;
+            }
             let (WorldItemProofKind::Declaration(original)
             | WorldItemProofKind::Prologue(original)) = item.kind()
             else {
@@ -8806,7 +8859,18 @@ fn admit_world_preparation_response(
             crate::checked_cell::CheckedPlannedCellSlot::Prologue { .. }
                 | crate::checked_cell::CheckedPlannedCellSlot::Declaration { .. }
         );
-        let observed = answer_array(&item, if original { 8 } else { 13 })?;
+        let discard = matches!(&item, ciborium::value::Value::Array(fields)
+            if matches!(fields.first(), Some(ciborium::value::Value::Text(tag)) if tag == "TPCWDISCARD1"));
+        let observed = answer_array(
+            &item,
+            if original {
+                8
+            } else if discard {
+                10
+            } else {
+                13
+            },
+        )?;
         let source_index = if original { 6 } else { 7 };
         if answer_hash(&observed[1])? != *base
             || answer_hash(&observed[2])? != plan_digest
@@ -8860,7 +8924,7 @@ fn admit_world_preparation_response(
             })?;
             let segment = &segments[segment_index];
             let typed_item = &segment.items()[item_index];
-            if answer_text(&observed[0])? != "TPCWITEM3"
+            if (!discard && answer_text(&observed[0])? != "TPCWITEM3")
                 || answer_text(&observed[6])? != segment.digest()
                 || answer_text(&observed[8])? != typed_item.entry()
             {
@@ -8868,78 +8932,108 @@ fn admit_world_preparation_response(
                     CompilerResponseRejection::ProvenanceMismatch,
                 ));
             }
-            validation
-                .inventory
-                .charge_value_copies(&observed[9], 1)
-                .map_err(|error| CompileError::CompilerEvidence(Box::new(error.into())))?;
-            let symbol = world_output_symbol(&observed[9])?;
-            validate_world_native_entry_observation(&symbol, typed_item)?;
-            // Native original-group membership is authenticated per item by
-            // CheckedTypedEntry against its exact selected original product.
-            validation
-                .inventory
-                .charge_value_copies(&observed[10], 1)
-                .map_err(|error| CompileError::CompilerEvidence(Box::new(error.into())))?;
-            let native_ordinal =
-                u32::try_from(answer_u64(&observed[10])?).map_err(world_response_decode_error)?;
-            // Field 11 is the two-list `[binders, signatures]`. Binder order and
-            // identity must match the reservation, and each signature must name
-            // this typed item's entry and ordered capture.
-            validation
-                .inventory
-                .charge_value_copies(&observed[11], 1)
-                .map_err(|error| CompileError::CompilerEvidence(Box::new(error.into())))?;
-            let evidence = answer_array(&observed[11], 2)?;
-            let expected_bindings = reservation.items().get(index).ok_or_else(|| {
-                world_response_error(CompilerResponseRejection::ProvenanceMismatch)
-            })?;
-            let binders = crate::checked_cell::decode_world_item_binders(
-                &evidence[0],
-                expected_bindings.bindings(),
-            )?;
-            let captures = typed_item.body().captures();
-            let signatures = crate::checked_cell::decode_world_item_signatures(
-                &evidence[1],
-                typed_item.entry(),
-                &captures,
-            )?;
-            let manifest = world_output_manifest(&observed[12], &validation.inventory, None)?;
-            // One item owns exactly one prepared physical program output. The
-            // writer emits `writePreparedArtifacts child [output]` per item.
-            if manifest
-                .keys()
-                .filter(|path| {
-                    path.to_str()
-                        .is_some_and(|path| path.ends_with(".prepared.cbor"))
-                })
-                .count()
-                != 1
-            {
-                return Err(world_response_error(CompilerResponseRejection::Malformed));
-            }
-            for (path, digest) in &manifest {
+            if discard {
+                if !matches!(
+                    slot,
+                    crate::checked_cell::CheckedPlannedCellSlot::Expression
+                ) || !matches!(
+                    typed_item.body(),
+                    crate::checked_cell::CheckedTypedSegmentBody::Observation { .. }
+                ) || !reservation.items()[index].bindings().is_empty()
+                {
+                    return Err(world_response_error(
+                        CompilerResponseRejection::ProvenanceMismatch,
+                    ));
+                }
                 validation
                     .inventory
-                    .charge(path.as_os_str().len() + 32)
+                    .charge_value_copies(&observed[9], 1)
                     .map_err(|error| CompileError::CompilerEvidence(Box::new(error.into())))?;
-                capture_world_output(
-                    &capture,
-                    PathBuf::from(format!("item-{index}")).join(path),
-                    *digest,
-                    None,
-                    &mut captured_files,
-                    &mut validation,
+                let ciborium::value::Value::Array(warnings) = &observed[9] else {
+                    return Err(world_response_error(CompilerResponseRejection::Malformed));
+                };
+                WorldItemProofKind::PureDiscard {
+                    segment_digest: segment.digest().to_owned(),
+                    entry: typed_item.entry().to_owned(),
+                    warnings: warnings
+                        .iter()
+                        .map(|warning| answer_text(warning).map(str::to_owned))
+                        .collect::<Result<Vec<_>, _>>()?,
+                }
+            } else {
+                validation
+                    .inventory
+                    .charge_value_copies(&observed[9], 1)
+                    .map_err(|error| CompileError::CompilerEvidence(Box::new(error.into())))?;
+                let symbol = world_output_symbol(&observed[9])?;
+                validate_world_native_entry_observation(&symbol, typed_item)?;
+                // Native original-group membership is authenticated per item by
+                // CheckedTypedEntry against its exact selected original product.
+                validation
+                    .inventory
+                    .charge_value_copies(&observed[10], 1)
+                    .map_err(|error| CompileError::CompilerEvidence(Box::new(error.into())))?;
+                let native_ordinal = u32::try_from(answer_u64(&observed[10])?)
+                    .map_err(world_response_decode_error)?;
+                // Field 11 is the two-list `[binders, signatures]`. Binder order and
+                // identity must match the reservation, and each signature must name
+                // this typed item's entry and ordered capture.
+                validation
+                    .inventory
+                    .charge_value_copies(&observed[11], 1)
+                    .map_err(|error| CompileError::CompilerEvidence(Box::new(error.into())))?;
+                let evidence = answer_array(&observed[11], 2)?;
+                let expected_bindings = reservation.items().get(index).ok_or_else(|| {
+                    world_response_error(CompilerResponseRejection::ProvenanceMismatch)
+                })?;
+                let binders = crate::checked_cell::decode_world_item_binders(
+                    &evidence[0],
+                    expected_bindings.bindings(),
                 )?;
+                let captures = typed_item.body().captures();
+                let signatures = crate::checked_cell::decode_world_item_signatures(
+                    &evidence[1],
+                    typed_item.entry(),
+                    &captures,
+                )?;
+                let manifest = world_output_manifest(&observed[12], &validation.inventory, None)?;
+                // One item owns exactly one prepared physical program output. The
+                // writer emits `writePreparedArtifacts child [output]` per item.
+                if manifest
+                    .keys()
+                    .filter(|path| {
+                        path.to_str()
+                            .is_some_and(|path| path.ends_with(".prepared.cbor"))
+                    })
+                    .count()
+                    != 1
+                {
+                    return Err(world_response_error(CompilerResponseRejection::Malformed));
+                }
+                for (path, digest) in &manifest {
+                    validation
+                        .inventory
+                        .charge(path.as_os_str().len() + 32)
+                        .map_err(|error| CompileError::CompilerEvidence(Box::new(error.into())))?;
+                    capture_world_output(
+                        &capture,
+                        PathBuf::from(format!("item-{index}")).join(path),
+                        *digest,
+                        None,
+                        &mut captured_files,
+                        &mut validation,
+                    )?;
+                }
+                WorldItemProofKind::Executable(WorldExecutableItemProof {
+                    entry: typed_item.entry().to_owned(),
+                    native_ordinal,
+                    segment_digest: segment.digest().to_owned(),
+                    symbol,
+                    binders,
+                    signatures,
+                    manifest,
+                })
             }
-            WorldItemProofKind::Executable(WorldExecutableItemProof {
-                entry: typed_item.entry().to_owned(),
-                native_ordinal,
-                segment_digest: segment.digest().to_owned(),
-                symbol,
-                binders,
-                signatures,
-                manifest,
-            })
         };
         validation
             .inventory

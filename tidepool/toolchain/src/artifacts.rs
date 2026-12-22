@@ -776,7 +776,7 @@ impl PreparedCellProgram {
         cancellation: &tidepool_extract_cmd::HostAdmissionCancellation,
     ) -> Result<Arc<crate::checked_cell::CellProgram>, CompileError> {
         use crate::checked_cell::{
-            self, CellProgram, CellProgramItem, CellProgramObservations, CheckedItemKind,
+            self, CellProgram, CellProgramItem, CellProgramObservations, CheckedItemRequirement,
         };
         let mut timing =
             timing::InvocationTiming::start_scoped("products.cell_program.seal", "prefix_setup");
@@ -812,13 +812,19 @@ impl PreparedCellProgram {
             let item = cell.item(index)?;
             let completed = prefix.as_ref().expect("nonempty program prefix");
             let item_context = prepared.context;
-            if item.kind() == CheckedItemKind::Declaration {
+            if item.requirement() != CheckedItemRequirement::Executable {
                 if prepared.native.is_some() {
                     return Err(CompileError::ExtractFailed(
-                        "program declaration owns a native target".into(),
+                        "non-executable item owns a native target".into(),
                     ));
                 }
-                prefix = Some(completed.append_program_original(item.clone())?);
+                prefix = Some(
+                    if item.requirement() == CheckedItemRequirement::PureDiscard {
+                        completed.append_pure_discard(item.clone())?
+                    } else {
+                        completed.append_program_original(item.clone())?
+                    },
+                );
                 items.push(CellProgramItem {
                     context: item_context,
                     checked: item,
@@ -994,6 +1000,14 @@ fn prepare_world_cell_program_inner(
                     let item = program.item(index).ok_or_else(|| {
                         CompileError::ExtractFailed("World output lacks its reserved item".into())
                     })?;
+                    if matches!(
+                        item.kind(),
+                        crate::compiler_world::WorldItemProofKind::PureDiscard { .. }
+                    ) {
+                        pending.admit_pure_discard(&program, &stage_produced)?;
+                        item_timing.finish(true);
+                        continue;
+                    }
                     let prepared_path = item
                         .executable()
                         .ok_or_else(|| {

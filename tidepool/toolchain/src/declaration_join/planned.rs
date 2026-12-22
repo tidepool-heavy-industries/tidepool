@@ -512,7 +512,8 @@ pub(crate) fn certify_world_stage_planned_declaration(
     let proof = match item.kind() {
         crate::compiler_world::WorldItemProofKind::Declaration(proof)
         | crate::compiler_world::WorldItemProofKind::Prologue(proof) => proof,
-        crate::compiler_world::WorldItemProofKind::Executable(_) => {
+        crate::compiler_world::WorldItemProofKind::Executable(_)
+        | crate::compiler_world::WorldItemProofKind::PureDiscard { .. } => {
             return Err(contract("authored World stage has an executable item"));
         }
     };

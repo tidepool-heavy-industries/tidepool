@@ -14431,15 +14431,12 @@ impl PendingWorldExecutableStage {
         &self.segment
     }
 
-    pub(crate) fn admit_item(
-        &mut self,
+    fn next_ordinal(
+        &self,
         program: &crate::compiler_world::CheckedWorldCellProgram,
-        output: crate::artifacts::ProgramNativeOutput,
-        produced: &crate::checked_cell::ProducedValueTypeInterfaces,
-    ) -> Result<(), CompileError> {
+    ) -> Result<usize, CompileError> {
         self.segment.continuation.ensure_program(program)?;
-        let ordinal = self
-            .segment
+        self.segment
             .stage
             .ordinals()
             .get(self.items.len())
@@ -14450,9 +14447,58 @@ impl PendingWorldExecutableStage {
                     expected: self.segment.stage.ordinals().len(),
                     actual: self.items.len() + 1,
                 })
-            })?;
+            })
+    }
+
+    pub(crate) fn admit_pure_discard(
+        &mut self,
+        program: &crate::compiler_world::CheckedWorldCellProgram,
+        produced: &crate::checked_cell::ProducedValueTypeInterfaces,
+    ) -> Result<(), CompileError> {
+        let ordinal = self.next_ordinal(program)?;
+        if !matches!(
+            program.item(ordinal).map(|item| item.kind()),
+            Some(crate::compiler_world::WorldItemProofKind::PureDiscard { .. })
+        ) {
+            return Err(WorldProgramCursorFailure::WrongItemOutput {
+                stage: self.segment.stage.index(),
+                item: ordinal,
+            }
+            .into());
+        }
+        // Even a stage with no executable items must admit its actual compiler
+        // inputs before a later stage can borrow them. Subsequent discards
+        // retain the current continuation, including any preceding native item.
+        if self.items.is_empty() {
+            let output = IssuedOriginalOutput::from_segment_originals(&self.segment.originals)?;
+            self.segment
+                .admit_program_support(program, &output, &produced.for_item(ordinal)?)?;
+            self.segment.continuation.private_input = Some(Arc::clone(&output.inputs));
+        }
+        self.items.push(SealedWorldExecutableItem {
+            ordinal,
+            output: None,
+            context: crate::checked_cell::CellProgramItemContext {
+                context: Arc::clone(&self.segment.continuation.primary.context),
+                source_lexical: self.segment.source_lexical().to_vec(),
+            },
+        });
+        Ok(())
+    }
+
+    pub(crate) fn admit_item(
+        &mut self,
+        program: &crate::compiler_world::CheckedWorldCellProgram,
+        output: crate::artifacts::ProgramNativeOutput,
+        produced: &crate::checked_cell::ProducedValueTypeInterfaces,
+    ) -> Result<(), CompileError> {
+        let ordinal = self.next_ordinal(program)?;
         let products = output.sealed_products_shared()?;
-        if !output.belongs_to_world_item(program, ordinal)
+        if program
+            .item(ordinal)
+            .and_then(|item| item.executable())
+            .is_none()
+            || !output.belongs_to_world_item(program, ordinal)
             || products
                 .typed_entry()
                 .is_none_or(|entry| !entry.belongs_to_target(output.target()))
@@ -14488,7 +14534,7 @@ impl PendingWorldExecutableStage {
         };
         self.items.push(SealedWorldExecutableItem {
             ordinal,
-            output,
+            output: Some(output),
             context,
         });
         Ok(())
@@ -14640,7 +14686,7 @@ pub(crate) enum SealedWorldStageItems {
 
 pub(crate) struct SealedWorldExecutableItem {
     ordinal: usize,
-    output: crate::artifacts::ProgramNativeOutput,
+    output: Option<crate::artifacts::ProgramNativeOutput>,
     context: crate::checked_cell::CellProgramItemContext,
 }
 
@@ -14649,7 +14695,7 @@ impl SealedWorldExecutableItem {
         self,
     ) -> (
         usize,
-        crate::artifacts::ProgramNativeOutput,
+        Option<crate::artifacts::ProgramNativeOutput>,
         crate::checked_cell::CellProgramItemContext,
     ) {
         (self.ordinal, self.output, self.context)
