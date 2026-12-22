@@ -1059,8 +1059,8 @@ impl DaemonBinding {
 /// proves nonacceptance. A failed write or missing marker is indeterminate.
 #[derive(Debug)]
 pub(crate) enum DaemonError {
-    /// The socket does not exist, or nothing is listening — the ordinary,
-    /// expected shape of "no daemon running."
+    /// Local connection setup failed before submission. This includes
+    /// installing the cancellation observer on a connected socket.
     Connect(io::Error),
     /// A read or write failed for a reason other than a clean EOF (a timeout,
     /// a reset connection, ...).
@@ -1122,7 +1122,7 @@ impl DaemonError {
 impl std::fmt::Display for DaemonError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            DaemonError::Connect(e) => write!(f, "daemon connect failed: {e}"),
+            DaemonError::Connect(e) => write!(f, "daemon connection setup failed: {e}"),
             DaemonError::Io(e) => write!(f, "daemon I/O error: {e}"),
             DaemonError::IncompleteResponse => {
                 write!(f, "compiler response ended before a complete reply")
@@ -1370,18 +1370,26 @@ fn begin_transaction_once(
     cancellation: Option<&crate::CompilerTransactionCancellation>,
     hint: Option<&crate::CompilerWorkerLocation>,
 ) -> Result<DaemonTransaction, DaemonError> {
+    let deadline = Instant::now() + admission_timeout;
     let mut stream = UnixStream::connect(socket_path).map_err(DaemonError::Connect)?;
-    if let Some(cancellation) = cancellation {
-        cancellation.arm_daemon(&stream).map_err(DaemonError::Io)?;
-    }
     stream
         .set_read_timeout(Some(admission_timeout))
         .map_err(|error| DaemonError::NotAccepted(error.to_string()))?;
     stream
         .set_write_timeout(Some(admission_timeout))
         .map_err(|error| DaemonError::NotAccepted(error.to_string()))?;
+    if let Some(cancellation) = cancellation {
+        // Installing the observer is setup. Neither a failed descriptor
+        // clone nor a cancellation seen here has submitted a header.
+        cancellation
+            .arm_daemon(&stream)
+            .map_err(DaemonError::Connect)?;
+        if cancellation.is_cancelled() {
+            return Err(DaemonError::CancelledBeforeSubmission);
+        }
+    }
     let hint = hint.filter(|hint| hint.epoch() == epoch);
-    if let Err(error) = stream
+    let header = stream
         .write_all(TRANSACTION)
         .and_then(|()| stream.write_all(epoch))
         .and_then(|()| stream.write_all(&[workload.wire_tag()]))
@@ -1392,22 +1400,13 @@ fn begin_transaction_once(
                 .and_then(|()| stream.write_all(hint.instance())),
             None => Ok(()),
         })
-        .and_then(|()| stream.flush())
-    {
-        return Err(explicit_refusal(&mut stream).unwrap_or_else(|| {
-            if cancellation.is_some_and(crate::CompilerTransactionCancellation::is_cancelled) {
-                DaemonError::Cancelled
-            } else {
-                DaemonError::Io(error)
-            }
-        }));
-    }
+        .and_then(|()| stream.flush());
     let mut reader = TransactionReader {
         stream: &mut stream,
-        deadline: Instant::now() + admission_timeout,
+        deadline,
         cancellation: cancellation.cloned(),
     };
-    let admission_id = transaction_admission(&mut reader).map_err(|error| {
+    let admission_id = transaction_admission(&mut reader, header).map_err(|error| {
         if !error.was_accepted()
             && !error.is_not_accepted()
             && cancellation.is_some_and(crate::CompilerTransactionCancellation::is_cancelled)
@@ -1435,7 +1434,15 @@ fn begin_transaction_once(
     })
 }
 
-fn transaction_admission(reader: &mut TransactionReader<'_>) -> Result<AdmissionId, DaemonError> {
+fn transaction_admission(
+    reader: &mut TransactionReader<'_>,
+    header: io::Result<()>,
+) -> Result<AdmissionId, DaemonError> {
+    // An attempted header may have raced a refusal. Its reader still owns
+    // the original admission deadline and the cancellation close budget.
+    if let Err(error) = header {
+        return Err(explicit_refusal(reader).unwrap_or(DaemonError::Io(error)));
+    }
     let mut marker = [0];
     match reader.read_exact(&mut marker) {
         Ok(()) => decode_admission(reader, marker[0]),
@@ -1795,7 +1802,7 @@ fn decode_admission(reader: &mut impl Read, marker: u8) -> Result<AdmissionId, D
     }
 }
 
-fn explicit_refusal(stream: &mut UnixStream) -> Option<DaemonError> {
+fn explicit_refusal(stream: &mut impl Read) -> Option<DaemonError> {
     let marker = read_exact_or_crash(stream, 1).ok()?[0];
     if marker == ACCEPTED {
         return None;
@@ -11302,6 +11309,55 @@ tidepool-reuse-error: witness failed\n";
                 assert_eq!(error.is_not_accepted(), reply == Some(BUSY), "{error:?}");
                 assert_eq!(error.was_accepted(), reply == Some(ACCEPTED), "{error:?}");
             });
+        }
+    }
+
+    #[test]
+    fn cancellation_while_arming_the_daemon_proves_no_submission() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("arm.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let cancellation = crate::CompilerTransactionCancellation::new();
+        // Cancellation wins between the outer retry check and arming this
+        // connection. No byte has been submitted, even to a silent peer.
+        cancellation.cancel();
+        let result = begin_transaction_once(
+            &socket,
+            &[0; 32],
+            CompileWorkload::Foreground,
+            Duration::from_millis(200),
+            Some(&cancellation),
+            None,
+        );
+        let (mut peer, _) = listener.accept().unwrap();
+        assert_eq!(peer.read(&mut [0]).unwrap(), 0);
+        assert!(
+            matches!(result, Err(DaemonError::CancelledBeforeSubmission)),
+            "{result:?}"
+        );
+    }
+
+    #[test]
+    fn failed_header_accepts_only_an_explicit_refusal_within_its_budget() {
+        for marker in [Some(BUSY), Some(ACCEPTED), None] {
+            let (mut stream, mut daemon) = UnixStream::pair().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            if let Some(marker) = marker {
+                daemon.write_all(&[marker]).unwrap();
+            }
+            let started = Instant::now();
+            let mut reader = TransactionReader {
+                stream: &mut stream,
+                deadline: started + Duration::from_millis(100),
+                cancellation: None,
+            };
+            let error = transaction_admission(&mut reader, Err(io::ErrorKind::BrokenPipe.into()))
+                .unwrap_err();
+            assert_eq!(error.is_not_accepted(), marker == Some(BUSY));
+            assert!(!error.permits_rebind());
+            assert!(started.elapsed() < Duration::from_secs(1));
         }
     }
 
