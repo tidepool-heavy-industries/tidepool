@@ -1011,16 +1011,17 @@ fn source_action<T>(
     source_action_with_original(&mut resident.resident, original, action)
 }
 
+#[track_caller]
 fn begin_fixture_execution(
     resident: &mut TestSession,
 ) -> Arc<crate::session::PrivateExecutionAdmission> {
     let scope = resident.public_scope();
     let source = resident.public_source.original_source().clone();
-    let execution = Arc::new(source_action(resident, |resident, _| {
-        resident
-            .begin_private_execution(scope)
-            .expect("begin the fixture private source execution")
-    }));
+    let execution = source_action(resident, |resident, _| {
+        resident.begin_private_execution(scope)
+    })
+    .expect("begin the fixture private source execution");
+    let execution = Arc::new(execution);
     assert!(Arc::ptr_eq(&execution.original_source().unwrap(), &source));
     execution
 }
@@ -5965,12 +5966,23 @@ fn display_owner_preserves_checked_segment_capture_demand_across_value_prefix() 
     }
 }
 
-#[test]
-fn activation_preview_earlier_output_ignores_later_display_instance() {
+struct DisplayHistory {
+    resident: TestSession,
+    fixture: InputFixture,
+    owner: String,
+    earlier: RuntimeActivationInput,
+    later: RuntimeActivationInput,
+}
+
+fn display_history(
+    session: SessionId,
+    preamble: impl FnOnce(&str) -> String,
+    declaration: &str,
+) -> DisplayHistory {
     let fixture = InputFixture::compile(
         include_str!("fixtures/activation-input-opaque.hs"),
         true,
-        SessionId(1742),
+        session,
     );
     let mut resident = fixture.fresh();
     let reservation = fixture.start(&mut resident);
@@ -5980,22 +5992,14 @@ fn activation_preview_earlier_output_ignores_later_display_instance() {
         .capture_activation_input(&hole, RealmId::ROOT, site)
         .unwrap();
     let recipe = Arc::new(InputRecipe::capture(
-        insert_preamble_imports(
-            &insert_preamble_imports(
-                &fixture.recipe.preamble,
-                "Tidepool.Inspection.Display (Display(..), WorkbenchDisplay(..))",
-            ),
-            "qualified Data.Text as Text",
-        ),
+        preamble(&fixture.recipe.preamble),
         fixture.recipe.row.clone(),
         fixture.recipe.include.clone(),
     ));
-    let display_owner = publish_fixture_declaration(
-        &mut resident,
-        &recipe,
-        include_str!("fixtures/activation-input-later-display.hs"),
-        0,
-    );
+    // Running the first ordinary request changed the public bindings. The
+    // amended preamble also belongs to a new captured source generation.
+    resident.bootstrap_world(&recipe);
+    let owner = publish_fixture_declaration(&mut resident, &recipe, declaration, 0);
     let execution = begin_fixture_execution(&mut resident);
     resident
         .set_run_context(SessionRunContext {
@@ -6007,14 +6011,14 @@ fn activation_preview_earlier_output_ignores_later_display_instance() {
         &mut resident,
         &recipe,
         include_str!("fixtures/activation-input-opaque.hs"),
-        execution.clone(),
+        execution,
     );
     assert!(bound.is_empty());
     // The checked output executes against the private view that admitted it.
     let later_fixture = InputFixture {
-        root: tempfile::tempdir().unwrap(),
+        root: fixture.root,
         session: fixture.session,
-        recipe: recipe.clone(),
+        recipe,
         producer,
     };
     let reservation = later_fixture.start(&mut resident);
@@ -6023,6 +6027,65 @@ fn activation_preview_earlier_output_ignores_later_display_instance() {
     let later = resident
         .capture_activation_input(&hole, RealmId::ROOT, site)
         .unwrap();
+    resident.set_run_context(resident.public_context()).unwrap();
+    DisplayHistory {
+        resident,
+        fixture: later_fixture,
+        owner,
+        earlier,
+        later,
+    }
+}
+
+// Each receiver owns its sessionInput until its scope retires. Keep the
+// public history intact while comparing the two original instance selections.
+fn preview_in_receiver(
+    resident: &mut TestSession,
+    input: RuntimeActivationInput,
+    recipe: &InputRecipe,
+) -> serde_json::Value {
+    let previous = resident.run_context();
+    let receiver = resident
+        .resident
+        .mint_notebook_scope_with_lease(Some(resident.public_source.clone()))
+        .unwrap();
+    let scope = receiver.scope();
+    resident
+        .set_run_context(SessionRunContext {
+            lexical_scope: scope,
+            ..previous
+        })
+        .unwrap();
+    let (owner, interface) = issued_captured_input(resident, input);
+    let value = execute_mounted_input_preview(resident, owner, interface, recipe);
+    resident.set_run_context(previous).unwrap();
+    let retired = resident.retire_scope(scope);
+    assert_eq!(retired.bindings_retired, 1);
+    value
+}
+
+#[test]
+fn activation_preview_earlier_output_ignores_later_display_instance() {
+    let DisplayHistory {
+        mut resident,
+        fixture,
+        owner: display_owner,
+        earlier,
+        later,
+    } = display_history(
+        SessionId(1742),
+        |preamble| {
+            insert_preamble_imports(
+                &insert_preamble_imports(
+                    preamble,
+                    "Tidepool.Inspection.Display (Display(..), WorkbenchDisplay(..))",
+                ),
+                "qualified Data.Text as Text",
+            )
+        },
+        include_str!("fixtures/activation-input-later-display.hs"),
+    );
+    let site = later.site;
     assert!(earlier
         .original_execution
         .context()
@@ -6053,16 +6116,13 @@ fn activation_preview_earlier_output_ignores_later_display_instance() {
         Err(ResidentError::AmbiguousActivationInputOriginalContext { site: rejected, contexts })
             if rejected == site && contexts == expected_contexts
     ));
-    resident.set_run_context(resident.public_context()).unwrap();
-    let (owner, interface) = issued_captured_input(&mut resident, earlier);
     assert_eq!(
-        execute_mounted_input_preview(&mut resident, owner, interface, &recipe),
+        preview_in_receiver(&mut resident, earlier, &fixture.recipe),
         serde_json::json!(["<opaque>", false]),
         "the earlier output retains its original instance environment",
     );
-    let (owner, interface) = issued_captured_input(&mut resident, later);
     assert_eq!(
-        execute_mounted_input_preview(&mut resident, owner, interface, &recipe),
+        preview_in_receiver(&mut resident, later, &fixture.recipe),
         serde_json::json!(["later display 42", false]),
         "the later output must actually own the added instance",
     );
@@ -6074,17 +6134,16 @@ fn execute_mounted_input_preview(
     interface: Arc<tidepool_toolchain::checked_cell::ExactHostBindingInterface>,
     recipe: &InputRecipe,
 ) -> serde_json::Value {
+    let scope = resident.run_context().lexical_scope;
     let mounted = mount_original(resident, owner, interface);
     let binding = mounted.binding();
     let view = resident
-        .compile_view_in(resident.public_scope())
+        .compile_view_in(scope)
         .unwrap()
         .with_scoped_injection();
     let admission = resident.admit_activation_preview(mounted, view).unwrap();
     let handles = resident.value_handle_count();
-    let visibility = resident
-        .public_visibility_snapshot_in(resident.public_scope())
-        .unwrap();
+    let visibility = resident.public_visibility_snapshot_in(scope).unwrap();
     let template = turn::assemble_activation_preview_module(512);
     let compiled = match compile_activation_preview(admission, &template, 512, &recipe.include)
         .expect("prepare preview against actual original compiler authority")
@@ -6112,7 +6171,7 @@ fn execute_mounted_input_preview(
         "pure preview releases its temporary native source roots"
     );
     assert_eq!(
-        resident.public_visibility_snapshot_in(resident.public_scope()),
+        resident.public_visibility_snapshot_in(scope),
         Some(visibility)
     );
     result.to_json()
@@ -6120,58 +6179,17 @@ fn execute_mounted_input_preview(
 
 #[test]
 fn display_owner_preserves_later_family_evidence_without_a_new_display_dictionary() {
-    let fixture = InputFixture::compile(
-        include_str!("fixtures/activation-input-opaque.hs"),
-        true,
+    let DisplayHistory {
+        mut resident,
+        fixture,
+        owner: family_owner,
+        earlier,
+        later,
+    } = display_history(
         SessionId(1845),
-    );
-    let mut resident = fixture.fresh();
-    let reservation = fixture.start(&mut resident);
-    let (_, hole) = fixture.deliver(&mut resident, reservation, 1);
-    let site = parked_site(&mut resident, &hole);
-    let earlier = resident
-        .capture_activation_input(&hole, RealmId::ROOT, site)
-        .unwrap();
-    let recipe = Arc::new(InputRecipe::capture(
-        format!(
-            "{{-# LANGUAGE TypeFamilies #-}}\n{}",
-            fixture.recipe.preamble
-        ),
-        fixture.recipe.row.clone(),
-        fixture.recipe.include.clone(),
-    ));
-    let family_owner = publish_fixture_declaration(
-        &mut resident,
-        &recipe,
+        |preamble| format!("{{-# LANGUAGE TypeFamilies #-}}\n{preamble}"),
         include_str!("fixtures/activation-display-later-family.hs"),
-        0,
     );
-    let execution = begin_fixture_execution(&mut resident);
-    resident
-        .set_run_context(SessionRunContext {
-            lexical_scope: execution.private_scope(),
-            ..resident.public_context()
-        })
-        .unwrap();
-    let (bound, producer, _) = compile_checked_binding(
-        &mut resident,
-        &recipe,
-        include_str!("fixtures/activation-input-opaque.hs"),
-        execution,
-    );
-    assert!(bound.is_empty());
-    let later_fixture = InputFixture {
-        root: tempfile::tempdir().unwrap(),
-        session: fixture.session,
-        recipe: recipe.clone(),
-        producer,
-    };
-    let reservation = later_fixture.start(&mut resident);
-    let (_, hole) = later_fixture.deliver(&mut resident, reservation, 2);
-    let site = parked_site(&mut resident, &hole);
-    let later = resident
-        .capture_activation_input(&hole, RealmId::ROOT, site)
-        .unwrap();
     assert_eq!(
         earlier.input_type_witness.original_bytes(),
         later.input_type_witness.original_bytes()
@@ -6190,11 +6208,9 @@ fn display_owner_preserves_later_family_evidence_without_a_new_display_dictionar
         .any(|product| product.owner().module == family_owner));
     assert_ne!(earlier.renderer_owner.identity, later.renderer_owner.identity, "a new family environment changes the complete display observation even without another Display dictionary");
     assert!(!Arc::ptr_eq(&earlier.renderer_owner, &later.renderer_owner));
-    resident.set_run_context(resident.public_context()).unwrap();
     for input in [earlier, later] {
-        let (owner, interface) = issued_captured_input(&mut resident, input);
         assert_eq!(
-            execute_mounted_input_preview(&mut resident, owner, interface, &recipe),
+            preview_in_receiver(&mut resident, input, &fixture.recipe),
             serde_json::json!(["<opaque>", false])
         );
     }
