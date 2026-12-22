@@ -792,49 +792,58 @@ fn heap_top_scalar_bytes_resolve_without_a_bytes_top() {
     }));
     let program = compile(wire);
     assert!(program.byte_tops.is_empty());
-    assert!(program
-        .heap_top_specs
-        .iter()
-        .any(|spec| spec.id == ValueId(2)));
-
-    let mut nursery = vec![0_u64; 128];
-    let roots = super::roots::RootWords::new(program.top_slots.len()).unwrap();
-    let statics = program.statics.instantiate().unwrap();
-    super::run::initialize_heap_tops(
-        nursery.as_mut_ptr().cast(),
-        nursery.len() * std::mem::size_of::<u64>(),
-        &program.heap_top_specs,
-        &program.top_slots,
-        &roots,
-        &statics,
-        &program.byte_tops,
-        &program.bytes,
-        &program.import_slots,
-    )
-    .unwrap();
-
-    let offset = program
-        .heap_top_specs
-        .iter()
-        .take_while(|spec| spec.id != ValueId(2))
-        .map(|spec| spec.descriptor.allocation_extent() as usize)
-        .sum::<usize>();
-    let holder = program
-        .heap_top_specs
-        .iter()
-        .find(|spec| spec.id == ValueId(2))
-        .unwrap();
-    let address_slot = holder.descriptor.payload().logical_to_stored()[1].unwrap() as usize;
-    let field = &holder.descriptor.payload().fields()[address_slot];
-    let byte_offset = offset + holder.descriptor.payload_base() as usize + field.offset() as usize;
-    let embedded = unsafe {
-        nursery
-            .as_ptr()
-            .cast::<u8>()
-            .add(byte_offset)
-            .cast::<usize>()
-            .read_unaligned()
+    let instance = super::instance::InstanceImage::new(&program).unwrap();
+    let machine = crate::machine_state::MachineState::new();
+    let roots = super::roots::RootWords::new(program.root_words).unwrap();
+    let block = super::run::TopBlock {
+        program: &program,
+        instance: &instance,
+        roots: &roots,
     };
+    let mut nursery = vec![0_u64; 128];
+    let base = nursery.as_mut_ptr() as usize;
+    // SAFETY: the aligned buffer is exclusively borrowed for installation.
+    let bytes = unsafe {
+        std::slice::from_raw_parts_mut(
+            nursery.as_mut_ptr().cast(),
+            std::mem::size_of_val(nursery.as_slice()),
+        )
+    };
+    let short = program.heap_tops.extent - 1;
+    assert!(matches!(
+        super::run::install_tops::<()>(
+            &machine,
+            &mut bytes[..short],
+            std::iter::once(block),
+            || panic!("short reservation must not link")
+        ),
+        Err(ExecutionError::Runtime(
+            crate::machine_state::MachineFailure {
+                cause: RuntimeError::HeapOverflow,
+                ..
+            }
+        ))
+    ));
+    assert!(roots.snapshot().iter().all(|&word| word == 0));
+    assert!(bytes.iter().all(|&byte| byte == 0));
+    let (_, counts) = crate::binding_table::cost_tests::measure(|| {
+        super::run::install_tops(&machine, bytes, std::iter::once(block), || {
+            for id in [ValueId(1), ValueId(2)] {
+                let address = roots.read(program.top_slots[&id]).unwrap() as usize;
+                assert!((base..base + program.heap_tops.extent).contains(&address));
+            }
+            Ok(())
+        })
+        .unwrap();
+    });
+    counts.assert_nonallocating();
+
+    let holder = &program.interned_constructors[1].1;
+    let offset = (roots.read(program.top_slots[&ValueId(2)]).unwrap() as usize & !7) - base;
+    let address_slot = holder.payload().logical_to_stored()[1].unwrap() as usize;
+    let field = &holder.payload().fields()[address_slot];
+    let byte_offset = offset + holder.payload_base() as usize + field.offset() as usize;
+    let embedded = usize::from_ne_bytes(bytes[byte_offset..][..8].try_into().unwrap());
     assert_eq!(
         embedded,
         program.bytes.get(&payload).unwrap().as_ptr() as usize

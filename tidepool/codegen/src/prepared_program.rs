@@ -463,7 +463,6 @@ pub struct CompiledProgram {
     /// Owns the immutable role binding embedded by this image's JSON intrinsics.
     _json_layout: Option<Box<json::BoundJsonLayout>>,
     pub(crate) descriptor_registry: BTreeMap<usize, DescriptorMetadata>,
-    pub(crate) descriptor_slots: BTreeMap<usize, usize>,
     pub(crate) statics: StaticImage,
     /// Block-local slot of every top.
     pub(crate) top_slots: BTreeMap<ValueId, usize>,
@@ -499,7 +498,7 @@ pub struct CompiledProgram {
     /// the same three from `ExternalDescriptors::shared`, so any installing
     /// machine's cache already agrees with what it carries.
     pub(crate) externals: ExternalDescriptors,
-    pub(crate) heap_top_specs: Vec<plan::HeapTopSpec>,
+    heap_tops: plan::HeapTopLayout,
     /// Platform C-ABI adapter `(vmctx, result_out, managed_ref) -> status`.
     /// The target is generated code which calls Tail `prepared_enter`.
     pub(crate) force_adapter: FuncId,
@@ -559,7 +558,7 @@ pub(crate) struct TopExport {
 //     frees.
 //   - `definition_facts`, `descriptors`, `_json_layout`, `descriptor_registry`, `statics`, `top_slots`,
 //     `import_slots`, `interned_constructors`, `byte_tops`, `externals`,
-//     `heap_top_specs`, `callables`, `thunk_entries`:
+//     `heap_tops`, `callables`, `thunk_entries`:
 //     plain owned data (`Vec`/`BTreeMap`/`Arc<..>` of `Send + Sync` content,
 //     no `Cell`/`RefCell`/raw pointer), read-only after construction.
 //   - `bytes` (`Arc<static_bytes::PinnedBytes>`): content-addressed,
@@ -630,9 +629,10 @@ impl CompiledProgram {
     /// another program. A static top belongs to this installation's own
     /// immutable region, and literal addresses belong to the machine pool.
     fn root_slots(&self) -> impl Iterator<Item = usize> + '_ {
-        self.heap_top_specs
+        self.heap_tops
+            .objects
             .iter()
-            .map(|spec| self.top_slots[&spec.id])
+            .map(|top| top.slot)
             .chain(self.managed_imports().map(|slot| slot.slot))
     }
 
@@ -913,6 +913,7 @@ impl CompiledProgram {
         use cranelift_module::Linkage;
         use tidepool_repr::execution_schema::{HeapRhs, RuntimeRep};
         let plan = plan::ProgramPlan::new(definitions, interner, existing_bytes, literals)?;
+        let heap_tops = plan.heap_top_layout()?;
         let profile = NativeAbiProfile::new(plan.program.envelope().target.clone(), 0)?;
         phases.plan = clock.lap();
         let statics = image::build_static_image(&plan)?;
@@ -1519,25 +1520,6 @@ impl CompiledProgram {
         phases.emit_adapters = clock.lap();
         pipeline.finalize()?;
         phases.finalize = clock.lap();
-        let mut descriptors = plan.constructors.clone();
-        descriptors.push(Arc::clone(&plan.boxed_array));
-        descriptors.push(Arc::clone(&plan.mut_var));
-        descriptors.push(Arc::clone(&plan.bytes_array));
-        descriptors.extend(
-            plan.functions
-                .values()
-                .map(|function| function.descriptor.clone()),
-        );
-        descriptors.extend(
-            plan.thunks
-                .values()
-                .map(|thunk| Arc::clone(&thunk.descriptor)),
-        );
-        descriptors.extend(
-            plan.pap_layouts
-                .values()
-                .map(|pap| Arc::clone(&pap.descriptor)),
-        );
         let mut descriptor_registry = BTreeMap::new();
         descriptor_registry.insert(
             plan.mut_var.initial_header_word(),
@@ -1646,10 +1628,9 @@ impl CompiledProgram {
             definition_facts: Arc::new(DefinitionFacts::new(plan.program)),
             pipeline,
             entries,
-            descriptors,
+            descriptors: plan.descriptors,
             _json_layout: plan.json_layout,
             descriptor_registry,
-            descriptor_slots: plan.descriptor_slots,
             statics,
             top_slots: plan.top_slots,
             top_exports: plan
@@ -1682,7 +1663,7 @@ impl CompiledProgram {
             byte_tops,
             bytes: plan.bytes,
             externals: plan.externals,
-            heap_top_specs: plan.heap_top_specs,
+            heap_tops,
             force_adapter,
             callables,
             dispatchers,

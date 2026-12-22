@@ -1963,7 +1963,8 @@ mod tests {
         let program = traversal_program();
         let machine = MachineState::new();
         let roots = super::super::roots::RootWords::new(program.root_words).unwrap();
-        let descriptor_words: Box<[usize]> = program.descriptor_slots.keys().copied().collect();
+        let descriptor_words =
+            crate::prepared_program::instance::descriptor_words(&program.descriptors);
         let environment = Box::new(super::super::roots::InstallationEnvironment {
             roots: roots.as_mut_ptr(),
             descriptors: descriptor_words.as_ptr(),

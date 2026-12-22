@@ -30,15 +30,31 @@ pub(super) struct ThunkPlan<'a> {
     pub descriptor: Arc<ObjectDescriptor>,
 }
 
-/// Invocation-owned top allocation recipe. The checked binding is cloned so
-/// run initialization can reserve the complete group after static addresses
-/// exist, without retaining the input artifact behind the compiled program.
-#[derive(Clone)]
-pub(crate) struct HeapTopSpec {
+/// The complete nursery layout of one image, independent of the selected
+/// instance and its current heap addresses. Offsets are relative to the image's
+/// reservation. Both object and field extents come from the emitted descriptors.
+#[derive(Default)]
+pub(super) struct HeapTopLayout {
+    pub extent: usize,
+    pub objects: Vec<HeapTop>,
+    pub fields: Vec<HeapField>,
+}
+
+pub(super) struct HeapTop {
     pub id: ValueId,
-    pub descriptor: Arc<ObjectDescriptor>,
-    pub binding: HeapBinding,
-    pub reps: Vec<RuntimeRep>,
+    pub slot: usize,
+    pub descriptor_slot: usize,
+    pub offset: usize,
+}
+
+pub(super) enum HeapField {
+    /// Resolved after every local and imported root has its final address.
+    Slot { offset: usize, slot: usize },
+    /// Includes addresses of literal bytes pinned by the compiled program.
+    Literal {
+        offset: usize,
+        value: super::image::LiteralBytes,
+    },
 }
 
 /// One admitted import's machine-wide top-table slot. Imports occupy the
@@ -192,6 +208,7 @@ pub(super) struct ProgramPlan<'a> {
     pub json_layout: Option<Box<super::json::BoundJsonLayout>>,
     /// Stable native environment offsets for every descriptor this code emits.
     pub descriptor_slots: BTreeMap<usize, usize>,
+    pub descriptors: Vec<Arc<ObjectDescriptor>>,
     /// Each constructor family's descriptors in declaration order, for
     /// algebraic case dispatch.
     pub constructor_families: BTreeMap<TypeIdentity, Vec<Arc<ObjectDescriptor>>>,
@@ -218,7 +235,6 @@ pub(super) struct ProgramPlan<'a> {
     /// Pinned literal payloads; emitters never embed a borrowed artifact buffer.
     pub bytes: Arc<PinnedBytes>,
     pub heap_tops: BTreeSet<ValueId>,
-    pub heap_top_specs: Vec<HeapTopSpec>,
     /// Flattened pending argument layouts owned by the application emitter.
     /// Keys use the original function and logical (Void-inclusive) prefix
     /// length, so dispatch never infers storage slots from physical arity.
@@ -485,57 +501,25 @@ impl<'a> ProgramPlan<'a> {
                 .iter()
                 .map(|(&id, function)| (id, function.signature)),
         )?;
-        let mut heap_top_specs = Vec::new();
-        for (&id, binding) in &top_bindings {
-            if !heap_tops.contains(&id) {
-                continue;
-            }
-            let descriptor = match &binding.rhs {
-                HeapRhs::Function { .. } => functions
-                    .get(&id)
-                    .map(|function| Arc::clone(&function.descriptor)),
-                HeapRhs::Thunk { .. } => thunks.get(&id).map(|thunk| Arc::clone(&thunk.descriptor)),
-                HeapRhs::Constructor { constructor, .. } => {
-                    constructors.get(constructor.0 as usize).cloned()
-                }
-                HeapRhs::Bytes(_) => None,
-            }
-            .ok_or(CompileError::MissingRepresentation(id))?;
-            let reps = match &binding.rhs {
-                HeapRhs::Constructor { constructor, .. } => program.constructors()
-                    [constructor.0 as usize]
-                    .field_reps
-                    .clone(),
-                HeapRhs::Function { captures, .. } | HeapRhs::Thunk { captures, .. } => captures
-                    .iter()
-                    .map(|capture| value_ref_rep(&program, &values, capture))
-                    .collect::<Result<Vec<_>, _>>()?,
-                HeapRhs::Bytes(_) => Vec::new(),
-            };
-            heap_top_specs.push(HeapTopSpec {
-                id,
-                descriptor,
-                binding: (*binding).clone(),
-                reps,
-            });
-        }
-
         let externals = interner.externals(target)?;
-        let descriptor_slots: BTreeMap<usize, usize> = constructors
+        // Native code and the heap layout address the same dense environment.
+        // Every installation substitutes its own descriptors in this order.
+        let descriptors = constructors
             .iter()
-            .chain(functions.values().map(|function| &function.descriptor))
-            .chain(thunks.values().map(|thunk| &thunk.descriptor))
-            .chain(pap_layouts.values().map(|pap| &pap.descriptor))
             .chain([
                 &externals.boxed_array,
                 &externals.mut_var,
                 &externals.bytes_array,
             ])
-            .map(|descriptor| descriptor.initial_header_word())
-            .collect::<BTreeSet<_>>()
-            .into_iter()
+            .chain(functions.values().map(|function| &function.descriptor))
+            .chain(thunks.values().map(|thunk| &thunk.descriptor))
+            .chain(pap_layouts.values().map(|pap| &pap.descriptor))
+            .cloned()
+            .collect::<Vec<_>>();
+        let descriptor_slots: BTreeMap<usize, usize> = descriptors
+            .iter()
             .enumerate()
-            .map(|(slot, header)| (header, slot))
+            .map(|(slot, descriptor)| (descriptor.initial_header_word(), slot))
             .collect();
         for pap in pap_layouts.values_mut() {
             pap.descriptor_slot = descriptor_slots[&pap.descriptor.initial_header_word()];
@@ -550,6 +534,7 @@ impl<'a> ProgramPlan<'a> {
             constructors,
             json_layout,
             descriptor_slots,
+            descriptors,
             constructor_families,
             boxed_array: Arc::clone(&externals.boxed_array),
             bytes_array: Arc::clone(&externals.bytes_array),
@@ -561,13 +546,73 @@ impl<'a> ProgramPlan<'a> {
             interned_constructors,
             bytes: Arc::new(PinnedBytes::new(bytes)),
             heap_tops,
-            heap_top_specs,
             pap_layouts,
         })
     }
 }
 
 impl<'a> ProgramPlan<'a> {
+    pub(super) fn heap_top_layout(&self) -> Result<HeapTopLayout, CompileError> {
+        use tidepool_repr::execution_schema::LayoutError;
+        let mut layout = HeapTopLayout::default();
+        layout.objects.reserve(self.heap_tops.len());
+        // Both this set and top_slots are ordered by ValueId, so installation
+        // can walk them together even when slot assignment followed source order.
+        for &id in &self.heap_tops {
+            let rhs = &self.top_bindings[&id].rhs;
+            let descriptor = match rhs {
+                HeapRhs::Function { .. } => &self.functions[&id].descriptor,
+                HeapRhs::Thunk { .. } => &self.thunks[&id].descriptor,
+                HeapRhs::Constructor { constructor, .. } => {
+                    &self.constructors[constructor.0 as usize]
+                }
+                HeapRhs::Bytes(_) => return Err(CompileError::MissingRepresentation(id)),
+            };
+            let offset = layout.extent;
+            layout.extent = offset
+                .checked_add(descriptor.allocation_extent() as usize)
+                .ok_or(LayoutError::Overflow)?;
+            layout.objects.push(HeapTop {
+                id,
+                slot: self.top_slots[&id],
+                descriptor_slot: self.descriptor_slots[&descriptor.initial_header_word()],
+                offset,
+            });
+            for field in descriptor.payload().fields() {
+                let logical = field.logical_index() as usize;
+                let atom = match rhs {
+                    HeapRhs::Constructor { fields, .. } => &fields[logical],
+                    HeapRhs::Function { captures, .. } | HeapRhs::Thunk { captures, .. } => {
+                        &Atom::Ref(captures[logical].clone())
+                    }
+                    HeapRhs::Bytes(_) => unreachable!(),
+                };
+                // Descriptor construction checks every stored field against
+                // this object's extent. Void fields have no storage.
+                let offset = offset + descriptor.payload_base() as usize + field.offset() as usize;
+                let size = field.size() as usize;
+                layout.fields.push(match atom {
+                    Atom::Ref(reference) => {
+                        let slot = match reference {
+                            ValueRef::Local(local) => self.top_slots[local],
+                            ValueRef::Global(global) => self.import_slots[global.0 as usize].slot,
+                        };
+                        if size != std::mem::size_of::<u64>() {
+                            return Err(CompileError::MissingRepresentation(id));
+                        }
+                        HeapField::Slot { offset, slot }
+                    }
+                    Atom::Scalar(literal) => HeapField::Literal {
+                        offset,
+                        value: super::image::literal_bytes(self, field.rep(), size, literal)?,
+                    },
+                    _ => return Err(CompileError::MissingRepresentation(id)),
+                });
+            }
+        }
+        Ok(layout)
+    }
+
     pub(super) fn diagnostic_binding(&self) -> ValueId {
         *self
             .top_bindings

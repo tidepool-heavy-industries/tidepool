@@ -550,7 +550,6 @@ struct Candidate<'code, I = Vec<BatchImport>> {
     roots: RootWords,
     environment: Box<InstallationEnvironment>,
     imports: I,
-    heap_extent: usize,
     sites: BTreeMap<usize, SiteDependencies>,
 }
 
@@ -566,7 +565,6 @@ impl<'code, I> Candidate<'code, I> {
             roots: roots.as_mut_ptr(),
             descriptors: instance.descriptor_words.as_ptr(),
         });
-        let heap_extent = heap_top_extent(&instance.heap_top_specs)?;
         Ok(Self {
             id,
             program,
@@ -574,7 +572,6 @@ impl<'code, I> Candidate<'code, I> {
             roots,
             environment,
             imports,
-            heap_extent,
             sites: BTreeMap::new(),
         })
     }
@@ -1079,7 +1076,7 @@ impl<'code> PreparedMachine<'code> {
     ) -> Result<PublishedBatch<T>, ExecutionError> {
         let heap_reserve = candidates.iter().try_fold(0usize, |total, candidate| {
             total
-                .checked_add(candidate.heap_extent)
+                .checked_add(candidate.program.get().heap_tops.extent)
                 .ok_or_else(|| runtime_error_without_machine(RuntimeError::HeapOverflow))
         })?;
         self.handles
@@ -1223,11 +1220,7 @@ impl<'code> PreparedMachine<'code> {
         let compiled = candidate.program.get();
         let mut external = Vec::new();
         let mut checks = ImportChecks::new(self);
-        for slot in &compiled.import_slots {
-            if let Some(literal) = &slot.literal {
-                candidate.roots.write(slot.slot, literal.as_ptr() as u64)?;
-                continue;
-            }
+        for slot in compiled.managed_imports() {
             let handle = *bindings
                 .get(&slot.identity)
                 .ok_or(ExecutionError::UnknownPreparedHandle)?;
@@ -1261,19 +1254,10 @@ impl<'code> PreparedMachine<'code> {
                 .iter()
                 .zip(&candidate.imports)
             {
-                if let BatchImport::WorldNativeLiteral { .. } = origin {
-                    let literal = slot
-                        .literal
-                        .as_ref()
-                        .expect("validated PACKAGE literal import");
-                    candidate.roots.write(slot.slot, literal.as_ptr() as u64)?;
+                if slot.literal.is_some() {
                     continue;
                 }
                 if let BatchImport::Source { group, binding } = origin {
-                    if let Some(literal) = &slot.literal {
-                        candidate.roots.write(slot.slot, literal.as_ptr() as u64)?;
-                        continue;
-                    }
                     let target = &candidates[*group];
                     let top = target.program.get().top_slots[binding];
                     candidate.roots.write(
@@ -1347,11 +1331,7 @@ impl<'code> PreparedMachine<'code> {
             let mut checks = ImportChecks::new(machine);
             for candidate in candidates {
                 let mut imports = candidate.imports.clone();
-                for slot in &candidate.program.get().import_slots {
-                    if let Some(literal) = &slot.literal {
-                        candidate.roots.write(slot.slot, literal.as_ptr() as u64)?;
-                        continue;
-                    }
+                for slot in candidate.program.get().managed_imports() {
                     let index = imports.next().ok_or(ExecutionError::Invariant(
                         "import_parcel: missing managed import",
                     ))?;
@@ -1419,59 +1399,17 @@ impl<'code> PreparedMachine<'code> {
             heap_reserve,
         )?;
         *candidate_alloc_start = Some(base);
-        let mut offsets = Vec::with_capacity(candidates.len());
-        let mut used = 0usize;
-        for candidate in candidates {
-            offsets.push(used);
-            let mut local = 0usize;
-            let heap_tops: BTreeMap<_, _> = candidate
-                .instance
-                .heap_top_specs
-                .iter()
-                .map(|spec| {
-                    let offset = local;
-                    local += spec.descriptor.allocation_extent() as usize;
-                    (spec.id, (offset, &spec.descriptor))
-                })
-                .collect();
-            for (&id, &slot) in &candidate.program.get().top_slots {
-                let address = if let Some(&(offset, descriptor)) = heap_tops.get(&id) {
-                    (unsafe { base.add(used + offset) } as usize) + usize::from(descriptor.tag())
-                } else {
-                    candidate
-                        .instance
-                        .statics
-                        .entry(id)
-                        .or_else(|| {
-                            candidate
-                                .program
-                                .get()
-                                .byte_tops
-                                .get(&id)
-                                .map(|v| v.as_ptr() as usize)
-                        })
-                        .ok_or(ExecutionError::MissingEntry(id))?
-                };
-                candidate.roots.write(slot, address as u64)?;
-            }
-            used += candidate.heap_extent;
-        }
-        let result = link(self, candidates)?;
-        for (index, candidate) in candidates.iter().enumerate() {
-            let object_start = unsafe { base.add(offsets[index]) };
-            initialize_heap_tops(
-                object_start,
-                candidate.heap_extent,
-                &candidate.instance.heap_top_specs,
-                &candidate.program.get().top_slots,
-                &candidate.roots,
-                &candidate.instance.statics,
-                &candidate.program.get().byte_tops,
-                &candidate.program.get().bytes,
-                &candidate.program.get().import_slots,
-            )
-            .map_err(|error| runtime_error(&self.machine, error))?;
-        }
+        // SAFETY: reservation checked this entire unused range after the
+        // last possible collection. Linking accesses root tables and old
+        // space only. No candidate is callable until the batch commits.
+        let nursery = unsafe { std::slice::from_raw_parts_mut(base, heap_reserve) };
+        let blocks = candidates.iter().map(|candidate| TopBlock {
+            program: candidate.program.get(),
+            instance: &candidate.instance,
+            roots: &candidate.roots,
+        });
+        let state = Rc::clone(&self.machine);
+        let result = install_tops(&state, nursery, blocks, || link(self, candidates))?;
         self.vmctx.alloc_ptr = unsafe { base.add(heap_reserve) };
         Ok(result)
     }
@@ -2404,7 +2342,7 @@ mod tests {
                 value("heap_reserve_bytes"),
                 [&a, &b, &c]
                     .iter()
-                    .map(|image| heap_top_extent(&image.heap_top_specs).unwrap() as u64)
+                    .map(|image| image.heap_tops.extent as u64)
                     .sum::<u64>()
             );
             assert!(
@@ -3002,7 +2940,7 @@ mod tests {
     fn installations_collect_only_when_the_heap_tops_do_not_fit() {
         let _checks = CollectionOverrides::disabled();
         let image = caf_group();
-        let extent = heap_top_extent(&image.heap_top_specs).unwrap();
+        let extent = image.heap_tops.extent;
         assert!(extent > 0);
         let batch = || {
             vec![BatchProgram {
@@ -3028,7 +2966,7 @@ mod tests {
         );
         // A static-only installation fits even a completely full nursery.
         let statics = static_group();
-        assert!(statics.heap_top_specs.is_empty());
+        assert!(statics.heap_tops.objects.is_empty());
         machine
             .install_shared(statics, ImportBindings::new())
             .unwrap();
@@ -3045,7 +2983,7 @@ mod tests {
     fn installations_respect_a_heap_ceiling_below_the_nursery_size() {
         let _checks = CollectionOverrides::disabled();
         let image = caf_group();
-        let extent = heap_top_extent(&image.heap_top_specs).unwrap();
+        let extent = image.heap_tops.extent;
         let (mut machine, first) = PreparedMachine::new_shared(
             Arc::clone(&image),
             PreparedMachineOptions {
@@ -3218,7 +3156,7 @@ mod tests {
             assert_eq!(machine.top_words(source.programs[0])[0], moved as u64);
             assert_eq!(
                 machine.installation_cursor().unwrap().0,
-                heap_top_extent(&export.image.heap_top_specs).unwrap()
+                export.image.heap_tops.extent
             );
 
             crate::host_fns::set_gc_poison(false);

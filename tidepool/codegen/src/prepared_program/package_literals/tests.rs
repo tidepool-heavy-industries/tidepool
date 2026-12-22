@@ -120,8 +120,7 @@ fn package_literal_source_addresses_and_generic_global_captures_stay_refused() {
     ));
 }
 
-#[test]
-fn package_literal_static_constructor_field_is_not_traced() {
+fn literal_holder_wire() -> WireProgram {
     let mut wire = group_wire(false, true);
     wire.expressions.nodes.clear();
     wire.constructors.push(ConstructorDecl {
@@ -145,6 +144,69 @@ fn package_literal_static_constructor_field_is_not_traced() {
         tag: 1,
         family_size: 1,
     });
+    wire
+}
+
+#[test]
+fn package_literal_captured_by_a_heap_thunk_is_pinned_across_collection() {
+    use tidepool_heap::execution_descriptor::ObjectKind;
+    use tidepool_repr::execution_schema::UpdatePolicy;
+    let mut wire = literal_holder_wire();
+    wire.signatures[0].results = ResultContract::Returns(vec![RuntimeRep::LiftedRef]);
+    wire.expressions.nodes.push(ExprFrame::Construct {
+        constructor: ConstructorId(0),
+        fields: vec![Atom::Ref(ValueRef::Global(GlobalId(0)))],
+    });
+    let Group::NonRecursive(top) = &mut wire.bindings[0] else {
+        unreachable!()
+    };
+    top.binding.rhs = HeapRhs::Thunk {
+        signature: SignatureId(0),
+        update: UpdatePolicy::Memoize,
+        captures: vec![ValueRef::Global(GlobalId(0))],
+        body: 0,
+    };
+    let source = certify(
+        wire,
+        ImportOwner::Package {
+            unit: "package".into(),
+            module: "Package".into(),
+            binder: identity(),
+            interface_digest: DIGEST,
+        },
+    );
+    let target = compile_target(BYTES);
+    let demanded = DemandedImage::compile_with_package_literals(
+        source,
+        &ImageRegistry::new(),
+        &tokens(&target),
+    )
+    .unwrap();
+    let image = demanded.image();
+    let descriptor = image
+        .descriptors
+        .iter()
+        .find(|d| d.kind() == ObjectKind::Thunk)
+        .unwrap();
+    assert!(descriptor.trace_offsets().is_empty());
+    let pinned = image.bytes.get(BYTES).unwrap().as_ptr() as usize;
+    let mut machine = machine();
+    let ids = install(&mut machine, image, &target).unwrap();
+    let handle = machine.retain_top(ids[0], ValueId(0)).unwrap();
+    assert!(!machine.import_slot_is_registered_root(ids[0], &identity()));
+    for _ in 0..2 {
+        let pointer = machine.handle_current_pointer(handle).unwrap() & !7;
+        // SAFETY: the retained unentered thunk has one untraced Address capture.
+        let actual = unsafe { *((pointer + descriptor.payload_base() as usize) as *const usize) };
+        assert_eq!(actual, pinned);
+        machine.collect_major(machine.quiesce().unwrap()).unwrap();
+    }
+    assert!(machine.release(handle));
+}
+
+#[test]
+fn package_literal_static_constructor_field_is_not_traced() {
+    let mut wire = literal_holder_wire();
     let Group::NonRecursive(top) = &mut wire.bindings[0] else {
         unreachable!()
     };
@@ -168,7 +230,7 @@ fn package_literal_static_constructor_field_is_not_traced() {
         &tokens(&target),
     )
     .unwrap();
-    assert!(demanded.image().heap_top_specs.is_empty());
+    assert!(demanded.image().heap_tops.objects.is_empty());
     let descriptor = &demanded.image().interned_constructors[0].1;
     assert_eq!(descriptor.payload().fields()[0].rep(), RuntimeRep::Address);
     let mut machine = machine();
@@ -255,7 +317,7 @@ fn package_literal_dynamic_and_static_capture_are_untraced_and_owned() {
             "certified body and GlobalIds stay unchanged"
         );
         assert!(
-            demanded.image().heap_top_specs.is_empty(),
+            demanded.image().heap_tops.objects.is_empty(),
             "immutable literal captures use static storage"
         );
         let mut machine = machine();

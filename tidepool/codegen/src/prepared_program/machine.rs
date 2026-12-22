@@ -39,10 +39,9 @@
 use super::instance::InstanceImage;
 use super::roots::{InstallationEnvironment, OldSpaceScope, RootWords};
 use super::run::{
-    heap_top_extent, initialize_heap_tops, register_result_roots, runtime_error,
-    runtime_error_for_status, runtime_error_from_machine,
-    runtime_error_from_machine_or_observation, runtime_error_without_machine, try_root_words,
-    try_words,
+    install_tops, register_result_roots, runtime_error, runtime_error_for_status,
+    runtime_error_from_machine, runtime_error_from_machine_or_observation,
+    runtime_error_without_machine, try_root_words, try_words, TopBlock,
 };
 use super::{
     CompiledProgram, DescriptorMetadata, ExecutionError, ImportShapeFact, RunResult, Unsupported,
@@ -3815,9 +3814,9 @@ mod tests {
         let options = PreparedMachineOptions { nursery_bytes: 512 };
         let image = Arc::new(managed_roundtrip_program());
 
-        assert!(image.top_slots.len() > image.heap_top_specs.len());
+        assert!(image.top_slots.len() > image.heap_tops.objects.len());
         let slot = image.top_slots[&ValueId(1)];
-        let expected = image.heap_top_specs.len();
+        let expected = image.heap_tops.objects.len();
         assert!(expected > 0);
         let (mut machine, first) =
             PreparedMachine::new_shared(Arc::clone(&image), options).unwrap();
@@ -4194,7 +4193,7 @@ mod tests {
         // The fixture is installed only to exercise static ownership and
         // retirement. Its generated entry is intentionally never invoked.
         program.top_slots.clear();
-        program.heap_top_specs.clear();
+        program.heap_tops = Default::default();
         program
     }
 
@@ -9946,7 +9945,7 @@ mod tests {
     /// as a heap top purely because its first field is
     /// `Atom::Ref(ValueRef::Global(..))`, so it is materialized fresh at
     /// install time (never through generated code) and its import field must
-    /// already resolve when `initialize_heap_tops` runs. The entry (this
+    /// already resolve when its fields are written. The entry (this
     /// same top) simply returns it.
     fn s3b_pair_import_holder_program(
         identity: SymbolIdentity,
@@ -10023,12 +10022,9 @@ mod tests {
 
     /// S3b test (1): a top-level constructor binding -- not a `Thunk` or
     /// `Function`, a bare heap top materialized only at install time -- whose
-    /// own field IS the cross-program import. Proves `install`'s ordering
-    /// contract: `publish_imports` runs before `initialize_heap_tops` reads
-    /// the import slot to resolve this field (`run.rs::write_atoms`'s
-    /// `Global` arm), on both the first-program and later-program install
-    /// branches. Correct field resolution survives forced collections on
-    /// both sides.
+    /// own field IS the cross-program import. Linking must publish the
+    /// import before the constructor reads its slot. Forced collections
+    /// on both sides must preserve the linked value.
     #[test]
     fn s3b_import_holding_top_is_a_heap_top_published_after_import_slots() {
         let (mut machine, program_a) = PreparedMachine::new(

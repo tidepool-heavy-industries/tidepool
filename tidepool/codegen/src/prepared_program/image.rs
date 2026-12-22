@@ -307,23 +307,10 @@ fn initialize_atom(
             let address = resolve_address(plan, top_objects, value)?;
             write_pointer(words, field_offset, field_size, address)
         }
-        (RuntimeRep::Address, Atom::Scalar(ScalarLiteral::Bytes(value))) => {
-            let address = plan
-                .bytes
-                .get(value)
-                .ok_or(CompileError::MissingRepresentation(
-                    plan.diagnostic_binding(),
-                ))?
-                .as_ptr() as usize;
-            write_pointer(words, field_offset, field_size, address)
+        (_, Atom::Scalar(literal)) => {
+            let value = literal_bytes(plan, rep, field_size, literal)?;
+            write_bytes(words, field_offset, value.as_slice())
         }
-        (RuntimeRep::Address, Atom::Scalar(ScalarLiteral::NullAddress)) => {
-            write_pointer(words, field_offset, field_size, 0)
-        }
-        (
-            RuntimeRep::Int(_) | RuntimeRep::Word(_) | RuntimeRep::Float(_),
-            Atom::Scalar(literal),
-        ) => write_scalar(plan, words, field_offset, field_size, literal),
         (RuntimeRep::Void, Atom::Void) => Ok(()),
         _ => Err(invalid_static_value(plan)),
     }
@@ -446,32 +433,70 @@ fn write_pointer(
     write_bytes(words, offset, &bytes)
 }
 
-fn write_scalar(
+/// A native scalar is at most one word. Pinned addresses here refer to
+/// the exact allocation retained by the compiled program's literal pool.
+pub(super) struct LiteralBytes {
+    bytes: [u8; 8],
+    size: u8,
+}
+
+impl LiteralBytes {
+    pub(super) fn as_slice(&self) -> &[u8] {
+        &self.bytes[..self.size as usize]
+    }
+}
+
+pub(super) fn literal_bytes(
     plan: &ProgramPlan<'_>,
-    words: &mut [u64],
-    offset: usize,
+    rep: RuntimeRep,
     size: usize,
     literal: &ScalarLiteral,
-) -> Result<(), CompileError> {
-    let bytes = match literal {
-        ScalarLiteral::Int { bytes, .. }
-        | ScalarLiteral::Word { bytes, .. }
-        | ScalarLiteral::Float { bytes, .. } => bytes,
+) -> Result<LiteralBytes, CompileError> {
+    use tidepool_repr::execution_schema::{Endianness, LayoutError};
+    let mut bytes = [0; 8];
+    match (rep, literal) {
+        (RuntimeRep::Address, literal) => {
+            let address = match literal {
+                ScalarLiteral::NullAddress => 0,
+                ScalarLiteral::Bytes(value) => plan
+                    .bytes
+                    .get(value)
+                    .ok_or(CompileError::MissingRepresentation(
+                        plan.diagnostic_binding(),
+                    ))?
+                    .as_ptr() as usize,
+                _ => return Err(invalid_static_value(plan)),
+            };
+            if size != std::mem::size_of::<usize>() {
+                return Err(CompileError::Layout(LayoutError::InvalidPointerWidth(
+                    u8::try_from(size.saturating_mul(8)).unwrap_or(u8::MAX),
+                )));
+            }
+            bytes[..size].copy_from_slice(&address.to_ne_bytes());
+        }
+        (
+            RuntimeRep::Int(_) | RuntimeRep::Word(_) | RuntimeRep::Float(_),
+            ScalarLiteral::Int { bytes: input, .. }
+            | ScalarLiteral::Word { bytes: input, .. }
+            | ScalarLiteral::Float { bytes: input, .. },
+        ) => {
+            if input.len() != size || size > bytes.len() {
+                return Err(CompileError::Layout(LayoutError::Overflow));
+            }
+            bytes[..size].copy_from_slice(input);
+            if matches!(
+                plan.program.envelope().target.endianness,
+                Endianness::Little
+            ) {
+                bytes[..size].reverse();
+            }
+        }
         _ => return Err(invalid_static_value(plan)),
-    };
-    if bytes.len() != size {
-        return Err(CompileError::Layout(
-            tidepool_repr::execution_schema::LayoutError::Overflow,
-        ));
     }
-    let mut native = bytes.clone();
-    if matches!(
-        &plan.program.envelope().target.endianness,
-        tidepool_repr::execution_schema::Endianness::Little
-    ) {
-        native.reverse();
-    }
-    write_bytes(words, offset, &native)
+    Ok(LiteralBytes {
+        bytes,
+        size: size as u8,
+    })
 }
 
 fn write_bytes(words: &mut [u64], offset: usize, bytes: &[u8]) -> Result<(), CompileError> {

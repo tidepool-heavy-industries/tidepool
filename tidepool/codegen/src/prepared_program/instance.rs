@@ -1,7 +1,7 @@
 //! Identity and immutable descriptor/static ownership of one code installation.
 
-use super::{plan::HeapTopSpec, CompiledProgram, DescriptorMetadata, ExecutionError};
-use std::collections::{BTreeMap, HashSet};
+use super::{CompiledProgram, DescriptorMeaning, DescriptorMetadata, ExecutionError};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use tidepool_heap::execution_descriptor::ObjectDescriptor;
 use tidepool_heap::static_region::StaticRegion;
@@ -13,82 +13,55 @@ pub(crate) struct InstanceImage {
     pub(crate) descriptor_registry: BTreeMap<usize, DescriptorMetadata>,
     pub(crate) statics: Arc<StaticRegion>,
     pub(crate) descriptor_words: Box<[usize]>,
-    pub(crate) heap_top_specs: Vec<HeapTopSpec>,
     headers: BTreeMap<usize, usize>,
+}
+
+/// Native slot numbers are assigned in this vector's order by ProgramPlan.
+pub(super) fn descriptor_words(descriptors: &[Arc<ObjectDescriptor>]) -> Box<[usize]> {
+    descriptors
+        .iter()
+        .map(|d| d.initial_header_word())
+        .collect()
 }
 
 impl InstanceImage {
     pub(crate) fn new(code: &CompiledProgram) -> Result<Arc<Self>, ExecutionError> {
-        let shared: HashSet<_> = code
-            .interned_constructors
-            .iter()
-            .map(|(_, descriptor)| descriptor.initial_header_word())
-            .chain(code.externals.headers())
-            .collect();
         let mut replacements = BTreeMap::new();
-        let descriptors: Vec<_> = code
-            .descriptors
-            .iter()
-            .map(|descriptor| {
-                let header = descriptor.initial_header_word();
-                if shared.contains(&header) {
-                    Arc::clone(descriptor)
-                } else {
-                    let replacement = Arc::new((**descriptor).clone());
+        let mut headers = BTreeMap::new();
+        let mut descriptor_registry = BTreeMap::new();
+        let mut descriptors = Vec::with_capacity(code.descriptors.len());
+        for template in &code.descriptors {
+            let header = template.initial_header_word();
+            let meaning = &code.descriptor_registry[&header].meaning;
+            // Constructor and external headers are canonical across machines.
+            // A callable or PAP identifies its particular installed environment.
+            let descriptor = match meaning {
+                DescriptorMeaning::Constructor(_) | DescriptorMeaning::External => {
+                    Arc::clone(template)
+                }
+                DescriptorMeaning::Callable { .. } | DescriptorMeaning::Pap => {
+                    let replacement = Arc::new((**template).clone());
                     replacements.insert(header, Arc::clone(&replacement));
                     replacement
                 }
-            })
-            .collect();
-        let headers: BTreeMap<_, _> = code
-            .descriptors
-            .iter()
-            .zip(&descriptors)
-            .map(|(original, replacement)| {
-                (
-                    original.initial_header_word(),
-                    replacement.initial_header_word(),
-                )
-            })
-            .collect();
-        let descriptor_registry = code
-            .descriptor_registry
-            .iter()
-            .map(|(&header, metadata)| {
-                let replacement = replacements.get(&header).unwrap_or(&metadata.descriptor);
-                (
-                    headers[&header],
-                    DescriptorMetadata {
-                        descriptor: Arc::clone(replacement),
-                        meaning: metadata.meaning.clone(),
-                    },
-                )
-            })
-            .collect();
-        let descriptor_words = code
-            .descriptor_slots
-            .keys()
-            .map(|header| headers[header])
-            .collect::<Vec<_>>()
-            .into_boxed_slice();
+            };
+            let installed = descriptor.initial_header_word();
+            headers.insert(header, installed);
+            descriptor_registry.insert(
+                installed,
+                DescriptorMetadata {
+                    descriptor: Arc::clone(&descriptor),
+                    meaning: meaning.clone(),
+                },
+            );
+            descriptors.push(descriptor);
+        }
         let statics = Arc::new(code.statics.instantiate_with_descriptors(&replacements)?);
-        let heap_top_specs = code
-            .heap_top_specs
-            .iter()
-            .map(|spec| HeapTopSpec {
-                descriptor: replacements
-                    .get(&spec.descriptor.initial_header_word())
-                    .cloned()
-                    .unwrap_or_else(|| Arc::clone(&spec.descriptor)),
-                ..spec.clone()
-            })
-            .collect();
         Ok(Arc::new(Self {
+            descriptor_words: descriptor_words(&descriptors),
             descriptors,
             descriptor_registry,
             statics,
-            descriptor_words,
-            heap_top_specs,
             headers,
         }))
     }

@@ -1,5 +1,7 @@
+use super::instance::InstanceImage;
 use super::machine::ProgramId;
-use super::plan::{HeapTopSpec, ImportSlot};
+use super::plan::HeapField;
+use super::roots::RootWords;
 use super::{CompiledProgram, ObservationFailure, Unsupported};
 use crate::host_fns::RuntimeError;
 use crate::machine_state::MachineFailure;
@@ -7,11 +9,8 @@ use crate::machine_state::{MachineDisposition, MachineState};
 use crate::prepared_control::CallStatus;
 use std::sync::{atomic::AtomicBool, Arc};
 use tidepool_bridge::HaskellValue;
-use tidepool_heap::execution_descriptor::{DescriptorLogicalField, ObjectDescriptor};
 use tidepool_repr::execution_schema::ValueId;
-use tidepool_repr::execution_schema::{
-    Atom, HeapRhs, ImportOwner, RuntimeRep, Signature, SymbolIdentity, ValueRef,
-};
+use tidepool_repr::execution_schema::{ImportOwner, RuntimeRep, Signature, SymbolIdentity};
 
 pub struct RunOptions {
     pub nursery_bytes: usize,
@@ -212,203 +211,105 @@ pub(super) fn try_root_words(words: usize) -> Result<super::roots::RootWords, Ex
     super::roots::RootWords::new(words)
 }
 
-pub(super) fn heap_top_extent(specs: &[HeapTopSpec]) -> Result<usize, ExecutionError> {
-    specs.iter().try_fold(0usize, |total, spec| {
-        total
-            .checked_add(spec.descriptor.allocation_extent() as usize)
-            .ok_or_else(|| runtime_error_without_machine(RuntimeError::HeapOverflow))
-    })
+/// One installation's private root block and the exact descriptor and static
+/// storage that will back it. The immutable layout stays with the compiled code.
+#[derive(Clone, Copy)]
+pub(super) struct TopBlock<'a> {
+    pub program: &'a CompiledProgram,
+    pub instance: &'a InstanceImage,
+    pub roots: &'a RootWords,
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "heap-top initialization independently borrows nursery bounds, binding specifications, root custody, static storage, and pinned-byte storage"
-)]
-pub(super) fn initialize_heap_tops(
-    start: *mut u8,
-    capacity: usize,
-    specs: &[HeapTopSpec],
-    top_slots: &std::collections::BTreeMap<ValueId, usize>,
-    top_table: &super::roots::RootWords,
-    statics: &tidepool_heap::static_region::StaticRegion,
-    byte_tops: &std::collections::BTreeMap<ValueId, Arc<[u8]>>,
-    bytes: &super::static_bytes::PinnedBytes,
-    import_slots: &[ImportSlot],
-) -> Result<usize, RuntimeError> {
-    let mut offsets = std::collections::BTreeMap::new();
-    let mut total = 0usize;
-    for spec in specs {
-        offsets.insert(spec.id, total);
-        total = total
-            .checked_add(spec.descriptor.allocation_extent() as usize)
-            .ok_or(RuntimeError::HeapOverflow)?;
+/// Bind every address before linking any cyclic edge. Linking can then resolve
+/// source slots and read moved handles. No nursery object is written until the
+/// reservation fits and linking succeeds. The caller excludes collection for
+/// the duration and publishes the roots only after successful initialization.
+pub(super) fn install_tops<'a, T>(
+    machine: &MachineState,
+    nursery: &mut [u8],
+    blocks: impl Iterator<Item = TopBlock<'a>> + Clone,
+    link: impl FnOnce() -> Result<T, ExecutionError>,
+) -> Result<T, ExecutionError> {
+    let mut remaining = &*nursery;
+    for block in blocks.clone() {
+        let extent = block.program.heap_tops.extent;
+        let (reserved, rest) = remaining
+            .split_at_checked(extent)
+            .ok_or_else(|| runtime_error(machine, RuntimeError::HeapOverflow))?;
+        block.bind(reserved.as_ptr() as usize)?;
+        remaining = rest;
     }
-    if total > capacity || !total.is_multiple_of(8) {
-        return Err(RuntimeError::HeapOverflow);
+    let result = link()?;
+    let mut remaining = nursery;
+    for block in blocks {
+        let (reserved, rest) = remaining.split_at_mut(block.program.heap_tops.extent);
+        block
+            .initialize(reserved)
+            .map_err(|cause| runtime_error(machine, cause))?;
+        remaining = rest;
     }
-    let base = start as usize;
-    let descriptors = specs
-        .iter()
-        .map(|spec| (spec.id, &spec.descriptor))
-        .collect::<std::collections::BTreeMap<_, _>>();
-    let pointer = |id: ValueId| -> Result<usize, RuntimeError> {
-        if let Some(offset) = offsets.get(&id) {
-            let descriptor = descriptors
-                .get(&id)
-                .ok_or_else(|| crate::host_fns::bad_pointer())?;
-            return base
-                .checked_add(*offset)
-                .and_then(|address| address.checked_add(usize::from(descriptor.tag())))
-                .ok_or_else(|| crate::host_fns::bad_pointer());
-        }
-        statics
-            .entry(id)
-            .ok_or_else(|| crate::host_fns::bad_pointer())
-    };
-    for spec in specs {
-        let offset = offsets[&spec.id];
-        let object = unsafe { start.add(offset) };
-        unsafe { spec.descriptor.initialize_header(object) };
-        match &spec.binding.rhs {
-            HeapRhs::Constructor { fields, .. } => {
-                write_atoms(
-                    object,
-                    &spec.descriptor,
-                    fields,
-                    &spec.reps,
-                    &pointer,
-                    byte_tops,
-                    bytes,
-                    top_table,
-                    import_slots,
-                )?;
-            }
-            HeapRhs::Function { captures, .. } | HeapRhs::Thunk { captures, .. } => {
-                let atoms = captures.iter().cloned().map(Atom::Ref).collect::<Vec<_>>();
-                write_atoms(
-                    object,
-                    &spec.descriptor,
-                    &atoms,
-                    &spec.reps,
-                    &pointer,
-                    byte_tops,
-                    bytes,
-                    top_table,
-                    import_slots,
-                )?;
-            }
-            HeapRhs::Bytes(_) => return Err(crate::host_fns::bad_pointer()),
-        }
-        if let Some(&slot) = top_slots.get(&spec.id) {
-            top_table
-                .write(slot, pointer(spec.id)? as u64)
-                .map_err(|_| crate::host_fns::bad_pointer())?;
-        }
-    }
-    Ok(total)
+    Ok(result)
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "static-atom writing independently borrows the object, descriptor, atom/rep pairs, pointer resolver, byte-top and pinned-bytes storage, and (for a Global reference) the machine-wide top table and this program's import slots"
-)]
-fn write_atoms(
-    object: *mut u8,
-    descriptor: &ObjectDescriptor,
-    atoms: &[Atom],
-    reps: &[RuntimeRep],
-    pointer: &impl Fn(ValueId) -> Result<usize, RuntimeError>,
-    byte_tops: &std::collections::BTreeMap<ValueId, Arc<[u8]>>,
-    bytes: &super::static_bytes::PinnedBytes,
-    top_table: &super::roots::RootWords,
-    import_slots: &[ImportSlot],
-) -> Result<(), RuntimeError> {
-    for (logical, (atom, rep)) in atoms.iter().zip(reps).enumerate() {
-        let (storage, address) = match descriptor.logical_field(logical) {
-            None => return Err(crate::host_fns::bad_pointer()),
-            Some(DescriptorLogicalField::Void) => continue,
-            Some(DescriptorLogicalField::Stored {
-                storage,
-                object_offset,
-            }) => (storage, object_offset),
-        };
-        if *rep == RuntimeRep::Void {
-            continue;
+impl TopBlock<'_> {
+    fn bind(&self, base: usize) -> Result<(), ExecutionError> {
+        let mut dynamic = self.program.heap_tops.objects.iter().peekable();
+        for (&id, &slot) in &self.program.top_slots {
+            let address = if let Some(top) = dynamic.next_if(|top| top.id == id) {
+                let descriptor = &self.instance.descriptors[top.descriptor_slot];
+                base + top.offset + usize::from(descriptor.tag())
+            } else {
+                self.instance
+                    .statics
+                    .entry(id)
+                    .or_else(|| {
+                        self.program
+                            .byte_tops
+                            .get(&id)
+                            .map(|bytes| bytes.as_ptr() as usize)
+                    })
+                    .ok_or(ExecutionError::MissingEntry(id))?
+            };
+            self.roots.write(slot, address as u64)?;
         }
-        let address = address as usize;
-        let value = match (rep, atom) {
-            (RuntimeRep::LiftedRef | RuntimeRep::UnliftedRef, Atom::Ref(ValueRef::Local(id))) => {
-                let value = pointer(*id)?;
-                if storage.size() as usize != std::mem::size_of::<usize>() {
-                    return Err(crate::host_fns::bad_pointer());
-                }
-                value.to_ne_bytes().to_vec()
-            }
-            (RuntimeRep::LiftedRef | RuntimeRep::UnliftedRef, Atom::Ref(ValueRef::Global(id))) => {
-                // Read the import's CURRENT published slot value, not a
-                // cached pointer: this heap top is initialized only after
-                // `install` has already published every import slot (see
-                // `machine.rs::install`'s ordering), so the slot must
-                // already hold a live, non-zero pointer -- a zero here means
-                // an import was read before it was published, which this
-                // function must never silently trust regardless of the
-                // caller's ordering discipline.
-                let slot = import_slots
-                    .get(id.0 as usize)
-                    .ok_or_else(|| crate::host_fns::bad_pointer())?
-                    .slot;
-                let value = top_table.read(slot)?;
-                if value == 0 {
-                    return Err(crate::host_fns::bad_pointer());
-                }
-                if storage.size() as usize != std::mem::size_of::<usize>() {
-                    return Err(crate::host_fns::bad_pointer());
-                }
-                value.to_ne_bytes().to_vec()
-            }
-            (RuntimeRep::Address, Atom::Ref(ValueRef::Local(id))) => byte_tops
-                .get(id)
-                .map(|bytes| bytes.as_ptr() as usize)
-                .ok_or_else(|| crate::host_fns::bad_pointer())?
-                .to_ne_bytes()
-                .to_vec(),
-            (RuntimeRep::Address, Atom::Scalar(literal)) => match literal {
-                tidepool_repr::execution_schema::ScalarLiteral::NullAddress => {
-                    vec![0; storage.size() as usize]
-                }
-                tidepool_repr::execution_schema::ScalarLiteral::Bytes(literal) => bytes
-                    .get(literal)
-                    .map(|storage| storage.as_ptr() as usize)
-                    .ok_or_else(|| crate::host_fns::bad_pointer())?
-                    .to_ne_bytes()
-                    .to_vec(),
-                _ => return Err(crate::host_fns::bad_pointer()),
-            },
-            (
-                RuntimeRep::Int(_) | RuntimeRep::Word(_) | RuntimeRep::Float(_),
-                Atom::Scalar(literal),
-            ) => {
-                let bytes = match literal {
-                    tidepool_repr::execution_schema::ScalarLiteral::Int { bytes, .. }
-                    | tidepool_repr::execution_schema::ScalarLiteral::Word { bytes, .. }
-                    | tidepool_repr::execution_schema::ScalarLiteral::Float { bytes, .. } => bytes,
-                    _ => return Err(crate::host_fns::bad_pointer()),
-                };
-                if bytes.len() != storage.size() as usize {
-                    return Err(crate::host_fns::bad_pointer());
-                }
-                let mut native = bytes.clone();
-                native.reverse();
-                native
-            }
-            (RuntimeRep::Void, Atom::Void) => continue,
-            _ => return Err(crate::host_fns::bad_pointer()),
-        };
-        unsafe {
-            std::ptr::copy_nonoverlapping(value.as_ptr(), object.add(address), value.len());
+        if let Some(top) = dynamic.next() {
+            return Err(ExecutionError::MissingEntry(top.id));
         }
+        for slot in &self.program.import_slots {
+            if let Some(literal) = &slot.literal {
+                self.roots.write(slot.slot, literal.as_ptr() as u64)?;
+            }
+        }
+        Ok(())
     }
-    Ok(())
+
+    fn initialize(&self, reserved: &mut [u8]) -> Result<(), RuntimeError> {
+        let layout = &self.program.heap_tops;
+        for top in &layout.objects {
+            let descriptor = &self.instance.descriptors[top.descriptor_slot];
+            let header = descriptor.initial_header_word().to_ne_bytes();
+            reserved[top.offset..][..header.len()].copy_from_slice(&header);
+        }
+        for field in &layout.fields {
+            match field {
+                HeapField::Slot { offset, slot } => {
+                    // A zero import signals a missing link. Top and import
+                    // addresses always point at live objects or pinned bytes.
+                    let address = self.roots.read(*slot)?;
+                    if address == 0 {
+                        return Err(crate::host_fns::bad_pointer());
+                    }
+                    let bytes = address.to_ne_bytes();
+                    reserved[*offset..][..bytes.len()].copy_from_slice(&bytes);
+                }
+                HeapField::Literal { offset, value } => {
+                    let bytes = value.as_slice();
+                    reserved[*offset..][..bytes.len()].copy_from_slice(bytes);
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 pub(super) fn register_result_roots(

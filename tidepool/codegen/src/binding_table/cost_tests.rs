@@ -32,7 +32,7 @@ pub(crate) struct AllocationCounts {
 }
 
 impl AllocationCounts {
-    pub(super) fn assert_nonallocating(self) {
+    pub(crate) fn assert_nonallocating(self) {
         assert_eq!(self.allocations, 0, "publication installation allocated");
         assert_eq!(
             self.reallocations, 0,

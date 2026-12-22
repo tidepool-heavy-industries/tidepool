@@ -15,9 +15,8 @@
 use super::instance::InstanceImage;
 use super::roots::{InstallationEnvironment, OldSpaceScope, RootWords};
 use super::run::{
-    heap_top_extent, initialize_heap_tops, runtime_error, runtime_error_for_status,
-    runtime_error_from_machine, runtime_error_from_machine_or_observation,
-    runtime_error_without_machine, try_words,
+    install_tops, runtime_error, runtime_error_for_status, runtime_error_from_machine,
+    runtime_error_from_machine_or_observation, runtime_error_without_machine, try_words, TopBlock,
 };
 use super::{CompiledProgram, ExecutionError};
 use crate::host_fns::{prepared_gc_trigger, RuntimeError};
@@ -132,24 +131,7 @@ impl<'code> PreparedInvocation<'code> {
         // This invocation's own root block carries the program's tops,
         // exactly as an installed machine's block does.
         let roots = RootWords::new(program.root_words)?;
-        let top_table = &roots;
-        for (&id, &slot) in &program.top_slots {
-            if instance.heap_top_specs.iter().any(|spec| spec.id == id) {
-                continue;
-            }
-            let value = statics
-                .entry(id)
-                .or_else(|| {
-                    program
-                        .byte_tops
-                        .get(&id)
-                        .map(|bytes| bytes.as_ptr() as usize)
-                })
-                .ok_or(ExecutionError::MissingEntry(id))?;
-            top_table.write(slot, value as u64)?;
-        }
-
-        let heap_reserve = heap_top_extent(&instance.heap_top_specs)?;
+        let heap_reserve = program.heap_tops.extent;
         let nursery_bytes = options.nursery_bytes.max(heap_reserve);
         let nursery = try_words(nursery_bytes.div_ceil(std::mem::size_of::<u64>()))?;
         let mut argument_area = try_words(arguments.len())?;
@@ -199,28 +181,23 @@ impl<'code> PreparedInvocation<'code> {
                 return Err(runtime_error(&machine, crate::host_fns::bad_pointer()));
             }
         };
-        let heap_used = match initialize_heap_tops(
-            start,
-            size,
-            &instance.heap_top_specs,
-            &program.top_slots,
-            top_table,
-            &statics,
-            &program.byte_tops,
-            &program.bytes,
-            &program.import_slots,
-        ) {
-            Ok(heap_used) => heap_used,
-            Err(cause) => {
-                machine.clear_rust_roots();
-                machine.free_session_heap();
-                machine.clear_stack_map_registry();
-                machine.clear_cancel_flag();
-                return Err(runtime_error(&machine, cause));
-            }
+        // SAFETY: this freshly installed buffer belongs exclusively to
+        // this invocation. No generated code or collector has entered it.
+        let buffer = unsafe { std::slice::from_raw_parts_mut(start, size) };
+        let block = TopBlock {
+            program,
+            instance: &instance,
+            roots: &roots,
         };
+        if let Err(error) = install_tops(&machine, buffer, std::iter::once(block), || Ok(())) {
+            machine.clear_rust_roots();
+            machine.free_session_heap();
+            machine.clear_stack_map_registry();
+            machine.clear_cancel_flag();
+            return Err(error);
+        }
         let mut vmctx = unsafe { VMContext::new(start, start.add(size)) };
-        vmctx.alloc_ptr = unsafe { start.add(heap_used) };
+        vmctx.alloc_ptr = unsafe { start.add(heap_reserve) };
         vmctx.machine_state = Rc::as_ptr(&machine).cast_mut();
         vmctx.prepared_stack_limit = prepared_stack_limit;
 
@@ -239,15 +216,12 @@ impl<'code> PreparedInvocation<'code> {
             old_space: Box::new(OldSpace::new()),
             _native_stack: native_stack,
         };
-        for spec in &invocation.instance.heap_top_specs {
-            if let Some(root) = invocation
-                .program
-                .top_slots
-                .get(&spec.id)
-                .and_then(|&slot| invocation.roots.slot_address(slot))
-            {
-                invocation.machine.register_rust_root(root);
-            }
+        for slot in program.root_slots() {
+            let root = invocation
+                .roots
+                .slot_address(slot)
+                .expect("each initialized slot is within the invocation block");
+            invocation.machine.register_rust_root(root);
         }
         invocation.collections_before = invocation.machine.gc_generation();
         #[cfg(test)]

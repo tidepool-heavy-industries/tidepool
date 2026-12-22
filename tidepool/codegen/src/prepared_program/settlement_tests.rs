@@ -50,7 +50,8 @@ impl<'a> Invocation<'a> {
             .unwrap();
         let machine = Box::new(MachineState::new());
         let roots = RootWords::new(program.root_words).unwrap();
-        let descriptor_words: Box<[usize]> = program.descriptor_slots.keys().copied().collect();
+        let descriptor_words =
+            crate::prepared_program::instance::descriptor_words(&program.descriptors);
         let environment = Box::new(InstallationEnvironment {
             roots: roots.as_mut_ptr(),
             descriptors: descriptor_words.as_ptr(),
