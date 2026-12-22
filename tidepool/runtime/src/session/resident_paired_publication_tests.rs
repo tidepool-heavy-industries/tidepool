@@ -3416,12 +3416,15 @@ fn paired_binding_only_intent_removes_later_value_head_and_preserves_type_namesp
         "let (%%) = (501 :: Int)",
     );
     let value_id = binding_id(&resident, a.private_scope(), "%%");
+    use crate::session::paired_publication::tests::publication_captures;
+    let before_initial = publication_captures();
     let intent = resident.freeze_private_execution(&a).unwrap();
     assert_original_writes(&intent, resident.state.lib(), &[]);
     assert!(matches!(
         restage_execution(&mut resident, &source, owner.clone(), intent.clone()),
         ExecutionPublication::Bindings(_)
     ));
+    let after_initial = publication_captures();
     let b = begin_execution(&mut resident, &source, &owner);
     let original = execute_cell(
         &mut resident,
@@ -3439,11 +3442,17 @@ fn paired_binding_only_intent_removes_later_value_head_and_preserves_type_namesp
             .unwrap(),
         PublicManifestCommit::Durable
     ));
+    let (bases, tips) = publication_captures();
     let ExecutionPublication::Declarations(base) =
-        restage_execution(&mut resident, &source, owner, intent)
+        restage_execution(&mut resident, &source, owner.clone(), intent)
     else {
         panic!("later value head requires a compiler-certified join");
     };
+    assert_eq!(
+        publication_captures(),
+        (bases + 1, tips + 1),
+        "a real conflict needs one owned join basis"
+    );
     let publication = source_action_with_original(
         &mut resident,
         source.original_source().clone(),
@@ -3490,6 +3499,36 @@ fn paired_binding_only_intent_removes_later_value_head_and_preserves_type_namesp
         .contains(&("%%".into(), value_id)));
     resident.retire_scope(a.private_scope());
     assert!(resident.state.bindings().get(value_id).is_some());
+
+    // Binding-only execution above a declaration must inspect its exact
+    // winners, but never has to detach the retained declaration graph.
+    let c = begin_execution(&mut resident, &source, &owner);
+    execute_cell(
+        &mut resident,
+        &source,
+        &recipe,
+        &c,
+        "let ordinary = (502 :: Int)",
+    );
+    let before_declared = publication_captures();
+    let intent = resident.freeze_private_execution(&c).unwrap();
+    let ExecutionPublication::Bindings(base) =
+        restage_execution(&mut resident, &source, owner, intent)
+    else {
+        panic!("unrelated native name must remain binding-only")
+    };
+    let after_declared = publication_captures();
+    assert!(matches!(
+        resident
+            .attempt_public_manifest(base.stage().unwrap(), &PublicationDecision::new())
+            .unwrap(),
+        crate::session::PublicationAttempt::Settled(PublicManifestCommit::Durable)
+    ));
+    assert_eq!(resident.state.lib().scope_tip(public), published_generation);
+    assert_eq!(
+        (after_initial, after_declared),
+        (before_initial, before_declared)
+    );
 }
 
 #[test]

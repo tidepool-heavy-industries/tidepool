@@ -57,7 +57,7 @@ pub struct FrozenWorldExecution {
     admitted: PublicVisibilitySnapshot,
     admitted_context: Option<Arc<ExactDeclarationContext>>,
     private: PublicVisibilitySnapshot,
-    private_base: Option<DeclarationTip>,
+    private_base: Option<ExactModuleIdentity>,
     declarations: FrozenDeclarations,
     write_ids: Vec<SessionVarId>,
     /// Exact winning value heads. Their names shadow values, never types or constructors.
@@ -304,32 +304,66 @@ fn module_owner(certificate: &CertifiedAuthoredDeclaration) -> ExactModuleIdenti
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static CAPTURED_DECLARATION_BASES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static COPIED_DECLARATION_TIPS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Borrow immutable compiler facts while checking a lexical tip. Only a
+/// detached declaration join needs an owned copy of the complete input.
+struct IssuedTip<'a> {
+    generation: Generation,
+    owner: ExactModuleIdentity,
+    turn: &'a DeclTurn,
+    context: Arc<ExactDeclarationContext>,
+    surface: &'a AdmittedDeclarationSurface,
+    exports: &'a [DeclarationExport],
+    instances: &'a InstanceInventory,
+    families: &'a [ExportIdentity],
+}
+
 pub(super) fn tip(
     lib: &SessionLib,
     generation: Generation,
 ) -> Result<Option<DeclarationTip>, SessionError> {
+    Ok(issued_tip(lib, generation)?.map(|issued| {
+        #[cfg(test)]
+        COPIED_DECLARATION_TIPS.set(COPIED_DECLARATION_TIPS.get() + 1);
+        DeclarationTip {
+            generation: issued.generation,
+            owner: issued.owner,
+            turn: issued.turn.clone(),
+            context: issued.context,
+            surface: issued.surface.clone(),
+            exports: issued.exports.to_vec(),
+            instances: issued.instances.clone(),
+            families: issued.families.to_vec(),
+        }
+    }))
+}
+
+fn issued_tip(
+    lib: &SessionLib,
+    generation: Generation,
+) -> Result<Option<IssuedTip<'_>>, SessionError> {
     if generation == Generation(0) {
         return Ok(None);
     }
     let turn = lib
         .log
         .turn(generation)
-        .ok_or(SessionError::StaleStagedDeclaration)?
-        .clone();
+        .ok_or(SessionError::StaleStagedDeclaration)?;
     let context = lib
         .log
         .joined_context_at(generation)
         .ok_or_else(|| invalid_at(&lib.root, "declaration tip lacks a protected exact context"))?;
-    let surface = lib
-        .log
-        .admitted_surface_at(generation)
-        .ok_or_else(|| {
-            invalid_at(
-                &lib.root,
-                "declaration tip lacks its admitted lexical surface",
-            )
-        })?
-        .clone();
+    let surface = lib.log.admitted_surface_at(generation).ok_or_else(|| {
+        invalid_at(
+            &lib.root,
+            "declaration tip lacks its admitted lexical surface",
+        )
+    })?;
     let (owner, exports, instances, families) = if let Some(joined) = lib.log.joined_at(generation)
     {
         (
@@ -337,16 +371,16 @@ pub(super) fn tip(
                 unit: joined.evidence.reserved().unit.clone(),
                 module: joined.evidence.reserved().module.clone(),
             },
-            joined.evidence.exports().to_vec(),
-            joined.evidence.instances().clone(),
-            joined.evidence.family_closure().to_vec(),
+            joined.evidence.exports(),
+            joined.evidence.instances(),
+            joined.evidence.family_closure(),
         )
     } else if let Some(recovered) = lib.log.recovered_at(generation) {
         (
             recovered.evidence.root().clone(),
-            recovered.evidence.exports().to_vec(),
-            recovered.evidence.instances().clone(),
-            recovered.evidence.family_closure().to_vec(),
+            recovered.evidence.exports(),
+            recovered.evidence.instances(),
+            recovered.evidence.family_closure(),
         )
     } else if let Some(authored) = lib.log.certified_authored_at(generation) {
         let projection = lib.log.projection_at(generation).ok_or_else(|| {
@@ -357,9 +391,9 @@ pub(super) fn tip(
         })?;
         (
             module_owner(authored),
-            projection.receipt().exports().to_vec(),
-            projection.receipt().instances().clone(),
-            projection.receipt().family_closure().to_vec(),
+            projection.receipt().exports(),
+            projection.receipt().instances(),
+            projection.receipt().family_closure(),
         )
     } else {
         return Err(invalid_at(
@@ -367,7 +401,7 @@ pub(super) fn tip(
             "declaration tip has no compiler certificate",
         ));
     };
-    Ok(Some(DeclarationTip {
+    Ok(Some(IssuedTip {
         generation,
         owner,
         turn,
@@ -415,7 +449,7 @@ pub(super) fn exact_retractions(
     if names.is_empty() {
         return Ok(Vec::new());
     }
-    let parent = tip(lib, parent)?
+    let parent = issued_tip(lib, parent)?
         .ok_or_else(|| invalid_at(&lib.root, "retraction has no exact declaration baseline"))?;
     let mut exact = Vec::new();
     for name in names {
@@ -442,13 +476,13 @@ pub(super) fn declaration_value_members(
     lib: &SessionLib,
     generation: Generation,
 ) -> Result<BTreeSet<String>, SessionError> {
-    Ok(tip(lib, generation)?
+    Ok(issued_tip(lib, generation)?
         .into_iter()
         .flat_map(|tip| tip.exports)
         .filter(|export| export.head.namespace == ExportNamespace::Type)
-        .flat_map(|export| export.children)
+        .flat_map(|export| &export.children)
         .filter(|identity| identity.namespace == ExportNamespace::Value)
-        .map(|identity| identity.occurrence)
+        .map(|identity| identity.occurrence.clone())
         .collect())
 }
 
@@ -514,6 +548,34 @@ impl FrozenWorldExecution {
             FrozenDeclarations::Bindings => &[],
             FrozenDeclarations::Declarations { writes, .. } => writes,
         }
+    }
+
+    fn shadows_public_declaration(
+        &self,
+        lib: &SessionLib,
+        snapshot: &PublicVisibilitySnapshot,
+    ) -> Result<bool, SessionError> {
+        let context = lib.current_exact_context_in(snapshot.scope);
+        if let Some(tip) = issued_tip(lib, snapshot.declaration_tip)? {
+            context.ok_or(SessionError::StaleStagedDeclaration)?;
+            return Ok(!self.binding_names.is_empty()
+                && tip
+                    .exports
+                    .iter()
+                    .any(|export| self.replaces_head(&export.head)));
+        }
+        // Initial facades retain their exact interface authority. They supply
+        // no authored declarations to merge, so no lexical graph is needed.
+        if let Some(initial) = lib.initial_facades_in(snapshot.scope) {
+            for facade in initial.references() {
+                facade.validate_in(
+                    context
+                        .as_ref()
+                        .ok_or(SessionError::InitialNotebookFacadesChanged)?,
+                )?;
+            }
+        }
+        Ok(false)
     }
 
     /// Names observed from the exact native identities selected for publication.
@@ -744,7 +806,7 @@ impl PersistentSession {
                     "private declaration suffix does not descend from its admitted base",
                 )
             })?;
-        let private_base = tip(lib, admitted.declaration_tip)?;
+        let private_base = issued_tip(lib, admitted.declaration_tip)?;
         let mut writes = Vec::with_capacity(suffix.len());
         for generation in suffix {
             let evidence = lib
@@ -793,34 +855,18 @@ impl PersistentSession {
         if binding_policy == super::BindingPublicationPolicy::ActivationInput {
             write_ids.retain(|id| private.bindings.iter().any(|(_, current)| current == id));
         }
-        let final_declarations = tip(lib, private.declaration_tip)?;
-        let final_projection = match lib.log.projection_at(private.declaration_tip) {
-            None => FrozenDeclarationProjection::NeedsCertification {
-                reason: ProjectionRecompileReason::PrivateProjectionMissing {
-                    generation: private.declaration_tip,
-                },
-            },
-            Some(projection) => match lib.current_exact_context_in(private_scope) {
-                None => FrozenDeclarationProjection::NeedsCertification {
-                    reason: ProjectionRecompileReason::PrivateContextMissing {
-                        scope: private_scope,
-                    },
-                },
-                Some(current) if !current.same_authenticated_context(projection.context()) => {
-                    FrozenDeclarationProjection::NeedsCertification {
-                        reason: ProjectionRecompileReason::PrivateContextChanged {
-                            scope: private_scope,
-                        },
-                    }
-                }
-                Some(_) => FrozenDeclarationProjection::Retained {
-                    projection: projection.clone(),
-                },
-            },
+        let authored = if writes.is_empty() {
+            None
+        } else {
+            Some(
+                issued_tip(lib, private.declaration_tip)?
+                    .ok_or(SessionError::StaleStagedDeclaration)?,
+            )
         };
+        let final_declarations = authored.as_ref().or(private_base.as_ref());
         if write_ids.iter().any(|id| {
             self.bindings().get(*id).is_some_and(|entry| {
-                final_declarations.as_ref().is_some_and(|tip| {
+                final_declarations.is_some_and(|tip| {
                     tip.exports.iter().any(|export| {
                         std::iter::once(&export.head)
                             .chain(export.children.iter())
@@ -859,6 +905,39 @@ impl PersistentSession {
                 &private.source_instances,
             )
             .map_err(SessionError::InvalidPublicBindingPromotion)?;
+        let declarations = if let Some(authored) = authored {
+            let projection = match lib.log.projection_at(private.declaration_tip) {
+                None => FrozenDeclarationProjection::NeedsCertification {
+                    reason: ProjectionRecompileReason::PrivateProjectionMissing {
+                        generation: private.declaration_tip,
+                    },
+                },
+                Some(projection) => match lib.current_exact_context_in(private_scope) {
+                    None => FrozenDeclarationProjection::NeedsCertification {
+                        reason: ProjectionRecompileReason::PrivateContextMissing {
+                            scope: private_scope,
+                        },
+                    },
+                    Some(current) if !current.same_authenticated_context(projection.context()) => {
+                        FrozenDeclarationProjection::NeedsCertification {
+                            reason: ProjectionRecompileReason::PrivateContextChanged {
+                                scope: private_scope,
+                            },
+                        }
+                    }
+                    Some(_) => FrozenDeclarationProjection::Retained {
+                        projection: projection.clone(),
+                    },
+                },
+            };
+            FrozenDeclarations::Declarations {
+                writes,
+                projection,
+                surface: authored.surface.clone(),
+            }
+        } else {
+            FrozenDeclarations::Bindings
+        };
         let intent = Arc::new(FrozenWorldExecution {
             owner_stamp: admission.owner_stamp(),
             library: lib.compile_view_identity,
@@ -872,18 +951,8 @@ impl PersistentSession {
             admitted: admitted.clone(),
             admitted_context,
             private,
-            private_base,
-            declarations: if writes.is_empty() {
-                FrozenDeclarations::Bindings
-            } else {
-                FrozenDeclarations::Declarations {
-                    writes,
-                    projection: final_projection,
-                    surface: final_declarations
-                        .ok_or(SessionError::StaleStagedDeclaration)?
-                        .surface,
-                }
-            },
+            private_base: private_base.map(|tip| tip.owner),
+            declarations,
             _completed_values: match binding_policy {
                 super::BindingPublicationPolicy::ExactPromotion => completed_values
                     .values()
@@ -924,19 +993,16 @@ impl PersistentSession {
         owner: Option<RecoveryPublicOwner>,
         intent: Arc<FrozenWorldExecution>,
     ) -> Result<ExecutionPublication, SessionError> {
-        let base = self.capture_declaration_target(owner, intent)?;
-        let declaration_conflict = base.basis.declaration().is_some_and(|tip| {
-            tip.exports
-                .iter()
-                .any(|export| base.intent.replaces_head(&export.head))
-        });
-        if base.intent.writes().is_empty() && !declaration_conflict {
-            Ok(ExecutionPublication::Bindings(base.public))
-        } else {
-            Ok(ExecutionPublication::Declarations(
-                self.reserve_declaration_target(base)?,
-            ))
+        let public = self.capture_execution_target(owner, &intent)?;
+        if intent.writes().is_empty()
+            && !intent.shadows_public_declaration(self.lib(), &public.semantic.expected_public)?
+        {
+            return Ok(ExecutionPublication::Bindings(public));
         }
+        let captured = self.capture_declaration_target(public, intent)?;
+        Ok(ExecutionPublication::Declarations(
+            self.reserve_declaration_target(captured)?,
+        ))
     }
 
     /// Capture a declaration join baseline when the fixed intent requires one.
@@ -953,16 +1019,17 @@ impl PersistentSession {
         owner: Option<RecoveryPublicOwner>,
         intent: Arc<FrozenWorldExecution>,
     ) -> Result<DeclarationPublicationBase, SessionError> {
-        let captured = self.capture_declaration_target(owner, intent)?;
+        let public = self.capture_execution_target(owner, &intent)?;
+        let captured = self.capture_declaration_target(public, intent)?;
         self.reserve_declaration_target(captured)
     }
 
-    fn capture_declaration_target(
-        &mut self,
+    fn capture_execution_target(
+        &self,
         owner: Option<RecoveryPublicOwner>,
-        intent: Arc<FrozenWorldExecution>,
-    ) -> Result<CapturedDeclarationPublication, SessionError> {
-        self.validate_world_execution_base(&intent)?;
+        intent: &Arc<FrozenWorldExecution>,
+    ) -> Result<PublicManifestBase, SessionError> {
+        self.validate_world_execution_base(intent)?;
         if intent.durable_owner != owner {
             return Err(SessionError::WrongPublicManifestTicket);
         }
@@ -978,6 +1045,16 @@ impl PersistentSession {
         if public.semantic.expected_private != intent.private {
             return Err(super::SessionTransitionReason::PreparedValueChanged.into());
         }
+        Ok(public)
+    }
+
+    fn capture_declaration_target(
+        &self,
+        public: PublicManifestBase,
+        intent: Arc<FrozenWorldExecution>,
+    ) -> Result<CapturedDeclarationPublication, SessionError> {
+        #[cfg(test)]
+        CAPTURED_DECLARATION_BASES.set(CAPTURED_DECLARATION_BASES.get() + 1);
         let basis = super::lexical_projection::CapturedDeclarationBasis::capture_public(
             self.lib(),
             &public.semantic.expected_public,
@@ -1286,23 +1363,13 @@ impl DeclarationPublicationBase {
                 .declaration()
                 .map(|tip| anchor(&tip.owner))
                 .transpose()?,
-            private_base: self
-                .intent
-                .private_base
-                .as_ref()
-                .map(|tip| anchor(&tip.owner))
-                .transpose()?,
+            private_base: self.intent.private_base.as_ref().map(anchor).transpose()?,
             private_tip: self
                 .intent
                 .writes()
                 .last()
                 .map(|write| module_owner(&write.evidence))
-                .or_else(|| {
-                    self.intent
-                        .private_base
-                        .as_ref()
-                        .map(|tip| tip.owner.clone())
-                })
+                .or_else(|| self.intent.private_base.clone())
                 .as_ref()
                 .map(anchor)
                 .transpose()?,
@@ -1640,6 +1707,13 @@ pub(in crate::session) mod semantic_currency_tests;
 #[cfg(test)]
 pub(in crate::session) mod tests {
     use super::*;
+
+    pub(in crate::session) fn publication_captures() -> (u64, u64) {
+        (
+            CAPTURED_DECLARATION_BASES.get(),
+            COPIED_DECLARATION_TIPS.get(),
+        )
+    }
 
     pub(in crate::session) fn reject_omitted_family(
         base: DeclarationPublicationBase,
