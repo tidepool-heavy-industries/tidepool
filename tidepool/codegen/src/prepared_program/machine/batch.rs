@@ -1027,6 +1027,7 @@ impl<'code> PreparedMachine<'code> {
                 lease
             })
             .collect();
+        self.trace_installation(ids.iter().copied());
         if let (Some(started), Some(summary)) = (observation, closure_summary) {
             tracing::debug!(target: "tidepool_codegen::image_install",
                 candidates = ids.len(), imports = summary.imports,
@@ -1051,6 +1052,24 @@ impl<'code> PreparedMachine<'code> {
             leases,
             source_attachments,
         })
+    }
+
+    /// A subscriber may unwind. Every registered root and dispatch entry
+    /// must already have its installed owner, including the parcel arena.
+    pub(in crate::prepared_program) fn trace_installation(
+        &self,
+        programs: impl IntoIterator<Item = ProgramId>,
+    ) {
+        if !tracing::enabled!(target: "tidepool_codegen::image_install", tracing::Level::INFO) {
+            return;
+        }
+        for id in programs {
+            let image_instance = self.programs.retained[&id]
+                .program
+                .get()
+                .image_instance_id();
+            tracing::info!(target: "tidepool_codegen::image_install", image_instance, process_id = std::process::id(), machine_owner = self as *const Self as usize, program = id.0, outcome = "machine_published", "native image install");
+        }
     }
 
     pub(in crate::prepared_program) fn pending_programs(
@@ -1147,7 +1166,6 @@ impl<'code> PreparedMachine<'code> {
                 self.compiled_functions += candidate.program.get().pipeline.functions_defined();
                 self.compiled_code_bytes += candidate.program.get().pipeline.code_bytes();
             }
-            let image_instance = candidate.program.get().image_instance_id();
             self.programs.publish(
                 id,
                 InstalledProgram {
@@ -1159,7 +1177,6 @@ impl<'code> PreparedMachine<'code> {
                     sites: candidate.sites,
                 },
             );
-            tracing::info!(target: "tidepool_codegen::image_install", image_instance, process_id = std::process::id(), machine_owner = self as *const Self as usize, program = id.0, outcome = "machine_published", "native image install");
             ids.push(id);
         }
         Ok(PublishedBatch {
@@ -1226,6 +1243,7 @@ impl<'code> PreparedMachine<'code> {
         self.install_candidates(vec![candidate], &[], |machine, candidates| {
             machine.link_handles(candidates, &external)
         })?;
+        self.trace_installation([id]);
         Ok(id)
     }
 
@@ -2340,15 +2358,10 @@ mod tests {
         }
     }
 
-    #[test]
-    fn cyclic_batch_installs_atomically_and_retires_after_final_pin() {
+    fn cyclic_pair() -> impl Fn() -> Vec<BatchProgram> {
         let a = group("a", 2, "b");
         let b = group("b", 7, "a");
-        let mut machine = PreparedMachine::empty(PreparedMachineOptions {
-            nursery_bytes: 4096,
-        })
-        .unwrap();
-        let batch = || {
+        move || {
             vec![
                 BatchProgram {
                     image: Arc::clone(&a),
@@ -2365,7 +2378,54 @@ mod tests {
                     }],
                 },
             ]
-        };
+        }
+    }
+
+    #[test]
+    fn image_install_tracing_can_only_observe_a_whole_committed_cycle() {
+        use tracing_subscriber::layer::SubscriberExt;
+
+        struct InterruptPublication;
+        impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for InterruptPublication {
+            fn on_event(
+                &self,
+                event: &tracing::Event<'_>,
+                _: tracing_subscriber::layer::Context<'_, S>,
+            ) {
+                if event.metadata().target() == "tidepool_codegen::image_install"
+                    && event.metadata().fields().field("image_instance").is_some()
+                {
+                    std::panic::panic_any(InterruptPublication);
+                }
+            }
+        }
+
+        let batch = cyclic_pair();
+        let mut machine = PreparedMachine::empty(PreparedMachineOptions {
+            nursery_bytes: 4096,
+        })
+        .unwrap();
+        let published = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let subscriber = tracing_subscriber::registry().with(InterruptPublication);
+            tracing::subscriber::with_default(subscriber, || {
+                machine.install_shared_batch(batch()).unwrap()
+            })
+        }));
+        assert!(published.unwrap_err().is::<InterruptPublication>());
+        // Every published dispatch pointer and root block must still have its owner.
+        assert_eq!(machine.programs.retained.len(), 2);
+        let retired = machine.collect_major(machine.quiesce().unwrap()).unwrap();
+        assert_eq!(retired.programs.len(), 2);
+        assert_eq!(machine.install_shared_batch(batch()).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn cyclic_batch_installs_atomically_and_retires_after_final_pin() {
+        let mut machine = PreparedMachine::empty(PreparedMachineOptions {
+            nursery_bytes: 4096,
+        })
+        .unwrap();
+        let batch = cyclic_pair();
         let ids = machine.install_shared_batch(batch()).unwrap();
         assert_eq!(ids.len(), 2);
         let second = machine.install_shared_batch(batch()).unwrap();

@@ -695,6 +695,9 @@ impl PreparedMachine<'_> {
             .handles
             .extend_handle_sites(raw, mapped_sites[0].clone());
         pending.committed = true;
+        pending
+            .receiver
+            .trace_installation(missing.iter().map(|(id, _)| *id));
         let programs = image_programs
             .into_iter()
             .zip(images.into_iter().map(|image| image.image))
