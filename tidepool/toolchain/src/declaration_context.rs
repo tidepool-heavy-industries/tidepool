@@ -25484,9 +25484,28 @@ mod tests {
         );
     }
 
+    fn materialize_native_snapshot(
+        snapshot: &crate::exact_context::ExactContextSnapshot,
+    ) -> crate::exact_context::DecodedContext {
+        use crate::exact_context::{hydrate_context, Materializer};
+        use fvm_ipld_blockstore::{Blockstore, MemoryBlockstore};
+
+        let store = MemoryBlockstore::new();
+        let mut writer = Materializer::new(&store);
+        let receipt = writer.materialize_context(None, snapshot).unwrap();
+        for (cid, bytes) in writer.finish().unwrap().into_blocks() {
+            store.put_keyed(&cid, &bytes).unwrap();
+        }
+        hydrate_context(&store, receipt.root()).unwrap()
+    }
+
     #[test]
     #[ignore = "requires real compiler publication fixture"]
     fn published_original_manifest_binds_native_selection_and_restored_policy() {
+        use crate::exact_context::{
+            edit_snapshot_native_maps, RecordedCompilerRow, RecordedOriginalProvenance,
+        };
+
         let offer_operation = std::sync::Arc::new(
             tidepool_repr::execution_schema::InventoryOperation::new(Default::default()),
         );
@@ -25583,34 +25602,53 @@ mod tests {
                 .is_err(),
             "flat custody cannot restore exact publication policy"
         );
-        let mut changed = selection.context().compiler_input_roles();
-        if let CompilerInputRole::PublishedSourceOriginal {
-            source_revision, ..
-        } = &mut changed[0]
-        {
-            source_revision.push_str("-changed");
-        } else {
-            panic!("selected root must carry published policy");
-        }
+        let roles = selection.context().compiler_input_roles();
+        inventory
+            .authenticate_graph_selection(&graph, &roles)
+            .unwrap();
         assert!(
             inventory
                 .context_with_graph_selection(
                     &graph,
-                    &changed,
+                    &roles,
                     selection.context().owner.facts.lexical.to_vec(),
-                    &mut offer_validation
+                    &mut offer_validation,
                 )
+                .is_err(),
+            "the graph and raw roles cannot issue publication authority"
+        );
+
+        let recorded = materialize_native_snapshot(&selection.context().snapshot());
+        let restored = inventory
+            .context_for_expected_snapshot(recorded.root(), &recorded)
+            .unwrap();
+        assert!(selection.context().same_recorded_facts(&restored));
+        let publications = restored.published_source_original_selections().unwrap();
+        assert_eq!(publications.len(), 1);
+        assert_eq!(publications[0].public_root(), &root);
+        assert_eq!(publications[0].revision(), "revision");
+
+        // Commit the changed revision under its own root. Recovery must
+        // authenticate the publication even when the outer snapshot is valid.
+        let mut changed = recorded.snapshot().clone();
+        edit_snapshot_native_maps(&mut changed, |maps| {
+            let RecordedCompilerRow::Original {
+                provenance: RecordedOriginalProvenance::Published(birth),
+                ..
+            } = maps.roles.get_mut(&root).unwrap()
+            else {
+                panic!("selected root must carry published policy")
+            };
+            birth.source_revision.push_str("-changed");
+        });
+        let changed = materialize_native_snapshot(&changed);
+        assert_ne!(changed.root(), recorded.root());
+        assert!(
+            inventory
+                .context_for_expected_snapshot(changed.root(), &changed)
                 .is_err(),
             "a valid inventory cannot repair changed publication facts"
         );
-        assert!(inventory
-            .context_with_graph_selection(
-                &graph,
-                &selection.context().compiler_input_roles(),
-                selection.context().owner.facts.lexical.to_vec(),
-                &mut offer_validation
-            )
-            .is_ok());
     }
 
     #[test]
@@ -26611,17 +26649,7 @@ mod tests {
     }
 
     fn assert_retained_native_data_roundtrip(context: &ExactDeclarationContext) {
-        use crate::exact_context::{hydrate_context, Materializer};
-        use fvm_ipld_blockstore::{Blockstore, MemoryBlockstore};
-        let store = MemoryBlockstore::new();
-        let mut writer = Materializer::new(&store);
-        let receipt = writer
-            .materialize_context(None, &context.snapshot())
-            .unwrap();
-        for (cid, bytes) in writer.finish().unwrap().into_blocks() {
-            store.put_keyed(&cid, &bytes).unwrap();
-        }
-        let decoded = hydrate_context(&store, receipt.root()).unwrap();
+        let decoded = materialize_native_snapshot(&context.snapshot());
         let view = context.artifact_view();
         let graph = view.capture_graph_selection();
         let inventory = RecoveredArtifactInventory {
@@ -26637,7 +26665,7 @@ mod tests {
             interfaces: view.interface_dependencies(),
         };
         let restored = inventory
-            .context_for_expected_snapshot(receipt.root(), &decoded)
+            .context_for_expected_snapshot(decoded.root(), &decoded)
             .unwrap();
         assert!(context.same_recorded_facts(&restored));
         assert_eq!(
