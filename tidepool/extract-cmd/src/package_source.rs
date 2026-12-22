@@ -890,6 +890,9 @@ fn provider_status(
             let (kill, reap) =
                 child.terminate(std::time::Instant::now() + crate::endpoint::DIRECT_CLOSE_TIMEOUT);
             let cleanup = match reap {
+                crate::CompilerWorkerRetirement::LaneRetired(_) => {
+                    unreachable!("package provider has no lanes")
+                }
                 crate::CompilerWorkerRetirement::Reaped(_) => "reaped".to_owned(),
                 crate::CompilerWorkerRetirement::WaitUnconfirmed(cause) => {
                     format!("reap unconfirmed: {cause:?}")

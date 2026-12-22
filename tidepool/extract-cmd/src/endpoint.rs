@@ -391,7 +391,8 @@ impl CompilerTransactionClose {
     fn retirement_observed(evidence: &CompilerTransactionCloseEvidence) -> bool {
         let confirmed = match &evidence.retirement {
             CompilerTransactionRetirement::DaemonObserved(DaemonCompilerRetirement {
-                worker: CompilerWorkerRetirement::Reaped(_),
+                worker:
+                    CompilerWorkerRetirement::Reaped(_) | CompilerWorkerRetirement::LaneRetired(_),
                 ..
             })
             | CompilerTransactionRetirement::DaemonEndAcknowledged(_) => true,
@@ -513,6 +514,9 @@ impl CompilerIoDiagnostic {
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum CompilerWorkerDiagnostic {
+    LaneRetired {
+        lane: u32,
+    },
     Reaped {
         exit_code: Option<i32>,
         signal: Option<i32>,
@@ -531,6 +535,7 @@ impl CompilerWorkerDiagnostic {
     }
     fn worker(worker: &CompilerWorkerRetirement) -> Self {
         match worker {
+            CompilerWorkerRetirement::LaneRetired(lane) => Self::LaneRetired { lane: *lane },
             CompilerWorkerRetirement::Reaped(status) => Self::exit(status),
             CompilerWorkerRetirement::WaitUnconfirmed(error) => Self::WaitUnconfirmed {
                 error: CompilerIoDiagnostic::from_cause(error),
@@ -849,6 +854,8 @@ pub struct CompilerFrontendCloseReport {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CompilerWorkerRetirement {
+    /// Acknowledged lane cleanup. Other transactions in this process may still run.
+    LaneRetired(u32),
     Reaped(std::process::ExitStatus),
     WaitUnconfirmed(CompilerIoCause),
 }
@@ -1008,6 +1015,9 @@ fn encode_failure_end(report: &CompilerFrontendCloseReport) -> io::Result<Vec<u8
     report.validate()?;
     let mut body = Vec::new();
     match &report.worker {
+        CompilerWorkerRetirement::LaneRetired(_) => {
+            return Err(invalid_close("direct compiler reported lane retirement"))
+        }
         CompilerWorkerRetirement::Reaped(status) => {
             append_close_bytes(&mut body, &[1])?;
             append_close_bytes(&mut body, &status.into_raw().to_le_bytes())?;
@@ -3374,8 +3384,11 @@ impl CompilerTransaction {
                         }
                     }
                     Ok(daemon::DaemonClose::Retired(retirement)) => {
-                        let confirmed =
-                            matches!(&retirement.worker, CompilerWorkerRetirement::Reaped(_));
+                        let confirmed = matches!(
+                            &retirement.worker,
+                            CompilerWorkerRetirement::Reaped(_)
+                                | CompilerWorkerRetirement::LaneRetired(_)
+                        );
                         let evidence = CompilerTransactionCloseEvidence::new(
                             prior
                                 .unwrap_or(CompilerTransactionCloseReason::FrontendReportedFailure),
@@ -5591,7 +5604,7 @@ mod tests {
                     }
                     if &kind == b"TPDPF001" {
                         server_counts.lock().unwrap().preflights += 1;
-                        connection.write_all(b"TPDPI005").unwrap();
+                        connection.write_all(b"TPDPI006").unwrap();
                         connection.write_all(&[7; 32]).unwrap();
                         connection.write_all(&[8; 32]).unwrap();
                         connection

@@ -3,15 +3,15 @@
 //! External wire: little-endian, length-prefixed frames over a Unix domain
 //! socket. An ordinary connection carries one request; a transaction
 //! connection carries ordered requests while retaining one worker. This
-//! module owns both ends; the Haskell worker sees a private stdin/stdout loop.
+//! module owns both ends; the Haskell worker receives a private ordered stream per lane.
 //!
 //! ```text
 //! frame     ::= u32-LE length, then that many raw bytes
 //! preflight ::= "TPDPF001"
-//! identity  ::= "TPDPI005" producer[32] consumed_worker[32] boot_epoch[32] source-association
+//! identity  ::= "TPDPI006" producer[32] consumed_worker[32] boot_epoch[32] source-association
 //! body      ::= frame(cwd) frame(typed-request)
 //! request   ::= "TPDRQ003" expected_epoch[32] body
-//! transaction ::= "TPDTR007" expected_epoch[32] workload:u8 affinity
+//! transaction ::= "TPDTR009" expected_epoch[32] workload:u8 affinity
 //!                 (request-tag body | native-tag exchange body)* end-tag
 //! affinity ::= 0u8 | 1u8 slot:u32-LE worker_instance[32]
 //! started ::= 3u8 epoch[32] slot:u32-LE worker_instance[32]
@@ -50,7 +50,7 @@ use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, ExitStatus, Output, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use serde::de::{self, MapAccess, Visitor};
@@ -79,7 +79,7 @@ pub(crate) const MAX_RESPONSE_PAYLOAD_BYTES: u32 = 16 * 1024 * 1024;
 const UNCONFIRMED_RESPONSE: &[u8; 8] = b"TPCU0001";
 const MAX_END_CAUSE_BYTES: u32 = 64 * 1024;
 const PREFLIGHT: &[u8; 8] = b"TPDPF001";
-const PREFLIGHT_RESPONSE: &[u8; 8] = b"TPDPI005";
+const PREFLIGHT_RESPONSE: &[u8; 8] = b"TPDPI006";
 const REQUEST: &[u8; 8] = b"TPDRQ003";
 /// A graceful-stop request: no epoch, no body. The daemon acks with a single
 /// byte while accepted requests continue, then retires its socket exactly as
@@ -88,7 +88,7 @@ const REQUEST: &[u8; 8] = b"TPDRQ003";
 const STOP: &[u8; 8] = b"TPDST001";
 const STOP_EPOCH: &[u8; 8] = b"TPDST002";
 const STOP_ACK: u8 = 1;
-pub(crate) const TRANSACTION: &[u8; 8] = b"TPDTR007";
+pub(crate) const TRANSACTION: &[u8; 8] = b"TPDTR009";
 // Direct exit0 confirms checked worker/scratch close, independently of
 // the daemon's admission/BEGIN version and cleanup acknowledgement protocol.
 pub(crate) const DIRECT_TRANSACTION: &[u8; 8] = b"TPDTR008";
@@ -756,6 +756,7 @@ fn read_transaction_event_with_budget(
                 1 => {
                     CompilerWorkerRetirement::Reaped(ExitStatus::from_raw(read_u32(reader)? as i32))
                 }
+                3 => CompilerWorkerRetirement::LaneRetired(read_u32(reader)?),
                 2 => CompilerWorkerRetirement::WaitUnconfirmed(
                     read_retirement_cause(reader).map_err(DaemonError::Io)?,
                 ),
@@ -836,6 +837,12 @@ fn write_retirement(
             writer.write_all(&[1]).map_err(FrontendError::Io)?;
             writer
                 .write_all(&status.into_raw().to_le_bytes())
+                .map_err(FrontendError::Io)?;
+        }
+        CompilerWorkerRetirement::LaneRetired(lane) => {
+            writer
+                .write_all(&[3])
+                .and_then(|_| writer.write_all(&lane.to_le_bytes()))
                 .map_err(FrontendError::Io)?;
         }
         CompilerWorkerRetirement::WaitUnconfirmed(cause) => {
@@ -2062,7 +2069,7 @@ enum ConnectionOutcome {
 #[allow(clippy::too_many_arguments)]
 fn service_transaction(
     mut connection: UnixStream,
-    worker: &mut Worker,
+    worker: &mut impl WorkerTransport,
     worker_slot: usize,
     transaction_ordinal: u64,
     prepared: &PreparedWorker,
@@ -2090,8 +2097,8 @@ fn service_transaction(
         run_id,
         daemon_pid = std::process::id(),
         daemon_epoch = %hex(epoch),
-        worker_pid = worker.child.id(),
-        worker_slot,
+        worker_pid = worker.pid(),
+        worker_slot, worker_lane=worker.lane(),
         admission_id = admission_id.0,
         transaction_ordinal,
         compiler_workload,
@@ -2107,7 +2114,10 @@ fn service_transaction(
         .err();
     if transaction && transaction_failed.is_none() {
         transaction_failed =
-            write_worker_started(&mut connection, epoch, worker_slot, &worker.instance).err();
+            write_worker_started(&mut connection, epoch, worker_slot, &worker.instance()).err();
+        if transaction_failed.is_none() {
+            tracing::info!(run_id, daemon_epoch=%hex(epoch),worker_pid=worker.pid(),worker_slot,worker_lane=worker.lane(),admission_id=admission_id.0,"compiler transaction started");
+        }
     }
     let mut orderly_end = false;
     let mut one_shot_response = None;
@@ -2179,8 +2189,8 @@ fn service_transaction(
                     followed_rotation = *followed_rotation,
                     served = *served,
                     transaction,
-                    worker = worker_slot,
-                    worker_pid = worker.child.id(),
+                    worker = worker_slot, worker_lane=worker.lane(),
+                    worker_pid = worker.pid(),
                     daemon_pid = std::process::id(),
                     daemon_epoch = %hex(epoch),
                     transport = "daemon",
@@ -2212,7 +2222,7 @@ fn service_transaction(
                         // and trace formatting: the first duration stops when
                         // the complete worker response arrives.
                         let service_elapsed_ns = started.elapsed().as_nanos();
-                        let worker_rss_mb = worker_rss_mb_logged(run_id, worker.child.id());
+                        let worker_rss_mb = worker_rss_mb_logged(run_id, worker.pid());
                         tracing::info!(
                             run_id,
                             %compile_request,
@@ -2329,7 +2339,7 @@ fn service_transaction(
         }
         // The accepted request(s) stay indeterminate; diagnostic bytes cannot
         // acknowledge END. Retire this worker before reporting that distinction.
-        let retirement = worker.abort();
+        let retirement = worker.abort_transaction();
         if transaction {
             let terminal = DaemonTerminal {
                 epoch: *epoch,
@@ -2368,7 +2378,13 @@ fn service_transaction(
         if !config.persistent {
             return Err(error);
         }
-        worker.respawn(prepared)?;
+        if matches!(
+            retirement.worker,
+            crate::CompilerWorkerRetirement::LaneRetired(_)
+        ) {
+            return Ok(ConnectionOutcome::Continue);
+        }
+        worker.replace(prepared, false)?;
         *served = 0;
         *followed_rotation = true;
         return Ok(ConnectionOutcome::Continue);
@@ -2390,11 +2406,11 @@ fn service_transaction(
         }
     }
     drop(connection);
-    let worker_rss = worker_rss_mb_logged(run_id, worker.child.id());
+    let worker_rss = worker_rss_mb_logged(run_id, worker.pid());
     if std::env::var("TIDEPOOL_TRANSACTION_GC_DIAGNOSTIC").as_deref() == Ok("1") {
         tracing::info!(
             run_id,
-            worker_pid = worker.child.id(),
+            worker_pid = worker.pid(),
             worker_slot,
             transaction_ordinal,
             worker_rss_mb = worker_rss,
@@ -2432,8 +2448,7 @@ fn service_transaction(
             // while bounding GHC state. The worker executable is boot-pinned
             // by `PreparedWorker`, so replacing only this child does not
             // change the endpoint's producer.
-            worker.shutdown_for_rotation()?;
-            worker.respawn(prepared)?;
+            worker.replace(prepared, true)?;
             *served = 0;
             *followed_rotation = true;
             return Ok(ConnectionOutcome::Continue);
@@ -2695,6 +2710,7 @@ fn serve_inner(
         headroom_mb = DEFAULT_MEMORY_HEADROOM_MB,
         budget_mb,
         workers = worker_count,
+        lanes = config.lanes.unwrap_or(1),
         rss_ceiling_mb,
         warm_worker_mb = WARM_WORKER_MB,
         detailed_log = %config
@@ -2787,6 +2803,7 @@ struct ResourceUsage {
 
 struct ResourceAdmission {
     usage: Mutex<ResourceUsage>,
+    lanes: usize,
     worker_rss: Vec<AtomicU64>,
     alive: Vec<AtomicBool>,
     memory_budget_mb: u64,
@@ -2829,7 +2846,7 @@ impl Drop for ResourcePermit {
             tracing::info!(
                 daemon_epoch = %hex(&epoch.0),
                 admission_id = admission.0,
-                worker_slot = self.slot,
+                worker_slot = self.slot / self.owner.lanes, worker_lane = self.slot % self.owner.lanes,
                 compiler_workload = match self.workload {
                     CompileWorkload::Foreground => "foreground",
                     CompileWorkload::Preparation => "preparation",
@@ -2851,18 +2868,36 @@ impl ResourceAdmission {
         Self::with_limits(workers, memory_budget_mb, 2, 4)
     }
 
+    #[cfg(test)]
     fn with_limits(
         workers: usize,
         memory_budget_mb: u64,
         foreground_jobs: usize,
         preparation_jobs: usize,
     ) -> std::sync::Arc<Self> {
+        Self::with_lanes(
+            workers,
+            1,
+            memory_budget_mb,
+            foreground_jobs,
+            preparation_jobs,
+        )
+    }
+
+    fn with_lanes(
+        workers: usize,
+        lanes: usize,
+        memory_budget_mb: u64,
+        foreground_jobs: usize,
+        preparation_jobs: usize,
+    ) -> std::sync::Arc<Self> {
         std::sync::Arc::new(Self {
             usage: Mutex::new(ResourceUsage {
-                slots: vec![SlotOccupancy::Idle; workers],
+                slots: vec![SlotOccupancy::Idle; workers * lanes],
                 instances: vec![None; workers],
                 ..ResourceUsage::default()
             }),
+            lanes,
             worker_rss: (0..workers).map(|_| AtomicU64::new(0)).collect(),
             alive: (0..workers).map(|_| AtomicBool::new(true)).collect(),
             memory_budget_mb,
@@ -2882,10 +2917,17 @@ impl ResourceAdmission {
             .filter(|alive| alive.load(Ordering::Acquire))
             .count();
         if workload == CompileWorkload::Preparation
-            && (live_workers < 2 || capacity.cpus <= capacity.cpus.min(self.foreground_jobs))
+            && (live_workers * self.lanes < 2
+                || capacity.cpus <= capacity.cpus.min(self.foreground_jobs))
         {
             return Some(CapacityRefusal::PreparationUnsupported);
         }
+        (!self.memory_available(capacity)).then_some(CapacityRefusal::MemoryUnavailable)
+    }
+
+    // RSS and its remaining warm-up allowance belong to a process, independent
+    // of how many lanes it admits. Include idle residents in both observations.
+    fn memory_available(&self, capacity: crate::resources::ResourceCapacity) -> bool {
         let resident: u64 = self
             .worker_rss
             .iter()
@@ -2898,12 +2940,8 @@ impl ResourceAdmission {
             .filter(|(_, alive)| alive.load(Ordering::Acquire))
             .map(|(rss, _)| rss.load(Ordering::Acquire).max(WARM_WORKER_MB))
             .sum();
-        if projected > self.memory_budget_mb
-            || projected > capacity.memory_mb.saturating_add(resident)
-        {
-            return Some(CapacityRefusal::MemoryUnavailable);
-        }
-        None
+        projected <= self.memory_budget_mb
+            && projected <= capacity.memory_mb.saturating_add(resident)
     }
 
     #[cfg(test)]
@@ -2929,11 +2967,11 @@ impl ResourceAdmission {
         hint: Option<&crate::CompilerWorkerLocation>,
     ) -> Option<ResourcePermit> {
         let mut usage = self.usage.lock().unwrap_or_else(|p| p.into_inner());
-        let workers = self.worker_rss.len();
-        let live = |slot: usize| self.alive[slot].load(Ordering::Acquire);
+        let workers = usage.slots.len();
+        let live = |slot: usize| self.alive[slot / self.lanes].load(Ordering::Acquire);
         let reserved_slot = (0..workers).find(|&slot| live(slot))?;
         let live_workers = (0..workers).filter(|&slot| live(slot)).count();
-        // Reserve one real worker and its warm footprint even while preparation
+        // Reserve a foreground lane even while preparation
         // has spare CPU. A queued foreground job may use the existing pending slot.
         if workload == CompileWorkload::Preparation
             && usage.preparation >= live_workers.saturating_sub(1)
@@ -2946,27 +2984,24 @@ impl ResourceAdmission {
         let eligible =
             |slot| live(slot) && (workload == CompileWorkload::Foreground || slot != reserved_slot);
         let preferred = hint.and_then(|hint| {
-            usize::try_from(hint.slot()).ok().filter(|&slot| {
-                slot < workers
-                    && eligible(slot)
-                    && usage.instances[slot].as_ref() == Some(hint.instance())
-            })
+            let process = usize::try_from(hint.slot()).ok()?;
+            (usage.instances.get(process)?.as_ref() == Some(hint.instance())).then_some(process)
         });
         let choose = |occupancy| {
+            let eligible = |slot: &usize| eligible(*slot) && usage.slots[*slot] == occupancy;
             preferred
-                .filter(|&slot| usage.slots[slot] == occupancy)
-                .or_else(|| {
-                    (0..workers).find(|&slot| eligible(slot) && usage.slots[slot] == occupancy)
-                })
+                .and_then(|p| (p * self.lanes..(p + 1) * self.lanes).find(eligible))
+                .or_else(|| (0..workers).find(eligible))
         };
-        // Never wait while an eligible worker is idle. Under saturation the
-        // single pending foreground grant may follow its warm worker, but
-        // cannot put foreground work behind a preparation transaction.
+        // Always use a free lane. A shared process never pins pending work
+        // behind a specific lane. Serial workers retain one pending foreground
+        // grant across the pool, never behind preparation.
         // Retirement can change the live count during selection, so check
         // for an outstanding queue grant under the same lock as issuance.
         let (slot, occupancy) = if let Some(slot) = choose(SlotOccupancy::Idle) {
             (slot, SlotOccupancy::Held(workload))
         } else if workload == CompileWorkload::Foreground
+            && self.lanes == 1
             && !usage.slots.contains(&SlotOccupancy::ForegroundWithPending)
         {
             (
@@ -2976,23 +3011,7 @@ impl ResourceAdmission {
         } else {
             return None;
         };
-        let resident: u64 = self
-            .worker_rss
-            .iter()
-            .map(|rss| rss.load(Ordering::Acquire))
-            .sum();
-        let projected: u64 = self
-            .worker_rss
-            .iter()
-            .enumerate()
-            .filter(|(slot, _)| live(*slot))
-            .map(|(_, rss)| rss.load(Ordering::Acquire).max(WARM_WORKER_MB))
-            .sum();
-        // Count idle residents as well as active work. Live cgroup remaining
-        // includes other workloads/build commitments; RSS rotation is separate.
-        if projected > self.memory_budget_mb
-            || projected > capacity.memory_mb.saturating_add(resident)
-        {
+        if !self.memory_available(capacity) {
             return None;
         }
         let foreground_cpus = capacity.cpus.min(self.foreground_jobs);
@@ -3244,7 +3263,7 @@ fn admit_job_observed(
     resource_permit.identity = Some((epoch, admission_id));
     let (accepted_tx, accepted_rx) = std::sync::mpsc::sync_channel(1);
     tracing::info!(daemon_epoch = %hex(&epoch.0), admission_id = admission_id.0,
-        workload = ?workload, worker_slot = resource_permit.slot,
+        workload = ?workload, worker_slot = resource_permit.slot / resources.lanes, worker_lane = resource_permit.slot % resources.lanes,
         compiler_jobs = resource_permit.grant.jobs, compiler_capabilities = resource_permit.grant.capabilities,
         "compiler resources reserved");
     match senders[resource_permit.slot].try_send(PendingJob {
@@ -3353,13 +3372,24 @@ fn serve_workers(
     // The accept owner routes to the existing pool's bounded slot queues.
     // Preparation never consumes the lowest live slot. Resource permits
     // allow at most one pending foreground job across all slot queues.
-    let (job_txs, job_rxs): (Vec<_>, Vec<_>) = (0..worker_count)
+    let lanes = config.lanes.unwrap_or(1);
+    if lanes > 1 && std::env::var("TIDEPOOL_TRANSACTION_GC_DIAGNOSTIC").as_deref() == Ok("1") {
+        return Err(FrontendError::Usage(
+            "transaction GC diagnostics require one lane per process".into(),
+        ));
+    }
+    let cpus = crate::resources::capacity().cpus.max(1);
+    if lanes == 0 || lanes > cpus || (lanes > 1 && !config.persistent) {
+        return Err(FrontendError::Usage(format!("compiler lanes {lanes} require persistent mode and one available CPU per lane (available {cpus})")));
+    }
+    let (job_txs, job_rxs): (Vec<_>, Vec<_>) = (0..worker_count * lanes)
         .map(|_| std::sync::mpsc::sync_channel::<PendingJob>(1))
         .unzip();
     let ordinary_busy = (!config.persistent).then(|| std::sync::Arc::new(AtomicBool::new(false)));
     let retire = AtomicBool::new(false);
-    let resources = ResourceAdmission::with_limits(
+    let resources = ResourceAdmission::with_lanes(
         worker_count,
+        lanes,
         default_memory_budget_mb().min(crate::resources::capacity().memory_mb),
         config.foreground_jobs.unwrap_or(DEFAULT_FOREGROUND_JOBS),
         config.preparation_jobs.unwrap_or(4),
@@ -3368,15 +3398,27 @@ fn serve_workers(
         let (ready_tx, ready_rx) = std::sync::mpsc::channel();
         let mut slots = Vec::with_capacity(worker_count);
         let dispatch = tracing::dispatcher::get_default(Clone::clone);
-        for (slot, job_rx) in job_rxs.into_iter().enumerate() {
+        let mut all_receivers = job_rxs.into_iter();
+        for (slot, retirement) in retirement.iter().enumerate() {
+            let receivers = all_receivers.by_ref().take(lanes).collect::<Vec<_>>();
             let retire = &retire;
             let ready_tx = ready_tx.clone();
             let resources = std::sync::Arc::clone(&resources);
             let dispatch = dispatch.clone();
-            let retirement = retirement[slot].clone();
+            let retirement = retirement.clone();
             slots.push(scope.spawn(move || -> Result<Option<QuarantinedSlot>, FrontendError> {
                 let _dispatch = tracing::dispatcher::set_default(&dispatch);
                 let mut resident = ResidentSlot { resources: std::sync::Arc::clone(&resources), slot, quarantined: false };
+                if lanes > 1 {
+                    return serve_shared(
+                        config, prepared, run_id, epoch, slot, rotate_after, rss_ceiling_mb,
+                        request_deadline, retirement, owner.map(|o| o.deadline),
+                        &resources, ready_tx, receivers, retire, &mut resident,
+                    );
+                }
+                let Some(job_rx) = receivers.into_iter().next() else {
+                    return Err(FrontendError::Daemon("compiler slot has no lane".into()));
+                };
                 let mut worker=Worker::spawn_in_slot(prepared,epoch,slot,Some(retirement),owner.map(|owner|owner.deadline))?;
                 resources.observe_worker(slot, worker.instance);
                 tracing::info!(
@@ -3385,6 +3427,7 @@ fn serve_workers(
                     daemon_epoch = %hex(epoch),
                     worker_pid = worker.child.id(),
                     worker_slot = slot,
+                    lanes,
                     "compiler worker ready"
                 );
                 resources.worker_rss[slot].store(worker_rss_mb(worker.child.id()).unwrap_or(0), Ordering::Release);
@@ -3450,61 +3493,7 @@ fn serve_workers(
                         &mut served,
                         &mut followed_rotation,
                         &mut early_replacements,
-                        |connection| {
-                            if transaction {
-                                let mut command = [0u8; 1];
-                                if connection.read_exact(&mut command).is_err() {
-                                    return RequestStep::Disconnected;
-                                }
-                                match command[0] {
-                                    TRANSACTION_END => RequestStep::End,
-                                    command @ (TRANSACTION_REQUEST | native_demand::REQUEST) => {
-                                        let exchange = if command == native_demand::REQUEST {
-                                            match Exchange::read(connection) {
-                                                Ok(exchange) => Some(exchange),
-                                                Err(_) => return RequestStep::Malformed,
-                                            }
-                                        } else { None };
-                                        let (cwd, payload) = match read_request(connection) {
-                                            Ok(request) => request,
-                                            Err(error) => {
-                                                tracing::warn!(run_id, %error, "compiler transaction request was malformed");
-                                                return RequestStep::Malformed;
-                                            }
-                                        };
-                                        match prepare_worker_request(payload) {
-                                            Ok(mut prepared) => match grant_worker_request(&mut prepared, workload, grant) {
-                                                Ok(()) => match exchange {
-                                                    Some(exchange) => RequestStep::NativeRequest(cwd, prepared, exchange),
-                                                    None => RequestStep::Request(cwd, prepared),
-                                                },
-                                                Err(_) => RequestStep::Malformed,
-                                            },
-                                            Err(error) => {
-                                                tracing::warn!(run_id, %error, "compiler transaction request was invalid");
-                                                RequestStep::Malformed
-                                            }
-                                        }
-                                    }
-                                    other => {
-                                        tracing::warn!(
-                                            run_id,
-                                            command = other,
-                                            "unknown compiler transaction command"
-                                        );
-                                        RequestStep::Malformed
-                                    }
-                                }
-                            } else {
-                                match first_request.take() {
-                                    Some((cwd, mut prepared)) => match grant_worker_request(&mut prepared, workload, grant) {
-                                        Ok(()) => RequestStep::Request(cwd, prepared),
-                                        Err(_) => RequestStep::Malformed,
-                                    },
-                                    None => RequestStep::End,
-                                }
-                            }
-                        },
+                        |connection| next_step(connection,transaction,&mut first_request,workload,grant,run_id),
                     );
                     if worker.instance != prior_worker_instance {
                         transaction_ordinal = 0;
@@ -3870,6 +3859,586 @@ fn serve_workers(
     })
 }
 
+fn next_step(
+    connection: &mut UnixStream,
+    transaction: bool,
+    first_request: &mut Option<(PathBuf, PreparedRequest)>,
+    workload: CompileWorkload,
+    grant: ExecutionGrant,
+    run_id: &str,
+) -> RequestStep {
+    if transaction {
+        let mut command = [0u8; 1];
+        if connection.read_exact(&mut command).is_err() {
+            return RequestStep::Disconnected;
+        }
+        match command[0] {
+            TRANSACTION_END => RequestStep::End,
+            command @ (TRANSACTION_REQUEST | native_demand::REQUEST) => {
+                let exchange = if command == native_demand::REQUEST {
+                    match Exchange::read(connection) {
+                        Ok(exchange) => Some(exchange),
+                        Err(_) => return RequestStep::Malformed,
+                    }
+                } else {
+                    None
+                };
+                let (cwd, payload) = match read_request(connection) {
+                    Ok(request) => request,
+                    Err(error) => {
+                        tracing::warn!(run_id, %error, "compiler transaction request was malformed");
+                        return RequestStep::Malformed;
+                    }
+                };
+                match prepare_worker_request(payload) {
+                    Ok(mut prepared) => {
+                        match grant_worker_request(&mut prepared, workload, grant) {
+                            Ok(()) => match exchange {
+                                Some(exchange) => {
+                                    RequestStep::NativeRequest(cwd, prepared, exchange)
+                                }
+                                None => RequestStep::Request(cwd, prepared),
+                            },
+                            Err(_) => RequestStep::Malformed,
+                        }
+                    }
+                    Err(error) => {
+                        tracing::warn!(run_id, %error, "compiler transaction request was invalid");
+                        RequestStep::Malformed
+                    }
+                }
+            }
+            other => {
+                tracing::warn!(
+                    run_id,
+                    command = other,
+                    "unknown compiler transaction command"
+                );
+                RequestStep::Malformed
+            }
+        }
+    } else {
+        match first_request.take() {
+            Some((cwd, mut prepared)) => match grant_worker_request(&mut prepared, workload, grant)
+            {
+                Ok(()) => RequestStep::Request(cwd, prepared),
+                Err(_) => RequestStep::Malformed,
+            },
+            None => RequestStep::End,
+        }
+    }
+}
+/// The daemon owns every transport. Give the child only its ends of the
+/// socket pairs, leaving stdin/stdout for cancellation and package boot.
+struct LaneChannels {
+    rearm: UnixListener,
+    child: Vec<UnixStream>,
+    capabilities: usize,
+}
+impl LaneChannels {
+    fn install(&self, command: &mut std::process::Command) {
+        use std::os::unix::process::CommandExt;
+        let mut fds: Vec<_> = self.child.iter().map(AsRawFd::as_raw_fd).collect();
+        command
+            .arg("--worker-loop-v4")
+            .env(
+                "TIDEPOOL_WORKER_REARM_FD",
+                self.rearm.as_raw_fd().to_string(),
+            )
+            .env(
+                "TIDEPOOL_WORKER_FDS",
+                fds.iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(","),
+            )
+            .args(["+RTS", &format!("-N{}", self.capabilities), "-RTS"]);
+        fds.push(self.rearm.as_raw_fd());
+        // SAFETY: sockets stay live until spawn returns. After fork only
+        // clear close-on-exec in the child, using async-signal-safe fcntl.
+        unsafe {
+            command.pre_exec(move || {
+                for &fd in &fds {
+                    if libc::fcntl(fd, libc::F_SETFD, 0) < 0 {
+                        return Err(io::Error::last_os_error());
+                    }
+                }
+                Ok(())
+            });
+        }
+    }
+}
+
+struct SharedProcess {
+    control: tempfile::TempDir,
+    worker: Worker,
+    sockets: Vec<UnixStream>,
+    clients: BTreeMap<usize, UnixStream>,
+    rotate: bool,
+    aborted: Option<WorkerAbortRetirement>,
+    served: u64,
+    ordinals: Vec<u64>,
+    failed: Option<FrontendError>,
+    retained: Vec<RetainedAdmission>,
+}
+
+impl SharedProcess {
+    fn spawn(
+        prepared: &PreparedWorker,
+        products: &mut BuildProductsNamespace,
+        retirement: Option<SlotRetirementOwner>,
+        deadline: Option<Instant>,
+        resources: &ResourceAdmission,
+    ) -> Result<Self, FrontendError> {
+        let mut sockets = Vec::new();
+        let mut child = Vec::new();
+        for _ in 0..resources.lanes {
+            let (daemon, worker) = UnixStream::pair().map_err(FrontendError::Io)?;
+            sockets.push(daemon);
+            child.push(worker);
+        }
+        let capabilities = resources
+            .foreground_jobs
+            .saturating_mul(resources.lanes)
+            .max(resources.preparation_jobs)
+            .min(crate::resources::capacity().cpus)
+            .max(1);
+        // The private directory keeps the Unix path short even in deeply nested workspaces.
+        use std::os::unix::fs::PermissionsExt;
+        let control = tempfile::Builder::new()
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir_in("/tmp")
+            .map_err(FrontendError::Io)?;
+        let rearm = UnixListener::bind(control.path().join("lanes")).map_err(FrontendError::Io)?;
+        let worker = Worker::launch(
+            prepared,
+            products,
+            retirement,
+            deadline,
+            Some(&LaneChannels {
+                rearm,
+                child,
+                capabilities,
+            }),
+        )?;
+        Ok(Self {
+            worker,
+            control,
+            sockets,
+            clients: BTreeMap::new(),
+            rotate: false,
+            aborted: None,
+            served: 0,
+            ordinals: vec![0; resources.lanes],
+            failed: None,
+            retained: Vec::new(),
+        })
+    }
+
+    fn cancel(&mut self, lane: usize) -> Result<(), FrontendError> {
+        let id = (lane as u32).to_be_bytes();
+        let deadline = Instant::now() + crate::endpoint::DIRECT_CLOSE_TIMEOUT;
+        // Any partial frames are discarded with the old socket. Queue a fresh
+        // one before asking the child to join the task and rearm.
+        let next =
+            UnixStream::connect(self.control.path().join("lanes")).map_err(FrontendError::Io)?;
+        crate::process::write_all_until(self.worker.stdin()?, &id, deadline)
+            .map_err(FrontendError::Io)?;
+        let mut reply = [0u8; 4];
+        crate::process::read_exact_until(self.worker.stdout(), &mut reply, deadline, || false)
+            .map_err(FrontendError::Io)?;
+        if reply != id {
+            return Err(FrontendError::Daemon(
+                "unexpected worker lane cancellation receipt".into(),
+            ));
+        }
+        // The child must run its cancellation cleanup before a socket EOF
+        // can race the throw to the lane. Deadline failure aborts all sockets.
+        self.sockets[lane].shutdown(Shutdown::Both).ok();
+        self.sockets[lane] = next;
+        Ok(())
+    }
+
+    fn abort(&mut self) -> WorkerAbortRetirement {
+        if let Some(confirmed) = &self.aborted {
+            return confirmed.clone();
+        }
+        self.rotate = true;
+        for client in self.clients.values() {
+            client.shutdown(Shutdown::Read).ok();
+        }
+        for socket in &self.sockets {
+            socket.shutdown(Shutdown::Both).ok();
+        }
+        let retirement = self.worker.abort();
+        self.aborted = Some(retirement.clone());
+        retirement
+    }
+}
+
+/// The monitor and the request owner may both notice cancellation. A lane
+/// retirement receipt belongs to this admission only, never its replacement.
+pub(crate) struct LaneOwner {
+    process: Arc<Mutex<SharedProcess>>,
+    lane: usize,
+    pid: u32,
+    receipt: OnceLock<WorkerAbortRetirement>,
+}
+
+impl LaneOwner {
+    fn retire(&self) -> WorkerAbortRetirement {
+        self.receipt.get_or_init(|| self.cancel()).clone()
+    }
+    fn cancel(&self) -> WorkerAbortRetirement {
+        let mut state = self.process.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(observed) = &state.aborted {
+            return observed.clone();
+        }
+        match state.cancel(self.lane) {
+            Ok(()) => WorkerAbortRetirement {
+                termination: Ok(()),
+                worker: crate::CompilerWorkerRetirement::LaneRetired(self.lane as u32),
+            },
+            Err(error) => {
+                tracing::warn!(worker_pid=self.pid,worker_lane=self.lane,%error,"lane cleanup unconfirmed, retiring shared compiler");
+                state.abort()
+            }
+        }
+    }
+}
+
+struct Lane {
+    owner: Arc<LaneOwner>,
+    channel: UnixStream,
+    pid: u32,
+    instance: [u8; 32],
+    profile: CompilerTraceProfile,
+}
+
+impl WorkerTransport for Lane {
+    type Input = UnixStream;
+    type Output = UnixStream;
+    fn stdin(&mut self) -> Result<&mut UnixStream, FrontendError> {
+        Ok(&mut self.channel)
+    }
+    fn stdout(&mut self) -> &mut UnixStream {
+        &mut self.channel
+    }
+    fn pid(&self) -> u32 {
+        self.pid
+    }
+    fn instance(&self) -> [u8; 32] {
+        self.instance
+    }
+    fn lane(&self) -> usize {
+        self.owner.lane
+    }
+    fn profile(&self) -> CompilerTraceProfile {
+        self.profile
+    }
+    fn interrupt(&self) -> io::Result<Interrupt> {
+        Ok(Interrupt::Lane(self.owner.clone()))
+    }
+    fn place(&mut self, cwd: &Path, request: &mut ExtractRequest) -> Vec<u8> {
+        let mut state = self.owner.process.lock().unwrap_or_else(|e| e.into_inner());
+        state
+            .worker
+            .build_products_namespace
+            .place_for_lane(cwd, request, Some(self.owner.lane))
+    }
+    fn abort_transaction(&mut self) -> WorkerAbortRetirement {
+        self.owner.retire()
+    }
+    fn replace(&mut self, _: &PreparedWorker, orderly: bool) -> Result<(), FrontendError> {
+        if !orderly {
+            return Ok(());
+        }
+        self.owner
+            .process
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .rotate = true;
+        Ok(())
+    }
+}
+/// Each lane drives its own accepted connection through END. Only process
+/// replacement, scratch ownership and cancellation use the process mutex.
+#[allow(clippy::too_many_arguments)]
+fn serve_shared(
+    config: &DaemonConfig,
+    prepared: &PreparedWorker,
+    run_id: &str,
+    epoch: &[u8; 32],
+    slot: usize,
+    rotate_after: u64,
+    rss_ceiling_mb: u64,
+    request_deadline: Duration,
+    retirement: SlotRetirementOwner,
+    deadline: Option<Instant>,
+    resources: &ResourceAdmission,
+    ready: std::sync::mpsc::Sender<Option<crate::package_source::WorkerPackageBootReceipt>>,
+    receivers: Vec<std::sync::mpsc::Receiver<PendingJob>>,
+    retire: &AtomicBool,
+    resident: &mut ResidentSlot,
+) -> Result<Option<QuarantinedSlot>, FrontendError> {
+    let path = PathBuf::from(format!("daemon-{}", hex(epoch))).join(slot.to_string());
+    let mut products = BuildProductsNamespace::new(path, BuildProductsTransport::Daemon);
+    let initial = match SharedProcess::spawn(
+        prepared,
+        &mut products,
+        Some(retirement),
+        deadline,
+        resources,
+    ) {
+        Ok(initial) => initial,
+        Err(primary) => {
+            return match products.cleanup_checked() {
+                Ok(()) => Err(primary),
+                Err(failures) => Err(FrontendError::UnstartedWorker {
+                    primary: Box::new(primary),
+                    failures,
+                    retained: RetainedCompilerScratch(products),
+                }),
+            }
+        }
+    };
+    resources.observe_worker(slot, initial.worker.instance);
+    resources.worker_rss[slot].store(
+        worker_rss_mb(initial.worker.pid()).unwrap_or(0),
+        Ordering::Release,
+    );
+    tracing::info!(run_id,daemon_pid=std::process::id(),daemon_epoch=%hex(epoch),worker_pid=initial.worker.pid(),worker_slot=slot,lanes=resources.lanes,"compiler worker ready");
+    ready.send(initial.worker.package_boot.clone()).ok();
+    drop(ready);
+    let process = Arc::new(Mutex::new(initial));
+    let drained = std::sync::Condvar::new();
+    // Linux ties PDEATHSIG to the spawning thread. The same long-lived slot
+    // owner must spawn every incarnation and stay alive through final reap.
+    let (rotate_tx, rotate_rx) = std::sync::mpsc::sync_channel(1);
+    std::thread::scope(|threads| {
+        for (index, rx) in receivers.into_iter().enumerate() {
+            let rotate_tx = rotate_tx.clone();
+            let process = &process;
+            let drained = &drained;
+            let dispatch = tracing::dispatcher::get_default(Clone::clone);
+            threads.spawn(move || {
+                let _dispatch = tracing::dispatcher::set_default(&dispatch);
+                for pending in rx {
+                    if pending.accepted.recv().is_err() {
+                        continue;
+                    }
+                    let (connection, transaction, mut first_request) = match pending.job {
+                        Job::Transaction(connection, _) => (connection, true, None),
+                        Job::Request(connection, cwd, request) => {
+                            if peer_disconnected(&connection) {
+                                continue;
+                            }
+                            (connection, false, Some((cwd, request)))
+                        }
+                    };
+                    let mut state = drained
+                        .wait_while(process.lock().unwrap_or_else(|e| e.into_inner()), |s| {
+                            s.rotate && s.failed.is_none()
+                        })
+                        .unwrap_or_else(|e| e.into_inner());
+                    if state.failed.is_some() {
+                        break;
+                    }
+                    let Ok(client) = connection.try_clone() else {
+                        continue;
+                    };
+                    let Ok(channel) = state.sockets[index].try_clone() else {
+                        continue;
+                    };
+                    state.clients.insert(index, client);
+                    state.ordinals[index] += 1;
+                    let ordinal = state.ordinals[index];
+                    let mut lane = Lane {
+                        owner: Arc::new(LaneOwner {
+                            process: Arc::clone(process),
+                            lane: index,
+                            pid: state.worker.pid(),
+                            receipt: OnceLock::new(),
+                        }),
+                        channel,
+                        pid: state.worker.pid(),
+                        instance: state.worker.instance,
+                        profile: state.worker.profile(),
+                    };
+                    let prior_served = state.served;
+                    let mut cold = prior_served == 0 && state.clients.len() == 1;
+                    drop(state);
+                    let permit = pending.resource_permit;
+                    let (workload, grant) = (permit.workload, permit.grant);
+                    let mut requests = prior_served;
+                    let outcome = service_transaction(
+                        connection,
+                        &mut lane,
+                        slot,
+                        ordinal,
+                        prepared,
+                        config,
+                        run_id,
+                        epoch,
+                        pending.queued_at.elapsed(),
+                        pending.admission_id,
+                        workload,
+                        grant,
+                        request_deadline,
+                        u64::MAX,
+                        rss_ceiling_mb,
+                        transaction,
+                        &mut requests,
+                        &mut cold,
+                        &mut 0,
+                        |connection| {
+                            next_step(
+                                connection,
+                                transaction,
+                                &mut first_request,
+                                workload,
+                                grant,
+                                run_id,
+                            )
+                        },
+                    );
+                    let mut state = process.lock().unwrap_or_else(|e| e.into_inner());
+                    state.clients.remove(&index);
+                    if let Ok(rss) = worker_rss_mb(lane.pid) {
+                        resources.worker_rss[slot].store(rss, Ordering::Release);
+                    }
+                    state.served = state
+                        .served
+                        .saturating_add(requests.saturating_sub(prior_served));
+                    state.rotate |= state.served >= rotate_after;
+                    match outcome {
+                        Ok(ConnectionOutcome::Continue) => {}
+                        Ok(ConnectionOutcome::Retire) => {
+                            retire.store(true, Ordering::Release);
+                        }
+                        Ok(ConnectionOutcome::Quarantine(_)) => {
+                            state.retained.push(RetainedAdmission {
+                                _resource_permit: permit,
+                                _admission_permit: pending.permit,
+                            });
+                            state.failed = Some(FrontendError::Daemon(
+                                "shared worker retirement unconfirmed".into(),
+                            ));
+                            retire.store(true, Ordering::Release);
+                            drained.notify_all();
+                            break;
+                        }
+                        Err(error) => {
+                            state.abort();
+                            state.failed = Some(error);
+                        }
+                    }
+                    if state.rotate && state.clients.is_empty() && state.failed.is_none() {
+                        // Only the last outstanding transaction delegates a
+                        // rotation. No new BEGIN passes the gate until it finishes.
+                        if rotate_tx.send((permit, pending.permit)).is_err() {
+                            break;
+                        }
+                    }
+                    if state.failed.is_some() {
+                        retire.store(true, Ordering::Release);
+                        drained.notify_all();
+                        break;
+                    }
+                }
+            });
+        }
+        drop(rotate_tx);
+        for (permit, admission) in rotate_rx {
+            let mut state = process.lock().unwrap_or_else(|e| e.into_inner());
+            let result = (|| {
+                if state.aborted.is_none() {
+                    state.worker.shutdown_for_rotation()?;
+                }
+                let retirement = state.worker.service_retirement.clone();
+                SharedProcess::spawn(
+                    prepared,
+                    &mut state.worker.build_products_namespace,
+                    retirement,
+                    None,
+                    resources,
+                )
+            })();
+            match result {
+                Ok(next) => {
+                    resources.observe_worker(slot, next.worker.instance);
+                    resources.worker_rss[slot].store(
+                        worker_rss_mb(next.worker.pid()).unwrap_or(0),
+                        Ordering::Release,
+                    );
+                    tracing::info!(
+                        run_id,
+                        worker_slot = slot,
+                        worker_pid = next.worker.pid(),
+                        lanes = resources.lanes,
+                        "replaced shared compiler worker"
+                    );
+                    *state = next;
+                }
+                Err(mut error) => {
+                    if let FrontendError::UnconfirmedWorkers { retained, .. } = &mut error {
+                        retained.retain_admission(permit, admission);
+                    } else if matches!(
+                        state.abort().worker,
+                        crate::CompilerWorkerRetirement::WaitUnconfirmed(_)
+                    ) {
+                        state.retained.push(RetainedAdmission {
+                            _resource_permit: permit,
+                            _admission_permit: admission,
+                        });
+                    }
+                    state.failed = Some(error);
+                }
+            }
+
+            if state.failed.is_some() {
+                retire.store(true, Ordering::Release);
+            }
+            drained.notify_all();
+        }
+    });
+    let mut state = Arc::into_inner(process)
+        .ok_or_else(|| FrontendError::Daemon("worker lane outlived its supervisor".into()))?
+        .into_inner()
+        .unwrap_or_else(|e| e.into_inner());
+    if state.failed.is_none() {
+        if let Err(error) = state.worker.shutdown_confirmed() {
+            state.abort();
+            state.failed = Some(error);
+        }
+    }
+    if let Some(retirement) = state.aborted.filter(|r| {
+        matches!(
+            r.worker,
+            crate::CompilerWorkerRetirement::WaitUnconfirmed(_)
+        )
+    }) {
+        resident.quarantine();
+        let worker = QuarantinedSlot {
+            worker: state.worker,
+            retirement,
+            _resource_permit: None,
+            _admission_permit: None,
+            prior: None,
+        };
+        return Err(FrontendError::UnconfirmedWorkers {
+            retained: RetainedDaemonWorkers {
+                workers: vec![worker],
+                admissions: state.retained,
+            },
+            prior: state.failed.map(Box::new),
+        });
+    }
+    match state.failed {
+        Some(error) => Err(error),
+        None => Ok(None),
+    }
+}
 fn collect_slot_retirement(
     outcome: Result<(), FrontendError>,
     outcomes: impl IntoIterator<
@@ -4231,8 +4800,26 @@ impl BuildProductsNamespace {
     }
 
     pub(crate) fn place(&mut self, cwd: &Path, request: &mut ExtractRequest) -> Vec<u8> {
+        self.place_for_lane(cwd, request, None)
+    }
+
+    fn place_for_lane(
+        &mut self,
+        cwd: &Path,
+        request: &mut ExtractRequest,
+        lane: Option<usize>,
+    ) -> Vec<u8> {
+        // Keep lane directories directly under their epoch so ordinary
+        // namespace retirement removes the shared parent on the last drop.
+        let namespace = lane.map(|index| {
+            let mut path = self.path.as_os_str().to_owned();
+            path.push(format!("-lane-{index}"));
+            PathBuf::from(path)
+        });
         let mut diagnostics = Vec::new();
-        for (logical, physical) in request.place_build_products(&self.path) {
+        for (logical, physical) in
+            request.place_build_products(namespace.as_deref().unwrap_or(&self.path))
+        {
             self.directories.insert(if physical.is_absolute() {
                 physical.clone()
             } else {
@@ -4723,7 +5310,7 @@ fn peer_disconnected(_stream: &UnixStream) -> bool {
 }
 
 #[derive(Clone, Copy, Debug)]
-enum WorkerOperation {
+pub(crate) enum WorkerOperation {
     BeginTransaction,
     Request,
     EndTransaction,
@@ -4867,6 +5454,22 @@ impl Worker {
         service_retirement: Option<SlotRetirementOwner>,
         startup_deadline: Option<Instant>,
     ) -> Result<Self, FrontendError> {
+        Self::launch(
+            prepared,
+            build_products_namespace,
+            service_retirement,
+            startup_deadline,
+            None,
+        )
+    }
+
+    fn launch(
+        prepared: &PreparedWorker,
+        build_products_namespace: &mut BuildProductsNamespace,
+        service_retirement: Option<SlotRetirementOwner>,
+        startup_deadline: Option<Instant>,
+        channels: Option<&LaneChannels>,
+    ) -> Result<Self, FrontendError> {
         let mut command = prepared.command()?;
         let worker_instance = boot_epoch()?;
         if let Some(source) = &prepared.service_source {
@@ -4903,7 +5506,11 @@ impl Worker {
             std::env::var("TIDEPOOL_TIMING").ok().as_deref(),
         )?;
         profile.apply_logging_environment(&mut command);
-        command.arg("--worker-loop-v3");
+        if let Some(channels) = channels {
+            channels.install(&mut command);
+        } else {
+            command.arg("--worker-loop-v3");
+        }
         if matches!(
             build_products_namespace.transport,
             BuildProductsTransport::Daemon
@@ -4956,6 +5563,9 @@ impl Worker {
     fn fail_boot(mut self, primary: io::Error) -> FrontendError {
         let retirement = self.abort();
         match retirement.worker {
+            crate::CompilerWorkerRetirement::LaneRetired(_) => {
+                unreachable!("boot owns the complete process")
+            }
             crate::CompilerWorkerRetirement::WaitUnconfirmed(_) => {
                 FrontendError::UnconfirmedWorkers {
                     retained: RetainedDaemonWorkers::new(vec![QuarantinedSlot {
@@ -5017,12 +5627,41 @@ impl Worker {
     fn stdout(&mut self) -> &mut ChildStdout {
         self.child.stdout.as_mut().expect("worker stdout is piped")
     }
+}
 
-    pub(crate) fn begin_transaction(&mut self) -> Result<(), FrontendError> {
-        let stdin = self
-            .stdin
-            .as_mut()
-            .ok_or_else(|| FrontendError::Daemon("worker stdin is closed".to_owned()))?;
+pub(crate) enum Interrupt {
+    Process(u32),
+    Lane(Arc<LaneOwner>),
+}
+
+impl Interrupt {
+    fn stop(&self) -> io::Result<()> {
+        match self {
+            Self::Process(pid) => crate::process::kill_process(*pid),
+            Self::Lane(task) => {
+                task.retire();
+                Ok(())
+            }
+        }
+    }
+}
+
+pub(crate) trait WorkerTransport: Sized + Send {
+    type Input: Write + AsRawFd;
+    type Output: Read + AsRawFd;
+    fn stdin(&mut self) -> Result<&mut Self::Input, FrontendError>;
+    fn stdout(&mut self) -> &mut Self::Output;
+    fn pid(&self) -> u32;
+    fn instance(&self) -> [u8; 32];
+    fn lane(&self) -> usize;
+    fn profile(&self) -> CompilerTraceProfile;
+    fn interrupt(&self) -> io::Result<Interrupt>;
+    fn place(&mut self, cwd: &Path, request: &mut ExtractRequest) -> Vec<u8>;
+    fn abort_transaction(&mut self) -> WorkerAbortRetirement;
+    fn replace(&mut self, prepared: &PreparedWorker, orderly: bool) -> Result<(), FrontendError>;
+
+    fn begin_transaction(&mut self) -> Result<(), FrontendError> {
+        let stdin = self.stdin()?;
         stdin.write_all(&[1]).map_err(FrontendError::Io)?;
         stdin.flush().map_err(FrontendError::Io)?;
         let acknowledgement =
@@ -5042,7 +5681,7 @@ impl Worker {
         exchange: Option<&Exchange>,
     ) -> Result<Vec<u8>, FrontendError> {
         let placement_started = Instant::now();
-        let diagnostics = self.build_products_namespace.place(cwd, request);
+        let diagnostics = self.place(cwd, request);
         let placement_ns = elapsed_ns(placement_started);
         let encoding_started = Instant::now();
         // Late product placement may lengthen paths. The worker checks actual
@@ -5063,10 +5702,7 @@ impl Worker {
             worker_encoded_bytes = bytes.len() as u64,
             "compiler request prepared"
         );
-        let stdin = self
-            .stdin
-            .as_mut()
-            .ok_or_else(|| FrontendError::Daemon("worker stdin is closed".into()))?;
+        let stdin = self.stdin()?;
         let send = |writer: &mut dyn Write| -> io::Result<()> {
             writer.write_all(&[if exchange.is_some() {
                 native_demand::REQUEST
@@ -5087,7 +5723,7 @@ impl Worker {
             }
             None => send(stdin).map_err(FrontendError::Io)?,
         }
-        if self.trace_profile == CompilerTraceProfile::Full {
+        if self.profile() == CompilerTraceProfile::Full {
             tracing::debug!(
                 target: RAW_COMPILER_DETAIL_TARGET,
                 observed_ns = native_demand::monotonic_nanos().ok(),
@@ -5098,7 +5734,7 @@ impl Worker {
         Ok(diagnostics)
     }
 
-    pub(crate) fn request(
+    fn request(
         &mut self,
         cwd: &Path,
         request: &mut ExtractRequest,
@@ -5110,7 +5746,7 @@ impl Worker {
             )));
         }
         let diagnostics = self.start_request(cwd, request, None)?;
-        let profile = self.trace_profile;
+        let profile = self.profile();
         let response =
             read_worker_response(self.stdout(), profile).map_err(daemon_frontend_error)?;
         Self::finish_response(response, diagnostics)
@@ -5134,7 +5770,7 @@ impl Worker {
 
     /// Relay only this active request's typed frames. The semantic resolver and
     /// input owner remain in the client; this worker owner only supervises IO.
-    pub(crate) fn native_request<R: Read + AsRawFd>(
+    fn native_request<R: Read + AsRawFd>(
         &mut self,
         cwd: &Path,
         request: &mut ExtractRequest,
@@ -5145,7 +5781,7 @@ impl Worker {
         let control = exchange.control(None);
         control.checkpoint().map_err(FrontendError::Io)?;
         let diagnostics = self.start_request(cwd, request, Some(exchange))?;
-        let trace_profile = self.trace_profile;
+        let trace_profile = self.profile();
         let mut protocol = native_demand::Protocol::relay(exchange.clone());
         protocol
             .budget
@@ -5207,10 +5843,7 @@ impl Worker {
                     protocol.reply(&reply);
                     native_demand::ensure_worker_quiet(self.stdout().as_raw_fd())
                         .map_err(FrontendError::Io)?;
-                    let stdin = self
-                        .stdin
-                        .as_mut()
-                        .ok_or_else(|| FrontendError::Daemon("worker stdin is closed".into()))?;
+                    let stdin = self.stdin()?;
                     let mut writer = control.writer(stdin).map_err(FrontendError::Io)?;
                     native_demand::write_reply(&mut writer, exchange, stage, sequence, &reply)
                         .map_err(FrontendError::Io)?;
@@ -5299,7 +5932,7 @@ impl Worker {
     }
 
     /// Each worker operation has its own deadline and peer-disconnect monitor.
-    /// Deadline expiry or disconnect kills the worker and joins its blocked IO
+    /// Expiry or disconnect interrupts the transport and joins its blocked IO
     /// before the transaction owner replaces it. Other failures also settle
     /// through that owner's quarantine path. Waiting between client
     /// requests remains governed by the connection's existing idle policy.
@@ -5310,7 +5943,8 @@ impl Worker {
         operation: WorkerOperation,
         action: impl FnOnce(&mut Self) -> Result<T, FrontendError> + Send,
     ) -> Result<T, FrontendError> {
-        let pid = self.child.id();
+        let pid = self.pid();
+        let interrupt = self.interrupt().map_err(FrontendError::Io)?;
         let started = Instant::now();
         let result = std::thread::scope(|scope| {
             let (completed_tx, completed_rx) = std::sync::mpsc::sync_channel(1);
@@ -5327,8 +5961,8 @@ impl Worker {
                         // That reply does not make the abandoned request safe
                         // to reuse or classify as a normal completion.
                         if peer_disconnected(connection) {
-                            if let Err(error) = crate::process::kill_process(pid) {
-                                tracing::warn!(pid, %error, "failed to kill compiler worker after client disconnect");
+                            if let Err(error) = interrupt.stop() {
+                                tracing::warn!(pid, %error, "failed to interrupt disconnected worker transport");
                             }
                             return Err(FrontendError::WorkerClientDisconnected);
                         }
@@ -5343,17 +5977,17 @@ impl Worker {
                 }
                 let elapsed = started.elapsed();
                 if elapsed >= deadline {
-                    if let Err(error) = crate::process::kill_process(pid) {
-                        tracing::warn!(pid, %error, "failed to kill deadline-exceeded compiler worker");
+                    if let Err(error) = interrupt.stop() {
+                        tracing::warn!(pid, %error, "failed to interrupt deadline-exceeded compiler transport");
                     }
                     tracing::warn!(
                         ?operation,
                         worker_pid = pid,
                         elapsed_secs = elapsed.as_secs(),
                         deadline_secs = deadline.as_secs(),
-                        "compiler worker exceeded its operation deadline; killing it"
+                        "compiler worker operation deadline exceeded"
                     );
-                    // The kill unblocks whatever the worker was doing (a read
+                    // Interruption unblocks whatever the worker was doing (a read
                     // or a write) so the monitor thread settles quickly; its
                     // own result is discarded in favor of a deadline error
                     // that names the bound, matching the disconnect branch's
@@ -5363,13 +5997,13 @@ impl Worker {
                     connection.shutdown(Shutdown::Read).ok();
                     completed_rx.recv().ok();
                     return Err(FrontendError::Daemon(format!(
-                        "compiler worker exceeded its {}s operation deadline ({operation:?}) and was killed",
+                        "compiler worker exceeded its {}s operation deadline ({operation:?})",
                         deadline.as_secs()
                     )));
                 }
                 if peer_disconnected(connection) {
-                    if let Err(error) = crate::process::kill_process(pid) {
-                        tracing::warn!(pid, %error, "failed to kill compiler worker after client disconnect");
+                    if let Err(error) = interrupt.stop() {
+                        tracing::warn!(pid, %error, "failed to interrupt disconnected worker transport");
                     }
                     // EOF caused by this retirement must not be classified as
                     // an independent worker failure. Drain the monitor before
@@ -5383,11 +6017,8 @@ impl Worker {
         result
     }
 
-    pub(crate) fn end_transaction(&mut self) -> Result<(), FrontendError> {
-        let stdin = self
-            .stdin
-            .as_mut()
-            .ok_or_else(|| FrontendError::Daemon("worker stdin is closed".to_owned()))?;
+    fn end_transaction(&mut self) -> Result<(), FrontendError> {
+        let stdin = self.stdin()?;
         stdin
             .write_all(&[TRANSACTION_END])
             .map_err(FrontendError::Io)?;
@@ -5401,7 +6032,49 @@ impl Worker {
         }
         Ok(())
     }
+}
 
+impl WorkerTransport for Worker {
+    type Input = ChildStdin;
+    type Output = ChildStdout;
+    fn stdin(&mut self) -> Result<&mut Self::Input, FrontendError> {
+        self.stdin
+            .as_mut()
+            .ok_or_else(|| FrontendError::Daemon("worker stdin is closed".into()))
+    }
+    fn stdout(&mut self) -> &mut Self::Output {
+        Worker::stdout(self)
+    }
+    fn pid(&self) -> u32 {
+        self.child.id()
+    }
+    fn instance(&self) -> [u8; 32] {
+        self.instance
+    }
+    fn lane(&self) -> usize {
+        0
+    }
+    fn profile(&self) -> CompilerTraceProfile {
+        self.trace_profile
+    }
+    fn interrupt(&self) -> io::Result<Interrupt> {
+        Ok(Interrupt::Process(self.pid()))
+    }
+    fn place(&mut self, cwd: &Path, request: &mut ExtractRequest) -> Vec<u8> {
+        self.build_products_namespace.place(cwd, request)
+    }
+    fn abort_transaction(&mut self) -> WorkerAbortRetirement {
+        self.abort()
+    }
+    fn replace(&mut self, prepared: &PreparedWorker, orderly: bool) -> Result<(), FrontendError> {
+        if orderly {
+            self.shutdown_for_rotation()?;
+        }
+        self.respawn(prepared)
+    }
+}
+
+impl Worker {
     fn record_reaped(&self) {
         if let Some(owner) = &self.service_retirement {
             owner
@@ -5441,6 +6114,7 @@ impl Worker {
             || self.child.try_wait(),
             Instant::now() + crate::endpoint::DIRECT_CLOSE_TIMEOUT,
         ) {
+            crate::CompilerWorkerRetirement::LaneRetired(_) => unreachable!("reaping a process"),
             crate::CompilerWorkerRetirement::Reaped(status) => {
                 self.record_reaped();
                 Ok(status)
@@ -5911,6 +6585,34 @@ mod tests {
         assert!(validate_worker_footprint(1, WARM_WORKER_MB).is_ok());
         assert!(validate_worker_footprint(1, WARM_WORKER_MB - 1).is_err());
         assert!(validate_worker_footprint(3, 2 * WARM_WORKER_MB).is_err());
+    }
+
+    #[test]
+    fn shared_lanes_charge_one_resident_and_follow_process_affinity() {
+        let capacity = admission_capacity(6, 2 * WARM_WORKER_MB);
+        let resources = ResourceAdmission::with_lanes(2, 2, 2 * WARM_WORKER_MB, 2, 4);
+        resources.observe_worker(1, [7; 32]);
+        let hint = crate::CompilerWorkerLocation::started([0; 32], 1, [7; 32]);
+        let acquire =
+            || resources.acquire_with_affinity(CompileWorkload::Foreground, capacity, Some(&hint));
+        let first = acquire().unwrap();
+        let second = acquire().unwrap();
+        let spill = acquire().unwrap();
+        assert_eq!((first.slot, second.slot, spill.slot), (2, 3, 0));
+        assert!(acquire().is_none());
+        drop(second);
+        assert_eq!(acquire().unwrap().slot, 3);
+
+        // Plenty of CPU remains, but neither lane is available. Once the
+        // second finishes it must be usable immediately by the next job.
+        let resources = ResourceAdmission::with_lanes(1, 2, WARM_WORKER_MB, 1, 1);
+        let acquire = |workload| resources.acquire_with_capacity(workload, capacity);
+        let background = acquire(CompileWorkload::Preparation).unwrap();
+        let first = acquire(CompileWorkload::Foreground).unwrap();
+        assert_eq!((first.slot, background.slot), (0, 1));
+        assert!(acquire(CompileWorkload::Foreground).is_none());
+        drop(background);
+        assert_eq!(acquire(CompileWorkload::Foreground).unwrap().slot, 1);
     }
 
     #[test]
@@ -6725,6 +7427,7 @@ mod tests {
             pid as libc::pid_t
         );
         let config = DaemonConfig {
+            lanes: None,
             socket: dir.path().join("unused.sock"),
             rotate_after: None,
             rss_ceiling_mb: None,
@@ -6979,6 +7682,7 @@ mod tests {
         let mut worker = Worker::spawn_in_slot(&prepared, &[0; 32], 0, None, None).unwrap();
         let argv = products_request(&root, &input);
         let config = DaemonConfig {
+            lanes: None,
             socket: dir.path().join("unused.sock"),
             rotate_after: Some(1),
             rss_ceiling_mb: None,
@@ -8995,6 +9699,7 @@ tidepool-reuse-error: witness failed\n";
         let mut worker = Worker::spawn(&prepared).unwrap();
         worker.trace_profile = CompilerTraceProfile::Full;
         let config = DaemonConfig {
+            lanes: None,
             socket: dir.path().join("unused.sock"),
             rotate_after: None,
             rss_ceiling_mb: None,
@@ -9659,6 +10364,95 @@ tidepool-reuse-error: witness failed\n";
     }
 
     #[test]
+    fn shared_lanes_settle_cancellation_without_interrupting_sibling() {
+        let directory = tempfile::tempdir().unwrap();
+        let executable = compile_control_ack_worker(directory.path());
+        std::fs::write(directory.path().join("phase"), [19]).unwrap();
+        let socket = directory.path().join("compiler.sock");
+        let prepared = PreparedWorker::for_test(executable).unwrap();
+        let config = DaemonConfig {
+            lanes: Some(2),
+            socket: socket.clone(),
+            rotate_after: Some(100),
+            rss_ceiling_mb: Some(u64::MAX),
+            request_deadline_secs: Some(10),
+            watch_stamp: None,
+            persistent: true,
+            run_id: None,
+            log_path: None,
+            workers: Some(1),
+            foreground_jobs: Some(1),
+            preparation_jobs: None,
+        };
+        let server = std::thread::spawn(move || serve(&config, prepared));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let binding = loop {
+            if let Ok(binding) = preflight(&socket) {
+                break binding;
+            }
+            assert!(Instant::now() < deadline, "daemon did not become ready");
+            #[allow(
+                clippy::disallowed_methods,
+                reason = "test waits for actual daemon readiness"
+            )]
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        let request = |txn: &mut DaemonTransaction| {
+            let output =
+                execute_test_transaction_request(txn, directory.path(), &["Expr.hs".into()])
+                    .unwrap();
+            let text = String::from_utf8(output.stdout).unwrap();
+            let (pid, lane) = text.split_once(':').unwrap();
+            (pid.parse::<u32>().unwrap(), lane.parse::<u32>().unwrap())
+        };
+        let cancellation = crate::CompilerTransactionCancellation::new();
+        let mut first =
+            begin_transaction_with_cancellation(&socket, &binding.epoch, Some(&cancellation))
+                .unwrap();
+        let (pid, lane) = request(&mut first);
+        let mut second = begin_transaction(&socket, &binding.epoch).unwrap();
+        assert_eq!(request(&mut second), (pid, 1 - lane));
+        assert_eq!(first.worker_location(), second.worker_location());
+        cancellation.cancel();
+        let DaemonClose::Retired(observed) = end_transaction(&mut first).unwrap() else {
+            panic!("cancel must not publish")
+        };
+        assert_eq!(
+            observed.worker,
+            crate::CompilerWorkerRetirement::LaneRetired(lane)
+        );
+        assert_eq!(request(&mut second), (pid, 1 - lane));
+        let mut recovered = begin_transaction(&socket, &binding.epoch).unwrap();
+        assert_eq!(request(&mut recovered), (pid, lane));
+        // Both lanes have unfinished work in the same process. Lose the
+        // process, let one lane observe it, and check its sibling receives
+        // explicit retirement without sending another request.
+        crate::process::kill_process(pid).unwrap();
+        let DaemonClose::Retired(fault) = end_transaction(&mut second).unwrap() else {
+            panic!("a lost process cannot acknowledge END")
+        };
+        assert!(matches!(
+            fault.worker,
+            crate::CompilerWorkerRetirement::Reaped(_)
+        ));
+        let TransactionEvent::Retired(sibling) = recovered
+            .read_event(Instant::now() + Duration::from_secs(10))
+            .unwrap()
+        else {
+            panic!("sibling did not receive retirement")
+        };
+        assert_eq!(fault.worker, sibling.retirement.worker);
+        let mut fresh = begin_transaction(&socket, &binding.epoch).unwrap();
+        assert_ne!(request(&mut fresh).0, pid);
+        assert!(matches!(
+            end_transaction(&mut fresh),
+            Ok(DaemonClose::Clean(_))
+        ));
+        request_stop(&socket).unwrap();
+        assert_eq!(server.join().unwrap().unwrap(), 0);
+    }
+
+    #[test]
     fn daemon_stop_preserves_failed_worker_outer_cleanup() {
         let directory = tempfile::tempdir().unwrap();
         let executable = compile_control_ack_worker(directory.path());
@@ -9666,6 +10460,7 @@ tidepool-reuse-error: witness failed\n";
         let socket = directory.path().join("compiler.sock");
         let prepared = PreparedWorker::for_test(executable).unwrap();
         let config = DaemonConfig {
+            lanes: None,
             socket: socket.clone(),
             rotate_after: Some(100),
             rss_ceiling_mb: Some(u64::MAX),
@@ -9710,6 +10505,7 @@ tidepool-reuse-error: witness failed\n";
         let socket = directory.path().join("daemon.sock");
         let prepared = PreparedWorker::for_test(worker_bin).unwrap();
         let config = DaemonConfig {
+            lanes: None,
             socket: socket.clone(),
             rotate_after: Some(100),
             rss_ceiling_mb: Some(u64::MAX),
@@ -9850,6 +10646,7 @@ tidepool-reuse-error: witness failed\n";
             let socket = dir.join("daemon.sock");
             let prepared = PreparedWorker::for_test(worker_bin).unwrap();
             let config = DaemonConfig {
+                lanes: None,
                 socket: socket.clone(),
                 rotate_after: Some(100),
                 rss_ceiling_mb: Some(u64::MAX),
@@ -9986,6 +10783,7 @@ tidepool-reuse-error: witness failed\n";
             let socket = dir.join("daemon.sock");
             let prepared = PreparedWorker::for_test(worker_bin).unwrap();
             let config = DaemonConfig {
+                lanes: None,
                 socket: socket.clone(),
                 rotate_after: None,
                 rss_ceiling_mb: None,
@@ -10231,6 +11029,7 @@ fn main() {{
 
         let prepared = PreparedWorker::for_test(worker_bin).unwrap();
         let config = DaemonConfig {
+            lanes: None,
             socket: socket.clone(),
             rotate_after: None,
             rss_ceiling_mb: None,
@@ -10390,6 +11189,7 @@ fn main() {{
         assert!(rustc.success());
         let prepared = PreparedWorker::for_test(worker_bin).unwrap();
         let config = DaemonConfig {
+            lanes: None,
             socket: socket.clone(),
             rotate_after: None,
             rss_ceiling_mb: None,
@@ -10548,6 +11348,7 @@ fn main() {{
 
         let prepared = PreparedWorker::for_test(worker_bin).unwrap();
         let config = DaemonConfig {
+            lanes: None,
             socket: socket.clone(),
             rotate_after: None,
             rss_ceiling_mb: None,
@@ -10721,6 +11522,7 @@ fn main() {{
         let worker_bin = compile_sleepy_fake_worker(&dir, &argv, 500);
         let prepared = PreparedWorker::for_test(worker_bin).unwrap();
         let config = DaemonConfig {
+            lanes: None,
             socket: socket.clone(),
             rotate_after: Some(1),
             rss_ceiling_mb: None,
@@ -10781,6 +11583,7 @@ fn main() {{
         let worker_bin = compile_sleepy_fake_worker(&dir, &argv, 250);
         let prepared = PreparedWorker::for_test(worker_bin).unwrap();
         let config = DaemonConfig {
+            lanes: None,
             socket: socket.clone(),
             rotate_after: None,
             rss_ceiling_mb: None,
@@ -10846,6 +11649,7 @@ fn main() {{
         let worker_bin = compile_sleepy_fake_worker(&dir, &argv, 800);
         let prepared = PreparedWorker::for_test(worker_bin).unwrap();
         let config = DaemonConfig {
+            lanes: None,
             socket: socket.clone(),
             rotate_after: None,
             rss_ceiling_mb: None,
@@ -10938,6 +11742,7 @@ fn main() {{
             });
             let prepared = PreparedWorker::for_test(worker_bin.clone()).unwrap();
             let config = DaemonConfig {
+                lanes: None,
                 socket: socket.clone(),
                 rotate_after: rotate.then_some(1),
                 rss_ceiling_mb: None,
@@ -11144,6 +11949,7 @@ fn main() {{
             });
             let prepared = PreparedWorker::for_test(worker_bin.clone()).unwrap();
             let config = DaemonConfig {
+                lanes: None,
                 socket: socket.clone(),
                 rotate_after: None,
                 rss_ceiling_mb: None,
@@ -11337,6 +12143,7 @@ fn main() {{
 
         let prepared = PreparedWorker::for_test(worker_bin).unwrap();
         let config = DaemonConfig {
+            lanes: None,
             socket: socket.clone(),
             rotate_after: None,
             rss_ceiling_mb: None,
@@ -11459,6 +12266,7 @@ fn main() {
         assert!(built.success());
         let prepared = PreparedWorker::for_test(worker_bin).unwrap();
         let config = DaemonConfig {
+            lanes: None,
             socket: socket.clone(),
             rotate_after: None,
             rss_ceiling_mb: None,
@@ -11528,6 +12336,7 @@ fn main() {
 
         let prepared = PreparedWorker::for_test(worker_bin).unwrap();
         let config = DaemonConfig {
+            lanes: None,
             socket: socket.clone(),
             rotate_after: None,
             rss_ceiling_mb: None,
@@ -11677,6 +12486,7 @@ fn main() {{
 
         let prepared = PreparedWorker::for_test(worker_bin).unwrap();
         let config = DaemonConfig {
+            lanes: None,
             socket: socket.clone(),
             rotate_after: None,
             rss_ceiling_mb: None,

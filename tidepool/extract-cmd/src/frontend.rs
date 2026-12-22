@@ -6,6 +6,7 @@ use std::os::fd::{AsFd, AsRawFd};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 
+use crate::daemon::WorkerTransport;
 use crate::request::{PRINT_WORKER_REQUEST_FLAG, WORKER_REQUEST_FLAG};
 use crate::{daemon, ExtractRequest};
 
@@ -481,6 +482,9 @@ impl OwnedServiceRun {
                     self.settlements.push(FrontendError::Io(e));
                 }
                 match reap {
+                    crate::CompilerWorkerRetirement::LaneRetired(_) => {
+                        unreachable!("the daemon owner reaps a process")
+                    }
                     crate::CompilerWorkerRetirement::Reaped(_) => {
                         reaped = child.observe().ok().flatten();
                     }
@@ -636,7 +640,7 @@ enum OwnedAction<'a> {
 fn parse_owned_invocation(args: &[OsString]) -> Result<OwnedInvocation<'_>, FrontendError> {
     let usage = || {
         FrontendError::Usage(
-        "--owned-daemon-run ROOT [--rotate-after N] [--workers N] [--foreground-jobs N] [--preparation-jobs N] -- PROGRAM [ARGS]".into(),
+        "--owned-daemon-run ROOT [--rotate-after N] [--workers N] [--lanes N] [--foreground-jobs N] [--preparation-jobs N] -- PROGRAM [ARGS]".into(),
     )
     };
     let (root, mut remaining) = args.split_first().ok_or_else(usage)?;
@@ -649,6 +653,7 @@ fn parse_owned_invocation(args: &[OsString]) -> Result<OwnedInvocation<'_>, Fron
         };
         let selected = match flag.to_str() {
             Some("--workers") if workers.is_none() => &mut workers,
+            Some("--lanes") if allowances.lanes.is_none() => &mut allowances.lanes,
             Some("--rotate-after") if rotate_after.is_none() => &mut rotate_after,
             Some("--foreground-jobs") if allowances.foreground.is_none() => {
                 &mut allowances.foreground
@@ -719,6 +724,7 @@ fn owned_daemon_serve(args: &[OsString]) -> Result<u8, FrontendError> {
         rotate_after: None,
         workers: config.workers.unwrap_or(1),
         allowances: crate::CompilerJobAllowances {
+            lanes: config.lanes.and_then(std::num::NonZeroUsize::new),
             foreground: config.foreground_jobs.and_then(std::num::NonZeroUsize::new),
             preparation: config
                 .preparation_jobs
@@ -1501,6 +1507,7 @@ pub(crate) struct DaemonConfig {
     /// unset). Only `--persistent` runs more than one; see that constant's
     /// doc comment.
     pub workers: Option<usize>,
+    pub lanes: Option<usize>,
     pub foreground_jobs: Option<usize>,
     pub preparation_jobs: Option<usize>,
 }
@@ -1515,6 +1522,7 @@ fn parse_daemon(args: &[OsString]) -> Result<DaemonConfig, FrontendError> {
     let mut run_id = None;
     let mut log_path = None;
     let mut workers = None;
+    let mut lanes = None;
     let mut foreground_jobs = None;
     let mut preparation_jobs = None;
     let mut args = args.iter();
@@ -1538,6 +1546,9 @@ fn parse_daemon(args: &[OsString]) -> Result<DaemonConfig, FrontendError> {
                 )
             }
             "--log-path" => log_path = Some(PathBuf::from(next(&mut args, option)?)),
+            "--lanes" if lanes.is_none() => {
+                lanes = Some(compiler_job_count(number(&mut args, option)?, option)?.get());
+            }
             "--foreground-jobs" | "--preparation-jobs" => {
                 let count = compiler_job_count(number(&mut args, option)?, option)?.get();
                 if option == "--foreground-jobs" {
@@ -1567,6 +1578,7 @@ fn parse_daemon(args: &[OsString]) -> Result<DaemonConfig, FrontendError> {
         run_id,
         log_path,
         workers,
+        lanes,
         foreground_jobs,
         preparation_jobs,
     })
@@ -2011,6 +2023,7 @@ mod tests {
             run_id: None,
             log_path: None,
             workers: None,
+            lanes: None,
             foreground_jobs: None,
             preparation_jobs: None,
         };
@@ -2086,6 +2099,7 @@ mod tests {
             run_id: None,
             log_path: None,
             workers: None,
+            lanes: None,
             foreground_jobs: None,
             preparation_jobs: None,
         };
@@ -2238,12 +2252,14 @@ mod tests {
         #[test]
         fn owned_compiler_allowances_roundtrip_independently_of_worker_count(
             workers in 1_usize..8,
+            lanes in 1_usize..9,
             foreground in 1_u32..=u32::MAX,
             preparation in 1_u32..=u32::MAX,
             reverse in proptest::prelude::any::<bool>(),
         ) {
             let mut options = vec![
                 [OsString::from("--workers"), workers.to_string().into()],
+                [OsString::from("--lanes"), lanes.to_string().into()],
                 [OsString::from("--foreground-jobs"), foreground.to_string().into()],
                 [OsString::from("--preparation-jobs"), preparation.to_string().into()],
             ];
@@ -2258,6 +2274,7 @@ mod tests {
             );
             let config = parse_daemon(&arguments[1..]).unwrap();
             proptest::prop_assert_eq!(config.workers, Some(workers));
+            proptest::prop_assert_eq!(config.lanes, Some(lanes));
             proptest::prop_assert_eq!(config.foreground_jobs, Some(foreground as usize));
             proptest::prop_assert_eq!(config.preparation_jobs, Some(preparation as usize));
             let OwnedAction::Workload { child_args, .. } = invocation.action else { panic!("expected workload") };
@@ -2267,7 +2284,7 @@ mod tests {
 
     #[test]
     fn owned_compiler_allowances_refuse_invalid_or_duplicate_options() {
-        for flag in ["--foreground-jobs", "--preparation-jobs"] {
+        for flag in ["--foreground-jobs", "--preparation-jobs", "--lanes"] {
             for value in ["0", "-1", "invalid", "4294967296", "18446744073709551616"] {
                 assert!(parse_owned_invocation(
                     &["/tmp/owned", flag, value, "--", "child"].map(OsString::from)
@@ -2388,6 +2405,7 @@ mod tests {
                 2,
                 Some(10 * 1024),
                 crate::CompilerJobAllowances {
+                    lanes: None,
                     foreground: jobs,
                     preparation: None,
                 },

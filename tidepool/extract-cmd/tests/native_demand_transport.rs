@@ -899,7 +899,7 @@ fn native_demand_actual_direct_and_daemon_stalled_reply_keep_original_deadline()
                 socket
                     .set_read_timeout(Some(Duration::from_secs(4)))
                     .unwrap();
-                socket.write_all(b"TPDTR007").unwrap();
+                socket.write_all(b"TPDTR009").unwrap();
                 socket.write_all(&epoch).unwrap();
                 socket.write_all(&[0, 0]).unwrap();
                 let mut accepted = [0; 9];
@@ -1014,7 +1014,7 @@ fn preflight_epoch(root: &Path) -> [u8; 32] {
     socket.write_all(b"TPDPF001").unwrap();
     let mut identity = [0; 104];
     socket.read_exact(&mut identity).unwrap();
-    assert_eq!(&identity[..8], b"TPDPI005");
+    assert_eq!(&identity[..8], b"TPDPI006");
     identity[72..104].try_into().unwrap()
 }
 

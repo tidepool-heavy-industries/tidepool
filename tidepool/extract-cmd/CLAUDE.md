@@ -111,28 +111,38 @@ partial replies do not renew the bound. Identity refusal remains known
 unsubmitted; BEGIN ambiguity remains indeterminate. Refusal, cancellation and
 timeout settle through the endpoint's existing child termination/reap owner.
 
-A persistent daemon runs the existing pool of pinned GHC workers. One accept
-owner checks epoch/deployment fences and routes through bounded per-slot queues.
-The lowest live slot retains the foreground reserve; preparation never occupies it.
-Foreground defaults to that slot and may spill to an idle additional slot.
-Before lazy BEGIN, a matching worker location takes priority among eligible
-idle slots. When all slots are occupied, pending foreground work may prefer
-its matching worker if it holds a foreground grant. Foreground never queues
-behind preparation. Stale, retired and ineligible hints fall back to ordinary
-admission. Affinity is private execution placement, excluded from
-compiler request semantics, correlation and artifact identity. Active and already
-accepted transactions never reroute. At most
-one foreground job waits beyond occupied workers. Every accepted connection holds
-its CPU grant through transaction cleanup and any owned worker rotation;
-`compiler_capacity_release` records the exact admission after its permit is
-released, including failed delivery, cancellation and replacement. Failed
-acknowledgement, disconnect, worker failure and cancellation release the grant
-through the same owned permit.
-STOP and deployment changes drain accepted work before rejecting the backlog.
+A persistent daemon runs pinned GHC processes. Each has one boot identity,
+one memory footprint and a private ordered stream per transaction lane.
+`--lanes N` selects the number of lanes per process, defaulting to one.
+A multi-lane worker receives inherited Unix socket pairs in
+`TIDEPOOL_WORKER_FDS`, ordered by zero-based lane index. The v4 worker loop
+uses stdin and stdout for process control and a fixed RTS capability budget.
+The direct and single-lane worker loops use v3.
+
+One accept owner checks epoch and deployment fences, then routes through
+bounded lane queues. The lowest live lane remains available for foreground
+work. An eligible idle lane on a hinted process wins, then any eligible idle
+lane. Under saturation shared workers refuse admission temporarily. Serial
+workers permit one pending foreground job behind another foreground job.
+A location denotes a process incarnation, and `worker_lane` identifies the
+ordered stream within it. Active and already accepted transactions never
+reroute. An issued CPU grant survives transaction cleanup and any owned
+process rotation. `compiler_capacity_release` records the exact admission
+after release, including failed delivery and cancellation. STOP and deployment
+changes drain accepted work before rejecting the backlog.
+
+On loss of a shared transaction the daemon queues a
+fresh connection on the inherited private listener `TIDEPOOL_WORKER_REARM_FD`
+and sends the lane index as a big-endian u32 on stdin. The worker echoes it
+on stdout after joining that lane and rearming it. Only then does the daemon
+shut down its end of the old socket. This receipt retires the
+resources of that transaction only. Loss of the receipt or a hard process
+fault requires process retirement and interrupts every unfinished lane in
+that process. Accepted requests are never replayed.
 
 Daemon acceptance issues an admission identity before the queued worker starts.
 Only a successful worker BEGIN issues the actual daemon epoch, slot and existing
-worker boot nonce. The v6 transaction stream carries that location once before
+worker boot nonce. The v9 transaction stream carries that location once before
 output or END acknowledgement; malformed, duplicate, late or wrong-epoch metadata
 poisons accepted framing without replay. Failure before BEGIN leaves location
 unobserved. Returned daemon transaction results carry this actual location;
@@ -168,14 +178,14 @@ Changing job width does not add worker processes, but can increase one worker's
 RSS and make its existing rotation ceiling arrive sooner. The accept owner
 observes ancestor cgroup quotas/cpusets, ancestor memory remaining and host
 memory headroom before acceptance. Preparation cannot borrow the reserved
-foreground CPU allowance or warm worker. These defaults require measured latency
+foreground CPU allowance or reserved lane. These defaults require measured latency
 qualification; available CPU count alone does not establish a passing allocation.
 Explicit `max` and a controller file absent from an existing cgroup impose no
 additional memory limit. Unreadable or malformed installed memory limits, missing cgroup
 directories, and unusable usage evidence under a finite limit establish zero
 headroom; they cannot substitute host availability for the enclosing constraint.
 
-A daemon with one live worker or insufficient CPU for a separate foreground
+A daemon with one live lane or insufficient CPU for a separate foreground
 reservation reports a typed preparation-capacity refusal immediately. This proves
 non-submission and permits neither a busy retry nor direct rebinding. Foreground
 continues to use the serial worker. Temporary occupied capacity retains bounded
@@ -193,7 +203,7 @@ slot, workload, jobs and capabilities. This extends the daemon's existing owner;
 there is no second supervisor, global budget registry or jobserver.
 
 Mutable GHC interface/object products are private to a daemon epoch and worker
-slot below the requested logical build-products root. Successive requests and
+lane below the requested logical build-products root. Successive requests and
 worker rotations reuse that slot's directory only after its former child is
 reaped. Independent daemons and direct invocations receive fresh namespaces;
 disk warmth across daemon reboots/direct invocations is deliberately sacrificed
@@ -257,8 +267,8 @@ keep compiler interpretation in the Haskell worker.
 
 Unix socket and bound stdio requests carry two little-endian u32-length
 frames, first the raw cwd and then one binary `ExtractRequest`. Daemon
-preflight returns `TPDPI005`. A one-shot Unix request uses `TPDRQ003` and
-a daemon transaction uses `TPDTR007`. A direct frontend bound through
+preflight returns `TPDPI006`. A one-shot Unix request uses `TPDRQ003` and
+a daemon transaction uses `TPDTR009`. A direct frontend bound through
 `--compiler-endpoint-v2` announces `TPCID003` and accepts `TPDTR008` for
 transactions. Both endpoints require matched peers. The resident worker loop
 uses the same body after placement. Only the process command line carries

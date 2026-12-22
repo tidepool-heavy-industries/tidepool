@@ -97,31 +97,37 @@ pins. When the project already has a `flake.nix`, `exomonad new` leaves it alone
 and prints the input line to add and the lock command to run. Until the pin
 resolves, a session still starts, without `J`, and the agent is told so.
 
-The resident compiler is owned by the run's Compiler tmux window. Its worker
-count, per-worker RSS rotation ceiling and optional foreground job width can be
-set in `.exomonad/config.toml`:
+The run's Compiler tmux window owns the resident compiler. To allow two
+concurrent transactions in one GHC process, set these values in
+`.exomonad/config.toml`.
 
 ```toml
 [compiler]
-workers = 2
+workers = 1
+lanes = 2
 rss_ceiling_mb = 10240
-foreground_jobs = 8
+foreground_jobs = 2
 ```
 
-`workers` is the number of resident GHC worker processes; `foreground_jobs` is
-the maximum module/executor jobs and runtime capabilities granted to one
-foreground request. Raising job width does not add worker processes. Both
-settings must be positive when supplied. Omitted settings retain one worker, a
-7168 MiB rotation ceiling, and the daemon's default of two foreground jobs.
-The example's worker count and RSS ceiling are the approved swarm-01
-measurement configuration; each worker may reach 10 GiB, and the enclosing
-systemd slice remains the aggregate memory limit. Wider job grants can increase
-per-worker RSS and cause earlier rotation, so qualify job width with the target
-workload before raising it. The 8-job value illustrates a trial setting, not a
-global default. Choose the RSS ceiling separately from measured worker growth;
-do not derive it from the job count. The compiler trace records daemon epoch,
-daemon/worker PIDs, queue wait, service time and worker RSS so rotation is
-visible in measurements.
+`workers` counts GHC processes. Each process admits up to `lanes`
+transactions, sharing its resident compiler state and RSS ceiling.
+Ordinary World expressions and bindings can compile concurrently. Operations
+that require exclusive access, including module declarations, wait for
+other active compilations in that process. Cancelling one transaction
+normally leaves the others running. A process failure interrupts unfinished
+work on every lane in that process.
+
+`foreground_jobs` limits parallel work within a single foreground request.
+A shared process has a fixed number of GHC runtime capabilities. The daemon
+also limits the jobs it grants across all processes to available CPUs. A
+lane count above one requires at least that many available CPUs.
+
+All four settings must be positive. Defaults are one worker, one lane, a
+7168 MiB rotation ceiling and two foreground jobs. The example lets one
+worker reach 10 GiB. The enclosing systemd slice limits aggregate memory.
+Measure RSS and rotation on your workload when raising concurrency. The
+compiler trace records the daemon epoch, daemon and worker PIDs, worker slot
+and lane, queue wait, service time and worker RSS.
 
 An `AgentSpec` declares an agent's hosted tool record and child effect row. Each
 typed request supplies raw input and selects its reply type at the compiled

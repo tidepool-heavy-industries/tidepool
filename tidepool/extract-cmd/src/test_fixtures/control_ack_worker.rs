@@ -57,6 +57,10 @@ fn main() {
         println!("portable-direct-complete");
         return;
     }
+    if std::env::args().any(|arg| arg == "--worker-loop-v4") {
+        serve_lanes();
+        return;
+    }
     let first_worker = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -324,4 +328,68 @@ fn native_exchange(
     output.write_all(result).unwrap();
     output.write_all(&0u32.to_le_bytes()).unwrap();
     output.flush().unwrap();
+}
+
+fn serve_lanes() {
+    use std::os::unix::io::FromRawFd;
+    use std::os::unix::net::UnixStream;
+    let listener = unsafe {
+        std::os::unix::net::UnixListener::from_raw_fd(
+            std::env::var("TIDEPOOL_WORKER_REARM_FD")
+                .unwrap()
+                .parse()
+                .unwrap(),
+        )
+    };
+    let spawn = |lane: usize, mut stream: UnixStream| {
+        Some((
+            stream.try_clone().unwrap(),
+            std::thread::spawn(move || {
+                let mut command = [0];
+                while stream.read_exact(&mut command).is_ok() {
+                    assert_eq!(command, [1]);
+                    stream.write_all(&[1]).unwrap();
+                    loop {
+                        if stream.read_exact(&mut command).is_err() {
+                            return;
+                        }
+                        if command == [0] {
+                            break;
+                        }
+                        assert_eq!(command, [1]);
+                        let _cwd = frame(&mut stream);
+                        let _body = frame(&mut stream);
+                        let response = format!("{}:{}", std::process::id(), lane);
+                        stream.write_all(&0i32.to_le_bytes()).unwrap();
+                        stream
+                            .write_all(&(response.len() as u32).to_le_bytes())
+                            .unwrap();
+                        stream.write_all(response.as_bytes()).unwrap();
+                        stream.write_all(&0u32.to_le_bytes()).unwrap();
+                    }
+                    stream.write_all(&[1]).unwrap();
+                }
+            }),
+        ))
+    };
+    let mut threads: Vec<_> = std::env::var("TIDEPOOL_WORKER_FDS")
+        .unwrap()
+        .split(',')
+        .enumerate()
+        .map(|(lane, fd)| {
+            spawn(lane, unsafe {
+                UnixStream::from_raw_fd(fd.parse().unwrap())
+            })
+        })
+        .collect();
+    let mut cancel = [0; 4];
+    while std::io::stdin().read_exact(&mut cancel).is_ok() {
+        let lane = u32::from_be_bytes(cancel) as usize;
+        let (stream, thread) = threads[lane].take().unwrap();
+        stream.shutdown(std::net::Shutdown::Both).unwrap();
+        thread.join().unwrap();
+        threads[lane] = spawn(lane, listener.accept().unwrap().0);
+        std::io::stdout().write_all(&cancel).unwrap();
+        std::io::stdout().flush().unwrap();
+    }
 }

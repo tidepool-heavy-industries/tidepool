@@ -127,9 +127,11 @@ pub fn fresh_compiler_owner_environment_keys() -> impl Iterator<Item = &'static 
 /// Per-worker rotation ceiling for the production session's default single worker.
 pub const SESSION_WORKER_RSS_CEILING_MB: u64 = 7 * 1024;
 
-/// Explicit per-request maxima, independently of resident worker process count.
+/// Transaction concurrency and per-request maxima within each resident worker.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct CompilerJobAllowances {
+    /// Concurrent transactions sharing one GHC process.
+    pub lanes: Option<std::num::NonZeroUsize>,
     pub foreground: Option<std::num::NonZeroUsize>,
     pub preparation: Option<std::num::NonZeroUsize>,
 }
@@ -157,6 +159,9 @@ pub fn persistent_daemon_arguments(
             OsString::from("--rss-ceiling-mb"),
             ceiling.to_string().into(),
         ]);
+    }
+    if let Some(lanes) = allowances.lanes {
+        args.extend([OsString::from("--lanes"), lanes.to_string().into()]);
     }
     if let Some(jobs) = allowances.foreground {
         args.extend([OsString::from("--foreground-jobs"), jobs.to_string().into()]);

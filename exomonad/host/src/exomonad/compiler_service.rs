@@ -87,6 +87,9 @@ pub(super) fn check_invocation(
         "--workers".into(),
         compiler.workers.to_string().into(),
     ];
+    if let Some(lanes) = compiler.lanes {
+        args.extend(["--lanes".into(), lanes.to_string().into()]);
+    }
     if let Some(jobs) = compiler.foreground_jobs {
         args.extend(["--foreground-jobs".into(), jobs.to_string().into()]);
     }

@@ -743,6 +743,7 @@ fn write_fixture_config(authored: &Path, config: &ExomonadConfig) {
 struct CompilerConfig {
     workers: std::num::NonZeroUsize,
     rss_ceiling_mb: std::num::NonZeroU64,
+    lanes: Option<std::num::NonZeroUsize>,
     foreground_jobs: Option<std::num::NonZeroUsize>,
 }
 
@@ -754,6 +755,7 @@ impl Default for CompilerConfig {
                 tidepool_extract_cmd::SESSION_WORKER_RSS_CEILING_MB,
             )
             .unwrap(),
+            lanes: None,
             foreground_jobs: None,
         }
     }
@@ -2536,6 +2538,7 @@ fn compiler_daemon_launch(
             compiler.workers.get(),
             Some(compiler.rss_ceiling_mb.get()),
             tidepool_extract_cmd::CompilerJobAllowances {
+                lanes: compiler.lanes,
                 foreground: compiler.foreground_jobs,
                 preparation: None,
             },
@@ -7498,7 +7501,7 @@ mod tests {
             ]
         );
         let configured: ExomonadConfig = toml::from_str(
-            "[defaults]\nmodel = \"test\"\n[compiler]\nworkers = 2\nrss_ceiling_mb = 10240\nforeground_jobs = 8\n",
+            "[defaults]\nmodel = \"test\"\n[compiler]\nworkers = 2\nlanes = 3\nrss_ceiling_mb = 10240\nforeground_jobs = 8\n",
         )
         .unwrap();
         let configured_launch = compiler_daemon_launch(
@@ -7542,6 +7545,10 @@ mod tests {
         assert!(configured_launch
             .args
             .windows(2)
+            .any(|pair| pair == ["--lanes", "3"]));
+        assert!(configured_launch
+            .args
+            .windows(2)
             .any(|pair| pair == ["--rss-ceiling-mb", "10240"]));
         assert!(configured_launch
             .args
@@ -7549,6 +7556,7 @@ mod tests {
             .any(|pair| pair == ["--foreground-jobs", "8"]));
         for setting in [
             "workers = 0",
+            "lanes = 0",
             "rss_ceiling_mb = 0",
             "foreground_jobs = 0",
             "unknown = 2",
