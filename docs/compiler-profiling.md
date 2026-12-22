@@ -487,8 +487,12 @@ scoring whole displays.
 Compare these observations on the same driver, worker and source domain.
 
 * Pair `exact_iface_decode_reads` with `exact_iface_decode_reuse` by owner.
-  The selected primary can lend a decode across matching World successors
-  in one NameCache. Each consumer still supplies its own input token.
+  The selected primary can lend raw decodes across successors and fresh
+  admissions in the same NameCache. Each reader supplies its own token.
+  For worker switches, match the worker that ran activation preview and the
+  available retention budget. Compare the same worker's earlier and later
+  requests by module. An earlier preview can warm the original-image decoder
+  independently of the selected primary.
 * `world.cell.committed_driver_reused_modules` counts a successful join with
   a committed graph. `world.cell.qualified_driver_reused_modules` counts a
   join with this operation's canonical qualification. That qualification

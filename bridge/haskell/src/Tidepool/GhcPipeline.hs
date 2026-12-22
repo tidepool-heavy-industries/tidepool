@@ -2824,6 +2824,26 @@ lookupCompilerWorld :: String -> CompilerWorldCache -> Maybe HeldCompilerWorld
 lookupCompilerWorld root cache =
   (\(CachedCompilerWorld _ _ _ world) -> world) <$> Map.lookup root (cachedCompilerWorlds cache)
 
+sameWorldSourceDomain :: WorldInputFacts -> WorldInputFacts -> Bool
+sameWorldSourceDomain left right =
+  worldInputsProducer left == worldInputsProducer right
+    && worldInputsProfile left == worldInputsProfile right
+    && worldSourceDomainSha256 (worldInputsSources left) == worldSourceDomainSha256 (worldInputsSources right)
+
+-- Full admissions have no predecessor, but can select the same primary.
+-- Share only its seal-limited decoder. Each World still owns its input bytes
+-- and every demand supplies a fresh token under the issuing NameCache.
+admitWorldPrimaryDecoder :: CompilerUniverse -> WorldInputFacts -> IO (Maybe WorldPrimaryDecoder)
+admitWorldPrimaryDecoder universe facts
+  | worldInputsPrimaryIsEmpty facts = pure Nothing
+  | otherwise = case Map.foldr select Nothing (cachedCompilerWorlds (universeWorlds universe)) of
+      Just decoder -> decoder `seq` pure (Just decoder)
+      Nothing -> newWorldPrimaryDecoder (universeOriginalInputs universe) facts
+  where
+    select (CachedCompilerWorld _ _ _ (HeldCompilerWorld prior _ backing _)) next
+      | worldInputsSamePrimary prior facts && sameWorldSourceDomain prior facts = worldBackingPrimary backing <|> next
+      | otherwise = next
+
 compilerWorldCacheCharge :: CompilerWorldCache -> (Integer,Int)
 compilerWorldCacheCharge cache = (compilerWorldRetainedBytes cache,compilerWorldRetainedNodes cache)
 
@@ -2973,10 +2993,7 @@ retainHeldWorldSuccessor :: IORef CompilerUniverse -> HeldCompilerWorld -> World
   -> (HeldCompilerWorld -> IO result) -> IO result
 retainHeldWorldSuccessor universeRef (HeldCompilerWorld base _ materialized preparedRef) successorInputs reference publish = mask $ \_ -> do
   let facts = worldSuccessorFacts successorInputs
-  unless (worldInputsProducer base == worldInputsProducer facts
-      && worldInputsProfile base == worldInputsProfile facts
-      && worldSourceDomainSha256 (worldInputsSources base) == worldSourceDomainSha256 (worldInputsSources facts))
-    (throwIO WorldCellCorrupt)
+  unless (sameWorldSourceDomain base facts) (throwIO WorldCellCorrupt)
   WorldPreparedModules table receipts dependencies demandScope support <- readIORef preparedRef
   universe <- readIORef universeRef
   updatedScope <- traverse (updateSegmentDemandScope (universeBootEnvironment universe)
@@ -11272,7 +11289,7 @@ withResidentCompilerScopes baseIncludes useRequests = do
                                       (void . releaseRegisteredWorldMaterialization universe) directory (worldInputsSources facts)
                                       (worldInputsSourceModuleHints facts) $ \materialized -> do
                                         table <- newIORef emptyWorldPreparedModules
-                                        primary <- newWorldPrimaryDecoder (universeOriginalInputs selected) facts
+                                        primary <- admitWorldPrimaryDecoder selected facts
                                         let world = HeldCompilerWorld facts reference (materialized {worldBackingPrimary=primary}) table
                                         _ <- evaluate (length (worldRealizationText reference))
                                         current <- readIORef universe

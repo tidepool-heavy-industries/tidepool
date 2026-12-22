@@ -112,8 +112,13 @@ still checks reachability and exclusions and supplies its own locations.
 The same ticket scan offers canonical bodies for independent version checks.
 The sibling supplies no mutable header table or installed HOME details.
 
-A successor with the same authenticated primary selection can also borrow
-its predecessor's interface decoder. A closed canonical selection may retain
+A successor can keep its predecessor's raw interface decoder when the
+authenticated primary selection is unchanged. On full admission, a worker
+can borrow that decoder from a retained World with the same primary,
+producer, profile and source domain. The decoder accepts only its selected
+seals. Each admission checks its own input token and uses a separate layer
+for visible values and operands. The last matching World releases the shared
+layer. A closed canonical selection may retain
 its exact HOME allocations when GHC tied the details in the worker boot
 context. This keeps the previous target, temporary Finder and diagnostic
 hooks out of lazy interface details. Hydration selects overlapping inputs

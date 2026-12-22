@@ -4762,9 +4762,10 @@ worldCanonicalOriginalReuse = withTiming $ withScratch $ \work ->
             headers active = [(key,if key `elem` active then [1] else [])
               | key <- headerParses ++ headerHits ++ driverParses ++ driverHits]
             qualified = [(attempts,[1]),(shared,[toInteger (length names)])]
-            coldWork = (retained,[]) : qualified ++ headers headerParses
+            decodes values = [("exact_iface_decode_reads." ++ name,values) | name <- names]
+            coldWork = (retained,[]) : qualified ++ headers headerParses ++ decodes [1]
             warmWork = [(scanned,[]),(retained,[toInteger (length names)])
-              ,("world.cell.committed_qualification_homes",[toInteger (length names)])] ++ qualified ++ headers []
+              ,("world.cell.committed_qualification_homes",[toInteger (length names)])] ++ qualified ++ headers [] ++ decodes []
             issue expectedHeaders compiler world reference label generation expression = do
               let projected = "original_support_new_groups"
                   offered = "original_rebound_group_offers"
@@ -4812,7 +4813,7 @@ worldCanonicalOriginalReuse = withTiming $ withScratch $ \work ->
           reference <- scopedEnsureWorld compiler (ExactInputsRequest siblingIdentity (CompleteExactInputs siblingPath))
             >>= requireReady
           let siblingWork = [(scanned,[1]),(retained,[toInteger (length names)])
-                ,("world.cell.committed_qualification_homes",[])] ++ qualified ++ headers []
+                ,("world.cell.committed_qualification_homes",[])] ++ qualified ++ headers [] ++ decodes []
           (sibling,fresh,offers,reused) <- issue siblingWork compiler siblingIdentity reference "slice-sibling" 161 narrow
           unless (fresh == 2 && offers == 2 && reused == 1 && sibling == first)
             (fail ("canonical sibling lost selected group evidence: " ++ show (fresh,offers,reused,sibling == first)))
