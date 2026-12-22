@@ -583,17 +583,36 @@ struct RequestOrdinal(u64);
 /// when another slot rotates its worker. The daemon owns admission issuance.
 #[derive(Debug)]
 pub(crate) struct DaemonTransaction {
-    pub(crate) stream: UnixStream,
+    stream: UnixStream,
     epoch: DaemonEpoch,
     admission_id: AdmissionId,
+    // Issued commands and observed placement remain facts even after the
+    // response decoder can no longer advance.
     next_request: RequestOrdinal,
-    received_outputs: u64,
     worker_location: Option<crate::CompilerWorkerLocation>,
-    terminal: Option<DaemonFailure>,
-    framing_known: bool,
-    end_sent: bool,
-    request_abandoned: bool,
+    wire: TransactionWire,
     cancellation: Option<crate::CompilerTransactionCancellation>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ResponseCursor {
+    received_outputs: u64,
+}
+
+#[derive(Debug)]
+enum TransactionWire {
+    Ready(ResponseCursor),
+    // The next byte starts an event. Until a full output is validated,
+    // close may drain a failure but may not send another command or END.
+    DrainOnly(ResponseCursor),
+    Terminal(DaemonFailure),
+    Unusable,
+}
+
+#[derive(Debug)]
+pub(crate) struct DaemonCloseFailure {
+    pub(crate) cause: DaemonError,
+    pub(crate) disconnect: io::Result<()>,
 }
 
 #[derive(Clone, Debug)]
@@ -648,7 +667,7 @@ impl From<DaemonFailure> for DaemonClose {
 
 enum FailureBoundary<'a> {
     Single(&'a [u8; 32], AdmissionId),
-    Ordered(&'a DaemonTransaction),
+    Ordered(&'a DaemonTransaction, ResponseCursor),
 }
 
 impl DaemonFailure {
@@ -657,7 +676,7 @@ impl DaemonFailure {
         // reading it, but the server cannot parse those requests before START.
         let (epoch, admission_id, location, parse_limit, received) = match boundary {
             FailureBoundary::Single(epoch, id) => (epoch, id, None, 1, 0),
-            FailureBoundary::Ordered(tx) => {
+            FailureBoundary::Ordered(tx, cursor) => {
                 let location = tx.worker_location();
                 let limit = location.map_or(0, |_| tx.next_request.0 - 1);
                 (
@@ -665,7 +684,7 @@ impl DaemonFailure {
                     tx.admission_id,
                     location,
                     limit,
-                    tx.received_outputs,
+                    cursor.received_outputs,
                 )
             }
         };
@@ -785,7 +804,16 @@ fn read_transaction_event_with_budget(
     reader: &mut impl Read,
     remaining: &mut u32,
 ) -> Result<TransactionEvent, DaemonError> {
-    match read_exact_or_crash(reader, 1)?[0] {
+    let tag = read_exact_or_crash(reader, 1)?[0];
+    read_transaction_event_body(reader, remaining, tag)
+}
+
+fn read_transaction_event_body(
+    reader: &mut impl Read,
+    remaining: &mut u32,
+    tag: u8,
+) -> Result<TransactionEvent, DaemonError> {
+    match tag {
         TRANSACTION_STARTED => {
             let epoch = read_exact_or_crash(reader, 32)?
                 .try_into()
@@ -945,6 +973,25 @@ fn write_retirement(
 }
 
 impl DaemonTransaction {
+    fn accepted(
+        stream: UnixStream,
+        epoch: DaemonEpoch,
+        admission_id: AdmissionId,
+        cancellation: Option<crate::CompilerTransactionCancellation>,
+    ) -> Self {
+        Self {
+            stream,
+            epoch,
+            admission_id,
+            next_request: RequestOrdinal(1),
+            worker_location: None,
+            wire: TransactionWire::Ready(ResponseCursor {
+                received_outputs: 0,
+            }),
+            cancellation,
+        }
+    }
+
     pub(crate) fn worker_location(&self) -> Option<&crate::CompilerWorkerLocation> {
         self.worker_location.as_ref()
     }
@@ -958,50 +1005,62 @@ impl DaemonTransaction {
         remaining: &mut u32,
     ) -> Result<TransactionEvent, DaemonError> {
         loop {
+            let cursor = match self.wire {
+                TransactionWire::Ready(cursor) | TransactionWire::DrainOnly(cursor) => cursor,
+                TransactionWire::Terminal(_) | TransactionWire::Unusable => {
+                    return Err(DaemonError::Protocol(
+                        "response stream already closed".into(),
+                    ));
+                }
+            };
             let mut reader = TransactionReader {
                 stream: &mut self.stream,
                 deadline,
                 cancellation: self.cancellation.clone(),
             };
-            let event = read_transaction_event_with_budget(&mut reader, remaining);
-            if event.is_err() {
-                self.framing_known = false;
+            // Losing a byte inside an event destroys framing. A deadline
+            // before its first byte leaves a known boundary for retirement.
+            self.wire = TransactionWire::Unusable;
+            let mut tag = [0];
+            if let Err(failure) = reader.read_field(&mut tag) {
+                if !failure.unread.is_empty() {
+                    self.wire = TransactionWire::DrainOnly(cursor);
+                }
+                return Err(daemon_read_error(failure.error));
             }
-            let event = event?;
-            if let TransactionEvent::Started(location) = event {
-                if self.worker_location.is_some()
-                    || self.received_outputs != 0
-                    || self.terminal.is_some()
-                    || location.epoch() != &self.epoch.0
-                {
-                    self.framing_known = false;
+            let event = read_transaction_event_body(&mut reader, remaining, tag[0])?;
+            match event {
+                TransactionEvent::Started(location) => {
+                    if self.worker_location.is_some()
+                        || cursor.received_outputs != 0
+                        || location.epoch() != &self.epoch.0
+                    {
+                        return Err(DaemonError::Protocol(
+                            "worker start differs from accepted transaction".into(),
+                        ));
+                    }
+                    self.worker_location = Some(location);
+                    self.wire = TransactionWire::DrainOnly(cursor);
+                    continue;
+                }
+                TransactionEvent::Failed(ref failure) => {
+                    if !failure.matches(FailureBoundary::Ordered(self, cursor)) {
+                        return Err(DaemonError::Protocol(
+                            "failure differs from exact accepted transaction".into(),
+                        ));
+                    }
+                }
+                _ if self.worker_location.is_none() => {
                     return Err(DaemonError::Protocol(
-                        "worker start differs from accepted transaction".into(),
+                        "worker result precedes actual BEGIN location".into(),
                     ));
                 }
-                self.worker_location = Some(location);
-                continue;
+                // Native coordinates precede a separately budgeted payload.
+                // Only the request owner can finish reading this event.
+                TransactionEvent::NativeDemand(..) => return Ok(event),
+                _ => {}
             }
-            if matches!(
-                event,
-                TransactionEvent::Output(_)
-                    | TransactionEvent::NativeDemand(..)
-                    | TransactionEvent::EndAcknowledged
-            ) && self.worker_location.is_none()
-            {
-                self.framing_known = false;
-                return Err(DaemonError::Protocol(
-                    "worker result precedes actual BEGIN location".into(),
-                ));
-            }
-            if let TransactionEvent::Failed(failure) = &event {
-                if self.terminal.is_some() || !failure.matches(FailureBoundary::Ordered(self)) {
-                    self.framing_known = false;
-                    return Err(DaemonError::Protocol(
-                        "failure differs from exact accepted transaction".into(),
-                    ));
-                }
-            }
+            self.wire = TransactionWire::DrainOnly(cursor);
             return Ok(event);
         }
     }
@@ -1017,19 +1076,12 @@ impl DaemonTransaction {
         stream: UnixStream,
         cancellation: Option<crate::CompilerTransactionCancellation>,
     ) -> Self {
-        Self {
+        Self::accepted(
             stream,
-            epoch: DaemonEpoch([0; 32]),
-            admission_id: AdmissionId::FIRST,
-            next_request: RequestOrdinal(1),
-            received_outputs: 0,
-            worker_location: None,
-            terminal: None,
-            framing_known: true,
-            end_sent: false,
-            request_abandoned: false,
+            DaemonEpoch([0; 32]),
+            AdmissionId::FIRST,
             cancellation,
-        }
+        )
     }
 }
 
@@ -1557,19 +1609,8 @@ fn transaction_admission(
     let deadline = admission.reader.deadline;
     let withdrawn = admission.withdrawn;
     let cancellation = admission.reader.cancellation;
-    let mut transaction = DaemonTransaction {
-        stream,
-        epoch: DaemonEpoch(*epoch),
-        admission_id,
-        next_request: RequestOrdinal(1),
-        received_outputs: 0,
-        worker_location: None,
-        terminal: None,
-        framing_known: true,
-        end_sent: false,
-        request_abandoned: false,
-        cancellation,
-    };
+    let mut transaction =
+        DaemonTransaction::accepted(stream, DaemonEpoch(*epoch), admission_id, cancellation);
     if let Some(cause) = withdrawn {
         let retirement = match transaction.read_event(deadline) {
             Ok(TransactionEvent::Failed(failure)) => Some(Box::new(failure)),
@@ -1595,36 +1636,11 @@ pub(crate) fn execute_native_transaction_request(
     exchange: &mut Exchange,
     resolver: &mut dyn crate::NativeDemandResolver,
 ) -> Result<Output, DaemonError> {
-    struct NativeRequestGuard<'a> {
-        transaction: &'a mut DaemonTransaction,
-        completed: bool,
-    }
-    impl Drop for NativeRequestGuard<'_> {
-        fn drop(&mut self) {
-            if !self.completed {
-                // A consumed demand leaves the worker awaiting its reply on
-                // normal failure or unwind. The existing close owner drains
-                // retirement; END must not be mistaken for a native reply.
-                self.transaction.request_abandoned = true;
-                self.transaction.stream.shutdown(Shutdown::Write).ok();
-            }
-        }
-    }
-    let mut request_guard = NativeRequestGuard {
-        transaction,
-        completed: false,
-    };
-    let result = execute_transaction_request_inner(
-        &mut *request_guard.transaction,
-        cwd,
-        request,
-        Some((exchange, resolver)),
-    );
-    request_guard.completed = result.is_ok();
-    result.map_err(|error| match error {
-        accepted @ DaemonError::AfterAcceptance(_) => accepted,
-        error => DaemonError::AfterAcceptance(Box::new(error)),
-    })
+    execute_transaction_request_inner(transaction, cwd, request, Some((exchange, resolver)))
+        .map_err(|error| match error {
+            accepted @ DaemonError::AfterAcceptance(_) => accepted,
+            error => DaemonError::AfterAcceptance(Box::new(error)),
+        })
 }
 
 fn execute_transaction_request_inner(
@@ -1633,21 +1649,33 @@ fn execute_transaction_request_inner(
     request: &ExtractRequest,
     mut native: Option<(&mut Exchange, &mut dyn crate::NativeDemandResolver)>,
 ) -> Result<Output, DaemonError> {
-    if !transaction.framing_known
-        || transaction.terminal.is_some()
-        || transaction.end_sent
-        || transaction.request_abandoned
-    {
+    let TransactionWire::Ready(cursor) = transaction.wire else {
         return Err(DaemonError::AfterAcceptance(Box::new(
             DaemonError::Protocol("compiler transaction no longer accepts requests".into()),
         )));
-    }
+    };
     let ordinal = transaction.next_request;
     transaction.next_request = RequestOrdinal(ordinal.0.checked_add(1).ok_or_else(|| {
         DaemonError::AfterAcceptance(Box::new(DaemonError::Protocol(
             "compiler request ordinal exhausted".into(),
         )))
     })?);
+    // A resolver may unwind. Leave the read half available for exact
+    // retirement while waking a worker that is still waiting for a reply.
+    struct RequestGuard<'a>(&'a mut DaemonTransaction);
+    impl Drop for RequestGuard<'_> {
+        fn drop(&mut self) {
+            if matches!(
+                self.0.wire,
+                TransactionWire::DrainOnly(_) | TransactionWire::Unusable
+            ) {
+                self.0.stream.shutdown(Shutdown::Write).ok();
+            }
+        }
+    }
+    transaction.wire = TransactionWire::DrainOnly(cursor);
+    let guard = RequestGuard(transaction);
+    let transaction = &mut *guard.0;
     identify_request(
         transaction.epoch,
         transaction.admission_id,
@@ -1683,14 +1711,8 @@ fn execute_transaction_request_inner(
             .as_ref()
             .is_some_and(|cancel| cancel.is_cancelled())
         {
-            if error.kind() == io::ErrorKind::BrokenPipe {
-                // A process fault closes the daemon's read half to wake idle
-                // clients. Its write half can still deliver exact retirement.
-                // Leave the response decoder at its known event boundary.
-                transaction.request_abandoned = true;
-            } else {
-                transaction.framing_known = false;
-            }
+            // A partial outbound write cannot advance the incoming cursor.
+            // A fault may already have delivered an exact retirement.
             return Err(DaemonError::AfterAcceptance(Box::new(DaemonError::Io(
                 error,
             ))));
@@ -1718,9 +1740,7 @@ fn execute_transaction_request_inner(
         let Ok(TransactionEvent::NativeDemand(observed, stage, sequence)) = event else {
             break event;
         };
-        transaction.framing_known = false;
         let Some((exchange, resolver)) = native.as_mut() else {
-            transaction.framing_known = false;
             break Err(DaemonError::Protocol("unsolicited native demand".into()));
         };
         let protocol = protocol.as_mut().expect("native transport protocol");
@@ -1738,7 +1758,7 @@ fn execute_transaction_request_inner(
             .budget
             .frame(&mut reader)
             .map_err(DaemonError::Io)?;
-        transaction.framing_known = true;
+        transaction.wire = TransactionWire::DrainOnly(cursor);
         let reply = protocol
             .resolve(
                 *resolver,
@@ -1767,17 +1787,19 @@ fn execute_transaction_request_inner(
         TransactionEvent::Output(output) => {
             if let Some(protocol) = protocol.as_mut() {
                 if let Err(error) = protocol.terminal(output.status.success()) {
-                    transaction.framing_known = false;
+                    transaction.wire = TransactionWire::Unusable;
                     return Err(DaemonError::Io(error));
                 }
             }
-            if ordinal.0 != transaction.received_outputs + 1 {
-                transaction.framing_known = false;
+            if ordinal.0 != cursor.received_outputs + 1 {
+                transaction.wire = TransactionWire::Unusable;
                 return Err(DaemonError::AfterAcceptance(Box::new(
                     DaemonError::Protocol("unexpected response ordinal".into()),
                 )));
             }
-            transaction.received_outputs += 1;
+            transaction.wire = TransactionWire::Ready(ResponseCursor {
+                received_outputs: ordinal.0,
+            });
             Ok(output)
         }
         TransactionEvent::Failed(failure) => {
@@ -1790,11 +1812,11 @@ fn execute_transaction_request_inner(
             } else {
                 failure.error()
             };
-            transaction.terminal = Some(failure);
+            transaction.wire = TransactionWire::Terminal(failure);
             Err(DaemonError::AfterAcceptance(Box::new(error)))
         }
         TransactionEvent::NativeDemand(..) | TransactionEvent::EndAcknowledged => {
-            transaction.framing_known = false;
+            transaction.wire = TransactionWire::Unusable;
             Err(DaemonError::AfterAcceptance(Box::new(
                 DaemonError::Protocol("unsolicited native demand or premature END".into()),
             )))
@@ -1856,60 +1878,59 @@ fn write_transaction_end(stream: &mut UnixStream, deadline: Instant) -> io::Resu
 }
 
 pub(crate) fn end_transaction(
-    transaction: &mut DaemonTransaction,
-) -> Result<DaemonClose, DaemonError> {
-    if !transaction.framing_known {
-        return Err(DaemonError::AfterAcceptance(Box::new(
-            DaemonError::Protocol("failed response framing cannot establish retirement".into()),
-        )));
-    }
-    if let Some(terminal) = transaction.terminal.take() {
-        return Ok(terminal.into());
-    }
-    // Sending END consumes the same close window as its acknowledgement.
-    // A requested major collection can extend only the acknowledgement.
+    mut transaction: DaemonTransaction,
+) -> Result<DaemonClose, DaemonCloseFailure> {
+    // Only a complete END write by this close permits an acknowledgement.
+    // Sending it consumes the same window as receiving the reply.
     let started = Instant::now();
-    if !transaction.end_sent && !transaction.request_abandoned {
-        if transaction
-            .cancellation
-            .as_ref()
-            .is_some_and(|cancel| cancel.is_cancelled())
+    let end_written = match transaction.wire {
+        TransactionWire::Terminal(failure) => return Ok(failure.into()),
+        TransactionWire::Unusable => Err(DaemonError::AfterAcceptance(Box::new(
+            DaemonError::Protocol("failed response framing cannot establish retirement".into()),
+        ))),
+        TransactionWire::DrainOnly(_) => Ok(false),
+        TransactionWire::Ready(_)
+            if transaction
+                .cancellation
+                .as_ref()
+                .is_some_and(|cancel| cancel.is_cancelled()) =>
         {
             transaction
                 .stream
                 .shutdown(Shutdown::Write)
-                .map_err(DaemonError::Io)?;
-        } else {
-            match write_transaction_end(
-                &mut transaction.stream,
-                started + crate::endpoint::DIRECT_CLOSE_TIMEOUT,
-            ) {
-                Ok(()) => transaction.end_sent = true,
-                // A fault may have delivered retirement before we attempted
-                // END. Without an END write, only retirement is admissible.
-                Err(error) if error.kind() == io::ErrorKind::BrokenPipe => {
-                    transaction.request_abandoned = true;
-                }
-                Err(error) => return Err(DaemonError::Io(error)),
+                .map(|()| false)
+                .map_err(DaemonError::Io)
+        }
+        TransactionWire::Ready(_) => match write_transaction_end(
+            &mut transaction.stream,
+            started + crate::endpoint::DIRECT_CLOSE_TIMEOUT,
+        ) {
+            Ok(()) => Ok(true),
+            // A fault can deliver exact retirement before we attempt END.
+            Err(error) if error.kind() == io::ErrorKind::BrokenPipe => Ok(false),
+            Err(error) => Err(DaemonError::Io(error)),
+        },
+    };
+    end_written
+        .and_then(|written| {
+            let window = TransactionGc::configured().end_window(written);
+            match transaction.read_event(started + window)? {
+                TransactionEvent::Failed(failure) => Ok(failure.into()),
+                TransactionEvent::EndAcknowledged if written => Ok(DaemonClose::Clean(
+                    crate::endpoint::DaemonEndAcknowledgement {
+                        epoch: transaction.epoch.0,
+                        admission_id: transaction.admission_id.get(),
+                    },
+                )),
+                _ => Err(DaemonError::AfterAcceptance(Box::new(
+                    DaemonError::Protocol("unexpected event while closing transaction".into()),
+                ))),
             }
-        }
-    }
-    let window = TransactionGc::configured().end_window(transaction.end_sent);
-    match transaction.read_event(started + window)? {
-        TransactionEvent::Failed(failure) => Ok(failure.into()),
-        TransactionEvent::EndAcknowledged if transaction.end_sent => Ok(DaemonClose::Clean(
-            crate::endpoint::DaemonEndAcknowledgement {
-                epoch: transaction.epoch.0,
-                admission_id: transaction.admission_id.get(),
-            },
-        )),
-        _ => {
-            transaction.framing_known = false;
-            Err(DaemonError::AfterAcceptance(Box::new(
-                DaemonError::Protocol("unexpected event while closing transaction".into()),
-            )))
-        }
-    }
+        })
+        .map_err(|cause| DaemonCloseFailure {
+            cause,
+            disconnect: transaction.stream.shutdown(Shutdown::Both),
+        })
 }
 
 fn decode_admission(reader: &mut impl Read, marker: u8) -> Result<AdmissionId, DaemonError> {
@@ -10922,13 +10943,13 @@ tidepool-reuse-error: witness failed\n";
                         transaction.read_event(Instant::now() + Duration::from_secs(1)),
                         Err(DaemonError::Protocol(_))
                     ));
-                    assert!(!transaction.framing_known);
-                    assert!(end_transaction(&mut transaction).is_err());
+                    assert!(matches!(transaction.wire, TransactionWire::Unusable));
+                    assert!(end_transaction(transaction).is_err());
                 }
             } else {
                 assert!(matches!(result, Err(DaemonError::Protocol(_))));
-                assert!(!transaction.framing_known);
-                assert!(end_transaction(&mut transaction).is_err());
+                assert!(matches!(transaction.wire, TransactionWire::Unusable));
+                assert!(end_transaction(transaction).is_err());
             }
         }
     }
@@ -10968,19 +10989,24 @@ tidepool-reuse-error: witness failed\n";
             (true, 0, 1),
         ] {
             let (client, mut server) = UnixStream::pair().unwrap();
-            let mut txn = DaemonTransaction::for_test(client);
+            let txn = DaemonTransaction::for_test(client);
             if started {
                 write_worker_started(&mut server, &[0; 32], 0, &[2; 32]).unwrap();
             }
             wire[1] = epoch;
             wire[33..].copy_from_slice(&id.to_le_bytes());
             server.write_all(&wire).unwrap();
-            let close = end_transaction(&mut txn);
+            let close = end_transaction(txn);
             if !started && epoch == 0 && id == 1 {
                 assert!(matches!(close, Ok(DaemonClose::NotStarted(_))));
             } else {
-                assert!(matches!(close, Err(DaemonError::Protocol(_))));
-                assert!(!txn.framing_known);
+                assert!(matches!(
+                    close,
+                    Err(DaemonCloseFailure {
+                        cause: DaemonError::Protocol(_),
+                        ..
+                    })
+                ));
             }
         }
     }
@@ -11021,7 +11047,7 @@ tidepool-reuse-error: witness failed\n";
                     ));
                 } else {
                     assert!(matches!(result, Err(DaemonError::Protocol(_))));
-                    assert!(!transaction.framing_known);
+                    assert!(matches!(transaction.wire, TransactionWire::Unusable));
                 }
             }
         }
@@ -11098,8 +11124,56 @@ tidepool-reuse-error: witness failed\n";
                 assert_eq!(observed.failure, terminal.failure);
             } else {
                 assert!(result.is_err());
-                assert!(!transaction.framing_known);
+                assert!(matches!(transaction.wire, TransactionWire::Unusable));
             }
+        }
+    }
+
+    #[test]
+    fn ordered_failure_after_output_requires_exact_progress_and_closes_once() {
+        for (parsed, emitted, valid) in [
+            (1, 1, true),
+            (2, 1, true),
+            (0, 1, false),
+            (2, 0, false),
+            (3, 1, false),
+        ] {
+            let (client, mut peer) = UnixStream::pair().unwrap();
+            peer.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+            let mut transaction = DaemonTransaction::for_test(client);
+            write_worker_started(&mut peer, &[0; 32], 2, &[1; 32]).unwrap();
+            peer.write_all(&[TRANSACTION_OUTPUT]).unwrap();
+            write_response(
+                &mut peer,
+                &crate::ReceivedCompilerDiagnostic {
+                    code: 0,
+                    stdout: Vec::new(),
+                    stderr: Vec::new(),
+                },
+            )
+            .unwrap();
+            write_retirement(&mut peer, &retirement_fixture(parsed, emitted)).unwrap();
+            let request = |tx: &mut DaemonTransaction| {
+                execute_test_transaction_request(tx, Path::new("/fixture"), &["Cell.hs".into()])
+            };
+            assert!(request(&mut transaction).unwrap().status.success());
+            assert!(request(&mut transaction).unwrap_err().was_accepted());
+            assert_eq!(transaction.worker_location().unwrap().slot(), 2);
+            assert!(!request(&mut transaction).unwrap_err().permits_rebind());
+            let result = end_transaction(transaction);
+            if valid {
+                assert!(matches!(result, Ok(DaemonClose::Retired(_))), "{result:?}");
+            } else {
+                assert!(result.unwrap_err().disconnect.is_ok());
+            }
+            for _ in 0..2 {
+                assert_eq!(
+                    read_exact_or_crash(&mut peer, 1).unwrap(),
+                    [TRANSACTION_REQUEST]
+                );
+                read_request(&mut peer).unwrap();
+            }
+            assert_eq!(peer.read(&mut [0]).unwrap(), 0, "no further request or END");
         }
     }
 
@@ -11130,9 +11204,10 @@ tidepool-reuse-error: witness failed\n";
                     assert!(error.was_accepted());
                     assert!(!error.permits_rebind());
                 }
-                let result = end_transaction(&mut transaction);
-                assert!(!transaction.end_sent);
-                assert!(transaction.request_abandoned);
+                if request {
+                    assert!(matches!(transaction.wire, TransactionWire::DrainOnly(_)));
+                }
+                let result = end_transaction(transaction);
                 if case == 0 {
                     assert!(matches!(result, Ok(DaemonClose::Retired(_))));
                 } else {
@@ -11202,7 +11277,7 @@ tidepool-reuse-error: witness failed\n";
                     matches!(result, Err(DaemonError::AfterAcceptance(error)) if matches!(*error, DaemonError::Cancelled))
                 );
             }
-            let DaemonClose::Retired(observed) = end_transaction(&mut transaction).unwrap() else {
+            let DaemonClose::Retired(observed) = end_transaction(transaction).unwrap() else {
                 panic!("cancelled work cannot acknowledge END")
             };
             assert!(matches!(
@@ -11210,7 +11285,6 @@ tidepool-reuse-error: witness failed\n";
                 crate::CompilerWorkerRetirement::Reaped(_)
             ));
             assert_eq!(observed.worker_slot, 2);
-            assert!(!transaction.end_sent);
             server_thread.join().unwrap();
         }
     }
@@ -11229,9 +11303,9 @@ tidepool-reuse-error: witness failed\n";
             .is_err());
         assert!(started.elapsed() < Duration::from_secs(1));
         write_retirement(&mut server, &retirement_fixture(0, 0)).unwrap();
-        assert!(end_transaction(&mut transaction).is_err());
-        assert!(!transaction.framing_known);
-        assert!(!transaction.end_sent);
+        assert!(matches!(transaction.wire, TransactionWire::Unusable));
+        let failure = end_transaction(transaction).unwrap_err();
+        assert!(failure.disconnect.is_ok());
     }
 
     #[test]
@@ -11288,6 +11362,101 @@ tidepool-reuse-error: witness failed\n";
     }
 
     #[test]
+    fn native_resolver_unwind_drains_the_matching_retirement_without_end() {
+        struct Panic;
+        impl crate::NativeDemandResolver for Panic {
+            fn resolve_native_demand(
+                &mut self,
+                _: &crate::NativeDemand,
+                _: &crate::NativeDemandControl,
+            ) -> io::Result<crate::NativeReply> {
+                panic!("resolver control")
+            }
+        }
+        let (stream, mut peer) = UnixStream::pair().unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+        let mut transaction = DaemonTransaction::for_test(stream);
+        let mut exchange = test_native_exchange();
+        write_worker_started(&mut peer, &[0; 32], 2, &[1; 32]).unwrap();
+        native_demand::write_demand(&mut peer, &exchange, 0, 1, b"need").unwrap();
+        let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            execute_native_transaction_request(
+                &mut transaction,
+                Path::new("/tmp"),
+                &test_request(&["Expr.hs".into()]),
+                &mut exchange,
+                &mut Panic,
+            )
+        }))
+        .unwrap_err();
+        assert_eq!(panic.downcast_ref::<&str>(), Some(&"resolver control"));
+        assert_eq!(
+            read_exact_or_crash(&mut peer, 1).unwrap(),
+            [native_demand::REQUEST]
+        );
+        assert_eq!(Exchange::read(&mut peer).unwrap(), exchange);
+        read_request(&mut peer).unwrap();
+        assert_eq!(peer.read(&mut [0]).unwrap(), 0, "no reply or END");
+        write_retirement(&mut peer, &retirement_fixture(1, 0)).unwrap();
+        assert!(matches!(
+            end_transaction(transaction),
+            Ok(DaemonClose::Retired(_))
+        ));
+    }
+
+    #[test]
+    fn native_timeout_drains_retirement_only_at_a_response_boundary() {
+        for partial in [false, true] {
+            let (stream, mut peer) = UnixStream::pair().unwrap();
+            peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            let mut transaction = DaemonTransaction::for_test(stream);
+            let mut exchange = test_native_exchange();
+            exchange.limit_deadline(Duration::from_millis(100)).unwrap();
+            write_worker_started(&mut peer, &[0; 32], 2, &[1; 32]).unwrap();
+            if partial {
+                let mut frame = Vec::new();
+                native_demand::write_demand(&mut frame, &exchange, 0, 1, b"need").unwrap();
+                peer.write_all(&frame[..frame.len() - 1]).unwrap();
+            }
+            let error = execute_native_transaction_request(
+                &mut transaction,
+                Path::new("/tmp"),
+                &test_request(&["Expr.hs".into()]),
+                &mut exchange,
+                &mut FixedNativeReply(Vec::new()),
+            )
+            .unwrap_err();
+            assert!(
+                matches!(error, DaemonError::AfterAcceptance(ref cause)
+                if matches!(**cause, DaemonError::Io(ref io) if io.kind() == io::ErrorKind::TimedOut)),
+                "{error:?}"
+            );
+            assert_eq!(transaction.worker_location().unwrap().slot(), 2);
+            let replay = execute_test_transaction_request(
+                &mut transaction,
+                Path::new("/tmp"),
+                &["Other.hs".into()],
+            )
+            .unwrap_err();
+            assert!(replay.was_accepted() && !replay.permits_rebind());
+            assert_eq!(
+                read_exact_or_crash(&mut peer, 1).unwrap(),
+                [native_demand::REQUEST]
+            );
+            assert_eq!(Exchange::read(&mut peer).unwrap(), exchange);
+            read_request(&mut peer).unwrap();
+            assert_eq!(peer.read(&mut [0]).unwrap(), 0, "no reply, replay or END");
+            write_retirement(&mut peer, &retirement_fixture(1, 0)).unwrap();
+            let close = end_transaction(transaction);
+            if partial {
+                assert!(close.is_err(), "{close:?}");
+            } else {
+                assert!(matches!(close, Ok(DaemonClose::Retired(_))), "{close:?}");
+            }
+        }
+    }
+
+    #[test]
     fn nonreading_daemon_cannot_extend_the_native_reply_deadline() {
         let (stream, mut peer) = UnixStream::pair().unwrap();
         let ordinary = Some(Duration::from_secs(2));
@@ -11313,7 +11482,7 @@ tidepool-reuse-error: witness failed\n";
             "{error:?}"
         );
         assert_eq!(txn.stream.write_timeout().unwrap(), ordinary);
-        assert!(txn.request_abandoned);
+        assert!(matches!(txn.wire, TransactionWire::DrainOnly(_)));
         // Prove expiry interrupted the reply itself, after its first byte.
         assert_eq!(
             read_exact_or_crash(&mut peer, 1).unwrap(),
@@ -11329,11 +11498,7 @@ tidepool-reuse-error: witness failed\n";
         peer.read_to_end(&mut partial).unwrap();
         assert!(partial.len() < 1024 * 1024);
         write_retirement(&mut peer, &retirement_fixture(1, 0)).unwrap();
-        assert!(matches!(
-            end_transaction(&mut txn),
-            Ok(DaemonClose::Retired(_))
-        ));
-        assert!(!txn.end_sent);
+        assert!(matches!(end_transaction(txn), Ok(DaemonClose::Retired(_))));
     }
 
     #[test]
@@ -11413,10 +11578,7 @@ tidepool-reuse-error: witness failed\n";
         let answered = txn.stream.write_timeout().unwrap();
         let plain = execute_transaction_request(&mut txn, root.path(), &request).unwrap();
         let ordinary = txn.stream.write_timeout().unwrap();
-        assert!(matches!(
-            end_transaction(&mut txn),
-            Ok(DaemonClose::Clean(_))
-        ));
+        assert!(matches!(end_transaction(txn), Ok(DaemonClose::Clean(_))));
         server.join().unwrap();
         assert_eq!(native.stdout, [native_demand::REQUEST]);
         assert_eq!(plain.stdout, [TRANSACTION_REQUEST]);
@@ -11506,7 +11668,7 @@ tidepool-reuse-error: witness failed\n";
             identified[0]["fields"]["compile_request"],
             identified[1]["fields"]["compile_request"]
         );
-        end_transaction(&mut transaction).unwrap();
+        end_transaction(transaction).unwrap();
         server.join().unwrap();
         std::fs::remove_file(socket).ok();
     }
@@ -12593,8 +12755,8 @@ tidepool-reuse-error: witness failed\n";
     #[test]
     fn shared_waiters_keep_arrival_order_when_a_middle_caller_cancels() {
         let worker = shared_control_worker(19, 100, u64::MAX);
-        let mut held = begin_transaction(&worker.socket, &worker.binding.epoch).unwrap();
-        let mut sibling = begin_transaction(&worker.socket, &worker.binding.epoch).unwrap();
+        let held = begin_transaction(&worker.socket, &worker.binding.epoch).unwrap();
+        let sibling = begin_transaction(&worker.socket, &worker.binding.epoch).unwrap();
         let mut first = queue_foreground(&worker);
         let mut gone = queue_foreground(&worker);
         let mut second = queue_foreground(&worker);
@@ -12608,22 +12770,20 @@ tidepool-reuse-error: witness failed\n";
         let mut state = [0];
         gone.read_exact(&mut state).unwrap();
         assert_eq!(state, [BUSY]);
-        end_transaction(&mut held).unwrap();
+        let sibling_id = sibling.admission_id.get();
+        end_transaction(held).unwrap();
         first.read_exact(&mut state).unwrap();
         assert_eq!(state, [ACCEPTED]);
-        assert_eq!(
-            read_admission_id(&mut first).unwrap().get(),
-            sibling.admission_id.get() + 1
-        );
+        assert_eq!(read_admission_id(&mut first).unwrap().get(), sibling_id + 1);
         let mut late = queue_foreground(&worker);
         assert_awaiting_grant(&second);
         assert_awaiting_grant(&late);
-        end_transaction(&mut sibling).unwrap();
+        end_transaction(sibling).unwrap();
         second.read_exact(&mut state).unwrap();
         assert_eq!(state, [ACCEPTED]);
         assert_eq!(
             read_admission_id(&mut second).unwrap().get(),
-            sibling.admission_id.get() + 2
+            sibling_id + 2
         );
         request_stop(&worker.socket).unwrap();
         late.read_exact(&mut state).unwrap();
@@ -12646,8 +12806,8 @@ tidepool-reuse-error: witness failed\n";
     #[test]
     fn shared_queue_bounds_waiters_and_rechecks_deployment_at_handoff() {
         let worker = shared_control_worker(19, 100, u64::MAX);
-        let mut held = begin_transaction(&worker.socket, &worker.binding.epoch).unwrap();
-        let mut sibling = begin_transaction(&worker.socket, &worker.binding.epoch).unwrap();
+        let held = begin_transaction(&worker.socket, &worker.binding.epoch).unwrap();
+        let sibling = begin_transaction(&worker.socket, &worker.binding.epoch).unwrap();
         let pending = (0..MAX_WAITING_TRANSACTIONS)
             .map(|_| queue_foreground(&worker))
             .collect::<Vec<_>>();
@@ -12661,13 +12821,13 @@ tidepool-reuse-error: witness failed\n";
         // No further connections arrive. Releasing a grant must wake the
         // accept owner and fence every still unaccepted transaction.
         std::fs::write(worker.directory.path().join("deployment"), b"next").unwrap();
-        end_transaction(&mut held).unwrap();
+        end_transaction(held).unwrap();
         for mut waiting in pending {
             waiting.read_exact(&mut state).unwrap();
             assert_eq!(state, [REJECTED]);
             read_frame(&mut waiting).unwrap();
         }
-        end_transaction(&mut sibling).unwrap();
+        end_transaction(sibling).unwrap();
         assert_eq!(worker.server.join().unwrap().unwrap(), 0);
     }
 
@@ -12747,18 +12907,15 @@ tidepool-reuse-error: witness failed\n";
         fs::write(&stale, b"abandoned").unwrap();
 
         if idle {
-            assert!(matches!(
-                end_transaction(&mut first),
-                Ok(DaemonClose::Clean(_))
-            ));
+            let first_id = first.admission_id;
+            assert!(matches!(end_transaction(first), Ok(DaemonClose::Clean(_))));
             // END acknowledgement can precede the final RSS observation. Kill
             // only after the slot has actually returned its first permit.
-            trace.await_release(&binding.epoch, first.admission_id);
-        }
-        assert!(stale.try_exists().unwrap());
-        if idle {
+            trace.await_release(&binding.epoch, first_id);
+            assert!(stale.try_exists().unwrap());
             kill_before_worker_use(pid);
         } else {
+            assert!(stale.try_exists().unwrap());
             // No lane is waiting for a worker response. None of the clients
             // will send another command or END to drive retirement.
             let mut active = vec![first];
@@ -12789,10 +12946,7 @@ tidepool-reuse-error: witness failed\n";
             !stale.try_exists().unwrap(),
             "replacement inherited failed worker scratch"
         );
-        assert!(matches!(
-            end_transaction(&mut next),
-            Ok(DaemonClose::Clean(_))
-        ));
+        assert!(matches!(end_transaction(next), Ok(DaemonClose::Clean(_))));
         request_stop(&socket).unwrap();
         assert_eq!(server.join().unwrap().unwrap(), 0);
         assert_eq!(
@@ -12852,10 +13006,7 @@ tidepool-reuse-error: witness failed\n";
             probe_shared_worker(worker.directory.path(), &mut fresh).0,
             pid
         );
-        assert!(matches!(
-            end_transaction(&mut fresh),
-            Ok(DaemonClose::Clean(_))
-        ));
+        assert!(matches!(end_transaction(fresh), Ok(DaemonClose::Clean(_))));
         request_stop(&worker.socket).unwrap();
         assert_eq!(worker.server.join().unwrap().unwrap(), 0);
     }
@@ -12881,7 +13032,7 @@ tidepool-reuse-error: witness failed\n";
             assert_eq!(request(&mut first), (pid, lane));
             let path = directory.path().join(format!("end-{lane}"));
             let barrier = UnixListener::bind(&path).unwrap();
-            let closing = std::thread::spawn(move || end_transaction(&mut first));
+            let closing = std::thread::spawn(move || end_transaction(first));
             let mut release = accept_ready(&barrier, &AtomicBool::new(false), 5000)
                 .unwrap()
                 .expect("worker did not receive END");
@@ -12915,12 +13066,9 @@ tidepool-reuse-error: witness failed\n";
         }
         let mut next = begin_transaction(&socket, &binding.epoch).unwrap();
         assert_eq!(request(&mut next), (pid, lane));
+        assert!(matches!(end_transaction(next), Ok(DaemonClose::Clean(_))));
         assert!(matches!(
-            end_transaction(&mut next),
-            Ok(DaemonClose::Clean(_))
-        ));
-        assert!(matches!(
-            end_transaction(&mut sibling),
+            end_transaction(sibling),
             Ok(DaemonClose::Clean(_))
         ));
         request_stop(&socket).unwrap();
@@ -13066,11 +13214,10 @@ tidepool-reuse-error: witness failed\n";
         ) = traced_shared_pool(2, 100);
         let mut first = begin_transaction(&socket, &binding.epoch).unwrap();
         let (pid, _) = probe_shared_worker(directory.path(), &mut first);
-        assert!(matches!(
-            end_transaction(&mut first),
-            Ok(DaemonClose::Clean(_))
-        ));
-        trace.await_release(&binding.epoch, first.admission_id);
+        let first_location = first.worker_location().unwrap().clone();
+        let first_id = first.admission_id;
+        assert!(matches!(end_transaction(first), Ok(DaemonClose::Clean(_))));
+        trace.await_release(&binding.epoch, first_id);
         kill_before_worker_use(pid);
         // SAFETY: deliberately reap only this idle test child outside
         // its owner, forcing ECHILD when the next grant discovers the loss.
@@ -13079,21 +13226,22 @@ tidepool-reuse-error: witness failed\n";
             unsafe { libc::waitpid(pid as libc::pid_t, &mut status, 0) },
             pid as libc::pid_t
         );
-        let mut next = begin_transaction_for_workload_with_hint(
+        let next = begin_transaction_for_workload_with_hint(
             &socket,
             &binding.epoch,
             CompileWorkload::Foreground,
             None,
-            first.worker_location(),
+            Some(&first_location),
             IO_TIMEOUT,
         )
         .unwrap();
         let failure = await_daemon_retirement(server, &socket).unwrap_err();
-        let Ok(DaemonClose::NotStarted(proof)) = end_transaction(&mut next) else {
+        let next_id = next.admission_id;
+        let Ok(DaemonClose::NotStarted(proof)) = end_transaction(next) else {
             panic!("a grant waiting for replacement must not have begun");
         };
         assert_eq!(proof.epoch, binding.epoch);
-        assert_eq!(proof.admission_id.get(), next.admission_id.get());
+        assert_eq!(proof.admission_id.get(), next_id.get());
         let FrontendError::DaemonSettlement(errors) = &failure else {
             panic!("missing shared retirement: {failure:?}");
         };
@@ -13109,10 +13257,10 @@ tidepool-reuse-error: witness failed\n";
         let permit = &retained.admissions[0];
         assert_eq!(
             permit.identity,
-            Some((DaemonEpoch(binding.epoch), next.admission_id))
+            Some((DaemonEpoch(binding.epoch), next_id))
         );
         let usage = permit.owner.usage.lock().unwrap();
-        let slot = first.worker_location().unwrap().slot() as usize;
+        let slot = first_location.slot() as usize;
         assert_eq!(permit.slot / permit.owner.lanes, slot);
         assert_eq!(usage.processes[slot].state, ProcessState::Quarantined);
         assert_eq!(usage.grant_count(None), 1);
@@ -13131,17 +13279,15 @@ tidepool-reuse-error: witness failed\n";
         ) = traced_shared_pool(1, 100);
         let mut first = begin_transaction(&socket, &binding.epoch).unwrap();
         let (pid, _) = probe_shared_worker(directory.path(), &mut first);
-        assert!(matches!(
-            end_transaction(&mut first),
-            Ok(DaemonClose::Clean(_))
-        ));
-        trace.await_release(&binding.epoch, first.admission_id);
+        let first_id = first.admission_id;
+        assert!(matches!(end_transaction(first), Ok(DaemonClose::Clean(_))));
+        trace.await_release(&binding.epoch, first_id);
         kill_before_worker_use(pid);
 
         let path = directory.path().join("boot-barrier");
         let barrier = UnixListener::bind(&path).unwrap();
         let cancel = crate::CompilerTransactionCancellation::new();
-        let mut queued =
+        let queued =
             begin_transaction_with_cancellation(&socket, &binding.epoch, Some(&cancel)).unwrap();
         // This grant has left the queue and discovered the loss, but the
         // replacement has yet to acknowledge its lanes.
@@ -13152,12 +13298,13 @@ tidepool-reuse-error: witness failed\n";
         cancel.cancel();
         queued.stream.shutdown(Shutdown::Write).unwrap();
         release.write_all(&[1]).unwrap();
-        let result = end_transaction(&mut queued);
-        trace.await_release(&binding.epoch, queued.admission_id);
+        let queued_id = queued.admission_id;
+        let result = end_transaction(queued);
+        trace.await_release(&binding.epoch, queued_id);
         let mut recovered = begin_transaction(&socket, &binding.epoch).unwrap();
         let (next_pid, _) = probe_shared_worker(directory.path(), &mut recovered);
         assert!(matches!(
-            end_transaction(&mut recovered),
+            end_transaction(recovered),
             Ok(DaemonClose::Clean(_))
         ));
         request_stop(&socket).unwrap();
@@ -13167,7 +13314,7 @@ tidepool-reuse-error: witness failed\n";
             panic!("cancellation during boot must settle without BEGIN: {result:?}");
         };
         assert_eq!(proof.epoch, binding.epoch);
-        assert_eq!(proof.admission_id.get(), queued.admission_id.get());
+        assert_eq!(proof.admission_id.get(), queued_id.get());
         assert_ne!(pid, next_pid);
         assert_eq!(
             trace
@@ -13192,11 +13339,9 @@ tidepool-reuse-error: witness failed\n";
         ) = traced_shared_pool(1, 100);
         let mut first = begin_transaction(&socket, &binding.epoch).unwrap();
         let (pid, _) = probe_shared_worker(directory.path(), &mut first);
-        assert!(matches!(
-            end_transaction(&mut first),
-            Ok(DaemonClose::Clean(_))
-        ));
-        trace.await_release(&binding.epoch, first.admission_id);
+        let first_id = first.admission_id;
+        assert!(matches!(end_transaction(first), Ok(DaemonClose::Clean(_))));
+        trace.await_release(&binding.epoch, first_id);
         fs::write(
             directory.path().join("next-boot"),
             b"TPLANE05\x01\0\0\0\x04\0\0\0",
@@ -13206,7 +13351,7 @@ tidepool-reuse-error: witness failed\n";
 
         // The daemon still accepts this operation. The shared process
         // discovers its dead worker before attempting BEGIN.
-        let expected = first.admission_id.successor().unwrap();
+        let expected = first_id.successor().unwrap();
         let epoch = binding.epoch;
         let endpoint =
             crate::CompilerEndpoint::from_daemon_binding(socket.clone(), binding, None).unwrap();
@@ -13260,10 +13405,8 @@ tidepool-reuse-error: witness failed\n";
             b"TPLANE05\x01\0\0\0\x04\0\0\0",
         )
         .unwrap();
-        assert!(matches!(
-            end_transaction(&mut first),
-            Ok(DaemonClose::Clean(_))
-        ));
+        let first_id = first.admission_id;
+        assert!(matches!(end_transaction(first), Ok(DaemonClose::Clean(_))));
         expect_shared_boot_refusal(server, &socket);
         let records = trace.text();
         assert_eq!(records.matches("compiler daemon ready").count(), 1);
@@ -13275,7 +13418,7 @@ tidepool-reuse-error: witness failed\n";
             .find(|row| row["fields"]["phase"] == "compiler_queue")
             .unwrap();
         let fields = &dequeue["fields"];
-        assert_eq!(fields["admission_id"], first.admission_id.get());
+        assert_eq!(fields["admission_id"], first_id.get());
         assert_eq!(fields["worker_lane"], lane);
         assert!(fields.get("transaction_ordinal").is_none());
     }
@@ -13328,11 +13471,10 @@ tidepool-reuse-error: witness failed\n";
             b"TPLANE05\x01\0\0\0\x04\0\0\0",
         )
         .unwrap();
-        assert!(matches!(
-            end_transaction(&mut first),
-            Ok(DaemonClose::Clean(_))
-        ));
-        trace.await_release(&binding.epoch, first.admission_id);
+        let first_location = first.worker_location().unwrap().clone();
+        let first_id = first.admission_id;
+        assert!(matches!(end_transaction(first), Ok(DaemonClose::Clean(_))));
+        trace.await_release(&binding.epoch, first_id);
         assert_eq!(
             preflight_until(&socket, Instant::now() + Duration::from_secs(1))
                 .unwrap()
@@ -13345,18 +13487,18 @@ tidepool-reuse-error: witness failed\n";
             &binding.epoch,
             CompileWorkload::Foreground,
             None,
-            first.worker_location(),
+            Some(&first_location),
             IO_TIMEOUT,
         )
         .unwrap();
         let (other_pid, _) = probe_shared_worker(directory.path(), &mut sibling);
         assert_ne!(pid, other_pid);
         assert_ne!(
-            first.worker_location().unwrap().slot(),
+            first_location.slot(),
             sibling.worker_location().unwrap().slot()
         );
         assert!(matches!(
-            end_transaction(&mut sibling),
+            end_transaction(sibling),
             Ok(DaemonClose::Clean(_))
         ));
         let result = await_daemon_retirement(server, &socket);
@@ -13394,7 +13536,7 @@ tidepool-reuse-error: witness failed\n";
             assert_eq!(response.stdout, b"1");
             txn
         };
-        let mut first = probe();
+        let first = probe();
         // Both running workers can still finish END. Only a fresh exec of
         // this private fixture inode will fail.
         fs::set_permissions(
@@ -13402,18 +13544,14 @@ tidepool-reuse-error: witness failed\n";
             fs::Permissions::from_mode(0o600),
         )
         .unwrap();
+        let first_slot = first.worker_location().unwrap().slot();
+        let first_id = first.admission_id;
+        assert!(matches!(end_transaction(first), Ok(DaemonClose::Clean(_))));
+        trace.await_release(&binding.epoch, first_id);
+        let sibling = probe();
+        assert_ne!(first_slot, sibling.worker_location().unwrap().slot());
         assert!(matches!(
-            end_transaction(&mut first),
-            Ok(DaemonClose::Clean(_))
-        ));
-        trace.await_release(&binding.epoch, first.admission_id);
-        let mut sibling = probe();
-        assert_ne!(
-            first.worker_location().unwrap().slot(),
-            sibling.worker_location().unwrap().slot()
-        );
-        assert!(matches!(
-            end_transaction(&mut sibling),
+            end_transaction(sibling),
             Ok(DaemonClose::Clean(_))
         ));
         let result = await_daemon_retirement(server, &socket);
@@ -13467,10 +13605,7 @@ tidepool-reuse-error: witness failed\n";
         let mut first = begin_transaction(&socket, &binding.epoch).unwrap();
         let (pid, _) = request(&mut first);
         std::fs::write(directory.path().join("fail-on-stop"), []).unwrap();
-        assert!(matches!(
-            end_transaction(&mut first),
-            Ok(DaemonClose::Clean(_))
-        ));
+        assert!(matches!(end_transaction(first), Ok(DaemonClose::Clean(_))));
         let deadline = Instant::now() + Duration::from_secs(5);
         while Path::new(&format!("/proc/{pid}")).try_exists().unwrap() {
             assert!(
@@ -13483,10 +13618,7 @@ tidepool-reuse-error: witness failed\n";
         let mut next = begin_transaction(&socket, &binding.epoch)
             .expect("persistent daemon must survive failed worker exit");
         assert_ne!(request(&mut next).0, pid);
-        assert!(matches!(
-            end_transaction(&mut next),
-            Ok(DaemonClose::Clean(_))
-        ));
+        assert!(matches!(end_transaction(next), Ok(DaemonClose::Clean(_))));
         request_stop(&socket).unwrap();
         assert_eq!(server.join().unwrap().unwrap(), 0);
     }
@@ -13508,16 +13640,11 @@ tidepool-reuse-error: witness failed\n";
         assert_eq!(read_exact_or_crash(&mut waiter, 1).unwrap(), [REJECTED]);
         // The first END crosses the rotation threshold while its sibling is
         // still live. Only that accepted sibling may finish on this worker.
-        assert!(matches!(
-            end_transaction(&mut first),
-            Ok(DaemonClose::Clean(_))
-        ));
-        trace.await_release(&worker.binding.epoch, first.admission_id);
+        let first_id = first.admission_id;
+        assert!(matches!(end_transaction(first), Ok(DaemonClose::Clean(_))));
+        trace.await_release(&worker.binding.epoch, first_id);
         assert_eq!(probe(&mut last), sibling);
-        assert!(matches!(
-            end_transaction(&mut last),
-            Ok(DaemonClose::Clean(_))
-        ));
+        assert!(matches!(end_transaction(last), Ok(DaemonClose::Clean(_))));
         let result = worker.server.join().unwrap();
         assert!(!trace.text().contains("replaced shared compiler worker"));
         assert!(
@@ -13545,7 +13672,7 @@ tidepool-reuse-error: witness failed\n";
         request_stop(&worker.socket).unwrap();
         let refusal = read_exact_or_crash(&mut waiting, 1).unwrap();
         assert!(matches!(
-            end_transaction(&mut active),
+            end_transaction(active),
             Ok(DaemonClose::Clean(_))
         ));
         let result = worker.server.join().unwrap();
@@ -13588,7 +13715,7 @@ tidepool-reuse-error: witness failed\n";
         assert_eq!(reply.stdout, b"1");
         request_stop(&worker.socket).unwrap();
         assert!(matches!(
-            end_transaction(&mut active),
+            end_transaction(active),
             Ok(DaemonClose::Clean(_))
         ));
         assert_eq!(worker.server.join().unwrap().unwrap(), 0);
@@ -13627,7 +13754,7 @@ tidepool-reuse-error: witness failed\n";
                 .unwrap();
         let (pid, lane) = request(&mut first);
         cancellation.cancel();
-        let close = end_transaction(&mut first).unwrap();
+        let close = end_transaction(first).unwrap();
         assert!(matches!(close, DaemonClose::Retired(ref observed)
             if observed.worker == crate::CompilerWorkerRetirement::LaneRetired(lane)));
         // A cancellation receipt can precede settlement. Observe reap before
@@ -13638,10 +13765,7 @@ tidepool-reuse-error: witness failed\n";
         }
         let mut next = begin_transaction(&socket, &binding.epoch).unwrap();
         let replacement = request(&mut next).0;
-        assert!(matches!(
-            end_transaction(&mut next),
-            Ok(DaemonClose::Clean(_))
-        ));
+        assert!(matches!(end_transaction(next), Ok(DaemonClose::Clean(_))));
         request_stop(&socket).unwrap();
         assert_eq!(server.join().unwrap().unwrap(), 0);
         assert_ne!(pid, replacement, "lost RSS rotation on lane cancellation");
@@ -13708,12 +13832,9 @@ tidepool-reuse-error: witness failed\n";
         )
         .unwrap();
         assert!(output.status.success());
-        let mut next = begin_transaction(&worker.socket, &worker.binding.epoch).unwrap();
+        let next = begin_transaction(&worker.socket, &worker.binding.epoch).unwrap();
         assert_eq!(next.admission_id, test_admission(2));
-        assert!(matches!(
-            end_transaction(&mut next),
-            Ok(DaemonClose::Clean(_))
-        ));
+        assert!(matches!(end_transaction(next), Ok(DaemonClose::Clean(_))));
         request_stop(&worker.socket).unwrap();
         assert_eq!(worker.server.join().unwrap().unwrap(), 0);
     }
@@ -13766,10 +13887,7 @@ tidepool-reuse-error: witness failed\n";
         ));
         expired.stream.write_all(&frame).unwrap();
         assert_unstarted(&mut expired);
-        assert!(matches!(
-            end_transaction(&mut quiet),
-            Ok(DaemonClose::Clean(_))
-        ));
+        assert!(matches!(end_transaction(quiet), Ok(DaemonClose::Clean(_))));
         request_stop(&worker.socket).unwrap();
         assert_eq!(worker.server.join().unwrap().unwrap(), 0);
     }
@@ -13879,7 +13997,7 @@ tidepool-reuse-error: witness failed\n";
         // The daemon has the complete response. Leave this reader open
         // without draining the body, even across process loss and STOP.
         crate::process::kill_process(pid).unwrap();
-        let DaemonClose::Retired(receipt) = end_transaction(&mut peer).unwrap() else {
+        let DaemonClose::Retired(receipt) = end_transaction(peer).unwrap() else {
             panic!("lost process must fail the sibling transaction")
         };
         assert!(matches!(
@@ -13916,7 +14034,7 @@ tidepool-reuse-error: witness failed\n";
         let mut final_client = begin_transaction(&socket, &binding.epoch).unwrap();
         assert_ne!(request(&mut final_client).0, replacement);
         assert!(matches!(
-            end_transaction(&mut final_client),
+            end_transaction(final_client),
             Ok(DaemonClose::Clean(_))
         ));
         request_stop(&socket).unwrap();
@@ -13962,7 +14080,7 @@ tidepool-reuse-error: witness failed\n";
         assert_eq!(request(&mut second), (pid, 1 - lane));
         release.write_all(&[1]).unwrap();
         std::fs::remove_file(directory.path().join("cancel-barrier")).unwrap();
-        let DaemonClose::Retired(observed) = end_transaction(&mut first).unwrap() else {
+        let DaemonClose::Retired(observed) = end_transaction(first).unwrap() else {
             panic!("cancel must not publish")
         };
         assert_eq!(
@@ -13977,7 +14095,7 @@ tidepool-reuse-error: witness failed\n";
         // explicit retirement without sending another request.
         let path = directory.path().join(format!("end-{}", 1 - lane));
         let barrier = UnixListener::bind(&path).unwrap();
-        let closing = std::thread::spawn(move || end_transaction(&mut second));
+        let closing = std::thread::spawn(move || end_transaction(second));
         let _held = accept_ready(&barrier, &AtomicBool::new(false), 5000)
             .unwrap()
             .expect("worker did not receive END");
@@ -13990,16 +14108,13 @@ tidepool-reuse-error: witness failed\n";
             fault.worker,
             crate::CompilerWorkerRetirement::Reaped(_)
         ));
-        let DaemonClose::Retired(sibling) = end_transaction(&mut recovered).unwrap() else {
+        let DaemonClose::Retired(sibling) = end_transaction(recovered).unwrap() else {
             panic!("sibling did not receive retirement")
         };
         assert_eq!(fault.worker, sibling.worker);
         let mut fresh = begin_transaction(&socket, &binding.epoch).unwrap();
         assert_ne!(request(&mut fresh).0, pid);
-        assert!(matches!(
-            end_transaction(&mut fresh),
-            Ok(DaemonClose::Clean(_))
-        ));
+        assert!(matches!(end_transaction(fresh), Ok(DaemonClose::Clean(_))));
         request_stop(&socket).unwrap();
         assert_eq!(server.join().unwrap().unwrap(), 0);
     }
@@ -14075,7 +14190,7 @@ tidepool-reuse-error: witness failed\n";
             "{result:?}"
         );
         assert!(matches!(
-            end_transaction(&mut active),
+            end_transaction(active),
             Ok(DaemonClose::Clean(_))
         ));
 
@@ -14088,7 +14203,7 @@ tidepool-reuse-error: witness failed\n";
         assert_eq!(request(&mut next), b"2", "no replay or worker reset");
         assert_eq!(next.worker_location(), active_location.as_ref());
         assert!(matches!(
-            end_transaction(&mut next),
+            end_transaction(next),
             Ok(DaemonClose::Clean(_))
         ));
         request_stop(&worker.socket).unwrap();
@@ -14339,9 +14454,9 @@ tidepool-reuse-error: witness failed\n";
                             &client_argv,
                         )
                         .map(|_| ());
-                        (action, end_transaction(&mut transaction))
+                        (action, end_transaction(transaction))
                     }
-                    WorkerOperation::EndTransaction => (Ok(()), end_transaction(&mut transaction)),
+                    WorkerOperation::EndTransaction => (Ok(()), end_transaction(transaction)),
                 };
                 client_settled_tx.send(()).unwrap();
                 result
@@ -15009,7 +15124,7 @@ fn main() {{
                     if index == 0 {
                         let mut stream = begin_transaction(&socket, &epoch)?;
                         let output = execute_test_transaction_request(&mut stream, &dir, &argv)?;
-                        end_transaction(&mut stream)?;
+                        end_transaction(stream).map_err(|failure| failure.cause)?;
                         Ok(output)
                     } else {
                         execute_test_request(&socket, &epoch, &dir, &argv)
@@ -15058,10 +15173,10 @@ fn main() {{
                 assert!(reply.status.success());
                 txn.worker_location().unwrap().clone()
             };
-            let finish = |mut txn: DaemonTransaction| {
+            let finish = |txn: DaemonTransaction| {
                 let id = txn.admission_id;
                 assert!(matches!(
-                    end_transaction(&mut txn),
+                    end_transaction(txn),
                     Ok(DaemonClose::Clean(_))
                 ));
                 trace.await_release(&worker.binding.epoch, id);
@@ -15146,7 +15261,7 @@ fn main() {{
             // The host keeps its completed body and lease. Every live
             // waiter must progress on the other process before host END.
             assert!(matches!(
-                end_transaction(&mut spill),
+                end_transaction(spill),
                 Ok(DaemonClose::Clean(_))
             ));
             let serve = |client, id| {
@@ -15164,23 +15279,23 @@ fn main() {{
                 txn
             };
             if !cancel_first {
-                let mut active = serve(oldest, expected);
+                let active = serve(oldest, expected);
                 assert_awaiting_grant(&newer);
                 assert!(matches!(
-                    end_transaction(&mut active),
+                    end_transaction(active),
                     Ok(DaemonClose::Clean(_))
                 ));
                 expected += 1;
             }
-            let mut active = serve(newer, expected);
+            let active = serve(newer, expected);
             assert!(matches!(
-                end_transaction(&mut active),
+                end_transaction(active),
                 Ok(DaemonClose::Clean(_))
             ));
             assert_eq!(host_reply.stdout, b"1");
             assert_eq!(request(&mut host).stdout, b"2");
             assert!(matches!(
-                end_transaction(&mut host),
+                end_transaction(host),
                 Ok(DaemonClose::Clean(_))
             ));
             assert_eq!(

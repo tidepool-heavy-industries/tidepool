@@ -3391,12 +3391,12 @@ impl CompilerTransaction {
                 }
             }
             TransactionTransport::Daemon {
-                mut transaction,
+                transaction,
                 socket: _,
             } => {
                 // A failed action does not invalidate known response framing. The
                 // sole reader drains its retirement event without replaying work.
-                match daemon::end_transaction(&mut transaction) {
+                match daemon::end_transaction(transaction) {
                     Ok(close) => {
                         let reason = match &close {
                             daemon::DaemonClose::Clean(_) => prior.or_else(|| {
@@ -3416,12 +3416,12 @@ impl CompilerTransaction {
                             ),
                         }
                     }
-                    Err(error) => {
+                    Err(daemon::DaemonCloseFailure { cause, disconnect }) => {
                         let reason = prior.unwrap_or_else(|| {
                             CompilerTransactionCloseReason::EndFailed(
                                 CompilerTransactionCloseFailure::new(
                                     CompilerTransactionClosePhase::DaemonEndAcknowledgement,
-                                    io::Error::other(error),
+                                    io::Error::other(cause),
                                 ),
                             )
                         });
@@ -3429,16 +3429,12 @@ impl CompilerTransaction {
                             CompilerTransactionCloseEvidence::new(
                                 reason,
                                 CompilerTransactionRetirement::DaemonUnobserved {
-                                    disconnect: Some(
-                                        transaction.stream.shutdown(Shutdown::Both).map_err(
-                                            |source| {
-                                                CompilerTransactionCloseFailure::new(
-                                                    CompilerTransactionClosePhase::DaemonDisconnect,
-                                                    source,
-                                                )
-                                            },
-                                        ),
-                                    ),
+                                    disconnect: Some(disconnect.map_err(|source| {
+                                        CompilerTransactionCloseFailure::new(
+                                            CompilerTransactionClosePhase::DaemonDisconnect,
+                                            source,
+                                        )
+                                    })),
                                 },
                             ),
                         )
