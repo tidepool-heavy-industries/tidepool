@@ -595,13 +595,16 @@ pub(crate) struct DaemonTransaction {
 }
 
 #[derive(Debug, Clone, Copy)]
-struct ResponseCursor {
-    received_outputs: u64,
+enum ResponseCursor {
+    Outputs(u64),
+    // A validated demand proves the next request was parsed even if its
+    // resolver unwinds before the daemon can produce an output.
+    DemandAfterOutputs(u64),
 }
 
 #[derive(Debug)]
 enum TransactionWire {
-    Ready(ResponseCursor),
+    Ready { received_outputs: u64 },
     // The next byte starts an event. Until a full output is validated,
     // close may drain a failure but may not send another command or END.
     DrainOnly(ResponseCursor),
@@ -674,19 +677,17 @@ impl DaemonFailure {
     fn matches(&self, boundary: FailureBoundary<'_>) -> bool {
         // Only ordered transactions send START. A client can submit before
         // reading it, but the server cannot parse those requests before START.
-        let (epoch, admission_id, location, parse_limit, received) = match boundary {
-            FailureBoundary::Single(epoch, id) => (epoch, id, None, 1, 0),
+        let (epoch, admission_id, location, parse_limit, cursor) = match boundary {
+            FailureBoundary::Single(epoch, id) => (epoch, id, None, 1, ResponseCursor::Outputs(0)),
             FailureBoundary::Ordered(tx, cursor) => {
                 let location = tx.worker_location();
                 let limit = location.map_or(0, |_| tx.next_request.0 - 1);
-                (
-                    &tx.epoch.0,
-                    tx.admission_id,
-                    location,
-                    limit,
-                    cursor.received_outputs,
-                )
+                (&tx.epoch.0, tx.admission_id, location, limit, cursor)
             }
+        };
+        let (received, minimum_parsed) = match cursor {
+            ResponseCursor::Outputs(count) => (count, count),
+            ResponseCursor::DemandAfterOutputs(count) => (count, count + 1),
         };
         match self {
             Self::NotStarted(proof) => {
@@ -700,7 +701,7 @@ impl DaemonFailure {
                     && terminal.admission_id == admission_id
                     && location.is_none_or(|location| location.slot() == terminal.worker_slot)
                     && terminal.emitted_outputs == received
-                    && (received..=parse_limit).contains(&terminal.parsed_requests)
+                    && (minimum_parsed..=parse_limit).contains(&terminal.parsed_requests)
                     && terminal.parsed_requests - received <= 1
             }
         }
@@ -985,9 +986,9 @@ impl DaemonTransaction {
             admission_id,
             next_request: RequestOrdinal(1),
             worker_location: None,
-            wire: TransactionWire::Ready(ResponseCursor {
+            wire: TransactionWire::Ready {
                 received_outputs: 0,
-            }),
+            },
             cancellation,
         }
     }
@@ -1006,7 +1007,10 @@ impl DaemonTransaction {
     ) -> Result<TransactionEvent, DaemonError> {
         loop {
             let cursor = match self.wire {
-                TransactionWire::Ready(cursor) | TransactionWire::DrainOnly(cursor) => cursor,
+                TransactionWire::Ready { received_outputs } => {
+                    ResponseCursor::Outputs(received_outputs)
+                }
+                TransactionWire::DrainOnly(cursor) => cursor,
                 TransactionWire::Terminal(_) | TransactionWire::Unusable => {
                     return Err(DaemonError::Protocol(
                         "response stream already closed".into(),
@@ -1032,7 +1036,7 @@ impl DaemonTransaction {
             match event {
                 TransactionEvent::Started(location) => {
                     if self.worker_location.is_some()
-                        || cursor.received_outputs != 0
+                        || !matches!(cursor, ResponseCursor::Outputs(0))
                         || location.epoch() != &self.epoch.0
                     {
                         return Err(DaemonError::Protocol(
@@ -1649,7 +1653,7 @@ fn execute_transaction_request_inner(
     request: &ExtractRequest,
     mut native: Option<(&mut Exchange, &mut dyn crate::NativeDemandResolver)>,
 ) -> Result<Output, DaemonError> {
-    let TransactionWire::Ready(cursor) = transaction.wire else {
+    let TransactionWire::Ready { received_outputs } = transaction.wire else {
         return Err(DaemonError::AfterAcceptance(Box::new(
             DaemonError::Protocol("compiler transaction no longer accepts requests".into()),
         )));
@@ -1673,7 +1677,7 @@ fn execute_transaction_request_inner(
             }
         }
     }
-    transaction.wire = TransactionWire::DrainOnly(cursor);
+    transaction.wire = TransactionWire::DrainOnly(ResponseCursor::Outputs(received_outputs));
     let guard = RequestGuard(transaction);
     let transaction = &mut *guard.0;
     identify_request(
@@ -1758,7 +1762,8 @@ fn execute_transaction_request_inner(
             .budget
             .frame(&mut reader)
             .map_err(DaemonError::Io)?;
-        transaction.wire = TransactionWire::DrainOnly(cursor);
+        transaction.wire =
+            TransactionWire::DrainOnly(ResponseCursor::DemandAfterOutputs(received_outputs));
         let reply = protocol
             .resolve(
                 *resolver,
@@ -1791,15 +1796,15 @@ fn execute_transaction_request_inner(
                     return Err(DaemonError::Io(error));
                 }
             }
-            if ordinal.0 != cursor.received_outputs + 1 {
+            if ordinal.0 != received_outputs + 1 {
                 transaction.wire = TransactionWire::Unusable;
                 return Err(DaemonError::AfterAcceptance(Box::new(
                     DaemonError::Protocol("unexpected response ordinal".into()),
                 )));
             }
-            transaction.wire = TransactionWire::Ready(ResponseCursor {
+            transaction.wire = TransactionWire::Ready {
                 received_outputs: ordinal.0,
-            });
+            };
             Ok(output)
         }
         TransactionEvent::Failed(failure) => {
@@ -1889,7 +1894,7 @@ pub(crate) fn end_transaction(
             DaemonError::Protocol("failed response framing cannot establish retirement".into()),
         ))),
         TransactionWire::DrainOnly(_) => Ok(false),
-        TransactionWire::Ready(_)
+        TransactionWire::Ready { .. }
             if transaction
                 .cancellation
                 .as_ref()
@@ -1901,7 +1906,7 @@ pub(crate) fn end_transaction(
                 .map(|()| false)
                 .map_err(DaemonError::Io)
         }
-        TransactionWire::Ready(_) => match write_transaction_end(
+        TransactionWire::Ready { .. } => match write_transaction_end(
             &mut transaction.stream,
             started + crate::endpoint::DIRECT_CLOSE_TIMEOUT,
         ) {
@@ -11131,12 +11136,15 @@ tidepool-reuse-error: witness failed\n";
 
     #[test]
     fn ordered_failure_after_output_requires_exact_progress_and_closes_once() {
-        for (parsed, emitted, valid) in [
-            (1, 1, true),
-            (2, 1, true),
-            (0, 1, false),
-            (2, 0, false),
-            (3, 1, false),
+        for (demands, parsed, emitted, valid) in [
+            (0, 1, 1, true),
+            (0, 2, 1, true),
+            (0, 0, 1, false),
+            (0, 2, 0, false),
+            (0, 3, 1, false),
+            // Both demands belong to the same second request.
+            (2, 1, 1, false),
+            (2, 2, 1, true),
         ] {
             let (client, mut peer) = UnixStream::pair().unwrap();
             peer.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
@@ -11152,12 +11160,27 @@ tidepool-reuse-error: witness failed\n";
                 },
             )
             .unwrap();
+            let mut exchange = test_native_exchange();
+            for sequence in 1..=demands {
+                native_demand::write_demand(&mut peer, &exchange, 0, sequence, b"need").unwrap();
+            }
             write_retirement(&mut peer, &retirement_fixture(parsed, emitted)).unwrap();
             let request = |tx: &mut DaemonTransaction| {
                 execute_test_transaction_request(tx, Path::new("/fixture"), &["Cell.hs".into()])
             };
             assert!(request(&mut transaction).unwrap().status.success());
-            assert!(request(&mut transaction).unwrap_err().was_accepted());
+            let failure = if demands == 0 {
+                request(&mut transaction)
+            } else {
+                execute_native_transaction_request(
+                    &mut transaction,
+                    Path::new("/fixture"),
+                    &test_request(&["Cell.hs".into()]),
+                    &mut exchange,
+                    &mut FixedNativeReply(Vec::new()),
+                )
+            };
+            assert!(failure.unwrap_err().was_accepted());
             assert_eq!(transaction.worker_location().unwrap().slot(), 2);
             assert!(!request(&mut transaction).unwrap_err().permits_rebind());
             let result = end_transaction(transaction);
@@ -11166,12 +11189,27 @@ tidepool-reuse-error: witness failed\n";
             } else {
                 assert!(result.unwrap_err().disconnect.is_ok());
             }
-            for _ in 0..2 {
+            assert_eq!(
+                read_exact_or_crash(&mut peer, 1).unwrap(),
+                [TRANSACTION_REQUEST]
+            );
+            read_request(&mut peer).unwrap();
+            if demands == 0 {
                 assert_eq!(
                     read_exact_or_crash(&mut peer, 1).unwrap(),
                     [TRANSACTION_REQUEST]
                 );
-                read_request(&mut peer).unwrap();
+            } else {
+                assert_eq!(
+                    read_exact_or_crash(&mut peer, 1).unwrap(),
+                    [native_demand::REQUEST]
+                );
+                assert_eq!(Exchange::read(&mut peer).unwrap(), exchange);
+            }
+            read_request(&mut peer).unwrap();
+            let mut budget = native_demand::ExchangeBudget::new();
+            for sequence in 1..=demands {
+                native_demand::read_reply(&mut peer, &exchange, 0, sequence, &mut budget).unwrap();
             }
             assert_eq!(peer.read(&mut [0]).unwrap(), 0, "no further request or END");
         }
@@ -11373,35 +11411,48 @@ tidepool-reuse-error: witness failed\n";
                 panic!("resolver control")
             }
         }
-        let (stream, mut peer) = UnixStream::pair().unwrap();
-        peer.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
-        let mut transaction = DaemonTransaction::for_test(stream);
-        let mut exchange = test_native_exchange();
-        write_worker_started(&mut peer, &[0; 32], 2, &[1; 32]).unwrap();
-        native_demand::write_demand(&mut peer, &exchange, 0, 1, b"need").unwrap();
-        let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            execute_native_transaction_request(
-                &mut transaction,
-                Path::new("/tmp"),
-                &test_request(&["Expr.hs".into()]),
-                &mut exchange,
-                &mut Panic,
-            )
-        }))
-        .unwrap_err();
-        assert_eq!(panic.downcast_ref::<&str>(), Some(&"resolver control"));
-        assert_eq!(
-            read_exact_or_crash(&mut peer, 1).unwrap(),
-            [native_demand::REQUEST]
-        );
-        assert_eq!(Exchange::read(&mut peer).unwrap(), exchange);
-        read_request(&mut peer).unwrap();
-        assert_eq!(peer.read(&mut [0]).unwrap(), 0, "no reply or END");
-        write_retirement(&mut peer, &retirement_fixture(1, 0)).unwrap();
-        assert!(matches!(
-            end_transaction(transaction),
-            Ok(DaemonClose::Retired(_))
-        ));
+        for parsed in [1, 0] {
+            let (stream, mut peer) = UnixStream::pair().unwrap();
+            peer.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+            let mut transaction = DaemonTransaction::for_test(stream);
+            let mut exchange = test_native_exchange();
+            write_worker_started(&mut peer, &[0; 32], 2, &[1; 32]).unwrap();
+            native_demand::write_demand(&mut peer, &exchange, 0, 1, b"need").unwrap();
+            let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                execute_native_transaction_request(
+                    &mut transaction,
+                    Path::new("/tmp"),
+                    &test_request(&["Expr.hs".into()]),
+                    &mut exchange,
+                    &mut Panic,
+                )
+            }))
+            .unwrap_err();
+            assert_eq!(panic.downcast_ref::<&str>(), Some(&"resolver control"));
+            assert_eq!(
+                read_exact_or_crash(&mut peer, 1).unwrap(),
+                [native_demand::REQUEST]
+            );
+            assert_eq!(Exchange::read(&mut peer).unwrap(), exchange);
+            read_request(&mut peer).unwrap();
+            assert_eq!(peer.read(&mut [0]).unwrap(), 0, "no reply or END");
+            write_retirement(&mut peer, &retirement_fixture(parsed, 0)).unwrap();
+            let close = end_transaction(transaction);
+            if parsed == 1 {
+                assert!(matches!(close, Ok(DaemonClose::Retired(_))), "{close:?}");
+            } else {
+                assert!(
+                    matches!(
+                        close,
+                        Err(DaemonCloseFailure {
+                            cause: DaemonError::Protocol(_),
+                            disconnect: Ok(())
+                        })
+                    ),
+                    "a native demand proves the request was parsed: {close:?}"
+                );
+            }
+        }
     }
 
     #[test]
