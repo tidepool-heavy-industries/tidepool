@@ -5601,21 +5601,23 @@ where
         prefix: &super::RuntimeCheckedPrefix,
         item: &tidepool_toolchain::checked_cell::ExactCheckedItem,
     ) -> Result<CheckedStep, ResidentError> {
-        use tidepool_toolchain::checked_cell::CheckedItemRequirement as Requirement;
+        use tidepool_toolchain::checked_cell::CellProgramStep;
         let entry = prefix
             .cell_program()
             .items()
             .get(item.index())
             .filter(|entry| entry.checked_item() == item)
             .ok_or(SessionError::StaleStagedDeclaration)?;
-        Ok(match item.requirement() {
-            Requirement::Declaration => CheckedStep::Declaration,
-            Requirement::PureDiscard => CheckedStep::PureDiscard,
-            Requirement::Executable => CheckedStep::Executable(CheckedImageRequest::new(
-                entry,
-                self.state.certified_image_registry(),
-                self.state.prepared(),
-            )?),
+        Ok(match entry.step() {
+            CellProgramStep::Declaration(_) => CheckedStep::Declaration,
+            CellProgramStep::PureDiscard(_) => CheckedStep::PureDiscard,
+            CellProgramStep::Executable(native) => {
+                CheckedStep::Executable(CheckedImageRequest::new(
+                    native,
+                    self.state.certified_image_registry(),
+                    self.state.prepared(),
+                )?)
+            }
         })
     }
 

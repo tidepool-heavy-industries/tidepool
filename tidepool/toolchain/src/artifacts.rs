@@ -779,7 +779,8 @@ impl PreparedCellProgram {
         cancellation: &tidepool_extract_cmd::HostAdmissionCancellation,
     ) -> Result<Arc<crate::checked_cell::CellProgram>, CompileError> {
         use crate::checked_cell::{
-            self, CellProgram, CellProgramItem, CellProgramObservations, CheckedItemRequirement,
+            self, CellProgram, CellProgramItem, CellProgramStep, CheckedItemRequirement,
+            ExecutableCellItem,
         };
         let mut timing =
             timing::InvocationTiming::start_scoped("products.cell_program.seal", "prefix_setup");
@@ -816,34 +817,40 @@ impl PreparedCellProgram {
             let item = cell.item(index)?;
             let completed = prefix.as_ref().expect("nonempty program prefix");
             let item_context = prepared.context;
-            if item.requirement() != CheckedItemRequirement::Executable {
-                if prepared.native.is_some() {
+            let prepared_native = match (item.requirement(), prepared.native) {
+                (CheckedItemRequirement::PureDiscard, None) => {
+                    prefix = Some(completed.append_pure_discard(item.clone())?);
+                    items.push(CellProgramItem {
+                        context: item_context,
+                        step: CellProgramStep::PureDiscard(item),
+                    });
+                    item_timing.finish(true);
+                    continue;
+                }
+                (CheckedItemRequirement::Declaration, None) => {
+                    prefix = Some(completed.append_program_original(item.clone())?);
+                    items.push(CellProgramItem {
+                        context: item_context,
+                        step: CellProgramStep::Declaration(item),
+                    });
+                    item_timing.finish(true);
+                    continue;
+                }
+                (CheckedItemRequirement::Executable, Some(native)) => native,
+                (CheckedItemRequirement::Executable, None) => {
+                    return Err(CompileError::ExtractFailed(
+                        "program native target is missing".into(),
+                    ))
+                }
+                (_, Some(_)) => {
                     return Err(CompileError::ExtractFailed(
                         "non-executable item owns a native target".into(),
-                    ));
+                    ))
                 }
-                prefix = Some(
-                    if item.requirement() == CheckedItemRequirement::PureDiscard {
-                        completed.append_pure_discard(item.clone())?
-                    } else {
-                        completed.append_program_original(item.clone())?
-                    },
-                );
-                items.push(CellProgramItem {
-                    context: item_context,
-                    checked: item,
-                    native: None,
-                    native_observations: None,
-                });
-                item_timing.finish(true);
-                continue;
-            }
+            };
             let context = &item_context.context;
             let source_lexical = &item_context.source_lexical;
             item_timing.advance("value_source_support");
-            let prepared_native = prepared.native.ok_or_else(|| {
-                CompileError::ExtractFailed("program native target is missing".into())
-            })?;
             let value_support = prepared_native
                 .checked
                 .has_interface()
@@ -873,15 +880,15 @@ impl PreparedCellProgram {
             )?;
             item_timing.advance("prefix_append");
             let next = completed.append(native.clone())?;
-            let observation = CellProgramObservations {
-                turn: output.turn,
-                products: output.products.expect("program output was sealed"),
-            };
             items.push(CellProgramItem {
                 context: item_context,
-                checked: item,
-                native: Some(native),
-                native_observations: Some(observation),
+                step: CellProgramStep::Executable(ExecutableCellItem {
+                    native,
+                    turn: output.turn,
+                    products: output.products.ok_or_else(|| {
+                        CompileError::ExtractFailed("native products missing".into())
+                    })?,
+                }),
             });
             prefix = Some(next);
             item_timing.finish(true);

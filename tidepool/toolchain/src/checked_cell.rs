@@ -894,9 +894,14 @@ impl std::fmt::Debug for CellProgram {
 #[derive(Debug)]
 pub struct CellProgramItem {
     pub(crate) context: CellProgramItemContext,
-    pub(crate) checked: ExactCheckedItem,
-    pub(crate) native: Option<Arc<ExactCompiledItem>>,
-    pub(crate) native_observations: Option<CellProgramObservations>,
+    pub(crate) step: CellProgramStep,
+}
+
+#[derive(Debug)]
+pub enum CellProgramStep {
+    Declaration(ExactCheckedItem),
+    PureDiscard(ExactCheckedItem),
+    Executable(ExecutableCellItem),
 }
 
 #[derive(Debug)]
@@ -906,7 +911,8 @@ pub(crate) struct CellProgramItemContext {
 }
 
 #[derive(Debug)]
-pub(crate) struct CellProgramObservations {
+pub struct ExecutableCellItem {
+    pub(crate) native: Arc<ExactCompiledItem>,
     pub(crate) turn: Arc<[u8]>,
     pub(crate) products: Arc<crate::artifacts::SealedTurnProducts>,
 }
@@ -953,8 +959,7 @@ impl CellProgram {
                 {
                     if segment_digest != plan.digest()
                         || entry != planned.entry()
-                        || issued.native().is_some()
-                        || issued.native_observations.is_some()
+                        || !matches!(issued.step(), CellProgramStep::PureDiscard(_))
                         || !matches!(planned.body(), CheckedTypedSegmentBody::Observation { .. })
                     {
                         return Err(failure(
@@ -995,31 +1000,48 @@ impl CellProgramItem {
     pub(crate) fn source_lexical(&self) -> &[crate::declaration_join::ExactLexicalNode] {
         &self.context.source_lexical
     }
+    pub fn step(&self) -> &CellProgramStep {
+        &self.step
+    }
     pub fn checked_item(&self) -> &ExactCheckedItem {
-        &self.checked
+        match &self.step {
+            CellProgramStep::Declaration(item) | CellProgramStep::PureDiscard(item) => item,
+            CellProgramStep::Executable(item) => item.native.item(),
+        }
+    }
+    fn execution(&self) -> Option<&ExecutableCellItem> {
+        match &self.step {
+            CellProgramStep::Executable(item) => Some(item),
+            CellProgramStep::Declaration(_) | CellProgramStep::PureDiscard(_) => None,
+        }
     }
     pub fn native(&self) -> Option<&Arc<ExactCompiledItem>> {
-        self.native.as_ref()
+        self.execution().map(ExecutableCellItem::native)
     }
     pub fn native_turn_bytes(&self) -> Option<&[u8]> {
-        self.native_observations
-            .as_ref()
-            .map(|value| value.turn.as_ref())
+        Some(&self.execution()?.turn)
     }
     /// Borrow this item's private stage directly from its checked cell.
     pub fn private_turn_source(&self) -> Option<&str> {
-        self.native_observations.as_ref()?;
-        let world = &self.checked.cell.world;
-        let stage = world.item_proofs().get(self.checked.index)?.stage();
+        let item = self.execution()?.native.item();
+        let world = &item.cell.world;
+        let stage = world.item_proofs().get(item.index)?.stage();
         if !stage.private() {
             return None;
         }
         stage.outputs().checked_source(world.checked_source())
     }
     pub fn native_products(&self) -> Option<&Arc<crate::artifacts::SealedTurnProducts>> {
-        self.native_observations
-            .as_ref()
-            .map(|value| &value.products)
+        self.execution().map(ExecutableCellItem::products)
+    }
+}
+
+impl ExecutableCellItem {
+    pub fn native(&self) -> &Arc<ExactCompiledItem> {
+        &self.native
+    }
+    pub fn products(&self) -> &Arc<crate::artifacts::SealedTurnProducts> {
+        &self.products
     }
 }
 

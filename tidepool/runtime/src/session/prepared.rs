@@ -904,17 +904,15 @@ pub struct CheckedItemImages(pub(super) NativeImageBundle);
 
 impl CheckedImageRequest {
     pub(super) fn new(
-        item: &tidepool_toolchain::checked_cell::CellProgramItem,
+        item: &tidepool_toolchain::checked_cell::ExecutableCellItem,
         registry: Arc<ImageRegistry>,
         engine: Option<&PreparedEngine>,
     ) -> Result<Self, PreparedRuntimeError> {
         let linked = item
-            .native_products()
-            .and_then(|products| products.linked_native_target())
+            .products()
+            .linked_native_target()
             .ok_or_else(PreparedRuntimeError::certified_target_owners)?;
-        let execution = item
-            .native()
-            .ok_or_else(PreparedRuntimeError::certified_target_owners)?;
+        let execution = item.native();
         if !Arc::ptr_eq(linked.prepared(), &execution.target_owned()) {
             return Err(PreparedRuntimeError::certified_target_owners());
         }
