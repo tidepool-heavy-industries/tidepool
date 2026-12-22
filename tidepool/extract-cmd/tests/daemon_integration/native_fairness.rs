@@ -193,23 +193,7 @@ fn run_fairness(preparation_jobs: u32) {
         )
     });
     let measured_elapsed_ns = measured_started.elapsed().as_nanos();
-    #[allow(clippy::disallowed_methods, reason = "existing compiler stop owner")]
-    let stop = Command::new(&bin)
-        .args(["--stop-daemon", "--socket"])
-        .arg(&socket)
-        .status()
-        .expect("stop the owned compiler daemon");
-    assert!(stop.success(), "owned daemon stop refused");
-    let deadline = Instant::now() + Duration::from_secs(30);
-    loop {
-        if let Some(status) = daemon.child.try_wait().unwrap() {
-            assert!(status.success(), "daemon shutdown: {status}");
-            break;
-        }
-        assert!(Instant::now() < deadline, "daemon shutdown timed out");
-        #[allow(clippy::disallowed_methods, reason = "bounded owned daemon shutdown")]
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    daemon.stop(&bin);
     let all: Vec<Value> = fs::read_to_string(&trace)
         .expect("settled compiler trace")
         .lines()

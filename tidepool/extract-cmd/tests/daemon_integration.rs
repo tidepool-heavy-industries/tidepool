@@ -85,6 +85,28 @@ struct DaemonHandle {
     ready: bool,
 }
 
+impl DaemonHandle {
+    fn stop(&mut self, bin: &Path) {
+        #[allow(clippy::disallowed_methods, reason = "existing compiler stop owner")]
+        let stop = Command::new(bin)
+            .args(["--stop-daemon", "--socket"])
+            .arg(&self.socket)
+            .status()
+            .expect("stop the owned compiler daemon");
+        assert!(stop.success(), "owned daemon stop refused");
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            if let Some(status) = self.child.try_wait().unwrap() {
+                assert!(status.success(), "daemon shutdown: {status}");
+                break;
+            }
+            assert!(Instant::now() < deadline, "daemon shutdown timed out");
+            #[allow(clippy::disallowed_methods, reason = "bounded owned daemon shutdown")]
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
+
 impl Drop for DaemonHandle {
     fn drop(&mut self) {
         if matches!(self.child.try_wait(), Ok(None)) {
@@ -330,14 +352,11 @@ fn env_socket(socket: &Path) -> (&'static str, OsString) {
 }
 
 /// One bound endpoint execution with `$TIDEPOOL_EXTRACT_DAEMON_SOCKET` set for the
-/// duration of the call, restored (removed) afterward — env vars are
-/// process-global, so every daemon-routed call in this file goes through
-/// here rather than leaving the var set across unrelated calls.
+/// duration of the call, restored (removed) afterward.
 fn run_via_env_socket(cmd: &ExtractCmd, socket: &Path) -> std::process::Output {
     let (k, v) = env_socket(socket);
-    // This whole binary is one isolated native test process (root CLAUDE.md) with no
-    // concurrent test in this same process to race against — every call in
-    // this file is sequential, so mutating the process env here is safe.
+    // The native runner isolates cases in separate processes. The calling
+    // test runs these commands sequentially.
     std::env::set_var(k, &v);
     let result = cmd.bind().and_then(|endpoint| endpoint.execute(cmd));
     std::env::remove_var(k);
@@ -385,6 +404,15 @@ fn cmd_for(bin: &Path, dir: &Path, out_dir: &str, target_file: &str, lib: &Path)
     cmd
 }
 
+fn portable_command(bin: &Path, source: &Path, output: &Path) -> ExtractCmd {
+    let mut cmd = ExtractCmd::with_bin(ResolvedExtractBin::assume_resolved(bin));
+    cmd.input(source)
+        .output_dir(output)
+        .target("result")
+        .portable_output();
+    cmd
+}
+
 #[test]
 fn warm_binary_endpoint_matches_direct_portable_products_across_source_refusal() {
     let (bin, _) = daemon_toolchain();
@@ -400,14 +428,7 @@ fn warm_binary_endpoint_matches_direct_portable_products_across_source_refusal()
             "Portable.hs",
             &format!("module Portable where\nresult :: Int\nresult = {body}\n"),
         );
-        let command = |output: &Path| {
-            let mut cmd = ExtractCmd::with_bin(ResolvedExtractBin::assume_resolved(&bin));
-            cmd.input(&source)
-                .output_dir(output)
-                .target("result")
-                .portable_output();
-            cmd
-        };
+        let command = |output: &Path| portable_command(&bin, &source, output);
         let resident = dir.join(format!("resident {index}"));
         let direct = dir.join(format!("direct {index}"));
         let actual = run_via_pinned_daemon(&command(&resident), &socket, &identity);
@@ -434,6 +455,301 @@ fn warm_binary_endpoint_matches_direct_portable_products_across_source_refusal()
             first = Some(bytes);
         }
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Interruption {
+    Cancel,
+    KillWorker,
+}
+
+#[test]
+fn shared_worker_cancellation_interrupts_active_command_and_reuses_lane() {
+    check_shared_worker_interruption(Interruption::Cancel);
+}
+
+#[test]
+fn shared_worker_loss_interrupts_both_transactions_and_replaces_process() {
+    check_shared_worker_interruption(Interruption::KillWorker);
+}
+
+fn check_shared_worker_interruption(interruption: Interruption) {
+    use tidepool_extract_cmd::{
+        CompilerCloseKind, CompilerCloseReasonDiagnostic as Reason, CompilerRetirementDiagnostic,
+        CompilerTransaction, CompilerTransactionClose, CompilerWorkerDiagnostic as Worker,
+    };
+
+    const PRODUCT: &str = "result.prepared.cbor";
+    let (bin, _) = daemon_toolchain();
+    let scratch = tempfile::tempdir().unwrap();
+    let dir = scratch.path();
+    let socket = unique_socket_path("interrupt");
+    let mut daemon = spawn_daemon(
+        &bin,
+        &socket,
+        &[
+            "--persistent",
+            "--workers",
+            "1",
+            "--lanes",
+            "2",
+            "--foreground-jobs",
+            "1",
+            "--preparation-jobs",
+            "1",
+            "--request-deadline-secs",
+            "60",
+        ],
+    );
+    let identity = preflight_compiler_daemon(&socket).unwrap();
+    let source = write_fixture(
+        dir,
+        "Portable.hs",
+        &format!(
+            "module Portable where\nresult :: String\nresult = \"{}\"\n",
+            "a".repeat(64 * 1024)
+        ),
+    );
+
+    // One isolated native test process. Bind the cancellable transaction
+    // inside its scope, with the environment unchanged until that thread joins.
+    let (key, value) = env_socket(&socket);
+    assert!(std::env::var_os(key).is_none());
+    std::env::set_var(key, value);
+    let compile = |output: &str| {
+        let output = dir.join(output);
+        let cmd = portable_command(&bin, &source, &output);
+        let endpoint = cmd.bind().unwrap();
+        assert_eq!(endpoint.identity(), &identity);
+        let mut transaction = endpoint.transaction().unwrap();
+        let run = transaction.execute(&cmd).unwrap();
+        assert!(run.output.status.success(), "{run:?}");
+        assert!(transaction.finish().is_clean());
+        assert!(output.join("portable-output.mode").is_file());
+        (
+            run.worker_location.unwrap(),
+            fs::read(output.join(PRODUCT)).unwrap(),
+        )
+    };
+    let (before, control) = compile("control");
+
+    // A source compilation retains exclusive compiler access until END.
+    // Classification exercises the other lane without taking that lease.
+    let verdict = dir.join("classify.json");
+    let mut probe = ExtractCmd::with_bin(ResolvedExtractBin::assume_resolved(&bin));
+    probe
+        .input(write_fixture(dir, "Probe.hs", "6 * 7"))
+        .classify()
+        .classify_out(&verdict);
+    let classify = |sibling: &mut CompilerTransaction| {
+        let run = sibling.execute(&probe).unwrap();
+        assert!(run.output.status.success(), "{run:?}");
+        assert_eq!(run.worker_location.as_ref(), Some(&before));
+        let json: serde_json::Value = serde_json::from_slice(&fs::read(&verdict).unwrap()).unwrap();
+        assert_eq!(json["verdicts"][0]["kind"], "expr");
+        fs::remove_file(&verdict).unwrap();
+    };
+    let mut sibling = probe.bind().unwrap().transaction().unwrap();
+    classify(&mut sibling);
+    let output = dir.join("active");
+    fs::create_dir(&output).unwrap();
+    let active = interrupt_output(
+        &daemon,
+        interruption,
+        portable_command(&bin, &source, &output),
+        &output.join(PRODUCT),
+        &control,
+    );
+    assert_eq!(
+        fs::read(output.join("meta.cbor")).unwrap(),
+        fs::read(dir.join("control/meta.cbor")).unwrap()
+    );
+    assert!(!output.join("portable-output.mode").try_exists().unwrap());
+
+    let retired = |close: CompilerTransactionClose, reason| {
+        let diagnostic = close.diagnostic();
+        assert_eq!(
+            diagnostic.kind,
+            CompilerCloseKind::Retired,
+            "{diagnostic:?}"
+        );
+        assert!(diagnostic.resources_retired);
+        assert_eq!(diagnostic.reason, Some(reason));
+        let Some(CompilerRetirementDiagnostic::DaemonObserved {
+            epoch,
+            worker_slot,
+            admission_id,
+            worker,
+            termination_error: None,
+            ..
+        }) = diagnostic.retirement
+        else {
+            panic!("missing worker retirement: {diagnostic:?}")
+        };
+        assert_eq!(&epoch, before.epoch());
+        assert_eq!(worker_slot, before.slot());
+        match interruption {
+            Interruption::Cancel => {
+                assert!(matches!(worker, Worker::LaneRetired { .. }), "{worker:?}")
+            }
+            Interruption::KillWorker => assert_eq!(
+                worker,
+                Worker::Reaped {
+                    signal: Some(libc::SIGKILL),
+                    exit_code: None
+                }
+            ),
+        }
+        admission_id
+    };
+    let active_id = retired(active, Reason::FailedRequest);
+    let (after, retry) = match interruption {
+        Interruption::Cancel => {
+            classify(&mut sibling);
+            // Keep this admission live so only the cancelled lane can serve the retry.
+            let retry = compile("retry");
+            assert!(sibling.finish().is_clean());
+            retry
+        }
+        Interruption::KillWorker => {
+            let sibling_id = retired(sibling.finish(), Reason::FrontendReportedFailure);
+            assert_ne!(active_id, sibling_id);
+            compile("retry")
+        }
+    };
+    std::env::remove_var(key);
+    assert_eq!(after.epoch(), before.epoch());
+    assert_eq!(after.slot(), before.slot());
+    match interruption {
+        Interruption::Cancel => assert_eq!(after.instance(), before.instance()),
+        Interruption::KillWorker => assert_ne!(after.instance(), before.instance()),
+    }
+    assert!(retry == control, "retry produced different prepared bytes");
+    daemon.stop(&bin);
+}
+
+/// Hold a real compiler command inside writePreparedArtifacts. The compiler
+/// has already written a sidecar and cannot finish the portable output.
+fn interrupt_output(
+    daemon: &DaemonHandle,
+    interruption: Interruption,
+    cmd: ExtractCmd,
+    product: &Path,
+    control: &[u8],
+) -> tidepool_extract_cmd::CompilerTransactionClose {
+    use std::io::Read;
+    use std::os::fd::AsRawFd;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::os::unix::net::UnixStream;
+    use tidepool_extract_cmd::{
+        with_compiler_transaction_cancellable, CompilerTransactionCancellation,
+    };
+
+    let path = std::ffi::CString::new(product.as_os_str().as_bytes()).unwrap();
+    // SAFETY: path is a live NUL-terminated string in the test's private directory.
+    assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+    let mut pipe = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(product)
+        .unwrap();
+    // SAFETY: the file is an open FIFO. Linux rounds this up to one page.
+    let capacity = unsafe { libc::fcntl(pipe.as_raw_fd(), libc::F_SETPIPE_SZ, 1) };
+    assert!(
+        capacity > 0 && control.len() > capacity as usize,
+        "capacity={capacity}, product={}",
+        control.len()
+    );
+
+    let (mut done, notify) = UnixStream::pair().unwrap();
+    let cancel = CompilerTransactionCancellation::new();
+    let token = cancel.clone();
+    let request = std::thread::spawn(move || {
+        let _notify = notify;
+        with_compiler_transaction_cancellable(token, |_| {}, || cmd.bind()?.execute(&cmd))
+    });
+    // Also wake on early return or a panic, including if an atomic rename
+    // replaced the FIFO. Never drain the writer until settlement is observed.
+    let mut events = [pipe.as_raw_fd(), done.as_raw_fd()].map(|fd| libc::pollfd {
+        fd,
+        events: libc::POLLIN,
+        revents: 0,
+    });
+    // SAFETY: the array and both descriptors remain live for the entire poll.
+    let ready = unsafe { libc::poll(events.as_mut_ptr(), events.len() as _, 30_000) };
+    let writing = ready == 1 && events[0].revents == libc::POLLIN;
+    if writing && interruption == Interruption::KillWorker {
+        kill_compiler_writer(daemon, &pipe);
+    } else {
+        cancel.cancel();
+    }
+    done.set_read_timeout(Some(Duration::from_secs(15)))
+        .unwrap();
+    assert_eq!(
+        done.read(&mut [0]).expect("active command did not settle"),
+        0
+    );
+    let outcome = request.join().unwrap();
+    assert!(writing, "did not observe partial output: {outcome:?}");
+    assert!(!outcome.action.unwrap_err().definitely_unsubmitted());
+    let mut bytes = vec![0; capacity as usize];
+    let read = pipe.read(&mut bytes).unwrap();
+    assert!(read > 0 && control.starts_with(&bytes[..read]));
+    outcome.close
+}
+
+/// Kill only the process holding the test's private FIFO. Pin it before
+/// checking ownership, so a recycled PID cannot redirect the signal.
+fn kill_compiler_writer(daemon: &DaemonHandle, pipe: &fs::File) {
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::fs::MetadataExt;
+
+    let tasks = fs::read_dir(format!("/proc/{}/task", daemon.child.id())).unwrap();
+    let mut children = Vec::new();
+    for task in tasks {
+        let path = task.unwrap().path().join("children");
+        let ids = match fs::read_to_string(path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            other => other.unwrap(),
+        };
+        children.extend(
+            ids.split_whitespace()
+                .map(|id| id.parse::<libc::pid_t>().unwrap()),
+        );
+    }
+    let [pid] = children.as_slice() else {
+        panic!("expected one compiler child, found {children:?}")
+    };
+    // SAFETY: pidfd_open takes a PID and flags only.
+    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, *pid, 0) };
+    assert!(fd >= 0, "pidfd_open: {}", std::io::Error::last_os_error());
+    // SAFETY: pidfd_open returned a fresh, owned descriptor.
+    let process = unsafe { OwnedFd::from_raw_fd(fd as _) };
+    let held = pipe.metadata().unwrap();
+    let fds = fs::read_dir(format!("/proc/{pid}/fd")).unwrap();
+    assert!(
+        fds.filter_map(|entry| fs::metadata(entry.unwrap().path()).ok())
+            .any(|fd| fd.dev() == held.dev() && fd.ino() == held.ino()),
+        "child {pid} is not the active writer"
+    );
+    // SAFETY: process is live and owned. A null siginfo requests the default.
+    let result = unsafe {
+        libc::syscall(
+            libc::SYS_pidfd_send_signal,
+            process.as_raw_fd(),
+            libc::SIGKILL,
+            std::ptr::null::<libc::siginfo_t>(),
+            0,
+        )
+    };
+    assert_eq!(
+        result,
+        0,
+        "pidfd_send_signal: {}",
+        std::io::Error::last_os_error()
+    );
 }
 
 #[test]
