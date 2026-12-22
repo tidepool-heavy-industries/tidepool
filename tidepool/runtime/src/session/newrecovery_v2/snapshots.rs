@@ -421,9 +421,12 @@ pub(crate) struct RecoveryGraph {
     pending: OrdMap<Cid, Arc<[u8]>>,
     public_changes: Vec<PreparedPublicOwnerChange>,
     work: crate::session::RecoveryPublicationWork,
-    /// Coupled receipts created by this graph's materializer. Cancelled
-    /// candidates cannot contribute receipts without their owned block packet.
+    /// Issued facts and receipts follow the graph that owns their blocks.
+    /// Dropping an unpublished candidate releases its private additions.
+    materialized_nodes: OrdMap<(Generation, Cid), Arc<RecoveryNode>>,
+    materialized_artifacts: OrdMap<(ArtifactId, Cid), Arc<RecoveryArtifactClosure>>,
     materialized_contexts: OrdMap<ContextRoot, Arc<DecodedContext>>,
+    /// Only committed blocks read from storage can populate this shared cache.
     acquired: Arc<Mutex<Acquired>>,
 }
 impl std::fmt::Debug for RecoveryGraph {
@@ -581,6 +584,8 @@ impl RecoveryGraph {
             pending: OrdMap::new(),
             public_changes: Vec::new(),
             work: Default::default(),
+            materialized_nodes: OrdMap::new(),
+            materialized_artifacts: OrdMap::new(),
             materialized_contexts: OrdMap::new(),
             acquired: Arc::new(Mutex::new(Acquired::default())),
         }
@@ -615,6 +620,8 @@ impl RecoveryGraph {
             pending: OrdMap::new(),
             public_changes: Vec::new(),
             work: Default::default(),
+            materialized_nodes: OrdMap::new(),
+            materialized_artifacts: OrdMap::new(),
             materialized_contexts: OrdMap::new(),
             acquired: Arc::new(Mutex::new(Acquired::default())),
         };
@@ -670,6 +677,9 @@ impl RecoveryGraph {
         let Some(cid) = self.nodes.get(&id.0) else {
             return Ok(None);
         };
+        if let Some(node) = self.materialized_nodes.get(&(id, *cid)) {
+            return Ok(Some(node.clone()));
+        }
         if let Some(node) = self.acquired.lock().nodes.get(&(id, *cid)).cloned() {
             return Ok(Some(node));
         }
@@ -687,6 +697,9 @@ impl RecoveryGraph {
         let Some(cid) = self.artifacts.get(&id) else {
             return Ok(None);
         };
+        if let Some(artifact) = self.materialized_artifacts.get(&(id, *cid)) {
+            return Ok(Some(artifact.clone()));
+        }
         if let Some(artifact) = self.acquired.lock().artifacts.get(&(id, *cid)).cloned() {
             return Ok(Some(artifact));
         }
@@ -970,9 +983,7 @@ impl RecoveryGraphCandidate {
         let cid = self.encode(&node)?;
         self.graph.nodes.insert(node.id.0, cid);
         self.graph
-            .acquired
-            .lock()
-            .nodes
+            .materialized_nodes
             .insert((node.id, cid), Arc::new(node));
         Ok(())
     }
@@ -1002,9 +1013,7 @@ impl RecoveryGraphCandidate {
         let cid = self.encode(&artifact)?;
         self.graph.artifacts.insert(id, cid);
         self.graph
-            .acquired
-            .lock()
-            .artifacts
+            .materialized_artifacts
             .insert((id, cid), Arc::new(artifact));
         Ok(())
     }
@@ -1771,6 +1780,39 @@ mod tests {
             reopened(&latest).surface(&a).unwrap().unwrap().bindings["winner"].variable,
             40
         );
+    }
+
+    #[test]
+    fn abandoned_declaration_releases_its_decoded_facts() {
+        let (_directory, base) = fixture();
+        let mut candidate = base.candidate();
+        let root = context(&mut candidate);
+        let artifact = RecoveryArtifactClosure::Join(RecoveryJoinRef {
+            toolchain_identity_sha256: [1; 32],
+            unit: "fixture".into(),
+            module: "Example".into(),
+            skinny_iface_sha256: [2; 32],
+            interface_path: "Example.hi".into(),
+            package_imports_path: "Example.imports".into(),
+            package_imports_sha256: [3; 32],
+        });
+        let artifact_id = artifact.artifact_id();
+        candidate.insert_artifact(artifact).unwrap();
+        let mut definition = node(1, None, root, "pending");
+        definition.artifact_refs.push(artifact_id);
+        candidate.insert_node(definition).unwrap();
+        let pending = candidate.seal().unwrap();
+        let declaration = Arc::downgrade(&pending.node(Generation(1)).unwrap().unwrap());
+        let interface = Arc::downgrade(&pending.artifact(artifact_id).unwrap().unwrap());
+        assert!(declaration.upgrade().is_some());
+        assert!(interface.upgrade().is_some());
+        drop(pending);
+        assert_eq!(
+            (declaration.strong_count(), interface.strong_count()),
+            (0, 0)
+        );
+        assert!(base.node(Generation(1)).unwrap().is_none());
+        assert!(base.artifact(artifact_id).unwrap().is_none());
     }
 
     #[test]
