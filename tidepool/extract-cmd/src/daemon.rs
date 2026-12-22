@@ -2412,7 +2412,7 @@ enum WorkerRelease {
     // collection diagnostics to the acknowledged END.
     Ended { transaction_ordinal: Option<u64> },
     LaneRetired,
-    Reaped,
+    Reaped(crate::CompilerProcessExit),
 }
 
 enum ConnectionOutcome {
@@ -2750,12 +2750,13 @@ fn service_transaction(
                 }),
             );
         }
-        if matches!(
-            &retirement.worker,
-            crate::endpoint::CompilerWorkerRetirement::WaitUnconfirmed(_)
-        ) {
-            return Ok(ConnectionOutcome::Quarantine(retirement));
-        }
+        let release = match retirement.worker {
+            crate::CompilerWorkerRetirement::WaitUnconfirmed(_) => {
+                return Ok(ConnectionOutcome::Quarantine(retirement));
+            }
+            crate::CompilerWorkerRetirement::LaneRetired(_) => WorkerRelease::LaneRetired,
+            crate::CompilerWorkerRetirement::Reaped(status) => WorkerRelease::Reaped(status),
+        };
         if let Some((response, _, _)) = &one_shot_response {
             let delivered = handoff.send(&mut connection, None, |writer| {
                 write_unconfirmed_response(writer, response, &error.to_string())
@@ -2766,16 +2767,7 @@ fn service_transaction(
         if !config.persistent {
             return Err(error);
         }
-        return Ok(ConnectionOutcome::Released(
-            if matches!(
-                retirement.worker,
-                crate::CompilerWorkerRetirement::LaneRetired(_)
-            ) {
-                WorkerRelease::LaneRetired
-            } else {
-                WorkerRelease::Reaped
-            },
-        ));
+        return Ok(ConnectionOutcome::Released(release));
     }
     if transaction {
         log_reject_failure(
@@ -3229,7 +3221,7 @@ enum CapacityWait {
 enum AdmissionBlock {
     Busy(CapacityWait),
     Refuse(CapacityRefusal),
-    NoWorkers,
+    Closed,
 }
 
 struct ResourceAdmission {
@@ -3250,6 +3242,25 @@ struct ResourcePermit {
     slot: usize,
     reserved_at: Instant,
     identity: Option<(DaemonEpoch, AdmissionId)>,
+}
+
+impl ResourcePermit {
+    /// The last active transaction still holds its permit at this decision.
+    /// Once admission stops, only another grant on this process can need a
+    /// successor. Serial workers can have two grants on the same lane.
+    fn successor_needed(&self) -> bool {
+        if !self.owner.retire.load(Ordering::Acquire) {
+            return true;
+        }
+        let usage = self.owner.usage.lock().unwrap_or_else(|p| p.into_inner());
+        let lanes = self.owner.lanes;
+        let first = self.slot / lanes * lanes;
+        (first..first + lanes).any(|slot| match usage.slots[slot] {
+            SlotOccupancy::Idle => false,
+            SlotOccupancy::Held(_) => slot != self.slot,
+            SlotOccupancy::ForegroundWithPending => true,
+        })
+    }
 }
 
 impl Drop for ResourcePermit {
@@ -3353,13 +3364,18 @@ impl ResourceAdmission {
         workload: CompileWorkload,
         capacity: crate::resources::ResourceCapacity,
     ) -> Result<(), AdmissionBlock> {
+        // Quarantine can close the endpoint while the accept owner reads a
+        // header or request body. Fence issuance under the same usage lock.
+        if self.retire.load(Ordering::Acquire) {
+            return Err(AdmissionBlock::Closed);
+        }
         let live = usage
             .processes
             .iter()
             .filter(|process| process.alive())
             .count();
         if live == 0 {
-            return Err(AdmissionBlock::NoWorkers);
+            return Err(AdmissionBlock::Closed);
         }
         // More host CPUs cannot widen a shared worker's fixed RTS pool.
         // A second live process can still take preparation once it drains.
@@ -3429,13 +3445,15 @@ impl ResourceAdmission {
         // Dropping a quarantined owner cannot establish a successful reap.
         if process.alive() {
             process.state = state;
-            // A draining slot can still publish its successor. Only the
-            // final permanent loss retires admission without another client.
+            // A draining slot can still publish its successor. An unconfirmed
+            // shared process retains its grants and closes the whole endpoint.
             if !process.alive() {
-                if usage.processes.iter().any(ProcessUsage::alive) {
-                    self.withdrawn.store(true, Ordering::Release);
-                } else {
+                if (state == ProcessState::Quarantined && self.lanes > 1)
+                    || !usage.processes.iter().any(ProcessUsage::alive)
+                {
                     self.retire.store(true, Ordering::Release);
+                } else {
+                    self.withdrawn.store(true, Ordering::Release);
                 }
             }
             usage.notify_capacity();
@@ -3735,7 +3753,7 @@ impl Drop for ResidentSlot {
 
 enum Admission {
     Continue,
-    NoWorkers,
+    Closed,
 }
 
 // Dropping one group wakes all its idle lanes. Its supervisor can then
@@ -3843,9 +3861,9 @@ impl<'a> JobDispatcher<'a> {
                     .ok();
                 return Admission::Continue;
             }
-            Err(AdmissionBlock::NoWorkers) => {
+            Err(AdmissionBlock::Closed) => {
                 write_rejected(&mut connection, "compiler daemon stopping").ok();
-                return Admission::NoWorkers;
+                return Admission::Closed;
             }
             Err(AdmissionBlock::Busy(_)) => {
                 if let Job::Request(_, cwd, prepared) = &job {
@@ -3878,7 +3896,7 @@ impl<'a> JobDispatcher<'a> {
         let epoch = self.epoch;
         let Some(admission_id) = self.next else {
             write_rejected(&mut connection, "compiler admission identity exhausted").ok();
-            return Admission::NoWorkers;
+            return Admission::Closed;
         };
         self.next = admission_id.successor();
         // Queue ownership includes the issued identity: receiver drop can release
@@ -4000,9 +4018,9 @@ impl ForegroundQueue {
                 self.blocked = Some(wait);
                 return Admission::Continue;
             }
-            Err(AdmissionBlock::NoWorkers) => {
+            Err(AdmissionBlock::Closed) => {
                 self.pending.push_front(waiter);
-                return Admission::NoWorkers;
+                return Admission::Closed;
             }
             Err(AdmissionBlock::Refuse(reason)) => {
                 waiter
@@ -4283,6 +4301,12 @@ fn serve_workers(
                         &mut followed_rotation,
                     ));
                     let outcome = match outcome {
+                        Ok(ConnectionOutcome::Released(release)) if !resource_permit.successor_needed() => {
+                            if let WorkerRelease::Reaped(status) = release {
+                                return worker.discard_reaped(status).map(|()| None);
+                            }
+                            break;
+                        }
                         Ok(ConnectionOutcome::Released(release)) => worker.settle_serial(
                             &policy, prepared, config.persistent, release, &mut served, &mut followed_rotation, &mut early_replacements,
                         ),
@@ -4424,7 +4448,7 @@ fn serve_workers(
                 }
                 if matches!(
                     queue.dispatch(&mut dispatcher, crate::resources::capacity()),
-                    Admission::NoWorkers
+                    Admission::Closed
                 ) {
                     break 'accept Ok(());
                 }
@@ -4495,6 +4519,9 @@ fn serve_workers(
                         continue;
                     }
                 }
+                // A client may immediately release its last active transaction
+                // once it receives the acknowledgement.
+                retire.store(true, Ordering::Release);
                 if let Some(owner) = owner {
                     if let Err(error) = owner.send(crate::service::ServiceMessage::StopRequested) {
                         break 'accept Err(FrontendError::Io(error));
@@ -4583,7 +4610,7 @@ fn serve_workers(
                         Job::Transaction(connection, hint),
                         crate::resources::capacity()
                     ),
-                    Admission::NoWorkers
+                    Admission::Closed
                 ) {
                     break 'accept Ok(());
                 }
@@ -4665,12 +4692,14 @@ fn serve_workers(
                     Job::Request(connection, cwd, prepared_request),
                     crate::resources::capacity()
                 ),
-                Admission::NoWorkers
+                Admission::Closed
             ) {
                 break 'accept Ok(());
             }
         };
 
+        // Deployment changes and accept failures drain the same grants as STOP.
+        retire.store(true, Ordering::Release);
         if let Some(queue) = foreground.as_mut() {
             queue.reject_all();
         }
@@ -4840,7 +4869,6 @@ impl SharedProcess {
                 self.abort().worker,
                 crate::CompilerWorkerRetirement::WaitUnconfirmed(_)
             ) {
-            policy.resources.retire.store(true, Ordering::Release);
             ProcessState::Quarantined
         } else {
             ProcessState::Released
@@ -5205,6 +5233,13 @@ fn serve_shared(
                         .served
                         .saturating_add(requests.saturating_sub(prior_served));
                     match outcome {
+                        Ok(ConnectionOutcome::Released(_))
+                            if state.failed.is_none()
+                                && state.clients.is_empty()
+                                && !permit.successor_needed() =>
+                        {
+                            break
+                        }
                         Ok(ConnectionOutcome::Released(_)) if state.aborted.is_some() => {
                             resources.retire_process(slot, ProcessState::Draining);
                         }
@@ -5248,6 +5283,10 @@ fn serve_shared(
                         {
                             break;
                         }
+                    } else {
+                        // Settle occupancy before another lane can become the
+                        // last client and inspect outstanding grants.
+                        drop(permit);
                     }
                 }
             });
@@ -5309,7 +5348,13 @@ fn serve_shared(
         .into_inner()
         .unwrap_or_else(|e| e.into_inner());
     if state.failed.is_none() {
-        if let Err(error) = state.worker.shutdown_confirmed() {
+        let result = match state.aborted.as_ref().map(|r| &r.worker) {
+            Some(crate::CompilerWorkerRetirement::Reaped(status)) => {
+                state.worker.discard_reaped(*status)
+            }
+            _ => state.worker.shutdown_confirmed(),
+        };
+        if let Err(error) = result {
             state.abort();
             state.failed = Some(error);
         }
@@ -7126,32 +7171,42 @@ impl Worker {
         let status = self.reap_confirmed()?;
         if !status.success() {
             tracing::warn!(worker_pid = self.child.id(), %status, "compiler worker failed during rotation");
-            self.build_products_namespace
-                .cleanup_checked()
-                .map_err(|scratch| FrontendError::WorkerClose { status, scratch })?;
-        } else if !orderly {
-            self.retire_reaped(status)?;
+        }
+        if !status.success() || !orderly {
+            self.discard_reaped(status)?;
         }
         Ok(())
     }
 
-    fn retire_reaped(&mut self, status: crate::CompilerProcessExit) -> Result<(), FrontendError> {
-        let scratch = self.build_products_namespace.cleanup_checked();
-        if status.success() {
-            scratch.map_err(|failures| FrontendError::ScratchCleanup { status, failures })
-        } else {
-            Err(FrontendError::WorkerClose {
-                status,
-                scratch: scratch.err().unwrap_or_default(),
+    /// The transaction has already reported this abort, or rotation handled
+    /// the worker loss. Scratch settlement remains an independent obligation.
+    fn discard_reaped(&mut self, status: crate::CompilerProcessExit) -> Result<(), FrontendError> {
+        self.build_products_namespace
+            .cleanup_checked()
+            .map_err(|failures| {
+                if status.success() {
+                    FrontendError::ScratchCleanup { status, failures }
+                } else {
+                    FrontendError::WorkerClose {
+                        status,
+                        scratch: failures,
+                    }
+                }
             })
-        }
     }
 
     /// Direct frontend success and final slot shutdown prove both retirement
     /// of the exact worker and checked cleanup of this owner's scratch.
     pub(crate) fn shutdown_confirmed(&mut self) -> Result<(), FrontendError> {
         let status = self.reap_confirmed()?;
-        self.retire_reaped(status)
+        self.discard_reaped(status)?;
+        if !status.success() {
+            return Err(FrontendError::WorkerClose {
+                status,
+                scratch: Vec::new(),
+            });
+        }
+        Ok(())
     }
 }
 
@@ -8156,6 +8211,53 @@ mod tests {
     }
 
     #[test]
+    fn shared_quarantine_fences_decoded_jobs_before_reservation() {
+        let resources = ResourceAdmission::with_lanes(2, 2, 8, u64::MAX, 1, 1);
+        let (mut dispatcher, receivers) =
+            JobDispatcher::open(&resources, DaemonEpoch([9; 32]), true);
+        let capacity = admission_capacity(8, u64::MAX);
+        let (connection, mut peer) = UnixStream::pair().unwrap();
+        dispatcher.admit_now(
+            CompileWorkload::Foreground,
+            Job::Transaction(connection, None),
+            capacity,
+        );
+        let mut ack = [0; 9];
+        peer.read_exact(&mut ack).unwrap();
+        assert_eq!(ack[0], ACCEPTED);
+
+        // The accept owner already has a request in hand when the sibling
+        // process loses retirement evidence. The earlier grant must survive.
+        let (connection, mut client) = UnixStream::pair().unwrap();
+        let request = prepare_worker_request(test_request(&["Cell.hs".into()]).encode()).unwrap();
+        let one_shot = Job::Request(connection, PathBuf::from("/tmp"), request);
+        let (connection, mut preparation) = UnixStream::pair().unwrap();
+        resources.retire_process(1, ProcessState::Quarantined);
+        for (workload, job, socket) in [
+            (CompileWorkload::Foreground, one_shot, &mut client),
+            (
+                CompileWorkload::Preparation,
+                Job::Transaction(connection, None),
+                &mut preparation,
+            ),
+        ] {
+            assert!(matches!(
+                dispatcher.admit_now(workload, job, capacity),
+                Admission::Closed
+            ));
+            assert_eq!(read_exact_or_crash(socket, 1).unwrap(), [REJECTED]);
+        }
+        assert_eq!(dispatcher.next, Some(test_admission(2)));
+        assert_eq!(resources.usage.lock().unwrap().grant_count(None), 1);
+        let pending = receivers[0][0].try_recv().unwrap();
+        let accepted = pending.accepted.try_recv().unwrap();
+        assert_eq!(accepted.admission_id, AdmissionId::FIRST);
+        drop(accepted);
+        drop(pending);
+        assert_eq!(resources.usage.lock().unwrap().grant_count(None), 0);
+    }
+
+    #[test]
     fn losing_the_last_worker_stops_admission() {
         let resources = ResourceAdmission::new(2, 2 * WARM_WORKER_MB);
         resources.retire_process(0, ProcessState::Draining);
@@ -8181,7 +8283,7 @@ mod tests {
             Job::Transaction(connection, None),
             admission_capacity(4, WARM_WORKER_MB),
         );
-        assert!(matches!(admission, Admission::NoWorkers));
+        assert!(matches!(admission, Admission::Closed));
         assert_eq!(dispatcher.next, Some(test_admission(8)));
     }
 
@@ -13448,6 +13550,81 @@ tidepool-reuse-error: witness failed\n";
     }
 
     #[test]
+    fn shared_stop_during_the_last_transaction_reports_the_original_exit() {
+        let (trace, worker) = traced_shared_pool(1, 1);
+        let begin = || begin_transaction(&worker.socket, &worker.binding.epoch).unwrap();
+        let probe = |txn: &mut DaemonTransaction| probe_shared_worker(worker.directory.path(), txn);
+        let mut first = begin();
+        let mut last = begin();
+        let pid = probe(&mut first).0;
+        let sibling = probe(&mut last);
+        assert_eq!(sibling.0, pid);
+        let mut waiter = queue_foreground(&worker);
+        assert_awaiting_grant(&waiter);
+        fs::write(worker.directory.path().join("fail-on-stop"), []).unwrap();
+        request_stop(&worker.socket).unwrap();
+        assert_eq!(read_exact_or_crash(&mut waiter, 1).unwrap(), [REJECTED]);
+        // The first END crosses the rotation threshold while its sibling is
+        // still live. Only that accepted sibling may finish on this worker.
+        assert!(matches!(
+            end_transaction(&mut first),
+            Ok(DaemonClose::Clean(_))
+        ));
+        trace.await_release(&worker.binding.epoch, first.admission_id);
+        assert_eq!(probe(&mut last), sibling);
+        assert!(matches!(
+            end_transaction(&mut last),
+            Ok(DaemonClose::Clean(_))
+        ));
+        let result = worker.server.join().unwrap();
+        assert!(!trace.text().contains("replaced shared compiler worker"));
+        assert!(
+            matches!(result,Err(FrontendError::DaemonSettlement(ref errors))
+            if matches!(errors.as_slice(), [FrontendError::WorkerClose {status,..}] if status.exit_status().code()==Some(17))),
+            "{result:?}"
+        );
+    }
+
+    #[test]
+    fn serial_stop_rotates_only_for_the_accepted_successor() {
+        let SharedControlWorker {
+            directory,
+            socket,
+            binding,
+            server,
+        } = control_worker(29, 1, u64::MAX, 1, 10);
+        let request = |txn: &mut DaemonTransaction| {
+            execute_test_transaction_request(txn, directory.path(), &["Lifetime.hs".into()])
+                .unwrap()
+                .stdout
+        };
+        let mut active = begin_transaction(&socket, &binding.epoch).unwrap();
+        let first = request(&mut active);
+        let mut queued = begin_transaction(&socket, &binding.epoch).unwrap();
+        request_stop(&socket).unwrap();
+        assert!(matches!(
+            end_transaction(&mut active),
+            Ok(DaemonClose::Clean(_))
+        ));
+        assert_ne!(
+            request(&mut queued),
+            first,
+            "the queued grant must see rotation"
+        );
+        assert!(matches!(
+            end_transaction(&mut queued),
+            Ok(DaemonClose::Clean(_))
+        ));
+        assert_eq!(server.join().unwrap().unwrap(), 0);
+        let launched = fs::read_to_string(directory.path().join("worker-pids")).unwrap();
+        assert_eq!(
+            launched.lines().count(),
+            2,
+            "unneeded successor: {launched}"
+        );
+    }
+
+    #[test]
     fn shared_final_stop_reports_failed_worker_cleanup() {
         let SharedControlWorker {
             directory,
@@ -14327,6 +14504,14 @@ tidepool-reuse-error: witness failed\n";
                 .recv_timeout(Duration::from_secs(4))
                 .expect("STOP did not drain the worker");
             assert_eq!(server.join().unwrap().unwrap(), 0);
+            if matches!(recovery, ControlRecovery::Stop) {
+                let launched = fs::read_to_string(dir.join("worker-pids")).unwrap();
+                assert_eq!(
+                    launched.lines().count(),
+                    1,
+                    "replacement after STOP: {launched}"
+                );
+            }
         }
     }
 
