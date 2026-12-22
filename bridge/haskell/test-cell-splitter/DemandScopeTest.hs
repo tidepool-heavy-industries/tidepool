@@ -21,6 +21,7 @@ import System.Mem.StableName (makeStableName)
 import Tidepool.Binders (sourceModuleFlags)
 import Tidepool.CheckedCell (applyNativeAnnotations, resolveNativeAnnotations)
 import Tidepool.ExactHydration
+import Tidepool.ExactScope (ShippedSources(..))
 import Tidepool.ExtractUtil (getLibdir)
 import Tidepool.ImportSyntax (capturedParsedSource)
 import Tidepool.TypedSegment.Source
@@ -138,7 +139,11 @@ demandScopeChecks = do
                   && not (moduleDemandMatchesSource parsed (sealedPath ++ ".other") sealedBytes)
                   && not (moduleDemandMatchesSource parsed sealedPath (sealedBytes <> BS.singleton 0)))
                 (fail (name ++ ": quote proof lost its exact source identity"))
-              demanded <- moduleInputOccurrences environment scope parsed
+              cache <- newDemandImportCache
+              empty <- either (fail . show) pure (capturedInterfaceInputs [])
+              let probe current = moduleInputOccurrencesWithBash (Just cache) PhysicalSources
+                    environment Map.empty empty current parsed
+              demanded <- probe scope
               -- The qualified terminal replaces an actual lexical reference.
               -- Renaming the lowered root cannot reproduce the demand manifest.
               if name == "DemandShadow" then do
@@ -196,7 +201,7 @@ demandScopeChecks = do
                 let nextBindings = Map.mapMaybe id (Map.union (Map.fromList changes)
                       (Map.map Just previousBindings))
                 rebuilt <- newSegmentDemandScope environment nextBindings >>= addOperand
-                incrementalDemand <- moduleInputOccurrences environment updated parsed
+                incrementalDemand <- probe updated
                 rebuiltDemand <- moduleInputOccurrences environment rebuilt parsed
                 unless (incrementalDemand == rebuiltDemand)
                   (fail (name ++ ": alias delta differs from a fresh GHC scope"))

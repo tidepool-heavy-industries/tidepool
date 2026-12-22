@@ -4,12 +4,29 @@ module Tidepool.TypedSegment.Source
   ( rewriteParsedSegmentRoot, typedSegmentInputOccurrences
   , ParsedSegmentDemand, prepareSegmentDemand, segmentDemandMatchesSource
   , ParsedModuleDemand, prepareModuleDemand, moduleDemandMatchesSource, moduleDemandCapturedImports
-  , projectRefinedDemandImports
+  , projectRefinedDemandImports, DemandImportCache, newDemandImportCache
   , moduleDemandHasBashQuotes, moduleInputOccurrences, moduleInputOccurrencesWithBash, lowerModuleBashQuotes, moduleImportRequests, segmentModuleDemand, annotateModuleDemand, ObservationOperand(..), validateObservationContribution
   , SegmentDemandScope, newSegmentDemandScope, updateSegmentDemandScope, associateSegmentDemandName
   ) where
 
-import Control.Exception (throwIO)
+import Control.Exception (evaluate, throwIO)
+import Control.Concurrent.MVar (MVar)
+import Data.IORef (IORef, newIORef, readIORef, writeIORef)
+import System.Mem.StableName (StableName, makeStableName)
+import qualified GHC.Data.EnumSet as EnumSet
+import GHC.Driver.Session (generalFlags, warningFlags, fatalWarningFlags)
+import GHC.Types.Name.Cache (OrigNameCache, nsNames)
+import GHC.Types.Error (isEmptyMessages)
+import GHC.Unit.Module (Module, moduleName, moduleUnit)
+import GHC.Unit.Module.Imported (ImportedBy(..), ImportedModsVal(..))
+import GHC.Unit.Module.ModIface (ModIface, mi_module)
+import GHC.Unit.Home.ModInfo (HomeModInfo(..), lookupHpt)
+import GHC.Unit.Finder (FindResult(..), findImportedModule)
+import GHC.Unit.State (UnitState)
+import GHC.Unit.Home (isHomeUnit)
+import GHC.Rename.Env (lookupGREInfo)
+import Language.Haskell.Syntax.ImpExp (IsBootInterface(..))
+import Tidepool.Timing (emitCount, readTimingEnabled, timeDetailPhase)
 import Control.Monad (forM, foldM, unless)
 import Control.Monad.State.Strict (StateT, runStateT, get, put, liftIO)
 import qualified Data.ByteString as BS
@@ -23,12 +40,12 @@ import GHC.Data.Strict qualified as Strict
 import GHC.Driver.Session (DynFlags, GeneralFlag(Opt_HelpfulErrors,Opt_DeferOutOfScopeVariables), gopt_set, gopt_unset, xopt)
 import GHC.Driver.Errors.Types (GhcMessage(GhcTcRnMessage))
 import Tidepool.DiagJson (diagsFromMessages)
-import GHC.Driver.Env (HscEnv, hsc_NC, hscUpdateFlags)
+import GHC.Driver.Env (HscEnv, hsc_NC, hscUpdateFlags, hsc_HPT, hsc_home_unit, hsc_unit_env, hsc_units)
 import GHC.Iface.Env (allocateGlobalBinder)
 import GHC.LanguageExtensions.Type qualified as LangExt
 import GHC.Rename.Module (findSplice, rnSrcDecls)
-import GHC.Rename.Names (rnImports)
-import GHC.Tc.Types (TcGblEnv(..))
+import GHC.Rename.Names (rnImports, renameRawPkgQual)
+import GHC.Tc.Types (TcGblEnv(..), ImportAvails(..))
 import GHC.Tc.Utils.Monad (initTcInteractive, getGblEnv, setGblEnv, failM)
 import GHC.Types.Name (Name, mkInternalName)
 import GHC.Types.Unique.Supply (uniqFromTag)
@@ -38,12 +55,14 @@ import GHC.Parser.Header (mkPrelImports)
 import GHC.Driver.Ppr (showPpr)
 import GHC.Hs
 import GHC.Types.Basic (Boxity (Boxed), DoPmc (SkipPmc), GenReason (OtherExpansion), Origin (Generated))
-import GHC.Types.Name.Occurrence (mkVarOcc, occNameString, delFromOccEnv)
+import GHC.Types.Name.Occurrence (mkVarOcc, occNameString, delFromOccEnv, mapOccEnv)
 import GHC.Types.Name.Reader
   ( RdrName(Exact), isUnqual, mkRdrQual, mkRdrUnqual, rdrNameOcc
+  , GlobalRdrEltX(..), IfGlobalRdrEnv, greName, forceGlobalRdrEnv, emptyGlobalRdrEnv
+  , ImportSpec(..), ImpDeclSpec(..), ImpItemSpec(..)
   , GlobalRdrEnv, mkGlobalRdrEnv, mkLocalVanillaGRE, Parent(NoParent)
   , plusGlobalRdrEnv, shadowNames, extendGlobalRdrEnv )
-import GHC.Types.SrcLoc (GenLocated (L), Located, getLoc, unLoc, noSrcSpan, getBufSpan, bufSpanStart, bufSpanEnd, bufPos)
+import GHC.Types.SrcLoc (SrcSpan(..), GenLocated (L), Located, getLoc, unLoc, noSrcSpan, getBufSpan, bufSpanStart, bufSpanEnd, bufPos)
 import GHC.Unit.Types (interactiveUnit, mkModule)
 import GHC.Types.PkgQual (RawPkgQual)
 import GHC.Utils.Outputable (ppr, text, (<+>))
@@ -52,12 +71,13 @@ import System.Directory (canonicalizePath)
 import Tidepool.TypedSegment.Types
 import Tidepool.ExactHydration
   ( CapturedGeneratedImports, CapturedInterfaceInputs, capturedInterfaceInputs, capturedGeneratedScaffoldBytes, capturedGeneratedScaffoldPath
+  , capturedGeneratedImportOccurrences, capturedGeneratedImportOccurrenceOrigin
   , capturedGeneratedImportSource, capturedGeneratedImportFlags, capturedGeneratedImportSyntax )
 import Tidepool.ImportSyntax (capturedParsedSource)
 import Tidepool.ImportSyntax.Internal
   ( DriverImportSyntax, driverParsedModule, RefinedImportSyntax, refinedParsedModule
   , refinedCapturedSyntax, capturedImportOccurrences, importOccurrenceId, importOccurrenceDescriptor
-  , sameImportSourcePolicy )
+  , sameImportSourcePolicy, ImportOrigin, ImportDescriptor, describeImport )
 import Tidepool.CheckedCell (ResolvedNativeSlots, applyNativeAnnotations)
 import Tidepool.CheckedPrefixImports (parsedDeclarationOccurrences)
 import Tidepool.QuasiQuoteOccurrences (quasiQuoteOccurrences)
@@ -315,19 +335,21 @@ moduleInputOccurrences :: HscEnv -> SegmentDemandScope binding -> ParsedModuleDe
   -> IO (Either TypedSegmentFailure [(String,binding)])
 moduleInputOccurrences environment scope demand = do
   captured <- either throwIO pure (capturedInterfaceInputs [])
-  moduleInputOccurrencesWithBash PhysicalSources environment Map.empty captured scope demand
+  moduleInputOccurrencesWithBash Nothing PhysicalSources environment Map.empty captured scope demand
 
 moduleDemandHasBashQuotes :: ParsedModuleDemand -> Bool
 moduleDemandHasBashQuotes (ParsedModuleDemand _ _ sites) = not (null sites)
 
-moduleInputOccurrencesWithBash :: ShippedSources -> HscEnv -> Map.Map (String,String) CanonicalInterfaceAdmission
+moduleInputOccurrencesWithBash :: Maybe DemandImportCache -> ShippedSources -> HscEnv -> Map.Map (String,String) CanonicalInterfaceAdmission
   -> CapturedInterfaceInputs -> SegmentDemandScope binding -> ParsedModuleDemand
   -> IO (Either TypedSegmentFailure [(String,binding)])
-moduleInputOccurrencesWithBash sources environment admitted capturedInterfaces scope (ParsedModuleDemand captured parsed sites) = do
+moduleInputOccurrencesWithBash cache sources environment admitted capturedInterfaces scope (ParsedModuleDemand captured parsed sites) = do
   authority <- if null sites then pure Nothing else do
     issued <- resolveBashQuoteAuthority sources environment admitted capturedInterfaces
     pure (Just (issued,sites))
-  renameDemandProbe environment scope (capturedGeneratedImportFlags captured) authority parsed
+  let origins = map capturedGeneratedImportOccurrenceOrigin (capturedGeneratedImportOccurrences captured)
+  renameDemandProbe (if null sites then (,origins) <$> cache else Nothing)
+    environment scope (capturedGeneratedImportFlags captured) authority parsed
 
 -- Unique Exact markers correlate sites across renaming without relying on
 -- source spans (authored LINE pragmas may duplicate those). Marker Names are
@@ -353,10 +375,112 @@ markQuoteSites sites parsed = do
         [] -> liftIO (throwIO ModuleDemandImportSourceMismatch)
     mark other = pure other
 
-renameDemandProbe :: HscEnv -> SegmentDemandScope binding -> DynFlags
+-- A World lineage retains only the latest successful import projection. The
+-- caller has already checked import provenance and installed the selected
+-- homes. No alias, generated binder, renamed declaration or TcGblEnv is cached.
+newtype DemandImportCache = DemandImportCache (IORef (Maybe DemandImports))
+
+newDemandImportCache :: IO DemandImportCache
+newDemandImportCache = DemandImportCache <$> newIORef Nothing
+
+data DemandImports = DemandImports !DemandImportKey ![SrcSpan] !IfGlobalRdrEnv
+  !ImportAvails !(Map.Map Module [DemandImportedBy])
+
+data DemandImportedBy = Automatic | Explicit !ImportedModsVal !IfGlobalRdrEnv
+
+data DemandImportKey = DemandImportKey !DynFlags !(MVar OrigNameCache) !(StableName UnitState)
+  ![ImportOrigin] ![(ImportDescriptor, Module, Maybe (StableName ModIface))]
+
+sameDemandImports :: DemandImportKey -> DemandImportKey -> Bool
+sameDemandImports (DemandImportKey flags names units origins imports)
+    (DemandImportKey flags' names' units' origins' imports') =
+  names == names' && units == units' && origins == origins' && imports == imports'
+  && sameImportSourcePolicy flags flags'
+  && EnumSet.toList (generalFlags flags) == EnumSet.toList (generalFlags flags')
+  && EnumSet.toList (warningFlags flags) == EnumSet.toList (warningFlags flags')
+  && EnumSet.toList (fatalWarningFlags flags) == EnumSet.toList (fatalWarningFlags flags')
+
+-- Exact World forks share package state, but the current Finder may have a
+-- different HOME winner. Check every occurrence, including implicit Prelude.
+demandImportKey :: HscEnv -> DynFlags -> [ImportOrigin] -> [LImportDecl GhcPs]
+  -> IO (Maybe DemandImportKey)
+demandImportKey env flags origins imports = do
+  units <- evaluate (hsc_units env) >>= makeStableName
+  selected <- forM imports $ \located -> do
+    let declaration = unLoc located
+        requested = unLoc (ideclName declaration)
+        qualifier = renameRawPkgQual (hsc_unit_env env) requested (ideclPkgQual declaration)
+    case describeImport declaration of
+      Right descriptor | ideclSource declaration == NotBoot -> do
+        resolution <- findImportedModule env requested qualifier
+        case resolution of
+          Found _ owner
+            | not (isHomeUnit (hsc_home_unit env) (moduleUnit owner)) ->
+                pure (Just (descriptor,owner,Nothing))
+            | Just home <- lookupHpt (hsc_HPT env) (moduleName owner)
+            , mi_module (hm_iface home) == owner -> do
+                interface <- evaluate (hm_iface home) >>= makeStableName
+                pure (Just (descriptor,owner,Just interface))
+          _ -> pure Nothing
+      _ -> pure Nothing
+  let names = nsNames (hsc_NC env)
+  pure (DemandImportKey flags names units origins <$> sequence selected)
+
+-- GHC attaches the declaration and explicit item locations to the GREs.
+-- A new generated file has its own coordinates, even for identical imports.
+-- Duplicate locations (for example LINE mappings) cannot identify a unique
+-- receiving site. In that case rebuild with GHC.
+importSites :: [LImportDecl GhcPs] -> [SrcSpan]
+importSites = concatMap $ \located -> getLocA located :
+  case ideclImportList (unLoc located) of
+    Nothing -> []
+    Just (_,items) -> map getLocA (unLoc items)
+
+relocateSites :: [SrcSpan] -> [SrcSpan] -> Maybe (SrcSpan -> SrcSpan)
+relocateSites before after
+  | length before /= length after = Nothing
+  | length moved /= Map.size table || any invalid (zip before after) = Nothing
+  | otherwise = Just relocate
+  where
+    invalid (RealSrcSpan{},RealSrcSpan{}) = False
+    invalid (x,y) = x /= y
+    moved = [(original,current) | (RealSrcSpan original _,current@RealSrcSpan{}) <- zip before after]
+    table = Map.fromList moved
+    relocate pos@(RealSrcSpan span' _) = Map.findWithDefault pos span' table
+    relocate pos = pos
+
+-- GREInfo is lazy and closes over an HscEnv. Strip it from both selected
+-- names and diagnostic alternatives using GHC's interface representation.
+freezeImports :: DemandImportKey -> [SrcSpan] -> GlobalRdrEnv -> ImportAvails -> IO DemandImports
+freezeImports key sites imported available = do
+  mapM_ evaluate sites
+  owners <- traverse (mapM freeze) (imp_mods available)
+  evaluate (DemandImports key sites (forceGlobalRdrEnv imported) available {imp_mods=Map.empty} owners)
+  where
+    freeze ImportedBySystem = pure Automatic
+    freeze (ImportedByUser user) = evaluate (Explicit user {imv_all_exports=emptyGlobalRdrEnv}
+      (forceGlobalRdrEnv (imv_all_exports user)))
+
+restoreImports :: HscEnv -> DemandImportKey -> [SrcSpan] -> DemandImports
+  -> Maybe (GlobalRdrEnv,ImportAvails)
+restoreImports env key sites (DemandImports prior previous imported available owners) = do
+  unless (sameDemandImports prior key) Nothing
+  move <- relocateSites previous sites
+  let restore = mapOccEnv (map restoreGRE)
+      restoreGRE gre = gre {gre_info=lookupGREInfo env (greName gre),gre_imp=fmap restoreSpec (gre_imp gre)}
+      restoreSpec (ImpSpec decl item) =
+        ImpSpec decl {is_dloc=move (is_dloc decl)} (case item of
+          ImpAll -> ImpAll
+          ImpSome explicit loc -> ImpSome explicit (move loc))
+      by Automatic = ImportedBySystem
+      by (Explicit user exports) = ImportedByUser user
+        {imv_span=move (imv_span user),imv_all_exports=restore exports}
+  pure (restore imported,available {imp_mods=Map.map (map by) owners})
+
+renameDemandProbe :: Maybe (DemandImportCache,[ImportOrigin]) -> HscEnv -> SegmentDemandScope binding -> DynFlags
   -> Maybe (BashQuoteAuthority,BashSites) -> ParsedSource
   -> IO (Either TypedSegmentFailure [(String,binding)])
-renameDemandProbe environment (SegmentDemandScope aliases bindings) flags authority parsed = do
+renameDemandProbe offer environment (SegmentDemandScope aliases bindings) flags authority parsed = do
   -- The only edits permitted to the demand tree are native type slots
   -- and matched imports. Final checking reclassifies its own lowered tree.
   (marked,markers) <- case authority of
@@ -368,9 +492,24 @@ renameDemandProbe environment (SegmentDemandScope aliases bindings) flags author
       imports = hsmodImports syntax
       owner = maybe (mkModuleName "Main") unLoc (hsmodName syntax)
       allImports = mkPrelImports owner noSrcSpan (xopt LangExt.ImplicitPrelude flags) imports ++ imports
-  (diagnostics,renamed) <- initTcInteractive probe $ do
-    (_,_,imported,available,_,_) <- rnImports
-      [(declaration,text "held-world demand") | declaration <- allImports]
+      sites = importSites allImports
+  timing <- readTimingEnabled
+  candidate <- timeDetailPhase timing "world_demand" "import_proof" $ case offer of
+    Nothing -> pure Nothing
+    Just (DemandImportCache cell,origins) -> do
+      key <- demandImportKey probe flags origins allImports
+      previous <- readIORef cell
+      pure ((\current -> (cell,current,previous >>= restoreImports probe current sites)) <$> key)
+  (diagnostics,checked) <- initTcInteractive probe $ do
+    (imported,available) <- case candidate of
+      Just (_,_,Just restored) -> do
+        liftIO (emitCount timing "world.cell.demand_import_hits" 1)
+        pure restored
+      _ -> do
+        liftIO (emitCount timing "world.cell.demand_import_builds" 1)
+        (_,_,reader,imports',_,_) <- timeDetailPhase timing "world_demand" "rnImports" $
+          rnImports [(declaration,text "held-world demand") | declaration <- allImports]
+        pure (reader,imports')
     current <- getGblEnv
     let scope = plusGlobalRdrEnv aliases (shadowNames False imported aliases)
     setGblEnv (current {tcg_rdr_env=scope,tcg_imports=available}) $ do
@@ -378,11 +517,16 @@ renameDemandProbe environment (SegmentDemandScope aliases bindings) flags author
       case splice of
         Just _ -> failM
         Nothing -> pure ()
-      (_,result) <- rnSrcDecls group
-      pure result
-  pure $ case renamed of
+      (_,result) <- timeDetailPhase timing "world_demand" "rnSrcDecls" (rnSrcDecls group)
+      pure (result,imported,available)
+  case (candidate,checked) of
+    (Just (cell,key,Nothing),Just (_,imported,available)) | isEmptyMessages diagnostics ->
+      timeDetailPhase timing "world_demand" "retain_imports" $
+        freezeImports key sites imported available >>= writeIORef cell . Just
+    _ -> pure ()
+  pure $ case checked of
     Nothing -> Left (InputDemandRenameRejected (diagsFromMessages (fmap GhcTcRnMessage diagnostics)))
-    Just result ->
+    Just (result,_,_) ->
       let validSites = case authority of
             Nothing -> True
             Just (issued,_) ->
@@ -423,7 +567,7 @@ lowerModuleBashQuotes sources admitted capturedInterfaces environment (ParsedMod
       unless (checkedQuoteSites parsed == Just sites) (throwIO ModuleDemandImportSourceMismatch)
       authority <- resolveBashQuoteAuthority sources environment admitted capturedInterfaces
       empty <- newSegmentDemandScope environment (Map.empty :: Map.Map String ())
-      verified <- renameDemandProbe environment empty (capturedGeneratedImportFlags captured) (Just (authority,sites)) parsed
+      verified <- renameDemandProbe Nothing environment empty (capturedGeneratedImportFlags captured) (Just (authority,sites)) parsed
       either throwIO (const (pure ())) verified
       lowered <- mapImportPreservingSource (pure . everywhere (mkT (lower authority))) refined
       pure (NativeParsedModule lowered (unionNameSets [uses,bashQuoteNames authority]))
