@@ -44,11 +44,17 @@ module Tidepool.Logging
   , newLogger
   , loggerEnabled
   , logEvent
+  , compilerDiagnostic, privateLogHook, DiagnosticScope, captureDiagnosticScope, inDiagnosticScope, withCompilerDiagnostics
   , logEventTo
   , logTrace
   , maxRenderedLogBytes
   ) where
 
+import Control.Concurrent (ThreadId, myThreadId)
+import Control.Exception (bracket)
+import Data.IORef (IORef, atomicModifyIORef', newIORef, readIORef)
+import qualified Data.Map.Strict as Map
+import System.IO.Unsafe (unsafePerformIO)
 import Control.Monad.IO.Class (MonadIO, liftIO)
 import Data.Char (toLower)
 import Data.Int (Int64)
@@ -56,6 +62,9 @@ import Data.List (intercalate)
 import qualified Data.Set as Set
 import Data.Word (Word64)
 import GHC.Clock (getMonotonicTimeNSec)
+import GHC.Types.Error (MessageClass(..), Severity(SevIgnore), mkLocMessage)
+import GHC.Utils.Logger (LogAction)
+import GHC.Utils.Outputable (renderWithContext, defaultSDocContext)
 import System.Environment (lookupEnv)
 import System.IO (Handle, hPutStrLn, stderr)
 import Tidepool.ExtractUtil (trySynchronous)
@@ -129,20 +138,64 @@ renderLogEvent observed loggerLevel target event fields =
 maxRenderedLogBytes :: Int
 maxRenderedLogBytes = 814604
 
--- | Emit through the process diagnostic channel. The level check precedes the
+-- Thread identity routes diagnostics only. It never supplies compiler inputs.
+-- Executor children inherit a sink explicitly and join before its request ends.
+type DiagnosticSink = String -> IO ()
+
+{-# NOINLINE sinks #-}
+sinks :: IORef (Map.Map ThreadId DiagnosticSink)
+sinks = unsafePerformIO (newIORef Map.empty)
+
+currentSink :: IO (Maybe DiagnosticSink)
+currentSink = do
+  thread <- myThreadId
+  Map.lookup thread <$> readIORef sinks
+
+withCompilerDiagnostics :: DiagnosticSink -> IO a -> IO a
+withCompilerDiagnostics sink use = do
+  thread <- myThreadId
+  let replace value = atomicModifyIORef' sinks $ \known ->
+        (Map.alter (const value) thread known, Map.lookup thread known)
+  bracket (replace (Just sink)) replace (const use)
+
+newtype DiagnosticScope = DiagnosticScope (Maybe DiagnosticSink)
+
+captureDiagnosticScope :: IO DiagnosticScope
+captureDiagnosticScope = DiagnosticScope <$> currentSink
+
+inDiagnosticScope :: DiagnosticScope -> IO a -> IO a
+inDiagnosticScope (DiagnosticScope current) action =
+  maybe action (\sink -> withCompilerDiagnostics sink action) current
+
+-- GHC's default action writes to process handles. Keep per-request human
+-- diagnostics underneath the structured warning and source-error collectors.
+privateLogHook :: DiagnosticScope -> LogAction -> LogAction
+privateLogHook (DiagnosticScope Nothing) fallback = fallback
+privateLogHook (DiagnosticScope (Just write)) _ =
+  \_flags category location message -> case category of
+    MCDiagnostic SevIgnore _ _ -> pure ()
+    MCDiagnostic {} -> write (renderWithContext defaultSDocContext (mkLocMessage category location message))
+    _ -> write (renderWithContext defaultSDocContext message)
+
+compilerDiagnostic :: DiagnosticSink
+compilerDiagnostic line = do
+  write <- currentSink
+  maybe (hPutStrLn stderr) id write line
+
+-- | Emit through the request diagnostic channel. The level check precedes the
 -- clock read, rendering and exception boundary, so disabled trace sites are
 -- cheap and observably silent.
 logEvent :: MonadIO m => Logger -> LogLevel -> String -> [LogField] -> m ()
 logEvent logger level event fields =
-  logEventTo stderr logger level event fields
+  whenEnabled logger level $ liftIO $ emit compilerDiagnostic logger level event fields
 
--- | Handle-directed form of the emission boundary. 'logEvent' supplies the
--- production stderr sink; focused tests supply a scratch handle so they can
+-- | Handle-directed form of the emission boundary. Protocol events use the
+-- process sink; focused tests supply a scratch handle so they can
 -- observe real emission and ordinary sink failure without duplicating the
 -- renderer.
 logEventTo :: MonadIO m => Handle -> Logger -> LogLevel -> String -> [LogField] -> m ()
 logEventTo handle logger level event fields =
-  whenEnabled logger level $ liftIO $ emit handle logger level event fields
+  whenEnabled logger level $ liftIO $ emit (hPutStrLn handle) logger level event fields
 
 logTrace :: MonadIO m => Logger -> String -> [LogField] -> m ()
 logTrace logger = logEvent logger LogTrace
@@ -152,11 +205,11 @@ whenEnabled logger level action
   | loggerEnabled logger level = action
   | otherwise = pure ()
 
-emit :: Handle -> Logger -> LogLevel -> String -> [LogField] -> IO ()
-emit handle logger level event fields = do
+emit :: DiagnosticSink -> Logger -> LogLevel -> String -> [LogField] -> IO ()
+emit write logger level event fields = do
   _ <- trySynchronous $ do
     observed <- getMonotonicTimeNSec
-    hPutStrLn handle (renderLogEvent observed level (loggerTarget logger) event fields)
+    write (renderLogEvent observed level (loggerTarget logger) event fields)
   pure ()
 
 renderField :: LogField -> String

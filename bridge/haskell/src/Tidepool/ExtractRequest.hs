@@ -52,6 +52,7 @@ import qualified Data.Text.Lazy as LT
 import qualified Data.Text.Lazy.Encoding as LTE
 import Data.Bits ((.|.), shiftL, shiftR)
 import Data.Char (digitToInt, isHexDigit)
+import System.FilePath (isAbsolute, (</>))
 import Data.Word (Word32, Word64, Word8)
 import Tidepool.ExecutionSchema (SymbolIdentity(..))
 
@@ -851,8 +852,8 @@ data StructuredInspection = StructuredInspection
   }
   deriving (Eq, Show)
 
-requestFromFields :: [RequestField] -> WorkerRequest
-requestFromFields = finish . foldl' apply emptyWorkerRequest
+requestFromFields :: (FilePath -> FilePath) -> [RequestField] -> WorkerRequest
+requestFromFields resolve = finish . foldl' apply emptyWorkerRequest
   where
     finish request = request
       { requestTargets = reverse (requestTargets request)
@@ -863,33 +864,33 @@ requestFromFields = finish . foldl' apply emptyWorkerRequest
       , requestInspections = reverse (requestInspections request)
       }
     apply request field = case field of
-      Input path -> request { requestFiles = path : requestFiles request }
-      OutputDir path -> request { requestOutDir = Just path }
+      Input path -> request { requestFiles = resolve path : requestFiles request }
+      OutputDir path -> request { requestOutDir = Just (resolve path) }
       Target name -> request { requestTarget = Just name }
       Targets names -> request { requestTargets = foldl' (flip (:)) (requestTargets request) names }
-      Include path -> request { requestIncludes = path : requestIncludes request }
+      Include path -> request { requestIncludes = resolve path : requestIncludes request }
       BindGen generation -> request { requestBindGen = Just generation }
-      SessionRoot path -> request { requestSessionRoot = Just path }
+      SessionRoot path -> request { requestSessionRoot = Just (resolve path) }
       SessionIncarnation incarnation -> request { requestSessionIncarnation = Just incarnation }
       InjectVal name -> request { requestInjectVals = name : requestInjectVals request }
       Turn -> request { requestTurn = True }
       TurnTemplate kind path -> request
-        { requestTurnTemplates = (kind, path) : requestTurnTemplates request }
-      TurnOut path -> request { requestTurnOut = Just path }
+        { requestTurnTemplates = (kind, resolve path) : requestTurnTemplates request }
+      TurnOut path -> request { requestTurnOut = Just (resolve path) }
       TurnVerdict verdict -> request { requestTurnVerdict = Just verdict }
       Classify -> request { requestClassify = True }
-      ClassifyOut path -> request { requestClassifyOut = Just path }
+      ClassifyOut path -> request { requestClassifyOut = Just (resolve path) }
       CellPlan -> request { requestCellPlan = True }
       CheckSource -> request { requestCheckSource = True }
-      CellTemplate path -> request { requestCellTemplate = Just path }
-      CellOut path -> request { requestCellOut = Just path }
+      CellTemplate path -> request { requestCellTemplate = Just (resolve path) }
+      CellOut path -> request { requestCellOut = Just (resolve path) }
       HarnessProfile -> request { requestHarnessProfile = True }
-      BuildProductsDir path -> request { requestBuildProductsDir = Just path }
-      ModuleCandidates path -> request { requestModuleCandidates = Just path }
+      BuildProductsDir path -> request { requestBuildProductsDir = Just (resolve path) }
+      ModuleCandidates path -> request { requestModuleCandidates = Just (resolve path) }
       CertifyHomeProducts -> request { requestCertifyHomeProducts = True }
-      SessionArtifacts path -> request { requestSessionArtifacts = Just path }
-      DeclarationJoin path -> request { requestDeclarationJoin = Just path }
-      DeclarationJoinOut path -> request { requestDeclarationJoinOut = Just path }
+      SessionArtifacts path -> request { requestSessionArtifacts = Just (resolve path) }
+      DeclarationJoin path -> request { requestDeclarationJoin = Just (resolve path) }
+      DeclarationJoinOut path -> request { requestDeclarationJoinOut = Just (resolve path) }
       InspectType expression -> request
         { requestInspections = InspectTypeOf expression : requestInspections request }
       InspectInfo name -> request
@@ -910,18 +911,27 @@ requestFromFields = finish . foldl' apply emptyWorkerRequest
         { requestInspections = InspectStructuredInfoOf query : requestInspections request }
       InspectStructuredType query -> request
         { requestInspections = InspectStructuredTypeOf query : requestInspections request }
-      InspectOut path -> request { requestInspectOut = Just path }
-      InspectTypeBatch path -> request { requestInspectTypeBatch = Just path }
+      InspectOut path -> request { requestInspectOut = Just (resolve path) }
+      InspectTypeBatch path -> request { requestInspectTypeBatch = Just (resolve path) }
       RetainedGeneration identity generation -> request
         { requestRetainedGenerations =
             Map.insert identity generation (requestRetainedGenerations request) }
       ActivationPreview -> request { requestActivationPreview = True }
       InspectionStrict -> request { requestInspectionStrict = True }
       PortableOutput -> request { requestPortableOutput = True }
-      EnsureExactInputs inputs -> request { requestEnsureExactInputs = Just inputs }
-      WorldQuery query -> request { requestWorldQuery = Just query }
-      WorldCellPlan query -> request { requestWorldCellPlan = Just query }
-      WorldCellPrepare query -> request { requestWorldCellPrepare = Just query }
+      EnsureExactInputs inputs -> request { requestEnsureExactInputs = Just (exact inputs) }
+      WorldQuery query -> request { requestWorldQuery = Just query {worldQueryOutput=resolve (worldQueryOutput query)} }
+      WorldCellPlan query -> request { requestWorldCellPlan = Just query {worldCellPlanOutput=resolve (worldCellPlanOutput query)} }
+      WorldCellPrepare query -> request { requestWorldCellPrepare = Just (prepare query) }
+    exact (ExactInputsRequest identity acquisition) = ExactInputsRequest identity $ case acquisition of
+      ResidentExactInputs ref -> ResidentExactInputs ref
+      CompleteExactInputs path -> CompleteExactInputs (resolve path)
+      SuccessorExactInputs prior ref path -> SuccessorExactInputs prior ref (resolve path)
+    prepare q = q
+      { worldCellPrepareDirectory = resolve (worldCellPrepareDirectory q)
+      , worldCellPrepareOutput = resolve (worldCellPrepareOutput q)
+      , worldCellPrepareOperand = operand <$> worldCellPrepareOperand q }
+    operand (WorldCellOperandRequest path digest semantic) = WorldCellOperandRequest (resolve path) digest semantic
 
 workerRequestFlag :: String
 workerRequestFlag = "--worker-request-v" ++ show workerRequestVersion
@@ -949,16 +959,26 @@ workerRequestFromArgv [flag] | flag == workerRequestFlag = Left (workerRequestFl
 workerRequestFromArgv [flag, payload]
   | flag == workerRequestFlag && not (null (drop (maxWorkerArgvBytes - length flag) payload)) =
       Left "worker request: payload exceeds request frame limit"
-  | flag == workerRequestFlag = Just <$> (decodeHex payload >>= workerRequestFromBytes)
+  | flag == workerRequestFlag = Just <$> (decodeHex payload >>= decodeWorkerRequest id)
 workerRequestFromArgv _ = Left "worker requires exactly one versioned request"
 
+-- Resolve transport paths during field projection. Preserve empty fields
+-- for ordinary admission and manifest-relative paths for their owning reader.
+workerRequestFromBytes :: FilePath -> BS.ByteString -> Either String WorkerRequest
+workerRequestFromBytes cwd
+  | isAbsolute cwd = decodeWorkerRequest resolve
+  | otherwise = const (Left "worker requires absolute request directory")
+  where
+    resolve "" = ""
+    resolve path = cwd </> path
+
 -- Both transports enter here before field projection loses multiplicity.
-workerRequestFromBytes :: BS.ByteString -> Either String WorkerRequest
-workerRequestFromBytes bytes = do
+decodeWorkerRequest :: (FilePath -> FilePath) -> BS.ByteString -> Either String WorkerRequest
+decodeWorkerRequest resolve bytes = do
   (workload, jobs, capabilities, fields) <- decodeRequest bytes
   validateExactInputsFields fields
   validateCertificationFields fields
-  pure ((requestFromFields fields)
+  pure ((requestFromFields resolve fields)
     { requestWorkload = workload, requestCompilerJobs = jobs
     , requestCompilerCapabilities = capabilities })
 

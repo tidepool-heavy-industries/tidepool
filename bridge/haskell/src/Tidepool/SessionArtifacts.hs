@@ -50,7 +50,8 @@ import GHC.Unit.Home (homeUnitAsUnit)
 import GHC.Driver.Env (HscEnv, hsc_home_unit)
 import GHC.Types.Name.Occurrence (OccName, mkVarOcc, occNameString)
 import Data.Word (Word64)
-import System.IO (hPutStrLn, stderr, openTempFile, openBinaryTempFile, hClose, hIsClosed)
+import Tidepool.Logging (compilerDiagnostic)
+import System.IO (openTempFile, openBinaryTempFile, hClose, hIsClosed)
 import System.Directory (doesPathExist, createDirectory, removeDirectoryRecursive, removeFile, createDirectoryIfMissing)
 import System.FilePath (takeDirectory)
 import System.Posix.Files (createLink)
@@ -422,7 +423,7 @@ writeNativeSessionBindings hsc generation root bindings fixities = do
   BS.writeFile (path ++ ".packages") packages
   BS.writeFile (path ++ ".requirements") requirements
   forM_ binders $ \(BoundBinder name varId moduleName tier displayType rootHead hostAuthority) ->
-    hPutStrLn stderr $ "  Wrote session iface: " ++ moduleName ++ " (" ++ name
+    compilerDiagnostic $ "  Wrote session iface: " ++ moduleName ++ " (" ++ name
       ++ " :: " ++ displayType ++ ", " ++ show tier ++ ", root " ++ show rootHead
       ++ ", authority " ++ show hostAuthority ++ ", varId " ++ show varId ++ ")"
   pure binders

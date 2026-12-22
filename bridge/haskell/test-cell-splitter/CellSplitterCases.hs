@@ -11,7 +11,7 @@ import qualified Data.Set as Set
 import Control.Monad.IO.Class (liftIO)
 import Data.IORef (newIORef, modifyIORef', readIORef, writeIORef)
 import Data.List (intercalate, isInfixOf, isPrefixOf, isSuffixOf, sort, tails)
-import Data.Char (isDigit)
+import Data.Char (digitToInt, isDigit)
 import Data.Data (Data, Typeable, cast, gmapQ)
 import Data.Dynamic (fromDynamic)
 import qualified Data.ByteString as BS
@@ -113,7 +113,7 @@ import Tidepool.ExtractRequest
   , InspectionRequest(..), RequestField(..), RequestShapeError(..), RequestOperation(..), WorkerRequest(..)
   , ExactNameInspection(..), StructuredNameScope(..), StructuredNameNamespace(..)
   , RequestOptions(..), admittedRequestOptions
-  , admitWorkerRequest, requestOperation, validateRequestShape, workerArgv, workerRequestFromArgv )
+  , admitWorkerRequest, requestOperation, validateRequestShape, workerArgv, workerRequestFromArgv, workerRequestFromBytes )
 import Tidepool.Introspection (InfoEntry(..), InspectionResult(..), runInspection)
 import Tidepool.DependencyEvidence
 import Tidepool.Session
@@ -1250,6 +1250,24 @@ checkingSourceRequestRoundTrip = do
       assertEqual "no product output" Nothing (requestOutDir request)
       assertEqual "no cell planning" False (requestCellPlan request)
     other -> fail ("checking source request round trip failed: " ++ show other)
+  -- A resident lane owns only the transport fields from its own frame.
+  -- Decode the real worker bytes for the same recipe in two directories.
+  let toBytes [] = []
+      toBytes (x:y:rest) = fromIntegral (16 * digitToInt x + digitToInt y) : toBytes rest
+      toBytes _ = error "odd-length worker fixture"
+      frame request = BS.pack (toBytes (last (workerArgv request)))
+  forM_ ["/first","/second"] $ \cwd -> do
+    request <- either fail pure (workerRequestFromBytes cwd (frame (fields ++ [Include "/shared"])))
+    assertEqual "input resolved against frame" [cwd </> "Complete.hs"] (requestFiles request)
+    assertEqual "absolute path unchanged" [cwd </> "source-graph","/shared"] (requestIncludes request)
+    assertEqual "manifest resolved once" (Just (cwd </> "candidates.cbor")) (requestModuleCandidates request)
+    missing <- either fail pure (workerRequestFromBytes cwd (frame [Input "",CheckSource]))
+    case admitWorkerRequest missing of
+      Left (MissingRequestField _) -> pure ()
+      other -> fail ("directory supplied a missing input: " ++ show other)
+  case workerRequestFromBytes "relative" (frame fields) of
+    Left _ -> pure ()
+    Right _ -> fail "accepted relative process directory on a resident lane"
   case workerRequestFromArgv ["--worker-request-v35", payload] of
     Left _ -> pure ()
     other -> fail ("retired request protocol accepted: " ++ show other)

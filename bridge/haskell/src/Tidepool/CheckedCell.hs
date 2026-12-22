@@ -47,6 +47,7 @@ import GHC.Iface.Syntax (IfaceDecl(..), IfaceIdDetails(..), freeNamesIfDecl)
 import GHC.Iface.Binary (putWithUserData, getWithUserData, TraceBinIFace(..), CompressionIFace(..))
 import GHC.IfaceToCore (tcIfaceDecl)
 import GHC.Utils.Binary (openBinMem, withBinBuffer, unsafeUnpackBinBuffer)
+import Tidepool.Timing (emitCount, readTimingEnabled)
 import Tidepool.TypePolicy (stabilizeEffectRows, NominalHead(..))
 import Tidepool.CanonicalTypeShape (captureClosedTypeShape, canonicalShapeExpressionBytes, canonicalShapeOwners)
 import Tidepool.CheckedCell.Internal (NativeParsedModule(..))
@@ -341,6 +342,7 @@ typecheckSegmentExpressionWithDiagnostics env plan annotated = do
       supportEnv = hscUpdateFlags (\options -> foldl' wopt_unset options deferred) local
   ((scope, _), supportMessages) <- typecheckNativeModuleIn supportEnv support
   (messages, result) <- initTcWithGbl local scope (tcg_top_loc scope) $ do
+    liftIO $ readTimingEnabled >>= \timing -> emitCount timing "world.cell.expression_scopes" 1
     (sig, signatureUses) <- rnHsSigType ExprWithTySigCtx TypeLevel signature
     (renamed, expressionUses) <- rnLExpr expression
     failIfErrsM

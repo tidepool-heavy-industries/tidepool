@@ -105,7 +105,7 @@ import GHC.Unit.Module.ModGuts (ModGuts(..))
 import Tidepool.Session (SessionModule(..), SessionModuleKind(..), Generation(..), sessionModuleString)
 import GHC.Unit.Info (PackageName(..))
 import GHC.Unit.State (lookupPackageName)
-import System.IO (hPutStrLn, stderr)
+import Tidepool.Logging (compilerDiagnostic)
 import Tidepool.ResumePackage (resolveResumeInterface)
 import GHC.IfaceToCore (typecheckIface)
 import GHC.Tc.Utils.Monad (initIfaceCheck)
@@ -357,7 +357,7 @@ captureCheckedBody environment checked plan original checkedType body localEvide
     when timing $ forM_ [identifier | identifier <- nonDetEltsUniqSet (exprFreeVars rawCore)
         , isId identifier, isLocalId identifier] $ \identifier -> do
       let actual = case lookup identifier exports of Just exported -> exported; Nothing -> identifier
-      hPutStrLn stderr $ "tidepool-typed-module-reference ordinal=" ++ show ordinal
+      compilerDiagnostic $ "tidepool-typed-module-reference ordinal=" ++ show ordinal
         ++ " name=" ++ jsonString (showSDoc (hsc_dflags environment) (ppr (idName identifier)))
         ++ " unique=" ++ show (varUnique identifier)
         ++ " identity_export=" ++ show (identifier /= actual)
@@ -612,7 +612,7 @@ installTypedSegmentRoots environment pending guts = do
           throwIO (OpenItemCore ordinal [occurrence root])
       when timing $ forM_ [reference | reference <- nonDetEltsUniqSet (exprFreeVars core)
           , reference `elemVarSet` moduleTops] $ \reference ->
-        hPutStrLn stderr $ "tidepool-typed-module-closure ordinal=" ++ show ordinal
+        compilerDiagnostic $ "tidepool-typed-module-closure ordinal=" ++ show ordinal
           ++ " name=" ++ jsonString (showSDoc (hsc_dflags environment) (ppr (idName reference)))
           ++ " unique=" ++ show (varUnique reference) ++ " bound=True type_eq=True"
       pure (demandedGroups graph current core))

@@ -40,7 +40,7 @@ import qualified Data.Text.Encoding as TE
 import GHC.Tc.Types (tcg_mod)
 import GHC.Unit.Module (moduleName, moduleNameString, moduleUnit)
 import GHC.Unit.Types (unitString)
-import System.IO (hPutStrLn, stderr, withBinaryFile, IOMode(WriteMode,ReadMode))
+import System.IO (withBinaryFile, IOMode(WriteMode,ReadMode))
 import GHC (Ghc)
 import GHC.Conc (getNumCapabilities, setNumCapabilities)
 import GHC.Driver.Session (DynFlags)
@@ -102,7 +102,7 @@ import Tidepool.PreparedRecovery
   ( RecoveryFailure, RecoveredClosure(..), newPreparedRecoveryWithDemandAndReuse
   , preparedRecoveryClosure, requirePreparedRecoveryPublication )
 import Tidepool.Timing (CompilerTiming, CompilerTimingOwner(..), CompilerTimingPhase(..), CompilerWorkCount(..), withCompilerTiming, measureCompilerTimingPhase, countCompilerWork, readTimingEnabled, timePhase, timeDetailPhase)
-import Tidepool.Logging (LogValue(..), logTrace, readLogger)
+import Tidepool.Logging (LogValue(..), compilerDiagnostic, logTrace, readLogger)
 import Tidepool.ExtractRequest
 import Tidepool.Introspection (InspectionWork, InspectionResult, runInspectionGhc)
 import Tidepool.GhcPipeline
@@ -199,6 +199,8 @@ withBoundCompilerRequest :: PhaseSink -> CompilerScope -> AdmittedWorkerRequest 
 withBoundCompilerRequest sink compilerScope parsed =
   withBoundCompilerRequestWithNativeDemand sink Nothing compilerScope parsed
 
+-- A shared RTS is sized once at boot. Individual grants can bound task
+-- submission without changing the capabilities available to sibling tasks.
 withBoundCompilerRequestWithNativeDemand :: PhaseSink -> Maybe NativeDemandExchange -> CompilerScope
   -> AdmittedWorkerRequest -> (BoundCompilerRequest -> IO a) -> IO (Completion a)
 withBoundCompilerRequestWithNativeDemand sink native compilerScope parsed use = do
@@ -207,8 +209,13 @@ withBoundCompilerRequestWithNativeDemand sink native compilerScope parsed use = 
     _ -> pure ()
   let options = admittedRequestOptions parsed
   grant <- either fail pure (compilerExecutionGrant (optionCompilerJobs options))
-  withCompletionRelease CapabilitiesRestore getNumCapabilities (releaseWithPhase sink CapabilitiesRestore . setNumCapabilities) $ \_previous -> do
-    setNumCapabilities (optionCompilerCapabilities options)
+  let withCapabilities action = case scopedSessionMode compilerScope of
+        ConcurrentSessions -> action
+        SingleSession ->
+          withCompletionRelease CapabilitiesRestore getNumCapabilities
+            (releaseWithPhase sink CapabilitiesRestore . setNumCapabilities) $ \_previous ->
+              setNumCapabilities (optionCompilerCapabilities options) >> action
+  withCapabilities $
     withCompilerExecutor sink grant $ \executor -> do
       prepared <- if optionHarnessProfile options then spliceHarnessProfilePragma parsed else pure parsed
       let args = admittedRequestOptions prepared
@@ -1154,7 +1161,7 @@ requireProjection = \case
 reportRecoveryResiduals :: String -> [RecoveryFailure] -> IO ()
 reportRecoveryResiduals _ [] = pure ()
 reportRecoveryResiduals target failures =
-  hPutStrLn stderr $ "  Prepared recovery residuals (" ++ target ++ "): "
+  compilerDiagnostic $ "  Prepared recovery residuals (" ++ target ++ "): "
     ++ show failures
 
 renderAsksJson :: [Tidepool.EffectSchema.YieldSite] -> String
@@ -1181,7 +1188,7 @@ writePreparedArtifacts outDir artifacts = forM artifacts $ \artifact -> do
   let name = paTarget artifact ++ ".prepared.cbor"
       output = outDir </> name
   BS.writeFile output (paBytes artifact)
-  hPutStrLn stderr $ "  Wrote: " ++ output ++ " (prepared execution)"
+  compilerDiagnostic $ "  Wrote: " ++ output ++ " (prepared execution)"
   pure name
 
 data YieldSiteDelivery = SeparateYieldSites | InlineYieldSites

@@ -2,9 +2,10 @@
 {-# LANGUAGE ForeignFunctionInterface #-}
 {-# LANGUAGE PatternSynonyms #-}
 
-module RequestInputsTest (unusedArgumentBoundaries, unusedPackageEvidence, worldOperandIdentityVectors, worldProductIdentityVectors, canonicalLoadFailureTransport, candidateNativeCensusTransport, diagnosticCounterCapture, ownedArenaRangeReads, artifactByteOwnership, sourceEvidenceEquality, worldDependencyEvidenceHistory, requestInputHistories, requestInputBoundaries, retainedCompilationPublication, fixtureIssuerCountingHistories, ownedScopeInputReuse, capturedCanonicalPromotionRefusesReadableMissingInputs, compilerTimingControl, validationTimingControl, compilerTimingRoundtrip, compilerTaskAttemptHistories, freshOutputSealSetLaws, worldRowBudgetChecks, compilerServiceBootBoundaries, worldTransportRelease, worldCellPlanReacquisition, worldCellAdmissionParse, worldSelectedHomeSupport, worldPackageRelationOffers, worldCanonicalOriginalReuse, worldCarriedImportTypes, worldCarriedLiteralBash, worldBashMixedInputs, worldImportProvenanceLaws, worldResidencyBoundaries, worldRecoveryCustody, worldRejectionDiagnosticBoundaries, worldValueTypeHistories, worldCapturedValueTypeHistories, worldHistoricalValueTypeSelections, bufferedImportSyntaxBoundaries, bufferedImportRefinementLineage) where
+module RequestInputsTest (unusedArgumentBoundaries, unusedPackageEvidence, worldOperandIdentityVectors, worldProductIdentityVectors, canonicalLoadFailureTransport, candidateNativeCensusTransport, diagnosticCounterCapture, ownedArenaRangeReads, artifactByteOwnership, sourceEvidenceEquality, worldDependencyEvidenceHistory, requestInputHistories, requestInputBoundaries, retainedCompilationPublication, fixtureIssuerCountingHistories, ownedScopeInputReuse, capturedCanonicalPromotionRefusesReadableMissingInputs, compilerTimingControl, validationTimingControl, compilerTimingRoundtrip, compilerTaskAttemptHistories, freshOutputSealSetLaws, worldRowBudgetChecks, compilerServiceBootBoundaries, worldTransportRelease, concurrentWorldCells, worldCellPlanReacquisition, worldCellAdmissionParse, worldSelectedHomeSupport, worldPackageRelationOffers, worldCanonicalOriginalReuse, worldCarriedImportTypes, worldCarriedLiteralBash, worldBashMixedInputs, worldImportProvenanceLaws, worldResidencyBoundaries, worldRecoveryCustody, worldRejectionDiagnosticBoundaries, worldValueTypeHistories, worldCapturedValueTypeHistories, worldHistoricalValueTypeSelections, bufferedImportSyntaxBoundaries, bufferedImportRefinementLineage) where
 
-import Tidepool.GhcPipeline (WorldCellStageIdentity(..), encodeWorldCellStageIdentity, worldProductContextDigest, PhasePreparationWork(..), pprNativeInputBasis, pprAcceptedCandidates, scopedParserFlags)
+import Tidepool.Logging (withCompilerDiagnostics)
+import Tidepool.GhcPipeline (withConcurrentCompilerScopes, WorldCellStageIdentity(..), encodeWorldCellStageIdentity, worldProductContextDigest, PhasePreparationWork(..), pprNativeInputBasis, pprAcceptedCandidates, scopedParserFlags)
 import Tidepool.RequestCompletion (finishCompletion, captureCompletion, completionResult, completionFailures, completionAsync, BodyOutcome(..), CleanupStage(CompilerScopeRestore), cleanupStage, cleanupException)
 import Tidepool.WorkerServer (runWorkerLoop, WorkerResponse(..), requireNativeDemandOwner)
 import Tidepool.DependencyPlan (newCompilerDependencyBasis, captureSourceDependencies, freezeDependencyBasis, frozenDependencyGenerations, NativePreparationFailure(..))
@@ -150,7 +151,7 @@ import Tidepool.CompilerRequest (withBoundCompilerRequest, runBoundWorldQuery, r
   , preparedCompilationWorldInputs)
 import Tidepool.WorkerDiagnostics (sourceFailureDiagnostics)
 import Tidepool.ExtractRequest
-  ( AdmittedWorkerRequest, admitWorkerRequest, WorkerRequest, ExactInputsRequest(..), ExactInputsAcquisition(..), EnsureExactInputsOutcome(..), WorldResidency(..), WorldNonRetentionReason(..), WorldAcquisitionMiss(..)
+  ( AdmittedWorkerRequest, admitWorkerRequest, WorkerRequest, ExactInputsRequest(..), ExactInputsAcquisition(..), EnsureExactInputsOutcome(..), ExactInputsRejection(InvalidRealization), WorldResidency(..), WorldNonRetentionReason(..), WorldAcquisitionMiss(..)
   , WorldCellRecipe(..), WorldCellOperandRequest(..), WorldCellSyntax(..), WorldCellPlanRequest(..), WorldCellPrepareRequest(..), PlannedCellSlot(..)
   , WorldQueryRequest(..), WorldQueryQuestion(..), WorldPublicQuestion(..), WorldObservationQuery(..)
   , StructuredInspection(..), StructuredNameScope(..), StructuredNameNamespace(..), InspectionProvenance(..)
@@ -4838,14 +4839,17 @@ worldCanonicalOriginalReuse = withTiming $ withScratch $ \work ->
                 ,"import Control.Monad.Freer (Eff)"] ++ imports ++ ["{{CELL_IMPORTS}}"])
               recipe = ResidentWorldCell ("let answer = " ++ narrow) header "'[]"
               driver = "world.cell.private_drivers"
+              direct = "world.cell.direct_driver_modules"
+              inMemory = "world.cell.resident_driver_summaries"
           (resident,evidence,diagnostics) <- captureDiagnosticsWithCounters
-            [(driver,1),(shared,1)] $
+            [(driver,1),(shared,1),(direct,1),(inMemory,1)] $
             issueCanonicalRecipe 2 compiler identity reference (rootB </> "slice-resident") 154
               imports recipe [(0,PlannedBind 154)] $ \directory -> do
                 TList (TString "TPCWPRIVATE1":_) <- readCodecTerm (directory </> "item-0" </> "world-item.cbor")
                 readSlice directory
           private <- either (fail . show) pure resident `onException` hPutStrLn stderr diagnostics
-          requireHeaders "slice-resident" evidence [(driver,[1]),(shared,[toInteger (length names)])]
+          requireHeaders "slice-resident" evidence
+            [(driver,[1]),(shared,[toInteger (length names)]),(direct,[toInteger (length names)]),(inMemory,[1])]
           unless (private == cold) (fail "private driver changed the selected canonical groups")
           (grown,added,_,_) <- issue warmWork compiler identity reference "slice-grown" 156 wide
           unless (added == 1 && grown /= cold)
@@ -5398,6 +5402,111 @@ fixtureWorldPlan facts =
   let lexical = worldInputsLexicalSurface facts
       facade = exactModule . worldDeclarationInterface <$> worldLexicalDeclaration lexical
   in WorldCellPlanRequest (worldInputsIdentityBytes facts) (WorldCellSyntax (worldLexicalImportLines lexical) facade)
+
+concurrentWorldCells :: IO ()
+concurrentWorldCells = withCapturedWorldContext $ \handles work producer profile parcel _ -> do
+  generatedRoot <- lookupEnv "TIDEPOOL_TEST_EFFECTS_DIR" >>= maybe
+    (fail "missing declared generated effects source resource") pure
+  generated <- captureWorldSourceFiles generatedRoot generatedRoot
+  (packet,_) <- writeWorldCellAdmissionPacketWithSources handles work producer profile parcel generated
+  facts <- newExactInputOwner >>= \owner -> readWorldInputsWithOwner owner packet
+  directory <- canonicalizePath work
+  let identity = worldInputsIdentity facts
+      header = unlines
+        ["{-# LANGUAGE DataKinds, NamedDefaults #-}", "{{CELL_PRAGMAS}}"
+        ,"module CellCheck where","import Prelude","import Control.Monad.Freer (Eff)"
+        ,"{{CELL_IMPORTS}}"]
+      enter compiler acquisition = do
+        ExactInputsReady actual reference _ <- scopedEnsureWorld compiler (ExactInputsRequest identity acquisition)
+        unless (actual == identity) (fail "wrong concurrent world")
+        pure reference
+      issue compiler reference label source = do
+        let output = work </> label
+            recipe = ResidentWorldCell source header "'[]"
+            request = fixtureWorldPlan facts recipe Nothing (output </> "plan.cbor")
+        createDirectory output
+        planArgs <- decodeWorldArgs [WorldCellPlan request]
+        plan <- withBoundCompilerRequest (const (pure ())) compiler (admitFixtureRequest planArgs) runBoundWorldCellPlan >>= finishCompletion
+        let question = WorldCellPrepareRequest identity reference recipe Nothing plan
+              (BS.replicate 32 9) 17 [(0,PlannedBind 41)] output (output </> "prepared.cbor") [] []
+        args <- decodeWorldArgs [WorldCellPrepare question]
+        finishCompletion =<< withBoundCompilerRequest (const (pure ())) compiler (admitFixtureRequest args) (\bound -> do
+          completed <- prepareWorldCell bound >>= either (fail . show) pure
+          unless (length completed == 1) (fail ("incomplete " ++ label))
+          mapM_ (commitPreparedWorldDependencies bound) completed)
+  withRootedCompilerEnvironment directory $ withQuietStdout $
+    withConcurrentCompilerScopes [] $ \scopes -> do
+      reference <- scopes (pure ()) $ \compiler -> do
+        ref <- enter compiler (CompleteExactInputs packet)
+        issue compiler ref "warm" "let answer = ()"
+        pure ref
+      let compile label source = scopes (pure ()) $ \compiler -> do
+            ref <- enter compiler (ResidentExactInputs reference)
+            unless (ref == reference) (fail "concurrent compiler rebuilt a resident world")
+            issue compiler ref label source
+          requireType label expected = do
+            TList [TString "PrivateBind",TList [_,_,TList [TList [TString "answer",_,_,_,TString actual,_,_]],_]] <-
+              readCodecTerm (work </> label </> "item-0" </> "turn.cbor")
+            unless (actual == expected) (fail (label ++ " received " ++ show actual))
+      reused <- newIORef False
+      paused <- newEmptyMVar
+      resume <- newEmptyMVar
+      done <- newEmptyMVar
+      -- Require full sibling publication while the first task has a live
+      -- TcGblEnv for the same binder at the same notebook generation.
+      let observe line
+            | "tidepool-count name=world.cell.expression_scopes " `isPrefixOf` line =
+                putMVar paused () >> takeMVar resume
+            | "tidepool-count name=world.cell.plan_handoffs " `isPrefixOf` line =
+                writeIORef reused True
+            | otherwise = pure ()
+          first = withCompilerDiagnostics observe (compile "integer" "let answer = (41 :: Int)")
+          check = do
+            takeMVar paused
+            compile "boolean" "let answer = True"
+            requireType "boolean" "Bool"
+            putMVar resume ()
+            readMVar done >>= either throwIO pure
+            requireType "integer" "Int"
+      bracket (forkFinally first (putMVar done))
+        (\tid -> killThread tid >> void (readMVar done)) $ \_ -> do
+          result <- timeout 60000000 check
+          case result of
+            Just () -> readIORef reused >>= flip unless (fail "resident plan was parsed twice")
+            Nothing -> fail "second world cell did not complete while the first was typechecking"
+
+      -- Cancelling after parser handoff discards the task without
+      -- invalidating the realization or poisoning the next scope.
+      let cancel line = when ("tidepool-count name=world.cell.expression_scopes " `isPrefixOf` line)
+            (throwIO ThreadKilled)
+      cancelled <- try (withCompilerDiagnostics cancel (compile "cancel" "let answer = False"))
+      case cancelled of
+        Left ThreadKilled -> pure ()
+        _ -> fail "typechecking ignored cancellation"
+      compile "retry" "let answer = (42 :: Int)"
+      requireType "retry" "Int"
+
+      -- An acknowledged lane can still be waiting to enter GHC when a
+      -- different transaction fails to restore the shared process.
+      opened <- newEmptyMVar
+      proceed <- newEmptyMVar
+      finished <- newEmptyMVar
+      let expectPoison operation = do
+            outcome <- captureCompletion operation
+            case completionResult outcome of
+              BodyFailed failure | fromException failure == Just CompilerTransactionPoisoned -> pure ()
+              _ -> fail "pending scope entered GHC after a shared cleanup failure"
+          waiter = expectPoison $ scopes (pure ()) $ \compiler -> do
+            putMVar opened ()
+            takeMVar proceed
+            scopedRunGhc compiler (pure ())
+      bracket (forkFinally waiter (putMVar finished))
+        (\tid -> killThread tid >> void (readMVar finished)) $ \_ -> do
+          takeMVar opened
+          expectPoison $ scopes (pure ()) $ \compiler -> scopedRunGhc compiler
+            (liftIO (throwIO CompilerTransactionPoisoned :: IO ()))
+          putMVar proceed ()
+          readMVar finished >>= either throwIO pure
 
 worldCellPlanReacquisition :: IO ()
 worldCellPlanReacquisition = withCapturedWorldContext $ \handles work producer profile parcel _ -> do
@@ -7501,6 +7610,54 @@ worldResidencyHistories handles work producer profile parcel scopePath = do
         same <- scopedEnsureWorld compiler (ExactInputsRequest secondRoot (ResidentExactInputs second)) >>= ready secondRoot retained
         unless (same == second) (fail "FIFO evicted its newly admitted World")
 
+  -- Two lane scopes can keep an evicted realization alive. Reacquiring
+  -- the same logical root must never transfer either lease to its successor.
+  withFixtureEnvironment "TIDEPOOL_RETAINED_ORIGINAL_INPUT_BYTES" (show allowance) $
+    withConcurrentCompilerScopes [] $ \runScope -> do
+      baseline <- directories
+      let onLane action = do
+            done <- newEmptyMVar
+            bracket (forkFinally (runScope (pure ()) action) (putMVar done))
+              (\tid -> killThread tid >> void (readMVar done))
+              (const (readMVar done >>= either throwIO pure))
+          acquire compiler root path = scopedEnsureWorld compiler (ExactInputsRequest root (CompleteExactInputs path))
+            >>= ready root retained
+          held compiler reference = scopedEnsureWorld compiler (ExactInputsRequest firstRoot (ResidentExactInputs reference))
+          assertHeld compiler reference = do
+            actual <- held compiler reference >>= ready firstRoot retained
+            unless (actual == reference) (fail "eviction changed a held World")
+      pending <- runScope (pure ()) $ \a -> do
+        nested <- try (runScope (pure ()) (const (pure ())))
+        case nested of
+          Left CompilerTransactionBusy -> pure ()
+          _ -> fail "nested compiler transaction could wait on its own session lease"
+        original <- acquire a firstRoot firstPath
+        oldDirs <- (Set.\\ baseline) <$> directories
+        unless (Set.size oldDirs == 1) (fail "first borrower did not own one World backing")
+        fresh <- onLane $ \b -> do
+          assertHeld b original
+          _ <- onLane $ \c -> acquire c secondRoot secondPath
+          replacement <- onLane $ \c -> acquire c firstRoot firstPath
+          when (replacement == original) (fail "independent reacquisition did not replace the World")
+          assertHeld b original
+          pure replacement
+        assertHeld a original
+        let repeatPath = work </> "unchanged.cbor"
+        BS.writeFile repeatPath (encode (TList [TString "TPCWSUCC6",TBytes receipt,TList [],TList [],TList [],TList [],noInputs]))
+        repeated <- scopedEnsureWorld a (ExactInputsRequest firstRoot
+          (SuccessorExactInputs firstRoot original repeatPath)) >>= ready firstRoot retained
+        unless (repeated == original) (fail "no-op successor displaced a held realization")
+        attempted <- held a fresh
+        unless (attempted == ExactInputsRejected InvalidRealization)
+          (fail ("lease migrated to another realization of the same root: " ++ show attempted))
+        assertHeld a original
+        materialized <- (Set.\\ baseline) <$> directories
+        unless (Set.size materialized == 2 && oldDirs `Set.isSubsetOf` materialized)
+          (fail "eviction unlinked an active backing before the final borrower left")
+        pure (materialized Set.\\ oldDirs)
+      remaining <- (Set.\\ baseline) <$> directories
+      unless (remaining == pending) (fail "final borrower did not retire precisely the evicted World")
+
 data WorldRecoveryCase
   = HealthyWorldRecovery | PropagatedWorldRecovery | SwallowedWorldRecovery
   | ReplacedWorldRecovery | CancelledWorldRecovery
@@ -7961,6 +8118,27 @@ canonicalLoadFailureTransport = withTiming $ withScratch $ \work -> do
   cancellationReached <- readIORef cancellationFired
   unless (cancellationReached && either (== ThreadKilled) (const False) cancelled)
     (fail "dependency frontend request cancellation lost ThreadKilled")
+  -- Cancel a lane during an actual Make callback. The parent must retain
+  -- its session, diagnostics and scratch until Make finishes the graph.
+  withConcurrentCompilerScopes [] $ \scopes -> do
+    lane <- myThreadId
+    entered <- newIORef False
+    drained <- newIORef False
+    let report line
+          | "tidepool-canonical-frontend module=CanonicalDependency" `isPrefixOf` line =
+              writeIORef entered True >> cancelCompilerRequestFromWorker lane
+          | "tidepool-canonical-frontend module=CanonicalSource" `isPrefixOf` line =
+              writeIORef drained True
+          | otherwise = pure ()
+        build = scopes (pure ()) $ \compiler ->
+          void (scopedCompile compiler (PreparedProducts Nothing) Set.empty GeneralCompile
+            Nothing (work </> "CanonicalSource.hs") [work] Nothing)
+    result <- try (withCompilerDiagnostics report build)
+    unless (result == Left ThreadKilled) (fail "lost cancellation while draining Make")
+    start <- readIORef entered
+    settled <- readIORef drained
+    unless (start && settled) (fail "compiler lane released a live Make dependency graph")
+    build
   let diagnosticFailure :: Exception failure => IO () -> (failure -> Bool) -> IO ()
       diagnosticFailure reportFailure matches = do
         frontendFired <- newIORef False

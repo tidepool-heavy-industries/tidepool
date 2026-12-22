@@ -70,7 +70,7 @@ import GHC.Unit.Types (unitString, unitIdString, stringToUnit, toUnitId)
 import Numeric (readHex, showHex)
 import System.Directory (canonicalizePath, doesPathExist, makeAbsolute, createDirectoryIfMissing)
 import System.FilePath (normalise, (</>), takeDirectory)
-import System.IO (hPutStrLn, stderr)
+import Tidepool.Logging (compilerDiagnostic)
 import System.Info qualified as SystemInfo
 import System.Mem.StableName (StableName, makeStableName)
 import Tidepool.ArtifactBytes (ArtifactBytes, FileOffer, deliverArtifact, writtenArtifact, artifactBytes, artifactSha256, artifactDigestBytes, captureArtifactBytes)
@@ -1934,7 +1934,7 @@ writeCertifiedProducts delivery includes originalInterfaces outDir prepared prod
         Right (bytes,_,context,writes) -> do
           pure (case kind of OrdinaryProductFacts -> Nothing; SegmentOriginalFacts -> Just context,bytes,writes)
         Left reason -> do
-          hPutStrLn stderr ("product certification unavailable: " ++ reason)
+          compilerDiagnostic ("product certification unavailable: " ++ reason)
           fail ("native product certification failed: " ++ reason)
     let previousNames = case preparedPriorOriginalProducts =<< productContext of
           Just (StagedOriginalProducts previous _ _ _ _) ->
@@ -2009,7 +2009,7 @@ admitModuleProducts originalInterfaces productContext finalized interfaces packa
   timing <- readTimingEnabled
   forM_ (preparedModuleProductOmissions inventory) $ \(owner, omissions) ->
     forM_ omissions $ \omission ->
-      hPutStrLn stderr ("module product group omitted: " ++ unitString (moduleUnit owner) ++ ":" ++ moduleNameString (moduleName owner)
+      compilerDiagnostic ("module product group omitted: " ++ unitString (moduleUnit owner) ++ ":" ++ moduleNameString (moduleName owner)
         ++ "#" ++ show (omittedOriginalOrdinal omission) ++ " "
         ++ show (omittedOriginalBinders omission) ++ " "
         ++ show (omittedOriginalReason omission))
@@ -2021,19 +2021,19 @@ admitModuleProducts originalInterfaces productContext finalized interfaces packa
     case (selectedInterface <|> Map.lookup name interfaces) >>= \interface ->
         if mi_module interface == owner then Just interface else Nothing of
       Nothing -> do
-        hPutStrLn stderr ("module product unavailable: no interface for " ++ moduleNameString name)
+        compilerDiagnostic ("module product unavailable: no interface for " ++ moduleNameString name)
         pure (key, ProductMissingInterface, Nothing)
       Just _ -> do
         canIssue <- if Map.member owner retained then pure True else case Map.lookup key finalized of
           Nothing -> throwIO (CandidateOriginalAuthorityMissing (fst key) (snd key))
           Just original -> pure (isJust (localFinalizedCore original))
         if not canIssue then do
-          hPutStrLn stderr ("module product unavailable: " ++ moduleNameString name
+          compilerDiagnostic ("module product unavailable: " ++ moduleNameString name
             ++ ": finalized Core cannot issue an immutable native original")
           pure (key, ProductInterfaceOnly, Nothing)
         else case outcome of
           Left reason -> do
-            hPutStrLn stderr ("module product unavailable: " ++ moduleNameString name
+            compilerDiagnostic ("module product unavailable: " ++ moduleNameString name
               ++ ": " ++ show reason)
             pure (key, ProductProjectionRejected, Nothing)
           -- A captured interface with no current groups carries metadata only.

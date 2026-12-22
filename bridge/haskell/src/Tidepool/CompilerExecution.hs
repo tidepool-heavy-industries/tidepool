@@ -4,7 +4,7 @@
 -- independent lowering, projection and recovery share this executor.
 module Tidepool.CompilerExecution
   ( CompilerExecutionGrant, compilerExecutionGrant, serialCompilerExecutionGrant
-  , compilerModuleJobs
+  , compilerModuleJobs, loadCompilerGraph
   , CompilerExecutor, sameCompilerExecutor, requireCompilerExecutorOpen, withCompilerExecutor, runCompilerTasks, runCompilerWorklist, runCompilerWorklistWithStarted
   , runCompilerWorklistWithAttempt, runCompilerTasksWithAttempt, dependencyClosedReuse
   ) where
@@ -15,15 +15,37 @@ import Control.Concurrent.MVar
   (MVar, newMVar, newEmptyMVar, modifyMVar, modifyMVar_, putMVar, readMVar, tryPutMVar)
 import Control.Exception
   (SomeException, SomeAsyncException, AsyncException(ThreadKilled), mask
-  , fromException, throwIO, toException, try)
+  , fromException, throwIO, toException, try, onException, uninterruptibleMask_)
 import Control.Monad (forM_, when)
 import qualified Data.Map.Strict as Map
 import qualified Data.Set as Set
 import Data.Word (Word64)
+import GHC (Ghc, ModuleGraph, SuccessFlag)
+import GHC.Driver.Errors.Types (GhcMessage)
+import GHC.Driver.Main (Messager)
+import GHC.Driver.Make (AnyGhcDiagnostic, LoadHowMuch, ModIfaceCache, load')
+import GHC.Driver.Monad (reflectGhc, reifyGhc)
+import Tidepool.Logging (captureDiagnosticScope, inDiagnosticScope)
 import Tidepool.Timing (TaskAttempt(..), newTimingRequestIdentity)
 import Tidepool.RequestCompletion
   ( Completion, CleanupStage(ExecutorStop), captureCompletion, withCompletionRelease
   , attemptReleases, appendCleanupFailures, finishCompletion, PhaseSink, releaseWithPhase )
+
+-- GHC Make schedules module and logger threads internally. Interrupting its
+-- waiter can return before they finish using the session, scratch and hooks.
+-- Delegate only load' and let it drain before cancellation can unwind those
+-- owners. The daemon's cancellation deadline covers an unresponsive Make.
+loadCompilerGraph :: Maybe ModIfaceCache -> LoadHowMuch -> (GhcMessage -> AnyGhcDiagnostic)
+  -> Maybe Messager -> ModuleGraph -> Ghc SuccessFlag
+loadCompilerGraph cache targets diagnostics report graph = reifyGhc $ \session ->
+  mask $ \restore -> do
+    scope <- captureDiagnosticScope
+    settled <- newEmptyMVar
+    let run = reflectGhc (load' cache targets diagnostics report graph) session
+    _ <- forkFinally (restore (inDiagnosticScope scope run)) (putMVar settled)
+    result <- restore (readMVar settled)
+      `onException` uninterruptibleMask_ (readMVar settled)
+    either throwIO pure result
 
 -- | Positive, explicitly admitted module jobs. Ordinary callers stay serial
 -- until the enclosing owner supplies a qualified allocation.
@@ -64,6 +86,7 @@ withCompilerExecutor sink grant use = mask $ \restore -> do
   queue <- newChan
   state <- newMVar (ExecutorState False 0 Map.empty)
   identity <- newTimingRequestIdentity
+  diagnostics <- captureDiagnosticScope
   let executor = CompilerExecutor identity queue state
       worker = do
         ExecutorState closed _ _ <- readMVar state
@@ -72,7 +95,7 @@ withCompilerExecutor sink grant use = mask $ \restore -> do
         when (not closed) (readChan queue >>= id >> worker)
       start = do
         done <- newEmptyMVar
-        thread <- forkFinally (restore worker) (putMVar done)
+        thread <- forkFinally (inDiagnosticScope diagnostics (restore worker)) (putMVar done)
         pure (thread, done)
       stop workers = do
         pending <- try $ modifyMVar state $ \(ExecutorState _ next known) ->

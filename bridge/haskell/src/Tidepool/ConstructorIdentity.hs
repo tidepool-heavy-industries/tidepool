@@ -34,7 +34,7 @@ import GHC.Unit.Module (moduleNameString)
 import GHC.Unit.Types (Module, moduleName)
 import GHC.Utils.Fingerprint (Fingerprint(..))
 import System.Environment (lookupEnv)
-import System.IO (hPutStrLn, stderr)
+import Tidepool.Logging (compilerDiagnostic)
 import System.Mem.StableName (StableName, makeStableName, hashStableName)
 import Tidepool.Timing (readTimingEnabled, emitCount)
 import Tidepool.Identity (nameSymbolIdentity, qualifiedName, varId)
@@ -55,7 +55,7 @@ captureIdentityResolver env defining = do
   trace <- lookupEnv "TIDEPOOL_MEMO_TRACE"
   when (trace == Just "1") $ mapM_ (\(owner, iface) ->
     when (moduleNameString (moduleName owner) == "Tidepool.Effects.Core") $
-      hPutStrLn stderr $ "nominal-interface-custody defining="
+      compilerDiagnostic $ "nominal-interface-custody defining="
         ++ show (moduleNameString . moduleName . mi_module <$> defining)
         ++ " owner=" ++ moduleNameString (moduleName owner)
         ++ " iface=" ++ show (mi_iface_hash (mi_final_exts iface))

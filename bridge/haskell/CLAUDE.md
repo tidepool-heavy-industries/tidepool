@@ -141,9 +141,9 @@ just build //bridge/haskell:tidepool_extract_bin
 just test-native //bridge/haskell:source_boot_product_reuse_test --list-tests
 ```
 
-The executable is an internal compiler worker, not a user-facing CLI. It accepts
-only the versioned request protocol emitted by `tidepool-extract-cmd`, or
-`--worker-loop-v3` behind the resident daemon. Native Rust/Haskell test targets
+The internal compiler worker accepts the versioned request protocol from
+`tidepool-extract-cmd` directly and through the resident daemon’s serial and
+concurrent loops. Native Rust/Haskell test targets
 carry matched frontend, worker, deployment, GHC and source resources. The
 production worker uses its production toolchain; host Tasty compilation uses
 `toolchains//:haskell_tests`. The Cabal package owns production components and
@@ -988,15 +988,15 @@ attempt state before releasing active custody; failed cleanup remains uncertain
 and charged until confirmed worker retirement.
 
 The Rust frontend owns CLI parsing, Unix sockets, daemon configuration, and
-process lifecycle. It either starts this worker for one typed request or keeps
-one worker alive with `--worker-loop-v3`. Each loop request carries a framed
-working directory and a framed binary request. Only the argv transport uses
-hexadecimal. `Tidepool.WorkerServer` owns only the
-framed stdin/stdout loop; `Tidepool.GhcPipeline` owns the resident compiler
-state. `Main` decodes a typed request and dispatches compiler operations; it is
-not a second CLI or workflow engine. Completed compiler products belong to the
-resident compiler universe. Each request validates the selected source, policy,
-dependency and interface versions before reusing them across scoped requests.
+process lifecycle. It starts the worker for one typed request, a serial
+`--worker-loop-v3`, or a concurrent `--worker-loop-v4`. Each loop request
+carries a framed working directory and a framed binary request. Only the
+argv transport uses hexadecimal. `Tidepool.WorkerServer` owns framing and
+request diagnostics. `Tidepool.GhcPipeline` owns resident compiler state.
+`Main` decodes typed requests and admits compiler operations. Completed
+compiler products belong to the resident compiler universe. Each request
+validates the selected source, policy, dependency and interface versions
+before reusing them across scoped requests.
 A private RecoveryWorkspace is never attached to retained module versions.
 Target display types, checked binder pins and result types belong to the current
 frontend attempt. Reusable module products must not retain their lazy capture
@@ -1026,8 +1026,25 @@ World stages freeze private continuation snapshots; successful whole-output
 publication promotes their additions through the existing World commit owner.
 END restores and releases attempt state; it is not a publication signal.
 A synchronous refusal discards partial additions while preserving previously
-completed versions. Cancellation terminates the transaction. Transactions and
-their requests are serialized and carry their own CWD and compiler options.
+completed versions. Each v4 lane carries one transaction at a time on its
+inherited duplex socket. Planning and input acquisition temporarily borrow
+shared access. The first compilation fixes access through compiler scope
+release. Ordinary cells share access. Declarations, inspection and general
+compiler operations take exclusive access. Avoid upgrades and dependencies
+on queued transactions.
+
+Both loops resolve transport paths during field projection against the supplied
+absolute working directory. Neither changes process CWD. V4 fixes RTS
+capabilities at startup. Route request diagnostics through
+`compilerDiagnostic` and propagate the issuing diagnostic scope to compiler
+worker threads. Interpret overlapping RTS and CPU deltas as process
+measurements.
+
+On cancellation Rust connects a replacement socket to the inherited private
+listener and requests a join over the control pipe. The worker interrupts
+the handler, then shuts down its socket to wake any borrowed SOURCE calls
+that GHC Make must drain. A lane can accept new work only after its old
+thread settles. Unsafe cleanup requires process retirement.
 
 GHC Make may observe SOURCE dependencies on module-task threads.
 `GhcPipeline.runHeldWorldSource` issues a request- and stage-bound SOURCE-only
@@ -1119,11 +1136,10 @@ the model provider and parses its JSON response.
   rows; no implicit `M` alias is generated. Authors may define explicit aliases.
   Persisted contracts expand effect-row aliases, and GHC enforces compatibility
   at use sites.
-- Each resident worker serves one request at a time and changes process CWD
-  under that request owner. An admitted job grant bounds GHC module make and
-  independent prepared lowering, projection and recovery within the request;
-  module tasks consume acquired typed inputs and do not mutate its live Session.
-  Concurrent requests in one process still require a different CWD model.
+- Requests within a transaction are ordered. An admitted job grant bounds
+  GHC module make and independent prepared lowering, projection and recovery.
+  Module tasks consume acquired typed inputs and leave mutable Session state
+  with the request owner.
 
 Add a limit here only when it is present, user-visible, and not already made
 unrepresentable by the current API.

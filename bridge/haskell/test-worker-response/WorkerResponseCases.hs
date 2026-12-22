@@ -2,9 +2,16 @@
 
 module WorkerResponseCases where
 
+import Foreign (Ptr, allocaArray, allocaBytes, peekElemOff, poke, peek, with)
+import Foreign.C (CInt(..), CUInt(..), CUShort, throwErrnoIfMinus1, throwErrnoIfMinus1_)
+import System.Posix.IO (FdOption(CloseOnExec), closeFd, fdToHandle, setFdOption)
+import System.Posix.Types (Fd(..))
+import Tidepool.Logging (compilerDiagnostic)
+import Tidepool.CompilerExecution (withCompilerExecutor, serialCompilerExecutionGrant, runCompilerTasks)
+
 import Control.Exception (AsyncException(..), IOException, SomeException, bracket, catch, finally, throwIO, try)
 import Control.Monad (unless, void, forM_, replicateM, when)
-import Control.Concurrent (ThreadId, MVar, forkFinally, killThread, newEmptyMVar, putMVar, takeMVar, threadDelay)
+import Control.Concurrent (ThreadId, MVar, forkFinally, killThread, newEmptyMVar, putMVar, takeMVar, readMVar, tryTakeMVar, threadDelay)
 import Tidepool.DependencyPlan (sourceDependencyQuery, nativeDependencyQuery, exchangeSourceDependencies, exchangeNativeDependencies)
 import Data.Bits ((.|.), shiftL, shiftR)
 import qualified Data.ByteString as BS
@@ -33,9 +40,10 @@ import Tidepool.GhcPipeline
 import System.Posix.Resource
   ( Resource(..), ResourceLimit(..), ResourceLimits(..), getResourceLimit, setResourceLimit )
 import GHC.IO.Handle (hDuplicate)
-import Tidepool.WorkerServer (WorkerResponse(..), runWorkerLoop, NativeDemandReply(..), exchangeNativeDemand, requireNativeDemandOwner, borrowSourceDemand, exchangeSourceDemand)
+import Tidepool.WorkerServer (WorkerResponse(..), runWorkerLoop, runConcurrentWorkerLoop, NativeDemandReply(..), exchangeNativeDemand, requireNativeDemandOwner, borrowSourceDemand, exchangeSourceDemand)
 import Tidepool.RequestCompletion
-  ( captureCompletion, flattenCompletion, finishCompletion )
+  ( captureCompletion, flattenCompletion, finishCompletion, withCompletionRelease
+  , CleanupStage(ExecutorStop), RequestReleaseFailure )
 
 limit :: Int
 limit = 16777216
@@ -1155,3 +1163,141 @@ assertReportMessages expected messages bytes = do
 -- Fixture requests pass the production pure admission before compiler binding.
 admitFixtureRequest :: WorkerRequest -> AdmittedWorkerRequest
 admitFixtureRequest request = either (error . show) id (admitWorkerRequest request)
+
+-- Use the worker's production inherited-FD contract. These constants are
+-- AF_UNIX and SOCK_STREAM on the pinned Linux target.
+foreign import ccall unsafe "socketpair" socketPair :: CInt -> CInt -> CInt -> Ptr CInt -> IO CInt
+
+withLaneSocket :: (Handle -> CInt -> IO a) -> IO a
+withLaneSocket use = allocaArray 2 $ \fds -> do
+  throwErrnoIfMinus1_ "worker socketpair" (socketPair 1 1 0 fds)
+  parent <- Fd <$> peekElemOff fds 0
+  child <- peekElemOff fds 1
+  bracket (pure child) (closeFd . Fd) $ \descriptor -> do
+    setFdOption parent CloseOnExec True
+    bracket (fdToHandle parent) hClose $ \stream ->
+      use stream descriptor
+
+data SharedCase = RearmLane | RearmSource | FailRelease deriving Eq
+
+sharedChild :: SharedCase -> IO ()
+sharedChild expected = do
+  entered <- newEmptyMVar
+  released <- newEmptyMVar
+  result <- try $ runConcurrentWorkerLoop $ \transaction -> transaction $ \sink native _ payload ->
+    captureCompletion $ do
+      compilerDiagnostic (BSC.unpack payload)
+      case payload of
+        "waiting" -> do
+          exchange <- maybe (fail "missing shared demand exchange") pure native
+          let blocked = if expected == RearmSource then do
+                borrowed <- borrowSourceDemand exchange 3
+                (_,done) <- startChild (exchangeSourceDemand borrowed (sourcePayload "demand"))
+                -- GHC Make drains delegated work before releasing its session,
+                -- even if the handler is interrupted while the callback waits.
+                void (readMVar done) `finally` void (readMVar done)
+              else void (exchangeNativeDemand exchange 3 "demand")
+          (putMVar entered () >> blocked) `finally` putMVar released ()
+        "sibling" -> takeMVar entered
+        "release-failure" -> do
+          takeMVar entered
+          withCompletionRelease ExecutorStop (pure ()) (\() -> fail "unsafe lane release")
+            (const (captureCompletion (pure ()))) >>= finishCompletion
+        "rearmed" -> pure ()
+        "after" -> takeMVar released
+        _ -> fail "unexpected shared lane request"
+      withCompilerExecutor sink serialCompilerExecutionGrant (\executor ->
+        captureCompletion $ void $ runCompilerTasks executor compilerDiagnostic
+          (\_ _ -> pure ()) ["executor " ++ BSC.unpack payload]) >>= finishCompletion
+      pure (DiagnosticResponse [])
+  case (expected,result) of
+    (FailRelease,Right ()) -> fail "unsafe cleanup acknowledged"
+    (FailRelease,Left (_ :: RequestReleaseFailure)) -> do
+      joined <- tryTakeMVar released
+      unless (joined == Just ()) (fail "compiler shutdown preceded sibling release")
+    (_,Right ()) -> pure ()
+    (_,Left failure) -> throwIO failure
+
+foreign import ccall unsafe "socket" unixSocket :: CInt -> CInt -> CInt -> IO CInt
+foreign import ccall unsafe "bind" bindSocket :: CInt -> Ptr CUShort -> CUInt -> IO CInt
+foreign import ccall unsafe "getsockname" socketName :: CInt -> Ptr CUShort -> Ptr CUInt -> IO CInt
+foreign import ccall unsafe "listen" listenSocket :: CInt -> CInt -> IO CInt
+foreign import ccall unsafe "connect" connectSocket :: CInt -> Ptr CUShort -> CUInt -> IO CInt
+
+-- Linux autobinds an abstract address when bind receives only sun_family.
+-- Queue the replacement before cancellation, as the daemon does.
+withReplacement :: (CInt -> Handle -> IO a) -> IO a
+withReplacement use = bracket open (closeFd . Fd) $ \listener ->
+  allocaBytes 110 $ \address -> with 110 $ \size -> do
+    poke address 1
+    throwErrnoIfMinus1_ "worker bind" (bindSocket listener address 2)
+    throwErrnoIfMinus1_ "worker getsockname" (socketName listener address size)
+    actual <- peek size
+    throwErrnoIfMinus1_ "worker listen" (listenSocket listener 1)
+    fresh <- open
+    setFdOption (Fd fresh) CloseOnExec True
+    bracket (fdToHandle (Fd fresh)) hClose $ \stream -> do
+      throwErrnoIfMinus1_ "worker connect" (connectSocket fresh address actual)
+      use listener stream
+  where open = throwErrnoIfMinus1 "worker socket" (unixSocket 1 1 0)
+
+checkSharedChannels :: SharedCase -> IO ()
+checkSharedChannels scenario = withReplacement $ \listener rearmed ->
+  withLaneSocket $ \sibling first -> withLaneSocket $ \waiting second -> do
+    executable <- lookupEnv "TIDEPOOL_TEST_WORKER_RESPONSE_CHILD" >>= maybe
+      (fail "missing declared worker-response child executable") pure
+    inherited <- getEnvironment
+    let key = "TIDEPOOL_WORKER_FDS"
+        rearm = "TIDEPOOL_WORKER_REARM_FD"
+        descriptors = show first ++ "," ++ show second
+        role = case scenario of
+          RearmLane -> "--shared"
+          RearmSource -> "--shared-source"
+          FailRelease -> "--shared-unsafe"
+        options = (proc executable [role])
+          { env = Just ((key,descriptors) : (rearm,show listener) : filter (\(k,_) -> k /= key && k /= rearm) inherited)
+          , std_in=CreatePipe, std_out=CreatePipe, std_err=Inherit, close_fds=False }
+        exchange channel tag = do
+          BS.hPut channel (BS.singleton tag)
+          hFlush channel
+          exact channel 1 >>= \ack -> unless (ack == BS.singleton 1) (fail "missing shared ACK")
+        response channel label = forRequest channel channel label $ \code out err ->
+          unless (code == 0 && out == successReport &&
+              err == BSC.pack (label ++ "\nexecutor " ++ label ++ "\n")) $
+            fail ("unexpected shared response " ++ show (code,out,err))
+    withCreateProcess options $ \input output _ child -> do
+      control <- maybe (fail "missing shared stdin") pure input
+      confirmation <- maybe (fail "missing shared stdout") pure output
+      result <- timeout 10000000 $ do
+        exchange waiting 1
+        let header = "TPNDX001" <> BS.replicate 136 9
+        BS.hPut waiting (BS.singleton 6 <> header <> frame "." <> frame "waiting")
+        hFlush waiting
+        demand <- exact waiting 161
+        body <- readFrame waiting
+        let expected = if scenario == RearmSource then sourcePayload "demand" else "demand"
+        unless (demand == BS.singleton 4 <> header <> put64 3 <> put64 1 && body == expected)
+          (fail "first lane did not issue the blocking demand")
+        -- Leave the native callback unanswered. A sibling must finish while
+        -- it waits, and cancellation must join it without closing this peer.
+        exchange sibling 1
+        if scenario == FailRelease then do
+          BS.hPut sibling (BS.singleton 1 <> frame "." <> frame "release-failure")
+          hFlush sibling
+          -- The failure is fatal without an END or control command. The
+          -- child checks that the blocked lane released before unwinding.
+          waitForProcess child >>= \status -> unless (status == ExitSuccess) (fail "shared release was not settled")
+        else do
+          response sibling "sibling"
+          let cancel = BS.reverse (put32 1)
+          BS.hPut control cancel
+          hFlush control
+          exact confirmation 4 >>= \ack -> unless (ack == cancel) (fail "wrong cancellation acknowledgement")
+          response sibling "after"
+          exchange rearmed 1
+          response rearmed "rearmed"
+          exchange rearmed 0
+          exchange sibling 0
+          hClose control
+          waitForProcess child >>= \status -> unless (status == ExitSuccess) (fail "shared worker failed")
+      maybe (fail "sibling blocked on unrelated compilation or cancellation") pure result

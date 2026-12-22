@@ -4,7 +4,7 @@ module Main where
 
 import System.Environment (getArgs)
 import System.FilePath (takeBaseName, takeDirectory, (</>))
-import System.Directory (createDirectoryIfMissing, setCurrentDirectory)
+import System.Directory (createDirectoryIfMissing)
 import qualified Data.ByteString as BS
 import Codec.CBOR.Encoding ( encodeBytes, encodeListLen, encodeString, encodeWord64)
 import Codec.CBOR.Write (toStrictByteString)
@@ -20,7 +20,8 @@ import qualified Data.List.NonEmpty as NE
 import Data.Maybe (fromMaybe, mapMaybe, isJust, isNothing)
 import Control.Monad ( forM, forM_, when, unless, void)
 import System.Exit (ExitCode(..), exitWith)
-import System.IO (hPutStrLn, stderr, stdin, stdout, hSetBinaryMode, hSetEncoding, utf8, IOMode(ReadMode, WriteMode), withFile, hPutStr, withBinaryFile)
+import Tidepool.Logging (compilerDiagnostic)
+import System.IO (stdin, stdout, hSetBinaryMode, hSetEncoding, utf8, IOMode(ReadMode, WriteMode), withFile, hPutStr, withBinaryFile)
 
 import GHC.Driver.Session (DynFlags)
 import qualified Data.Text as T
@@ -37,7 +38,7 @@ import Tidepool.Binders
   )
 import Tidepool.CompilerRequest
 import Tidepool.GhcPipeline
-  ( CompilePurpose(..), CompilerScope, withResidentCompilerScopes, captureSupportedPackageProfile
+  ( CompilePurpose(..), CompilerScope, withResidentCompilerScopes, withConcurrentCompilerScopes, captureSupportedPackageProfile
   , scopedEnsureWorld, WorldCellRefusal(..) )
 import Tidepool.ExecutionSchema (SymbolIdentity(..))
 import Tidepool.CompileInput (writeCompileInputProof)
@@ -104,6 +105,14 @@ main = do
     then do
       hSetBinaryMode stdout True
       captureSupportedPackageProfile >>= BS.hPut stdout
+  else if rawWorkerRequest == ["--worker-loop-v4"]
+    then runInUnboundThread $ do
+      hSetBinaryMode stdin True
+      hSetBinaryMode stdout True
+      withConcurrentCompilerScopes [] $ \runRequest ->
+        WorkerServer.runConcurrentWorkerLoop $ \serveTransaction ->
+          runRequest (pure ()) $ \scope ->
+            serveTransaction (runWorkerInvocation scope)
   else if rawWorkerRequest == ["--worker-loop-v3"]
     -- A request may disable a capability before writing its response.
     -- GHC can migrate an unbound thread immediately, while migration of a
@@ -115,8 +124,7 @@ main = do
       withResidentCompilerScopes [] $ \runRequest ->
         WorkerServer.runWorkerLoop $ \serveTransaction ->
           runRequest (pure ()) $ \scope ->
-            serveTransaction (\sink native cwd payload ->
-              runWorkerInvocation sink native scope cwd payload)
+            serveTransaction (runWorkerInvocation scope)
     else do
       hSetEncoding stdout utf8
       -- Direct transport boots the same compiler owner once for all helpers.
@@ -158,11 +166,11 @@ admitInvocation :: WorkerRequest -> Either InputRejection AdmittedWorkerRequest
 admitInvocation request =
   either (Left . InvalidWorkerRequest . show) Right (admitWorkerRequest request)
 
-runWorkerInvocation :: PhaseSink -> Maybe WorkerServer.NativeDemandExchange -> CompilerScope -> FilePath -> BS.ByteString -> IO (Completion WorkerServer.WorkerResponse)
-runWorkerInvocation sink native compilerScope cwd payload = case decoded >>= admitInvocation of
+runWorkerInvocation :: CompilerScope -> WorkerServer.RequestHandler
+runWorkerInvocation scope sink native cwd payload = case decoded >>= admitInvocation of
   Left failure -> captureCompletion (throwIO failure)
-  Right admitted -> setCurrentDirectory cwd >> runAdmittedInvocation sink native compilerScope admitted
-  where decoded = either (Left . InvalidWorkerRequest) Right (workerRequestFromBytes payload)
+  Right admitted -> runAdmittedInvocation sink native scope admitted
+  where decoded = either (Left . InvalidWorkerRequest) Right (workerRequestFromBytes cwd payload)
 
 runAdmittedInvocation :: PhaseSink -> Maybe WorkerServer.NativeDemandExchange -> CompilerScope -> AdmittedWorkerRequest -> IO (Completion WorkerServer.WorkerResponse)
 runAdmittedInvocation sink native compilerScope admitted = case admittedRequestOperation admitted of
@@ -367,7 +375,7 @@ processFile bound timing request = do
       outputRequest = sourceProductOutput request
   let args = boundWorkerRequest bound
   let mOutDir = sourceOutputDirectory outputRequest
-  hPutStrLn stderr $ "Processing: " ++ path
+  compilerDiagnostic $ "Processing: " ++ path
   res <- trySynchronous $ do
     -- Multi-target extraction can inject stable session values without
     -- becoming a session bind/reference operation.
@@ -375,7 +383,7 @@ processFile bound timing request = do
     let purpose = if sourceOutputKind outputRequest == CertifyHomeOriginals
           then CertifyHomeProductsCompile else GeneralCompile
     completion <- compilePreparedRequest bound (PreparedCompilationProducts (optionModuleCandidates args)) (Map.keysSet (optionRetainedGenerations args)) purpose scope path
-    hPutStrLn stderr $ "  Top-level bindings: " ++ show (preparedCompilationBindingCount completion)
+    compilerDiagnostic $ "  Top-level bindings: " ++ show (preparedCompilationBindingCount completion)
 
     let outDir = case mOutDir of
           Just dir -> dir
@@ -427,7 +435,7 @@ runTurnMode bound request = do
   let path = sourceInput (turnSourceRequest request)
   let args = boundWorkerRequest bound
   timing <- readTimingEnabled
-  hPutStrLn stderr $ "Processing (turn): " ++ path
+  compilerDiagnostic $ "Processing (turn): " ++ path
   lastAttempt <- newIORef Nothing
   res <- timePhase timing "total" $ trySynchronous $ do
     turnSrc   <- readFile path
@@ -471,7 +479,7 @@ runTurnMode bound request = do
         BS.writeFile outFile cbor
         pure (BS.length cbor)
       Just output -> finishPreparedTurnOutput output turnOut
-    hPutStrLn stderr $ "  Wrote: " ++ outFile ++ " (" ++ show bytes ++ " bytes)"
+    compilerDiagnostic $ "  Wrote: " ++ outFile ++ " (" ++ show bytes ++ " bytes)"
   case res of
     Left _ -> do
       attempted <- readIORef lastAttempt
@@ -613,7 +621,7 @@ runClassifyMode parserFlags timing request =
           srcs     <- mapM readFile (classificationSources request)
           verdicts <- timePhase timing "classify" (mapM (evaluate . classifyWithFlags parserFlags) srcs)
           writeFile out (renderVerdictsJson verdicts)
-          hPutStrLn stderr $ "  Wrote: " ++ out ++ " (" ++ show (length verdicts) ++ " verdicts)"
+          compilerDiagnostic $ "  Wrote: " ++ out ++ " (" ++ show (length verdicts) ++ " verdicts)"
      )
       >>= either throwIO (const (pure []))
 

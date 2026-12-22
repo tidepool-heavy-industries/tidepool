@@ -53,7 +53,7 @@ import GHC.Fingerprint.Type (Fingerprint)
 import GHC.Unit.Module (Module, moduleName, moduleNameString, moduleUnit)
 import GHC.Unit.Types (unitString)
 import qualified GHC.Stats as RTS
-import System.IO (hPutStrLn, stderr)
+import Tidepool.Logging (compilerDiagnostic)
 import System.CPUTime (getCPUTime)
 import System.Environment (lookupEnv)
 import System.IO.Unsafe (unsafePerformIO)
@@ -122,7 +122,7 @@ emitReuse True (ReuseContext cycleId purpose) stage decision reason owner items 
         ,("stage",jsonString (reuseStageName stage)),("decision",jsonString (reuseDecisionName decision))
         ,("reason",jsonString (reuseReasonName reason)),("items",show items)
         ,("bytes",maybe "null" show bytes),("observed_ns",show observed)] ++ moduleFields
-  hPutStrLn stderr ("tidepool-reuse {" ++ intercalate ","
+  compilerDiagnostic ("tidepool-reuse {" ++ intercalate ","
     [jsonString key ++ ":" ++ value | (key,value) <- fields] ++ "}")
 
 -- Private observations of existing owners, never a world capability or END
@@ -166,7 +166,7 @@ emitWorldRetention True event world worker reference charge backing cached limit
           ,("cache_bytes",show (fst cached)),("cache_entries",show (snd cached))
           ,("limit_bytes",show (fst limits)),("original_image_limit",show (snd limits))
           ,("directory",maybe "null" jsonString directory),("observed_ns",show observed)]
-    hPutStrLn stderr ("tidepool-world-retention {" ++ intercalate ","
+    compilerDiagnostic ("tidepool-world-retention {" ++ intercalate ","
       [jsonString key ++ ":" ++ value | (key,value) <- fields] ++ "}")
   pure ()
 
@@ -211,7 +211,7 @@ emitOriginalGroupWork True context stage unit owner observation ordinals refused
         ,("output_path",maybe "null" jsonString output)
         ,("encoded_bytes",maybe "null" show bytes),("complete","true")
         ,("observed_ns",show observed)]
-  hPutStrLn stderr ("tidepool-group-work {" ++ intercalate ","
+  compilerDiagnostic ("tidepool-group-work {" ++ intercalate ","
     [jsonString key ++ ":" ++ value | (key,value) <- fields] ++ "}")
 
 -- Required even for zero work. Missing completion means unobserved, not zero.
@@ -287,6 +287,8 @@ withCompilerTiming owner action = do
                 , "\"clock_domain\":\"ghc_monotonic_ns\""
                 , "\"start_ns\":" ++ show start, "\"end_ns\":" ++ show end
                 , "\"wall_ns\":" ++ show (delta start end)
+                , "\"cpu_ns_before\":" ++ show (div cpu0 1000)
+                , "\"cpu_ns_after\":" ++ show (div cpu1 1000)
                 , "\"cpu_ns\":" ++ show ((cpu1 - cpu0) `div` 1000)
                 , "\"outcome\":" ++ jsonString (either (const "exception") (const "returned") result)
                 , "\"phases_inclusive\":true"
@@ -298,10 +300,21 @@ withCompilerTiming owner action = do
                     [jsonString (show key) ++ ":" ++ show value
                     | (key,value) <- Map.toAscList measuredCounts] ++ "}"
                 ] ++ validationRtsFields rts0 rts1
+                  ++ processCounters "before" rts0 ++ processCounters "after" rts1
               row = "tidepool-compiler-summary {" ++ intercalate "," fields ++ "}"
           _ <- evaluate (length row)
-          hPutStrLn stderr row
+          compilerDiagnostic row
         either throwIO pure result
+
+-- Overlapping tasks share one process. Endpoint samples let consumers
+-- measure the union of their intervals without summing overlapping deltas.
+processCounters :: String -> Maybe RTS.RTSStats -> [String]
+processCounters _ Nothing = []
+processCounters suffix (Just stats) =
+  [ jsonString ("allocated_bytes_" ++ suffix) ++ ":" ++ show (RTS.allocated_bytes stats)
+  , jsonString ("gc_cpu_ns_" ++ suffix) ++ ":" ++ show (RTS.gc_cpu_ns stats)
+  , jsonString ("gc_elapsed_ns_" ++ suffix) ++ ":" ++ show (RTS.gc_elapsed_ns stats)
+  ]
 
 measureCompilerTimingPhase :: forall a. CompilerTiming -> CompilerTimingPhase -> IO a -> IO a
 measureCompilerTimingPhase CompilerTimingDisabled _ action = action
@@ -379,7 +392,7 @@ withValidationTiming True owner reason counts action = do
               ] ++ validationRtsFields rts0 rts1
             row = "tidepool-validation {" ++ intercalate "," fixedFields ++ "}"
         _ <- evaluate (length row)
-        hPutStrLn stderr row
+        compilerDiagnostic row
       either throwIO pure result
 
 validationRtsFields :: Maybe RTS.RTSStats -> Maybe RTS.RTSStats -> [String]
@@ -477,7 +490,7 @@ endResourceTimingWithMetadata (Just (ResourceTimingStart wall0 cpu0 rts0)) paren
   rts1 <- liftIO readRtsStats
   cpu1 <- liftIO getCPUTime
   wall1 <- liftIO getMonotonicTimeNSec
-  liftIO $ hPutStrLn stderr ("tidepool-timing-detail parent=" ++ parent
+  liftIO $ compilerDiagnostic ("tidepool-timing-detail parent=" ++ parent
     ++ " phase=" ++ name
     ++ " ms=" ++ show ((delta wall0 wall1 + 500000) `div` 1000000)
     ++ " start_ns=" ++ show wall0 ++ " end_ns=" ++ show wall1
@@ -514,13 +527,13 @@ monotonicTime = liftIO getMonotonicTime
 emitPhase :: Bool -> String -> Integer -> IO ()
 emitPhase False _ _ = pure ()
 emitPhase True name ms =
-  hPutStrLn stderr ("tidepool-timing phase=" ++ name ++ " ms=" ++ show ms)
+  compilerDiagnostic ("tidepool-timing phase=" ++ name ++ " ms=" ++ show ms)
 
 -- | Explicitly nested timings stay out of flat-sum collectors.
 emitDetailPhase :: Bool -> String -> String -> Integer -> IO ()
 emitDetailPhase False _ _ _ = pure ()
 emitDetailPhase True parent name ms =
-  hPutStrLn stderr ("tidepool-timing-detail parent=" ++ parent
+  compilerDiagnostic ("tidepool-timing-detail parent=" ++ parent
     ++ " phase=" ++ name ++ " ms=" ++ show ms)
 
 emitCount :: Bool -> String -> Integer -> IO ()
@@ -529,7 +542,7 @@ emitCount True name count = do
   -- Position the count event on the phase clock; this is not a duration of
   -- the counted work. Older lines without this field are request totals only.
   countNs <- getMonotonicTimeNSec
-  hPutStrLn stderr ("tidepool-count name=" ++ name ++ " count=" ++ show count
+  compilerDiagnostic ("tidepool-count name=" ++ name ++ " count=" ++ show count
     ++ " count_ns=" ++ show countNs)
 
 -- | One aggregate record from the actual module owner. Values describe output,
@@ -538,7 +551,7 @@ emitModuleCounts :: Bool -> String -> Module -> [(String, Integer)] -> IO ()
 emitModuleCounts False _ _ _ = pure ()
 emitModuleCounts True name owner counts = do
   countNs <- getMonotonicTimeNSec
-  hPutStrLn stderr ("tidepool-module-counts name=" ++ name
+  compilerDiagnostic ("tidepool-module-counts name=" ++ name
     ++ " owner_unit=" ++ unitString (moduleUnit owner)
     ++ " owner_module=" ++ moduleNameString (moduleName owner)
     ++ " count_ns=" ++ show countNs
@@ -561,7 +574,7 @@ elapsedMs t0 t1 = round ((t1 - t0) * 1000)
 emitCompileSummary :: Int -> Integer -> Integer -> Integer -> Integer -> Int -> Int -> Int
   -> [(String, Integer)] -> [(String, Integer)] -> IO ()
 emitCompileSummary moduleCount wallMs typecheckMs loweringMs interfaceMs frontCount backCount interfaceCount topModules topInterfaces =
-  hPutStrLn stderr $
+  compilerDiagnostic $
     "tidepool-compile-summary modules=" ++ show moduleCount
     ++ " wall_ms=" ++ show wallMs
     ++ " typecheck_ms=" ++ show typecheckMs
@@ -586,7 +599,7 @@ emitModuleTiming :: Bool -> [(String, Integer)] -> [(String, Integer)] -> IO ()
 emitModuleTiming False _ _ = pure ()
 emitModuleTiming True modules interfaces =
   mapM_ (\(name, ms) ->
-    hPutStrLn stderr ("tidepool-timing-module module=" ++ name ++ " ms=" ++ show ms
+    compilerDiagnostic ("tidepool-timing-module module=" ++ name ++ " ms=" ++ show ms
       ++ " interface_ms=" ++ show (lookupInterface name))) modules
   where
     lookupInterface name = maybe 0 id (lookup name interfaces)
@@ -596,7 +609,7 @@ emitModuleTiming True modules interfaces =
 emitModuleInterfaceTiming :: Bool -> String -> String -> String -> Integer -> IO ()
 emitModuleInterfaceTiming False _ _ _ _ = pure ()
 emitModuleInterfaceTiming True moduleName parent phase ms =
-  hPutStrLn stderr ("tidepool-timing-module-detail module=" ++ moduleName
+  compilerDiagnostic ("tidepool-timing-module-detail module=" ++ moduleName
     ++ " parent=" ++ parent ++ " phase=" ++ phase ++ " ms=" ++ show ms)
 
 -- | The two compiler stages that construct an in-memory interface themselves.
@@ -641,7 +654,7 @@ measureModuleInterface enabled request moduleName stage reuse action = do
   let wallNs = delta wall0 wall1
       wallMs = fromIntegral ((wallNs + 500000) `div` 1000000)
   if enabled
-    then hPutStrLn stderr (renderInterfaceMeasurement request moduleName stage reuse
+    then compilerDiagnostic (renderInterfaceMeasurement request moduleName stage reuse
       wallNs (cpuDelta cpu0 cpu1) rts0 rts1)
     else pure ()
   pure (result, wallMs)
@@ -768,7 +781,7 @@ emitMemoCycleGraph
 emitMemoCycleGraph False _ _ _ _ _ _ _ _ _ = pure ()
 emitMemoCycleGraph True cycleId moduleName sourceKind selectedPath resolvedPath
   sourceFingerprint directDeps dependencyDigest selection =
-  hPutStrLn stderr $
+  compilerDiagnostic $
     "tidepool-memo-cycle-graph cycle=" ++ show cycleId
       ++ " module=" ++ moduleName
       ++ " source_kind=" ++ sourceKind
@@ -803,7 +816,7 @@ emitMemoMissTrace
   :: Bool -> Word64 -> String -> String -> String -> [String] -> [String] -> [String] -> IO ()
 emitMemoMissTrace False _ _ _ _ _ _ _ = pure ()
 emitMemoMissTrace True cycleId originatingCycle moduleName reason added removed changed =
-  hPutStrLn stderr $
+  compilerDiagnostic $
     "tidepool-memo-trace-miss cycle=" ++ show cycleId
       ++ " originating_cycle=" ++ originatingCycle
       ++ " module=" ++ moduleName

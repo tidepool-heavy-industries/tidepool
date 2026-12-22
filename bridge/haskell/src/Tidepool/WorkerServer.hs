@@ -3,19 +3,20 @@
 -- | Framed request completion. Rust owns processes, deadlines and retirement;
 -- this owner retains the protocol channels independently of redirected globals.
 module Tidepool.WorkerServer
-  ( WorkerResponse(..), RequestHandler, runWorkerLoop, runDirectRequest
+  ( WorkerResponse(..), RequestHandler, runWorkerLoop, runConcurrentWorkerLoop, runDirectRequest
   , NativeDemandExchange, NativeDemandReply(..), exchangeNativeDemand, requireNativeDemandOwner
   , SourceDemandBorrow, borrowSourceDemand, exchangeSourceDemand
   ) where
 
-import Control.Exception (Exception, SomeException, evaluate, mask, throwIO, try, finally, onException)
-import Control.Concurrent (ThreadId, myThreadId, isCurrentThreadBound, MVar, newMVar, withMVar)
+import Control.Exception (Exception, SomeException, bracket, bracketOnError, fromException, evaluate, mask, throwIO, try, finally, onException)
+import Control.Concurrent (ThreadId, myThreadId, isCurrentThreadBound, MVar, newMVar, withMVar, forkFinally, killThread, newEmptyMVar, readMVar, putMVar, swapMVar)
+import Control.Concurrent.Chan (newChan, readChan, writeChan)
 import GHC.Conc (getNumCapabilities, threadCapability)
 import qualified Codec.CBOR.Decoding as D
 import Codec.CBOR.Read (deserialiseFromBytes)
 import qualified Data.ByteString.Lazy as BL
-import Data.IORef (IORef, newIORef, readIORef, writeIORef)
-import Control.Monad (unless, when, void)
+import Data.IORef (IORef, newIORef, readIORef, writeIORef, atomicModifyIORef', modifyIORef')
+import Control.Monad (unless, when, void, forM)
 import Data.Bits ((.|.), shiftL, shiftR)
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Char8 as BSC
@@ -27,18 +28,24 @@ import qualified Data.Text.Lazy.Encoding as LTE
 import Data.Word (Word32, Word64)
 import qualified GHC.Stats as RTS
 import GHC.Clock (getMonotonicTimeNSec)
-import System.Environment (lookupEnv)
+import System.Environment (lookupEnv, getEnv)
+import System.Posix.IO (fdToHandle, setFdOption, FdOption(CloseOnExec, NonBlockingRead))
+import Text.Read (readMaybe)
+import Data.List (nub)
+import Foreign.C.Types (CInt(..))
+import Foreign.C.Error (throwErrnoIfMinus1Retry)
+import Foreign.Ptr (Ptr, nullPtr)
 import System.Directory (getTemporaryDirectory, removeFile)
 import System.Exit (ExitCode(..))
 import System.IO
-  ( Handle, IOMode(ReadMode), SeekMode(AbsoluteSeek), hClose, hFileSize, hFlush, hSeek, openTempFile
+  ( BufferMode(NoBuffering), hSetBuffering, hSetBinaryMode, Handle, IOMode(ReadMode), SeekMode(AbsoluteSeek), hClose, hFileSize, hFlush, hSeek, openTempFile
   , openBinaryFile, withBinaryFile, hPutStrLn, stderr, stdin, stdout )
 import System.Mem (performMajorGC)
 import System.Posix.Process (getProcessID)
 import Tidepool.DiagJson (Diag(..), DiagSeverity(..), ReportOutcome(..), renderDiagsJson)
 import Tidepool.ExtractRequest (EnsureExactInputsOutcome(..), encodeEnsureExactInputsOutcomeWithin, maxWorkerArgvBytes)
 import Tidepool.ExtractUtil (boundedUtf8, trySynchronous)
-import Tidepool.Logging (LogLevel(LogDebug), LogValue(LogBool, LogInteger), readLogger, loggerEnabled, logEventTo)
+import Tidepool.Logging (withCompilerDiagnostics, LogLevel(LogDebug), LogValue(LogBool, LogInteger), readLogger, loggerEnabled, logEventTo)
 import Tidepool.RequestCompletion
 import Tidepool.WorkerDiagnostics (CaptureAssessment(..), renderCompletion)
 import GHC.IO.Handle (hDuplicate, hDuplicateTo)
@@ -278,8 +285,19 @@ withOutputChannels use = do
 -- The callback's GHC scope must release before END is acknowledged. Unsafe
 -- request cleanup sends one diagnostic response, then unwinds that same scope.
 runWorkerLoop :: ((RequestHandler -> IO ()) -> IO ()) -> IO ()
-runWorkerLoop withTransaction = withOutputChannels $ \channels@(OutputChannels protocol diagnostics) -> do
-  gcDiagnostic <- (== Just "1") <$> lookupEnv "TIDEPOOL_TRANSACTION_GC_DIAGNOSTIC"
+runWorkerLoop withTransaction = withOutputChannels $ \channels ->
+  runLane SerialLane stdin channels withTransaction
+
+data Lane = SerialLane | SharedLane Int (IORef Word64)
+
+runLane :: Lane -> Handle -> OutputChannels -> ((RequestHandler -> IO ()) -> IO ()) -> IO ()
+runLane lane input channels@(OutputChannels protocol diagnostics) withTransaction = do
+  gcDiagnostic <- case lane of
+    SerialLane -> (== Just "1") <$> lookupEnv "TIDEPOOL_TRANSACTION_GC_DIAGNOSTIC"
+    SharedLane _ _ -> pure False
+  let laneFields = case lane of
+        SerialLane -> []
+        SharedLane index _ -> [("worker_lane", LogInteger (fromIntegral index))]
   logger <- readLogger "worker_response"
   pid <- getProcessID
   -- Captured diagnostics travel in the response itself. Keep progress on
@@ -295,14 +313,17 @@ runWorkerLoop withTransaction = withOutputChannels $ \channels@(OutputChannels p
            , ("enabled_capabilities", LogInteger (fromIntegral enabled))
            , ("transaction_ordinal", LogInteger (fromIntegral transaction))
            , ("request_ordinal", LogInteger (fromIntegral request))
-           ] ++ [("frame_bytes", LogInteger (fromIntegral size)) | Just size <- [bytes]])
+           ] ++ laneFields ++ [("frame_bytes", LogInteger (fromIntegral size)) | Just size <- [bytes]])
         void (trySynchronous (hFlush diagnostics))
-      go !ordinal = do
-        command <- BS.hGet stdin 1
+      go !nextOrdinal = do
+        command <- BS.hGet input 1
         if BS.null command then pure () else case BS.head command of
           1 -> do
+            ordinal <- case lane of
+              SerialLane -> pure nextOrdinal
+              SharedLane _ counter -> atomicModifyIORef' counter (\n -> (n + 1,n))
             ended <- newIORef False
-            withTransaction (serveTransaction channels (progress ordinal) ended)
+            withTransaction (serveTransaction (progress ordinal) ended)
             orderlyEnd <- readIORef ended
             when (gcDiagnostic && orderlyEnd)
               (void (trySynchronous (observeTransactionGc diagnostics ordinal)))
@@ -312,33 +333,35 @@ runWorkerLoop withTransaction = withOutputChannels $ \channels@(OutputChannels p
           other -> throwIO (userError ("worker: unknown transaction command " ++ show other))
   go (1 :: Word64)
   where
-    serveTransaction channels@(OutputChannels protocol _) progress ended handler = do
+    serveTransaction progress ended handler = do
       BS.hPut protocol (BS.singleton 1)
       hFlush protocol
-      requests channels progress ended handler (1 :: Word64)
-    requests channels@(OutputChannels protocol _) progress ended handler !ordinal = do
-      command <- hGetExactly stdin 1
-      let next = requests channels progress ended handler (ordinal + 1)
+      requests progress ended handler (1 :: Word64)
+    requests progress ended handler !ordinal = do
+      command <- hGetExactly input 1
+      let next = requests progress ended handler (ordinal + 1)
       case BS.head command of
         0 -> writeIORef ended True
         1 -> serve Nothing >> next
         6 -> do
-          header <- hGetExactly stdin 144
+          header <- hGetExactly input 144
           unless (BS.take 8 header == BSC.pack "TPNDX001") (fail "worker: invalid native exchange header")
           thread <- myThreadId
           state <- newIORef (Ready (NativeAccounting 0 Nothing 0 Nothing))
           gate <- newMVar ()
-          let exchange = NativeDemandExchange header thread stdin protocol state gate
+          let exchange = NativeDemandExchange header thread input protocol state gate
           (serve (Just exchange) `finally` closeNativeExchange exchange)
           next
         other -> throwIO (userError ("worker: unknown request command " ++ show other))
       where
         serve native = do
-          cwd <- hGetFrame stdin maxWorkerArgvBytes
-          payload <- hGetFrame stdin (maxWorkerArgvBytes - BS.length cwd)
+          cwd <- hGetFrame input maxWorkerArgvBytes
+          payload <- hGetFrame input (maxWorkerArgvBytes - BS.length cwd)
           let captureBudget = maybe (pure maxResponsePayloadBytes) nativeCaptureBudget native
-          (completed, captured) <- captureOutputWithin captureBudget channels
-            (handler (phaseSink channels) native (decodeText cwd) payload)
+          let action = handler (phaseSink channels) native (decodeText cwd) payload
+          (completed, captured) <- case lane of
+            SerialLane -> captureOutputWithin captureBudget channels action
+            SharedLane _ _ -> capturePrivate captureBudget action
           withNativeTerminal native
             (finishCompletion completed >> fail "worker: native exchange poisoned")
             (\budget -> do
@@ -738,3 +761,137 @@ sampleStderrFile budget outHandle errHandle rejection = do
 exitCodeToInt :: ExitCode -> Int
 exitCodeToInt ExitSuccess = 0
 exitCodeToInt (ExitFailure code) = code
+
+foreign import ccall safe "accept" acceptLane :: CInt -> Ptr () -> Ptr () -> IO CInt
+
+foreign import ccall unsafe "shutdown" shutdownLane :: CInt -> CInt -> IO CInt
+
+data ActiveLane = ActiveLane
+  { interruptLane :: IO ()
+  , joinLane :: IO (Maybe RequestReleaseFailure)
+  }
+
+data WorkerEvent = CancelLane BS.ByteString | ControlStopped (Either SomeException ()) | ReleaseFailed
+
+-- Cancellation retires a lane socket permanently so partial frames cannot
+-- become another transaction. Rust queues a fresh connection
+-- on the inherited private listener before sending the big-endian lane index.
+-- The old lane must settle before its replacement can run.
+runConcurrentWorkerLoop :: ((RequestHandler -> IO ()) -> IO ()) -> IO ()
+runConcurrentWorkerLoop withTransaction = do
+  raw <- getEnv "TIDEPOOL_WORKER_FDS"
+  rearm <- getEnv "TIDEPOOL_WORKER_REARM_FD"
+  (fds,listener) <- case (readMaybe ("[" ++ raw ++ "]"),readMaybe rearm) of
+    (Just values,Just fd) | not (null values), let allFds = fd:values
+      , allFds == nub allFds && all validFd allFds -> pure (values,fd)
+    _ -> fail "worker: invalid inherited lane descriptors"
+  -- Only the retained control handle can acknowledge cancellation.
+  bracket (hDuplicate stdout) hClose $ \control -> do
+    hDuplicateTo stderr stdout
+    setFdOption (fromIntegral listener) CloseOnExec True
+    mask $ \restore -> do
+      events <- newChan
+      acquired <- newIORef []
+      let readCommands = do
+            command <- BS.hGet stdin 4
+            unless (BS.null command) $ do
+              unless (BS.length command == 4) (fail "worker: truncated cancellation")
+              writeChan events (CancelLane command)
+              readCommands
+          launch lane fd = do
+            let descriptor = fromIntegral (fd :: CInt)
+            setFdOption descriptor CloseOnExec True
+            -- A native exchange can block on either direction. Let GHC wait
+            -- interruptibly without tearing down the socket ahead of cleanup.
+            setFdOption descriptor NonBlockingRead True
+            bracketOnError (fdToHandle descriptor) hClose $ \stream -> do
+              hSetBinaryMode stream True
+              hSetBuffering stream NoBuffering
+              done <- newEmptyMVar
+              open <- newMVar True
+              let run = runLane lane stream (OutputChannels stream stderr) withTransaction
+                  close handle = swapMVar open False >> hClose handle
+                  owned = withCompletionRelease CaptureClose (pure stream) close
+                    (const (captureCompletion (restore run))) >>= finishCompletion
+                  -- A release failure wakes the supervisor. Its evidence stays
+                  -- on this lane, never thrown asynchronously into another join.
+                  finish result = do
+                    let failure = either fromException (const Nothing) result
+                    putMVar done failure
+                    case failure of
+                      Just _ -> writeChan events ReleaseFailed
+                      Nothing -> pure ()
+              thread <- forkFinally owned finish
+              -- Deliver cancellation before EOF can start normal release.
+              -- Make may still be draining a SOURCE borrower blocked on this
+              -- socket. Wake it before the join. The lock prevents shutdown
+              -- racing descriptor reuse while the lane itself closes.
+              let interrupt = do
+                    killThread thread
+                    withMVar open $ \live -> when live $
+                      void (throwErrnoIfMinus1Retry "shutdown compiler lane" (shutdownLane fd 2))
+              pure (ActiveLane interrupt (readMVar done))
+          supervise lanes = readChan events >>= \event -> case event of
+            ControlStopped result -> either throwIO pure result
+            ReleaseFailed -> pure ()
+            CancelLane command -> do
+              let index = getU32LE (BS.reverse command)
+              when (toInteger index >= toInteger (length lanes)) (fail "worker: unknown lane")
+              let (lane,active) = lanes !! fromIntegral index
+              current <- readIORef active
+              interruptLane current
+              settled <- joinLane current
+              case settled of
+                Just _ -> pure ()
+                Nothing -> do
+                  fresh <- throwErrnoIfMinus1Retry "accept compiler lane"
+                    (acceptLane (fromIntegral listener) nullPtr nullPtr)
+                  launch lane fresh >>= writeIORef active
+                  BS.hPut control command
+                  hFlush control
+                  supervise lanes
+      completed <- captureCompletion $ do
+        lanes <- forM (zip [0..] fds) $ \(index,fd) -> do
+          lane <- SharedLane index <$> newIORef 1
+          active <- launch lane (fromIntegral fd) >>= newIORef
+          modifyIORef' acquired (active :)
+          pure (lane,active)
+        done <- newEmptyMVar
+        let finish result = putMVar done () >> writeChan events (ControlStopped result)
+        bracket (forkFinally (restore readCommands) finish)
+          (\reader -> killThread reader >> readMVar done) (const (supervise lanes))
+      -- Include partial startup. Stop all lanes before joining any, then
+      -- propagate every release failure before compiler-universe cleanup.
+      active <- readIORef acquired >>= mapM readIORef
+      let joined current = joinLane current >>= maybe (pure ()) throwIO
+      failures <- attemptReleases
+        [(ExecutorStop, operation) | operation <- map interruptLane active ++ map joined active]
+      finishCompletion (appendCleanupFailures completed failures)
+  where
+    validFd :: Int -> Bool
+    validFd fd = fd > 2 && fd <= fromIntegral (maxBound :: CInt)
+
+-- Private typed diagnostics avoid per-request redirection of process handles.
+-- Native demand shares the byte budget; check its final balance at settlement.
+capturePrivate :: IO Integer -> IO (Completion WorkerResponse)
+  -> IO (Completion WorkerResponse, CaptureOutcome)
+capturePrivate remaining action = mask $ \restore -> do
+  output <- newIORef (0, [])
+  let write line = do
+        (used,_) <- readIORef output
+        when (used <= maxResponsePayloadBytes) $ do
+          encoded <- evaluate (boundedUtf8 (maxResponsePayloadBytes - used) (line ++ "\n"))
+          atomicModifyIORef' output $ \(count,rows) -> case encoded of
+            Just row | count + byteLength row <= maxResponsePayloadBytes ->
+              let !total = count + byteLength row in ((total,row:rows),())
+            _ -> ((maxResponsePayloadBytes + 1,[]),())
+  completed <- flattenCompletion <$> captureCompletion (restore (withCompilerDiagnostics write action))
+  -- A lazy HMI may retain an old compiler hook. A closed diagnostic scope
+  -- neither retains that request's bytes nor admits delayed observations.
+  (size,rows) <- atomicModifyIORef' output $ \current -> ((maxResponsePayloadBytes + 1,[]),current)
+  unless (null (completionFailures completed)) (void (finishCompletion completed))
+  budget <- remaining
+  let capture = if size <= budget
+        then Captured BS.empty (BS.concat (reverse rows))
+        else RejectedCapture (CaptureRejection CaptureDiagnosticsExceeded budget 0 size Nothing)
+  pure (completed,capture)
