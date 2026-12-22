@@ -157,6 +157,11 @@ pub(super) struct ObservationHeap<'a> {
     external_owner: Option<&'a crate::machine_state::MachineState>,
 }
 
+enum ObjectSearch {
+    All,
+    HeapOnly,
+}
+
 enum StaticRegions<'a> {
     Borrowed(Ref<'a, tidepool_heap::static_region::StaticRegionCatalog>),
     Catalog(&'a tidepool_heap::static_region::StaticRegionCatalog),
@@ -358,10 +363,21 @@ impl<'a> ObservationHeap<'a> {
         &self,
         encoded: usize,
     ) -> Result<(&ObjectDescriptor, *const u8, DescriptorState), ObservationFailure> {
+        self.lookup_object(encoded, ObjectSearch::All)
+    }
+
+    /// Graph walkers classify statics as leaves before inspecting edges.
+    /// Their remaining references must pass old-space or nursery admission.
+    fn lookup_object(
+        &self,
+        encoded: usize,
+        search: ObjectSearch,
+    ) -> Result<(&ObjectDescriptor, *const u8, DescriptorState), ObservationFailure> {
         let address = untag(encoded);
-        // The catalog selects one address-range candidate. Its exact
-        // `StaticRegion::admit` validation remains authoritative.
-        let static_hit = self.statics.admit(encoded, &self.static_metrics)?;
+        let static_hit = match search {
+            ObjectSearch::All => self.statics.admit(encoded, &self.static_metrics)?,
+            ObjectSearch::HeapOnly => None,
+        };
         let old_pointer = if static_hit.is_some() {
             None
         } else if let Some(owner) = self.old_space {
@@ -370,21 +386,17 @@ impl<'a> ObservationHeap<'a> {
             None
         };
         let available = if let Some(region) = static_hit {
-            region
-                .address_range()
-                .end
-                .checked_sub(address)
-                .ok_or(DescriptorTraceError::InvalidManagedPointer { address })?
+            Some(
+                region
+                    .address_range()
+                    .end
+                    .checked_sub(address)
+                    .ok_or(DescriptorTraceError::InvalidManagedPointer { address })?,
+            )
         } else if old_pointer.is_some() {
-            // `admit` proved an exact initialized start and the arena keeps
-            // its bytes stable for this borrow; read the header only now.
-            let header = unsafe { std::ptr::read(address as *const usize) };
-            let descriptor = self.descriptors.get(header & !7).ok_or(
-                DescriptorTraceError::UnknownDescriptor {
-                    address: header & !7,
-                },
-            )?;
-            descriptor.allocation_extent() as usize
+            // Arena admission checked the full extent. Use the descriptor
+            // resolved below for its bound.
+            None
         } else {
             let base = self.nursery.as_ptr() as usize;
             let offset = address
@@ -396,11 +408,13 @@ impl<'a> ObservationHeap<'a> {
             {
                 return Err(DescriptorTraceError::InvalidManagedPointer { address }.into());
             }
-            self.nursery
-                .len()
-                .checked_mul(std::mem::size_of::<u64>())
-                .and_then(|bytes| bytes.checked_sub(offset))
-                .ok_or(DescriptorTraceError::InvalidManagedPointer { address })?
+            Some(
+                self.nursery
+                    .len()
+                    .checked_mul(std::mem::size_of::<u64>())
+                    .and_then(|bytes| bytes.checked_sub(offset))
+                    .ok_or(DescriptorTraceError::InvalidManagedPointer { address })?,
+            )
         };
         let header = unsafe { std::ptr::read(address as *const usize) };
         let descriptor =
@@ -412,6 +426,7 @@ impl<'a> ObservationHeap<'a> {
         // Exact-start membership was proved by a validated immutable region,
         // retained arena, or nursery walk; all owners remain borrowed through
         // this observation.
+        let available = available.unwrap_or_else(|| descriptor.allocation_extent() as usize);
         let state = unsafe { descriptor.state(address as *const u8, available)? };
         if !tag_valid(
             tag_of(encoded),
@@ -439,16 +454,20 @@ impl<'a> ObservationHeap<'a> {
     /// only its own program's statics and bytes. A boxed array's elements
     /// come from the machine's external-payload view; a bytes payload has
     /// no managed edges. Null edges are dropped.
-    pub(super) fn trace_step(&self, encoded: usize) -> Result<Traced, ObservationFailure> {
+    pub(super) fn trace_step(
+        &self,
+        encoded: usize,
+        visit: impl FnMut(usize),
+    ) -> Result<Traced, ObservationFailure> {
         if let Some(region) = self.statics.admit(encoded, &self.static_metrics)? {
             return Ok(Traced::Static {
                 region_start: region.address_range().start,
             });
         }
-        let (descriptor, object, _) = self.object(encoded)?;
+        let (descriptor, object, _) = self.lookup_object(encoded, ObjectSearch::HeapOnly)?;
         let header = descriptor.initial_header_word();
-        let children = self.managed_edges(descriptor, object)?;
-        Ok(Traced::Object { header, children })
+        self.visit_managed_edges(descriptor, object, visit)?;
+        Ok(Traced::Object { header })
     }
 
     /// A parcel discovers only objects the copier will retain. Updated
@@ -462,7 +481,7 @@ impl<'a> ObservationHeap<'a> {
                 region_start: region.address_range().start,
             });
         }
-        let (descriptor, object, state) = self.object(encoded)?;
+        let (descriptor, object, state) = self.lookup_object(encoded, ObjectSearch::HeapOnly)?;
         match state {
             DescriptorState::Updated => {
                 // SAFETY: object admission proved an exact readable start;
@@ -490,19 +509,26 @@ impl<'a> ObservationHeap<'a> {
             }
             .into());
         }
+        let mut children = Vec::new();
+        self.visit_managed_edges(descriptor, object, |child| children.push(child))?;
         Ok(ParcelTraceStep::Object {
             header: descriptor.initial_header_word(),
             bytes: descriptor.allocation_extent() as usize,
-            children: self.managed_edges(descriptor, object)?,
+            children,
         })
     }
 
-    fn managed_edges(
+    fn visit_managed_edges(
         &self,
         descriptor: &ObjectDescriptor,
         object: *const u8,
-    ) -> Result<Vec<usize>, ObservationFailure> {
-        let mut children = Vec::new();
+        mut visit: impl FnMut(usize),
+    ) -> Result<(), ObservationFailure> {
+        let mut edge = |word: usize| {
+            if word != 0 {
+                visit(word);
+            }
+        };
         match descriptor.external_kind() {
             Some(ExternalStorageKind::BoxedArray) => {
                 let owner = self
@@ -520,7 +546,7 @@ impl<'a> ObservationHeap<'a> {
                         .slots(published, ExternalStorageKind::BoxedArray)
                         .map_err(external_observation_error)?;
                     for slot in slots {
-                        children.push(unsafe { slot.read() } as usize);
+                        edge(unsafe { slot.read() } as usize);
                     }
                 }
             }
@@ -529,20 +555,20 @@ impl<'a> ObservationHeap<'a> {
                 descriptor.for_each_trace_slot(
                     object.cast_mut(),
                     descriptor.allocation_extent() as usize,
-                    |slot| children.push(slot.read() as usize),
+                    |slot| edge(slot.read() as usize),
                 )?;
             },
         }
-        children.retain(|word| *word != 0);
-        Ok(children)
+        Ok(())
     }
 }
 
 /// What one mark step found: a reference into an installed program's static
-/// image, or a heap object with its descriptor header and managed edges.
+/// image, or a heap object with its descriptor header. Managed edges flow
+/// directly to the visitor.
 pub(super) enum Traced {
     Static { region_start: usize },
-    Object { header: usize, children: Vec<usize> },
+    Object { header: usize },
 }
 
 pub(super) enum ParcelTraceStep {

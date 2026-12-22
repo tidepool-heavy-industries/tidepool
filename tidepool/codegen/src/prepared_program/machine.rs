@@ -209,6 +209,13 @@ pub struct RetirementReceipt {
     pub compacted_bytes: usize,
 }
 
+/// Surviving nursery and remembered edges may still need metadata for an
+/// otherwise unreachable program. The machine roots are already closed.
+enum ProgramRoots {
+    Machine,
+    Survivors { live: BTreeSet<ProgramId> },
+}
+
 /// Machine residency counters, each reported separately so a leak in one
 /// class cannot hide behind another.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -1736,7 +1743,7 @@ impl<'code> PreparedMachine<'code> {
         // nothing may have changed between the two calls.
         let still_quiescent = self.quiesce()?;
         collect_on(&self.machine, &mut self.vmctx, &self.old_space, 0)?;
-        let live = self.mark_live_programs(false)?;
+        let live = self.mark_live_programs(ProgramRoots::Machine)?;
         let retiring: BTreeSet<ProgramId> = self
             .programs
             .keys()
@@ -1760,7 +1767,13 @@ impl<'code> PreparedMachine<'code> {
         let mut releasing = retiring;
         if !releasing.is_empty() {
             collect_on(&self.machine, &mut self.vmctx, &self.old_space, 0)?;
-            let still_needed = self.mark_live_programs(true)?;
+            // No execution intervenes. Detachment only drops edges and the
+            // collectors only move objects or shorten indirection chains.
+            // The machine roots therefore cannot reach a *new* program.
+            // Only nursery survivors and remembered targets may reach
+            // additional owners. Reuse program membership, never
+            // object addresses from before the copying collections.
+            let still_needed = self.mark_live_programs(ProgramRoots::Survivors { live })?;
             releasing.retain(|id| {
                 let deferred = still_needed.contains(id);
                 if deferred {
@@ -1829,10 +1842,10 @@ impl<'code> PreparedMachine<'code> {
         .map_err(|cause| runtime_error(&self.machine, cause))
     }
 
-    /// The set of live programs, by a worklist mark over handles, frames,
-    /// pins and live programs' root blocks. After compaction also include
-    /// surviving nursery objects and remembered targets whose metadata
-    /// must stay installed for subsequent collections.
+    /// Close a set of program owners under managed edges, call sites and
+    /// newly reached programs' root blocks. The first mark starts from
+    /// machine roots. The second extends that result from the remaining
+    /// nursery and remembered targets without reseeding machine roots.
     ///
     /// `header_owners` and `region_owners` are machine fields maintained
     /// incrementally by [`Self::install`]/[`Self::retire`], not rebuilt here:
@@ -1840,76 +1853,78 @@ impl<'code> PreparedMachine<'code> {
     /// actually needs to snapshot, not every installed program's bookkeeping.
     fn mark_live_programs(
         &self,
-        include_survivors: bool,
+        roots: ProgramRoots,
     ) -> Result<BTreeSet<ProgramId>, ExecutionError> {
         let (heap, nursery_base, nursery_starts) = self.observation_heap_and_starts()?;
 
-        let mut live = BTreeSet::new();
-        // One worklist of program ids still needing their root block
-        // snapshotted into `work`, seeded with the programs live from the
-        // start (pins); a program discovered live later by the trace below
-        // is pushed here exactly once (`live.insert` guards it), never
-        // re-snapshotted.
         let mut program_work = Vec::new();
         let mark_program = |id, live: &mut BTreeSet<_>, work: &mut Vec<_>| {
             if live.insert(id) {
                 work.push(id);
             }
         };
-        for id in &self.pins {
-            mark_program(*id, &mut live, &mut program_work);
-        }
-        for id in self.handles.native_instance_programs() {
-            mark_program(id, &mut live, &mut program_work);
-        }
         let mut site_visitor = tidepool_repr::shared_union::SharedUnionVisitor::new();
-        site_visitor.visit_many(
-            self.handles
-                .site_dependency_roots()
-                .map(SiteDependencies::graph),
-            |sites| {
-                for site in sites {
-                    mark_program(site.owner(), &mut live, &mut program_work);
+        let (mut live, mut work) = match roots {
+            ProgramRoots::Machine => {
+                let mut live = BTreeSet::new();
+                for id in &self.pins {
+                    mark_program(*id, &mut live, &mut program_work);
                 }
-            },
-        );
-        let mut work: Vec<usize> = self
-            .handles
-            .handle_slots()
-            .map(|slot| unsafe { slot.current() } as usize)
-            .collect();
-        if include_survivors {
-            // A retained boxed-array slot may point directly into old space
-            // or a static region. Snapshot only after compaction has removed
-            // the slots belonging to dead arenas.
-            let mut remembered = Vec::new();
-            self.machine.extend_remembered_slots(&mut remembered);
-            // SAFETY: the collector's remaining slots are valid until their
-            // owners retire. This quiescent trace cannot move or release them.
-            work.extend(
-                remembered
-                    .into_iter()
-                    .map(|slot| unsafe { slot.read() } as usize),
-            );
-            for (index, bits) in nursery_starts.iter().enumerate() {
-                let mut bits = *bits;
-                while bits != 0 {
-                    let word = index * 64 + bits.trailing_zeros() as usize;
-                    work.push(nursery_base + word * std::mem::size_of::<u64>());
-                    bits &= bits - 1;
+                for id in self.handles.native_instance_programs() {
+                    mark_program(id, &mut live, &mut program_work);
                 }
+                site_visitor.visit_many(
+                    self.handles
+                        .site_dependency_roots()
+                        .map(SiteDependencies::graph),
+                    |sites| {
+                        for site in sites {
+                            mark_program(site.owner(), &mut live, &mut program_work);
+                        }
+                    },
+                );
+                let mut work: Vec<usize> = self
+                    .handles
+                    .handle_slots()
+                    .map(|slot| unsafe { slot.current() } as usize)
+                    .collect();
+                for (root, evidence) in self.handles.frame_roots() {
+                    work.push(unsafe { root.read() } as usize);
+                    if let Some(evidence) = evidence {
+                        mark_program(evidence.reply.owner(), &mut live, &mut program_work);
+                        if let Some(owner) = evidence.reply.site_owner() {
+                            mark_program(owner, &mut live, &mut program_work);
+                        }
+                        mark_program(evidence.runner, &mut live, &mut program_work);
+                    }
+                }
+                (live, work)
             }
-        }
-        for (root, evidence) in self.handles.frame_roots() {
-            work.push(unsafe { root.read() } as usize);
-            if let Some(evidence) = evidence {
-                mark_program(evidence.reply.owner(), &mut live, &mut program_work);
-                if let Some(owner) = evidence.reply.site_owner() {
-                    mark_program(owner, &mut live, &mut program_work);
+            ProgramRoots::Survivors { live } => {
+                let mut work = Vec::new();
+                // A retained boxed-array slot may point directly into old space
+                // or a static region. Snapshot only after compaction has removed
+                // the slots belonging to dead arenas.
+                let mut remembered = Vec::new();
+                self.machine.extend_remembered_slots(&mut remembered);
+                // SAFETY: the collector's remaining slots are valid until their
+                // owners retire. This quiescent trace cannot move or release them.
+                work.extend(
+                    remembered
+                        .into_iter()
+                        .map(|slot| unsafe { slot.read() } as usize),
+                );
+                for (index, bits) in nursery_starts.iter().enumerate() {
+                    let mut bits = *bits;
+                    while bits != 0 {
+                        let word = index * 64 + bits.trailing_zeros() as usize;
+                        work.push(nursery_base + word * std::mem::size_of::<u64>());
+                        bits &= bits - 1;
+                    }
                 }
-                mark_program(evidence.runner, &mut live, &mut program_work);
+                (live, work)
             }
-        }
+        };
         let mut visited: HashSet<usize> = HashSet::new();
         loop {
             if let Some(id) = program_work.pop() {
@@ -1940,7 +1955,7 @@ impl<'code> PreparedMachine<'code> {
             if word == 0 || !visited.insert(tidepool_heap::managed_reference::untag(word)) {
                 continue;
             }
-            let reached = match heap.trace_step(word)? {
+            let reached = match heap.trace_step(word, |child| work.push(child))? {
                 super::observe::Traced::Static { region_start } => {
                     Some(self.region_owners.get(&region_start).copied().ok_or(
                         ExecutionError::Invariant(
@@ -1949,8 +1964,7 @@ impl<'code> PreparedMachine<'code> {
                         ),
                     )?)
                 }
-                super::observe::Traced::Object { header, children } => {
-                    work.extend(children);
+                super::observe::Traced::Object { header } => {
                     self.header_owners.get(&header).copied()
                 }
             };
@@ -3106,10 +3120,8 @@ impl<'code> PreparedMachine<'code> {
             return None;
         }
         let (heap, _, _) = self.observation_heap_and_starts().ok()?;
-        match heap.trace_step(word).ok()? {
-            super::observe::Traced::Object { header, .. } => {
-                self.header_owners.get(&header).copied()
-            }
+        match heap.trace_step(word, |_| {}).ok()? {
+            super::observe::Traced::Object { header } => self.header_owners.get(&header).copied(),
             super::observe::Traced::Static { region_start } => {
                 self.region_owners.get(&region_start).copied()
             }
@@ -12332,8 +12344,6 @@ mod tests {
     /// element remains a collector root after every handle to the selected
     /// program is gone, including when the element bypasses the nursery.
     fn check_remembered_target(compiled: CompiledProgram, value: ValueId) {
-        use tidepool_heap::external_storage::ExternalStorageKind::BoxedArray;
-
         let image = Arc::new(compiled);
         let (mut machine, keeper) = PreparedMachine::new_shared(
             Arc::clone(&image),
@@ -12351,12 +12361,25 @@ mod tests {
             .install_shared(image, ImportBindings::new())
             .unwrap();
         let target = machine.retain_top(deferred, value).unwrap();
+        let pointer = machine.handle_current_pointer(target).unwrap() as *mut u8;
+        check_slot_lifetime(&mut machine, target, pointer, deferred, garbage);
+        assert_eq!(machine.residency(), baseline);
+    }
+
+    fn check_slot_lifetime(
+        machine: &mut PreparedMachine<'_>,
+        target: PreparedHandle,
+        pointer: *mut u8,
+        deferred: ProgramId,
+        garbage: ProgramId,
+    ) {
+        use tidepool_heap::external_storage::ExternalStorageKind::BoxedArray;
+
         let retained_bytes = machine.old_bytes_live();
         let payload = machine
             .machine
             .allocate_external_storage(BoxedArray, 1)
             .unwrap();
-        let pointer = machine.handle_current_pointer(target).unwrap() as *mut u8;
         machine
             .machine
             .store_external_element(payload, 0, pointer)
@@ -12387,7 +12410,6 @@ mod tests {
         assert_eq!(receipt.programs, [deferred]);
         assert!(receipt.deferred.is_empty());
         assert_eq!(receipt.old_bytes, 0);
-        assert_eq!(machine.residency(), baseline);
         machine.collect_major(machine.quiesce().unwrap()).unwrap();
     }
 
@@ -12399,6 +12421,43 @@ mod tests {
     #[test]
     fn remembered_static_function_defers_metadata_until_slot_clears() {
         check_remembered_target(managed_roundtrip_program(), ValueId(1));
+    }
+
+    /// A retained array's slot is a remembered root for ordinary collections,
+    /// even when no handle, frame or pin reaches the array during program mark.
+    /// Its nursery wrapper has a shared constructor, while the old thunk it
+    /// captures still needs its program. Only that program should be deferred.
+    #[test]
+    fn remembered_nursery_wrapper_defers_its_old_thunk_owner_until_slot_clears() {
+        let image = Arc::new(thunk_to_closure_program());
+        let (mut machine, keeper) = PreparedMachine::new_shared(
+            Arc::clone(&image),
+            PreparedMachineOptions {
+                nursery_bytes: RunOptions::default().nursery_bytes,
+            },
+        )
+        .unwrap();
+        machine.pin(keeper).unwrap();
+        let deferred = machine
+            .install_shared(image, ImportBindings::new())
+            .unwrap();
+        let thunk = machine.retain_top(deferred, ValueId(0)).unwrap();
+        let retained_bytes = machine.old_bytes_live();
+        assert!(retained_bytes > 0);
+        let identity = thunk_to_closure_identity();
+        let mut imports = ImportBindings::new();
+        imports.insert(identity.clone(), thunk);
+        let holder = install_linked(
+            &mut machine,
+            &direct_import_caller_program_with_heap_top(identity, true),
+            imports,
+        )
+        .unwrap();
+        let installed = &machine.programs[&holder];
+        let slot = installed.program.get().top_slots[&ValueId(50)];
+        let wrapper = installed.roots.read(slot).unwrap() as *mut u8;
+        check_slot_lifetime(&mut machine, thunk, wrapper, deferred, holder);
+        assert_eq!(machine.residency().programs, 1);
     }
 
     /// Retirement drops a program's nursery objects before its descriptors
