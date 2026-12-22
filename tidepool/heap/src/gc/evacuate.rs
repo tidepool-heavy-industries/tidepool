@@ -15,7 +15,9 @@
 //! [`Parcel::check_transferable`] refuses both, so a value crosses machines
 //! only at a quiescent point.
 
-use crate::descriptor_region::{DescriptorArena, DescriptorOldSpace, DescriptorSourceSpace};
+use crate::descriptor_region::{
+    DescriptorArena, DescriptorOldSpace, DescriptorSourceSpace, NurseryIndex,
+};
 use crate::execution_descriptor::{
     DescriptorState, DescriptorTraceError, ObjectDescriptor, ObjectKind,
 };
@@ -25,7 +27,6 @@ use crate::external_storage::{
 use crate::gc::raw::{
     copy_reachable_from_space, prepare_descriptor_copy_from_space, CopyResult, DescriptorSpace,
 };
-use crate::managed_reference::untag;
 use std::cell::RefCell;
 use std::collections::HashMap;
 
@@ -168,49 +169,6 @@ impl Parcel {
     /// Every distinct header word an object in the arena carries.
     pub fn headers(&self) -> impl Iterator<Item = usize> + '_ {
         self.arena.headers()
-    }
-
-    /// Every distinct address the parcel refers to outside its own arena: a
-    /// root or an object field naming a static region (null excluded). The
-    /// importer resolves each to the image that owns the region.
-    pub fn static_references(&self) -> Result<Vec<usize>, DescriptorTraceError> {
-        let range = self.arena.allocation_range();
-        let mut found: Vec<usize> = Vec::new();
-        let mut note = |encoded: usize| -> Result<(), DescriptorTraceError> {
-            let address = untag(encoded);
-            if address == 0 || range.contains(&address) || found.contains(&address) {
-                return Ok(());
-            }
-            found
-                .try_reserve(1)
-                .map_err(|_| DescriptorTraceError::MetadataAllocation)?;
-            found.push(address);
-            Ok(())
-        };
-        for &root in &self.roots {
-            note(root)?;
-        }
-        self.arena.walk_sealed(|object, descriptor| {
-            if descriptor.external_kind().is_some() {
-                return Ok(());
-            }
-            let extent = descriptor.allocation_extent() as usize;
-            let mut error = None;
-            // SAFETY: walk_sealed proved the object start and extent.
-            unsafe {
-                descriptor.for_each_trace_slot(object, extent, |slot| {
-                    if error.is_some() {
-                        return;
-                    }
-                    let value = std::ptr::read(slot) as usize;
-                    if let Err(failure) = note(value) {
-                        error = Some(failure);
-                    }
-                })?;
-            }
-            error.map_or(Ok(()), Err)
-        })?;
-        Ok(found)
     }
 
     pub fn bytes(&self) -> usize {
@@ -498,67 +456,30 @@ pub unsafe fn export_reachable(
     }
 }
 
-/// The live nursery of a machine as a copy source: exact object starts found
-/// by one walk, so the copier can locate any nursery pointer.
-pub struct NurseryView {
-    start: usize,
-    used: usize,
-    starts: Vec<u64>,
-}
-
-impl NurseryView {
-    /// Walk the initialized nursery prefix once, proving every object start
-    /// against `descriptors`, and count its external objects.
-    ///
-    /// # Safety
-    /// `start..start+used` is the machine's initialized nursery prefix and
-    /// `descriptors` pins every layout in it.
-    pub unsafe fn walk(
-        descriptors: &DescriptorSpace,
-        start: *const u8,
-        used: usize,
-    ) -> Result<(Self, usize), DescriptorTraceError> {
-        if !used.is_multiple_of(8) {
-            return Err(DescriptorTraceError::InvalidRange);
-        }
-        let mut starts = Vec::new();
-        let words = (used / 8).div_ceil(64);
-        starts
-            .try_reserve_exact(words)
-            .map_err(|_| DescriptorTraceError::MetadataAllocation)?;
-        starts.resize(words, 0);
-        let mut externals = 0;
-        let mut offset = 0;
-        while offset < used {
-            let object = start.add(offset);
-            let header = std::ptr::read(object.cast::<usize>()) & !7;
-            let descriptor = descriptors
-                .live_descriptor(header)
-                .ok_or(DescriptorTraceError::UnknownDescriptor { address: header })?;
-            let extent = descriptor.allocation_extent() as usize;
-            if extent < 16 || !extent.is_multiple_of(8) || extent > used - offset {
-                return Err(DescriptorTraceError::InvalidRange);
-            }
-            starts[offset / 8 / 64] |= 1 << (offset / 8 % 64);
-            externals += usize::from(descriptor.external_kind().is_some());
-            offset += extent;
-        }
-        Ok((
-            Self {
-                start: start as usize,
-                used,
-                starts,
-            },
-            externals,
-        ))
-    }
-}
-
-/// Everything a machine's graph can live in besides static regions: its
-/// nursery and its old-space arenas. The export source.
+/// One quiescent export source. The observer relinquishes the nursery
+/// index before any forwarding writes. The sealed arenas retain theirs.
 pub struct MachineSpaces<'a> {
-    pub nursery: NurseryView,
-    pub arenas: &'a [DescriptorArena],
+    nursery: NurseryIndex,
+    arenas: &'a [DescriptorArena],
+}
+
+impl<'a> MachineSpaces<'a> {
+    /// # Safety
+    /// The index covers the current initialized nursery prefix. Every
+    /// layout and arena stays pinned and exclusively available to the
+    /// copier through the restoration of all forwarding records.
+    pub unsafe fn for_export(
+        nursery: NurseryIndex,
+        active: *const u8,
+        used: usize,
+        generation: u64,
+        arenas: &'a [DescriptorArena],
+    ) -> Result<Self, DescriptorTraceError> {
+        if !nursery.matches(active as usize, used, generation) {
+            return Err(DescriptorTraceError::MetadataIntegrity);
+        }
+        Ok(Self { nursery, arenas })
+    }
 }
 
 // SAFETY: the machine is quiescent and exclusively borrowed for the export;
@@ -566,15 +487,8 @@ pub struct MachineSpaces<'a> {
 // metadata proves theirs. Neither moves during the copy.
 unsafe impl DescriptorSourceSpace for MachineSpaces<'_> {
     fn locate_start(&self, address: usize) -> Result<Option<usize>, DescriptorTraceError> {
-        let nursery = &self.nursery;
-        if address >= nursery.start && address < nursery.start + nursery.used {
-            let offset = address - nursery.start;
-            if !offset.is_multiple_of(8)
-                || nursery.starts[offset / 8 / 64] & (1 << (offset / 8 % 64)) == 0
-            {
-                return Err(DescriptorTraceError::InvalidManagedPointer { address });
-            }
-            return Ok(Some(nursery.used - offset));
+        if let Some(available) = self.nursery.locate_start(address)? {
+            return Ok(Some(available));
         }
         for arena in self.arenas {
             if let Some(available) = arena.locate_start(address)? {
@@ -592,8 +506,8 @@ unsafe impl DescriptorSourceSpace for MachineSpaces<'_> {
     }
 
     fn overlaps_range(&self, start: usize, end: usize) -> bool {
-        let nursery = &self.nursery;
-        if start < nursery.start + nursery.used && nursery.start < end {
+        let nursery = self.nursery.range();
+        if start < nursery.end && nursery.start < end {
             return true;
         }
         self.arenas.iter().any(|arena| {
@@ -603,20 +517,13 @@ unsafe impl DescriptorSourceSpace for MachineSpaces<'_> {
     }
 
     fn source_bytes(&self) -> usize {
-        self.nursery.used
+        self.nursery.range().len()
             + self
                 .arenas
                 .iter()
                 .map(DescriptorArena::bytes_used)
                 .sum::<usize>()
     }
-}
-
-/// Whether `encoded` names an address inside `spaces` at all (not whether it
-/// is an exact start); an exported root outside both is static or null.
-pub fn names_machine_storage(spaces: &MachineSpaces<'_>, encoded: usize) -> bool {
-    let address = untag(encoded);
-    spaces.covers_slot(address)
 }
 
 #[cfg(test)]

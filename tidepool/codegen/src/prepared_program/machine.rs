@@ -2199,11 +2199,7 @@ impl<'code> PreparedMachine<'code> {
         &self,
     ) -> Result<super::observe::ObservationHeap<'_>, ExecutionError> {
         let nursery = super::observe::active_nursery(&self.machine, &self.vmctx)?;
-        let catalog = self
-            .static_catalog
-            .as_ref()
-            .ok_or(ExecutionError::Invariant("observation: no static catalog"))?
-            .borrow();
+        let catalog = self.observation_catalog()?;
         super::observe::ObservationHeap::new_with_registry(
             nursery,
             catalog,
@@ -2212,6 +2208,17 @@ impl<'code> PreparedMachine<'code> {
             &self.machine,
         )
         .map_err(ExecutionError::from)
+    }
+
+    pub(super) fn observation_catalog(
+        &self,
+    ) -> Result<std::cell::Ref<'_, tidepool_heap::static_region::StaticRegionCatalog>, ExecutionError>
+    {
+        Ok(self
+            .static_catalog
+            .as_ref()
+            .ok_or(ExecutionError::Invariant("observation: no static catalog"))?
+            .borrow())
     }
 
     #[cfg(test)]

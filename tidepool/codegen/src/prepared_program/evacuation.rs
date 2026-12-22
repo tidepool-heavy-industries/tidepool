@@ -27,10 +27,10 @@ use crate::resource_ledger::{SiteDependencies, SiteDependency};
 use crate::suspension::RealmId;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use tidepool_heap::descriptor_region::DescriptorArena;
+use tidepool_heap::descriptor_region::{DescriptorArena, NurseryIndex};
 use tidepool_heap::execution_descriptor::{DescriptorTraceError, ObjectDescriptor};
 use tidepool_heap::external_storage::ExternalStorageKind;
-use tidepool_heap::gc::evacuate::{export_reachable, ExportLayout, MachineSpaces, NurseryView};
+use tidepool_heap::gc::evacuate::{export_reachable, ExportLayout, MachineSpaces};
 use tidepool_repr::execution_schema::{ConstructorDecl, RuntimeRep};
 use tidepool_repr::shared_union::{SharedUnion, SharedUnionVisitor};
 
@@ -228,8 +228,17 @@ impl PreparedMachine<'_> {
         let mut image_work = Vec::new();
         let mut constructor_headers = HashSet::new();
         let mut layout = ExportLayout::default();
+        let mut index = super::observe::ObservationIndex::default();
         {
-            let heap = self.observation_heap()?;
+            let catalog = self.observation_catalog()?;
+            let heap = super::forcing::current_heap(
+                &self.machine,
+                &self.vmctx,
+                &catalog,
+                &self.descriptor_registry,
+                &self.old_space,
+                &mut index,
+            )?;
             let mut site_visitor = SharedUnionVisitor::new();
             site_visitor.visit_many(
                 [self
@@ -364,7 +373,7 @@ impl PreparedMachine<'_> {
                     .collect::<Result<Vec<_>, ExecutionError>>()
             })?;
         let words: Vec<_> = roots.iter().map(|root| root.word).collect();
-        let heap = self.export_roots(&words, layout)?;
+        let heap = self.export_roots(&words, layout, index.nursery)?;
         Ok(Parcel {
             heap,
             root_reps: roots.into_iter().map(|root| root.rep).collect(),
@@ -380,6 +389,7 @@ impl PreparedMachine<'_> {
         &mut self,
         roots: &[usize],
         layout: ExportLayout,
+        nursery: NurseryIndex,
     ) -> Result<tidepool_heap::gc::evacuate::Parcel, ExecutionError> {
         let mut state = self
             .machine
@@ -394,15 +404,18 @@ impl PreparedMachine<'_> {
                 .prepared
                 .as_mut()
                 .ok_or_else(|| runtime_error(&self.machine, crate::host_fns::bad_pointer()))?;
-            // SAFETY: quiescent machine; `used` is the initialized nursery
-            // prefix and `prepared.space` pins every layout in it.
-            let (nursery, _) =
-                unsafe { NurseryView::walk(&prepared.space, state.active_start, used) }
-                    .map_err(ExecutionError::Evacuation)?;
-            let spaces = MachineSpaces {
-                nursery,
-                arenas: &self.old_space.prepared_arenas,
-            };
+            // SAFETY: discovery ended its read borrow without a force or
+            // collection. Pinned layouts and initialized extents are unchanged.
+            let spaces = unsafe {
+                MachineSpaces::for_export(
+                    nursery,
+                    state.active_start,
+                    used,
+                    self.machine.gc_generation(),
+                    &self.old_space.prepared_arenas,
+                )
+            }
+            .map_err(ExecutionError::Evacuation)?;
             // SAFETY: the machine is quiescent and exclusively borrowed for
             // the whole export; the ledger describes and owns every payload.
             unsafe { export_reachable(roots, layout, &spaces, &mut prepared.space, &*self.machine) }

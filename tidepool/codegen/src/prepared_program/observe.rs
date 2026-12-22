@@ -158,7 +158,6 @@ impl DescriptorSource<'_> {
 }
 
 pub(super) struct ObservationHeap<'a> {
-    nursery: &'a [u64],
     view: ObservationView<'a>,
     old_space: Option<&'a dyn tidepool_heap::descriptor_region::DescriptorOldSpace>,
     descriptors: DescriptorSource<'a>,
@@ -224,20 +223,14 @@ pub(super) fn active_nursery<'a>(
 /// back to the same address after multiple collections.
 pub(super) struct ObservationIndex {
     metrics: StaticLookupMetrics,
-    generation: u64,
-    base: usize,
-    words: usize,
-    starts: Vec<u64>,
+    pub(super) nursery: tidepool_heap::descriptor_region::NurseryIndex,
 }
 
 impl Default for ObservationIndex {
     fn default() -> Self {
         Self {
             metrics: StaticLookupMetrics::new("observer"),
-            generation: 0,
-            base: 0,
-            words: 0,
-            starts: Vec::new(),
+            nursery: Default::default(),
         }
     }
 }
@@ -248,47 +241,10 @@ impl ObservationIndex {
         nursery: &[u64],
         generation: u64,
         descriptors: &DescriptorSource<'_>,
-    ) -> Result<(), ObservationFailure> {
-        let base = nursery.as_ptr() as usize;
-        if self.generation != generation || self.base != base || self.words > nursery.len() {
-            self.starts.clear();
-            self.words = 0;
-            self.generation = generation;
-            self.base = base;
-        }
-        let rows = nursery.len().div_ceil(64);
-        self.starts
-            .try_reserve(rows.saturating_sub(self.starts.len()))
-            .map_err(|_| DescriptorTraceError::MetadataAllocation)?;
-        self.starts.resize(rows, 0);
-        while self.words < nursery.len() {
-            let offset = self.words;
-            let header = nursery[offset] as usize;
-            let descriptor =
-                descriptors
-                    .get(header & !7)
-                    .ok_or(DescriptorTraceError::UnknownDescriptor {
-                        address: header & !7,
-                    })?;
-            let available = (nursery.len() - offset) * 8;
-            // SAFETY: the slice bounds the entire initialized object prefix.
-            let state =
-                unsafe { descriptor.state(nursery.as_ptr().add(offset).cast(), available)? };
-            if state == DescriptorState::Forwarded {
-                return Err(DescriptorTraceError::StateForKind {
-                    state,
-                    kind: descriptor.kind(),
-                }
-                .into());
-            }
-            let extent = descriptor.allocation_extent() as usize;
-            if extent < 16 || !extent.is_multiple_of(8) {
-                return Err(DescriptorTraceError::InvalidRange.into());
-            }
-            self.starts[offset / 64] |= 1_u64 << (offset % 64);
-            self.words += extent / 8;
-        }
-        Ok(())
+    ) -> Result<(), DescriptorTraceError> {
+        self.nursery.update(nursery, generation, |header| {
+            descriptors.get(header).map(Arc::as_ref)
+        })
     }
 }
 
@@ -311,7 +267,6 @@ impl<'a> ObservationHeap<'a> {
         let mut index = ObservationIndex::default();
         index.update(nursery, 0, &descriptors)?;
         Ok(Self {
-            nursery,
             view: ObservationView::Fixture(statics, index),
             old_space: None,
             descriptors,
@@ -330,7 +285,6 @@ impl<'a> ObservationHeap<'a> {
         let mut index = ObservationIndex::default();
         index.update(nursery, external_owner.gc_generation(), &descriptors)?;
         Ok(Self {
-            nursery,
             view: ObservationView::Machine(statics, index),
             old_space,
             descriptors,
@@ -349,7 +303,6 @@ impl<'a> ObservationHeap<'a> {
         let descriptors = DescriptorSource::Registry(registry);
         index.update(nursery, external_owner.gc_generation(), &descriptors)?;
         Ok(Self {
-            nursery,
             view: ObservationView::Forcing(statics, index),
             old_space,
             descriptors,
@@ -360,15 +313,7 @@ impl<'a> ObservationHeap<'a> {
     /// Include every initialized object, even ones referenced only by a
     /// remembered slot or by a nursery object outside the active roots.
     pub(super) fn extend_nursery_roots(&self, work: &mut Vec<usize>) {
-        let base = self.nursery.as_ptr() as usize;
-        for (index, bits) in self.view.index().starts.iter().enumerate() {
-            let mut bits = *bits;
-            while bits != 0 {
-                let word = index * 64 + bits.trailing_zeros() as usize;
-                work.push(base + word * std::mem::size_of::<u64>());
-                bits &= bits - 1;
-            }
-        }
+        self.view.index().nursery.extend_roots(work);
     }
 
     fn object(
@@ -410,21 +355,11 @@ impl<'a> ObservationHeap<'a> {
             // resolved below for its bound.
             None
         } else {
-            let base = self.nursery.as_ptr() as usize;
-            let offset = address
-                .checked_sub(base)
-                .ok_or(DescriptorTraceError::InvalidManagedPointer { address })?;
-            if offset % 8 != 0
-                || offset / 8 >= self.nursery.len()
-                || self.view.index().starts[offset / 8 / 64] & (1_u64 << (offset / 8 % 64)) == 0
-            {
-                return Err(DescriptorTraceError::InvalidManagedPointer { address }.into());
-            }
             Some(
-                self.nursery
-                    .len()
-                    .checked_mul(std::mem::size_of::<u64>())
-                    .and_then(|bytes| bytes.checked_sub(offset))
+                self.view
+                    .index()
+                    .nursery
+                    .locate_start(address)?
                     .ok_or(DescriptorTraceError::InvalidManagedPointer { address })?,
             )
         };
@@ -1289,13 +1224,13 @@ mod tests {
             let last = prefix.as_ptr().wrapping_add(words - 2) as usize;
             heap.validate_reference(last | 1).unwrap();
             assert!(heap.validate_reference((last + 8) | 1).is_err());
-            let borrowed = heap.view.index().starts.as_ptr();
+            let borrowed = std::ptr::from_ref(&heap.view.index().nursery);
             let metrics = std::ptr::from_ref(&heap.view.index().metrics);
             drop(heap);
             assert_eq!(metrics, std::ptr::from_ref(&index.metrics));
             assert_eq!(
                 borrowed,
-                index.starts.as_ptr(),
+                std::ptr::from_ref(&index.nursery),
                 "copied the entire nursery index for a single read"
             );
         }

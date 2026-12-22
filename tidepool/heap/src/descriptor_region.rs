@@ -1,4 +1,4 @@
-//! Stable mutable descriptor arenas owned by the runtime's OldSpace.
+//! Exact allocation starts in the active nursery and sealed OldSpace arenas.
 //!
 //! Region metadata describes allocation starts, not individual live-object
 //! registrations. Allocate before promotion writes; keep even a failed partial
@@ -52,6 +52,99 @@ pub unsafe trait DescriptorSourceSpace {
 
     /// Sealed bytes this source holds; the destination's size requirement.
     fn source_bytes(&self) -> usize;
+}
+
+/// Checked starts for one append-only nursery generation. A semispace
+/// may be reused at the same address after a collection. The generation
+/// separates those prefixes even when their bounds also coincide.
+#[derive(Default)]
+pub struct NurseryIndex {
+    generation: u64,
+    base: usize,
+    words: usize,
+    starts: Vec<u64>,
+}
+
+impl NurseryIndex {
+    /// Within one generation, callers may append objects or change
+    /// state in place. Replacing the prefix requires a new generation.
+    pub fn update<'a>(
+        &mut self,
+        nursery: &[u64],
+        generation: u64,
+        mut resolve: impl FnMut(usize) -> Option<&'a ObjectDescriptor>,
+    ) -> Result<(), DescriptorTraceError> {
+        let base = nursery.as_ptr() as usize;
+        if self.generation != generation || self.base != base || self.words > nursery.len() {
+            self.starts.clear();
+            self.words = 0;
+            self.generation = generation;
+            self.base = base;
+        }
+        let rows = nursery.len().div_ceil(64);
+        self.starts
+            .try_reserve(rows.saturating_sub(self.starts.len()))
+            .map_err(|_| DescriptorTraceError::MetadataAllocation)?;
+        self.starts.resize(rows, 0);
+        while self.words < nursery.len() {
+            let offset = self.words;
+            let header = nursery[offset] as usize;
+            let descriptor =
+                resolve(header & !7).ok_or(DescriptorTraceError::UnknownDescriptor {
+                    address: header & !7,
+                })?;
+            let available = (nursery.len() - offset) * 8;
+            // SAFETY: the slice bounds the entire initialized object prefix.
+            let state =
+                unsafe { descriptor.state(nursery.as_ptr().add(offset).cast(), available)? };
+            if state == DescriptorState::Forwarded {
+                return Err(DescriptorTraceError::StateForKind {
+                    state,
+                    kind: descriptor.kind(),
+                });
+            }
+            let extent = descriptor.allocation_extent() as usize;
+            if extent < 16 || !extent.is_multiple_of(8) {
+                return Err(DescriptorTraceError::InvalidRange);
+            }
+            self.starts[offset / 64] |= 1_u64 << (offset % 64);
+            self.words += extent / 8;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn range(&self) -> Range<usize> {
+        self.base..self.base + self.words * 8
+    }
+
+    pub(crate) fn matches(&self, base: usize, used: usize, generation: u64) -> bool {
+        self.generation == generation && self.base == base && self.words * 8 == used
+    }
+
+    /// Distinguish a non-nursery address from a malformed interior pointer.
+    pub fn locate_start(&self, address: usize) -> Result<Option<usize>, DescriptorTraceError> {
+        if !self.range().contains(&address) {
+            return Ok(None);
+        }
+        let offset = address - self.base;
+        if !offset.is_multiple_of(8) || self.starts[offset / 8 / 64] & (1 << (offset / 8 % 64)) == 0
+        {
+            return Err(DescriptorTraceError::InvalidManagedPointer { address });
+        }
+        Ok(Some(self.words * 8 - offset))
+    }
+
+    pub fn extend_roots(&self, work: &mut Vec<usize>) {
+        let base = self.base;
+        for (index, bits) in self.starts.iter().enumerate() {
+            let mut bits = *bits;
+            while bits != 0 {
+                let word = index * 64 + bits.trailing_zeros() as usize;
+                work.push(base + word * std::mem::size_of::<u64>());
+                bits &= bits - 1;
+            }
+        }
+    }
 }
 
 pub struct DescriptorArena {
@@ -378,6 +471,60 @@ mod tests {
             )
             .unwrap(),
         )
+    }
+
+    #[test]
+    fn nursery_index_visits_each_object_once_and_rejects_stale_exports() {
+        use crate::gc::evacuate::MachineSpaces;
+        let layout = leaf();
+        let extent = layout.allocation_extent() as usize;
+        let bytes = 257 * extent;
+        let mut nursery = vec![0u64; bytes / 8];
+        let base = nursery.as_mut_ptr().cast::<u8>();
+        for offset in (0..bytes).step_by(extent) {
+            // SAFETY: each chunk is an aligned fieldless constructor.
+            unsafe { layout.initialize_header(base.add(offset)) };
+        }
+        let generation = 9;
+        for (size, epoch) in [
+            (bytes, generation + 1),
+            (bytes - extent, generation),
+            (bytes, generation),
+        ] {
+            let mut index = NurseryIndex::default();
+            let mut visits = 0;
+            for length in [extent, 128 * extent, bytes, bytes] {
+                index
+                    .update(&nursery[..length / 8], generation, |key| {
+                        visits += 1;
+                        (key == layout.initial_header_word()).then_some(layout.as_ref())
+                    })
+                    .unwrap();
+                assert_eq!(visits, length / extent);
+            }
+            // SAFETY: storage and layout stay pinned and exclusively available
+            // across the handoff, including the mismatched epoch/size controls.
+            let source = unsafe { MachineSpaces::for_export(index, base, size, epoch, &[]) };
+            if size != bytes || epoch != generation {
+                assert!(matches!(
+                    source,
+                    Err(DescriptorTraceError::MetadataIntegrity)
+                ));
+                continue;
+            }
+            let source = source.unwrap();
+            assert_eq!(
+                source.locate_start(base as usize + bytes - extent).unwrap(),
+                Some(extent)
+            );
+            assert_eq!(source.locate_start(base as usize + bytes).unwrap(), None);
+            assert!(matches!(
+                source.locate_start(base as usize + 8),
+                Err(DescriptorTraceError::InvalidManagedPointer { .. })
+            ));
+            assert!(source.covers_slot(base as usize));
+            assert!(source.overlaps_range(base as usize + bytes - 1, base as usize + bytes + 8));
+        }
     }
 
     #[test]
