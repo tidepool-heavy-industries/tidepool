@@ -5878,8 +5878,10 @@ worldSelectedHomeSupport = withCapturedWorldContext $ \handles work producer pro
                   direct = "world.cell.direct_driver_modules"
                   scopeHit = "world.cell.demand_import_hits"
                   scopeMiss = "world.cell.demand_import_builds"
-              (_,counts,_) <- captureDiagnosticsWithCounters [(extended,1),(direct,1),(scopeHit,1),(scopeMiss,1)]
+              (_,counts,diagnostics) <- captureDiagnosticsWithCounters [(extended,1),(direct,1),(scopeHit,1),(scopeMiss,1)]
                 (issueWithPackage True 1 label [entry] 1 0)
+              forM_ (filter ("tidepool-timing-detail parent=world_demand " `isPrefixOf`) (lines diagnostics)) $
+                \row -> hPutStrLn stderr (label ++ " " ++ row)
               let lexical = (capturedDiagnosticCounterValues counts scopeHit, capturedDiagnosticCounterValues counts scopeMiss)
               unless (lexical == (Just expected,Just (if null expected then [1] else []))) $
                 fail ("wrong lexical import reuse for " ++ label ++ ": " ++ show lexical)

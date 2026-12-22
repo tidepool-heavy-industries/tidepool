@@ -15,7 +15,7 @@ import Data.IORef (IORef, newIORef, readIORef, writeIORef)
 import System.Mem.StableName (StableName, makeStableName)
 import qualified GHC.Data.EnumSet as EnumSet
 import GHC.Driver.Session (generalFlags, warningFlags, fatalWarningFlags)
-import GHC.Types.Name.Cache (OrigNameCache, nsNames)
+import GHC.Types.Name.Cache (OrigNameCache, nsNames, nsUniqChar)
 import GHC.Types.Error (isEmptyMessages)
 import GHC.Unit.Module (Module, moduleName, moduleUnit)
 import GHC.Unit.Module.Imported (ImportedBy(..), ImportedModsVal(..))
@@ -58,7 +58,7 @@ import GHC.Types.Basic (Boxity (Boxed), DoPmc (SkipPmc), GenReason (OtherExpansi
 import GHC.Types.Name.Occurrence (mkVarOcc, occNameString, delFromOccEnv, mapOccEnv)
 import GHC.Types.Name.Reader
   ( RdrName(Exact), isUnqual, mkRdrQual, mkRdrUnqual, rdrNameOcc
-  , GlobalRdrEltX(..), IfGlobalRdrEnv, greName, forceGlobalRdrEnv, emptyGlobalRdrEnv
+  , GlobalRdrEltX(..), IfGlobalRdrEnv, greName, globalRdrEnvElts, forceGlobalRdrEnv, emptyGlobalRdrEnv
   , ImportSpec(..), ImpDeclSpec(..), ImpItemSpec(..)
   , GlobalRdrEnv, mkGlobalRdrEnv, mkLocalVanillaGRE, Parent(NoParent)
   , plusGlobalRdrEnv, shadowNames, extendGlobalRdrEnv )
@@ -388,7 +388,7 @@ data DemandImports = DemandImports !DemandImportKey ![SrcSpan] !IfGlobalRdrEnv
 
 data DemandImportedBy = Automatic | Explicit !ImportedModsVal !IfGlobalRdrEnv
 
-data DemandImportKey = DemandImportKey !DynFlags !(MVar OrigNameCache) !(StableName UnitState)
+data DemandImportKey = DemandImportKey !DynFlags !(Char,MVar OrigNameCache) !(StableName UnitState)
   ![ImportOrigin] ![(ImportDescriptor, Module, Maybe (StableName ModIface))]
 
 sameDemandImports :: DemandImportKey -> DemandImportKey -> Bool
@@ -423,8 +423,10 @@ demandImportKey env flags origins imports = do
                 pure (Just (descriptor,owner,Just interface))
           _ -> pure Nothing
       _ -> pure Nothing
-  let names = nsNames (hsc_NC env)
-  pure (DemandImportKey flags names units origins <$> sequence selected)
+  let names = hsc_NC env
+  tag <- evaluate (nsUniqChar names)
+  table <- evaluate (nsNames names)
+  pure (DemandImportKey flags (tag,table) units origins <$> sequence selected)
 
 -- GHC attaches the declaration and explicit item locations to the GREs.
 -- A new generated file has its own coordinates, even for identical imports.
@@ -451,11 +453,27 @@ relocateSites before after
 
 -- GREInfo is lazy and closes over an HscEnv. Strip it from both selected
 -- names and diagnostic alternatives using GHC's interface representation.
-freezeImports :: DemandImportKey -> [SrcSpan] -> GlobalRdrEnv -> ImportAvails -> IO DemandImports
-freezeImports key sites imported available = do
+freezeImports :: DemandImportKey -> [SrcSpan] -> GlobalRdrEnv -> ImportAvails -> IO (Maybe DemandImports)
+freezeImports key@(DemandImportKey _ _ _ origins _) sites imported available = do
+  mapM_ evaluate origins
   mapM_ evaluate sites
   owners <- traverse (mapM freeze) (imp_mods available)
-  evaluate (DemandImports key sites (forceGlobalRdrEnv imported) available {imp_mods=Map.empty} owners)
+  let names = forceGlobalRdrEnv imported
+      -- Only GHC-issued declaration and item positions can be relocated.
+      -- Check this once at issuance, including potential exports used in
+      -- diagnostics, so a new provenance form falls back to rnImports.
+      positions = Set.fromList [site | RealSrcSpan site _ <- sites]
+      known (RealSrcSpan position _) = Set.member position positions
+      known UnhelpfulSpan{} = True
+      covered (ImpSpec decl item) = known (is_dloc decl) && case item of
+        ImpAll -> True
+        ImpSome _ position -> known position
+      complete = all (all covered . gre_imp) . globalRdrEnvElts
+      safe Automatic = True
+      safe (Explicit user exports) = known (imv_span user) && complete exports
+  if complete names && all (all safe) owners
+    then Just <$> evaluate (DemandImports key sites names available {imp_mods=Map.empty} owners)
+    else pure Nothing
   where
     freeze ImportedBySystem = pure Automatic
     freeze (ImportedByUser user) = evaluate (Explicit user {imv_all_exports=emptyGlobalRdrEnv}
@@ -499,7 +517,9 @@ renameDemandProbe offer environment (SegmentDemandScope aliases bindings) flags 
     Just (DemandImportCache cell,origins) -> do
       key <- demandImportKey probe flags origins allImports
       previous <- readIORef cell
-      pure ((\current -> (cell,current,previous >>= restoreImports probe current sites)) <$> key)
+      forM key $ \current -> do
+        restored <- evaluate (previous >>= restoreImports probe current sites)
+        pure (cell,current,restored)
   (diagnostics,checked) <- initTcInteractive probe $ do
     (imported,available) <- case candidate of
       Just (_,_,Just restored) -> do
@@ -522,7 +542,7 @@ renameDemandProbe offer environment (SegmentDemandScope aliases bindings) flags 
   case (candidate,checked) of
     (Just (cell,key,Nothing),Just (_,imported,available)) | isEmptyMessages diagnostics ->
       timeDetailPhase timing "world_demand" "retain_imports" $
-        freezeImports key sites imported available >>= writeIORef cell . Just
+        freezeImports key sites imported available >>= writeIORef cell
     _ -> pure ()
   pure $ case checked of
     Nothing -> Left (InputDemandRenameRejected (diagsFromMessages (fmap GhcTcRnMessage diagnostics)))

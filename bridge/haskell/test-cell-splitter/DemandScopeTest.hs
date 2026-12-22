@@ -218,6 +218,34 @@ demandScopeChecks = do
           case stale of
             Left _ -> pure ()
             Right _ -> fail (name ++ ": source drift was accepted")
+      let flags = initial {backend=noBackend,ghcLink=NoLink}
+      _ <- setSessionDynFlags flags
+      environment <- getSession
+      liftIO $ do
+        cache <- newDemandImportCache
+        empty <- either (fail . show) pure (capturedInterfaceInputs [])
+        scope <- newSegmentDemandScope environment (Map.empty :: Map.Map String Int)
+        let check name padding use = do
+              let path = directory </> name ++ ".hs"
+                  source = unlines ["module " ++ name ++ " where",padding
+                    ,"import Prelude (drop)","import Data.List.NonEmpty (drop)"
+                    ,"root = " ++ use]
+              writeFile path source
+              recipe <- generatedCheckingTemplateRecipe flags (CheckedTemplateImports [] [])
+                source source path name >>= either fail pure
+              captured <- captureGeneratedScaffoldSource recipe path >>= either fail pure
+              imports <- either fail pure (parseCapturedGeneratedImports flags captured)
+              parsed <- either (fail . show) pure (prepareModuleDemand imports)
+              offered <- moduleInputOccurrencesWithBash (Just cache) PhysicalSources
+                environment Map.empty empty scope parsed
+              cold <- moduleInputOccurrences environment scope parsed
+              unless (offered == cold) (fail ("moved import diagnostics differ: " ++ show (offered,cold)))
+              pure offered
+        first <- check "Prior" "" "()"
+        changed <- check "Current" "-- moved\n-- again" "drop"
+        case (first,changed) of
+          (Right [],Left (InputDemandRenameRejected diagnostics)) | not (null diagnostics) -> pure ()
+          _ -> fail ("diagnostic control failed: " ++ show (first,changed))
       observationContributionChecks directory initial
       liftIO (putStrLn ("demand scope: " ++ show (length controls) ++ " controls passed"))
 
