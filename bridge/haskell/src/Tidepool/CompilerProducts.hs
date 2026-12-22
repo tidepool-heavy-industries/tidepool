@@ -245,17 +245,29 @@ observeOriginalProjection completed retained auxiliaryRoots json
   pure (PreparedModuleObserver observe (\_ -> pure ()))
 
 data CertifiedOriginalProducts = CertifiedOriginalProducts
-  { certifiedOriginalProducts :: [ModuleProductEncoding]
+  { issuedOriginalProducts :: [ModuleProductEncoding]
   , certifiedSourceCaptures :: Map.Map (String,String) SourceOriginalCapture
-  , certifiedFinalizedArtifacts :: FinalizedModuleArtifacts
-  , certifiedExecutionSource :: WorkerExecutionSource
-  , certifiedRetainedOriginals :: Map.Map (String,String) CanonicalInterfaceProof
+  , issuedFinalizedArtifacts :: FinalizedModuleArtifacts
+  , issuedExecutionSource :: WorkerExecutionSource
+  , issuedRetainedOriginals :: Map.Map (String,String) CanonicalInterfaceProof
   , certifiedTargetContext :: Maybe TargetCertificationContext
   , certifiedNameBindings :: !CertifiedNameBindings
   -- Final output readiness belongs to this certification, not the earlier
   -- interface-only prepared capture. Every publication issues these same facts.
   , certifiedFreshDependencies :: DependencyEvidence
   }
+
+certifiedOriginalProducts :: CertifiedOriginalProducts -> [ModuleProductEncoding]
+certifiedOriginalProducts = issuedOriginalProducts
+
+certifiedFinalizedArtifacts :: CertifiedOriginalProducts -> FinalizedModuleArtifacts
+certifiedFinalizedArtifacts = issuedFinalizedArtifacts
+
+certifiedExecutionSource :: CertifiedOriginalProducts -> WorkerExecutionSource
+certifiedExecutionSource = issuedExecutionSource
+
+certifiedRetainedOriginals :: CertifiedOriginalProducts -> Map.Map (String,String) CanonicalInterfaceProof
+certifiedRetainedOriginals = issuedRetainedOriginals
 
 -- The canonical certificate and exact local compiler-object capture are one
 -- source-availability owner. Neither claims that native groups were prepared.
@@ -600,7 +612,7 @@ retainedTypeInterfaceBody retained artifact = do
     then Just body else Nothing
 
 data PreparedProductContext = PreparedProductContext
-  { preparedProductInventory :: PreparedModuleProducts
+  { contextProducts :: PreparedModuleProducts
   , preparedNativeInputBasis :: !StageNativeInputBasis
   , preparedRetainedOriginals :: Map.Map Module AdmittedFinalizedOriginal
   , preparedProductIndex :: PreparedHomeIndex
@@ -608,10 +620,18 @@ data PreparedProductContext = PreparedProductContext
   , preparedRawProducts :: Maybe [RawModuleProducts]
   , preparedRowCache :: Maybe OriginalProjectionCollector
   , preparedExternalBinders :: Set.Set SymbolIdentity
-  , preparedCurrentOriginalInventory :: Maybe CurrentOriginalInventory
+  , contextAdmittedOriginals :: Maybe CurrentOriginalInventory
   , preparedStageInputs :: Maybe WorldStageInputs
   , preparedPackageOutputs :: !PreparedPackageOutputs
   }
+
+-- Admission can skip finalization only for the inventory issued with this
+-- context. Export ordinary readers so callers cannot replace either field.
+preparedProductInventory :: PreparedProductContext -> PreparedModuleProducts
+preparedProductInventory = contextProducts
+
+preparedCurrentOriginalInventory :: PreparedProductContext -> Maybe CurrentOriginalInventory
+preparedCurrentOriginalInventory = contextAdmittedOriginals
 
 data PreparedPackageOutputs = PreparedPackageOutputs
   !(Map.Map (T.Text,T.Text) (FilePath,ArtifactBytes))
@@ -730,13 +750,19 @@ data CurrentOriginalInventory = CurrentOriginalInventory
   , currentOriginalFinalized :: FinalizedModuleArtifacts
     -- Kept with these immutable products through item output selection; both
     -- package demand and certification consume this same reconciliation.
-  , currentReconciledOriginalProducts :: ReconciledOriginalProducts
+  , admittedReconciliation :: ReconciledOriginalProducts
   , currentOriginalMetadata :: Map.Map PriorHomeGroup ([IssuedConstructor], [Effect.YieldSite])
     -- Already admitted native originals are imports, never fresh emitted groups.
   , currentOriginalExternalNames :: Map.Map Name SymbolIdentity
-  , currentNativeInventory :: !NativeInventory.StageNativeInventory
+  , admittedNativeInventory :: !NativeInventory.StageNativeInventory
   , admittedHomeIndex :: !PreparedHomeIndex
   }
+
+currentReconciledOriginalProducts :: CurrentOriginalInventory -> ReconciledOriginalProducts
+currentReconciledOriginalProducts = admittedReconciliation
+
+currentNativeInventory :: CurrentOriginalInventory -> NativeInventory.StageNativeInventory
+currentNativeInventory = admittedNativeInventory
 
 currentOriginalHomeIndex :: CurrentOriginalInventory -> PreparedHomeIndex
 currentOriginalHomeIndex = admittedHomeIndex
@@ -774,7 +800,7 @@ admitCurrentOriginalProducts originalInterfaces outDir prepared productContext =
                   (Map.lookup key (finalizedLocalAdmissions finalized))]
           admittedContext = case preparedRawProducts selectedContext of
             Nothing -> selectedContext
-            Just raw | not (Set.null withheld) -> selectedContext {preparedProductInventory = fst
+            Just raw | not (Set.null withheld) -> selectedContext {contextProducts = fst
               (settleOriginalHomeModuleProductsWithoutOwners environment
                 (preparedExternalBinders selectedContext) withheld raw)}
             Just _ -> selectedContext
@@ -814,14 +840,14 @@ admitCurrentOriginalProducts originalInterfaces outDir prepared productContext =
             { currentOriginalAvailability = availability
             , currentOriginalProducts = products
             , currentOriginalFinalized = finalized
-            , currentReconciledOriginalProducts = reconciled
+            , admittedReconciliation = reconciled
             , currentOriginalMetadata = sealedMetadata
             , currentOriginalExternalNames = Map.filter (`Set.member` preparedExternalBinders productContext)
                 externalNames
-            , currentNativeInventory = nativeInventory
+            , admittedNativeInventory = nativeInventory
             , admittedHomeIndex = executableIndex
             }
-      pure admittedContext {preparedCurrentOriginalInventory = Just inventory}
+      pure admittedContext {contextAdmittedOriginals = Just inventory}
 
 -- Admission retains the actual payload and borrowed owners. Only its derived
 -- namespace index resolves fresh inputs; recorded historical edges keep their

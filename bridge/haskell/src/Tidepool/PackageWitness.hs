@@ -111,12 +111,24 @@ data PackageTable = PackageTable
   } deriving (Eq, Show)
 
 data PackageRelation = PackageRelation
-  { packageOccurrenceCount :: !Word32
+  { relationOccurrenceCount :: !Word32
   , packageTables :: ![PackageTable]
-  , packageProducts :: ![(FilePath,ArtifactBytes)]
-  , packageProductCount :: !Int
-  , packageProductBytes :: !Integer
+  , relationProducts :: ![(FilePath,ArtifactBytes)]
+  , relationProductCount :: !Int
+  , relationProductBytes :: !Integer
   } deriving (Eq, Show)
+
+packageOccurrenceCount :: PackageRelation -> Word32
+packageOccurrenceCount = relationOccurrenceCount
+
+packageProducts :: PackageRelation -> [(FilePath,ArtifactBytes)]
+packageProducts = relationProducts
+
+packageProductCount :: PackageRelation -> Int
+packageProductCount = relationProductCount
+
+packageProductBytes :: PackageRelation -> Integer
+packageProductBytes = relationProductBytes
 
 packageRelationEncodings :: PackageRelation -> [ArtifactBytes]
 packageRelationEncodings = map tableEncoding . packageTables

@@ -1445,11 +1445,20 @@ projectGroups strategy purpose context inherited identities codeOrdinal prepared
 -- A package product retains the defining version and the evidence issued by
 -- the same final group lowering. It carries no source or installation authority.
 data ProjectedPackageGroup = ProjectedPackageGroup
-  { projectedPackageModule :: Module
-  , projectedPackageDefiningVersion :: BS.ByteString
-  , projectedPackageInterfaceBody :: ArtifactBytes
+  { packageGroupModule :: Module
+  , packageGroupVersion :: BS.ByteString
+  , packageGroupInterface :: ArtifactBytes
   , projectedPackageEvidence :: ProjectedGroupEvidence
   }
+
+projectedPackageModule :: ProjectedPackageGroup -> Module
+projectedPackageModule = packageGroupModule
+
+projectedPackageDefiningVersion :: ProjectedPackageGroup -> BS.ByteString
+projectedPackageDefiningVersion = packageGroupVersion
+
+projectedPackageInterfaceBody :: ProjectedPackageGroup -> ArtifactBytes
+projectedPackageInterfaceBody = packageGroupInterface
 
 projectedPackageInterfaceSha256 :: ProjectedPackageGroup -> BS.ByteString
 projectedPackageInterfaceSha256 = artifactDigestBytes . projectedPackageInterfaceBody
@@ -2671,9 +2680,12 @@ data PreparedReachDelta
   | ReplacementReached ![Unique]
 
 data PreparedReachAdvance = PreparedReachAdvance
-  { preparedReachabilityAfter :: !PreparedReachability
+  { advancedReachability :: !PreparedReachability
   , preparedReachDelta :: !PreparedReachDelta
   }
+
+preparedReachabilityAfter :: PreparedReachAdvance -> PreparedReachability
+preparedReachabilityAfter = advancedReachability
 
 advanceReachFacts :: ([Unique] -> PreparedReachDelta) -> [Unique]
   -> [[(Id, [Unique])]] -> PreparedReachability -> PreparedReachAdvance
