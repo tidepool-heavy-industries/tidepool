@@ -9170,30 +9170,35 @@ verifyHydration work cold = do
       Right _ -> pure ()
 
 -- Lazily checked declarations can outlive the request that read the interface.
--- Each private hook closes over the same marker, including the unforced
--- diagnostic origin. The weak references must be dead before a second scope
--- demands the first scope's declarations.
+-- Probe each private hook and the unforced diagnostic origin separately.
+-- They must already be dead before another scope demands these definitions.
 {-# NOINLINE importFromPrivateScope #-}
 importFromPrivateScope
-  :: HscEnv -> IO (Module, Weak.Weak (IORef Int), Weak.Weak TmpFs, IORef Int)
+  :: HscEnv -> IO (Module, [(String,Weak.Weak (IORef Int))], Weak.Weak TmpFs, IORef Int)
 importFromPrivateScope lane = do
-  marker <- newIORef (0 :: Int)
+  logToken <- newIORef (0 :: Int)
+  phaseToken <- newIORef (0 :: Int)
+  finderToken <- newIORef (0 :: Int)
+  originToken <- newIORef (0 :: Int)
   calls <- newIORef (0 :: Int)
   tmp <- initTmpFs >>= evaluate
-  weakMarker <- mkWeakIORef marker (pure ())
+  weakMarker <- forM [("logger",logToken),("phases",phaseToken),("finder",finderToken),("origin",originToken)] $
+    \(label,token) -> do
+      witness <- mkWeakIORef token (pure ())
+      pure (label,witness)
   weakTmp <- Weak.mkWeakPtr tmp Nothing
-  let touched = atomicModifyIORef' marker (\n -> (n+1,())) >>
+  let touched marker = atomicModifyIORef' marker (\n -> (n+1,())) >>
         atomicModifyIORef' calls (\n -> (n+1,()))
       traced = hscUpdateFlags
         (\flags -> gopt_set (dopt_set flags Opt_D_dump_if_trace) Opt_IgnoreInterfacePragmas) lane
       private = traced
-        { hsc_logger = pushLogHook (\_ _ _ _ _ -> touched) (hsc_logger traced)
+        { hsc_logger = pushLogHook (\_ _ _ _ _ -> touched logToken) (hsc_logger traced)
         , hsc_hooks = (hsc_hooks traced)
-            { runPhaseHook = Just (PhaseHook (\_ -> touched >> fail "unexpected compiler phase")) }
+            { runPhaseHook = Just (PhaseHook (\_ -> touched phaseToken >> fail "unexpected compiler phase")) }
         , hsc_tmpfs = tmp
         , hsc_FC = (hsc_FC traced)
-            { lookupFinderCache = \key -> touched >> lookupFinderCache (hsc_FC traced) key } }
-      origin = if marker == calls then text "unused" else text "request origin"
+            { lookupFinderCache = \key -> touched finderToken >> lookupFinderCache (hsc_FC traced) key } }
+      origin = if originToken == calls then text "unused" else text "request origin"
   found <- findImportedModule private (mkModuleName "Data.Text") NoPkgQual
   owner <- case found of
     Found _ m -> evaluate m
@@ -9217,7 +9222,9 @@ sharedLazyPackageLifetime =
     (owner,marker,tmp,calls) <- runScope (pure ()) $ \scope ->
       scopedRunGhc scope getSession >>= importFromPrivateScope
     performMajorGC >> performMajorGC
-    hooksLive <- isJust <$> Weak.deRefWeak marker
+    hooksLive <- fmap catMaybes $ forM marker $ \(label,witness) -> do
+      live <- Weak.deRefWeak witness
+      pure (label <$ live)
     tmpLive <- isJust <$> Weak.deRefWeak tmp
     runScope (pure ()) $ \scope -> do
       lane <- scopedRunGhc scope getSession
@@ -9233,7 +9240,7 @@ sharedLazyPackageLifetime =
           bytecode = length (moduleEnvToList (eps_iface_bytecode after))
       unless (delta n_decls_out > 0 && delta n_ifaces_in > 0) $
         fail "second importer did not force deferred package declarations and dependencies"
-      unless (not hooksLive && not tmpLive && lateCalls == 0 && unfoldings > 0 && bytecode == 0) $
+      unless (null hooksLive && not tmpLive && lateCalls == 0 && unfoldings > 0 && bytecode == 0) $
         fail ("shared packages inherited private state (hooks live, tmp live, late hooks, unfoldings, bytecode actions): "
           ++ show (hooksLive,tmpLive,lateCalls,unfoldings,bytecode))
       -- A fresh EPS must neither follow the shared loader nor change ordinary

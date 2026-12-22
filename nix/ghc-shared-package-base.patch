@@ -42,22 +42,29 @@
 +
  -- Note [GHC Heap Invariants]
  -- Note [Home Unit Graph space leak]
-@@ -648,9 +660,18 @@
-   let
-     inOneShot =
-       isOneShot (ghcMode (hsc_dflags env))
-+    shared = packageBase env
-     cleanGblEnv gbl_env
-+      | Just _ <- shared = IfGblEnv (text "shared package interface") emptyKnotVars
-       | inOneShot = gbl_env
-       | otherwise = gbl_env { if_rec_types = emptyKnotVars }
-+    cleanTopEnv child
-+      | Just base <- shared =
-+          if euc_eps (ue_eps (hsc_unit_env child)) == euc_eps (ue_eps (hsc_unit_env base))
-+             && nsNames (hsc_NC child) == nsNames (hsc_NC base)
-+             && nsUniqChar (hsc_NC child) == nsUniqChar (hsc_NC base)
-+          then base
-+          else panic "shared package environment belongs to another compiler"
-     cleanTopEnv hsc_env =
+@@ -685,9 +697,21 @@
+                }
 
-        let
+-  updTopEnv cleanTopEnv $ updGblEnv cleanGblEnv $ do
+-  !_ <- getTopEnv        -- force the updTopEnv
+-  !_ <- getGblEnv
+-  thing_inside
++  case packageBase env of
++    -- A lazy update of the global environment can still close over the
++    -- old IfGblEnv (the request's diagnostic and recursive type variables)
++    -- in every deferred declaration. Install a fresh one at this boundary.
++    Just base
++      | euc_eps (ue_eps (hsc_unit_env env)) == euc_eps (ue_eps (hsc_unit_env base))
++      , nsNames (hsc_NC env) == nsNames (hsc_NC base)
++      , nsUniqChar (hsc_NC env) == nsUniqChar (hsc_NC base)
++      -> updTopEnv (const base) $
++         setGblEnv (IfGblEnv (text "shared package interface") emptyKnotVars)
++         thing_inside
++      | otherwise -> panic "shared package environment belongs to another compiler"
++    Nothing -> updTopEnv cleanTopEnv $ updGblEnv cleanGblEnv $ do
++      !_ <- getTopEnv
++      !_ <- getGblEnv
++      thing_inside
+
+
+ -- | Returns @True@ if a 'ModIface' comes from an external package.
