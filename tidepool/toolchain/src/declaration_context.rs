@@ -5981,14 +5981,18 @@ impl WorldPrimaryInputs {
                 "native completion differs from the primary compiler producer",
             ));
         }
+        let held = self.inputs.source_support.acquired_native_closures();
+        let incoming = issued.compiler_source_support().acquired_native_closures();
+        if incoming.is_empty() || held.same_held_owners(incoming) {
+            crate::host_work::checkpoint()?;
+            return Ok(None);
+        }
         let support = self
             .inputs
             .source_support
             .with_acquired_native_closures_from(issued.compiler_source_support())?;
-        if support
-            .acquired_native_closures()
-            .same_held_owners(self.inputs.source_support.acquired_native_closures())
-        {
+        // An older private result may be a strict subset of the public owner.
+        if support.acquired_native_closures().same_held_owners(held) {
             return Ok(None);
         }
         let mut facts = primary.owner.facts.clone();

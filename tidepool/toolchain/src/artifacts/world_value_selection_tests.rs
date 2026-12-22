@@ -716,6 +716,7 @@ fn real_world_value_selection_preserves_physical_owner_and_item_prefix() {
         world.restoration(),
         before.world().restoration()
     ));
+    assert!(before.world().last_admission_residency().unwrap().is_some());
     assert!(matches!(
         program.item_successor(before.world(), last, []),
         Err(CompileError::ExtractFailed(_))
@@ -743,10 +744,12 @@ fn real_world_value_selection_preserves_physical_owner_and_item_prefix() {
         .compiler_source_support()
         .acquired_native_closures()
         .same_held_owners(issued));
-    assert_eq!(
-        Arc::ptr_eq(before.world().restoration(), action.world().restoration()),
-        issued.is_empty()
-    );
+    assert!(!issued.is_empty(), "effect must acquire new native support");
+    assert!(!Arc::ptr_eq(
+        before.world().restoration(),
+        action.world().restoration()
+    ));
+    assert!(action.world().last_admission_residency().unwrap().is_none());
     let terminal = program.item_successor(action.world(), last, []).unwrap();
     assert!(Arc::ptr_eq(
         action.world().restoration(),
@@ -763,9 +766,18 @@ fn real_world_value_selection_preserves_physical_owner_and_item_prefix() {
         .promote_private_bindings(&world, terminal.world(), 0, &progress, None, [])
         .unwrap();
     assert_eq!(published.logical_id(), terminal.world().logical_id());
-    let unchanged = published
-        .promote_private_bindings(&world, terminal.world(), 0, &progress, None, [])
+    let observation = crate::host_work::HostWorkObservation::new();
+    let unchanged = observation
+        .scope(|| {
+            published.promote_private_bindings(&world, terminal.world(), 0, &progress, None, [])
+        })
         .unwrap();
+    assert_eq!(
+        observation
+            .snapshot()
+            .get(crate::host_work::HostWorkCounter::SupportClose),
+        0
+    );
     assert!(Arc::ptr_eq(
         published.restoration(),
         unchanged.restoration()
