@@ -6127,7 +6127,7 @@ pub(crate) type HeldPackageTables =
 
 enum WorldPackageSet {
     Individual([u8; 32]),
-    Held(HeldPackageTables, [u8; 32]),
+    Held(HeldPackageTables, Option<[u8; 32]>),
 }
 
 fn package_product_namespace(path: &Path) -> Option<&Path> {
@@ -6202,9 +6202,10 @@ impl WorldPackageSet {
         Ok(sets)
     }
 
-    fn seal(&self) -> [u8; 32] {
+    fn seal(&self) -> Option<[u8; 32]> {
         match self {
-            Self::Individual(hash) | Self::Held(_, hash) => *hash,
+            Self::Individual(hash) => Some(*hash),
+            Self::Held(_, hash) => *hash,
         }
     }
 }
@@ -7668,8 +7669,10 @@ fn world_cell_output_certificate(
         frame(&interface);
     }
     for (namespace, set) in &output.package_sets {
-        frame(namespace.as_os_str().as_encoded_bytes());
-        frame(&set.seal());
+        if let Some(seal) = set.seal() {
+            frame(namespace.as_os_str().as_encoded_bytes());
+            frame(&seal);
+        }
     }
     for (path, digest) in &output.common_files {
         if package_product_namespace(path).is_some() {
@@ -10715,7 +10718,9 @@ mod answer_tests {
                     .output
                     .package_sets
                     .iter()
-                    .map(|(stage, products)| (stage.clone(), products.seal()))
+                    .filter_map(|(stage, products)| {
+                        products.seal().map(|seal| (stage.clone(), seal))
+                    })
                     .collect::<BTreeMap<_, _>>()
             };
             if !same_files || packages(self) != packages(hot) {

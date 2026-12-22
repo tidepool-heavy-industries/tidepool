@@ -1059,6 +1059,37 @@ mod storage_tests {
     use crate::recovery_artifacts::RecoveryArtifactError;
 
     #[test]
+    fn empty_held_target_has_no_product_inventory_commitment() {
+        let op = InventoryOperation::new(Default::default());
+        let table = Arc::new(WorldPackageRelation {
+            digest: [1; 32],
+            length: 0,
+            occurrences: Arc::from([]),
+            products: Arc::from([]),
+            work: 0,
+            issued: Default::default(),
+        });
+        let tables = BTreeMap::from([(table.digest, Arc::clone(&table))]);
+        let seal = || WorldPackageRelation::held_inventory(&tables, &op);
+        assert!(seal().is_err(), "empty tables still require issuance");
+        table
+            .issued
+            .set(IssuedPackageRelation {
+                inventory: *blake3::hash(&[]).as_bytes(),
+                capture_work: 0,
+                producer: [2; 32],
+                profile: [3; 32],
+                products: Arc::from([]),
+                interfaces: BTreeMap::new(),
+                occurrence_products: Default::default(),
+                work: 0,
+                imports: 0,
+            })
+            .unwrap();
+        assert_eq!(seal().unwrap(), None);
+    }
+
+    #[test]
     fn package_body_replay_requires_exact_pin_and_full_parse_charge() {
         use tidepool_repr::execution_schema::{
             encoding::encode_projected_group, testing, ParseError,
@@ -1486,7 +1517,10 @@ impl WorldPackageRelation {
     pub(crate) fn held_inventory(
         tables: &BTreeMap<[u8; 32], Arc<Self>>,
         operation: &InventoryOperation,
-    ) -> CertResult<[u8; 32]> {
+    ) -> CertResult<Option<[u8; 32]>> {
+        // A target retained alongside a nonempty sibling can later be the
+        // only table in the stage. A cold transfer has no product inventory
+        // frame then. The stage still authenticates the table itself.
         let mut digests = BTreeSet::new();
         for table in tables.values() {
             crate::host_work::checkpoint().map_err(CertificationError::Interrupted)?;
@@ -1495,16 +1529,19 @@ impl WorldPackageRelation {
             ))?;
             operation.charge(issued.capture_work)?;
             if tables.len() == 1 {
-                return Ok(issued.inventory);
+                return Ok((!issued.products.is_empty()).then_some(issued.inventory));
             }
             operation.reserve::<([u8; 32], [usize; 6])>(table.products.len())?;
             digests.extend(table.products.iter().map(|file| file.sha256));
+        }
+        if digests.is_empty() {
+            return Ok(None);
         }
         let mut inventory = blake3::Hasher::new();
         for digest in digests {
             inventory.update(&digest);
         }
-        Ok(*inventory.finalize().as_bytes())
+        Ok(Some(*inventory.finalize().as_bytes()))
     }
 
     pub(crate) fn pins_products(&self, products: &[Arc<CertifiedPackageCodeProduct>]) -> bool {
