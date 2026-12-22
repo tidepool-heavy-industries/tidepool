@@ -51,7 +51,7 @@ import Data.IntMap.Strict qualified as IntMap
 import Control.Monad ((>=>), foldM, forM, forM_, unless, void, when)
 import GHC.Clock (getMonotonicTimeNSec)
 import Data.Word (Word32, Word64)
-import Data.IORef (newIORef, readIORef, writeIORef, modifyIORef', atomicModifyIORef')
+import Data.IORef (IORef, mkWeakIORef, newIORef, readIORef, writeIORef, modifyIORef', atomicModifyIORef')
 import Crypto.Hash.SHA256 qualified as SHA
 import Data.ByteString qualified as BS
 import Data.ByteString.Char8 qualified as BSC
@@ -105,9 +105,9 @@ import GHC.Tc.Utils.Monad (initIfaceCheck)
 import GHC.Data.Maybe qualified as MaybeErr
 import GHC.Unit.Home.ModInfo (HomeModInfo(..), HomeModLinkable(..), lookupHpt, addToHpt, emptyHomePackageTable, filterHpt)
 import GHC.Utils.Logger (Logger, initLogger, makeThreadSafe, popLogHook, pushLogHook)
-import GHC.Unit.Finder (initFinderCache, addHomeModuleToFinder, addModuleToFinder, findImportedModule)
+import GHC.Unit.Finder (initFinderCache, findExactModule, addHomeModuleToFinder, addModuleToFinder, findImportedModule)
 import GHC.Unit.Finder.Types (FinderCache(..), FindResult(..), InstalledFindResult(..))
-import GHC.Unit.Module.Location (ml_hi_file, ml_hs_file)
+import GHC.Unit.Module.Location (ml_hi_file, ml_hs_file, ml_obj_file, ml_dyn_obj_file, ml_hie_file)
 import GHC.Types.PkgQual (PkgQual(..), RawPkgQual(..))
 import Language.Haskell.Syntax.ImpExp (IsBootInterface(..))
 import GHC.Types.SourceText (sl_fs)
@@ -118,7 +118,7 @@ import GHC.Unit.Module.Graph (ModuleGraph, ModuleGraphNode(..), mgModSummaries',
 import GHC.Types.SourceFile (HscSource(..))
 import Control.Monad.IO.Class (liftIO)
 import GHC.Driver.Session (parseDynamicFilePragma, parseDynamicFlagsCmdLine, hasPprDebug
-  , importPaths, ghcMode, GhcMode(CompManager, OneShot), targetProfile, wopt_set, xopt, WarningFlag(Opt_WarnMissingSignatures))
+  , objectDir, hieDir, importPaths, ghcMode, GhcMode(CompManager, OneShot), targetProfile, wopt_set, xopt, WarningFlag(Opt_WarnMissingSignatures))
 import GHC.LanguageExtensions.Type qualified as LangExt
 import GHC.Types.Error (isEmptyMessages)
 import GHC.Types.SourceError (SourceError)
@@ -186,6 +186,8 @@ import Tidepool.GhcPipeline
   ( PreparedModuleObserver(..), PreparedModuleCompletionInputs(..) )
 import Tidepool.Timing (ReuseContext(..))
 import Tidepool.CompilerExecution (compilerExecutionGrant, withCompilerExecutor, runCompilerTasks, serialCompilerExecutionGrant)
+import System.Mem (performGC)
+import System.Mem.Weak (Weak, deRefWeak, mkWeakPtr)
 import System.Mem.StableName (makeStableName)
 import Tidepool.PreparedFormatting (resolveFormattingAuthority)
 import Tidepool.PreparedTime (resolveTimeAuthority)
@@ -193,7 +195,8 @@ import Tidepool.PreparedJson (resolveJsonAuthority)
 import Tidepool.PreparedSites (SiteRejection(..), resolvePreparedInterfaceSiblings, lookupPreparedVerb, preparedExecutableDependencies)
 import Tidepool.SiteClassifier (SiteFailure(..), classifySiteOccurrence)
 import Tidepool.EffectSchema (YieldSite(..), SiteType(..), mergeYieldSites)
-import GHC.Driver.Env (hsc_home_unit)
+import GHC.Driver.Config.Finder (initFinderOpts)
+import GHC.Driver.Env (hsc_home_unit, hsc_HUG, hsc_units, hsc_home_unit_maybe)
 import GHC.Unit.Home (isHomeUnit)
 import GHC.Core.DataCon (dataConWorkId, dataConTyCon)
 import GHC.Core.DataCon qualified as DC
@@ -9341,6 +9344,89 @@ candidateDeferredSourceBackedgeAt cyclic = withTiming $ withScratch $ \work -> d
     unless (counterValues "transaction_reused_source_products" diagnostics == [0]) $
       fail ("independent candidate SOURCE oracle unexpectedly reused a memo: " ++ diagnostics)
     homes prepared >>= mapM_ (field "independent cold candidate SOURCE oracle" boolTy)
+
+-- The successful package lookup is still reachable through the next
+-- attempt's Finder. The source attempt's output directories must not be.
+{-# NOINLINE importWithPrivateOutputs #-}
+importWithPrivateOutputs
+  :: FilePath -> HscEnv
+  -> IO (HscEnv, Module, BS.ByteString, Weak FilePath, Weak FilePath, Weak (IORef Int))
+importWithPrivateOutputs work initial = do
+  objects <- evaluate (work </> "private-objects")
+  hie <- evaluate (work </> "private-hie")
+  weakObjects <- mkWeakPtr objects Nothing
+  weakHie <- mkWeakPtr hie Nothing
+  visits <- newIORef (0 :: Int)
+  weakVisits <- mkWeakIORef visits (pure ())
+  let observe cache key = do
+        modifyIORef' visits (+1)
+        lookupFinderCache cache key
+      flags = (hsc_dflags initial) {objectDir=Just objects,hieDir=Just hie}
+      mark env = env {hsc_dflags=flags,hsc_FC=(hsc_FC env) {lookupFinderCache=observe (hsc_FC env)}}
+  -- Neither constructing the package cache nor adding a lookup should
+  -- keep the issuing environment alive.
+  packages <- newPackageFinderFacts (mark initial)
+  attempt <- mark <$> forkExactContextWithPackageFacts packages initial
+  (location,owner) <- findImportedModule attempt (mkModuleName "Data.List") NoPkgQual >>= \case
+    Found location owner | not (isHomeUnit (hsc_home_unit attempt) (moduleUnit owner)) ->
+      pure (location,owner)
+    _ -> fail "private Finder did not select installed Data.List"
+  installed <- BS.readFile (ml_hi_file location)
+  when (BS.null installed) (fail "empty installed Data.List interface")
+  -- GHC.Prim has a deliberately absent location. A failed package
+  -- search carries a lazy list of attempted paths.
+  let exact target = findExactModule (hsc_FC attempt) (initFinderOpts flags)
+        (fmap (initFinderOpts . homeUnitEnv_dflags) (hsc_HUG attempt))
+        (hsc_units attempt) (hsc_home_unit_maybe attempt) target
+      primitive = toUnitId <$> gHC_PRIM
+      missing = mkModule (moduleUnit primitive) (mkModuleName "NoInstalledPrimitiveModule")
+  exact primitive >>= \case
+    InstalledFound _ selected | selected == primitive -> pure ()
+    _ -> fail "package Finder lost the compiler primitive"
+  exact missing >>= \case
+    InstalledNotFound (_:_) _ -> pure ()
+    _ -> fail "a missing installed package module resolved"
+  count <- readIORef visits
+  unless (count > 0) (fail "private Finder observation did not run")
+  next <- forkExactContextWithPackageFacts packages initial
+  lookupFinderCache (hsc_FC next) (GWIB missing NotBoot) >>= \case
+    Just (InstalledNotFound (_:_) _) -> pure ()
+    _ -> fail "real installed package miss was lost between attempts"
+  pure (next,owner,installed,weakObjects,weakHie,weakVisits)
+
+packageFinderLifetime :: IO ()
+packageFinderLifetime = withScratch $ \work -> do
+  libdir <- getLibdir
+  runGhc (Just libdir) $ do
+    flags <- getSessionDynFlags
+    _ <- setSessionDynFlags flags
+    initial <- getSession
+    liftIO $ do
+      (next,owner,installed,weakObjects,weakHie,weakVisits) <- importWithPrivateOutputs work initial
+      performGC >> performGC
+      retainedObjects <- isJust <$> deRefWeak weakObjects
+      retainedHie <- isJust <$> deRefWeak weakHie
+      retainedFinder <- isJust <$> deRefWeak weakVisits
+      when (retainedObjects || retainedHie || retainedFinder) $
+        fail ("shared package cache retained request (objects,hie,finder): "
+          ++ show (retainedObjects,retainedHie,retainedFinder))
+      let key = GWIB (toUnitId <$> owner) NotBoot
+      lookupFinderCache (hsc_FC next) key >>= \case
+        Just (InstalledFound location actual) | actual == (toUnitId <$> owner) -> do
+          bytes <- BS.readFile (ml_hi_file location)
+          unless (installed == bytes) (fail "retained Finder changed installed package bytes")
+          let outputs = [ml_obj_file location, ml_dyn_obj_file location, ml_hie_file location]
+          when (any (work `isPrefixOf`) outputs) $
+            fail "shared package metadata retained a request output directory"
+          -- A new resolution to equal bytes at another path is still new.
+          witness <- packageImportRoot next owner >>= either fail pure
+          let alternate = work </> "rerouted.hi"
+          BS.writeFile alternate installed
+          addModuleToFinder (hsc_FC next) (GWIB owner NotBoot) location {ml_hi_file=alternate}
+          actualRoot <- packageImportRoot next owner >>= either fail pure
+          unless (witness /= actualRoot && actualRoot == witness {packagePath=alternate}) $
+            fail "detaching package locations erased a Finder reroute"
+        _ -> fail "no retained package observation to check"
 
 -- Observe actual GHC finder operations, without timing thresholds or compiler
 -- authority fixtures. A missing package key must never consult an ancestor

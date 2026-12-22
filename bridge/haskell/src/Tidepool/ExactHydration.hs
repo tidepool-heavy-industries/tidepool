@@ -93,7 +93,9 @@ import GHC.Unit.External (ExternalUnitCache(..), initExternalUnitCache, External
   , scopePackageFamilies, importedOrphanFamilies)
 import GHC.Unit.Module.Env (lookupModuleEnv, moduleEnvToList)
 import GHC.Unit.Finder (initFinderCache)
-import GHC.Unit.Finder.Types (FinderCache(..))
+import GHC.Unit.Finder.Types (FinderCache(..), InstalledFindResult(..))
+import GHC.Driver.Config.Finder (FinderOpts(..), initFinderOpts)
+import System.OsPath qualified as OsPath
 import GHC.Driver.Env.KnotVars (emptyKnotVars)
 import GHC.Unit.Home.ModInfo
   ( HomeModInfo(..), emptyHomeModInfoLinkable, emptyHomePackageTable, addToHpt
@@ -110,12 +112,12 @@ import GHC.Data.FastString (mkFastString, fsLit)
 import Data.IORef (IORef, newIORef, readIORef, modifyIORef', atomicModifyIORef')
 import GHC.IfaceToCore (typecheckIface)
 import GHC.Tc.Utils.Monad (initIfaceCheck, initIfaceLoad)
-import GHC.Unit.Module (Module, ModuleName, moduleName, moduleUnit, moduleNameString, mkModule, mkModuleName)
+import GHC.Unit.Module (Module, ModuleName, installedModuleEq, moduleName, moduleUnit, moduleNameString, mkModule, mkModuleName)
 import GHC.Unit.Module.Graph
   ( ModuleGraph, ModuleGraphNode(..), NodeKey(..), ModNodeKeyWithUid(..)
   , mgModSummaries', mkModuleGraph )
 import GHC.Unit.Module.Location
-  ( pattern ModLocation
+  ( pattern ModLocation, ModLocation(OsPathModLocation, ml_hi_file_ospath, ml_dyn_hi_file_ospath)
   , ml_hs_file, ml_hi_file, ml_dyn_hi_file, ml_obj_file, ml_dyn_obj_file, ml_hie_file )
 import GHC.Unit.Module.ModSummary (ModSummary(..))
 import GHC.Types.SourceFile (HscSource(..))
@@ -1334,7 +1336,38 @@ newPackageFinderFacts env = do
   -- orphan equations in each importer's local typechecking environment.
   atomicModifyIORef' owner (\eps -> (scopePackageFamilies eps, ()))
   issuer <- captureNameCacheIdentity (hsc_NC env)
-  PackageFinderFacts home issuer owner <$> initFinderCache
+  PackageFinderFacts home issuer owner <$> packageLocationCache (hsc_dflags env)
+
+-- GHC constructs package locations with lazy object and HIE output paths
+-- from the importing task's flags. Share only the exact installed inputs.
+-- Project package output coordinates under the installed path using the
+-- boot suffixes, without keeping either task settings or scratch paths.
+packageLocationCache :: DynFlags -> IO FinderCache
+packageLocationCache flags = do
+  cache <- initFinderCache
+  let options = initFinderOpts flags
+      !object = finder_objectSuf options
+      !dynamic = finder_dynObjectSuf options
+      !hie = finder_hieSuf options
+      detach result = case result of
+        InstalledFound location owner
+          -- GHC.Prim has no on-disk location, including no interface.
+          | installedModuleEq owner gHC_PRIM -> pure result
+          | otherwise -> do
+              hi <- evaluate (ml_hi_file_ospath location)
+              dynHi <- evaluate (ml_dyn_hi_file_ospath location)
+              let stored = OsPathModLocation Nothing hi dynHi
+                    (OsPath.replaceExtension hi object) (OsPath.replaceExtension hi dynamic)
+                    (OsPath.replaceExtension hi hie)
+              pure (InstalledFound stored owner)
+        -- GHC projects paths lazily from pairs containing whole locations.
+        InstalledNotFound paths unit -> do
+          mapM_ evaluate paths
+          mapM_ evaluate unit
+          pure result
+        InstalledNoPackage unit -> evaluate unit >> pure result
+  pure cache {addToFinderCache = \key value ->
+    detach value >>= addToFinderCache cache key}
 
 -- Standalone callers have no retained universe and share no finder facts.
 forkExactContext :: HscEnv -> IO HscEnv
