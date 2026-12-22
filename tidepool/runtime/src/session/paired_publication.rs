@@ -435,8 +435,8 @@ fn paired_version(base: &PublicManifestBase) -> String {
         "schema": "tidepool-paired-declaration-baseline-v4", "session": base.session.0,
         "owner": base.owner_stamp.owner.identity(), "epoch": base.owner_stamp.epoch,
         "target": target, "library": base.semantic.library,
-        "public": snapshot_digest(&base.semantic.expected_public), "private": snapshot_digest(&base.semantic.expected_private),
-        "public_view": base.semantic.public_view.version_fact(), "private_view": base.semantic.private_view.version_fact(),
+        "public": snapshot_digest(&base.semantic.expected_public), "private": snapshot_digest(base.semantic.expected_private()),
+        "public_view": base.semantic.public_view.version_fact(), "private_view": base.semantic.private_view().version_fact(),
     })).expect("paired baseline contains serializable identities");
     blake3::hash(&bytes).to_hex().to_string()
 }
@@ -587,7 +587,10 @@ impl FrozenWorldExecution {
         head.namespace == ExportNamespace::Value && self.binding_names.contains(&head.occurrence)
     }
 
-    #[cfg(test)]
+    pub(super) fn durable_owner(&self) -> Option<&RecoveryPublicOwner> {
+        self.durable_owner.as_ref()
+    }
+
     pub(super) fn native_write_ids(&self) -> &[SessionVarId] {
         &self.write_ids
     }
@@ -606,6 +609,9 @@ impl FrozenWorldExecution {
     }
     pub(super) fn private_snapshot(&self) -> &PublicVisibilitySnapshot {
         &self.private
+    }
+    pub(super) fn private_view(&self) -> &super::PublicationViewWitness {
+        &self.private_view
     }
     pub(super) fn private_view_is_current(
         &self,
@@ -1024,30 +1030,6 @@ impl PersistentSession {
         self.reserve_declaration_target(captured)
     }
 
-    fn capture_execution_target(
-        &self,
-        owner: Option<RecoveryPublicOwner>,
-        intent: &Arc<FrozenWorldExecution>,
-    ) -> Result<PublicManifestBase, SessionError> {
-        self.validate_world_execution_base(intent)?;
-        if intent.durable_owner != owner {
-            return Err(SessionError::WrongPublicManifestTicket);
-        }
-        let mut public = self.snapshot_publication_target_with_world(
-            owner,
-            intent.admitted.scope,
-            intent.private.scope,
-            intent.write_ids.clone(),
-            intent.private.source_instances.clone(),
-            Some(intent.world()),
-        )?;
-        public.intent = super::PublicationIntent::Final(intent.clone());
-        if public.semantic.expected_private != intent.private {
-            return Err(super::SessionTransitionReason::PreparedValueChanged.into());
-        }
-        Ok(public)
-    }
-
     fn capture_declaration_target(
         &self,
         public: PublicManifestBase,
@@ -1137,10 +1119,10 @@ impl PersistentSession {
         if self
             .public_visibility_snapshot_in(base.private_scope)
             .as_ref()
-            != Some(&base.semantic.expected_private)
+            != Some(base.semantic.expected_private())
             || !base
                 .semantic
-                .private_view
+                .private_view()
                 .is_current(self, base.private_scope)?
         {
             return Err(SessionError::StaleStagedDeclaration);

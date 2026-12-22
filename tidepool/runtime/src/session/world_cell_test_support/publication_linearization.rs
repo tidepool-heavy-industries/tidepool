@@ -443,6 +443,8 @@ fn fixed_sibling_intents_restage_after_observation_and_domain_changes_without_re
         .state
         .public_visibility_snapshot_in(a.private_scope())
         .unwrap();
+    use crate::session::persistent::VISIBILITY_SNAPSHOTS;
+    let before_capture = VISIBILITY_SNAPSHOTS.get();
     let ExecutionPublication::Bindings(base_a) = resident
         .state
         .restage_execution_publication(owner_a.clone(), intent_a.clone())
@@ -450,6 +452,7 @@ fn fixed_sibling_intents_restage_after_observation_and_domain_changes_without_re
     else {
         panic!("binding-only publication");
     };
+    let capture_reads = VISIBILITY_SNAPSHOTS.get() - before_capture;
     let staged_a = base_a.stage().unwrap();
 
     // B observes its own completed value while A's immutable result is staged.
@@ -483,6 +486,7 @@ fn fixed_sibling_intents_restage_after_observation_and_domain_changes_without_re
         panic!("allocation refill must invalidate the staged metadata")
     };
     assert_eq!(decision_a.phase(), PublicationPhase::Running);
+    let before_refresh = VISIBILITY_SNAPSHOTS.get();
     let crate::session::PublicationAttempt::RestageMetadata(certified) = resident
         .state
         .restage_publication_metadata(certified)
@@ -490,6 +494,7 @@ fn fixed_sibling_intents_restage_after_observation_and_domain_changes_without_re
     else {
         panic!("allocation refill preserves the completed binding")
     };
+    let refresh_reads = VISIBILITY_SNAPSHOTS.get() - before_refresh;
     let refreshed_a = certified.stage().unwrap();
 
     let intent_b = resident.freeze_private_execution(&b).unwrap();
@@ -515,6 +520,7 @@ fn fixed_sibling_intents_restage_after_observation_and_domain_changes_without_re
             .unwrap(),
         before_a
     );
+    let before_attempt = VISIBILITY_SNAPSHOTS.get();
     assert!(matches!(
         resident
             .state
@@ -523,6 +529,10 @@ fn fixed_sibling_intents_restage_after_observation_and_domain_changes_without_re
         crate::session::PublicationAttempt::Settled(PublicManifestCommit::Durable)
     ));
     assert_eq!(decision_a.phase(), PublicationPhase::Published);
+    let attempt_reads = VISIBILITY_SNAPSHOTS.get() - before_attempt;
+    // Each immutable observation needs the two endpoints once. The final
+    // pre-claim check must also revalidate the private execution after prep.
+    assert_eq!((capture_reads, refresh_reads, attempt_reads), (2, 2, 3));
     assert_eq!(
         resident
             .state

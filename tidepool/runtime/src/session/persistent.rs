@@ -646,6 +646,15 @@ enum NativeInstallationSource<'a> {
     Checked(super::turn::CurrentNativeSources<'a>),
 }
 
+/// A private World checked under this uninterrupted session borrow. Only
+/// the issuing observation may supply private compiler and binding facts.
+struct CurrentWorldExecution<'a>(&'a Arc<super::FrozenWorldExecution>);
+
+#[cfg(test)]
+thread_local! {
+    pub(in crate::session) static VISIBILITY_SNAPSHOTS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 impl PersistentSession {
     /// Own source preparation for callers that hold the session substrate.
     pub fn with_source_compiler_transaction<T>(
@@ -3244,14 +3253,15 @@ impl PersistentSession {
         }
         let lib = self.lib.as_ref()?;
         let source_selection = self.bindings.scope_snapshot(&self.scopes, scope).ok()?;
-        let mut bindings: Vec<_> = self
+        let bindings = self
             .bindings
             .iter_current_in(&self.scopes, scope)
             .into_iter()
             .map(|(name, entry)| (name.0.clone(), entry.id))
             .collect();
-        bindings.sort_by(|a, b| a.0.cmp(&b.0));
         let source_instances = self.bindings.source_instance_keys_in(&self.scopes, scope);
+        #[cfg(test)]
+        VISIBILITY_SNAPSHOTS.set(VISIBILITY_SNAPSHOTS.get() + 1);
         Some(super::PublicVisibilitySnapshot {
             scope,
             epoch: self
@@ -4154,14 +4164,33 @@ impl PersistentSession {
         )
     }
 
-    pub(super) fn snapshot_publication_target_with_world(
+    pub(super) fn capture_execution_target(
+        &self,
+        owner: Option<RecoveryPublicOwner>,
+        intent: &Arc<super::FrozenWorldExecution>,
+    ) -> Result<PublicManifestBase, SessionError> {
+        let observed = self.validate_world_execution_base(intent)?;
+        if intent.durable_owner() != owner.as_ref() {
+            return Err(SessionError::WrongPublicManifestTicket);
+        }
+        self.snapshot_publication_target_with_world(
+            owner,
+            intent.admitted_scope(),
+            intent.private_scope(),
+            intent.native_write_ids().to_vec(),
+            intent.private_snapshot().source_instances.clone(),
+            Some(observed),
+        )
+    }
+
+    fn snapshot_publication_target_with_world(
         &self,
         owner: Option<RecoveryPublicOwner>,
         public_scope: ScopeId,
         private_scope: ScopeId,
         write_ids: Vec<SessionVarId>,
         source_keys: SourceLeaseKeys,
-        world: Option<&super::paired_publication::WorldExecutionIntent>,
+        world: Option<CurrentWorldExecution<'_>>,
     ) -> Result<PublicManifestBase, SessionError> {
         if !self.scopes.is_live(public_scope) {
             return Err(SessionError::DeadScope(public_scope));
@@ -4180,9 +4209,6 @@ impl PersistentSession {
             .map_err(SessionError::InvalidPublicBindingPromotion)?;
         let expected_public = self
             .public_visibility_snapshot_in(public_scope)
-            .ok_or(SessionError::MissingDeclarationLibrary)?;
-        let expected_private = self
-            .public_visibility_snapshot_in(private_scope)
             .ok_or(SessionError::MissingDeclarationLibrary)?;
         let final_source_instances = if let Some(owner) = &owner {
             let previous = self
@@ -4213,7 +4239,12 @@ impl PersistentSession {
             .lib
             .as_ref()
             .ok_or(SessionError::MissingDeclarationLibrary)?;
-        let (public_view, private_view) = if let Some(world) = world {
+        let (public_view, intent) = if let Some(CurrentWorldExecution(execution)) = world {
+            if execution.private_scope() != private_scope
+                || execution.admitted_scope() != public_scope
+            {
+                return Err(SessionError::WrongPublicManifestTicket);
+            }
             let public = lib
                 .tips
                 .get(&public_scope)
@@ -4224,16 +4255,7 @@ impl PersistentSession {
                 &public.base,
                 &public.base.source,
                 &public_custody.original_source,
-            )? || !self.retained_world_base_is_current(
-                &world.private.base,
-                &world.source,
-                &world.original_source,
-            )? || lib
-                .tips
-                .get(&private_scope)
-                .and_then(|tip| tip.inspection_world.as_ref())
-                .is_none_or(|current| !Arc::ptr_eq(current, &world.private))
-            {
+            )? {
                 return Err(SessionError::WorldCellPublicationBaseStale);
             }
             (
@@ -4242,11 +4264,7 @@ impl PersistentSession {
                     binding_snapshot: public.base.binding_snapshot.clone(),
                     logical: *public.world.logical_id(),
                 },
-                super::PublicationViewWitness::World {
-                    key: world.private.base.key.clone(),
-                    binding_snapshot: world.private.base.binding_snapshot.clone(),
-                    logical: *world.private.world.logical_id(),
-                },
+                super::PublicationIntent::Final(execution.clone()),
             )
         } else {
             (
@@ -4254,18 +4272,22 @@ impl PersistentSession {
                     self.compile_view_digest_in(public_scope)
                         .ok_or(SessionError::StaleStagedDeclaration)?,
                 ),
-                super::PublicationViewWitness::Finite(
-                    self.compile_view_digest_in(private_scope)
-                        .ok_or(SessionError::StaleStagedDeclaration)?,
-                ),
+                super::PublicationIntent::HostBindings {
+                    snapshot: self
+                        .public_visibility_snapshot_in(private_scope)
+                        .ok_or(SessionError::MissingDeclarationLibrary)?,
+                    view: super::PublicationViewWitness::Finite(
+                        self.compile_view_digest_in(private_scope)
+                            .ok_or(SessionError::StaleStagedDeclaration)?,
+                    ),
+                },
             )
         };
         let semantic = super::PublicationSemanticBase {
             library: lib.compile_view_identity,
             expected_public,
-            expected_private,
             public_view,
-            private_view,
+            intent,
         };
         let base = if let Some(owner) = owner {
             lib.snapshot_public_manifest(
@@ -4290,9 +4312,6 @@ impl PersistentSession {
             PublicManifestBase {
                 owner_stamp: super::OwnerStamp::capture(self.admission_owner()),
                 semantic,
-                intent: super::PublicationIntent::HostBindings(
-                    super::BindingPublicationPolicy::ExactPromotion,
-                ),
                 session: lib.id,
                 path: lib.root.clone(),
                 target: super::PublicPublicationBaseline::Ephemeral,
@@ -4340,54 +4359,58 @@ impl PersistentSession {
             super::PublicPublicationBaseline::Durable(base) => Some(base.owner.clone()),
             super::PublicPublicationBaseline::Ephemeral => None,
         };
-        let mut current = self.snapshot_publication_target_with_world(
+        let observed = match &old.semantic.intent {
+            super::PublicationIntent::Final(intent) => {
+                match self.validate_world_execution_base(intent) {
+                    Ok(observed) => Some(observed),
+                    Err(error) => {
+                        return Ok(super::PublicationAttempt::Settled(
+                            PublicManifestCommit::Refused {
+                                error: Box::new(error),
+                            },
+                        ))
+                    }
+                }
+            }
+            super::PublicationIntent::HostBindings { .. } => None,
+        };
+        let current = self.snapshot_publication_target_with_world(
             owner,
             old.public_scope,
             old.private_scope,
             old.write_ids.clone(),
             old.source_keys.clone(),
-            match &old.intent {
-                super::PublicationIntent::Final(intent) => Some(intent.world()),
-                _ => None,
-            },
+            observed,
         )?;
-        if current.semantic.expected_private != old.semantic.expected_private
-            || current.semantic.private_view != old.semantic.private_view
-        {
-            return Ok(super::PublicationAttempt::Settled(
-                PublicManifestCommit::Refused {
-                    error: Box::new(SessionError::StaleStagedDeclaration),
-                },
-            ));
-        }
-        if current.semantic.expected_public != old.semantic.expected_public
-            || current.semantic.public_view != old.semantic.public_view
-        {
-            if let super::PublicationIntent::Final(intent) = &old.intent {
-                return Ok(super::PublicationAttempt::Rebase(intent.clone()));
-            }
-        }
-        if let super::PublicationIntent::Final(intent) = &old.intent {
-            if let Err(error) = self.validate_world_execution_base(intent) {
+        match &old.semantic.intent {
+            super::PublicationIntent::HostBindings { snapshot, view }
+                if current.semantic.expected_private() != snapshot
+                    || current.semantic.private_view() != view =>
+            {
                 return Ok(super::PublicationAttempt::Settled(
                     PublicManifestCommit::Refused {
-                        error: Box::new(error),
+                        error: Box::new(SessionError::StaleStagedDeclaration),
                     },
                 ));
             }
+            super::PublicationIntent::Final(intent)
+                if current.semantic.expected_public != old.semantic.expected_public
+                    || current.semantic.public_view != old.semantic.public_view =>
+            {
+                return Ok(super::PublicationAttempt::Rebase(intent.clone()));
+            }
+            _ => {}
         }
-        current.intent = old.intent.clone();
         *certified.base_mut() = current;
         Ok(super::PublicationAttempt::RestageMetadata(certified))
     }
 
-    /// Exact World premises for installing a final binding/world pair. This is
-    /// an observation of the SAME published association and admitted Arcs, not
-    /// an issuer: it never reconstructs a compiler world or a public view.
-    pub(super) fn validate_world_execution_base(
-        &self,
-        intent: &super::FrozenWorldExecution,
-    ) -> Result<(), SessionError> {
+    /// Revalidate the original compiler association, physical custody and
+    /// current private winners before using the frozen execution's facts.
+    fn validate_world_execution_base<'a>(
+        &'a self,
+        intent: &'a Arc<super::FrozenWorldExecution>,
+    ) -> Result<CurrentWorldExecution<'a>, SessionError> {
         let world = intent.world();
         if !intent.owner_matches(self.admission_owner()) {
             return Err(super::SessionTransitionReason::OwnerChanged.into());
@@ -4425,7 +4448,7 @@ impl PersistentSession {
         {
             return Err(super::SessionTransitionReason::PreparedValueChanged.into());
         }
-        Ok(())
+        Ok(CurrentWorldExecution(intent))
     }
 
     /// Admit the frontend's short control claim only after exact native preflight.
@@ -4435,7 +4458,7 @@ impl PersistentSession {
         ticket: StagedPublicManifest,
         claim: impl FnOnce() -> Option<super::PublicationClaim>,
     ) -> Result<super::PublicationAttempt, SessionError> {
-        if let super::PublicationIntent::Final(intent) = &ticket.intent {
+        if let super::PublicationIntent::Final(intent) = &ticket.semantic.intent {
             let world = intent.world();
             {
                 let mut originals = vec![world.original_source.clone()];
@@ -4491,47 +4514,41 @@ impl PersistentSession {
             .lib
             .as_ref()
             .ok_or(SessionError::MissingDeclarationLibrary)?;
-        let world_execution = match &ticket.intent {
-            super::PublicationIntent::Final(intent) => Some(intent.clone()),
-            _ => None,
-        };
-        if let Some(intent) = &world_execution {
-            if let Err(error) = self.validate_world_execution_base(intent) {
-                return Ok(super::PublicationAttempt::Settled(
-                    PublicManifestCommit::Refused {
-                        error: Box::new(error),
-                    },
-                ));
-            }
-        }
-        let activation_input = match &ticket.intent {
-            super::PublicationIntent::HostBindings(policy) => {
-                *policy == super::BindingPublicationPolicy::ActivationInput
-            }
+        let world_execution = match &ticket.semantic.intent {
             super::PublicationIntent::Final(intent) => {
-                intent.binding_policy == super::BindingPublicationPolicy::ActivationInput
+                if let Err(error) = self.validate_world_execution_base(intent) {
+                    return Ok(super::PublicationAttempt::Settled(
+                        PublicManifestCommit::Refused {
+                            error: Box::new(error),
+                        },
+                    ));
+                }
+                Some(intent.clone())
+            }
+            super::PublicationIntent::HostBindings { snapshot, view } => {
+                if self
+                    .public_visibility_snapshot_in(ticket.private_scope)
+                    .as_ref()
+                    != Some(snapshot)
+                    || !view.is_current(self, ticket.private_scope)?
+                {
+                    return Ok(super::PublicationAttempt::Settled(
+                        PublicManifestCommit::Refused {
+                            error: Box::new(SessionError::StaleStagedDeclaration),
+                        },
+                    ));
+                }
+                None
             }
         };
+        let activation_input = world_execution.as_ref().is_some_and(|intent| {
+            intent.binding_policy == super::BindingPublicationPolicy::ActivationInput
+        });
         if activation_input
             && lib
                 .current_decl_heads_in(ticket.public_scope)
                 .iter()
                 .any(|(name, _)| name == "sessionInput")
-        {
-            return Ok(super::PublicationAttempt::Settled(
-                PublicManifestCommit::Refused {
-                    error: Box::new(SessionError::StaleStagedDeclaration),
-                },
-            ));
-        }
-        if self
-            .public_visibility_snapshot_in(ticket.private_scope)
-            .as_ref()
-            != Some(&ticket.semantic.expected_private)
-            || !ticket
-                .semantic
-                .private_view
-                .is_current(self, ticket.private_scope)?
         {
             return Ok(super::PublicationAttempt::Settled(
                 PublicManifestCommit::Refused {
@@ -4548,11 +4565,11 @@ impl PersistentSession {
                 .public_view
                 .is_current(self, ticket.public_scope)?
         {
-            return Ok(match &ticket.intent {
+            return Ok(match &ticket.semantic.intent {
                 super::PublicationIntent::Final(intent) => {
                     super::PublicationAttempt::Rebase(intent.clone())
                 }
-                super::PublicationIntent::HostBindings(_) => {
+                super::PublicationIntent::HostBindings { .. } => {
                     super::PublicationAttempt::RestageMetadata(ticket.certified)
                 }
             });
@@ -4593,7 +4610,7 @@ impl PersistentSession {
             )
         }
         .map_err(SessionError::InvalidPublicBindingPromotion)?;
-        let prepared = match &ticket.intent {
+        let prepared = match &ticket.semantic.intent {
             super::PublicationIntent::Final(intent) => self
                 .bindings
                 .prepare_world_execution_selection(
@@ -4604,7 +4621,7 @@ impl PersistentSession {
                     prepared,
                 )
                 .map_err(SessionError::InvalidPublicBindingPromotion)?,
-            super::PublicationIntent::HostBindings(_) => prepared,
+            super::PublicationIntent::HostBindings { .. } => prepared,
         };
         let declared_names = publication
             .as_ref()
@@ -4768,7 +4785,7 @@ impl PersistentSession {
         // The source guards and exclusive checkout still cover this final
         // compare after every fallible construction, before the commit claim.
         if let Some(intent) = &world_execution {
-            let current = self.validate_world_execution_base(intent).and_then(|()| {
+            let current = self.validate_world_execution_base(intent).and_then(|_| {
                 if ticket
                     .semantic
                     .public_view
@@ -6874,7 +6891,7 @@ pub(super) mod checkpoint_scope_tests {
                 .unwrap();
             assert!(std::ptr::eq(
                 &*frozen.source_instances,
-                &*publication.semantic.expected_private.source_instances,
+                &*publication.semantic.expected_private().source_instances,
             ));
             let staged = publication.stage().unwrap();
             assert!(matches!(
@@ -6915,7 +6932,7 @@ pub(super) mod checkpoint_scope_tests {
             .unwrap();
         assert_eq!(
             unchanged.source_keys,
-            unchanged.semantic.expected_private.source_instances
+            unchanged.semantic.expected_private().source_instances
         );
         let before = session.public_visibility_snapshot_in(public).unwrap();
         assert!(std::ptr::eq(

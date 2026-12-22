@@ -719,14 +719,30 @@ impl OwnerStamp {
     }
 }
 
-/// Exact relevant visibility and scoped compiler commitments; allocation is excluded.
-#[derive(Clone, PartialEq, Eq)]
+/// Exact relevant visibility and scoped compiler commitments. An execution
+/// already owns its private snapshot and view, even across metadata retries.
+#[derive(Clone)]
 pub struct PublicationSemanticBase {
     library: uuid::Uuid,
     expected_public: PublicVisibilitySnapshot,
-    expected_private: PublicVisibilitySnapshot,
     public_view: PublicationViewWitness,
-    private_view: PublicationViewWitness,
+    intent: PublicationIntent,
+}
+
+impl PublicationSemanticBase {
+    fn expected_private(&self) -> &PublicVisibilitySnapshot {
+        match &self.intent {
+            PublicationIntent::Final(intent) => intent.private_snapshot(),
+            PublicationIntent::HostBindings { snapshot, .. } => snapshot,
+        }
+    }
+
+    fn private_view(&self) -> &PublicationViewWitness {
+        match &self.intent {
+            PublicationIntent::Final(intent) => intent.private_view(),
+            PublicationIntent::HostBindings { view, .. } => view,
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -816,7 +832,10 @@ pub struct DurableWriteBase {
 #[derive(Clone)]
 enum PublicationIntent {
     Final(Arc<FrozenWorldExecution>),
-    HostBindings(BindingPublicationPolicy),
+    HostBindings {
+        snapshot: PublicVisibilitySnapshot,
+        view: PublicationViewWitness,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -830,7 +849,6 @@ enum BindingPublicationPolicy {
 pub struct PublicManifestBase {
     owner_stamp: OwnerStamp,
     semantic: PublicationSemanticBase,
-    intent: PublicationIntent,
     session: SessionId,
     path: PathBuf,
     target: PublicPublicationBaseline,
@@ -1527,7 +1545,6 @@ impl SessionLib {
         Ok(PublicManifestBase {
             owner_stamp,
             semantic,
-            intent: PublicationIntent::HostBindings(BindingPublicationPolicy::ExactPromotion),
             session: self.id,
             path: state.path.clone(),
             target: PublicPublicationBaseline::Durable(DurableWriteBase {
