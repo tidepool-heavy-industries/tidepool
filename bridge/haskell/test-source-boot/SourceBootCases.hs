@@ -61,7 +61,7 @@ import Data.Map.Strict qualified as Map
 import Data.Set qualified as Set
 import Data.Text qualified as T
 import Data.Text.Encoding qualified as TE
-import GHC (runGhc, getSession, setSession, getSessionDynFlags, setSessionDynFlags, lookupName, TyThing(ATyCon), SafeHaskellMode(Sf_None), ms_mod, ms_mod_name, ms_location, ms_hsc_src, ms_hspp_buf, ms_hspp_file, ms_hspp_opts, parseModule, typecheckModule, TypecheckedModule(..), ParsedModule(..))
+import GHC (runGhc, getSession, setSession, getSessionDynFlags, setSessionDynFlags, lookupName, TyThing(ATyCon, AnId), SafeHaskellMode(Sf_None), ms_mod, ms_mod_name, ms_location, ms_hsc_src, ms_hspp_buf, ms_hspp_file, ms_hspp_opts, parseModule, typecheckModule, TypecheckedModule(..), ParsedModule(..))
 import GHC.Stg.Syntax (GenStgTopBinding(..), GenStgBinding(..))
 import GHC (GhcLink(NoLink), LoadHowMuch(LoadAllTargets), SuccessFlag(..), noBackend, guessTarget, setTargets, depanal)
 import GHC.Driver.Main (Messager)
@@ -90,20 +90,20 @@ import GHC.Types.Id (idName, idType, mkSysLocal, setIdName, setIdUnfolding, real
 import GHC.Types.Literal (Literal(..), LitNumType(..))
 import GHC.Types.Name (nameModule_maybe, getOccString, nameOccName, nameSrcSpan, nameUnique, mkExternalName, mkInternalName)
 import GHC.Types.Avail (availNames)
-import GHC.Types.TypeEnv (typeEnvIds)
+import GHC.Types.TypeEnv (typeEnvIds, lookupTypeEnv)
 import GHC.Types.Unique.Supply (mkSplitUniqSupply, takeUniqFromSupply)
 import GHC.Types.Unique (getKey, mkUniqueGrimily)
 import GHC.Types.Name.Cache (NameCache(..))
 import GHC.Utils.Outputable (ppr, showSDocUnsafe, text)
-import GHC.Driver.Env (HscEnv(..), hsc_HPT, hscUpdateHPT, hscEPS)
+import GHC.Driver.Env (HscEnv(..), hscUpdateFlags, hsc_HPT, hscUpdateHPT, hscEPS)
 import GHC.Driver.Env.KnotVars (knotVarElems)
 import GHC.Driver.Env.Types (hsc_unit_env)
 import GHC.Unit.Env (UnitEnv(..), HomeUnitEnv(..), unitEnv_insert, unitEnv_delete, ue_currentHomeUnitEnv, ue_units)
 import GHC.Unit.Info (PackageName(..))
 import GHC.Unit.State (lookupPackageName)
 import GHC.Data.FastString (fsLit)
-import GHC.Unit.External (ExternalUnitCache(..), ExternalPackageState(eps_PIT, eps_inst_env))
-import GHC.Unit.Module.Env (lookupModuleEnv, extendModuleEnv)
+import GHC.Unit.External (ExternalUnitCache(..), ExternalPackageState(eps_PIT, eps_inst_env, eps_stats, eps_PTE, eps_iface_bytecode), EpsStats(n_ifaces_in, n_decls_out))
+import GHC.Unit.Module.Env (moduleEnvToList, lookupModuleEnv, extendModuleEnv)
 import GHC.Iface.Load (loadInterface, WhereFrom(ImportBySystem))
 import GHC.Tc.Utils.Monad (initIfaceCheck)
 import GHC.Data.Maybe qualified as MaybeErr
@@ -128,7 +128,12 @@ import GHC.LanguageExtensions.Type qualified as LangExt
 import GHC.Types.Error (isEmptyMessages, MessageClass(MCOutput, MCDiagnostic), Severity(SevError), mkUnknownDiagnostic)
 import GHC.Types.SourceError (SourceError)
 import GHC.Types.Name.Set (nameSetElemsStable)
-import GHC.Driver.Hooks (hscCompileCoreExprHook, runMetaHook)
+import System.Mem (performMajorGC)
+import System.Mem.Weak qualified as Weak
+import GHC.Driver.Pipeline.Phases (PhaseHook(..))
+import GHC.Driver.Session (DumpFlag(Opt_D_dump_if_trace), GeneralFlag(Opt_IgnoreInterfacePragmas), dopt_set, gopt_set)
+import GHC.Utils.TmpFs (TmpFs, initTmpFs)
+import GHC.Driver.Hooks (runPhaseHook, hscCompileCoreExprHook, runMetaHook)
 import GHC.Iface.Make (mkIfaceTc)
 import GHC.Iface.Recomp (MaybeValidated(..), checkOldIface)
 import GHC.Iface.Tidy (mkBootModDetailsTc)
@@ -9163,6 +9168,81 @@ verifyHydration work cold = do
     case restored of
       Left reason -> liftIO (fail ("fresh SOURCE hydration refused: " ++ reason))
       Right _ -> pure ()
+
+-- Lazily checked declarations can outlive the request that read the interface.
+-- Each private hook closes over the same marker, including the unforced
+-- diagnostic origin. The weak references must be dead before a second scope
+-- demands the first scope's declarations.
+{-# NOINLINE importFromPrivateScope #-}
+importFromPrivateScope
+  :: HscEnv -> IO (Module, Weak.Weak (IORef Int), Weak.Weak TmpFs, IORef Int)
+importFromPrivateScope lane = do
+  marker <- newIORef (0 :: Int)
+  calls <- newIORef (0 :: Int)
+  tmp <- initTmpFs >>= evaluate
+  weakMarker <- mkWeakIORef marker (pure ())
+  weakTmp <- Weak.mkWeakPtr tmp Nothing
+  let touched = atomicModifyIORef' marker (\n -> (n+1,())) >>
+        atomicModifyIORef' calls (\n -> (n+1,()))
+      traced = hscUpdateFlags
+        (\flags -> gopt_set (dopt_set flags Opt_D_dump_if_trace) Opt_IgnoreInterfacePragmas) lane
+      private = traced
+        { hsc_logger = pushLogHook (\_ _ _ _ _ -> touched) (hsc_logger traced)
+        , hsc_hooks = (hsc_hooks traced)
+            { runPhaseHook = Just (PhaseHook (\_ -> touched >> fail "unexpected compiler phase")) }
+        , hsc_tmpfs = tmp
+        , hsc_FC = (hsc_FC traced)
+            { lookupFinderCache = \key -> touched >> lookupFinderCache (hsc_FC traced) key } }
+      origin = if marker == calls then text "unused" else text "request origin"
+  found <- findImportedModule private (mkModuleName "Data.Text") NoPkgQual
+  owner <- case found of
+    Found _ m -> evaluate m
+    _ -> fail "Data.Text is missing from the compiler package closure"
+  before <- hscEPS lane
+  when (isJust (lookupModuleEnv (eps_PIT before) owner)) $
+    fail "Data.Text already loaded before the first importer"
+  loaded <- initIfaceCheck origin private
+    (loadInterface (text "private importer") owner ImportBySystem)
+  case loaded of
+    MaybeErr.Succeeded iface | mi_module iface == owner -> pure ()
+    _ -> fail "Data.Text interface load failed"
+  observed <- readIORef calls
+  when (observed == 0) (fail "private importer hooks were never active")
+  writeIORef calls 0
+  pure (owner,weakMarker,weakTmp,calls)
+
+sharedLazyPackageLifetime :: IO ()
+sharedLazyPackageLifetime =
+  withResidentCompilerScopes [] $ \runScope -> do
+    (owner,marker,tmp,calls) <- runScope (pure ()) $ \scope ->
+      scopedRunGhc scope getSession >>= importFromPrivateScope
+    performMajorGC >> performMajorGC
+    hooksLive <- isJust <$> Weak.deRefWeak marker
+    tmpLive <- isJust <$> Weak.deRefWeak tmp
+    runScope (pure ()) $ \scope -> do
+      lane <- scopedRunGhc scope getSession
+      before <- hscEPS lane
+      iface <- maybe (fail "lost shared package interface after END") pure
+        (lookupModuleEnv (eps_PIT before) owner)
+      let ids = [i | exported <- mi_exports iface, name <- availNames exported
+                   , Just (AnId i) <- [lookupTypeEnv (eps_PTE before) name]]
+      unfoldings <- evaluate (length [() | i <- ids, isJust (maybeUnfoldingTemplate (realIdUnfolding i))])
+      after <- hscEPS lane
+      lateCalls <- readIORef calls
+      let delta field = field (eps_stats after) - field (eps_stats before)
+          bytecode = length (moduleEnvToList (eps_iface_bytecode after))
+      unless (delta n_decls_out > 0 && delta n_ifaces_in > 0) $
+        fail "second importer did not force deferred package declarations and dependencies"
+      unless (not hooksLive && not tmpLive && lateCalls == 0 && unfoldings > 0 && bytecode == 0) $
+        fail ("shared packages inherited private state (hooks live, tmp live, late hooks, unfoldings, bytecode actions): "
+          ++ show (hooksLive,tmpLive,lateCalls,unfoldings,bytecode))
+      -- A fresh EPS must neither follow the shared loader nor change ordinary
+      -- GHC's interface policy.
+      independent <- freshExactContext lane
+      _ <- importFromPrivateScope independent
+      standalone <- hscEPS independent
+      unless (isJust (lookupModuleEnv (eps_iface_bytecode standalone) owner)) $
+        fail "standalone package loader inherited the shared interface policy"
 
 -- END releases the active environment while completed dependency owners stay
 -- selectable from the fixed compiler universe in the next request.

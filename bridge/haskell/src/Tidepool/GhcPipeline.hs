@@ -87,7 +87,7 @@ import GHC.Data.StringBuffer (stringToStringBuffer, hGetStringBuffer)
 import qualified GHC.Data.Maybe as MaybeErr
 import GHC.Driver.Backend (backendGeneratesCode, backendWritesFiles, backendCanReuseLoadedCode)
 import GHC.Driver.Env (hscUpdateFlags, hscUpdateHPT, hsc_HPT, hsc_home_unit, runHsc')
-import GHC.Driver.Env.Types (HscEnv(hsc_mod_graph, hsc_unit_env, hsc_logger, hsc_dflags, hsc_FC, hsc_targets, hsc_hooks, hsc_interp, hsc_type_env_vars, hsc_tmpfs))
+import GHC.Driver.Env.Types (HscEnv(hsc_mod_graph, hsc_unit_env, hsc_logger, hsc_dflags, hsc_FC, hsc_targets, hsc_hooks, hsc_interp, hsc_package_base, hsc_type_env_vars, hsc_tmpfs))
 import GHC.Driver.Monad (reflectGhc, reifyGhc, Session(..))
 import GHC.Unit.Home.ModInfo (HomeModInfo(..), HomePackageTable, HomeModLinkable(..), emptyHomeModInfoLinkable, emptyHomePackageTable, justBytecode, addToHpt, lookupHpt, eltsHpt)
 import GHC.Unit.Module.ModDetails (ModDetails, md_types)
@@ -11381,11 +11381,11 @@ withCompilerUniverse mode baseIncludes useRequests = do
     liftIO (validateCompilerPackageBootConfiguration packageBoot parserFlags)
     let bootstrapFlags = gopt_set (extractionDynFlags parserFlags baseIncludes) Opt_ExternalInterpreter
     _ <- setSessionDynFlags bootstrapFlags
-    baseEnv <- getSession
+    initialized <- getSession
     -- GHC initializes the target's platform constants with its package universe.
     -- Retained views must reset to that initialized profile, not the bootstrap.
-    let baseFlags = hsc_dflags baseEnv
-    packageAssociation <- liftIO (validateCompilerPackageBoot packageBoot libdir baseEnv)
+    let baseFlags = hsc_dflags initialized
+    packageAssociation <- liftIO (validateCompilerPackageBoot packageBoot libdir initialized)
     worldDirectory <- liftIO $ case packageAssociation of
       Nothing -> pure Nothing
       Just _ -> do
@@ -11397,12 +11397,18 @@ withCompilerUniverse mode baseIncludes useRequests = do
         unless (exists && canonical == directory) (fail "compiler world directory is not its canonical owned directory")
         pure (Just directory)
     interpreter <- liftIO (newIORef (CompilerInterpreterState 0 Map.empty))
-    packageFinder <- liftIO (newPackageFinderFacts baseEnv)
-    boot <- liftIO $ do
-      environment <- retainClosedHomeContext packageFinder Nothing baseEnv
-      unless (null (eltsHpt (hsc_HPT environment)))
-        (throwIO CompilerBootContainsHomeInterfaces)
-      pure (CompilerBootContext environment packageFinder)
+    packageFinder <- liftIO (newPackageFinderFacts initialized)
+    closed <- liftIO (retainClosedHomeContext packageFinder Nothing initialized)
+    unless (null (eltsHpt (hsc_HPT closed)))
+      (liftIO (throwIO CompilerBootContainsHomeInterfaces))
+    -- Lazy package declarations can load more packages after the importing
+    -- request ends. Keep that entire closure on the initialized package view,
+    -- including transitive loads. Never retain a request hook or interpreter.
+    let attach env = env { hsc_package_base = Just packages }
+        packages = attach (closed { hsc_interp = Nothing })
+        baseEnv = attach initialized
+        boot = CompilerBootContext (attach closed) packageFinder
+    setSession baseEnv
     packagePreparation <- liftIO $ case boot of
       CompilerBootContext environment _ -> newPackagePreparationContext environment
     originalInputs <- liftIO newExactInputOwner

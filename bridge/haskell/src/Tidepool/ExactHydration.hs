@@ -1312,6 +1312,7 @@ freshExactContext env = do
           (ue_home_unit_graph units)
     pure cleared
       { hsc_FC = finder
+      , hsc_package_base = Nothing
       , hsc_targets = []
       , hsc_mod_graph = mkModuleGraph []
       , hsc_type_env_vars = emptyKnotVars

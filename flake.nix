@@ -119,6 +119,7 @@
                     ./nix/ghc-shared-package-interfaces.patch
                     ./nix/ghc-task-local-pragmas.patch
                     ./nix/ghc-imported-package-families.patch
+                    ./nix/ghc-shared-package-base.patch
                     ./nix/ghc-stg-external-scope.patch
                   ];
                   # Append complete settings as individual argv elements. Nixpkgs

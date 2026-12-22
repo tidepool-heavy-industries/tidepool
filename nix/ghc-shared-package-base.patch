@@ -1,0 +1,63 @@
+--- a/compiler/GHC/Driver/Env/Types.hs
++++ b/compiler/GHC/Driver/Env/Types.hs
+@@ -79,4 +79,9 @@
+                 -- ^ The cached result of performing finding in the file system
+
++        hsc_package_base :: !(Maybe HscEnv),
++                -- ^ Optional CompManager environment for lazy package facts.
++                -- Must share the NameCache and EPS but own no home modules
++                -- or request state. Leave unset for ordinary GHC sessions.
++
+         hsc_type_env_vars :: KnotVars (IORef TypeEnv)
+                 -- ^ Used for one-shot compilation only, to initialise
+--- a/compiler/GHC/Driver/Main.hs
++++ b/compiler/GHC/Driver/Main.hs
+@@ -332,4 +332,5 @@
+                   , hsc_NC             = nc_var
+                   , hsc_FC             = fc_var
++                  , hsc_package_base   = Nothing
+                   , hsc_type_env_vars  = emptyKnotVars
+                   , hsc_interp         = Nothing
+--- a/compiler/GHC/Iface/Load.hs
++++ b/compiler/GHC/Iface/Load.hs
+@@ -539,4 +539,8 @@
+               -- See Note [Interface Files with Core Definitions]
+               add_bytecode old
++                -- A shared CompManager links HOME modules from the HPT and
++                -- installed packages by unit. Only the one-shot linker needs
++                -- these deferred actions, which retain the full interface.
++                | Just _ <- packageBase hsc_env = old
+                 | Just action <- loadIfaceByteCode purged_hsc_env iface loc (mkNameEnv new_eps_decls)
+                 = extendModuleEnv old mod action
+@@ -641,4 +645,12 @@
+ -}
+
++-- A shared CompManager keeps one complete package view, with its own
++-- interface flags, finder and logger. A module-local view (including
++-- IgnoreInterfacePragmas) must not decide what later importers can see.
++packageBase :: HscEnv -> Maybe HscEnv
++packageBase env
++  | CompManager <- ghcMode (hsc_dflags env) = hsc_package_base env
++  | otherwise = Nothing
++
+ -- Note [GHC Heap Invariants]
+ -- Note [Home Unit Graph space leak]
+@@ -648,9 +660,18 @@
+   let
+     inOneShot =
+       isOneShot (ghcMode (hsc_dflags env))
++    shared = packageBase env
+     cleanGblEnv gbl_env
++      | Just _ <- shared = IfGblEnv (text "shared package interface") emptyKnotVars
+       | inOneShot = gbl_env
+       | otherwise = gbl_env { if_rec_types = emptyKnotVars }
++    cleanTopEnv child
++      | Just base <- shared =
++          if euc_eps (ue_eps (hsc_unit_env child)) == euc_eps (ue_eps (hsc_unit_env base))
++             && nsNames (hsc_NC child) == nsNames (hsc_NC base)
++             && nsUniqChar (hsc_NC child) == nsUniqChar (hsc_NC base)
++          then base
++          else panic "shared package environment belongs to another compiler"
+     cleanTopEnv hsc_env =
+
+        let
