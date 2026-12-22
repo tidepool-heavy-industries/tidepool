@@ -1,7 +1,8 @@
 module Tidepool.WorldImportBasis
   ( SourcelessDemandScope(..), PhysicalSourceDemandScope(..)
   , PendingWorldPhysicalSource(..), WorldImportCandidate(..)
-  , WorldImportPath(..), classifyWorldImportScopes, reachedWorldImportKeys
+  , WorldImportOwner, WorldImportPath(..), classifyWorldImportScopes
+  , WorldImportReach, reachWorldImports, reachedOwners, coversTypeOwners
   , mergeWorldImportCandidates
   ) where
 
@@ -80,15 +81,25 @@ classifyWorldImportScopes roots paths = go Set.empty Map.empty roots
                 _ -> scopes
           go next promoted (children ++ rest)
 
--- The projector and the source-provenance control tests share this reached
--- closure. A physical-only child can be reached through its parent, but its
--- direct graph import cannot create the parent edge that would authorize it.
-reachedWorldImportKeys :: Maybe (Set.Set WorldImportOwner) -> Set.Set WorldImportOwner
+-- Graph extension only adds seeds. Once all TYPE owners are reached,
+-- further imports on the same inventory can neither add a candidate nor
+-- encounter an unselected TYPE owner. A new inventory requires a fresh proof.
+data WorldImportReach = WorldImportReach !(Set.Set WorldImportOwner) !Bool
+
+reachedOwners :: WorldImportReach -> Set.Set WorldImportOwner
+reachedOwners (WorldImportReach owners _) = owners
+
+coversTypeOwners :: WorldImportReach -> Bool
+coversTypeOwners (WorldImportReach _ complete) = complete
+
+-- A physical-only child can be reached through its parent. Its direct
+-- graph import cannot create the parent edge that would authorize it.
+reachWorldImports :: Maybe (Set.Set WorldImportOwner) -> Set.Set WorldImportOwner
   -> Map.Map WorldImportOwner WorldImportPath
   -> Map.Map WorldImportOwner SourcelessDemandScope
   -> Map.Map WorldImportOwner PhysicalSourceDemandScope
-  -> Either String (Set.Set WorldImportOwner)
-reachedWorldImportKeys actual typeOwners paths sourcelessScopes physicalScopes = do
+  -> Either String WorldImportReach
+reachWorldImports actual typeOwners paths sourcelessScopes physicalScopes = do
   let sourcelessOwners = Map.keysSet (Map.filter isSourceless paths)
       physicalOwners = Map.keysSet (Map.filter isPhysical paths)
   unless (Map.keysSet sourcelessScopes == sourcelessOwners
@@ -97,10 +108,13 @@ reachedWorldImportKeys actual typeOwners paths sourcelessScopes physicalScopes =
     (Left "World import projection lost its admitted candidate scopes")
   reached <- visit Set.empty
     [owner | (owner,path) <- Map.toAscList paths, seed owner path]
-  mapM_ (\owner -> unless (owner `Set.notMember` typeOwners || owner `Set.member` reached)
+  -- No graph root can collide with an empty TYPE roster. Keep the
+  -- deferred summary walk out of that path.
+  unless (Set.null typeOwners) $ mapM_ (\owner -> unless (owner `Set.notMember` typeOwners || owner `Set.member` reached)
     (Left ("unauthorized source-less home import: " ++ fst owner ++ ":" ++ snd owner)))
     (maybe [] Set.toAscList actual)
-  pure reached
+  -- Every reached key has a path and every path is a TYPE owner.
+  pure (WorldImportReach reached (Set.size reached == Set.size typeOwners))
   where
     isSourceless (WorldImportSourceless _) = True
     isSourceless _ = False

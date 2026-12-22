@@ -11,7 +11,7 @@ import Tidepool.WorkerServer (runWorkerLoop, WorkerResponse(..), requireNativeDe
 import Tidepool.DependencyPlan (newCompilerDependencyBasis, captureSourceDependencies, freezeDependencyBasis, frozenDependencyGenerations, NativePreparationFailure(..))
 import Tidepool.WorldImportBasis
   ( SourcelessDemandScope(..), PhysicalSourceDemandScope(..), WorldImportCandidate(..), WorldImportPath(..)
-  , classifyWorldImportScopes, reachedWorldImportKeys, mergeWorldImportCandidates )
+  , classifyWorldImportScopes, reachWorldImports, reachedOwners, coversTypeOwners, mergeWorldImportCandidates )
 import Tidepool.Identity (nameSymbolIdentity)
 
 import Control.Exception (AsyncException(ThreadKilled), Exception, IOException, SomeException, evaluate, bracket, bracket_, bracketOnError, onException, fromException, throwIO, try, finally, mask)
@@ -3101,13 +3101,31 @@ worldImportProvenanceLaws = do
   scopes <- either fail pure (classifyWorldImportScopes physicalRoots physicalOnly)
   unless (Map.lookup child scopes == Just PhysicalParentClosureCandidate)
     (fail "physical parent's source-less child acquired independent lexical scope")
-  case reachedWorldImportKeys (Just (Set.singleton child)) typeOwners physicalOnly scopes physicalScopes of
+  case reachWorldImports (Just (Set.singleton child)) typeOwners physicalOnly scopes physicalScopes of
     Left reason | "unauthorized source-less home import" `isInfixOf` reason -> pure ()
     _ -> fail "unrooted F -> C source-less import acquired physical parent authority"
-  reached <- either fail pure (reachedWorldImportKeys (Just typeOwners) typeOwners
+  reached <- either fail pure (reachWorldImports (Just typeOwners) typeOwners
     physicalOnly scopes physicalScopes)
-  unless (reached == Set.fromList [parent,child])
+  unless (coversTypeOwners reached && reachedOwners reached == Set.fromList [parent,child])
     (fail "F -> P -> C plus F -> C lost admitted physical-parent closure")
+  -- Reuse is sound for graph extensions exactly when no additional
+  -- TYPE owner can become reachable or newly require rejection.
+  let direct = Map.singleton parent DirectHeaderSourceRoot
+      project types = reachWorldImports Nothing types physicalOnly scopes direct
+      extended types roots = reachWorldImports (Just roots) types physicalOnly scopes direct
+      extra = Set.insert other typeOwners
+  complete <- either fail pure (project typeOwners)
+  unless (coversTypeOwners complete && reachedOwners complete == typeOwners)
+    (fail "a closed physical parent and child lost their import proof")
+  forM_ (Set.toList (Set.powerSet extra)) $ \roots -> do
+    after <- either fail pure (extended typeOwners roots)
+    unless (coversTypeOwners after && reachedOwners after == reachedOwners complete)
+      (fail "extending the source graph changed a closed import selection")
+  partial <- either fail pure (project extra)
+  when (coversTypeOwners partial) (fail "TYPE-only custody was treated as lexical selection")
+  case extended extra (Set.singleton other) of
+    Left reason | "unauthorized source-less home import" `isInfixOf` reason -> pure ()
+    _ -> fail "partial selection hid the discovery of a TYPE-only owner"
   let shared = Map.insert other (WorldImportSourceless [child]) physicalOnly
       reasons = [(PhysicalParentClosureCandidate,parent),(RecipeOrLexicalClosureCandidate,other)]
   first <- either fail pure (classifyWorldImportScopes reasons shared)
@@ -3162,9 +3180,9 @@ worldImportCandidateMergeLaws scope = do
                 Nothing -> error "genuine merge closure is incomplete"
       requireOutcome candidates expectedScopes roots expectedReached = do
         unless (scopes candidates == expectedScopes) (fail "merge changed the complete source/physical authority rosters")
-        reached <- either fail pure (reachedWorldImportKeys (Just roots) (Map.keysSet rows)
+        reached <- either fail pure (reachWorldImports (Just roots) (Map.keysSet rows)
           (Map.map graph candidates) (fst (scopes candidates)) (snd (scopes candidates)))
-        unless (reached == expectedReached) (fail "merge changed the complete reached authority closure")
+        unless (reachedOwners reached == expectedReached && coversTypeOwners reached == (expectedReached == Map.keysSet rows)) (fail "merge changed the complete reached authority closure")
       cases = [(Map.singleton child (source child RecipeOrLexicalClosureCandidate)
                 ,(Map.insert child RecipeOrLexicalClosureCandidate sourceScopes,physicalScopes)
                 ,Set.singleton child,closure [child])
