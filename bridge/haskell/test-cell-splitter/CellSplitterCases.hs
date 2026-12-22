@@ -10,7 +10,7 @@ import qualified Data.Map.Strict as Map
 import qualified Data.Set as Set
 import Control.Monad.IO.Class (liftIO)
 import Data.IORef (newIORef, modifyIORef', readIORef, writeIORef)
-import Data.List (intercalate, isInfixOf, isPrefixOf, isSuffixOf, sort, tails)
+import Data.List (intercalate, isInfixOf, isPrefixOf, isSuffixOf, sort, stripPrefix, tails)
 import Data.Char (digitToInt, isDigit)
 import Data.Data (Data, Typeable, cast, gmapQ)
 import Data.Dynamic (fromDynamic)
@@ -2927,7 +2927,11 @@ structuralDisplayCompilation LegacyDisplayScopeTest _ = bracket structuralDispla
   unless (unchanged == bytes) (fail "legacy scope refusal changed its producer bytes")
 structuralDisplayCompilation OrdinaryDisplayTest effectsRoot = bracket structuralDisplayDirectory removeDirectoryRecursive $ \root -> do
   source <- readFile "test-cell-splitter/DisplayFields.cell.hs"
-  plan <- analyzeCell template source >>= either (fail . renderCellSplitError) pure
+  cell <- analyzeOrderedCell template source >>= either (fail . renderCellSplitError) pure
+  (authored, plan) <- case (cellPlanItems cell, cellInferenceSegments cell) of
+    ([header, declaration], [_, segment]) | cellAnalysisPrologueOnly header ->
+      pure (cellAnalysisSource declaration, segment)
+    _ -> fail "Display fixture requires one authored declaration group after its imports"
   let includes = ["lib", "test-cell-splitter", effectsRoot]
   withResidentPipelineSelectedRequests includes $ \runRequest -> runRequest (pure ()) $ \compiler -> do
     let compile current = do
@@ -2957,7 +2961,11 @@ structuralDisplayCompilation OrdinaryDisplayTest effectsRoot = bracket structura
       (any ((`elem` ["Poly", "HiddenPoly", "Unboxed"]) . structuralDisplayTargetName) (cellPlanStructuralDisplayTargets accepted))
     assertEqual "authored Generic retains its structural companion" True
       (all (`elem` map structuralDisplayTargetName (cellPlanStructuralDisplayTargets accepted)) ["Authored", "Standalone"])
-    let generated = concatMap cellAnalysisSource (cellPlanItems accepted)
+    -- Custom instances intentionally pack text. Inspect only what the
+    -- compiler appended, and require the authored declarations to survive.
+    assertContains "authored Display uses text" "Text.pack" authored
+    generated <- maybe (fail "companion recovery changed authored declarations") pure
+      (stripPrefix authored (concatMap cellAnalysisSource (cellPlanItems accepted)))
     assertContains "structural companion delegates once to Generic" ".genericDisplayTree" generated
     assertContains "parameterized representation context" ".Rep (Parameter a)" generated
     assertContains "symbolic datatype instance head" ".Display ((:+:) a b)" generated
