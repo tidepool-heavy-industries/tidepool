@@ -7219,30 +7219,32 @@ pub(super) mod checkpoint_scope_tests {
         let public = session.mint_scope(ScopeId::ROOT).unwrap();
         let private = session.mint_detached_scope(public).unwrap();
         let sibling = session.mint_detached_scope(public).unwrap();
-        let (target, keys, _placement) = install_source_publication_fixture(&mut session, private);
+        let (target, keys, placement) = install_source_publication_fixture(&mut session, private);
+        let private_source = placement.expect("private placement");
+        let sibling_source = session.prepared_lexical_scope_lease(sibling).unwrap();
         let owner = selected_sources(&session, private)[0].owner().clone();
-        let old = rooted_publication_fixture(&mut session, "captured", 826);
-        let (old_id, old_handle) = (old.id, old.value.handle);
-        let requirement = NativeBindingRequirement {
-            artifact_id: ArtifactId([1; 32]),
-            identity: old.value.identity.clone(),
-            generation: old.module.gen.0,
+        let bind = |session: &mut PersistentSession, scope, name: &str, generation| {
+            let binding = rooted_publication_fixture(session, name, generation);
+            let requirement = NativeBindingRequirement {
+                artifact_id: ArtifactId([1; 32]),
+                identity: binding.value.identity.clone(),
+                generation: binding.module.gen.0,
+            };
+            let observed = (binding.id, binding.value.handle, requirement);
+            session.bind_in(scope, binding).unwrap();
+            observed
         };
-        session.bind_in(private, old).unwrap();
-        let shadow = rooted_publication_fixture(&mut session, "captured", 827);
-        let shadow_id = shadow.id;
-        session.bind_in(private, shadow).unwrap();
-        let unrelated = rooted_publication_fixture(&mut session, "unused", 828);
-        let unrelated_id = unrelated.id;
-        session.bind_in(private, unrelated).unwrap();
-        let foreign = rooted_publication_fixture(&mut session, "foreign", 829);
-        let foreign_id = foreign.id;
-        let foreign_requirement = NativeBindingRequirement {
-            identity: foreign.value.identity.clone(),
-            generation: foreign.module.gen.0,
-            ..requirement.clone()
-        };
-        session.bind_in(sibling, foreign).unwrap();
+        let ((old_id, old_handle, requirement), shadow_id, unrelated_id) =
+            source_action(&mut session, &private_source, |session| {
+                let old = bind(session, private, "captured", 826);
+                let (shadow, ..) = bind(session, private, "captured", 827);
+                let (unrelated, ..) = bind(session, private, "unused", 828);
+                (old, shadow, unrelated)
+            });
+        let (foreign_id, _, foreign_requirement) =
+            source_action(&mut session, &sibling_source, |session| {
+                bind(session, sibling, "foreign", 829)
+            });
         let before = session.bindings.mutation_revision();
         for invalid in [
             foreign_requirement,
@@ -7258,13 +7260,19 @@ pub(super) mod checkpoint_scope_tests {
                 ..requirement.clone()
             },
         ] {
-            assert!(session
-                .resolve_native_binding_custody(private, &[invalid])
-                .is_err());
+            assert!(matches!(
+                session.resolve_native_binding_custody(private, &[invalid]),
+                Err(SessionError::InvalidPublicBindingPromotion(
+                    tidepool_codegen::binding_table::BindingPromotionError::MissingOrForeignBinding
+                ))
+            ));
         }
-        assert!(session
-            .resolve_native_binding_custody(public, std::slice::from_ref(&requirement))
-            .is_err());
+        assert!(matches!(
+            session.resolve_native_binding_custody(public, std::slice::from_ref(&requirement)),
+            Err(SessionError::InvalidPublicBindingPromotion(
+                tidepool_codegen::binding_table::BindingPromotionError::MissingOrForeignBinding
+            ))
+        ));
         let mut foreign_origin = session
             .bindings
             .prepare_source_owner_origin_in(&session.scopes, private, owner.clone())
