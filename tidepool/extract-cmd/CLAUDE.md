@@ -199,16 +199,21 @@ acknowledgement reader.
 
 Before each BEGIN the slot checks for process exit, including when other
 lanes still have clients. An admission stays with its lane across replacement
-because no transaction has started. A failed or aborted process must be
-reaped and its scratch removed before replacement. Only an orderly shutdown
-with successful exit can preserve warm scratch. Final STOP reports
-unsuccessful worker exit.
+because no transaction has started. Check for client cancellation after
+waiting for the process or its replacement, before giving the worker BEGIN.
+Reap a failed or aborted process and remove its scratch before replacement.
+Only an orderly shutdown with successful exit can preserve warm scratch.
+Final STOP reports unsuccessful worker exit.
 
-A serial slot that permanently loses its worker withdraws its own capacity.
-Healthy siblings keep serving. A draining slot still counts as live until
-replacement fails. The final loss retires the endpoint without waiting
-for another request. A queue disconnect before acceptance refuses only
-the pending grant.
+Each process withdraws all its lanes together on confirmed permanent loss.
+Healthy processes keep serving. A draining process still counts as live
+until replacement fails. The final loss retires the endpoint without
+waiting for another request. Only the accept owner holds lane senders.
+Closing a group lets idle lanes exit and accepted grants settle before
+their supervisor joins. A queue disconnect before acceptance refuses only
+the pending grant. Unconfirmed retirement of a shared process or its
+successor stops the endpoint and retains the actual owner and grants.
+Otherwise quarantined grants could block healthy lanes indefinitely.
 
 Daemon acceptance issues an admission identity before the queued worker starts.
 An accepted job and its client socket transfer together after the whole ACK

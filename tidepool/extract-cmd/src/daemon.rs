@@ -3035,13 +3035,10 @@ impl AwaitingBegin {
         }
     }
 
-    fn receive(accepted: std::sync::mpsc::Receiver<Self>) -> Option<Self> {
+    fn cancelled(&self) -> bool {
         // A half-close withdraws either kind of queued job. The guard can
         // still prove no BEGIN without aborting a healthy worker.
-        accepted
-            .recv()
-            .ok()
-            .filter(|pending| !peer_disconnected(pending.job().client()))
+        peer_disconnected(self.job().client())
     }
 
     fn job(&self) -> &Job {
@@ -3209,6 +3206,7 @@ enum AdmissionBlock {
 struct ResourceAdmission {
     usage: Mutex<ResourceUsage>,
     retire: AtomicBool,
+    withdrawn: AtomicBool,
     lanes: usize,
     process_capabilities: usize,
     memory_budget_mb: u64,
@@ -3300,6 +3298,7 @@ impl ResourceAdmission {
     ) -> std::sync::Arc<Self> {
         std::sync::Arc::new(Self {
             retire: AtomicBool::new(false),
+            withdrawn: AtomicBool::new(false),
             usage: Mutex::new(ResourceUsage {
                 slots: vec![SlotOccupancy::Idle; workers * lanes],
                 processes: vec![ProcessUsage::default(); workers],
@@ -3403,8 +3402,12 @@ impl ResourceAdmission {
             process.state = state;
             // A draining slot can still publish its successor. Only the
             // final permanent loss retires admission without another client.
-            if !process.alive() && !usage.processes.iter().any(ProcessUsage::alive) {
-                self.retire.store(true, Ordering::Release);
+            if !process.alive() {
+                if usage.processes.iter().any(ProcessUsage::alive) {
+                    self.withdrawn.store(true, Ordering::Release);
+                } else {
+                    self.retire.store(true, Ordering::Release);
+                }
             }
             usage.notify_capacity();
         }
@@ -3706,17 +3709,80 @@ enum Admission {
     NoWorkers,
 }
 
+// Dropping one group wakes all its idle lanes. Its supervisor can then
+// finish when the last busy lane releases its rotation sender.
+struct ProcessSenders {
+    lanes: Vec<std::sync::mpsc::SyncSender<PendingJob>>,
+}
+
+type ProcessReceivers = Vec<std::sync::mpsc::Receiver<PendingJob>>;
+
 // Only the accept thread can issue an admission. Both immediate and
 // queued grants publish their identity before the lane may begin work.
 struct JobDispatcher<'a> {
-    senders: &'a [std::sync::mpsc::SyncSender<PendingJob>],
+    senders: Vec<Option<ProcessSenders>>,
     resources: &'a Arc<ResourceAdmission>,
     ordinary_busy: Option<Arc<AtomicBool>>,
     epoch: DaemonEpoch,
     next: Option<AdmissionId>,
 }
 
-impl JobDispatcher<'_> {
+impl<'a> JobDispatcher<'a> {
+    fn open(
+        resources: &'a Arc<ResourceAdmission>,
+        epoch: DaemonEpoch,
+        persistent: bool,
+    ) -> (Self, Vec<ProcessReceivers>) {
+        let workers = resources
+            .usage
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .processes
+            .len();
+        let (senders, receivers) = (0..workers)
+            .map(|_| {
+                let (lanes, receivers) = (0..resources.lanes)
+                    .map(|_| std::sync::mpsc::sync_channel(1))
+                    .unzip();
+                (Some(ProcessSenders { lanes }), receivers)
+            })
+            .unzip();
+        (
+            Self {
+                senders,
+                resources,
+                epoch,
+                ordinary_busy: (!persistent).then(|| Arc::new(AtomicBool::new(false))),
+                next: Some(AdmissionId::FIRST),
+            },
+            receivers,
+        )
+    }
+
+    fn close_withdrawn(&mut self) {
+        // A single signal covers any number of permanent withdrawals.
+        // Admission excludes them immediately under the same usage lock.
+        if !self.resources.withdrawn.load(Ordering::Acquire) {
+            return;
+        }
+        let usage = self
+            .resources
+            .usage
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let closed: Vec<_> = self
+            .senders
+            .iter_mut()
+            .zip(&usage.processes)
+            .filter(|(_, process)| !process.alive())
+            .filter_map(|(group, _)| group.take())
+            .collect();
+        self.resources.withdrawn.store(false, Ordering::Release);
+        drop(usage);
+        // Queue teardown can release a permit and take the usage lock.
+        drop(closed);
+    }
+
     fn admit_now(
         &mut self,
         workload: CompileWorkload,
@@ -3778,7 +3844,8 @@ impl JobDispatcher<'_> {
     ) -> Admission {
         let mut connection = job.client();
         let workload = resource_permit.workload;
-        let resources = &resource_permit.owner;
+        let worker_slot = resource_permit.slot / resource_permit.owner.lanes;
+        let worker_lane = resource_permit.slot % resource_permit.owner.lanes;
         let epoch = self.epoch;
         let Some(admission_id) = self.next else {
             write_rejected(&mut connection, "compiler admission identity exhausted").ok();
@@ -3790,22 +3857,23 @@ impl JobDispatcher<'_> {
         resource_permit.identity = Some((epoch, admission_id));
         let (accepted_tx, accepted_rx) = std::sync::mpsc::sync_channel(1);
         tracing::info!(daemon_epoch = %hex(&epoch.0), admission_id = admission_id.get(),
-        workload = ?workload, worker_slot = resource_permit.slot / resources.lanes, worker_lane = resource_permit.slot % resources.lanes,
+        workload = ?workload, worker_slot, worker_lane,
         compiler_jobs = resource_permit.grant.jobs, compiler_capabilities = resource_permit.grant.capabilities,
         "compiler resources reserved");
-        match self.senders[resource_permit.slot].try_send(PendingJob {
+        let pending = PendingJob {
             queued_at: Instant::now(),
             accepted: accepted_rx,
             permit,
             resource_permit,
-        }) {
-            Ok(()) => {}
+        };
+        if !self.senders[worker_slot]
+            .as_ref()
+            .is_some_and(|process| process.lanes[worker_lane].try_send(pending).is_ok())
+        {
             // A slot can disappear between reservation and delivery. Nothing
             // was accepted. Only the pool owner can decide the endpoint is lost.
-            Err(_) => {
-                write_busy(&mut connection).ok();
-                return Admission::Continue;
-            }
+            write_busy(&mut connection).ok();
+            return Admission::Continue;
         }
         if connection
             .write_all(&[ACCEPTED])
@@ -4088,18 +4156,14 @@ fn serve_workers(
         .then(ForegroundQueue::new)
         .transpose()
         .map_err(FrontendError::Io)?;
-    let (job_txs, job_rxs): (Vec<_>, Vec<_>) = (0..worker_count * lanes)
-        .map(|_| std::sync::mpsc::sync_channel::<PendingJob>(1))
-        .unzip();
-    let ordinary_busy = (!config.persistent).then(|| std::sync::Arc::new(AtomicBool::new(false)));
+    let (mut dispatcher, job_rxs) =
+        JobDispatcher::open(&resources, DaemonEpoch(*epoch), config.persistent);
     let retire = &resources.retire;
     std::thread::scope(|scope| -> Result<u8, FrontendError> {
         let (ready_tx, ready_rx) = std::sync::mpsc::channel();
         let mut slots = Vec::with_capacity(worker_count);
         let dispatch = tracing::dispatcher::get_default(Clone::clone);
-        let mut all_receivers = job_rxs.into_iter();
-        for (slot, retirement) in retirement.iter().enumerate() {
-            let receivers = all_receivers.by_ref().take(lanes).collect::<Vec<_>>();
+        for (slot, (retirement, receivers)) in retirement.iter().zip(job_rxs).enumerate() {
             let ready_tx = ready_tx.clone();
             let resources = std::sync::Arc::clone(&resources);
             let dispatch = dispatch.clone();
@@ -4151,7 +4215,7 @@ fn serve_workers(
                     // The accept thread reserves the slot before writing the
                     // acceptance marker. A failed write drops this sender and
                     // the worker must not execute that unacknowledged job.
-                    let Some(accepted) = AwaitingBegin::receive(pending.accepted) else {
+                    let Ok(accepted) = pending.accepted.recv() else {
                         continue;
                     };
                     // This admission remains independent of any incarnation
@@ -4159,10 +4223,16 @@ fn serve_workers(
                     let ready = if worker.is_running() {
                         Ok(())
                     } else {
+                        if accepted.cancelled() {
+                            continue;
+                        }
                         transaction_ordinal = 0;
                         policy.resources.retire_process(slot, ProcessState::Draining);
                         worker.replace_serial(&policy, prepared, &mut served, &mut followed_rotation)
                     };
+                    if ready.is_ok() && accepted.cancelled() {
+                        continue;
+                    }
                     let prior_worker_instance = worker.instance;
                     transaction_ordinal += 1;
                     let outcome = ready.and_then(|()| service_transaction(
@@ -4275,7 +4345,7 @@ fn serve_workers(
         let service_association = match startup {
             Ok(association) => association,
             Err(error) => {
-                drop(job_txs);
+                drop(dispatcher);
                 return collect_slot_retirement(
                     Err(error),
                     slots.into_iter().map(|slot| slot.join()),
@@ -4306,17 +4376,11 @@ fn serve_workers(
                 .display(),
             "compiler daemon ready"
         );
-        let mut dispatcher = JobDispatcher {
-            senders: &job_txs,
-            resources: &resources,
-            ordinary_busy,
-            next: Some(AdmissionId::FIRST),
-            epoch: DaemonEpoch(*epoch),
-        };
         let outcome: Result<(), FrontendError> = 'accept: loop {
             if retire.load(Ordering::Acquire) {
                 break 'accept Ok(());
             }
+            dispatcher.close_withdrawn();
             if let Some(queue) = foreground.as_mut().filter(|q| q.ready(Instant::now())) {
                 // A deployment can change between decoding a header and
                 // the first available grant. Fence the actual admission.
@@ -4578,7 +4642,7 @@ fn serve_workers(
             queue.reject_all();
         }
         // Accepted jobs finish before the listener backlog is drained.
-        drop(job_txs);
+        drop(dispatcher);
         collect_slot_retirement(outcome, slots.into_iter().map(|slot| slot.join()))
     })
 }
@@ -4732,6 +4796,28 @@ struct SharedProcess {
 }
 
 impl SharedProcess {
+    fn fail(&mut self, policy: &ProcessPolicy<'_>, error: FrontendError) {
+        if self.failed.is_some() {
+            return;
+        }
+        // A failed successor can own an unreaped child independently of
+        // the old worker. Neither kind of uncertainty may release capacity.
+        let state = if matches!(error, FrontendError::UnconfirmedWorkers { .. })
+            || matches!(
+                self.abort().worker,
+                crate::CompilerWorkerRetirement::WaitUnconfirmed(_)
+            ) {
+            policy.resources.retire.store(true, Ordering::Release);
+            ProcessState::Quarantined
+        } else {
+            ProcessState::Released
+        };
+        policy.resources.retire_process(policy.slot, state);
+        tracing::error!(run_id = policy.run_id, worker_slot = policy.slot, ?state, %error,
+            "shared compiler process failed and is retiring");
+        self.failed = Some(error);
+    }
+
     fn retain_if_unconfirmed(&mut self, admission: RetainedAdmission) {
         if let Some(FrontendError::UnconfirmedWorkers { retained, .. }) = &mut self.failed {
             retained.admissions.push(admission);
@@ -4947,7 +5033,7 @@ fn serve_shared(
     deadline: Option<Instant>,
     resources: &ResourceAdmission,
     ready: std::sync::mpsc::Sender<Option<crate::package_source::WorkerPackageBootReceipt>>,
-    receivers: Vec<std::sync::mpsc::Receiver<PendingJob>>,
+    receivers: ProcessReceivers,
     resident: &mut ResidentSlot,
 ) -> Result<Option<QuarantinedSlot>, FrontendError> {
     let path = PathBuf::from(format!("daemon-{}", hex(epoch))).join(slot.to_string());
@@ -4996,7 +5082,7 @@ fn serve_shared(
             threads.spawn(move || {
                 let _dispatch = tracing::dispatcher::set_default(&dispatch);
                 for pending in rx {
-                    let Some(accepted) = AwaitingBegin::receive(pending.accepted) else {
+                    let Ok(accepted) = pending.accepted.recv() else {
                         continue;
                     };
                     let mut state = process.lock().unwrap_or_else(|e| e.into_inner());
@@ -5007,6 +5093,9 @@ fn serve_shared(
                         && state.aborted.is_none()
                         && !state.worker.is_running()
                     {
+                        if accepted.cancelled() {
+                            continue;
+                        }
                         resources.retire_process(slot, ProcessState::Draining);
                         if !state.clients.is_empty() {
                             state.abort();
@@ -5031,6 +5120,11 @@ fn serve_shared(
                             _admission_permit: pending.permit,
                         });
                         break;
+                    }
+                    // Lock acquisition, sibling drain and successor startup
+                    // can all outlive the client that requested this grant.
+                    if accepted.cancelled() {
+                        continue;
                     }
                     let Ok(client) = accepted.job().client().try_clone() else {
                         continue;
@@ -5092,23 +5186,24 @@ fn serve_shared(
                             state.rotate |= rotate;
                         }
                         Ok(ConnectionOutcome::Quarantine(_)) => {
-                            state.retained.push(RetainedAdmission {
-                                _resource_permit: permit,
-                                _admission_permit: pending.permit,
-                            });
-                            state.failed = Some(FrontendError::Daemon(
-                                "shared worker retirement unconfirmed".into(),
-                            ));
-                            resources.retire.store(true, Ordering::Release);
-                            drained.notify_all();
-                            break;
+                            state.fail(
+                                policy,
+                                FrontendError::Daemon(
+                                    "shared worker retirement unconfirmed".into(),
+                                ),
+                            );
                         }
-                        Err(error) => {
-                            state.abort();
-                            state.failed = Some(error);
-                        }
+                        Err(error) => state.fail(policy, error),
                     }
-                    if state.rotate && state.clients.is_empty() && state.failed.is_none() {
+                    if state.failed.is_some() {
+                        state.retain_if_unconfirmed(RetainedAdmission {
+                            _resource_permit: permit,
+                            _admission_permit: pending.permit,
+                        });
+                        drained.notify_all();
+                        break;
+                    }
+                    if state.rotate && state.clients.is_empty() {
                         // Only the last outstanding transaction delegates a
                         // rotation. No new BEGIN passes the gate until it finishes.
                         if rotate_tx
@@ -5120,11 +5215,6 @@ fn serve_shared(
                         {
                             break;
                         }
-                    }
-                    if state.failed.is_some() {
-                        resources.retire.store(true, Ordering::Release);
-                        drained.notify_all();
-                        break;
                     }
                 }
             });
@@ -5172,20 +5262,11 @@ fn serve_shared(
                     *state = next;
                 }
                 Err(error) => {
-                    if matches!(error, FrontendError::UnconfirmedWorkers { .. }) {
-                        resident.quarantine();
-                    } else {
-                        state.abort();
-                    }
-                    state.failed = Some(error);
+                    state.fail(&policy, error);
                     if let Some(admission) = settled {
                         state.retain_if_unconfirmed(admission);
                     }
                 }
-            }
-
-            if state.failed.is_some() {
-                resources.retire.store(true, Ordering::Release);
             }
             drained.notify_all();
         }
@@ -7845,16 +7926,9 @@ mod tests {
             let observe = |capacity| {
                 let (connection, mut client) = UnixStream::pair().unwrap();
 
-                let (senders, _receivers): (Vec<_>, Vec<_>) = (0..3 * lanes)
-                    .map(|_| std::sync::mpsc::sync_channel(1))
-                    .unzip();
-                let mut dispatcher = JobDispatcher {
-                    senders: &senders,
-                    resources: &resources,
-                    ordinary_busy: None,
-                    epoch: DaemonEpoch([9; 32]),
-                    next: Some(test_admission(12)),
-                };
+                let (mut dispatcher, _receivers) =
+                    JobDispatcher::open(&resources, DaemonEpoch([9; 32]), true);
+                dispatcher.next = Some(test_admission(12));
                 let admission = dispatcher.admit_now(
                     CompileWorkload::Foreground,
                     Job::Transaction(connection, None),
@@ -7970,24 +8044,17 @@ mod tests {
     fn a_disconnected_queue_refuses_the_unaccepted_grant_and_preserves_its_sibling() {
         let resources = ResourceAdmission::new(2, 2 * WARM_WORKER_MB);
         let capacity = admission_capacity(4, 2 * WARM_WORKER_MB);
-        let (first, departing) = std::sync::mpsc::sync_channel(1);
-        let (second, sibling) = std::sync::mpsc::sync_channel(1);
-        drop(departing); // The receiver can go away before ResidentSlot drops.
         let (connection, mut peer) = UnixStream::pair().unwrap();
-        let mut dispatcher = JobDispatcher {
-            senders: &[first, second],
-            resources: &resources,
-            ordinary_busy: None,
-            epoch: DaemonEpoch([9; 32]),
-            next: Some(AdmissionId::FIRST),
-        };
+        let (mut dispatcher, mut receivers) =
+            JobDispatcher::open(&resources, DaemonEpoch([9; 32]), true);
+        receivers[0].clear(); // The receiver can go away before ResidentSlot drops.
         let result = dispatcher.admit_now(
             CompileWorkload::Foreground,
             Job::Transaction(connection, None),
             capacity,
         );
         assert!(matches!(result, Admission::Continue));
-        assert!(sibling.try_recv().is_err());
+        assert!(receivers[1][0].try_recv().is_err());
         assert_eq!(resources.usage.lock().unwrap().grant_count(None), 0);
 
         let mut response = Vec::new();
@@ -8004,6 +8071,49 @@ mod tests {
                 .slot,
             1
         );
+    }
+
+    #[test]
+    fn withdrawal_disconnects_only_lost_processes_and_drains_accepted_work() {
+        use std::sync::mpsc::TryRecvError;
+        let resources = ResourceAdmission::with_lanes(3, 2, 8, u64::MAX, 1, 4);
+        let (mut dispatcher, receivers) =
+            JobDispatcher::open(&resources, DaemonEpoch([9; 32]), true);
+        let (connection, mut peer) = UnixStream::pair().unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+        let capacity = admission_capacity(8, u64::MAX);
+        dispatcher.admit_now(
+            CompileWorkload::Foreground,
+            Job::Transaction(connection, None),
+            capacity,
+        );
+        let mut ack = [0; 9];
+        peer.read_exact(&mut ack).unwrap();
+        assert_eq!(ack[0], ACCEPTED);
+        // Draining still permits a successor. Two permanent losses before
+        // the next accept must close both groups, preserving the third.
+        resources.retire_process(0, ProcessState::Draining);
+        dispatcher.close_withdrawn();
+        assert!(matches!(
+            receivers[0][1].try_recv(),
+            Err(TryRecvError::Empty)
+        ));
+        resources.retire_process(0, ProcessState::Released);
+        resources.retire_process(1, ProcessState::Released);
+        dispatcher.close_withdrawn();
+        let pending = receivers[0][0].try_recv().unwrap();
+        assert_eq!(resources.usage.lock().unwrap().grant_count(None), 1);
+        for lane in receivers[..2].iter().flatten() {
+            assert!(matches!(lane.try_recv(), Err(TryRecvError::Disconnected)));
+        }
+        for lane in &receivers[2] {
+            assert!(matches!(lane.try_recv(), Err(TryRecvError::Empty)));
+        }
+        drop(pending);
+        let mut terminal = Vec::new();
+        peer.read_to_end(&mut terminal).unwrap();
+        assert_eq!(terminal, [&[7][..], &[9; 32], &ack[1..]].concat());
+        assert_eq!(resources.usage.lock().unwrap().grant_count(None), 0);
     }
 
     #[test]
@@ -8024,13 +8134,9 @@ mod tests {
         assert!(resources.retire.load(Ordering::Acquire));
         let (connection, _peer) = UnixStream::pair().unwrap();
 
-        let mut dispatcher = JobDispatcher {
-            senders: &[],
-            resources: &resources,
-            ordinary_busy: None,
-            epoch: DaemonEpoch([9; 32]),
-            next: Some(test_admission(8)),
-        };
+        let (mut dispatcher, _receivers) =
+            JobDispatcher::open(&resources, DaemonEpoch([9; 32]), true);
+        dispatcher.next = Some(test_admission(8));
         let admission = dispatcher.admit_now(
             CompileWorkload::Foreground,
             Job::Transaction(connection, None),
@@ -8229,25 +8335,17 @@ mod tests {
             let memory = workers as u64 * WARM_WORKER_MB;
             let resources = ResourceAdmission::new(workers, memory);
             let capacity = admission_capacity(4, memory);
-            let (senders, receivers): (Vec<_>, Vec<_>) = (0..workers)
-                .map(|_| std::sync::mpsc::sync_channel(1))
-                .unzip();
             let (connection, peer) = UnixStream::pair().unwrap();
 
             drop(peer);
 
-            let mut dispatcher = JobDispatcher {
-                senders: &senders,
-                resources: &resources,
-                ordinary_busy: None,
-                epoch: DaemonEpoch([9; 32]),
-                next: Some(AdmissionId::FIRST),
-            };
+            let (mut dispatcher, receivers) =
+                JobDispatcher::open(&resources, DaemonEpoch([9; 32]), true);
             assert!(matches!(
                 dispatcher.admit_now(workload, Job::Transaction(connection, None), capacity),
                 Admission::Continue
             ));
-            let pending = receivers[slot].recv().unwrap();
+            let pending = receivers[slot][0].recv().unwrap();
             assert_eq!(pending.resource_permit.slot, slot);
             assert!(pending.accepted.recv().is_err());
             {
@@ -9284,8 +9382,6 @@ mod tests {
         for acknowledge in [true, false] {
             let resources = ResourceAdmission::new(2, 2 * WARM_WORKER_MB);
             let capacity = admission_capacity(8, 2 * WARM_WORKER_MB);
-            let (senders, receivers): (Vec<_>, Vec<_>) =
-                (0..2).map(|_| std::sync::mpsc::sync_channel(1)).unzip();
             let (connection, peer) = UnixStream::pair().unwrap();
 
             let mut peer = acknowledge.then_some(peer);
@@ -9297,13 +9393,9 @@ mod tests {
                 trace.clone(),
                 tracing_subscriber::EnvFilter::new("info"),
             );
-            let mut dispatcher = JobDispatcher {
-                senders: &senders,
-                resources: &resources,
-                ordinary_busy: None,
-                epoch: DaemonEpoch([9; 32]),
-                next: Some(test_admission(17)),
-            };
+            let (mut dispatcher, receivers) =
+                JobDispatcher::open(&resources, DaemonEpoch([9; 32]), true);
+            dispatcher.next = Some(test_admission(17));
             tracing::subscriber::with_default(subscriber, || {
                 assert!(matches!(
                     dispatcher.admit_now(
@@ -12118,20 +12210,12 @@ tidepool-reuse-error: witness failed\n";
         let resources = ResourceAdmission::with_lanes(1, 2, 2, u64::MAX, 1, 1);
         let epoch = DaemonEpoch([7; 32]);
 
-        let (senders, receivers): (Vec<_>, Vec<_>) =
-            (0..2).map(|_| std::sync::mpsc::sync_channel(1)).unzip();
         let (server, mut client) = UnixStream::pair().unwrap();
         client
             .set_read_timeout(Some(Duration::from_secs(1)))
             .unwrap();
         let mut queue = ForegroundQueue::new().unwrap();
-        let mut dispatcher = JobDispatcher {
-            senders: &senders,
-            resources: &resources,
-            epoch,
-            ordinary_busy: None,
-            next: Some(AdmissionId::FIRST),
-        };
+        let (mut dispatcher, receivers) = JobDispatcher::open(&resources, epoch, true);
         queue.push(server, None);
         // An unreadable CPU controller reports zero even with idle lanes.
         // No active permit exists to signal a release in this case.
@@ -12146,7 +12230,12 @@ tidepool-reuse-error: witness failed\n";
         client.read_exact(&mut decision).unwrap();
         assert_eq!(decision, [ACCEPTED]);
         assert_eq!(read_admission_id(&mut client).unwrap().get(), 1);
-        assert!(receivers[0].try_recv().unwrap().accepted.try_recv().is_ok());
+        assert!(receivers[0][0]
+            .try_recv()
+            .unwrap()
+            .accepted
+            .try_recv()
+            .is_ok());
     }
 
     fn queue_foreground(worker: &SharedControlWorker) -> UnixStream {
@@ -12616,8 +12705,10 @@ tidepool-reuse-error: witness failed\n";
         ));
     }
 
-    #[test]
-    fn failed_shared_replacement_settles_the_accepted_admission_before_begin() {
+    fn traced_shared_pool(
+        workers: usize,
+        rotate_after: u64,
+    ) -> (CapturedWriter, SharedControlWorker) {
         let trace = CapturedWriter::default();
         let subscriber = tracing_subscriber(
             CapturedWriter::default(),
@@ -12625,14 +12716,149 @@ tidepool-reuse-error: witness failed\n";
             trace.clone(),
             tracing_subscriber::EnvFilter::new("info"),
         );
-        let SharedControlWorker {
-            directory,
-            socket,
-            binding,
-            server,
-        } = tracing::subscriber::with_default(subscriber, || {
-            shared_control_worker(19, 100, u64::MAX)
+        let pool = tracing::subscriber::with_default(subscriber, || {
+            control_pool(19, rotate_after, u64::MAX, workers, 2, 10)
         });
+        (trace, pool)
+    }
+
+    #[test]
+    fn unconfirmed_shared_worker_retires_the_endpoint_and_retains_its_grant() {
+        let (
+            trace,
+            SharedControlWorker {
+                directory,
+                socket,
+                binding,
+                server,
+            },
+        ) = traced_shared_pool(2, 100);
+        let mut first = begin_transaction(&socket, &binding.epoch).unwrap();
+        let (pid, _) = probe_shared_worker(directory.path(), &mut first);
+        assert!(matches!(
+            end_transaction(&mut first),
+            Ok(DaemonClose::Clean(_))
+        ));
+        trace.await_release(&binding.epoch, first.admission_id);
+        kill_before_worker_use(pid);
+        // SAFETY: deliberately reap only this idle test child outside
+        // its owner, forcing ECHILD when the next grant discovers the loss.
+        let mut status = 0;
+        assert_eq!(
+            unsafe { libc::waitpid(pid as libc::pid_t, &mut status, 0) },
+            pid as libc::pid_t
+        );
+        let mut next = begin_transaction_for_workload_with_hint(
+            &socket,
+            &binding.epoch,
+            CompileWorkload::Foreground,
+            None,
+            first.worker_location(),
+            IO_TIMEOUT,
+        )
+        .unwrap();
+        let failure = await_daemon_retirement(server, &socket).unwrap_err();
+        let Ok(DaemonClose::NotStarted(proof)) = end_transaction(&mut next) else {
+            panic!("a grant waiting for replacement must not have begun");
+        };
+        assert_eq!(proof.epoch, binding.epoch);
+        assert_eq!(proof.admission_id.get(), next.admission_id.get());
+        let FrontendError::DaemonSettlement(errors) = &failure else {
+            panic!("missing shared retirement: {failure:?}");
+        };
+        let [FrontendError::UnconfirmedWorkers { retained, .. }] = errors.as_slice() else {
+            panic!("missing quarantined worker: {failure:?}");
+        };
+        assert_eq!(retained.workers.len(), 1);
+        assert_eq!(retained.workers[0].worker.pid(), pid);
+        assert!(matches!(retained.workers[0].retirement.worker,
+            crate::CompilerWorkerRetirement::WaitUnconfirmed(ref cause)
+                if cause.raw_os_error == Some(libc::ECHILD)));
+        assert_eq!(retained.admissions.len(), 1);
+        let permit = &retained.admissions[0]._resource_permit;
+        assert_eq!(
+            permit.identity,
+            Some((DaemonEpoch(binding.epoch), next.admission_id))
+        );
+        let usage = permit.owner.usage.lock().unwrap();
+        let slot = first.worker_location().unwrap().slot() as usize;
+        assert_eq!(permit.slot / permit.owner.lanes, slot);
+        assert_eq!(usage.processes[slot].state, ProcessState::Quarantined);
+        assert_eq!(usage.grant_count(None), 1);
+    }
+
+    #[test]
+    fn cancellation_during_shared_replacement_spares_the_new_worker() {
+        let (
+            trace,
+            SharedControlWorker {
+                directory,
+                socket,
+                binding,
+                server,
+            },
+        ) = traced_shared_pool(1, 100);
+        let mut first = begin_transaction(&socket, &binding.epoch).unwrap();
+        let (pid, _) = probe_shared_worker(directory.path(), &mut first);
+        assert!(matches!(
+            end_transaction(&mut first),
+            Ok(DaemonClose::Clean(_))
+        ));
+        trace.await_release(&binding.epoch, first.admission_id);
+        kill_before_worker_use(pid);
+
+        let path = directory.path().join("boot-barrier");
+        let barrier = UnixListener::bind(&path).unwrap();
+        let cancel = crate::CompilerTransactionCancellation::new();
+        let mut queued =
+            begin_transaction_with_cancellation(&socket, &binding.epoch, Some(&cancel)).unwrap();
+        // This grant has left the queue and discovered the loss, but the
+        // replacement has yet to acknowledge its lanes.
+        let mut release = accept_ready(&barrier, &AtomicBool::new(false), 5000)
+            .unwrap()
+            .expect("the replacement did not reach startup");
+        fs::remove_file(path).unwrap();
+        cancel.cancel();
+        queued.stream.shutdown(Shutdown::Write).unwrap();
+        release.write_all(&[1]).unwrap();
+        let result = end_transaction(&mut queued);
+        trace.await_release(&binding.epoch, queued.admission_id);
+        let mut recovered = begin_transaction(&socket, &binding.epoch).unwrap();
+        let (next_pid, _) = probe_shared_worker(directory.path(), &mut recovered);
+        assert!(matches!(
+            end_transaction(&mut recovered),
+            Ok(DaemonClose::Clean(_))
+        ));
+        request_stop(&socket).unwrap();
+        assert_eq!(server.join().unwrap().unwrap(), 0);
+
+        let Ok(DaemonClose::NotStarted(proof)) = result else {
+            panic!("cancellation during boot must settle without BEGIN: {result:?}");
+        };
+        assert_eq!(proof.epoch, binding.epoch);
+        assert_eq!(proof.admission_id.get(), queued.admission_id.get());
+        assert_ne!(pid, next_pid);
+        assert_eq!(
+            trace
+                .text()
+                .matches("replaced shared compiler worker")
+                .count(),
+            1
+        );
+        assert_eq!(trace.text().matches("compiler job dequeued").count(), 2);
+    }
+
+    #[test]
+    fn failed_shared_replacement_settles_the_accepted_admission_before_begin() {
+        let (
+            trace,
+            SharedControlWorker {
+                directory,
+                socket,
+                binding,
+                server,
+            },
+        ) = traced_shared_pool(1, 100);
         let mut first = begin_transaction(&socket, &binding.epoch).unwrap();
         let (pid, _) = probe_shared_worker(directory.path(), &mut first);
         assert!(matches!(
@@ -12686,21 +12912,15 @@ tidepool-reuse-error: witness failed\n";
 
     #[test]
     fn shared_rotation_refuses_an_unconfirmed_successor_after_settling_prior_work() {
-        let trace = CapturedWriter::default();
-        let subscriber = tracing_subscriber(
-            CapturedWriter::default(),
-            CapturedWriter::default(),
-            trace.clone(),
-            tracing_subscriber::EnvFilter::new("info"),
-        );
-        let SharedControlWorker {
-            directory,
-            socket,
-            binding,
-            server,
-        } = tracing::subscriber::with_default(subscriber, || {
-            shared_control_worker(19, 1, u64::MAX)
-        });
+        let (
+            trace,
+            SharedControlWorker {
+                directory,
+                socket,
+                binding,
+                server,
+            },
+        ) = traced_shared_pool(1, 1);
         let mut first = begin_transaction(&socket, &binding.epoch).unwrap();
         let (pid, lane) = probe_shared_worker(directory.path(), &mut first);
         assert!(pid > 0 && lane < 2);
@@ -12755,6 +12975,65 @@ tidepool-reuse-error: witness failed\n";
         let records = trace.text();
         assert!(!records.contains("compiler daemon ready"));
         assert!(!records.contains("compiler worker ready"));
+    }
+
+    #[test]
+    fn shared_replacement_failure_withdraws_only_its_process_until_the_last_loss() {
+        let (
+            trace,
+            SharedControlWorker {
+                directory,
+                socket,
+                binding,
+                server,
+            },
+        ) = traced_shared_pool(2, 1);
+        let mut first = begin_transaction(&socket, &binding.epoch).unwrap();
+        let (pid, _) = probe_shared_worker(directory.path(), &mut first);
+        // Each replacement will advertise the wrong lane count. Both
+        // original processes can finish work on their existing lanes.
+        fs::write(
+            directory.path().join("next-boot"),
+            b"TPLANE05\x01\0\0\0\x04\0\0\0",
+        )
+        .unwrap();
+        assert!(matches!(
+            end_transaction(&mut first),
+            Ok(DaemonClose::Clean(_))
+        ));
+        trace.await_release(&binding.epoch, first.admission_id);
+        assert_eq!(
+            preflight_until(&socket, Instant::now() + Duration::from_secs(1))
+                .unwrap()
+                .epoch,
+            binding.epoch
+        );
+        // The caller still prefers the exact retired incarnation.
+        let mut sibling = begin_transaction_for_workload_with_hint(
+            &socket,
+            &binding.epoch,
+            CompileWorkload::Foreground,
+            None,
+            first.worker_location(),
+            IO_TIMEOUT,
+        )
+        .unwrap();
+        let (other_pid, _) = probe_shared_worker(directory.path(), &mut sibling);
+        assert_ne!(pid, other_pid);
+        assert_ne!(
+            first.worker_location().unwrap().slot(),
+            sibling.worker_location().unwrap().slot()
+        );
+        assert!(matches!(
+            end_transaction(&mut sibling),
+            Ok(DaemonClose::Clean(_))
+        ));
+        let result = await_daemon_retirement(server, &socket);
+        assert!(
+            matches!(result, Err(FrontendError::DaemonSettlement(ref errors))
+            if errors.len() == 2 && errors.iter().all(|error| matches!(error, FrontendError::WorkerBoot { primary, .. } if primary.kind() == io::ErrorKind::InvalidData))),
+            "{result:?}"
+        );
     }
 
     #[test]

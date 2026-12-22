@@ -438,6 +438,19 @@ fn serve_lanes(directory: &std::path::Path) {
         })
         .collect();
 
+    let wait_for_release = |name: &str| {
+        let path = directory.join(name);
+        if path.exists() {
+            let mut barrier = UnixStream::connect(path).unwrap();
+            barrier
+                .set_read_timeout(Some(std::time::Duration::from_secs(2)))
+                .unwrap();
+            let mut token = [0; 1];
+            barrier.read_exact(&mut token).unwrap();
+            assert_eq!(token, [1]);
+        }
+    };
+    wait_for_release("boot-barrier");
     let capabilities = std::env::args()
         .find_map(|arg| arg.strip_prefix("-N").map(|n| n.parse::<u32>().unwrap()))
         .expect("shared worker requires a fixed capability count");
@@ -459,16 +472,7 @@ fn serve_lanes(directory: &std::path::Path) {
     let mut cancel = [0; 4];
     while std::io::stdin().read_exact(&mut cancel).is_ok() {
         let lane = u32::from_be_bytes(cancel) as usize;
-        let barrier = directory.join("cancel-barrier");
-        if barrier.exists() {
-            let mut barrier = UnixStream::connect(barrier).unwrap();
-            barrier
-                .set_read_timeout(Some(std::time::Duration::from_secs(2)))
-                .unwrap();
-            let mut token = [0; 1];
-            barrier.read_exact(&mut token).unwrap();
-            assert_eq!(token, [1]);
-        }
+        wait_for_release("cancel-barrier");
         let (stream, thread) = threads[lane].take().unwrap();
         stream.shutdown(std::net::Shutdown::Both).unwrap();
         thread.join().unwrap();
