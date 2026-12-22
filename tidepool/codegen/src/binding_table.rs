@@ -835,6 +835,20 @@ impl SourceMembership {
             .clone()
     }
 
+    /// A capture shares this immutable coordinate array until the first
+    /// membership change. A subset or an independent observation still
+    /// needs to be checked against the live trie.
+    fn missing<'a>(
+        &'a self,
+        keys: &'a [SourceLeaseKey],
+    ) -> impl Iterator<Item = &'a SourceLeaseKey> {
+        let requested = match self.ordered.get() {
+            Some(view) if std::ptr::eq(view.0.as_ref(), keys) => &[][..],
+            _ => keys,
+        };
+        requested.iter().filter(|key| !self.keys.contains(*key))
+    }
+
     fn insert_new(&mut self, key: &SourceLeaseKey) -> bool {
         if self.keys.contains(key) {
             return false;
@@ -3085,7 +3099,9 @@ impl BindingTable {
         target: ScopeId,
         ids: &[SessionVarId],
     ) -> Result<PreparedBindingPromotion, BindingPromotionError> {
-        let plan = self.binding_promotion_plan(source, target, ids)?;
+        let mut writes = Vec::with_capacity(ids.len());
+        self.check_binding_writes(source, ids, |name, id| writes.push((name.clone(), id)))?;
+        let plan = self.binding_promotion_plan(source, target, writes);
         self.prepare_promotion_install(plan)
     }
 
@@ -3099,8 +3115,7 @@ impl BindingTable {
         ids: &[SessionVarId],
         instances: &[SourceLeaseKey],
     ) -> Result<(), BindingPromotionError> {
-        self.exact_publication_plan(tree, source, target, ids, instances)
-            .map(|_| ())
+        self.check_publication_inputs(tree, source, target, ids, instances, |_, _| {})
     }
 
     pub fn prepare_exact_publication_in(
@@ -3650,17 +3665,15 @@ impl BindingTable {
         self.commit_name_changes(prepared.names);
     }
 
-    /// Check every source owner and final name without changing visibility or
-    /// acquiring a lease. Publication can then perform its durable work before
-    /// the infallible commit, while retaining the same machine checkout.
-    fn binding_promotion_plan(
+    /// Preflight only consumes winning heads. Only the installer needs owned
+    /// names and the transitive closure of their observations.
+    fn check_binding_writes(
         &self,
         source: ScopeId,
-        target: ScopeId,
         ids: &[SessionVarId],
-    ) -> Result<BindingPromotionPlan, BindingPromotionError> {
+        mut write: impl FnMut(&BindingName, SessionVarId),
+    ) -> Result<(), BindingPromotionError> {
         let mut names = HashSet::new();
-        let mut writes = Vec::with_capacity(ids.len());
         for &id in ids {
             let entry = self
                 .live
@@ -3675,13 +3688,22 @@ impl BindingTable {
             {
                 return Err(BindingPromotionError::NotCurrentInSource);
             }
-            if !names.insert(entry.name.clone()) {
+            if ids.len() > 1 && !names.insert(&entry.name) {
                 return Err(BindingPromotionError::DuplicateName);
             }
-            writes.push((entry.name.clone(), id));
+            write(&entry.name, id);
         }
-        let retained = self.dependency_closure(ids.iter().copied());
-        Ok(BindingPromotionPlan {
+        Ok(())
+    }
+
+    fn binding_promotion_plan(
+        &self,
+        source: ScopeId,
+        target: ScopeId,
+        writes: Vec<(BindingName, SessionVarId)>,
+    ) -> BindingPromotionPlan {
+        let retained = self.dependency_closure(writes.iter().map(|(_, id)| *id));
+        BindingPromotionPlan {
             source,
             target,
             writes,
@@ -3690,11 +3712,31 @@ impl BindingTable {
             source_origins: HashMap::new(),
             source_domains: HashMap::new(),
             next_tip: None,
-        })
+        }
     }
 
-    /// Check binding writes and materialized source instances against one
-    /// private lexical view before the durable publication decision.
+    fn check_publication_inputs(
+        &self,
+        tree: &ScopeTree,
+        source: ScopeId,
+        target: ScopeId,
+        ids: &[SessionVarId],
+        instances: &[SourceLeaseKey],
+        write: impl FnMut(&BindingName, SessionVarId),
+    ) -> Result<(), BindingPromotionError> {
+        if !tree.is_live(source) || !tree.is_live(target) {
+            return Err(BindingPromotionError::MissingOrForeignBinding);
+        }
+        self.check_binding_writes(source, ids, write)?;
+        if !instances.is_empty() {
+            let custody = self.source_membership_in(tree, source);
+            if custody.missing(instances).next().is_some() {
+                return Err(BindingPromotionError::MissingOrForeignSourceInstance);
+            }
+        }
+        Ok(())
+    }
+
     fn exact_publication_plan(
         &self,
         tree: &ScopeTree,
@@ -3703,19 +3745,16 @@ impl BindingTable {
         ids: &[SessionVarId],
         instances: &[SourceLeaseKey],
     ) -> Result<BindingPromotionPlan, BindingPromotionError> {
-        if !tree.is_live(source) || !tree.is_live(target) {
-            return Err(BindingPromotionError::MissingOrForeignBinding);
-        }
-        let mut prepared = self.binding_promotion_plan(source, target, ids)?;
-        let source_keys = self.source_membership_in(tree, source);
-        let target_keys = self.source_membership_in(tree, target);
-        for key in instances {
-            if !source_keys.contains(key) {
-                return Err(BindingPromotionError::MissingOrForeignSourceInstance);
-            }
-            if !target_keys.contains(key) {
-                prepared.source_instances.insert(key.clone());
-            }
+        let mut writes = Vec::with_capacity(ids.len());
+        self.check_publication_inputs(tree, source, target, ids, instances, |name, id| {
+            writes.push((name.clone(), id))
+        })?;
+        let mut prepared = self.binding_promotion_plan(source, target, writes);
+        if !instances.is_empty() {
+            let custody = self.source_membership_in(tree, target);
+            prepared
+                .source_instances
+                .extend(custody.missing(instances).cloned());
         }
         Ok(prepared)
     }

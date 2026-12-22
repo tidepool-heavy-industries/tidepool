@@ -307,6 +307,62 @@ fn witnesses_follow_owner_mutations_without_invalidating_frozen_siblings() {
 }
 
 #[test]
+fn publication_validates_the_same_first_invalid_head_at_preflight_and_install() {
+    use BindingPromotionError::{DuplicateName, MissingOrForeignBinding, NotCurrentInSource};
+    let mut tree = ScopeTree::new();
+    let source = tree.mint_isolated();
+    let target = tree.mint_isolated();
+    let mut table = BindingTable::new();
+    let hidden = table.bind_in(source, entry("x", 1)).unwrap();
+    let x = table.bind_in(source, entry("x", 2)).unwrap();
+    let y = table.bind_in(source, entry("y", 3)).unwrap();
+    let foreign = table.bind_in(target, entry("x", 4)).unwrap();
+    let missing = SessionVarId::from_extract(5);
+    let alphabet = [x, y, hidden, foreign, missing];
+    // Every ordering up to one more than the number of valid heads,
+    // including a duplicate after an unrelated winning head.
+    for len in 0..=3 {
+        for mut ordinal in 0..alphabet.len().pow(len) {
+            let ids: Vec<_> = (0..len)
+                .map(|_| {
+                    let id = alphabet[ordinal % alphabet.len()];
+                    ordinal /= alphabet.len();
+                    id
+                })
+                .collect();
+            let expected = ids.iter().enumerate().try_for_each(|(i, &id)| {
+                if id == hidden {
+                    Err(NotCurrentInSource)
+                } else if id != x && id != y {
+                    Err(MissingOrForeignBinding)
+                } else if ids[..i].contains(&id) {
+                    Err(DuplicateName)
+                } else {
+                    Ok(())
+                }
+            });
+            assert_eq!(
+                table.validate_exact_publication_in(&tree, source, target, &ids, &[]),
+                expected,
+                "{ids:?}"
+            );
+            assert_eq!(
+                table
+                    .prepare_exact_publication_in(&tree, source, target, &ids, &[])
+                    .map(drop),
+                expected,
+                "{ids:?}"
+            );
+        }
+    }
+    tree.retire(target);
+    assert_eq!(
+        table.validate_exact_publication_in(&tree, source, target, &[x], &[]),
+        Err(MissingOrForeignBinding)
+    );
+}
+
+#[test]
 fn observation_promotion_and_final_release_keep_witnesses_and_indexes_complete() {
     let mut tree = ScopeTree::new();
     let scope = tree.mint_isolated();

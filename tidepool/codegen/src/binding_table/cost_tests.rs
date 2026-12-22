@@ -843,6 +843,38 @@ fn native_retraction_does_not_extend_last_owner_through_new_captures() {
 }
 
 #[test]
+fn publication_checks_one_head_without_materializing_its_dependency_history() {
+    let mut scenario = Scenario::empty();
+    let (source, target) = (scenario.child, scenario.parent);
+    let mut head = scenario.bind(source, "original".into());
+    let mut history = vec![head];
+    for index in 0..128 {
+        let mut alias = scenario.entry(format!("alias_{index}"));
+        alias.value = scenario.table.get(head).unwrap().value.clone();
+        let (next, expired) = scenario.table.bind_alias_in(source, alias, head).unwrap();
+        assert!(expired.is_empty());
+        head = next;
+        history.push(head);
+    }
+    let table = &mut scenario.table;
+    let tree = &scenario.tree;
+    let (_, cost) = measure(|| {
+        table
+            .validate_exact_publication_in(tree, source, target, &[head], &[])
+            .unwrap();
+    });
+    let prepared = table
+        .prepare_exact_publication_in(tree, source, target, &[head], &[])
+        .unwrap();
+    assert_eq!(prepared.plan.retained, history.into_iter().collect());
+    assert_eq!(
+        cost.allocated_bytes + cost.reallocated_bytes,
+        0,
+        "admission expanded the dependency history: {cost:?}"
+    );
+}
+
+#[test]
 fn source_publication_preflight_reuses_frozen_membership() {
     let (image, binder) = source_image();
     // Hold the display workload's four visible bindings fixed as physical
