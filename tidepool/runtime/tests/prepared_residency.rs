@@ -201,7 +201,7 @@ impl CheckedExecution {
         expected: tidepool_runtime::session::HostBindingType,
         anchor: &str,
         imports: &str,
-    ) -> tidepool_runtime::session::HostCarrier {
+    ) -> tidepool_runtime::session::PreparedHostCarrier {
         use tidepool_runtime::session::{
             turn::{finish_world_cell_plan_admitted, prepare_world_cell_plan_admitted},
             HostCarrier,
@@ -249,7 +249,9 @@ impl CheckedExecution {
                 tidepool_toolchain::artifacts::host_binding_interface_request_count(),
                 before_interfaces + 1
             );
-            return HostCarrier::from_interface(admission, interface).unwrap();
+            let carrier = HostCarrier::from_interface(admission, interface).unwrap();
+            let images = carrier.image_request().unwrap().prepare().unwrap();
+            return carrier.with_images(images).unwrap();
         }
         let specification = self.specification(&format!("{name} <- pure ({anchor})"), imports);
         let settled = self
@@ -288,25 +290,36 @@ impl CheckedExecution {
             HostCarrier::from_compiled(&binder, compiled.code(), expected).is_err(),
             "checked authority cannot become a reusable generic embedding carrier"
         );
+        let step = session
+            .checked_step(reservation.prefix(), reservation.item())
+            .unwrap();
         let carrier =
-            HostCarrier::from_checked(reservation, binder, compiled.into_code(), expected).unwrap();
+            HostCarrier::from_checked(reservation, binder, compiled.into_code(), expected, step)
+                .unwrap();
         session.retain_host_binding_prototype(&carrier).unwrap();
-        carrier
+        let images = carrier.image_request().unwrap().prepare().unwrap();
+        carrier.with_images(images).unwrap()
     }
 
     fn mount(
         &self,
         session: &mut ResidentSession<frunk::HNil, tidepool_mcp::CapturedOutput>,
-        carrier: &tidepool_runtime::session::HostCarrier,
+        carrier: &tidepool_runtime::session::PreparedHostCarrier,
         payload: tidepool_runtime::session::HostPayload<'_>,
     ) -> BoundBinder {
         let binder = carrier.binding().unwrap().clone();
+        let registry =
+            tidepool_codegen::prepared_program::CompiledProgram::successful_image_compilations();
         let before = tidepool_extract_cmd::extract_spawn_count();
         let mut lease = source_action(session, &self.source, |session, report| {
             session.mount_private_visible_host_input(&self.execution, carrier, payload, report)
         })
         .unwrap();
         lease.accept().unwrap();
+        assert_eq!(
+            registry,
+            tidepool_codegen::prepared_program::CompiledProgram::successful_image_compilations()
+        );
         assert_eq!(
             tidepool_extract_cmd::extract_spawn_count(),
             before,

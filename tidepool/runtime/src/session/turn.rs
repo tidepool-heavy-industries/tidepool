@@ -7340,13 +7340,17 @@ prepare_cell_program_admitted(owner, admission, report)
         else {
             panic!("expected actual host binder");
         };
+        let step = resident.checked_step(&prefix, reservation.item()).unwrap();
         let carrier = HostCarrier::from_checked(
             reservation,
             bound[0].clone(),
             compiled.into_code(),
             HostBindingType::TEXT,
+            step,
         )
         .unwrap();
+        let images = carrier.image_request().unwrap().prepare().unwrap();
+        let carrier = carrier.with_images(images).unwrap();
         let before = prefix.snapshot();
         let requests = tidepool_extract_cmd::extract_spawn_count();
         cancellation.cancel();

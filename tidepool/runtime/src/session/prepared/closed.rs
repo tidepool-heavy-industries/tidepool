@@ -170,6 +170,7 @@ impl ClosedInstantiationPlan {
     }
 }
 
+#[derive(Clone, Copy)]
 pub(super) enum ImagePreparation {
     Closed,
     Checked { apply_pinned: bool },
@@ -442,6 +443,9 @@ impl NativeInstantiationPlan {
                 NativeCodeImport::Retained(requirement.requirement().clone())
             }
         })
+    }
+    pub(super) fn is_checked(&self) -> bool {
+        matches!(self.preparation, ImagePreparation::Checked { .. })
     }
     pub(in crate::session) fn matches_code(&self, code: &super::super::turn::TurnCode<'_>) -> bool {
         Arc::ptr_eq(self.linked.prepared(), code.prepared_owner())

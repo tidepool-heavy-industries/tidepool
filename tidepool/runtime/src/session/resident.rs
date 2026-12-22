@@ -1367,6 +1367,7 @@ struct HostCarrierShape {
 enum HostCarrierOrigin {
     Reusable(HostCarrierShape),
     Checked {
+        request: CheckedImageRequest,
         admission: Arc<super::RuntimeCheckedItemAdmission>,
         binder: BoundBinder,
         type_owner: Arc<tidepool_toolchain::checked_cell::ExactHostBindingPrototype>,
@@ -1506,6 +1507,7 @@ impl PreparedBindingCapture {
 /// Fixed host representation and native type evidence retained with the
 /// original checked source owner. This grants no fresh binding by itself.
 pub struct HostBindingPrototype {
+    request: CheckedImageRequest,
     compiler: Arc<tidepool_toolchain::checked_cell::ExactHostBindingPrototype>,
     code: Arc<TurnCode<'static>>,
     representation: HostRepresentation,
@@ -1531,7 +1533,45 @@ pub struct HostCarrier {
     origin: HostCarrierOrigin,
 }
 
+/// An original carrier paired with the images for its exact installation
+/// mode. It still needs its live reservation, source scope and payload checks.
+pub struct PreparedHostCarrier {
+    carrier: HostCarrier,
+    images: CheckedItemImages,
+}
+
+impl std::ops::Deref for PreparedHostCarrier {
+    type Target = HostCarrier;
+
+    fn deref(&self) -> &HostCarrier {
+        &self.carrier
+    }
+}
+
 impl HostCarrier {
+    /// Copy only immutable input into the image task. Reservations and source
+    /// custody remain with this carrier until installation or cancellation.
+    pub fn image_request(&self) -> Result<CheckedImageRequest, ResidentError> {
+        match &self.origin {
+            HostCarrierOrigin::Checked { request, .. } => Ok(request.clone()),
+            HostCarrierOrigin::Interface { admission, .. } => {
+                Ok(admission.prototype.request.clone())
+            }
+            HostCarrierOrigin::Reusable(_) => Err(ResidentError::UnsupportedCheckedTurn),
+        }
+    }
+
+    pub fn with_images(
+        self,
+        images: CheckedItemImages,
+    ) -> Result<PreparedHostCarrier, ResidentError> {
+        images.0.native_plan(&self.code())?;
+        Ok(PreparedHostCarrier {
+            carrier: self,
+            images,
+        })
+    }
+
     /// Validate a reusable representation from the generic embedding caller's
     /// code. This supplies no checked authority: a checked compilation cannot
     /// be converted into a fresh-name mount or stripped of its reservation.
@@ -1559,7 +1599,14 @@ impl HostCarrier {
         binder: BoundBinder,
         code: TurnCode<'_>,
         expected: HostBindingType,
+        step: CheckedStep,
     ) -> Result<Self, ResidentError> {
+        let CheckedStep::Executable(request) = step else {
+            return Err(ResidentError::UnsupportedCheckedTurn);
+        };
+        if !request.is_checked_for(&code) {
+            return Err(ResidentError::UnsupportedCheckedTurn);
+        }
         let generation = admission.value_generation()?;
         if admission.prefix().admission().host_carrier() != Some((binder.name.as_str(), expected))
             || binder.module != SessionModule::val(generation).module_name()
@@ -1606,6 +1653,7 @@ impl HostCarrier {
             code: Arc::new(code.into_owned()),
             representation,
             origin: HostCarrierOrigin::Checked {
+                request,
                 admission,
                 binder,
                 type_owner,
@@ -7857,6 +7905,7 @@ where
             .map_err(SessionError::Compile)?;
         let receipt = admission.prefix().admission().host_prototype_receipt()?;
         let prototype = Arc::new(HostBindingPrototype {
+            request: carrier.image_request()?.for_prototype(),
             compiler,
             code: Arc::new(code),
             representation: carrier.representation,
@@ -7925,7 +7974,7 @@ where
 
     fn mount_host_interface_input(
         &mut self,
-        carrier: &HostCarrier,
+        carrier: &PreparedHostCarrier,
         payload: HostPayload<'_>,
         settlement: &mut dyn FnMut(crate::CompilerTransactionClose),
         private_input: Option<PrivateHostBinding<'_>>,
@@ -7959,11 +8008,14 @@ where
             binder,
             admission.generation,
             carrier.code(),
-            Some(HostBindingInstall {
-                reservation: HostBindingReservation::Interface(admission),
-                interface: staged,
-                private_input,
-            }),
+            Some((
+                HostBindingInstall {
+                    reservation: HostBindingReservation::Interface(admission),
+                    interface: staged,
+                    private_input,
+                },
+                &carrier.images.0,
+            )),
             move |engine, realm, _| representation.build(engine, realm, payload),
             settlement,
         )?;
@@ -7989,7 +8041,7 @@ where
     /// Mount a checked host value through its original native/interface owner.
     pub fn mount_checked_host_input(
         &mut self,
-        carrier: &HostCarrier,
+        carrier: &PreparedHostCarrier,
         payload: HostPayload<'_>,
         settlement: &mut dyn FnMut(crate::CompilerTransactionClose),
     ) -> Result<super::PendingHostValueWrite, ResidentError> {
@@ -8005,7 +8057,7 @@ where
     pub fn mount_private_hidden_host_input(
         &mut self,
         execution: &Arc<super::PrivateExecutionAdmission>,
-        carrier: &HostCarrier,
+        carrier: &PreparedHostCarrier,
         payload: HostPayload<'_>,
         settlement: &mut dyn FnMut(crate::CompilerTransactionClose),
     ) -> Result<PrivateHostBindingLease, ResidentError> {
@@ -8019,7 +8071,7 @@ where
     pub fn mount_private_visible_host_input(
         &mut self,
         execution: &Arc<super::PrivateExecutionAdmission>,
-        carrier: &HostCarrier,
+        carrier: &PreparedHostCarrier,
         payload: HostPayload<'_>,
         settlement: &mut dyn FnMut(crate::CompilerTransactionClose),
     ) -> Result<PrivateHostBindingLease, ResidentError> {
@@ -8031,7 +8083,7 @@ where
     fn mount_private_host_input(
         &mut self,
         execution: &Arc<super::PrivateExecutionAdmission>,
-        carrier: &HostCarrier,
+        carrier: &PreparedHostCarrier,
         payload: HostPayload<'_>,
         settlement: &mut dyn FnMut(crate::CompilerTransactionClose),
         hidden: bool,
@@ -8252,7 +8304,7 @@ where
     /// Fill the sole compiler-issued host binder without entering a placeholder.
     fn mount_checked_host_input_settled(
         &mut self,
-        carrier: &HostCarrier,
+        carrier: &PreparedHostCarrier,
         payload: HostPayload<'_>,
         settlement: &mut dyn FnMut(crate::CompilerTransactionClose),
         private_input: Option<PrivateHostBinding<'_>>,
@@ -8299,11 +8351,14 @@ where
             binder,
             generation,
             carrier.code(),
-            Some(HostBindingInstall {
-                reservation: HostBindingReservation::Carrier(admission),
-                interface: staged,
-                private_input,
-            }),
+            Some((
+                HostBindingInstall {
+                    reservation: HostBindingReservation::Carrier(admission),
+                    interface: staged,
+                    private_input,
+                },
+                &carrier.images.0,
+            )),
             move |engine, realm, _| representation.build(engine, realm, payload),
             settlement,
         )?;
@@ -8754,7 +8809,7 @@ where
         binder: &BoundBinder,
         gen: Generation,
         code: TurnCode<'_>,
-        install: Option<HostBindingInstall<'_>>,
+        prepared: Option<(HostBindingInstall<'_>, &super::prepared::NativeImageBundle)>,
         build: impl FnOnce(
             &mut super::prepared::PreparedEngine,
             RealmId,
@@ -8762,6 +8817,7 @@ where
         ) -> Result<PreparedHandle, PreparedRuntimeError>,
         settlement: &mut dyn FnMut(crate::CompilerTransactionClose),
     ) -> Result<HostBindingCapture, ResidentError> {
+        let (install, images) = prepared.unzip();
         if matches!(
             &install,
             Some(HostBindingInstall {
@@ -8780,11 +8836,22 @@ where
         let table = code
             .table()
             .with_json_layout(json_runtime_layout_optional(code.prepared()));
-        let admission =
-            self.admit_turn_code_in(scope, code, TurnInstallationAdmission::Compilation)?;
+        let admission = self.admit_turn_code_with_images_in(
+            scope,
+            code,
+            TurnInstallationAdmission::Compilation,
+            images,
+        )?;
         let provenance = self.provenance_for(&admission)?;
-        let installed =
-            self.install_admitted_turn(admission, TurnImageAcquisition::Compile, provenance, None)?;
+        let installed = self.install_admitted_turn(
+            admission,
+            match images {
+                Some(bundle) => TurnImageAcquisition::Ready { bundle },
+                None => TurnImageAcquisition::Compile,
+            },
+            provenance,
+            None,
+        )?;
         let program = installed.program;
         let source_keys = installed.source_keys;
         let realm = self.run_context.resource_scope;
@@ -16711,10 +16778,13 @@ mod authored_publication_tests {
 
         assert!(matches!(
             HostCarrier::from_checked(
-                item_admission,
+                item_admission.clone(),
                 page.clone(),
                 code.clone(),
-                HostBindingType::JSON_VALUE
+                HostBindingType::JSON_VALUE,
+                session
+                    .checked_step(&prefix, item_admission.item())
+                    .unwrap(),
             ),
             Err(ResidentError::UnsupportedCheckedTurn)
         ));

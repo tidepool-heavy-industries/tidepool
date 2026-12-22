@@ -889,10 +889,11 @@ struct AdmittedInstalledProgram {
 
 /// Immutable input to Cranelift for one executable checked item. No live
 /// machine, admission, cursor reservation, or heap handle crosses this boundary.
+#[derive(Clone)]
 pub struct CheckedImageRequest {
     linked: Arc<tidepool_toolchain::linked_native::LinkedNativeTarget>,
     registry: Arc<ImageRegistry>,
-    apply_pinned: bool,
+    preparation: closed::ImagePreparation,
 }
 
 /// The exact prepared images for a checked cell. Execution still requires a
@@ -918,8 +919,26 @@ impl CheckedImageRequest {
         Ok(Self {
             linked: linked.clone(),
             registry,
-            apply_pinned: engine.is_some_and(|e| e.apply_host.is_some()),
+            preparation: closed::ImagePreparation::Checked {
+                apply_pinned: engine.is_some_and(|e| e.apply_host.is_some()),
+            },
         })
+    }
+
+    pub(super) fn for_prototype(&self) -> Self {
+        Self {
+            preparation: closed::ImagePreparation::Closed,
+            ..self.clone()
+        }
+    }
+
+    pub(super) fn is_checked_for(&self, code: &super::turn::TurnCode<'_>) -> bool {
+        matches!(self.preparation, closed::ImagePreparation::Checked { .. })
+            && code
+                .certification()
+                .and_then(|cert| cert.linked_target.as_ref())
+                .is_some_and(|linked| Arc::ptr_eq(linked, &self.linked))
+            && Arc::ptr_eq(self.linked.prepared(), code.prepared_owner())
     }
 
     pub fn prepare(self) -> Result<CheckedItemImages, PreparedRuntimeError> {
@@ -927,13 +946,8 @@ impl CheckedImageRequest {
             "runtime.checked_images",
             "prepare",
         );
-        let plan = NativeInstantiationPlan::prepare_linked(
-            &self.linked,
-            &self.registry,
-            closed::ImagePreparation::Checked {
-                apply_pinned: self.apply_pinned,
-            },
-        );
+        let plan =
+            NativeInstantiationPlan::prepare_linked(&self.linked, &self.registry, self.preparation);
         timing.finish(plan.is_ok());
         Ok(CheckedItemImages(NativeImageBundle {
             plan: Arc::new(plan?),
@@ -987,7 +1001,11 @@ impl NativeImageBundle {
         &self,
         code: &super::turn::TurnCode<'_>,
     ) -> Result<Arc<NativeInstantiationPlan>, PreparedRuntimeError> {
-        if !self.plan.matches_code(code) {
+        let checked = code
+            .certification()
+            .and_then(|cert| cert.checked_execution())
+            .is_some();
+        if self.plan.is_checked() != checked || !self.plan.matches_code(code) {
             return Err(PreparedRuntimeError::MissingPreparedNativeImage);
         }
         Ok(Arc::clone(&self.plan))

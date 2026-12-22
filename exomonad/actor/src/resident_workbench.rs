@@ -54,8 +54,7 @@ use tidepool_codegen::suspension::RealmId;
 use tidepool_effect::dispatch::{request_constructor, DispatchEffect};
 use tidepool_repr::DataConTable;
 use tidepool_runtime::session::registry::{CheckoutError, SessionRegistry};
-use tidepool_runtime::session::resident::CheckedStep;
-use tidepool_runtime::session::HostCarrier;
+use tidepool_runtime::session::resident::{CheckedImageRequest, CheckedItemImages, CheckedStep};
 use tidepool_runtime::session::{
     hide_preamble_exports, insert_preamble_imports, render_turn_compile_rejection, BoundBinder,
     CellCheck, CompiledTurn, HostBindingAuthority, HostBindingType, HostPayload, OutputSink,
@@ -65,6 +64,7 @@ use tidepool_runtime::session::{
 };
 #[cfg(test)]
 use tidepool_runtime::session::{resident_workbench_templates, run_turn, TurnRequest};
+use tidepool_runtime::session::{HostCarrier, PreparedHostCarrier};
 use tidepool_runtime::{classify_compile, spawn_blocking_in_span, CompileError, FailureClass};
 use tracing::Instrument;
 
@@ -11530,6 +11530,28 @@ where
         payload: serde_json::Value,
         hidden: bool,
     ) -> Result<HostInputRetirement, ResidentActorWorkbenchError> {
+        let carrier = Self::prepare_host_images(carrier).await?;
+        self.mount_json_payload(context, carrier, payload, hidden)
+            .await
+    }
+
+    async fn prepare_host_images(
+        carrier: HostCarrier,
+    ) -> Result<PreparedHostCarrier, ResidentActorWorkbenchError> {
+        let request = carrier.image_request()?;
+        let images = prepare_native_images(request)
+            .await?
+            .map_err(ResidentError::from)?;
+        Ok(carrier.with_images(images)?)
+    }
+
+    async fn mount_json_payload(
+        &self,
+        context: crate::ActorSessionContext,
+        carrier: PreparedHostCarrier,
+        payload: serde_json::Value,
+        hidden: bool,
+    ) -> Result<HostInputRetirement, ResidentActorWorkbenchError> {
         let mount_access = self.access.sharing();
         let guard_context = context.clone();
         let private = self
@@ -11779,7 +11801,7 @@ where
                 "host input has another checked item shape".into(),
             ));
         }
-        let ready = items.pop().expect("one checked host item").ready;
+        let PreparedCellItem { ready, step } = items.pop().expect("one checked host item");
         let reservation = self
             .access
             .with_machine(context.clone(), move |session, _, _| {
@@ -11816,6 +11838,7 @@ where
             binder.clone(),
             compiled.into_code(),
             HostBindingType::JSON_VALUE,
+            step,
         )
         .map_err(ResidentActorWorkbenchError::Resident)?;
         let carrier = self
@@ -12362,17 +12385,7 @@ where
             CheckedStep::PureDiscard => CheckedStep::PureDiscard,
             CheckedStep::Declaration => CheckedStep::Declaration,
             CheckedStep::Executable(request) => {
-                #[cfg(test)]
-                let barrier = host_residency_probe::image_preparation();
-                let started = std::time::Instant::now();
-                let images = spawn_blocking_in_span(move || {
-                    #[cfg(test)]
-                    host_residency_probe::block(&barrier);
-                    request.prepare()
-                })
-                .await;
-                crate::call_timing::add_native_images_ms(started.elapsed().as_millis());
-                CheckedStep::Executable(images.map_err(ResidentActorWorkbenchError::Join)?)
+                CheckedStep::Executable(prepare_native_images(request).await?)
             }
         };
         self.access
@@ -12701,14 +12714,32 @@ where
     start_fragment_settlement(session, context, display, warnings, outcome)
 }
 
+/// The blocking task must own only immutable code. Keep the original
+/// reservation, input lease and cancellation authority with the caller.
+async fn prepare_native_images(
+    request: CheckedImageRequest,
+) -> Result<
+    Result<CheckedItemImages, tidepool_runtime::session::PreparedRuntimeError>,
+    ResidentActorWorkbenchError,
+> {
+    #[cfg(test)]
+    let barrier = host_residency_probe::image_preparation();
+    let started = std::time::Instant::now();
+    let images = spawn_blocking_in_span(move || {
+        #[cfg(test)]
+        host_residency_probe::block(&barrier);
+        request.prepare()
+    })
+    .await;
+    crate::call_timing::add_native_images_ms(started.elapsed().as_millis());
+    images.map_err(ResidentActorWorkbenchError::Join)
+}
+
 fn begin_ready_bind_in_checkout<H, O>(
     session: &mut ResidentSession<H, O>,
     context: &crate::ActorSessionContext,
     ready: ReadyBlock,
-    images: Result<
-        tidepool_runtime::session::resident::CheckedItemImages,
-        tidepool_runtime::session::PreparedRuntimeError,
-    >,
+    images: Result<CheckedItemImages, tidepool_runtime::session::PreparedRuntimeError>,
     settlement: &mut dyn FnMut(tidepool_runtime::CompilerTransactionClose),
 ) -> Result<ResidentWorkbenchStep, ResidentActorWorkbenchError>
 where
@@ -19397,49 +19428,67 @@ pub(crate) mod request_tests {
                 ResidentActorWorkbench::new(machines, source.bind_preparation(preparation), None);
             let (workbench, context, _workbench_cleanup) =
                 workbench.admit_private_cell_for_test(public).await.unwrap();
-            let view = workbench
-                .access
-                .with_machine(context.clone(), |session, context, source| {
-                    actor_compile_view(session, context, source)
-                })
-                .await
-                .unwrap();
-            let (carrier, dependencies) = workbench
-                .prepare_json_input(context.clone(), Some("text_binding".into()))
-                .await
-                .expect("checked JSON carrier compiles off-checkout");
-            let fresh_view = workbench
-                .access
-                .with_machine(context.clone(), |session, context, source| {
-                    actor_compile_view(session, context, source)
-                })
-                .await
-                .unwrap();
-            assert!(
-                fresh_view.is_current_for(&view),
-                "preparation without a write must preserve the captured view"
-            );
-            let mut mounted = workbench
-                .mount_prepared_json_input(
-                    context.clone(),
-                    carrier,
-                    serde_json::json!("text payload"),
-                    false,
+            use host_residency_probe::{Probe, Stage, PROBE};
+            for (name, cold) in [("text_binding", true), ("reused_binding", false)] {
+                let view = workbench
+                    .access
+                    .with_machine(context.clone(), |session, context, source| {
+                        actor_compile_view(session, context, source)
+                    })
+                    .await
+                    .unwrap();
+                let (carrier, dependencies) = workbench
+                    .prepare_json_input(context.clone(), Some(name.into()))
+                    .await
+                    .expect("checked JSON carrier compiles off-checkout");
+                assert_eq!(carrier.checked_binding().is_ok(), cold);
+                let probe = Probe::new(Stage::ImagePreparation);
+                let mount = PROBE.scope(
+                    probe.clone(),
+                    workbench.mount_prepared_json_input(
+                        context.clone(),
+                        carrier,
+                        serde_json::json!("text payload"),
+                        false,
+                    ),
+                );
+                tokio::pin!(mount);
+                tokio::select! {
+                    _ = residency_probe_reached(&probe) => {},
+                    _ = &mut mount => panic!("{name} bypassed native preparation"),
+                }
+                let fresh_view = tokio::time::timeout(
+                    Duration::from_secs(10),
+                    workbench
+                        .access
+                        .with_machine(context.clone(), |session, context, source| {
+                            actor_compile_view(session, context, source)
+                        }),
                 )
                 .await
-                .expect("checked JSON carrier installs after revalidation");
-            mounted.keep_binding().unwrap();
-            drop(dependencies);
-            workbench
-                .access
-                .with_machine(context, |session, context, _| {
-                    assert!(session
-                        .binding_names_in(context.placement.lexical_scope)
-                        .contains(&"text_binding".into()));
-                    Ok(())
-                })
-                .await
+                .expect("image preparation held machine checkout")
                 .unwrap();
+                assert!(
+                    fresh_view.is_current_for(&view),
+                    "preparation without a write must preserve the captured view"
+                );
+                probe.resume();
+                let mut mounted = mount
+                    .await
+                    .expect("checked JSON carrier installs after revalidation");
+                mounted.keep_binding().unwrap();
+                drop(dependencies);
+                workbench
+                    .access
+                    .with_machine(context.clone(), move |session, context, _| {
+                        assert!(session
+                            .binding_names_in(context.placement.lexical_scope)
+                            .contains(&name.into()));
+                        Ok(())
+                    })
+                    .await
+                    .unwrap();
+            }
         })
         .await;
     }
@@ -20110,7 +20159,7 @@ pub(crate) mod request_tests {
             .refuse_host_payload_for_test(context.clone(), carrier)
             .await;
         let mounted = workbench
-            .mount_prepared_json_input(
+            .mount_json_payload(
                 context.clone(),
                 carrier,
                 serde_json::json!("job two"),
@@ -25065,8 +25114,9 @@ let private = Arc::new(private);
             &self,
             context: crate::ActorSessionContext,
             carrier: HostCarrier,
-        ) -> HostCarrier {
+        ) -> PreparedHostCarrier {
             use tidepool_runtime::session::turn::HostBindingAuthority;
+            let carrier = Self::prepare_host_images(carrier).await.unwrap();
             self.access
                 .with_machine(context, move |session, context, _| {
                     if carrier.checked_binding().is_err() {
@@ -25138,7 +25188,8 @@ let private = Arc::new(private);
                             reservation.clone(),
                             binder.clone(),
                             missing,
-                            expected
+                            expected,
+                            session.checked_step(reservation.prefix(), reservation.item())?,
                         ),
                         Err(ResidentError::UnsupportedCheckedTurn)
                     ));
@@ -25149,7 +25200,8 @@ let private = Arc::new(private);
                             reservation.clone(),
                             changed,
                             carrier.code(),
-                            expected
+                            expected,
+                            session.checked_step(reservation.prefix(), reservation.item())?,
                         ),
                         Err(ResidentError::UnsupportedCheckedTurn)
                     ));
@@ -35316,7 +35368,7 @@ let execution = Arc::new(execution);
             .refuse_host_payload_for_test(context.clone(), carrier)
             .await;
         let host_owner = workbench
-            .mount_prepared_json_input(
+            .mount_json_payload(
                 context.clone(),
                 carrier,
                 serde_json::json!({"greeting": "hi"}),
@@ -35492,7 +35544,7 @@ let execution = Arc::new(execution);
             .refuse_host_payload_for_test(context.clone(), carrier)
             .await;
         let input = workbench
-            .mount_prepared_json_input(
+            .mount_json_payload(
                 context.clone(),
                 carrier,
                 serde_json::json!({"greeting": "again", "count": 42}),

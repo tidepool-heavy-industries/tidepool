@@ -7430,7 +7430,7 @@ fn checked_text_host_carrier(
     recipe: &InputRecipe,
     execution: &Arc<crate::session::PrivateExecutionAdmission>,
     name: &str,
-) -> HostCarrier {
+) -> PreparedHostCarrier {
     let preparation = source_action(resident, |resident, _| {
         resident.prepare_private_host_carrier(execution.clone(), [19; 32])
     })
@@ -7476,14 +7476,17 @@ fn checked_text_host_carrier(
     let [binder] = bound.as_slice() else {
         panic!("the checked cleanup carrier has one original binder");
     };
+    let step = resident.checked_step(item.prefix(), item.item()).unwrap();
     let carrier = HostCarrier::from_checked(
         item,
         binder.clone(),
         compiled.into_code(),
         HostBindingType::TEXT,
+        step,
     )
     .unwrap();
-    carrier
+    let images = carrier.image_request().unwrap().prepare().unwrap();
+    carrier.with_images(images).unwrap()
 }
 
 #[test]
@@ -7627,6 +7630,22 @@ fn private_host_preparation_preserves_active_frontier_across_hidden_refusal_and_
     .unwrap();
     let certificate = interface.value_interface_certificate();
     let hidden = HostCarrier::from_interface(admission, interface).unwrap();
+    let images = hidden.image_request().unwrap().prepare().unwrap();
+    // The prototype and original share their linked target. A closed install
+    // must never borrow the original checked plan or vice versa.
+    assert!(Arc::ptr_eq(
+        hidden.code().prepared_owner(),
+        carrier.code().prepared_owner()
+    ));
+    assert!(matches!(
+        carrier.images.0.native_plan(&hidden.code()),
+        Err(PreparedRuntimeError::MissingPreparedNativeImage)
+    ));
+    assert!(matches!(
+        images.0.native_plan(&carrier.code()),
+        Err(PreparedRuntimeError::MissingPreparedNativeImage)
+    ));
+    let hidden = hidden.with_images(images).unwrap();
     let visibility = resident.public_visibility_snapshot_in(private).unwrap();
     let key = resident.state.compile_view_key_in(private).unwrap();
     let original = resident.public_source.original_source().clone();
@@ -10066,13 +10085,17 @@ mod admission_pair_tests {
         unrelated_observation(&mut resident, private, 6);
         let fixture = CheckedFixtureCell { checked, prefix };
         let (bound, compiled, item) = fixture.compile_binding(&mut resident, 0);
+        let step = resident.checked_step(item.prefix(), item.item()).unwrap();
         let carrier = HostCarrier::from_checked(
             item,
             bound[0].clone(),
             compiled.into_code(),
             HostBindingType::TEXT,
+            step,
         )
         .unwrap();
+        let images = carrier.image_request().unwrap().prepare().unwrap();
+        let carrier = carrier.with_images(images).unwrap();
         unrelated_observation(&mut resident, private, 7);
         let mounted = source_action(&mut resident, |resident, report| {
             resident.mount_private_visible_host_input(
