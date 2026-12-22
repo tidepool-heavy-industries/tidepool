@@ -179,8 +179,12 @@ to the actual prepared target. The stage certifies its support modules and
 keeps the generated driver out of HOME custody. Check private retained slots
 against the target's exact global index and selected interface, then require
 the live checked row before execution. Preview borrows the same execution's
-source seal, direct imports and instance witnesses. Custom templates keep
-the `TPCWITEM3` Original group contract. Reject mixed or substituted receipts.
+source seal, direct imports and instance witnesses. Carry the checked
+interface graph from display issuance through authorization and linking.
+Require the physical preview seal before decoding a mixed `TPEXECMOD`
+archive, then match the generated driver and retained support to the exact
+source admission. Never publish an execution archive as module candidates.
+Custom templates keep the `TPCWITEM3` Original group contract. Reject mixed or substituted receipts.
 
 A pure observation can advance the ordered prefix without a native entry
 only when its receipt (`TPCWDISCARD2` for resident, `TPCWDISCARD1` for

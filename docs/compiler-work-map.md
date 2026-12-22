@@ -296,6 +296,23 @@ Existing TPMOD products keep their meaning. Older readers reject TPSLICE,
 so publish the compiler and host together under the matching producer.
 A later selection has its own seal.
 
+An activation preview uses the same support worklist as a single executable
+World stage. The generated renderer is complete. Starting at its lowered
+globals, the compiler follows references across retained Core, taking each
+reached recursive group together. Type checking still sees the original
+instance environment, including evidence that an instance was absent.
+Only the executable projection can tell whether a withheld dependency
+prevents rendering. An invalid census or a failed lookup of issued code
+remains a compiler error.
+
+When any support row is selected, **TPEXECMOD 1** frames the ordered
+singleton bytes (TPMOD or TPSLICE) in one archive. A sealed preview
+request admits exactly one fresh, complete renderer at the generated
+source owner. All other rows require retained Core evidence. Ordinary
+publication rejects these archives. Complete inventories still use TPMOD.
+The reader keeps the digest and length of the original encoding alongside
+the parsed rows. Re-encoding the rows would lose the wire identity.
+
 A World stage can separate a closed set of fresh support modules from its
 single fresh target. TPCERT16 names a digest and size for a support file in
 the same stage. Group and witness indices are local to that file. The
@@ -597,10 +614,12 @@ implementations are inspected through the completed target's
   bodies with one canonical interface leaves the native body choice open. Nominal
   native demand and finite native compilation require a unique implementation.
   Finite type inspection transports the selected compiler roles, including
-  checked value interfaces. A pure activation renderer may prepare a demanded
-  binder from the activating execution's sealed defining Core when historical
-  private bodies compete. A transported native caller's fixed Original binding
-  still requires its exact implementation. Exact native demand carries resolved
+  checked value interfaces. A pure activation renderer decides independently
+  for each owner. A unique complete implementation can answer fresh demand.
+  A partial or competing offer keeps its historical edges. Fresh demand can
+  use the original execution's sealed defining Core only when the selected
+  canonical interface permits preparation and no Original role fixes the
+  implementation. Otherwise the owner still requires a unique candidate. Exact native demand carries resolved
   Original bindings and its actual inventory operation through group certification.
   Membership, namespace and issued group permission remain independent checks.
   TYPE additions may expose an already-held candidate without granting new native
