@@ -292,7 +292,22 @@ fn semantic_change_between_metadata_retry_and_refresh_retains_execution_intent()
     let owner = owner("root/refresh-race");
     let source = bootstrap_scope(&mut resident, &recipe, Some(&owner));
     let admission = begin(&mut resident, &source, Some(&owner));
+    // The first admitted cell establishes the machine incarnation. Freeze a
+    // real write in that lifetime before racing only the public epoch.
+    execute_fixture_cell_for(
+        &mut resident,
+        &source,
+        &recipe,
+        &admission,
+        "let held = (42 :: Int)",
+    );
+    let held = resident
+        .state
+        .resolve_in(admission.private_scope(), "held")
+        .unwrap()
+        .id;
     let intent = resident.freeze_private_execution(&admission).unwrap();
+    assert_eq!(intent.native_write_ids(), [held]);
     let ExecutionPublication::Bindings(base) = resident
         .state
         .restage_execution_publication(owner.clone(), intent.clone())
@@ -314,17 +329,60 @@ fn semantic_change_between_metadata_retry_and_refresh_retains_execution_intent()
     else {
         panic!("refill restages")
     };
+    let old_public = resident
+        .public_visibility_snapshot_in(source.scope())
+        .unwrap();
+    let old_private = resident
+        .public_visibility_snapshot_in(admission.private_scope())
+        .unwrap();
     publish_observation(&mut resident, &source, &recipe, &owner);
+    let current_public = resident
+        .public_visibility_snapshot_in(source.scope())
+        .unwrap();
+    assert_eq!(current_public.epoch, old_public.epoch + 1);
+    assert_eq!(current_public.bindings, old_public.bindings);
+    assert_eq!(
+        resident
+            .public_visibility_snapshot_in(admission.private_scope())
+            .unwrap(),
+        old_private
+    );
     let compiler_requests = tidepool_extract_cmd::extract_spawn_count();
-    let PublicationAttempt::Rebase(retained) = resident
+    let retained = match resident
         .state
         .restage_publication_metadata(certified)
         .unwrap()
-    else {
-        panic!("relevant semantic change rebases")
+    {
+        PublicationAttempt::Rebase(intent) => intent,
+        PublicationAttempt::Settled(commit) => panic!("expected semantic rebase, got {commit:?}"),
+        PublicationAttempt::RestageMetadata(_) => {
+            panic!("expected semantic rebase, got metadata restage")
+        }
     };
     assert!(Arc::ptr_eq(&retained, &intent));
     assert_eq!(decision.phase(), PublicationPhase::Running);
+    let ExecutionPublication::Bindings(base) = resident
+        .state
+        .restage_execution_publication(owner, retained)
+        .unwrap()
+    else {
+        panic!("retained binding publication must not reserve a declaration join")
+    };
+    assert!(matches!(
+        resident
+            .state
+            .attempt_public_manifest(base.stage().unwrap(), &decision)
+            .unwrap(),
+        PublicationAttempt::Settled(PublicManifestCommit::Durable)
+    ));
+    assert_eq!(
+        resident
+            .state
+            .resolve_in(source.scope(), "held")
+            .unwrap()
+            .id,
+        held
+    );
     assert_eq!(
         tidepool_extract_cmd::extract_spawn_count(),
         compiler_requests
