@@ -6042,21 +6042,31 @@ worldPackageRelationOffers = withCapturedWorldContext $ \handles work producer p
           inlineDirectory = work </> "inline-package"
           inlineStage = inlineDirectory </> "stage-0"
           inlineTemplate = unlines (filter (/= "import qualified APackage") (lines template))
-          inlineRecipe = WorldCellRecipe "let answer = (reverse :: [Int] -> [Int])" inlineTemplate
-      createDirectory inlineDirectory
-      inlinePlanArgs <- decodeWorldArgs [WorldCellPlan
-        (fixtureWorldPlan facts inlineRecipe Nothing (inlineDirectory </> "plan.cbor"))]
-      inlinePlan <- (withBoundCompilerRequest (const (pure ())) compiler (admitFixtureRequest inlinePlanArgs)
-        >=> finishCompletion) runBoundWorldCellPlan
-      inlineArgs <- decodeWorldArgs [WorldCellPrepare question
-        { worldCellPrepareRecipe=inlineRecipe, worldCellPreparePlan=inlinePlan
-        , worldCellPrepareFileOffer=Map.toAscList wrongSizes
-        , worldCellPrepareSlots=[(0,PlannedBind 42)], worldCellPrepareDirectory=inlineDirectory
-        , worldCellPrepareOutput=inlineDirectory </> "prepared.cbor" }]
-      (withBoundCompilerRequest (const (pure ())) compiler (admitFixtureRequest inlineArgs)
-        >=> finishCompletion) $ \request -> do
-          completed <- prepareWorldCell request >>= either (fail . show) pure
-          mapM_ (commitPreparedWorldDependencies request) completed
+          prepareInline flag path = do
+            let inlineRecipe = WorldCellRecipe "let answer = (reverse :: [Int] -> [Int])"
+                  ("{-# OPTIONS_GHC " ++ flag ++ " #-}\n" ++ inlineTemplate)
+            createDirectory path
+            inlinePlanArgs <- decodeWorldArgs [WorldCellPlan
+              (fixtureWorldPlan facts inlineRecipe Nothing (path </> "plan.cbor"))]
+            inlinePlan <- (withBoundCompilerRequest (const (pure ())) compiler (admitFixtureRequest inlinePlanArgs)
+              >=> finishCompletion) runBoundWorldCellPlan
+            inlineArgs <- decodeWorldArgs [WorldCellPrepare question
+              { worldCellPrepareRecipe=inlineRecipe, worldCellPreparePlan=inlinePlan
+              , worldCellPrepareFileOffer=Map.toAscList wrongSizes
+              , worldCellPrepareSlots=[(0,PlannedBind 42)], worldCellPrepareDirectory=path
+              , worldCellPrepareOutput=path </> "prepared.cbor" }]
+            (withBoundCompilerRequest (const (pure ())) compiler (admitFixtureRequest inlineArgs)
+              >=> finishCompletion) $ \request -> do
+                completed <- prepareWorldCell request
+                forM_ completed (mapM_ (commitPreparedWorldDependencies request))
+                pure (() <$ completed)
+      -- The previous cell loaded the ordinary interfaces. The new cell
+      -- cannot select another build of those packages through a file pragma.
+      forM_ ["-dynamic","-prof"] $ \flag -> do
+        outcome <- prepareInline flag (work </> ("incompatible" ++ flag))
+        unless (outcome == Left WorldCellUnsupported)
+          (fail ("World accepted a different package interface profile " ++ show (flag,outcome)))
+      prepareInline "-threaded" inlineDirectory >>= either (fail . show) pure
       TList [TString "TPCWPREP12",_,_,_,_,_,TList inlineFiles,_,_] <- readCodecTerm (inlineDirectory </> "prepared.cbor")
       let repeated = [(path,sha,rest) | TList (TString path:TBytes sha:rest) <- inlineFiles, Map.member sha wrongSizes]
       when (null repeated) (fail "inline stage lacked a repeated interface for the wrong-size offer")

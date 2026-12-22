@@ -487,6 +487,11 @@ unique issuer character, retaining only its current cache epoch. Identity of a r
 Neither a retained cache nor an EPS lazy closure may retain a temporary path;
 executable GHC make views are separate disposable materializations.
 
+GHC's installed Finder key omits the interface build tag. A shared Finder and
+EPS require the same `fullWays (ways flags)` at boot, in active and restorable
+HOME flags and for every admitted source. RTS-only settings can vary. Keep
+request-specific object and HIE paths out of shared package locations.
+
 Source target identity comes from the requested source's GHC `ModSummary`,
 including CPP and implicit `Main`. Carry that issued module through transforms,
 candidate selection and retained-context cleanup. Before a generated source has

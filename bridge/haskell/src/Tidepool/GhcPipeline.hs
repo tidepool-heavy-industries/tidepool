@@ -359,7 +359,7 @@ import Tidepool.DependencyEvidence
   , dependencyEvidenceCharge )
 import Tidepool.ExactHydration.Phase.Internal
 import Tidepool.ExactHydration
-  ( parseCapturedGeneratedImports, OriginalInterfaceArtifacts, originalInterfaceSha256, ExactIfaceArtifact(..), depanalSourceModules, PackageFinderFacts, newPackageFinderFacts, forkExactContextWithPackageFacts, retainClosedHomeContext, hydrateInterfaceInputs, hydrateInterfaceInputsForPhase, hydrateInterfaceInputsWithPriorForPhase, restoreCompletedInterfaceInputsForPhase, restoreHydratedInterfacePhase, bindHydratedInterfacePhase, bindAndMergeHydratedInterfacePhases, retainPhaseSelectedInterfaceInputs, installCompletedInterfaceInputsForPhase, advancePhaseHomeAuthority, advancePhaseAuthorityEnvironment, admitInjectedSessionPhase, hydratedExactEnvironment, hydratedExactInputs, hydratedExactInterfaces, hydratedOrdinaryInterfaces, restoreHydratedInterfaceEnvironment, hydratedInterfaceProduct, HydratedExactInterfaces, HydratedInterfaceClosure, emptyHydratedInterfaceClosure, hydratedClosureAsCapturedInputs, closureSelectionInputs, hydratedInterfaceProducts, selectHydratedInterfaceInputs, mergeHydratedInterfaceClosures, hydrateInterfaceInputsWithPrior, InterfaceInputFailure(..), PhaseHomeOperation(..), PhaseHomeConflictReason(..), phaseHomeMetadata, CapturedInterfaceInputs, capturedInterfaceInputs, captureCompletedInterfaceInputs, selectCapturedInterfaceInputs, selectCapturedInterfaceOwners, mergeCapturedInterfaceInputs, capturedSessionInterfaceFor, verifiedInterfaceProducts, verifiedExactInterface, verifiedExactInterfaceBody, exactInterfaceSummary, serializeOriginalInterface, exactHomeInstancesFor
+  ( parseCapturedGeneratedImports, OriginalInterfaceArtifacts, originalInterfaceSha256, ExactIfaceArtifact(..), depanalSourceModules, packageInterfaceWays, PackageFinderFacts, newPackageFinderFacts, forkExactContextWithPackageFacts, retainClosedHomeContext, hydrateInterfaceInputs, hydrateInterfaceInputsForPhase, hydrateInterfaceInputsWithPriorForPhase, restoreCompletedInterfaceInputsForPhase, restoreHydratedInterfacePhase, bindHydratedInterfacePhase, bindAndMergeHydratedInterfacePhases, retainPhaseSelectedInterfaceInputs, installCompletedInterfaceInputsForPhase, advancePhaseHomeAuthority, advancePhaseAuthorityEnvironment, admitInjectedSessionPhase, hydratedExactEnvironment, hydratedExactInputs, hydratedExactInterfaces, hydratedOrdinaryInterfaces, restoreHydratedInterfaceEnvironment, hydratedInterfaceProduct, HydratedExactInterfaces, HydratedInterfaceClosure, emptyHydratedInterfaceClosure, hydratedClosureAsCapturedInputs, closureSelectionInputs, hydratedInterfaceProducts, selectHydratedInterfaceInputs, mergeHydratedInterfaceClosures, hydrateInterfaceInputsWithPrior, InterfaceInputFailure(..), PhaseHomeOperation(..), PhaseHomeConflictReason(..), phaseHomeMetadata, CapturedInterfaceInputs, capturedInterfaceInputs, captureCompletedInterfaceInputs, selectCapturedInterfaceInputs, selectCapturedInterfaceOwners, mergeCapturedInterfaceInputs, capturedSessionInterfaceFor, verifiedInterfaceProducts, verifiedExactInterface, verifiedExactInterfaceBody, exactInterfaceSummary, serializeOriginalInterface, exactHomeInstancesFor
   , ExactInterfaceOperations, exactInterfaceOperations
   , RequestIfaceDecoder, newRequestIfaceDecoder
   , readVerifiedExactIfaceClosureWithCheckedValuesReader, selectVerifiedExactInterfaces, selectVerifiedValueInterfaces
@@ -3409,6 +3409,7 @@ joinQualifiedDriver support offered driver = do
 stabilizeSourceLocations :: (FilePath -> Bool) -> ModuleGraph -> Ghc ModuleGraph
 stabilizeSourceLocations captured graph = do
   environment <- getSession
+  let admittedWays = packageInterfaceWays (hsc_dflags environment)
   nodes <- forM (mgModSummaries' graph) $ \node -> case node of
     ModuleNode edges summary -> case ml_hs_file (ms_location summary) of
       Nothing -> pure node
@@ -3416,6 +3417,12 @@ stabilizeSourceLocations captured graph = do
         when (isNothing (ms_hspp_buf summary)) (liftIO (throwIO WorldCellCorrupt))
         pure node
       Just physical -> do
+        -- Finite source admission also shares the compiler's package state.
+        -- Downsweep resolved imports under the HOME flags. Make would read
+        -- those interfaces under the module's own flags.
+        unless (packageInterfaceWays (ms_hspp_opts summary) == admittedWays) $
+          liftIO (throwIO (SourceRejection ("file options in " ++ physical
+            ++ " select a different GHC package interface profile")))
         buffer <- maybe (liftIO (hGetStringBuffer (ms_hspp_file summary))) pure (ms_hspp_buf summary)
         let owner = ms_mod summary
             logical = WG.homeSourceCoordinate owner physical
@@ -12730,6 +12737,7 @@ requireWorldHeaderPolicy phase path admitted effective = observeWorldHeaderFailu
   requireWorldOutputPolicy path admitted effective
   unless (importPaths effective == importPaths admitted
       && workingDirectory effective == workingDirectory admitted
+      && packageInterfaceWays effective == packageInterfaceWays admitted
       && not (packageFlagsChanged admitted effective))
     (throwIO (WorldModulePolicyFailure path WorldSearchInputsChanged))
 

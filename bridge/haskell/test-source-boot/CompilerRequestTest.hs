@@ -62,7 +62,7 @@ import Tidepool.PackageWitness (requireObservationPackageEnvironment, observatio
 import Tidepool.ExactScope (decodeWorldSources, worldSourceDomainSha256, freshOutputSealFacts)
 import qualified Tidepool.WorldSources as World
 import Tidepool.ExactHydration (CheckedTemplateImports(..), generatedCheckingTemplateRecipe)
-import Tidepool.DiagJson (InputRejection(..))
+import Tidepool.DiagJson (InputRejection(..), SourceRejection(..))
 import Tidepool.CertifiedProducts
   ( captureSelectedPackageWitnesses, encodeReceiptIdentity
   , validatePackageTargetRoots, validateOriginalUseClosure, OriginalUseClosureFailure(..), retainedInputClosureFromWitnesses, CertifiedGroupFor(..), mergeCertifiedGroupObservations
@@ -612,6 +612,16 @@ checkedPublicModuleHistories = do
       writeTarget work
       prependDependency work ("{-# OPTIONS_GHC " ++ flag ++ " #-}")
       refused scope work (work </> "BoundPreparedA.hs") "BoundPreparedB.hs" WorldOutputPolicyChanged
+  forM_ ["-dynamic","-prof"] $ \flag ->
+    withCompilerFixture $ \scope work -> do
+      writeTarget work
+      prependDependency work ("{-# OPTIONS_GHC " ++ flag ++ " #-}")
+      let target = work </> "BoundPreparedA.hs"
+      refused scope work target "BoundPreparedB.hs" WorldSearchInputsChanged
+      try (void (scopedCompile scope CheckedEnvironment Set.empty GeneralCompile Nothing target [work] Nothing)) >>= \case
+        Left (SourceRejection _) -> pure ()
+        Left failure -> throwIO failure
+        Right () -> fail ("ordinary compilation changed package profile " ++ flag)
   forM_ ["-fbyte-code","-fobject-code"] $ \backendFlag ->
     withCompilerFixture $ \scope work -> do
       writeTarget work

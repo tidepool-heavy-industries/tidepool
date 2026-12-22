@@ -196,7 +196,7 @@ import Tidepool.PreparedSites (SiteRejection(..), resolvePreparedInterfaceSiblin
 import Tidepool.SiteClassifier (SiteFailure(..), classifySiteOccurrence)
 import Tidepool.EffectSchema (YieldSite(..), SiteType(..), mergeYieldSites)
 import GHC.Driver.Config.Finder (initFinderOpts)
-import GHC.Driver.Env (hsc_home_unit, hsc_HUG, hsc_units, hsc_home_unit_maybe)
+import GHC.Driver.Env (hscSetFlags, hsc_home_unit, hsc_HUG, hsc_units, hsc_home_unit_maybe)
 import GHC.Unit.Home (isHomeUnit)
 import GHC.Core.DataCon (dataConWorkId, dataConTyCon)
 import GHC.Core.DataCon qualified as DC
@@ -9427,6 +9427,52 @@ packageFinderLifetime = withScratch $ \work -> do
           unless (witness /= actualRoot && actualRoot == witness {packagePath=alternate}) $
             fail "detaching package locations erased a Finder reroute"
         _ -> fail "no retained package observation to check"
+
+-- A single Finder/EPS may only serve one interface profile. GHC restores
+-- the active HOME unit's flags on module switches.
+packageFinderWays :: IO ()
+packageFinderWays = do
+  libdir <- getLibdir
+  runGhc (Just libdir) $ do
+    flags <- getSessionDynFlags
+    _ <- setSessionDynFlags flags
+    initial <- getSession
+    liftIO $ do
+      let parse flag = do
+            (effective,[],_) <- parseDynamicFilePragma (hsc_dflags initial) [noLoc flag]
+            pure effective
+          route env = findImportedModule env (mkModuleName "Data.List") NoPkgQual >>= \case
+            Found location owner | not (isHomeUnit (hsc_home_unit env) (moduleUnit owner)) ->
+              pure (ml_hi_file location)
+            _ -> fail "GHC did not resolve the installed Data.List interface"
+          mismatch flag action = try (void action) >>= \case
+            Left ExactContextPackageWaysMismatch -> pure ()
+            Left failure -> throwIO failure
+            Right () -> fail ("package Finder admitted incompatible interface ways " ++ flag)
+      packages <- newPackageFinderFacts initial
+      original <- forkExactContextWithPackageFacts packages initial >>= route
+      forM_ ["-dynamic","-prof"] $ \flag -> do
+        changed <- parse flag
+        isolated <- initFinderCache
+        let switched = hscSetFlags changed initial
+            activeOnly = initial {hsc_dflags=changed}
+            homeOnly = switched {hsc_dflags=hsc_dflags initial}
+        fresh <- route switched {hsc_FC=isolated}
+        when (original == fresh) (fail ("flag did not change the GHC package lookup " ++ flag))
+        mismatch flag (forkExactContextWithPackageFacts packages switched)
+        forM_ [activeOnly,homeOnly] $ \inconsistent -> do
+          mismatch flag (newPackageFinderFacts inconsistent)
+          mismatch flag (forkExactContextWithPackageFacts packages inconsistent)
+      let oneShot = hscSetFlags ((hsc_dflags initial) {ghcMode=OneShot}) initial
+      try (void (newPackageFinderFacts oneShot {hsc_dflags=hsc_dflags initial})) >>= \case
+        Left ExactContextRequiresCompilationManager -> pure ()
+        Left failure -> throwIO failure
+        Right () -> fail "package Finder admitted restorable OneShot flags"
+      forM_ ["-threaded","-debug","-Wno-orphans"] $ \flag -> do
+        allowed <- parse flag
+        next <- forkExactContextWithPackageFacts packages (hscSetFlags allowed initial)
+        actual <- route next
+        unless (original == actual) (fail ("compatible package route changed " ++ flag))
 
 -- Observe actual GHC finder operations, without timing thresholds or compiler
 -- authority fixtures. A missing package key must never consult an ancestor

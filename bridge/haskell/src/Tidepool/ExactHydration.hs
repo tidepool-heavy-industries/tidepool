@@ -11,7 +11,7 @@ module Tidepool.ExactHydration
   , ExactIfaceArtifact(..)
   , ExactInterfaceOperations, exactInterfaceOperations, runExactInterfaceOperation
   , depanalSourceModules, freshExactState, freshExactContext, forkExactContext
-  , PackageFinderFacts, newPackageFinderFacts, forkExactContextWithPackageFacts, retainClosedHomeContext, hydrateClosedSourceHomes
+  , PackageFinderFacts, packageInterfaceWays, newPackageFinderFacts, forkExactContextWithPackageFacts, retainClosedHomeContext, hydrateClosedSourceHomes
   , ExactContextForkFailure(..)
   , readExactIfaceArtifacts, readExactIfaceArtifactsWith
   , RequestIfaceDecoder, newRequestIfaceDecoder, newAdmissionIfaceDecoder, pruneRequestIfaceDecoder, readCapturedExactIfaceArtifacts
@@ -88,7 +88,7 @@ import GHC.Driver.Plugins
 import GHC.Tc.Types (TcGblEnv(..), ImportAvails(..))
 import GHC.Tc.Utils.Monad (getTopEnv)
 import qualified GHC.Linker.Loader as Linker
-import GHC.Unit.Env (UnitEnv(..), HomeUnitEnv(..))
+import GHC.Unit.Env (UnitEnv(..), HomeUnitEnv(..), ue_currentHomeUnitEnv)
 import GHC.Unit.External (ExternalUnitCache(..), initExternalUnitCache, ExternalPackageState(eps_PIT)
   , scopePackageFamilies, importedOrphanFamilies)
 import GHC.Unit.Module.Env (lookupModuleEnv, moduleEnvToList)
@@ -101,7 +101,8 @@ import GHC.Unit.Home.ModInfo
   ( HomeModInfo(..), emptyHomeModInfoLinkable, emptyHomePackageTable, addToHpt
   , lookupHpt, eltsHpt, filterHpt, delFromHpt )
 import GHC.Iface.Load (readIface, loadInterface, WhereFrom(..))
-import GHC.Driver.Session (DynFlags, importPaths, ghcMode, GhcMode(CompManager), xopt)
+import GHC.Driver.Session (DynFlags, importPaths, ghcMode, GhcMode(CompManager), ways, xopt)
+import GHC.Platform.Ways (Ways, fullWays)
 import GHC.Driver.Config.Parser (initParserOpts)
 import GHC.Driver.Ppr (showPpr)
 import qualified GHC.Parser as Parser (parseHeader, parseModule)
@@ -1321,11 +1322,17 @@ freshExactContext env = do
 -- This cache is independent of every attempt's finder, so a miss never walks
 -- completed environments. Its home inventory cannot become package authority.
 data PackageFinderFacts = PackageFinderFacts
-  !UnitId !NameCacheIdentity !(IORef ExternalPackageState) !FinderCache
+  !UnitId !Ways !NameCacheIdentity !(IORef ExternalPackageState) !FinderCache
+
+-- GHC's installed lookup chooses interface suffixes from these ways. Its
+-- cache key contains only the module and boot bit. RTS-only ways never
+-- change the interface and remain valid per-file options.
+packageInterfaceWays :: DynFlags -> Ways
+packageInterfaceWays = fullWays . ways
 
 newPackageFinderFacts :: HscEnv -> IO PackageFinderFacts
 newPackageFinderFacts env = do
-  home <- requirePackageHome env
+  (home,profile) <- requirePackageHome env
   let owner = euc_eps (ue_eps (hsc_unit_env env))
       homeModule (m,_) = toUnitId (moduleUnit m) == home
   external <- readIORef owner
@@ -1336,7 +1343,7 @@ newPackageFinderFacts env = do
   -- orphan equations in each importer's local typechecking environment.
   atomicModifyIORef' owner (\eps -> (scopePackageFamilies eps, ()))
   issuer <- captureNameCacheIdentity (hsc_NC env)
-  PackageFinderFacts home issuer owner <$> packageLocationCache (hsc_dflags env)
+  PackageFinderFacts home profile issuer owner <$> packageLocationCache (hsc_dflags env)
 
 -- GHC constructs package locations with lazy object and HIE output paths
 -- from the importing task's flags. Share only the exact installed inputs.
@@ -1380,6 +1387,7 @@ data ExactContextForkFailure
   | ExactContextRequiresSingleDefiniteHomeUnit
   | ExactContextContainsHomePackageInterface
   | ExactContextPackageOwnerMismatch
+  | ExactContextPackageWaysMismatch
   | ExactContextContainsForeignHome Module
   | ExactContextMissingHomeDependency Module Module
   deriving Eq
@@ -1388,6 +1396,7 @@ instance Show ExactContextForkFailure where
   show ExactContextRequiresCompilationManager = "exact context requires the compilation manager"
   show ExactContextRequiresSingleDefiniteHomeUnit = "exact context requires one definite HOME unit"
   show ExactContextPackageOwnerMismatch = "exact context belongs to a different compiler universe"
+  show ExactContextPackageWaysMismatch = "exact context requires matching package interface ways"
   show ExactContextContainsHomePackageInterface = "exact context contains a HOME package interface"
   show (ExactContextContainsForeignHome owner) =
     "exact context contains foreign HOME module " ++ exactModuleLabel owner
@@ -1400,7 +1409,7 @@ exactModuleLabel owner = unitString (moduleUnit owner) ++ ":" ++ moduleNameStrin
 
 instance Exception ExactContextForkFailure
 
-requirePackageHome :: HscEnv -> IO UnitId
+requirePackageHome :: HscEnv -> IO (UnitId,Ways)
 requirePackageHome env = do
   unless (ghcMode (hsc_dflags env) == CompManager) $
     throwIO ExactContextRequiresCompilationManager
@@ -1409,7 +1418,15 @@ requirePackageHome env = do
   unless (hsc_all_home_unit_ids env == Set.singleton active) $
     throwIO ExactContextRequiresSingleDefiniteHomeUnit
   case hsc_home_unit_maybe env of
-    Just home | isHomeUnitDefinite home && homeUnitId home == active -> pure active
+    Just home | isHomeUnitDefinite home && homeUnitId home == active -> do
+      -- Make restores the HOME flags when switching the active unit.
+      let restored = homeUnitEnv_dflags (ue_currentHomeUnitEnv (hsc_unit_env env))
+          profile = packageInterfaceWays (hsc_dflags env)
+      unless (ghcMode restored == CompManager) $
+        throwIO ExactContextRequiresCompilationManager
+      unless (packageInterfaceWays restored == profile) $
+        throwIO ExactContextPackageWaysMismatch
+      pure (active,profile)
     _ -> throwIO ExactContextRequiresSingleDefiniteHomeUnit
 
 -- Lazy HMI details capture their original HscEnv. Copying its EPS cell would
@@ -1422,11 +1439,13 @@ requirePackageHome env = do
 -- out of EPS. Check its initial contents once, then require the same owner
 -- on every fork. A fork cannot repair an already-running sibling's lookup.
 forkExactContextWithPackageFacts :: PackageFinderFacts -> HscEnv -> IO HscEnv
-forkExactContextWithPackageFacts (PackageFinderFacts packageHome names packageOwner packages) env = do
-  home <- requirePackageHome env
+forkExactContextWithPackageFacts (PackageFinderFacts packageHome issued names packageOwner packages) env = do
+  (home,profile) <- requirePackageHome env
   unless (home == packageHome && euc_eps (ue_eps (hsc_unit_env env)) == packageOwner
       && nameCacheIdentity (hsc_NC env) == names) $
     throwIO ExactContextPackageOwnerMismatch
+  unless (profile == issued) $
+    throwIO ExactContextPackageWaysMismatch
   localFinder <- initFinderCache
   let selected :: InstalledModuleWithIsBoot -> FinderCache
       selected (GWIB owner _)
