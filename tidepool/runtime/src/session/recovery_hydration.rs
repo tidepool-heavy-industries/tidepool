@@ -433,9 +433,6 @@ impl SessionLib {
         store
             .ensure_ready()
             .map_err(|error| SessionError::RecoveryStore(Box::new(error)))?;
-        graph
-            .load_public_surfaces()
-            .map_err(|error| recovery::graph_error(&owner.path, error))?;
         let mut roots = BTreeSet::new();
         for surface in graph.public_surfaces() {
             if let Some(root) = &surface.context_root {

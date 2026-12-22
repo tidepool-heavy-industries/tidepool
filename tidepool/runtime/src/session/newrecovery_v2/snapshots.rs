@@ -261,11 +261,31 @@ impl RecoveryPublicSurface {
     }
 }
 
+/// An owner and its decoded surface have the same lifetime as the graph
+/// version selecting them. A candidate cannot add facts to an older graph.
+#[derive(Clone, Debug)]
+struct SelectedSurface {
+    header: RecoveryPublicOwnerState,
+    facts: Arc<RecoveryPublicSurface>,
+}
+
+impl SelectedSurface {
+    fn new(surface: RecoveryPublicSurface, surface_root: PublicSurfaceRoot) -> Self {
+        Self {
+            header: RecoveryPublicOwnerState {
+                owner: surface.owner.clone(),
+                epoch: surface.epoch,
+                surface_root,
+            },
+            facts: Arc::new(surface),
+        }
+    }
+}
+
 #[derive(Default, Debug)]
 struct Acquired {
     nodes: BTreeMap<(Generation, Cid), Arc<RecoveryNode>>,
     artifacts: BTreeMap<(ArtifactId, Cid), Arc<RecoveryArtifactClosure>>,
-    surfaces: BTreeMap<(RecoveryPublicOwner, u64, Cid), Arc<RecoveryPublicSurface>>,
     contexts: BTreeMap<ContextRoot, Arc<DecodedContext>>,
 }
 
@@ -396,7 +416,7 @@ pub(crate) struct RecoveryGraph {
     artifacts: OrdMap<ArtifactId, Cid>,
     node_receipt: Option<MaterializedMap<u64, Cid>>,
     artifact_receipt: Option<MaterializedMap<ArtifactId, Cid>>,
-    owner_roots: OrdMap<RecoveryPublicOwner, RecoveryPublicOwnerState>,
+    surfaces: OrdMap<RecoveryPublicOwner, SelectedSurface>,
     /// Only newly prepared immutable bytes, retained until transaction settlement.
     pending: OrdMap<Cid, Arc<[u8]>>,
     public_changes: Vec<PreparedPublicOwnerChange>,
@@ -557,7 +577,7 @@ impl RecoveryGraph {
             artifacts: OrdMap::new(),
             node_receipt: None,
             artifact_receipt: None,
-            owner_roots: OrdMap::new(),
+            surfaces: OrdMap::new(),
             pending: OrdMap::new(),
             public_changes: Vec::new(),
             work: Default::default(),
@@ -578,7 +598,7 @@ impl RecoveryGraph {
         let nodes = hydrate_map::<u64, Cid, _>(store.as_ref(), &snapshot.nodes)?;
         let artifacts = hydrate_map::<ArtifactId, Cid, _>(store.as_ref(), &snapshot.artifacts)?;
         let owners = store.public_owner_states(domain)?;
-        let graph = Self {
+        let mut graph = Self {
             source_session: snapshot.source_session,
             lineage: state.lineage,
             revision: state.revision,
@@ -589,10 +609,7 @@ impl RecoveryGraph {
             artifacts: artifacts.facts().clone(),
             node_receipt: Some(nodes),
             artifact_receipt: Some(artifacts),
-            owner_roots: owners
-                .into_iter()
-                .map(|owner| (owner.owner.clone(), owner))
-                .collect(),
+            surfaces: OrdMap::new(),
             store,
             domain,
             pending: OrdMap::new(),
@@ -601,7 +618,10 @@ impl RecoveryGraph {
             materialized_contexts: OrdMap::new(),
             acquired: Arc::new(Mutex::new(Acquired::default())),
         };
-        graph.load_public_surfaces()?;
+        for owner in owners {
+            let selected = graph.decode_surface(&owner)?;
+            graph.surfaces.insert(owner.owner, selected);
+        }
         Ok(graph)
     }
     pub(crate) fn store(&self) -> &Arc<RunRecoveryStore> {
@@ -632,37 +652,18 @@ impl RecoveryGraph {
         self.artifacts.contains_key(&id)
     }
     pub(crate) fn public_owners(&self) -> impl Iterator<Item = &RecoveryPublicOwner> {
-        self.owner_roots.keys()
+        self.surfaces.keys()
     }
     pub(crate) fn public_owner_state(
         &self,
         owner: &RecoveryPublicOwner,
     ) -> Option<&RecoveryPublicOwnerState> {
-        self.owner_roots.get(owner)
-    }
-    pub(crate) fn load_public_surfaces(&self) -> Result<(), RecoveryError> {
-        for owner in self.public_owners() {
-            self.surface(owner)?;
-        }
-        Ok(())
+        self.surfaces.get(owner).map(|selected| &selected.header)
     }
     pub(crate) fn public_surfaces(&self) -> impl Iterator<Item = Arc<RecoveryPublicSurface>> + '_ {
-        // Attachment acquires active surfaces before exposing this resident view.
-        let acquired = self.acquired.lock();
-        self.owner_roots
-            .keys()
-            .filter_map(|owner| {
-                acquired
-                    .surfaces
-                    .get(&(
-                        owner.clone(),
-                        self.owner_roots[owner].epoch,
-                        *self.owner_roots[owner].surface_root.cid(),
-                    ))
-                    .cloned()
-            })
-            .collect::<Vec<_>>()
-            .into_iter()
+        self.surfaces
+            .values()
+            .map(|selected| selected.facts.clone())
     }
     pub(crate) fn node(&self, id: Generation) -> Result<Option<Arc<RecoveryNode>>, RecoveryError> {
         self.store.ensure_ready()?;
@@ -782,30 +783,28 @@ impl RecoveryGraph {
             })
             .collect()
     }
-    /// Only borrow already acquired facts while a machine is checked out.
-    /// Missing facts can be rebuilt from the live leases without a storage read.
+    /// Observe the graph's exact selected version without a storage call.
     pub(crate) fn resident_surface(
         &self,
         owner: &RecoveryPublicOwner,
     ) -> Option<Arc<RecoveryPublicSurface>> {
-        let header = self.owner_roots.get(owner)?;
-        self.acquired
-            .lock()
-            .surfaces
-            .get(&(owner.clone(), header.epoch, *header.surface_root.cid()))
-            .cloned()
+        self.surfaces
+            .get(owner)
+            .map(|selected| selected.facts.clone())
     }
+
     pub(crate) fn surface(
         &self,
         owner: &RecoveryPublicOwner,
     ) -> Result<Option<Arc<RecoveryPublicSurface>>, RecoveryError> {
         self.store.ensure_ready()?;
-        if let Some(surface) = self.resident_surface(owner) {
-            return Ok(Some(surface));
-        }
-        let Some(header) = self.owner_roots.get(owner) else {
-            return Ok(None);
-        };
+        Ok(self.resident_surface(owner))
+    }
+
+    fn decode_surface(
+        &self,
+        header: &RecoveryPublicOwnerState,
+    ) -> Result<SelectedSurface, RecoveryError> {
         let snapshot: SurfaceSnapshot = read_value(self, header.surface_root.cid())?;
         if snapshot.version != SURFACE_SNAPSHOT_VERSION
             || snapshot
@@ -823,8 +822,8 @@ impl RecoveryGraph {
         let bindings = hydrate_map::<String, RecoveryBindingId, _>(self, &snapshot.bindings)?;
         let sources =
             hydrate_map::<RecoveryPublicSourceInstance, (), _>(self, &snapshot.source_instances)?;
-        let surface = Arc::new(RecoveryPublicSurface {
-            owner: owner.clone(),
+        let surface = RecoveryPublicSurface {
+            owner: header.owner.clone(),
             epoch: header.epoch,
             declaration_root: snapshot.declaration_root,
             context_root: snapshot.context_root,
@@ -833,12 +832,8 @@ impl RecoveryGraph {
             source_instances: sources.facts().clone(),
             binding_receipt: Some(bindings),
             source_receipt: Some(sources),
-        });
-        self.acquired.lock().surfaces.insert(
-            (owner.clone(), header.epoch, *header.surface_root.cid()),
-            surface.clone(),
-        );
-        Ok(Some(surface))
+        };
+        Ok(SelectedSurface::new(surface, header.surface_root.clone()))
     }
     pub(crate) fn candidate(&self) -> RecoveryGraphCandidate {
         RecoveryGraphCandidate {
@@ -852,8 +847,7 @@ impl RecoveryGraph {
         &self,
         owner: &RecoveryPublicOwner,
     ) -> Option<&PublicSurfaceRoot> {
-        self.owner_roots
-            .get(owner)
+        self.public_owner_state(owner)
             .map(|header| &header.surface_root)
     }
     pub(crate) fn install_ceiling_revision(
@@ -876,28 +870,17 @@ impl RecoveryGraph {
         epoch: u64,
     ) -> Result<Self, RecoveryError> {
         let mut graph = self.clone();
-        let header = self
-            .owner_roots
-            .get(previous)
+        self.store.ensure_ready()?;
+        let previous = graph
+            .surfaces
+            .remove(previous)
             .ok_or_else(|| error("transfer predecessor is absent"))?;
-        let old = self
-            .surface(previous)?
-            .ok_or_else(|| error("transfer predecessor surface is absent"))?;
-        let mut surface = (*old).clone();
+        let mut surface = (*previous.facts).clone();
         surface.owner = successor.clone();
         surface.epoch = epoch;
-        graph.owner_roots.remove(previous);
-        graph.owner_roots.insert(
-            successor.clone(),
-            RecoveryPublicOwnerState {
-                owner: successor.clone(),
-                epoch,
-                surface_root: header.surface_root.clone(),
-            },
-        );
-        graph.acquired.lock().surfaces.insert(
-            (successor, epoch, *header.surface_root.cid()),
-            Arc::new(surface),
+        graph.surfaces.insert(
+            successor,
+            SelectedSurface::new(surface, previous.header.surface_root),
         );
         Ok(graph)
     }
@@ -1085,7 +1068,10 @@ impl RecoveryGraphCandidate {
         // custody. A copied surface supplies facts, not another candidate's
         // uncommitted materialization baseline.
         let predecessor = self.graph.surface(&surface.owner)?;
-        let previous = self.graph.owner_roots.get(&surface.owner).cloned();
+        let previous = self
+            .graph
+            .public_owner_state(&surface.owner)
+            .map(|owner| owner.epoch);
         let mut materializer = Materializer::new(&self.graph);
         let bindings = materializer.materialize_map(
             predecessor
@@ -1111,29 +1097,18 @@ impl RecoveryGraphCandidate {
         surface.binding_receipt = Some(bindings);
         surface.source_receipt = Some(sources);
         self.graph.stage_packet(packet);
-        let next = RecoveryPublicOwnerState {
-            owner: surface.owner.clone(),
-            epoch: surface.epoch,
-            surface_root: root,
-        };
+        let selected = SelectedSurface::new(surface, root);
+        let next = selected.header.clone();
         self.graph.public_changes.push(match previous {
-            Some(previous) => PreparedPublicOwnerChange::Replace {
-                expected_epoch: previous.epoch,
-                next: next.clone(),
+            Some(expected_epoch) => PreparedPublicOwnerChange::Replace {
+                expected_epoch,
+                next,
             },
-            None => PreparedPublicOwnerChange::Insert(next.clone()),
+            None => PreparedPublicOwnerChange::Insert(next),
         });
         self.graph
-            .owner_roots
-            .insert(next.owner.clone(), next.clone());
-        self.graph.acquired.lock().surfaces.insert(
-            (
-                surface.owner.clone(),
-                surface.epoch,
-                *next.surface_root.cid(),
-            ),
-            Arc::new(surface),
-        );
+            .surfaces
+            .insert(selected.header.owner.clone(), selected);
         Ok(())
     }
     pub(crate) fn seal(self) -> Result<RecoveryGraph, RecoveryError> {
@@ -1314,7 +1289,7 @@ mod tests {
             .replace_surface(RecoveryPublicSurface::empty(owner.clone()))
             .unwrap();
         let mut graph = candidate.seal().unwrap();
-        let mut header = graph.owner_roots[&owner].clone();
+        let mut header = graph.public_owner_state(&owner).unwrap().clone();
         let mut snapshot: SurfaceSnapshot = read_value(&graph, header.surface_root.cid()).unwrap();
         assert_eq!(snapshot.version, 4);
         snapshot.version = 3;
@@ -1322,9 +1297,7 @@ mod tests {
         header.surface_root = PublicSurfaceRoot::new(writer.materialize_value(&snapshot).unwrap());
         let packet = writer.finish().unwrap();
         graph.stage_packet(packet);
-        graph.owner_roots.insert(owner.clone(), header);
-        graph.acquired.lock().surfaces.clear();
-        let failure = graph.surface(&owner).unwrap_err();
+        let failure = graph.decode_surface(&header).unwrap_err();
         assert!(matches!(failure.kind, RecoveryErrorKind::Manifest));
         assert_eq!(
             failure.detail,
@@ -1746,6 +1719,61 @@ mod tests {
     }
 
     #[test]
+    fn surface_ownership_follows_snapshots_and_pending_writes() {
+        let (_directory, base) = fixture();
+        let a = owner(1);
+        let b = owner(2);
+        let surface = |owner: &RecoveryPublicOwner, epoch, variable| {
+            let mut surface = RecoveryPublicSurface::empty(owner.clone());
+            surface.epoch = epoch;
+            surface.bindings.insert(
+                "winner".into(),
+                RecoveryBindingId {
+                    session: 7,
+                    variable,
+                },
+            );
+            surface
+        };
+        let mut both = base.candidate();
+        both.replace_surface(surface(&a, 1, 10)).unwrap();
+        both.replace_surface(surface(&b, 1, 20)).unwrap();
+        let held = publish(both, &base);
+        let previous = Arc::downgrade(&held.resident_surface(&a).unwrap());
+        let cancelled = {
+            let mut pending = held.candidate();
+            pending.replace_surface(surface(&a, 2, 30)).unwrap();
+            let staged = pending
+                .prepare(held.store_revision(), held.high_water())
+                .unwrap();
+            Arc::downgrade(&staged.graph.resident_surface(&a).unwrap())
+        };
+
+        let mut replacement = held.candidate();
+        replacement.replace_surface(surface(&a, 2, 40)).unwrap();
+        let latest = publish(replacement, &held);
+        assert_eq!(
+            held.surface(&a).unwrap().unwrap().bindings["winner"].variable,
+            10
+        );
+        assert_eq!(
+            latest.surface(&a).unwrap().unwrap().bindings["winner"].variable,
+            40
+        );
+        assert!(Arc::ptr_eq(
+            &held.resident_surface(&b).unwrap(),
+            &latest.resident_surface(&b).unwrap(),
+        ));
+        assert!(previous.upgrade().is_some());
+        drop(held);
+        assert_eq!((cancelled.strong_count(), previous.strong_count()), (0, 0));
+        assert_eq!(
+            reopened(&latest).surface(&a).unwrap().unwrap().bindings["winner"].variable,
+            40
+        );
+    }
+
+    #[test]
     fn cancelled_surface_receipts_are_rebuilt_from_receiving_candidate() {
         let (_directory, base) = fixture();
         let owning = owner(1);
@@ -2101,19 +2129,18 @@ mod tests {
                         prop_assert!(!graph.store().is_recovery_required());
                     },
                 }
-                let sibling_roots = graph.owner_roots.clone();
+                let prior = graph.clone();
                 let mut receiving = graph.candidate();
                 receiving.replace_surface(transferred).unwrap();
                 graph = publish(receiving, &graph);
                 model.insert(incarnation, expected);
-                // Independent cold acquisition cannot consult the warm sibling
-                // cache that retained the transferred map receipts.
+                // Cold acquisition can use only the committed blocks.
                 graph = reopened(&graph);
                 prop_assert_eq!(graph.domain_root(), original_domain_root.as_ref());
                 prop_assert_eq!(graph.high_water(), Generation(u64::MAX));
                 prop_assert_eq!(graph.public_owners().count(), model.len());
-                for (sibling, root) in sibling_roots.iter().filter(|(sibling, _)| *sibling != &owning) {
-                    prop_assert_eq!(graph.public_owner_state(sibling), Some(root));
+                for sibling in prior.public_owners().filter(|sibling| *sibling != &owning) {
+                    prop_assert_eq!(graph.public_owner_state(sibling), prior.public_owner_state(sibling));
                 }
                 for (&incarnation, expected) in &model {
                     let actual = graph.surface(&owner(incarnation)).unwrap().unwrap();
