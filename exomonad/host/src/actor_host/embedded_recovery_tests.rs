@@ -387,6 +387,28 @@ fn configuration(root: &Path) -> ActorHostConfig {
     }
 }
 
+fn recovery_project(config: &ActorHostConfig) -> test_campaign::FixtureProject {
+    let mut project = test_campaign::FixtureProject::new(
+        config.workspace.clone(),
+        config.run_directory.clone(),
+        config.run_id.clone(),
+        config.embedded.clone(),
+    );
+    project.jev = config.jev.clone();
+    project
+}
+
+fn select_workspace(project: &mut test_campaign::FixtureProject) {
+    test_campaign::finalize_fixture_workspace(
+        project,
+        test_campaign::WorkspacePreparation::FreshScripted,
+    )
+    .unwrap();
+    crate::exomonad::source::SourceLayer::new(project.run_directory.path())
+        .ensure_active(project.selected_workspace())
+        .unwrap();
+}
+
 mod process_helpers {
     use super::*;
 
@@ -409,15 +431,10 @@ mod process_helpers {
             // These histories author/reopen source around an already admitted
             // journal fixture. They share configuration derivation with launch;
             // the deliberately broken bootstrap control retains its raw input.
-            let mut project = super::super::test_campaign::FixtureProject::new(
-                config.workspace.clone(), config.run_directory.clone(), config.run_id.clone(),
-                config.embedded.clone(),
-            );
+            let mut project = recovery_project(&config);
             if matches!(phase.as_str(), "persona-original" | "persona-recovered") {
                 if phase == "persona-original" {
                     super::super::startup_persona_acceptance_tests::configure_persona(&mut project, super::super::startup_persona_acceptance_tests::PersonaSpec::Companion, |_, _| {});
-                } else {
-                    project.reopen_selection().unwrap();
                 }
                 project.jev = Some(Arc::new(RecoveryPersonaJev { root: root.clone(), phase: phase.clone(), calls: AtomicUsize::new(0) }));
             }
@@ -437,19 +454,15 @@ mod process_helpers {
                         ] { std::fs::write(workspace.join(path), body).unwrap(); }
                         project.haskell.modules.push("Project.Work".into());
                     });
-                } else {
-                    project.reopen_selection().unwrap();
                 }
                 project.jev = Some(Arc::new(RecoveryPersonaJev { root: root.clone(), phase: phase.clone(), calls: AtomicUsize::new(0) }));
             }
-            if matches!(phase.as_str(), "persona-original" | "coherent-original") {
-                super::super::test_campaign::finalize_fixture_workspace(
-                    &mut project, super::super::test_campaign::WorkspacePreparation::FreshScripted,
-                ).unwrap();
-                crate::exomonad::source::SourceLayer::new(config.run_directory.path())
-                    .ensure_active(project.selected_workspace()).unwrap();
-            }
-            if phase.starts_with("persona-") || phase.starts_with("coherent-") {
+            if phase != "authored-failure-before-bound" {
+                if matches!(phase.as_str(), "persona-original" | "coherent-original") {
+                    select_workspace(&mut project);
+                } else {
+                    project.reopen_selection().unwrap();
+                }
                 config = project.into_component_config().unwrap();
             }
             let lease = HostIncarnationLease::claim(&config.run_directory).unwrap();
@@ -566,11 +579,38 @@ impl Drop for Process {
         let _ = self.0.wait();
     }
 }
+
+enum RecoveryExpectation<'a> {
+    ObserveActor,
+    RefuseStartup,
+    CrashAt(&'a str),
+}
+
 fn start(root: &Path, phase: &str) -> Process {
-    let previous = observed_root(root).map(|record| record.admission.actor);
+    launch(root, phase, RecoveryExpectation::ObserveActor)
+}
+
+fn start_crashing(root: &Path, phase: &str, checkpoint: &str) -> Process {
+    launch(root, phase, RecoveryExpectation::CrashAt(checkpoint))
+}
+
+fn launch(root: &Path, phase: &str, expectation: RecoveryExpectation<'_>) -> Process {
+    let mut command = Command::new(std::env::current_exe().unwrap());
+    // Only actor observations need a predecessor. For malformed journals
+    // the production process must be the first reader to attempt recovery.
+    let previous = match expectation {
+        RecoveryExpectation::ObserveActor => {
+            observed_root(root).map(|record| record.admission.actor)
+        }
+        RecoveryExpectation::RefuseStartup => None,
+        RecoveryExpectation::CrashAt(checkpoint) => {
+            command.env("TIDEPOOL_STARTUP_CRASH_AT", checkpoint);
+            None
+        }
+    };
     let output = std::fs::File::create(root.join(format!("{phase}.log"))).unwrap();
     Process(
-        Command::new(std::env::current_exe().unwrap())
+        command
             .args(["--exact", PROCESS_TEST, "--ignored", "--nocapture"])
             .env("TIDEPOOL_RECOVERY_TEST_ROOT", root)
             .env("TIDEPOOL_RECOVERY_TEST_PHASE", phase)
@@ -581,6 +621,7 @@ fn start(root: &Path, phase: &str) -> Process {
         previous,
     )
 }
+
 async fn ready(root: &Path, phase: &str, process: &mut Process) -> serde_json::Value {
     tokio::time::timeout(Duration::from_secs(360), async {
         loop {
@@ -781,7 +822,15 @@ async fn refused(root: &Path, phase: &str, process: &mut Process, expected: &str
     .expect("invalid recovery did not refuse before provider readiness");
 }
 
+/// Ordinary recovery processes reopen the same frozen model permissions
+/// and source on every launch, including the initial process.
 async fn fixture() -> PathBuf {
+    let root = unselected_fixture().await;
+    select_workspace(&mut recovery_project(&configuration(&root)));
+    root
+}
+
+async fn unselected_fixture() -> PathBuf {
     let artifacts = std::env::var_os("TIDEPOOL_TEST_ARTIFACT_ROOT")
         .map(PathBuf::from)
         .unwrap_or_else(|| {
@@ -795,22 +844,14 @@ async fn fixture() -> PathBuf {
     let retained_root = files.keep().canonicalize().unwrap();
     let root = retained_root.as_path();
     eprintln!("production recovery artifacts: {}", root.display());
-    let repository = exomonad_worktree::testing::TestRepo::init().unwrap();
+    // Keep the test repository's local writer identity for the authored
+    // configuration commit, even when the libtest process has an empty HOME.
+    let repository = exomonad_worktree::testing::TestRepo::init_in(root).unwrap();
     repository
         .writer()
         .commit_file("README.md", "source\n", "seed")
         .unwrap();
-    exomonad_worktree::GitCli::new()
-        .try_run(
-            repository.path(),
-            &[
-                "clone",
-                "--quiet",
-                repository.path().to_str().unwrap(),
-                root.join("project").to_str().unwrap(),
-            ],
-        )
-        .unwrap();
+    std::fs::rename(repository.path(), root.join("project")).unwrap();
     std::fs::write(root.join("secret"), SECRET).unwrap();
     std::fs::write(root.join("auth.json"), "{}").unwrap();
     let directory = tidepool_atomic_write::DirectoryAnchor::open_existing(root)
@@ -936,7 +977,7 @@ async fn production_startup_and_cold_successor_preserve_bound_conversation_witho
 async fn production_persona_crash_preserves_edited_context_without_reinitialization() {
     use std::os::unix::process::ExitStatusExt;
     tidepool_testing::eval_harness::require_extract();
-    let retained_root = fixture().await;
+    let retained_root = unselected_fixture().await;
     let root = retained_root.as_path();
     let run = root.join("run");
     let mut original = start(root, "persona-original");
@@ -1164,7 +1205,7 @@ enum InstallerFault {
 async fn coherent_recovery_history(fault: InstallerFault) {
     use std::os::unix::process::ExitStatusExt;
     tidepool_testing::eval_harness::require_extract();
-    let retained_root = fixture().await;
+    let retained_root = unselected_fixture().await;
     let root = retained_root.as_path();
     let run = root.join("run");
     let mut original = start(root, "coherent-original");
@@ -1451,7 +1492,7 @@ pub(super) fn startup_checkpoint(checkpoint: &str) {
 #[tokio::test]
 async fn production_authored_root_failure_is_not_evaluated_before_durable_binding() {
     tidepool_testing::eval_harness::require_extract();
-    let retained_root = fixture().await;
+    let retained_root = unselected_fixture().await;
     let root = retained_root.as_path();
     fn copy_actors(source: &Path, target: &Path) {
         std::fs::create_dir_all(target).unwrap();
@@ -1491,23 +1532,6 @@ async fn production_authored_root_failure_is_not_evaluated_before_durable_bindin
             .contains("startup authored failure sentinel")
     );
     finish_fixture(retained_root);
-}
-
-fn start_crashing(root: &Path, phase: &str, checkpoint: &str) -> Process {
-    let previous = observed_root(root).map(|record| record.admission.actor);
-    let output = std::fs::File::create(root.join(format!("{phase}.log"))).unwrap();
-    Process(
-        Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", PROCESS_TEST, "--ignored", "--nocapture"])
-            .env("TIDEPOOL_RECOVERY_TEST_ROOT", root)
-            .env("TIDEPOOL_RECOVERY_TEST_PHASE", phase)
-            .env("TIDEPOOL_STARTUP_CRASH_AT", checkpoint)
-            .stdout(Stdio::from(output.try_clone().unwrap()))
-            .stderr(Stdio::from(output))
-            .spawn()
-            .unwrap(),
-        previous,
-    )
 }
 
 async fn crashed(root: &Path, phase: &str, process: &mut Process) {
@@ -1627,7 +1651,7 @@ async fn production_uncertain_store_write_never_activates_visible_binding() {
     let root = retained_root.as_path();
     let mut first = start_crashing(root, "before-uncertainty", "store");
     crashed(root, "before-uncertainty", &mut first).await;
-    let mut uncertain = start(root, "uncertain-store");
+    let mut uncertain = launch(root, "uncertain-store", RecoveryExpectation::RefuseStartup);
     refused(
         root,
         "uncertain-store",
@@ -1675,7 +1699,11 @@ async fn production_old_startup_journal_is_refused_without_rewriting_evidence() 
         let journal = root.join("run/actor-lifecycle.v2.jsonl");
         let bytes = format!("{{\"version\":{version},\"sequence\":1,\"event\":\"created\"}}\n");
         std::fs::write(&journal, &bytes).unwrap();
-        let mut process = start(root, "old-startup-journal");
+        let mut process = launch(
+            root,
+            "old-startup-journal",
+            RecoveryExpectation::RefuseStartup,
+        );
         refused(
             root,
             "old-startup-journal",
@@ -1715,7 +1743,11 @@ async fn production_missing_recovery_store_refuses_bound_root_without_rewriting_
             retained_files.push((retained, bytes));
         }
     }
-    let mut refused_root = start(root, "missing-recovery-store");
+    let mut refused_root = launch(
+        root,
+        "missing-recovery-store",
+        RecoveryExpectation::RefuseStartup,
+    );
     refused(
         root,
         "missing-recovery-store",
