@@ -26,9 +26,8 @@ import GHC.Types.Name.Reader (mkRdrUnqual)
 import GHC.Types.SrcLoc (GenLocated(..), noSrcSpan, unLoc)
 import GHC.Core.Coercion.Axiom (coAxiomName)
 import GHC.Core.FamInstEnv (FamInst(..))
-import GHC.Driver.Env (HscEnv, hsc_HPT, hsc_HUG, hscEPS, hsc_home_unit)
+import GHC.Driver.Env (HscEnv, hsc_HPT, hsc_HUG, hsc_home_unit)
 import GHC.Unit.Env (unitEnv_hpts)
-import GHC.Unit.External (ExternalPackageState(..))
 import GHC.Unit.Home (homeUnitAsUnit)
 import GHC.Unit.Home.ModInfo (HomeModInfo(..), eltsHpt, lookupHpt)
 import GHC.Unit.Module (Module, moduleName, moduleNameString, moduleUnit, mkModuleName)
@@ -47,7 +46,7 @@ import Tidepool.ImportSyntax.Internal (LocatedImport(..), ImportIntent(..))
 import Tidepool.DeclarationJoin
   ( DeclarationExport(..), DeclarationKind(..), ExportNamespace(..), ExportIdentity(..), exportIdentity
   , InstanceInventory(..), ClassInstanceEvidence(..), JoinDecision(..)
-  , interfaceExports, interfaceInventory, validateRetainedFamilyInstances
+  , interfaceExports, interfaceInventory, validateFamilyClosure
   , renderDeclarationSelection )
 import Numeric (showHex)
 import Tidepool.Json (jsonString)
@@ -273,14 +272,12 @@ readPlannedDeclarationInventory env original = do
       owns identity = exportUnit identity == unit && exportModule identity == ownerName
   exports <- interfaceExports env iface
   instances <- interfaceInventory env iface
-  eps <- hscEPS env
-  let families = concat
-        [md_fam_insts (hm_details hmi)
-        | hpt <- unitEnv_hpts (hsc_HUG env), hmi <- eltsHpt hpt]
+  let homes = concatMap eltsHpt (unitEnv_hpts (hsc_HUG env))
+      families = concatMap (md_fam_insts . hm_details) homes
       exactExports = all (\item -> owns (exportHead item)
         && exportOccurrence (exportHead item) /= scaffoldTargetName
         && all owns (exportChildren item)) exports
-      familyCheck = validateRetainedFamilyInstances (eps_fam_inst_env eps) families
+  familyCheck <- validateFamilyClosure env [] families
   pure $ do
     unless exactExports (Left "planned original declaration exports have a foreign or compiler owner")
     inventory <- instances

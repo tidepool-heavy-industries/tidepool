@@ -164,6 +164,8 @@ tests = testGroup "source-boot"
   , testCase "candidate deferral preserves selected source memo HOME" candidateDeferredMemoHome
   , testCase "candidate deferral reties selected SOURCE memo backedge" candidateDeferredSourceBackedge
   , testCase "candidate deferral reties acyclic transitive SOURCE memo backedges" candidateDeferredAcyclicSourceBackedge
+  , testCase "file pragma flags are local to a single module" filePragmaIsolation
+  , testCase "shared package family isolation" sharedPackageFamilyIsolation
   , testCase "lazy original home package instances survive context forks" lazyHomePackageInstances
   , testCase "exact transaction candidate reuse" $ exactTransactionCandidateReuse
   , testCase "exact legacy value isolation" $ exactLegacyValueIsolation

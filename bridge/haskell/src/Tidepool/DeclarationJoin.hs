@@ -3,7 +3,7 @@
 module Tidepool.DeclarationJoin
   ( ModuleSnapshot(..), ExportNamespace(..), DeclarationKind(..), ExportIdentity(..), DeclarationExport(..)
   , ClassInstanceEvidence(..), InstanceInventory(..), JoinDecision(..), JoinRejection(..)
-  , buildJoinedInterface, authoredDeclarationBinders, validateRetainedFamilyInstances, validateInstances
+  , buildJoinedInterface, authoredDeclarationBinders, validateFamilyClosure, validateRetainedFamilyInstances, validateInstances
   , DeclarationInventoryIndex, declarationInventoryIndex, interfaceInventoryIndexed
   , declarationClassPairCount
   , exportIdentity, interfaceExports, normalizeDeclarationExports, interfaceInventory
@@ -28,7 +28,7 @@ import Control.Monad (forM, replicateM, unless, when)
 import Crypto.Hash.SHA256 qualified as SHA
 import Data.ByteString qualified as BS
 import Data.ByteString.Lazy qualified as BL
-import Data.List (elemIndex, intercalate, nubBy, sort, sortBy)
+import Data.List (elemIndex, foldl', intercalate, nubBy, sort, sortBy)
 import Data.Maybe (catMaybes, isJust)
 import Data.Map.Strict qualified as Map
 import Data.Set qualified as Set
@@ -45,7 +45,7 @@ import GHC.Core.Coercion (etaExpandCoAxBranch)
 import GHC.Core.Coercion.Axiom (coAxiomName, coAxiomTyCon, coAxiomSingleBranch)
 import GHC.Core.Unify (tcMatchTys, tcUnifyTys)
 import GHC.Data.FastString (unpackFS)
-import GHC.Driver.Env (HscEnv, lookupType, hscEPS, hsc_HUG, hsc_dflags)
+import GHC.Driver.Env (HscEnv, lookupType, hscEPS, hsc_HUG, hsc_dflags, hsc_all_home_unit_ids)
 import GHC.Driver.Session (targetProfile)
 import GHC.Iface.Binary (writeBinIface, TraceBinIFace(..), CompressionIFace(..))
 import GHC.Iface.Recomp (addFingerprints)
@@ -60,14 +60,14 @@ import GHC.Types.Id (Id, idName, isClassOpId_maybe, isDataConWorkId_maybe, isDat
 import GHC.Types.TyThing (TyThing(..), implicitTyThings)
 import GHC.Types.Unique.Set (addOneToUniqSet, elementOfUniqSet, emptyUniqSet)
 import GHC.Unit.Module (Module, moduleName, moduleNameString, moduleUnit, stableModuleCmp, mkModule, mkModuleName)
-import GHC.Unit.Module.Env (mkModuleSet, emptyModuleSet)
+import GHC.Unit.Module.Env (mkModuleSet, emptyModuleSet, lookupModuleEnv)
 import GHC.Unit.Module.Deps (Dependencies(..), noDependencies)
 import GHC.Unit.Module.ModIface
 import GHC.Unit.External (ExternalPackageState(..))
 import GHC.Unit.Home.ModInfo (HomeModInfo(..), eltsHpt)
 import GHC.Unit.Env (unitEnv_hpts)
 import GHC.Unit.Module.ModDetails (ModDetails(..))
-import GHC.Unit.Types (unitString, stringToUnit)
+import GHC.Unit.Types (unitString, stringToUnit, toUnitId)
 import GHC.Utils.Outputable (ppr, showSDocUnsafe)
 import Numeric (showHex)
 import System.Directory (doesFileExist, getFileSize, removeFile)
@@ -268,7 +268,7 @@ buildJoinedInterface hsc joined path originals exports selected familyClosure = 
           familyConsistency <- case consistency of
             JoinRejected {} -> pure JoinAccepted
             JoinAccepted -> measureJoin timing "retained_family_consistency" forceDecision
-              (pure (validateRetainedFamilyInstances (eps_fam_inst_env eps) allFamilies))
+              (validateFamilyClosure hsc familyOwners allFamilies)
           selectedRoots <- case firstRejection consistency familyConsistency of
             Just rejection -> pure (Left rejection)
             Nothing -> do
@@ -342,7 +342,31 @@ buildJoinedInterface hsc joined path originals exports selected familyClosure = 
     firstRejection _ _ = Nothing
     stableModules = sortBy stableModuleCmp . nubBy (==)
 
--- | Full axiom consistency is independent of lexical reduction visibility.
+-- | Hidden originals impose consistency obligations independently of
+-- lexical reduction. A cold hydration may never have loaded their package
+-- dependencies, while a warm package cache also holds unrelated instances.
+-- Use the same per-module index as GHC's checkFamInstConsistency.
+validateFamilyClosure :: HscEnv -> [Module] -> [FamInst] -> IO JoinDecision
+validateFamilyClosure hsc imports retained = do
+  let homes = hsc_all_home_unit_ids hsc
+      dependencies = concat
+        [dep_finsts (mi_deps (hm_iface hmi))
+        | hpt <- unitEnv_hpts (hsc_HUG hsc), hmi <- eltsHpt hpt]
+      owners = Set.toAscList $ Set.filter (\m -> toUnitId (moduleUnit m) `Set.notMember` homes)
+        (Set.fromList (imports ++ dependencies))
+      lookupOwner eps = lookupModuleEnv (eps_mod_fam_inst_env eps)
+  prior <- hscEPS hsc
+  let missing = [m | m <- owners, Nothing <- [lookupOwner prior m]]
+  packages <- case missing of
+    [] -> pure prior
+    first:_ -> do
+      initIfaceCheck (ppr first) hsc $ mapM_ (\m -> loadSysInterface (ppr m) m) missing
+      hscEPS hsc
+  pure $ case traverse (lookupOwner packages) owners of
+    Nothing -> JoinRejected Unprovable "retained package family interface is missing"
+    Just selected -> validateRetainedFamilyInstances
+      (foldl' unionFamInstEnv emptyFamInstEnv selected) retained
+
 -- Call on joins and after every authored declaration, before publishing any
 -- compiler receipt. Hidden class dfuns are deliberately not checked here:
 -- functional-dependency improvement needs Wanted equality evidence, whereas

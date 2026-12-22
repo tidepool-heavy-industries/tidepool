@@ -115,6 +115,9 @@
                 (old: {
                   patches = (old.patches or [ ]) ++ [
                     ./nix/ghc-make-cache-filter.patch
+                    ./nix/ghc-shared-package-interfaces.patch
+                    ./nix/ghc-task-local-pragmas.patch
+                    ./nix/ghc-imported-package-families.patch
                     ./nix/ghc-stg-external-scope.patch
                   ];
                   # Append complete settings as individual argv elements. Nixpkgs

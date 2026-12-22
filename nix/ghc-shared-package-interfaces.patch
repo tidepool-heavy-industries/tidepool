@@ -1,0 +1,13 @@
+--- a/compiler/GHC/Iface/Load.hs
++++ b/compiler/GHC/Iface/Load.hs
+@@ -460,4 +460,9 @@
+-                ; updateEps_ $ \eps ->
++                -- CompManager can share the EPS across independent HOME views.
++                -- Caching a missing HOME as an empty package would make another
++                -- view's lookup report success. Keep one-shot and package policy.
++                ; when (isOneShot (ghcMode (hsc_dflags hsc_env))
++                        || moduleUnitId mod `notElem` hsc_all_home_unit_ids hsc_env) $
++                    updateEps_ $ \eps ->
+                         eps { eps_PIT = extendModuleEnv (eps_PIT eps) (mi_module fake_iface) fake_iface }
+                         -- Not found, so add an empty iface to
+                         -- the EPS map so that we don't look again

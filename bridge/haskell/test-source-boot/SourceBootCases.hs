@@ -77,7 +77,8 @@ import GHC.Core (maybeUnfoldingTemplate)
 import GHC.Core.FVs (exprSomeFreeVarsList)
 import GHC.Types.Var (mkTyVar, VarBndr(..), isId)
 import GHC.Types.Name.Occurrence (mkTyVarOcc, mkVarOcc)
-import GHC.Types.SrcLoc (noSrcSpan)
+import GHC.Types.SrcLoc (noSrcSpan, noLoc)
+import GHC.Utils.GlobalVars (v_unsafeHasPprDebug)
 import Language.Haskell.Syntax.Specificity (ForAllTyFlag(..), Specificity(..))
 import GHC.Types.Id (idName, idType, mkSysLocal, setIdName, setIdUnfolding, realIdUnfolding, isDataConWorkId_maybe)
 import GHC.Types.Literal (Literal(..), LitNumType(..))
@@ -114,7 +115,8 @@ import GHC.Unit.Module.Deps (imp_mods, dep_orphs, dep_finsts, Usage(..))
 import GHC.Unit.Module.Graph (ModuleGraph, ModuleGraphNode(..), mgModSummaries', mkModuleGraph)
 import GHC.Types.SourceFile (HscSource(..))
 import Control.Monad.IO.Class (liftIO)
-import GHC.Driver.Session (importPaths, ghcMode, GhcMode(CompManager, OneShot), targetProfile, wopt_set, xopt, WarningFlag(Opt_WarnMissingSignatures))
+import GHC.Driver.Session (parseDynamicFilePragma, parseDynamicFlagsCmdLine, hasPprDebug
+  , importPaths, ghcMode, GhcMode(CompManager, OneShot), targetProfile, wopt_set, xopt, WarningFlag(Opt_WarnMissingSignatures))
 import GHC.LanguageExtensions.Type qualified as LangExt
 import GHC.Types.Error (isEmptyMessages)
 import GHC.Types.SourceError (SourceError)
@@ -7283,13 +7285,30 @@ exactLoadedMetadata = withTiming $ withScratch $ \work -> do
     unless (resultType compatibleFamily == Just "Int") $
       fail "compatible loaded and hidden exact family equations did not establish warm state"
     install "MetadataLoadedFamily.hs"
-    family <- try (compile CheckedEnvironment Set.empty GeneralCompile (Just hiddenScope)
-      (work </> "MetadataFamilyTarget.hs") [work] Nothing) :: IO (Either SomeException CheckedEnvironmentResult)
-    case family of
-      Left failure
-        | Just (FamilyConsistencyRejection FamilyInstanceConflict _) <- fromException failure -> pure ()
-        | otherwise -> fail ("loaded metadata rejected the hidden original family conflict with an unexpected exception: " ++ show failure)
-      Right _ -> fail "loaded metadata accepted the hidden original family conflict"
+    let requireConflict check label = do
+          family <- try (check CheckedEnvironment Set.empty GeneralCompile (Just hiddenScope)
+            (work </> "MetadataFamilyTarget.hs") [work] Nothing)
+          case family of
+            Left (FamilyConsistencyRejection FamilyInstanceConflict _) -> pure ()
+            Left failure -> throwIO failure
+            Right _ -> fail ("loaded metadata accepted hidden " ++ label ++ " family conflict")
+    requireConflict compile "original"
+    -- The alternative orphan is valid on its own, even with Data.Text
+    -- resident. Adding the hidden original restores the package obligation
+    -- without importing that original or exposing its orphans to lookup.
+    writeFile (work </> "MetadataLoadedFamily.hs") (unlines
+      [ "{-# LANGUAGE TypeFamilies #-}"
+      , "module MetadataLoadedFamily where"
+      , "import GHC.Exts (IsList(..))"
+      , "import Data.Text.Internal (Text)"
+      , "instance IsList Text where"
+      , "  type Item Text = Bool"
+      , "  fromList _ = undefined"
+      , "  toList _ = []" ])
+    void (compile CheckedEnvironment Set.empty GeneralCompile Nothing
+      (work </> "MetadataFamilyTarget.hs") [work] Nothing)
+    requireConflict compile "package"
+    withResidentPipelineSelected [work] $ \cold -> requireConflict cold "cold package"
     copyFile (fixture "MetadataLoadedFamilyCompatible.hs") (work </> "MetadataLoadedFamily.hs")
     recoveredFamily <- compile CheckedEnvironment Set.empty GeneralCompile (Just hiddenScope)
       (work </> "MetadataFamilyTarget.hs") [work] Nothing
@@ -9328,6 +9347,58 @@ packageFinderHistoryIsolation = withScratch $ \work -> do
       unless (rollbackHash == changedHash) $
         fail "rollback attempt inherited the completed environment's old file hash"
 
+-- Command-line parsing sets the process policy. Per-module flags must stay
+-- local to their own returned DynFlags, even while a sibling is compiling.
+filePragmaIsolation :: IO ()
+filePragmaIsolation = do
+  libdir <- getLibdir
+  runGhc (Just libdir) $ do
+    flags <- getSessionDynFlags
+    liftIO $ bracket (readIORef v_unsafeHasPprDebug) (writeIORef v_unsafeHasPprDebug) $ \_ -> do
+      let debug = [noLoc "-dppr-debug"]
+      (configured,[],_) <- parseDynamicFlagsCmdLine flags debug
+      enabled <- readIORef v_unsafeHasPprDebug
+      unless (enabled && hasPprDebug configured) $
+        fail "command-line flags did not set global pretty printing"
+      (_,[],_) <- parseDynamicFlagsCmdLine flags []
+      initial <- readIORef v_unsafeHasPprDebug
+      when initial (fail "compiler boot should restore ordinary pretty printing")
+      (local,[],_) <- parseDynamicFilePragma flags debug
+      unless (hasPprDebug local) (fail "file pragma did not configure its own module")
+      leaked <- readIORef v_unsafeHasPprDebug
+      when leaked (fail "file pragma changed sibling compiler diagnostics")
+
+-- GHC's fixed package set still contains orphan family equations.
+-- The same lookup before and after a sibling import must agree.
+sharedPackageFamilyIsolation :: IO ()
+sharedPackageFamilyIsolation = withScratch $ \work -> do
+  let bare = work </> "FamilyBare.hs"
+      explicit = work </> "FamilyExplicit.hs"
+      transitive = work </> "FamilyTransitive.hs"
+      fixture name imports = unlines $
+        [ "{-# LANGUAGE TypeFamilies #-}"
+        , "module " ++ name ++ " where"
+        , "import GHC.Types.Error (DiagnosticOpts)"
+        , "import GHC.Driver.Errors.Types (DriverMessage, DriverMessageOpts)"
+        ] ++ imports ++
+        [ "witness :: DriverMessageOpts -> DiagnosticOpts DriverMessage"
+        , "witness = id" ]
+  writeFile bare (fixture "FamilyBare" [])
+  writeFile explicit (fixture "FamilyExplicit" ["import GHC.Driver.Errors.Ppr ()"])
+  writeFile transitive (fixture "FamilyTransitive" ["import FamilyExplicit ()"])
+  withResidentPipelineSelectedRequests [work] $ \runRequest -> do
+    let check path = runRequest (pure ()) $ \compile ->
+          void (compile CheckedEnvironment Set.empty GeneralCompile Nothing path [] Nothing)
+        omitted label = sourceFailureDiagnostics (check bare) >>= \case
+          Left ds | any (isInfixOf "DiagnosticOpts" . dMessage) ds -> pure ()
+                  | otherwise -> fail (label ++ " unexpected rejection: " ++ show (map dMessage ds))
+          Right _ -> fail (label ++ " orphan family instance leaked from another compilation")
+    omitted "cold"
+    check explicit
+    omitted "warm"
+    check transitive
+    omitted "after transitive import"
+
 -- A completed home interface can retain unforced package imports. Its lazy
 -- actions must populate the same package owner used by the later consumer.
 lazyHomePackageInstances :: IO ()
@@ -9464,22 +9535,21 @@ lazyHomePackageInstances = withScratch $ \work -> do
     case consumerNodes of
       [ModuleNode _ summary] -> void (parseModule summary >>= typecheckModule)
       _ -> liftIO (fail "Member fixture omitted its later consumer")
-  -- Use GHC's real failed loader, not a constructed negative-cache entry.
-  -- Keep this independent safety control after the Member behavior regression.
-  absent <- freshExactState producer
-  missing <- initIfaceCheck (text "missing original home") absent
-    (loadInterface (text "negative home control") owner ImportBySystem)
-  unless (case missing of MaybeErr.Failed _ -> True; _ -> False) $
-    fail "absent original home unexpectedly loaded"
-  negative <- hscEPS absent
-  unless (maybe False ((== fingerprint0) . mi_iface_hash . mi_final_exts)
-      (lookupModuleEnv (eps_PIT negative) owner)) $
-    fail "GHC did not retain the genuine failed home lookup"
-  repaired <- forkExactContextWithPackageFacts packages absent
-  afterRepair <- hscEPS repaired
-  unless (isNothing (lookupModuleEnv (eps_PIT afterRepair) owner)) $
-    fail "new attempt retained a failed home interface"
-  recovered <- hydrateExactScope repaired loaded
+  -- Start both attempts before the first miss. A scrub during fork would
+  -- be too early to prevent the second lookup succeeding with an empty iface.
+  first <- forkExactContextWithPackageFacts packages private
+  second <- forkExactContextWithPackageFacts packages private
+  let requireMissing env = do
+        missing <- initIfaceCheck (text "missing original home") env
+          (loadInterface (text "negative home control") owner ImportBySystem)
+        unless (case missing of MaybeErr.Failed _ -> True; _ -> False) $
+          fail "absent original home unexpectedly loaded"
+  requireMissing first
+  requireMissing second
+  negative <- hscEPS selected
+  unless (isNothing (lookupModuleEnv (eps_PIT negative) owner)) $
+    fail "failed HOME lookup entered the shared package table"
+  recovered <- hydrateExactScope second loaded
   restored <- initIfaceCheck (text "restored original home") recovered
     (loadInterface (text "valid home after negative") owner ImportBySystem)
   unless (case restored of
@@ -9502,13 +9572,21 @@ lazyHomePackageInstances = withScratch $ \work -> do
     forkExactContextWithPackageFacts packages (selected {hsc_unit_env = units
       {ue_home_unit_graph = unitEnv_insert (ue_current_unit units)
         ((ue_currentHomeUnitEnv units) {homeUnitEnv_home_unit = Nothing}) (ue_home_unit_graph units)}})
-  -- A genuine positive interface in EPS is an unsupported owner state, not
-  -- a row the repair may silently delete. Inject only this refusal fault.
+  -- A fresh EPS cannot service the original lazy declarations. Check the
+  -- mismatch even before any new package data has been loaded.
+  independent <- freshExactContext selected
+  requireModeFailure ExactContextPackageOwnerMismatch $
+    forkExactContextWithPackageFacts packages independent
+  let names = hsc_NC selected
+  otherNames <- readMVar (nsNames names) >>= newMVar
+  requireModeFailure ExactContextPackageOwnerMismatch $
+    forkExactContextWithPackageFacts packages (selected {hsc_NC = names {nsNames = otherNames}})
+  -- A genuine positive interface in EPS must refuse the initial owner.
   external <- hscEPS selected
   faultyEPS <- ExternalUnitCache <$> newIORef
     (external {eps_PIT = extendModuleEnv (eps_PIT external) owner (hm_iface home)})
   requireModeFailure ExactContextContainsHomePackageInterface $
-    forkExactContextWithPackageFacts packages (selected {hsc_unit_env = units {ue_eps = faultyEPS}})
+    newPackageFinderFacts (selected {hsc_unit_env = units {ue_eps = faultyEPS}})
 
 -- Fixture requests pass the production pure admission before compiler binding.
 admitFixtureRequest :: WorkerRequest -> AdmittedWorkerRequest

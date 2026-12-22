@@ -1,0 +1,19 @@
+--- a/compiler/GHC/Driver/Session.hs
++++ b/compiler/GHC/Driver/Session.hs
+@@ -882,7 +882,9 @@
+-  -- Set timer stats & heap size
+-  when (enableTimeStats dflags3) $ liftIO enableTimingStats
+-  case (ghcHeapSize dflags3) of
+-    Just x -> liftIO (setHeapSize x)
+-    _      -> return ()
+-
+-  liftIO $ setUnsafeGlobalDynFlags dflags3
++  -- File pragmas are parsed concurrently for independent modules.
++  -- Only the command line can change the process-wide compiler flags
++  -- and RTS settings.
++  when cmdline $ do
++    when (enableTimeStats dflags3) $ liftIO enableTimingStats
++    case (ghcHeapSize dflags3) of
++      Just x -> liftIO (setHeapSize x)
++      _      -> return ()
++    liftIO $ setUnsafeGlobalDynFlags dflags3

@@ -1,0 +1,80 @@
+--- a/compiler/GHC/Unit/External.hs
++++ b/compiler/GHC/Unit/External.hs
+@@ -3,4 +3,5 @@
+    , initExternalUnitCache
+    , eucEPS
++   , scopePackageFamilies, sharedPackageFamilies, importedOrphanFamilies
+    , ExternalPackageState (..)
+    , initExternalPackageState
+@@ -22,4 +23,5 @@
+ import GHC.Unit.Module.ModIface
+
++import GHC.Core (isOrphan)
+ import GHC.Core.FamInstEnv
+ import GHC.Core.InstEnv ( InstEnv, emptyInstEnv )
+@@ -64,4 +66,28 @@
+ eucEPS :: ExternalUnitCache -> IO ExternalPackageState
+ eucEPS = readIORef . euc_eps
++
++-- A shared package owner can serve unrelated import closures (#13102).
++-- Keep the complete per-module index for consistency checking and install
++-- orphan equations only into the local environment of an importer.
++scopePackageFamilies :: ExternalPackageState -> ExternalPackageState
++scopePackageFamilies eps
++  | eps_scope_families eps = eps
++  | otherwise = eps { eps_scope_families = True
++                    , eps_fam_inst_env = extendFamInstEnvList emptyFamInstEnv
++                        (filter (not . isOrphan . fi_orphan)
++                                (famInstEnvElts (eps_fam_inst_env eps))) }
++
++sharedPackageFamilies :: ExternalPackageState -> [FamInst] -> [FamInst]
++sharedPackageFamilies eps
++  | eps_scope_families eps = filter (not . isOrphan . fi_orphan)
++  | otherwise = id
++
++importedOrphanFamilies :: ExternalPackageState -> [Module] -> [FamInst]
++importedOrphanFamilies eps mods
++  | eps_scope_families eps =
++      [ fi | mod <- mods
++           , Just env <- [lookupModuleEnv (eps_mod_fam_inst_env eps) mod]
++           , fi <- famInstEnvElts env, isOrphan (fi_orphan fi) ]
++  | otherwise = []
+
+ initExternalPackageState :: ExternalPackageState
+@@ -73,4 +99,5 @@
+   , eps_iface_bytecode   = emptyModuleEnv
+   , eps_inst_env         = emptyInstEnv
++  , eps_scope_families   = False
+   , eps_fam_inst_env     = emptyFamInstEnv
+   , eps_rule_base        = mkRuleBase builtinRules
+@@ -151,4 +178,5 @@
+         eps_inst_env     :: !PackageInstEnv,   -- ^ The total 'InstEnv' accumulated
+                                                -- from all the external-package modules
++        eps_scope_families :: !Bool, -- ^ Keep package orphan equations scoped to their importers
+         eps_fam_inst_env :: !PackageFamInstEnv,-- ^ The total 'FamInstEnv' accumulated
+                                                -- from all the external-package modules
+--- a/compiler/GHC/Iface/Load.hs
++++ b/compiler/GHC/Iface/Load.hs
+@@ -560,5 +560,5 @@
+                                                        new_eps_insts,
+                   eps_fam_inst_env = extendFamInstEnvList (eps_fam_inst_env eps)
+-                                                          new_eps_fam_insts,
++                                    (sharedPackageFamilies eps new_eps_fam_insts),
+                   eps_ann_env      = extendAnnEnvList (eps_ann_env eps)
+                                                       new_eps_anns,
+--- a/compiler/GHC/Tc/Module.hs
++++ b/compiler/GHC/Tc/Module.hs
+@@ -520,6 +520,11 @@
+         ; traceRn "rn1: } checking family instance consistency" empty
+
+-        ; gbl_env <- getGblEnv
+-        ; return (tc_defaults, gbl_env) } }
++        ; eps <- getEps
++        ; checked <- getGblEnv
++        ; let { fresh = filter (`notElem` imp_finsts (tcg_imports gbl_env))
++                               (imp_finsts imports)
++              ; selected = importedOrphanFamilies eps fresh
++              ; families = extendFamInstEnvList (tcg_fam_inst_env checked) selected }
++        ; families `seq` return (tc_defaults, checked { tcg_fam_inst_env = families }) } }
+
+ {-

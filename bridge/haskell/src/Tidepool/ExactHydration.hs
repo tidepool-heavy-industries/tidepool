@@ -89,8 +89,9 @@ import GHC.Tc.Types (TcGblEnv(..), ImportAvails(..))
 import GHC.Tc.Utils.Monad (getTopEnv)
 import qualified GHC.Linker.Loader as Linker
 import GHC.Unit.Env (UnitEnv(..), HomeUnitEnv(..))
-import GHC.Unit.External (ExternalUnitCache(..), initExternalUnitCache, ExternalPackageState(eps_PIT))
-import GHC.Unit.Module.Env (lookupModuleEnv, moduleEnvToList, filterModuleEnv)
+import GHC.Unit.External (ExternalUnitCache(..), initExternalUnitCache, ExternalPackageState(eps_PIT)
+  , scopePackageFamilies, importedOrphanFamilies)
+import GHC.Unit.Module.Env (lookupModuleEnv, moduleEnvToList)
 import GHC.Unit.Finder (initFinderCache)
 import GHC.Unit.Finder.Types (FinderCache(..))
 import GHC.Driver.Env.KnotVars (emptyKnotVars)
@@ -132,7 +133,7 @@ import GHC.LanguageExtensions.Type qualified as LangExt
 import GHC.Driver.Monad (reifyGhc, reflectGhc)
 import GHC.Unit.Module.ModDetails (ModDetails(..))
 import GHC.Core.InstEnv (instEnvElts, is_dfun_name, mkInstEnv)
-import GHC.Core.FamInstEnv (fi_axiom)
+import GHC.Core.FamInstEnv (fi_axiom, extendFamInstEnvList)
 import GHC.Core.Coercion.Axiom (coAxiomName)
 import GHC.Parser.Annotation (getLocA)
 import Language.Haskell.Syntax (HsModule(..))
@@ -142,7 +143,7 @@ import GHC.Unit.Home (homeUnitAsUnit, homeUnitId, isHomeUnit, isHomeUnitDefinite
 import GHC.Unit.Types (GenWithIsBoot(..), InstalledModuleWithIsBoot, UnitId)
 import Language.Haskell.Syntax.ImpExp (IsBootInterface(..))
 import GHC.Utils.Fingerprint (fingerprint0, fingerprintByteString, fingerprintString)
-import GHC.Unit.Module.ModIface (ModIface, mi_module, mi_extra_decls, mi_exports, mi_insts, mi_fam_insts, mi_deps, mi_iface_hash, mi_orphan, mi_final_exts, mi_decls, mi_hsc_src)
+import GHC.Unit.Module.ModIface (ModIface, mi_module, mi_extra_decls, mi_exports, mi_insts, mi_fam_insts, mi_deps, mi_iface_hash, mi_orphan, mi_final_exts, mi_hsc_src)
 import GHC.Builtin.Names (gHC_PRIM)
 import Tidepool.FatIface (readPackageInterface)
 import Tidepool.FatIface.Internal (withCapturedIface)
@@ -1317,11 +1318,22 @@ freshExactContext env = do
 -- One compiler universe owns package locations, including unsuccessful searches.
 -- This cache is independent of every attempt's finder, so a miss never walks
 -- completed environments. Its home inventory cannot become package authority.
-data PackageFinderFacts = PackageFinderFacts (Set.Set UnitId) FinderCache
+data PackageFinderFacts = PackageFinderFacts
+  !UnitId !NameCache !(IORef ExternalPackageState) !FinderCache
 
 newPackageFinderFacts :: HscEnv -> IO PackageFinderFacts
-newPackageFinderFacts env = PackageFinderFacts (hsc_all_home_unit_ids env)
-  <$> initFinderCache
+newPackageFinderFacts env = do
+  home <- requirePackageHome env
+  let owner = euc_eps (ue_eps (hsc_unit_env env))
+      homeModule (m,_) = toUnitId (moduleUnit m) == home
+  external <- readIORef owner
+  when (any homeModule (moduleEnvToList (eps_PIT external))) $
+    throwIO ExactContextContainsHomePackageInterface
+  -- Keep the package owner shared even when two import closures disagree.
+  -- GHC retains all equations for lookup by module and installs the selected
+  -- orphan equations in each importer's local typechecking environment.
+  atomicModifyIORef' owner (\eps -> (scopePackageFamilies eps, ()))
+  PackageFinderFacts home (hsc_NC env) owner <$> initFinderCache
 
 -- Standalone callers have no retained universe and share no finder facts.
 forkExactContext :: HscEnv -> IO HscEnv
@@ -1333,6 +1345,7 @@ data ExactContextForkFailure
   = ExactContextRequiresCompilationManager
   | ExactContextRequiresSingleDefiniteHomeUnit
   | ExactContextContainsHomePackageInterface
+  | ExactContextPackageOwnerMismatch
   | ExactContextContainsForeignHome Module
   | ExactContextMissingHomeDependency Module Module
   deriving Eq
@@ -1340,6 +1353,7 @@ data ExactContextForkFailure
 instance Show ExactContextForkFailure where
   show ExactContextRequiresCompilationManager = "exact context requires the compilation manager"
   show ExactContextRequiresSingleDefiniteHomeUnit = "exact context requires one definite HOME unit"
+  show ExactContextPackageOwnerMismatch = "exact context belongs to a different compiler universe"
   show ExactContextContainsHomePackageInterface = "exact context contains a HOME package interface"
   show (ExactContextContainsForeignHome owner) =
     "exact context contains foreign HOME module " ++ exactModuleLabel owner
@@ -1352,47 +1366,37 @@ exactModuleLabel owner = unitString (moduleUnit owner) ++ ":" ++ moduleNameStrin
 
 instance Exception ExactContextForkFailure
 
+requirePackageHome :: HscEnv -> IO UnitId
+requirePackageHome env = do
+  unless (ghcMode (hsc_dflags env) == CompManager) $
+    throwIO ExactContextRequiresCompilationManager
+  let active = ue_current_unit (hsc_unit_env env)
+  -- hsc_home_unit_maybe requires the active HUG entry to exist.
+  unless (hsc_all_home_unit_ids env == Set.singleton active) $
+    throwIO ExactContextRequiresSingleDefiniteHomeUnit
+  case hsc_home_unit_maybe env of
+    Just home | isHomeUnitDefinite home && homeUnitId home == active -> pure active
+    _ -> throwIO ExactContextRequiresSingleDefiniteHomeUnit
+
 -- Lazy HMI details capture their original HscEnv. Copying its EPS cell would
 -- let those details load package declarations/instances into the old cell,
 -- leaving the selected attempt with types but without their instances. Keep
 -- that package owner for the fixed compiler universe; HPT, home locations and
 -- file hashes still belong to the selected attempt.
 --
--- GHC's CompManager loader rejects successful reads of the active home unit
--- into EPS. Its failed reads nevertheless cache empty home interfaces in PIT.
--- Remove only these negative rows before a new attempt. OneShot, multiple home
--- units and Backpack require different ownership and cannot use this boundary.
+-- The pinned CompManager keeps both successful and missing HOME lookups
+-- out of EPS. Check its initial contents once, then require the same owner
+-- on every fork. A fork cannot repair an already-running sibling's lookup.
 forkExactContextWithPackageFacts :: PackageFinderFacts -> HscEnv -> IO HscEnv
-forkExactContextWithPackageFacts (PackageFinderFacts packageHomes packages) env = do
-  unless (ghcMode (hsc_dflags env) == CompManager) $
-    throwIO ExactContextRequiresCompilationManager
-  let units = hsc_unit_env env
-      actualHomes = hsc_all_home_unit_ids env
-      homeUnits = Set.union packageHomes actualHomes
-      activeHome = ue_current_unit units
-      eps = ue_eps units
-  -- hsc_home_unit_maybe still requires the active HUG entry to exist.
-  unless (actualHomes == Set.singleton activeHome && homeUnits == actualHomes) $
-    throwIO ExactContextRequiresSingleDefiniteHomeUnit
-  unless (case hsc_home_unit_maybe env of
-      Just home -> isHomeUnitDefinite home && homeUnitId home == activeHome
-      Nothing -> False) $
-    throwIO ExactContextRequiresSingleDefiniteHomeUnit
-  cleared <- atomicModifyIORef' (euc_eps eps) $ \external ->
-    let homeOwner owner = toUnitId (moduleUnit owner) `Set.member` homeUnits
-        negative iface = mi_iface_hash (mi_final_exts iface) == fingerprint0
-          && null (mi_decls iface) && null (mi_exports iface)
-          && null (mi_insts iface) && null (mi_fam_insts iface)
-        unexpected = any (\(owner,iface) -> homeOwner owner && not (negative iface))
-          (moduleEnvToList (eps_PIT external))
-    in if unexpected then (external,False)
-       else (external {eps_PIT = filterModuleEnv (\owner _ -> not (homeOwner owner))
-                     (eps_PIT external)},True)
-  unless cleared (throwIO ExactContextContainsHomePackageInterface)
+forkExactContextWithPackageFacts (PackageFinderFacts packageHome names packageOwner packages) env = do
+  home <- requirePackageHome env
+  unless (home == packageHome && euc_eps (ue_eps (hsc_unit_env env)) == packageOwner
+      && nsNames (hsc_NC env) == nsNames names && nsUniqChar (hsc_NC env) == nsUniqChar names) $
+    throwIO ExactContextPackageOwnerMismatch
   localFinder <- initFinderCache
   let selected :: InstalledModuleWithIsBoot -> FinderCache
       selected (GWIB owner _)
-        | moduleUnit owner `Set.member` homeUnits = localFinder
+        | moduleUnit owner == home = localFinder
         | otherwise = packages
       finder = localFinder
         { lookupFinderCache = \key -> lookupFinderCache (selected key) key
@@ -1400,7 +1404,6 @@ forkExactContextWithPackageFacts (PackageFinderFacts packageHomes packages) env 
         }
   pure (discardIC (withoutPreviewOrphanPlugin env))
     { hsc_FC = finder, hsc_targets = [], hsc_type_env_vars = emptyKnotVars
-    , hsc_unit_env = (hsc_unit_env env) { ue_eps = eps }
     }
 
 -- Completed HOME details retain their original HPT knot. They need no HOME
@@ -2713,8 +2716,8 @@ withOriginalPreviewOrphans scopes original = env
                         _ -> False) (mgModSummaries' (hsc_mod_graph current)))
                       (liftIO (fail "activation preview orphan callback target fingerprint changed"))
                     let imports = tcg_imports environment
-                    families <- case familyScope of
-                      ImportedFamilies -> pure (imp_finsts imports)
+                    (families,local) <- case familyScope of
+                      ImportedFamilies -> pure (imp_finsts imports, tcg_fam_inst_env environment)
                       PrivateFamilies owners -> do
                         -- The generated executable has no interface to load
                         -- its package dependencies. Resolve them through this
@@ -2726,8 +2729,13 @@ withOriginalPreviewOrphans scopes original = env
                             case loaded of
                               MErr.Succeeded iface | mi_module iface == owner -> pure ()
                               _ -> fail "activation preview package witness is unavailable"
-                        pure (Set.toAscList (Set.fromList (owners ++ imp_finsts imports)))
-                    let restored = environment { tcg_imports = imports
+                        packages <- liftIO (hscEPS current)
+                        let imported = Set.fromList (imp_finsts imports)
+                            added = Set.difference (Set.fromList owners) imported
+                            visible = importedOrphanFamilies packages (Set.toAscList added)
+                            selected = extendFamInstEnvList (tcg_fam_inst_env environment) visible
+                        selected `seq` pure (Set.toAscList (Set.union imported added), selected)
+                    let restored = environment { tcg_fam_inst_env = local, tcg_imports = imports
                           { imp_orphs = Set.toAscList (Set.fromList (orphans ++ imp_orphs imports))
                           , imp_finsts = families } }
                     pure (restored,declarations)
