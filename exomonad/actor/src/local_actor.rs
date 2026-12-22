@@ -6792,6 +6792,25 @@ mod tests {
         ));
     }
 
+    fn assert_forced_stop_reply(
+        actor: ActorRef,
+        reply: &crate::KernelWorkbenchReply,
+        control: &crate::WorkbenchExecutionControl,
+    ) {
+        let Err(KernelInvocationFailure::WithCancellation {
+            source,
+            cause: crate::WorkbenchCancellationCause::Unknown,
+        }) = reply
+        else {
+            panic!("forced stop should retain the unattributed cancellation: {reply:?}");
+        };
+        assert!(
+            matches!(source.as_ref(), KernelInvocationFailure::Failed { actor: failed, .. } if *failed == actor),
+            "forced stop should retain the original actor failure: {source:?}"
+        );
+        assert_eq!(control.terminal_reply().as_ref(), Some(reply));
+    }
+
     #[tokio::test]
     async fn forced_actor_stop_retains_uncertain_workbench_until_worker_returns() {
         let mut fixture = behavior(false);
@@ -6815,14 +6834,8 @@ mod tests {
             actor.terminal().cleanup().expect("cleanup evidence").hook,
             crate::CleanupComponentOutcome::Unconfirmed(_)
         ));
-        assert!(matches!(
-            reply.await.expect("workbench reply"),
-            Err(KernelInvocationFailure::Failed { .. })
-        ));
-        assert!(matches!(
-            control.terminal_reply(),
-            Some(Err(KernelInvocationFailure::Failed { .. }))
-        ));
+        let stopped = reply.await.expect("workbench reply");
+        assert_forced_stop_reply(actor.identity(), &stopped, &control);
         assert_eq!(&*fixture.calls.lock(), &["workbench-start"]);
         release.notify_one();
         tokio::time::timeout(Duration::from_secs(2), async {
@@ -6839,10 +6852,7 @@ mod tests {
             &*fixture.calls.lock(),
             &["workbench-start", "workbench-end"]
         );
-        assert!(matches!(
-            control.terminal_reply(),
-            Some(Err(KernelInvocationFailure::Failed { .. }))
-        ));
+        assert_eq!(control.terminal_reply(), Some(stopped));
     }
 
     #[tokio::test]
@@ -6866,14 +6876,13 @@ mod tests {
         entered.notified().await;
         actor.address().stop(None);
         task.await.expect("actor task");
-        assert!(matches!(
-            reply.await.expect("workbench reply"),
-            Err(KernelInvocationFailure::Failed { .. })
-        ));
+        let stopped = reply.await.expect("workbench reply");
+        assert_forced_stop_reply(actor.identity(), &stopped, &control);
         release.notify_one();
         tokio::time::timeout(Duration::from_secs(2), cleaned.notified())
             .await
             .expect("execution-owned completion was abandoned");
+        assert_eq!(control.terminal_reply(), Some(stopped));
         assert!(matches!(
             actor.terminal().cleanup().expect("cleanup evidence").hook,
             crate::CleanupComponentOutcome::Unconfirmed(_)
