@@ -7192,18 +7192,29 @@ fn selected_authored_private_offer_carries_issued_type_only_dependency_groups() 
         .unwrap()
         .descriptor
         .id;
-    for products in [Vec::new(), vec![unrelated.clone()]] {
-        let candidates = crate::module_candidates::CandidateInventory {
-            by_owner: BTreeMap::new(),
-            contextual_native_availability: products,
-        };
-        let received = OriginalCompilerInputs::from_candidates(&context, producer, &candidates)
-            .unwrap()
-            .expect("authored availability is independent of optional catalog custody");
+    // Each request promotes the same private implementation to an Original.
+    // The map changes with that role, but each acquisition must still come
+    // from the same issuer and cover exactly the same dependency groups.
+    let expected = input.native_availability();
+    assert_eq!(
+        context.compiler_source_support().native_availability().0[&authored_id].classification,
+        NativeInputClassification::PrivateInput
+    );
+    assert_eq!(
+        expected.0[&authored_id].classification,
+        NativeInputClassification::CompilerRole
+    );
+    let assert_issued_input = |received: &OriginalCompilerInputs| {
         assert_eq!(received.role_projection(), input.role_projection());
-        assert!(received
-            .native_availability()
-            .same_acquisition(input.native_availability()));
+        let actual = received.native_availability();
+        assert!(actual.same_recorded_facts(expected));
+        assert_eq!(actual.0.len(), expected.0.len());
+        for (id, row) in expected.0.iter() {
+            assert!(
+                actual.0[id].same_acquisition(row),
+                "changed acquisition for {id:?}"
+            );
+        }
         assert!(same_offer_issuances(
             received.issued_offers(),
             input.issued_offers()
@@ -7216,6 +7227,16 @@ fn selected_authored_private_offer_carries_issued_type_only_dependency_groups() 
                 .issued_input_decisions()
                 .map(|decisions| decisions.recorded_facts())
         );
+    };
+    for products in [Vec::new(), vec![unrelated.clone()]] {
+        let candidates = crate::module_candidates::CandidateInventory {
+            by_owner: BTreeMap::new(),
+            contextual_native_availability: products,
+        };
+        let received = OriginalCompilerInputs::from_candidates(&context, producer, &candidates)
+            .unwrap()
+            .expect("authored availability is independent of optional catalog custody");
+        assert_issued_input(&received);
         let directory = tempfile::tempdir().unwrap();
         let mut request_resources = tidepool_extract_cmd::CompilerInputResources::default();
         let request = ExactCompileContext::new(context.clone())
@@ -7266,22 +7287,7 @@ fn selected_authored_private_offer_carries_issued_type_only_dependency_groups() 
             .expect("the issued authored fallback remains available");
         eprintln!("authored_custody_history stage=after_fallback step={step} candidate_empty={} retained_available={}",
             !available, received.issued_artifacts().artifact_ids().contains(&available_authored_id));
-        assert_eq!(received.role_projection(), input.role_projection());
-        assert!(received
-            .native_availability()
-            .same_acquisition(input.native_availability()));
-        assert!(same_offer_issuances(
-            received.issued_offers(),
-            input.issued_offers()
-        ));
-        assert_eq!(
-            received
-                .issued_input_decisions()
-                .map(|decisions| decisions.recorded_facts()),
-            input
-                .issued_input_decisions()
-                .map(|decisions| decisions.recorded_facts())
-        );
+        assert_issued_input(&received);
         if available {
             assert!(
                 received
