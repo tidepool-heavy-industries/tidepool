@@ -5825,8 +5825,12 @@ fn display_owner_preserves_checked_segment_capture_demand_across_value_prefix() 
         0,
     );
     let template = turn::assemble_activation_preview_module(512);
-    let mut previous: Option<Arc<RuntimeActivationPreviewAdmission>> = None;
-    let mut previous_renderer: Option<Arc<CompiledActivationRenderer>> = None;
+    struct RenderedInput {
+        interface: InputInterface,
+        owner: Arc<OriginalDisplayOwner>,
+        renderer: Arc<CompiledActivationRenderer>,
+    }
+    let mut rendered = Vec::new();
     for index in 0..3 {
         let (bound, producer, reservation) = checked.compile_binding(&mut source, index);
         if index == 1 {
@@ -5860,101 +5864,44 @@ fn display_owner_preserves_checked_segment_capture_demand_across_value_prefix() 
         let reservation = fixture.start(&mut source);
         let (submission, hole) = fixture.deliver(&mut source, reservation, index as i64 + 1);
         let site = parked_site(&mut source, &hole);
-        let (input, interface) = issued_input(&mut source, &hole, site);
-        let mounted = mount_original(&mut source, input, interface);
-        let view = source
-            .compile_view_in(execution.private_scope())
-            .unwrap()
-            .with_scoped_injection();
-        let admission = source.admit_activation_preview(mounted, view).unwrap();
-        if let Some(previous) = &previous {
+        let realm = source.parked_realm(&hole).unwrap();
+        let input = source.capture_activation_input(&hole, realm, site).unwrap();
+        let evidence = with_preview_receiver(&mut source, input, |receiver, owner, interface| {
+            let admission = admit_mounted_input_preview(receiver, owner, interface.clone());
+            let before = tidepool_extract_cmd::extract_spawn_count();
+            let turn::ActivationPreviewCompilation::Ready(preview) =
+                compile_activation_preview(admission.clone(), &template, 512, &recipe.include)
+                    .unwrap()
+            else {
+                panic!("Int input renders")
+            };
+            assert_eq!(tidepool_extract_cmd::extract_spawn_count(), before + 1);
+            let renderer = preview.renderer.clone();
+            let ResidentOutcome::Completed { result, .. } = run_preview(receiver, preview).unwrap()
+            else {
+                panic!("pure preview completes")
+            };
             assert_eq!(
-                admission
-                    .input_interface()
-                    .prototype()
-                    .original_input_type()
-                    .unwrap()
-                    .original_bytes(),
-                previous
-                    .input_interface()
-                    .prototype()
-                    .original_input_type()
-                    .unwrap()
-                    .original_bytes(),
-                "different values have the same full canonical input witness"
+                result.to_json(),
+                serde_json::json!([format!("{}", index / 2 + 41), false])
             );
-            assert!(admission
-                .input_interface()
-                .prototype()
-                .type_interfaces()
-                .same_authenticated_interfaces(
-                    previous.input_interface().prototype().type_interfaces()
-                ));
-            assert_ne!(
+            let owner = admission.mounted.renderer_owner.clone();
+            assert_eq!(
                 admission.original_execution_digest(),
-                previous.original_execution_digest(),
-                "the later item must have a broader actual original context"
+                owner
+                    .display
+                    .as_ref()
+                    .unwrap()
+                    .execution_evidence()
+                    .identity()
             );
-            let earlier = previous.original_display_context().unwrap().declarations();
-            let later = admission.original_display_context().unwrap().declarations();
-            assert_eq!(
-                earlier.artifact_view().descriptors(),
-                later.artifact_view().descriptors()
-            );
-            assert_eq!(
-                earlier.compiler_input_projection(),
-                later.compiler_input_projection()
-            );
-            assert_eq!(earlier.lexical_graph(), later.lexical_graph());
-            let earlier_edges = earlier
-                .artifact_view()
-                .dependencies()
-                .into_iter()
-                .collect::<std::collections::BTreeSet<_>>();
-            let later_edges = later
-                .artifact_view()
-                .dependencies()
-                .into_iter()
-                .collect::<std::collections::BTreeSet<_>>();
-            assert!(earlier_edges.is_subset(&later_edges));
-            let additional = later_edges.difference(&earlier_edges).collect::<Vec<_>>();
-            assert!(!additional.is_empty());
-            assert!(additional.iter().all(|(_, _, dependency)| matches!(
-                dependency,
-                tidepool_toolchain::artifact_inventory::ArtifactDependency::NativeGroup { .. }
-            )));
-            // Another checked target demands additional groups in the same
-            // immutable carrier. Those edges retain preferred exact capture
-            // choices even though the input type and compiler roles are equal.
-            assert_ne!(
-                admission.original_context_digest(),
-                previous.original_context_digest()
-            );
-            assert!(!Arc::ptr_eq(
-                &admission.mounted.renderer_owner,
-                &previous.mounted.renderer_owner
-            ));
-        }
-        let before = tidepool_extract_cmd::extract_spawn_count();
-        let turn::ActivationPreviewCompilation::Ready(preview) =
-            compile_activation_preview(admission.clone(), &template, 512, &recipe.include).unwrap()
-        else {
-            panic!("Int input renders")
-        };
-        assert_eq!(tidepool_extract_cmd::extract_spawn_count(), before + 1);
-        if let Some(previous) = &previous_renderer {
-            assert!(!Arc::ptr_eq(previous, &preview.renderer));
-        }
-        previous_renderer = Some(preview.renderer.clone());
-        let ResidentOutcome::Completed { result, .. } = run_preview(&mut source, preview).unwrap()
-        else {
-            panic!("pure preview completes")
-        };
-        assert_eq!(
-            result.to_json(),
-            serde_json::json!([format!("{}", index / 2 + 41), false])
-        );
-        previous = Some(admission);
+            RenderedInput {
+                interface,
+                owner,
+                renderer,
+            }
+        });
+        rendered.push(evidence);
         assert!(matches!(
             fixture.resume_activation(&mut source, hole),
             ResidentOutcome::Completed { .. }
@@ -5964,6 +5911,58 @@ fn display_owner_preserves_checked_segment_capture_demand_across_value_prefix() 
             ResidentOutcome::Completed { .. }
         ));
     }
+    let [first, second] = rendered.as_slice() else {
+        panic!("the checked prefix must bracket one binding with two requests")
+    };
+    let first_type = first.interface.prototype();
+    let second_type = second.interface.prototype();
+    assert_eq!(
+        first_type.original_input_type().unwrap().original_bytes(),
+        second_type.original_input_type().unwrap().original_bytes(),
+        "different values have the same full canonical input witness"
+    );
+    assert!(first_type
+        .type_interfaces()
+        .same_authenticated_interfaces(second_type.type_interfaces()));
+    let first_display = first.owner.display.as_ref().unwrap();
+    let second_display = second.owner.display.as_ref().unwrap();
+    assert_ne!(
+        first_display.execution_evidence().identity(),
+        second_display.execution_evidence().identity()
+    );
+    let earlier = first_display.declarations();
+    let later = second_display.declarations();
+    assert_eq!(
+        earlier.artifact_view().descriptors(),
+        later.artifact_view().descriptors()
+    );
+    assert_eq!(
+        earlier.compiler_input_projection(),
+        later.compiler_input_projection()
+    );
+    assert_eq!(earlier.lexical_graph(), later.lexical_graph());
+    let earlier_edges = earlier
+        .artifact_view()
+        .dependencies()
+        .into_iter()
+        .collect::<std::collections::BTreeSet<_>>();
+    let later_edges = later
+        .artifact_view()
+        .dependencies()
+        .into_iter()
+        .collect::<std::collections::BTreeSet<_>>();
+    assert!(earlier_edges.is_subset(&later_edges));
+    let additional = later_edges.difference(&earlier_edges).collect::<Vec<_>>();
+    assert!(!additional.is_empty());
+    assert!(additional.iter().all(|(_, _, dependency)| matches!(
+        dependency,
+        tidepool_toolchain::artifact_inventory::ArtifactDependency::NativeGroup { .. }
+    )));
+    // Both requests have the same input type and compiler roles. The later
+    // target captures additional native groups in the same carrier.
+    assert_ne!(first.owner.identity, second.owner.identity);
+    assert!(!Arc::ptr_eq(&first.owner, &second.owner));
+    assert!(!Arc::ptr_eq(&first.renderer, &second.renderer));
 }
 
 struct DisplayHistory {
@@ -6039,11 +6038,11 @@ fn display_history(
 
 // Each receiver owns its sessionInput until its scope retires. Keep the
 // public history intact while comparing the two original instance selections.
-fn preview_in_receiver(
+fn with_preview_receiver<T>(
     resident: &mut TestSession,
     input: RuntimeActivationInput,
-    recipe: &InputRecipe,
-) -> serde_json::Value {
+    render: impl FnOnce(&mut TestSession, RuntimeActivationInputAdmission, InputInterface) -> T,
+) -> T {
     let previous = resident.run_context();
     let receiver = resident
         .resident
@@ -6057,11 +6056,25 @@ fn preview_in_receiver(
         })
         .unwrap();
     let (owner, interface) = issued_captured_input(resident, input);
-    let value = execute_mounted_input_preview(resident, owner, interface, recipe);
+    let value = render(resident, owner, interface);
     resident.set_run_context(previous).unwrap();
+    // Dropping the preview queues its detached lexical scope for release.
+    // Settle that lease before checking sole ownership of sessionInput.
+    resident.settle_dropped_custody();
     let retired = resident.retire_scope(scope);
+    assert_eq!(retired.scopes_retired, 1);
     assert_eq!(retired.bindings_retired, 1);
     value
+}
+
+fn preview_in_receiver(
+    resident: &mut TestSession,
+    input: RuntimeActivationInput,
+    recipe: &InputRecipe,
+) -> serde_json::Value {
+    with_preview_receiver(resident, input, |receiver, owner, interface| {
+        execute_mounted_input_preview(receiver, owner, interface, recipe)
+    })
 }
 
 #[test]
@@ -6128,20 +6141,28 @@ fn activation_preview_earlier_output_ignores_later_display_instance() {
     );
 }
 
+fn admit_mounted_input_preview(
+    resident: &mut TestSession,
+    owner: RuntimeActivationInputAdmission,
+    interface: InputInterface,
+) -> Arc<RuntimeActivationPreviewAdmission> {
+    let mounted = mount_original(resident, owner, interface);
+    let view = resident
+        .compile_view_in(resident.run_context().lexical_scope)
+        .unwrap()
+        .with_scoped_injection();
+    resident.admit_activation_preview(mounted, view).unwrap()
+}
+
 fn execute_mounted_input_preview(
     resident: &mut TestSession,
     owner: RuntimeActivationInputAdmission,
-    interface: Arc<tidepool_toolchain::checked_cell::ExactHostBindingInterface>,
+    interface: InputInterface,
     recipe: &InputRecipe,
 ) -> serde_json::Value {
     let scope = resident.run_context().lexical_scope;
-    let mounted = mount_original(resident, owner, interface);
-    let binding = mounted.binding();
-    let view = resident
-        .compile_view_in(scope)
-        .unwrap()
-        .with_scoped_injection();
-    let admission = resident.admit_activation_preview(mounted, view).unwrap();
+    let admission = admit_mounted_input_preview(resident, owner, interface);
+    let binding = admission.mounted.binding();
     let handles = resident.value_handle_count();
     let visibility = resident.public_visibility_snapshot_in(scope).unwrap();
     let template = turn::assemble_activation_preview_module(512);
