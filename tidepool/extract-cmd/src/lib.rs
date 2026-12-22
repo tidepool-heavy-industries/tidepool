@@ -425,7 +425,7 @@ pub struct SpawnError {
     /// The frontend, Nix launcher, or daemon socket involved.
     pub bin: OsString,
     pub source: SpawnErrorCause,
-    settlement: Settlement,
+    settlement: SubmissionStatus,
 }
 
 /// The compiler boundary's cause, retaining domain failures without I/O erasure.
@@ -535,12 +535,17 @@ impl CompilerCompletionFailure {
     }
 }
 
-#[derive(Debug)]
-enum Settlement {
-    NotSubmitted,
-    /// Capacity timed out on the bound daemon; no execution, no rebinding.
-    Capacity,
-    Submitted,
+/// Submission evidence for one failed attempt. A caller may rebind only
+/// on an explicit transport refusal. Neither cancellation nor capacity
+/// can be escaped by starting a different compiler.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SubmissionStatus {
+    RebindPermitted,
+    UnsubmittedCapacity,
+    UnsubmittedCancellation,
+    /// Includes accepted work whose final result could not be confirmed.
+    Indeterminate,
 }
 
 impl SpawnError {
@@ -576,26 +581,54 @@ impl SpawnError {
             if cause.kind() == std::io::ErrorKind::NotFound)
     }
 
-    /// True only when the endpoint proved the request was not accepted.
-    pub fn permits_rebind(&self) -> bool {
-        matches!(self.settlement, Settlement::NotSubmitted)
+    pub fn submission_status(&self) -> SubmissionStatus {
+        self.settlement
     }
 
-    /// This failed submission is proven not to have executed source. Capacity
-    /// refusal has that proof but still cannot rebind. This observation cannot
-    /// erase a prior accepted or uncertain submission in the same operation.
+    pub fn permits_rebind(&self) -> bool {
+        self.settlement == SubmissionStatus::RebindPermitted
+    }
+
+    /// This observation cannot erase a prior accepted or uncertain
+    /// submission in the same operation.
     pub fn definitely_unsubmitted(&self) -> bool {
-        matches!(
-            self.settlement,
-            Settlement::NotSubmitted | Settlement::Capacity
+        self.settlement != SubmissionStatus::Indeterminate
+    }
+
+    fn cancelled_before_submission(bin: impl AsRef<OsStr>) -> Self {
+        Self::with_cause(
+            bin,
+            SpawnErrorCauseKind::Io(std::io::Error::new(
+                std::io::ErrorKind::Interrupted,
+                "compiler transaction was cancelled before admission",
+            )),
+            SubmissionStatus::UnsubmittedCancellation,
         )
+    }
+
+    fn daemon_failure(
+        bin: impl AsRef<OsStr>,
+        error: daemon::DaemonError,
+        unconfirmed: impl FnOnce(daemon::DaemonError) -> Self,
+    ) -> Self {
+        match error {
+            daemon::DaemonError::Busy => Self::capacity(bin),
+            daemon::DaemonError::CapacityRefusal(_) => {
+                Self::capacity_refusal(bin, error.to_string())
+            }
+            daemon::DaemonError::CancelledBeforeSubmission => {
+                Self::cancelled_before_submission(bin)
+            }
+            error if error.permits_rebind() => Self::not_submitted_daemon(bin, error),
+            error => unconfirmed(error),
+        }
     }
 
     fn not_submitted(bin: impl AsRef<OsStr>, source: std::io::Error) -> Self {
         Self::with_cause(
             bin,
             SpawnErrorCauseKind::Io(source),
-            Settlement::NotSubmitted,
+            SubmissionStatus::RebindPermitted,
         )
     }
 
@@ -603,7 +636,7 @@ impl SpawnError {
         Self::with_cause(
             bin,
             SpawnErrorCauseKind::ExecutableLaunch(source),
-            Settlement::NotSubmitted,
+            SubmissionStatus::RebindPermitted,
         )
     }
 
@@ -611,14 +644,14 @@ impl SpawnError {
         Self::with_cause(
             bin,
             SpawnErrorCauseKind::Daemon(source),
-            Settlement::NotSubmitted,
+            SubmissionStatus::RebindPermitted,
         )
     }
 
     fn with_cause(
         bin: impl AsRef<OsStr>,
         cause: SpawnErrorCauseKind,
-        settlement: Settlement,
+        settlement: SubmissionStatus,
     ) -> Self {
         Self {
             bin: bin.as_ref().to_owned(),
@@ -634,7 +667,7 @@ impl SpawnError {
                 std::io::ErrorKind::TimedOut,
                 "compiler daemon remained busy until admission deadline",
             )),
-            Settlement::Capacity,
+            SubmissionStatus::UnsubmittedCapacity,
         )
     }
 
@@ -642,19 +675,23 @@ impl SpawnError {
         Self::with_cause(
             bin,
             SpawnErrorCauseKind::Io(std::io::Error::new(std::io::ErrorKind::WouldBlock, message)),
-            Settlement::Capacity,
+            SubmissionStatus::UnsubmittedCapacity,
         )
     }
 
     fn indeterminate(bin: impl AsRef<OsStr>, source: std::io::Error) -> Self {
-        Self::with_cause(bin, SpawnErrorCauseKind::Io(source), Settlement::Submitted)
+        Self::with_cause(
+            bin,
+            SpawnErrorCauseKind::Io(source),
+            SubmissionStatus::Indeterminate,
+        )
     }
 
     fn indeterminate_daemon(bin: impl AsRef<OsStr>, source: daemon::DaemonError) -> Self {
         Self::with_cause(
             bin,
             SpawnErrorCauseKind::Daemon(source),
-            Settlement::Submitted,
+            SubmissionStatus::Indeterminate,
         )
     }
 }

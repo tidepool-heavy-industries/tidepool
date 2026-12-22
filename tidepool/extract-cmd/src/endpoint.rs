@@ -1974,16 +1974,7 @@ impl CompilerEndpoint {
                     hint,
                 )
                 .map_err(|error| {
-                    if matches!(error, daemon::DaemonError::Busy) {
-                        return SpawnError::capacity(socket.as_os_str());
-                    }
-                    if matches!(error, daemon::DaemonError::CapacityRefusal(_)) {
-                        return SpawnError::capacity_refusal(socket.as_os_str(), error.to_string());
-                    }
-                    let permits_rebind = error.permits_rebind();
-                    if permits_rebind {
-                        SpawnError::not_submitted_daemon(socket.as_os_str(), error)
-                    } else {
+                    SpawnError::daemon_failure(socket.as_os_str(), error, |error| {
                         let failure = CompilerTransactionCloseFailure::new(
                             CompilerTransactionClosePhase::BeginHandshake,
                             io::Error::other(error),
@@ -2009,7 +2000,7 @@ impl CompilerEndpoint {
                             socket.as_os_str(),
                             io::Error::new(failure.source.kind(), Arc::clone(&failure.source)),
                         )
-                    }
+                    })
                 })?;
                 TransactionTransport::Daemon {
                     transaction,
@@ -2159,13 +2150,7 @@ impl CompilerEndpoint {
             .as_ref()
             .is_some_and(CompilerTransactionCancellation::is_cancelled)
         {
-            return Err(SpawnError::not_submitted(
-                &cmd.program,
-                io::Error::new(
-                    io::ErrorKind::Interrupted,
-                    "compiler invocation was cancelled before admission",
-                ),
-            ));
+            return Err(SpawnError::cancelled_before_submission(&cmd.program));
         }
         let identity = self.identity.clone();
         let transaction = self.transaction_with_cancellation(workload, cancellation)?;
@@ -2292,27 +2277,11 @@ impl CompilerEndpoint {
                         if error.was_accepted() {
                             crate::EXTRACT_SPAWNS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                         }
-                        if matches!(error, daemon::DaemonError::Busy) {
-                            return Err(SpawnError::capacity(socket.as_os_str()));
-                        }
-                        if matches!(error, daemon::DaemonError::CapacityRefusal(_)) {
-                            return Err(SpawnError::capacity_refusal(
-                                socket.as_os_str(),
-                                error.to_string(),
-                            ));
-                        }
-                        let permits_rebind = error.permits_rebind();
-                        if permits_rebind {
-                            return Err(SpawnError::not_submitted_daemon(
-                                socket.as_os_str(),
-                                error,
-                            ));
-                        } else {
-                            return Err(SpawnError::indeterminate_daemon(
-                                socket.as_os_str(),
-                                error,
-                            ));
-                        }
+                        return Err(SpawnError::daemon_failure(
+                            socket.as_os_str(),
+                            error,
+                            |error| SpawnError::indeterminate_daemon(socket.as_os_str(), error),
+                        ));
                     }
                 }
             }
@@ -2525,7 +2494,7 @@ pub fn reject_compiler_response(reason: CompilerResponseRejection) -> SpawnError
     SpawnError::with_cause(
         "compiler response",
         crate::SpawnErrorCauseKind::ResponseRejection(reason),
-        crate::Settlement::Submitted,
+        crate::SubmissionStatus::Indeterminate,
     )
 }
 
@@ -2707,13 +2676,7 @@ fn bind_scoped_endpoint(
         .as_ref()
         .is_some_and(CompilerTransactionCancellation::is_cancelled)
     {
-        return Err(SpawnError::not_submitted(
-            &cmd.program,
-            io::Error::new(
-                io::ErrorKind::Interrupted,
-                "compiler transaction was cancelled before admission",
-            ),
-        ));
+        return Err(SpawnError::cancelled_before_submission(&cmd.program));
     }
     let endpoint = bind(cancellation.as_ref())?;
     let identity = endpoint.identity.clone();
@@ -2801,13 +2764,7 @@ fn ensure_scoped_transaction(
         .as_ref()
         .is_some_and(CompilerTransactionCancellation::is_cancelled)
     {
-        return Err(SpawnError::not_submitted(
-            &cmd.program,
-            io::Error::new(
-                io::ErrorKind::Interrupted,
-                "compiler transaction was cancelled before admission",
-            ),
-        ));
+        return Err(SpawnError::cancelled_before_submission(&cmd.program));
     }
     // Use the authenticated socket/epoch captured before host preparation. A
     // rejected epoch returns to the caller; it never selects a new producer.
@@ -5549,6 +5506,7 @@ mod tests {
     #[derive(Clone, Copy)]
     enum DaemonFixtureBehavior {
         Normal,
+        CancelBeforeAdmission,
         CancelBegin,
         CancelRequest,
     }
@@ -5645,6 +5603,13 @@ mod tests {
                             .write_all(&(message.len() as u32).to_le_bytes())
                             .unwrap();
                         connection.write_all(message).unwrap();
+                        continue;
+                    }
+                    if matches!(behavior, DaemonFixtureBehavior::CancelBeforeAdmission) {
+                        cancellation.cancel();
+                        // Same explicit BUSY reply as a cancelled waiter.
+                        assert_eq!(connection.read(&mut [0]).unwrap(), 0);
+                        connection.write_all(&[2]).unwrap();
                         continue;
                     }
                     let admission = {
@@ -6355,6 +6320,7 @@ mod tests {
                         cancellation.cancel();
                         let error = endpoint.execute(&command).unwrap_err();
                         assert!(error.definitely_unsubmitted());
+                        assert!(!error.permits_rebind());
                         assert_eq!(error.source.kind(), io::ErrorKind::Interrupted);
                     }
                 },
@@ -6699,6 +6665,39 @@ mod tests {
     }
 
     #[test]
+    fn cancelled_waiter_with_explicit_refusal_owns_no_daemon_work() {
+        let cancellation = CompilerTransactionCancellation::new();
+        let mut fixture = DeferredDaemonFixture::new(
+            DaemonFixtureBehavior::CancelBeforeAdmission,
+            cancellation.clone(),
+        );
+        let command = fixture.command();
+        let outcome = with_compiler_transaction_cancellable(
+            cancellation,
+            |_| {},
+            || {
+                let endpoint = fixture.bind(&command).unwrap();
+                let error = endpoint.execute(&command).unwrap_err();
+                assert!(error.definitely_unsubmitted(), "{error:?}");
+                assert!(!error.permits_rebind());
+                assert_eq!(error.source.kind(), io::ErrorKind::Interrupted);
+            },
+        );
+        assert_eq!(outcome.close, CompilerTransactionClose::NotStarted);
+        fixture.settle();
+        let counts = fixture.counts.lock().unwrap();
+        assert_eq!(
+            (
+                counts.begins,
+                counts.admissions,
+                counts.requests,
+                counts.ends
+            ),
+            (1, 0, 0, 0)
+        );
+    }
+
+    #[test]
     fn scoped_daemon_cancellation_during_admission_or_request_retains_uncertainty() {
         for behavior in [
             DaemonFixtureBehavior::CancelBegin,
@@ -6753,7 +6752,9 @@ mod tests {
                         }
                     );
                 }
-                DaemonFixtureBehavior::Normal => unreachable!(),
+                DaemonFixtureBehavior::Normal | DaemonFixtureBehavior::CancelBeforeAdmission => {
+                    unreachable!()
+                }
             }
             assert!(evidence.earlier.is_empty());
             fixture.settle();

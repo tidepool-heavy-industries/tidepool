@@ -84,9 +84,12 @@ publication authority. Prepared runtime products retain their exact scope
 origin and publication refuses a settled product from another scope, including
 a fresh transaction that never started native work. Nested observations are aggregated before issuance and
 cannot clear earlier uncertainty. Joining an existing scope keeps final settlement with its outer owner,
-and does not invoke the supplied local sink. Typed transport failure retains
-non-submission and retry facts; uncertain cleanup retains the original action
-and input custody and never authorizes replay.
+and does not invoke the supplied local sink. `SpawnError::submission_status`
+distinguishes a rebindable refusal from capacity and cancellation before
+submission. An explicit BUSY after cancellation proves that this attempt
+never started. EOF during admission retains uncertainty. Preserve that
+distinction when deciding input custody, even if cancellation was requested
+locally. An uncertain close never authorizes replay.
 Every request against the pinned worker (plain and transaction-pinned alike),
 and each worker transaction begin/close acknowledgement, is bounded independently
 by the configured request deadline (`--request-deadline-secs`,
@@ -255,9 +258,8 @@ headroom; they cannot substitute host availability for the enclosing constraint.
 A daemon with one live lane or insufficient CPU for a separate foreground
 reservation reports a typed preparation-capacity refusal immediately. This proves
 non-submission and permits neither a busy retry nor direct rebinding. Foreground
-continues to use the serial worker. Temporary occupied capacity retains bounded
-busy retries. Memory-footprint refusal also remains known unsubmitted without
-escaping admission through a direct worker.
+continues to use the serial worker. Memory-footprint refusal also remains
+known unsubmitted without escaping admission through a direct worker.
 
 Worker count still derives from the smaller of the historical 21 GiB pool budget
 and current memory remaining after host/cgroup headroom. Explicit `--workers`

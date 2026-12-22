@@ -209,13 +209,7 @@ pub enum NativeDemandExecutionCause {
     },
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum NativeDemandSubmissionCause {
-    RebindPermitted,
-    UnsubmittedCapacity,
-    Indeterminate,
-}
+pub use tidepool_extract_cmd::SubmissionStatus as NativeDemandSubmissionCause;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -607,13 +601,7 @@ fn compile_failure_cause(err: &CompileError) -> CompileFailureCause {
                     }
                     crate::NativeDemandExecution::Failed(error) => {
                         NativeDemandExecutionCause::Failed {
-                            submission: if error.permits_rebind() {
-                                NativeDemandSubmissionCause::RebindPermitted
-                            } else if error.definitely_unsubmitted() {
-                                NativeDemandSubmissionCause::UnsubmittedCapacity
-                            } else {
-                                NativeDemandSubmissionCause::Indeterminate
-                            },
+                            submission: error.submission_status(),
                         }
                     }
                 },

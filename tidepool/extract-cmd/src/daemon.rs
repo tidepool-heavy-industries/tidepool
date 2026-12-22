@@ -980,7 +980,9 @@ pub(crate) enum DaemonError {
     /// No work was admitted before the caller's admission deadline.
     Busy,
     CapacityRefusal(CapacityRefusal),
-    /// The caller stopped waiting; acceptance may have raced cancellation.
+    /// Cancellation before any attempt or after an explicit refusal.
+    CancelledBeforeSubmission,
+    /// The caller stopped waiting without evidence of non-submission.
     Cancelled,
     /// The daemon acknowledged acceptance before the enclosed response error.
     AfterAcceptance(Box<DaemonError>),
@@ -1002,11 +1004,14 @@ impl DaemonError {
         }
     }
 
-    #[cfg(test)]
     pub(crate) fn is_not_accepted(&self) -> bool {
         matches!(
             self,
-            Self::Connect(_) | Self::NotAccepted(_) | Self::Busy | Self::CapacityRefusal(_)
+            Self::Connect(_)
+                | Self::NotAccepted(_)
+                | Self::Busy
+                | Self::CapacityRefusal(_)
+                | Self::CancelledBeforeSubmission
         )
     }
 
@@ -1046,6 +1051,7 @@ impl std::fmt::Display for DaemonError {
                 "compiler request retired after failure: {}",
                 cause.message
             ),
+            DaemonError::CancelledBeforeSubmission => write!(f, "compiler daemon admission cancelled before submission"),
             DaemonError::Cancelled => write!(f, "compiler daemon admission was cancelled"),
             DaemonError::AfterAcceptance(error) => {
                 write!(f, "daemon response failed after acceptance: {error}")
@@ -1182,7 +1188,7 @@ fn wait_for_busy(
     cancellation: Option<&crate::CompilerTransactionCancellation>,
 ) -> Result<(), DaemonError> {
     if cancellation.is_some_and(crate::CompilerTransactionCancellation::is_cancelled) {
-        return Err(DaemonError::Cancelled);
+        return Err(DaemonError::CancelledBeforeSubmission);
     }
     let remaining = deadline.saturating_duration_since(Instant::now());
     if remaining.is_zero() {
@@ -1195,7 +1201,7 @@ fn wait_for_busy(
     )]
     std::thread::sleep(BUSY_RETRY_DELAY.min(remaining));
     if cancellation.is_some_and(crate::CompilerTransactionCancellation::is_cancelled) {
-        return Err(DaemonError::Cancelled);
+        return Err(DaemonError::CancelledBeforeSubmission);
     }
     Ok(())
 }
@@ -1242,7 +1248,7 @@ pub(crate) fn begin_transaction_for_workload_with_hint(
     let deadline = Instant::now() + IO_TIMEOUT;
     loop {
         if cancellation.is_some_and(crate::CompilerTransactionCancellation::is_cancelled) {
-            return Err(DaemonError::Cancelled);
+            return Err(DaemonError::CancelledBeforeSubmission);
         }
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
@@ -1260,6 +1266,12 @@ pub(crate) fn begin_transaction_for_workload_with_hint(
             Err(error) => {
                 if let Some(cancellation) = cancellation {
                     cancellation.disarm();
+                }
+                if error.is_not_accepted()
+                    && cancellation
+                        .is_some_and(crate::CompilerTransactionCancellation::is_cancelled)
+                {
+                    return Err(DaemonError::CancelledBeforeSubmission);
                 }
                 return Err(error);
             }
@@ -13791,7 +13803,10 @@ fn main() {{
         std::thread::sleep(Duration::from_millis(50));
         cancellation.cancel();
         let result = waiting.join().unwrap();
-        assert!(matches!(result, Err(DaemonError::Cancelled)), "{result:?}");
+        assert!(
+            matches!(result, Err(DaemonError::CancelledBeforeSubmission)),
+            "{result:?}"
+        );
         drop(queued);
         assert_eq!(first.join().unwrap().unwrap().status.code(), Some(0));
         assert_eq!(preflight(&socket).unwrap().epoch, binding.epoch);
