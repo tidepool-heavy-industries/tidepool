@@ -3518,6 +3518,20 @@ fn paired_binding_only_intent_removes_later_value_head_and_preserves_type_namesp
         panic!("unrelated native name must remain binding-only")
     };
     let after_declared = publication_captures();
+    assert!(base
+        .semantic
+        .expected_public
+        .bindings
+        .contains(&("%%".into(), value_id)));
+    let crate::session::PublicPublicationBaseline::Durable(overlay) = &base.target else {
+        panic!("expected a durable publication")
+    };
+    assert_eq!(
+        overlay.binding_writes.len(),
+        1,
+        "one private write above an existing public winner"
+    );
+    assert_eq!(overlay.binding_writes[0].0, "ordinary");
     assert!(matches!(
         resident
             .attempt_public_manifest(base.stage().unwrap(), &PublicationDecision::new())

@@ -5,7 +5,9 @@
 //! Suspension is threadless: a continuation is rooted as data and a later
 //! entry may resume it from a fresh evaluation thread.
 
-use std::collections::{BTreeMap, HashMap};
+#[cfg(test)]
+use std::collections::BTreeMap;
+use std::collections::HashMap;
 use std::io::Write;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -4192,6 +4194,8 @@ impl PersistentSession {
         source_keys: SourceLeaseKeys,
         world: Option<CurrentWorldExecution<'_>>,
     ) -> Result<PublicManifestBase, SessionError> {
+        use tidepool_codegen::binding_table::BindingPromotionError;
+
         if !self.scopes.is_live(public_scope) {
             return Err(SessionError::DeadScope(public_scope));
         }
@@ -4210,31 +4214,6 @@ impl PersistentSession {
         let expected_public = self
             .public_visibility_snapshot_in(public_scope)
             .ok_or(SessionError::MissingDeclarationLibrary)?;
-        let final_source_instances = if let Some(owner) = &owner {
-            let previous = self
-                .lib()
-                .durable_graph
-                .as_ref()
-                .and_then(|state| state.graph.resident_surface(owner));
-            self.recovery_source_instances(
-                previous.as_deref(),
-                &expected_public.source_instances,
-                &source_keys,
-            )?
-        } else {
-            Default::default()
-        };
-        let mut final_by_name: BTreeMap<String, SessionVarId> =
-            expected_public.bindings.iter().cloned().collect();
-        for id in &write_ids {
-            let entry =
-                self.bindings
-                    .get(*id)
-                    .ok_or(SessionError::InvalidPublicBindingPromotion(
-                    tidepool_codegen::binding_table::BindingPromotionError::MissingOrForeignBinding,
-                ))?;
-            final_by_name.insert(entry.name.0.clone(), *id);
-        }
         let lib = self
             .lib
             .as_ref()
@@ -4290,6 +4269,25 @@ impl PersistentSession {
             intent,
         };
         let base = if let Some(owner) = owner {
+            let previous = lib
+                .durable_graph
+                .as_ref()
+                .and_then(|state| state.graph.resident_surface(&owner));
+            let final_source_instances = self.recovery_source_instances(
+                previous.as_deref(),
+                &semantic.expected_public.source_instances,
+                &source_keys,
+            )?;
+            let mut binding_writes = Vec::with_capacity(write_ids.len());
+            for &id in &write_ids {
+                let entry =
+                    self.bindings
+                        .get(id)
+                        .ok_or(SessionError::InvalidPublicBindingPromotion(
+                            BindingPromotionError::MissingOrForeignBinding,
+                        ))?;
+                binding_writes.push((entry.name.0.clone(), id));
+            }
             lib.snapshot_public_manifest(
                 owner,
                 super::OwnerStamp::capture(self.admission_owner()),
@@ -4298,7 +4296,7 @@ impl PersistentSession {
                 private_scope,
                 write_ids,
                 source_keys,
-                final_by_name.into_iter().collect(),
+                binding_writes,
                 final_source_instances,
             )?
         } else {
@@ -4319,8 +4317,6 @@ impl PersistentSession {
                 private_scope,
                 write_ids,
                 source_keys,
-                final_bindings: final_by_name.into_iter().collect(),
-                final_source_instances,
             }
         };
         Ok(base)
@@ -6939,10 +6935,14 @@ pub(super) mod checkpoint_scope_tests {
             &*before.source_instances,
             &*unchanged.semantic.expected_public.source_instances,
         ));
+        let crate::session::PublicPublicationBaseline::Durable(overlay) = &unchanged.target else {
+            panic!("expected a durable source update")
+        };
+        assert!(overlay.binding_writes.is_empty());
         assert!(
             prior
                 .source_instances
-                .ptr_eq(&unchanged.final_source_instances),
+                .ptr_eq(&overlay.final_source_instances),
             "overlapping promotions must reuse the unchanged source map"
         );
         let staged = unchanged.stage().unwrap();

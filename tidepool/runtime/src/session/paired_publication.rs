@@ -1508,9 +1508,9 @@ impl AcceptedDeclarationPublication {
                 .ok_or(SessionError::WrongPublicManifestTicket)?;
             surface.set_live_visibility(
                 public.session,
-                &public.final_bindings,
+                write_base.binding_updates(&public.semantic.expected_public),
                 &declaration.declared_names,
-                public.final_source_instances.clone(),
+                write_base.final_source_instances.clone(),
             );
             candidate
                 .replace_surface(surface)

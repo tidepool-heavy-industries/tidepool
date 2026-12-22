@@ -827,6 +827,19 @@ pub struct DurableWriteBase {
     store_revision: StoreRevision,
     allocation_ceiling: Generation,
     artifact_root: PathBuf,
+    binding_writes: Vec<(String, SessionVarId)>,
+    final_source_instances: recovery::RecoverySourceInstances,
+}
+
+impl DurableWriteBase {
+    /// The observed frame is already complete and ordered. Replay just the
+    /// winning writes last so a binding with the same name replaces it.
+    fn binding_updates<'a>(
+        &'a self,
+        public: &'a PublicVisibilitySnapshot,
+    ) -> impl Iterator<Item = &'a (String, SessionVarId)> + Clone {
+        public.bindings.iter().chain(&self.binding_writes)
+    }
 }
 
 #[derive(Clone)]
@@ -856,8 +869,6 @@ pub struct PublicManifestBase {
     private_scope: ScopeId,
     write_ids: Vec<SessionVarId>,
     source_keys: SourceLeaseKeys,
-    final_bindings: Vec<(String, SessionVarId)>,
-    final_source_instances: recovery::RecoverySourceInstances,
 }
 
 #[derive(Clone)]
@@ -1063,8 +1074,8 @@ impl PublicManifestBase {
             .stage_binding_surface(
                 &base.owner,
                 self.session,
-                &self.final_bindings,
-                self.final_source_instances.clone(),
+                base.binding_updates(&self.semantic.expected_public),
+                base.final_source_instances.clone(),
             )
             .map_err(|error| recovery::graph_error(&self.path, error))?;
         Ok(StagedPublicationTarget::Bindings(surface))
@@ -1525,7 +1536,7 @@ impl SessionLib {
         private_scope: ScopeId,
         write_ids: Vec<SessionVarId>,
         source_keys: SourceLeaseKeys,
-        final_bindings: Vec<(String, SessionVarId)>,
+        binding_writes: Vec<(String, SessionVarId)>,
         final_source_instances: recovery::RecoverySourceInstances,
     ) -> Result<PublicManifestBase, SessionError> {
         let state = self
@@ -1558,13 +1569,13 @@ impl SessionLib {
                 store_revision: state.store_revision,
                 allocation_ceiling: state.allocation_ceiling,
                 artifact_root: state.artifact_root.clone(),
+                binding_writes,
+                final_source_instances,
             }),
             public_scope,
             private_scope,
             write_ids,
             source_keys,
-            final_bindings,
-            final_source_instances,
         })
     }
 

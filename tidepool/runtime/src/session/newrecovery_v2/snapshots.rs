@@ -228,24 +228,46 @@ impl RecoveryPublicSurface {
     /// The live frame is complete for this machine session. A previous machine's
     /// binding winners remain diagnostic evidence until a binding or declaration
     /// replaces the name. Physical source instances belong to the current machine.
-    pub(crate) fn set_live_visibility(
+    pub(crate) fn set_live_visibility<'a>(
         &mut self,
         session: SessionId,
-        bindings: &[(String, SessionVarId)],
+        bindings: impl IntoIterator<Item = &'a (String, SessionVarId)> + Clone,
         declared_names: &[String],
         sources: RecoverySourceInstances,
     ) {
-        let next: BTreeMap<_, _> = bindings.iter().map(|(name, id)| (name, id)).collect();
-        let removed = self
+        // Publication supplies the observed frame first, then the winning
+        // private writes. Consume the matching frame by reference. A stale
+        // frame can lose names, so reconcile membership before replaying it.
+        let mut updates = bindings.clone().into_iter();
+        let prefix_matches = self
             .bindings
             .iter()
-            .filter(|(name, owner)| owner.session == session.0 && !next.contains_key(name))
-            .map(|(name, _)| name.clone())
-            .collect::<Vec<_>>();
-        for name in removed {
-            self.bindings.remove(&name);
+            .filter(|(_, owner)| owner.session == session.0)
+            .all(|(name, owner)| {
+                updates
+                    .next()
+                    .is_some_and(|(observed, id)| name == observed && owner.variable == id.raw())
+            });
+        if !prefix_matches {
+            let visible = bindings
+                .clone()
+                .into_iter()
+                .map(|(name, _)| name.as_str())
+                .collect::<std::collections::BTreeSet<_>>();
+            let removed = self
+                .bindings
+                .iter()
+                .filter(|(name, owner)| {
+                    owner.session == session.0 && !visible.contains(name.as_str())
+                })
+                .map(|(name, _)| name.clone())
+                .collect::<Vec<_>>();
+            for name in removed {
+                self.bindings.remove(&name);
+            }
+            updates = bindings.into_iter();
         }
-        for (name, id) in next {
+        for (name, id) in updates {
             let owner = RecoveryBindingId {
                 session: session.0,
                 variable: id.raw(),
@@ -1000,11 +1022,11 @@ impl RecoveryGraph {
 
     /// Derive the sole changed owner here. Callers cannot supply another
     /// declaration, artifact, context, or a pending materialization baseline.
-    pub(crate) fn stage_binding_surface(
+    pub(crate) fn stage_binding_surface<'a>(
         &self,
         owner: &RecoveryPublicOwner,
         session: SessionId,
-        bindings: &[(String, SessionVarId)],
+        bindings: impl IntoIterator<Item = &'a (String, SessionVarId)> + Clone,
         sources: RecoverySourceInstances,
     ) -> Result<StagedBindingSurface, RecoveryError> {
         let domain_root = self
@@ -1983,6 +2005,30 @@ mod tests {
     }
 
     #[test]
+    fn matching_visibility_prefix_and_sparse_writes_are_consumed_once() {
+        let mut surface = RecoveryPublicSurface::empty(owner(1));
+        let session = SessionId(7);
+        let visible = (0..128)
+            .map(|n| (format!("x{n:03}"), SessionVarId::from_extract(n)))
+            .collect::<Vec<_>>();
+        surface.set_live_visibility(session, &visible, &[], Default::default());
+        let writes = [
+            ("x013".to_owned(), SessionVarId::from_extract(500)),
+            ("x200".to_owned(), SessionVarId::from_extract(501)),
+        ];
+        let visits = std::cell::Cell::new(0);
+        let updates = visible
+            .iter()
+            .chain(&writes)
+            .inspect(|_| visits.set(visits.get() + 1));
+        surface.set_live_visibility(session, updates, &[], Default::default());
+        assert_eq!(surface.bindings.len(), 129);
+        assert_eq!(surface.bindings["x013"].variable, 500);
+        assert_eq!(surface.bindings["x200"].variable, 501);
+        assert_eq!(visits.get(), visible.len() + writes.len());
+    }
+
+    #[test]
     fn binding_surface_refuses_foreign_uncommitted_and_changed_domain_graphs() {
         let (_directory, base) = fixture();
         let a = owner(1);
@@ -2399,6 +2445,44 @@ mod tests {
                 prop_assert_eq!(before.declaration_generations().unwrap(), previous);
                 prop_assert_eq!(after.declaration_generations().unwrap(), expected.clone());
             }
+        }
+
+        #[test]
+        fn sparse_binding_updates_preserve_exact_visible_and_historical_winners(
+            previous in prop::collection::btree_map(0u8..8, (any::<bool>(), any::<u64>()), 0..=8),
+            current in prop::collection::btree_map(0u8..8, any::<u64>(), 0..=8),
+            writes in prop::collection::vec((0u8..8, any::<u64>()), 0..12),
+            declarations in prop::collection::btree_set(0u8..8, 0..=8),
+        ) {
+            let mut surface = RecoveryPublicSurface::empty(owner(1));
+            let mut expected = BTreeMap::new();
+            for (name, (foreign, variable)) in previous {
+                let id = RecoveryBindingId { session: if foreign { 8 } else { 7 }, variable };
+                surface.bindings.insert(name.to_string(), id);
+                if foreign {
+                    expected.insert(name.to_string(), id);
+                }
+            }
+            for (name, variable) in current.iter().map(|(&k, &v)| (k, v)).chain(writes.iter().copied()) {
+                expected.insert(name.to_string(), RecoveryBindingId { session: 7, variable });
+            }
+            let declared: Vec<_> = declarations.iter().map(|name| name.to_string()).collect();
+            for name in &declared {
+                expected.remove(name);
+            }
+            let live = |(name, id): (u8, u64)| (name.to_string(), SessionVarId::from_extract(id));
+            let current: Vec<_> = current.into_iter().map(live).collect();
+            let writes: Vec<_> = writes.into_iter().map(live).collect();
+            surface.set_live_visibility(
+                SessionId(7), current.iter().chain(&writes), &declared, Default::default()
+            );
+            let actual: BTreeMap<_, _> = surface.bindings.iter().map(|(k, v)| (k.clone(), *v)).collect();
+            prop_assert_eq!(&actual, &expected);
+            let unchanged = surface.bindings.clone();
+            let winners: Vec<_> = expected.into_iter().filter(|(_, id)| id.session == 7)
+                .map(|(name, id)| (name, SessionVarId::from_extract(id.variable))).collect();
+            surface.set_live_visibility(SessionId(7), &winners, &[], Default::default());
+            prop_assert!(surface.bindings.ptr_eq(&unchanged));
         }
 
         #[test]
