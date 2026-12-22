@@ -9058,17 +9058,6 @@ where
         self.state.session_table()
     }
 
-    /// Read-only heap/GC snapshot of this session's live machine (observatory
-    /// heap pane) — `None` either before the machine is bootstrapped (see
-    /// [`Self::unbootstrapped`]/[`Self::is_bootstrapped`]) or during the
-    /// transient window a turn is running on its own eval thread (the machine
-    /// moved out; see [`Self::on_eval_thread`]).
-    /// Move the persistent declaration environment out for a machine rotation — see
-    /// [`super::persistent::PersistentSession::take_lib`].
-    pub fn take_lib(&mut self) -> Option<crate::session::SessionLib> {
-        self.state.take_lib()
-    }
-
     /// Number of live [`ValueHandle`]s outstanding on this session's machine
     /// (0 before the machine is bootstrapped) — the mount seam's ownership-
     /// accounting read: a handle minted over a finalize payload
@@ -9086,6 +9075,7 @@ where
         })
     }
 
+    /// Unavailable before bootstrap and while a turn owns the machine.
     pub fn heap_stats(&self) -> Option<tidepool_codegen::machine::HeapStats> {
         self.state.heap_stats()
     }

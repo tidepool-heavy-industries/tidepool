@@ -3,10 +3,10 @@
 
 use super::*;
 use crate::session::{
-    resident_cell_check_template, resident_workbench_templates, CertifiedDeclarationPublication,
-    ExecutionPublication, ModuleEnv, OutputSink, PersistentSession, PreparedRuntimeError,
-    PublicManifestCommit, PublicationDecision, RecoveryPublicOwner, ResidentError, ResidentSession,
-    SessionLib, SessionRunContext, SourceImports,
+    resident_cell_check_template, CertifiedDeclarationPublication, ExecutionPublication, ModuleEnv,
+    OutputSink, PersistentSession, PreparedRuntimeError, PublicManifestCommit, PublicationDecision,
+    RecoveryPublicOwner, ResidentError, ResidentSession, SessionLib, SessionRunContext,
+    SourceImports,
 };
 use parking_lot::Mutex as CaptureMutex;
 use sha2::Digest;

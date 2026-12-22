@@ -547,7 +547,7 @@ fn library_replacement_under_same_runtime_owner_refuses_held_publication_and_int
         ))
     ));
     assert_stale_baseline(&resident.state, &base);
-    let _removed_library = resident.state.take_lib().unwrap();
+    let _removed_library = resident.state.detach_library_for_test().unwrap();
     assert!(matches!(
         resident.freeze_private_execution(&before_first_freeze),
         Err(SessionError::TransitionRefused(

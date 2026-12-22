@@ -8298,7 +8298,7 @@ mod tests {
         assert!(weak.upgrade().is_none());
         let lib =
             SessionLib::open(SessionId(989), root.path(), ModuleEnv::standalone_default()).unwrap();
-        let mut restarted = PersistentSession::new(Some(lib), 1024 * 1024);
+        let restarted = PersistentSession::new(Some(lib), 1024 * 1024);
         let view = restarted.compile_view_in(ScopeId::ROOT).unwrap();
         assert!(restarted
             .capture_value_interfaces(&view)

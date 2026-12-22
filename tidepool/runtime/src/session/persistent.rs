@@ -773,21 +773,18 @@ impl PersistentSession {
 
     // -- accessors ---------------------------------------------------------
 
-    /// The persistent declaration environment library (read). Panics if the session has no persistent declaration environment —
-    /// a repl invariant; the harness only calls this once a persistent declaration environment has been
-    /// installed.
-    pub fn lib(&self) -> &SessionLib {
+    /// Internal accessor for paths that already established the library.
+    /// Fallible admission uses require_lib because heap-only sessions exist.
+    pub(super) fn lib(&self) -> &SessionLib {
         #[allow(clippy::expect_used, reason = "decl plane present")]
         self.lib.as_ref().expect("decl plane present")
     }
-    /// The persistent declaration environment library (mutate — e.g. `define_batch_with_vals`). Panics if
-    /// the session has no persistent declaration environment (see [`Self::lib`]).
-    pub fn lib_mut(&mut self) -> &mut SessionLib {
+    pub(super) fn lib_mut(&mut self) -> &mut SessionLib {
         #[allow(clippy::expect_used, reason = "decl plane present")]
         self.lib.as_mut().expect("decl plane present")
     }
     /// Whether this session has a persistent declaration environment.
-    pub fn has_lib(&self) -> bool {
+    pub(super) fn has_lib(&self) -> bool {
         self.lib.is_some()
     }
 
@@ -2484,21 +2481,12 @@ impl PersistentSession {
         lib.exact_exports_in_namespace(scope, namespace, heads)
     }
 
-    /// The persistent declaration environment include directory (where `Lib.G<g>.hs` modules live), for
-    /// a later turn's compile search path. `None` when the session has no decl
-    /// persistent declaration environment.
-    /// Move the persistent declaration environment OUT (machine rotation, one-session living
-    /// structure): the declaration environment is source-side state (gen modules on disk +
-    /// the in-memory decl log), independent of any machine's heap, so it
-    /// transfers wholesale into a freshly-built session while the old
-    /// machine (and its binding store, whose roots die with its heap) drops.
-    /// KNOWN EDGE: a gen module that imports `Val.G<g>` (a decl rendered
-    /// while value binds were live) will fail its next recompile after the
-    /// transfer with an ordinary module-not-found — legible, not silent.
-    pub fn take_lib(&mut self) -> Option<SessionLib> {
+    #[cfg(test)]
+    pub(super) fn detach_library_for_test(&mut self) -> Option<SessionLib> {
         self.lib.take()
     }
 
+    /// Directory for generated declarations, absent in a heap-only session.
     pub fn lib_include_dir(&self) -> Option<&Path> {
         self.lib.as_ref().map(|l| l.include_dir())
     }

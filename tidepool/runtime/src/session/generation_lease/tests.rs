@@ -796,7 +796,7 @@ fn fenced_run_refuses_prepared_item_admission_and_native_start() {
         assert_eq!(session.lib().generation(), generation);
 
         // Only a current owner with the right source can reach the library check.
-        let _library = session.take_lib().unwrap();
+        let _library = session.detach_library_for_test().unwrap();
         crate::session::world_cell_test_support::state_source_action(
             &mut session,
             original,
