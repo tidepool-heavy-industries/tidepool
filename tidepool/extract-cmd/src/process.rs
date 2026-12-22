@@ -48,18 +48,44 @@ pub(crate) fn read_exact_until(
     deadline: Instant,
     cancelled: impl Fn() -> bool,
 ) -> io::Result<()> {
-    read_watching(reader, bytes, deadline, ReadWatch::Cancellation(&cancelled))
+    read_field_until(reader, bytes, deadline, cancelled).map_err(|failure| failure.error)
+}
+
+/// A deadline can expire after the final read. Only this suffix, which may
+/// be empty, is still on the wire when the owner switches to draining.
+#[derive(Debug)]
+pub(crate) struct IncompleteRead<'a> {
+    pub error: io::Error,
+    pub unread: &'a mut [u8],
+}
+
+pub(crate) fn read_field_until<'a>(
+    reader: &mut (impl Read + AsRawFd),
+    mut bytes: &'a mut [u8],
+    deadline: Instant,
+    cancelled: impl Fn() -> bool,
+) -> Result<(), IncompleteRead<'a>> {
+    read_watching(
+        reader,
+        &mut bytes,
+        deadline,
+        ReadWatch::Cancellation(&cancelled),
+    )
+    .map_err(|error| IncompleteRead {
+        error,
+        unread: bytes,
+    })
 }
 
 /// The worker has handed control back to the client. Until the command or
 /// native reply arrives, the worker must stay quiet and connected.
 pub(crate) fn read_while_worker_quiet(
     reader: &mut (impl Read + AsRawFd),
-    bytes: &mut [u8],
+    mut bytes: &mut [u8],
     deadline: Instant,
     worker: BorrowedFd<'_>,
 ) -> io::Result<()> {
-    read_watching(reader, bytes, deadline, ReadWatch::Worker(worker))
+    read_watching(reader, &mut bytes, deadline, ReadWatch::Worker(worker))
 }
 
 enum ReadWatch<'a> {
@@ -69,7 +95,7 @@ enum ReadWatch<'a> {
 
 fn read_watching(
     reader: &mut (impl Read + AsRawFd),
-    mut bytes: &mut [u8],
+    bytes: &mut &mut [u8],
     deadline: Instant,
     watch: ReadWatch<'_>,
 ) -> io::Result<()> {
@@ -149,7 +175,7 @@ fn read_watching(
                     "compiler handshake truncated",
                 ))
             }
-            Ok(count) => bytes = &mut bytes[count..],
+            Ok(count) => *bytes = &mut std::mem::take(bytes)[count..],
             Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
             Err(error) => return Err(error),
         }

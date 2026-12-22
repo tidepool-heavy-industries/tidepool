@@ -24,7 +24,7 @@ static PHYSICAL_REQUEST_SEQUENCE: std::sync::atomic::AtomicU64 =
 
 pub(crate) const BOUND_ENDPOINT_FLAG: &str = "--compiler-endpoint-v2";
 pub(crate) const IDENTITY_MAGIC: &[u8; 8] = b"TPCID003";
-const DIRECT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5 * 60);
+const COMPILER_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 
 /// Actual daemon worker placement observed after worker BEGIN. This optional
 /// accelerator grants no compiler-input or runtime authority.
@@ -404,12 +404,18 @@ impl CompilerTransactionClose {
         confirmed && evidence.earlier.iter().all(Self::resources_retired)
     }
 
+    fn abnormal(evidence: CompilerTransactionCloseEvidence) -> Self {
+        if Self::retirement_observed(&evidence) {
+            Self::Retired(evidence)
+        } else {
+            Self::Unconfirmed(evidence)
+        }
+    }
+
     fn merge(self, incoming: Self) -> Self {
         use CompilerTransactionClose::{Clean, NotStarted, Retired, Unconfirmed};
         let normalize = |close| match close {
-            Self::Retired(evidence) if !Self::retirement_observed(&evidence) => {
-                Self::Unconfirmed(evidence)
-            }
+            Self::Retired(evidence) => Self::abnormal(evidence),
             close => close,
         };
         match (normalize(self), normalize(incoming)) {
@@ -825,6 +831,18 @@ pub enum CompilerTransactionRetirement {
     DaemonObserved(DaemonCompilerRetirement),
     DaemonNotStarted(DaemonUnstartedAdmission),
     DaemonEndAcknowledged(DaemonEndAcknowledgement),
+}
+
+impl From<daemon::DaemonClose> for CompilerTransactionRetirement {
+    fn from(close: daemon::DaemonClose) -> Self {
+        match close {
+            daemon::DaemonClose::Clean(acknowledgement) => {
+                Self::DaemonEndAcknowledged(acknowledgement)
+            }
+            daemon::DaemonClose::Retired(retirement) => Self::DaemonObserved(retirement),
+            daemon::DaemonClose::NotStarted(proof) => Self::DaemonNotStarted(proof),
+        }
+    }
 }
 
 /// The daemon accepted this exact admission but never handed it to a worker.
@@ -1728,6 +1746,51 @@ impl CompilerInputResources {
     }
 }
 
+fn daemon_admission_failure(socket: &OsStr, error: daemon::DaemonError) -> SpawnError {
+    let (cause, retirement) = match error {
+        daemon::DaemonError::Withdrawn { cause, retirement } => (
+            cause,
+            retirement.map(|failure| daemon::DaemonClose::from(*failure).into()),
+        ),
+        error => (
+            daemon::AdmissionWithdrawal::Failed(io::Error::other(error)),
+            None,
+        ),
+    };
+    let (primary, reason) = match cause {
+        daemon::AdmissionWithdrawal::Cancelled => (
+            SpawnError::indeterminate_daemon(socket, daemon::DaemonError::Cancelled),
+            CompilerTransactionCloseReason::Cancelled,
+        ),
+        daemon::AdmissionWithdrawal::Failed(source) => {
+            let failure = CompilerTransactionCloseFailure::new(
+                CompilerTransactionClosePhase::BeginHandshake,
+                source,
+            );
+            (
+                SpawnError::indeterminate(
+                    socket,
+                    io::Error::new(failure.source.kind(), Arc::clone(&failure.source)),
+                ),
+                CompilerTransactionCloseReason::AdmissionFailed(failure),
+            )
+        }
+    };
+    TRANSACTION_SCOPE.with(|scope| {
+        if let Some(scope) = scope.borrow_mut().as_mut() {
+            scope
+                .admission_close
+                .push(CompilerTransactionCloseEvidence::new(
+                    reason,
+                    retirement.unwrap_or(CompilerTransactionRetirement::DaemonUnobserved {
+                        disconnect: None,
+                    }),
+                ));
+        }
+    });
+    primary
+}
+
 impl CompilerEndpoint {
     #[tracing::instrument(
         target = "exomonad_harness::timing",
@@ -1828,7 +1891,7 @@ impl CompilerEndpoint {
         Self::bind_launch_with_cancellation(
             LaunchSpec::direct(cmd.program.clone()),
             cancellation,
-            DIRECT_HANDSHAKE_TIMEOUT,
+            COMPILER_HANDSHAKE_TIMEOUT,
         )
     }
 
@@ -1841,7 +1904,7 @@ impl CompilerEndpoint {
     }
 
     fn bind_launch(spec: LaunchSpec) -> Result<Self, SpawnError> {
-        Self::bind_launch_with_cancellation(spec, None, DIRECT_HANDSHAKE_TIMEOUT)
+        Self::bind_launch_with_cancellation(spec, None, COMPILER_HANDSHAKE_TIMEOUT)
     }
 
     fn bind_launch_with_cancellation(
@@ -1928,7 +1991,11 @@ impl CompilerEndpoint {
         workload: CompileWorkload,
         cancellation: Option<CompilerTransactionCancellation>,
     ) -> Result<CompilerTransaction, SpawnError> {
-        self.transaction_with_cancellation_timeout(workload, cancellation, DIRECT_HANDSHAKE_TIMEOUT)
+        self.transaction_with_cancellation_timeout(
+            workload,
+            cancellation,
+            COMPILER_HANDSHAKE_TIMEOUT,
+        )
     }
 
     fn transaction_with_cancellation_timeout(
@@ -2000,34 +2067,11 @@ impl CompilerEndpoint {
                     workload,
                     cancellation.as_ref(),
                     hint,
+                    timeout,
                 )
                 .map_err(|error| {
                     SpawnError::daemon_failure(socket.as_os_str(), error, |error| {
-                        let failure = CompilerTransactionCloseFailure::new(
-                            CompilerTransactionClosePhase::BeginHandshake,
-                            io::Error::other(error),
-                        );
-                        TRANSACTION_SCOPE.with(|scope| {
-                            if let Some(scope) = scope.borrow_mut().as_mut() {
-                                scope
-                                    .admission_close
-                                    .push(CompilerTransactionCloseEvidence {
-                                        reason: CompilerTransactionCloseReason::AdmissionFailed(
-                                            failure.clone(),
-                                        ),
-                                        retirement:
-                                            CompilerTransactionRetirement::DaemonUnobserved {
-                                                disconnect: None,
-                                            },
-                                        earlier: Vec::new(),
-                                        input_custody: CompilerInputCustody::default(),
-                                    });
-                            }
-                        });
-                        SpawnError::indeterminate(
-                            socket.as_os_str(),
-                            io::Error::new(failure.source.kind(), Arc::clone(&failure.source)),
-                        )
+                        daemon_admission_failure(socket.as_os_str(), error)
                     })
                 })?;
                 TransactionTransport::Daemon {
@@ -2806,7 +2850,7 @@ fn ensure_scoped_transaction(
     match endpoint.transaction_with_cancellation_timeout_hint(
         workload,
         cancellation,
-        DIRECT_HANDSHAKE_TIMEOUT,
+        COMPILER_HANDSHAKE_TIMEOUT,
         cmd.worker_affinity_hint.as_ref(),
     ) {
         Ok(transaction) => TRANSACTION_SCOPE.with(|scope| {
@@ -2864,7 +2908,7 @@ fn finish_scope(abandoned: bool) -> CompilerTransactionClose {
         .admission_close
         .into_iter()
         .fold(close, |combined, evidence| {
-            combined.merge(CompilerTransactionClose::Unconfirmed(evidence))
+            combined.merge(CompilerTransactionClose::abnormal(evidence))
         });
     for observed in scope.reported_close {
         close = close.merge(observed);
@@ -3349,47 +3393,23 @@ impl CompilerTransaction {
                 // A failed action does not invalidate known response framing. The
                 // sole reader drains its retirement event without replaying work.
                 match daemon::end_transaction(&mut transaction) {
-                    Ok(daemon::DaemonClose::Clean(acknowledgement)) => {
-                        let prior = prior.or_else(|| {
-                            self.cancellation
-                                .as_ref()
-                                .is_some_and(CompilerTransactionCancellation::is_cancelled)
-                                .then_some(CompilerTransactionCloseReason::Cancelled)
-                        });
-                        match prior {
+                    Ok(close) => {
+                        let reason = match &close {
+                            daemon::DaemonClose::Clean(_) => prior.or_else(|| {
+                                self.cancellation
+                                    .as_ref()
+                                    .is_some_and(CompilerTransactionCancellation::is_cancelled)
+                                    .then_some(CompilerTransactionCloseReason::Cancelled)
+                            }),
+                            _ => Some(prior.unwrap_or(
+                                CompilerTransactionCloseReason::FrontendReportedFailure,
+                            )),
+                        };
+                        match reason {
                             None => CompilerTransactionClose::Clean,
-                            Some(reason) => CompilerTransactionClose::Retired(
-                                CompilerTransactionCloseEvidence::new(
-                                    reason,
-                                    CompilerTransactionRetirement::DaemonEndAcknowledged(
-                                        acknowledgement,
-                                    ),
-                                ),
+                            Some(reason) => CompilerTransactionClose::abnormal(
+                                CompilerTransactionCloseEvidence::new(reason, close.into()),
                             ),
-                        }
-                    }
-                    Ok(daemon::DaemonClose::NotStarted(proof)) => {
-                        CompilerTransactionClose::Retired(CompilerTransactionCloseEvidence::new(
-                            prior
-                                .unwrap_or(CompilerTransactionCloseReason::FrontendReportedFailure),
-                            CompilerTransactionRetirement::DaemonNotStarted(proof),
-                        ))
-                    }
-                    Ok(daemon::DaemonClose::Retired(retirement)) => {
-                        let confirmed = matches!(
-                            &retirement.worker,
-                            CompilerWorkerRetirement::Reaped(_)
-                                | CompilerWorkerRetirement::LaneRetired(_)
-                        );
-                        let evidence = CompilerTransactionCloseEvidence::new(
-                            prior
-                                .unwrap_or(CompilerTransactionCloseReason::FrontendReportedFailure),
-                            CompilerTransactionRetirement::DaemonObserved(retirement),
-                        );
-                        if confirmed {
-                            CompilerTransactionClose::Retired(evidence)
-                        } else {
-                            CompilerTransactionClose::Unconfirmed(evidence)
                         }
                     }
                     Err(error) => {
@@ -5133,6 +5153,108 @@ mod tests {
         ));
         assert!(child.lock().unwrap().try_wait().unwrap().is_some());
         assert!(cancellation.state.lock().unwrap().target.is_none());
+    }
+
+    #[test]
+    fn withdrawn_admission_releases_inputs_only_with_exact_retirement() {
+        use std::os::unix::net::UnixListener;
+        const EPOCH: [u8; 32] = [7; 32];
+        const ID: u64 = 256;
+        for (cancel, proof_epoch, proof_id) in [
+            (true, EPOCH, ID),
+            (true, EPOCH, ID + 1),
+            (false, EPOCH, ID),
+            (false, [8; 32], ID),
+            (false, EPOCH, ID + 1),
+        ] {
+            let cancellation = cancel.then(CompilerTransactionCancellation::new);
+            let peer_cancel = cancellation.clone();
+            let directory = tempfile::tempdir().unwrap();
+            let socket = directory.path().join("compiler.sock");
+            let listener = UnixListener::bind(&socket).unwrap();
+            let endpoint = CompilerEndpoint {
+                identity: CompilerIdentity::daemon([3; 32], [4; 32], EPOCH),
+                transport: Transport::Daemon {
+                    socket,
+                    epoch: EPOCH,
+                },
+            };
+            let peer = std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(3)))
+                    .unwrap();
+                stream.read_exact(&mut [0; 42]).unwrap();
+                stream.write_all(&[1]).unwrap(); // ACCEPTED
+                stream.write_all(&ID.to_le_bytes()[..3]).unwrap();
+                if let Some(cancel) = peer_cancel {
+                    cancel.cancel();
+                }
+                // No request or END. The client withdraws before it can
+                // receive the rest of this exact admission and terminal.
+                assert_eq!(stream.read(&mut [0]).unwrap(), 0);
+                let mut tail = ID.to_le_bytes()[3..].to_vec();
+                tail.push(7); // TRANSACTION_UNSTARTED
+                tail.extend(proof_epoch);
+                tail.extend(proof_id.to_le_bytes());
+                stream.write_all(&tail).unwrap();
+            });
+            let file = compiler_input_file(b"admission custody");
+            let weak = Arc::downgrade(&file);
+            let outcome = observed_scope(|| {
+                assert!(retain_compiler_input_file(file));
+                endpoint.transaction_with_cancellation_timeout(
+                    CompileWorkload::Foreground,
+                    cancellation,
+                    if cancel {
+                        Duration::from_secs(3)
+                    } else {
+                        Duration::from_millis(50)
+                    },
+                )
+            });
+            peer.join().unwrap();
+            let error = outcome.action.unwrap_err();
+            assert!(!error.permits_rebind());
+            assert!(!error.definitely_unsubmitted());
+            let exact = (proof_epoch, proof_id) == (EPOCH, ID);
+            assert_eq!(
+                outcome.close.resources_retired(),
+                exact,
+                "{:?}",
+                outcome.close
+            );
+            assert!(!outcome.close.is_clean());
+            let (CompilerTransactionClose::Retired(evidence)
+            | CompilerTransactionClose::Unconfirmed(evidence)) = &outcome.close
+            else {
+                panic!("withdrawn admission must settle abnormally");
+            };
+            if cancel {
+                assert_eq!(evidence.reason, CompilerTransactionCloseReason::Cancelled);
+            } else {
+                assert!(matches!(
+                    evidence.reason,
+                    CompilerTransactionCloseReason::AdmissionFailed(_)
+                ));
+                assert_eq!(error.source.kind(), io::ErrorKind::TimedOut);
+            }
+            if exact {
+                assert!(matches!(
+                    &evidence.retirement,
+                    CompilerTransactionRetirement::DaemonNotStarted(proof)
+                        if proof.epoch == EPOCH && proof.admission_id.get() == ID
+                ));
+            } else {
+                assert!(matches!(
+                    &evidence.retirement,
+                    CompilerTransactionRetirement::DaemonUnobserved { .. }
+                ));
+            }
+            assert_eq!(weak.upgrade().is_none(), exact);
+            drop(outcome.close);
+            assert!(weak.upgrade().is_none());
+        }
     }
 
     #[test]

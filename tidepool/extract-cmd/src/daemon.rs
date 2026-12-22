@@ -616,7 +616,7 @@ enum TransactionEvent {
 }
 
 #[derive(Debug)]
-enum DaemonFailure {
+pub(crate) enum DaemonFailure {
     NotStarted(DaemonUnstartedAdmission),
     Retired(DaemonTerminal),
 }
@@ -728,30 +728,36 @@ impl<'a> TransactionReader<'a> {
             cancellation: None,
         }
     }
-}
 
-impl Read for TransactionReader<'_> {
-    fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+    fn read_field<'b>(
+        &mut self,
+        bytes: &'b mut [u8],
+    ) -> Result<(), crate::process::IncompleteRead<'b>> {
         let expired = || {
             self.cancellation
                 .as_ref()
                 .and_then(|cancel| cancel.retirement_deadline())
                 .is_some_and(|deadline| Instant::now() >= deadline)
         };
-        crate::process::read_exact_until(self.stream, bytes, self.deadline, expired).map_err(
-            |error| {
+        crate::process::read_field_until(self.stream, bytes, self.deadline, expired).map_err(
+            |mut failure| {
                 // Read::read_exact retries Interrupted. Here cancellation means the
                 // absolute retirement deadline expired, so retry must not restart it.
-                if error.kind() == io::ErrorKind::Interrupted && expired() {
-                    io::Error::new(
+                if failure.error.kind() == io::ErrorKind::Interrupted && expired() {
+                    failure.error = io::Error::new(
                         io::ErrorKind::TimedOut,
                         "compiler cancellation retirement deadline exceeded",
-                    )
-                } else {
-                    error
+                    );
                 }
+                failure
             },
-        )?;
+        )
+    }
+}
+
+impl Read for TransactionReader<'_> {
+    fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+        self.read_field(bytes).map_err(|failure| failure.error)?;
         Ok(bytes.len())
     }
 }
@@ -1057,6 +1063,12 @@ impl DaemonBinding {
     }
 }
 
+#[derive(Debug)]
+pub(crate) enum AdmissionWithdrawal {
+    Failed(io::Error),
+    Cancelled,
+}
+
 /// Failure while attempting one daemon request. The point of failure carries
 /// settlement information. Only connect/setup failure or explicit rejection
 /// proves nonacceptance. A failed write or missing marker is indeterminate.
@@ -1083,6 +1095,12 @@ pub(crate) enum DaemonError {
     Cancelled,
     /// The daemon acknowledged acceptance before the enclosed response error.
     AfterAcceptance(Box<DaemonError>),
+    /// No request can follow this late acceptance. An exact terminal still
+    /// settles resources independently of the failed admission.
+    Withdrawn {
+        cause: AdmissionWithdrawal,
+        retirement: Option<Box<DaemonFailure>>,
+    },
     CompletionUnconfirmed(crate::CompilerCompletionFailure),
     WorkerFailed(Box<DaemonTerminal>),
     NotStarted(DaemonUnstartedAdmission),
@@ -1118,7 +1136,7 @@ impl DaemonError {
     }
 
     pub(crate) fn was_accepted(&self) -> bool {
-        matches!(self, Self::AfterAcceptance(_))
+        matches!(self, Self::AfterAcceptance(_) | Self::Withdrawn { .. })
     }
 }
 
@@ -1160,7 +1178,12 @@ impl std::fmt::Display for DaemonError {
                 Ok(())
             }
             DaemonError::CancelledBeforeSubmission => write!(f, "compiler daemon admission cancelled before submission"),
-            DaemonError::Cancelled => write!(f, "compiler daemon admission was cancelled"),
+            DaemonError::Cancelled | DaemonError::Withdrawn { cause: AdmissionWithdrawal::Cancelled, .. } => {
+                write!(f, "compiler daemon admission was cancelled")
+            }
+            DaemonError::Withdrawn { cause: AdmissionWithdrawal::Failed(cause), .. } => {
+                write!(f, "compiler admission withdrawn after acceptance: {cause}")
+            }
             DaemonError::AfterAcceptance(error) => {
                 write!(f, "daemon response failed after acceptance: {error}")
             }
@@ -1327,7 +1350,14 @@ pub(crate) fn begin_transaction_for_workload(
     workload: CompileWorkload,
     cancellation: Option<&crate::CompilerTransactionCancellation>,
 ) -> Result<DaemonTransaction, DaemonError> {
-    begin_transaction_for_workload_with_hint(socket_path, epoch, workload, cancellation, None)
+    begin_transaction_for_workload_with_hint(
+        socket_path,
+        epoch,
+        workload,
+        cancellation,
+        None,
+        IO_TIMEOUT,
+    )
 }
 
 pub(crate) fn begin_transaction_for_workload_with_hint(
@@ -1336,8 +1366,9 @@ pub(crate) fn begin_transaction_for_workload_with_hint(
     workload: CompileWorkload,
     cancellation: Option<&crate::CompilerTransactionCancellation>,
     hint: Option<&crate::CompilerWorkerLocation>,
+    timeout: Duration,
 ) -> Result<DaemonTransaction, DaemonError> {
-    let deadline = Instant::now() + IO_TIMEOUT;
+    let deadline = Instant::now() + timeout;
     loop {
         if cancellation.is_some_and(crate::CompilerTransactionCancellation::is_cancelled) {
             return Err(DaemonError::CancelledBeforeSubmission);
@@ -1411,12 +1442,7 @@ fn begin_transaction_once(
             None => Ok(()),
         })
         .and_then(|()| stream.flush());
-    let mut reader = TransactionReader {
-        stream: &mut stream,
-        deadline,
-        cancellation: cancellation.cloned(),
-    };
-    let admission_id = transaction_admission(&mut reader, header).map_err(|error| {
+    transaction_admission(stream, epoch, deadline, cancellation, header).map_err(|error| {
         if !error.was_accepted()
             && !error.is_not_accepted()
             && cancellation.is_some_and(crate::CompilerTransactionCancellation::is_cancelled)
@@ -1425,11 +1451,101 @@ fn begin_transaction_once(
         } else {
             error
         }
-    })?;
-    stream
-        .set_read_timeout(Some(IO_TIMEOUT))
-        .map_err(|error| DaemonError::AfterAcceptance(Box::new(DaemonError::Io(error))))?;
-    Ok(DaemonTransaction {
+    })
+}
+
+/// A failed header or expired admission withdraws the client once. Only the
+/// unread suffix of the current field and the exact retirement can follow.
+struct AdmissionReader<'a> {
+    reader: TransactionReader<'a>,
+    withdrawn: Option<AdmissionWithdrawal>,
+}
+
+impl AdmissionReader<'_> {
+    fn withdraw(&mut self, cause: AdmissionWithdrawal, deadline: Instant) {
+        self.reader.stream.shutdown(Shutdown::Write).ok();
+        self.reader.deadline = deadline;
+        self.withdrawn = Some(cause);
+    }
+
+    fn finish_field(&mut self, failure: crate::process::IncompleteRead<'_>) -> io::Result<()> {
+        if self.withdrawn.is_some() || failure.error.kind() != io::ErrorKind::TimedOut {
+            return Err(failure.error);
+        }
+        self.withdraw(
+            AdmissionWithdrawal::Failed(failure.error),
+            Instant::now() + crate::endpoint::DIRECT_CLOSE_TIMEOUT,
+        );
+        self.reader.read_exact(failure.unread)
+    }
+
+    fn decision(&mut self) -> Result<AdmissionId, DaemonError> {
+        let mut marker = [0];
+        self.read_exact(&mut marker).map_err(daemon_read_error)?;
+        decode_admission(self, marker[0])
+    }
+}
+
+impl Read for AdmissionReader<'_> {
+    fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+        if let Err(failure) = self.reader.read_field(bytes) {
+            self.finish_field(failure)?;
+        }
+        Ok(bytes.len())
+    }
+}
+
+fn transaction_admission(
+    mut stream: UnixStream,
+    epoch: &[u8; 32],
+    deadline: Instant,
+    cancellation: Option<&crate::CompilerTransactionCancellation>,
+    header: io::Result<()>,
+) -> Result<DaemonTransaction, DaemonError> {
+    let mut admission = AdmissionReader {
+        reader: TransactionReader {
+            stream: &mut stream,
+            deadline,
+            cancellation: cancellation.cloned(),
+        },
+        withdrawn: None,
+    };
+    if let Err(error) = header {
+        admission.withdraw(
+            AdmissionWithdrawal::Failed(error),
+            deadline.min(Instant::now() + crate::endpoint::DIRECT_CLOSE_TIMEOUT),
+        );
+    }
+    let admission_id = admission
+        .decision()
+        .map_err(|error| match admission.withdrawn.take() {
+            Some(cause) if error.was_accepted() => DaemonError::Withdrawn {
+                cause,
+                retirement: None,
+            },
+            Some(AdmissionWithdrawal::Failed(cause)) if !error.is_not_accepted() => {
+                DaemonError::Io(cause)
+            }
+            _ => error,
+        })?;
+    if admission.withdrawn.is_none() {
+        // Cancellation can close the write half while the ACK is in flight.
+        // An already withdrawn admission cannot become a writable transaction.
+        if let Some(deadline) =
+            cancellation.and_then(crate::CompilerTransactionCancellation::retirement_deadline)
+        {
+            admission.withdraw(AdmissionWithdrawal::Cancelled, deadline);
+        } else if let Err(error) = admission.reader.stream.set_read_timeout(Some(IO_TIMEOUT)) {
+            admission.withdraw(
+                AdmissionWithdrawal::Failed(error),
+                Instant::now() + crate::endpoint::DIRECT_CLOSE_TIMEOUT,
+            );
+        }
+    }
+    let deadline = admission.reader.deadline;
+    let withdrawn = admission.withdrawn;
+    let cancellation = admission.reader.cancellation;
+    let mut transaction = DaemonTransaction {
         stream,
         epoch: DaemonEpoch(*epoch),
         admission_id,
@@ -1440,40 +1556,16 @@ fn begin_transaction_once(
         framing_known: true,
         end_sent: false,
         request_abandoned: false,
-        cancellation: cancellation.cloned(),
-    })
-}
-
-fn transaction_admission(
-    reader: &mut TransactionReader<'_>,
-    header: io::Result<()>,
-) -> Result<AdmissionId, DaemonError> {
-    // An attempted header may have raced a refusal. Its reader still owns
-    // the original admission deadline and the cancellation close budget.
-    if let Err(error) = header {
-        return Err(explicit_refusal(reader).unwrap_or(DaemonError::Io(error)));
+        cancellation,
+    };
+    if let Some(cause) = withdrawn {
+        let retirement = match transaction.read_event(deadline) {
+            Ok(TransactionEvent::Failed(failure)) => Some(Box::new(failure)),
+            _ => None,
+        };
+        return Err(DaemonError::Withdrawn { cause, retirement });
     }
-    let mut marker = [0];
-    match reader.read_exact(&mut marker) {
-        Ok(()) => decode_admission(reader, marker[0]),
-        Err(timeout) if timeout.kind() == io::ErrorKind::TimedOut => {
-            // A queued header may outlive the client's admission deadline.
-            // Withdraw it, then allow one bounded close interval to learn
-            // whether a grant raced the timeout. EOF proves neither result.
-            reader.stream.shutdown(Shutdown::Write).ok();
-            reader.deadline = Instant::now() + crate::endpoint::DIRECT_CLOSE_TIMEOUT;
-            if reader.read_exact(&mut marker).is_err() {
-                return Err(DaemonError::Io(timeout));
-            }
-            if marker[0] == ACCEPTED {
-                return Err(DaemonError::AfterAcceptance(Box::new(DaemonError::Io(
-                    timeout,
-                ))));
-            }
-            decode_admission(reader, marker[0])
-        }
-        Err(error) => Err(daemon_read_error(error)),
-    }
+    Ok(transaction)
 }
 
 pub(crate) fn execute_transaction_request(
@@ -11342,6 +11434,72 @@ tidepool-reuse-error: witness failed\n";
     }
 
     #[test]
+    fn admitted_marker_consumed_at_deadline_never_reinterprets_the_identity() {
+        struct LateRead<'a> {
+            stream: &'a mut UnixStream,
+            deadline: Instant,
+        }
+        impl AsRawFd for LateRead<'_> {
+            fn as_raw_fd(&self) -> std::os::fd::RawFd {
+                self.stream.as_raw_fd()
+            }
+        }
+        impl Read for LateRead<'_> {
+            fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+                let result = self.stream.read(bytes)?;
+                #[allow(
+                    clippy::disallowed_methods,
+                    reason = "expire only after consuming the marker"
+                )]
+                std::thread::sleep(self.deadline.saturating_duration_since(Instant::now()));
+                Ok(result)
+            }
+        }
+        // As fresh decisions, these little-endian IDs encode BUSY and
+        // REJECTED with a one-byte reason. Both are valid admission IDs.
+        let mut decisions = vec![];
+        for id in [2u64, 256] {
+            let (mut stream, mut daemon) = UnixStream::pair().unwrap();
+            daemon.write_all(&[ACCEPTED]).unwrap();
+            daemon.write_all(&id.to_le_bytes()).unwrap();
+            daemon.shutdown(Shutdown::Write).unwrap();
+            let deadline = Instant::now() + Duration::from_millis(50);
+            let mut raw = LateRead {
+                stream: &mut stream,
+                deadline,
+            };
+            let mut marker = [0];
+            let first = crate::process::read_field_until(&mut raw, &mut marker, deadline, || false)
+                .unwrap_err();
+            assert_eq!(first.error.kind(), io::ErrorKind::TimedOut);
+            assert!(
+                first.unread.is_empty(),
+                "the marker must have been consumed"
+            );
+            let mut admission = AdmissionReader {
+                reader: TransactionReader {
+                    stream: &mut stream,
+                    deadline,
+                    cancellation: None,
+                },
+                withdrawn: None,
+            };
+            admission.finish_field(first).unwrap();
+            let decision = decode_admission(&mut admission, marker[0]);
+            assert!(
+                matches!(admission.withdrawn, Some(AdmissionWithdrawal::Failed(error)) if error.kind() == io::ErrorKind::TimedOut)
+            );
+            decisions.push((id, decision));
+        }
+        assert!(
+            decisions
+                .iter()
+                .all(|(id, decision)| matches!(decision, Ok(admission) if admission.get() == *id)),
+            "admission identities were decoded as fresh decisions: {decisions:?}"
+        );
+    }
+
+    #[test]
     fn timed_out_waiter_needs_a_decision_before_reporting_capacity() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("daemon.sock");
@@ -11407,7 +11565,7 @@ tidepool-reuse-error: witness failed\n";
     #[test]
     fn failed_header_accepts_only_an_explicit_refusal_within_its_budget() {
         for marker in [Some(BUSY), Some(ACCEPTED), None] {
-            let (mut stream, mut daemon) = UnixStream::pair().unwrap();
+            let (stream, mut daemon) = UnixStream::pair().unwrap();
             stream
                 .set_read_timeout(Some(Duration::from_secs(2)))
                 .unwrap();
@@ -11415,16 +11573,60 @@ tidepool-reuse-error: witness failed\n";
                 daemon.write_all(&[marker]).unwrap();
             }
             let started = Instant::now();
-            let mut reader = TransactionReader {
-                stream: &mut stream,
-                deadline: started + Duration::from_millis(100),
-                cancellation: None,
-            };
-            let error = transaction_admission(&mut reader, Err(io::ErrorKind::BrokenPipe.into()))
-                .unwrap_err();
+            let error = transaction_admission(
+                stream,
+                &[0; 32],
+                started + Duration::from_millis(100),
+                None,
+                Err(io::ErrorKind::BrokenPipe.into()),
+            )
+            .unwrap_err();
             assert_eq!(error.is_not_accepted(), marker == Some(BUSY));
+            assert_eq!(error.was_accepted(), marker == Some(ACCEPTED));
             assert!(!error.permits_rebind());
             assert!(started.elapsed() < Duration::from_secs(1));
+        }
+    }
+
+    #[test]
+    fn failed_header_after_worker_start_keeps_only_an_exact_retirement() {
+        for (slot, parsed, send_ack) in [(2, 0, false), (1, 0, false), (2, 1, false), (2, 0, true)]
+        {
+            let (stream, mut daemon) = UnixStream::pair().unwrap();
+            daemon.write_all(&[ACCEPTED]).unwrap();
+            daemon.write_all(&1u64.to_le_bytes()).unwrap();
+            write_worker_started(&mut daemon, &[0; 32], slot, &[8; 32]).unwrap();
+            if send_ack {
+                daemon.write_all(&[TRANSACTION_END_ACK]).unwrap();
+            } else {
+                write_retirement(&mut daemon, &retirement_fixture(parsed, 0)).unwrap();
+            }
+            daemon.shutdown(Shutdown::Write).unwrap();
+            let error = transaction_admission(
+                stream,
+                &[0; 32],
+                Instant::now() + Duration::from_secs(1),
+                None,
+                Err(io::ErrorKind::BrokenPipe.into()),
+            )
+            .unwrap_err();
+            assert!(error.was_accepted());
+            assert!(!error.permits_rebind());
+            let DaemonError::Withdrawn { cause, retirement } = error else {
+                panic!("{error:?}")
+            };
+            assert!(
+                matches!(cause, AdmissionWithdrawal::Failed(error) if error.kind() == io::ErrorKind::BrokenPipe)
+            );
+            assert_eq!(
+                matches!(retirement.as_deref(), Some(DaemonFailure::Retired(_))),
+                slot == 2 && parsed == 0 && !send_ack
+            );
+            assert_eq!(
+                daemon.read(&mut [0]).unwrap(),
+                0,
+                "withdrawal must never send END"
+            );
         }
     }
 
@@ -14447,6 +14649,7 @@ fn main() {{
                 CompileWorkload::Foreground,
                 None,
                 Some(&spill_location),
+                IO_TIMEOUT,
             )
             .unwrap();
             let accepted = queued.admission_id;
@@ -14486,6 +14689,7 @@ fn main() {{
                     CompileWorkload::Foreground,
                     None,
                     Some(&spill_location),
+                    IO_TIMEOUT,
                 )
                 .unwrap();
                 assert!(
@@ -14507,6 +14711,7 @@ fn main() {{
                     CompileWorkload::Foreground,
                     None,
                     Some(&spill_location),
+                    IO_TIMEOUT,
                 )
                 .unwrap();
                 assert!(
@@ -14526,6 +14731,7 @@ fn main() {{
                     CompileWorkload::Foreground,
                     None,
                     Some(&spill_location),
+                    IO_TIMEOUT,
                 )
                 .unwrap();
                 assert!(
