@@ -1229,7 +1229,7 @@ orderedInferenceSegments = do
       , "middleAgain"
       ]
     template = unlines
-      [ "{-# LANGUAGE DeriveGeneric, StandaloneDeriving #-}"
+      [ "{-# LANGUAGE DeriveGeneric, StandaloneDeriving, FlexibleContexts, FlexibleInstances, UndecidableInstances #-}"
       , "{{CELL_PRAGMAS}}"
       , "module CellCheck where"
       , "{{CELL_IMPORTS}}"
