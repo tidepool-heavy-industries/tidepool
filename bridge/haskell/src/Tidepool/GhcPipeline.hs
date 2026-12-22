@@ -322,16 +322,16 @@ import Tidepool.PreparedRecovery (PackageExpansion)
 import Tidepool.PreparedStg (PackagePreparationContext, newPackagePreparationContext, packagePreparationEnvironment, samePackagePreparationContext,
   PreparedBodySnapshot, freezePreparedBodyCache, thawPreparedBodyCache, restrictPreparedBodySnapshot, packagePreparedBodySnapshot, PreparedModule, PreparedModuleTask, pmModule, preparedUsesSiteAuthority, resolvePreparedSiteEnvironment, preparedSiteDependenciesMatch, preparedSiteDependenciesEquivalent, acquirePreparedModuleWithSiteEnvironment, runPreparedModuleTask
   , PrivateDriver, tidyPrivateDriver, privateDriverGuts, privateDriverInstanceOwners, acquirePrivateDriver
-  , newPreparedCanonicalModuleTaskPreparer, PreparedBodyReuse(..), PreparedBodyCache, newPreparedBodyCache, mergePreparedBodyCaches, inheritPreparedBodyOwner, OriginalReceiver, OriginalInheritance(..), inheritOriginalVersion, preparedBodyHasOriginalVersion, evictPreparedBodyMatching)
+  , newPreparedCanonicalModuleTaskPreparer, PreparedBodyReuse(..), PreparedBodyCache, newPreparedBodyCache, mergePreparedBodySnapshots, inheritPreparedBodyOwner, OriginalReceiver, OriginalInheritance(..), inheritOriginalVersion, preparedBodyHasOriginalVersion, evictPreparedBodyMatching)
 import Tidepool.FatIface
   ( FatIfaceSnapshot, freezeFatIfaceCache, thawFatIfaceCache, selectFatIfaceSnapshot, restrictFatIfaceSnapshot
   , OwnerInterfaceSnapshot, freezeOwnerInterfaceCache, thawOwnerInterfaceCache, selectOwnerInterfaceSnapshot, restrictOwnerInterfaceSnapshot
-  , FatIfaceCache, newFatIfaceCache, mergeFatIfaceCaches, evictFatIfaceMatching
-  , OwnerInterfaceCache, newOwnerInterfaceCache, mergeOwnerInterfaceCaches, evictOwnerInterfaceMatching)
+  , FatIfaceCache, newFatIfaceCache, mergeFatIfaceSnapshots, evictFatIfaceMatching
+  , OwnerInterfaceCache, newOwnerInterfaceCache, mergeOwnerInterfaceSnapshots, evictOwnerInterfaceMatching)
 import Tidepool.PreparedBuiltins (nullaryWorkerConstructor)
 import Tidepool.ExecutionProjection
   ( OriginalProjectionSnapshot, freezeOriginalProjectionCache, thawOriginalProjectionCache, restrictOriginalProjectionSnapshot
-  , OriginalProjectionCache, newOriginalProjectionCacheWithRowOwner, emptyOriginalProjectionCacheLike, mergeOriginalProjectionCaches, inheritOriginalProjectionOwner, inheritReboundOriginalProjections, evictOriginalProjectionMatching
+  , OriginalProjectionCache, newOriginalProjectionCacheWithRowOwner, mergeOriginalProjectionSnapshots, inheritOriginalProjectionSnapshot, inheritReboundOriginalProjections, evictOriginalProjectionMatching
   , preparedRootIdentity )
 import Tidepool.CompilerExecution
   ( CompilerExecutionGrant, serialCompilerExecutionGrant, compilerModuleJobs, loadCompilerGraph
@@ -2243,10 +2243,22 @@ exactReuseAdmission scope session
     admitted = Set.fromList (map exactModule (scopeValueInterfaces scope))
 
 data RecoveryWorkspace = RecoveryWorkspace PackagePreparationContext FatIfaceCache
-  OwnerInterfaceCache PreparedBodyCache OriginalProjectionCache (IORef (Maybe PackageExpansion))
+  OwnerInterfaceCache PreparedBodyCache OriginalProjectionCache !PackageBranch
+
+-- The single expansion belongs to a particular package checkpoint. Two
+-- different demands can both match the same owner roster. A private stage
+-- hands its issued checkpoint to its successor before either is published.
+data PackageBranch = PackageBranch !(Maybe RequestUnique.Unique) !RequestUnique.Unique
+  !(IORef (Maybe PackageExpansion))
+
+newPackageBranch :: Maybe PackageRecoveryCheckpoint -> IO PackageBranch
+newPackageBranch prior = case prior of
+  Nothing -> PackageBranch Nothing <$> RequestUnique.newUnique <*> newIORef Nothing
+  Just (PackageRecoveryCheckpoint _ _ relation issued) ->
+    PackageBranch (Just issued) <$> RequestUnique.newUnique <*> newIORef relation
 
 compilerPackageExpansion :: RecoveryWorkspace -> IORef (Maybe PackageExpansion)
-compilerPackageExpansion (RecoveryWorkspace _ _ _ _ _ expansion) = expansion
+compilerPackageExpansion (RecoveryWorkspace _ _ _ _ _ (PackageBranch _ _ expansion)) = expansion
 
 compilerPackagePreparation :: RecoveryWorkspace -> PackagePreparationContext
 compilerPackagePreparation (RecoveryWorkspace packages _ _ _ _ _) = packages
@@ -2266,7 +2278,7 @@ compilerOriginalProjections (RecoveryWorkspace _ _ _ _ projections _) = projecti
 freshRecoveryWorkspace :: ExactInputOwner -> PackagePreparationContext -> IO RecoveryWorkspace
 freshRecoveryWorkspace inputOwner packages = RecoveryWorkspace packages
   <$> newFatIfaceCache <*> newOwnerInterfaceCache <*> newPreparedBodyCache <*> newOriginalProjectionCacheWithRowOwner inputOwner
-  <*> newIORef Nothing
+  <*> newPackageBranch Nothing
 
 -- Persistent owners contain immutable completed facts, not mutable loader maps.
 data RecoverySnapshot = RecoverySnapshot
@@ -2274,13 +2286,15 @@ data RecoverySnapshot = RecoverySnapshot
 
 data HomeRecoverySlice = HomeRecoverySlice !Module !PackagePreparationContext !RecoverySnapshot
 
-data PackageRecoveryCheckpoint = PackageRecoveryCheckpoint !PackagePreparationContext !RecoverySnapshot !(Maybe PackageExpansion)
+data PackageRecoveryCheckpoint = PackageRecoveryCheckpoint !PackagePreparationContext !RecoverySnapshot
+  !(Maybe PackageExpansion) !RequestUnique.Unique
 
 data PackageRecoveryOwner = PackageRecoveryOwner !PackagePreparationContext !(IORef PackageRecoveryCheckpoint)
 
 newPackageRecoveryOwner :: ExactInputOwner -> PackagePreparationContext -> IO PackageRecoveryOwner
 newPackageRecoveryOwner inputOwner packages = do
-  empty <- freshRecoveryWorkspace inputOwner packages >>= freezePackageRecovery
+  initial <- freshRecoveryWorkspace inputOwner packages
+  empty <- freezeRecoverySnapshot initial >>= freezePackageRecovery initial
   PackageRecoveryOwner packages <$> newIORef empty
 
 readPackageRecovery :: PackageRecoveryOwner -> IO PackageRecoveryCheckpoint
@@ -2293,11 +2307,26 @@ freezeRecoverySnapshot workspace = RecoverySnapshot
   <*> freezePreparedBodyCache (compilerPreparedBodies workspace)
   <*> freezeOriginalProjectionCache (compilerOriginalProjections workspace)
 
-thawRecoverySnapshot :: PackagePreparationContext -> RecoverySnapshot -> IO RecoveryWorkspace
-thawRecoverySnapshot packages (RecoverySnapshot fat owners bodies projections) = RecoveryWorkspace packages
+thawRecoverySnapshot :: PackageRecoveryCheckpoint -> RecoverySnapshot -> IO RecoveryWorkspace
+thawRecoverySnapshot prior@(PackageRecoveryCheckpoint packages _ _ _)
+    (RecoverySnapshot fat owners bodies projections) = RecoveryWorkspace packages
   <$> thawFatIfaceCache fat <*> thawOwnerInterfaceCache owners
   <*> thawPreparedBodyCache bodies <*> thawOriginalProjectionCache projections
-  <*> newIORef Nothing
+  <*> newPackageBranch (Just prior)
+
+-- Keep the selected owner and extend only its compatible alternatives.
+-- Neither incomplete loads nor mutable cache cells enter these snapshots.
+mergeRecoverySnapshots :: RecoverySnapshot -> RecoverySnapshot -> RecoverySnapshot
+mergeRecoverySnapshots (RecoverySnapshot fat owners bodies raw) (RecoverySnapshot added declarations prepared projected) =
+  let combined = mergePreparedBodySnapshots owners declarations bodies prepared
+  in RecoverySnapshot (mergeFatIfaceSnapshots fat added) (mergeOwnerInterfaceSnapshots owners declarations)
+       combined (mergeOriginalProjectionSnapshots combined raw projected)
+
+mergeHomeRecovery :: HomeRecoverySlice -> HomeRecoverySlice -> HomeRecoverySlice
+mergeHomeRecovery prior@(HomeRecoverySlice owner packages earlier) (HomeRecoverySlice incoming basis later)
+  | owner == incoming && samePackagePreparationContext packages basis =
+      HomeRecoverySlice owner packages (mergeRecoverySnapshots earlier later)
+  | otherwise = prior
 
 selectHomeRecoverySlice :: PackagePreparationContext -> RecoverySnapshot -> Module -> HomeRecoverySlice
 selectHomeRecoverySlice packages (RecoverySnapshot fat owners bodies projections) owner =
@@ -2306,9 +2335,9 @@ selectHomeRecoverySlice packages (RecoverySnapshot fat owners bodies projections
       (restrictFatIfaceSnapshot selected fat) (restrictOwnerInterfaceSnapshot selected owners)
       (restrictPreparedBodySnapshot selected bodies) (restrictOriginalProjectionSnapshot selected projections))
 
-freezePackageRecovery :: RecoveryWorkspace -> IO PackageRecoveryCheckpoint
-freezePackageRecovery workspace = do
-  RecoverySnapshot fat owners bodies projections <- freezeRecoverySnapshot workspace
+freezePackageRecovery :: RecoveryWorkspace -> RecoverySnapshot -> IO PackageRecoveryCheckpoint
+freezePackageRecovery workspace@(RecoveryWorkspace _ _ _ _ _ (PackageBranch _ issued _))
+    (RecoverySnapshot fat owners bodies projections) = do
   let packages = compilerPackagePreparation workspace
       environment = packagePreparationEnvironment packages
       keep owner = not (isHomeUnit (hsc_home_unit environment) (moduleUnit owner))
@@ -2317,22 +2346,22 @@ freezePackageRecovery workspace = do
   evaluate (PackageRecoveryCheckpoint packages (RecoverySnapshot
     (selectFatIfaceSnapshot keep fat) packageOwners
     (packagePreparedBodySnapshot packages packageOwners bodies)
-    (restrictOriginalProjectionSnapshot Set.empty projections)) expansion)
+    (restrictOriginalProjectionSnapshot Set.empty projections)) expansion issued)
 
-preparePackageRecoveryPublication :: PackageRecoveryOwner -> RecoveryWorkspace -> IO (IO ())
-preparePackageRecoveryPublication owner@(PackageRecoveryOwner packages destination) workspace = do
-  unless (samePackagePreparationContext packages (compilerPackagePreparation workspace)) (throwIO WorldCellCorrupt)
-  PackageRecoveryCheckpoint previousBasis previous _ <- readPackageRecovery owner
-  unless (samePackagePreparationContext packages previousBasis) (throwIO WorldCellCorrupt)
-  retained <- thawRecoverySnapshot packages previous
-  let sources = [retained,workspace]
-  merged <- RecoveryWorkspace packages
-    <$> mergeFatIfaceCaches [(compilerFatIface cache,const True) | cache <- sources]
-    <*> mergeOwnerInterfaceCaches [(compilerOwnerIface cache,const True) | cache <- sources]
-    <*> mergePreparedBodyCaches [(compilerPreparedBodies cache,const True) | cache <- sources]
-    <*> emptyOriginalProjectionCacheLike (compilerOriginalProjections workspace)
-    <*> pure (compilerPackageExpansion workspace)
-  checkpoint <- freezePackageRecovery merged
+preparePackageRecoveryPublication :: PackageRecoveryOwner -> RecoveryWorkspace -> RecoverySnapshot -> IO (IO ())
+preparePackageRecoveryPublication owner@(PackageRecoveryOwner packages destination)
+    workspace@(RecoveryWorkspace basis _ _ _ _ (PackageBranch origin _ _)) snapshot = do
+  PackageRecoveryCheckpoint previousBasis previous expansion current <- readPackageRecovery owner
+  unless (samePackagePreparationContext packages basis && samePackagePreparationContext packages previousBasis)
+    (throwIO WorldCellCorrupt)
+  proposed@(PackageRecoveryCheckpoint _ incoming _ _) <- freezePackageRecovery workspace snapshot
+  -- A workspace starts with every package entry in its base and only evicts
+  -- HOME targets. A concurrent commit needs a join. Its existing expansion
+  -- continues to refer to the same selected units, and the join is distinct
+  -- from either private checkpoint (including for a later private stage).
+  checkpoint <- if origin == Just current then pure proposed else do
+    joined <- RequestUnique.newUnique
+    evaluate (PackageRecoveryCheckpoint packages (mergeRecoverySnapshots previous incoming) expansion joined)
   pure (writeIORef destination checkpoint)
 
 refreshModuleRecovery :: PackagePreparationContext -> RecoverySnapshot -> CompletedModuleVersion -> CompletedModuleVersion
@@ -2460,7 +2489,7 @@ emptyWorldCanonicalRecovery = WorldCanonicalRecovery Map.empty
 
 mergeWorldCanonicalRecovery :: WorldCanonicalRecovery -> WorldCanonicalRecovery -> WorldCanonicalRecovery
 mergeWorldCanonicalRecovery (WorldCanonicalRecovery additions) (WorldCanonicalRecovery previous) =
-  WorldCanonicalRecovery (Map.union additions previous)
+  WorldCanonicalRecovery (Map.unionWith mergeHomeRecovery previous additions)
 
 -- The first local miss snapshots published slices once for this stage. Only
 -- the live cycle or checked writer can supply the registry. No held World
@@ -2572,7 +2601,7 @@ beginHeldWorldDependencyAttempt timing universe
     Nothing -> readPackageRecovery (universeRecovery universe)
     Just (WorldPrivateCompletion _ _ _ _ _ retainedPackages) -> pure retainedPackages
   let PackageRecoveryOwner expectedPackages _ = universeRecovery universe
-      PackageRecoveryCheckpoint actualPackages _ _ = checkpoint
+      PackageRecoveryCheckpoint actualPackages _ _ _ = checkpoint
   unless (samePackagePreparationContext expectedPackages actualPackages) (throwIO WorldCellCorrupt)
   recovery <- selectCompilerRecoveryFromCheckpoint timing checkpoint []
   recoveryRef <- newIORef recovery
@@ -2661,7 +2690,7 @@ borrowHeldWorldDependencies executor facts reference previous
       | old == policy -> pure (selected,known)
       | otherwise -> throwIO WorldCellCorrupt
   snapshot <- freezeRecoverySnapshot recoveryWorkspace
-  packageCheckpoint <- freezePackageRecovery recoveryWorkspace
+  packageCheckpoint <- freezePackageRecovery recoveryWorkspace snapshot
   let refreshed = Map.map (Map.map (Map.map (refreshModuleRecovery (compilerPackagePreparation recoveryWorkspace) snapshot))) additions
       priorOutputs = case previous of
         Nothing -> Map.empty
@@ -2731,11 +2760,9 @@ inheritWorldCanonicalRecovery cache policy reference
     (WorldCanonicalCandidates (WorldCanonicalRecovery roots) siblings) receiver current version =
   case Map.lookup version roots of
     Just local -> do
-      HomeRecoverySlice owner packages snapshot <- validate local
-      inherited <- thawRecoverySnapshot packages snapshot
-      inheritPreparedBodyOwner bodies (compilerPreparedBodies inherited) owner
-      added <- inheritOriginalProjectionOwner
-        (compilerOriginalProjections current) (compilerOriginalProjections inherited) owner
+      HomeRecoverySlice owner _ (RecoverySnapshot _ _ prepared raw) <- validate local
+      inheritPreparedBodyOwner bodies prepared owner
+      added <- inheritOriginalProjectionSnapshot (compilerOriginalProjections current) raw owner
       timing <- readTimingEnabled
       emitCount timing "world.cell.inherited_raw_projection_alternatives" (fromIntegral added)
     Nothing -> do
@@ -2773,7 +2800,8 @@ mergeWorldModuleVersions :: WorldModuleVersions -> WorldModuleVersions -> WorldM
 mergeWorldModuleVersions = Map.unionWith (Map.unionWith (Map.unionWith preferModuleVersion))
 
 commitHeldWorldDependencies :: PendingWorldDependencies -> HeldCompilerWorld -> IO ()
-commitHeldWorldDependencies (PendingWorldDependencies _ identity reference policy _ workspace packageOwner pending)
+commitHeldWorldDependencies (PendingWorldDependencies _ identity reference policy
+    (WorldCanonicalCandidates base _) workspace packageOwner pending)
     (HeldCompilerWorld facts issued _ preparedRef) = mask $ \restore -> do
   (next,publishPackages) <- restore $ do
     unless (identity == worldInputsIdentity facts && reference == issued) (throwIO WorldCellCorrupt)
@@ -2786,14 +2814,22 @@ commitHeldWorldDependencies (PendingWorldDependencies _ identity reference polic
     WorldDependencyAdditions additions recovery _ support <- readIORef pending
       >>= maybe (throwIO CheckedPurposeMismatch) pure
     snapshot <- freezeRecoverySnapshot workspace
-    publishPackages <- preparePackageRecoveryPublication packageOwner workspace
+    publishPackages <- preparePackageRecoveryPublication packageOwner workspace snapshot
     let refreshed = Map.map (Map.map (Map.map (refreshModuleRecovery (compilerPackagePreparation workspace) snapshot))) additions
         retained = mergeWorldModuleVersions refreshed versions
     -- Strict map values finish the selected slice/metadata construction here,
     -- without demanding prepared Core/STG payloads.
     _ <- evaluate (Map.size retained)
-    completed <- evaluate (WorldCompletedDependencies policy retained
-      (mergeWorldCanonicalRecovery recovery oldRecovery))
+    -- An unchanged root already supplied its full alternatives to each
+    -- demanded slice. Only reconcile nested facts if another publication
+    -- or a private predecessor may have changed the root. A missed physical
+    -- alias merely takes the full exact-key join.
+    borrowed <- makeStableName base
+    current <- makeStableName oldRecovery
+    let append (WorldCanonicalRecovery added) (WorldCanonicalRecovery prior) =
+          WorldCanonicalRecovery (Map.union added prior)
+        combine = if borrowed == current then append else mergeWorldCanonicalRecovery
+    completed <- evaluate (WorldCompletedDependencies policy retained (combine recovery oldRecovery))
     pure (WorldPreparedModules table receipts (Just completed) demandScope (support <|> priorSupport),publishPackages)
   -- The guarded handler serializes this owner: preparation cannot re-enter or
   -- replace its pending additions. Consume before the two nonblocking writes.
@@ -6722,9 +6758,9 @@ data GutsMemoEntry = GutsMemoEntry
     -- Core before the compact output below is derived.
   , gmePayload :: MemoPayload
   , gmeCycle :: Word64
-    -- ^ Diagnostic only (TIDEPOOL_MEMO_TRACE): the compile-cycle id
-    -- ('requestIdentity') that produced this entry. Never read by a
-    -- validity check.
+    -- ^ Process-local identity of the producing cycle. Recovery and
+    -- capture can extend an existing HMI knot only within this identity.
+    -- Semantic validity is checked separately against the selected inputs.
   , gmeDirectWitnesses :: !(Map.Map HomeDependency HomeDependencyWitness)
     -- ^ Diagnostic only (TIDEPOOL_MEMO_TRACE): this module's direct
     -- dependency witnesses (selected path, content fingerprint) at the
@@ -11999,20 +12035,13 @@ selectRecoveryWorkspace timing _ packageOwner selected = timeDetailPhase timing 
   selectCompilerRecoveryFromCheckpoint timing checkpoint selected
 
 selectCompilerRecoveryFromCheckpoint :: Bool -> PackageRecoveryCheckpoint -> [(Module,HomeRecoverySlice)] -> IO RecoveryWorkspace
-selectCompilerRecoveryFromCheckpoint timing (PackageRecoveryCheckpoint packages packageSnapshot expansion) selected = do
-  packageCaches <- thawRecoverySnapshot packages packageSnapshot
+selectCompilerRecoveryFromCheckpoint timing checkpoint@(PackageRecoveryCheckpoint packages packageSnapshot _ _) selected = do
   homes <- forM selected $ \(owner,HomeRecoverySlice issued basis snapshot) -> do
     unless (owner == issued && samePackagePreparationContext packages basis) (throwIO WorldCellCorrupt)
-    thawRecoverySnapshot packages snapshot
+    pure snapshot
   emitCount timing "recovery_cache_selection.home_owners" (fromIntegral (length selected))
   emitCount timing "recovery_cache_selection.contexts" (fromIntegral (length homes))
-  let caches = homes ++ [packageCaches]
-  RecoveryWorkspace packages
-    <$> mergeFatIfaceCaches [(compilerFatIface cache,const True) | cache <- caches]
-    <*> mergeOwnerInterfaceCaches [(compilerOwnerIface cache,const True) | cache <- caches]
-    <*> mergePreparedBodyCaches [(compilerPreparedBodies cache,const True) | cache <- caches]
-    <*> mergeOriginalProjectionCaches [(compilerOriginalProjections cache,const True) | cache <- caches]
-    <*> newIORef expansion
+  thawRecoverySnapshot checkpoint (foldl' mergeRecoverySnapshots packageSnapshot homes)
 
 sourceReuseAdmitted :: PipelineVariant -> Maybe SessionScope -> Bool
 sourceReuseAdmitted variant session = case pvExactScope variant of
@@ -12120,7 +12149,7 @@ residentCompileOne guard producer selection retained universeRef active interpre
     writeIORef active (Just context)
     newPendingRecoveryPublication guard $ do
       snapshot <- freezeRecoverySnapshot recovery
-      packageCommit <- preparePackageRecoveryPublication (universeRecovery universe) recovery
+      packageCommit <- preparePackageRecoveryPublication (universeRecovery universe) recovery snapshot
       let packages = compilerPackagePreparation recovery
           refreshedSources = Map.map (Map.map (Map.map (refreshModuleRecovery packages snapshot))) sourceNodes
           refreshedOriginals = Map.map (refreshOriginalRecovery packages snapshot) originalVersions
@@ -12143,10 +12172,17 @@ residentCompileOne guard producer selection retained universeRef active interpre
 -- retaining the original completed facts on ordinary hits across changing views.
 preferModuleVersion :: CompletedModuleVersion -> CompletedModuleVersion -> CompletedModuleVersion
 preferModuleVersion incoming previous = selected
-  {completedModuleRecovery=completedModuleRecovery incoming
+  {completedModuleRecovery=recovery
   , completedModuleProducts=foldl' addProduct (completedModuleProducts previous)
     (completedModuleProducts incoming)}
   where
+    -- A different compiler cycle may have tied an independent details
+    -- knot. Keep that slice with its selected completion.
+    recovery
+      | completedModuleEpoch incoming == completedModuleEpoch previous
+      , gmeCycle (completedModuleEntry incoming) == gmeCycle (completedModuleEntry previous) =
+          mergeHomeRecovery (completedModuleRecovery previous) (completedModuleRecovery incoming)
+      | otherwise = completedModuleRecovery selected
     selected
       | completedModuleEpoch incoming /= completedModuleEpoch previous = incoming
       | hasCode (completedModuleHome incoming)

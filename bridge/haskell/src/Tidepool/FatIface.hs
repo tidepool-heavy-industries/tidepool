@@ -7,9 +7,9 @@
 -- PIT (Package Interface Table), which replaces mi_extra_decls with a panic
 -- thunk; package loadSysInterface therefore cannot supply defining bodies.
 module Tidepool.FatIface
-  ( FatIfaceCache, newFatIfaceCache, copyFatIfaceCache, mergeFatIfaceCaches, selectFatIfaceCaches, evictFatIfaceMatching
-  , FatIfaceSnapshot, freezeFatIfaceCache, thawFatIfaceCache, selectFatIfaceSnapshot, restrictFatIfaceSnapshot
-  , OwnerInterfaceSnapshot, freezeOwnerInterfaceCache, thawOwnerInterfaceCache, selectOwnerInterfaceSnapshot, restrictOwnerInterfaceSnapshot, lookupOwnerInterfaceSnapshot
+  ( FatIfaceCache, newFatIfaceCache, copyFatIfaceCache, selectFatIfaceCaches, evictFatIfaceMatching
+  , FatIfaceSnapshot, mergeFatIfaceSnapshots, freezeFatIfaceCache, thawFatIfaceCache, selectFatIfaceSnapshot, restrictFatIfaceSnapshot
+  , OwnerInterfaceSnapshot, mergeOwnerInterfaceSnapshots, freezeOwnerInterfaceCache, thawOwnerInterfaceCache, selectOwnerInterfaceSnapshot, restrictOwnerInterfaceSnapshot, lookupOwnerInterfaceSnapshot
   , FatIfaceLookup(..), FatIfaceMissing(..), lookupFatIfaceExact, lookupFatIfaceBodies
   , FatOriginalVersion, fatOriginalOwner, fatOriginalFingerprints
   , CoreOutline, CoreComponent, finalizedCoreOutline, selectCoreComponents
@@ -205,6 +205,10 @@ newtype FatIfaceCache = FatIfaceCache (Shared.LoadCache Module FatIfaceModule)
 
 newtype FatIfaceSnapshot = FatIfaceSnapshot (Shared.CompletedLoads Module FatIfaceModule)
 
+mergeFatIfaceSnapshots :: FatIfaceSnapshot -> FatIfaceSnapshot -> FatIfaceSnapshot
+mergeFatIfaceSnapshots (FatIfaceSnapshot earlier) (FatIfaceSnapshot later) =
+  FatIfaceSnapshot (Shared.mergeCompletedLoads const earlier later)
+
 freezeFatIfaceCache :: FatIfaceCache -> IO FatIfaceSnapshot
 freezeFatIfaceCache (FatIfaceCache cache) = FatIfaceSnapshot <$> Shared.freezeLoadCache cache
 
@@ -224,10 +228,6 @@ newFatIfaceCache = FatIfaceCache <$> Shared.newLoadCache
 
 copyFatIfaceCache :: FatIfaceCache -> IO FatIfaceCache
 copyFatIfaceCache (FatIfaceCache cache) = FatIfaceCache <$> Shared.copyLoadCache cache
-
-mergeFatIfaceCaches :: [(FatIfaceCache, Module -> Bool)] -> IO FatIfaceCache
-mergeFatIfaceCaches sources = FatIfaceCache <$> Shared.mergeLoadCaches
-  [(cache, keep) | (FatIfaceCache cache, keep) <- sources]
 
 selectFatIfaceCaches :: [(FatIfaceCache, Set.Set Module)] -> IO FatIfaceCache
 selectFatIfaceCaches sources = FatIfaceCache <$> Shared.selectLoadCaches
@@ -514,6 +514,10 @@ newtype OwnerInterfaceCache =
   OwnerInterfaceCache (MVar (Map.Map Module OwnerInterfaceContext))
 
 newtype OwnerInterfaceSnapshot = OwnerInterfaceSnapshot (Map.Map Module OwnerInterfaceContext)
+
+mergeOwnerInterfaceSnapshots :: OwnerInterfaceSnapshot -> OwnerInterfaceSnapshot -> OwnerInterfaceSnapshot
+mergeOwnerInterfaceSnapshots (OwnerInterfaceSnapshot earlier) (OwnerInterfaceSnapshot later) =
+  OwnerInterfaceSnapshot (Map.union earlier later)
 
 freezeOwnerInterfaceCache :: OwnerInterfaceCache -> IO OwnerInterfaceSnapshot
 freezeOwnerInterfaceCache (OwnerInterfaceCache ref) = OwnerInterfaceSnapshot <$> readMVar ref

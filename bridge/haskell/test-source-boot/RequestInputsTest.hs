@@ -4770,7 +4770,7 @@ worldCanonicalOriginalReuse = withTiming $ withScratch $ \work ->
           charge = fst . worldInputsRetainedCharge
           twoWorlds = charge facts + max (charge facts) (charge nativeFacts)
           bounded = withFixtureEnvironment "TIDEPOOL_RETAINED_ORIGINAL_INPUT_BYTES" (show twoWorlds)
-      bounded $ withQuietStdout $ withResidentCompilerScopes [] $ \runScope -> do
+      bounded $ withQuietStdout $ withConcurrentCompilerScopes [] $ \runScope -> do
         let narrow = "CanonicalPartialConsumer.usePartial 7"
             wide = "CanonicalPartialConsumer.independent 5 (" ++ narrow ++ ")"
             headerKeys phase event = ["world.cell." ++ phase ++ "_headers_" ++ event ++ ".main:" ++ name | name <- names]
@@ -4846,14 +4846,31 @@ worldCanonicalOriginalReuse = withTiming $ withScratch $ \work ->
             issueCanonicalRecipe 2 compiler identity reference (rootB </> "slice-resident") 154
               imports recipe [(0,PlannedBind 154)] $ \directory -> do
                 TList (TString "TPCWPRIVATE1":_) <- readCodecTerm (directory </> "item-0" </> "world-item.cbor")
-                readSlice directory
-          private <- either (fail . show) pure resident `onException` hPutStrLn stderr diagnostics
+                -- This callback is after preparation and before publication.
+                -- Commit the wider demand from a second lane, then let this
+                -- older narrow result finish last against the same owner.
+                let extend = runScope (pure ()) $ \peer -> do
+                      held <- scopedEnsureWorld peer (ExactInputsRequest identity (ResidentExactInputs reference))
+                        >>= requireReady
+                      unless (held == reference) (fail "concurrent demand acquired a different realization")
+                      (expanded,added,_,_) <- issue warmWork peer identity held "slice-peer" 155 wide
+                      unless (added == 1 && expanded /= cold)
+                        (fail ("peer did not acquire one independent group: " ++ show added))
+                      pure expanded
+                done <- newEmptyMVar
+                expanded <- bracket (forkFinally extend (putMVar done))
+                  (\tid -> killThread tid >> void (readMVar done)) $ \_ ->
+                    timeout 60000000 (readMVar done) >>= maybe
+                      (fail "peer could not publish while a narrow result was pending") (either throwIO pure)
+                local <- readSlice directory
+                pure (local,expanded)
+          (private,peerRows) <- either (fail . show) pure resident `onException` hPutStrLn stderr diagnostics
           requireHeaders "slice-resident" evidence
             [(driver,[1]),(shared,[toInteger (length names)]),(direct,[toInteger (length names)]),(inMemory,[1])]
           unless (private == cold) (fail "private driver changed the selected canonical groups")
           (grown,added,_,_) <- issue warmWork compiler identity reference "slice-grown" 156 wide
-          unless (added == 1 && grown /= cold)
-            (fail ("canonical donor did not acquire one independent group: " ++ show added))
+          unless (added == 0 && grown == peerRows)
+            (fail ("stale narrow publication lost peer projection groups: " ++ show added))
           pure (cold,grown,reference)
         receiver <- runScope (pure ()) $ \compiler -> do
           reference <- scopedEnsureWorld compiler (ExactInputsRequest siblingIdentity (CompleteExactInputs siblingPath))

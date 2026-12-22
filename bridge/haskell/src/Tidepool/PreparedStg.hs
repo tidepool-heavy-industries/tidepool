@@ -19,7 +19,7 @@ module Tidepool.PreparedStg
   , prepareRecoveredBodies
   , PreparedBodyCache, newPreparedBodyCache, copyPreparedBodyCache, mergePreparedBodyCaches, selectPreparedBodyCaches, inheritPreparedBodyOwner, preparedBodyHasOriginalVersion, evictPreparedBodyMatching
   , OriginalReceiver, ReboundOriginal, reboundOriginalBodies, OriginalInheritance(..), inheritOriginalVersion
-  , PreparedBodySnapshot, freezePreparedBodyCache, thawPreparedBodyCache, restrictPreparedBodySnapshot, packagePreparedBodySnapshot
+  , PreparedBodySnapshot, mergePreparedBodySnapshots, preparedOriginalAllocations, freezePreparedBodyCache, thawPreparedBodyCache, restrictPreparedBodySnapshot, packagePreparedBodySnapshot
   , PreparedBodyReuse(..), newPreparedOriginalModuleTaskPreparer, newPreparedCanonicalModuleTaskPreparer, newPreparedCanonicalModuleTaskPreparerWithLookup
   , newPreparedBodyPreparer, newPreparedBodyTaskPreparer, PreparedBodyTask, runPreparedBodyTask
   , PreparedComponents, PreparedComponentTask, newPreparedComponentUnitsPreparer, newPreparedComponentUnitsPreparerWithPackages
@@ -511,6 +511,31 @@ data PreparedBodySnapshot = PreparedBodySnapshot
   !(Map Module (Map OriginalVersion PreparedOriginalAlternatives))
   !(Map Module (Shared.CompletedLoads PreparedUnitKey CompletedFatComponent))
 
+-- A concurrently prepared component may carry a different declaring knot
+-- for the same package. Keep only buckets from the selected issuer. Exact
+-- canonical bodies carry their own OriginalVersion and site observations.
+mergePreparedBodySnapshots :: OwnerInterfaceSnapshot -> OwnerInterfaceSnapshot
+  -> PreparedBodySnapshot -> PreparedBodySnapshot -> PreparedBodySnapshot
+mergePreparedBodySnapshots retained incoming (PreparedBodySnapshot exact originals units)
+    (PreparedBodySnapshot moreExact moreOriginals moreUnits) =
+  PreparedBodySnapshot
+    (Map.unionWith (Map.unionWith mergePreparedVariants) exact (compatible moreExact))
+    (Map.unionWith (Map.unionWith mergeOriginalAlternatives) originals moreOriginals)
+    (Map.unionWith (Shared.mergeCompletedLoads mergeFatComponent) units (compatible moreUnits))
+  where
+    compatible :: Map Module a -> Map Module a
+    compatible rows = Map.filterWithKey (\owner _ -> case lookupOwnerInterfaceSnapshot retained owner of
+      Nothing -> True
+      Just issued -> maybe False (sameOwnerInterfaceContext issued) (lookupOwnerInterfaceSnapshot incoming owner)) rows
+
+-- Raw projection evidence is tied to a particular prepared allocation. A
+-- second cold lane may independently produce an equivalent alternative.
+preparedOriginalAllocations :: PreparedBodySnapshot -> Module -> [StableName PreparedModule]
+preparedOriginalAllocations (PreparedBodySnapshot _ originals _) owner =
+  [token | versions <- maybe [] pure (Map.lookup owner originals)
+    , alternatives <- Map.elems versions
+    , PreparedOriginalAlternative _ _ token <- Sites.orderedAlternatives alternatives]
+
 freezePreparedBodyCache :: PreparedBodyCache -> IO PreparedBodySnapshot
 freezePreparedBodyCache cache = PreparedBodySnapshot
   <$> readMVar (cachedExactBodies cache)
@@ -617,13 +642,11 @@ selectPreparedBodyCaches sources = do
 
 -- A request borrows immutable body alternatives for one exact demanded owner.
 -- The destination's mutable buckets remain private to the current completion.
-inheritPreparedBodyOwner :: PreparedBodyCache -> PreparedBodyCache -> Module -> IO ()
-inheritPreparedBodyOwner target source owner = do
-  exact <- Map.lookup owner <$> readMVar (cachedExactBodies source)
-  originals <- Map.lookup owner <$> readMVar (cachedOriginalModules source)
-  forM_ exact $ \entries -> modifyMVar_ (cachedExactBodies target) $ \current -> pure
+inheritPreparedBodyOwner :: PreparedBodyCache -> PreparedBodySnapshot -> Module -> IO ()
+inheritPreparedBodyOwner target (PreparedBodySnapshot exact originals _) owner = do
+  forM_ (Map.lookup owner exact) $ \entries -> modifyMVar_ (cachedExactBodies target) $ \current -> pure
     (Map.insertWith (Map.unionWith mergePreparedVariants) owner entries current)
-  forM_ originals $ \entries -> modifyMVar_ (cachedOriginalModules target) $ \current -> pure
+  forM_ (Map.lookup owner originals) $ \entries -> modifyMVar_ (cachedOriginalModules target) $ \current -> pure
     (Map.insertWith (Map.unionWith mergeOriginalAlternatives) owner entries current)
 
 -- Issued by the same acquisition that checks the current canonical proof.
@@ -664,7 +687,7 @@ inheritOriginalVersion (OriginalReceiver env sites siblings) target version = tr
           tryDonors rest
         _ -> pure result
     tryBodies _ [] = pure OriginalUnavailable
-    tryBodies evidence (PreparedOriginalAlternative original prepared:rest)
+    tryBodies evidence (PreparedOriginalAlternative original prepared _:rest)
       | not (preparedSiteDependenciesMatch sites siblings prepared) = tryBodies evidence rest
       | otherwise = do
           resolver <- captureIdentityResolver env (Just (hm_iface (finalizedHomeModInfo original)))
@@ -683,12 +706,13 @@ inheritOriginalVersion (OriginalReceiver env sites siblings) target version = tr
             carrier <- evaluate $ if preparedUsesSiteAuthority prepared
               then Sites.preparedSiteRequestAuthority sites else Nothing
             current <- evaluate prepared {preparedIdentityResolver=resolver,preparedRequestSiteTyCon=carrier}
-            let alternative = PreparedOriginalAlternative original current
+            allocation <- makeStableName current
+            let alternative = PreparedOriginalAlternative original current allocation
             -- Never publish a projection key for an allocation that an
             -- equivalent, already admitted receiver body would displace.
             modifyMVar (cachedOriginalModules target) $ \known ->
               let available = maybe [] Sites.orderedAlternatives (lookupOwnerEntry owner version known)
-                  matches (PreparedOriginalAlternative _ body) =
+                  matches (PreparedOriginalAlternative _ body _) =
                     preparedSiteDependenciesMatch sites siblings body
               in if any matches available then pure (known,OriginalAlreadyPresent)
                  else pure (insertOriginalAlternative owner version alternative known,
@@ -701,15 +725,16 @@ preparedBodyHasOriginalVersion cache version =
 mergeComponentBuckets :: [Map Module (Shared.LoadCache PreparedUnitKey CompletedFatComponent)]
   -> IO (Map Module (Shared.LoadCache PreparedUnitKey CompletedFatComponent))
 mergeComponentBuckets sources = mapM
-  (Shared.mergeLoadCachesWith combine . map (\cache -> (cache,const True)))
+  (Shared.mergeLoadCachesWith mergeFatComponent . map (\cache -> (cache,const True)))
   (Map.unionsWith (++) (map (Map.map pure) sources))
-  where
-    -- The earlier source chooses the unit. Later checkpoints may have
-    -- projected additional ordinals of that very same preparation.
-    combine first@(CompletedFatComponent origin unit known) (CompletedFatComponent other next additions)
-      | origin == other && samePreparedUnit unit next =
-          CompletedFatComponent origin unit (Map.union additions known)
-      | otherwise = first
+
+-- The first source chooses the unit. Other checkpoints can contribute
+-- ordinals only for that very same preparation.
+mergeFatComponent :: CompletedFatComponent -> CompletedFatComponent -> CompletedFatComponent
+mergeFatComponent first@(CompletedFatComponent origin unit known) (CompletedFatComponent other next additions)
+  | origin == other && samePreparedUnit unit next =
+      CompletedFatComponent origin unit (Map.union known additions)
+  | otherwise = first
 
 selectOwnerBuckets :: Set.Set Module -> Map Module value -> Map Module value
 selectOwnerBuckets owners entries = Map.fromAscList
@@ -740,7 +765,7 @@ bodyReuseDisabled = (== Just "1") <$> lookupEnv "TIDEPOOL_DISABLE_BODY_REUSE"
 
 -- Retained acceleration carries decoded bodies, never a consuming request's
 -- admission proof. Every reoffer acquires its authority from the current scope.
-data PreparedOriginalAlternative = PreparedOriginalAlternative !FinalizedModule PreparedModule
+data PreparedOriginalAlternative = PreparedOriginalAlternative !FinalizedModule PreparedModule !(StableName PreparedModule)
 
 -- Preserve each reusable site view of one canonical body, in completion order.
 -- Unverifiable preparation can retain decoded Core, but has no reusable site
@@ -748,7 +773,7 @@ data PreparedOriginalAlternative = PreparedOriginalAlternative !FinalizedModule 
 type PreparedOriginalAlternatives = Sites.OrderedAlternatives PreparedAlternativeKey PreparedOriginalAlternative
 
 originalAlternativeKey :: PreparedOriginalAlternative -> Maybe PreparedAlternativeKey
-originalAlternativeKey (PreparedOriginalAlternative _ prepared) = preparedAlternativeKey prepared
+originalAlternativeKey (PreparedOriginalAlternative _ prepared _) = preparedAlternativeKey prepared
 
 originalAlternative :: PreparedOriginalAlternative -> PreparedOriginalAlternatives
 originalAlternative value = Sites.singletonOrderedAlternative (originalAlternativeKey value) value
@@ -757,8 +782,8 @@ mergeOriginalAlternatives :: PreparedOriginalAlternatives -> PreparedOriginalAlt
   -> PreparedOriginalAlternatives
 mergeOriginalAlternatives earlier later = foldl' add earlier (Sites.orderedAlternatives later)
   where
-    reusable (PreparedOriginalAlternative _ prepared) = preparedSiteDependenciesEquivalent prepared prepared
-    equivalent (PreparedOriginalAlternative _ incoming) (PreparedOriginalAlternative _ old) =
+    reusable (PreparedOriginalAlternative _ prepared _) = preparedSiteDependenciesEquivalent prepared prepared
+    equivalent (PreparedOriginalAlternative _ incoming _) (PreparedOriginalAlternative _ old _) =
       preparedSiteDependenciesEquivalent old incoming
     add known candidate = fst (Sites.insertPreferredAlternative equivalent (reusable candidate)
       (originalAlternativeKey candidate) candidate known)
@@ -826,9 +851,9 @@ newPreparedOriginalTaskPreparer env cache inherit versionFor recover = do
     forM_ key (inherit (OriginalReceiver env siteEnvironment siblings))
     alternatives <- maybe (pure Sites.emptyOrderedAlternatives) (\version -> fromMaybe Sites.emptyOrderedAlternatives . lookupOwnerEntry owner version
       <$> readMVar (cachedOriginalModules cache)) key
-    let previous = (,) <$> key <*> ((\(PreparedOriginalAlternative original _) -> original)
+    let previous = (,) <$> key <*> ((\(PreparedOriginalAlternative original _ _) -> original)
           <$> listToMaybe (Sites.orderedAlternatives alternatives))
-        hit = listToMaybe [prepared | PreparedOriginalAlternative _ prepared <- Sites.orderedAlternatives alternatives
+        hit = listToMaybe [prepared | PreparedOriginalAlternative _ prepared _ <- Sites.orderedAlternatives alternatives
           , preparedSiteDependenciesMatch siteEnvironment siblings prepared]
     original <- recover owner previous
     case original of
@@ -845,9 +870,10 @@ newPreparedOriginalTaskPreparer env cache inherit versionFor recover = do
                 _ -> PreparedBodyMiss
           pure (Just (admitted,observation,PreparedModuleTask $ do
             prepared <- runPreparedModuleTask task
+            allocation <- evaluate prepared >>= makeStableName
             modifyMVar_ (cachedOriginalModules cache)
               (pure . insertOriginalAlternative (originalVersionOwner version) version
-                (PreparedOriginalAlternative originalModule prepared))
+                (PreparedOriginalAlternative originalModule prepared allocation))
             pure prepared))
 
 preparedBodyKey :: ConstructorWorkerPolicy -> OwnerInterfaceContext -> Maybe FatOriginalVersion -> [CoreBind] -> PreparedBodyKey

@@ -26,9 +26,9 @@ module Tidepool.ExecutionProjection
   , projectOriginalHomeModuleProductDemand, projectSelectedOriginalHomeGroups
   , ProjectedGroupEvidence, projectedGroupWire
   , RawModuleProducts, projectRawOriginalHomeModuleProducts, forceRawModuleProducts
-  , OriginalProjectionSnapshot, freezeOriginalProjectionCache, thawOriginalProjectionCache, restrictOriginalProjectionSnapshot
-  , OriginalProjectionCache, newOriginalProjectionCache, newOriginalProjectionCacheWithRowOwner, emptyOriginalProjectionCacheLike, originalProjectionRowOwner, originalProjectionRowRetention, copyOriginalProjectionCache, mergeOriginalProjectionCaches, selectOriginalProjectionCaches
-  , inheritOriginalProjectionOwner, inheritReboundOriginalProjections, evictOriginalProjectionMatching, projectCachedOriginalHomeModuleProducts
+  , OriginalProjectionSnapshot, mergeOriginalProjectionSnapshots, freezeOriginalProjectionCache, thawOriginalProjectionCache, restrictOriginalProjectionSnapshot
+  , OriginalProjectionCache, newOriginalProjectionCache, newOriginalProjectionCacheWithRowOwner, originalProjectionRowOwner, originalProjectionRowRetention, copyOriginalProjectionCache, selectOriginalProjectionCaches
+  , inheritOriginalProjectionOwner, inheritOriginalProjectionSnapshot, inheritReboundOriginalProjections, evictOriginalProjectionMatching, projectCachedOriginalHomeModuleProducts
   , lookupCachedOriginalHomeModuleProducts, lookupCachedOriginalWithTops, projectCachedOriginalWithTops
   , IndexedOriginal, indexedOriginalModule, indexedOriginalRaw, indexedOriginalSymbols
   , assembleOriginalHomeIndex, extendPrivateHomeIndex, forceHomeNames
@@ -173,7 +173,7 @@ import Tidepool.PreparedStg
   , pmIdentityResolver, pmTypeGraph, pmPreparedSites, pmSiteRejections, pmRequestSiteTyCon, pmStableTopSpellings, pmOriginalTopNames
   , preparedBindingGroups, emptyPreparedBindingView, filterPreparedBindings, preparedRejectsIntrinsic, preparedExpectedEntry
   , PreparedUnit, preparedUnitReferences, preparedUnitModule, preparedComponentUnits
-  , PreparedBodyCache, preparedUnitProjections, retainPreparedUnitProjections, preparedUsesSiteAuthority
+  , PreparedBodySnapshot, preparedOriginalAllocations, PreparedBodyCache, preparedUnitProjections, retainPreparedUnitProjections, preparedUsesSiteAuthority
   , PreparedComponents, preparedComponentModules, preparedComponentVersion, preparedComponentInterfaceBody )
 import Tidepool.PreparedStg.Internal (PackageGroupDonor(..), PackageAuthorities(..), PackageSymbolUse(..))
 import Tidepool.PreparedSites (SiteRejection(..))
@@ -528,9 +528,6 @@ newOriginalProjectionCacheWithRowOwner inputs = OriginalProjectionCache (Just in
 newOriginalProjectionCache :: IO OriginalProjectionCache
 newOriginalProjectionCache = OriginalProjectionCache Nothing <$> newMVar Map.empty
 
-emptyOriginalProjectionCacheLike :: OriginalProjectionCache -> IO OriginalProjectionCache
-emptyOriginalProjectionCacheLike (OriginalProjectionCache store _) = OriginalProjectionCache store <$> newMVar Map.empty
-
 originalProjectionRowOwner :: OriginalProjectionCache -> Maybe ExactInputOwner
 originalProjectionRowOwner (OriginalProjectionCache owner _) = owner
 
@@ -558,17 +555,40 @@ restrictOriginalProjectionSnapshot owners (OriginalProjectionSnapshot store entr
       where alternatives = orderedAlternatives known
     issued = not . isReboundOffer
 
+-- Only already issued rows reach this join. A support projection is a
+-- partial map: a concurrent lane may have reached disjoint ordinals under
+-- the very same allocation and projection authority. Never transfer those
+-- ordinals between independent preparations of the same OriginalVersion.
+mergeOriginalProjectionSnapshots :: PreparedBodySnapshot
+  -> OriginalProjectionSnapshot -> OriginalProjectionSnapshot -> OriginalProjectionSnapshot
+mergeOriginalProjectionSnapshots bodies (OriginalProjectionSnapshot store known)
+    (OriginalProjectionSnapshot _ incoming) =
+  OriginalProjectionSnapshot store (Map.foldlWithKey' add known incoming)
+  where
+    add retained owner rows =
+      let live = preparedOriginalAllocations bodies owner
+          existing = Map.findWithDefault emptyOrderedAlternatives owner retained
+          survives row = null live || fst (entryStructure row) `elem` live
+          grow row@(OriginalProjectionEntry token structure context homes iface eligibility result) =
+            case [other | other <- orderedAlternativeCandidates (hashStableName token) rows,
+                  sameOriginalProjectionKey row other] of
+              OriginalProjectionEntry _ _ _ _ _ _ incomingResult : _ ->
+                let !grown = combine result incomingResult
+                in OriginalProjectionEntry token structure context homes iface eligibility grown
+              _ -> row
+          grow row = row
+          selected = map grow (filter survives (orderedAlternatives existing))
+            ++ filter survives (orderedAlternatives rows)
+          extend acc row = mergeOriginalProjectionAlternatives acc (singletonOriginalProjection row)
+      in case selected of
+        [] -> Map.delete owner retained
+        _ -> Map.insert owner (foldl' extend emptyOrderedAlternatives selected) retained
+    combine (SupportProjection old) (SupportProjection new) = SupportProjection $! Map.union old new
+    combine old@CompleteProjection{} _ = old
+    combine _ current = current
+
 copyOriginalProjectionCache :: OriginalProjectionCache -> IO OriginalProjectionCache
 copyOriginalProjectionCache cache = freezeOriginalProjectionCache cache >>= thawOriginalProjectionCache
-
--- A merge of separately created caches keeps the first transport store without
--- retaining donor chains. Every raw hit is still proved by the merged evidence.
-mergeOriginalProjectionCaches :: [(OriginalProjectionCache, Module -> Bool)] -> IO OriginalProjectionCache
-mergeOriginalProjectionCaches [] = newOriginalProjectionCache
-mergeOriginalProjectionCaches sources@((OriginalProjectionCache store _,_):_) = do
-  selected <- mapM (\(OriginalProjectionCache _ ref, keep) ->
-    Map.filterWithKey (\owner _ -> keep owner) <$> readMVar ref) sources
-  OriginalProjectionCache store <$> newMVar (Map.unionsWith mergeOriginalProjectionAlternatives selected)
 
 selectOriginalProjectionCaches :: [(OriginalProjectionCache, Set Module)] -> IO OriginalProjectionCache
 selectOriginalProjectionCaches [] = newOriginalProjectionCache
@@ -580,11 +600,15 @@ selectOriginalProjectionCaches sources@((OriginalProjectionCache store _,_):_) =
   OriginalProjectionCache store <$> newMVar (Map.unionsWith mergeOriginalProjectionAlternatives selected)
 
 inheritOriginalProjectionOwner :: OriginalProjectionCache -> OriginalProjectionCache -> Module -> IO Int
-inheritOriginalProjectionOwner (OriginalProjectionCache _ target) (OriginalProjectionCache _ source) owner
-  | target == source = pure 0
+inheritOriginalProjectionOwner target@(OriginalProjectionCache _ dest) source@(OriginalProjectionCache _ ref) owner
+  | dest == ref = pure 0
   | otherwise = do
-      incoming <- Map.findWithDefault emptyOrderedAlternatives owner <$> readMVar source
-      inheritProjectionAlternatives target owner incoming
+      snapshot <- freezeOriginalProjectionCache source
+      inheritOriginalProjectionSnapshot target snapshot owner
+
+inheritOriginalProjectionSnapshot :: OriginalProjectionCache -> OriginalProjectionSnapshot -> Module -> IO Int
+inheritOriginalProjectionSnapshot (OriginalProjectionCache _ target) (OriginalProjectionSnapshot _ entries) owner =
+  inheritProjectionAlternatives target owner (Map.findWithDefault emptyOrderedAlternatives owner entries)
 
 -- A new resolver means a new prepared object. Only the exact verified
 -- transfer may reissue evidence for its immutable encoded groups. The ordinary

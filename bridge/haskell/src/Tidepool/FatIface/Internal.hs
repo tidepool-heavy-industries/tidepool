@@ -2,7 +2,7 @@
 -- This module owns completion only; it cannot issue executable Core authority.
 module Tidepool.FatIface.Internal
   ( LoadCache, newLoadCache, copyLoadCache, mergeLoadCaches, selectLoadCaches
-  , CompletedLoads, freezeLoadCache, thawLoadCache, selectCompletedLoads, restrictCompletedLoads
+  , CompletedLoads, freezeLoadCache, thawLoadCache, selectCompletedLoads, restrictCompletedLoads, mergeCompletedLoads
   , evictLoadCache, lookupLoadCache, lookupCompletedLoadCache, adjustCompletedLoad, mergeLoadCachesWith
   , Entry, loadingEntry, lookupSharedLoad
   , privateComponents, withCapturedIface
@@ -131,6 +131,11 @@ freezeLoadCache (LoadCache ref) = do
 
 thawLoadCache :: CompletedLoads key value -> IO (LoadCache key value)
 thawLoadCache (CompletedLoads entries) = LoadCache <$> newMVar (Map.map Cached entries)
+
+mergeCompletedLoads :: Ord key => (value -> value -> value)
+  -> CompletedLoads key value -> CompletedLoads key value -> CompletedLoads key value
+mergeCompletedLoads choose (CompletedLoads earlier) (CompletedLoads later) =
+  CompletedLoads (Map.unionWith choose earlier later)
 
 selectCompletedLoads :: (key -> value -> Bool) -> CompletedLoads key value -> CompletedLoads key value
 selectCompletedLoads keep (CompletedLoads entries) = CompletedLoads (Map.filterWithKey keep entries)
