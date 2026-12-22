@@ -43,7 +43,9 @@ import Codec.CBOR.Term (Term(..), decodeTerm, encodeTerm)
 import Data.ByteString.Lazy qualified as BSL
 import Data.Bits (testBit, xor)
 import Control.Exception (SomeException, IOException, AsyncException(ThreadKilled), bracket, evaluate, finally, try, fromException, onException, mask, catches, Handler(..), throwIO)
-import Control.Concurrent (MVar, forkIO, killThread, myThreadId, throwTo, threadDelay, newEmptyMVar, putMVar, takeMVar)
+import GHC.Conc (ThreadStatus(..), BlockReason(BlockedOnMVar), threadStatus)
+import Tidepool.Logging (withCompilerDiagnostics)
+import Control.Concurrent (MVar, forkFinally, yield, forkIO, killThread, myThreadId, throwTo, threadDelay, newEmptyMVar, putMVar, takeMVar)
 import Control.Concurrent.MVar (newMVar, modifyMVar_, readMVar)
 import Data.IntMap.Strict qualified as IntMap
 import Control.Monad ((>=>), foldM, forM, forM_, unless, void, when)
@@ -177,6 +179,7 @@ import Tidepool.PreparedStg
   ( capturePreparedPackageInterfaces, filterPreparedBindings, newPreparedBodyCache, PreparedBodyReuse(..), pmIdentityResolver, pmSitedSiblings, newPreparedOriginalModuleTaskPreparer
   , acquirePreparedModuleWithSiteEnvironment, resolvePreparedSiteEnvironment
   , runPreparedModuleTask, thawPreparedBodyCache, restrictPreparedBodySnapshot
+  , OriginalLowering(IndependentOriginal), newActiveOriginals, shareOriginalLowering
   , freezePreparedBodyCache, OriginalInheritance(..), inheritOriginalVersion, newPreparedCanonicalModuleTaskPreparer
   , preparedSiteDependenciesEquivalent )
 import Tidepool.GhcPipeline
@@ -4903,6 +4906,64 @@ candidateRequestSitedSiblingsAt work = do
     packages <- either fail pure (decodeCapturedPackageImports iface packageBytes)
     pure (proof,packages)
   canonical <- captureCanonicalOriginalInputs (scopeProducerSha256 fullScope) installed proofs
+  -- Both receivers finish independent admission before either task runs.
+  -- A task may join only while the producer is actually lowering. The timer
+  -- guards against deadlock, thread state establishes the order.
+  active <- newActiveOriginals
+  let launch task use = do
+        done <- newEmptyMVar
+        bracket (forkFinally task (putMVar done))
+          (\thread -> killThread thread >> void (readMVar done)) $ \thread -> use thread (readMVar done)
+      waiting thread = threadStatus thread >>= \case
+        ThreadBlocked BlockedOnMVar -> pure ()
+        ThreadFinished -> fail "canonical task finished without joining its active peer"
+        ThreadDied -> fail "canonical task died while joining its active peer"
+        _ -> yield >> waiting thread
+      prepareOne policy available = do
+        bodies <- newPreparedBodyCache
+        prepare <- newPreparedCanonicalModuleTaskPreparer (hydratedExactEnvironment installed)
+          bodies canonical (\_ _ -> pure (shareOriginalLowering active policy))
+        prepare available fullOwner >>= \case
+          Just (_,PreparedBodyMiss,task) -> pure (task,prepare available fullOwner)
+          _ -> fail "cold canonical task unexpectedly inherited a published body"
+      checkSharing samePolicy sameHelper cancelProducer = do
+        (firstTask,_) <- prepareOne True siblingsA
+        (nextTask,repeatTask) <- prepareOne samePolicy (if sameHelper then siblingsA else siblingsB)
+        entered <- newEmptyMVar
+        release <- newEmptyMVar
+        notes <- newIORef []
+        let observed name = isPrefixOf ("tidepool-count name=world.cell." ++ name ++ " ")
+            block entry = when (observed "canonical_lowerings" entry)
+              (putMVar entered () >> takeMVar release)
+            receive entry = modifyIORef' notes (entry:)
+        withTiming $ launch (withCompilerDiagnostics block (runPreparedModuleTask firstTask)) $ \producer result -> do
+          takeMVar entered
+          launch (withCompilerDiagnostics receive (runPreparedModuleTask nextTask)) $ \peer answer -> do
+            if samePolicy then waiting peer else void (answer >>= either throwIO pure)
+            if cancelProducer then killThread producer else putMVar release ()
+            result >>= \case
+              Left err | cancelProducer && fromException err == Just ThreadKilled -> pure ()
+              Left err -> throwIO err
+              Right _ -> when cancelProducer (fail "cancelled canonical producer completed")
+            accepted <- answer >>= either throwIO pure
+            events <- readIORef notes
+            let count name = length (filter (observed name) events)
+                actual = (count "canonical_lowerings",count "concurrent_canonical_bodies",count "concurrent_canonical_mismatches")
+                expected | not samePolicy || cancelProducer = (1,0,0)
+                         | sameHelper = (0,1,0)
+                         | otherwise = (1,0,1)
+            unless (actual == expected && preparedSiteDependenciesEquivalent cold accepted == sameHelper
+                && length (pmYieldSites accepted) == 1 && null (pmSiteRejections accepted))
+              (fail ("canonical task ignored its policy, typed helper or cancellation: " ++ show (actual,expected)))
+            repeatTask >>= \case
+              Just (_,PreparedBodyReused,warm) -> do
+                issued <- evaluate accepted >>= makeStableName
+                repeated <- runPreparedModuleTask warm >>= evaluate >>= makeStableName
+                unless (issued == repeated) (fail "receiver lost its private warm allocation")
+              _ -> fail "receiver did not publish its completed canonical task"
+  forM_ [(True,True,False),(True,False,False),(False,True,False),(True,True,True)] $
+    \(policy,helper,cancel) -> timeout 30000000 (checkSharing policy helper cancel)
+      >>= maybe (fail ("concurrent canonical task timeout " ++ show (policy,helper,cancel))) pure
   [_,incompatible] <- forM [(siblingsA,True),(siblingsB,False)] $ \(supplied,expectedReuse) -> do
     targetBodies <- newPreparedBodyCache
     transfer <- newPreparedCanonicalModuleTaskPreparer (hydratedExactEnvironment installed) targetBodies canonical $ \receiver version -> do
@@ -4913,6 +4974,7 @@ candidateRequestSitedSiblingsAt work = do
         (True,OriginalInherited _ (),OriginalAlreadyPresent) -> pure ()
         (False,OriginalUnavailable,OriginalUnavailable) -> pure ()
         _ -> fail "canonical sibling ignored the typed helper or replaced an admitted projection key"
+      pure IndependentOriginal
     transfer supplied fullOwner >>= \case
       Just (_,observation,task) -> do
         output <- runPreparedModuleTask task
@@ -4937,6 +4999,7 @@ candidateRequestSitedSiblingsAt work = do
     case (inherited,repeated,reverse order) of
       (OriginalInherited _ True,OriginalAlreadyPresent,[False,True,True]) -> pure ()
       _ -> fail "canonical sibling missed an older compatible site or mixed up its evidence"
+    pure IndependentOriginal
   transfer siblingsA fullOwner >>= \case
     Just (_,PreparedBodyReused,task) -> do
       output <- runPreparedModuleTask task

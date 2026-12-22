@@ -18,6 +18,7 @@ module Tidepool.PreparedStg
   , prepareRecoveredModule
   , prepareRecoveredBodies
   , PreparedBodyCache, newPreparedBodyCache, inheritPreparedBodyOwner, preparedBodyHasOriginalVersion, evictPreparedBodyMatching
+  , ActiveOriginals, newActiveOriginals, OriginalLowering(IndependentOriginal), shareOriginalLowering
   , OriginalReceiver, ReboundOriginal, reboundOriginalBodies, OriginalInheritance(..), inheritOriginalVersion
   , PreparedBodySnapshot, mergePreparedBodySnapshots, preparedOriginalAllocations, freezePreparedBodyCache, thawPreparedBodyCache, restrictPreparedBodySnapshot, packagePreparedBodySnapshot
   , PreparedBodyReuse(..), newPreparedOriginalModuleTaskPreparer, newPreparedCanonicalModuleTaskPreparer, newPreparedCanonicalModuleTaskPreparerWithLookup
@@ -258,11 +259,18 @@ prepareModuleWithSiteEnvironment environment env location siblings finalized =
   acquirePreparedModuleWithSiteEnvironment environment env location siblings finalized >>= runPreparedModuleTask
 
 -- | Acquired under the selected compiler context. The task retains typed
--- lowering inputs; running it does not consult or replace the live Session.
-newtype PreparedModuleTask = PreparedModuleTask (IO PreparedModule)
+-- lowering inputs. Its resolver stays lazy for modules needing no nominal
+-- lookups. Running a task never consults or replaces the live Session.
+data PreparedModuleTask = PreparedModuleTask IdentityResolver (IO PreparedModule)
 
 runPreparedModuleTask :: PreparedModuleTask -> IO PreparedModule
-runPreparedModuleTask (PreparedModuleTask action) = action
+runPreparedModuleTask (PreparedModuleTask _ action) = action
+
+withPreparedEntries :: PreparedEntryContext -> PreparedModuleTask -> PreparedModuleTask
+withPreparedEntries entries (PreparedModuleTask resolver run) =
+  PreparedModuleTask resolver $ do
+    prepared <- run
+    pure prepared {preparedExpectedEntries=entries}
 
 acquirePreparedModule :: HscEnv -> ModLocation -> Map String Id -> FinalizedModule
   -> IO PreparedModuleTask
@@ -368,9 +376,7 @@ acquireRecoveredModuleWithWorkers defining workers environment hscEnv input = do
   task <- acquireTypedBindingsWithEntryScope entries workers defining environment ExactBodySubset
     hscEnv (recoveredModule input) (recoveredLocation input)
     (recoveredTyCons input) Map.empty bindings
-  pure $ PreparedModuleTask $ do
-    prepared <- runPreparedModuleTask task
-    pure prepared { preparedExpectedEntries = ProvisionalEntries entries }
+  pure (withPreparedEntries (ProvisionalEntries entries) task)
 
 -- Fat Core's local IdInfo is not the executable interface contract. Restore
 -- only entry-relevant fields; occurrence analyses and unfoldings still belong
@@ -651,36 +657,76 @@ inheritOriginalVersion (OriginalReceiver env sites siblings) target version = tr
           tryDonors rest
         _ -> pure result
     tryBodies _ [] = pure OriginalUnavailable
-    tryBodies evidence (PreparedOriginalAlternative original prepared _:rest)
-      | not (preparedSiteDependenciesMatch sites siblings prepared) = tryBodies evidence rest
-      | otherwise = do
-          resolver <- captureIdentityResolver env (Just (hm_iface (finalizedHomeModInfo original)))
-          -- The numeric identities embedded in STG also depend on the exact
-          -- type syntax of each site. Unverifiable observations miss closed.
-          let graph = pmTypeGraph prepared
-              sameSyntax site =
-                let roots = Sites.psWireNode site : Sites.psInputNodes site
-                in case encodeTypeSyntaxIdentity (pmIdentityResolver prepared) graph roots of
-                  Left _ -> False
-                  Right prior -> case encodeTypeSyntaxIdentity resolver graph roots of
-                    Right actual -> prior == actual
-                    Left _ -> False
-          if not (all sameSyntax (pmPreparedSites prepared)) then tryBodies evidence rest else do
-            token <- evaluate prepared >>= makeStableName
-            carrier <- evaluate $ if preparedUsesSiteAuthority prepared
-              then Sites.preparedSiteRequestAuthority sites else Nothing
-            current <- evaluate prepared {preparedIdentityResolver=resolver,preparedRequestSiteTyCon=carrier}
-            allocation <- makeStableName current
-            let alternative = PreparedOriginalAlternative original current allocation
-            -- Never publish a projection key for an allocation that an
-            -- equivalent, already admitted receiver body would displace.
-            modifyMVar (cachedOriginalModules target) $ \known ->
-              let available = maybe [] Sites.orderedAlternatives (lookupOwnerEntry owner version known)
-                  matches (PreparedOriginalAlternative _ body _) =
-                    preparedSiteDependenciesMatch sites siblings body
-              in if any matches available then pure (known,OriginalAlreadyPresent)
-                 else pure (insertOriginalAlternative owner version alternative known,
-                            OriginalInherited (ReboundOriginal token current) evidence)
+    tryBodies evidence (PreparedOriginalAlternative original prepared token:rest) = do
+      rebound <- rebindOriginal sites siblings
+        (captureIdentityResolver env (Just (hm_iface (finalizedHomeModInfo original)))) prepared
+      case rebound of
+        Nothing -> tryBodies evidence rest
+        Just current -> do
+          allocation <- makeStableName current
+          let alternative = PreparedOriginalAlternative original current allocation
+          -- Never publish a projection key for an allocation that an
+          -- equivalent, already admitted receiver body would displace.
+          modifyMVar (cachedOriginalModules target) $ \known ->
+            let available = maybe [] Sites.orderedAlternatives (lookupOwnerEntry owner version known)
+                matches (PreparedOriginalAlternative _ body _) =
+                  preparedSiteDependenciesMatch sites siblings body
+            in if any matches available then pure (known,OriginalAlreadyPresent)
+               else pure (insertOriginalAlternative owner version alternative known,
+                          OriginalInherited (ReboundOriginal token current) evidence)
+
+-- A completed sibling and an overlapping task have the same obligations.
+-- Numeric sites depend on exact syntax as well as typed helper observations.
+-- The receiver supplies both its resolver and its carrier.
+rebindOriginal :: PreparedSiteEnvironment -> Map String Id -> IO IdentityResolver
+  -> PreparedModule -> IO (Maybe PreparedModule)
+rebindOriginal sites siblings resolve prepared
+  | not (preparedSiteDependenciesMatch sites siblings prepared) = pure Nothing
+  | otherwise = do
+      resolver <- resolve
+      if not (all (sameSyntax resolver) (pmPreparedSites prepared)) then pure Nothing else do
+        carrier <- evaluate $ if preparedUsesSiteAuthority prepared
+          then Sites.preparedSiteRequestAuthority sites else Nothing
+        Just <$> evaluate prepared {preparedIdentityResolver=resolver,preparedRequestSiteTyCon=carrier}
+  where
+    graph = pmTypeGraph prepared
+    sameSyntax resolver site =
+      let roots = Sites.psWireNode site : Sites.psInputNodes site
+      in case encodeTypeSyntaxIdentity (pmIdentityResolver prepared) graph roots of
+        Left _ -> False
+        Right prior -> case encodeTypeSyntaxIdentity resolver graph roots of
+          Right actual -> prior == actual
+          Left _ -> False
+
+-- Only running, independently admitted canonical tasks may share lowering.
+-- Claim the work in the executor, never while building a task list. No caller
+-- can wait for an unsubmitted task. Keep no completed entries here.
+data ActiveOriginals policy = ActiveOriginals
+  !(MVar (Map (policy,OriginalVersion) (Shared.Entry PreparedModule)))
+
+newActiveOriginals :: IO (ActiveOriginals policy)
+newActiveOriginals = ActiveOriginals <$> newMVar Map.empty
+
+data OriginalLowering
+  = IndependentOriginal
+  | SharedOriginal !(OriginalVersion -> IO PreparedModule -> IO (Bool,PreparedModule))
+
+shareOriginalLowering :: Ord policy => ActiveOriginals policy -> policy -> OriginalLowering
+shareOriginalLowering (ActiveOriginals active) policy = SharedOriginal $ \version ->
+  Shared.lookupSharedLoad active id const (\_ _ -> False) (policy,version)
+
+lowerOriginal :: OriginalLowering -> OriginalVersion -> PreparedSiteEnvironment
+  -> Map String Id -> PreparedModuleTask -> IO PreparedModule
+lowerOriginal IndependentOriginal _ _ _ task = runPreparedModuleTask task
+lowerOriginal (SharedOriginal share) version sites siblings (PreparedModuleTask resolver run) = do
+  timing <- readTimingEnabled
+  let lower = emitCount timing "world.cell.canonical_lowerings" 1 >> run
+  (joined,prepared) <- share version lower
+  if not joined then pure prepared else do
+    rebound <- rebindOriginal sites siblings (pure resolver) prepared
+    case rebound of
+      Just current -> emitCount timing "world.cell.concurrent_canonical_bodies" 1 >> pure current
+      Nothing -> emitCount timing "world.cell.concurrent_canonical_mismatches" 1 >> lower
 
 preparedBodyHasOriginalVersion :: PreparedBodyCache -> OriginalVersion -> IO Bool
 preparedBodyHasOriginalVersion cache version =
@@ -757,21 +803,21 @@ newPreparedOriginalModuleTaskPreparer :: HscEnv -> PreparedBodyCache -> ExactSco
     -> IO (Maybe (AdmittedFinalizedOriginal,PreparedBodyReuse,PreparedModuleTask)))
 newPreparedOriginalModuleTaskPreparer env cache scope = do
   admittedScope <- admitOriginalRecoveryScope env scope
-  newPreparedOriginalTaskPreparer env cache (\_ _ -> pure ())
+  newPreparedOriginalTaskPreparer env cache (\_ _ -> pure IndependentOriginal)
     (originalVersionInRecoveryScope admittedScope)
     (recoverAdmittedFinalizedOriginalWithPrevious admittedScope)
 
 -- World acquisition supplies the same opaque input used by its compiler
 -- loader. Only reached executable demand enters the existing recovery cache.
 newPreparedCanonicalModuleTaskPreparer :: HscEnv -> PreparedBodyCache
-  -> CanonicalOriginalInputs -> (OriginalReceiver -> OriginalVersion -> IO ())
+  -> CanonicalOriginalInputs -> (OriginalReceiver -> OriginalVersion -> IO OriginalLowering)
   -> IO (Map String Id -> Module
     -> IO (Maybe (AdmittedFinalizedOriginal,PreparedBodyReuse,PreparedModuleTask)))
 newPreparedCanonicalModuleTaskPreparer env cache inputs =
   newPreparedCanonicalModuleTaskPreparerWithLookup env cache (lookupCanonicalOriginalInput inputs)
 
 newPreparedCanonicalModuleTaskPreparerWithLookup :: HscEnv -> PreparedBodyCache
-  -> (Module -> Maybe CanonicalOriginalInput) -> (OriginalReceiver -> OriginalVersion -> IO ())
+  -> (Module -> Maybe CanonicalOriginalInput) -> (OriginalReceiver -> OriginalVersion -> IO OriginalLowering)
   -> IO (Map String Id -> Module
     -> IO (Maybe (AdmittedFinalizedOriginal,PreparedBodyReuse,PreparedModuleTask)))
 newPreparedCanonicalModuleTaskPreparerWithLookup env cache lookupInput inherit = do
@@ -791,7 +837,7 @@ newPreparedCanonicalModuleTaskPreparerWithLookup env cache lookupInput inherit =
 -- Both acquisition routes share version selection, site validation, decoded
 -- Core alternatives and body preparation. Neither cache hit changes custody.
 newPreparedOriginalTaskPreparer :: HscEnv -> PreparedBodyCache
-  -> (OriginalReceiver -> OriginalVersion -> IO ())
+  -> (OriginalReceiver -> OriginalVersion -> IO OriginalLowering)
   -> (Module -> Maybe OriginalVersion)
   -> (Module -> Maybe (OriginalVersion,FinalizedModule)
       -> IO (Maybe (OriginalVersion,AdmittedFinalizedOriginal)))
@@ -802,7 +848,7 @@ newPreparedOriginalTaskPreparer env cache inherit versionFor recover = do
   siteEnvironment <- resolvePreparedSiteEnvironment env
   pure $ \siblings owner -> do
     let key = versionFor owner
-    forM_ key (inherit (OriginalReceiver env siteEnvironment siblings))
+    strategy <- maybe (pure IndependentOriginal) (inherit (OriginalReceiver env siteEnvironment siblings)) key
     alternatives <- maybe (pure Sites.emptyOrderedAlternatives) (\version -> fromMaybe Sites.emptyOrderedAlternatives . lookupOwnerEntry owner version
       <$> readMVar (cachedOriginalModules cache)) key
     let previous = (,) <$> key <*> ((\(PreparedOriginalAlternative original _ _) -> original)
@@ -814,16 +860,18 @@ newPreparedOriginalTaskPreparer env cache inherit versionFor recover = do
       Nothing -> pure Nothing
       Just (version,admitted) -> case hit of
         Just prepared | not disabled ->
-          pure (Just (admitted,PreparedBodyReused,PreparedModuleTask (pure prepared)))
+          pure (Just (admitted,PreparedBodyReused,PreparedModuleTask (pmIdentityResolver prepared) (pure prepared)))
         _ -> do
           originalModule <- evaluate (admittedOriginalModule admitted)
-          task <- acquirePreparedModuleWithSiteEnvironment siteEnvironment env
+          task@(PreparedModuleTask resolver _) <- acquirePreparedModuleWithSiteEnvironment siteEnvironment env
             (admittedOriginalLocation admitted) siblings originalModule
           let observation = case hit of
                 Just _ | disabled -> PreparedBodyDisabled
                 _ -> PreparedBodyMiss
-          pure (Just (admitted,observation,PreparedModuleTask $ do
-            prepared <- runPreparedModuleTask task
+              lowering | disabled || key /= Just version = IndependentOriginal
+                       | otherwise = strategy
+          pure (Just (admitted,observation,PreparedModuleTask resolver $ do
+            prepared <- lowerOriginal lowering version siteEnvironment siblings task
             allocation <- evaluate prepared >>= makeStableName
             modifyMVar_ (cachedOriginalModules cache)
               (pure . insertOriginalAlternative (originalVersionOwner version) version
@@ -1291,9 +1339,7 @@ acquireRecoveredWithWorkers workers environment hscEnv owner context bindings = 
     task <- acquireRecoveredModuleWithWorkers (Just (ownerInterfaceModIface context)) workers environment hscEnv
       (RecoveredModuleInput owner (ownerInterfaceLocation context)
         (ownerInterfaceTyCons context) bindings (ownerInterfaceEntries context))
-    pure (PreparedModuleTask $ do
-      output <- runPreparedModuleTask task
-      pure output { preparedExpectedEntries = DeclaringEntries context })
+    pure (withPreparedEntries (DeclaringEntries context) task)
   pure $ case prepared of
     Left reason -> Left (RecoveredModulePreparationFailure owner reason)
     Right value -> Right value
@@ -1450,5 +1496,5 @@ acquireBindingsWithScope resolver timing subsetScope entries hscEnv thisModule l
               ++ showSDocUnsafe (ppr reference)))
         Nothing -> ioError (userError ("recovered external entry absent from declaring interface: "
           ++ showSDocUnsafe (ppr reference)))
-  pure $ PreparedModuleTask $
+  pure $ PreparedModuleTask resolver $
     timeModuleDetailPhase timing "prepared_graph" "prepared_stg_service" thisModule lower

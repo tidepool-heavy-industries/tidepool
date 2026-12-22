@@ -1024,6 +1024,15 @@ only through the actual boot environment and NameCache; request-site-dependent
 preparation stays local. Snapshots contain completed cache entries only, never
 in-flight loaders or mutable nested caches.
 
+Overlapping World tasks with the same compiler policy and complete original
+version may share a running canonical Core-to-STG lowering. Claim work only
+inside the executing task to avoid waiting on an unsubmitted job. The active
+table forgets the result at settlement. A failed producer releases its peers
+to compute independently. Keep proof custody and raw projections private.
+Apply the same typed sibling and site-syntax checks as for a completed donor,
+using the receiving task's resolver and carrier. Only successful output
+publication may retain a new prepared body beyond the request.
+
 Compiler-only completion publishes its recovery at that operation's success.
 Prepared output writers claim a one-shot operation before materialization;
 source, turn and activation-preview terminals publish only after their required

@@ -322,6 +322,7 @@ import Tidepool.PreparedRecovery (PackageExpansion)
 import Tidepool.PreparedStg (PackagePreparationContext, newPackagePreparationContext, packagePreparationEnvironment, samePackagePreparationContext,
   PreparedBodySnapshot, freezePreparedBodyCache, thawPreparedBodyCache, restrictPreparedBodySnapshot, packagePreparedBodySnapshot, PreparedModule, PreparedModuleTask, pmModule, preparedUsesSiteAuthority, resolvePreparedSiteEnvironment, preparedSiteDependenciesMatch, preparedSiteDependenciesEquivalent, acquirePreparedModuleWithSiteEnvironment, runPreparedModuleTask
   , PrivateDriver, tidyPrivateDriver, privateDriverGuts, privateDriverInstanceOwners, acquirePrivateDriver
+  , ActiveOriginals, newActiveOriginals, OriginalLowering(IndependentOriginal), shareOriginalLowering
   , newPreparedCanonicalModuleTaskPreparer, PreparedBodyReuse(..), PreparedBodyCache, newPreparedBodyCache, mergePreparedBodySnapshots, inheritPreparedBodyOwner, OriginalReceiver, OriginalInheritance(..), inheritOriginalVersion, preparedBodyHasOriginalVersion, evictPreparedBodyMatching)
 import Tidepool.FatIface
   ( FatIfaceSnapshot, freezeFatIfaceCache, thawFatIfaceCache, selectFatIfaceSnapshot, restrictFatIfaceSnapshot
@@ -2482,7 +2483,7 @@ type WorldModuleVersions = Map.Map Module (Map.Map MemoSelectionKey (Map.Map Mem
 -- owns the boot flags; captured source bytes own module-local OPTIONS pragmas.
 -- Public-module metadata never issues this policy or completed dependency rows.
 data WorldDependencyPolicy = WorldDependencyPolicy !BS.ByteString !BS.ByteString !BS.ByteString !BS.ByteString
-  deriving (Eq)
+  deriving (Eq, Ord)
 newtype WorldCanonicalRecovery = WorldCanonicalRecovery (Map.Map OriginalVersion HomeRecoverySlice)
 
 emptyWorldCanonicalRecovery :: WorldCanonicalRecovery
@@ -2498,8 +2499,8 @@ mergeWorldCanonicalRecovery (WorldCanonicalRecovery additions) (WorldCanonicalRe
 data WorldCanonicalCandidates = WorldCanonicalCandidates !WorldCanonicalRecovery
   !(IORef (Maybe [(Integer,WorldCanonicalRecovery)]))
 
-noWorldCanonicalRecovery :: OriginalReceiver -> RecoveryWorkspace -> OriginalVersion -> IO ()
-noWorldCanonicalRecovery _ _ _ = pure ()
+noWorldCanonicalRecovery :: OriginalReceiver -> RecoveryWorkspace -> OriginalVersion -> IO OriginalLowering
+noWorldCanonicalRecovery _ _ _ = pure IndependentOriginal
 
 -- Scan the retained tickets once. Canonical bodies have their own exact
 -- version check. A qualification additionally requires the same selected
@@ -2756,9 +2757,9 @@ sealWorldCanonicalRecovery (PendingWorldDependencies _ _ _ _ _ recovery _ pendin
   writeIORef pending (Just (WorldDependencyAdditions captured (mergeWorldCanonicalRecovery additions known) Map.empty support))
 
 inheritWorldCanonicalRecovery :: CompilerWorldCache -> WorldDependencyPolicy -> IssuedWorldRealization
-  -> WorldCanonicalCandidates -> OriginalReceiver -> RecoveryWorkspace -> OriginalVersion -> IO ()
+  -> WorldCanonicalCandidates -> OriginalReceiver -> RecoveryWorkspace -> OriginalVersion -> IO OriginalLowering
 inheritWorldCanonicalRecovery cache policy reference
-    (WorldCanonicalCandidates (WorldCanonicalRecovery roots) siblings) receiver current version =
+    (WorldCanonicalCandidates (WorldCanonicalRecovery roots) siblings) receiver current version = do
   case Map.lookup version roots of
     Just local -> do
       HomeRecoverySlice owner _ (RecoverySnapshot _ _ prepared raw) <- validate local
@@ -2787,6 +2788,7 @@ inheritWorldCanonicalRecovery cache policy reference
             ++ ":" ++ moduleNameString (moduleName owner)) rank
           emitCount timing "world.cell.sibling_canonical_bodies" 1
           emitCount timing "world.cell.sibling_projection_offers" (fromIntegral added)
+  evaluate (shareOriginalLowering (activeCanonicalOriginals cache) policy)
   where
     bodies = compilerPreparedBodies current
     offer rank candidate = do
@@ -2863,12 +2865,15 @@ data CompilerWorldCache = CompilerWorldCache
   , nextCompilerWorldTicket :: !Integer
   , compilerWorldRetainedBytes :: !Integer
   , compilerWorldRetainedNodes :: !Int
+  , activeCanonicalOriginals :: !(ActiveOriginals WorldDependencyPolicy)
   , compilerWorldPayloads :: !WorldPayloads
   , compilerWorldBackingAccounts :: Map.Map FilePath WorldBackingAccounting
   }
 
-emptyCompilerWorldCache :: CompilerWorldCache
-emptyCompilerWorldCache = CompilerWorldCache Map.empty Map.empty 0 0 0 emptyWorldPayloads Map.empty
+newCompilerWorldCache :: IO CompilerWorldCache
+newCompilerWorldCache = do
+  active <- newActiveOriginals
+  pure (CompilerWorldCache Map.empty Map.empty 0 0 0 active emptyWorldPayloads Map.empty)
 
 lookupCompilerWorld :: String -> CompilerWorldCache -> Maybe HeldCompilerWorld
 lookupCompilerWorld root cache =
@@ -5124,7 +5129,7 @@ data CycleState = TransactionCycle
   -- Ordinary products are candidates only after current World source admission.
   -- They never enter the World's committed inventory without normal completion.
   , cycleFallbackSourceVersions :: WorldModuleVersions
-  , cycleCanonicalRecovery :: OriginalReceiver -> RecoveryWorkspace -> OriginalVersion -> IO ()
+  , cycleCanonicalRecovery :: OriginalReceiver -> RecoveryWorkspace -> OriginalVersion -> IO OriginalLowering
   , cycleActivateRecovery :: Map.Map Module CompletedModuleVersion -> IO RecoveryWorkspace
   , cycleInterpreter :: IORef CompilerInterpreterState
   , cyclePackageFinder :: PackageFinderFacts
@@ -9285,8 +9290,9 @@ runCompileCycle selection cycleState retained incarnation timing requestIdentity
             Just inputs -> do
               cache <- maybe newPreparedBodyCache (pure . compilerPreparedBodies) canonicalRecovery
               Just <$> newPreparedCanonicalModuleTaskPreparer canonicalEnvironmentForTasks cache inputs
-                (\receiver version -> forM_ canonicalRecovery $ \recovery ->
-                  cycleCanonicalRecovery cycleState receiver recovery version)
+                (\receiver version -> case canonicalRecovery of
+                  Nothing -> pure IndependentOriginal
+                  Just recovery -> cycleCanonicalRecovery cycleState receiver recovery version)
           let prepareCanonical summary input = do
                 prepare <- maybe (liftIO (throwIO WorldCellCorrupt)) pure canonicalPrepare
                 siblings <- liftIO (readIORef preparedSiblingsRef)
@@ -11142,7 +11148,7 @@ withCompiledWorldNativeCoordinates :: CompiledWorldStage
 withCompiledWorldNativeCoordinates (CompiledWorldStage _ _ _ (WorldNativeCoordinates admission world inputs stage _) _ guard _) use =
   guard >> use admission world inputs stage
 
-inheritCompiledWorldCanonicalRecovery :: CompiledWorldStage -> OriginalReceiver -> OriginalVersion -> IO ()
+inheritCompiledWorldCanonicalRecovery :: CompiledWorldStage -> OriginalReceiver -> OriginalVersion -> IO OriginalLowering
 inheritCompiledWorldCanonicalRecovery (CompiledWorldStage _ completion _ _ recovery guard _) receiver version = do
   cache <- guard
   let PendingWorldDependencies _ _ reference policy roots _ _ _ = worldCompilerCompletionDependencies completion
@@ -11380,7 +11386,8 @@ withCompilerUniverse mode baseIncludes useRequests = do
       CompilerBootContext environment _ -> newPackagePreparationContext environment
     originalInputs <- liftIO newExactInputOwner
     initialRecovery <- liftIO (newPackageRecoveryOwner originalInputs packagePreparation)
-    universe <- liftIO (newIORef (CompilerUniverse boot Map.empty Map.empty initialRecovery interpreter originalInputs packageAssociation emptyCompilerWorldCache worldDirectory))
+    worlds <- liftIO newCompilerWorldCache
+    universe <- liftIO (newIORef (CompilerUniverse boot Map.empty Map.empty initialRecovery interpreter originalInputs packageAssociation worlds worldDirectory))
     -- The index owns backing retirement and publication. Borrowers can
     -- outlive eviction from the reuse index, including multiple borrowers
     -- of the same realization. No compilation runs under this lock.

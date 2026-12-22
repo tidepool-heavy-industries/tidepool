@@ -162,7 +162,7 @@ import Tidepool.DependencyPlan
 import Tidepool.WorkerServer (NativeDemandExchange, requireNativeDemandOwner)
 import Tidepool.PreparedStg
   ( PreparedModule, pmModule, pmSitedSiblings, runPreparedModuleTask
-  , PreparedBodyCache, PreparedBodyReuse(..), newPreparedBodyCache, newPreparedOriginalModuleTaskPreparer, newPreparedCanonicalModuleTaskPreparerWithLookup, acquirePreparedModule )
+  , PreparedBodyCache, OriginalLowering(IndependentOriginal), PreparedBodyReuse(..), newPreparedBodyCache, newPreparedOriginalModuleTaskPreparer, newPreparedCanonicalModuleTaskPreparerWithLookup, acquirePreparedModule )
 import Tidepool.CompilerExecution (CompilerExecutor, withCompilerExecutor, serialCompilerExecutionGrant, runCompilerTasks, runCompilerTasksWithAttempt)
 import Tidepool.HomeProducts
   ( OriginalVersion, CanonicalOriginalInput, CanonicalOriginalInputs, validateCanonicalOriginalInputs, canonicalOriginalInputAdditions, canonicalOriginalInputEntries, canonicalOriginalVersion, lookupCanonicalOriginalInput
@@ -1268,8 +1268,9 @@ newOriginalProductWorklist pipelineBasis completedRaw cache executor reuse env e
   supportRef <- newIORef Map.empty
   let lookupCanonical = basisRecoverableCanonicalSource basis
   canonicalPreparer <- newPreparedCanonicalModuleTaskPreparerWithLookup env cache lookupCanonical $ \receiver version ->
-    forM_ sourceInputs $ \(WorldStageInputs stage _ _ _ _ _ _) ->
-      inheritCompiledWorldCanonicalRecovery stage receiver version
+    case sourceInputs of
+      Nothing -> pure IndependentOriginal
+      Just (WorldStageInputs stage _ _ _ _ _ _) -> inheritCompiledWorldCanonicalRecovery stage receiver version
   let canonicalVersion = maybe (const Nothing) originalVersionLookup exact
       ownerVersion selected owner =
         let unit = unitString (moduleUnit owner)
