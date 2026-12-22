@@ -188,7 +188,7 @@ pub use publication::{
     PublicationCancellation, PublicationClaim, PublicationDecision, PublicationPhase,
 };
 // Composition roots wire the sessions' shared immutable native image cache
-// through [`resident::ResidentSession::set_image_registry`].
+// through [`resident::ResidentSession::unbootstrapped_with_images`].
 pub use tidepool_codegen::prepared_program::ImageRegistry;
 
 pub use recovery::{

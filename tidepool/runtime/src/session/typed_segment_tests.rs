@@ -927,8 +927,7 @@ fn effectful_expression_runs_once_and_discards_lazy_result() {
     use tidepool_toolchain::timing::{HostWorkCounter as C, HostWorkObservation};
 
     let mut session = SemanticSession::new();
-    let images = Arc::new(tidepool_codegen::prepared_program::ImageRegistry::new());
-    session.resident.set_image_registry(images.clone());
+    let images = session.resident.image_registry();
     let before = session.resident.binding_names_in(session.public);
     let generation = session.resident.val_gen();
     let first = HostWorkObservation::new();
@@ -3543,8 +3542,8 @@ mod world_component_controls {
             )
             .unwrap()
             .with_validation_include(effects.include_paths().to_vec());
-            let mut persistent = PersistentSession::new(Some(lib), 1024 * 1024);
-            persistent.set_image_registry(images.clone());
+            let mut persistent =
+                PersistentSession::with_image_registry(Some(lib), 1024 * 1024, images.clone());
             let public = persistent.mint_scope(ScopeId::ROOT).unwrap();
             let public_source = persistent.adopt_initial_notebook_scope(public).unwrap();
             let trace = Arc::new(CaptureMutex::new(Vec::new()));

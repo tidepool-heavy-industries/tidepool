@@ -2766,11 +2766,8 @@ pub struct PreparedEngine {
     /// refusal). The prepared route's analogue of
     /// `PreparedEngine::heap_stats`'s `gc_count` -- see [`Self::heap_stats`].
     major_collections: u64,
-    /// Shared with every other machine of this run when the composition
-    /// root wires one up ([`Self::set_image_registry`]); `None` keeps
-    /// today's behavior (every install compiles its own image). A registry
-    /// hit installs the already-compiled `Arc<CompiledProgram>` through
-    /// [`PreparedMachine::install_shared`] instead of compiling again.
+    /// Persistent sessions supply their image owner at bootstrap. Standalone
+    /// engines can also compile directly into their own machine.
     registry: Option<Arc<ImageRegistry>>,
 }
 
@@ -3052,23 +3049,6 @@ impl PreparedEngine {
         })
     }
 
-    /// Share `registry` with this engine's machine: every later install
-    /// consults it before compiling (see [`Self::install`] and the
-    /// off-checkout split), and the compiling install's image is the one
-    /// every other machine holding the same `Arc<ImageRegistry>` reuses.
-    /// Set once by the composition root that owns a run's machines (e.g. a
-    /// `ChildSessionFactory`); `None` (the default) keeps every install
-    /// compiling its own image, exactly as before this existed.
-    pub fn set_image_registry(&mut self, registry: Arc<ImageRegistry>) {
-        self.registry = Some(registry);
-    }
-
-    /// The registry this engine shares its installs with, if any.
-    #[must_use]
-    pub fn image_registry(&self) -> Option<&Arc<ImageRegistry>> {
-        self.registry.as_ref()
-    }
-
     /// Compile `linked` (or reuse an already-compiled image) and install it,
     /// consulting [`Self::registry`] when this engine has one. Shared by
     /// [`Self::install`]'s single-checkout path.
@@ -3185,11 +3165,11 @@ impl PreparedEngine {
     /// no provisional legacy program or metadata becomes visible first.
     pub(crate) fn empty_certified(
         nursery_bytes: usize,
-        registry: Option<Arc<ImageRegistry>>,
+        registry: Arc<ImageRegistry>,
     ) -> Result<Self, PreparedRuntimeError> {
         let machine = PreparedMachine::empty(PreparedMachineOptions { nursery_bytes })
             .map_err(PreparedRuntimeError::Install)?;
-        Ok(Self::from_machine(machine, registry))
+        Ok(Self::from_machine(machine, Some(registry)))
     }
 
     /// The rows of `facts` that installing it would make canonical: every
@@ -7118,7 +7098,7 @@ pub(super) mod tests {
     /// import-resolution path a live turn does, not the hand-assembled
     /// `MachineImports` `install_importing` uses.
     fn engine_with_bound_producer(
-        force: bool,
+        registry: Option<Arc<ImageRegistry>>,
     ) -> (
         PreparedEngine,
         ProgramId,
@@ -7128,22 +7108,12 @@ pub(super) mod tests {
     ) {
         let prepared = producer_program();
         let top = prepared.entry();
-        let (mut engine, first) = PreparedEngine::bootstrap(prepared).expect("producer bootstraps");
-        if force {
-            engine
-                .machine
-                .run_entry(
-                    first,
-                    top,
-                    &[],
-                    PreparedCallOptions {
-                        observation_budget: RunOptions::default().observation_budget,
-                        collect_before_observation: true,
-                    },
-                    RealmId::ROOT,
-                )
-                .expect("producer entry runs");
-        }
+        let (mut engine, first) = PreparedEngine::bootstrap_shared(
+            prepared,
+            RunOptions::default().nursery_bytes,
+            registry,
+        )
+        .expect("producer bootstraps");
         let handle = engine
             .machine
             .retain_top(first, top)
@@ -7292,10 +7262,8 @@ pub(super) mod tests {
     #[test]
     fn native_install_refusal_retains_stage_on_shared_and_owned_images() {
         for shared in [false, true] {
-            let (mut engine, first, _, bindings, index) = engine_with_bound_producer(false);
-            if shared {
-                engine.set_image_registry(Arc::new(ImageRegistry::new()));
-            }
+            let (mut engine, first, _, bindings, index) =
+                engine_with_bound_producer(shared.then(Arc::default));
             let (mut foreign, foreign_program, foreign_top) = producer_machine();
             let foreign_handle = foreign.retain_top(foreign_program, foreign_top).unwrap();
             let source = engine.installed_program_sources(first).clone();
@@ -10494,18 +10462,17 @@ pub(super) mod tests {
     fn two_engines_sharing_one_registry_the_second_install_is_a_registry_hit() {
         let registry = Arc::new(ImageRegistry::new());
         let bootstrap_site = 30;
-        let (mut engine_a, _) = PreparedEngine::bootstrap(verb_program(
-            bootstrap_site,
-            closed_reply_type(DeclarationForm::Text),
-        ))
-        .expect("engine a bootstraps");
-        let (mut engine_b, _) = PreparedEngine::bootstrap(verb_program(
-            bootstrap_site,
-            closed_reply_type(DeclarationForm::Text),
-        ))
-        .expect("engine b bootstraps its own, independent machine");
-        engine_a.set_image_registry(Arc::clone(&registry));
-        engine_b.set_image_registry(Arc::clone(&registry));
+        let bootstrap = || {
+            PreparedEngine::bootstrap_shared(
+                verb_program(bootstrap_site, closed_reply_type(DeclarationForm::Text)),
+                RunOptions::default().nursery_bytes,
+                Some(Arc::clone(&registry)),
+            )
+            .expect("independent machine")
+        };
+        let (mut engine_a, _) = bootstrap();
+        let (mut engine_b, _) = bootstrap();
+        assert_eq!((registry.misses(), registry.hits()), (1, 1));
 
         let bindings = BindingTable::new();
         let index = BindingIndex::new();
@@ -10521,10 +10488,10 @@ pub(super) mod tests {
             .expect("engine a compiles and registers the image");
         assert_eq!(
             registry.misses(),
-            1,
+            2,
             "engine a's install is a registry miss"
         );
-        assert_eq!(registry.hits(), 0);
+        assert_eq!(registry.hits(), 1);
 
         engine_b
             .install(
@@ -10536,10 +10503,10 @@ pub(super) mod tests {
             .expect("engine b installs the same content against its own machine");
         assert_eq!(
             registry.hits(),
-            1,
+            2,
             "engine b's install of the same linked program content is a registry hit"
         );
-        assert_eq!(registry.misses(), 1, "no second compile happened");
+        assert_eq!(registry.misses(), 2, "no second compile happened");
     }
     #[test]
     fn staged_publications_preserve_real_binding_winners_after_private_retirement() {

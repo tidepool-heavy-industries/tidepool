@@ -403,6 +403,13 @@ impl Notebook {
     }
 
     fn with_effects(decls: &[tidepool_mcp::EffectDecl]) -> Self {
+        Self::with_images(decls, Arc::default())
+    }
+
+    fn with_images(
+        decls: &[tidepool_mcp::EffectDecl],
+        images: Arc<tidepool_runtime::session::ImageRegistry>,
+    ) -> Self {
         eval_harness::require_extract();
         let effects = TestEffectSurface::minimal(decls).expect("materialize effect surface");
         let preamble = effects.preamble().to_owned();
@@ -417,11 +424,12 @@ impl Notebook {
         .expect("open decl plane")
         .with_validation_include(vec![eval_harness::prelude_path()]);
         include.push(lib.include_dir().to_path_buf());
-        let mut session = ResidentSession::unbootstrapped(
+        let mut session = ResidentSession::unbootstrapped_with_images(
             frunk::HNil,
             tidepool_mcp::CapturedOutput::new(),
             tidepool_runtime::DEFAULT_NURSERY_SIZE,
             Some(lib),
+            images,
         );
         let source = session
             .mint_isolated_scope_with_lease()
@@ -762,13 +770,9 @@ fn parcel_crosses_two_resident_sessions_sharing_one_image_registry() {
     use std::sync::Arc;
     use tidepool_runtime::session::ImageRegistry;
 
-    let mut left = Notebook::new();
-    let mut right = Notebook::new();
-
-    // The warmup already selects exact native support images for each machine.
     let registry = Arc::new(ImageRegistry::new());
-    left.session.set_image_registry(Arc::clone(&registry));
-    right.session.set_image_registry(Arc::clone(&registry));
+    let mut left = Notebook::with_images(&[], Arc::clone(&registry));
+    let mut right = Notebook::with_images(&[], Arc::clone(&registry));
 
     let warm = left.prepare_expression("pure (0 :: Int)");
     left.expression(&warm);

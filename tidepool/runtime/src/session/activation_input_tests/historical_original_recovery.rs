@@ -67,8 +67,8 @@ fn run_history() {
     .with_validation_include(effects.include_paths().to_vec());
     tidepool_testing::with_settlement(|settlement| recovery.attach_root(&mut lib, settlement))
         .unwrap();
-    let mut persistent = PersistentSession::new(Some(lib), 1024 * 1024);
-    persistent.set_image_registry(images.clone());
+    let mut persistent =
+        PersistentSession::with_image_registry(Some(lib), 1024 * 1024, images.clone());
     let public_source = persistent.mint_notebook_scope_with_lease(None).unwrap();
     let public = public_source.scope();
     let mut runtime =
@@ -522,8 +522,8 @@ fn run_history() {
     tidepool_testing::with_settlement(|settlement| recovery.attach_root(&mut lib, settlement))
         .unwrap();
     let images = Arc::new(ImageRegistry::new());
-    let mut persistent = PersistentSession::new(Some(lib), 1024 * 1024);
-    persistent.set_image_registry(images.clone());
+    let mut persistent =
+        PersistentSession::with_image_registry(Some(lib), 1024 * 1024, images.clone());
     let public = persistent.recover_public_scope(&cold_owner).unwrap();
     let public_source = persistent.adopt_initial_notebook_scope(public).unwrap();
     let mut runtime =

@@ -2113,7 +2113,6 @@ async fn run_owned(
                 source,
                 program,
                 child_session_factory,
-                image_registry,
                 recovery_store,
             },
         ) = match preparation_owner.prepare_resident_root(|settlement| {
@@ -2161,8 +2160,7 @@ async fn run_owned(
             .with_child_session_factory(child_session_factory)
             .with_handler_effect_support(
                 exomonad_tool::InstalledEffectSupport::installed_effect_support,
-            )
-            .with_image_registry(image_registry);
+            );
         // Production hosts retain the launching machine. Dedicated acceptance
         // campaigns select the existing capability with the owner-produced root.
         #[cfg(test)]
@@ -3563,7 +3561,6 @@ struct CompiledRootMetadata {
     program: Arc<tidepool_runtime::session::CompiledTurn>,
     child_session_factory:
         exomonad_actor::ChildSessionFactory<ExomonadHandlerStack, CapturedOutput>,
-    image_registry: Arc<tidepool_runtime::session::ImageRegistry>,
     recovery_store: Arc<tidepool_runtime::session::RunRecoveryStore>,
 }
 
@@ -3689,12 +3686,6 @@ fn compile_root(
     let child_run_root = run_root.to_path_buf();
     let child_run_lease = Arc::clone(&host_incarnation);
     let child_recovery_store = Arc::clone(&recovery_store);
-    // This run's one shared image cache: installed on the forest
-    // (`ResidentForest::with_image_registry`) so it is applied to every
-    // session's engine, root and child alike, including each session's
-    // bootstrap install (`PersistentSession::set_image_registry` holds it
-    // for the first turn).
-    let image_registry = Arc::clone(prepared.image_registry());
     let display_owners = Arc::new(tidepool_runtime::session::ActivationDisplayOwners::default());
     let child_display_owners = Arc::clone(&display_owners);
     let child_prepared_driver = Arc::clone(&prepared);
@@ -3704,7 +3695,6 @@ fn compile_root(
     > = Arc::new(move |child_session_id, source_layer, settlement| {
         // The source owner retains native images between fresh child installs;
         // the registry itself continues to hold only weak references.
-        let _native_driver = &child_prepared_driver;
         let child_declarations = exomonad_effect_declarations();
         let mut module_env = tidepool_mcp::session_decl_module_env_hiding(
             &child_declarations,
@@ -3734,7 +3724,7 @@ fn compile_root(
         let child_event_handler =
             RepoEventHandler::with_source(Box::new(InertObservationSource), EventConfig::default());
         let child_worktree_handler = child_worktree_handler.clone();
-        let mut machine = ResidentSession::unbootstrapped(
+        let mut machine = ResidentSession::unbootstrapped_with_images(
             host_handlers(
                 &child_workspace_root,
                 child_journal.clone(),
@@ -3745,11 +3735,12 @@ fn compile_root(
             CapturedOutput::new(),
             DEFAULT_NURSERY_SIZE,
             Some(library),
+            Arc::clone(child_prepared_driver.image_registry()),
         );
         machine.set_activation_display_owners(Arc::clone(&child_display_owners));
         Ok(Box::new(machine))
     });
-    let mut machine = ResidentSession::unbootstrapped(
+    let mut machine = ResidentSession::unbootstrapped_with_images(
         host_handlers(
             &config.workspace,
             journal,
@@ -3760,6 +3751,7 @@ fn compile_root(
         CapturedOutput::new(),
         DEFAULT_NURSERY_SIZE,
         Some(library),
+        Arc::clone(prepared.image_registry()),
     );
     machine.set_activation_display_owners(display_owners);
 
@@ -3778,8 +3770,6 @@ fn compile_root(
         EffectRunPolicy::HandleOrSuspend,
         LivePayloadPolicy::HASKELL_EFFECT_VALUE,
     )?;
-    // Keep the driver's image registry for subsequent work on this machine.
-    machine.set_image_registry(Arc::clone(&image_registry));
     let capabilities =
         admitted_capabilities(config.workspace_inputs.as_ref()).map_err(runtime_error)?;
     let root_model = capabilities
@@ -3827,7 +3817,6 @@ fn compile_root(
             source,
             program: compiled,
             child_session_factory,
-            image_registry,
             recovery_store,
         },
     ))

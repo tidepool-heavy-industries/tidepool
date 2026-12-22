@@ -133,7 +133,6 @@ impl ModelFreeSession {
                 source,
                 program,
                 child_session_factory,
-                image_registry,
                 ..
             },
         ) = exomonad_actor::CompilerPreparationOwner::new().prepare_resident_root(
@@ -170,8 +169,7 @@ impl ModelFreeSession {
             .with_child_session_factory(child_session_factory)
             .with_handler_effect_support(
                 exomonad_tool::InstalledEffectSupport::installed_effect_support,
-            )
-            .with_image_registry(image_registry);
+            );
         // Bootstrap and optional host services are installed before admission,
         // so the actor derives its available effects from the actual instances.
         forest = configure_forest(forest, Arc::clone(&program), session_root.path())?;

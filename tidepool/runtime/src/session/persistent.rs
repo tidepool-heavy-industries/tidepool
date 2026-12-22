@@ -408,9 +408,8 @@ pub struct PersistentSession {
     /// The exact bootstrap dependencies sealed by the host's initialization
     /// entry before actor admission. Transfer never imports old heap roots.
     recovery_initialization: Option<RecoveryInitialization>,
-    /// The image registry the machine installs through, held here so a
-    /// registry given before the first turn reaches the bootstrap install.
-    image_registry: Option<Arc<tidepool_codegen::prepared_program::ImageRegistry>>,
+    /// Every installation and off-checkout preparation uses this same owner.
+    image_registry: Arc<ImageRegistry>,
     /// The constructor metadata unioned across turns (`insert_checked`, monotone:
     /// later turns are a subset), so an ADT value bound earlier renders with real
     /// con names later.
@@ -691,7 +690,15 @@ impl PersistentSession {
     /// Build an idle session core. `lib` is the persistent declaration environment (`Some` for the repl
     /// and the accumulating harness; `None` for a session with no persistent declarations). The
     /// machine is not bootstrapped until the first turn.
-    pub fn new(mut lib: Option<SessionLib>, nursery_size: usize) -> Self {
+    pub fn new(lib: Option<SessionLib>, nursery_size: usize) -> Self {
+        Self::with_image_registry(lib, nursery_size, Arc::default())
+    }
+
+    pub(crate) fn with_image_registry(
+        mut lib: Option<SessionLib>,
+        nursery_size: usize,
+        image_registry: Arc<ImageRegistry>,
+    ) -> Self {
         // Recovery retains original type interfaces even when their heap
         // values are lost. Their module identities cannot be issued again.
         if let Some(lib) = &mut lib {
@@ -714,7 +721,7 @@ impl PersistentSession {
             invocation_cpu_budget: None,
             machine_incarnation: None,
             recovery_initialization: None,
-            image_registry: None,
+            image_registry,
             session_table: DataConTable::new(),
             lib,
             bindings: BindingTable::new(),
@@ -1134,7 +1141,7 @@ impl PersistentSession {
         let mut bootstrap = if self.machine.is_none() {
             Some(PreparedEngine::empty_certified(
                 self.nursery_size,
-                self.image_registry.clone(),
+                self.certified_image_registry(),
             )?)
         } else {
             None
@@ -1489,27 +1496,9 @@ impl PersistentSession {
         self.machine.is_some()
     }
 
-    /// Share `registry` with this session's machine: applied to the engine
-    /// now if it exists, and to the bootstrap install otherwise.
-    pub fn set_image_registry(
-        &mut self,
-        registry: Arc<tidepool_codegen::prepared_program::ImageRegistry>,
-    ) {
-        if let Some(engine) = self.machine.as_mut() {
-            engine.set_image_registry(Arc::clone(&registry));
-        }
-        self.image_registry = Some(registry);
-    }
-
-    /// One shared immutable-code cache for this session's certified turns,
-    /// including the first turn before its machine exists.
-    pub(crate) fn certified_image_registry(&mut self) -> Arc<ImageRegistry> {
-        if let Some(registry) = &self.image_registry {
-            return Arc::clone(registry);
-        }
-        let registry = Arc::new(ImageRegistry::new());
-        self.set_image_registry(Arc::clone(&registry));
-        registry
+    /// Native group matching requires the same physical compiled images.
+    pub(crate) fn certified_image_registry(&self) -> Arc<ImageRegistry> {
+        Arc::clone(&self.image_registry)
     }
 
     pub(crate) fn replace_invocation_cancel(
@@ -1726,7 +1715,7 @@ impl PersistentSession {
                 let (mut engine, program) = PreparedEngine::bootstrap_shared(
                     prepared,
                     self.nursery_size,
-                    self.image_registry.clone(),
+                    Some(self.certified_image_registry()),
                 )?;
                 engine.set_invocation_cancel(self.invocation_cancel.clone());
                 engine.set_invocation_cpu_budget(self.invocation_cpu_budget.clone());
@@ -5733,7 +5722,6 @@ pub(super) mod checkpoint_scope_tests {
     #[test]
     fn scoped_prepared_inventory_keeps_historical_roots_and_excludes_sibling_instances() {
         let mut session = PersistentSession::new(None, 1024 * 1024);
-        session.set_image_registry(Arc::new(ImageRegistry::new()));
         let public_source = session.mint_isolated_scope_with_lease().unwrap();
         let public = public_source.scope();
         let identity = source_action(&mut session, &public_source, |session| {

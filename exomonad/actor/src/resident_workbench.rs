@@ -5718,27 +5718,9 @@ struct ResidentMachineAccess<H, O> {
     /// [`crate::start::child_session_eligibility`] for the one caller that
     /// consults this.
     child_session_factory: Option<ChildSessionFactory<H, O>>,
-    /// The compiled turn a fresh child session bootstraps with before
-    /// anything imports into it — the SAME program the composition root
-    /// itself bootstrapped with (`bridge/facade`'s `compile_root`), so a
-    /// child's image matches the parent's for whatever a transferred entry's
-    /// constituent objects need to resolve. Installed once by the
-    /// composition root, alongside [`Self::child_session_factory`]; `None`
-    /// makes [`ResidentActorRunner::provision_child_session`] refuse
-    /// (there's a factory but nothing to bootstrap the machine it builds
-    /// with — `ResidentSession::import_parcel` and `set_image_registry` both
-    /// require an already-bootstrapped engine).
+    /// A child needs a running machine before it can receive a parcel.
+    /// Its factory chooses the image registry before this first install.
     child_bootstrap_program: Option<Arc<tidepool_runtime::session::CompiledTurn>>,
-    /// This run's shared [`tidepool_runtime::session::ImageRegistry`], if
-    /// the composition root installed one — `None` leaves every session
-    /// compiling its own images, unchanged. Applied to a session's engine
-    /// on every checkout ([`Self::with_host_machine`]): a no-op before that
-    /// session's own first turn bootstraps its engine (there is nothing yet
-    /// to share an image with — see
-    /// [`tidepool_runtime::session::ResidentSession::set_image_registry`]),
-    /// so a session's bootstrap install is never a hit, but every later
-    /// install on that session, root or child alike, can be.
-    image_registry: Option<Arc<tidepool_runtime::session::ImageRegistry>>,
     // The `compile_blocking` span omits `include_roots` from every line (the
     // full search path is long and rarely changes turn to turn); this tracks
     // the last-logged roots per session so a diagnostic reader still sees
@@ -5809,7 +5791,6 @@ impl<H, O> ResidentMachineAccess<H, O> {
             handler_effect_support: Arc::new(|_| Vec::new()),
             child_session_factory: None,
             child_bootstrap_program: None,
-            image_registry: None,
             logged_include_roots: std::sync::Mutex::new(std::collections::HashMap::new()),
         }
     }
@@ -5825,7 +5806,6 @@ impl<H, O> ResidentMachineAccess<H, O> {
             handler_effect_support: self.handler_effect_support.clone(),
             child_session_factory: self.child_session_factory.clone(),
             child_bootstrap_program: self.child_bootstrap_program.clone(),
-            image_registry: self.image_registry.clone(),
             logged_include_roots: std::sync::Mutex::new(std::collections::HashMap::new()),
         }
     }
@@ -8233,19 +8213,6 @@ impl<H, O> ResidentActorRunner<H, O> {
         self.access.child_session_factory.is_some() && self.access.child_bootstrap_program.is_some()
     }
 
-    /// Install this run's shared [`tidepool_runtime::session::ImageRegistry`].
-    /// Omitted, every session compiles its own images unchanged. Applied to
-    /// a session's engine on every checkout, root and child alike — see
-    /// [`ResidentMachineAccess::image_registry`].
-    #[must_use]
-    pub fn with_image_registry(
-        mut self,
-        registry: Arc<tidepool_runtime::session::ImageRegistry>,
-    ) -> Self {
-        self.access.image_registry = Some(registry);
-        self
-    }
-
     /// Build a fresh machine for `session_id` and register it idle in the
     /// shared registry, using the installed [`ChildSessionFactory`]. Returns
     /// an error naming why when no factory is installed, the factory itself
@@ -8343,7 +8310,6 @@ impl<H, O> ResidentActorRunner<H, O> {
             .ok_or_else(|| "no child bootstrap program installed".to_string())?;
         let source_layer = source_layer.to_vec();
         let seed = seed.map(|seed| (seed.val_generation, seed.declaration_high_water));
-        let image_registry = self.access.image_registry.clone();
         // The blocking task owns only an unregistered session. Cancellation
         // drops its eventual result, so it cannot register an orphan after the
         // awaiting launch's cleanup has already run.
@@ -8410,9 +8376,6 @@ impl<H, O> ResidentActorRunner<H, O> {
                                     format!("child declaration identity reservation: {error}")
                                 })?;
                         }
-                    }
-                    if let Some(registry) = &image_registry {
-                        machine.set_image_registry(Arc::clone(registry));
                     }
                     machine
                         .run_with_sites(
@@ -9741,7 +9704,6 @@ where
             "resident machine checkout admitted");
         crate::call_timing::add_checkout_wait_ms(admission_started.elapsed().as_millis());
         let held_since = std::time::Instant::now();
-        let image_registry = self.image_registry.clone();
         let source = self.source.config.clone();
         let child_cleanup = Arc::clone(&self.machines);
 
@@ -9765,9 +9727,6 @@ where
             let mut claimed = claimed;
             let settlement = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let session = checkout.machine();
-                if let Some(registry) = image_registry {
-                    session.set_image_registry(registry);
-                }
                 let admission = retirement.1.as_ref().map_or(Ok(()), |retirement| {
                     retirement
                         .claim_before_shutdown(|| true)
@@ -10159,6 +10118,37 @@ where
             .await
     }
 
+    /// Observe handler support and native image identity together on the
+    /// machine that will install the result. Compilation runs after checkout.
+    async fn toolset_inputs(
+        &self,
+        context: crate::ActorSessionContext,
+    ) -> Result<
+        (
+            Vec<exomonad_tool::ToolEffectKey>,
+            Arc<tidepool_runtime::session::ImageRegistry>,
+        ),
+        ResidentActorWorkbenchError,
+    > {
+        let mut support = self
+            .access
+            .source
+            .config
+            .installed_effect_support()
+            .to_vec();
+        let observer = self.access.handler_effect_support.clone();
+        self.access
+            .with_machine(context, move |session, _, _| {
+                for key in observer(session.handlers()) {
+                    if !support.contains(&key) {
+                        support.push(key);
+                    }
+                }
+                Ok((support, session.image_registry()))
+            })
+            .await
+    }
+
     async fn prepare_toolset_selected(
         &self,
         context: crate::ActorSessionContext,
@@ -10171,25 +10161,7 @@ where
             .source
             .clone()
             .with_source_dependency(context.source_dependency());
-        let source_support = self
-            .access
-            .source
-            .config
-            .installed_effect_support()
-            .to_vec();
-        let observer = self.access.handler_effect_support.clone();
-        let admitted_support = self
-            .access
-            .with_machine(context, move |session, _, _| {
-                let mut support = source_support;
-                for key in observer(session.handlers()) {
-                    if !support.contains(&key) {
-                        support.push(key);
-                    }
-                }
-                Ok(support)
-            })
-            .await?;
+        let (admitted_support, registry) = self.toolset_inputs(context).await?;
         let authority = self.compilation_authority.as_ref().ok_or_else(|| {
             ResidentActorWorkbenchError::ActorProtocol(
                 "tool installation requires its admitted source authority".into(),
@@ -10198,11 +10170,6 @@ where
         let toolset_source = authority
             .toolset_source()
             .map_err(ResidentActorWorkbenchError::ActorProtocol)?;
-        let registry = self
-            .access
-            .image_registry
-            .clone()
-            .unwrap_or_else(|| Arc::new(tidepool_runtime::session::ImageRegistry::new()));
         let selected = source
             .prepare_source_toolset_selected(
                 workload,
@@ -10261,25 +10228,7 @@ where
         granted_effects: Vec<crate::ActorEffectKey>,
         recovered: &PersistedActorInstallation,
     ) -> Result<ResidentWorkbenchTools, ResidentActorWorkbenchError> {
-        let source_support = self
-            .access
-            .source
-            .config
-            .installed_effect_support()
-            .to_vec();
-        let observer = self.access.handler_effect_support.clone();
-        let support = self
-            .access
-            .with_machine(context.clone(), move |session, _, _| {
-                let mut support = source_support;
-                for key in observer(session.handlers()) {
-                    if !support.contains(&key) {
-                        support.push(key);
-                    }
-                }
-                Ok(support)
-            })
-            .await?;
+        let (support, registry) = self.toolset_inputs(context.clone()).await?;
         let authority = self.compilation_authority.as_ref().ok_or_else(|| {
             ResidentActorWorkbenchError::ActorProtocol(
                 "recovered installation requires exact source authority".into(),
@@ -10288,11 +10237,6 @@ where
         let source = authority
             .toolset_source()
             .map_err(ResidentActorWorkbenchError::ActorProtocol)?;
-        let registry = self
-            .access
-            .image_registry
-            .clone()
-            .unwrap_or_else(|| Arc::new(tidepool_runtime::session::ImageRegistry::new()));
         let ready = self
             .access
             .source
@@ -31150,6 +31094,13 @@ let execution = Arc::new(execution);
         ResidentSession<frunk::HNil, tidepool_mcp::CapturedOutput>,
         tempfile::TempDir,
     ) {
+        bare_session_with_images(session_id, Arc::default())
+    }
+
+    fn bare_session_with_images(
+        session_id: tidepool_repr::SessionId,
+        images: Arc<tidepool_runtime::session::ImageRegistry>,
+    ) -> (BareSession, tempfile::TempDir) {
         use tidepool_runtime::session::{ModuleEnv, SessionLib};
         let session_root = tempfile::tempdir().expect("session root");
         let lib = SessionLib::open(
@@ -31159,11 +31110,12 @@ let execution = Arc::new(execution);
         )
         .expect("declaration plane");
         (
-            ResidentSession::unbootstrapped(
+            ResidentSession::unbootstrapped_with_images(
                 frunk::HNil,
                 tidepool_mcp::CapturedOutput::new(),
                 tidepool_runtime::DEFAULT_NURSERY_SIZE,
                 Some(lib),
+                images,
             ),
             session_root,
         )
@@ -32484,15 +32436,58 @@ let execution = Arc::new(execution);
         assert!(machines.kind(context.placement.session).is_some());
     }
 
-    /// This crate's own minimal counterpart to
-    /// `tidepool/runtime/tests/prepared_residency.rs`'s `Notebook::bind`:
-    /// compile and run one `name <- pure (expr)` turn directly against a
-    /// bare, unbootstrapped session (no actor context, no declared effects)
-    /// -- just enough to mint one live [`RootCustody`] to move around.
+    type BareSession = ResidentSession<frunk::HNil, tidepool_mcp::CapturedOutput>;
+    type BareLease = Arc<tidepool_runtime::session::RuntimeLexicalScopeLease>;
+
+    struct BareSource {
+        root: tempfile::TempDir,
+        lease: BareLease,
+    }
+
+    fn source_session(
+        id: tidepool_repr::SessionId,
+        images: Arc<tidepool_runtime::session::ImageRegistry>,
+    ) -> (BareSession, BareSource) {
+        let (mut session, root) = bare_session_with_images(id, images);
+        let lease = session.mint_isolated_scope_with_lease().unwrap();
+        (session, BareSource { root, lease })
+    }
+
+    fn with_bare_source<T>(
+        session: &mut BareSession,
+        lease: &BareLease,
+        action: impl FnOnce(
+            &mut BareSession,
+            &mut dyn FnMut(tidepool_runtime::CompilerTransactionClose),
+        ) -> T,
+    ) -> T {
+        let settled = session
+            .with_source_compiler_transaction(
+                lease.original_source().clone(),
+                tidepool_toolchain::artifacts::CompileWorkload::Foreground,
+                tidepool_runtime::CompilerTransactionCancellation::new(),
+                None,
+                |_| {},
+                action,
+            )
+            .unwrap();
+        assert!(
+            matches!(
+                settled.close(),
+                tidepool_runtime::CompilerTransactionClose::Clean
+                    | tidepool_runtime::CompilerTransactionClose::NotStarted
+            ),
+            "source transaction did not close cleanly: {:?}",
+            settled.close()
+        );
+        settled.into_outcome().action
+    }
+
+    /// Compile a closed binding without a session overlay, then install it
+    /// under the recipient's source transaction to mint real transferable custody.
     fn bind_bare_value(
-        session: &mut ResidentSession<frunk::HNil, tidepool_mcp::CapturedOutput>,
-        session_id: tidepool_repr::SessionId,
-        session_root: &std::path::Path,
+        session: &mut BareSession,
+        source: &BareSource,
         surface: &tidepool_testing::effect_surface::TestEffectSurface,
         generation: u64,
         name: &str,
@@ -32509,11 +32504,11 @@ let execution = Arc::new(execution);
             run_turn(
                 TurnRequest {
                     exact_context: None,
-                    session_id: Some(session_id),
+                    session_id: None,
                     turn_text: &text,
                     templates: &templates,
                     include: &include,
-                    session_root,
+                    session_root: source.root.path(),
                     inject_modules: &[],
                     gen: generation,
                     verdict: None,
@@ -32537,7 +32532,7 @@ let execution = Arc::new(execution);
         let [binder] = bound.as_slice() else {
             panic!("{text:?} bound {} names", bound.len());
         };
-        let outcome = tidepool_testing::with_settlement(|settlement| {
+        let outcome = with_bare_source(session, &source.lease, |session, settlement| {
             session.run_bind_with_sites(
                 "transfer_custody_test",
                 compiled.code(),
@@ -32595,38 +32590,16 @@ let execution = Arc::new(execution);
 
         let session_a_id = tidepool_repr::SessionId(0xA0_A0);
         let session_b_id = tidepool_repr::SessionId(0xB0_B0);
-        let (mut session_a, root_a) = bare_session_at(session_a_id);
-        let (mut session_b, root_b) = bare_session_at(session_b_id);
-
-        // Warm each machine with a throwaway turn before sharing a registry:
-        // `set_image_registry` is a no-op before a machine exists.
-        let _warm_a = bind_bare_value(
-            &mut session_a,
-            session_a_id,
-            root_a.path(),
-            &surface,
-            1,
-            "warmA",
-            "0 :: Int",
-        );
-        let _warm_b = bind_bare_value(
-            &mut session_b,
-            session_b_id,
-            root_b.path(),
-            &surface,
-            1,
-            "warmB",
-            "0 :: Int",
-        );
-
         let registry = Arc::new(tidepool_runtime::session::ImageRegistry::new());
-        session_a.set_image_registry(Arc::clone(&registry));
-        session_b.set_image_registry(Arc::clone(&registry));
+        let (mut session_a, source_a) = source_session(session_a_id, registry.clone());
+        let (mut session_b, source_b) = source_session(session_b_id, registry.clone());
+
+        let _warm_a = bind_bare_value(&mut session_a, &source_a, &surface, 1, "warmA", "0 :: Int");
+        let _warm_b = bind_bare_value(&mut session_b, &source_b, &surface, 1, "warmB", "0 :: Int");
 
         let same_session_value = bind_bare_value(
             &mut session_a,
-            session_a_id,
-            root_a.path(),
+            &source_a,
             &surface,
             2,
             "sameSession",
@@ -32638,8 +32611,7 @@ let execution = Arc::new(execution);
 
         let crossing_value = bind_bare_value(
             &mut session_a,
-            session_a_id,
-            root_a.path(),
+            &source_a,
             &surface,
             3,
             "crossing",
@@ -32648,23 +32620,19 @@ let execution = Arc::new(execution);
         let crossing_before = session_a
             .render_retained_preview(&crossing_value, 64)
             .expect("session A can render the value before it crosses");
-        // A bound value's own top is a static CAF, so import only resolves
-        // it when the destination installed the SAME compiled image --
-        // exactly `parcel_crosses_two_resident_sessions_sharing_one_image_registry`'s
-        // setup in `tidepool/runtime/tests/prepared_residency.rs`. Session B
-        // runs the identical turn at the identical generation so the shared
-        // `registry` records the hit before the parcel crosses.
+        // Exercise the collision case. The recipient already has its own
+        // installation of the same code and must keep both instances distinct.
+        let hits = registry.hits();
         let _crossing_warm_b = bind_bare_value(
             &mut session_b,
-            session_b_id,
-            root_b.path(),
+            &source_b,
             &surface,
             3,
             "crossing",
             "222 :: Int",
         );
         assert!(
-            registry.hits() > 0,
+            registry.hits() > hits,
             "session A and B's identical `crossing` bind should share one compiled image"
         );
 
@@ -32773,11 +32741,10 @@ let execution = Arc::new(execution);
             .expect("materialize minimal effect surface");
         let parent_id = tidepool_repr::SessionId(0xD0_D0);
         let child_id = tidepool_repr::SessionId(0xD1_D1);
-        let (mut parent, parent_root) = bare_session_at(parent_id);
+        let (mut parent, parent_source) = source_session(parent_id, Arc::default());
         let retained = bind_bare_value(
             &mut parent,
-            parent_id,
-            parent_root.path(),
+            &parent_source,
             &surface,
             1,
             "parentValue",
@@ -32802,11 +32769,11 @@ let execution = Arc::new(execution);
             run_turn(
                 TurnRequest {
                     exact_context: None,
-                    session_id: Some(parent_id),
+                    session_id: None,
                     turn_text: "startupBootstrap <- pure (0 :: Int)",
                     templates: &templates,
                     include: &include,
-                    session_root: parent_root.path(),
+                    session_root: parent_source.root.path(),
                     inject_modules: &[],
                     gen: 2,
                     verdict: None,
@@ -33208,11 +33175,10 @@ let execution = Arc::new(execution);
         let surface = tidepool_testing::effect_surface::TestEffectSurface::minimal(&[]).unwrap();
         let publisher_id = tidepool_repr::SessionId(0xCA01);
         let observer_id = tidepool_repr::SessionId(0xCA02);
-        let (mut publisher, publisher_root) = bare_session_at(publisher_id);
-        let (mut observer, observer_root) = bare_session_at(observer_id);
         let images = Arc::new(tidepool_runtime::session::ImageRegistry::new());
-        publisher.set_image_registry(images.clone());
-        observer.set_image_registry(images);
+        let (mut publisher, publisher_root) =
+            bare_session_with_images(publisher_id, images.clone());
+        let (mut observer, observer_root) = bare_session_with_images(observer_id, images);
         let fixture =
             tidepool_testing::fixture_source("exomonad/actor/src/fixtures/ProgressRuntime.hs");
         std::fs::write(publisher_root.path().join("ProgressRuntime.hs"), fixture).unwrap();
@@ -33860,14 +33826,14 @@ let execution = Arc::new(execution);
         let owner_id = tidepool_repr::SessionId(0xC0_C0);
         let observer_one_id = tidepool_repr::SessionId(0xC1_C1);
         let observer_two_id = tidepool_repr::SessionId(0xC2_C2);
-        let (mut owner_session, owner_root) = bare_session_at(owner_id);
-        let (mut observer_one, observer_one_root) = bare_session_at(observer_one_id);
-        let (mut observer_two, observer_two_root) = bare_session_at(observer_two_id);
+        let registry = Arc::new(tidepool_runtime::session::ImageRegistry::new());
+        let (mut owner_session, owner_source) = source_session(owner_id, registry.clone());
+        let (mut observer_one, one_source) = source_session(observer_one_id, registry.clone());
+        let (mut observer_two, two_source) = source_session(observer_two_id, registry);
 
         let _warm_owner = bind_bare_value(
             &mut owner_session,
-            owner_id,
-            owner_root.path(),
+            &owner_source,
             &surface,
             1,
             "warmOwner",
@@ -33875,8 +33841,7 @@ let execution = Arc::new(execution);
         );
         let _warm_one = bind_bare_value(
             &mut observer_one,
-            observer_one_id,
-            observer_one_root.path(),
+            &one_source,
             &surface,
             1,
             "warmOne",
@@ -33884,23 +33849,16 @@ let execution = Arc::new(execution);
         );
         let _warm_two = bind_bare_value(
             &mut observer_two,
-            observer_two_id,
-            observer_two_root.path(),
+            &two_source,
             &surface,
             1,
             "warmTwo",
             "0 :: Int",
         );
 
-        let registry = Arc::new(tidepool_runtime::session::ImageRegistry::new());
-        owner_session.set_image_registry(Arc::clone(&registry));
-        observer_one.set_image_registry(Arc::clone(&registry));
-        observer_two.set_image_registry(Arc::clone(&registry));
-
         let progress_value = bind_bare_value(
             &mut owner_session,
-            owner_id,
-            owner_root.path(),
+            &owner_source,
             &surface,
             2,
             "progress",
@@ -33909,28 +33867,16 @@ let execution = Arc::new(execution);
         let progress_before = owner_session
             .render_retained_preview(&progress_value, 64)
             .expect("the owning session can render its own custody");
-        // Every observer must independently install the SAME image for its
-        // import to resolve the exported static top -- same reasoning as
-        // `transfer_custody`'s own cross-session case above.
+        // Only the first observer has its own copy of the binding. The other
+        // receives the value and its native code solely through the parcel.
         let _progress_warm_one = bind_bare_value(
             &mut observer_one,
-            observer_one_id,
-            observer_one_root.path(),
+            &one_source,
             &surface,
             2,
             "progress",
             "333 :: Int",
         );
-        let _progress_warm_two = bind_bare_value(
-            &mut observer_two,
-            observer_two_id,
-            observer_two_root.path(),
-            &surface,
-            2,
-            "progress",
-            "333 :: Int",
-        );
-
         let machines = Arc::new(ActorMachineRegistry::<
             frunk::HNil,
             tidepool_mcp::CapturedOutput,

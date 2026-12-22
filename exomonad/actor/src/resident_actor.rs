@@ -13847,19 +13847,6 @@ where
         self
     }
 
-    /// Install this run's shared [`tidepool_runtime::session::ImageRegistry`],
-    /// applied to every session's engine (root and any child alike) on its
-    /// later checkouts — see [`ResidentActorRunner::with_image_registry`].
-    /// Omitted, every session compiles its own images, unchanged.
-    #[must_use]
-    pub fn with_image_registry(
-        mut self,
-        registry: std::sync::Arc<tidepool_runtime::session::ImageRegistry>,
-    ) -> Self {
-        self.environment.runner = self.environment.runner.with_image_registry(registry);
-        self
-    }
-
     /// Install the compiled turn a fresh child session bootstraps with —
     /// see [`crate::resident_workbench::ResidentActorRunner::with_child_bootstrap_program`].
     /// Required, alongside [`Self::with_child_session_factory`], for an

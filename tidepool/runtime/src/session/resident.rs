@@ -4953,6 +4953,22 @@ where
         Self::with_state(handlers, captured, state)
     }
 
+    /// Choose the image owner before native code can be installed. Root and
+    /// child machines in a run must agree on physical native group identity.
+    pub fn unbootstrapped_with_images(
+        handlers: H,
+        captured: O,
+        nursery_size: usize,
+        lib: Option<SessionLib>,
+        images: Arc<ImageRegistry>,
+    ) -> Self {
+        Self::with_state(
+            handlers,
+            captured,
+            PersistentSession::with_image_registry(lib, nursery_size, images),
+        )
+    }
+
     fn with_state(handlers: H, captured: O, state: PersistentSession) -> Self {
         let custody_cleanup = Arc::clone(&state.custody_cleanup);
         ResidentSession {
@@ -4982,8 +4998,10 @@ where
         Self::with_state(handlers, captured, state)
     }
 
-    pub fn set_image_registry(&mut self, registry: Arc<ImageRegistry>) {
-        self.state.set_image_registry(registry);
+    /// Use this machine's image owner for work that continues after checkout.
+    #[must_use]
+    pub fn image_registry(&self) -> Arc<ImageRegistry> {
+        self.state.certified_image_registry()
     }
 
     /// Select the composition root's owner index before installing programs.
@@ -16750,8 +16768,7 @@ mod authored_publication_tests {
                     Arc::new(ImageRegistry::new()),
                 )
                 .unwrap();
-                let registry = Arc::new(ImageRegistry::new());
-                session.set_image_registry(registry.clone());
+                let registry = session.image_registry();
                 source_action(&mut session, &source, |session, settlement| {
                     let entry = session.prepare_startup_entry(&prepared).unwrap();
                     assert_eq!(

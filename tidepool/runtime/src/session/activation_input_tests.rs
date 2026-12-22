@@ -367,7 +367,12 @@ impl TestSession {
         nursery: usize,
         library: Option<SessionLib>,
     ) -> Self {
-        let mut resident = RuntimeTestSession::unbootstrapped(handlers, output, nursery, library);
+        Self::in_notebook(RuntimeTestSession::unbootstrapped(
+            handlers, output, nursery, library,
+        ))
+    }
+
+    fn in_notebook(mut resident: RuntimeTestSession) -> Self {
         let public_source = resident.mint_notebook_scope_with_lease(None).unwrap();
         resident
             .set_run_context(SessionRunContext {
@@ -5441,14 +5446,14 @@ fn display_children(
         .with_validation_include(fixture.recipe.include.clone());
         // A live native slot requires its exact image. Share the parent's
         // registry before any receiver code is installed in the child.
-        let mut child = TestSession::unbootstrapped(
+        let mut child = TestSession::in_notebook(RuntimeTestSession::unbootstrapped_with_images(
             frunk::HNil,
             EmptyOutput,
             crate::DEFAULT_NURSERY_SIZE,
             Some(library),
-        );
+            parent.image_registry(),
+        ));
         child.set_activation_display_owners(parent.display_owners.clone());
-        child.set_image_registry(parent.state.certified_image_registry());
         let mut child = InputFixture::install_receiver(
             child,
             &fixture.recipe,

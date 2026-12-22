@@ -7667,8 +7667,8 @@ prepare_cell_program_admitted(owner, admission, report)
             .unwrap()
             .with_validation_include(effects.include_paths().to_vec());
             let images = Arc::new(tidepool_codegen::prepared_program::ImageRegistry::new());
-            let mut session = PersistentSession::new(Some(lib), 1024 * 1024);
-            session.set_image_registry(images.clone());
+            let mut session =
+                PersistentSession::with_image_registry(Some(lib), 1024 * 1024, images.clone());
             let public = session
                 .mint_scope(tidepool_codegen::scope::ScopeId::ROOT)
                 .unwrap();
@@ -7941,8 +7941,7 @@ prepare_cell_program_admitted(owner, admission, report)
         let mut session = PersistentSession::new(Some(lib), 1024 * 1024);
         let public_source = session.mint_notebook_scope_with_lease(None).unwrap();
         let public = public_source.scope();
-        let images = Arc::new(tidepool_codegen::prepared_program::ImageRegistry::new());
-        session.set_image_registry(images.clone());
+        let images = session.certified_image_registry();
         let mut resident = crate::session::ResidentSession::from_persistent_for_test(
             frunk::HNil,
             scaling_tests::QuietOutput,
