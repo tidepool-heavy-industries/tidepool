@@ -1,3 +1,4 @@
+import qualified Tidepool.Effects.Authored as Files
 let publicAwaitThenFail jobKey entered completed = do
       job <- Cmd.lookupJob jobKey
       Right () <- Files.writeFile entered "waiting"

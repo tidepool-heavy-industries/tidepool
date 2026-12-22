@@ -275,7 +275,10 @@ async fn history(workspace: &Workspace, provider: &mut Provider, started: &Value
             entered.expect("the real await invocation reaches its authored entry effect");
         }
         round = provider.next() => {
-            panic!("provider continued before the command was released: {}", round.body);
+            panic!(
+                "provider continued before the command was released: {:?}",
+                round.optional_output("public-await-failure")
+            );
         }
     }
     assert_eq!(std::fs::read_to_string(&entered).unwrap(), "waiting");
@@ -600,7 +603,7 @@ async fn public_persona_committed_text_reply_reaches_parent() {
 async fn run_public_history(selected: History) {
     let mut provider = Provider::start().await;
     let workspace = match selected {
-        History::Commands => Workspace::prepare(&provider.endpoint).await,
+        History::Commands => Workspace::prepare_commands(&provider.endpoint).await,
         History::Reply(_, _) => Workspace::prepare_reply(&provider.endpoint).await,
     };
     let start_report = workspace.root.join("started.json");
@@ -749,7 +752,102 @@ async fn run_public_history(selected: History) {
         );
     }
     start_report_retention.expect("retain init report after confirmed public cleanup");
+    if matches!(selected, History::Commands) {
+        retain_shared_compiler_evidence(&workspace, run, stopped);
+    }
     std::fs::remove_dir_all(&workspace.root).unwrap();
+}
+
+// Read the closed trace only after public stop confirms retirement. A configured
+// lane count is insufficient: join actual notebook compilations to that owner.
+// This serial history does not require the scheduler to use both lanes.
+fn retain_shared_compiler_evidence(workspace: &Workspace, run: &str, stopped: &Value) {
+    use std::{collections::BTreeMap, fs, io::BufRead, path::Path};
+
+    let owner = Path::new(stopped["cleanup"]["compiler_owner"].as_str().unwrap());
+    let service: Value =
+        serde_json::from_slice(&fs::read(owner.join("owned-service.json")).unwrap()).unwrap();
+    assert_eq!(
+        service["owner_directory"],
+        stopped["cleanup"]["compiler_owner"]
+    );
+    assert_eq!(service["complete"], true);
+    assert_eq!(service["service_terminal"]["workers_retired"], true);
+    assert_eq!(service["service_terminal"]["socket_retired"], true);
+    let epoch = service["daemon_epoch"].as_str().unwrap();
+    let daemon = service["daemon_pid"].as_u64().unwrap();
+
+    let check_owner = |record: &Value| {
+        assert_eq!(record["run_id"], run);
+        assert_eq!(record["daemon_epoch"], epoch);
+        assert_eq!(record["daemon_pid"], daemon);
+    };
+    let trace = workspace
+        .path
+        .join(".exomonad/logs")
+        .join(format!("{run}-compiler.jsonl"));
+    let mut boot = None;
+    let mut initial_worker = None;
+    let mut requests = BTreeMap::new();
+    for line in std::io::BufReader::new(fs::File::open(trace).unwrap()).lines() {
+        let event: Value = serde_json::from_str(&line.unwrap()).unwrap();
+        let fields = &event["fields"];
+        match fields["message"].as_str() {
+            Some("compiler daemon ready") => {
+                check_owner(fields);
+                assert_eq!(fields["producer"], service["producer"]);
+                let workers = fields["workers"].as_u64().unwrap();
+                let lanes = fields["lanes"].as_u64().unwrap();
+                assert_eq!((workers, lanes), (1, 2));
+                assert!(boot.replace((workers, lanes)).is_none());
+            }
+            Some("compiler worker ready") => {
+                check_owner(fields);
+                assert_eq!(fields["worker_slot"], 0);
+                assert_eq!(fields["lanes"], 2);
+                let pid = fields["worker_pid"].as_u64().unwrap();
+                assert!(pid > 0 && initial_worker.replace(pid).is_none());
+            }
+            Some("compiler request finished")
+                if event["span"]["request_mode"] == "world_cell_prepare"
+                    && fields["exit_code"] == 0 =>
+            {
+                let span = &event["span"];
+                check_owner(span);
+                assert_eq!(span["worker"], 0);
+                assert_eq!(span["execution_layer"], "physical");
+                let lane = span["worker_lane"].as_u64().unwrap();
+                let worker = span["worker_pid"].as_u64().unwrap();
+                assert!(worker > 0 && lane < 2);
+                let admission = span["admission_id"].as_u64().unwrap();
+                let ordinal = span["request_ordinal"].as_u64().unwrap();
+                let receipt = json!({
+                    "admission_id": admission, "request_ordinal": ordinal,
+                    "worker_pid": worker, "worker_lane": lane,
+                });
+                assert!(requests.insert((admission, ordinal), receipt).is_none());
+            }
+            _ => {}
+        }
+    }
+    let (workers, lanes) = boot.expect("one compiler daemon started for this run");
+    let pid = initial_worker.expect("a shared compiler worker started");
+    assert!(
+        requests.len() >= 2,
+        "expected two distinct notebook preparations"
+    );
+    if let Some(artifact) = std::env::var_os("TIDEPOOL_TEST_ARTIFACT_ROOT") {
+        let receipt = json!({
+            "schema": 1, "run_id": run, "daemon_epoch": epoch, "daemon_pid": daemon,
+            "workers": workers, "lanes": lanes, "initial_worker_pid": pid,
+            "successful_cell_preparations": requests.into_values().collect::<Vec<_>>(),
+        });
+        fs::write(
+            Path::new(&artifact).join("public-compiler.json"),
+            serde_json::to_vec(&receipt).unwrap(),
+        )
+        .unwrap();
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

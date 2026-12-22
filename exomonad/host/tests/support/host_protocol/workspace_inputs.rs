@@ -8,6 +8,12 @@ use std::{
     process::Command,
 };
 
+enum PersonaFixture {
+    Commands,
+    RetainedReply,
+    MissingModule,
+}
+
 pub struct Workspace {
     pub root: PathBuf,
     pub path: PathBuf,
@@ -29,14 +35,14 @@ fn copy_tree(source: &Path, destination: &Path) {
     }
 }
 impl Workspace {
-    pub async fn prepare(endpoint: &str) -> Self {
-        Self::prepare_persona(endpoint, false).await
+    pub async fn prepare_commands(endpoint: &str) -> Self {
+        Self::prepare_persona(endpoint, PersonaFixture::Commands).await
     }
     pub async fn prepare_reply(endpoint: &str) -> Self {
-        Self::prepare_persona(endpoint, true).await
+        Self::prepare_persona(endpoint, PersonaFixture::RetainedReply).await
     }
     pub async fn prepare_missing_module(endpoint: &str) -> Self {
-        let workspace = Self::prepare(endpoint).await;
+        let workspace = Self::prepare_persona(endpoint, PersonaFixture::MissingModule).await;
         fs::write(
             workspace.path.join(".exomonad/AgentSpec.hs"),
             include_str!("startup_missing_module.hs"),
@@ -55,7 +61,8 @@ impl Workspace {
         ]);
         workspace
     }
-    async fn prepare_persona(endpoint: &str, retained_reply_spec: bool) -> Self {
+    async fn prepare_persona(endpoint: &str, fixture: PersonaFixture) -> Self {
+        let retained_reply_spec = matches!(fixture, PersonaFixture::RetainedReply);
         let temporary = tempfile::Builder::new().prefix("hp-").tempdir().unwrap();
         let root = temporary.keep();
         eprintln!(
@@ -85,29 +92,24 @@ impl Workspace {
             git,
         };
         workspace.git(&["init", "--quiet"]);
-        // The retained authored source imports Jev.Operators. Pin its core
-        // through the project's public flake source admission, using the
-        // source parcel declared by this test's execution contract.
-        let flake = if retained_reply_spec {
-            let source = PathBuf::from(
-                std::env::var_os("TIDEPOOL_JEV_SOURCE_DIR")
-                    .expect("declared Jev source parcel for retained Persona"),
-            )
-            .canonicalize()
-            .expect("declared Jev source directory");
-            assert!(
-                source.join("core/Jev/Core/Json.hs").is_file(),
-                "declared Jev parcel contains the imported core module"
-            );
-            let url = serde_json::to_string(&format!("path:{}", source.display()))
-                .unwrap()
-                .replace("${", "\\${");
-            format!(
-                "{{ inputs.jev-dsl = {{ url = {url}; flake = false; }}; outputs = _: {{}}; }}\n"
-            )
-        } else {
-            "{ outputs = { self }: {}; }\n".into()
-        };
+        // The workspace supplies Jev.Operators to every notebook. Pin its
+        // core through the same flake admission as a new project.
+        let source = PathBuf::from(
+            std::env::var_os("TIDEPOOL_JEV_SOURCE_DIR")
+                .expect("declared Jev source parcel for Persona"),
+        )
+        .canonicalize()
+        .expect("declared Jev source directory");
+        assert!(
+            source.join("core/Jev/Core/Json.hs").is_file(),
+            "declared Jev parcel contains the imported core module"
+        );
+        let url = serde_json::to_string(&format!("path:{}", source.display()))
+            .unwrap()
+            .replace("${", "\\${");
+        let flake = format!(
+            "{{ inputs.jev-dsl = {{ url = {url}; flake = false; }}; outputs = _: {{}}; }}\n"
+        );
         fs::write(workspace.path.join("flake.nix"), flake).unwrap();
         workspace.cli(&["new"], None).await;
         let seed = PathBuf::from(
@@ -169,20 +171,22 @@ impl Workspace {
         let secret = workspace.root.join("browser-secret");
         fs::write(&secret, "public-protocol-session-secret-32-bytes").unwrap();
         let q = |path: &Path| toml::Value::String(path.to_string_lossy().into_owned()).to_string();
-        let flake_sources = if retained_reply_spec {
-            "[haskell.flake_sources]\njev-dsl = [\"core\"]\n"
-        } else {
-            ""
+        // The public CLI owns its compiler. This test has no outer daemon.
+        let compiler = match fixture {
+            PersonaFixture::Commands => "[compiler]\nworkers = 1\nlanes = 2\nforeground_jobs = 2\n",
+            PersonaFixture::RetainedReply | PersonaFixture::MissingModule => "",
         };
         let config = format!(
             r#"[defaults]
 model = {{ backend = "deepseek", model = "deepseek-flash" }}
 reasoning = {{ backend = "deepseek", effort = "high" }}
-[haskell]
+{compiler}[haskell]
 source_roots = [".", "workspace"]
 modules = ["AgentSpec", "Persona.FileTools", "Persona.Patch", "Persona.Memory", "Persona.Spec", "Persona.Orientation", "Persona.Context"]
 spec = "AgentSpec.agentSpec"
-{flake_sources}[prompts]
+[haskell.flake_sources]
+jev-dsl = ["core"]
+[prompts]
 base = "prompts/base.md"
 agent = "prompts/agent.md"
 api_guide = "prompts/api-guide.md"
@@ -265,7 +269,8 @@ allowed = ["primary"]
         command
             .current_dir(&self.path)
             .args(args)
-            .env("XDG_STATE_HOME", &self.state);
+            .env("XDG_STATE_HOME", &self.state)
+            .env("XDG_CACHE_HOME", self.root.join("cache"));
         if let Some(report) = report {
             command.arg("--report").arg(report);
         }
