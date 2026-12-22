@@ -226,6 +226,25 @@ async fn probe(policy: &dyn exomonad_actor::ResidentToolEndpoint) -> String {
     result.to_string()
 }
 
+async fn display_sum(
+    campaign: &mut TestCampaign,
+    policy: &dyn exomonad_actor::ResidentToolEndpoint,
+) -> serde_json::Value {
+    let store = super::display_output::open_run_store(campaign.session_root.path()).unwrap();
+    let cell = campaign
+        .drive_actor_output(
+            &store,
+            dispatch_haskell_script(policy, "display (1 + 1 :: Int)"),
+        )
+        .await;
+    assert_eq!(
+        super::test_campaign::committed_display_text(&cell),
+        "2",
+        "{cell}"
+    );
+    cell
+}
+
 /// Ask this actor to rebuild its own spec, and read the receipt.
 async fn reload(policy: &dyn exomonad_actor::ResidentToolEndpoint) -> serde_json::Value {
     dispatch_structured_tool(policy, "reload_spec", serde_json::json!({})).await
@@ -767,8 +786,8 @@ async fn a_workspace_without_a_spec_installs_the_empty_default() {
                 assert!(!policy.tools().iter().any(|tool| tool.name() == "bash"));
 
                 // The Haskell workbench is untouched by any of this.
-                let cell = dispatch_haskell_script(policy, "1 + 1 :: Int").await;
-                assert_eq!(cell["items"][0]["output"], "2", "{cell}");
+                let cell = display_sum(campaign, policy).await;
+                assert!(cell["items"][0].get("afterTool").is_none(), "{cell}");
             })
         })
         .await;
@@ -1458,19 +1477,34 @@ async fn a_haskell_cells_receipt_reaches_the_after_tool_slot_as_haskell() {
                 let policy = campaign.root_installation.policy.clone();
                 let policy = policy.as_ref();
 
+                // Even a checked, discarded expression has a receipt for the hook.
                 let cell = dispatch_haskell_script(policy, "1 + 1 :: Int").await;
-                let output = cell["items"][0]["output"].as_str().unwrap_or_default();
-                assert!(output.contains('2'), "{cell}");
-                assert!(!output.contains("[after-tool]"), "{cell}");
-                assert!(
-                    cell["items"][0]["afterTool"]["annotation"]["text"]
-                        .as_str()
-                        .unwrap()
-                        .contains("asked about this topic twice before"),
+                assert_eq!(cell["status"], "committed", "{cell}");
+                let [item] = cell["items"].as_array().unwrap().as_slice() else {
+                    panic!("expected one expression receipt: {cell}");
+                };
+                assert_eq!(item["kind"], "expression", "{cell}");
+                assert_eq!(item["status"], "committed", "{cell}");
+                assert_eq!(item["output"], "", "{cell}");
+                assert!(item.get("operations").is_none(), "{cell}");
+                assert!(item.get("installedBindings").is_none(), "{cell}");
+                assert_eq!(
+                    cell["publication"]["bindings"],
+                    serde_json::json!([]),
+                    "{cell}"
+                );
+                assert_eq!(item["afterTool"]["ordinal"], 1, "{cell}");
+                assert_eq!(
+                    item["afterTool"]["annotation"]["kind"], "annotated",
+                    "{cell}"
+                );
+                assert_eq!(
+                    item["afterTool"]["annotation"]["text"], "asked about this topic twice before",
                     "{cell}"
                 );
 
                 let status = status(policy).await;
+                assert_eq!(status.matches("after-tool#").count(), 1, "{status}");
                 assert!(status.contains("after-tool#1 haskell"), "{status}");
                 assert!(status.contains("annotated"), "{status}");
             })
@@ -1478,9 +1512,8 @@ async fn a_haskell_cells_receipt_reaches_the_after_tool_slot_as_haskell() {
         .await;
 }
 
-/// Abstention on a cell is silent, exactly as it is for a hosted tool call:
-/// the receipt is delivered untouched and the reason is recorded only in the
-/// actor's own inspectable log.
+/// Abstention preserves the displayed value. Its reason stays in the
+/// canonical receipt and actor log.
 #[tokio::test]
 async fn an_abstained_cell_receipt_is_delivered_untouched() {
     let campaign = start_with_cell_slot(ABSTAINS).await;
@@ -1490,10 +1523,16 @@ async fn an_abstained_cell_receipt_is_delivered_untouched() {
                 let policy = campaign.root_installation.policy.clone();
                 let policy = policy.as_ref();
 
-                let cell = dispatch_haskell_script(policy, "1 + 1 :: Int").await;
-                assert_eq!(cell["items"][0]["output"], "2", "{cell}");
+                let cell = display_sum(campaign, policy).await;
+                let annotation = &cell["items"][0]["afterTool"]["annotation"];
+                assert_eq!(annotation["kind"], "abstained", "{cell}");
+                assert_eq!(
+                    annotation["reason"], "the result is already minimal",
+                    "{cell}"
+                );
 
                 let status = status(policy).await;
+                assert_eq!(status.matches("after-tool#").count(), 1, "{status}");
                 assert!(status.contains("after-tool#1 haskell"), "{status}");
                 assert!(
                     status.contains("abstained: the result is already minimal"),
