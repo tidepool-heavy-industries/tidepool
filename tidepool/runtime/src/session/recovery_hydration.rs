@@ -763,16 +763,10 @@ mod lazy_tests {
     use crate::session::recovery_test_fixture::RecoveryFixture;
     use tidepool_testing::effect_surface::TestEffectSurface;
 
-    #[derive(Clone)]
-    struct EmptyOutput;
-    impl OutputSink for EmptyOutput {
-        fn drain(&self) -> Vec<String> {
-            Vec::new()
-        }
-        fn snapshot(&self) -> Vec<String> {
-            Vec::new()
-        }
-    }
+    use crate::session::world_cell_test_support::{
+        bootstrap_world_for, execute_fixture_cell_for, source_action_with_original, FixtureOutput,
+        InputRecipe,
+    };
 
     fn library(root: &Path, effects: &TestEffectSurface) -> SessionLib {
         SessionLib::open(
@@ -788,22 +782,27 @@ mod lazy_tests {
         RecoveryPublicOwner::new(&tidepool_repr::ActorPath::parse("root/lazy").unwrap(), 1).unwrap()
     }
 
-    fn probe(
+    fn assert_lexical_probe_requires_admission(
         context: Arc<tidepool_toolchain::declaration_join::ExactDeclarationContext>,
         lexical_root: &tidepool_toolchain::declaration_join::ExactModuleIdentity,
         effects: &TestEffectSurface,
         root: &Path,
         generation: u64,
-    ) -> serde_json::Value {
-        let imports = &lexical_root.module;
+    ) {
+        // A recovered declaration issues this lexical root. A finite probe
+        // cannot assume an entire workbench's source imports are available.
+        let preamble = insert_preamble_imports(
+            "{-# LANGUAGE DataKinds #-}\nmodule HydrationProbe where\nimport Prelude\nimport Control.Monad.Freer (Eff)\n",
+            &lexical_root.module,
+        );
         let templates = [TurnTemplate {
             kind: TemplateSelector::Expr,
             source: assemble_expression_module(
-                &insert_preamble_imports(effects.preamble(), imports),
+                &preamble,
                 "__result",
                 effects.row(),
                 "{{TURN}}",
-                ExpressionLift::Pure,
+                ExpressionLift::Effectful,
             ),
         }];
         let include = effects
@@ -818,7 +817,7 @@ mod lazy_tests {
                         tidepool_toolchain::declaration_join::ExactCompileContext::new(context),
                     )),
                     session_id: None,
-                    turn_text: "answer (41 :: Int)",
+                    turn_text: "pure (answer (41 :: Int))",
                     templates: &templates,
                     include: &include,
                     session_root: root,
@@ -835,18 +834,83 @@ mod lazy_tests {
         };
         let mut resident = ResidentSession::from_persistent_for_test(
             frunk::HNil,
-            EmptyOutput,
+            FixtureOutput,
             PersistentSession::new(None, 1024 * 1024),
         );
-        let ResidentOutcome::Completed { result, .. } =
-            tidepool_testing::with_settlement(|settlement| {
-                resident.run_with_sites("immutable_context_probe", compiled.code(), settlement)
+        let source = resident.mint_isolated_scope_with_lease().unwrap();
+        resident
+            .set_run_context(crate::session::SessionRunContext {
+                lexical_scope: source.scope(),
+                ..crate::session::SessionRunContext::ROOT
             })
-            .unwrap()
-        else {
-            panic!("the original probe must finish");
-        };
-        result.to_json()
+            .unwrap();
+        let result = source_action_with_original(
+            &mut resident,
+            source.original_source().clone(),
+            |resident, settlement| {
+                resident.run_with_sites("immutable_context_probe", compiled.code(), settlement)
+            },
+        );
+        assert!(matches!(
+            result,
+            Err(ResidentError::Prepared(
+                PreparedRuntimeError::CertifiedTargetOwners { .. }
+            ))
+        ));
+    }
+
+    fn assert_recovered_world_values(cold: SessionLib, effects: &TestEffectSurface) {
+        let recipe = InputRecipe::capture(
+            effects.preamble().to_owned(),
+            effects.row().to_owned(),
+            effects.include_paths().to_vec(),
+        );
+        let mut state = PersistentSession::new(Some(cold), 1024 * 1024);
+        let public = state.recover_public_scope(&owner()).unwrap();
+        let source = state.adopt_initial_notebook_scope(public).unwrap();
+        let mut resident =
+            ResidentSession::from_persistent_for_test(frunk::HNil, FixtureOutput, state);
+        bootstrap_world_for(&mut resident, &recipe, &source);
+        let execution = Arc::new(
+            source_action_with_original(
+                &mut resident,
+                source.original_source().clone(),
+                |resident, _| resident.begin_durable_private_execution(&owner(), public),
+            )
+            .unwrap(),
+        );
+        // makeResult calls the historical answer. The public head resolves
+        // the replacement. Both share the same admitted execution.
+        let private = execution.private_scope();
+        execute_fixture_cell_for(
+            &mut resident,
+            &source,
+            &recipe,
+            &execution,
+            concat!(
+                "let originalAnswer = case makeResult (41 :: Int) of { HiddenResult n -> n }\n",
+                "let currentAnswer = answer (41 :: Int)\n",
+                "if originalAnswer == 42 && currentAnswer == 141 ",
+                "then pure () else error \"wrong recovered declaration\"",
+            ),
+        );
+        resident
+            .set_run_context(SessionRunContext {
+                lexical_scope: private,
+                ..SessionRunContext::ROOT
+            })
+            .unwrap();
+        for (name, expected) in [("originalAnswer", "42"), ("currentAnswer", "141")] {
+            let (id, ..) = resident.current_binding_in(private, name).unwrap();
+            let custody = resident
+                .retain_binding_custody_in(private, name, id)
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                resident.render_retained_preview(&custody, 64).as_deref(),
+                Some(expected)
+            );
+        }
     }
 
     #[test]
@@ -1071,11 +1135,12 @@ mod lazy_tests {
             let error = inventory
                 .context_for_expected_snapshot(&old_root, &other)
                 .unwrap_err();
-            assert!(matches!(error,
-            tidepool_toolchain::CompileError::CompilerEvidence(error)
-            if matches!(error.as_ref(), tidepool_toolchain::certified_products::CertificationError::Mismatch(
-                "acquired compiler snapshot root differs from expected context"
-            ))));
+            assert!(matches!(
+                error,
+                tidepool_toolchain::CompileError::CompilerEvidence(error)
+                    if matches!(*error,
+                        tidepool_toolchain::certified_products::CertificationError::ContextRootMismatch)
+            ));
         }
         let shared = older
             .artifact_view()
@@ -1088,21 +1153,21 @@ mod lazy_tests {
         assert!(!shared.is_empty());
         assert_eq!(retained.hydration.lock().acquisition.work(), after_old);
         eprintln!("cold hydration shared payloads: {}", shared.len());
-        assert_eq!(
-            probe(older, &old_lexical_root, &effects, cold.include_dir(), 8001),
-            serde_json::json!(42)
+        assert_lexical_probe_requires_admission(
+            older,
+            &old_lexical_root,
+            &effects,
+            cold.include_dir(),
+            8001,
         );
-        assert_eq!(
-            probe(
-                newer,
-                &current_lexical_root,
-                &effects,
-                cold.include_dir(),
-                8002
-            ),
-            serde_json::json!(141)
+        assert_lexical_probe_requires_admission(
+            newer,
+            &current_lexical_root,
+            &effects,
+            cold.include_dir(),
+            8002,
         );
-        drop(cold);
+        assert_recovered_world_values(cold, &effects);
         drop(fixture);
 
         let database = run.path().join("recovery.sqlite");
