@@ -4140,7 +4140,7 @@ worldCarriedImportFixture fixtureCase = withTiming $ withScratch $ \work ->
                       hitCounter name = "exact_iface_decode_reuse." ++ name
                       -- Two requests, each with a declaration, two import
                       -- passes at most, and three overlapping producer closures.
-                      decodes = concat [[(readCounter name,2),(hitCounter name,12)] | name <- producers]
+                      decodes = concat [[(readCounter name,2),(hitCounter name,12)] | (name,_,_) <- producers]
                   (outcome,counters,diagnostics) <- captureDiagnosticsWithCounters ((reusedCounter,2):decodes) $ try $
                     forM_ (if expected == BashInputAccepted then [0,1 :: Int] else [0]) $ \iteration -> do
                       let caseLabel = "attempt-" ++ show iteration
@@ -4173,11 +4173,12 @@ worldCarriedImportFixture fixtureCase = withTiming $ withScratch $ \work ->
                         unless (capturedDiagnosticCounterValues counters reusedCounter == Just [count])
                           (fail ("canonical selection did not reuse the expected qualification: "
                             ++ show (capturedDiagnosticCounterValues counters reusedCounter)))
-                      forM_ producers $ \name -> do
+                      forM_ producers $ \(name,expectedReads,minimumHits) -> do
                         let physical = capturedDiagnosticCounterValues counters (readCounter name)
                             shared = capturedDiagnosticCounterValues counters (hitCounter name)
-                        unless (physical == Just [1] && maybe False ((>= 3) . length) shared)
-                          (fail ("Bash producer should share the primary decode across admissions: " ++ show (name,physical,shared)))
+                        unless (physical == Just expectedReads && maybe False ((>= minimumHits) . sum) shared)
+                          (fail ("Bash producer decode counts differ in " ++ label
+                            ++ ": " ++ show (name,physical,shared)))
                     (BashInputUnsupported,Left failure)
                       | (case fromException failure of
                           Just WorldCellUnsupported -> True
@@ -4205,13 +4206,17 @@ worldCarriedImportFixture fixtureCase = withTiming $ withScratch $ \work ->
                   hPutStrLn stderr ("Bash input control passed: " ++ label
                     ++ if expected == BashInputAccepted then " (first/repeated resident invocation)" else " (refused)")
           physicalReceipts <- newIORef Nothing
-          checkWithReceipt "carried-and-captured" carried [] [] [] quoted BashInputAccepted allSelected
+          -- These admissions have the same primary and captured sources.
+          -- The carried facade pays for the first decode of each producer,
+          -- then the direct import can share it on both resident invocations.
+          let producerDecodes physical hits = [(name,physical,hits) | (name,_) <- recipeSources]
+          checkWithQualification Nothing (producerDecodes [1] 1) "carried-and-captured" carried [] [] [] quoted BashInputAccepted allSelected
             (inspectRecipeReceipt physicalReceipts scope SelectedPhysicalRecipeReceipt)
           -- The carried facade is source-less. Reach the physical recipe in
           -- the driver's source graph so preparation must observe all three
           -- canonical producers as well as selecting their TYPE inputs.
           selectedRecipe <- lexical [directImport] parcel
-          checkWithQualification Nothing (map fst recipeSources) "direct-selected-producers"
+          checkWithQualification Nothing (producerDecodes [] 4) "direct-selected-producers"
             selectedRecipe [] [] [] direct BashInputAccepted allSelected (\_ _ -> pure ())
           -- Ordinary exact selection deliberately omits one native owner;
           -- lexical/type closure cannot add it back. This capture is solely
