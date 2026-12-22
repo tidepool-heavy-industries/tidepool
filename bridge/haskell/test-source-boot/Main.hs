@@ -16,7 +16,7 @@ import SourceBootFixtureSupport (withTiming, withScratch)
 import WorldSourceGraphTest (worldCapturedSourceGraph, worldDriverGrowth, worldExternalOptions)
 import CandidateExecutionSourcesTest (candidateExecutionSourcesTest)
 import ExecutionSourceDecodeTest (executionSourceDecodeChecks, executionSourceResolutionBudgetChecks)
-import FinalizedCoreTest (finalizedCoreChecks, wideFinalizedModuleArtifacts, finalizedPayloadBudgets, postloadProviderFrontendOnce, memoIngressSelectionHistory, snapshotExecutableHook, unownedUpToDateDependency, mixedCandidateLoads, canonicalLoadGraphHistories, agentPageDisplayFinalizationHistory)
+import FinalizedCoreTest (finalizedCoreChecks, wideFinalizedModuleArtifacts, finalizedPayloadBudgets, postloadProviderFrontendOnce, memoIngressSelectionHistory, snapshotExecutableHook, unownedUpToDateDependency, mixedCandidateLoads, canonicalLoadGraphHistories, classSelectorFinalization, agentPageDisplayFinalizationHistory)
 import ProgressBoundaryTest (progressBoundaryChecks, watchReplyEvidenceChecks, watchReplyWarmAuthorityChecks)
 import PhysicalExecutableEpochTest (exactInterfaceOwnerReuse, physicalExecutableEpoch, sourceSummaryContinuation, ordinaryPhaseAllocationBoundaries, ordinaryPhaseMismatchDiagnostics)
 
@@ -102,6 +102,7 @@ tests = testGroup "source-boot"
   , testCase "snapshot executable hook" snapshotExecutableHook
   , testCase "mixed candidate load kinds" mixedCandidateLoads
   , testCase "canonical load graph histories" canonicalLoadGraphHistories
+  , testCase "default method preserves the class selector rule" classSelectorFinalization
   , testCase "Agent PageDisplay finalization history" agentPageDisplayFinalizationHistory
   , testCase "unowned up-to-date dependency" unownedUpToDateDependency
   , testCase "129 finalized modules retain all home owners and requirements" wideFinalizedModuleArtifacts

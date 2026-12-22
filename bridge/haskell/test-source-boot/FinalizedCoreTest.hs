@@ -1,6 +1,6 @@
 {-# LANGUAGE GADTs #-}
 
-module FinalizedCoreTest (finalizedCoreChecks, wideFinalizedModuleArtifacts, finalizedPayloadBudgets, postloadProviderFrontendOnce, memoIngressSelectionHistory, snapshotExecutableHook, unownedUpToDateDependency, mixedCandidateLoads, canonicalLoadGraphHistories, agentPageDisplayFinalizationHistory) where
+module FinalizedCoreTest (finalizedCoreChecks, wideFinalizedModuleArtifacts, finalizedPayloadBudgets, postloadProviderFrontendOnce, memoIngressSelectionHistory, snapshotExecutableHook, unownedUpToDateDependency, mixedCandidateLoads, canonicalLoadGraphHistories, classSelectorFinalization, agentPageDisplayFinalizationHistory) where
 
 import Control.Exception (SomeException, IOException, bracket, try, evaluate, throwIO)
 import Control.Concurrent (forkFinally, killThread, newEmptyMVar, readMVar, putMVar, takeMVar)
@@ -15,12 +15,16 @@ import Data.Set qualified as Set
 import Data.Text qualified as Text
 import GHC
 import Test.QuickCheck qualified as QC
-import GHC.Core (Bind(..), bindersOfBinds)
+import GHC.Core
+  ( Bind(..), bindersOfBinds, isBuiltinRule, isCompulsoryUnfolding
+  , maybeUnfoldingTemplate, ruleArity, ruleName )
+import GHC.Core.FVs (exprSomeFreeVarsList)
 import GHC.Core.InstEnv (is_dfun)
 import GHC.Core.TyCo.Compare (eqType)
 import GHC.Core.TyCon (tyConName)
 import GHC.Cmm.CLabel (mkInitializerStubLabel)
 import GHC.Data.FastString (fsLit)
+import GHC.Types.Id (idCoreRules, isClassOpId, realIdUnfolding)
 import GHC.Types.ForeignStubs (ForeignStubs(..), CHeader(..), CStub(..))
 import GHC.Utils.Outputable qualified as Outputable
 import GHC.Driver.Session (targetWays_, GeneralFlag(Opt_ExternalInterpreter), gopt_unset)
@@ -40,7 +44,7 @@ import GHC.Types.Name (getOccString)
 import GHC.Types.SourceFile (HscSource(..))
 import GHC.Types.SptEntry (SptEntry(..))
 import GHC.Types.TypeEnv (lookupTypeEnv, mkTypeEnv, typeEnvElts)
-import GHC.Types.Var (varName)
+import GHC.Types.Var (isId, varName)
 import GHC.Unit.Home.ModInfo (HomeModInfo(..), HomeModLinkable(..), justBytecode, addToHpt, lookupHpt)
 import GHC.Unit.Module.ModDetails (md_types)
 import GHC.Unit.Module.ModGuts (CgGuts(..))
@@ -101,6 +105,38 @@ import Tidepool.RetainedUnfoldings
   ( emptyRetainedContext, installRetainedUnfoldingsPlugin
   , scopeRetainedModuleGraph, scopeRetainedSummaryHscEnv )
 
+-- A fresh default method closes over the selector injected by CoreTidy.
+-- Interface hydration resolves that same Name through the class declaration.
+-- Both occurrences must carry the class's built-in projection rule.
+classSelectorFinalization :: IO ()
+classSelectorFinalization = withScratch $ \work -> do
+  let source = work </> "SelectorDefault.hs"
+  writeFile source (unlines
+    [ "module SelectorDefault where"
+    , "class Project a where"
+    , "  project :: a -> Int"
+    , "  projectWith :: Bool -> a -> Int"
+    , "  projectWith _ = project"
+    ])
+  prepared <- runPipelineSessionSelected (PreparedProducts Nothing) Set.empty CertifyHomeProductsCompile
+    Nothing source [work] Nothing
+  finalized <- maybe (fail "compiler omitted the selector fixture") pure
+    (Map.lookup (mkModuleName "SelectorDefault") (pprFinalizedModules prepared))
+  let declarations = md_types (hm_details (finalizedHomeModInfo finalized))
+      selectors = [selector | AnId method <- typeEnvElts declarations
+        , let unfolding = realIdUnfolding method
+        , isCompulsoryUnfolding unfolding
+        , Just body <- [maybeUnfoldingTemplate unfolding]
+        , selector <- exprSomeFreeVarsList (\v -> isId v && isClassOpId v) body]
+      projections v = [(ruleName r, ruleArity r) | r <- idCoreRules v, isBuiltinRule r]
+  case selectors of
+    [occurrence] | Just (AnId original) <- lookupTypeEnv declarations (varName occurrence) -> do
+      let expected = projections original
+          actual = projections occurrence
+      assert (length expected == 1 && expected == actual)
+        ("default method selector rules differ from the class declaration: " ++ show (expected, actual))
+    _ -> fail "expected one declared class selector in a compulsory default method"
+
 -- Equal authored source and dependency seals must not acquire a different
 -- PageDisplay dictionary when unrelated home modules change compilation order.
 -- Compare the issued bytes directly, independently of admission or recovery.
@@ -149,7 +185,8 @@ agentPageDisplayFinalizationHistory = withScratch $ \work -> do
       fingerprint (interface, core) = (hexBytes (SHA256.hash interface), hexBytes (SHA256.hash core))
   forM_ (zip [1 :: Int ..] (drop 1 histories)) $ \(index, captured) ->
     assert (captured == head histories)
-      ("Agent canonical interface/Core changed with unrelated history " ++ show index)
+      ("Agent canonical interface/Core changed with unrelated history " ++ show index
+        ++ ", expected " ++ show (fingerprint (head histories)) ++ ", got " ++ show (fingerprint captured))
   putStrLn ("Agent PageDisplay: four fresh histories and a hydrated support history retain identical canonical bytes "
     ++ show (map fingerprint histories))
 

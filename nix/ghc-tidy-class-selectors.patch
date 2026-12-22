@@ -1,0 +1,18 @@
+--- a/compiler/GHC/Iface/Tidy.hs
++++ b/compiler/GHC/Iface/Tidy.hs
+@@ -1317,6 +1317,13 @@
+     ty'      = tidyTopType (idType cbv_bndr)
+     rhs1     = tidyExpr rhs_tidy_env rhs
+-    idinfo'  = tidyTopIdInfo rhs_tidy_env name' ty'
+-                             rhs rhs1 (idInfo cbv_bndr) show_unfold
++    -- findExternalRules excludes implicit binders. The selectors injected by
++    -- getClassImplicitBinds carry only mkDictSelId's built-in projection rule
++    -- (empty for a newtype). Preserve it on occurrences in tidy unfoldings,
++    -- just as typechecking the interface gets it from the class. Otherwise
++    -- default methods simplify differently after an interface round trip.
++    idinfo' | isClassOpId bndr = tidy_info `setRuleInfo` idSpecialisation bndr
++            | otherwise        = tidy_info
++    tidy_info = tidyTopIdInfo rhs_tidy_env name' ty'
++                              rhs rhs1 (idInfo cbv_bndr) show_unfold
+
+ -- tidyTopIdInfo creates the final IdInfo for top-level
