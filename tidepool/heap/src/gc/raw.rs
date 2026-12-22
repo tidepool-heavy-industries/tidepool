@@ -183,9 +183,20 @@ impl DescriptorSpace {
         &mut self,
         max_objects: usize,
     ) -> Result<HashMap<usize, Arc<ObjectDescriptor>>, DescriptorTraceError> {
-        let mut index = std::mem::take(&mut self.arena_scratch);
+        let required = max_objects.min(self.descriptors.len());
+        if required <= crate::descriptor_region::INLINE_LAYOUTS {
+            return Ok(HashMap::new());
+        }
+        // A spill transfers this table permanently to the sealed arena.
+        // Keep larger tables for a comparable copy if even half their
+        // capacity could hold every distinct layout in this one.
+        let mut index = if self.arena_scratch.capacity() / 2 >= required {
+            HashMap::new()
+        } else {
+            std::mem::take(&mut self.arena_scratch)
+        };
         index
-            .try_reserve(max_objects.min(self.descriptors.len()))
+            .try_reserve(required)
             .map_err(|_| DescriptorTraceError::MetadataAllocation)?;
         Ok(index)
     }

@@ -158,7 +158,7 @@ type LayoutIndex = HashMap<usize, Arc<ObjectDescriptor>>;
 
 // Store as many owners as fit in the space of the spill table itself.
 // Crossing this threshold changes lookup representation, never admission.
-const INLINE_LAYOUTS: usize =
+pub(crate) const INLINE_LAYOUTS: usize =
     std::mem::size_of::<LayoutIndex>() / std::mem::size_of::<Option<Arc<ObjectDescriptor>>>();
 
 #[derive(Default)]
@@ -586,8 +586,7 @@ mod tests {
         let extent = library[0].allocation_extent() as usize;
         let mut space = DescriptorSpace::new(library.iter().cloned()).unwrap();
         let mut copies = Vec::new();
-        // A large promotion followed by small compactions used to leave the
-        // most expensive reservation attached to a handful of objects.
+        // Inline copies return their reservation for later large promotions.
         for (reserved, count) in [(515, 1), (6, 3), (515, 0), (12, 4)] {
             let mut arena = DescriptorArena::reserve(extent * reserved, &mut space).unwrap();
             for (object, descriptor) in arena
@@ -610,7 +609,28 @@ mod tests {
             }
             copies.push(arena);
         }
-        let next = DescriptorArena::reserve(0, &mut space).unwrap();
+        let distinct = INLINE_LAYOUTS + 1;
+        let mut spill = DescriptorArena::reserve(extent * distinct, &mut space).unwrap();
+        for (chunk, owner) in spill
+            .destination()
+            .unwrap()
+            .chunks_exact_mut(extent)
+            .zip(&library)
+        {
+            // SAFETY: each chunk holds a complete fieldless constructor.
+            unsafe { owner.initialize_header(chunk.as_mut_ptr()) };
+        }
+        spill.seal(extent * distinct, &mut space).unwrap();
+        let ArenaDescriptors::Indexed(map) = &spill.descriptors else {
+            panic!("more layouts than fit inline must spill");
+        };
+        assert_eq!(map.len(), distinct);
+        assert_eq!(
+            map.capacity(),
+            LayoutIndex::with_capacity(distinct).capacity(),
+            "a small spill retained the large-copy reservation"
+        );
+        let next = DescriptorArena::reserve(extent * 515, &mut space).unwrap();
         assert!(
             matches!(&next.descriptors, ArenaDescriptors::Building(map) if map.is_empty() && map.capacity() >= 515)
         );
