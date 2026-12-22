@@ -846,6 +846,60 @@ mod tests {
             let _ = registry.lookup(&program());
         }
         assert!(registry.entries.lock().unwrap().dependencies.is_empty());
+
+        // Recursive code must stay request-owned. Sealing even one side of
+        // this pair without a complete child could permanently pin both.
+        use tidepool_repr::execution_schema::{
+            GlobalDecl, Group, InventoryOperation, RuntimeRep, ValueId,
+        };
+        use tidepool_repr::native_code::{NativeCodeComponent, NativeCodePlan};
+        let node = |name: &str, child: &str, occurrence| {
+            let mut wire = testing::wire_program();
+            let Group::NonRecursive(top) = &mut wire.bindings[0] else {
+                unreachable!()
+            };
+            top.identity = testing::identity("Fixture", name);
+            wire.globals.push(GlobalDecl {
+                identity: testing::identity("Fixture", child),
+                rep: RuntimeRep::LiftedRef,
+                entry_signature: None,
+                required_evaluated: false,
+                required_generation: None,
+            });
+            NativeCodePlan {
+                body: NativeCodeBody::Package(package_code(wire, 0)),
+                imports: vec![NativeCodePlanImport::Local {
+                    occurrence,
+                    value: ValueId(0),
+                }],
+            }
+        };
+        let codes = NativeCodeComponent::link(
+            &[node("left", "right", 1), node("right", "left", 0)],
+            &[0, 1],
+            &InventoryOperation::new(Default::default()),
+        )
+        .unwrap();
+        let programs = codes
+            .iter()
+            .map(|code| {
+                (
+                    code.id(),
+                    registry
+                        .prepare_without_literal_imports(code)
+                        .unwrap()
+                        .unwrap(),
+                )
+            })
+            .collect::<std::collections::BTreeMap<_, _>>();
+        assert_eq!(programs.len(), 2);
+        for program in programs.values() {
+            program.retain_complete_children(&programs);
+            assert!(program.prepared_children().is_none());
+        }
+        let weak = programs.values().map(Arc::downgrade).collect::<Vec<_>>();
+        drop(programs);
+        assert!(weak.iter().all(|program| program.upgrade().is_none()));
     }
 
     #[test]
@@ -976,6 +1030,23 @@ mod tests {
             &Default::default(),
             &registry,
         );
+        // Incomplete children cannot be published. Once complete, ownership
+        // follows the exact code edge and lasts no longer than its parent.
+        consumer.retain_complete_children(&Default::default());
+        assert!(consumer.prepared_children().is_none());
+        let programs = [(provider.code().id(), provider.clone())].into();
+        consumer.retain_complete_children(&programs);
+        assert!(consumer.prepared_children().is_none());
+        provider.retain_complete_children(&programs);
+        consumer.retain_complete_children(&programs);
+        let [child] = consumer.prepared_children().unwrap() else {
+            panic!("expected one complete imported child")
+        };
+        assert!(Arc::ptr_eq(child, &provider));
+        let weak = Arc::downgrade(&provider);
+        drop(programs);
+        drop(provider);
+        assert!(weak.upgrade().is_some());
         // An already compiled consumer still needs its literal storage proof.
         assert!(registry
             .prepare_without_literal_imports(consumer.code())
@@ -991,6 +1062,8 @@ mod tests {
             )
             .unwrap()
         };
+        drop(consumer);
+        assert!(weak.upgrade().is_none());
         let first_tokens = tokens(b"first");
         let first = prepare(&first_tokens);
         assert_eq!(first.import_is_literal(GlobalId(0)), Some(true));

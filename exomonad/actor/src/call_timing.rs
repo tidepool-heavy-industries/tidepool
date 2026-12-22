@@ -27,6 +27,7 @@ struct Totals {
     execution: Option<tidepool_runtime::session::WorkbenchExecutionId>,
     checkout_wait_ms: AtomicU64,
     checkout_hold_ms: AtomicU64,
+    native_images_ms: AtomicU64,
     compile_ms: AtomicU64,
     compile_count: AtomicU64,
     compile_observations: AtomicU64,
@@ -291,6 +292,14 @@ pub fn add_checkout_hold_ms(ms: u128) {
         .ok();
 }
 
+/// Wall time for immutable image preparation outside the machine checkout.
+/// No GHC request is issued by this operation.
+pub(crate) fn add_native_images_ms(ms: u128) {
+    CURRENT
+        .try_with(|totals| saturating_add(&totals.native_images_ms, ms))
+        .ok();
+}
+
 /// Add to the open scope's Jev-request total; a no-op with no open scope.
 pub fn add_jev_ms(ms: u128) {
     CURRENT
@@ -426,6 +435,7 @@ impl CallScope {
             total_ms = self.started.elapsed().as_millis(),
             checkout_wait_ms = self.totals.checkout_wait_ms.load(Ordering::Relaxed),
             checkout_hold_ms = self.totals.checkout_hold_ms.load(Ordering::Relaxed),
+            native_images_ms = self.totals.native_images_ms.load(Ordering::Relaxed),
             compile_ms = self.totals.compile_ms.load(Ordering::Relaxed),
             compile_count = self.totals.compile_count.load(Ordering::Relaxed),
             preparation_wait_ms = self.totals.preparation_wait_ms.load(Ordering::Relaxed),

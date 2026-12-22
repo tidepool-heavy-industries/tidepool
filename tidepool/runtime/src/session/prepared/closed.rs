@@ -83,13 +83,13 @@ impl ClosedPackageDefinition<'_> {
 }
 
 /// Images borrow their bodies and ordered child choices from one linked owner.
-/// Closed plans retain all images. Checked plans initially prepare only the
-/// target's direct imports and immutable byte inputs. The scope's permit walk
-/// selects any further images required for this particular installation.
+/// Closed plans retain all images. Checked plans start at direct imports.
+/// They also hold every executable descendant, so the live permit
+/// walk can stop at installed slots or expand fresh ones without compiling.
 pub(in crate::session) struct NativeInstantiationPlan {
     linked: Arc<LinkedNativeTarget>,
     programs: Arc<DependencyImages>,
-    checked: bool,
+    preparation: ImagePreparation,
     target: Arc<CompiledProgram>,
     apply_support: ApplySupport,
 }
@@ -143,7 +143,7 @@ impl ClosedInstantiationPlan {
     pub(in crate::session) fn restrict(
         native: Arc<NativeInstantiationPlan>,
     ) -> Result<Self, PreparedRuntimeError> {
-        if native.checked
+        if !matches!(native.preparation, ImagePreparation::Closed)
             || matches!(native.apply_support, ApplySupport::Pinned)
             || native
                 .linked
@@ -168,6 +168,11 @@ impl ClosedInstantiationPlan {
             definitions: self.native.linked.prepared().definitions(),
         }
     }
+}
+
+pub(super) enum ImagePreparation {
+    Closed,
+    Checked { apply_pinned: bool },
 }
 
 impl NativeInstantiationPlan {
@@ -197,8 +202,23 @@ impl NativeInstantiationPlan {
         if !Arc::ptr_eq(linked.prepared(), code.prepared_owner()) {
             return Err(PreparedRuntimeError::certified_target_owners());
         }
+        let mode = if checked {
+            ImagePreparation::Checked {
+                apply_pinned: engine.is_some_and(|e| e.apply_host.is_some()),
+            }
+        } else {
+            ImagePreparation::Closed
+        };
+        Self::prepare_linked(linked, registry, mode)
+    }
+
+    pub(super) fn prepare_linked(
+        linked: &Arc<LinkedNativeTarget>,
+        registry: &ImageRegistry,
+        mode: ImagePreparation,
+    ) -> Result<Self, PreparedRuntimeError> {
         let mut programs = BTreeMap::new();
-        if checked {
+        if !matches!(mode, ImagePreparation::Closed) {
             for slot in linked.imports() {
                 if let LinkedNativeTargetImport::Code { acquired, .. } = slot {
                     Self::prepare_dependency(acquired.code(), registry, &mut programs)?;
@@ -222,15 +242,60 @@ impl NativeInstantiationPlan {
             registry,
         )
         .map_err(PreparedRuntimeError::Compile)?;
-        let pinned = checked && engine.is_some_and(|e| e.apply_host.is_some());
+        let pinned = match mode {
+            ImagePreparation::Closed => false,
+            ImagePreparation::Checked { apply_pinned } => {
+                Self::prepare_descendants(registry, &mut programs)?;
+                apply_pinned
+            }
+        };
         let apply_support = Self::prepare_apply_support(linked, &programs, registry, pinned)?;
         Ok(Self {
             linked: Arc::clone(linked),
             programs: Arc::new(programs),
-            checked,
+            preparation: mode,
             target,
             apply_support,
         })
+    }
+
+    // Walk only executable links. A complete subtree held by a direct
+    // dependency needs no registry work. Cyclic members stay in this request's
+    // table, since they cannot retain each other through strong references.
+    fn prepare_descendants(
+        registry: &ImageRegistry,
+        programs: &mut DependencyImages,
+    ) -> Result<(), PreparedRuntimeError> {
+        enum Step {
+            Visit(NativeCodeRef),
+            Complete(Arc<PreparedNativeCode>),
+        }
+        let mut pending = programs
+            .values()
+            .map(|p| Step::Visit(p.code().clone()))
+            .collect::<Vec<_>>();
+        let mut visited = BTreeSet::new();
+        while let Some(step) = pending.pop() {
+            match step {
+                Step::Complete(program) => program.retain_complete_children(programs),
+                Step::Visit(code) => {
+                    if !visited.insert(code.id()) {
+                        continue;
+                    }
+                    Self::prepare_dependency(&code, registry, programs)?;
+                    let program = &programs[&code.id()];
+                    if program.prepared_children().is_some() {
+                        continue;
+                    }
+                    pending.push(Step::Complete(program.clone()));
+                    pending.extend(code.imports().filter_map(|slot| match slot {
+                        NativeCodeImport::Code { code, .. } => Some(Step::Visit(code)),
+                        NativeCodeImport::Retained(_) => None,
+                    }));
+                }
+            }
+        }
+        Ok(())
     }
 
     fn prepare_dependency(
@@ -855,7 +920,6 @@ impl NativeInstantiationPlan {
     }
     pub(in crate::session) fn instantiate(
         self: &Arc<Self>,
-        registry: &ImageRegistry,
         expected_execution: Option<(&ExactCheckedItem, [u8; 32])>,
         selection: NativeDomainSelection,
         mut native_slot: impl FnMut(
@@ -933,9 +997,6 @@ impl NativeInstantiationPlan {
             if !visited.insert((acquired.occurrence(), occurrence.domain)) {
                 continue;
             }
-            if self.checked && !programs.contains_key(&occurrence.program) {
-                Self::prepare_dependency(acquired.code(), registry, Arc::make_mut(&mut programs))?;
-            }
             let program = programs
                 .get(&occurrence.program)
                 .ok_or_else(PreparedRuntimeError::certified_target_owners)?;
@@ -981,6 +1042,15 @@ impl NativeInstantiationPlan {
                 &selection,
                 &mut retained,
             )?;
+            // Descend only past a vacant slot. Resolution has no image
+            // registry and cannot elect or wait for a compiler.
+            let parent = Arc::clone(program);
+            for child in parent.prepared_children().unwrap_or_default() {
+                let id = child.code().id();
+                if !programs.contains_key(&id) {
+                    Arc::make_mut(&mut programs).insert(id, child.clone());
+                }
+            }
             pending.extend(imports.iter().filter_map(|slot| match slot {
                 ScopedNativeSlot::Local {
                     occurrence,

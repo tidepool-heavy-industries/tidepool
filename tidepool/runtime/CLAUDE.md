@@ -4,8 +4,8 @@ This crate owns the high-level Haskell compile/run facade, resident sessions,
 session checkout, turn supervision, and classification of runtime/session
 failures.
 
-Native diagnostics separate resolution, provenance, installation, execution,
-capture and collection under the existing invocation timing owner. Nested
+Native diagnostics separate image preparation, resolution, provenance,
+installation, execution, capture and collection under the existing invocation timing owner. Nested
 sequences are inclusive, not additive. Current old-space allocation includes
 uncollected objects; last-major live bytes establish reachability only at that
 collection and are unavailable before the first collection. `NotDue` and
@@ -23,6 +23,14 @@ the production installer. Engine fixtures may bootstrap a self-contained
 `PreparedProgram`, but extracted targets from multi-module output require their
 issued closure. Site evidence belongs to the defining group or installed engine,
 not necessarily the entry program.
+
+For resident actor cells, capture the sealed linked target, shared image
+registry and current apply pin with prefix admission. Run Cranelift outside
+checkout only as each executable item is reached. Prepared images carry no
+live installation authority. Reacquire the machine to check the exact item,
+linked target, predecessor, live slots and helper pin, then install and run.
+The actor's `native_images_ms` measures the wait for preparation independently
+of GHC requests and checkout time.
 
 Generic apply support has an engine-owned pin and is projected from issued
 compiler helpers. Validate every acquired dependency's PACKAGE grant and selected

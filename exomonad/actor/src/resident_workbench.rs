@@ -54,6 +54,7 @@ use tidepool_codegen::suspension::RealmId;
 use tidepool_effect::dispatch::{request_constructor, DispatchEffect};
 use tidepool_repr::DataConTable;
 use tidepool_runtime::session::registry::{CheckoutError, SessionRegistry};
+use tidepool_runtime::session::resident::CheckedStep;
 use tidepool_runtime::session::HostCarrier;
 use tidepool_runtime::session::{
     hide_preamble_exports, insert_preamble_imports, render_turn_compile_rejection, BoundBinder,
@@ -12144,31 +12145,18 @@ where
             .collect::<Vec<_>>();
         #[cfg(test)]
         split_probe::before_cell_program_admission().await;
-        let prefix = self
-            .access
-            .with_machine(context.clone(), move |session, _, _| {
-                session.begin_cell_program(program).map_err(|error| {
-                    ResidentActorWorkbenchError::Resident(ResidentError::Session(error))
-                })
-            })
-            .await?;
-        #[cfg(test)]
-        host_residency_probe::before_binding_lease().await;
-        let items = item_capabilities
-            .into_iter()
-            .map(|item| PreparedCellItem {
-                ready: PreparedCellStep {
-                    prefix: prefix
-                        .as_ref()
-                        .expect("nonempty complete cell has a prefix")
-                        .clone(),
-                    item,
-                },
-            })
-            .collect::<Vec<_>>();
-        let bindings = self
+        let (prefix, items, bindings) = self
             .access
             .with_machine(context, move |session, _, _| {
+                let prefix = session.begin_cell_program(program).map_err(ResidentError::Session)?;
+                let mut items = Vec::with_capacity(item_capabilities.len());
+                for item in item_capabilities {
+                    let prefix = prefix.as_ref().expect("nonempty complete cell has a prefix");
+                    items.push(PreparedCellItem {
+                        step: session.checked_step(prefix, &item)?,
+                        ready: PreparedCellStep { prefix: prefix.clone(), item },
+                    });
+                }
                 let bindings = session.lease_bindings(&demanded_bindings);
                 let mut retained = bindings
                     .retained_bindings()
@@ -12196,9 +12184,11 @@ where
                     leased_runtime_roots = retained.len(),
                     leased_binding_ids = ?retained,
                     "checked World runtime binding demand");
-                Ok(bindings)
+                Ok((prefix, items, bindings))
             })
             .await?;
+        #[cfg(test)]
+        host_residency_probe::binding_lease_handoff().await;
         let result = (
             checked,
             PreparedCell {
@@ -12365,9 +12355,26 @@ where
         block: ParsedBlock,
         prepared: PreparedCellItem,
     ) -> Result<ResidentWorkbenchStep, ResidentActorWorkbenchError> {
-        let PreparedCellStep { prefix, item } = &prepared.ready;
-        let item = item.clone();
-        let prefix = prefix.clone();
+        let PreparedCellStep { prefix, item } = prepared.ready;
+        // Only a reached executable item starts image preparation. The blocking
+        // task owns no machine checkout, cursor reservation, or source lease.
+        let step = match prepared.step {
+            CheckedStep::PureDiscard => CheckedStep::PureDiscard,
+            CheckedStep::Declaration => CheckedStep::Declaration,
+            CheckedStep::Executable(request) => {
+                #[cfg(test)]
+                let barrier = host_residency_probe::image_preparation();
+                let started = std::time::Instant::now();
+                let images = spawn_blocking_in_span(move || {
+                    #[cfg(test)]
+                    host_residency_probe::block(&barrier);
+                    request.prepare()
+                })
+                .await;
+                crate::call_timing::add_native_images_ms(started.elapsed().as_millis());
+                CheckedStep::Executable(images.map_err(ResidentActorWorkbenchError::Join)?)
+            }
+        };
         self.access
             .with_compiler_machine(context, move |session, context, _, settlement| {
                 session.admit_source_mutation(context.placement.lexical_scope)?;
@@ -12375,9 +12382,8 @@ where
                 session
                     .start_checked_item(prefix, item, |session, reservation| {
                         tracing::info!(target: "exomonad_actor::workbench_phase", phase = "checked_item_admitted", "workbench phase");
-                        use tidepool_toolchain::checked_cell::CheckedItemRequirement;
-                        match reservation.item().requirement() {
-                            CheckedItemRequirement::PureDiscard => {
+                        let images = match step {
+                            CheckedStep::PureDiscard => {
                                 let warnings = session.adopt_checked_pure_discard(reservation)
                                     .map_err(|error| ResidentActorWorkbenchError::Resident(ResidentError::Session(error)))?;
                                 return Ok(ResidentWorkbenchStep::Committed {
@@ -12387,8 +12393,8 @@ where
                                     installed_bindings: Vec::new(),
                                 });
                             }
-                            CheckedItemRequirement::Executable => {}
-                            CheckedItemRequirement::Declaration => {
+                            CheckedStep::Executable(images) => images,
+                            CheckedStep::Declaration => {
                                 let binders = reservation.item().binders().to_vec();
                                 let prologue_only = reservation.item().source().is_empty();
                                 let commit = session
@@ -12403,7 +12409,7 @@ where
                                     installed_bindings: binders,
                                 });
                             }
-                        }
+                        };
                         let ready = consume_admitted_cell_item(reservation, &block)?;
                         let ready = match ready {
                             CompiledBlock::Ready(ready) => *ready,
@@ -12411,13 +12417,11 @@ where
                                 return Ok(ResidentWorkbenchStep::Rejected(diagnostic));
                             }
                         };
-                        let ReadyBlock { bound, compiled, placement } = ready;
                         begin_ready_bind_in_checkout(
                             session,
                             context,
-                            bound,
-                            compiled,
-                            placement,
+                            ready,
+                            images,
                             settlement,
                         )
                     })
@@ -12700,9 +12704,11 @@ where
 fn begin_ready_bind_in_checkout<H, O>(
     session: &mut ResidentSession<H, O>,
     context: &crate::ActorSessionContext,
-    bound: Vec<BoundBinder>,
-    compiled: CompiledTurn,
-    placement: tidepool_toolchain::checked_cell::CheckedPlannedCellSlot,
+    ready: ReadyBlock,
+    images: Result<
+        tidepool_runtime::session::resident::CheckedItemImages,
+        tidepool_runtime::session::PreparedRuntimeError,
+    >,
     settlement: &mut dyn FnMut(tidepool_runtime::CompilerTransactionClose),
 ) -> Result<ResidentWorkbenchStep, ResidentActorWorkbenchError>
 where
@@ -12710,36 +12716,15 @@ where
     O: OutputSink + Sync,
 {
     tracing::info!(target: "exomonad_actor::workbench_phase", phase = "native_item_bootstrap_started", "workbench phase");
+    let ReadyBlock {
+        bound,
+        compiled,
+        placement,
+    } = ready;
     let warnings = compiled.warnings.warnings.clone();
-    let outcome = match (&placement, bound.as_slice()) {
-        (tidepool_toolchain::checked_cell::CheckedPlannedCellSlot::Expression, [])
-        | (tidepool_toolchain::checked_cell::CheckedPlannedCellSlot::Bind { .. }, []) => {
-            session.run_discarding_result(compiled.into_code(), settlement)
-        }
-        (tidepool_toolchain::checked_cell::CheckedPlannedCellSlot::Bind { value }, [binder]) => {
-            session.run_bind_with_sites(
-                "actor_interactive_bind",
-                compiled.into_code(),
-                binder,
-                tidepool_repr::Generation(*value),
-                settlement,
-            )
-        }
-        (tidepool_toolchain::checked_cell::CheckedPlannedCellSlot::Bind { value }, binders) => {
-            session.run_projected_bind_with_sites(
-                "actor_interactive_pattern_bind",
-                compiled.into_code(),
-                binders,
-                tidepool_repr::Generation(*value),
-                settlement,
-            )
-        }
-        _ => {
-            return Err(ResidentActorWorkbenchError::ActorProtocol(
-                "executed cell item has incompatible placement or binders".into(),
-            ))
-        }
-    };
+    let outcome = images.map_err(ResidentError::from).and_then(|images| {
+        session.run_checked_item_with_images(compiled.into_code(), &bound, images, settlement)
+    });
     tracing::info!(target: "exomonad_actor::workbench_phase", phase = "native_item_bootstrap_completed", "workbench phase");
     finish_bind_step(session, context, bound, warnings, placement, outcome)
 }
@@ -17597,6 +17582,7 @@ struct ReadyBlock {
 
 pub(crate) struct PreparedCellItem {
     ready: PreparedCellStep,
+    step: CheckedStep,
 }
 
 /// The cell cursor retains its checked prefix and mounted input until native
@@ -18286,7 +18272,8 @@ mod host_residency_probe {
         Parser,
         Checking,
         ReusedInterface,
-        BeforeBindingLease,
+        BindingLeaseHandoff,
+        ImagePreparation,
     }
 
     pub(super) struct Probe {
@@ -18348,11 +18335,18 @@ mod host_residency_probe {
         Finished(probe.clone())
     }
 
-    pub(super) async fn before_binding_lease() {
+    pub(super) fn image_preparation() -> Option<Arc<Probe>> {
+        PROBE
+            .try_with(Arc::clone)
+            .ok()
+            .filter(|probe| probe.stage == Stage::ImagePreparation)
+    }
+
+    pub(super) async fn binding_lease_handoff() {
         let Some(probe) = PROBE
             .try_with(Arc::clone)
             .ok()
-            .filter(|probe| probe.stage == Stage::BeforeBindingLease)
+            .filter(|probe| probe.stage == Stage::BindingLeaseHandoff)
         else {
             return;
         };
@@ -19251,7 +19245,7 @@ pub(crate) mod request_tests {
                     let (workbench, context, _workbench_cleanup) = residency_frontend(&fixture, private).await;
                     let baseline = observed_external_work(&fixture, &context);
                     assert_eq!(baseline, 0, "the fixture and retained prototypes own no external work");
-                    let probe = Probe::new(Stage::BeforeBindingLease);
+                    let probe = Probe::new(Stage::BindingLeaseHandoff);
                     let scope = crate::capabilities::CompilerOwnerScope::current().unwrap();
                     let operation_context = context.clone();
                     let operation_probe = probe.clone();
@@ -19269,7 +19263,7 @@ pub(crate) mod request_tests {
                     });
                     residency_probe_reached(&probe).await;
                     assert!(observed_external_work(&fixture, &context) > baseline,
-                        "the operation protects the gap, including prefix=None: {private}/{authored:?}");
+                        "the operation protects the handoff, including prefix=None: {private}/{authored:?}");
                     if cancel {
                         operation.abort();
                         assert!(matches!(operation.await, Err(error) if error.is_cancelled()));
@@ -22311,18 +22305,29 @@ pub(crate) mod request_tests {
                 dependencies,
             } = prepared;
             assert_eq!(items.len(), 1);
-            let result = frontend
-                .begin_prepared_cell_item(
-                    context.clone(),
-                    ParsedBlock {
-                        ordinal: 1,
-                        total: 1,
-                        source: checked.items[0].source.clone(),
-                    },
-                    items.remove(0),
-                )
-                .await
-                .unwrap();
+            use host_residency_probe::{Probe, Stage, PROBE};
+            let probe = Probe::new(Stage::ImagePreparation);
+            let run = PROBE.scope(probe.clone(), frontend.begin_prepared_cell_item(
+                context.clone(),
+                ParsedBlock {
+                    ordinal: 1,
+                    total: 1,
+                    source: checked.items[0].source.clone(),
+                },
+                items.remove(0),
+            ));
+            tokio::pin!(run);
+            tokio::select! {
+                _ = residency_probe_reached(&probe) => {},
+                _ = &mut run => panic!("execution bypassed native preparation"),
+            }
+            // A second checkout must finish while the real image task is
+            // blocked. Counting async requests alone would miss serialization.
+            tokio::time::timeout(Duration::from_secs(10),
+                frontend.access.with_machine(context.clone(), |_, _, _| Ok(())))
+                .await.expect("image preparation held the machine").unwrap();
+            probe.resume();
+            let result = run.await.unwrap();
             let result = match result {
                 ResidentWorkbenchStep::Running { fragment, outcome } => frontend
                     .settle_item(context.clone(), *fragment, (*outcome).into())
@@ -40432,6 +40437,10 @@ let execution = Arc::new(execution);
             total: 1,
             source: checked.items[0].source.clone(),
         };
+        let CheckedStep::Executable(request) = item.step else {
+            panic!("prepared item must be executable")
+        };
+        let images = request.prepare();
         let (parked_tx, parked_rx) = std::sync::mpsc::channel();
         let (release_tx, release_rx) = std::sync::mpsc::channel();
         let task_workbench = Arc::clone(&workbench);
@@ -40461,13 +40470,8 @@ let execution = Arc::new(execution);
                                     let CompiledBlock::Ready(ready) = ready else {
                                         panic!("prepared whole-cell item must be executable");
                                     };
-                                    let ReadyBlock {
-                                        bound,
-                                        compiled,
-                                        placement,
-                                    } = *ready;
                                     let step = begin_ready_bind_in_checkout(
-                                        session, context, bound, compiled, placement, settlement,
+                                        session, context, *ready, images, settlement,
                                     )?;
                                     let ResidentWorkbenchStep::Running { outcome, .. } = &step
                                     else {

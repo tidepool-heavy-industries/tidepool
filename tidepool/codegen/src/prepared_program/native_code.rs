@@ -2,10 +2,10 @@
 //! from the body image cache. Equal images need not have equal dependencies.
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use tidepool_repr::execution_schema::{SymbolIdentity, ValueId};
-use tidepool_repr::native_code::{NativeCodeBody, NativeCodeRef};
+use tidepool_repr::native_code::{NativeCodeBody, NativeCodeId, NativeCodeImport, NativeCodeRef};
 
 use super::{
     CompileError, CompiledProgram, DemandedHomeImage, DemandedPackageImage, ExecutionError,
@@ -18,6 +18,9 @@ use super::{
 pub struct PreparedNativeCode {
     code: NativeCodeRef,
     image: PreparedNativeImage,
+    // Only already complete children can enter this immutable projection.
+    // A recursive component therefore cannot form a strong reference cycle.
+    children: OnceLock<Box<[Arc<PreparedNativeCode>]>>,
 }
 
 enum PreparedNativeImage {
@@ -45,7 +48,38 @@ impl PreparedNativeCode {
                 DemandedPackageImage::prepare(body.clone(), owners, packages, sources, registry)?,
             )),
         };
-        Ok(Self { code, image })
+        Ok(Self {
+            code,
+            image,
+            children: OnceLock::new(),
+        })
+    }
+
+    /// A complete compiled subtree can be borrowed without another registry
+    /// walk. Runtime slot selection and source authority are independent.
+    pub fn prepared_children(&self) -> Option<&[Arc<Self>]> {
+        self.children.get().map(AsRef::as_ref)
+    }
+
+    /// Remember exactly the linked children whose own preparation is complete.
+    /// An absent child or a recursive edge leaves the whole parent unpublished.
+    pub fn retain_complete_children(&self, programs: &BTreeMap<NativeCodeId, Arc<Self>>) {
+        if self.children.get().is_some() {
+            return;
+        }
+        let mut children = BTreeMap::new();
+        for import in self.code.imports() {
+            if let NativeCodeImport::Code { code, .. } = import {
+                let Some(child) = programs.get(&code.id()) else {
+                    return;
+                };
+                if child.code != code || child.children.get().is_none() {
+                    return;
+                }
+                children.entry(code.id()).or_insert_with(|| child.clone());
+            }
+        }
+        let _ = self.children.set(children.into_values().collect());
     }
 
     pub fn code(&self) -> &NativeCodeRef {

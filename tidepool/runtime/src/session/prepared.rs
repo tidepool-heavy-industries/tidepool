@@ -351,7 +351,7 @@ pub enum PreparedRuntimeError {
     },
     #[error(transparent)]
     Demand(DemandError),
-    #[error("Ready renderer lacks the exact prepared native image")]
+    #[error("installation lacks the exact prepared native image")]
     MissingPreparedNativeImage,
     #[error("prepared type evidence refused: {0}")]
     TypeEvidence(#[from] TypeGraphError),
@@ -885,6 +885,60 @@ struct AdmittedProgramFacts {
 struct AdmittedInstalledProgram {
     program: ProgramId,
     admitted: AdmittedProgramFacts,
+}
+
+/// Immutable input to Cranelift for one executable checked item. No live
+/// machine, admission, cursor reservation, or heap handle crosses this boundary.
+pub struct CheckedImageRequest {
+    linked: Arc<tidepool_toolchain::linked_native::LinkedNativeTarget>,
+    registry: Arc<ImageRegistry>,
+    apply_pinned: bool,
+}
+
+/// The exact prepared images for a checked cell. Execution still requires a
+/// separately admitted item and a valid predecessor at machine checkout.
+pub struct CheckedItemImages(pub(super) NativeImageBundle);
+
+impl CheckedImageRequest {
+    pub(super) fn new(
+        item: &tidepool_toolchain::checked_cell::CellProgramItem,
+        registry: Arc<ImageRegistry>,
+        engine: Option<&PreparedEngine>,
+    ) -> Result<Self, PreparedRuntimeError> {
+        let linked = item
+            .native_products()
+            .and_then(|products| products.linked_native_target())
+            .ok_or_else(PreparedRuntimeError::certified_target_owners)?;
+        let execution = item
+            .native()
+            .ok_or_else(PreparedRuntimeError::certified_target_owners)?;
+        if !Arc::ptr_eq(linked.prepared(), &execution.target_owned()) {
+            return Err(PreparedRuntimeError::certified_target_owners());
+        }
+        Ok(Self {
+            linked: linked.clone(),
+            registry,
+            apply_pinned: engine.is_some_and(|e| e.apply_host.is_some()),
+        })
+    }
+
+    pub fn prepare(self) -> Result<CheckedItemImages, PreparedRuntimeError> {
+        let timing = crate::timing::InvocationTiming::start_diagnostic_summary(
+            "runtime.checked_images",
+            "prepare",
+        );
+        let plan = NativeInstantiationPlan::prepare_linked(
+            &self.linked,
+            &self.registry,
+            closed::ImagePreparation::Checked {
+                apply_pinned: self.apply_pinned,
+            },
+        );
+        timing.finish(plan.is_ok());
+        Ok(CheckedItemImages(NativeImageBundle {
+            plan: Arc::new(plan?),
+        }))
+    }
 }
 
 /// Strong custody of native code and its literal storage, with no installed state.

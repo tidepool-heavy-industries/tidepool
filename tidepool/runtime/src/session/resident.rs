@@ -26,6 +26,7 @@ pub use super::admission::ChildBorrowKind;
 use super::admission::{
     CheckedCaptureTicket, CheckedItemBorrow, CheckedTurnCompletion, RunningCheckedTicket,
 };
+pub use super::prepared::{CheckedImageRequest, CheckedItemImages};
 use super::prepared::{ParkPolicy, PreparedRuntimeError, PreparedSettlement, HOME_UNIT};
 use super::turn::{TurnCode, TurnPurpose};
 use tidepool_codegen::suspension::{ContinuationId, RealmId, ValueHandle};
@@ -3738,8 +3739,19 @@ impl PreparedCapturedCheckedValues {
     }
 }
 
+/// Classification issued by the checked item. Only an executable step holds
+/// an image request, which becomes an image result before checkout.
+pub enum CheckedStep<Images = CheckedImageRequest> {
+    Declaration,
+    PureDiscard,
+    Executable(Images),
+}
+
 enum PreparedExecutionPurpose<'a> {
-    Authored(Option<RunningCheckedTicket>),
+    Authored {
+        ticket: Option<RunningCheckedTicket>,
+        images: Option<&'a super::prepared::NativeImageBundle>,
+    },
     HostActivationPreview {
         lease: Arc<super::RuntimeLexicalScopeLease>,
         images: &'a super::prepared::NativeImageBundle,
@@ -5546,6 +5558,31 @@ where
         settled: super::SettledCellProgram,
     ) -> Result<Option<Arc<super::RuntimeCheckedPrefix>>, SessionError> {
         self.state.begin_cell_program(settled)
+    }
+
+    /// Capture only immutable compilation inputs. Preparing a later item
+    /// cannot advance the execution cursor or authorize any retained slot.
+    pub fn checked_step(
+        &mut self,
+        prefix: &super::RuntimeCheckedPrefix,
+        item: &tidepool_toolchain::checked_cell::ExactCheckedItem,
+    ) -> Result<CheckedStep, ResidentError> {
+        use tidepool_toolchain::checked_cell::CheckedItemRequirement as Requirement;
+        let entry = prefix
+            .cell_program()
+            .items()
+            .get(item.index())
+            .filter(|entry| entry.checked_item() == item)
+            .ok_or(SessionError::StaleStagedDeclaration)?;
+        Ok(match item.requirement() {
+            Requirement::Declaration => CheckedStep::Declaration,
+            Requirement::PureDiscard => CheckedStep::PureDiscard,
+            Requirement::Executable => CheckedStep::Executable(CheckedImageRequest::new(
+                entry,
+                self.state.certified_image_registry(),
+                self.state.prepared(),
+            )?),
+        })
     }
 
     pub fn admit_world_planned_cell_for_execution(
@@ -9710,24 +9747,57 @@ where
         mode: PreparedTurnMode<'_>,
         settlement: &mut dyn FnMut(crate::CompilerTransactionClose),
     ) -> Result<ResidentOutcome, ResidentError> {
-        self.run_prepared_with_argument(code, mode, None, settlement)
+        self.run_prepared_with_images(code, mode, None, settlement)
     }
 
-    fn run_prepared_with_argument(
+    /// Consume images prepared before checkout. The checked execution owns
+    /// the disposition and generation. Resolution still checks the exact
+    /// linked target and every live slot before the machine can install it.
+    pub fn run_checked_item_with_images(
+        &mut self,
+        code: TurnCode<'_>,
+        binders: &[BoundBinder],
+        images: CheckedItemImages,
+        settlement: &mut dyn FnMut(crate::CompilerTransactionClose),
+    ) -> Result<ResidentOutcome, ResidentError> {
+        use tidepool_toolchain::checked_cell::CheckedPlannedCellSlot as Slot;
+        let execution = code
+            .certification()
+            .and_then(|c| c.checked_execution())
+            .ok_or_else(PreparedRuntimeError::certified_target_owners)?;
+        let mode = match (execution.placement(), binders) {
+            (Slot::Expression | Slot::Bind { .. }, []) => {
+                PreparedTurnMode::Value(ResultObservation::Discard)
+            }
+            (Slot::Bind { value }, [binder]) => PreparedTurnMode::Binding {
+                binder,
+                generation: Generation(*value),
+            },
+            (Slot::Bind { value }, binders) => PreparedTurnMode::Projected {
+                binders,
+                generation: Generation(*value),
+            },
+            _ => return Err(PreparedRuntimeError::certified_target_owners().into()),
+        };
+        self.run_prepared_with_images(code, mode, Some(&images.0), settlement)
+    }
+
+    fn run_prepared_with_images(
         &mut self,
         code: TurnCode<'_>,
         mode: PreparedTurnMode<'_>,
-        argument: Option<PreparedHandle>,
+        images: Option<&super::prepared::NativeImageBundle>,
         settlement: &mut dyn FnMut(crate::CompilerTransactionClose),
     ) -> Result<ResidentOutcome, ResidentError> {
         self.observe_native_phase("before_resolve");
         let mut measurement =
             timing::InvocationTiming::start_diagnostic_summary("runtime.native_turn", "resolve");
         self.state.validate_new_binding_ids(binding_ids_of(&mode))?;
-        let admission = self.admit_turn_code_in(
+        let admission = self.admit_turn_code_with_images_in(
             self.run_context.lexical_scope,
             code,
             TurnInstallationAdmission::Compilation,
+            images,
         )?;
         measurement.advance("provenance");
         let provenance = self.provenance_for(&admission)?;
@@ -9746,8 +9816,11 @@ where
         let result = self.run_prepared_for_purpose(
             admission,
             mode,
-            argument,
-            PreparedExecutionPurpose::Authored(checked),
+            None,
+            PreparedExecutionPurpose::Authored {
+                ticket: checked,
+                images,
+            },
             provenance,
             settlement,
         );
@@ -9769,11 +9842,11 @@ where
             "admit_purpose",
         );
         let (checked, lexical_scope, _execution_scope_lease, retained_images) = match purpose {
-            PreparedExecutionPurpose::Authored(checked) => {
+            PreparedExecutionPurpose::Authored { ticket, images } => {
                 if admission.scope != self.run_context.lexical_scope {
                     return Err(PreparedRuntimeError::SourceScopeAdmission.into());
                 }
-                (checked, admission.scope, None, None)
+                (ticket, admission.scope, None, images)
             }
             PreparedExecutionPurpose::HostActivationPreview { lease, images } => {
                 if admission.scope != lease.scope() {
@@ -13103,16 +13176,56 @@ mod authored_publication_tests {
             include_str!("fixtures/checked-produced-native-capture.hs"),
         );
         let source_module = SessionModule::val(reservation.value_generation().unwrap());
+        // A later item's code can be compiled before any of the live bindings
+        // it demands exist. Even on the same prefix it cannot replace its sibling.
+        let CheckedStep::Executable(consumer) = resident
+            .checked_step(&prefix, &checked.checked_item(2).unwrap())
+            .unwrap()
+        else {
+            panic!("capture consumer must be executable")
+        };
+        let CheckedStep::Executable(producer) =
+            resident.checked_step(&prefix, reservation.item()).unwrap()
+        else {
+            panic!("capture producer must be executable")
+        };
+        assert!(matches!(
+            resident
+                .checked_step(&prefix, &checked.checked_item(1).unwrap())
+                .unwrap(),
+            CheckedStep::Declaration
+        ));
+        let consumer = std::thread::spawn(move || consumer.prepare().unwrap());
+        let producer = producer.prepare().unwrap();
+        let consumer = consumer.join().unwrap();
+        assert!(matches!(
+            consumer.0.native_plan(&compiled.code()),
+            Err(PreparedRuntimeError::MissingPreparedNativeImage)
+        ));
+        assert_eq!(prefix.snapshot().compiler_prefix().next_item(), 0);
+        use tidepool_codegen::prepared_program::CompiledProgram;
+        let compiled_count = CompiledProgram::successful_image_compilations();
+        // Exercise an image hit while the machine still has no corresponding
+        // slots. Release the first request before resolving the second one.
+        let CheckedStep::Executable(warm) =
+            resident.checked_step(&prefix, reservation.item()).unwrap()
+        else {
+            panic!("capture producer must still be executable")
+        };
+        let warm = warm.prepare().unwrap();
+        drop(producer);
+        assert_eq!(
+            compiled_count,
+            CompiledProgram::successful_image_compilations()
+        );
         source_action(&mut resident, &original, |resident, report| {
-            resident.run_bind_with_sites(
-                &bound[0].name,
-                compiled.code(),
-                &bound[0],
-                reservation.value_generation().unwrap(),
-                report,
-            )
+            resident.run_checked_item_with_images(compiled.code(), &bound, warm, report)
         })
         .unwrap();
+        assert_eq!(
+            compiled_count,
+            CompiledProgram::successful_image_compilations()
+        );
         let produced = resident
             .state
             .retained_checked_value_artifact(source_module)
@@ -13197,16 +13310,15 @@ mod authored_publication_tests {
         assert!(target
             .verify_retained_slot(&retained.0, retained.1, retained.2, &wrong_leaf)
             .is_err());
+        let compiled_count = CompiledProgram::successful_image_compilations();
         source_action(&mut resident, &original, |resident, report| {
-            resident.run_bind_with_sites(
-                &bound[0].name,
-                compiled.code(),
-                &bound[0],
-                next.value_generation().unwrap(),
-                report,
-            )
+            resident.run_checked_item_with_images(compiled.code(), &bound, consumer, report)
         })
         .unwrap();
+        assert_eq!(
+            compiled_count,
+            CompiledProgram::successful_image_compilations()
+        );
         assert_eq!(prefix.snapshot().compiler_prefix().next_item(), 3);
         let unrelated = resident
             .state
