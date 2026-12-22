@@ -632,12 +632,17 @@ fn runtime_driver_excludes_workspace_but_check_and_init_validate_configured_spec
     })
     .expect("the fixed driver has no dependency on the invalid workspace spec");
     let certification = bootstrap.compiled.certification().unwrap();
-    assert!(certification.recovery_products.iter().all(|product| {
-        !matches!(
-            product.owner().module.as_str(),
-            "ConfiguredSpec" | "Project.BootstrapWitness"
-        )
-    }));
+    assert!(certification
+        .original_output()
+        .unwrap()
+        .recovery_products
+        .iter()
+        .all(|product| {
+            !matches!(
+                product.owner().module.as_str(),
+                "ConfiguredSpec" | "Project.BootstrapWitness"
+            )
+        }));
     assert!(bootstrap
         .preamble
         .contains("import Project.BootstrapWitness"));

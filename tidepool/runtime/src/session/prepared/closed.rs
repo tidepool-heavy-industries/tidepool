@@ -204,8 +204,7 @@ impl NativeInstantiationPlan {
             super::super::turn::TurnPurpose::Execution { .. }
         );
         let linked = certification
-            .linked_target
-            .as_ref()
+            .linked_target()
             .ok_or_else(|| PreparedRuntimeError::certified_target_owners())?;
         if !Arc::ptr_eq(linked.prepared(), code.prepared_owner()) {
             return Err(PreparedRuntimeError::certified_target_owners());
@@ -460,7 +459,7 @@ impl NativeInstantiationPlan {
         Arc::ptr_eq(self.linked.prepared(), code.prepared_owner())
             && code
                 .certification()
-                .and_then(|certification| certification.linked_target.as_ref())
+                .and_then(|certification| certification.linked_target())
                 .is_some_and(|linked| Arc::ptr_eq(linked, &self.linked))
     }
     /// Only checked bundles are tied to a live machine admission. A reusable

@@ -1173,7 +1173,11 @@ fn resident_turn_carries_worker_certified_import_owners() {
         let [binder]: [BoundBinder; 1] = bound.try_into().expect("checked bind owns one binder");
         let certification = compiled.certification().expect("checked turn is certified");
         assert_eq!(
-            certification.target_owners.len(),
+            certification
+                .original_output()
+                .unwrap()
+                .pending_imports()
+                .len(),
             compiled.prepared().globals().len()
         );
         if binder.name == "certified" {

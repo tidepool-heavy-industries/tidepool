@@ -250,8 +250,7 @@ fn run_history() {
     let current_products = current
         .certification()
         .unwrap()
-        .original_output
-        .as_ref()
+        .original_output()
         .unwrap()
         .native_source_products()
         .unwrap();

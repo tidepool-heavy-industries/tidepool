@@ -21,12 +21,12 @@ use tidepool_toolchain::artifacts::{
     decode_turn_yield_sites as decode_asks, CompilerDiagnosticCapture, ModuleCandidateOffer,
     NativeTurnEvidence, SealedTurnProducts,
 };
-use tidepool_toolchain::certified_products::{PendingCertifiedGroup, PendingImportOwner};
+#[cfg(test)]
+use tidepool_toolchain::certified_products::PendingImportOwner;
 #[cfg(test)]
 use tidepool_toolchain::checked_cell::CellRecipe;
 use tidepool_toolchain::checked_cell::{ExactCheckedCell, ExactCheckedItem, ExactCompiledItem};
 use tidepool_toolchain::extract_module_name;
-use tidepool_toolchain::recovery_artifacts::CertifiedRecoveryProduct;
 
 use tidepool_repr::execution_schema::{PreparedProgram, SymbolIdentity};
 use tidepool_repr::serial::MetaWarnings;
@@ -1575,19 +1575,17 @@ pub struct CompiledTurn {
 }
 
 #[derive(Clone, Debug)]
-pub struct TurnCertification {
-    /// Retain the actual output's selecting owner. Group summaries cannot
-    /// reconstruct its exact target roots or ordered dependency choices.
-    pub(super) original_output: Option<Arc<SealedTurnProducts>>,
-    pub(super) linked_target: Option<Arc<tidepool_toolchain::linked_native::LinkedNativeTarget>>,
-    pub(crate) artifact_view: tidepool_toolchain::artifact_inventory::ArtifactView,
-    pub groups: Arc<[PendingCertifiedGroup]>,
-    pub target_owners: Vec<PendingImportOwner>,
-    pub package_interfaces:
-        tidepool_toolchain::certified_products::CertifiedTargetPackageInterfaces,
-    /// Exact owned compiler products for recovery publication after admission.
-    pub recovery_products: Arc<[CertifiedRecoveryProduct]>,
-    purpose: TurnPurpose,
+pub struct TurnCertification(TurnTarget);
+
+/// Keep each ordered import selection with the output that issued it.
+/// A closed named target carries only the link used for its installation.
+#[derive(Clone, Debug)]
+enum TurnTarget {
+    Issued {
+        output: Arc<SealedTurnProducts>,
+        purpose: TurnPurpose,
+    },
+    Closed(Arc<tidepool_toolchain::linked_native::LinkedNativeTarget>),
 }
 
 /// An operation-local borrow of the actual runtime producer and sealed output.
@@ -1659,33 +1657,38 @@ pub(super) enum TurnPurpose {
     HostPrototype(Arc<ExactCompiledItem>),
 }
 
-impl Default for TurnCertification {
-    fn default() -> Self {
-        Self {
-            original_output: None,
-            linked_target: None,
-            artifact_view: tidepool_toolchain::artifact_inventory::ArtifactInventory::default()
-                .empty_view(),
-            groups: Arc::from([]),
-            target_owners: Vec::new(),
-            package_interfaces: Default::default(),
-            recovery_products: Arc::from([]),
-            purpose: TurnPurpose::Ordinary,
+impl TurnCertification {
+    fn from_products(output: &Arc<SealedTurnProducts>, purpose: TurnPurpose) -> Self {
+        Self(TurnTarget::Issued {
+            output: Arc::clone(output),
+            purpose,
+        })
+    }
+
+    pub(super) fn closed(
+        linked: &Arc<tidepool_toolchain::linked_native::LinkedNativeTarget>,
+    ) -> Self {
+        Self(TurnTarget::Closed(Arc::clone(linked)))
+    }
+
+    #[cfg(test)]
+    pub(super) fn with_substituted_output(&self, output: &Arc<SealedTurnProducts>) -> Self {
+        Self::from_products(output, self.purpose().clone())
+    }
+
+    pub fn original_output(&self) -> Option<&Arc<SealedTurnProducts>> {
+        match &self.0 {
+            TurnTarget::Issued { output, .. } => Some(output),
+            TurnTarget::Closed(_) => None,
         }
     }
-}
 
-impl TurnCertification {
-    fn from_products(products: &Arc<SealedTurnProducts>, purpose: TurnPurpose) -> Self {
-        Self {
-            original_output: Some(Arc::clone(products)),
-            linked_target: products.linked_native_target().cloned(),
-            artifact_view: products.artifact_view().clone(),
-            groups: products.certified_groups.clone(),
-            target_owners: products.pending_imports().to_vec(),
-            package_interfaces: products.package_interfaces.clone(),
-            recovery_products: products.recovery_products.clone(),
-            purpose,
+    pub(super) fn linked_target(
+        &self,
+    ) -> Option<&Arc<tidepool_toolchain::linked_native::LinkedNativeTarget>> {
+        match &self.0 {
+            TurnTarget::Issued { output, .. } => output.linked_native_target(),
+            TurnTarget::Closed(linked) => Some(linked),
         }
     }
 
@@ -1693,7 +1696,7 @@ impl TurnCertification {
         &self,
         prepared: &PreparedProgram,
     ) -> Result<Option<CurrentNativeSources<'_>>, CompileError> {
-        let TurnPurpose::Execution { execution, prefix } = &self.purpose else {
+        let TurnPurpose::Execution { execution, prefix } = self.purpose() else {
             return Ok(None);
         };
         if !execution.matches_target(prepared) {
@@ -1715,8 +1718,7 @@ impl TurnCertification {
                 )
             })?;
         let products = self
-            .original_output
-            .as_ref()
+            .original_output()
             .filter(|output| {
                 item.native_products()
                     .is_some_and(|issuer| Arc::ptr_eq(issuer, output))
@@ -1735,24 +1737,12 @@ impl TurnCertification {
                 .selected_publications(execution.selected_source_originals()),
         }))
     }
-    /// Carry an ordinary compiler target's complete certified import closure.
-    pub(crate) fn from_artifacts(
-        artifacts: &crate::CompiledArtifacts,
-        target: &crate::TargetArtifact,
-    ) -> Self {
-        Self {
-            linked_target: target.linked_native_target().cloned(),
-            artifact_view: artifacts.artifact_view.clone(),
-            groups: artifacts.certified_groups.clone().into(),
-            target_owners: target.pending_imports.clone(),
-            package_interfaces: target.package_interfaces.clone(),
-            recovery_products: artifacts.recovery_products.clone().into(),
-            ..Default::default()
-        }
-    }
-
     pub(super) fn host_prototype(&self) -> Result<Self, CompileError> {
-        let TurnPurpose::Execution { execution, prefix } = &self.purpose else {
+        let TurnTarget::Issued {
+            output,
+            purpose: TurnPurpose::Execution { execution, prefix },
+        } = &self.0
+        else {
             return Err(CompileError::ExtractFailed(
                 "host prototype lacks original checked ownership".into(),
             ));
@@ -1762,37 +1752,37 @@ impl TurnCertification {
                 "authored execution cannot issue a host prototype".into(),
             ));
         }
-        let mut retained = self.clone();
-        retained.purpose = TurnPurpose::HostPrototype(execution.clone());
-        Ok(retained)
+        Ok(Self::from_products(
+            output,
+            TurnPurpose::HostPrototype(execution.clone()),
+        ))
     }
     pub(super) fn purpose(&self) -> &TurnPurpose {
-        &self.purpose
+        match &self.0 {
+            TurnTarget::Issued { purpose, .. } => purpose,
+            TurnTarget::Closed(_) => &TurnPurpose::Ordinary,
+        }
     }
     pub(super) fn ordinary_original(
         &self,
     ) -> Option<&Arc<tidepool_toolchain::artifacts::SealedOriginalCompileInput>> {
-        let TurnPurpose::Ordinary = self.purpose else {
+        let TurnTarget::Issued {
+            output,
+            purpose: TurnPurpose::Ordinary,
+        } = &self.0
+        else {
             return None;
         };
-        let output = self.original_output.as_ref()?;
-        // Content-equivalent targets from separate compilations are different
-        // issuers. An unlinked output can still carry compile-only evidence.
-        match (self.linked_target.as_ref(), output.linked_native_target()) {
-            (Some(link), Some(issued)) if Arc::ptr_eq(link, issued) => {}
-            (None, None) => {}
-            _ => return None,
-        }
         output.original_compile_input()
     }
     pub fn checked_item(&self) -> Option<&ExactCheckedItem> {
-        match &self.purpose {
+        match self.purpose() {
             TurnPurpose::Execution { execution, .. } => Some(execution.item()),
             _ => None,
         }
     }
     pub fn checked_execution(&self) -> Option<&Arc<ExactCompiledItem>> {
-        match &self.purpose {
+        match self.purpose() {
             TurnPurpose::Execution { execution, .. } => Some(execution),
             _ => None,
         }
@@ -1800,20 +1790,20 @@ impl TurnCertification {
     pub(crate) fn checked_activation_preview(
         &self,
     ) -> Option<&Arc<tidepool_toolchain::activation_preview::ExactCompiledActivationPreview>> {
-        match &self.purpose {
+        match self.purpose() {
             TurnPurpose::ActivationPreview(proof) => Some(proof),
             _ => None,
         }
     }
     pub fn checked_prefix(&self) -> Option<&Arc<super::RuntimeCheckedPrefix>> {
-        match &self.purpose {
+        match self.purpose() {
             TurnPurpose::Execution { prefix, .. } => Some(prefix),
             _ => None,
         }
     }
 
     pub(crate) fn validate_checked_table(&self, table: &DataConTable) -> Result<(), CompileError> {
-        match &self.purpose {
+        match self.purpose() {
             TurnPurpose::Ordinary => Ok(()),
             TurnPurpose::Execution { execution, .. } | TurnPurpose::HostPrototype(execution) => {
                 execution.validate_table(table)
@@ -1828,7 +1818,7 @@ impl TurnCertification {
         generation: Option<u64>,
         bound: &[BoundBinder],
     ) -> Result<(), CompileError> {
-        let execution = match &self.purpose {
+        let execution = match self.purpose() {
             TurnPurpose::Ordinary => return Ok(()),
             TurnPurpose::ActivationPreview(_) | TurnPurpose::HostPrototype(_) => {
                 return Err(CompileError::ExtractFailed(
@@ -1929,14 +1919,13 @@ impl CompiledTurn {
         let target = targets.artifacts.targets.get(name).ok_or_else(|| {
             CompileError::ExtractFailed(format!("compiled artifact has no target {name:?}"))
         })?;
-        let certification = TurnCertification::from_artifacts(&targets.artifacts, target);
         let mut compiled = Self::from_prepared(
             Arc::clone(target.prepared_owner()),
             targets.artifacts.table.clone(),
             targets.artifacts.warnings.clone(),
             Vec::new(),
         )?;
-        compiled.certification = Some(certification);
+        compiled.certification = target.linked_native_target().map(TurnCertification::closed);
         Ok(compiled)
     }
 
@@ -1999,7 +1988,7 @@ impl CompiledTurn {
         if let Some(products) = self
             .certification
             .as_ref()
-            .and_then(|certification| certification.original_output.as_ref())
+            .and_then(|certification| certification.original_output())
         {
             return Ok(products.original_execution_evidence()?.context().clone());
         }
@@ -2019,7 +2008,7 @@ impl CompiledTurn {
         if let Some(products) = self
             .certification
             .as_ref()
-            .and_then(|certification| certification.original_output.as_ref())
+            .and_then(|certification| certification.original_output())
         {
             return products.original_execution_evidence();
         }
@@ -2047,7 +2036,7 @@ impl CompiledTurn {
         let certification = self.certification.as_ref().ok_or_else(|| {
             CompileError::ExtractFailed("published source original lacks compiler custody".into())
         })?;
-        let products = certification.original_output.as_ref().ok_or_else(|| {
+        let products = certification.original_output().ok_or_else(|| {
             CompileError::ExtractFailed(
                 "published source original lacks its completed output owner".into(),
             )
@@ -2061,9 +2050,8 @@ impl CompiledTurn {
     ) -> Vec<tidepool_toolchain::artifact_inventory::ArtifactDescriptor> {
         self.certification
             .as_ref()
-            .map_or_else(Vec::new, |certification| {
-                certification.artifact_view.descriptors()
-            })
+            .and_then(TurnCertification::original_output)
+            .map_or_else(Vec::new, |products| products.artifact_view().descriptors())
     }
 
     pub fn sites(&self) -> &[YieldSite] {
@@ -2174,15 +2162,18 @@ impl<'a> TurnCode<'a> {
                 &[][..],
             ),
             TurnPurpose::Ordinary => {
-                let Some(proof) = certification.ordinary_original() else {
+                let Some(output) = certification.original_output() else {
+                    return Ok(None);
+                };
+                let Some(proof) = output.original_compile_input() else {
                     return Ok(None);
                 };
                 (
                     proof.validated_original_source(
                         self.prepared(),
-                        &certification.groups,
-                        &certification.target_owners,
-                        &certification.package_interfaces,
+                        &output.certified_groups,
+                        output.pending_imports(),
+                        &output.package_interfaces,
                         self.table(),
                         self.sites(),
                     )?,
@@ -6743,8 +6734,19 @@ mod tests {
         assert!(CompiledTurn::from_checked_item(sibling, &reserved).is_err());
 
         let certification = compiled.certification().unwrap();
+        assert!(
+            !products.pending_imports().is_empty(),
+            "check sharing on a nonempty selection"
+        );
+        assert!(
+            std::ptr::eq(
+                certification.original_output().unwrap().pending_imports(),
+                products.pending_imports()
+            ),
+            "runtime selection must borrow the issued import owners"
+        );
         assert!(Arc::ptr_eq(
-            certification.original_output.as_ref().unwrap(),
+            certification.original_output().unwrap(),
             products
         ));
         assert!(Arc::ptr_eq(
@@ -6753,8 +6755,7 @@ mod tests {
         ));
         assert!(compiled.ordinary_original_compile_input().is_none());
         assert!(!compiled.code().has_valid_ordinary_original());
-        let mut crossed = certification.clone();
-        crossed.original_output = Some(Arc::clone(sibling.native_products().unwrap()));
+        let crossed = certification.with_substituted_output(sibling.native_products().unwrap());
         assert!(crossed.current_native_sources(compiled.prepared()).is_err());
         assert!(certification
             .current_native_sources(compiled.prepared())
@@ -9613,12 +9614,10 @@ mod compiler_packet_replay {
             products.checked_execution().is_none(),
             "metadata qualification does not create a checked runtime execution owner"
         );
-        assert!(products
-            .original_output
-            .as_ref()
-            .expect("actual selecting output owner")
-            .linked_native_target()
-            .is_some());
+        let products = products
+            .original_output()
+            .expect("actual selecting output owner");
+        assert!(products.linked_native_target().is_some());
         assert!(!products.recovery_products.is_empty());
         assert!(products
             .recovery_products

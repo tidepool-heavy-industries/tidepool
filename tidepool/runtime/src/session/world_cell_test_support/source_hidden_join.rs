@@ -395,7 +395,9 @@ fn paired_join_compiles_source_hidden_checked_bind_in_fresh_worker() {
         .unwrap()
         .shares_target(compiled.prepared()));
     assert!(certification
-        .artifact_view
+        .original_output()
+        .unwrap()
+        .artifact_view()
         .selected_native_groups()
         .iter()
         .any(|group| group.artifact == original_artifact));

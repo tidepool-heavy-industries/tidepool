@@ -4429,8 +4429,8 @@ fn ordinary_exact_scope_retains_transitive_original_binding_capture() {
     let TurnResult::Expr { compiled, .. } = compiled else {
         panic!("ordinary K expression")
     };
-    let certification = compiled.certification().unwrap();
-    assert!(certification.groups.iter().flat_map(|group| group.imports()).chain(certification.target_owners.iter())
+    let products = compiled.certification().unwrap().original_output().unwrap();
+    assert!(products.certified_groups.iter().flat_map(|group| group.imports()).chain(products.pending_imports().iter())
         .any(|owner| matches!(owner, tidepool_toolchain::certified_products::PendingImportOwner::Retained { identity, generation }
             if (identity, *generation) == (&retained_x.0, retained_x.1))),
         "ordinary compiler closure must keep J's exact retained x through K");

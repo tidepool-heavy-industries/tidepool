@@ -64,8 +64,7 @@ fn staged_program_facts_survive_support_race_and_refused_publication() {
     let payload_layout = code
         .certification()
         .unwrap()
-        .linked_target
-        .as_ref()
+        .linked_target()
         .unwrap()
         .acquired()
         .find_map(|acquired| {
@@ -368,8 +367,7 @@ fn sibling_native_slot_install_refuses_recorded_vacancy_then_reuses_live_group()
                 let is_home = |key| {
                     code.certification()
                         .unwrap()
-                        .linked_target
-                        .as_ref()
+                        .linked_target()
                         .unwrap()
                         .acquired()
                         .any(|acquired| {
@@ -380,8 +378,7 @@ fn sibling_native_slot_install_refuses_recorded_vacancy_then_reuses_live_group()
                 let is_package = |key| {
                     code.certification()
                         .unwrap()
-                        .linked_target
-                        .as_ref()
+                        .linked_target()
                         .unwrap()
                         .acquired()
                         .any(|acquired| {

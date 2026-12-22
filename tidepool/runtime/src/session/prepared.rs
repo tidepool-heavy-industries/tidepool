@@ -937,7 +937,7 @@ impl CheckedImageRequest {
         matches!(self.preparation, closed::ImagePreparation::Checked { .. })
             && code
                 .certification()
-                .and_then(|cert| cert.linked_target.as_ref())
+                .and_then(|cert| cert.linked_target())
                 .is_some_and(|linked| Arc::ptr_eq(linked, &self.linked))
             && Arc::ptr_eq(self.linked.prepared(), code.prepared_owner())
     }
@@ -5946,12 +5946,7 @@ pub(super) mod tests {
         )
         .unwrap();
         let code = compiled.code();
-        let target = code
-            .certification()
-            .unwrap()
-            .linked_target
-            .as_ref()
-            .unwrap();
+        let target = code.certification().unwrap().linked_target().unwrap();
         let owners = target
             .acquired()
             .filter_map(|acquired| match acquired.code().body() {

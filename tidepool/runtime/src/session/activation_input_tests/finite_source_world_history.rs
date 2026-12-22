@@ -428,7 +428,7 @@ fn finite_source_original_feeds_public_world_cells_after_prior_cutoff() {
             }).collect::<Vec<_>>()
         };
         let original = prepared.compiled().certification.as_ref().unwrap()
-            .linked_target.as_ref().unwrap();
+            .linked_target().unwrap();
         panic!("the first B cell demands the SAME issued package CAF binding; expected={forced_key:?} expected_owner={:?} expected_binders={:?} current_domain={:?} original_edges={:?} first_edges={:?} all_observed=(key,instance,same_code,same_image,owner,binders){observed:?}",
             expected.image().group().owner(), expected.image().group().binders(), domains.current(),
             edges(original), edges(&first_selection));
@@ -754,8 +754,7 @@ fn public_package_binding(
         .certification
         .as_ref()
         .unwrap()
-        .linked_target
-        .as_ref()
+        .linked_target()
         .unwrap()
         .clone();
     let [binder] = bound.as_slice() else {
@@ -865,8 +864,7 @@ fn public_package_expression_cell(
                     .certification
                     .as_ref()
                     .unwrap()
-                    .linked_target
-                    .as_ref()
+                    .linked_target()
                     .unwrap();
                 let (_, executable) =
                     crate::session::world_cell_test_support::expected_execution_code(target);

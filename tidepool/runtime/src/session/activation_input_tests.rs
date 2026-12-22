@@ -460,8 +460,7 @@ fn issued_fixture_constructors(
         .certification
         .as_ref()
         .unwrap()
-        .linked_target
-        .as_ref()
+        .linked_target()
         .unwrap()
         .acquired()
         .flat_map(|acquired| {
@@ -1341,13 +1340,14 @@ fn assert_startup_origin(label: &str, compiled: &CompiledTurn, requires_input: b
     let matches = compiled
         .certification
         .as_ref()
-        .is_some_and(|certification| {
+        .and_then(|certification| certification.original_output())
+        .is_some_and(|output| {
             proof.is_some_and(|proof| {
                 proof.matches_bundle(
                     &compiled.prepared(),
-                    &certification.groups,
-                    &certification.target_owners,
-                    &certification.package_interfaces,
+                    &output.certified_groups,
+                    output.pending_imports(),
+                    &output.package_interfaces,
                     &compiled.table(),
                     &compiled.asks,
                 )
@@ -2203,7 +2203,9 @@ fn publish_fixture_declaration(
             .certification
             .as_ref()
             .unwrap()
-            .artifact_view
+            .original_output()
+            .unwrap()
+            .artifact_view()
             .descriptors();
         for (_, prior) in &retained {
             use sha2::Digest;
@@ -2695,14 +2697,15 @@ fn resident_parcel_preserves_original_authenticated_request_across_sessions() {
     let realm = destination.parked_realm(&activation).unwrap();
     let retained_context = &original.authenticated_inputs[&site].types;
     let certification = fixture.producer.certification.as_ref().unwrap();
+    let output = certification.original_output().unwrap();
     let compiler_source = certification
         .ordinary_original()
         .unwrap()
         .validated_original_source(
             &fixture.producer.prepared(),
-            &certification.groups,
-            &certification.target_owners,
-            &certification.package_interfaces,
+            &output.certified_groups,
+            output.pending_imports(),
+            &output.package_interfaces,
             &fixture.producer.table(),
             &fixture.producer.asks,
         )
@@ -3339,7 +3342,9 @@ fn activation_authentication_follows_selected_native_sites_through_custody() {
         .certification
         .as_ref()
         .unwrap()
-        .groups
+        .original_output()
+        .unwrap()
+        .certified_groups
         .iter()
         .filter(|group| group.owner().module == "ProvenanceSharedRequest")
         .flat_map(|group| group.group().definitions().sites())
@@ -4626,7 +4631,9 @@ fn native_input_generation_retains_original_type_owner_after_source_readers_drop
         .certification
         .as_ref()
         .expect("original sealed products")
-        .artifact_view
+        .original_output()
+        .unwrap()
+        .artifact_view()
         .inventory()
         .clone();
     let (original_unit, original_module, original_seal) = fixture
@@ -4643,7 +4650,9 @@ fn native_input_generation_retains_original_type_owner_after_source_readers_drop
         .certification
         .as_ref()
         .unwrap()
-        .artifact_view
+        .original_output()
+        .unwrap()
+        .artifact_view()
         .descriptors();
     let original = producer_descriptors
         .iter()
@@ -4829,7 +4838,9 @@ fn activation_preview_keeps_original_display_with_retained_prefix_and_refuses_ex
         .certification
         .as_ref()
         .unwrap()
-        .groups
+        .original_output()
+        .unwrap()
+        .certified_groups
         .iter()
         .flat_map(|group| group.imports())
         .find_map(|import| match import {
@@ -8457,7 +8468,9 @@ fn checked_binding_survives_export_and_executes_in_later_cell() {
     );
     let a_certification = a_compiled.certification.as_ref().unwrap();
     let f_binder = a_certification
-        .target_owners
+        .original_output()
+        .unwrap()
+        .pending_imports()
         .iter()
         .find_map(|owner| match owner {
             PendingImportOwner::Source { owner, binder, .. } if owner.module == f_owner => {
@@ -8466,7 +8479,7 @@ fn checked_binding_survives_export_and_executes_in_later_cell() {
             _ => None,
         })
         .expect("taking the function selects its actual non-inline HOME body");
-    let a_target = a_certification.linked_target.as_ref().unwrap();
+    let a_target = a_certification.linked_target().unwrap();
     assert!(
         a_target.acquired().any(|code| {
             let tidepool_repr::native_code::NativeCodeBody::Home(body) = code.code().body() else {
@@ -8532,7 +8545,7 @@ fn checked_binding_survives_export_and_executes_in_later_cell() {
         "fb <- pure capturedHome",
         None,
     );
-    assert!(b_compiled.certification.as_ref().unwrap().target_owners.iter().any(|owner|
+    assert!(b_compiled.certification.as_ref().unwrap().original_output().unwrap().pending_imports().iter().any(|owner|
         matches!(owner, PendingImportOwner::Source { binder, .. } if binder == &f_binder)),
         "B demands the same actual Source body rather than A's private fa value");
     assert_eq!(
@@ -8575,8 +8588,7 @@ fn checked_binding_survives_export_and_executes_in_later_cell() {
         .certification
         .as_ref()
         .unwrap()
-        .linked_target
-        .as_ref()
+        .linked_target()
         .unwrap();
     assert!(
         later_target.imports().iter().any(|import| matches!(import,
@@ -9164,8 +9176,7 @@ pub(in crate::session) fn run_checked_native_source_selection() {
                 .certification
                 .as_ref()
                 .unwrap()
-                .linked_target
-                .as_ref()
+                .linked_target()
                 .unwrap()
                 .acquired()
                 .any(|code| matches!(code.code().body(),
@@ -9267,7 +9278,7 @@ fn prior_source_home_contracts_execute_first_demands_and_published_originals() {
             panic!("one checked result per prior Source demand")
         };
         let certification = compiled.certification.as_ref().unwrap();
-        let target = certification.linked_target.as_ref().unwrap();
+        let target = certification.linked_target().unwrap();
         if binder.name == "priorSeed" {
             assert!(
                 !target.acquired().any(|code| matches!(code.code().body(),
@@ -9282,7 +9293,9 @@ fn prior_source_home_contracts_execute_first_demands_and_published_originals() {
                 "textNumber"
             };
             let actual_binder = certification
-                .target_owners
+                .original_output()
+                .unwrap()
+                .pending_imports()
                 .iter()
                 .find_map(|owner| match owner {
                     PendingImportOwner::Source { owner, binder, .. }

@@ -153,8 +153,8 @@ fn released_compiler_world_restores_while_retained_native_custody_executes() {
         .certification
         .as_ref()
         .unwrap()
-        .linked_target
-        .clone()
+        .linked_target()
+        .cloned()
         .unwrap();
     let disposed = disposed_world(&world_name, 0);
     assert!(matches!(
@@ -234,8 +234,7 @@ fn released_compiler_world_restores_while_retained_native_custody_executes() {
             .certification
             .as_ref()
             .unwrap()
-            .linked_target
-            .as_ref()
+            .linked_target()
             .unwrap(),
         &held_target
     ));

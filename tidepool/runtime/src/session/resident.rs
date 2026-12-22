@@ -659,7 +659,8 @@ impl CompiledProvenancePlan {
                 selected_sites.extend(
                     certification
                         .into_iter()
-                        .flat_map(|certification| certification.groups.iter())
+                        .filter_map(super::turn::TurnCertification::original_output)
+                        .flat_map(|output| output.certified_groups.iter())
                         .flat_map(|group| group.group().definitions().sites())
                         .map(|site| site.site),
                 );
@@ -6761,12 +6762,7 @@ where
         let before = self.state.public_visibility_snapshot_in(scope).unwrap();
         let residency = self.state.residency();
         let mut mismatched = code.clone();
-        mismatched
-            .certification
-            .to_mut()
-            .as_mut()
-            .unwrap()
-            .linked_target = sibling.certification().unwrap().linked_target.clone();
+        *mismatched.certification.to_mut() = sibling.certification().cloned();
         assert!(matches!(
             super::prepared::NativeInstantiationPlan::prepare_code(&mismatched, &registry),
             Err(PreparedRuntimeError::CertifiedTargetOwners { .. })
@@ -6775,7 +6771,10 @@ where
         // A coherent sibling code/selection pair can pass image preparation.
         // Neither its products nor its code may consume this item's source.
         let mut crossed = sibling.clone();
-        *crossed.certification.to_mut() = mismatched.certification.into_owned();
+        *crossed.certification.to_mut() =
+            Some(code.certification().unwrap().with_substituted_output(
+                sibling.certification().unwrap().original_output().unwrap(),
+            ));
         let crossed_plan = Arc::new(
             super::prepared::NativeInstantiationPlan::prepare_code(&crossed, &registry)
                 .expect("sibling retains its actual prepared owner"),
@@ -13195,8 +13194,7 @@ mod authored_publication_tests {
             .certification
             .as_ref()
             .unwrap()
-            .linked_target
-            .as_ref()
+            .linked_target()
             .unwrap();
         let retained = target
             .acquired()
@@ -13316,8 +13314,7 @@ mod authored_publication_tests {
             .certification
             .as_ref()
             .unwrap()
-            .linked_target
-            .as_ref()
+            .linked_target()
             .unwrap()
             .clone();
         #[derive(Clone, Copy, PartialEq, Eq)]
@@ -13341,7 +13338,7 @@ mod authored_publication_tests {
             let TurnPurpose::Execution { execution, prefix } = certification.purpose() else {
                 panic!("fixture must issue an actual checked execution");
             };
-            let linked = certification.linked_target.as_ref().unwrap();
+            let linked = certification.linked_target().unwrap();
             let retained_owners = linked
                 .acquired()
                 .filter(|owner| {
@@ -16780,12 +16777,9 @@ mod authored_publication_tests {
                 // Keep the exact target, metadata and dependencies, but remove
                 // the issuing output from a private copy of the installation.
                 let mut detached = compiled.code();
-                detached
-                    .certification
-                    .to_mut()
-                    .as_mut()
-                    .unwrap()
-                    .original_output = None;
+                let linked = compiled.certification().unwrap().linked_target().unwrap();
+                *detached.certification.to_mut() =
+                    Some(crate::session::turn::TurnCertification::closed(linked));
                 let refused = source_action(&mut session, &source, |session, settlement| {
                     session.run_with_sites("detached ordinary admission", detached, settlement)
                 });

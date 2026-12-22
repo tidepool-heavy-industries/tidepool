@@ -7728,8 +7728,7 @@ pub(super) mod checkpoint_scope_tests {
                     let owner = code
                         .certification()
                         .unwrap()
-                        .linked_target
-                        .as_ref()
+                        .linked_target()
                         .unwrap()
                         .acquired()
                         .find_map(|code| match code.code().body() {
