@@ -293,7 +293,8 @@ import Tidepool.Logging
 import Tidepool.QuasiQuoteOccurrences (quasiQuoteOccurrences)
 import Tidepool.Introspection (normalizeInspectionWildcards, withInspectionWork, runWorldInspectionGhc, inspectPublicModuleExports, encodeInspectionResults, InspectionResult(..), StructuredQueryError(..), isCleanModuleLookupMiss)
 import Tidepool.ExtractRequest
-  ( ExactInputsRequest(..), ExactInputsAcquisition(..), validExactInputsRequest, EnsureExactInputsOutcome(..), ExactInputsRejection(..)
+  ( RequestDirectory(ProcessDirectory), requestWorkingDirectory, resolveRequestPath
+  , ExactInputsRequest(..), ExactInputsAcquisition(..), validExactInputsRequest, EnsureExactInputsOutcome(..), ExactInputsRejection(..)
   , WorldResidency(..), WorldNonRetentionReason(..), WorldAcquisitionMiss(..)
   , WorldQueryRequest(..), WorldQueryQuestion(..), WorldPublicQuestion(..), publicQuestionInspection, publicQuestionIsType, WorldObservationQuery(..), InspectionRequest(..), StructuredInspection(..), StructuredNameScope(..)
   , WorldCellSyntax(..), WorldCellPlanRequest(..), WorldCellPrepareRequest(..), WorldCellOperandRequest(..), WorldCellRecipe(..), encodeWorldEnvironment, PlannedCellSlot(..)
@@ -10662,9 +10663,8 @@ dependencyEvidenceFor inputs env (sources, sourcesComplete) graph moduleFacts = 
       roots = importPaths (hsc_dflags env)
       homeLookup (OtherPkg _) = False
       homeLookup _ = True
-  -- Root normalization belongs to this evidence capture. The worker holds its
-  -- request's working directory until compilation returns; filesystem absence
-  -- and selected-source checks still run freshly at their admission boundaries.
+  -- Capture GHC's actual request-local search order. Absence and selected
+  -- source checks still run freshly at their admission boundaries.
   searchPath <- captureDependencySearchPath
     (if any (\(qualifier, _, _) -> homeLookup qualifier) allImports then roots else [])
   absoluteCandidates <- forM allImports $ \(qualifier, imported, isBoot) -> do
@@ -11272,7 +11272,7 @@ completedCompilerGuard (CompletedOrdinaryCompilerResult _ _ guard _) = guard
 completedCompilerGuard (CompletedWorldCompilerResult _ _ guard _ _) = guard
 
 type CompletedResidentCompiler = forall result.
-  PipelineSelection result -> Set.Set SymbolIdentity -> CompilePurpose -> Maybe SessionScope
+  RequestDirectory -> PipelineSelection result -> Set.Set SymbolIdentity -> CompilePurpose -> Maybe SessionScope
   -> FilePath -> [FilePath] -> Maybe FilePath -> IO (CompletedCompilerResult result)
 
 type RequestRunner = forall requestResult.
@@ -11536,18 +11536,18 @@ withCompilerUniverse mode baseIncludes useRequests = do
                 compile :: ResidentCompiler
                 compile selection retained purpose mscope path includes products =
                   do
-                    completed <- compileCompleted selection retained purpose mscope path includes products
+                    completed <- compileCompleted ProcessDirectory selection retained purpose mscope path includes products
                     publishCompilerOnlyRecovery completed
                     pure (completedCompilerResult completed)
                 compileCompleted :: CompletedResidentCompiler
-                compileCompleted selection retained purpose mscope path includes products = runGuarded (HoldAccess Exclusive) $ do
+                compileCompleted directory selection retained purpose mscope path includes products = runGuarded (HoldAccess Exclusive) $ do
                   requestIdentity <- newTimingRequestIdentity
                   writeIORef operationIdentity requestIdentity
                   writeIORef operationPurpose (compilePurposeLabel purpose)
                   selected <- readIORef universe
                   reflectGhc
                     (residentCompileOne requireReady producer selection retained selected active interpreterAttempt baseEnv baseFlags
-                      timing requestIdentity purpose mscope path includes products) session
+                      timing requestIdentity purpose mscope path directory includes products) session
                 readScope manifest = runGuarded (HoldAccess Exclusive) $ do
                   selected <- readIORef universe
                   readExactScopeWithOwner (universeOriginalInputs selected) manifest
@@ -12083,8 +12083,8 @@ residentCompileOne
   :: IO () -> Maybe CompilerProducerIdentity -> PipelineSelection result -> Set.Set SymbolIdentity
   -> CompilerUniverse -> IORef (Maybe ActiveCompilerAttempt) -> IORef InterpreterAttemptState
   -> HscEnv -> DynFlags -> Bool -> Word64 -> CompilePurpose -> Maybe SessionScope
-  -> FilePath -> [FilePath] -> Maybe FilePath -> Ghc (CompletedCompilerResult result)
-residentCompileOne guard producer selection retained universe active interpreterAttempt baseEnv baseFlags timing requestIdentity requestedPurpose mscope path includes products = do
+  -> FilePath -> RequestDirectory -> [FilePath] -> Maybe FilePath -> Ghc (CompletedCompilerResult result)
+residentCompileOne guard producer selection retained universe active interpreterAttempt baseEnv baseFlags timing requestIdentity requestedPurpose mscope path directory includes products = do
   purpose <- either (liftIO . throwIO) pure (normalizeCompilePurpose requestedPurpose)
   sessionT0 <- monotonicTime
   resources <- beginResourceTiming timing
@@ -12099,7 +12099,7 @@ residentCompileOne guard producer selection retained universe active interpreter
         | isJust (parseSessionModule (moduleNameString (moduleName owner))) = incarnation
         | otherwise = Nothing
       originals = exactModuleDigests (pvExactScope variant)
-  paths <- liftIO (compileSearchPaths variant includes (importPaths baseFlags))
+  configureSearch <- liftIO (compileSearchFlags variant directory includes baseFlags)
   candidates <- liftIO $ traverse captureCandidateManifest (candidateManifestFor selection)
   versions <- liftIO (readIORef (universeOrdinaryVersions universe))
   borrowed <- liftIO (forkExactContextWithPackageFacts (universePackageFinder universe)
@@ -12122,7 +12122,7 @@ residentCompileOne guard producer selection retained universe active interpreter
       attempt = installRetainedUnfoldingsPlugin policy
         ((hscUpdateHPT (const initialHomes) borrowed)
           {hsc_hooks=hsc_hooks baseEnv,hsc_logger=hsc_logger baseEnv})
-      flags = configureBuildProducts baseFlags products . (\df -> df {importPaths=paths})
+      flags = configureBuildProducts baseFlags products . configureSearch
   memo <- liftIO (newIORef Map.empty)
   cache <- liftIO newIfaceCache
   initialRecovery <- liftIO (selectRecoveryWorkspace timing baseEnv (universeRecovery universe) [])
@@ -12345,12 +12345,17 @@ recoverCompilerInterpreter versions env True = do
 
 -- Protected requests use their complete admitted search order. GHC's boot
 -- defaults (including the worker CWD) are not additional source authority.
-compileSearchPaths :: PipelineVariant -> [FilePath] -> [FilePath] -> IO [FilePath]
-compileSearchPaths variant requested ordinaryBase = case pvExactScope variant >>= scopeIncludePaths of
-  Nothing -> pure (nub (ordinaryBase ++ requested))
+-- Materialize GHC's ordinary base roots (including ".") so Finder and
+-- dependency evidence see the same search. GHC also uses workingDirectory
+-- for relative preprocessor flags. Sealed scopes supply their exact roots.
+compileSearchFlags :: PipelineVariant -> RequestDirectory -> [FilePath] -> DynFlags -> IO (DynFlags -> DynFlags)
+compileSearchFlags variant directory requested base = case pvExactScope variant >>= scopeIncludePaths of
+  Nothing -> pure $ \flags -> flags
+    { importPaths = nub (map (resolveRequestPath directory) (importPaths base) ++ requested)
+    , workingDirectory = requestWorkingDirectory directory }
   Just admitted -> do
     unless (requested == admitted) (throwIO SearchInputsChanged)
-    pure admitted
+    pure $ \flags -> flags {importPaths=admitted}
 
 -- | Record target-module warnings for successful results and all source errors
 -- for the shared load barrier. GHC can report a fatal warning from

@@ -16,6 +16,7 @@ module Tidepool.ExtractRequest
   , StructuredNameScope(..)
   , StructuredNameNamespace(..)
   , InspectionProvenance(..)
+  , RequestDirectory(ProcessDirectory), requestWorkingDirectory, resolveRequestPath
   , WorkerRequest(..)
   , RequestOperation(..)
   , RequestShapeError(..), RequiredRequestField(..)
@@ -354,10 +355,26 @@ data RequestField
   | WorldCellPrepare WorldCellPrepareRequest
   deriving (Eq, Show)
 
+-- | A direct invocation inherits its process directory. Resident requests
+-- supply an absolute directory shared by transport paths and GHC defaults.
+data RequestDirectory = ProcessDirectory | FramedDirectory !FilePath
+  deriving (Eq, Show)
+
+requestWorkingDirectory :: RequestDirectory -> Maybe FilePath
+requestWorkingDirectory ProcessDirectory = Nothing
+requestWorkingDirectory (FramedDirectory cwd) = Just cwd
+
+-- A search root may denote the current directory, even when empty.
+resolveRequestPath :: RequestDirectory -> FilePath -> FilePath
+resolveRequestPath ProcessDirectory path = path
+resolveRequestPath (FramedDirectory cwd) "." = cwd
+resolveRequestPath (FramedDirectory cwd) path = cwd </> path
+
 -- | Decoded worker transport fields. Only pure full admission may turn this
 -- record into compiler inputs; compiler helpers consume the admitted payload.
 data WorkerRequest = WorkerRequest
-  { requestWorkload :: CompileWorkload
+  { requestDirectory :: !RequestDirectory
+  , requestWorkload :: CompileWorkload
   , requestCompilerJobs :: Int
   , requestCompilerCapabilities :: Int
   , requestOutDir :: Maybe FilePath
@@ -415,7 +432,8 @@ data WorkerRequest = WorkerRequest
 -- Decoded fields never enter compiler helpers. Admission owns their complete
 -- relationship and retains only shared compiler policy plus one closed payload.
 data RequestOptions = RequestOptions
-  { optionWorkload :: CompileWorkload
+  { optionDirectory :: !RequestDirectory
+  , optionWorkload :: CompileWorkload
   , optionCompilerJobs :: Int
   , optionCompilerCapabilities :: Int
   , optionIncludes :: [FilePath]
@@ -584,7 +602,8 @@ admitWorkerRequest args = do
   pure (AdmittedWorkerRequest options operation)
   where
     options = RequestOptions
-      { optionWorkload = requestWorkload args
+      { optionDirectory = requestDirectory args
+      , optionWorkload = requestWorkload args
       , optionCompilerJobs = requestCompilerJobs args
       , optionCompilerCapabilities = requestCompilerCapabilities args
       , optionIncludes = requestIncludes args
@@ -673,35 +692,19 @@ validateRequestShape args = () <$ admitWorkerRequest args
 admitOperationTag :: WorkerRequest -> Either RequestShapeError RequestOperation
 admitOperationTag args
   | Just request <- requestEnsureExactInputs args =
-      if validExactInputsRequest request && args == emptyWorkerRequest
-        { requestWorkload = requestWorkload args
-        , requestCompilerJobs = requestCompilerJobs args
-        , requestCompilerCapabilities = requestCompilerCapabilities args
-        , requestEnsureExactInputs = Just request }
+      if validExactInputsRequest request && args == envelope { requestEnsureExactInputs = Just request }
       then Right (EnsureExactInputsOperation request)
       else Left InvalidExactInputsShape
   | Just request <- requestWorldQuery args =
-      if validWorldQueryRequest request && args == emptyWorkerRequest
-        { requestWorkload = requestWorkload args
-        , requestCompilerJobs = requestCompilerJobs args
-        , requestCompilerCapabilities = requestCompilerCapabilities args
-        , requestWorldQuery = Just request }
+      if validWorldQueryRequest request && args == envelope { requestWorldQuery = Just request }
       then Right (WorldQueryOperation request)
       else Left InvalidWorldQueryShape
   | Just request <- requestWorldCellPlan args =
-      if validWorldCellPlanRequest request && args == emptyWorkerRequest
-        { requestWorkload = requestWorkload args
-        , requestCompilerJobs = requestCompilerJobs args
-        , requestCompilerCapabilities = requestCompilerCapabilities args
-        , requestWorldCellPlan = Just request }
+      if validWorldCellPlanRequest request && args == envelope { requestWorldCellPlan = Just request }
       then Right (WorldCellPlanOperation request)
       else Left InvalidWorldCellShape
   | Just request <- requestWorldCellPrepare args =
-      if validWorldCellPrepareRequest request && args == emptyWorkerRequest
-        { requestWorkload = requestWorkload args
-        , requestCompilerJobs = requestCompilerJobs args
-        , requestCompilerCapabilities = requestCompilerCapabilities args
-        , requestWorldCellPrepare = Just request }
+      if validWorldCellPrepareRequest request && args == envelope { requestWorldCellPrepare = Just request }
       then Right (WorldCellPrepareOperation request)
       else Left InvalidWorldCellShape
   | requestCheckSource args && not validSourceCheck = Left InvalidSourceCheckShape
@@ -721,6 +724,10 @@ admitOperationTag args
         [operation] -> Right operation
         _ -> Left ConflictingRequestOperations
   where
+    envelope = (emptyWorkerRequest (requestDirectory args))
+      { requestWorkload = requestWorkload args
+      , requestCompilerJobs = requestCompilerJobs args
+      , requestCompilerCapabilities = requestCompilerCapabilities args }
     operations = [operation | (selected, operation) <-
       [ (requestTurn args, if requestActivationPreview args then ActivationPreviewOperation else TurnOperation)
       , (requestClassify args, ClassificationOperation)
@@ -764,9 +771,10 @@ admitOperationTag args
       || present (requestSessionRoot args) || present (requestSessionArtifacts args)
     present = maybe False (const True)
 
-emptyWorkerRequest :: WorkerRequest
-emptyWorkerRequest = WorkerRequest
-  { requestWorkload = Foreground
+emptyWorkerRequest :: RequestDirectory -> WorkerRequest
+emptyWorkerRequest directory = WorkerRequest
+  { requestDirectory = directory
+  , requestWorkload = Foreground
   , requestCompilerJobs = 1
   , requestCompilerCapabilities = 1
   , requestOutDir = Nothing
@@ -852,9 +860,11 @@ data StructuredInspection = StructuredInspection
   }
   deriving (Eq, Show)
 
-requestFromFields :: (FilePath -> FilePath) -> [RequestField] -> WorkerRequest
-requestFromFields resolve = finish . foldl' apply emptyWorkerRequest
+requestFromFields :: RequestDirectory -> [RequestField] -> WorkerRequest
+requestFromFields directory = finish . foldl' apply (emptyWorkerRequest directory)
   where
+    resolve "" = ""
+    resolve path = resolveRequestPath directory path
     finish request = request
       { requestTargets = reverse (requestTargets request)
       , requestIncludes = reverse (requestIncludes request)
@@ -868,7 +878,7 @@ requestFromFields resolve = finish . foldl' apply emptyWorkerRequest
       OutputDir path -> request { requestOutDir = Just (resolve path) }
       Target name -> request { requestTarget = Just name }
       Targets names -> request { requestTargets = foldl' (flip (:)) (requestTargets request) names }
-      Include path -> request { requestIncludes = resolve path : requestIncludes request }
+      Include path -> request { requestIncludes = resolveRequestPath directory path : requestIncludes request }
       BindGen generation -> request { requestBindGen = Just generation }
       SessionRoot path -> request { requestSessionRoot = Just (resolve path) }
       SessionIncarnation incarnation -> request { requestSessionIncarnation = Just incarnation }
@@ -959,26 +969,23 @@ workerRequestFromArgv [flag] | flag == workerRequestFlag = Left (workerRequestFl
 workerRequestFromArgv [flag, payload]
   | flag == workerRequestFlag && not (null (drop (maxWorkerArgvBytes - length flag) payload)) =
       Left "worker request: payload exceeds request frame limit"
-  | flag == workerRequestFlag = Just <$> (decodeHex payload >>= decodeWorkerRequest id)
+  | flag == workerRequestFlag = Just <$> (decodeHex payload >>= decodeWorkerRequest ProcessDirectory)
 workerRequestFromArgv _ = Left "worker requires exactly one versioned request"
 
--- Resolve transport paths during field projection. Preserve empty fields
--- for ordinary admission and manifest-relative paths for their owning reader.
+-- Resolve transport paths during field projection. Preserve empty required
+-- paths for admission and manifest-relative paths for their owning reader.
 workerRequestFromBytes :: FilePath -> BS.ByteString -> Either String WorkerRequest
 workerRequestFromBytes cwd
-  | isAbsolute cwd = decodeWorkerRequest resolve
+  | isAbsolute cwd = decodeWorkerRequest (FramedDirectory cwd)
   | otherwise = const (Left "worker requires absolute request directory")
-  where
-    resolve "" = ""
-    resolve path = cwd </> path
 
 -- Both transports enter here before field projection loses multiplicity.
-decodeWorkerRequest :: (FilePath -> FilePath) -> BS.ByteString -> Either String WorkerRequest
-decodeWorkerRequest resolve bytes = do
+decodeWorkerRequest :: RequestDirectory -> BS.ByteString -> Either String WorkerRequest
+decodeWorkerRequest directory bytes = do
   (workload, jobs, capabilities, fields) <- decodeRequest bytes
   validateExactInputsFields fields
   validateCertificationFields fields
-  pure ((requestFromFields resolve fields)
+  pure ((requestFromFields directory fields)
     { requestWorkload = workload, requestCompilerJobs = jobs
     , requestCompilerCapabilities = capabilities })
 

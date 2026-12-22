@@ -1066,7 +1066,10 @@ compiler operations take exclusive access. Avoid upgrades and dependencies
 on queued transactions.
 
 Both loops resolve transport paths during field projection against the supplied
-absolute working directory. Neither changes process CWD. V5 fixes RTS
+absolute working directory. Carry that same directory into ordinary GHC setup
+for implicit import roots, dependency evidence and relative preprocessing
+options. Checked manifests bind their explicit roots separately and closed
+Worlds have no filesystem search paths. Neither loop changes process CWD. V5 fixes RTS
 capabilities at startup. Route request diagnostics through
 `compilerDiagnostic` and propagate the issuing diagnostic scope to compiler
 worker threads. Interpret overlapping RTS and CPU deltas as process

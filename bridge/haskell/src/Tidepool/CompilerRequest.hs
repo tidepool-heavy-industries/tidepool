@@ -263,7 +263,8 @@ compileBoundCompleted (BoundCompilerRequest scope args _ admitted grant executor
   requireCompilerExecutorOpen executor
   normalizedPurpose <- either throwIO pure (normalizeCompilePurpose purpose)
   case admitted of
-    AdmittedExactOperation exact -> scopedCompileCompleted scope (WithCompilerExecution grant executor selection) retained
+    AdmittedExactOperation exact -> scopedCompileCompleted scope (optionDirectory args)
+      (WithCompilerExecution grant executor selection) retained
       (maybe normalizedPurpose (ExactScopeCompile normalizedPurpose) exact) session path
       (optionIncludes args) (optionBuildProductsDir args)
     AdmittedHeldQueryOperation _ _ -> throwIO CheckedPurposeMismatch

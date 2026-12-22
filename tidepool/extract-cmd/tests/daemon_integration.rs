@@ -778,12 +778,17 @@ fn daemon_integration() {
 
     let dir = unique_scratch_dir("main");
     let socket = unique_socket_path("main");
+    // The daemon and the clients in (d) must start in different, controlled
+    // directories. The native runner isolates this case in its own process.
+    let original = std::env::current_dir().unwrap();
+    std::env::set_current_dir(&dir).unwrap();
     let daemon = spawn_daemon(&bin, &socket, &[]);
+    std::env::set_current_dir(original).unwrap();
 
     // Compare bytes only after the daemon has compiled multiple modules
     // and recovered from a real parse error.
     check_b_failing_program_same_diagnostics(&bin, &dir, &lib, &socket);
-    check_d_relative_target_and_distinct_cwd(&bin, &dir, &lib, &socket);
+    check_d_relative_target_and_distinct_cwd(&bin, &dir, &socket);
     check_f_module_memo_follows_include_roots(&bin, &dir, &lib, &socket);
     check_h_request_build_products_dir(&bin, &dir, &lib, &socket);
     let recovered_endpoint = check_k_parse_failure_preserves_endpoint(&bin, &dir, &lib, &socket);
@@ -1040,43 +1045,105 @@ fn check_c_isolation_across_session_roots(
     );
 }
 
-/// (d) A relative target path resolves against the REQUEST's own cwd, not
-/// the daemon process's launch directory — the single worker's per-cycle
-/// `setCurrentDirectory` (design §2.3/GhcPipeline's resident API).
-fn check_d_relative_target_and_distinct_cwd(bin: &Path, dir: &Path, lib: &Path, socket: &Path) {
-    let sub = dir.join("nested/client-cwd");
-    fs::create_dir_all(&sub).unwrap();
-    fs::write(
-        sub.join("RelExpr.hs"),
-        "module RelExpr where\nimport Tidepool.Prelude\nresult :: Int\nresult = 41 + 1\n",
-    )
-    .unwrap();
-
-    // A RELATIVE input path + output-dir, resolved against `sub` (the
-    // client's own cwd) — never the daemon's own launch cwd, which is a
-    // different directory entirely (wherever spawn_daemon's Command ran).
-    let mut cmd = ExtractCmd::with_bin(ResolvedExtractBin::assume_resolved(bin));
-    cmd.input("RelExpr.hs")
-        .output_dir("out-d")
-        .target("result")
-        .portable_output()
-        .include(lib);
-
-    let saved_cwd = std::env::current_dir().unwrap();
-    std::env::set_current_dir(&sub).unwrap();
-    let out = run_via_env_socket(&cmd, socket);
-    std::env::set_current_dir(saved_cwd).unwrap();
-
-    assert!(
-        out.status.success(),
-        "relative-path compile under a distinct client cwd should succeed: {}",
-        String::from_utf8_lossy(&out.stderr)
+/// (d) The request directory owns the implicit "." before explicit
+/// includes, even when two clients use the same entry file on a warm worker.
+fn check_d_relative_target_and_distinct_cwd(bin: &Path, dir: &Path, socket: &Path) {
+    let int = dir.join("client-int");
+    let boolean = dir.join("client-bool");
+    fs::create_dir_all(&int).unwrap();
+    fs::create_dir_all(&boolean).unwrap();
+    write_fixture(
+        dir,
+        "RelExpr.hs",
+        "module RelExpr where\nimport OnlyInClient\nresult :: Int\nresult = clientValue\n",
     );
-    // `writePreparedArtifacts` (bridge/haskell/app/Main.hs) names every
-    // compiled artifact `<target>.prepared.cbor`, target-based `--targets`
-    // compiles included — never the bare `<target>.cbor` this assertion used
-    // to check.
-    assert!(sub.join("out-d/result.prepared.cbor").is_file());
+    let wrong = "module OnlyInClient where\nclientValue :: Bool\nclientValue = True\n";
+    write_fixture(dir, "OnlyInClient.hs", wrong);
+    write_fixture(&boolean, "OnlyInClient.hs", wrong);
+    write_fixture(
+        &int,
+        "OnlyInClient.hs",
+        "module OnlyInClient where\nclientValue :: Int\nclientValue = 42\n",
+    );
+
+    let identity = preflight_compiler_daemon(socket).unwrap();
+    let original = std::env::current_dir().unwrap();
+    let run = |client: &Path, cmd: &ExtractCmd, succeeds: bool| {
+        std::env::set_current_dir(client).unwrap();
+        let out = run_via_pinned_daemon(cmd, socket, &identity);
+        std::env::set_current_dir(&original).unwrap();
+        assert_eq!(
+            out.status.success(),
+            succeeds,
+            "request in {}: {} {}",
+            client.display(),
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(
+            report["outcome"],
+            if succeeds {
+                "success"
+            } else {
+                "source-failure"
+            },
+            "{report}"
+        );
+    };
+    // Identical source and explicit search roots, only the directory changes.
+    let mut cmd = portable_command(bin, &dir.join("RelExpr.hs"), Path::new("out-d"));
+    cmd.include(dir);
+    run(&int, &cmd, true);
+    run(&boolean, &cmd, false);
+    assert!(int.join("out-d/result.prepared.cbor").is_file());
+    let evidence: serde_json::Value =
+        serde_json::from_slice(&fs::read(int.join("out-d/dependencies.json")).unwrap()).unwrap();
+    let resolution = evidence["resolutions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["module"] == "OnlyInClient")
+        .unwrap();
+    let selected = int.join("OnlyInClient.hs");
+    assert_eq!(resolution["selected"], serde_json::json!(selected));
+    assert_eq!(resolution["candidates"], serde_json::json!([selected]));
+    assert!(!boolean.join("out-d/result.prepared.cbor").exists());
+
+    let cmd = portable_command(bin, Path::new("../RelExpr.hs"), Path::new("relative"));
+    run(&int, &cmd, true);
+    assert!(int.join("relative/result.prepared.cbor").is_file());
+
+    // An empty import root means the client's directory. If that
+    // directory has no matching source, use the next explicit root.
+    let absent = dir.join("client-empty");
+    fs::create_dir_all(&absent).unwrap();
+    let mut check = ExtractCmd::with_bin(ResolvedExtractBin::assume_resolved(bin));
+    check
+        .input(dir.join("RelExpr.hs"))
+        .check_source()
+        .include("")
+        .include(&int);
+    run(&absent, &check, true);
+
+    // CPP flags are a separate GHC path from module imports.
+    let source = write_fixture(
+        dir,
+        "UseHeader.hs",
+        concat!(
+            "{-# LANGUAGE CPP #-}\n{-# OPTIONS_GHC -Iheaders #-}\n",
+            "module UseHeader where\n#include <client.h>\n",
+            "result :: Int\nresult = CLIENT\n"
+        ),
+    );
+    for (base, value) in [(dir, "True"), (int.as_path(), "42")] {
+        let headers = base.join("headers");
+        fs::create_dir_all(&headers).unwrap();
+        write_fixture(&headers, "client.h", &format!("#define CLIENT {value}\n"));
+    }
+    let mut check = ExtractCmd::with_bin(ResolvedExtractBin::assume_resolved(bin));
+    check.input(source).check_source();
+    run(&int, &check, true);
 }
 
 /// A warm daemon must key resolved module guts by the request's include roots,
