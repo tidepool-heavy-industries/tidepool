@@ -2787,7 +2787,7 @@ fn serve_inner(
         headroom_mb = DEFAULT_MEMORY_HEADROOM_MB,
         budget_mb,
         workers = worker_count,
-        lanes = config.lanes.unwrap_or(1),
+        lanes = config.allowances.lane_count(),
         rss_ceiling_mb,
         warm_worker_mb = WARM_WORKER_MB,
         detailed_log = %config
@@ -3627,7 +3627,7 @@ fn serve_workers(
     // The accept owner routes to the existing pool's bounded slot queues.
     // Preparation never consumes the lowest live slot. Resource permits
     // allow at most one pending foreground job across all slot queues.
-    let lanes = config.lanes.unwrap_or(1);
+    let lanes = config.allowances.lane_count();
     if lanes > 1 && std::env::var("TIDEPOOL_TRANSACTION_GC_DIAGNOSTIC").as_deref() == Ok("1") {
         return Err(FrontendError::Usage(
             "transaction GC diagnostics require one lane per process".into(),
@@ -3647,8 +3647,8 @@ fn serve_workers(
         lanes,
         cpus,
         budget_mb,
-        config.foreground_jobs.unwrap_or(DEFAULT_FOREGROUND_JOBS),
-        config.preparation_jobs.unwrap_or(4),
+        config.allowances.foreground_limit(),
+        config.allowances.preparation_limit(),
     );
     std::thread::scope(|scope| -> Result<u8, FrontendError> {
         let (ready_tx, ready_rx) = std::sync::mpsc::channel();
@@ -8026,7 +8026,7 @@ mod tests {
             pid as libc::pid_t
         );
         let config = DaemonConfig {
-            lanes: None,
+            allowances: crate::CompilerJobAllowances::default(),
             socket: dir.path().join("unused.sock"),
             rotate_after: None,
             rss_ceiling_mb: None,
@@ -8036,8 +8036,6 @@ mod tests {
             run_id: None,
             log_path: None,
             workers: Some(1),
-            foreground_jobs: None,
-            preparation_jobs: None,
         };
         let (server, mut client) = UnixStream::pair().unwrap();
         let mut served = 0;
@@ -8273,7 +8271,7 @@ mod tests {
         let mut worker = Worker::spawn_in_slot(&prepared, &[0; 32], 0, None, None).unwrap();
         let argv = products_request(&root, &input);
         let config = DaemonConfig {
-            lanes: None,
+            allowances: crate::CompilerJobAllowances::default(),
             socket: dir.path().join("unused.sock"),
             rotate_after: Some(1),
             rss_ceiling_mb: None,
@@ -8283,8 +8281,6 @@ mod tests {
             run_id: None,
             log_path: None,
             workers: Some(1),
-            foreground_jobs: None,
-            preparation_jobs: None,
         };
         let service_response = |worker: &mut Worker| {
             let (server, mut client) = UnixStream::pair().unwrap();
@@ -10368,7 +10364,7 @@ tidepool-reuse-error: witness failed\n";
         let mut worker = Worker::spawn(&prepared).unwrap();
         worker.trace_profile = CompilerTraceProfile::Full;
         let config = DaemonConfig {
-            lanes: None,
+            allowances: crate::CompilerJobAllowances::default(),
             socket: dir.path().join("unused.sock"),
             rotate_after: None,
             rss_ceiling_mb: None,
@@ -10378,8 +10374,6 @@ tidepool-reuse-error: witness failed\n";
             run_id: None,
             log_path: None,
             workers: Some(1),
-            foreground_jobs: None,
-            preparation_jobs: None,
         };
         let trace = CapturedWriter::default();
         let subscriber = tracing_subscriber_with_trace_filter(
@@ -11055,7 +11049,11 @@ tidepool-reuse-error: witness failed\n";
         let socket = directory.path().join("compiler.sock");
         let prepared = PreparedWorker::for_test(executable).unwrap();
         let config = DaemonConfig {
-            lanes: Some(lanes),
+            allowances: crate::CompilerJobAllowances {
+                lanes: std::num::NonZeroU32::new(u32::try_from(lanes).unwrap()),
+                foreground: std::num::NonZeroU32::new(1),
+                ..Default::default()
+            },
             socket: socket.clone(),
             rotate_after: Some(rotate_after),
             rss_ceiling_mb: Some(rss_ceiling_mb),
@@ -11065,8 +11063,6 @@ tidepool-reuse-error: witness failed\n";
             run_id: None,
             log_path: None,
             workers: Some(1),
-            foreground_jobs: Some(1),
-            preparation_jobs: None,
         };
         let dispatch = tracing::dispatcher::get_default(Clone::clone);
         let server = std::thread::spawn(move || {
@@ -11532,7 +11528,11 @@ tidepool-reuse-error: witness failed\n";
         let socket = directory.path().join("compiler.sock");
         let prepared = PreparedWorker::for_test(executable).unwrap();
         let config = DaemonConfig {
-            lanes: Some(2),
+            allowances: crate::CompilerJobAllowances {
+                lanes: std::num::NonZeroU32::new(2),
+                foreground: std::num::NonZeroU32::new(1),
+                ..Default::default()
+            },
             socket: socket.clone(),
             rotate_after: Some(100),
             rss_ceiling_mb: Some(u64::MAX),
@@ -11542,8 +11542,6 @@ tidepool-reuse-error: witness failed\n";
             run_id: None,
             log_path: None,
             workers: Some(1),
-            foreground_jobs: Some(1),
-            preparation_jobs: None,
         };
         let (done_tx, done_rx) = std::sync::mpsc::channel();
         let server = std::thread::spawn(move || {
@@ -11717,7 +11715,7 @@ tidepool-reuse-error: witness failed\n";
         let socket = directory.path().join("compiler.sock");
         let prepared = PreparedWorker::for_test(executable).unwrap();
         let config = DaemonConfig {
-            lanes: None,
+            allowances: crate::CompilerJobAllowances::default(),
             socket: socket.clone(),
             rotate_after: Some(100),
             rss_ceiling_mb: Some(u64::MAX),
@@ -11727,8 +11725,6 @@ tidepool-reuse-error: witness failed\n";
             run_id: None,
             log_path: None,
             workers: Some(1),
-            foreground_jobs: None,
-            preparation_jobs: None,
         };
         let server = std::thread::spawn(move || serve(&config, prepared));
         let deadline = Instant::now() + Duration::from_secs(10);
@@ -11764,7 +11760,7 @@ tidepool-reuse-error: witness failed\n";
         let socket = directory.path().join("daemon.sock");
         let prepared = PreparedWorker::for_test(worker_bin).unwrap();
         let config = DaemonConfig {
-            lanes: None,
+            allowances: crate::CompilerJobAllowances::default(),
             socket: socket.clone(),
             rotate_after: Some(100),
             rss_ceiling_mb: Some(u64::MAX),
@@ -11774,8 +11770,6 @@ tidepool-reuse-error: witness failed\n";
             run_id: None,
             log_path: None,
             workers: Some(1),
-            foreground_jobs: None,
-            preparation_jobs: None,
         };
         let (settled_tx, settled_rx) = std::sync::mpsc::channel();
         let server = std::thread::spawn(move || {
@@ -11913,7 +11907,7 @@ tidepool-reuse-error: witness failed\n";
             let socket = dir.join("daemon.sock");
             let prepared = PreparedWorker::for_test(worker_bin).unwrap();
             let config = DaemonConfig {
-                lanes: None,
+                allowances: crate::CompilerJobAllowances::default(),
                 socket: socket.clone(),
                 rotate_after: Some(100),
                 rss_ceiling_mb: Some(u64::MAX),
@@ -11923,8 +11917,6 @@ tidepool-reuse-error: witness failed\n";
                 run_id: None,
                 log_path: None,
                 workers: Some(1),
-                foreground_jobs: None,
-                preparation_jobs: None,
             };
             let (settled_tx, settled_rx) = std::sync::mpsc::channel();
             let server = std::thread::spawn(move || {
@@ -12070,7 +12062,7 @@ tidepool-reuse-error: witness failed\n";
             let socket = dir.join("daemon.sock");
             let prepared = PreparedWorker::for_test(worker_bin).unwrap();
             let config = DaemonConfig {
-                lanes: None,
+                allowances: crate::CompilerJobAllowances::default(),
                 socket: socket.clone(),
                 rotate_after: None,
                 rss_ceiling_mb: None,
@@ -12083,8 +12075,6 @@ tidepool-reuse-error: witness failed\n";
                 run_id: None,
                 log_path: None,
                 workers: Some(1),
-                foreground_jobs: None,
-                preparation_jobs: None,
             };
             let (settled_tx, settled_rx) = std::sync::mpsc::channel();
             let server = std::thread::spawn(move || {
@@ -12318,7 +12308,7 @@ fn main() {{
 
         let prepared = PreparedWorker::for_test(worker_bin).unwrap();
         let config = DaemonConfig {
-            lanes: None,
+            allowances: crate::CompilerJobAllowances::default(),
             socket: socket.clone(),
             rotate_after: None,
             rss_ceiling_mb: None,
@@ -12331,8 +12321,6 @@ fn main() {{
             // worker's sentinel-file trick to deterministically hang on its
             // first invocation and answer on its second.
             workers: Some(1),
-            foreground_jobs: None,
-            preparation_jobs: None,
         };
         let server = std::thread::spawn(move || crate::daemon::serve(&config, prepared));
         let ready_deadline = Instant::now() + Duration::from_secs(10);
@@ -12478,7 +12466,7 @@ fn main() {{
         assert!(rustc.success());
         let prepared = PreparedWorker::for_test(worker_bin).unwrap();
         let config = DaemonConfig {
-            lanes: None,
+            allowances: crate::CompilerJobAllowances::default(),
             socket: socket.clone(),
             rotate_after: None,
             rss_ceiling_mb: None,
@@ -12488,8 +12476,6 @@ fn main() {{
             run_id: None,
             log_path: None,
             workers: Some(1),
-            foreground_jobs: None,
-            preparation_jobs: None,
         };
         let server = std::thread::spawn(move || serve(&config, prepared));
         let ready_deadline = Instant::now() + Duration::from_secs(10);
@@ -12639,7 +12625,7 @@ fn main() {{
 
         let prepared = PreparedWorker::for_test(worker_bin).unwrap();
         let config = DaemonConfig {
-            lanes: None,
+            allowances: crate::CompilerJobAllowances::default(),
             socket: socket.clone(),
             rotate_after: None,
             rss_ceiling_mb: None,
@@ -12652,8 +12638,6 @@ fn main() {{
             // queued requests in a specific order relative to `STOP` and
             // relies on there being exactly one worker to serve them.
             workers: Some(1),
-            foreground_jobs: None,
-            preparation_jobs: None,
         };
         let server = std::thread::spawn(move || crate::daemon::serve(&config, prepared));
         let ready_deadline = Instant::now() + Duration::from_secs(10);
@@ -12813,7 +12797,7 @@ fn main() {{
         let worker_bin = compile_sleepy_fake_worker(&dir, &argv, 500);
         let prepared = PreparedWorker::for_test(worker_bin).unwrap();
         let config = DaemonConfig {
-            lanes: None,
+            allowances: crate::CompilerJobAllowances::default(),
             socket: socket.clone(),
             rotate_after: Some(1),
             rss_ceiling_mb: None,
@@ -12823,8 +12807,6 @@ fn main() {{
             run_id: None,
             log_path: None,
             workers: Some(2),
-            foreground_jobs: None,
-            preparation_jobs: None,
         };
         let server = std::thread::spawn(move || serve(&config, prepared));
         let deadline = Instant::now() + Duration::from_secs(10);
@@ -12874,7 +12856,7 @@ fn main() {{
         let worker_bin = compile_sleepy_fake_worker(&dir, &argv, 250);
         let prepared = PreparedWorker::for_test(worker_bin).unwrap();
         let config = DaemonConfig {
-            lanes: None,
+            allowances: crate::CompilerJobAllowances::default(),
             socket: socket.clone(),
             rotate_after: None,
             rss_ceiling_mb: None,
@@ -12884,8 +12866,6 @@ fn main() {{
             run_id: None,
             log_path: None,
             workers: Some(1),
-            foreground_jobs: None,
-            preparation_jobs: None,
         };
         let server = std::thread::spawn(move || serve(&config, prepared));
         let deadline = Instant::now() + Duration::from_secs(10);
@@ -12940,7 +12920,7 @@ fn main() {{
         let worker_bin = compile_sleepy_fake_worker(&dir, &argv, 800);
         let prepared = PreparedWorker::for_test(worker_bin).unwrap();
         let config = DaemonConfig {
-            lanes: None,
+            allowances: crate::CompilerJobAllowances::default(),
             socket: socket.clone(),
             rotate_after: None,
             rss_ceiling_mb: None,
@@ -12950,8 +12930,6 @@ fn main() {{
             run_id: None,
             log_path: None,
             workers: Some(1),
-            foreground_jobs: None,
-            preparation_jobs: None,
         };
         let server = std::thread::spawn(move || serve(&config, prepared));
         let deadline = Instant::now() + Duration::from_secs(10);
@@ -13033,7 +13011,11 @@ fn main() {{
             });
             let prepared = PreparedWorker::for_test(worker_bin.clone()).unwrap();
             let config = DaemonConfig {
-                lanes: None,
+                allowances: crate::CompilerJobAllowances {
+                    foreground: std::num::NonZeroU32::new(1),
+                    preparation: std::num::NonZeroU32::new(1),
+                    ..Default::default()
+                },
                 socket: socket.clone(),
                 rotate_after: rotate.then_some(1),
                 rss_ceiling_mb: None,
@@ -13043,8 +13025,6 @@ fn main() {{
                 run_id: Some("actual-worker-affinity".into()),
                 log_path: None,
                 workers: Some(2),
-                foreground_jobs: Some(1),
-                preparation_jobs: Some(1),
             };
             let trace = CapturedWriter::default();
             let subscriber = tracing_subscriber(
@@ -13240,7 +13220,11 @@ fn main() {{
             });
             let prepared = PreparedWorker::for_test(worker_bin.clone()).unwrap();
             let config = DaemonConfig {
-                lanes: None,
+                allowances: crate::CompilerJobAllowances {
+                    foreground: std::num::NonZeroU32::new(1),
+                    preparation: std::num::NonZeroU32::new(1),
+                    ..Default::default()
+                },
                 socket: socket.clone(),
                 rotate_after: None,
                 rss_ceiling_mb: None,
@@ -13250,8 +13234,6 @@ fn main() {{
                 run_id: Some("queue-host-barrier".into()),
                 log_path: None,
                 workers: Some(2),
-                foreground_jobs: Some(1),
-                preparation_jobs: Some(1),
             };
             let trace = CapturedWriter::default();
             let subscriber = tracing_subscriber(
@@ -13434,7 +13416,7 @@ fn main() {{
 
         let prepared = PreparedWorker::for_test(worker_bin).unwrap();
         let config = DaemonConfig {
-            lanes: None,
+            allowances: crate::CompilerJobAllowances::default(),
             socket: socket.clone(),
             rotate_after: None,
             rss_ceiling_mb: None,
@@ -13444,8 +13426,6 @@ fn main() {{
             run_id: None,
             log_path: None,
             workers: Some(2),
-            foreground_jobs: None,
-            preparation_jobs: None,
         };
         let server = std::thread::spawn(move || crate::daemon::serve(&config, prepared));
         let ready_deadline = Instant::now() + Duration::from_secs(10);
@@ -13557,7 +13537,7 @@ fn main() {
         assert!(built.success());
         let prepared = PreparedWorker::for_test(worker_bin).unwrap();
         let config = DaemonConfig {
-            lanes: None,
+            allowances: crate::CompilerJobAllowances::default(),
             socket: socket.clone(),
             rotate_after: None,
             rss_ceiling_mb: None,
@@ -13567,8 +13547,6 @@ fn main() {
             run_id: None,
             log_path: None,
             workers: Some(2),
-            foreground_jobs: None,
-            preparation_jobs: None,
         };
         let server = std::thread::spawn(move || crate::daemon::serve(&config, prepared));
         let ready_deadline = Instant::now() + Duration::from_secs(10);
@@ -13627,7 +13605,7 @@ fn main() {
 
         let prepared = PreparedWorker::for_test(worker_bin).unwrap();
         let config = DaemonConfig {
-            lanes: None,
+            allowances: crate::CompilerJobAllowances::default(),
             socket: socket.clone(),
             rotate_after: None,
             rss_ceiling_mb: None,
@@ -13637,8 +13615,6 @@ fn main() {
             run_id: None,
             log_path: None,
             workers: Some(2),
-            foreground_jobs: None,
-            preparation_jobs: None,
         };
         let server = std::thread::spawn(move || crate::daemon::serve(&config, prepared));
         let ready_deadline = Instant::now() + Duration::from_secs(10);
@@ -13778,7 +13754,7 @@ fn main() {{
 
         let prepared = PreparedWorker::for_test(worker_bin).unwrap();
         let config = DaemonConfig {
-            lanes: None,
+            allowances: crate::CompilerJobAllowances::default(),
             socket: socket.clone(),
             rotate_after: None,
             rss_ceiling_mb: None,
@@ -13788,8 +13764,6 @@ fn main() {{
             run_id: None,
             log_path: None,
             workers: Some(2),
-            foreground_jobs: None,
-            preparation_jobs: None,
         };
         let server = std::thread::spawn(move || crate::daemon::serve(&config, prepared));
         let ready_deadline = Instant::now() + Duration::from_secs(10);

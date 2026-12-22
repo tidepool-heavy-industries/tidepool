@@ -87,12 +87,7 @@ pub(super) fn check_invocation(
         "--workers".into(),
         compiler.workers.to_string().into(),
     ];
-    if let Some(lanes) = compiler.lanes {
-        args.extend(["--lanes".into(), lanes.to_string().into()]);
-    }
-    if let Some(jobs) = compiler.foreground_jobs {
-        args.extend(["--foreground-jobs".into(), jobs.to_string().into()]);
-    }
+    compiler.allowances().append_arguments(&mut args);
     args.extend(["--".into(), executable.into_os_string()]);
     args.extend(check_arguments(workspace, recipes, recipe));
     if let Some(path) = report {

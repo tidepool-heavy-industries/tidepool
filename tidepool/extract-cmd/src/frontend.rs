@@ -610,15 +610,24 @@ impl OwnedServiceRun {
     }
 }
 
-fn worker_count(count: u64) -> Result<usize, FrontendError> {
-    let count = usize::try_from(count)
-        .map_err(|_| FrontendError::Usage("--workers is too large".to_owned()))?;
-    if count == 0 {
-        return Err(FrontendError::Usage(
-            "--workers must be at least 1".to_owned(),
-        ));
-    }
-    Ok(count)
+fn positive_size(count: u64, flag: &str) -> Result<std::num::NonZeroUsize, FrontendError> {
+    let count =
+        usize::try_from(count).map_err(|_| FrontendError::Usage(format!("{flag} is too large")))?;
+    std::num::NonZeroUsize::new(count)
+        .ok_or_else(|| FrontendError::Usage(format!("{flag} must be at least 1")))
+}
+
+fn job_slot<'a>(
+    allowances: &'a mut crate::CompilerJobAllowances,
+    flag: &str,
+) -> Option<&'a mut Option<std::num::NonZeroU32>> {
+    let slot = match flag {
+        "--lanes" => &mut allowances.lanes,
+        "--foreground-jobs" => &mut allowances.foreground,
+        "--preparation-jobs" => &mut allowances.preparation,
+        _ => return None,
+    };
+    slot.is_none().then_some(slot)
 }
 
 struct OwnedInvocation<'a> {
@@ -651,29 +660,18 @@ fn parse_owned_invocation(args: &[OsString]) -> Result<OwnedInvocation<'_>, Fron
         let [flag, count, rest @ ..] = remaining else {
             return Err(usage());
         };
-        let selected = match flag.to_str() {
-            Some("--workers") if workers.is_none() => &mut workers,
-            Some("--lanes") if allowances.lanes.is_none() => &mut allowances.lanes,
-            Some("--rotate-after") if rotate_after.is_none() => &mut rotate_after,
-            Some("--foreground-jobs") if allowances.foreground.is_none() => {
-                &mut allowances.foreground
+        let flag = flag.to_str().ok_or_else(usage)?;
+        let count = number(&mut std::iter::once(count), flag)?;
+        match flag {
+            "--workers" if workers.is_none() => workers = Some(positive_size(count, flag)?),
+            "--rotate-after" if rotate_after.is_none() => {
+                rotate_after = Some(positive_size(count, flag)?)
             }
-            Some("--preparation-jobs") if allowances.preparation.is_none() => {
-                &mut allowances.preparation
+            _ => {
+                let slot = job_slot(&mut allowances, flag).ok_or_else(usage)?;
+                *slot = Some(compiler_job_count(count, flag)?);
             }
-            _ => return Err(usage()),
-        };
-        let flag = flag.to_str().unwrap();
-        let mut count = std::iter::once(count);
-        let count = number(&mut count, flag)?;
-        *selected = Some(if matches!(flag, "--workers" | "--rotate-after") {
-            let count = usize::try_from(count)
-                .map_err(|_| FrontendError::Usage(format!("{flag} is too large")))?;
-            std::num::NonZeroUsize::new(count)
-                .ok_or_else(|| FrontendError::Usage(format!("{flag} must be at least 1")))?
-        } else {
-            compiler_job_count(count, flag)?
-        });
+        }
         remaining = rest;
     }
     let [separator, program, child_args @ ..] = remaining else {
@@ -723,13 +721,7 @@ fn owned_daemon_serve(args: &[OsString]) -> Result<u8, FrontendError> {
         root,
         rotate_after: None,
         workers: config.workers.unwrap_or(1),
-        allowances: crate::CompilerJobAllowances {
-            lanes: config.lanes.and_then(std::num::NonZeroUsize::new),
-            foreground: config.foreground_jobs.and_then(std::num::NonZeroUsize::new),
-            preparation: config
-                .preparation_jobs
-                .and_then(std::num::NonZeroUsize::new),
-        },
+        allowances: config.allowances,
         action: OwnedAction::Serve(config),
     })
 }
@@ -1519,9 +1511,7 @@ pub(crate) struct DaemonConfig {
     /// unset). Only `--persistent` runs more than one; see that constant's
     /// doc comment.
     pub workers: Option<usize>,
-    pub lanes: Option<usize>,
-    pub foreground_jobs: Option<usize>,
-    pub preparation_jobs: Option<usize>,
+    pub allowances: crate::CompilerJobAllowances,
 }
 
 fn parse_daemon(args: &[OsString]) -> Result<DaemonConfig, FrontendError> {
@@ -1534,9 +1524,7 @@ fn parse_daemon(args: &[OsString]) -> Result<DaemonConfig, FrontendError> {
     let mut run_id = None;
     let mut log_path = None;
     let mut workers = None;
-    let mut lanes = None;
-    let mut foreground_jobs = None;
-    let mut preparation_jobs = None;
+    let mut allowances = crate::CompilerJobAllowances::default();
     let mut args = args.iter();
     while let Some(arg) = args.next() {
         let option = arg
@@ -1564,25 +1552,14 @@ fn parse_daemon(args: &[OsString]) -> Result<DaemonConfig, FrontendError> {
                 )
             }
             "--log-path" => log_path = Some(PathBuf::from(next(&mut args, option)?)),
-            "--lanes" if lanes.is_none() => {
-                lanes = Some(compiler_job_count(number(&mut args, option)?, option)?.get());
-            }
-            "--foreground-jobs" | "--preparation-jobs" => {
-                let count = compiler_job_count(number(&mut args, option)?, option)?.get();
-                if option == "--foreground-jobs" {
-                    foreground_jobs = Some(count);
-                } else {
-                    preparation_jobs = Some(count);
-                }
-            }
-            "--workers" => {
-                let count = number(&mut args, option)?;
-                workers = Some(worker_count(count)?);
+            "--workers" if workers.is_none() => {
+                workers = Some(positive_size(number(&mut args, option)?, option)?.get());
             }
             _ => {
-                return Err(FrontendError::Usage(format!(
-                    "unknown daemon option: {option}"
-                )))
+                let slot = job_slot(&mut allowances, option).ok_or_else(|| {
+                    FrontendError::Usage(format!("unknown or repeated daemon option: {option}"))
+                })?;
+                *slot = Some(compiler_job_count(number(&mut args, option)?, option)?);
             }
         }
     }
@@ -1596,9 +1573,7 @@ fn parse_daemon(args: &[OsString]) -> Result<DaemonConfig, FrontendError> {
         run_id,
         log_path,
         workers,
-        lanes,
-        foreground_jobs,
-        preparation_jobs,
+        allowances,
     })
 }
 
@@ -1611,15 +1586,13 @@ fn next<'a>(
         .ok_or_else(|| FrontendError::Usage(format!("{option} requires a value")))
 }
 
-fn compiler_job_count(count: u64, option: &str) -> Result<std::num::NonZeroUsize, FrontendError> {
-    if count == 0 || count > u64::from(u32::MAX) {
-        return Err(FrontendError::Usage(format!(
-            "{option} requires a positive 32-bit job count"
-        )));
-    }
-    let count = usize::try_from(count)
-        .map_err(|_| FrontendError::Usage(format!("{option} is too large")))?;
-    Ok(std::num::NonZeroUsize::new(count).unwrap())
+fn compiler_job_count(count: u64, option: &str) -> Result<std::num::NonZeroU32, FrontendError> {
+    u32::try_from(count)
+        .ok()
+        .and_then(std::num::NonZeroU32::new)
+        .ok_or_else(|| {
+            FrontendError::Usage(format!("{option} requires a positive 32-bit job count"))
+        })
 }
 
 fn number<'a>(
@@ -2041,9 +2014,7 @@ mod tests {
             run_id: None,
             log_path: None,
             workers: None,
-            lanes: None,
-            foreground_jobs: None,
-            preparation_jobs: None,
+            allowances: crate::CompilerJobAllowances::default(),
         };
         let server = std::thread::spawn(move || crate::daemon::serve(&config, prepared));
         let deadline = Instant::now() + Duration::from_secs(10);
@@ -2117,9 +2088,7 @@ mod tests {
             run_id: None,
             log_path: None,
             workers: Some(1),
-            lanes: None,
-            foreground_jobs: None,
-            preparation_jobs: None,
+            allowances: crate::CompilerJobAllowances::default(),
         };
         let server = std::thread::spawn(move || crate::daemon::serve(&config, prepared));
         let deadline = Instant::now() + Duration::from_secs(10);
@@ -2277,7 +2246,7 @@ mod tests {
         #[test]
         fn owned_compiler_allowances_roundtrip_independently_of_worker_count(
             workers in 1_usize..8,
-            lanes in 1_usize..9,
+            lanes in 1_u32..9,
             foreground in 1_u32..=u32::MAX,
             preparation in 1_u32..=u32::MAX,
             reverse in proptest::prelude::any::<bool>(),
@@ -2299,11 +2268,33 @@ mod tests {
             );
             let config = parse_daemon(&arguments[1..]).unwrap();
             proptest::prop_assert_eq!(config.workers, Some(workers));
-            proptest::prop_assert_eq!(config.lanes, Some(lanes));
-            proptest::prop_assert_eq!(config.foreground_jobs, Some(foreground as usize));
-            proptest::prop_assert_eq!(config.preparation_jobs, Some(preparation as usize));
+            proptest::prop_assert_eq!(config.allowances.lanes, std::num::NonZeroU32::new(lanes));
+            proptest::prop_assert_eq!(config.allowances.foreground, std::num::NonZeroU32::new(foreground));
+            proptest::prop_assert_eq!(config.allowances.preparation, std::num::NonZeroU32::new(preparation));
             let OwnedAction::Workload { child_args, .. } = invocation.action else { panic!("expected workload") };
             proptest::prop_assert_eq!(child_args, &[OsString::from("--foreground-jobs"), OsString::from("child-owned")]);
+        }
+    }
+
+    #[test]
+    fn daemon_and_workload_reject_ambiguous_shared_capacity() {
+        for flag in [
+            "--lanes",
+            "--foreground-jobs",
+            "--preparation-jobs",
+            "--workers",
+        ] {
+            for duplicate in ["2", "3"] {
+                let daemon =
+                    ["--socket", "/tmp/owner.sock", flag, "2", flag, duplicate].map(OsString::from);
+                let workload =
+                    ["/tmp/owner", flag, "2", flag, duplicate, "--", "child"].map(OsString::from);
+                assert!(
+                    parse_daemon(&daemon).is_err(),
+                    "{flag} repeated with {duplicate}"
+                );
+                assert!(parse_owned_invocation(&workload).is_err());
+            }
         }
     }
 
@@ -2339,7 +2330,7 @@ mod tests {
             } else {
                 invocation.allowances.preparation
             };
-            assert_eq!(selected.unwrap().get(), u32::MAX as usize);
+            assert_eq!(selected.unwrap().get(), u32::MAX);
         }
         if usize::BITS > 32 {
             let args = ["/tmp/owned", "--workers", "4294967296", "--", "child"].map(OsString::from);
@@ -2419,10 +2410,9 @@ mod tests {
 
     #[test]
     fn persistent_daemon_command_forwards_only_an_explicit_foreground_job_limit() {
-        for (jobs, expected, expected_width) in [
-            (None, None, 2),
-            (std::num::NonZeroUsize::new(8), Some(8), 8),
-        ] {
+        for (jobs, expected, expected_width) in
+            [(None, None, 2), (std::num::NonZeroU32::new(8), Some(8), 8)]
+        {
             let arguments = crate::persistent_daemon_arguments(
                 Path::new("/tmp/owned.sock"),
                 Path::new("/tmp/compiler.jsonl"),
@@ -2436,13 +2426,14 @@ mod tests {
                 },
             );
             let configuration = parse_daemon(&arguments[1..]).unwrap();
-            assert_eq!(configuration.foreground_jobs, expected);
             assert_eq!(
                 configuration
-                    .foreground_jobs
-                    .unwrap_or(daemon::DEFAULT_FOREGROUND_JOBS),
-                expected_width
+                    .allowances
+                    .foreground
+                    .map(std::num::NonZeroU32::get),
+                expected
             );
+            assert_eq!(configuration.allowances.foreground_limit(), expected_width);
             assert_eq!(configuration.workers, Some(2));
             assert_eq!(configuration.rss_ceiling_mb, Some(10 * 1024));
         }
@@ -2474,8 +2465,14 @@ mod tests {
                 count.to_string().into(),
             ])
             .unwrap();
-            assert_eq!(config.foreground_jobs, Some(count));
-            assert_eq!(config.preparation_jobs, Some(count));
+            assert_eq!(
+                config.allowances.foreground,
+                std::num::NonZeroU32::new(count)
+            );
+            assert_eq!(
+                config.allowances.preparation,
+                std::num::NonZeroU32::new(count)
+            );
         }
         assert!(parse_daemon(&[
             "--socket".into(),

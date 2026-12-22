@@ -131,9 +131,35 @@ pub const SESSION_WORKER_RSS_CEILING_MB: u64 = 7 * 1024;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct CompilerJobAllowances {
     /// Concurrent transactions sharing one GHC process.
-    pub lanes: Option<std::num::NonZeroUsize>,
-    pub foreground: Option<std::num::NonZeroUsize>,
-    pub preparation: Option<std::num::NonZeroUsize>,
+    pub lanes: Option<std::num::NonZeroU32>,
+    pub foreground: Option<std::num::NonZeroU32>,
+    pub preparation: Option<std::num::NonZeroU32>,
+}
+
+impl CompilerJobAllowances {
+    fn lane_count(self) -> usize {
+        self.lanes.map_or(1, |n| n.get() as usize)
+    }
+    fn foreground_limit(self) -> usize {
+        self.foreground
+            .map_or(daemon::DEFAULT_FOREGROUND_JOBS, |n| n.get() as usize)
+    }
+    fn preparation_limit(self) -> usize {
+        self.preparation.map_or(4, |n| n.get() as usize)
+    }
+
+    /// The check command and resident service share the same width grammar.
+    pub fn append_arguments(self, args: &mut Vec<OsString>) {
+        for (flag, width) in [
+            ("--lanes", self.lanes),
+            ("--foreground-jobs", self.foreground),
+            ("--preparation-jobs", self.preparation),
+        ] {
+            if let Some(width) = width {
+                args.extend([OsString::from(flag), width.to_string().into()]);
+            }
+        }
+    }
 }
 
 /// Shared persistent daemon command for production and isolated qualification.
@@ -160,18 +186,7 @@ pub fn persistent_daemon_arguments(
             ceiling.to_string().into(),
         ]);
     }
-    if let Some(lanes) = allowances.lanes {
-        args.extend([OsString::from("--lanes"), lanes.to_string().into()]);
-    }
-    if let Some(jobs) = allowances.foreground {
-        args.extend([OsString::from("--foreground-jobs"), jobs.to_string().into()]);
-    }
-    if let Some(jobs) = allowances.preparation {
-        args.extend([
-            OsString::from("--preparation-jobs"),
-            jobs.to_string().into(),
-        ]);
-    }
+    allowances.append_arguments(&mut args);
     args.extend([
         OsString::from("--run-id"),
         run_id.into(),

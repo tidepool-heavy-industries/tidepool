@@ -743,8 +743,18 @@ fn write_fixture_config(authored: &Path, config: &ExomonadConfig) {
 struct CompilerConfig {
     workers: std::num::NonZeroUsize,
     rss_ceiling_mb: std::num::NonZeroU64,
-    lanes: Option<std::num::NonZeroUsize>,
-    foreground_jobs: Option<std::num::NonZeroUsize>,
+    lanes: Option<std::num::NonZeroU32>,
+    foreground_jobs: Option<std::num::NonZeroU32>,
+}
+
+impl CompilerConfig {
+    fn allowances(&self) -> tidepool_extract_cmd::CompilerJobAllowances {
+        tidepool_extract_cmd::CompilerJobAllowances {
+            lanes: self.lanes,
+            foreground: self.foreground_jobs,
+            preparation: None,
+        }
+    }
 }
 
 impl Default for CompilerConfig {
@@ -2537,11 +2547,7 @@ fn compiler_daemon_launch(
             run_id,
             compiler.workers.get(),
             Some(compiler.rss_ceiling_mb.get()),
-            tidepool_extract_cmd::CompilerJobAllowances {
-                lanes: compiler.lanes,
-                foreground: compiler.foreground_jobs,
-                preparation: None,
-            },
+            compiler.allowances(),
         )
         .into_iter()
         .map(|argument| argument.to_string_lossy().into_owned())
@@ -7559,6 +7565,8 @@ mod tests {
             "lanes = 0",
             "rss_ceiling_mb = 0",
             "foreground_jobs = 0",
+            "lanes = 4294967296",
+            "foreground_jobs = 4294967296",
             "unknown = 2",
         ] {
             assert!(toml::from_str::<ExomonadConfig>(&format!(
