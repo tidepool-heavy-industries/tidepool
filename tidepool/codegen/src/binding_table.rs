@@ -722,12 +722,17 @@ fn same_source_lease(left: &NativeInstanceLease, right: &NativeInstanceLease) ->
         && left.entry_signature() == right.entry_signature()
 }
 
+#[derive(Debug)]
+struct SourceAdmissionOwner {
+    table: Arc<()>,
+    scope: ScopeId,
+}
+
 /// One install's exact changes to lexical selection and physical custody.
 /// It cannot be cloned; failed-turn cleanup applies this delta at most once.
 #[derive(Debug, Default)]
 pub struct SourceScopeAdmission {
-    scope: Option<ScopeId>,
-    keys: Vec<SourceLeaseKey>,
+    owner: Option<SourceAdmissionOwner>,
     owned: Vec<SourceLeaseKey>,
     selected: Vec<(
         crate::prepared_program::SourceInstanceDomain,
@@ -738,6 +743,16 @@ pub struct SourceScopeAdmission {
 }
 
 impl SourceScopeAdmission {
+    pub fn is_empty(&self) -> bool {
+        self.selected.is_empty() && self.owned.is_empty() && self.shares.is_empty()
+    }
+
+    /// Newly selected coordinates, including roots already held in another
+    /// domain. Physical ownership and rollback stay with this receipt.
+    pub fn selected_keys(&self) -> SourceLeaseKeys {
+        SourceLeaseKeys::from_unsorted(self.selected.iter().map(|(_, key)| key.clone()).collect())
+    }
+
     /// Project this exact registration over its checked pre-install snapshot.
     /// Registration adds native selections but never changes binding roots or
     /// observation edges. The owning checkout keeps the input snapshot current
@@ -747,7 +762,11 @@ impl SourceScopeAdmission {
         scope: ScopeId,
         mut before: BindingScopeSnapshot,
     ) -> BindingScopeSnapshot {
-        assert_eq!(self.scope, Some(scope), "source registration scope");
+        assert_eq!(
+            self.owner.as_ref().map(|owner| owner.scope),
+            Some(scope),
+            "source registration scope"
+        );
         assert!(
             !self.rolled_back.load(std::sync::atomic::Ordering::Relaxed),
             "source registration remains installed"
@@ -761,20 +780,8 @@ impl SourceScopeAdmission {
 
 static_assertions::assert_impl_all!(SourceScopeAdmission: Send, Sync);
 
-impl std::ops::Deref for SourceScopeAdmission {
-    type Target = [SourceLeaseKey];
-    fn deref(&self) -> &Self::Target {
-        &self.keys
-    }
-}
-
-impl<'a> IntoIterator for &'a SourceScopeAdmission {
-    type Item = &'a SourceLeaseKey;
-    type IntoIter = std::slice::Iter<'a, SourceLeaseKey>;
-    fn into_iter(self) -> Self::IntoIter {
-        self.keys.iter()
-    }
-}
+static_assertions::assert_not_impl_any!(SourceScopeAdmission: Clone, Copy, std::ops::Deref);
+static_assertions::assert_not_impl_any!(&SourceScopeAdmission: IntoIterator);
 
 struct ScopedSourceLease {
     owner: ScopeId,
@@ -2536,7 +2543,10 @@ impl BindingTable {
             return Err(tokens);
         }
         let mut admission = SourceScopeAdmission {
-            scope: Some(scope),
+            owner: Some(SourceAdmissionOwner {
+                table: Arc::clone(&self.preparation_owner),
+                scope,
+            }),
             ..Default::default()
         };
         let custody = self.source_membership_in(tree, scope);
@@ -2551,9 +2561,6 @@ impl BindingTable {
                 .is_some_and(|record| record.selected.contains(&key));
             if !selected {
                 admission.selected.push((domain, key.clone()));
-            }
-            if !admission.keys.contains(&key) && !selected {
-                admission.keys.push(key.clone());
             }
             if self.source_instances.contains_key(&key) {
                 if !custody.contains(&key) && attached.insert(key.clone()) {
@@ -2582,7 +2589,9 @@ impl BindingTable {
         scope: ScopeId,
         admission: &SourceScopeAdmission,
     ) -> Option<Vec<NativeInstanceLease>> {
-        if admission.scope != Some(scope)
+        let owner = admission.owner.as_ref()?;
+        if !Arc::ptr_eq(&owner.table, &self.preparation_owner)
+            || owner.scope != scope
             || admission
                 .rolled_back
                 .load(std::sync::atomic::Ordering::Relaxed)
@@ -2623,8 +2632,9 @@ impl BindingTable {
                 .remove(key);
             self.remove_capturable_source(scope, key);
         }
-        let mut released = self.release_source_shares(admission.shares.clone());
-        released.extend(self.retire_source_instances_in(scope, &admission.owned)?);
+        let mut released = Vec::new();
+        self.release_source_shares(&admission.shares, &mut released);
+        self.retire_owned_sources(scope, &admission.owned, &mut released);
         self.changed(scope);
         Some(released)
     }
@@ -2661,10 +2671,8 @@ impl BindingTable {
         .flatten()
     }
 
-    /// Retire only the newly registered roots of one failed turn. All keys
-    /// must still belong to that lexical owner; a shared capture keeps its
-    /// exact instance rooted until the last share releases.
-    pub fn retire_source_instances_in(
+    #[cfg(test)]
+    fn retire_source_instances_in(
         &mut self,
         scope: ScopeId,
         keys: &[SourceLeaseKey],
@@ -2680,6 +2688,18 @@ impl BindingTable {
             return None;
         }
         let mut released = Vec::new();
+        self.retire_owned_sources(scope, keys, &mut released);
+        Some(released)
+    }
+
+    /// Ownership was validated before applying any part of the receipt. A
+    /// shared capture keeps its exact instance rooted until its last release.
+    fn retire_owned_sources(
+        &mut self,
+        scope: ScopeId,
+        keys: &[SourceLeaseKey],
+        released: &mut Vec<NativeInstanceLease>,
+    ) {
         for key in keys {
             let lease = self
                 .source_instances
@@ -2699,7 +2719,6 @@ impl BindingTable {
                 );
             }
         }
-        Some(released)
     }
 
     /// All exact source instances retained by this scope, including dependencies
@@ -3057,24 +3076,26 @@ impl BindingTable {
         }
     }
 
-    fn release_source_shares(&mut self, keys: HashSet<SourceLeaseKey>) -> Vec<NativeInstanceLease> {
-        let mut released = Vec::new();
+    fn release_source_shares(
+        &mut self,
+        keys: &HashSet<SourceLeaseKey>,
+        released: &mut Vec<NativeInstanceLease>,
+    ) {
         for key in keys {
             let lease = self
                 .source_instances
-                .get_mut(&key)
+                .get_mut(key)
                 .expect("source lease share exists");
             assert!(lease.shares > 0, "source lease share underflow");
             lease.shares -= 1;
             if lease.shares == 0 && lease.owner_retired {
                 released.push(
-                    self.remove_source(&key)
+                    self.remove_source(key)
                         .expect("retired source lease exists")
                         .token,
                 );
             }
         }
-        released
     }
 
     /// Record a (re)bind. Repoints `current[name]` to the fresh id and inserts
@@ -4201,7 +4222,7 @@ impl BindingTable {
             released.extend(self.release_leases(promoted));
         }
         if let Some(promoted) = self.promoted_source_instances.remove(&scope) {
-            source_instances.extend(self.release_source_shares(promoted));
+            self.release_source_shares(&promoted, &mut source_instances);
         }
         let mut ids: Vec<SessionVarId> = self
             .owned
@@ -4630,7 +4651,7 @@ impl BindingTable {
         while let Some(chunk) = pending.pop() {
             if let Ok(chunk) = Arc::try_unwrap(chunk) {
                 bindings.extend(self.release_leases(chunk.bindings));
-                sources.extend(self.release_source_shares(chunk.source_instances));
+                self.release_source_shares(&chunk.source_instances, &mut sources);
                 pending.extend(chunk.parents);
             }
         }

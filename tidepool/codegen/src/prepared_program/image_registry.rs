@@ -1234,7 +1234,8 @@ mod tests {
                 &machine,
             )
             .ok()
-            .unwrap();
+            .unwrap()
+            .selected_keys();
         let completed = table.scope_snapshot(&tree, private).unwrap();
         let before = table.scope_snapshot(&tree, public).unwrap();
         assert!(matches!(
@@ -1373,7 +1374,8 @@ mod tests {
                 &machine,
             )
             .ok()
-            .unwrap();
+            .unwrap()
+            .selected_keys();
         let merged_completed = table.scope_snapshot(&tree, merged_private).unwrap();
         let merged_delta = table
             .prepare_world_execution_selection_delta(&tree, merged_private, &merged_completed)
@@ -1403,7 +1405,8 @@ mod tests {
                 &machine,
             )
             .ok()
-            .unwrap();
+            .unwrap()
+            .selected_keys();
         let later_completed = table.scope_snapshot(&tree, later).unwrap();
         let later_delta = table
             .prepare_world_execution_selection_delta(&tree, later, &later_completed)

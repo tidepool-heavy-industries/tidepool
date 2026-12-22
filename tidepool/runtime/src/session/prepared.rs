@@ -5759,7 +5759,8 @@ pub(super) mod tests {
         let original = session
             .bindings()
             .source_instances_in(session.scope_tree(), scope);
-        assert_eq!(original.len(), keys.len());
+        let installed = keys.selected_keys();
+        assert_eq!(original.len(), installed.len());
         let engine = session.prepared_mut().unwrap();
         let entry = engine.programs[&program]
             .entry
@@ -5822,7 +5823,10 @@ pub(super) mod tests {
                 Some(lease.handle())
             );
         }
-        assert_eq!(session.retire_scope(capture).roots_released, keys.len());
+        assert_eq!(
+            session.retire_scope(capture).roots_released,
+            installed.len()
+        );
         session
             .prepared_mut()
             .unwrap()
@@ -6119,7 +6123,7 @@ pub(super) mod tests {
             |session, _| {
                 let (installed, source_keys, _placement) = install_source_publication_fixture(session, scope);
                 assert_eq!(session.bindings().source_instances_in(session.scope_tree(), scope).len(),
-                    source_keys.len());
+                    source_keys.selected_keys().len());
                 let before = session.residency().unwrap();
                 let invalid = session.resolve_closed_turn_in(scope,
                     &ClosedInstantiationPlan::restrict(plan.clone()).unwrap(),
@@ -6185,8 +6189,7 @@ pub(super) mod tests {
             .unwrap();
         let (target, admission, _placement) =
             install_source_publication_fixture(&mut session, private);
-        let mut keys = admission.to_vec();
-        keys.sort();
+        let keys = admission.selected_keys().to_vec();
         assert!(!keys.is_empty());
         assert!(session.prepared_mut().unwrap().unpin(target));
         let incarnation = session
@@ -6357,6 +6360,7 @@ pub(super) mod tests {
         assert_eq!(sibling.instance(), first_lease.instance());
         assert_ne!(sibling.value(), first_lease.value());
         assert!(delta
+            .selected_keys()
             .iter()
             .any(|key| key.instance == sibling.instance() && key.value == sibling.value()));
         assert!(session.prepared_mut().unwrap().unpin(first));

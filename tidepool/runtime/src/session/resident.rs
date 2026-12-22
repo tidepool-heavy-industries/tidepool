@@ -15530,6 +15530,16 @@ mod authored_publication_tests {
                 session.public_visibility_snapshot_in(target).unwrap().epoch,
                 1
             );
+            // A legitimate failed install can remove a strict subset of a
+            // scope's roots while the first successful install stays visible.
+            let second = (!released).then(|| {
+                prepared::tests::install_runtime_fixture_in(
+                    &mut session,
+                    target,
+                    prepared::tests::compile_source_publication_fixture(),
+                    "second",
+                )
+            });
             session.seal_recovery_initialization_scope(target).unwrap();
             let reason = if released {
                 let lease = session
@@ -15539,7 +15549,15 @@ mod authored_publication_tests {
                 assert!(session.prepared_mut().unwrap().release(lease.handle()));
                 RecoveryInitializationFailure::UnavailableNativeDependency
             } else {
-                assert!(session.retire_fixture_source_subset(target, &keys[..1]));
+                let (_, admission, _) = second.as_ref().unwrap();
+                assert!(!admission.is_empty());
+                assert!(session.retire_failed_turn_source_instances(target, admission));
+                assert_eq!(
+                    session
+                        .bindings()
+                        .source_instance_keys_in(session.scope_tree(), target),
+                    keys.selected_keys()
+                );
                 RecoveryInitializationFailure::ChangedNativeDependencies
             };
             let before = recovery.state();
@@ -15599,7 +15617,7 @@ mod authored_publication_tests {
             );
         assert_ne!(program, prior);
         assert!(!source_keys.is_empty());
-        let installed_keys = source_keys.to_vec();
+        let installed_keys = source_keys.selected_keys();
         // The native fixture issuer returns this exact install and admission
         // together; the test exercises capsule custody without compiler claims.
         let entry = PreparedStartupEntry {
@@ -15630,7 +15648,7 @@ mod authored_publication_tests {
             assert_eq!(abandoned.len(), 1);
             assert_eq!(abandoned[0].program, program);
             assert_eq!(abandoned[0].scope, ScopeId::ROOT);
-            assert_eq!(abandoned[0].source_keys.to_vec(), installed_keys);
+            assert_eq!(abandoned[0].source_keys.selected_keys(), installed_keys);
         }
         assert_eq!(session.settle_dropped_custody(), 1);
         assert_eq!(session.outstanding_custody(), 0);

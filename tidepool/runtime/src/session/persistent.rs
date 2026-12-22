@@ -1324,19 +1324,6 @@ impl PersistentSession {
         true
     }
 
-    #[cfg(test)]
-    pub(super) fn retire_fixture_source_subset(
-        &mut self,
-        scope: ScopeId,
-        keys: &[SourceLeaseKey],
-    ) -> bool {
-        let Some(released) = self.bindings.retire_source_instances_in(scope, keys) else {
-            return false;
-        };
-        self.release_source_instance_roots(released);
-        true
-    }
-
     pub(super) fn release_binding_roots(&mut self, entries: Vec<BindingEntry>) -> usize {
         let mut released = 0usize;
         for entry in entries {
@@ -6836,6 +6823,7 @@ pub(super) mod checkpoint_scope_tests {
             "unselected custody must not silently select a prior instance"
         );
         assert!(added
+            .selected_keys()
             .iter()
             .all(|key| !before.contains(&(key.instance, key.value))));
         assert!(session.retire_failed_turn_source_instances(scope, &added));
@@ -6870,6 +6858,7 @@ pub(super) mod checkpoint_scope_tests {
             .unwrap();
         let (target_a, keys_a, _placement_a) = install(&mut session, a);
         let (target_b, keys_b, _placement_b) = install(&mut session, b);
+        let (keys_a, keys_b) = (keys_a.selected_keys(), keys_b.selected_keys());
         assert!(!keys_a.is_empty());
         assert_eq!(keys_b.len(), keys_a.len());
         let combined = keys_a.len() + keys_b.len();
@@ -7026,10 +7015,11 @@ pub(super) mod checkpoint_scope_tests {
         }
         let fresh = session.mint_detached_scope(public).unwrap();
         let (fresh_target, fresh_keys, _placement_fresh) = install(&mut session, fresh);
+        let fresh_keys = fresh_keys.selected_keys();
         assert_eq!(fresh_keys.len(), keys_a.len());
         assert!(fresh_keys.iter().all(|key| !keys_a
             .iter()
-            .chain(&keys_b)
+            .chain(keys_b.iter())
             .any(|old| old.instance == key.instance)));
         assert!(session.prepared_mut().unwrap().unpin(fresh_target));
         assert_eq!(session.retire_scope(fresh).roots_released, fresh_keys.len());
@@ -7063,6 +7053,7 @@ pub(super) mod checkpoint_scope_tests {
             install_runtime_fixture_in(&mut session, authored, targets, "dFirst");
         let (target_b, keys_b, _placement_b) =
             install_runtime_fixture_in(&mut session, unrelated, targets, "dFirst");
+        let (keys_a, keys_b) = (keys_a.selected_keys(), keys_b.selected_keys());
         assert!(session.retain_scope_dependencies(unrelated, authored));
         let authored_custody = session
             .public_visibility_snapshot_in(authored)
@@ -7109,6 +7100,7 @@ pub(super) mod checkpoint_scope_tests {
         let later = session.mint_detached_scope(public).unwrap();
         let (late_target, late_keys, _placement_late) =
             install_runtime_fixture_in(&mut session, later, targets, "dLater");
+        let late_keys = late_keys.selected_keys();
         // GHC can float helpers out of d2. Every new root must come from
         // the exact D products acquired by dLater, never a fresh support CAF.
         let mut expected = Vec::new();
@@ -7149,7 +7141,7 @@ pub(super) mod checkpoint_scope_tests {
             .iter()
             .map(SourceLeaseKey::of)
             .collect();
-        let mut exact_keys: Vec<_> = keys_a.iter().chain(&late_keys).cloned().collect();
+        let mut exact_keys: Vec<_> = keys_a.iter().chain(late_keys.iter()).cloned().collect();
         selected.sort_unstable();
         exact_keys.sort_unstable();
         assert_eq!(selected, exact_keys);
@@ -7189,7 +7181,7 @@ pub(super) mod checkpoint_scope_tests {
                 a,
                 public,
                 &[],
-                &keys_a,
+                &keys_a.selected_keys(),
                 &[owner.clone()],
             )
             .unwrap();
@@ -7206,7 +7198,7 @@ pub(super) mod checkpoint_scope_tests {
                 b,
                 public,
                 &[],
-                &keys_b,
+                &keys_b.selected_keys(),
                 &[owner]
             ),
             Err(tidepool_codegen::binding_table::BindingPromotionError::ConflictingSourceOrigin)
@@ -7324,7 +7316,7 @@ pub(super) mod checkpoint_scope_tests {
                 private,
                 public,
                 &[shadow_id],
-                &keys,
+                &keys.selected_keys(),
                 &[owner],
             )
             .unwrap();
@@ -7431,7 +7423,7 @@ pub(super) mod checkpoint_scope_tests {
                     scope,
                     public,
                     &[],
-                    keys,
+                    &keys.selected_keys(),
                     &[owner],
                 )
                 .unwrap();
@@ -7516,7 +7508,7 @@ pub(super) mod checkpoint_scope_tests {
                         scope,
                         public,
                         &[],
-                        keys,
+                        &keys.selected_keys(),
                         &[owner.clone()],
                     )
                     .unwrap();
@@ -7813,7 +7805,7 @@ pub(super) mod checkpoint_scope_tests {
         let before_selection = selected_sources(&session, b);
         let (failed, delta, _placement_b) =
             install_runtime_fixture_in(&mut session, b, targets, "second");
-        assert_eq!(delta.len(), 1);
+        assert_eq!(delta.selected_keys().len(), 1);
         assert!(selected_sources(&session, b)
             .iter()
             .any(|lease| lease.handle() == original_b.handle()));

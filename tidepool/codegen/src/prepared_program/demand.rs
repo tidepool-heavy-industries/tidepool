@@ -2533,6 +2533,47 @@ mod selection_tests {
     }
 
     #[test]
+    fn source_admission_rollback_requires_its_issuing_table() {
+        let (mut machine, leases) = installed_leases();
+        let tree = ScopeTree::new();
+        let scope = ScopeId::ROOT;
+        // Two bookkeeping tables observe the very same physical root. Both
+        // lexical selections and revisions agree, only the issuing table differs.
+        let register = || {
+            let mut table = BindingTable::new();
+            let attachment = NativeInstanceAttachment::installed(
+                SourceInstanceDomain::for_scope(scope),
+                NativeInstanceLease::Home(leases[0].clone()),
+            );
+            let admission = table
+                .register_source_instances_in_domains(&tree, scope, vec![attachment], &machine)
+                .ok()
+                .unwrap();
+            (table, admission)
+        };
+        let (mut issuer, admission) = register();
+        let (mut other, control) = register();
+        let current = other.scope_snapshot(&tree, scope).unwrap();
+        let revision = other.mutation_revision();
+        assert_eq!(issuer.scope_snapshot(&tree, scope).unwrap(), current);
+        assert_eq!(issuer.mutation_revision(), revision);
+        assert!(other.rollback_source_admission(scope, &admission).is_none());
+        assert_eq!(other.scope_snapshot(&tree, scope).unwrap(), current);
+        assert_eq!(other.mutation_revision(), revision);
+        for (table, receipt) in [(&mut issuer, &admission), (&mut other, &control)] {
+            let released = table.rollback_source_admission(scope, receipt).unwrap();
+            assert_eq!(released.len(), 1);
+            assert_eq!(released[0].handle(), leases[0].handle());
+            assert!(table.source_instances_in(&tree, scope).is_empty());
+            assert!(table.rollback_source_admission(scope, receipt).is_none());
+        }
+        // The two test views share one set of machine pins.
+        for lease in leases {
+            assert!(machine.release(lease.handle()));
+        }
+    }
+
+    #[test]
     fn domain_registration_requires_live_scope_even_for_empty_batches() {
         let (machine, leases) = installed_leases();
         let mut tree = ScopeTree::new();
@@ -2590,7 +2631,7 @@ mod selection_tests {
             )
             .ok()
             .expect("a live scope admits the genuine source root");
-        assert_eq!(admitted.len(), 1);
+        assert_eq!(admitted.selected_keys().len(), 1);
         assert_eq!(table.selected_source_instances_in(&tree, live).len(), 1);
         assert_eq!(table.source_instances_in(&tree, live).len(), 1);
     }
