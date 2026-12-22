@@ -2418,7 +2418,7 @@ mod tests {
             .install_shared_batch_with_leases(
                 vec![
                     BatchProgram {
-                        image: Arc::clone(images[0].image()),
+                        image: Arc::clone(code.image()),
                         imports: vec![],
                     },
                     BatchProgram {

@@ -413,9 +413,9 @@ mod tests {
         array([symbol("entry"), array([uint(u64::from(id)), rhs])])
     }
     fn constructor() -> Vec<u8> {
+        let family = array([symbol("BoxFamily"), array([uint(1), bytes(&[0; 16])])]);
         array([
-            symbol("Box"),
-            symbol("BoxFamily"),
+            array([symbol("Box"), family]),
             array([]),
             array([]),
             array([array([]), uint(1), uint(0), array([])]),
@@ -454,10 +454,8 @@ mod tests {
             array(expressions),
             array(bindings),
             uint(0),
-            // Canonical typed encoding of TypeGraph::default(): version 1,
-            // with no nodes or edges. The old empty array omitted the graph
-            // record itself and was rejected by the strict schema reader.
-            array([uint(1), array([]), array([])]),
+            // Canonical empty finite type graph.
+            array([uint(2), array([]), array([])]),
             array([]),
             // `verb_sites`: none in a synthetic program.
             array([]),

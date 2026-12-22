@@ -1995,6 +1995,7 @@ mod tests {
                 .unwrap();
                 assert!(Arc::ptr_eq(source.image(), &prepared_source));
                 drop(prepared_source);
+                assert_eq!(registry.misses(), 1, "one source compilation");
                 assert!(
                     matches!(
                         DemandedImage::lookup_with_literals(
@@ -2007,6 +2008,7 @@ mod tests {
                     ),
                     "AllEntries cannot consume a live DefinitionsOnly key"
                 );
+                assert_eq!(registry.misses(), 2, "unavailable lookup counts as a miss");
                 let reused = DemandedImage::lookup_source_with_literals(
                     group.clone(),
                     &registry,
@@ -2031,7 +2033,7 @@ mod tests {
                 )
                 .unwrap();
                 assert!(Arc::ptr_eq(all.image(), all_hit.image()));
-                assert_eq!(registry.misses(), 2);
+                assert_eq!(registry.misses(), 3, "one AllEntries compilation");
                 let weak = Arc::downgrade(source.image());
                 drop(source);
                 drop(reused);
@@ -2048,7 +2050,7 @@ mod tests {
                     ),
                     "a live AllEntries image cannot replace expired source custody"
                 );
-                assert_eq!(registry.misses(), 2, "Ready lookup does not compile");
+                assert_eq!(registry.misses(), 4, "expired weak image counts as a miss");
             });
             let log = output.lock().unwrap();
             let counts = std::str::from_utf8(&log)

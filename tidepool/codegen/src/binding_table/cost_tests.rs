@@ -5,10 +5,10 @@
 use super::*;
 use crate::prepared_program::SourceBinder;
 use crate::prepared_program::{
-    BatchLeaseRequest, BatchProgram, DemandedImage, GroupInventory, ImageRegistry,
-    PreparedCallOptions, PreparedMachine, PreparedMachineOptions, PreparedResult,
+    BatchLeaseRequest, BatchProgram, DemandedImage, GroupInventory, ImageRegistry, PreparedMachine,
+    PreparedMachineOptions,
 };
-use crate::suspension::{RealmId, ValueHandle};
+use crate::suspension::ValueHandle;
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::hint::black_box;
@@ -17,7 +17,7 @@ use std::time::Instant;
 use tidepool_repr::execution_schema::{
     testing, CachedHomeOwner, CertifiedGroup, CheckedLayout, ConstructorDecl, ConstructorId,
     ExprFrame, Group, HeapRhs, ModuleVersion, ResultContract, RuntimeRep, SignatureId,
-    SymbolIdentity, UpdatePolicy, ValueId,
+    SymbolIdentity, UpdatePolicy,
 };
 use tidepool_repr::Generation;
 
@@ -389,23 +389,21 @@ impl Scenario {
                 instances.insert(lease.instance()),
                 "native installations are independent"
             );
+            // Source images expose their installed CAF through its lease.
+            assert!(!scenario
+                .machine
+                .handle_is_evaluated(lease.handle())
+                .unwrap());
             let result = scenario
                 .machine
-                .run_entry_retained(
-                    lease.instance().program(),
-                    ValueId(0),
-                    &[],
-                    PreparedCallOptions {
-                        observation_budget: 0,
-                        collect_before_observation: false,
-                    },
-                    RealmId::ROOT,
-                )
+                .observe_handle(lease.instance().program(), lease.handle(), 1)
                 .unwrap();
-            let [PreparedResult::Managed(value)] = result.values.as_slice() else {
-                panic!("fixed native CAF returns a managed value");
-            };
-            assert!(scenario.machine.release(*value));
+            assert!(matches!(&result, tidepool_bridge::HaskellValue::Con(
+                tidepool_repr::DataConId(90_091), fields) if fields.is_empty()));
+            assert!(scenario
+                .machine
+                .handle_is_evaluated(lease.handle())
+                .unwrap());
             let scope = if index < n { parent } else { unrelated };
             scenario
                 .table
