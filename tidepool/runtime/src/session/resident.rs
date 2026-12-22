@@ -6680,7 +6680,7 @@ where
     pub(super) fn assert_checked_native_source_selection(
         &mut self,
         code: &TurnCode<'_>,
-        crossed: &TurnCode<'_>,
+        sibling: &TurnCode<'_>,
     ) {
         let scope = self.run_context().lexical_scope;
         let registry = self.state.certified_image_registry();
@@ -6688,16 +6688,42 @@ where
             super::prepared::NativeInstantiationPlan::prepare_code(code, &registry)
                 .expect("honest checked native plan"),
         );
-        let crossed_plan = Arc::new(
-            super::prepared::NativeInstantiationPlan::prepare_code(crossed, &registry)
-                .expect("crossed selections keep compatible import shapes"),
-        );
         let before = self.state.public_visibility_snapshot_in(scope).unwrap();
         let residency = self.state.residency();
+        let mut mismatched = code.clone();
+        mismatched
+            .certification
+            .to_mut()
+            .as_mut()
+            .unwrap()
+            .linked_target = sibling.certification().unwrap().linked_target.clone();
+        assert!(matches!(
+            super::prepared::NativeInstantiationPlan::prepare_code(&mismatched, &registry),
+            Err(PreparedRuntimeError::CertifiedTargetOwners { .. })
+        ));
+
+        // A coherent sibling code/selection pair can pass image preparation.
+        // Neither its products nor its code may consume this item's source.
+        let mut crossed = sibling.clone();
+        *crossed.certification.to_mut() = mismatched.certification.into_owned();
+        let crossed_plan = Arc::new(
+            super::prepared::NativeInstantiationPlan::prepare_code(&crossed, &registry)
+                .expect("sibling retains its actual prepared owner"),
+        );
+        let sources = code
+            .certification()
+            .unwrap()
+            .current_native_sources(code.prepared())
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            super::prepared::NativeInstallationSources::current(&crossed_plan, &sources),
+            Err(PreparedRuntimeError::NativeSourceEvidence(_))
+        ));
         assert!(
             matches!(
                 self.state
-                    .resolve_native_turn_in(scope, crossed, crossed_plan),
+                    .resolve_native_turn_in(scope, &crossed, crossed_plan),
                 Err(PreparedRuntimeError::NativeSourceEvidence(_))
             ),
             "the actual source consumer must refuse a different checked target selection"

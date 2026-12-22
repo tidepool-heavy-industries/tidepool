@@ -9092,7 +9092,7 @@ pub(in crate::session) fn run_checked_native_source_selection() {
         0,
     );
     assert_eq!(cell.checked.items.len(), 2);
-    let mut previous_target = None;
+    let mut previous_target: Option<CompiledTurn> = None;
     let mut crossed_targets = 0;
     for index in 0..2 {
         let (bound, compiled, reservation) = cell.compile_binding(&mut resident, index);
@@ -9100,26 +9100,17 @@ pub(in crate::session) fn run_checked_native_source_selection() {
             panic!("each source-control target binds one number");
         };
         if let Some(previous) = previous_target.take() {
-            let mut crossed = compiled.code();
-            crossed
-                .certification
-                .to_mut()
-                .as_mut()
-                .unwrap()
-                .linked_target = Some(previous);
             source_action(&mut resident, |resident, _| {
-                resident.assert_checked_native_source_selection(&compiled.code(), &crossed);
+                resident.assert_checked_native_source_selection(&compiled.code(), &previous.code());
             });
             crossed_targets += 1;
         }
-        previous_target = compiled
-            .certification
-            .as_ref()
-            .unwrap()
-            .linked_target
-            .clone();
         assert!(
-            previous_target
+            compiled
+                .certification
+                .as_ref()
+                .unwrap()
+                .linked_target
                 .as_ref()
                 .unwrap()
                 .acquired()
@@ -9143,6 +9134,7 @@ pub(in crate::session) fn run_checked_native_source_selection() {
             cell.prefix.snapshot().compiler_prefix().next_item(),
             index + 1
         );
+        previous_target = Some(compiled);
     }
     assert_eq!(crossed_targets, 1);
     for name in ["nativeFirst", "nativeSecond"] {

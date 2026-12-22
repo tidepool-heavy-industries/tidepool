@@ -10452,6 +10452,7 @@ pub(super) mod tests {
     }
     #[test]
     fn staged_publications_preserve_real_binding_winners_after_private_retirement() {
+        use crate::session::world_cell_test_support::state_source_action;
         use tidepool_codegen::scope::ScopeId;
         use tidepool_repr::{Generation, SessionModule};
 
@@ -10466,9 +10467,16 @@ pub(super) mod tests {
         tidepool_testing::with_settlement(|settlement| recovery.attach_root(&mut lib, settlement))
             .unwrap();
         let mut state = super::super::PersistentSession::new(Some(lib), 1024);
+        let public_a = state.mint_scope(ScopeId::ROOT).unwrap();
+        let public_b = state.mint_scope(ScopeId::ROOT).unwrap();
+        let source_a = state.prepared_lexical_scope_lease(public_a).unwrap();
+        let _source_b = state.prepared_lexical_scope_lease(public_b).unwrap();
         let producer = producer_program();
         let top = producer.entry();
-        let program = state.install_prepared(producer, None).unwrap();
+        let program =
+            state_source_action(&mut state, source_a.original_source().clone(), |state| {
+                state.install_prepared(producer, None).unwrap()
+            });
         state
             .prepared_mut()
             .unwrap()
@@ -10484,10 +10492,10 @@ pub(super) mod tests {
                 RealmId::ROOT,
             )
             .unwrap();
-        let public_a = state.mint_scope(ScopeId::ROOT).unwrap();
-        let public_b = state.mint_scope(ScopeId::ROOT).unwrap();
         let private_a = state.mint_detached_scope(public_a).unwrap();
         let private_b = state.mint_detached_scope(public_b).unwrap();
+        let lease_a = state.prepared_lexical_scope_lease(private_a).unwrap();
+        let lease_b = state.prepared_lexical_scope_lease(private_b).unwrap();
         let actor_a = super::super::RecoveryPublicOwner::new(
             &tidepool_repr::ActorPath::parse("root/a").unwrap(),
             1,
@@ -10505,27 +10513,30 @@ pub(super) mod tests {
             .bind_durable_public_scope(actor_b.clone(), public_b)
             .unwrap();
 
-        for (name, id, scope) in [("a", 11, private_a), ("b", 12, private_b)] {
-            let engine = state.prepared_mut().unwrap();
-            let handle = engine.machine.retain_top(program, top).unwrap();
-            assert!(engine.adopt(handle));
-            state
-                .bind_in(
-                    scope,
-                    BindingEntry {
-                        name: tidepool_repr::BindingName(name.into()),
-                        id: SessionVarId::from_extract(id),
-                        module: SessionModule::val(Generation(id)),
-                        value: BoundValue {
-                            handle,
-                            identity: producer_identity(),
-                        },
-                        type_display: None,
-                        defining_expr: None,
+        for (name, id, source) in [("a", 11, &lease_a), ("b", 12, &lease_b)] {
+            let scope = source.scope();
+            state_source_action(&mut state, source.original_source().clone(), |state| {
+                let engine = state.prepared_mut().unwrap();
+                let handle = engine.machine.retain_top(program, top).unwrap();
+                assert!(engine.adopt(handle));
+                state
+                    .bind_in(
                         scope,
-                    },
-                )
-                .unwrap();
+                        BindingEntry {
+                            name: tidepool_repr::BindingName(name.into()),
+                            id: SessionVarId::from_extract(id),
+                            module: SessionModule::val(Generation(id)),
+                            value: BoundValue {
+                                handle,
+                                identity: producer_identity(),
+                            },
+                            type_display: None,
+                            defining_expr: None,
+                            scope,
+                        },
+                    )
+                    .unwrap();
+            });
         }
 
         let staged_a = state

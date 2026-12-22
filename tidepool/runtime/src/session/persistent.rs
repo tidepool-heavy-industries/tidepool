@@ -5888,25 +5888,36 @@ pub(super) mod checkpoint_scope_tests {
     fn scoped_prepared_inventory_keeps_historical_roots_and_excludes_sibling_instances() {
         let mut session = PersistentSession::new(None, 1024 * 1024);
         session.set_image_registry(Arc::new(ImageRegistry::new()));
-        let public = session.mint_isolated_scope();
-        let original =
-            super::super::prepared::tests::rooted_publication_fixture(&mut session, "value", 460);
-        let identity = original.value.identity.clone();
-        session.bind_in(public, original).unwrap();
+        let public_source = session.mint_isolated_scope_with_lease().unwrap();
+        let public = public_source.scope();
+        let identity = source_action(&mut session, &public_source, |session| {
+            let original =
+                super::super::prepared::tests::rooted_publication_fixture(session, "value", 460);
+            let identity = original.value.identity.clone();
+            session.bind_in(public, original).unwrap();
+            identity
+        });
         let private = session.mint_detached_scope(public).unwrap();
-        let replacement =
-            super::super::prepared::tests::rooted_publication_fixture(&mut session, "value", 461);
-        session.bind_in(public, replacement).unwrap();
-        let own =
-            super::super::prepared::tests::rooted_publication_fixture(&mut session, "value", 462);
-        session.bind_in(private, own).unwrap();
-        let sibling = session.mint_isolated_scope();
-        let mut foreign =
-            super::super::prepared::tests::rooted_publication_fixture(&mut session, "value", 463);
-        // An equal exact Name/module in another live scope must not choose
-        // that scope's distinct native CAF installation.
-        foreign.module = SessionModule::val(Generation(462));
-        session.bind_in(sibling, foreign).unwrap();
+        let private_source = session.prepared_lexical_scope_lease(private).unwrap();
+        source_action(&mut session, &public_source, |session| {
+            let replacement =
+                super::super::prepared::tests::rooted_publication_fixture(session, "value", 461);
+            session.bind_in(public, replacement).unwrap();
+        });
+        source_action(&mut session, &private_source, |session| {
+            let own =
+                super::super::prepared::tests::rooted_publication_fixture(session, "value", 462);
+            session.bind_in(private, own).unwrap();
+        });
+        let sibling = session.mint_isolated_scope_with_lease().unwrap();
+        source_action(&mut session, &sibling, |session| {
+            let mut foreign =
+                super::super::prepared::tests::rooted_publication_fixture(session, "value", 463);
+            // An equal exact Name/module in another live scope must not choose
+            // that scope's distinct native CAF installation.
+            foreign.module = SessionModule::val(Generation(462));
+            session.bind_in(sibling.scope(), foreign).unwrap();
+        });
         let inventory = session.scoped_prepared_bindings_in(private);
         assert_eq!(inventory.len(), 2);
         for (generation, expected) in [(460, Some(460)), (461, None), (462, Some(462))] {
@@ -6464,28 +6475,32 @@ pub(super) mod checkpoint_scope_tests {
     #[test]
     fn immutable_binding_reinsertion_preserves_index_and_native_owner() {
         let mut session = PersistentSession::new(None, 1024);
-        let scope = session.mint_isolated_scope();
-        let mut entry =
-            super::super::prepared::tests::rooted_publication_fixture(&mut session, "value", 401);
-        entry.scope = scope;
-        let id = entry.id;
-        let same = BindingEntry {
-            name: entry.name.clone(),
-            id: entry.id,
-            module: entry.module,
-            value: entry.value.clone(),
-            type_display: entry.type_display.clone(),
-            defining_expr: entry.defining_expr.clone(),
-            scope,
-        };
-        session.bind_in(scope, same).unwrap();
-        let revision = session.bindings.mutation_revision();
-        let roots = session.persistent_roots_count();
-        let live_modules = session.live_val_modules();
-        session.bind_in(scope, entry).unwrap();
-        assert_eq!(session.bindings.mutation_revision(), revision);
-        assert_eq!(session.persistent_roots_count(), roots);
-        assert_eq!(session.live_val_modules(), live_modules);
+        let source = session.mint_isolated_scope_with_lease().unwrap();
+        let scope = source.scope();
+        let (id, roots) = source_action(&mut session, &source, |session| {
+            let mut entry =
+                super::super::prepared::tests::rooted_publication_fixture(session, "value", 401);
+            entry.scope = scope;
+            let id = entry.id;
+            let same = BindingEntry {
+                name: entry.name.clone(),
+                id: entry.id,
+                module: entry.module,
+                value: entry.value.clone(),
+                type_display: entry.type_display.clone(),
+                defining_expr: entry.defining_expr.clone(),
+                scope,
+            };
+            session.bind_in(scope, same).unwrap();
+            let revision = session.bindings.mutation_revision();
+            let roots = session.persistent_roots_count();
+            let live_modules = session.live_val_modules();
+            session.bind_in(scope, entry).unwrap();
+            assert_eq!(session.bindings.mutation_revision(), revision);
+            assert_eq!(session.persistent_roots_count(), roots);
+            assert_eq!(session.live_val_modules(), live_modules);
+            (id, roots)
+        });
         let retirement = session.retire_scope(scope);
         assert_eq!(retirement.roots_released, 1);
         assert!(session.bindings.get(id).is_none());
@@ -10597,20 +10612,33 @@ mod constructor_admission_tests {
         let mut session = PersistentSession::new(None, 1024);
         assert!(matches!(
             session.install_prepared(prepared.clone(), Some(&DataConTable::new())),
-            Err(PreparedRuntimeError::ConstructorMetadata(_))
+            Err(PreparedRuntimeError::SourceAdmission(
+                crate::session::SourceAdmissionError::MissingTransaction
+            ))
         ));
-        assert!(session.residency().is_none());
-        assert!(session.session_table().is_empty());
-        let mut metadata = DataConTable::new();
-        metadata.insert_checked(row.clone()).unwrap();
-        metadata.set_field_labels(row.id, vec!["source-label".into()]);
-        let program = session.install_prepared(prepared, Some(&metadata)).unwrap();
-        assert_eq!(session.session_table().get(row.id), Some(&row));
-        assert_eq!(
-            session.session_table().field_labels_of(row.id).unwrap(),
-            ["source-label"]
+        let lease = session.mint_isolated_scope_with_lease().unwrap();
+        crate::session::world_cell_test_support::state_source_action(
+            &mut session,
+            lease.original_source().clone(),
+            |session| {
+                assert!(matches!(
+                    session.install_prepared(prepared.clone(), Some(&DataConTable::new())),
+                    Err(PreparedRuntimeError::ConstructorMetadata(_))
+                ));
+                assert!(session.residency().is_none());
+                assert!(session.session_table().is_empty());
+                let mut metadata = DataConTable::new();
+                metadata.insert_checked(row.clone()).unwrap();
+                metadata.set_field_labels(row.id, vec!["source-label".into()]);
+                let program = session.install_prepared(prepared, Some(&metadata)).unwrap();
+                assert_eq!(session.session_table().get(row.id), Some(&row));
+                assert_eq!(
+                    session.session_table().field_labels_of(row.id).unwrap(),
+                    ["source-label"]
+                );
+                assert!(session.prepared_mut().unwrap().unpin(program));
+            },
         );
-        assert!(session.prepared_mut().unwrap().unpin(program));
     }
 
     pub(super) fn constructor(id: u64, occurrence: &str, arity: u32) -> DataCon {
