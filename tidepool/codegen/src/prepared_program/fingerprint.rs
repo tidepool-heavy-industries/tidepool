@@ -272,10 +272,9 @@ mod tests {
             .expect("external input initialization");
         let pinned: Arc<[u8]> = Arc::from(&b"abc"[..]);
         let pinned_address = pinned.as_ptr() as usize;
-        machine.absorb_interned_bytes(&Arc::new(PinnedBytes::new(BTreeMap::from([(
-            b"abc".to_vec(),
-            pinned,
-        )]))));
+        machine.absorb_interned_bytes(
+            PinnedBytes::new(BTreeMap::from([(b"abc".to_vec(), pinned)])).allocations(),
+        );
         let (digest, _) = bytes(&machine, DIGEST_BYTES);
 
         assert_eq!(

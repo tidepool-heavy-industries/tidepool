@@ -592,13 +592,9 @@ pub struct MachineState {
     /// the case did not expect (the call fails, the machine stays usable);
     /// anything else is an integrity failure.
     prepared_constructors: RefCell<HashMap<usize, tidepool_repr::DataConId>>,
-    /// The one permanent, append-only literal-bytes pool for this machine:
-    /// the sole authority for literal `Addr#` bytes, consulted by
-    /// observation and by every address primitive before the ledger. Every
-    /// installed program's compiled-in literal addresses resolve against it
-    /// for the machine's whole life -- interned content is never removed,
-    /// even once every program that referenced it has retired (see
-    /// `intern_literal_bytes`/`absorb_interned_bytes`).
+    /// The one permanent owner for literal Addr# storage from installed
+    /// code and transferred values. Observation and address primitives
+    /// resolve these exact allocations before consulting the ledger.
     interned_bytes: RefCell<Arc<crate::prepared_program::static_bytes::PinnedBytes>>,
 }
 
@@ -2656,23 +2652,14 @@ impl MachineState {
         Arc::clone(&self.interned_bytes.borrow())
     }
 
-    /// Admit every exact address in an installed image's literal manifest
-    /// into the permanent pool. Equal content at another address does not
-    /// replace the allocation the image embeds. Generated Addr# accesses
-    /// resolve against this one owner for the rest of the machine's life.
-    ///
-    /// Content is never removed once absorbed, even by a program that never
-    /// finished installing or later retired: an interned literal is static
-    /// data, indistinguishable in cost from a compiled program's own code,
-    /// and reclaiming it would need tracking exactly which programs still
-    /// reference which addresses -- the same cost this machine already
-    /// avoids for code (see `tidepool/codegen/CLAUDE.md`'s "JIT allocation").
+    /// Installed code and transferred values can outlive each other. Their
+    /// exact literal allocations remain in one append-only machine pool.
     pub(crate) fn absorb_interned_bytes(
         &self,
-        other: &Arc<crate::prepared_program::static_bytes::PinnedBytes>,
+        other: &crate::prepared_program::static_bytes::LiteralAllocations,
     ) {
         let mut pool = self.interned_bytes.borrow_mut();
-        if Arc::ptr_eq(&pool, other) || pool.contains_allocations(other) {
+        if pool.contains_allocations(other) {
             return;
         }
         // Copy the lookup tables only while an outstanding compile still

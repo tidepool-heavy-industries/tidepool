@@ -160,7 +160,7 @@ impl<'code> PreparedInvocation<'code> {
                 )
             }),
         );
-        machine.absorb_interned_bytes(&program.bytes);
+        machine.absorb_interned_bytes(program.bytes.allocations());
         machine.set_cancel_flag(Arc::clone(&cancel));
         machine.set_stack_map_registry(&program.pipeline.stack_maps);
         if let Err(error) = machine.install_prepared_buffer_with_static_region(

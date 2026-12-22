@@ -1235,20 +1235,9 @@ impl<'code> PreparedMachine<'code> {
 
         self.interner.commit_absorb(&compiled.interned_constructors);
         self.interner.commit_externals(&compiled.externals);
-        // Fold this program's own literal view into the one permanent
-        // machine-wide pool. A compile against this same machine's
-        // `interned_bytes()` snapshot (`compile_for_install`) already
-        // reused every address the machine already had, so this is a cheap
-        // no-op union for content already shared; a standalone
-        // `CompiledProgram::compile` (no machine involved) contributes its
-        // own freshly minted addresses here for the first time. Placed
-        // last, alongside the other commits above, because nothing here can
-        // fail -- but the choice is not load-bearing: every entry absorbed
-        // is an `Arc<[u8]>` this `CompiledProgram` already owns, so even a
-        // failed install earlier in this function could not have left a
-        // dangling address, only (harmlessly) an uninstalled program's
-        // literals never reaching the pool at all.
-        self.machine.absorb_interned_bytes(&compiled.bytes);
+        // Publish exact literal storage only after all fallible install steps.
+        self.machine
+            .absorb_interned_bytes(compiled.bytes.allocations());
     }
 
     fn install_catalog_after_stage(
@@ -1646,12 +1635,8 @@ impl<'code> PreparedMachine<'code> {
         // 4. Stack maps, by identity.
         self.machine
             .remove_stack_map_registry(&compiled.pipeline.stack_maps);
-        // 5. Static region. This program's own literal bytes are NOT
-        //    removed from the machine's permanent pool: they are interned
-        //    forever (see `MachineState::absorb_interned_bytes`), since
-        //    another still-installed program's code may share the same
-        //    address and, unlike a static region, an interned literal
-        //    cannot be proven ownerless by header identity alone.
+        // 5. Release the static region. Code and heap values may still
+        //    reference literal addresses in the machine's permanent pool.
         self.region_owners
             .remove(&installed.instance.statics.address_range().start);
         // 6-8. The block, the receipt entry and the code go with `installed`.
@@ -6244,10 +6229,25 @@ mod tests {
 
     #[test]
     fn updated_borrowed_thunk_exports_only_its_settled_constructor() {
-        let code = field_constructor_program(972);
-        let (mut source, program) =
-            PreparedMachine::from_borrowed(&code, PreparedMachineOptions { nursery_bytes: 128 })
-                .unwrap();
+        let mut wire = field_constructor_wire(
+            972,
+            RuntimeRep::Address,
+            Atom::Scalar(ScalarLiteral::Bytes(b"residency".to_vec())),
+        );
+        wire.bindings.push(Group::NonRecursive(TopBinding {
+            identity: testing::identity("MachineBytes", "unrelated"),
+            binding: HeapBinding {
+                id: ValueId(1),
+                rhs: HeapRhs::Bytes(b"unrelated".to_vec()),
+            },
+        }));
+        let linked =
+            link_program(testing::prepare(wire).unwrap(), &MachineImports::default()).unwrap();
+        let code = CompiledProgram::compile(&linked).unwrap();
+        let captured = code.bytes.get(b"residency").unwrap().as_ptr() as usize;
+        let unrelated = Arc::downgrade(code.bytes.get(b"unrelated").unwrap());
+        let options = PreparedMachineOptions { nursery_bytes: 128 };
+        let (mut source, program) = PreparedMachine::from_borrowed(&code, options).unwrap();
         let thunk = source.retain_top(program, ValueId(0)).unwrap();
         let call = PreparedCallOptions {
             observation_budget: 100,
@@ -6270,22 +6270,74 @@ mod tests {
             .unwrap(),
             tidepool_heap::execution_descriptor::DescriptorState::Updated
         );
+        let assert_retained = |value: HaskellValue| {
+            let HaskellValue::Con(DataConId(972), fields) = &value else {
+                panic!("unexpected constructor: {value:?}")
+            };
+            assert!(
+                matches!(
+                    fields.as_slice(),
+                    [HaskellValue::Lit(tidepool_repr::Literal::LitString(bytes))]
+                        if bytes == b"residency"
+                ),
+                "unexpected fields: {fields:?}"
+            );
+        };
+        assert_retained(source.observe_handle(program, thunk, 100).unwrap());
         let parcel = source.export_parcel(thunk).unwrap();
         assert!(
             parcel.images().is_empty(),
             "obsolete thunk code is not needed"
         );
         assert_eq!(parcel.constructors().len(), 1);
-        let (mut destination, base) = machine();
+        let retry = source.export_parcel(thunk).unwrap();
+        drop(source);
+        drop(code);
+        assert!(
+            unrelated.upgrade().is_none(),
+            "parcel retained unused storage"
+        );
+
+        // This receiver already has the same string at a different address.
+        let (mut destination, base) = PreparedMachine::new(byte_top_program(), options).unwrap();
+        let before = destination.machine.interned_bytes();
+        let canonical = before.get(b"residency").unwrap();
+        assert_ne!(canonical.as_ptr() as usize, captured);
+        destination.fail_catalog_after_stage = true;
+        let refused = destination.import_parcel(parcel, RealmId::ROOT);
+        destination.fail_catalog_after_stage = false;
+        assert!(matches!(
+            refused,
+            Err(ExecutionError::Invariant("injected static catalog failure"))
+        ));
+        assert!(Arc::ptr_eq(&before, &destination.machine.interned_bytes()));
         let value = destination
-            .import_parcel(parcel, RealmId::ROOT)
+            .import_parcel(retry, RealmId::ROOT)
             .unwrap()
             .value;
-        drop(source);
-        assert!(
-            matches!(destination.observe_handle(base, value, 100).unwrap(), HaskellValue::Con(DataConId(972), ref fields) if fields.len() == 1)
+        assert_retained(destination.observe_handle(base, value, 100).unwrap());
+        let pool = destination.machine.interned_bytes();
+        assert!(Arc::ptr_eq(pool.get(b"residency").unwrap(), canonical));
+        assert_eq!(pool.storage_entries(), 2);
+        let next = destination.export_parcel(value).unwrap();
+        assert!(next.images().is_empty());
+        drop(pool);
+        drop(before);
+        drop(destination);
+
+        let (mut last, base) = machine();
+        let value = last.import_parcel(next, RealmId::ROOT).unwrap().value;
+        assert_retained(last.observe_handle(base, value, 100).unwrap());
+        assert_eq!(last.machine.interned_bytes().storage_entries(), 1);
+        assert_eq!(
+            last.machine
+                .interned_bytes()
+                .get(b"residency")
+                .unwrap()
+                .as_ptr() as usize,
+            captured
         );
-        assert!(destination.release(value));
+        assert!(last.release(value));
     }
 
     /// Native byte-array production, an exact UnliftedRef consumer, and a
@@ -7573,9 +7625,11 @@ mod tests {
     // only the specific proof that a cross-program *closure result* takes
     // that already-stable path is not pinned by a test here.
 
-    /// A constructor with one scalar field, as a zero-argument CAF -- used as
-    /// program A's producer for T1 (cross-program managed argument/result).
-    fn field_constructor_program(host_id: u64) -> CompiledProgram {
+    fn field_constructor_wire(
+        host_id: u64,
+        rep: RuntimeRep,
+        field: Atom,
+    ) -> tidepool_repr::execution_schema::WireProgram {
         let mut wire = testing::wire_program();
         wire.signatures[0].results = ResultContract::Returns(vec![RuntimeRep::LiftedRef]);
         wire.constructors.push(ConstructorDecl {
@@ -7587,13 +7641,10 @@ mod tests {
             result_rep: RuntimeRep::LiftedRef,
             tag: 1,
             family_size: 1,
-            field_reps: vec![RuntimeRep::Int(64)],
+            field_reps: vec![rep],
             strict_fields: vec![true],
             layout: CheckedLayout {
-                fields: vec![FieldLayout {
-                    rep: RuntimeRep::Int(64),
-                    offset: 0,
-                }],
+                fields: vec![FieldLayout { rep, offset: 0 }],
                 alignment: 8,
                 payload_size: 8,
                 root_mask: vec![false],
@@ -7601,10 +7652,7 @@ mod tests {
         });
         wire.expressions.nodes[0] = ExprFrame::Construct {
             constructor: ConstructorId(0),
-            fields: vec![Atom::Scalar(ScalarLiteral::Int {
-                bits: 64,
-                bytes: 42_i64.to_be_bytes().to_vec(),
-            })],
+            fields: vec![field],
         };
         let Group::NonRecursive(top) = &mut wire.bindings[0] else {
             unreachable!()
@@ -7615,6 +7663,18 @@ mod tests {
             captures: vec![],
             body: 0,
         };
+        wire
+    }
+
+    fn field_constructor_program(host_id: u64) -> CompiledProgram {
+        let wire = field_constructor_wire(
+            host_id,
+            RuntimeRep::Int(64),
+            Atom::Scalar(ScalarLiteral::Int {
+                bits: 64,
+                bytes: 42_i64.to_be_bytes().to_vec(),
+            }),
+        );
         let prepared = testing::prepare(wire).expect("field_constructor_program fixture");
         let linked = link_program(prepared, &MachineImports::default())
             .expect("field_constructor_program fixture links");

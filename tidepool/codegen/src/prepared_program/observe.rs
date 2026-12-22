@@ -475,6 +475,8 @@ impl<'a> ObservationHeap<'a> {
     pub(super) fn trace_parcel_step(
         &self,
         encoded: usize,
+        children: &mut Vec<usize>,
+        literals: &mut super::static_bytes::LiteralAllocations,
     ) -> Result<ParcelTraceStep, ObservationFailure> {
         if let Some(region) = self.statics.admit(encoded, &self.static_metrics)? {
             return Ok(ParcelTraceStep::Static {
@@ -509,12 +511,26 @@ impl<'a> ObservationHeap<'a> {
             }
             .into());
         }
-        let mut children = Vec::new();
         self.visit_managed_edges(descriptor, object, |child| children.push(child))?;
+        // External wrappers carry their own relocated payload. Only live
+        // value fields carry scalar Addr# storage across a heap copy.
+        if descriptor.external_kind().is_none() {
+            for field in descriptor.payload().fields() {
+                if field.rep() != RuntimeRep::Address {
+                    continue;
+                }
+                let offset = descriptor.payload_base() as usize + field.offset() as usize;
+                let word = read_object(object, descriptor, offset, field.size() as usize)?;
+                if word != 0 {
+                    if let Some(owner) = self.external_owner {
+                        owner.resolve_literal_bytes(|pool| pool.retain_address(word, literals));
+                    }
+                }
+            }
+        }
         Ok(ParcelTraceStep::Object {
             header: descriptor.initial_header_word(),
             bytes: descriptor.allocation_extent() as usize,
-            children,
         })
     }
 
@@ -572,17 +588,9 @@ pub(super) enum Traced {
 }
 
 pub(super) enum ParcelTraceStep {
-    Static {
-        region_start: usize,
-    },
-    Updated {
-        target: usize,
-    },
-    Object {
-        header: usize,
-        bytes: usize,
-        children: Vec<usize>,
-    },
+    Static { region_start: usize },
+    Updated { target: usize },
+    Object { header: usize, bytes: usize },
 }
 
 impl ObservationHeap<'_> {
@@ -1266,10 +1274,10 @@ mod tests {
             storage,
         )]));
         let owner = crate::machine_state::MachineState::new();
-        owner.absorb_interned_bytes(&Arc::new(super::super::static_bytes::PinnedBytes::new(
-            BTreeMap::new(),
-        )));
-        owner.absorb_interned_bytes(&Arc::new(pool));
+        owner.absorb_interned_bytes(
+            super::super::static_bytes::PinnedBytes::new(BTreeMap::new()).allocations(),
+        );
+        owner.absorb_interned_bytes(pool.allocations());
         let statics = statics();
         let constructors = BTreeMap::new();
         let mut heap = ObservationHeap::new(&[], &statics, [], &constructors).unwrap();

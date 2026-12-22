@@ -648,7 +648,7 @@ mod tests {
             pinned.clone(),
         )]));
         let machine = crate::machine_state::MachineState::new();
-        machine.absorb_interned_bytes(&Arc::new(pool));
+        machine.absorb_interned_bytes(pool.allocations());
         let mut vmctx = vmctx(&machine);
         let mut output = -1;
         assert_eq!(
@@ -695,11 +695,11 @@ mod tests {
         bytes.extend(address_bits.to_ne_bytes());
         let pinned: Arc<[u8]> = Arc::from(bytes);
         let pool = super::super::static_bytes::PinnedBytes::new(BTreeMap::from([(
-            b"scaled".to_vec(),
+            pinned.to_vec(),
             pinned.clone(),
         )]));
         let machine = crate::machine_state::MachineState::new();
-        machine.absorb_interned_bytes(&Arc::new(pool));
+        machine.absorb_interned_bytes(pool.allocations());
         let mut vmctx = vmctx(&machine);
 
         let mut signed = 0;
@@ -872,11 +872,11 @@ mod tests {
         let pinned: Arc<[u8]> = Arc::from(pinned_bytes);
         let pinned_address = pinned.as_ptr() as usize + 1;
         let pool = super::super::static_bytes::PinnedBytes::new(BTreeMap::from([(
-            b"wide".to_vec(),
+            pinned.to_vec(),
             pinned,
         )]));
         let machine = crate::machine_state::MachineState::new();
-        machine.absorb_interned_bytes(&Arc::new(pool));
+        machine.absorb_interned_bytes(pool.allocations());
         let mut vmctx = vmctx(&machine);
         let mut output = u64::MAX;
         assert_eq!(

@@ -6,7 +6,8 @@
 //!
 //! What crosses: every object reachable from the handle that lives in this
 //! machine's nursery or old space, copied; external payloads, copied into
-//! parcel storage and re-registered on import; the images the copied
+//! parcel storage and re-registered on import; exact pinned literals
+//! referenced from live payload fields; the images the copied
 //! objects and static references belong to, named by instance identity in
 //! the parcel and installed on the importer if it lacks them; and the values
 //! those instances' import slots hold, copied in the same pass. An instance
@@ -20,6 +21,7 @@
 use super::instance::InstanceImage;
 use super::machine::{PreparedHandle, PreparedMachine, ProgramId};
 use super::run::runtime_error;
+use super::static_bytes::LiteralAllocations;
 use super::{CompiledProgram, ExecutionError};
 use crate::resource_ledger::{SiteDependencies, SiteDependency};
 use crate::suspension::RealmId;
@@ -157,6 +159,7 @@ pub struct Parcel {
     /// In heap-root order; the heap owner alone retains relocated words.
     root_reps: Vec<ParcelRootRep>,
     images: Vec<ParcelImage>,
+    literals: LiteralAllocations,
     constructors: Vec<ParcelConstructor>,
     sites: Vec<SharedUnion<Vec<ParcelSiteDependency>>>,
 }
@@ -220,6 +223,7 @@ impl PreparedMachine<'_> {
         let mut roots = vec![value];
         let mut sites = vec![retained_sites];
         let mut images = Vec::new();
+        let mut literals = LiteralAllocations::default();
         let mut constructors = Vec::new();
         let mut image_ids = HashMap::new();
         let mut image_work = Vec::new();
@@ -252,7 +256,7 @@ impl PreparedMachine<'_> {
                     if !visited.insert(tidepool_heap::managed_reference::untag(word)) {
                         continue;
                     }
-                    let step = heap.trace_parcel_step(word)?;
+                    let step = heap.trace_parcel_step(word, &mut work, &mut literals)?;
                     let owner = match step {
                         super::observe::ParcelTraceStep::Updated { target } => {
                             work.push(target);
@@ -265,18 +269,13 @@ impl PreparedMachine<'_> {
                                 ),
                             )?)
                         }
-                        super::observe::ParcelTraceStep::Object {
-                            header,
-                            bytes,
-                            children,
-                        } => {
+                        super::observe::ParcelTraceStep::Object { header, bytes } => {
                             capacity =
                                 capacity
                                     .checked_add(bytes)
                                     .ok_or(ExecutionError::Evacuation(
                                         DescriptorTraceError::InvalidRange,
                                     ))?;
-                            work.extend(children);
                             if let Some(id) = self.owner_of_header(header) {
                                 Some(id)
                             } else {
@@ -376,6 +375,7 @@ impl PreparedMachine<'_> {
             heap,
             root_reps: roots.into_iter().map(|root| root.rep).collect(),
             images,
+            literals,
             constructors,
             sites,
         })
@@ -475,6 +475,7 @@ impl PreparedMachine<'_> {
             heap: mut parcel,
             root_reps,
             images,
+            literals,
             constructors,
             sites,
         } = parcel;
@@ -689,6 +690,9 @@ impl PreparedMachine<'_> {
             },
         )?;
 
+        // No fallible steps remain. A settled constructor can retain
+        // literal bytes after the last image that named them has retired.
+        receiver.machine.absorb_interned_bytes(&literals);
         if *added_arena {
             receiver.machine.arm_write_barrier();
         }
