@@ -54,6 +54,8 @@ pub(crate) struct PreparedArenas {
     arenas: Vec<DescriptorArena>,
     /// Sum of sealed extents excluding the tail, which is read directly.
     frozen_bytes: usize,
+    /// The whole destination remains allocated even if few objects survive.
+    reserved_bytes: usize,
 }
 
 impl std::ops::Deref for PreparedArenas {
@@ -69,6 +71,10 @@ impl PreparedArenas {
         self.frozen_bytes + self.last().map_or(0, DescriptorArena::bytes_used)
     }
 
+    pub(crate) fn reserved_bytes(&self) -> usize {
+        self.reserved_bytes
+    }
+
     pub(crate) fn reserve_destination(&mut self) -> Result<(), RuntimeError> {
         self.arenas
             .try_reserve(1)
@@ -77,6 +83,7 @@ impl PreparedArenas {
 
     pub(crate) fn push(&mut self, arena: DescriptorArena) {
         let frozen_bytes = self.bytes_used();
+        self.reserved_bytes += arena.allocation_range().len();
         self.arenas.push(arena);
         self.frozen_bytes = frozen_bytes;
     }
@@ -99,6 +106,7 @@ impl PreparedArenas {
 
     pub(crate) fn pop(&mut self) -> Option<DescriptorArena> {
         let arena = self.arenas.pop()?;
+        self.reserved_bytes -= arena.allocation_range().len();
         self.frozen_bytes -= self.last().map_or(0, DescriptorArena::bytes_used);
         Some(arena)
     }
@@ -106,6 +114,7 @@ impl PreparedArenas {
     fn finish_compaction(&mut self) {
         self.arenas.drain(..self.arenas.len() - 1);
         self.frozen_bytes = 0;
+        self.reserved_bytes = self.arenas[0].allocation_range().len();
     }
 }
 
@@ -716,6 +725,13 @@ mod tests {
                 .sum::<usize>();
             assert_eq!(sealed, count * extent);
             assert_eq!(arenas.bytes_used(), sealed);
+            assert_eq!(
+                arenas.reserved_bytes(),
+                arenas
+                    .iter()
+                    .map(|arena| arena.allocation_range().len())
+                    .sum::<usize>()
+            );
         };
         let mut arenas = PreparedArenas::default();
         check(&arenas, 0);

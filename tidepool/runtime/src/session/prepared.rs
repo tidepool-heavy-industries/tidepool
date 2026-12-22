@@ -24,13 +24,13 @@ use super::binding_table::BindingIndex;
 use super::resident::NativeSourceCustody;
 use tidepool_codegen::machine_state::MachineFailure;
 use tidepool_codegen::prepared_program::{
-    BatchImport, BatchLeaseRequest, BatchProgram, CompileError, CompiledProgram, DefinitionFacts,
-    DemandError, ExecutionError, ImageRegistry, ImportBindings, ManagedBuilder, ManagedField,
-    ManagedNode, NativeInstanceAttachment, NativeInstanceLease, PackageLiteral, Parcel,
-    ParkRequest, PreparedCallOptions, PreparedFrameEvidence, PreparedHandle, PreparedInput,
-    PreparedMachine, PreparedMachineOptions, PreparedOuter as CodegenPreparedOuter,
-    PreparedReplyEvidence, PreparedResult, PreparedResultBatch, ProgramId, RunOptions,
-    SourceBinder, SourceLiteral, MAX_ANSWER_DEPTH,
+    BatchImport, BatchLeaseRequest, BatchProgram, CollectionPressure, CompileError,
+    CompiledProgram, DefinitionFacts, DemandError, ExecutionError, ImageRegistry, ImportBindings,
+    ManagedBuilder, ManagedField, ManagedNode, NativeInstanceAttachment, NativeInstanceLease,
+    PackageLiteral, Parcel, ParkRequest, PreparedCallOptions, PreparedFrameEvidence,
+    PreparedHandle, PreparedInput, PreparedMachine, PreparedMachineOptions,
+    PreparedOuter as CodegenPreparedOuter, PreparedReplyEvidence, PreparedResult,
+    PreparedResultBatch, ProgramId, RunOptions, SourceBinder, SourceLiteral, MAX_ANSWER_DEPTH,
 };
 // Re-exported: callers of this module's resource-scope cancellation API
 // (`open_realm`/`cancel_handle`/`close_realm`) need both types without a
@@ -2718,44 +2718,48 @@ pub struct PreparedEngine {
     /// the owner's immutable constructor reply table; static replies never
     /// manufacture a site row.
     constructor_replies: BTreeMap<DataConId, SiteWitness>,
-    /// Prepared old-space bytes as of the last successful
-    /// [`Self::quiesce_and_collect`] (the compacted figure
-    /// `RetirementReceipt::old_bytes` reports); `0` before any collection
-    /// has run.
-    old_bytes: usize,
-    /// Programs installed ([`Self::bootstrap`] counts as the first one)
-    /// since the last successful major collection. Reset to `0` only when
-    /// [`Self::quiesce_and_collect_now`] actually runs `collect_major`; a
-    /// `NotQuiescent` refusal leaves it untouched so the next eligible turn
-    /// retries with the same count. Read by [`Self::major_collection_due`].
-    installs_since_major: usize,
-    /// [`PreparedMachine::old_bytes_live`] as of the last successful major
-    /// collection -- a live read of promoted bytes, not the install-count
-    /// proxy `residency().block_words` (which only grows with installs and
-    /// so cannot see promotion happening between them). `0` before any
-    /// collection has run, which disables the growth trigger until there is
-    /// a real baseline to grow from (see [`Self::major_collection_due`]).
-    old_bytes_at_last_major: usize,
-    /// Count of major collections [`Self::quiesce_and_collect_now`] has
-    /// actually run (incremented only on success, never on a `NotQuiescent`
-    /// refusal). The prepared route's analogue of
-    /// `PreparedEngine::heap_stats`'s `gc_count` -- see [`Self::heap_stats`].
-    major_collections: u64,
+    last_major: CollectionBaseline,
     /// Persistent sessions supply their image owner at bootstrap. Standalone
     /// engines can also compile directly into their own machine.
     registry: Option<Arc<ImageRegistry>>,
 }
 
-/// How many programs may install between major collections before one runs
-/// regardless of byte growth. Bounds the residency test's `programs` count:
-/// `programs <= live_bindings + 1 + MAJOR_COLLECTION_INSTALL_INTERVAL`.
-const MAJOR_COLLECTION_INSTALL_INTERVAL: usize = 4;
+/// One snapshot per successful collection. A refused or skipped collection
+/// leaves the original pressure visible at the next quiescent point.
+#[derive(Default)]
+struct CollectionBaseline {
+    completed: u64,
+    survivors: CollectionPressure,
+    live_bytes: usize,
+}
 
-/// Live old-space growth since the last major collection, in bytes, that
-/// forces one early even inside the install-count window -- whichever this
-/// or the 50% relative threshold in [`PreparedEngine::major_collection_due`]
-/// reaches first.
-const MAJOR_COLLECTION_GROWTH_BYTES: usize = 1024 * 1024;
+impl CollectionBaseline {
+    /// Amortize a scan over up to 1/16 of the surviving library. A small
+    /// session still collects every four installations. A large one can
+    /// accumulate at most four waves of eight single-program displays.
+    /// Parcel imports may add arenas without installing a single image.
+    fn due(&self, current: CollectionPressure) -> bool {
+        const MIN_INSTALLS: usize = 4;
+        const MAX_GROWTH: usize = 32;
+        const GROWTH_BYTES: usize = 1024 * 1024;
+        let live = self.survivors;
+        let added = current.programs - live.programs;
+        let descriptors = current.descriptor_rows - live.descriptor_rows;
+        let arenas = current.old_arenas - live.old_arenas;
+
+        // Charge a MiB of combined growth, including before the first
+        // collection. A percentage of a few live words is too small to
+        // justify scanning thousands of programs after one tiny promotion.
+        let bytes = (current.arena_bytes - live.arena_bytes)
+            + current.external_bytes.saturating_sub(live.external_bytes)
+            + (current.instance_bytes - live.instance_bytes);
+        bytes >= GROWTH_BYTES
+            || added.max(arenas) >= MAX_GROWTH
+            || (added >= MIN_INSTALLS
+                && (added >= live.programs.div_ceil(16)
+                    || descriptors >= live.descriptor_rows.div_ceil(16).max(1)))
+    }
+}
 
 /// The run's parking policy, carried onto the eval thread beside the settle
 /// plan: what a suspension is parked with. `pub` alongside
@@ -3127,10 +3131,7 @@ impl PreparedEngine {
             apply_host: None,
             sites: BTreeMap::new(),
             constructor_replies: BTreeMap::new(),
-            old_bytes: 0,
-            installs_since_major: 0,
-            old_bytes_at_last_major: 0,
-            major_collections: 0,
+            last_major: CollectionBaseline::default(),
             registry,
         }
     }
@@ -3389,24 +3390,12 @@ impl PreparedEngine {
             .pin(program)
             .map_err(PreparedRuntimeError::Install)?;
         self.publish_admitted_program(program, admitted);
-        self.installs_since_major += 1;
         Ok(())
     }
 
-    fn publish_admitted_program(
-        &mut self,
-        program: ProgramId,
-        admitted: AdmittedProgramFacts,
-    ) -> bool {
-        let added = match self.programs.entry(program) {
-            std::collections::btree_map::Entry::Vacant(entry) => {
-                entry.insert(admitted.facts);
-                true
-            }
-            std::collections::btree_map::Entry::Occupied(_) => false,
-        };
+    fn publish_admitted_program(&mut self, program: ProgramId, admitted: AdmittedProgramFacts) {
+        self.programs.entry(program).or_insert(admitted.facts);
         self.publish_evidence(program, admitted.plan);
-        added
     }
 
     /// Publish canonical site and constructor reply ownership together.
@@ -3621,10 +3610,8 @@ impl PreparedEngine {
                     "unused support retains its install pin"
                 );
             }
-            self.installs_since_major += 1;
         }
         self.machine.commit_world_native_slots(native_slots);
-        self.installs_since_major += groups.len() + 1;
         for group in groups {
             assert!(self.unpin(group), "scoped source root replaces install pin");
         }
@@ -4836,6 +4823,9 @@ impl PreparedEngine {
         parcel: Parcel,
         realm: RealmId,
     ) -> Result<ValueHandle, PreparedRuntimeError> {
+        // Import may add only heap storage. Drain earlier imports before
+        // selecting existing instances and the evidence they own.
+        self.quiesce_and_collect()?;
         // Native code and its typed delivery evidence cross as one owner.
         // All site conflicts are refused before the machine imports any roots.
         let facts = parcel
@@ -4858,9 +4848,7 @@ impl PreparedEngine {
                 Arc::ptr_eq(image.definition_facts(), &admitted.facts.definitions),
                 "parcel metadata retains the same native image"
             );
-            if self.publish_admitted_program(program, admitted) {
-                self.installs_since_major += 1;
-            }
+            self.publish_admitted_program(program, admitted);
         }
         Ok(imported.value.raw())
     }
@@ -4995,79 +4983,28 @@ impl PreparedEngine {
         self.apply_host != Some(program) && self.machine.unpin(program)
     }
 
-    /// Whether [`Self::quiesce_and_collect`] should actually run a major
-    /// collection at this between-turn point, rather than return without
-    /// touching the machine: either the install-count window has closed
-    /// (`installs_since_major >= MAJOR_COLLECTION_INSTALL_INTERVAL`), or live
-    /// old-space bytes have grown by at least [`MAJOR_COLLECTION_GROWTH_BYTES`]
-    /// or 50% since the baseline recorded at the last major collection
-    /// ([`Self::old_bytes_at_last_major`]). The growth check is skipped while
-    /// there is no baseline yet (`0`, before any collection has run) -- the
-    /// install count alone gates the first collection, matching the
-    /// residency test's bound.
-    ///
-    /// `PreparedMachine::old_bytes_live` is read fresh here: unlike
-    /// `residency().block_words` (which only grows with installs and is
-    /// therefore redundant with the install-count trigger above), it reads
-    /// the old space's own live byte count, so a turn that promotes a large
-    /// structure without installing another program still trips the growth
-    /// trigger early.
-    #[must_use]
-    fn major_collection_due(&self) -> bool {
-        if self.installs_since_major >= MAJOR_COLLECTION_INSTALL_INTERVAL {
-            return true;
-        }
-        if self.old_bytes_at_last_major == 0 {
-            return false;
-        }
-        let baseline_bytes = self.old_bytes_at_last_major;
-        let current_bytes = self.machine.old_bytes_live();
-        let grown = current_bytes.saturating_sub(baseline_bytes);
-        grown >= MAJOR_COLLECTION_GROWTH_BYTES
-            || current_bytes.saturating_mul(2) >= baseline_bytes.saturating_mul(3)
-    }
-
-    /// Programs installed since the last successful major collection --
-    /// [`Self::bootstrap`] and every accepted [`Self::install`] count.
-    /// Exposed for tests and diagnostics; production code drives this only
-    /// through [`Self::quiesce_and_collect`].
-    #[must_use]
-    pub fn installs_since_major(&self) -> usize {
-        self.installs_since_major
-    }
-
-    /// The between-turn quiescent point, gated by [`Self::major_collection_due`]:
-    /// when the policy is not due, this returns `NotDue` without proving
-    /// quiescence or touching the machine at all -- most turns pay nothing
-    /// here. When it is due, this proves the machine is quiescent and, if
-    /// so, runs a major collection exactly as [`Self::quiesce_and_collect_now`]
-    /// does. A `quiesce` refusal ([`ExecutionError::NotQuiescent`]: the
-    /// machine is mid-call, holds temporary roots, or an observation borrows
-    /// old space) returns `NotQuiescent`: the caller is not at a quiescent
-    /// point yet, the policy's counters are left exactly as they are, and
-    /// the next eligible turn retries.
+    /// A busy machine retains pressure until the next quiescent point.
+    /// A failed collection can leave the old and new arenas partially
+    /// retired. Surface the machine's latched failure before sampling it.
     pub fn quiesce_and_collect(&mut self) -> Result<MajorCollectionOutcome, PreparedRuntimeError> {
-        if !self.major_collection_due() {
+        if self.disposition() == MachineDisposition::Reusable
+            && !self.last_major.due(self.machine.collection_pressure())
+        {
             return Ok(MajorCollectionOutcome::NotDue);
         }
         self.quiesce_and_collect_now()
     }
 
     /// Force the between-turn quiescent point regardless of
-    /// [`Self::major_collection_due`]: prove the machine is quiescent
+    /// current pressure. Prove the machine is quiescent
     /// (`PreparedMachine::quiesce`) and, if so, run a major collection and
     /// drain its retirement receipt -- removing each retired program's
     /// [`ProgramFacts`] and re-homing or dropping the site witnesses it
     /// canonically owned ([`Self::retire_site_witnesses`]). A `quiesce`
     /// refusal ([`ExecutionError::NotQuiescent`]) returns `NotQuiescent` and resets
     /// nothing (see [`Self::quiesce_and_collect`]'s doc); every other
-    /// failure of the gate or the collection is returned. On a successful
-    /// collection, [`Self::installs_since_major`] resets to `0` and
-    /// [`Self::old_bytes_at_last_major`] is rebaselined from the
-    /// post-collection live old-space bytes. The prepared route currently
-    /// leases nothing per program, so there are no leases to release here
-    /// (see the S4/G2 test module doc below). Used directly by tests and by
-    /// any explicit session-level "collect now" entry point.
+    /// failure of the gate or the collection is returned. The machine
+    /// retains any detached metadata needed by surviving heap objects.
     pub fn quiesce_and_collect_now(
         &mut self,
     ) -> Result<MajorCollectionOutcome, PreparedRuntimeError> {
@@ -5081,16 +5018,17 @@ impl PreparedEngine {
             Err(ExecutionError::NotQuiescent) => return Ok(MajorCollectionOutcome::NotQuiescent),
             Err(error) => return Err(PreparedRuntimeError::Run(error)),
         };
-        self.old_bytes = receipt.old_bytes;
         for program in &receipt.programs {
             self.programs.remove(program);
         }
         for program in &receipt.programs {
             self.retire_site_witnesses(*program);
         }
-        self.installs_since_major = 0;
-        self.old_bytes_at_last_major = self.machine.old_bytes_live();
-        self.major_collections += 1;
+        self.last_major = CollectionBaseline {
+            completed: self.last_major.completed + 1,
+            survivors: self.machine.collection_pressure(),
+            live_bytes: receipt.old_bytes,
+        };
         Ok(MajorCollectionOutcome::Collected)
     }
 
@@ -5110,7 +5048,7 @@ impl PreparedEngine {
     /// - `live_bytes` ↔ prepared old-space bytes as of the last successful
     ///   major collection ([`Self::old_bytes`]);
     /// - `gc_count` ↔ major collections actually run
-    ///   ([`Self::major_collections`]) -- there is no nursery-collection
+    ///   successfully -- there is no nursery-collection
     ///   counter exposed at this boundary;
     /// - `nursery_bytes` ↔ `0`: `PreparedMachine` does not expose its
     ///   nursery capacity today, and no consumer of this snapshot reads it.
@@ -5118,9 +5056,9 @@ impl PreparedEngine {
     pub fn heap_stats(&self) -> tidepool_codegen::machine::HeapStats {
         tidepool_codegen::machine::HeapStats {
             nursery_bytes: 0,
-            live_bytes: self.old_bytes,
-            gc_count: self.major_collections,
-            fragments: self.residency().programs as u64,
+            live_bytes: self.last_major.live_bytes,
+            gc_count: self.last_major.completed,
+            fragments: self.machine.collection_pressure().programs as u64,
         }
     }
 
@@ -5129,7 +5067,7 @@ impl PreparedEngine {
     /// `RetirementReceipt::old_bytes` reported, not a live recount.
     #[must_use]
     pub fn old_bytes(&self) -> usize {
-        self.old_bytes
+        self.last_major.live_bytes
     }
 
     /// Transfer immutable admitted evidence to a surviving member of its
@@ -6565,6 +6503,163 @@ pub(super) mod tests {
     /// then an updated indirection to an evaluated constructor.
     fn producer_program() -> PreparedProgram {
         testing::prepare(producer_wire()).expect("producer fixture")
+    }
+
+    #[test]
+    fn pressure_tracks_storage_and_scan_costs_independently() {
+        // A small retained value can sit on top of a large support library.
+        let live = CollectionPressure {
+            programs: 3200,
+            descriptor_rows: 8885,
+            old_arenas: 1,
+            arena_bytes: 64,
+            external_bytes: 100,
+            instance_bytes: 2 * 1024 * 1024,
+        };
+        let baseline = CollectionBaseline {
+            live_bytes: 64,
+            completed: 1,
+            survivors: live,
+        };
+        for n in 0..=32 {
+            let tiny = CollectionPressure {
+                programs: live.programs + n,
+                descriptor_rows: live.descriptor_rows + n * 7,
+                arena_bytes: live.arena_bytes + n * 16,
+                instance_bytes: live.instance_bytes + n * 128,
+                ..live
+            };
+            assert_eq!(baseline.due(tiny), n == 32);
+            assert_eq!(
+                baseline.due(CollectionPressure {
+                    old_arenas: 1 + n,
+                    ..live
+                }),
+                n == 32
+            );
+        }
+        assert!(!baseline.due(CollectionPressure {
+            programs: 3204,
+            descriptor_rows: 8885 + 555,
+            ..live
+        }));
+        assert!(baseline.due(CollectionPressure {
+            programs: 3204,
+            descriptor_rows: 8885 + 556,
+            ..live
+        }));
+        let almost = CollectionPressure {
+            instance_bytes: live.instance_bytes + 512 * 1024,
+            external_bytes: live.external_bytes + 512 * 1024 - 1,
+            ..live
+        };
+        assert!(!baseline.due(almost));
+        assert!(baseline.due(CollectionPressure {
+            arena_bytes: 65,
+            ..almost
+        }));
+        assert!(CollectionBaseline::default().due(CollectionPressure {
+            arena_bytes: 1024 * 1024,
+            ..Default::default()
+        }));
+    }
+
+    #[test]
+    fn parcel_pressure_collects_released_storage_without_new_installations() {
+        let (mut sender, _) = PreparedEngine::bootstrap(producer_program()).unwrap();
+        let large = sender
+            .machine
+            .managed_builder(|mut builder| {
+                let bytes = builder.bytes(&vec![37; 1024 * 1024])?;
+                builder.finish(RealmId::ROOT, bytes)
+            })
+            .unwrap();
+        let mut send = || sender.export_parcel(large.raw()).unwrap();
+        let (mut receiver, _) = PreparedEngine::bootstrap(producer_program()).unwrap();
+        let initial = receiver.machine.collection_pressure();
+        let first = receiver.import_parcel(send(), RealmId::ROOT).unwrap();
+        let pressure = receiver.machine.collection_pressure();
+        assert_eq!(pressure.programs, initial.programs);
+        assert!(pressure.external_bytes >= 1024 * 1024);
+        assert!(pressure.arena_bytes < 1024);
+        assert_eq!(receiver.heap_stats().gc_count, 0);
+        assert!(receiver.discard_handle(first));
+
+        let second = receiver.import_parcel(send(), RealmId::ROOT).unwrap();
+        assert_eq!(receiver.heap_stats().gc_count, 1);
+        assert_eq!(receiver.machine.collection_pressure(), pressure);
+        assert!(receiver.export_parcel(second).is_ok());
+        assert!(receiver.discard_handle(second));
+        receiver.quiesce_and_collect_now().unwrap();
+        assert_eq!(receiver.machine.collection_pressure(), initial);
+    }
+
+    #[test]
+    fn shared_image_instances_collect_against_surviving_installations() {
+        let source = producer_program();
+        let (mut engine, first) = PreparedEngine::bootstrap_shared(
+            source.clone(),
+            RunOptions::default().nursery_bytes,
+            Some(Arc::new(ImageRegistry::new())),
+        )
+        .unwrap();
+        let install = |engine: &mut PreparedEngine| {
+            engine
+                .install(
+                    source.clone(),
+                    &BindingTable::new(),
+                    &BindingIndex::new(),
+                    &|_| None,
+                )
+                .unwrap()
+        };
+
+        let mut live = vec![first];
+        for _ in 1..128 {
+            live.push(install(&mut engine));
+        }
+        assert_eq!(engine.residency().programs, live.len());
+        assert_eq!(
+            engine.quiesce_and_collect().unwrap(),
+            MajorCollectionOutcome::Collected
+        );
+        let retained = engine.residency();
+        assert_eq!(retained.programs, live.len());
+        for n in 1..=32 {
+            let temporary = install(&mut engine);
+            assert!(engine.unpin(temporary));
+            assert_eq!(engine.residency().programs, retained.programs + n);
+            match engine.quiesce_and_collect().unwrap() {
+                MajorCollectionOutcome::Collected => {
+                    assert!(
+                        n > 4,
+                        "four small instances should not rescan 128 survivors"
+                    );
+                    break;
+                }
+                MajorCollectionOutcome::NotDue => assert!(n < 32),
+                MajorCollectionOutcome::NotQuiescent => panic!("no execution in progress"),
+            }
+        }
+        assert_eq!(engine.residency(), retained);
+        assert_eq!(engine.heap_stats().gc_count, 2);
+
+        for id in live {
+            assert!(engine.unpin(id));
+        }
+        engine.quiesce_and_collect_now().unwrap();
+        assert_eq!(engine.residency().programs, 0);
+        for n in 1..=4 {
+            let temporary = install(&mut engine);
+            assert!(engine.unpin(temporary));
+            let expected = if n < 4 {
+                MajorCollectionOutcome::NotDue
+            } else {
+                MajorCollectionOutcome::Collected
+            };
+            assert_eq!(engine.quiesce_and_collect().unwrap(), expected);
+        }
+        assert_eq!(engine.residency().programs, 0);
     }
 
     #[test]
@@ -8395,7 +8490,7 @@ pub(super) mod tests {
         )
         .expect("unrelated receiver");
         let before = receiver.residency().programs;
-        let before_installs = receiver.installs_since_major();
+        let before_installs = receiver.heap_stats().fragments;
         let first_root = receiver
             .import_parcel(
                 first
@@ -8422,7 +8517,7 @@ pub(super) mod tests {
             .expect("repeated instance import");
         assert_eq!(receiver.residency().programs, before + 1);
         assert_eq!(
-            receiver.installs_since_major(),
+            receiver.heap_stats().fragments,
             before_installs + 1,
             "repeated exact instances do not count as installations"
         );
@@ -8449,7 +8544,7 @@ pub(super) mod tests {
             receiver.constructor_replies[&DataConId(1)].owner,
             first_owner
         );
-        assert_eq!(receiver.installs_since_major(), before_installs + 2);
+        assert_eq!(receiver.heap_stats().fragments, before_installs + 2);
         answer_json(&mut receiver, first_owner);
         assert!(receiver.discard_handle(first_root));
         assert!(receiver.discard_handle(repeated_root));

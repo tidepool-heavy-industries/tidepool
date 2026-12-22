@@ -163,9 +163,25 @@ enum RootAttachment {
 struct Installations<'code> {
     /// Only installation and collection can use records with detached roots.
     retained: BTreeMap<ProgramId, InstalledProgram<'code>>,
+    /// Physical root and static words, owned until metadata retirement.
+    instance_bytes: usize,
 }
 
 impl<'code> Installations<'code> {
+    fn publish(&mut self, id: ProgramId, installed: InstalledProgram<'code>) {
+        let std::collections::btree_map::Entry::Vacant(slot) = self.retained.entry(id) else {
+            panic!("program identity issued twice");
+        };
+        self.instance_bytes += installed.instance_bytes();
+        slot.insert(installed);
+    }
+
+    fn retire(&mut self, id: ProgramId) -> Option<InstalledProgram<'code>> {
+        let installed = self.retained.remove(&id)?;
+        self.instance_bytes -= installed.instance_bytes();
+        Some(installed)
+    }
+
     fn attached(&self, id: ProgramId) -> Result<&InstalledProgram<'code>, ExecutionError> {
         let program = self
             .retained
@@ -238,6 +254,23 @@ pub struct RetirementReceipt {
 enum ProgramRoots {
     Machine,
     Survivors { live: BTreeSet<ProgramId> },
+}
+
+/// Storage and scan work that minor collection cannot reclaim. Includes
+/// detached programs whose metadata is still reachable from the heap.
+/// Images shared between instances and ordinary nursery bytes are excluded.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CollectionPressure {
+    pub programs: usize,
+    pub descriptor_rows: usize,
+    /// Per-installation static regions and root blocks.
+    pub instance_bytes: usize,
+    /// Allocations reachable through promoted external array wrappers.
+    pub external_bytes: usize,
+    /// Old-space regions that address lookups must consider.
+    pub old_arenas: usize,
+    /// Reserved arena storage including unused promotion capacity.
+    pub arena_bytes: usize,
 }
 
 /// Machine residency counters, each reported separately so a leak in one
@@ -1284,12 +1317,27 @@ impl<'code> PreparedMachine<'code> {
         Ok(Quiescent(()))
     }
 
+    /// Constant-time pressure sample. Full residency also visits every
+    /// installation's root block and every dispatch row.
+    #[must_use]
+    pub fn collection_pressure(&self) -> CollectionPressure {
+        CollectionPressure {
+            programs: self.programs.retained.len(),
+            descriptor_rows: self.descriptor_registry.len(),
+            instance_bytes: self.programs.instance_bytes,
+            external_bytes: self.machine.retained_external_bytes(),
+            old_arenas: self.old_space.prepared_arenas.len(),
+            arena_bytes: self.old_space.prepared_arenas.reserved_bytes(),
+        }
+    }
+
     /// The residency counters at this quiescent point.
     #[must_use]
     pub fn residency(&self) -> ResidencyCounts {
         let (callable_rows, enter_rows) = self.machine.prepared_entry_rows();
+        let installed = self.collection_pressure();
         ResidencyCounts {
-            programs: self.programs.retained.len(),
+            programs: installed.programs,
             block_words: self
                 .programs
                 .retained
@@ -1305,7 +1353,7 @@ impl<'code> PreparedMachine<'code> {
                 .static_catalog
                 .as_ref()
                 .map_or(0, |catalog| catalog.borrow().len()),
-            descriptor_rows: self.descriptor_registry.len(),
+            descriptor_rows: installed.descriptor_rows,
             callable_rows,
             enter_rows,
         }
@@ -1602,7 +1650,7 @@ impl<'code> PreparedMachine<'code> {
     /// the root-block words freed. Infallible: the caller checked the
     /// descriptor space is installed, and an unknown id releases nothing.
     fn release_metadata(&mut self, id: ProgramId) -> usize {
-        let Some(installed) = self.programs.retained.remove(&id) else {
+        let Some(installed) = self.programs.retire(id) else {
             return 0;
         };
         self.pins.remove(&id);
@@ -2895,6 +2943,10 @@ fn bind_exact_imports<'a>(
 }
 
 impl<'code> InstalledProgram<'code> {
+    fn instance_bytes(&self) -> usize {
+        self.roots.len() * std::mem::size_of::<u64>() + self.instance.statics.address_range().len()
+    }
+
     fn require_attachment(&self, id: ProgramId) -> Result<(), ExecutionError> {
         match self.attachment {
             RootAttachment::Detached => Err(ExecutionError::DetachedProgram(id)),
@@ -6740,6 +6792,7 @@ mod tests {
         )
         .unwrap();
         let before = receiver.residency();
+        let pressure = receiver.collection_pressure();
         let ledger = receiver.machine.external_storage_stats();
         let remembered = receiver.machine.remembered_slots_count();
         let arenas = receiver.machine.old_space_arena_ranges();
@@ -6755,6 +6808,7 @@ mod tests {
             refused.err()
         );
         let after = receiver.machine.external_storage_stats();
+        assert_eq!(receiver.collection_pressure(), pressure);
         assert_eq!(
             after.allocated_objects,
             ledger.allocated_objects + 1,
@@ -6797,6 +6851,10 @@ mod tests {
         receiver.pin(base).unwrap();
         let live = |machine: &PreparedMachine<'_>| {
             let ledger = machine.machine.external_storage_stats();
+            assert_eq!(
+                ledger.live_bytes,
+                machine.collection_pressure().external_bytes
+            );
             (
                 ledger.live_objects,
                 ledger.live_bytes,
@@ -12214,6 +12272,16 @@ mod tests {
             latest = program;
             let counts = machine.residency();
             assert_eq!(counts.programs, 1);
+            let pressure = machine.collection_pressure();
+            let statics = machine
+                .programs
+                .retained
+                .values()
+                .map(|p| p.instance.statics.address_range().len())
+                .sum::<usize>();
+            assert_eq!(pressure.instance_bytes, statics + counts.block_words * 8);
+            assert_eq!(pressure.programs, counts.programs);
+            assert_eq!(pressure.descriptor_rows, counts.descriptor_rows);
             match baseline {
                 None => baseline = Some((counts, machine.descriptors.len())),
                 Some(baseline) => assert_eq!(

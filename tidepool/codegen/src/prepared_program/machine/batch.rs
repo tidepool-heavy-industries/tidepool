@@ -1148,7 +1148,7 @@ impl<'code> PreparedMachine<'code> {
                 self.compiled_code_bytes += candidate.program.get().pipeline.code_bytes();
             }
             let image_instance = candidate.program.get().image_instance_id();
-            self.programs.retained.insert(
+            self.programs.publish(
                 id,
                 InstalledProgram {
                     attachment: RootAttachment::Attached,

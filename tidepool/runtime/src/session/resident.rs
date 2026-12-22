@@ -9354,6 +9354,12 @@ where
                 })
                 .map_err(SessionError::SourceAdmission)?;
         }
+        // Host mounts and reusable failures can leave an installation
+        // without a completed turn. Collect before resolving this turn's
+        // machine-local slots, never between their selection and use.
+        if let Some(engine) = self.state.prepared_mut() {
+            engine.quiesce_and_collect()?;
+        }
         let resolved = if let Some(certification) = code.certification() {
             let plan = match images {
                 Some(images) => images.native_plan(&code)?.clone(),
@@ -10398,18 +10404,8 @@ where
                 )
             }
         };
-        // The between-turn quiescent point: a fresh or resumed turn that
-        // settled or parked just released whatever it retired-in-place, so
-        // this is where a major collection -- if the collection policy
-        // judges one due (install-count window closed, or root-block bytes
-        // grew enough since the last one) and the machine happens to be
-        // quiescent -- drains its retirement receipt. Most turns are not
-        // due and this returns immediately without touching the machine
-        // (`PreparedEngine::quiesce_and_collect`). Not reached on an error
-        // path above -- an aborted/failed turn leaves nothing settled to
-        // quiesce over, and the next successful turn drains instead. A
-        // collection failure (anything but "not quiescent yet") is this
-        // turn's failure.
+        // Once results and parked frames have their own roots, a completed
+        // turn can release its transient storage even if the session idles.
         measurement.advance("collection");
         self.observe_native_phase("before_collection");
         if let Some(engine) = self.state.prepared_mut() {

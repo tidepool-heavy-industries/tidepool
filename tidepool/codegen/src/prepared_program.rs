@@ -92,11 +92,12 @@ impl Drop for ActiveIntrinsicScope<'_> {
 }
 pub use machine::{
     BatchDependencyComponent, BatchDependencyGraph, BatchImport, BatchInstallReceipt,
-    BatchLeaseRequest, BatchProgram, GroupInstanceId, ImportBindings, ManagedBuilder, ManagedField,
-    ManagedNode, NativeExportRequest, ParkRequest, PreparedCallOptions, PreparedCompileSnapshot,
-    PreparedHandle, PreparedInput, PreparedMachine, PreparedMachineOptions, PreparedOuter,
-    PreparedResult, PreparedResultBatch, PreparedWorldNativeSlots, ProgramId, Quiescent,
-    ResidencyCounts, RetirementReceipt, WorldNativeInstanceWitness,
+    BatchLeaseRequest, BatchProgram, CollectionPressure, GroupInstanceId, ImportBindings,
+    ManagedBuilder, ManagedField, ManagedNode, NativeExportRequest, ParkRequest,
+    PreparedCallOptions, PreparedCompileSnapshot, PreparedHandle, PreparedInput, PreparedMachine,
+    PreparedMachineOptions, PreparedOuter, PreparedResult, PreparedResultBatch,
+    PreparedWorldNativeSlots, ProgramId, Quiescent, ResidencyCounts, RetirementReceipt,
+    WorldNativeInstanceWitness,
 };
 pub use run::{
     BatchImportContractMismatch, BatchImportSelection, ExecutionError, ImportShapeFact, RunOptions,
