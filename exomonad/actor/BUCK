@@ -441,6 +441,7 @@ rust_filegroup(
         "src/resident_actor/scope_runtime_normal.hs": "exomonad/actor/src/resident_actor/scope_runtime_normal.hs",
         "src/resident_actor/scope_runtime_observe_again.hs": "exomonad/actor/src/resident_actor/scope_runtime_observe_again.hs",
         "src/resident_actor/scope_runtime_request_again.hs": "exomonad/actor/src/resident_actor/scope_runtime_request_again.hs",
+        "src/resident_actor/scope_runtime_request_text.hs": "exomonad/actor/src/resident_actor/scope_runtime_request_text.hs",
         "src/resident_actor/scope_runtime_setup.hs": "exomonad/actor/src/resident_actor/scope_runtime_setup.hs",
         "src/resident_actor/scope_runtime_tests.rs": "exomonad/actor/src/resident_actor/scope_runtime_tests.rs",
         "src/resident_actor/scope_runtime_uncertain.hs": "exomonad/actor/src/resident_actor/scope_runtime_uncertain.hs",
@@ -2023,6 +2024,7 @@ filegroup(
         "exomonad/actor/src/resident_actor/scope_runtime_normal.hs": "src/resident_actor/scope_runtime_normal.hs",
         "exomonad/actor/src/resident_actor/scope_runtime_observe_again.hs": "src/resident_actor/scope_runtime_observe_again.hs",
         "exomonad/actor/src/resident_actor/scope_runtime_request_again.hs": "src/resident_actor/scope_runtime_request_again.hs",
+        "exomonad/actor/src/resident_actor/scope_runtime_request_text.hs": "src/resident_actor/scope_runtime_request_text.hs",
         "exomonad/actor/src/resident_actor/scope_runtime_setup.hs": "src/resident_actor/scope_runtime_setup.hs",
         "exomonad/actor/src/resident_actor/scope_runtime_tests.rs": "src/resident_actor/scope_runtime_tests.rs",
         "exomonad/actor/src/resident_actor/scope_runtime_uncertain.hs": "src/resident_actor/scope_runtime_uncertain.hs",
@@ -2542,6 +2544,13 @@ export_file(
     name = "haskell_test_fixture_7372632f7265736964656e745f6163746f722f73636f70655f72756e74696d655f726571756573745f616761696e2e6873",
     src = "src/resident_actor/scope_runtime_request_again.hs",
     out = "scope_runtime_request_again.hs",
+    visibility = ["PUBLIC"],
+)
+
+export_file(
+    name = "haskell_test_fixture_7372632f7265736964656e745f6163746f722f73636f70655f72756e74696d655f726571756573745f746578742e6873",
+    src = "src/resident_actor/scope_runtime_request_text.hs",
+    out = "scope_runtime_request_text.hs",
     visibility = ["PUBLIC"],
 )
 

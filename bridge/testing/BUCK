@@ -195,6 +195,7 @@ filegroup(
         "exomonad/actor/src/resident_actor/scope_runtime_normal.hs": "//exomonad/actor:haskell_test_fixture_7372632f7265736964656e745f6163746f722f73636f70655f72756e74696d655f6e6f726d616c2e6873",
         "exomonad/actor/src/resident_actor/scope_runtime_observe_again.hs": "//exomonad/actor:haskell_test_fixture_7372632f7265736964656e745f6163746f722f73636f70655f72756e74696d655f6f6273657276655f616761696e2e6873",
         "exomonad/actor/src/resident_actor/scope_runtime_request_again.hs": "//exomonad/actor:haskell_test_fixture_7372632f7265736964656e745f6163746f722f73636f70655f72756e74696d655f726571756573745f616761696e2e6873",
+        "exomonad/actor/src/resident_actor/scope_runtime_request_text.hs": "//exomonad/actor:haskell_test_fixture_7372632f7265736964656e745f6163746f722f73636f70655f72756e74696d655f726571756573745f746578742e6873",
         "exomonad/actor/src/resident_actor/scope_runtime_setup.hs": "//exomonad/actor:haskell_test_fixture_7372632f7265736964656e745f6163746f722f73636f70655f72756e74696d655f73657475702e6873",
         "exomonad/actor/src/resident_actor/scope_runtime_uncertain.hs": "//exomonad/actor:haskell_test_fixture_7372632f7265736964656e745f6163746f722f73636f70655f72756e74696d655f756e6365727461696e2e6873",
         "exomonad/actor/src/resident_actor/source_slots_inputs.hs": "//exomonad/actor:haskell_test_fixture_7372632f7265736964656e745f6163746f722f736f757263655f736c6f74735f696e707574732e6873",

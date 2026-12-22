@@ -17,7 +17,7 @@ let targetSpec :: AgentSpec ScopeTargetTools '[Replies]
                 pure ()
           , respond = presentWith presentDisplay $
               tool "Answer the active request." $ \argument -> do
-                request <- Reply.currentRequest @() @Int
+                request <- Reply.currentRequest @Text @Int
                 _ <- case request of
                   Reply.RequestUnavailable _ -> Tidepool.Prelude.error "cooperative target has no active request"
                   Reply.RequestActive target _ -> Reply.reply target (sentinel argument)

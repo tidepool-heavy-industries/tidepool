@@ -260,6 +260,7 @@ struct ScopeFixture {
     request_target: Option<LocalActorRef>,
     request_policy: Option<Arc<dyn crate::ResidentToolEndpoint>>,
     request_gates: Arc<RequestGates>,
+    expected_assignment: &'static str,
 }
 
 impl ScopeFixture {
@@ -372,6 +373,7 @@ impl ScopeFixture {
             request_target: None,
             request_policy: None,
             request_gates,
+            expected_assignment: "()",
         }
     }
 
@@ -486,6 +488,11 @@ impl ScopeFixture {
                 assert_eq!(
                     activation.id.actor(),
                     self.request_target.as_ref().unwrap().identity()
+                );
+                assert_eq!(
+                    activation.message.split("\n\n").nth(2),
+                    Some(self.expected_assignment),
+                    "the receiver must see the rendered assignment: {activation:?}"
                 );
                 self.request_gates
                     .activations
@@ -732,10 +739,13 @@ impl ScopeFixture {
     }
 
     async fn assert_target_reusable(&mut self, owner: &LocalActorRef) {
+        // The second renderer needs rawText, outside the first request's
+        // renderTree closure. The receiver must support both on one history.
+        self.expected_assignment = "after cancellation";
         assert_committed(
             self.execute(
                 owner,
-                include_str!("scope_runtime_request_again.hs"),
+                include_str!("scope_runtime_request_text.hs"),
                 None,
                 None,
             )
@@ -898,8 +908,7 @@ async fn send_workbench(
     receive
 }
 
-// Notebook expressions bind observations. These fixtures explicitly render
-// their Boolean assertion through Console and discard the final statement.
+// The fixture reports the result through Console before discarding the final statement.
 fn assert_committed(reply: crate::KernelWorkbenchReply) {
     let response = reply.expect("public Haskell scope contract");
     assert_eq!(

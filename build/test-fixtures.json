@@ -78,6 +78,7 @@
     "exomonad/actor/src/resident_actor/scope_runtime_normal.hs",
     "exomonad/actor/src/resident_actor/scope_runtime_observe_again.hs",
     "exomonad/actor/src/resident_actor/scope_runtime_request_again.hs",
+    "exomonad/actor/src/resident_actor/scope_runtime_request_text.hs",
     "exomonad/actor/src/resident_actor/scope_runtime_setup.hs",
     "exomonad/actor/src/resident_actor/scope_runtime_uncertain.hs",
     "exomonad/actor/src/resident_actor/source_slots_inputs.hs",
