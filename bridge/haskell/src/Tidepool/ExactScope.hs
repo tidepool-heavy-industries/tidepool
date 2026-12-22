@@ -44,7 +44,7 @@ module Tidepool.ExactScope
   , verifiedWorldDeclarationInterface, verifiedWorldDeclarationExports, verifiedWorldDeclarationTypeInputs
   , worldBindingSymbol, worldBindingSessionVar, worldBindingScope, worldBindingGeneration, worldBindingRow
   , worldBindingRowInterface, worldBindingCertifiedArtifact, worldBindingCompilerReceipt, worldBindingRowFactCID
-  , worldBindingInterfaceArtifact, readWorldBindingInputs, worldHasSelectedSource, worldHasSelectedPrimary
+  , worldBindingInterfaceArtifact, readWorldBindingInputs, worldHasSelectedSource, worldHasSelectedPrimary, worldPrimaryKeysCoveredBy
   , WorldCellOperandInputs, WorldCellOperandExposure(..), readWorldCellOperandWithOwner, worldCellOperandIdentity
   , worldCellOperandExposure, worldCellOperandBinding, worldCellOperandInterface
   , worldCellOperandBody, worldCellOperandPackages, worldCellOperandTypes, worldCellOperandCapturedInputs
@@ -3330,6 +3330,11 @@ worldSelectedPrimary = worldPrimarySelected . worldInputsPrimary . worldInputsPa
 -- admission. A passive row with the same module name is never a substitute.
 worldHasSelectedPrimary :: WorldInputFacts -> (String,String) -> Bool
 worldHasSelectedPrimary facts key = Map.member key (worldSelectedPrimary facts)
+
+-- This proves only that scanning fresh imports cannot discover another
+-- selected primary key. It grants neither lexical reach nor source custody.
+worldPrimaryKeysCoveredBy :: WorldInputFacts -> Map.Map InterfaceOwner a -> Bool
+worldPrimaryKeysCoveredBy facts = Map.isSubmapOfBy (\_ _ -> True) (worldSelectedPrimary facts)
 
 worldHasSelectedSource :: WorldInputFacts -> (String,String) -> Bool
 worldHasSelectedSource facts key = case Map.lookup key (worldSelectedPrimary facts) of

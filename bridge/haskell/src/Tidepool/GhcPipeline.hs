@@ -403,7 +403,7 @@ import Tidepool.ExactScope
   , worldObservationFragment, worldObservationImports
   , worldBindingSymbol, worldBindingSessionVar, worldBindingScope, worldBindingGeneration, worldBindingRow, worldBindingRowFactCID
   , WorldOriginalReference, worldOriginalReferenceFor
-  , worldBindingInterfaceArtifact, readWorldBindingInputs, worldInputsPrimaryIsEmpty, worldHasSelectedSource, worldHasSelectedPrimary
+  , worldBindingInterfaceArtifact, readWorldBindingInputs, worldInputsPrimaryIsEmpty, worldHasSelectedSource, worldHasSelectedPrimary, worldPrimaryKeysCoveredBy
   , WorldCellOperandInputs, readWorldCellOperandWithOwner, worldCellOperandExposure, WorldCellOperandExposure(..)
   , worldCellOperandBinding, worldCellOperandInterface, worldCellOperandBody, worldCellOperandPackages, worldCellOperandTypes, worldCellOperandCapturedInputs
   , WorldTypeClosureEntry, readWorldTypeInputs, mergeWorldTypeInputs, worldTypeEntryArtifact, worldTypeEntryEvidence, worldTypeEntryVerifiedInterface, worldTypeEntryInterface, worldTypeEntryPackages, worldTypeEntryInterfaceBody, worldTypeCanonicalInterfaceAdmission, WorldDeclarationBasis(..), VerifiedWorldDeclarationSurface, hydrateWorldDeclarationInputs, verifiedWorldDeclarationSourceHomes, verifiedWorldDeclarationTypeInputs, verifiedWorldDeclarationInterface, verifiedWorldDeclarationExports
@@ -1929,7 +1929,7 @@ completeWorldImportBasis headers accumulated owner sourceEnvironment facts decla
         , qualifier == NoPkgQual || qualifier == ThisPkg home
         ]
       newRoots
-        | worldInputsPrimaryIsEmpty facts = Set.empty
+        | worldPrimaryKeysCoveredBy facts (worldImportCandidates initial) = Set.empty
         | otherwise = Set.filter (worldHasSelectedPrimary facts) graphRoots
             `Set.difference` Map.keysSet (worldImportCandidates initial)
   completed <- if Set.null newRoots && coversTypeOwners (worldImportReach (worldImportSelection initial))
