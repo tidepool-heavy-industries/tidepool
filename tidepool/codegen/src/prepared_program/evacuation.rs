@@ -30,7 +30,7 @@ use std::sync::Arc;
 use tidepool_heap::descriptor_region::DescriptorArena;
 use tidepool_heap::execution_descriptor::{DescriptorTraceError, ObjectDescriptor};
 use tidepool_heap::external_storage::ExternalStorageKind;
-use tidepool_heap::gc::evacuate::{export_reachable, MachineSpaces, NurseryView};
+use tidepool_heap::gc::evacuate::{export_reachable, ExportLayout, MachineSpaces, NurseryView};
 use tidepool_repr::execution_schema::{ConstructorDecl, RuntimeRep};
 use tidepool_repr::shared_union::{SharedUnion, SharedUnionVisitor};
 
@@ -227,7 +227,7 @@ impl PreparedMachine<'_> {
         let mut image_ids = HashMap::new();
         let mut image_work = Vec::new();
         let mut constructor_headers = HashSet::new();
-        let mut capacity = 0usize;
+        let mut layout = ExportLayout::default();
         {
             let heap = self.observation_heap()?;
             let mut site_visitor = SharedUnionVisitor::new();
@@ -255,7 +255,8 @@ impl PreparedMachine<'_> {
                     if !visited.insert(tidepool_heap::managed_reference::untag(word)) {
                         continue;
                     }
-                    let step = heap.trace_parcel_step(word, &mut work, &mut literals)?;
+                    let step =
+                        heap.trace_parcel_step(word, &mut work, &mut literals, &mut layout)?;
                     let owner = match step {
                         super::observe::ParcelTraceStep::Updated { target } => {
                             work.push(target);
@@ -268,13 +269,7 @@ impl PreparedMachine<'_> {
                                 ),
                             )?)
                         }
-                        super::observe::ParcelTraceStep::Object { header, bytes } => {
-                            capacity =
-                                capacity
-                                    .checked_add(bytes)
-                                    .ok_or(ExecutionError::Evacuation(
-                                        DescriptorTraceError::InvalidRange,
-                                    ))?;
+                        super::observe::ParcelTraceStep::Object { header } => {
                             if let Some(id) = self.owner_of_header(header) {
                                 Some(id)
                             } else {
@@ -369,7 +364,7 @@ impl PreparedMachine<'_> {
                     .collect::<Result<Vec<_>, ExecutionError>>()
             })?;
         let words: Vec<_> = roots.iter().map(|root| root.word).collect();
-        let heap = self.export_roots(&words, capacity)?;
+        let heap = self.export_roots(&words, layout)?;
         Ok(Parcel {
             heap,
             root_reps: roots.into_iter().map(|root| root.rep).collect(),
@@ -384,7 +379,7 @@ impl PreparedMachine<'_> {
     fn export_roots(
         &mut self,
         roots: &[usize],
-        capacity: usize,
+        layout: ExportLayout,
     ) -> Result<tidepool_heap::gc::evacuate::Parcel, ExecutionError> {
         let mut state = self
             .machine
@@ -401,35 +396,17 @@ impl PreparedMachine<'_> {
                 .ok_or_else(|| runtime_error(&self.machine, crate::host_fns::bad_pointer()))?;
             // SAFETY: quiescent machine; `used` is the initialized nursery
             // prefix and `prepared.space` pins every layout in it.
-            let (nursery, nursery_externals) =
+            let (nursery, _) =
                 unsafe { NurseryView::walk(&prepared.space, state.active_start, used) }
                     .map_err(ExecutionError::Evacuation)?;
-            let mut arena_externals = 0;
-            for arena in self.old_space.prepared_arenas.iter() {
-                arena
-                    .walk_sealed(|_, descriptor| {
-                        arena_externals += usize::from(descriptor.external_kind().is_some());
-                        Ok(())
-                    })
-                    .map_err(ExecutionError::Evacuation)?;
-            }
             let spaces = MachineSpaces {
                 nursery,
                 arenas: &self.old_space.prepared_arenas,
             };
             // SAFETY: the machine is quiescent and exclusively borrowed for
             // the whole export; the ledger describes and owns every payload.
-            unsafe {
-                export_reachable(
-                    roots,
-                    capacity,
-                    &spaces,
-                    nursery_externals + arena_externals,
-                    &mut prepared.space,
-                    &*self.machine,
-                )
-            }
-            .map_err(ExecutionError::Evacuation)
+            unsafe { export_reachable(roots, layout, &spaces, &mut prepared.space, &*self.machine) }
+                .map_err(ExecutionError::Evacuation)
         })();
         self.machine.put_gc_state(state);
         outcome

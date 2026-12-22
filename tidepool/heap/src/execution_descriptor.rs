@@ -124,7 +124,7 @@ pub enum DescriptorTraceError {
     InsufficientSpace { required: usize, available: usize },
     #[error("descriptor metadata allocation failed")]
     MetadataAllocation,
-    #[error("descriptor external-payload scratch capacity bound was violated")]
+    #[error("descriptor metadata does not match the prepared operation")]
     MetadataIntegrity,
     #[error("copy source/destination ranges are invalid or overlap")]
     InvalidRange,

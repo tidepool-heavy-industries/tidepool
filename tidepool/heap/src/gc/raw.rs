@@ -1,5 +1,6 @@
 //! Cheney's semi-space copying GC for raw HeapObjects.
 
+use super::evacuate::ExportLayout;
 use crate::descriptor_region::{DescriptorOldSpace, DescriptorSourceSpace};
 use crate::execution_descriptor::{
     DescriptorState, DescriptorTraceError, ObjectDescriptor, ObjectKind,
@@ -421,6 +422,10 @@ impl DescriptorSpace {
     /// bytes can hold, so no path step allocates after forwarding begins.
     fn prepare_updated_path(&mut self, used: usize) -> Result<(), DescriptorTraceError> {
         let max_objects = used / 16 + usize::from(!used.is_multiple_of(16));
+        self.reserve_updated_path(max_objects)
+    }
+
+    fn reserve_updated_path(&mut self, max_objects: usize) -> Result<(), DescriptorTraceError> {
         self.updated_path.clear();
         if max_objects > self.updated_path.capacity() {
             self.updated_path
@@ -681,7 +686,7 @@ impl<'a> PreparedPromotion<'a, '_> {
 #[derive(Clone, Copy)]
 enum Extent {
     Whole,
-    Reachable,
+    Reachable(ExportLayout),
 }
 
 fn check_destination(
@@ -693,7 +698,10 @@ fn check_destination(
     let end = start
         .checked_add(tospace.len())
         .ok_or(DescriptorTraceError::InvalidRange)?;
-    let bytes = source.bytes();
+    let bytes = match extent {
+        Extent::Whole => source.bytes(),
+        Extent::Reachable(layout) => layout.bytes,
+    };
     if !start.is_multiple_of(8) || source.overlaps_range(start, end) || !bytes.is_multiple_of(8) {
         return Err(DescriptorTraceError::InvalidRange);
     }
@@ -884,7 +892,10 @@ fn prepare_arenas<'a>(
     prepare_slots(&mut descriptors.root_slots, root_ptrs)?;
     check_slots(descriptors, &source, &[destination])?;
 
-    descriptors.prepare_updated_path(source.bytes())?;
+    match extent {
+        Extent::Whole => descriptors.prepare_updated_path(source.bytes())?,
+        Extent::Reachable(layout) => descriptors.reserve_updated_path(layout.updated)?,
+    }
     descriptors.external_payloads.clear();
     descriptors
         .external_payloads
@@ -919,26 +930,20 @@ pub(super) fn prepare_descriptor_copy_from_space<'a>(
 pub(super) unsafe fn copy_reachable_from_space(
     root_ptrs: &[*mut *mut u8],
     source: &dyn DescriptorSourceSpace,
-    external_handles: usize,
+    layout: ExportLayout,
     tospace: &mut [u8],
     descriptors: &mut DescriptorSpace,
     external: &dyn ExternalPayloadOwner,
 ) -> Result<CopyResult, DescriptorTraceError> {
-    // Budget one log record for every possible copied object plus the
-    // longest updated chain that can forward without copying.
-    let objects = (tospace.len() / 16)
-        .checked_add(source.source_bytes() / 16)
-        .and_then(|n| n.checked_add(1))
-        .ok_or(DescriptorTraceError::InvalidRange)?;
     let copy = prepare_arenas(
         root_ptrs,
         source,
-        external_handles,
+        layout.externals,
         tospace,
         descriptors,
-        Extent::Reachable,
+        Extent::Reachable(layout),
     )?;
-    copy.descriptors.begin_forwarding_log(objects)?;
+    copy.descriptors.begin_forwarding_log(layout.forwards)?;
     let outcome = copy.copy(None, Some(external));
     descriptors.restore_forwarding_log();
     outcome
@@ -3223,6 +3228,86 @@ mod descriptor_copy_tests {
                 thunk.state(updated_a, thunk_extent).unwrap(),
                 DescriptorState::Updated
             );
+        }
+    }
+
+    #[test]
+    fn parcel_scratch_follows_reachable_forwarding_including_updated_aliases() {
+        use crate::gc::evacuate::{export_reachable, PayloadExporter, PayloadShape};
+        struct NoPayloads;
+        impl PayloadExporter for NoPayloads {
+            fn shape(
+                &self,
+                _: *mut u8,
+                _: ExternalStorageKind,
+            ) -> Result<PayloadShape, ExternalStorageValidationError> {
+                panic!("no external objects in the graph")
+            }
+        }
+        let thunk = descriptor(ObjectKind::Thunk, &[RuntimeRep::LiftedRef]);
+        let leaf = constructor_descriptor(1, &[]);
+        let t = thunk.allocation_extent() as usize;
+        let l = leaf.allocation_extent() as usize;
+        let unrelated = 16384;
+        let total = (unrelated + 1) * l + 4 * t;
+        let mut space = DescriptorSpace::new([thunk.clone(), leaf.clone()]).unwrap();
+        let mut source = DescriptorArena::reserve(total, &mut space).unwrap();
+        let base = source.destination().unwrap().as_mut_ptr();
+        // SAFETY: every object is initialized inside this arena and kept
+        // exclusively owned until both exports have restored their sources.
+        unsafe {
+            let mut aliases = [0; 4];
+            for (i, slot) in aliases.iter_mut().enumerate() {
+                *slot = write_object(base, i * t, &thunk, DescriptorState::Updated) as usize;
+            }
+            let target = (base as usize + 4 * t) | 1;
+            for i in 0..=unrelated {
+                write_object(base, 4 * t + i * l, &leaf, DescriptorState::Live);
+            }
+            for (i, next) in [aliases[1], target, aliases[3], target]
+                .into_iter()
+                .enumerate()
+            {
+                (aliases[i] as *mut usize).add(1).write(next);
+            }
+            source.seal(total, &mut space).unwrap();
+            let original = std::slice::from_raw_parts(base, total).to_vec();
+            let roots = [aliases[0], aliases[2], aliases[1], target];
+            let mut layout = ExportLayout::default();
+            for alias in aliases {
+                layout
+                    .include(alias, &thunk, DescriptorState::Updated)
+                    .unwrap();
+            }
+            layout
+                .include(untag(target), &leaf, DescriptorState::Live)
+                .unwrap();
+            assert_eq!((layout.bytes, layout.forwards, layout.updated), (l, 5, 4));
+            // The second chain fails after the leaf and first chain were
+            // already forwarded. All writes must still be rolled back.
+            let short = ExportLayout {
+                forwards: 3,
+                ..layout
+            };
+            assert!(matches!(
+                export_reachable(&roots, short, &source, &mut space, &NoPayloads),
+                Err(DescriptorTraceError::MetadataIntegrity)
+            ));
+            assert!(space.forwarding_log.is_none());
+            assert_eq!(std::slice::from_raw_parts(base, total), original.as_slice());
+            for _ in 0..2 {
+                let parcel =
+                    export_reachable(&roots, layout, &source, &mut space, &NoPayloads).unwrap();
+                assert_eq!(parcel.bytes(), l);
+                assert_eq!(parcel.roots(), &[parcel.root(); 4]);
+                assert_eq!(std::slice::from_raw_parts(base, total), original.as_slice());
+                assert!(space.forwarding_log.is_none());
+                assert!(
+                    space.updated_path.capacity() <= aliases.len(),
+                    "copied one object via four thunks but reserved {} update slots",
+                    space.updated_path.capacity()
+                );
+            }
         }
     }
 

@@ -16,7 +16,9 @@
 //! only at a quiescent point.
 
 use crate::descriptor_region::{DescriptorArena, DescriptorOldSpace, DescriptorSourceSpace};
-use crate::execution_descriptor::{DescriptorState, DescriptorTraceError, ObjectKind};
+use crate::execution_descriptor::{
+    DescriptorState, DescriptorTraceError, ObjectDescriptor, ObjectKind,
+};
 use crate::external_storage::{
     ExternalPayloadOwner, ExternalPointerSlots, ExternalStorageKind, ExternalStorageValidationError,
 };
@@ -382,22 +384,71 @@ unsafe impl ExternalPayloadOwner for ExportPayloads<'_> {
     }
 }
 
-/// Export one graph into a fresh parcel with one physical copy. `capacity`
-/// is the caller's checked bound on the reachable objects' total extents.
-/// A successful export requires capacity for each unique copied object;
-/// an undersized capacity returns `InsufficientSpace`. Metadata and external
-/// payloads remain owned by this layout boundary.
-/// Every forwarding write is restored before any Result returns; an
-/// insufficient bound is a typed refusal, never a retry or partial export.
+/// Bounds from the same reachability pass that discovers images and
+/// roots. A forwarded thunk needs an undo record even when it points
+/// directly to static storage and contributes no destination bytes.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ExportLayout {
+    pub(super) bytes: usize,
+    pub(super) forwards: usize,
+    pub(super) updated: usize,
+    pub(super) externals: usize,
+}
+
+fn check_transferable_object(
+    address: usize,
+    descriptor: &ObjectDescriptor,
+    state: DescriptorState,
+) -> Result<(), DescriptorTraceError> {
+    match state {
+        DescriptorState::Evaluating => Err(DescriptorTraceError::EvaluatingInParcel { address }),
+        DescriptorState::Forwarded => Err(DescriptorTraceError::ForwardedObject),
+        _ if descriptor.kind() == ObjectKind::Continuation => {
+            Err(DescriptorTraceError::ContinuationInParcel { address })
+        }
+        DescriptorState::Updated | DescriptorState::Live => Ok(()),
+    }
+}
+
+impl ExportLayout {
+    /// Include each distinct reachable heap object once, excluding null
+    /// and static references. Shared payloads can have several wrappers.
+    pub fn include(
+        &mut self,
+        address: usize,
+        descriptor: &ObjectDescriptor,
+        state: DescriptorState,
+    ) -> Result<(), DescriptorTraceError> {
+        check_transferable_object(address, descriptor, state)?;
+        let forwards = self
+            .forwards
+            .checked_add(1)
+            .ok_or(DescriptorTraceError::InvalidRange)?;
+        if state == DescriptorState::Updated {
+            self.updated += 1;
+        } else {
+            self.bytes = self
+                .bytes
+                .checked_add(descriptor.allocation_extent() as usize)
+                .ok_or(DescriptorTraceError::InvalidRange)?;
+            self.externals += usize::from(descriptor.external_kind().is_some());
+        }
+        self.forwards = forwards;
+        Ok(())
+    }
+}
+
+/// Export one graph into a fresh parcel with one physical copy. Every
+/// forwarding write is restored on both success and refusal. Layout
+/// bounds govern reservation only. The copier still checks each write.
 ///
 /// # Safety
 /// The source machine is quiescent and exclusively borrowed throughout
 /// discovery and copying: no generated frame or mutator runs.
 pub unsafe fn export_reachable(
     roots: &[usize],
-    capacity: usize,
+    layout: ExportLayout,
     source: &dyn DescriptorSourceSpace,
-    external_handles: usize,
     descriptors: &mut DescriptorSpace,
     exporter: &dyn PayloadExporter,
 ) -> Result<Parcel, DescriptorTraceError> {
@@ -407,13 +458,13 @@ pub unsafe fn export_reachable(
         index: RefCell::new(HashMap::new()),
         failure: RefCell::new(None),
     };
-    let mut arena = DescriptorArena::reserve(capacity, descriptors)?;
+    let mut arena = DescriptorArena::reserve(layout.bytes, descriptors)?;
     let mut slots: Vec<*mut u8> = roots.iter().map(|&root| root as *mut u8).collect();
     let root_ptrs: Vec<*mut *mut u8> = slots.iter_mut().map(|slot| slot as *mut *mut u8).collect();
     let outcome = copy_reachable_from_space(
         &root_ptrs,
         source,
-        external_handles,
+        layout,
         arena.destination()?,
         descriptors,
         &payloads,
@@ -571,7 +622,6 @@ pub fn names_machine_storage(spaces: &MachineSpaces<'_>, encoded: usize) -> bool
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::execution_descriptor::ObjectDescriptor;
     use std::cell::Cell;
     use std::sync::Arc;
     use tidepool_repr::execution_schema::testing;
@@ -647,6 +697,10 @@ mod tests {
                 vec![1, child as u64 % 256].into_boxed_slice(),
             ));
         }
+        let mut layout = ExportLayout::default();
+        layout
+            .include(base as usize, &array, DescriptorState::Live)
+            .unwrap();
         // All fixture storage is exclusively owned, initialized and pinned
         // before export; sealing proves each external wrapper's exact start.
         unsafe {
@@ -657,6 +711,9 @@ mod tests {
                 .write(exporter.payloads[0].1.as_ptr().cast_mut().cast());
             for child in 0..children {
                 let object = base.add((child + 1) * 16);
+                layout
+                    .include(object as usize, &bytes, DescriptorState::Live)
+                    .unwrap();
                 bytes.initialize_header(object);
                 bytes
                     .external_payload_slot(object, 16)
@@ -670,7 +727,18 @@ mod tests {
         let payload_before = exporter.payloads[0].1.to_vec();
         let roots = [base as usize | usize::from(array.tag()); 2];
         assert!(matches!(
-            unsafe { export_reachable(&roots, 16, &source, children + 1, &mut space, &exporter,) },
+            unsafe {
+                export_reachable(
+                    &roots,
+                    ExportLayout {
+                        bytes: 16,
+                        ..layout
+                    },
+                    &source,
+                    &mut space,
+                    &exporter,
+                )
+            },
             Err(DescriptorTraceError::InsufficientSpace { .. })
         ));
         assert_eq!(
@@ -679,17 +747,8 @@ mod tests {
         );
         assert_eq!(exporter.payloads[0].1.as_ref(), payload_before.as_slice());
         exporter.calls.set(0);
-        let parcel = unsafe {
-            export_reachable(
-                &roots,
-                capacity,
-                &source,
-                children + 1,
-                &mut space,
-                &exporter,
-            )
-        }
-        .unwrap();
+        let parcel =
+            unsafe { export_reachable(&roots, layout, &source, &mut space, &exporter) }.unwrap();
         assert!(capacity > 64 * 1024);
         assert_eq!(parcel.bytes(), capacity);
         assert_eq!(parcel.roots()[0], parcel.roots()[1]);

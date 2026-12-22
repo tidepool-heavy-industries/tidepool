@@ -489,6 +489,7 @@ impl<'a> ObservationHeap<'a> {
         encoded: usize,
         children: &mut Vec<usize>,
         literals: &mut super::static_bytes::LiteralAllocations,
+        layout: &mut tidepool_heap::gc::evacuate::ExportLayout,
     ) -> Result<ParcelTraceStep, super::ExecutionError> {
         let integrity =
             |error| super::ExecutionError::Observation(ObservationFailure::Integrity(error));
@@ -498,32 +499,19 @@ impl<'a> ObservationHeap<'a> {
             });
         }
         let (descriptor, object, state) = self.lookup_object(encoded, ObjectSearch::HeapOnly)?;
-        match state {
-            DescriptorState::Updated => {
-                // SAFETY: object admission proved an exact readable start;
-                // Updated state proves a thunk with its word-8 target.
-                let target = unsafe {
-                    object
-                        .add(tidepool_heap::execution_descriptor::FORWARDING_POINTER_OFFSET)
-                        .cast::<usize>()
-                        .read()
-                };
-                return Ok(ParcelTraceStep::Updated { target });
-            }
-            DescriptorState::Evaluating => {
-                return Err(integrity(DescriptorTraceError::EvaluatingInParcel {
-                    address: object as usize,
-                }))
-            }
-            DescriptorState::Forwarded => {
-                return Err(integrity(DescriptorTraceError::ForwardedObject))
-            }
-            DescriptorState::Live => {}
-        }
-        if descriptor.kind() == ObjectKind::Continuation {
-            return Err(integrity(DescriptorTraceError::ContinuationInParcel {
-                address: object as usize,
-            }));
+        layout
+            .include(object as usize, descriptor, state)
+            .map_err(integrity)?;
+        if state == DescriptorState::Updated {
+            // SAFETY: object admission proved an exact readable start;
+            // Updated state proves a thunk with its word-8 target.
+            let target = unsafe {
+                object
+                    .add(tidepool_heap::execution_descriptor::FORWARDING_POINTER_OFFSET)
+                    .cast::<usize>()
+                    .read()
+            };
+            return Ok(ParcelTraceStep::Updated { target });
         }
         self.visit_managed_edges(descriptor, object, |child| children.push(child))?;
         // External wrappers carry their own relocated payload. Only live
@@ -549,7 +537,6 @@ impl<'a> ObservationHeap<'a> {
         }
         Ok(ParcelTraceStep::Object {
             header: descriptor.initial_header_word(),
-            bytes: descriptor.allocation_extent() as usize,
         })
     }
 
@@ -609,7 +596,7 @@ pub(super) enum Traced {
 pub(super) enum ParcelTraceStep {
     Static { region_start: usize },
     Updated { target: usize },
-    Object { header: usize, bytes: usize },
+    Object { header: usize },
 }
 
 impl ObservationHeap<'_> {
