@@ -1,3 +1,4 @@
+use super::super::world_cell_test_support::adopt_fixture_pure_discard;
 use super::*;
 use crate::session::{
     NotebookGenerationId, RuntimeSourceRetirementProof, SupersededCompilerProgress,
@@ -648,6 +649,30 @@ fn start_parked_return(
     (checked, suspended(outcome))
 }
 
+fn complete_pure_observation(
+    resident: &mut TestSession,
+    checked: &CheckedFixtureCell,
+    index: usize,
+) {
+    let item = checked.checked.checked_item(index).unwrap();
+    let roots = resident.state.persistent_roots_count();
+    source_action(resident, |resident, _| {
+        let admission = resident.admit_checked_item(checked.prefix.clone(), item)?;
+        adopt_fixture_pure_discard(resident, admission)
+    })
+    .unwrap();
+    assert_eq!(resident.state.persistent_roots_count(), roots);
+    assert!(resident.parked_holes().is_empty());
+    let execution = checked.prefix.admission().private_execution().unwrap();
+    assert!(execution.completed_values.lock().is_empty());
+    assert!(matches!(
+        execution.capture_checked_return_owner(&resident.state),
+        Err(SessionError::TransitionRefused(
+            crate::session::SessionTransitionReason::WrongPhase
+        ))
+    ));
+}
+
 fn run_return_item(
     resident: &mut TestSession,
     checked: &CheckedFixtureCell,
@@ -659,23 +684,15 @@ fn run_return_item(
     })
     .unwrap();
     let turn = turn::consume_cell_program_item(admission.clone()).unwrap();
-    let outcome = source_action(resident, |resident, settlement| match &turn {
+    source_action(resident, |resident, settlement| match &turn {
         TurnResult::Expr { compiled, .. } => {
-            resident.run_with_sites("retiredReturn", compiled.code(), settlement)
+            resident.run_discarding_result(compiled.code(), settlement)
         }
         TurnResult::Bind {
             bound, compiled, ..
         } if bound.is_empty() => {
-            resident.run_with_sites("retiredReturn", compiled.code(), settlement)
-        }
-        TurnResult::Bind {
-            bound, compiled, ..
-        } if admission.item().kind()
-            == tidepool_toolchain::checked_cell::CheckedItemKind::Expression =>
-        {
-            assert_eq!(bound.len(), 1);
-            assert_eq!(bound[0].tier, ValueTier::RetainOpaque);
-            resident.run_with_sites("expression_discard", compiled.code(), settlement)
+            assert!(admission.item().binders().is_empty());
+            resident.run_discarding_result(compiled.code(), settlement)
         }
         TurnResult::Bind {
             bound, compiled, ..
@@ -697,8 +714,7 @@ fn run_return_item(
         ),
         TurnResult::Decl(_) => panic!("return fixture must execute"),
     })
-    .unwrap();
-    outcome
+    .unwrap()
 }
 
 fn retire_return(
@@ -781,7 +797,7 @@ fn retired_checked_returns_preserve_results_and_discard_unpublished_captures() {
                 .collect::<Vec<_>>(),
             expected_names
         );
-        assert_eq!(result.is_some(), index != 2);
+        assert_eq!(result.is_some(), expected_names.len() == 1);
         if index == 0 {
             let result = result.as_ref().unwrap();
             assert!(
@@ -873,10 +889,7 @@ fn completed_observations_without_authored_writes() {
         0,
     );
     for index in 0..2 {
-        assert!(matches!(
-            run_return_item(&mut resident, &checked, index),
-            ResidentOutcome::Completed { .. }
-        ));
+        complete_pure_observation(&mut resident, &checked, index);
     }
     assert_eq!(checked.prefix.snapshot().compiler_prefix().next_item(), 2);
     assert!(execution.completed_values.lock().is_empty());
@@ -932,10 +945,14 @@ fn completed_prefix_before_retired_return(unrun_tail: bool, capture_prior: bool)
         },
     );
     let checked = check_fixture_cell(&mut resident, &recipe, &source, execution.clone(), 0);
-    assert!(matches!(
-        run_return_item(&mut resident, &checked, 0),
-        ResidentOutcome::Completed { .. }
-    ));
+    if capture_prior {
+        assert!(matches!(
+            run_return_item(&mut resident, &checked, 0),
+            ResidentOutcome::Completed { .. }
+        ));
+    } else {
+        complete_pure_observation(&mut resident, &checked, 0);
+    }
     assert_eq!(checked.prefix.snapshot().compiler_prefix().next_item(), 1);
     assert_eq!(
         execution.completed_values.lock().len(),
@@ -949,7 +966,7 @@ fn completed_prefix_before_retired_return(unrun_tail: bool, capture_prior: bool)
     let proof = retire_return(&resident, owner);
     assert!(matches!(
         resident.resume_classified(hole, (), &mut |_| {}).unwrap(),
-        ResidentOutcome::SupersededReturn { bindings, .. } if bindings.is_empty()
+        ResidentOutcome::SupersededReturn { bindings, result: None, .. } if bindings.is_empty()
     ));
     assert_eq!(checked.prefix.snapshot().compiler_prefix().next_item(), 1);
     assert_eq!(
@@ -1163,7 +1180,7 @@ fn selected_return_survives_same_item_reparking_without_authorizing_tail() {
     let proof = retire_return(&resident, owner);
     let second = suspended(resident.resume_classified(hole, (), &mut |_| {}).unwrap());
     assert!(
-        matches!(resident.resume_classified(second, (), &mut |_| {}).unwrap(), ResidentOutcome::SupersededReturn { bindings, .. } if bindings.is_empty())
+        matches!(resident.resume_classified(second, (), &mut |_| {}).unwrap(), ResidentOutcome::SupersededReturn { bindings, result: None, .. } if bindings.is_empty())
     );
     assert_eq!(checked.prefix.snapshot().compiler_prefix().next_item(), 0);
     assert!(resident
@@ -1209,7 +1226,7 @@ fn refused_source_retirement_cannot_seal_selected_return() {
         source_action(&mut resident, |resident, settlement| resident
             .resume_classified(hole, (), settlement))
         .unwrap(),
-        ResidentOutcome::Completed { .. }
+        ResidentOutcome::CompletedWithoutResult { .. }
     ));
     assert_eq!(
         execution.checked_progress(),
@@ -1630,7 +1647,7 @@ fn green_child_runs_in_completed_parent_window_but_cannot_capture_reload() {
             source_action(&mut resident, |resident, settlement| resident
                 .resume_classified(parent, 73_i64, settlement))
             .unwrap(),
-            ResidentOutcome::Completed { .. }
+            ResidentOutcome::CompletedWithoutResult { .. }
         ));
         assert_eq!(checked.prefix.snapshot().compiler_prefix().next_item(), 1);
         assert!(
@@ -1774,7 +1791,7 @@ fn nested_scope_and_green_callbacks_preserve_effective_root_ancestry() {
                 source_action(&mut resident, |resident, settlement| resident
                     .resume_classified(parent.clone(), 73_i64, settlement))
                 .unwrap(),
-                ResidentOutcome::Completed { .. }
+                ResidentOutcome::CompletedWithoutResult { .. }
             ));
         }
         let first_realm = RealmId::fresh();
@@ -1823,7 +1840,7 @@ fn nested_scope_and_green_callbacks_preserve_effective_root_ancestry() {
                         settlement
                     ))
                 .unwrap(),
-                ResidentOutcome::Completed { .. }
+                ResidentOutcome::CompletedWithoutResult { .. }
             ));
         }
         assert_eq!(checked.prefix.snapshot().compiler_prefix().next_item(), 1);

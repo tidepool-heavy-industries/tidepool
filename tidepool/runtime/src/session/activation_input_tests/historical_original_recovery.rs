@@ -713,50 +713,27 @@ fn execute_historical_cell(
                 resident.adopt_checked_declaration(reservation).unwrap();
             });
         } else {
+            assert_eq!(item.kind(), CheckedItemKind::Bind);
             let (bound, compiled, reservation) = checked.compile_binding(resident, index);
+            let [binder] = bound.as_slice() else {
+                panic!("historical readers each capture one named value");
+            };
+            assert_eq!(item.binders(), [binder.name.as_str()]);
             let outcome = source_action(resident, |resident, settlement| {
-                if item.kind() == CheckedItemKind::Bind {
-                    match bound.as_slice() {
-                        [] => resident.run_with_sites(
-                            "historical-original",
-                            compiled.code(),
-                            settlement,
-                        ),
-                        [binder] => resident.run_bind_with_sites(
-                            &binder.name,
-                            compiled.code(),
-                            binder,
-                            reservation.value_generation().unwrap(),
-                            settlement,
-                        ),
-                        _ => resident.run_projected_bind_with_sites(
-                            "historical-original",
-                            compiled.code(),
-                            &bound,
-                            reservation.value_generation().unwrap(),
-                            settlement,
-                        ),
-                    }
-                } else {
-                    assert_eq!(bound.len(), 1);
-                    resident.run_with_sites("expression_discard", compiled.code(), settlement)
-                }
+                resident.run_bind_with_sites(
+                    &binder.name,
+                    compiled.code(),
+                    binder,
+                    reservation.value_generation().unwrap(),
+                    settlement,
+                )
             })
             .unwrap();
-            assert!(
-                matches!(outcome, ResidentOutcome::Completed { .. }),
-                "historical cell completes: {outcome:?}"
-            );
+            let ResidentOutcome::Completed { result, .. } = outcome else {
+                panic!("historical cell must return the authored binding: {outcome:?}")
+            };
             if let Some((name, expected)) = expected_result {
-                if item.binders() == [name] {
-                    assert_eq!(bound.len(), 1);
-                    assert_eq!(
-                        bound[0].name, name,
-                        "the exact checked result binder executes"
-                    );
-                    let ResidentOutcome::Completed { result, .. } = outcome else {
-                        unreachable!()
-                    };
+                if binder.name == name {
                     assert_eq!(result.to_json(), serde_json::json!(expected));
                     expected_result_seen = true;
                 }

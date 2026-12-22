@@ -561,7 +561,37 @@ where
     .map_err(Into::into)
 }
 
-/// Compile and execute every issued item; only actual completion advances World.
+pub(in crate::session) fn adopt_fixture_pure_discard<H, O>(
+    resident: &mut ResidentSession<H, O>,
+    reservation: Arc<crate::session::RuntimeCheckedItemAdmission>,
+) -> Result<(), crate::session::SessionError>
+where
+    H: crate::DispatchEffect<O> + Send,
+    O: OutputSink + Sync,
+{
+    let prefix = reservation.prefix().clone();
+    let index = reservation.item().index();
+    let issued = &prefix.cell_program().items()[index];
+    assert_eq!(
+        issued.checked_item().requirement(),
+        tidepool_toolchain::checked_cell::CheckedItemRequirement::PureDiscard
+    );
+    assert!(issued.native().is_none());
+    assert!(issued.native_turn_bytes().is_none());
+    assert!(issued.native_products().is_none());
+    assert!(reservation.generation().is_none());
+    assert!(reservation.item().signatures().is_empty());
+    assert_eq!(prefix.snapshot().compiler_prefix().next_item(), index);
+    let warnings = resident.adopt_checked_pure_discard(reservation)?;
+    assert_eq!(
+        warnings,
+        issued.checked_item().pure_discard_warnings().unwrap()
+    );
+    assert_eq!(prefix.snapshot().compiler_prefix().next_item(), index + 1);
+    Ok(())
+}
+
+/// Complete each issued item in order under its original source.
 pub(in crate::session) fn execute_fixture_cell_for<H, O>(
     resident: &mut ResidentSession<H, O>,
     source_owner: &Arc<crate::session::RuntimeLexicalScopeLease>,
@@ -577,6 +607,8 @@ where
     H: crate::DispatchEffect<O> + Send,
     O: OutputSink + Sync,
 {
+    use tidepool_toolchain::checked_cell::{CheckedItemKind, CheckedItemRequirement};
+
     let original = source_owner.original_source().clone();
     let admission = plan_fixture_cell_for(resident, recipe, source, execution.clone())
         .expect("plan the cell through its actual World");
@@ -610,13 +642,18 @@ where
             resident.admit_checked_item(prefix.clone(), item.clone())
         })
         .unwrap();
-        if item.kind() == tidepool_toolchain::checked_cell::CheckedItemKind::Declaration {
+        if item.requirement() == CheckedItemRequirement::Declaration {
             let committed =
                 source_action_with_original(resident, original.clone(), |resident, _| {
                     resident.adopt_checked_declaration(reservation)
                 })
                 .unwrap();
             declarations.push(committed.generation);
+        } else if item.requirement() == CheckedItemRequirement::PureDiscard {
+            source_action_with_original(resident, original.clone(), |resident, _| {
+                adopt_fixture_pure_discard(resident, reservation)
+            })
+            .unwrap();
         } else {
             let turn::TurnResult::Bind {
                 bound, compiled, ..
@@ -626,7 +663,11 @@ where
             };
             let outcome =
                 source_action_with_original(resident, original.clone(), |resident, report| {
-                    if item.kind() == tidepool_toolchain::checked_cell::CheckedItemKind::Bind {
+                    if bound.is_empty() {
+                        assert!(item.binders().is_empty());
+                        resident.run_discarding_result(compiled.code(), report)
+                    } else {
+                        assert_eq!(item.kind(), CheckedItemKind::Bind);
                         assert_eq!(bound.len(), 1);
                         resident.run_bind_with_sites(
                             &bound[0].name,
@@ -635,24 +676,19 @@ where
                             reservation.value_generation().unwrap(),
                             report,
                         )
-                    } else {
-                        assert_eq!(
-                            item.kind(),
-                            tidepool_toolchain::checked_cell::CheckedItemKind::Expression
-                        );
-                        assert!(
-                            bound.is_empty(),
-                            "expression completion has no result binding"
-                        );
-                        resident.run_with_sites("expression_discard", compiled.code(), report)
                     }
                 })
                 .unwrap();
-            assert!(
-                matches!(outcome, ResidentOutcome::Completed { .. }),
-                "actual publication value must complete: {outcome:?}"
-            );
-            if item.kind() == tidepool_toolchain::checked_cell::CheckedItemKind::Bind {
+            if bound.is_empty() {
+                assert!(
+                    matches!(outcome, ResidentOutcome::CompletedWithoutResult { .. }),
+                    "a discarded return must complete without a value: {outcome:?}"
+                );
+            } else {
+                assert!(
+                    matches!(outcome, ResidentOutcome::Completed { .. }),
+                    "actual publication value must complete: {outcome:?}"
+                );
                 let visible = resident
                     .public_visibility_snapshot_in(execution.private_scope())
                     .unwrap();
@@ -667,7 +703,7 @@ where
         assert_eq!(
             tidepool_extract_cmd::extract_spawn_count(),
             before_native,
-            "execution consumes its sealed native program without recompilation"
+            "ordered completion must not recompile a sealed item"
         );
     }
     resident.set_run_context(previous).unwrap();

@@ -516,28 +516,12 @@ fn paired_join_compiles_source_hidden_checked_bind_in_fresh_worker() {
         "makeResult (42 :: Int)",
     );
     assert!(checked.checked_item(0).unwrap().signatures().is_empty());
-    let turn::TurnResult::Bind {
-        bound, compiled, ..
-    } = turn::consume_cell_program_item(reservation.clone()).unwrap()
-    else {
-        panic!("expected checked expression")
-    };
-    assert!(bound.is_empty());
-    let outcome = source_action_with_original(
+    source_action_with_original(
         &mut resident,
         source.original_source().clone(),
-        |resident, report| resident.run_with_sites("expression_discard", compiled.code(), report),
+        |resident, _| adopt_fixture_pure_discard(resident, reservation),
     )
-    .unwrap();
-    assert!(matches!(outcome, ResidentOutcome::Completed { .. }));
-    assert_eq!(
-        reservation
-            .prefix()
-            .snapshot()
-            .compiler_prefix()
-            .next_item(),
-        1
-    );
+    .expect("the hidden nominal type needs no value or native entry for a pure observation");
     resident
         .set_run_context(SessionRunContext {
             lexical_scope: public,
@@ -563,10 +547,10 @@ fn paired_join_compiles_source_hidden_checked_bind_in_fresh_worker() {
         panic!("expected answer observation")
     };
     assert!(bound.is_empty());
-    let ResidentOutcome::Completed { .. } = source_action_with_original(
+    let ResidentOutcome::CompletedWithoutResult { .. } = source_action_with_original(
         &mut resident,
         source.original_source().clone(),
-        |resident, report| resident.run_with_sites("expression_discard", compiled.code(), report),
+        |resident, report| resident.run_discarding_result(compiled.code(), report),
     )
     .unwrap() else {
         panic!("retained original answer must execute")
@@ -756,12 +740,10 @@ fn fresh_child_declaration_keeps_its_type_after_request_facade_withdrawal() {
         source_action_with_original(
             &mut resident,
             child.original_source().clone(),
-            |resident, report| {
-                resident.run_with_sites("expression_discard", compiled.code(), report)
-            }
+            |resident, report| { resident.run_discarding_result(compiled.code(), report) }
         )
         .unwrap(),
-        ResidentOutcome::Completed { .. }
+        ResidentOutcome::CompletedWithoutResult { .. }
     ));
     assert_eq!(
         reservation

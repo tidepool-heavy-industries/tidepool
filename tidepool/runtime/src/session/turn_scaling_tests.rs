@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 use tidepool_codegen::{prepared_program::ImageRegistry, scope::ScopeId};
 use tidepool_repr::SessionId;
 use tidepool_testing::effect_surface::TestEffectSurface;
-use tidepool_toolchain::checked_cell::CheckedItemKind;
+use tidepool_toolchain::checked_cell::{CheckedItemKind, CheckedItemRequirement};
 use tracing_subscriber::prelude::*;
 
 const MAX_CAPTURED_CELLS: usize = 512;
@@ -1651,17 +1651,24 @@ fn assert_compiler_work(
 
     let mut owners = std::collections::BTreeMap::new();
     for item in program.items() {
-        let owner = if let Some(native) = item.native() {
-            let entry = native.typed_entry().entry();
-            (entry.unit.clone(), entry.module.clone(), "typed_segment")
-        } else {
-            let declaration = item.checked_item().planned_declaration().unwrap();
-            let owner = declaration.product().owner();
-            (
-                owner.unit.clone(),
-                owner.module.clone(),
-                "world_original_declaration",
-            )
+        let owner = match item.checked_item().requirement() {
+            CheckedItemRequirement::PureDiscard => {
+                assert!(item.native().is_none());
+                continue;
+            }
+            CheckedItemRequirement::Executable => {
+                let entry = item.native().unwrap().typed_entry().entry();
+                (entry.unit.clone(), entry.module.clone(), "typed_segment")
+            }
+            CheckedItemRequirement::Declaration => {
+                let declaration = item.checked_item().planned_declaration().unwrap();
+                let owner = declaration.product().owner();
+                (
+                    owner.unit.clone(),
+                    owner.module.clone(),
+                    "world_original_declaration",
+                )
+            }
         };
         if let Some(previous) = owners.insert((owner.0, owner.1), owner.2) {
             assert_eq!(previous, owner.2);
@@ -1950,8 +1957,8 @@ where
     H: crate::DispatchEffect<QuietOutput> + Send,
 {
     use crate::session::resident::world_cell_test_support::{
-        bootstrap_world_for, fixture_cell_recipe, plan_fixture_specification_for,
-        source_action_with_original,
+        adopt_fixture_pure_discard, bootstrap_world_for, fixture_cell_recipe,
+        plan_fixture_specification_for, source_action_with_original,
     };
     let cell_started = Instant::now();
     let previous_context = resident.run_context();
@@ -2207,7 +2214,20 @@ where
                 source_action_with_original(resident, original.clone(), |resident, _| {
                     resident.admit_checked_item(prefix.clone(), item.clone())
                 })?;
-            if item.kind() == CheckedItemKind::Declaration {
+            if item.requirement() == CheckedItemRequirement::PureDiscard {
+                measured(
+                    resident,
+                    images,
+                    scenario,
+                    &format!("{label}.pure_discard"),
+                    Some(index),
+                    |resident| {
+                        source_action_with_original(resident, original.clone(), |resident, _| {
+                            adopt_fixture_pure_discard(resident, reservation)
+                        })
+                    },
+                )?;
+            } else if item.requirement() == CheckedItemRequirement::Declaration {
                 let generation = reservation
                     .generation()
                     .expect("authored declaration generation");
@@ -2321,7 +2341,7 @@ where
                             .collect::<Vec<_>>(),
                         "native recipe must preserve the complete checked binder inventory"
                     );
-                    measured(
+                    let outcome = measured(
                         resident,
                         images,
                         scenario,
@@ -2333,7 +2353,7 @@ where
                                     resident,
                                     original.clone(),
                                     |resident, settlement| {
-                                        resident.run_with_sites(label, compiled.code(), settlement)
+                                        resident.run_discarding_result(compiled.code(), settlement)
                                     },
                                 )
                             } else if bound.len() == 1 {
@@ -2367,6 +2387,12 @@ where
                             }
                         },
                     )?;
+                    if bound.len() != 1 {
+                        assert!(matches!(
+                            outcome,
+                            crate::session::ResidentOutcome::CompletedWithoutResult { .. }
+                        ), "empty and projected binds must complete without presentation: {outcome:?}");
+                    }
                 } else {
                     let observed = measured(
                         resident,
@@ -2379,11 +2405,7 @@ where
                                 resident,
                                 original.clone(),
                                 |resident, settlement| {
-                                    resident.run_with_sites(
-                                        "expression_discard",
-                                        compiled.code(),
-                                        settlement,
-                                    )
+                                    resident.run_discarding_result(compiled.code(), settlement)
                                 },
                             )
                         },
@@ -2395,7 +2417,10 @@ where
                     let outcome = observed?;
                     if let Some(expected) = expected_observation {
                         assert!(
-                            matches!(outcome, crate::session::ResidentOutcome::Completed { .. }),
+                            matches!(
+                                outcome,
+                                crate::session::ResidentOutcome::CompletedWithoutResult { .. }
+                            ),
                             "guarded integer {expected} capture did not complete: {outcome:?}"
                         );
                         assert!(bound.is_empty(), "expressions have no result binder");
@@ -3230,6 +3255,13 @@ fn generic_program_admission_preserves_delayed_capture_prefix() {
     let _public_source = persistent.adopt_initial_notebook_scope(public).unwrap();
     let mut resident =
         ResidentSession::from_persistent_for_test(frunk::HNil, QuietOutput, persistent);
+    // The pure observation occupies a real position before the action that
+    // forces the delayed value and verifies its result.
+    let source = format!(
+        "{}\n{}",
+        include_str!("fixtures/compiled-cell-delayed-capture.hs"),
+        guarded_integer_capture_source("later", 29),
+    );
     try_execute_cell_with_template_imports_expectation_observed(
         &mut resident,
         public,
@@ -3237,7 +3269,7 @@ fn generic_program_admission_preserves_delayed_capture_prefix() {
         &images,
         (0, 0),
         "delayed_capture_prefix",
-        include_str!("fixtures/compiled-cell-delayed-capture.hs"),
+        &source,
         CellDeclarationExpectation::Total(0),
         &ScalePublication::Ephemeral,
         AuthorityChecks::Configured,
@@ -3246,7 +3278,13 @@ fn generic_program_admission_preserves_delayed_capture_prefix() {
         |program| {
             use tidepool_toolchain::artifact_inventory::NativeRequirementRoot;
             assert_eq!(program.typed_segments().len(), 1);
-            assert_eq!(program.items().len(), 7);
+            assert_eq!(program.items().len(), 8);
+            assert_eq!(
+                program.items()[6].checked_item().requirement(),
+                CheckedItemRequirement::PureDiscard
+            );
+            assert!(program.items()[6].native().is_none());
+            assert!(program.items()[7].native().is_some());
             let captures = program.items()[..6]
                 .iter()
                 .map(|item| {

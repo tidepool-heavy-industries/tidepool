@@ -2005,10 +2005,10 @@ fn completed_checked_metadata_does_not_retain_compiler_work_custody() {
     assert!(bound.is_empty(), "the metadata control captures no value");
     assert!(matches!(
         source_action(&mut resident, |resident, report| {
-            resident.run_with_sites("zeroCapture", compiled.code(), report)
+            resident.run_discarding_result(compiled.code(), report)
         })
         .unwrap(),
-        ResidentOutcome::Completed { .. }
+        ResidentOutcome::CompletedWithoutResult { .. }
     ));
     assert_eq!(checked.prefix.snapshot().compiler_prefix().next_item(), 1);
     assert!(Arc::ptr_eq(checked.prefix.admission(), &admission_facts));
