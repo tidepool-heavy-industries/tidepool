@@ -2,7 +2,7 @@
 {-# LANGUAGE ForeignFunctionInterface #-}
 {-# LANGUAGE PatternSynonyms #-}
 
-module RequestInputsTest (worldOperandIdentityVectors, worldProductIdentityVectors, canonicalLoadFailureTransport, candidateNativeCensusTransport, diagnosticCounterCapture, ownedArenaRangeReads, artifactByteOwnership, sourceEvidenceEquality, worldDependencyEvidenceHistory, requestInputHistories, requestInputBoundaries, retainedCompilationPublication, fixtureIssuerCountingHistories, ownedScopeInputReuse, capturedCanonicalPromotionRefusesReadableMissingInputs, compilerTimingControl, validationTimingControl, compilerTimingRoundtrip, compilerTaskAttemptHistories, freshOutputSealSetLaws, worldRowBudgetChecks, compilerServiceBootBoundaries, worldTransportRelease, worldCellPlanReacquisition, worldCellAdmissionParse, worldSelectedHomeSupport, worldPackageRelationOffers, worldCanonicalOriginalReuse, worldCarriedImportTypes, worldCarriedLiteralBash, worldBashMixedInputs, worldImportProvenanceLaws, worldResidencyBoundaries, worldRecoveryCustody, worldRejectionDiagnosticBoundaries, worldValueTypeHistories, worldCapturedValueTypeHistories, worldHistoricalValueTypeSelections, bufferedImportSyntaxBoundaries, bufferedImportRefinementLineage) where
+module RequestInputsTest (unusedArgumentBoundaries, unusedPackageEvidence, worldOperandIdentityVectors, worldProductIdentityVectors, canonicalLoadFailureTransport, candidateNativeCensusTransport, diagnosticCounterCapture, ownedArenaRangeReads, artifactByteOwnership, sourceEvidenceEquality, worldDependencyEvidenceHistory, requestInputHistories, requestInputBoundaries, retainedCompilationPublication, fixtureIssuerCountingHistories, ownedScopeInputReuse, capturedCanonicalPromotionRefusesReadableMissingInputs, compilerTimingControl, validationTimingControl, compilerTimingRoundtrip, compilerTaskAttemptHistories, freshOutputSealSetLaws, worldRowBudgetChecks, compilerServiceBootBoundaries, worldTransportRelease, worldCellPlanReacquisition, worldCellAdmissionParse, worldSelectedHomeSupport, worldPackageRelationOffers, worldCanonicalOriginalReuse, worldCarriedImportTypes, worldCarriedLiteralBash, worldBashMixedInputs, worldImportProvenanceLaws, worldResidencyBoundaries, worldRecoveryCustody, worldRejectionDiagnosticBoundaries, worldValueTypeHistories, worldCapturedValueTypeHistories, worldHistoricalValueTypeSelections, bufferedImportSyntaxBoundaries, bufferedImportRefinementLineage) where
 
 import Tidepool.GhcPipeline (WorldCellStageIdentity(..), encodeWorldCellStageIdentity, worldProductContextDigest, PhasePreparationWork(..), pprNativeInputBasis, pprAcceptedCandidates, scopedParserFlags)
 import Tidepool.RequestCompletion (finishCompletion, captureCompletion, completionResult, completionFailures, completionAsync, BodyOutcome(..), CleanupStage(CompilerScopeRestore), cleanupStage, cleanupException)
@@ -216,7 +216,7 @@ import Tidepool.CompilerProducts (productVersionFromDigests, prepareCompilerProj
   , lookupStageGroupMetadata, selectStageGroupMetadata
   , stagedOriginalOutputFiles, publishStagedOriginalProducts, CertifiedOriginalProducts, certifiedOriginalProducts, certifiedSourceOriginals
   , stagedOriginalReference, stagedOriginalBinders, validateStagedPriorHomeGroups, preparedProductInventory)
-import Tidepool.ExecutionProjection (ProjectionContext(..), ProjectionError(..), preparedModuleProductOutcomes, preparedTopIdentities, preparedTargetReferences)
+import Tidepool.ExecutionProjection (omitAbsentArguments, ProjectionContext(..), ProjectionError(..), preparedModuleProductOutcomes, preparedTopIdentities, preparedTargetReferences)
 import System.Mem.StableName (makeStableName)
 import Tidepool.ExecutionEncode (prepareProjectedGroupEncoding, moduleProductInput, moduleProductSize, prepareModuleProductEncoding,
   moduleProductBytes, moduleProductDigest, ModuleProductGroups(..), retainModuleProductDonor)
@@ -5593,6 +5593,122 @@ packageRelationRetention = do
   miss inputs
   kept <- moduleRowRetention owner
   unless (kept == (0,0,0)) (fail "package relation exceeded the optional retention budget")
+
+-- Use a small projected application so one fact can be varied at a time.
+-- The argument thunk fails if entered. The callee's other parameter may
+-- escape from a nested closure even when the outer expression is a let.
+unusedArgumentBoundaries :: IO ()
+unusedArgumentBoundaries = do
+  let symbol = SymbolIdentity "pkg" "Defs" "value" "arbitrary" Nothing
+      entry = SymbolIdentity "main" "Driver" "value" "entry" Nothing
+      envelope = Schema.ProgramEnvelope Schema.schemaVersion "profile" "ghc" Schema.executionAbiVersion
+        (Schema.TargetDescriptor Schema.X86_64 Schema.LittleEndian 64 64 "sysv64" [])
+      graph = Schema.TypeGraph mempty mempty
+      lifted = Schema.LiftedRefRep
+      result = Schema.Returns [lifted]
+      sid = Schema.SignatureId 0
+      sidThunk = Schema.SignatureId 1
+      sig = Schema.Signature [lifted,lifted] result
+      signatures = [sig, Schema.Signature [] result]
+      a = Schema.ValueId 1
+      b = Schema.ValueId 2
+      arg = Schema.Ref . Schema.Local
+      top name rhs = Schema.NonRecursive (Schema.TopBinding name (Schema.HeapBinding (Schema.ValueId 0) rhs))
+      producer contract expr = Schema.ProjectedGroup 0 [symbol] $ Schema.ProjectedGroupBody envelope
+        [contract,Schema.Signature [] result] [] [] [] [top symbol (Schema.Function sid [a,b] [] expr)] graph [] [] Nothing
+      first = producer sig (Schema.Return [arg a])
+      slot = Schema.GlobalDecl symbol lifted (Just sid) True Nothing
+      operation = Schema.OperationDecl (Schema.WiredInErrorIdentity Schema.WiredImpossible) sidThunk
+      failure = Schema.HeapBinding b (Schema.Thunk sidThunk Schema.Memoize [] (Schema.Operation (Schema.OperationId 0) []))
+      call slots = Schema.Call (Schema.Ref (Schema.Global (Schema.GlobalId 0))) sid slots
+      input actual = Schema.Let (Schema.NonRecursive failure) (call actual)
+      target decl expr = Schema.WireProgram envelope (signatures ++ [Schema.Signature [lifted] result])
+        [decl] [] [operation] [top entry (Schema.Function (Schema.SignatureId 2) [a] [] expr)]
+        (Schema.ValueId 0) graph [] [] Nothing
+      original = target slot (input [arg a,arg b])
+      optimize body = omitAbsentArguments [symbol] (Map.singleton symbol body)
+      same reason before after = unless (before == after) $ fail reason
+      keep reason body program = same reason program (optimize body program)
+      nested = Schema.HeapBinding (Schema.ValueId 3) (Schema.Thunk sidThunk Schema.Memoize [Schema.Local b] (Schema.Return [arg b]))
+  same "call did not preserve ABI, authority or the first argument"
+    (target slot (call [arg a,Schema.Rubbish lifted])) (optimize first original)
+  same "a missing acquisition changed the target" original (omitAbsentArguments [] (Map.singleton symbol first) original)
+  keep "retained import" first (target (slot { Schema.globalRequiredGeneration = Just 7 }) (input [arg a,arg b]))
+  keep "not known evaluated" first (target (slot { Schema.globalRequiredEvaluated = False }) (input [arg a,arg b]))
+  keep "partial application" (producer sig (Schema.Return [arg b])) (target slot (input [arg b]))
+  keep "oversaturated application" first (target slot (input [arg a,arg b,arg a]))
+  keep "wrong selected binder" (first { projectedBinders = [symbol { symbolUnit = "other" }] }) original
+  keep "capture-dependent proof" first (target slot (Schema.Let (Schema.NonRecursive
+    (Schema.HeapBinding b (Schema.Thunk sidThunk Schema.Memoize [Schema.Local a] (Schema.Return [arg a]))))
+    (call [arg a,arg b])))
+  keep "incompatible signature" (producer (Schema.Signature [lifted,lifted] Schema.NoSuccess) (Schema.Return [arg a])) original
+  keep "forcing a potentially failing argument" (producer sig (Schema.Enter (arg b) sidThunk)) original
+  keep "captured argument" (producer sig (Schema.Let (Schema.NonRecursive nested) (Schema.Return [arg (Schema.ValueId 3)]))) original
+  keep "use in a join" (producer sig (Schema.LetJoins
+    (Schema.NonRecursive (Schema.JoinBinding (Schema.JoinId 0) sidThunk [] (Schema.Return [arg b])))
+    (Schema.Jump (Schema.JoinId 0) []))) original
+  same "live argument shared with an unused slot lost its thunk"
+    (target slot (input [arg b,Schema.Rubbish lifted]))
+    (optimize first (target slot (input [arg b,arg b])))
+
+-- Force membership under a real typed segment, with an effect away from
+-- the head of the row. An ordinary module can float this proof to a sibling.
+unusedPackageEvidence :: IO ()
+unusedPackageEvidence = withCapturedWorldContext $ \handles work producer profile parcel _ -> do
+  generatedRoot <- lookupEnv "TIDEPOOL_TEST_EFFECTS_DIR" >>= maybe
+    (fail "missing declared generated effects source resource") pure
+  generated <- captureWorldSourceFiles generatedRoot generatedRoot
+  let support = BS8.unlines
+        ["{-# LANGUAGE FlexibleContexts, MonoLocalBinds #-}", "module Evidence where"
+        ,"import Control.Monad.Freer (Eff,Member,send)"
+        ,"instance MonadFail (Eff effects) where fail = error"
+        ,"{-# NOINLINE request #-}", "request :: Member Maybe effects => Int -> Eff effects Int"
+        ,"request n = send (Just n)"]
+      template = unlines
+        ["{-# LANGUAGE DataKinds, FlexibleContexts #-}", "{{CELL_PRAGMAS}}"
+        ,"module CellCheck where","import Prelude","import Control.Monad.Freer (Eff)"
+        ,"import qualified Evidence", "{{CELL_IMPORTS}}"
+        ,"type Effects = '[[], Either Bool, Either Int, Either Char, Maybe]"
+        ,"__tidepoolInEffectRow :: Eff Effects value -> Eff Effects value"
+        ,"__tidepoolInEffectRow = id", "{{CELL_DECLS}}"
+        ,"__tidepool_cell_check :: Eff Effects ()"
+        ,"__tidepool_cell_check = do { {{CELL_BODY}} ; pure () }"]
+      recipe = WorldCellRecipe "answer <- Evidence.request 17" template []
+      output = work </> "evidence"
+  (packet,_) <- writeWorldCellAdmissionPacketWithSources handles work producer profile parcel
+    (("Evidence.hs",support):generated)
+  facts <- newExactInputOwner >>= \owner -> readWorldInputsWithOwner owner packet
+  directory <- canonicalizePath work
+  createDirectory output
+  let identity = worldInputsIdentity facts
+  withRootedCompilerEnvironment directory $ withQuietStdout $
+    withResidentCompilerScopes [] $ \scopes -> scopes (pure ()) $ \compiler -> do
+      ExactInputsReady _ reference _ <- scopedEnsureWorld compiler
+        (ExactInputsRequest identity (CompleteExactInputs packet))
+      planArgs <- decodeWorldArgs [WorldCellPlan
+        (WorldCellPlanRequest identity reference recipe Nothing (work </> "plan.cbor"))]
+      plan <- (withBoundCompilerRequest (const (pure ())) compiler (admitFixtureRequest planArgs)
+        >=> finishCompletion) runBoundWorldCellPlan
+      let question = WorldCellPrepareRequest identity reference recipe Nothing plan
+            (BS.replicate 32 9) 17 [(0,PlannedBind 41)] output (output </> "prepared.cbor") [] []
+      args <- decodeWorldArgs [WorldCellPrepare question]
+      (withBoundCompilerRequest (const (pure ())) compiler (admitFixtureRequest args)
+        >=> finishCompletion) $ \request -> do
+          completed <- prepareWorldCell request >>= either (fail . show) pure
+          mapM_ (commitPreparedWorldDependencies request) completed
+      TList fields <- readCodecTerm (output </> "item-0" </> "__prepared.prepared.cbor")
+      TList globals:_:_:TList frames:_ <- pure (drop 7 fields)
+      names <- forM globals $ \global -> do
+        TList (TList [_,_,_,TString name,_]:_) <- pure global
+        pure name
+      let calls = [(names !! index,arguments)
+            | TList [TInt 2,TList [TInt 0,TList [TInt 1,TInt index]],_,TList arguments] <- frames]
+          absent = TList [TInt 3,TList [TInt 1]]
+      unless ("$fIfNotFoundt:w" `elem` names && "$fIfNotFoundt:w" `notElem` map fst calls
+          && case lookup "$fMembertr" calls of
+            Just [index,proof] -> index /= absent && proof == absent
+            _ -> False) $
+        fail ("expected an intact row index and one absent argument, got " ++ show (length frames,names,calls))
 
 -- Reconstruct every package owner and import slot from a single target's
 -- physical envelopes. The repeated request receives only the file offer.

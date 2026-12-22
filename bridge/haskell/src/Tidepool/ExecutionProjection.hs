@@ -6,6 +6,7 @@ module Tidepool.ExecutionProjection
   , ProjectionError(..)
   , projectPrepared
   , projectPreparedTarget
+  , omitAbsentArguments
   , projectPreparedTargetWithConstructors
   , ProjectedGroup(..), ProjectedGroupBody(..)
   , projectPreparedModuleGroups, projectPreparedModuleGroupsSelected
@@ -71,7 +72,7 @@ module Tidepool.ExecutionProjection
 import Control.Exception (evaluate)
 import Data.Unique qualified as Issuance
 import Control.Concurrent.MVar (MVar, newMVar, readMVar, modifyMVar, modifyMVar_)
-import Control.Monad (foldM, forM, forM_, unless, when)
+import Control.Monad (foldM, forM, forM_, unless, when, zipWithM)
 import Control.Monad.Except (ExceptT, liftEither, runExceptT, throwError)
 import Control.Monad.State.Strict
 import Data.Bits (shiftR)
@@ -1889,14 +1890,106 @@ projectPreparedPackageProjection cache env hostBindings targetName
     checkedContext selected checkedIdentities
   let localHomeBindings = Set.fromList
         [identity | identity <- candidateBindingIdentities candidate, isHomeUnit (symbolOwner identity)]
-      attach (program, constructors) demand originalImports ticket =
-        let targetImports = [globalIdentity global | global <- programGlobals program, isPackageImport global]
+      attach (target, constructors) demand originalImports ticket =
+        let targetImports = [globalIdentity global | global <- programGlobals target, isPackageImport global]
+            program = omitAbsentArguments targetImports imported target
             bytes = encodeWireProgram program
         in PreparedPackageTarget ticket targetName program bytes (SHA256.hash bytes) constructors graph targetImports
           (originalExternalHomeImports demand) (originalExternalHomeGroups demand)
           (originalExternalPriorHomeGroups demand) (originalExternalHistoricalHomeImports demand)
           originalImports localHomeBindings
   pure (PreparedPackageProjection candidate localHomeBindings checkpoint attach)
+
+-- Native calls carry the resolved package product and a concrete import
+-- contract. An unused lifted formal can take the ABI's existing rubbish value.
+-- Do this only on the entry, after projection, so recovery, source and site
+-- obligations (including imports made solely by a discarded proof) stay intact.
+omitAbsentArguments :: [SymbolIdentity] -> Map SymbolIdentity ProjectedGroup -> WireProgram -> WireProgram
+omitAbsentArguments roots selected program
+  | Map.null calls = program
+  | otherwise = program { programBindings = map rewriteEntry (programBindings program) }
+  where
+    packages = Set.fromList roots
+    signaturesById = Seq.fromList (programSignatures program)
+    signature (SignatureId index) = Seq.lookup (fromIntegral index) signaturesById
+    -- Inspect only directly called exports. The package index already proves
+    -- uniqueness for this target before the projection can be attached.
+    calls = Map.fromList
+      [ (GlobalId index,(slot,ignored))
+      | (index,global) <- zip [0..] (programGlobals program)
+      , let symbol = globalIdentity global
+      , Set.member symbol packages
+      , globalRep global == LiftedRefRep, globalRequiredEvaluated global
+      , isNothing (globalRequiredGeneration global)
+      , Just slot <- [globalEntrySignature global], Just contract <- [signature slot]
+      , Returns{} <- [signatureResults contract], LiftedRefRep `elem` signatureArguments contract
+      , Just group <- [Map.lookup symbol selected], projectedBinders group == [symbol]
+      , let body = projectedBody group
+      , projectedEnvelope body == programEnvelope program
+      , [NonRecursive (TopBinding name (HeapBinding _ (Function (SignatureId sig) args [] expr)))]
+          <- [projectedBindings body], name == symbol
+      , Seq.lookup (fromIntegral sig) (Seq.fromList (projectedSignatures body)) == Just contract
+      , let reps = signatureArguments contract
+      , length args == length reps
+      , let used = execState (visitArguments Map.empty Set.empty expr) Map.empty
+            ignored = zipWith (\arg rep -> rep == LiftedRefRep && Map.notMember arg used) args reps
+      ]
+    rewriteEntry (NonRecursive (TopBinding name (HeapBinding value rhs)))
+      | value == programEntry program = NonRecursive (TopBinding name (HeapBinding value (rewrite rhs)))
+    rewriteEntry group = group
+    rewrite (Thunk sig policy captures expr) = Thunk sig policy captures (run expr)
+    rewrite (Function sig args captures expr) = Function sig args captures (run expr)
+    rewrite rhs = rhs
+    run expr = evalState (visitArguments calls Set.empty expr) Map.empty
+
+-- Value ids are unique in a projection. An ordinary use anywhere, including
+-- a capture or a join, wins over every absent use of the same value.
+data ArgumentUse = AbsentOnly | Referenced deriving (Eq,Ord)
+
+visitArguments :: Map GlobalId (SignatureId,[Bool]) -> Set ValueId -> Expr
+  -> State (Map ValueId ArgumentUse) Expr
+visitArguments calls closed = walk
+  where
+    record :: ArgumentUse -> ValueId -> State (Map ValueId ArgumentUse) ()
+    record use value = modify' (Map.insertWith max value use)
+    ref (Local value) = record Referenced value
+    ref (Global _) = pure ()
+    atom (Ref value) = ref value
+    atom _ = pure ()
+    argument True (Ref (Local value)) | Set.member value closed =
+      record AbsentOnly value >> pure (Rubbish LiftedRefRep)
+    argument _ value = atom value >> pure value
+    walk expr = case expr of
+      Call callee@(Ref (Global global)) slot args
+        | not (Set.null closed), Just (expected,ignored) <- Map.lookup global calls
+        , slot == expected, length args == length ignored ->
+            Call callee slot <$> zipWithM argument ignored args
+      Call callee _ args -> refs (callee:args)
+      Return args -> refs args
+      Enter callee _ -> refs [callee]
+      Operation _ args -> refs args
+      Construct _ args -> refs args
+      Jump _ args -> refs args
+      Case scrutinee value result kind alternatives ->
+        Case <$> walk scrutinee <*> pure value <*> pure result <*> pure kind <*> traverse alt alternatives
+      LetJoins joins' body -> LetJoins <$> group joinBinding joins' <*> walk body
+      Let (NonRecursive binding@(HeapBinding value (Thunk _ _ [] _))) body -> do
+        body' <- visitArguments calls (Set.insert value closed) body
+        use <- gets (Map.lookup value)
+        if use == Just AbsentOnly then pure body'
+          else (\binding' -> Let (NonRecursive binding') body') <$> heap binding
+      Let bindings body -> Let <$> group heap bindings <*> walk body
+      where refs args = mapM_ atom args >> pure expr
+    alt (Alternative pattern' values' body) = Alternative pattern' values' <$> walk body
+    joinBinding (JoinBinding name sig args body) = JoinBinding name sig args <$> walk body
+    group :: (a -> State (Map ValueId ArgumentUse) a) -> Group a -> State (Map ValueId ArgumentUse) (Group a)
+    group f (NonRecursive binding) = NonRecursive <$> f binding
+    group f (Recursive bindings) = Recursive <$> traverse f bindings
+    heap (HeapBinding value rhs) = HeapBinding value <$> case rhs of
+      Function sig args captures body -> mapM_ ref captures >> Function sig args captures <$> walk body
+      Thunk sig policy captures body -> mapM_ ref captures >> Thunk sig policy captures <$> walk body
+      Constructor _ args -> mapM_ atom args >> pure rhs
+      Bytes _ -> pure rhs
 
 -- The exact compiler Names travel with their stable full-owner identities.
 -- Filtering groups before assigning private spellings would change collisions.
