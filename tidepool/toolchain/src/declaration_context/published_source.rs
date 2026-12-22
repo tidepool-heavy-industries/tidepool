@@ -770,7 +770,7 @@ impl CompletedOriginalExecution<'_> {
         input: &crate::compile_input::SealedOriginalCompileInput,
         root: &ExactModuleIdentity,
     ) -> Result<Arc<PublishedSourceOriginalSelection>, CompileError> {
-        if !Arc::ptr_eq(self.evidence(), &input.issued_original_execution()) {
+        if !Arc::ptr_eq(self.evidence(), input.issued_original_execution()) {
             return Err(failure(
                 "published source input belongs to another original execution",
             ));

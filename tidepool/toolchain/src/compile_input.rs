@@ -79,8 +79,8 @@ impl SealedOriginalCompileInput {
 
     pub(crate) fn issued_original_execution(
         &self,
-    ) -> Arc<crate::declaration_context::OriginalExecutionEvidence> {
-        self.original_execution.clone()
+    ) -> &Arc<crate::declaration_context::OriginalExecutionEvidence> {
+        &self.original_execution
     }
 
     /// Versioned observation of original source continuity. This string alone
@@ -842,7 +842,7 @@ mod tests {
             &root.path().join("other-entry"),
         )
         .unwrap();
-        let proof = entry.products().original_compile_input.as_ref().unwrap();
+        let proof = entry.products().original_compile_input().unwrap();
         let validated = proof
             .validated_original_source(
                 &proof.target,
@@ -858,14 +858,10 @@ mod tests {
         else {
             panic!("ordinary output must retain actual original execution");
         };
-        let other_input = other_entry
-            .products()
-            .original_compile_input
-            .as_ref()
-            .unwrap();
+        let other_input = other_entry.products().original_compile_input().unwrap();
         assert!(!Arc::ptr_eq(
             &original,
-            &other_input.issued_original_execution()
+            other_input.issued_original_execution()
         ));
         assert_eq!(
             proof.original_input_identity(),

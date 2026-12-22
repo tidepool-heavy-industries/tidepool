@@ -18614,8 +18614,7 @@ pub(crate) mod tests {
         let target = entry.target_owned();
         let products = entry.products();
         let proof = products
-            .original_compile_input
-            .as_ref()
+            .original_compile_input()
             .expect("the actual entry retains its original compile-input issuer");
         let groups = &products.certified_groups;
         let imports = products.pending_imports();

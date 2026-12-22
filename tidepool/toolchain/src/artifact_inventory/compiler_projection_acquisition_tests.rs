@@ -294,8 +294,7 @@ fn authored_promotion_preserves_actual_offered_acquisition() {
                 owner,
                 offers[offered].original_acquisition(),
                 products
-                    .original_compile_input
-                    .as_ref()
+                    .original_compile_input()
                     .unwrap()
                     .original_input_identity(),
                 products.source_selection(),

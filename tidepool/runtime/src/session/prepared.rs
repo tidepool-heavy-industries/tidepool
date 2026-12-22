@@ -1079,33 +1079,7 @@ impl PreparedSourceEntry {
         compiled: Arc<super::turn::CompiledTurn>,
         registry: Arc<ImageRegistry>,
     ) -> Result<Self, super::resident::ResidentError> {
-        let certification = compiled
-            .certification
-            .as_ref()
-            .ok_or(super::resident::ResidentError::UnsealedStartupEntry)?;
-        let output = certification
-            .original_output
-            .as_ref()
-            .ok_or(super::resident::ResidentError::UnsealedStartupEntry)?;
-        let proof = output
-            .original_compile_input
-            .as_ref()
-            .ok_or(super::resident::ResidentError::UnsealedStartupEntry)?;
-        // This is the issuing input allocation, not content or image identity.
-        if !certification
-            .ordinary_original()
-            .is_some_and(|original| Arc::ptr_eq(original, proof))
-        {
-            return Err(super::resident::ResidentError::UnsealedStartupEntry);
-        }
-        if !proof.matches_bundle(
-            &compiled.prepared(),
-            &certification.groups,
-            &certification.target_owners,
-            &certification.package_interfaces,
-            &compiled.table(),
-            &compiled.asks,
-        ) {
+        if !compiled.code().has_valid_ordinary_original() {
             return Err(super::resident::ResidentError::UnsealedStartupEntry);
         }
         let native = Arc::new(ClosedInstantiationPlan::prepare(&compiled, &registry)?);

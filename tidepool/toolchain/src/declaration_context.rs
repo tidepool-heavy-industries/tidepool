@@ -25549,8 +25549,7 @@ mod tests {
                 fixture
                     .entry
                     .products()
-                    .original_compile_input
-                    .as_ref()
+                    .original_compile_input()
                     .unwrap()
                     .original_input_identity()
             )

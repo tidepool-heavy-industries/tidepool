@@ -1491,12 +1491,7 @@ fn nested_publication_digest_cannot_change_recovered_source_or_native_selection(
         .unwrap()
         .with_published_source_originals(&helper_publication)
         .unwrap();
-    let input = fixture
-        .entry
-        .products()
-        .original_compile_input
-        .as_ref()
-        .unwrap();
+    let input = fixture.entry.products().original_compile_input().unwrap();
     let endorsement = before_root
         .endorse_published_original(&root, "nested-root", input.original_input_identity())
         .unwrap();

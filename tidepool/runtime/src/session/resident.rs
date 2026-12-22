@@ -3880,9 +3880,7 @@ fn is_checked_turn(code: &TurnCode<'_>) -> bool {
     code.certification
         .as_ref()
         .as_ref()
-        .is_some_and(|certification| {
-            !matches!(certification.purpose(), TurnPurpose::Ordinary { .. })
-        })
+        .is_some_and(|certification| !matches!(certification.purpose(), TurnPurpose::Ordinary))
 }
 
 fn refuse_checked_turn(code: &TurnCode<'_>) -> Result<(), ResidentError> {
@@ -9363,17 +9361,8 @@ where
                 None => {
                     match certification.purpose() {
                         TurnPurpose::Execution { .. } => {}
-                        TurnPurpose::Ordinary { original } => {
-                            if !original.as_ref().is_some_and(|original| {
-                                original.matches_bundle(
-                                    code.prepared(),
-                                    &certification.groups,
-                                    &certification.target_owners,
-                                    &certification.package_interfaces,
-                                    code.table(),
-                                    code.sites(),
-                                )
-                            }) {
+                        TurnPurpose::Ordinary => {
+                            if !code.has_valid_ordinary_original() {
                                 return Err(PreparedRuntimeError::certified_target_owners().into());
                             }
                         }
@@ -16788,6 +16777,30 @@ mod authored_publication_tests {
                     session.run_startup_entry(entry, settlement)
                 })
             } else {
+                // Keep the exact target, metadata and dependencies, but remove
+                // the issuing output from a private copy of the installation.
+                let mut detached = compiled.code();
+                detached
+                    .certification
+                    .to_mut()
+                    .as_mut()
+                    .unwrap()
+                    .original_output = None;
+                let refused = source_action(&mut session, &source, |session, settlement| {
+                    session.run_with_sites("detached ordinary admission", detached, settlement)
+                });
+                assert!(
+                    matches!(
+                        refused,
+                        Err(ResidentError::Prepared(
+                            PreparedRuntimeError::CertifiedTargetOwners { .. }
+                        ))
+                    ),
+                    "expected a missing ordinary owner refusal, got {:?}",
+                    refused.map(drop)
+                );
+                assert!(!session.is_bootstrapped());
+
                 let code = compiled.into_code();
                 source_action(&mut session, &source, |session, settlement| {
                     session.run_with_sites("owned ordinary admission", code, settlement)

@@ -245,7 +245,7 @@ fn admit_original_entry(
                 validation,
             )?
             .ok_or_else(|| invalid("original native custody unavailable"))?;
-            if products.checked.is_some() || products.original_compile_input.is_none() {
+            if products.original_compile_input().is_none() {
                 return Err(invalid("entry has no complete original source custody"));
             }
             Ok(ProductionEntryOutput {

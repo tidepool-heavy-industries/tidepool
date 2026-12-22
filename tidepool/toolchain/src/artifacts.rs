@@ -1116,13 +1116,12 @@ fn prepare_world_cell_program_inner(
                     let original = SealedOriginalEvidence::issue_exact(
                         &segment.product_admission(),
                         &admitted,
+                        None,
                     )?;
                     let products = Arc::new(SealedTurnProducts {
                         prepared: target.clone(),
                         original,
                         target: admitted.target,
-                        original_compile_input: None,
-                        checked: None,
                         certified_groups: admitted.certified_groups,
                         recovery_products: certified.data().recovery_products.clone(),
                         retained_core_products: certified.data().retained_core_products.clone(),
@@ -2170,12 +2169,10 @@ pub struct SealedTurnProducts {
     prepared: Arc<PreparedProgram>,
     original: SealedOriginalEvidence,
     target: crate::artifact_inventory::CertifiedTargetNativeInputs,
-    pub original_compile_input: Option<Arc<SealedOriginalCompileInput>>,
     pub certified_groups: Arc<[certified_products::PendingCertifiedGroup]>,
     pub recovery_products: Arc<[crate::recovery_artifacts::CertifiedRecoveryProduct]>,
     pub(crate) retained_core_products: certified_products::CertifiedRetainedCoreProducts,
     pub package_interfaces: certified_products::CertifiedTargetPackageInterfaces,
-    pub checked: Option<CheckedNativeProof>,
 }
 
 /// Exact inputs and their execution context share one output issuer. Later
@@ -2185,9 +2182,10 @@ enum SealedOriginalEvidence {
     Exact {
         output: crate::declaration_context::IssuedOriginalOutput,
         execution: Arc<crate::declaration_context::OriginalExecutionEvidence>,
+        preview: Option<Arc<crate::activation_preview::ExactCompiledActivationPreview>>,
     },
     Ordinary {
-        execution: Arc<crate::declaration_context::OriginalExecutionEvidence>,
+        input: Arc<SealedOriginalCompileInput>,
         artifacts: crate::artifact_inventory::ArtifactView,
         selection: certified_products::CertifiedSourceSelection,
     },
@@ -2201,17 +2199,20 @@ impl SealedOriginalEvidence {
     fn issue_exact(
         admission: &crate::declaration_context::ExactProductAdmission<'_>,
         issued: &AdmittedNativeTargetProducts,
+        preview: Option<Arc<crate::activation_preview::ExactCompiledActivationPreview>>,
     ) -> Result<Self, CompileError> {
         let execution = admission.issue_original_execution(issued)?;
         Ok(Self::Exact {
             output: issued.output.clone(),
             execution,
+            preview,
         })
     }
 
     fn execution(&self) -> Option<&Arc<crate::declaration_context::OriginalExecutionEvidence>> {
         match self {
-            Self::Exact { execution, .. } | Self::Ordinary { execution, .. } => Some(execution),
+            Self::Exact { execution, .. } => Some(execution),
+            Self::Ordinary { input, .. } => Some(input.issued_original_execution()),
             Self::Absent { .. } => None,
         }
     }
@@ -2580,7 +2581,41 @@ impl TargetArtifact {
     }
 }
 
+/// Evidence borrowed from the sealed target. A program entry still requires
+/// its checked item and runtime reservation. Ordinary compilation can produce
+/// inspectable output without a complete source proof.
+#[derive(Debug)]
+pub enum NativeTurnEvidence<'a> {
+    Ordinary(Option<&'a Arc<SealedOriginalCompileInput>>),
+    ActivationPreview(&'a Arc<crate::activation_preview::ExactCompiledActivationPreview>),
+    Program(&'a crate::checked_cell::CheckedTypedEntry),
+}
+
 impl SealedTurnProducts {
+    pub fn native_evidence(&self) -> NativeTurnEvidence<'_> {
+        if let Some(entry) = self.typed_entry() {
+            return NativeTurnEvidence::Program(entry);
+        }
+        match &self.original {
+            SealedOriginalEvidence::Exact {
+                preview: Some(proof),
+                ..
+            } => NativeTurnEvidence::ActivationPreview(proof),
+            SealedOriginalEvidence::Ordinary { input, .. } => {
+                NativeTurnEvidence::Ordinary(Some(input))
+            }
+            SealedOriginalEvidence::Exact { preview: None, .. }
+            | SealedOriginalEvidence::Absent { .. } => NativeTurnEvidence::Ordinary(None),
+        }
+    }
+
+    pub fn original_compile_input(&self) -> Option<&Arc<SealedOriginalCompileInput>> {
+        match self.native_evidence() {
+            NativeTurnEvidence::Ordinary(input) => input,
+            _ => None,
+        }
+    }
+
     /// Borrow this output's already issued target links without resolving them again.
     pub fn linked_native_target(&self) -> Option<&Arc<crate::linked_native::LinkedNativeTarget>> {
         self.target.linked_native_target()
@@ -2615,7 +2650,7 @@ impl SealedTurnProducts {
         public_root: &crate::declaration_join::ExactModuleIdentity,
     ) -> Result<Arc<crate::declaration_context::PublishedSourceOriginalSelection>, CompileError>
     {
-        let original = self.original_compile_input.as_ref().ok_or_else(|| {
+        let original = self.original_compile_input().ok_or_else(|| {
             CompileError::ExtractFailed(
                 "published source output lacks original input authority".into(),
             )
@@ -2694,14 +2729,6 @@ impl SealedTurnProducts {
             )),
         }
     }
-}
-
-/// One compiler-issued checked native purpose. Its original proof remains the
-/// authority for the output; bundle identity is independent evidence.
-#[derive(Clone, Debug)]
-pub enum CheckedNativeProof {
-    Execution(Arc<crate::checked_cell::ExactCompiledItem>),
-    ActivationPreview(Arc<crate::activation_preview::ExactCompiledActivationPreview>),
 }
 
 fn has_ready_home_module(evidence: cache::DependencyView<'_>) -> bool {
@@ -2791,13 +2818,6 @@ impl AdmittedTurnOutput {
     }
     pub fn elapsed(&self) -> Duration {
         self.run.elapsed
-    }
-    pub fn original_compile_input(&self) -> Option<&Arc<SealedOriginalCompileInput>> {
-        self.native
-            .as_ref()?
-            .products()?
-            .original_compile_input
-            .as_ref()
     }
     pub fn native_output(&self) -> Option<&NativeTurnOutput> {
         self.native.as_ref()
@@ -3089,27 +3109,8 @@ fn seal_turn_outputs_with_validation(
     } else {
         None
     };
-    let original_execution_span = tracing::debug_span!(target: "exomonad_harness::timing", "products.original_execution", inclusive = true).entered();
-    let original = match exact.as_ref() {
-        Some(admission) => SealedOriginalEvidence::issue_exact(admission, &admitted)?,
-        None => match original_compile_input.as_ref() {
-            Some(proof) => {
-                let execution = proof.issued_original_execution();
-                SealedOriginalEvidence::Ordinary {
-                    execution,
-                    artifacts: artifact_view.clone(),
-                    selection: certified.source_selection().clone(),
-                }
-            }
-            None => SealedOriginalEvidence::Absent {
-                artifacts: artifact_view.clone(),
-                selection: certified.source_selection().clone(),
-            },
-        },
-    };
-    drop(original_execution_span);
     let checked_span = tracing::debug_span!(target: "exomonad_harness::timing", "products.checked_proof", inclusive = true).entered();
-    let checked = if let Some(preview) = preview {
+    let preview = if let Some(preview) = preview {
         validate_activation_preview_output_context(
             offer,
             &artifact_view,
@@ -3119,13 +3120,32 @@ fn seal_turn_outputs_with_validation(
             None,
             &certified.source_selection(),
         )?;
-        Some(CheckedNativeProof::ActivationPreview(
-            preview.into_preview(),
-        ))
+        Some(preview.into_preview())
     } else {
         None
     };
     drop(checked_span);
+    let original_execution_span = tracing::debug_span!(target: "exomonad_harness::timing", "products.original_execution", inclusive = true).entered();
+    let original = match (exact.as_ref(), original_compile_input, preview) {
+        (Some(admission), None, preview) => {
+            SealedOriginalEvidence::issue_exact(admission, &admitted, preview)?
+        }
+        (None, Some(input), None) => SealedOriginalEvidence::Ordinary {
+            input,
+            artifacts: artifact_view.clone(),
+            selection: certified.source_selection().clone(),
+        },
+        (None, None, None) => SealedOriginalEvidence::Absent {
+            artifacts: artifact_view.clone(),
+            selection: certified.source_selection().clone(),
+        },
+        _ => {
+            return Err(CompileError::ExtractFailed(
+                "native proof differs from its original admission".into(),
+            ))
+        }
+    };
+    drop(original_execution_span);
     drop(post_target_span);
     let _publication_span = tracing::debug_span!(target: "exomonad_harness::timing", "products.publication", inclusive = true).entered();
     if publication == OriginalOutputPublication::Transaction
@@ -3160,8 +3180,6 @@ fn seal_turn_outputs_with_validation(
         prepared: prepared.clone(),
         original,
         target: admitted.target,
-        original_compile_input,
-        checked,
         certified_groups: admitted.certified_groups,
         recovery_products: certified.data().recovery_products.clone(),
         retained_core_products: certified.data().retained_core_products.clone(),
@@ -6317,7 +6335,7 @@ mod module_product_tests {
             &output,
         )
         .unwrap();
-        assert!(entry.products().original_compile_input.is_some());
+        assert!(entry.products().original_compile_input().is_some());
         let CompilerDeploymentConfiguration::Configured(authority) =
             CompilerDeploymentConfiguration::from_env().unwrap()
         else {
@@ -7552,7 +7570,9 @@ mod module_product_tests {
                     .native_output()
                     .expect("renderer completed native target admission");
                 let products = native.products().unwrap();
-                let Some(CheckedNativeProof::ActivationPreview(preview)) = &products.checked else {
+                assert!(products.original_compile_input().is_none());
+                let NativeTurnEvidence::ActivationPreview(preview) = products.native_evidence()
+                else {
                     panic!("renderer must retain its checked activation proof")
                 };
                 assert_eq!(
@@ -9771,7 +9791,7 @@ mod module_product_tests {
                 }
                 assert!(!unfinished.exists());
                 let entry = load_selected_production_entry(&output, &authority, &selected).unwrap();
-                assert!(entry.products().original_compile_input.is_some());
+                assert!(entry.products().original_compile_input().is_some());
                 tidepool_atomic_write::sync_parent_directory(&output).unwrap();
             } else {
                 assert!(matches!(error, CompileError::Io(_)));
@@ -10092,7 +10112,7 @@ mod module_product_tests {
                 output.as_path()
             };
             let entry = load_selected_production_entry(recovered, &authority, &selected).unwrap();
-            assert!(entry.products().original_compile_input.is_some());
+            assert!(entry.products().original_compile_input().is_some());
             assert_eq!(tidepool_extract_cmd::extract_spawn_count(), spawns);
             assert_eq!(
                 std::fs::read(raw.join("module-products.cbor")).unwrap(),
@@ -10200,18 +10220,16 @@ mod module_product_tests {
         assert_eq!(
             first
                 .products()
-                .original_compile_input
-                .as_ref()
+                .original_compile_input()
                 .unwrap()
                 .original_input_identity(),
             reopened
                 .products()
-                .original_compile_input
-                .as_ref()
+                .original_compile_input()
                 .unwrap()
                 .original_input_identity()
         );
-        let proof = first.products().original_compile_input.as_ref().unwrap();
+        let proof = first.products().original_compile_input().unwrap();
         assert!(proof.replay_eligible_identity().is_none());
         let original = first.products().original_execution_evidence().unwrap();
         let template = crate::declaration_join::ExactModuleIdentity {
