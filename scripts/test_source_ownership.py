@@ -42,6 +42,7 @@ TEST_ONLY_MODULES = _ownership_table("modules", (
     ('tidepool-extract-cmd', frozenset({
         'tidepool/extract-cmd/src/diagnostics_tests.rs',
         'tidepool/extract-cmd/src/response_properties.rs',
+        'tidepool/extract-cmd/src/worker_test_inputs.rs',
     })),
     ('tidepool-codegen', frozenset({
         'tidepool/codegen/src/prepared_program/machine/literal_manifest_tests.rs',

@@ -46,6 +46,8 @@ pub use process::command as compiler_process_command;
 mod request;
 mod resources;
 mod service;
+#[cfg(test)]
+mod worker_test_inputs;
 pub use endpoint::{
     compiler_host_checkpoint, reject_compiler_response, reject_compiler_response_with_cause,
     retain_compiler_input_directory, retain_compiler_input_file,

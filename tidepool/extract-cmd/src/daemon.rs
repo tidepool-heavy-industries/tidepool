@@ -6530,6 +6530,7 @@ mod response_properties;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::worker_test_inputs::{PRODUCER_SHAPE_LOG, WORKER_SERVER_SOURCE};
 
     fn test_request(argv: &[OsString]) -> ExtractRequest {
         ExtractRequest::from_cli(argv).unwrap()
@@ -8497,10 +8498,6 @@ mod tests {
     #[derive(Clone, Default)]
     struct CapturedWriter(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
 
-    const PRODUCER_SHAPE_LOG: &str = include_str!(
-        "../../../bridge/haskell/test-cell-splitter/fixtures/logging/producer-shape.txt"
-    );
-
     struct CapturedGuard(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
 
     impl Write for CapturedGuard {
@@ -9767,9 +9764,8 @@ tidepool-reuse-error: witness failed\n";
 
     #[test]
     fn response_payload_limit_matches_worker_capture_budget() {
-        let source = include_str!("../../../bridge/haskell/src/Tidepool/WorkerServer.hs");
         let definition = format!("maxResponsePayloadBytes = {}", MAX_RESPONSE_PAYLOAD_BYTES);
-        assert!(source.lines().any(|line| line == definition));
+        assert!(WORKER_SERVER_SOURCE.lines().any(|line| line == definition));
     }
 
     #[test]

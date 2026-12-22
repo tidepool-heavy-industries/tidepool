@@ -4245,8 +4245,7 @@ mod tests {
     /// `decode_worker_argv` reject every request from a compiled worker.
     #[test]
     fn worker_request_flag_matches_the_haskell_encoder() {
-        let haskell = include_str!("../../../bridge/haskell/src/Tidepool/ExtractRequest.hs");
-        let version: u32 = haskell
+        let version: u32 = crate::worker_test_inputs::EXTRACT_REQUEST_SOURCE
             .lines()
             .find_map(|line| line.strip_prefix("workerRequestVersion = "))
             .expect("owning worker grammar version")
