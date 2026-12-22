@@ -5898,13 +5898,24 @@ where
         scope: ScopeId,
         keys: Option<&tidepool_codegen::binding_table::SourceScopeAdmission>,
     ) {
+        self.rollback_turn_sources(scope, keys)
+            .expect("failed turn retains its exact newly registered source roots");
+    }
+
+    // A reused installation still has a program pin, but releasing that pin
+    // alone does not change the public source selection.
+    fn rollback_turn_sources(
+        &mut self,
+        scope: ScopeId,
+        keys: Option<&tidepool_codegen::binding_table::SourceScopeAdmission>,
+    ) -> Option<()> {
         if let Some(keys) = keys.filter(|keys| !keys.is_empty()) {
-            assert!(
-                self.state.retire_failed_turn_source_instances(scope, keys),
-                "failed turn retains its exact newly registered source roots"
-            );
+            self.state
+                .retire_failed_turn_source_instances(scope, keys)
+                .then_some(())?;
             self.advance_public_visibility(scope);
         }
+        Some(())
     }
 
     /// Observe only the continuation events caused by this checkout's host
@@ -11623,13 +11634,7 @@ where
                 engine.unpin(entry.program);
             }
             if self.state.scope_tree().is_live(entry.scope) {
-                let changed = entry.source_keys.as_ref().is_some_and(|keys| {
-                    self.state
-                        .retire_failed_turn_source_instances(entry.scope, keys)
-                });
-                if changed {
-                    self.advance_public_visibility(entry.scope);
-                }
+                let _ = self.rollback_turn_sources(entry.scope, entry.source_keys.as_ref());
             }
         }
         let leases = std::mem::take(&mut *self.custody_cleanup.binding_leases.lock());
@@ -15585,6 +15590,43 @@ mod authored_publication_tests {
                 visibility_before
             );
         }
+    }
+
+    #[test]
+    fn abandoned_reused_startup_preserves_visibility() {
+        let (_root, mut session) = startup_session();
+        let scope = ScopeId::ROOT;
+        let (prior, _, _) = crate::session::prepared::tests::install_source_publication_fixture(
+            &mut session.state,
+            scope,
+        );
+        let (program, admission, _) = crate::session::prepared::tests::install_runtime_fixture_in(
+            &mut session.state,
+            scope,
+            crate::session::prepared::tests::compile_source_publication_fixture(),
+            "result",
+        );
+        assert_ne!(program, prior);
+        assert!(
+            admission.is_empty(),
+            "the second install must reuse all source roots"
+        );
+        let before = session.public_visibility_snapshot_in(scope).unwrap();
+        session
+            .custody_cleanup
+            .startup_entries
+            .lock()
+            .push(StartupInstallation {
+                program,
+                scope,
+                source_keys: Some(admission),
+            });
+        session.settle_dropped_custody();
+        assert!(!session.state.require_prepared().unwrap().unpin(program));
+        assert_eq!(
+            session.public_visibility_snapshot_in(scope).unwrap(),
+            before
+        );
     }
 
     #[test]
