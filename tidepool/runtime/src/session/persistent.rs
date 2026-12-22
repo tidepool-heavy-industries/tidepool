@@ -3195,7 +3195,13 @@ impl PersistentSession {
     /// chain never reaches [`ScopeId::ROOT`]. Exact program-image facades are
     /// added later as explicit source imports rather than ambient ancestry.
     pub fn mint_isolated_scope(&mut self) -> ScopeId {
-        self.scopes.mint_isolated()
+        let scope = self.scopes.mint_isolated();
+        if let Some(lib) = self.lib.as_mut() {
+            // A durable first declaration needs a live destination even when
+            // the notebook starts with no inherited declarations or facades.
+            lib.seed_scope(scope, Generation(0));
+        }
+        scope
     }
     /// Issue the scope's one retiring owner; all retained uses clone this Arc.
     pub fn mint_isolated_scope_with_lease(
@@ -9058,6 +9064,28 @@ pub(super) mod checkpoint_scope_tests {
             right.active_notebook_generation(&right_actor).unwrap(),
             Some(right_head)
         );
+    }
+
+    #[test]
+    fn isolated_notebook_owns_an_empty_declaration_tip_until_retirement() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = SessionLib::open(
+            tidepool_repr::SessionId(72),
+            dir.path().join("session"),
+            super::super::ModuleEnv::standalone_default(),
+        )
+        .unwrap();
+        let mut session = PersistentSession::new(Some(lib), 1024);
+        let lease = session.mint_notebook_scope_with_lease(None).unwrap();
+        let scope = lease.scope();
+        let tip = session.lib().tips.get(&scope).unwrap();
+        assert_eq!(tip.tip, Generation(0));
+        assert!(tip.exact_context.is_none());
+        assert!(tip.initial_facades.is_none());
+        drop(lease);
+        session.reap_admission_leases();
+        assert!(!session.scope_tree().is_live(scope));
+        assert!(!session.lib().tips.contains_key(&scope));
     }
 
     #[test]
