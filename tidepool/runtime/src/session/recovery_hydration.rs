@@ -53,17 +53,6 @@ struct RecoveryHydration {
     acquisition: RecoveredArtifactAcquisition,
 }
 
-pub(super) fn same_manifest_owner(
-    left: &Option<Arc<OwnedRecoveryManifest>>,
-    right: &Option<Arc<OwnedRecoveryManifest>>,
-) -> bool {
-    match (left, right) {
-        (None, None) => true,
-        (Some(left), Some(right)) => Arc::ptr_eq(left, right),
-        _ => false,
-    }
-}
-
 impl OwnedRecoveryManifest {
     /// This check has no SQL work and is also used before consuming a held
     /// generation lease. The retained host authority can revoke admission.
@@ -263,12 +252,7 @@ impl SessionLib {
             .read_snapshot_identity(state.domain_id, Some(expected))
             .map_err(|error| SessionError::RecoveryStore(Box::new(error)))?
             .ok_or(SessionError::WrongPublicManifestTicket)?;
-        if snapshot.domain.revision != state.store_revision
-            || snapshot.domain.content_revision != state.graph.content_revision()
-            || snapshot.domain.allocation_ceiling != state.allocation_ceiling
-            || snapshot.domain.lineage != state.graph.lineage()
-            || Some(&snapshot.domain.snapshot_root) != state.graph.domain_root()
-        {
+        if !state.matches_domain(&snapshot.domain) {
             return Err(SessionError::WrongPublicManifestTicket);
         }
         let Some(current) = snapshot.public_owner else {

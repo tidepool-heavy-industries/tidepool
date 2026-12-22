@@ -926,6 +926,16 @@ enum StagedPublicationTarget {
     Ephemeral,
 }
 
+/// A durable ticket can only refresh against an installed graph whose
+/// revision and contents still match the physical store.
+enum PublicationStorage<'a> {
+    Ephemeral,
+    Durable {
+        captured: &'a DurableWriteBase,
+        live: &'a DurableDeclarationGraph,
+    },
+}
+
 enum ReadyPublicationTarget {
     Durable(recovery::StagedCompilerContextPublication),
     Ephemeral,
@@ -1246,6 +1256,18 @@ struct DurableDeclarationGraph {
     attach_origin: recovery::DomainAttachOrigin,
     path: PathBuf,
     graph: recovery::RecoveryGraph,
+}
+
+impl DurableDeclarationGraph {
+    fn matches_domain(&self, current: &RecoveryDomainState) -> bool {
+        current.revision == self.store_revision
+            && current.revision == self.graph.store_revision()
+            && current.content_revision == self.graph.content_revision()
+            && current.lineage == self.graph.lineage()
+            && current.allocation_ceiling == self.allocation_ceiling
+            && current.allocation_ceiling == self.graph.high_water()
+            && Some(&current.snapshot_root) == self.graph.domain_root()
+    }
 }
 
 /// Exact declaration module prepared for cell compilation without advancing
@@ -1582,78 +1604,85 @@ impl SessionLib {
         })
     }
 
-    fn prepare_public_manifest_target(
-        &self,
-        ticket: &PublicManifestBase,
-        staged: StagedPublicationTarget,
-    ) -> Result<Option<ReadyPublicationTarget>, SessionError> {
-        let PublicPublicationBaseline::Durable(base) = &ticket.target else {
-            if !matches!(staged, StagedPublicationTarget::Ephemeral) {
+    fn publication_storage<'a>(
+        &'a self,
+        ticket: &'a PublicManifestBase,
+    ) -> Result<PublicationStorage<'a>, SessionError> {
+        if ticket.session != self.id {
+            return Err(SessionError::WrongPublicManifestTicket);
+        }
+        let PublicPublicationBaseline::Durable(captured) = &ticket.target else {
+            if self
+                .durable_public_scopes
+                .values()
+                .any(|scope| *scope == ticket.public_scope)
+            {
                 return Err(SessionError::WrongPublicManifestTicket);
             }
-            return Ok(self
-                .publication_baseline_is_current(ticket)?
-                .then_some(ReadyPublicationTarget::Ephemeral));
+            return Ok(PublicationStorage::Ephemeral);
         };
         let live = self
             .durable_graph
             .as_ref()
             .ok_or(SessionError::WrongPublicManifestTicket)?;
-        if base.domain != live.domain_id
-            || !recovery_hydration::same_manifest_owner(
-                &live.owner,
-                &Some(base.manifest_owner.clone()),
-            )
+        let owner = live
+            .owner
+            .as_ref()
+            .ok_or(SessionError::WrongPublicManifestTicket)?;
+        if ticket.path != live.path
+            || self.durable_public_scopes.get(&captured.owner) != Some(&ticket.public_scope)
+            || captured.domain != live.domain_id
+            || !Arc::ptr_eq(owner, &captured.manifest_owner)
         {
             return Err(SessionError::WrongPublicManifestTicket);
         }
-        // Compare storage with the installed graph before using it to carry
-        // any sibling publications forward. External contention still retries.
-        if !self.public_manifest_baseline_is_current(
-            ticket.session,
-            &ticket.path,
-            &base.owner,
-            ticket.public_scope,
-            live.store_revision,
-        )? {
-            return Ok(None);
+        owner.validate_owner()?;
+        // Restaging snapshots the installed graph. Drift between that
+        // graph and storage cannot be repaired by restaging it again.
+        let current = live
+            .store
+            .read_domain(live.domain_id)
+            .map_err(|error| SessionError::RecoveryStore(Box::new(error)))?
+            .ok_or(SessionError::RecoveryStoreRefused(
+                StoreRefusal::DomainMissing,
+            ))?;
+        if !live.matches_domain(&current) {
+            return Err(SessionError::RecoveryStoreRefused(
+                StoreRefusal::StaleRevision,
+            ));
         }
-        let durable = match staged {
-            StagedPublicationTarget::Bindings(surface) => {
-                surface.on_current(&base.owner, &live.graph)
-            }
-            StagedPublicationTarget::Declarations(declaration) => (declaration.expected_revision()
-                == live.store_revision
-                && base.store_revision == live.store_revision)
-                .then_some(declaration),
-            StagedPublicationTarget::Ephemeral => {
-                return Err(SessionError::WrongPublicManifestTicket)
-            }
-        };
-        Ok(durable.map(ReadyPublicationTarget::Durable))
+        Ok(PublicationStorage::Durable { captured, live })
     }
 
-    fn publication_baseline_is_current(
+    fn prepare_public_manifest_target(
         &self,
-        base: &PublicManifestBase,
-    ) -> Result<bool, SessionError> {
-        match &base.target {
-            PublicPublicationBaseline::Durable(DurableWriteBase {
-                owner,
-                store_revision,
-                ..
-            }) => self.public_manifest_baseline_is_current(
-                base.session,
-                &base.path,
-                owner,
-                base.public_scope,
-                *store_revision,
-            ),
-            PublicPublicationBaseline::Ephemeral => Ok(base.session == self.id
-                && !self
-                    .durable_public_scopes
-                    .values()
-                    .any(|scope| *scope == base.public_scope)),
+        ticket: &PublicManifestBase,
+        staged: StagedPublicationTarget,
+    ) -> Result<Option<ReadyPublicationTarget>, SessionError> {
+        let PublicationStorage::Durable { captured, live } = self.publication_storage(ticket)?
+        else {
+            if !matches!(staged, StagedPublicationTarget::Ephemeral) {
+                return Err(SessionError::WrongPublicManifestTicket);
+            }
+            return Ok(Some(ReadyPublicationTarget::Ephemeral));
+        };
+        let durable = match staged {
+            StagedPublicationTarget::Bindings(surface) => {
+                surface.on_current(&captured.owner, &live.graph)
+            }
+            StagedPublicationTarget::Declarations(declaration)
+                if declaration.expected_revision() == captured.store_revision =>
+            {
+                (captured.store_revision == live.store_revision).then_some(declaration)
+            }
+            _ => return Err(SessionError::WrongPublicManifestTicket),
+        };
+        match durable {
+            Some(target) => Ok(Some(ReadyPublicationTarget::Durable(target))),
+            // The captured ticket alone is stale. A fresh snapshot can
+            // carry forward the intervening local changes.
+            None if captured.store_revision.0 < live.store_revision.0 => Ok(None),
+            None => Err(SessionError::WrongPublicManifestTicket),
         }
     }
 
@@ -1664,8 +1693,10 @@ impl SessionLib {
         &mut self,
         base: &mut PublicManifestBase,
     ) -> Result<Generation, SessionError> {
-        if !self.publication_baseline_is_current(base)? {
-            return Err(SessionTransitionReason::PublicBaselineChanged.into());
+        if let PublicationStorage::Durable { captured, live } = self.publication_storage(base)? {
+            if captured.store_revision != live.store_revision {
+                return Err(SessionTransitionReason::PublicBaselineChanged.into());
+            }
         }
         let reserved = if self.durable_graph.is_some() {
             self.reserve_join_generation_durable()?
@@ -1682,46 +1713,6 @@ impl SessionLib {
             write_base.allocation_ceiling = state.allocation_ceiling;
         }
         Ok(reserved)
-    }
-
-    fn public_manifest_baseline_is_current(
-        &self,
-        session: SessionId,
-        path: &Path,
-        owner: &RecoveryPublicOwner,
-        public_scope: ScopeId,
-        revision: StoreRevision,
-    ) -> Result<bool, SessionError> {
-        let state = self
-            .durable_graph
-            .as_ref()
-            .ok_or(SessionError::WrongPublicManifestTicket)?;
-        if session != self.id
-            || path != state.path
-            || self.durable_public_scopes.get(owner) != Some(&public_scope)
-        {
-            return Err(SessionError::WrongPublicManifestTicket);
-        }
-        state
-            .owner
-            .as_ref()
-            .ok_or(SessionError::WrongPublicManifestTicket)?
-            .validate_owner()?;
-        // read_domain enters the same store owner and validates the physical
-        // database identity before reading the revision.
-        let current = state
-            .store
-            .read_domain(state.domain_id)
-            .map_err(|error| SessionError::RecoveryStore(Box::new(error)))?;
-        Ok(state.store_revision == revision
-            && state.graph.store_revision() == revision
-            && state.graph.high_water() == state.allocation_ceiling
-            && current.as_ref().is_some_and(|current| {
-                current.revision == revision
-                    && current.lineage == state.graph.lineage()
-                    && current.allocation_ceiling == state.allocation_ceiling
-                    && Some(&current.snapshot_root) == state.graph.domain_root()
-            }))
     }
 
     fn install_committed_recovery_graph(

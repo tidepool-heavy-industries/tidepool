@@ -8248,6 +8248,71 @@ pub(super) mod checkpoint_scope_tests {
     }
 
     #[test]
+    fn staged_binding_refuses_drift_from_installed_graph_before_claim() {
+        let dir = tempfile::tempdir().unwrap();
+        let recovery = crate::session::recovery_test_fixture::RecoveryFixture::create(dir.path());
+        let mut session = publication_session(&recovery, dir.path(), 72);
+        let public = ScopeId::ROOT;
+        let private = session.mint_detached_scope(public).unwrap();
+        let owner = public_owner("root");
+        session
+            .bind_durable_public_scope(owner.clone(), public)
+            .unwrap();
+        let capture = |session: &PersistentSession| {
+            session
+                .snapshot_binding_publication(owner.clone(), public, private, vec![])
+                .unwrap()
+                .stage()
+                .unwrap()
+        };
+        let version = crate::session::recovery_test_fixture::domain_state(session.lib()).revision;
+        let older = capture(&session);
+        session
+            .lib_mut()
+            .reserve_declaration_generation_durable()
+            .unwrap();
+        assert_ne!(
+            crate::session::recovery_test_fixture::domain_state(session.lib()).revision,
+            version
+        );
+        let latest = capture(&session);
+        let before = session.public_visibility_snapshot_in(public).unwrap();
+        // A separate writer advances storage without advancing this
+        // session's installed graph. Restaging locally would reuse it.
+        let domain = RecoveryDomainId::Session(tidepool_repr::SessionId(72));
+        let store = &recovery.store;
+        let current = store.read_domain(domain).unwrap().unwrap();
+        let StoreDisposition::Committed(refill) = store.reserve_ceiling(
+            domain,
+            current.revision,
+            Generation(current.allocation_ceiling.0 + 1),
+        ) else {
+            panic!("durable reservation failed")
+        };
+        for staged in [latest, older] {
+            let decision = PublicationDecision::new();
+            assert!(matches!(
+                session.attempt_public_manifest(staged, &decision),
+                Err(SessionError::RecoveryStoreRefused(
+                    crate::session::StoreRefusal::StaleRevision
+                ))
+            ));
+            assert_eq!(decision.phase(), super::super::PublicationPhase::Running);
+        }
+        assert_eq!(
+            session.public_visibility_snapshot_in(public).unwrap(),
+            before
+        );
+        assert_eq!(
+            store.read_domain(domain).unwrap().unwrap().revision,
+            refill.revision
+        );
+        assert!(!crate::session::recovery_test_fixture::has_public_owners(
+            session.lib()
+        ));
+    }
+
+    #[test]
     fn staged_publication_refuses_retired_scope_and_foreign_session() {
         let dir = tempfile::tempdir().unwrap();
         let recovery = crate::session::recovery_test_fixture::RecoveryFixture::create(dir.path());
