@@ -2142,6 +2142,46 @@ enum ConnectionOutcome {
     Quarantine(WorkerAbortRetirement),
 }
 
+/// One write owner per accepted client. Bound a complete event, including
+/// every header and payload, even when the client makes intermittent progress.
+/// A failed partial frame has no boundary at which to deliver retirement.
+pub(crate) struct ClientHandoff {
+    window: Duration,
+    partial: bool,
+}
+
+impl ClientHandoff {
+    fn new(request_deadline: Duration) -> Self {
+        Self {
+            // A nonreading peer cannot hold a lane past the close window.
+            window: request_deadline.min(crate::endpoint::DIRECT_CLOSE_TIMEOUT),
+            partial: false,
+        }
+    }
+
+    fn send(
+        &mut self,
+        stream: &mut UnixStream,
+        exchange: Option<&Exchange>,
+        deliver: impl FnOnce(
+            &mut native_demand::ControlledWriter<'_, UnixStream>,
+        ) -> Result<(), FrontendError>,
+    ) -> Result<(), FrontendError> {
+        if self.partial {
+            return Err(FrontendError::Io(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "compiler client response framing lost",
+            )));
+        }
+        let control = native_demand::NativeDemandControl::for_handoff(self.window, exchange)
+            .map_err(FrontendError::Io)?;
+        let mut writer = control.writer(stream).map_err(FrontendError::Io)?;
+        let result = deliver(&mut writer);
+        self.partial = result.is_err() && writer.wrote_bytes();
+        result
+    }
+}
+
 /// BEGIN through END or confirmed retirement. A one-shot job has one
 /// request inside the same extent. Only the process owner can publish
 /// memory, drain remaining transactions and replace the child.
@@ -2184,12 +2224,16 @@ fn service_transaction(
         phase = "compiler_queue",
         "compiler job dequeued"
     );
+    let mut handoff = ClientHandoff::new(request_deadline);
     let mut transaction_failed = worker
         .begin_transaction_while_connected(&connection, request_deadline)
         .err();
     if transaction && transaction_failed.is_none() {
-        transaction_failed =
-            write_worker_started(&mut connection, epoch, worker_slot, &worker.instance()).err();
+        transaction_failed = handoff
+            .send(&mut connection, None, |writer| {
+                write_worker_started(writer, epoch, worker_slot, &worker.instance())
+            })
+            .err();
         if transaction_failed.is_none() {
             tracing::info!(run_id, daemon_epoch=%hex(epoch),worker_pid=worker.pid(),worker_slot,worker_lane=worker.lane(),admission_id=admission_id.0,"compiler transaction started");
         }
@@ -2282,6 +2326,7 @@ fn service_transaction(
                         &mut prepared_request.request,
                         request_deadline,
                         exchange,
+                        &mut handoff,
                     ),
                     None => worker.request_while_connected(
                         &connection,
@@ -2329,35 +2374,18 @@ fn service_transaction(
                             "compiler diagnostics processed"
                         );
                         if transaction {
-                            let delivery = if let Some(exchange) = exchange.as_ref() {
-                                let control = exchange.control(None);
-                                (|| {
-                                    let mut writer = control
-                                        .writer(&mut connection)
-                                        .map_err(FrontendError::Io)?;
+                            let delivery =
+                                handoff.send(&mut connection, exchange.as_ref(), |writer| {
                                     writer
                                         .write_all(&[TRANSACTION_OUTPUT])
                                         .map_err(FrontendError::Io)?;
                                     write_response_with_timing(
-                                        &mut writer,
+                                        writer,
                                         &response,
                                         run_id,
                                         &compile_request,
                                     )
-                                })()
-                            } else {
-                                connection
-                                    .write_all(&[TRANSACTION_OUTPUT])
-                                    .map_err(FrontendError::Io)
-                                    .and_then(|()| {
-                                        write_response_with_timing(
-                                            &mut connection,
-                                            &response,
-                                            run_id,
-                                            &compile_request,
-                                        )
-                                    })
-                            };
+                                });
                             if let Err(error) = delivery {
                                 transaction_failed = Some(error);
                                 break;
@@ -2435,7 +2463,9 @@ fn service_transaction(
             log_reject_failure(
                 run_id,
                 "transaction retirement",
-                write_retirement(&mut connection, &terminal),
+                handoff.send(&mut connection, None, |writer| {
+                    write_retirement(writer, &terminal)
+                }),
             );
         }
         if matches!(
@@ -2445,8 +2475,9 @@ fn service_transaction(
             return Ok(ConnectionOutcome::Quarantine(retirement));
         }
         if let Some((response, _, _)) = &one_shot_response {
-            let delivered =
-                write_unconfirmed_response(&mut connection, response, &error.to_string());
+            let delivered = handoff.send(&mut connection, None, |writer| {
+                write_unconfirmed_response(writer, response, &error.to_string())
+            });
             log_reject_failure(run_id, "report with failed END evidence", delivered);
         }
         drop(connection);
@@ -2465,18 +2496,21 @@ fn service_transaction(
         ));
     }
     if transaction && orderly_end {
-        log_send_failure(
+        log_reject_failure(
             run_id,
             "transaction accepted",
-            connection.write_all(&[TRANSACTION_END_ACK]),
+            handoff.send(&mut connection, None, |writer| {
+                writer
+                    .write_all(&[TRANSACTION_END_ACK])
+                    .map_err(FrontendError::Io)
+            }),
         );
-        log_send_failure(run_id, "transaction accepted flush", connection.flush());
     }
     if let Some((response, compile_request, request_span)) = one_shot_response {
         let _entered = request_span.enter();
-        if let Err(error) =
-            write_response_with_timing(&mut connection, &response, run_id, &compile_request)
-        {
+        if let Err(error) = handoff.send(&mut connection, None, |writer| {
+            write_response_with_timing(writer, &response, run_id, &compile_request)
+        }) {
             tracing::debug!(run_id, %error, "compiler response delivery failed after cleanup");
         }
     }
@@ -3824,6 +3858,9 @@ fn serve_workers(
             };
             if connection
                 .set_read_timeout(Some(Duration::from_secs(30)))
+                .and_then(|()| {
+                    connection.set_write_timeout(Some(crate::endpoint::DIRECT_CLOSE_TIMEOUT))
+                })
                 .is_err()
             {
                 continue;
@@ -3848,10 +3885,12 @@ fn serve_workers(
                     &mut response,
                 )
                 .expect("Vec writes cannot fail");
-                log_send_failure(
+                log_reject_failure(
                     run_id,
                     "preflight response",
-                    connection.write_all(&response),
+                    ClientHandoff::new(request_deadline).send(&mut connection, None, |writer| {
+                        writer.write_all(&response).map_err(FrontendError::Io)
+                    }),
                 );
                 continue;
             }
@@ -5987,7 +6026,7 @@ pub(crate) trait WorkerTransport: Sized + Send {
         request: &mut ExtractRequest,
         exchange: &Exchange,
         client: &mut R,
-        output: &mut (impl Write + AsRawFd),
+        mut send_demand: impl FnMut(u64, u64, &[u8]) -> Result<(), FrontendError>,
     ) -> Result<ReceivedCompilerDiagnostic, FrontendError> {
         let control = exchange.control(None);
         control.checkpoint().map_err(FrontendError::Io)?;
@@ -6031,17 +6070,7 @@ pub(crate) trait WorkerTransport: Sized + Send {
                         .budget
                         .frame(&mut reader)
                         .map_err(FrontendError::Io)?;
-                    {
-                        let mut output = control.writer(output).map_err(FrontendError::Io)?;
-                        native_demand::write_demand(
-                            &mut output,
-                            exchange,
-                            stage,
-                            sequence,
-                            &payload,
-                        )
-                        .map_err(FrontendError::Io)?;
-                    }
+                    send_demand(stage, sequence, &payload)?;
                     let mut client = control.read_reply(client, self.stdout().as_raw_fd());
                     let reply = native_demand::read_reply(
                         &mut client,
@@ -6076,6 +6105,7 @@ pub(crate) trait WorkerTransport: Sized + Send {
         request: &mut ExtractRequest,
         deadline: Duration,
         exchange: &mut Exchange,
+        handoff: &mut ClientHandoff,
     ) -> Result<ReceivedCompilerDiagnostic, FrontendError> {
         exchange
             .limit_deadline(deadline)
@@ -6086,15 +6116,23 @@ pub(crate) trait WorkerTransport: Sized + Send {
             .map_err(FrontendError::Io)?;
         let mut client = connection.try_clone().map_err(FrontendError::Io)?;
         let mut output = connection.try_clone().map_err(FrontendError::Io)?;
-        output
-            .set_write_timeout(Some(remaining))
-            .map_err(FrontendError::Io)?;
         let request_span = tracing::Span::current();
         let dispatcher = tracing::dispatcher::get_default(Clone::clone);
         self.operation_while_connected(connection, remaining, WorkerOperation::Request, |worker| {
             tracing::dispatcher::with_default(&dispatcher, || {
                 let _entered = request_span.enter();
-                worker.native_request(cwd, request, exchange, &mut client, &mut output)
+                worker.native_request(
+                    cwd,
+                    request,
+                    exchange,
+                    &mut client,
+                    |stage, sequence, payload| {
+                        handoff.send(&mut output, Some(exchange), |writer| {
+                            native_demand::write_demand(writer, exchange, stage, sequence, payload)
+                                .map_err(FrontendError::Io)
+                        })
+                    },
+                )
             })
         })
     }
@@ -10945,6 +10983,118 @@ tidepool-reuse-error: witness failed\n";
         request_stop(&socket).unwrap();
         assert_eq!(server.join().unwrap().unwrap(), 0);
         assert_ne!(pid, replacement, "lost RSS rotation on lane cancellation");
+    }
+
+    #[test]
+    fn stalled_response_cannot_block_shared_fault_recovery_or_stop() {
+        let directory = tempfile::tempdir().unwrap();
+        let executable = compile_control_ack_worker(directory.path());
+        std::fs::write(directory.path().join("phase"), [19]).unwrap();
+        let socket = directory.path().join("compiler.sock");
+        let prepared = PreparedWorker::for_test(executable).unwrap();
+        let config = DaemonConfig {
+            lanes: Some(2),
+            socket: socket.clone(),
+            rotate_after: Some(100),
+            rss_ceiling_mb: Some(u64::MAX),
+            request_deadline_secs: Some(1),
+            watch_stamp: None,
+            persistent: true,
+            run_id: None,
+            log_path: None,
+            workers: Some(1),
+            foreground_jobs: Some(1),
+            preparation_jobs: None,
+        };
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let server = std::thread::spawn(move || {
+            let result = serve(&config, prepared);
+            done_tx.send(()).unwrap();
+            result
+        });
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let binding = loop {
+            if let Ok(binding) = preflight(&socket) {
+                break binding;
+            }
+            assert!(Instant::now() < deadline, "daemon did not become ready");
+            #[allow(
+                clippy::disallowed_methods,
+                reason = "test waits for actual daemon readiness"
+            )]
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        let request = |txn: &mut DaemonTransaction| {
+            let output =
+                execute_test_transaction_request(txn, directory.path(), &["Expr.hs".into()])
+                    .unwrap();
+            let text = String::from_utf8(output.stdout).unwrap();
+            let (pid, lane) = text.split_once(':').unwrap();
+            (pid.parse::<u32>().unwrap(), lane.parse::<u32>().unwrap())
+        };
+        let mut stalled = begin_transaction(&socket, &binding.epoch).unwrap();
+        let (pid, lane) = request(&mut stalled);
+        let mut peer = begin_transaction(&socket, &binding.epoch).unwrap();
+        assert_eq!(request(&mut peer), (pid, 1 - lane));
+        let giant = test_request(&["Giant.hs".into()]);
+        stalled.stream.write_all(&[TRANSACTION_REQUEST]).unwrap();
+        stalled
+            .stream
+            .write_all(&encode_request(directory.path(), &giant))
+            .unwrap();
+        let mut header = [0u8; 9];
+        stalled.stream.read_exact(&mut header).unwrap();
+        assert_eq!(header[0], TRANSACTION_OUTPUT);
+        assert_eq!(&header[1..5], &[0; 4]);
+        assert_eq!(&header[5..], &(8 * 1024 * 1024u32).to_le_bytes());
+        // The daemon has the complete response. Leave this reader open
+        // without draining the body, even across process loss and STOP.
+        crate::process::kill_process(pid).unwrap();
+        let DaemonClose::Retired(receipt) = end_transaction(&mut peer).unwrap() else {
+            panic!("lost process must fail the sibling transaction")
+        };
+        assert!(matches!(
+            receipt.worker,
+            crate::CompilerWorkerRetirement::Reaped(_)
+        ));
+        let deadline = Instant::now() + Duration::from_secs(4);
+        let mut fresh = loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            assert!(
+                !remaining.is_zero(),
+                "stalled response pinned the dead worker"
+            );
+            match begin_transaction_once(
+                &socket,
+                &binding.epoch,
+                CompileWorkload::Foreground,
+                remaining,
+                None,
+                None,
+            ) {
+                Err(DaemonError::Busy) => {
+                    wait_for_busy(deadline, None).expect("stalled response blocked recovery");
+                }
+                result => break result.unwrap(),
+            }
+        };
+        assert_ne!(request(&mut fresh).0, pid);
+        assert!(matches!(
+            end_transaction(&mut fresh),
+            Ok(DaemonClose::Clean(_))
+        ));
+        request_stop(&socket).unwrap();
+        done_rx
+            .recv_timeout(Duration::from_secs(4))
+            .expect("stalled response blocked STOP");
+        assert_eq!(server.join().unwrap().unwrap(), 0);
+        let mut partial = Vec::new();
+        stalled.stream.read_to_end(&mut partial).unwrap();
+        assert!(partial.len() < 8 * 1024 * 1024);
+        assert!(
+            partial.iter().all(|b| *b == b'Q'),
+            "terminal bytes spliced into partial output"
+        );
     }
 
     #[test]

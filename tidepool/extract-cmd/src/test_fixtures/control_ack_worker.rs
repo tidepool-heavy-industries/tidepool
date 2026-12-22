@@ -361,8 +361,12 @@ fn serve_lanes(directory: &std::path::Path) {
                         }
                         assert_eq!(command, [1]);
                         let _cwd = frame(&mut stream);
-                        let _body = frame(&mut stream);
-                        let response = format!("{}:{}", std::process::id(), lane);
+                        let body = frame(&mut stream);
+                        let response = if body.windows(8).any(|w| w == b"Giant.hs") {
+                            "Q".repeat(8 * 1024 * 1024)
+                        } else {
+                            format!("{}:{}", std::process::id(), lane)
+                        };
                         stream.write_all(&0i32.to_le_bytes()).unwrap();
                         stream
                             .write_all(&(response.len() as u32).to_le_bytes())

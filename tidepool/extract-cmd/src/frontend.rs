@@ -1400,14 +1400,26 @@ fn serve_bound_endpoint() -> Result<u8, FrontendError> {
                         let (cwd, payload) = daemon::read_request(&mut stdin)?;
                         let mut prepared_request = daemon::prepare_worker_request(payload)?;
                         if let Some(exchange) = exchange {
+                            let control = exchange.control(None);
                             let response = worker.native_request(
                                 &cwd,
                                 &mut prepared_request.request,
                                 &exchange,
                                 &mut stdin,
-                                &mut io::stdout().lock(),
+                                |stage, sequence, payload| {
+                                    let mut stdout = io::stdout().lock();
+                                    let mut writer =
+                                        control.writer(&mut stdout).map_err(FrontendError::Io)?;
+                                    crate::native_demand::write_demand(
+                                        &mut writer,
+                                        &exchange,
+                                        stage,
+                                        sequence,
+                                        payload,
+                                    )
+                                    .map_err(FrontendError::Io)
+                                },
                             )?;
-                            let control = exchange.control(None);
                             let mut stdout = io::stdout().lock();
                             let mut writer =
                                 control.writer(&mut stdout).map_err(FrontendError::Io)?;

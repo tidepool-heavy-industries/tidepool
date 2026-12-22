@@ -71,6 +71,16 @@ pub struct NativeDemandControl {
 }
 
 impl NativeDemandControl {
+    /// The local handoff bound also applies to ordinary daemon events.
+    /// A native exchange can shorten it, never extend its original deadline.
+    pub(crate) fn for_handoff(window: Duration, exchange: Option<&Exchange>) -> io::Result<Self> {
+        let local = MonotonicDeadline::after(window)?;
+        Ok(Self {
+            deadline: exchange.map_or(local, |e| local.min(e.deadline)),
+            cancellation: None,
+        })
+    }
+
     pub fn checkpoint(&self) -> io::Result<()> {
         if self
             .cancellation
@@ -132,6 +142,7 @@ impl NativeDemandControl {
             writer,
             control: self,
             flags,
+            wrote: false,
         })
     }
 }
@@ -142,9 +153,14 @@ pub(crate) struct ControlledWriter<'a, W: AsRawFd> {
     writer: &'a mut W,
     control: &'a NativeDemandControl,
     flags: libc::c_int,
+    wrote: bool,
 }
 
 impl<W: AsRawFd> ControlledWriter<'_, W> {
+    pub(crate) fn wrote_bytes(&self) -> bool {
+        self.wrote
+    }
+
     fn ready(&self) -> io::Result<()> {
         loop {
             self.control.checkpoint()?;
@@ -201,6 +217,7 @@ impl<W: Write + AsRawFd> Write for ControlledWriter<'_, W> {
                     continue
                 }
                 result => {
+                    self.wrote |= matches!(result, Ok(n) if n > 0);
                     self.control.checkpoint()?;
                     return result;
                 }
@@ -343,6 +360,17 @@ pub(crate) fn monotonic_nanos() -> io::Result<u64> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct MonotonicDeadline(u64);
 
+impl MonotonicDeadline {
+    fn after(duration: Duration) -> io::Result<Self> {
+        let duration = u64::try_from(duration.as_nanos())
+            .map_err(|_| invalid("native demand duration overflow"))?;
+        monotonic_nanos()?
+            .checked_add(duration)
+            .map(Self)
+            .ok_or_else(|| invalid("native demand deadline overflow"))
+    }
+}
+
 fn invalid(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
 }
@@ -361,14 +389,7 @@ impl Exchange {
         Ok(Self {
             nonce,
             owner,
-            deadline: MonotonicDeadline(
-                monotonic_nanos()?
-                    .checked_add(
-                        u64::try_from(crate::daemon::DEFAULT_REQUEST_DEADLINE.as_nanos())
-                            .map_err(|_| invalid("native demand duration overflow"))?,
-                    )
-                    .ok_or_else(|| invalid("native demand deadline overflow"))?,
-            ),
+            deadline: MonotonicDeadline::after(crate::daemon::DEFAULT_REQUEST_DEADLINE)?,
         })
     }
 
@@ -383,12 +404,7 @@ impl Exchange {
     }
 
     pub(crate) fn limit_deadline(&mut self, duration: Duration) -> io::Result<()> {
-        let duration = u64::try_from(duration.as_nanos())
-            .map_err(|_| invalid("native demand duration overflow"))?;
-        let deadline = monotonic_nanos()?
-            .checked_add(duration)
-            .ok_or_else(|| invalid("native demand deadline overflow"))?;
-        self.deadline = self.deadline.min(MonotonicDeadline(deadline));
+        self.deadline = self.deadline.min(MonotonicDeadline::after(duration)?);
         self.control(None).checkpoint()
     }
 
