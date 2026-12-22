@@ -1004,7 +1004,12 @@ fn prepare_world_cell_program_inner(
                         item.kind(),
                         crate::compiler_world::WorldItemProofKind::PureDiscard { .. }
                     ) {
-                        pending.admit_pure_discard(&program, &stage_produced)?;
+                        pending.admit_pure_discard(
+                            &program,
+                            &stage_produced,
+                            &mut artifacts,
+                            &mut validation,
+                        )?;
                         item_timing.finish(true);
                         continue;
                     }

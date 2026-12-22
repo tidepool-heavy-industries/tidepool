@@ -2258,6 +2258,56 @@ impl CertifiedSegmentOriginals {
             validation,
         )?;
         let additions = reconciled.into_additions();
+        // This owner has authenticated both the stage manifest and its input
+        // selection. Bind them once; downstream package completion cannot
+        // substitute an arbitrary source selection or another emitted stage.
+        let original_demand = match self
+            .products
+            .source_selection()
+            .original_bindings
+            .as_ref()
+            .map(|bindings| &bindings.execution)
+        {
+            Some(OriginalBindingExecution::WorldStage(stage)) => Some(Arc::clone(stage)),
+            Some(
+                OriginalBindingExecution::MetadataOnly | OriginalBindingExecution::Acquired(_),
+            )
+            | None => None,
+        };
+        let original_packages = CheckedOriginalPackageAssociations::issue_item(
+            &item.selection,
+            &self.receipt.package_links,
+            original_demand,
+            &validation.inventory,
+        )
+        .map_err(|error| CertificationError::OriginalClosure(Box::new(error)))?;
+        let package_selection = BoundPackageSelection {
+            mode: BoundPackageSelectionState::Item {
+                imports,
+                target: item.selection.target,
+                home_contracts: Arc::clone(self.products.data.home_contracts.as_ref().ok_or(
+                    CertificationError::Mismatch("segment lacks authenticated HOME contracts"),
+                )?),
+                original_packages,
+            },
+        };
+        let products = self.select_item_inputs(cursor, produced, validation)?;
+        Ok((products, item.globals, additions, package_selection))
+    }
+
+    /// Advance one checked item in the physical compiler prefix. Both
+    /// executable and pure observations consume their original ordinal.
+    pub(crate) fn select_item_inputs(
+        &self,
+        cursor: &mut crate::artifact_inventory::BoundArtifactSelection,
+        produced: Option<&crate::checked_cell::ProducedValueTypeInterfaces>,
+        validation: &mut PackageInterfaceValidation,
+    ) -> CertResult<CapturedProducts> {
+        if !Arc::ptr_eq(self.operation(), &validation.inventory) {
+            return Err(CertificationError::Mismatch(
+                "segment inventory accounting owner",
+            ));
+        }
         // This segment already authenticated every captured input interface.
         // An item can need an input's type without retaining its runtime value.
         // Only this request's produced interfaces need ordinal narrowing here;
@@ -2329,39 +2379,6 @@ impl CertifiedSegmentOriginals {
                 ));
             }
         }
-        // This owner has authenticated both the stage manifest and its input
-        // selection. Bind them once; downstream package completion cannot
-        // substitute an arbitrary source selection or another emitted stage.
-        let original_demand = match self
-            .products
-            .source_selection()
-            .original_bindings
-            .as_ref()
-            .map(|bindings| &bindings.execution)
-        {
-            Some(OriginalBindingExecution::WorldStage(stage)) => Some(Arc::clone(stage)),
-            Some(
-                OriginalBindingExecution::MetadataOnly | OriginalBindingExecution::Acquired(_),
-            )
-            | None => None,
-        };
-        let original_packages = CheckedOriginalPackageAssociations::issue_item(
-            &item.selection,
-            &self.receipt.package_links,
-            original_demand,
-            &validation.inventory,
-        )
-        .map_err(|error| CertificationError::OriginalClosure(Box::new(error)))?;
-        let package_selection = BoundPackageSelection {
-            mode: BoundPackageSelectionState::Item {
-                imports,
-                target: item.selection.target,
-                home_contracts: Arc::clone(self.products.data.home_contracts.as_ref().ok_or(
-                    CertificationError::Mismatch("segment lacks authenticated HOME contracts"),
-                )?),
-                original_packages,
-            },
-        };
         let original_inputs = cursor
             .advance_compiler_prefix(self.captured_stage(), produced, &validation.inventory)
             .map_err(|error| CertificationError::OriginalClosure(Box::new(error)))?;
@@ -2378,7 +2395,7 @@ impl CertifiedSegmentOriginals {
                 selection: source_selection,
             },
         };
-        Ok((products, item.globals, additions, package_selection))
+        Ok(products)
     }
 }
 

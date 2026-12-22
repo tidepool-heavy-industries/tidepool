@@ -14454,6 +14454,8 @@ impl PendingWorldExecutableStage {
         &mut self,
         program: &crate::compiler_world::CheckedWorldCellProgram,
         produced: &crate::checked_cell::ProducedValueTypeInterfaces,
+        cursor: &mut crate::artifact_inventory::BoundArtifactSelection,
+        validation: &mut PackageInterfaceValidation,
     ) -> Result<(), CompileError> {
         let ordinal = self.next_ordinal(program)?;
         if !matches!(
@@ -14466,13 +14468,22 @@ impl PendingWorldExecutableStage {
             }
             .into());
         }
+        let produced = produced.for_item(ordinal)?;
+        if produced.required().next().is_some() {
+            return Err(failure("pure observation has a produced value interface"));
+        }
+        let products = self
+            .segment
+            .originals
+            .select_item_inputs(cursor, Some(&produced), validation)
+            .map_err(compiler_evidence_failure)?;
         // Even a stage with no executable items must admit its actual compiler
         // inputs before a later stage can borrow them. Subsequent discards
         // retain the current continuation, including any preceding native item.
         if self.items.is_empty() {
-            let output = IssuedOriginalOutput::from_segment_physical(&self.segment.originals);
+            let output = IssuedOriginalOutput::from_segment_item(&products)?;
             self.segment
-                .admit_program_support(program, &output, &produced.for_item(ordinal)?)?;
+                .admit_program_support(program, &output, &produced)?;
             self.segment.continuation.private_input = Some(Arc::clone(&output.inputs));
         }
         self.items.push(SealedWorldExecutableItem {
