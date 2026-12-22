@@ -2908,12 +2908,6 @@ impl Job {
             Job::Transaction(connection, _) | Job::Request(connection, ..) => connection,
         }
     }
-
-    /// An accepted transaction's half-close still owns a retirement
-    /// response even before its first worker use.
-    fn abandoned(&self) -> bool {
-        matches!(self, Job::Request(client, ..) if peer_disconnected(client))
-    }
 }
 
 /// A reservation may outlive the acceptance write. Only a complete ACK
@@ -2940,6 +2934,15 @@ impl AwaitingBegin {
             epoch,
             admission_id,
         }
+    }
+
+    fn receive(accepted: std::sync::mpsc::Receiver<Self>) -> Option<Self> {
+        // A half-close withdraws either kind of queued job. The guard can
+        // still prove no BEGIN without aborting a healthy worker.
+        accepted
+            .recv()
+            .ok()
+            .filter(|pending| !peer_disconnected(pending.job().client()))
     }
 
     fn job(&self) -> &Job {
@@ -4049,12 +4052,9 @@ fn serve_workers(
                     // The accept thread reserves the slot before writing the
                     // acceptance marker. A failed write drops this sender and
                     // the worker must not execute that unacknowledged job.
-                    let Ok(accepted) = pending.accepted.recv() else {
+                    let Some(accepted) = AwaitingBegin::receive(pending.accepted) else {
                         continue;
                     };
-                    if accepted.job().abandoned() {
-                        continue;
-                    }
                     // This admission remains independent of any incarnation
                     // until BEGIN. Never retry once handed to the worker.
                     let ready = if worker.is_running() {
@@ -4897,12 +4897,9 @@ fn serve_shared(
             threads.spawn(move || {
                 let _dispatch = tracing::dispatcher::set_default(&dispatch);
                 for pending in rx {
-                    let Ok(accepted) = pending.accepted.recv() else {
+                    let Some(accepted) = AwaitingBegin::receive(pending.accepted) else {
                         continue;
                     };
-                    if accepted.job().abandoned() {
-                        continue;
-                    }
                     let mut state = process.lock().unwrap_or_else(|e| e.into_inner());
                     // A grant remains independent of any process until BEGIN.
                     // Older clients may still be doing host work when the
@@ -13107,7 +13104,7 @@ tidepool-reuse-error: witness failed\n";
     }
 
     #[test]
-    fn accepted_queued_transaction_cancellation_reports_exact_retirement_without_replay() {
+    fn accepted_queued_transaction_cancellation_spares_worker_without_replay() {
         let directory = tempfile::tempdir().unwrap();
         let worker_bin = compile_control_ack_worker(directory.path());
         // The first ordinary job holds the only worker at its real END
@@ -13191,15 +13188,8 @@ tidepool-reuse-error: witness failed\n";
         std::fs::write(directory.path().join("release"), b"release first END").unwrap();
         assert_eq!(first.join().unwrap().unwrap().stdout, b"1");
         let result = cancelled.join().unwrap();
-        let old_pid = std::fs::read_to_string(directory.path().join("worker-pids"))
-            .unwrap()
-            .lines()
-            .next()
-            .unwrap()
-            .to_owned();
-        let old_reaped_at_receipt = !Path::new("/proc").join(&old_pid).exists();
-        // Settle the daemon even on the counterfactual skip's missing receipt,
-        // so the sensitivity failure itself cannot leak a test-owned daemon.
+        // Settle the daemon before checking the receipt so a missing
+        // terminal cannot leak a test-owned worker.
         let recovered = execute_test_request(
             &socket,
             &binding.epoch,
@@ -13213,31 +13203,16 @@ tidepool-reuse-error: witness failed\n";
             .recv_timeout(Duration::from_secs(4))
             .expect("daemon did not settle");
         assert_eq!(server.join().unwrap().unwrap(), 0);
-        let DaemonClose::Retired(retirement) =
-            result.expect("accepted queued cancellation must receive its retirement receipt")
-        else {
-            panic!("queued cancellation cannot become successful END");
+        let Ok(DaemonClose::NotStarted(proof)) = result else {
+            panic!("queued cancellation must settle without BEGIN: {result:?}");
         };
-        assert_eq!(retirement.epoch, binding.epoch);
-        assert_eq!(retirement.admission_id, 2);
-        assert_eq!(retirement.worker_slot, 0);
-        assert!(matches!(
-            retirement.worker,
-            crate::CompilerWorkerRetirement::Reaped(_)
-        ));
+        assert_eq!(proof.epoch, binding.epoch);
+        assert_eq!(proof.admission_id.get(), 2);
         assert_eq!(
-            recovered.stdout, b"1",
-            "no cancelled work replay and fresh replacement counter"
+            recovered.stdout, b"2",
+            "no cancelled work replay or worker reset"
         );
-        assert_eq!(
-            pids.lines().count(),
-            2,
-            "exact old worker retired before replacement"
-        );
-        assert!(
-            old_reaped_at_receipt,
-            "retirement receipt preceded the exact old worker's observed reap"
-        );
+        assert_eq!(pids.lines().count(), 1, "the first worker must survive");
     }
 
     #[test]
