@@ -117,6 +117,11 @@ tests = testGroup "source-boot"
   , testCase "original product projection" $ originalProjectionProducts
   , testCase "native Original binding census decoding" nativeOriginalBindingCensusDecoding
   , testCase "authenticated Original resolution scope admission" nativeOriginalResolutionScopeAdmission
+  , testCase "GHC Make joins a blocked module on logger failure" makeLoggerFailure
+  , testCase "GHC Make reports serial worker death before starting a dependent" makeSerialWorkerFailure
+  , testCase "GHC Make reports worker death before dependency publication" makeWorkerFailure
+  , testCase "GHC Make returns scratch registered during cancellation" makeInterruptedScratch
+  , testCase "GHC Make reports source errors through its ordinary failure result" makeOrdinaryFailure
   , testCase "native graph scheduling equality" nativeGraphSchedulingEquality
   , testCase "candidate compact inventory" $ candidateCompactInventory
   , testCase "candidate GHC load" $ candidateGhcLoad

@@ -42,11 +42,11 @@ import Codec.CBOR.Decoding (decodeListLen, decodeString)
 import Codec.CBOR.Term (Term(..), decodeTerm, encodeTerm)
 import Data.ByteString.Lazy qualified as BSL
 import Data.Bits (testBit, xor)
-import Control.Exception (SomeException, IOException, AsyncException(ThreadKilled), bracket, evaluate, finally, try, fromException, onException, mask, catches, Handler(..), throwIO)
+import Control.Exception (Exception, SomeException, IOException, AsyncException(ThreadKilled), bracket, evaluate, finally, try, fromException, onException, mask, catches, Handler(..), throwIO)
 import GHC.Conc (ThreadStatus(..), BlockReason(BlockedOnMVar), threadStatus)
 import Tidepool.Logging (withCompilerDiagnostics)
 import Control.Concurrent (MVar, forkFinally, yield, forkIO, killThread, myThreadId, throwTo, threadDelay, newEmptyMVar, putMVar, takeMVar)
-import Control.Concurrent.MVar (newMVar, modifyMVar_, readMVar)
+import Control.Concurrent.MVar (newMVar, modifyMVar_, readMVar, tryReadMVar)
 import Data.IntMap.Strict qualified as IntMap
 import Control.Monad ((>=>), foldM, forM, forM_, unless, void, when)
 import GHC.Clock (getMonotonicTimeNSec)
@@ -63,6 +63,10 @@ import Data.Text qualified as T
 import Data.Text.Encoding qualified as TE
 import GHC (runGhc, getSession, setSession, getSessionDynFlags, setSessionDynFlags, lookupName, TyThing(ATyCon), SafeHaskellMode(Sf_None), ms_mod, ms_mod_name, ms_location, ms_hsc_src, ms_hspp_buf, ms_hspp_file, ms_hspp_opts, parseModule, typecheckModule, TypecheckedModule(..), ParsedModule(..))
 import GHC.Stg.Syntax (GenStgTopBinding(..), GenStgBinding(..))
+import GHC (GhcLink(NoLink), LoadHowMuch(LoadAllTargets), SuccessFlag(..), noBackend, guessTarget, setTargets, depanal)
+import GHC.Driver.Main (Messager)
+import GHC.Driver.Make (load')
+import GHC.Utils.TmpFs (TempFileLifetime(TFL_GhcSession), addFilesToClean)
 import GHC.Types.Var.Set (unionVarSet)
 import GHC.Core qualified as Core
 import GHC.Builtin.Names (ioTyConKey, ioTyConName)
@@ -104,7 +108,7 @@ import GHC.Iface.Load (loadInterface, WhereFrom(ImportBySystem))
 import GHC.Tc.Utils.Monad (initIfaceCheck)
 import GHC.Data.Maybe qualified as MaybeErr
 import GHC.Unit.Home.ModInfo (HomeModInfo(..), HomeModLinkable(..), lookupHpt, addToHpt, emptyHomePackageTable, filterHpt)
-import GHC.Utils.Logger (Logger, initLogger, makeThreadSafe, popLogHook, pushLogHook)
+import GHC.Utils.Logger (Logger, initLogger, makeThreadSafe, popLogHook, pushLogHook, logMsg)
 import GHC.Unit.Finder (initFinderCache, findExactModule, addHomeModuleToFinder, addModuleToFinder, findImportedModule)
 import GHC.Unit.Finder.Types (FinderCache(..), FindResult(..), InstalledFindResult(..))
 import GHC.Unit.Module.Location (ml_hi_file, ml_hs_file, ml_obj_file, ml_dyn_obj_file, ml_hie_file)
@@ -118,9 +122,10 @@ import GHC.Unit.Module.Graph (ModuleGraph, ModuleGraphNode(..), mgModSummaries',
 import GHC.Types.SourceFile (HscSource(..))
 import Control.Monad.IO.Class (liftIO)
 import GHC.Driver.Session (parseDynamicFilePragma, parseDynamicFlagsCmdLine, hasPprDebug
+  , backend, ghcLink, parMakeCount, ParMakeCount(ParMakeThisMany)
   , objectDir, hieDir, importPaths, ghcMode, GhcMode(CompManager, OneShot), targetProfile, wopt_set, xopt, WarningFlag(Opt_WarnMissingSignatures))
 import GHC.LanguageExtensions.Type qualified as LangExt
-import GHC.Types.Error (isEmptyMessages)
+import GHC.Types.Error (isEmptyMessages, MessageClass(MCOutput, MCDiagnostic), Severity(SevError), mkUnknownDiagnostic)
 import GHC.Types.SourceError (SourceError)
 import GHC.Types.Name.Set (nameSetElemsStable)
 import GHC.Driver.Hooks (hscCompileCoreExprHook, runMetaHook)
@@ -561,6 +566,108 @@ sourceBootReuseAt work = do
   unless (exit == ExitSuccess) $ fail ("fresh worker reuse failed: " ++ errors)
   _ <- reuseFresh work >>= requireReused "reuse after refusal"
   putStrLn "SOURCE boot cache: cold, resident, warm, fresh-worker, ABI and CPP refusal passed"
+
+-- Use Make's actual dependency slots and parallel logger. A Messager runs in
+-- the module worker after it has acquired its semaphore and local TmpFs.
+runMakeProbe :: FilePath -> Int -> [FilePath] -> (Logger -> Logger) -> Messager -> IO SuccessFlag
+runMakeProbe work jobs roots logger report = do
+  forM_ (nub ("CanonicalDependency.hs" : roots)) $ \name ->
+    copyFile ("test-source-boot/fixtures" </> name) (work </> name)
+  libdir <- getLibdir
+  -- A timeout only bounds a stranded scheduler. Ordering is observable in
+  -- the worker and logger hooks, independent of how fast the compiler runs.
+  outcome <- timeout 15000000 $ runGhc (Just libdir) $ do
+    flags <- getSessionDynFlags
+    void $ setSessionDynFlags flags
+      { backend = noBackend, ghcLink = NoLink, importPaths = [work]
+      , parMakeCount = Just (ParMakeThisMany jobs) }
+    targets <- mapM (\name -> guessTarget (work </> name) Nothing Nothing) roots
+    setTargets targets
+    graph <- depanal [] False
+    env <- getSession
+    setSession env { hsc_logger = logger (hsc_logger env) }
+    load' Nothing LoadAllTargets mkUnknownDiagnostic (Just report) graph
+  maybe (fail "Make did not settle") pure outcome
+
+expectMakeException :: (Exception e, Eq e) => e -> IO SuccessFlag -> IO ()
+expectMakeException expected action = try action >>= \case
+  Left actual | actual == expected -> pure ()
+              | otherwise -> throwIO actual
+  Right Succeeded -> fail "Make succeeded despite an injected exception"
+  Right Failed -> fail "Make converted a worker exception into a source failure"
+
+-- No normal release of the gate is possible before checking the finalizer.
+withBlockedMakeTask :: ((IO () -> IO ()) -> IO ()) -> IO ()
+withBlockedMakeTask check = do
+  gate <- newEmptyMVar
+  released <- newEmptyMVar
+  let block signal = (signal >> takeMVar gate) `finally` putMVar released ()
+  flip finally (putMVar gate ()) $ do
+    check block
+    joined <- tryReadMVar released
+    unless (isJust joined) (fail "Make returned before the blocked worker's finalizer")
+
+data MakeLoggerFault = MakeLoggerFault deriving (Eq, Show)
+instance Exception MakeLoggerFault
+
+makeLoggerFailure :: IO ()
+makeLoggerFailure = withScratch $ \work -> withBlockedMakeTask $ \block -> do
+  sender <- newEmptyMVar
+  let report env _ _ _ = block $ do
+        myThreadId >>= putMVar sender
+        logMsg (hsc_logger env) MCOutput noSrcSpan (text "Make logger probe")
+      reject _ _ MCOutput _ _ = do
+        worker <- readMVar sender
+        logger <- myThreadId
+        when (logger == worker) (fail "Make bypassed its parallel log thread")
+        throwIO MakeLoggerFault
+      reject next flags category location message = next flags category location message
+  expectMakeException MakeLoggerFault $
+    runMakeProbe work 2 ["CanonicalDependency.hs"] (pushLogHook reject) report
+
+-- Serial death leaves an unstarted dependent whose result will never arrive.
+makeSerialWorkerFailure :: IO ()
+makeSerialWorkerFailure = withScratch $ \work -> do
+  let abort _ (1,2) _ _ = throwIO ThreadKilled
+      abort _ _ _ _ = fail "expected the dependency of a two-module graph"
+  expectMakeException ThreadKilled $ runMakeProbe work 1 ["CanonicalSource.hs"] id abort
+
+makeWorkerFailure :: IO ()
+makeWorkerFailure = withScratch $ \work -> withBlockedMakeTask $ \block -> do
+  -- The first independent module cannot finish until Make observes the
+  -- second's death.
+  entered <- newEmptyMVar
+  let report _ (1,2) _ _ = block (putMVar entered ())
+      report _ (2,2) _ _ = readMVar entered >> throwIO ThreadKilled
+      report _ _ _ _ = fail "expected two independent Make actions"
+  expectMakeException ThreadKilled $
+    runMakeProbe work 2 ["CanonicalDependency.hs","CanonicalUnusedDependency.hs"] id report
+
+makeInterruptedScratch :: IO ()
+makeInterruptedScratch = withScratch $ \work -> withBlockedMakeTask $ \block -> do
+  owner <- myThreadId
+  let scratch = work </> "worker.tmp"
+      report env _ _ _ = block (throwTo owner ThreadKilled)
+        `finally` addFilesToClean (hsc_tmpfs env) TFL_GhcSession [scratch]
+  BS.writeFile scratch BS.empty
+  expectMakeException ThreadKilled $ runMakeProbe work 2 ["CanonicalDependency.hs"] id report
+  -- Only runGhc's session cleanup can remove this file before withScratch ends.
+  observed <- try (BS.readFile scratch)
+  unless (either isDoesNotExistError (const False) observed)
+    (fail "Make lost the worker's final scratch registration")
+
+makeOrdinaryFailure :: IO ()
+makeOrdinaryFailure = withScratch $ \work -> do
+  diagnosed <- newIORef False
+  let record _ _ (MCDiagnostic SevError _ _) _ _ = writeIORef diagnosed True
+      record next flags category location message = next flags category location message
+  result <- runMakeProbe work 2 ["BoundPreparedError.hs","CanonicalDependency.hs"]
+    (pushLogHook record) (\_ _ _ _ -> pure ())
+  case result of
+    Succeeded -> fail "Make accepted a module with a type error"
+    Failed -> do
+      reported <- readIORef diagnosed
+      unless reported (fail "Make returned before the type error was reported")
 
 -- Frozen GHC originals isolate scheduling from source acquisition and retain
 -- exact Names, interfaces and defining group ordinals across every schedule.
