@@ -1398,17 +1398,6 @@ impl AcceptedDeclarationPublication {
         &self.base.intent
     }
     pub fn stage(self) -> Result<StagedPublicManifest, SessionError> {
-        super::CertifiedPublication::Declarations(self).stage()
-    }
-    pub(super) fn stage_materialized(
-        &self,
-    ) -> Result<
-        (
-            super::StagedPublicationTarget,
-            PreparedDeclarationPublication,
-        ),
-        SessionError,
-    > {
         let base = &self.base;
         let composition = self.evidence.composition();
         let receipt = composition.join();
@@ -1510,11 +1499,17 @@ impl AcceptedDeclarationPublication {
                 .prepare_publication(write_base)
                 .and_then(|staged| staged.with_compiler_context(Some(prepared)))
                 .map_err(|error| recovery::graph_error(error_path, error))?;
-            super::StagedPublicationTarget::Declarations(staged)
+            super::ReadyPublicationTarget::Durable(staged)
         } else {
-            super::StagedPublicationTarget::Ephemeral
+            super::ReadyPublicationTarget::Ephemeral
         };
-        Ok((target, declaration))
+        Ok(StagedPublicManifest(
+            super::StagedPublication::Declarations {
+                accepted: self,
+                target,
+                declaration,
+            },
+        ))
     }
 
     fn prepare_declaration(&self) -> Result<PreparedDeclarationPublication, SessionError> {
@@ -1627,22 +1622,24 @@ impl RejectedDeclarationPublication {
 }
 
 impl SessionLib {
-    pub(super) fn declaration_publication_is_ready(&self, ticket: &StagedPublicManifest) -> bool {
-        ticket.declaration.as_ref().is_none_or(|declaration| {
-            self.log.is_reserved(declaration.generation)
-                && declaration.joined.turn.parent.is_none()
-                && self.scope_tip(ticket.public_scope)
-                    == ticket.semantic.expected_public.declaration_tip
-                && self.tips.contains_key(&ticket.public_scope)
-                && self.source_selections_preserved(
-                    ticket.public_scope,
-                    Some(declaration.joined.evidence.composition().context()),
-                )
-                && declaration
-                    .joined
-                    .evidence
-                    .matches_generation(declaration.generation)
-        })
+    pub(super) fn declaration_publication_is_ready(
+        &self,
+        ticket: &PublicManifestBase,
+        declaration: &PreparedDeclarationPublication,
+    ) -> bool {
+        self.log.is_reserved(declaration.generation)
+            && declaration.joined.turn.parent.is_none()
+            && self.scope_tip(ticket.public_scope)
+                == ticket.semantic.expected_public.declaration_tip
+            && self.tips.contains_key(&ticket.public_scope)
+            && self.source_selections_preserved(
+                ticket.public_scope,
+                Some(declaration.joined.evidence.composition().context()),
+            )
+            && declaration
+                .joined
+                .evidence
+                .matches_generation(declaration.generation)
     }
     pub(super) fn prepare_resident_declaration(
         &self,

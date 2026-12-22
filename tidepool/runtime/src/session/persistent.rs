@@ -4440,9 +4440,10 @@ impl PersistentSession {
     /// The claim callback must not await or perform native publication itself.
     pub fn attempt_public_manifest_admitted(
         &mut self,
-        ticket: StagedPublicManifest,
+        staged: StagedPublicManifest,
         claim: impl FnOnce() -> Option<super::PublicationClaim>,
     ) -> Result<super::PublicationAttempt, SessionError> {
+        let ticket = staged.base();
         if let super::PublicationIntent::Final(intent) = &ticket.semantic.intent {
             let world = intent.world();
             {
@@ -4467,20 +4468,21 @@ impl PersistentSession {
                     |sources, _| {
                         super::RuntimeSourceAdmission::with_open_admissions(
                             sources.iter().map(|source| source.source_admission()),
-                            || self.attempt_public_manifest_open(ticket, claim),
+                            || self.attempt_public_manifest_open(staged, claim),
                         )
                     },
                 )?;
             }
         }
-        self.attempt_public_manifest_open(ticket, claim)
+        self.attempt_public_manifest_open(staged, claim)
     }
 
     fn attempt_public_manifest_open(
         &mut self,
-        ticket: StagedPublicManifest,
+        staged: StagedPublicManifest,
         claim: impl FnOnce() -> Option<super::PublicationClaim>,
     ) -> Result<super::PublicationAttempt, SessionError> {
+        let ticket = staged.base();
         if !ticket.owner_stamp.matches(self.admission_owner())
             || !self.scopes.is_live(ticket.public_scope)
             || !self.scopes.is_live(ticket.private_scope)
@@ -4555,25 +4557,54 @@ impl PersistentSession {
                     super::PublicationAttempt::Rebase(intent.clone())
                 }
                 super::PublicationIntent::HostBindings { .. } => {
-                    super::PublicationAttempt::RestageMetadata(ticket.certified)
+                    super::PublicationAttempt::RestageMetadata(staged.into_certified())
                 }
             });
         }
-        if !lib.declaration_publication_is_ready(&ticket) {
-            return Ok(super::PublicationAttempt::Settled(
-                PublicManifestCommit::Refused {
-                    error: Box::new(SessionError::StaleStagedDeclaration),
-                },
-            ));
-        }
-        let StagedPublicManifest {
-            certified,
-            target,
-            declaration: publication,
-        } = ticket;
-        let ticket = certified.base();
-        let Some(ready) = lib.prepare_public_manifest_target(ticket, target)? else {
-            return Ok(super::PublicationAttempt::RestageMetadata(certified));
+        let (ticket, ready, publication) = match staged.0 {
+            super::StagedPublication::Bindings { base, target } => {
+                let Some(ready) = lib.prepare_public_manifest_target(
+                    &base,
+                    target,
+                    |surface, captured, live| Ok(surface.on_current(&captured.owner, &live.graph)),
+                )?
+                else {
+                    return Ok(super::PublicationAttempt::RestageMetadata(
+                        super::CertifiedPublication::Bindings(base),
+                    ));
+                };
+                (base, ready, None)
+            }
+            super::StagedPublication::Declarations {
+                accepted,
+                target,
+                declaration,
+            } => {
+                let base = &accepted.base.public;
+                if !lib.declaration_publication_is_ready(base, &declaration) {
+                    return Ok(super::PublicationAttempt::Settled(
+                        PublicManifestCommit::Refused {
+                            error: Box::new(SessionError::StaleStagedDeclaration),
+                        },
+                    ));
+                }
+                let Some(ready) = lib.prepare_public_manifest_target(
+                    base,
+                    target,
+                    |declaration, captured, live| {
+                        if declaration.expected_revision() != captured.store_revision {
+                            return Err(SessionError::WrongPublicManifestTicket);
+                        }
+                        Ok((captured.store_revision == live.store_revision).then_some(declaration))
+                    },
+                )?
+                else {
+                    return Ok(super::PublicationAttempt::RestageMetadata(
+                        super::CertifiedPublication::Declarations(accepted),
+                    ));
+                };
+                (accepted.base.public, ready, Some(declaration))
+            }
         };
         let next_epoch = self.prepare_public_visibility_advance(ticket.public_scope)?;
         let prepared = if let Some(declaration) = &publication {
@@ -8395,9 +8426,10 @@ pub(super) mod checkpoint_scope_tests {
             .unwrap()
             .stage()
             .unwrap();
-        let super::super::PublicPublicationBaseline::Durable(base) =
-            &mut foreign.certified.base_mut().target
-        else {
+        let super::super::StagedPublication::Bindings { base, .. } = &mut foreign.0 else {
+            unreachable!()
+        };
+        let super::super::PublicPublicationBaseline::Durable(base) = &mut base.target else {
             unreachable!()
         };
         base.owner = actor_b;

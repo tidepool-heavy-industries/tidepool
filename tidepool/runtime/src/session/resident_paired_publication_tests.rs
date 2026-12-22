@@ -1740,6 +1740,7 @@ fn paired_first_authored_publication_preserves_atomic_visibility() {
         panic!("metadata refresh uses an actual completed no-change World execution");
     };
     let binding_stage = binding_publication.stage().unwrap();
+    assert_eq!(binding_stage.reserved_generation(), None);
     assert!(matches!(
         resident
             .attempt_public_manifest(binding_stage, &PublicationDecision::new())
@@ -1794,6 +1795,7 @@ fn paired_first_authored_publication_preserves_atomic_visibility() {
     let generation = retry.reserved_generation();
     let proof = retry.accepted_join_for_test().clone();
     let ticket = retry.stage().unwrap();
+    assert_eq!(ticket.reserved_generation(), Some(generation));
     let before_epoch = resident
         .state
         .public_visibility_snapshot_in(public)
@@ -2568,15 +2570,10 @@ fn detached_projection_continuation(case: DetachedContinuation) {
         .clone();
     let published_generation = publication.reserved_generation();
     let staged = publication.stage().unwrap();
-    let projection_context = staged
-        .declaration
-        .as_ref()
-        .unwrap()
-        .joined
-        .evidence
-        .composition()
-        .context()
-        .clone();
+    let crate::session::StagedPublication::Declarations { declaration, .. } = &staged.0 else {
+        panic!("declaration publication")
+    };
+    let projection_context = declaration.joined.evidence.composition().context().clone();
     observe_detached_context(case, "private", &private_context, &answer_owner);
     observe_detached_context(case, "projection", &projection_context, &answer_owner);
     eprintln!(

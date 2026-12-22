@@ -896,18 +896,10 @@ impl CertifiedPublication {
         }
     }
     pub fn stage(self) -> Result<StagedPublicManifest, SessionError> {
-        let (target, declaration) = match &self {
-            Self::Bindings(base) => (base.stage_bindings()?, None),
-            Self::Declarations(accepted) => {
-                let (target, declaration) = accepted.stage_materialized()?;
-                (target, Some(declaration))
-            }
-        };
-        Ok(StagedPublicManifest {
-            certified: self,
-            target,
-            declaration,
-        })
+        match self {
+            Self::Bindings(base) => base.stage(),
+            Self::Declarations(accepted) => accepted.stage(),
+        }
     }
 }
 
@@ -918,11 +910,10 @@ pub enum PublicationAttempt {
 }
 
 static_assertions::assert_not_impl_any!(CertifiedPublication: Clone, Copy);
-static_assertions::assert_not_impl_any!(StagedPublicManifest: Clone, Copy);
+static_assertions::assert_not_impl_any!(StagedPublicManifest: Clone, Copy, std::ops::Deref);
 
-enum StagedPublicationTarget {
-    Bindings(recovery::StagedBindingSurface),
-    Declarations(recovery::StagedCompilerContextPublication),
+enum PublicationTarget<T> {
+    Durable(T),
     Ephemeral,
 }
 
@@ -936,10 +927,7 @@ enum PublicationStorage<'a> {
     },
 }
 
-enum ReadyPublicationTarget {
-    Durable(recovery::StagedCompilerContextPublication),
-    Ephemeral,
-}
+type ReadyPublicationTarget = PublicationTarget<recovery::StagedCompilerContextPublication>;
 
 /// Work performed by the immutable metadata block materializers for this
 /// publication. Compiler work and raw artifact materialization are separate.
@@ -956,31 +944,66 @@ pub struct RecoveryPublicationWork {
 
 /// Immutable blocks prepared outside checkout. Only the issuing session
 /// can compare their predecessors and commit the resulting transaction.
-pub struct StagedPublicManifest {
-    certified: CertifiedPublication,
-    target: StagedPublicationTarget,
-    declaration: Option<paired_publication::PreparedDeclarationPublication>,
-}
-impl std::ops::Deref for StagedPublicManifest {
-    type Target = PublicManifestBase;
-    fn deref(&self) -> &Self::Target {
-        self.certified.base()
-    }
+pub struct StagedPublicManifest(StagedPublication);
+
+// Keep the certificate and its exact staged product together. A join also
+// owns the resident declaration, even on a session without recovery storage.
+enum StagedPublication {
+    Bindings {
+        base: PublicManifestBase,
+        target: PublicationTarget<recovery::StagedBindingSurface>,
+    },
+    Declarations {
+        accepted: AcceptedDeclarationPublication,
+        target: ReadyPublicationTarget,
+        declaration: paired_publication::PreparedDeclarationPublication,
+    },
 }
 
 impl StagedPublicManifest {
+    fn base(&self) -> &PublicManifestBase {
+        match &self.0 {
+            StagedPublication::Bindings { base, .. } => base,
+            StagedPublication::Declarations { accepted, .. } => &accepted.base.public,
+        }
+    }
+
+    fn into_certified(self) -> CertifiedPublication {
+        match self.0 {
+            StagedPublication::Bindings { base, .. } => CertifiedPublication::Bindings(base),
+            StagedPublication::Declarations { accepted, .. } => {
+                CertifiedPublication::Declarations(accepted)
+            }
+        }
+    }
+
     pub fn reserved_generation(&self) -> Option<Generation> {
-        match &self.certified {
-            CertifiedPublication::Bindings(_) => None,
-            CertifiedPublication::Declarations(accepted) => Some(accepted.reserved_generation()),
+        match &self.0 {
+            StagedPublication::Bindings { .. } => None,
+            StagedPublication::Declarations { accepted, .. } => {
+                Some(accepted.reserved_generation())
+            }
         }
     }
     /// Per-ticket durable work; ephemeral staging performs no recovery I/O.
     pub fn recovery_work(&self) -> RecoveryPublicationWork {
-        match &self.target {
-            StagedPublicationTarget::Bindings(staged) => staged.work(),
-            StagedPublicationTarget::Declarations(staged) => staged.work(),
-            StagedPublicationTarget::Ephemeral => RecoveryPublicationWork::default(),
+        match &self.0 {
+            StagedPublication::Bindings {
+                target: PublicationTarget::Durable(staged),
+                ..
+            } => staged.work(),
+            StagedPublication::Declarations {
+                target: PublicationTarget::Durable(staged),
+                ..
+            } => staged.work(),
+            StagedPublication::Bindings {
+                target: PublicationTarget::Ephemeral,
+                ..
+            }
+            | StagedPublication::Declarations {
+                target: PublicationTarget::Ephemeral,
+                ..
+            } => RecoveryPublicationWork::default(),
         }
     }
 }
@@ -1073,22 +1096,23 @@ impl PublicManifestBase {
     /// Stage the exact binding and native source-instance winners captured by
     /// the session owner. This encodes bytes without borrowing the machine.
     pub fn stage(self) -> Result<StagedPublicManifest, SessionError> {
-        CertifiedPublication::Bindings(self).stage()
-    }
-    fn stage_bindings(&self) -> Result<StagedPublicationTarget, SessionError> {
-        let PublicPublicationBaseline::Durable(base) = &self.target else {
-            return Ok(StagedPublicationTarget::Ephemeral);
+        let target = match &self.target {
+            PublicPublicationBaseline::Ephemeral => PublicationTarget::Ephemeral,
+            PublicPublicationBaseline::Durable(base) => PublicationTarget::Durable(
+                base.graph
+                    .stage_binding_surface(
+                        &base.owner,
+                        self.session,
+                        base.binding_updates(&self.semantic.expected_public),
+                        base.final_source_instances.clone(),
+                    )
+                    .map_err(|error| recovery::graph_error(&self.path, error))?,
+            ),
         };
-        let surface = base
-            .graph
-            .stage_binding_surface(
-                &base.owner,
-                self.session,
-                base.binding_updates(&self.semantic.expected_public),
-                base.final_source_instances.clone(),
-            )
-            .map_err(|error| recovery::graph_error(&self.path, error))?;
-        Ok(StagedPublicationTarget::Bindings(surface))
+        Ok(StagedPublicManifest(StagedPublication::Bindings {
+            base: self,
+            target,
+        }))
     }
 }
 
@@ -1654,29 +1678,30 @@ impl SessionLib {
         Ok(PublicationStorage::Durable { captured, live })
     }
 
-    fn prepare_public_manifest_target(
+    fn prepare_public_manifest_target<T>(
         &self,
         ticket: &PublicManifestBase,
-        staged: StagedPublicationTarget,
+        staged: PublicationTarget<T>,
+        materialize: impl FnOnce(
+            T,
+            &DurableWriteBase,
+            &DurableDeclarationGraph,
+        ) -> Result<
+            Option<recovery::StagedCompilerContextPublication>,
+            SessionError,
+        >,
     ) -> Result<Option<ReadyPublicationTarget>, SessionError> {
-        let PublicationStorage::Durable { captured, live } = self.publication_storage(ticket)?
-        else {
-            if !matches!(staged, StagedPublicationTarget::Ephemeral) {
-                return Err(SessionError::WrongPublicManifestTicket);
+        let (captured, live, staged) = match (self.publication_storage(ticket)?, staged) {
+            (PublicationStorage::Ephemeral, PublicationTarget::Ephemeral) => {
+                return Ok(Some(ReadyPublicationTarget::Ephemeral))
             }
-            return Ok(Some(ReadyPublicationTarget::Ephemeral));
-        };
-        let durable = match staged {
-            StagedPublicationTarget::Bindings(surface) => {
-                surface.on_current(&captured.owner, &live.graph)
-            }
-            StagedPublicationTarget::Declarations(declaration)
-                if declaration.expected_revision() == captured.store_revision =>
-            {
-                (captured.store_revision == live.store_revision).then_some(declaration)
-            }
+            (
+                PublicationStorage::Durable { captured, live },
+                PublicationTarget::Durable(staged),
+            ) => (captured, live, staged),
             _ => return Err(SessionError::WrongPublicManifestTicket),
         };
+        let durable = materialize(staged, captured, live)?;
         match durable {
             Some(target) => Ok(Some(ReadyPublicationTarget::Durable(target))),
             // The captured ticket alone is stale. A fresh snapshot can
