@@ -11,7 +11,7 @@ module Tidepool.ExactHydration
   , ExactIfaceArtifact(..)
   , ExactInterfaceOperations, exactInterfaceOperations, runExactInterfaceOperation
   , depanalSourceModules, freshExactState, freshExactContext, forkExactContext
-  , PackageFinderFacts, newPackageFinderFacts, forkExactContextWithPackageFacts, retainClosedHomeContext
+  , PackageFinderFacts, newPackageFinderFacts, forkExactContextWithPackageFacts, retainClosedHomeContext, hydrateClosedSourceHomes
   , ExactContextForkFailure(..)
   , readExactIfaceArtifacts, readExactIfaceArtifactsWith
   , RequestIfaceDecoder, newRequestIfaceDecoder, newAdmissionIfaceDecoder, pruneRequestIfaceDecoder, readCapturedExactIfaceArtifacts
@@ -1407,6 +1407,37 @@ forkExactContextWithPackageFacts (PackageFinderFacts packageHome names packageOw
     { hsc_FC = finder, hsc_targets = [], hsc_type_env_vars = emptyKnotVars
     }
 
+-- Direct, orphan and family dependencies may contribute instances even
+-- when the declaration has no recorded use of an exported identifier.
+homeInterfaceDependencies :: HscEnv -> ModIface -> Set.Set Module
+homeInterfaceDependencies env iface = Set.filter (isHomeUnit (hsc_home_unit env) . moduleUnit) $ Set.fromList $
+  [mkModule (stringToUnit unit) (mkModuleName name)
+  | (unit,name) <- homeInterfaceUsageOwners env iface]
+  ++ [mkModule (stringToUnit (unitIdString unit)) (gwib_mod name)
+     | (unit,name) <- Set.toList (dep_direct_mods (mi_deps iface))]
+  ++ dep_orphs (mi_deps iface) ++ dep_finsts (mi_deps iface)
+
+-- The ordinary source subset of a lexical facade can be tied independently
+-- only if its exact requirements and GHC's actual HOME dependencies close.
+-- A mixed knot stays on the request-local path.
+hydrateClosedSourceHomes :: PackageFinderFacts -> HscEnv -> [VerifiedExactInterface]
+  -> IO (Maybe HydratedInterfaceClosure)
+hydrateClosedSourceHomes packages boot selected
+  | null selected || not (null (eltsHpt (hsc_HPT boot)))
+    || not (null (mgModSummaries' (hsc_mod_graph boot))) || not (all closed selected) = pure Nothing
+  | otherwise = case capturedInterfaceInputs selected of
+      Left InterfaceInputDependenciesMissing{} -> pure Nothing
+      Left failure -> throwIO failure
+      Right inputs -> do
+        clean <- forkExactContextWithPackageFacts packages boot
+        Just . hydratedExactInputs <$> hydrateInterfaceInputs clean inputs
+  where
+    owners = Set.fromList [mi_module (snd (verifiedExactInterface value)) | value <- selected]
+    closed (VerifiedExactInterface _ (DecodedTypeInterface iface) _ _) =
+      mi_hsc_src iface == HsSrcFile && isHomeUnit (hsc_home_unit boot) (moduleUnit (mi_module iface))
+        && homeInterfaceDependencies boot iface `Set.isSubsetOf` owners
+    closed _ = False
+
 -- Completed HOME details retain their original HPT knot. They need no HOME
 -- filesystem fallback in CompManager, but every recorded HOME dependency must
 -- remain in that table. Publish no request-local Finder or source graph.
@@ -1414,12 +1445,6 @@ retainClosedHomeContext :: PackageFinderFacts -> Maybe Module -> HscEnv -> IO Hs
 retainClosedHomeContext packages excluded env = do
   retained <- forkExactContextWithPackageFacts packages env
   let active = homeUnitAsUnit (hsc_home_unit retained)
-      dependencyModules iface = Set.fromList $
-        [mkModule (stringToUnit unit) (mkModuleName name)
-        | (unit,name) <- homeInterfaceUsageOwners retained iface]
-        ++ [mkModule (stringToUnit (unitIdString unit)) (gwib_mod name)
-           | (unit,name) <- Set.toList (dep_direct_mods (mi_deps iface))]
-        ++ dep_orphs (mi_deps iface) ++ dep_finsts (mi_deps iface)
       roots = Set.toAscList (Set.fromList
         [mi_module (hm_iface home) | home <- eltsHpt (hsc_HPT retained)
           , Just (mi_module (hm_iface home)) /= excluded])
@@ -1431,8 +1456,7 @@ retainClosedHomeContext packages excluded env = do
             home <- case lookupHpt (hsc_HPT retained) (moduleName owner) of
               Just selected | mi_module (hm_iface selected) == owner -> pure selected
               _ -> throwIO (ExactContextMissingHomeDependency issuer owner)
-            let dependencies = [dependency | dependency <- Set.toAscList (dependencyModules (hm_iface home))
-                  , moduleUnit dependency == active]
+            let dependencies = Set.toAscList (homeInterfaceDependencies retained (hm_iface home))
             close (Set.insert owner seen) ([(owner,dependency) | dependency <- dependencies] ++ pending)
   selected <- close Set.empty [(owner,owner) | owner <- roots]
   pure (hscUpdateHPT (filterHpt ((`Set.member` selected) . mi_module . hm_iface)) retained)
@@ -2616,6 +2640,7 @@ hydrateOriginalInterfacesWithReuse env loaded = do
           let knotted = withDetails recursiveDetails
           forM pending $ \(iface,_) ->
             initIfaceCheck (text "tidepool exact hydration") knotted (typecheckIface iface)
+        emitCount timing "exact_scope.typechecked_interfaces" (toInteger (length pending))
         pure (withDetails details)
   where
     pending = [(iface,reuse) | (iface,reuse) <- loaded

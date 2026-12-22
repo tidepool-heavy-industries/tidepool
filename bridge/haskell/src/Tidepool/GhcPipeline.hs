@@ -405,7 +405,7 @@ import Tidepool.ExactScope
   , worldBindingInterfaceArtifact, readWorldBindingInputs, worldInputsPrimaryIsEmpty, worldHasSelectedSource, worldHasSelectedPrimary
   , WorldCellOperandInputs, readWorldCellOperandWithOwner, worldCellOperandExposure, WorldCellOperandExposure(..)
   , worldCellOperandBinding, worldCellOperandInterface, worldCellOperandBody, worldCellOperandPackages, worldCellOperandTypes, worldCellOperandCapturedInputs
-  , WorldTypeClosureEntry, readWorldTypeInputs, mergeWorldTypeInputs, worldTypeEntryArtifact, worldTypeEntryEvidence, worldTypeEntryVerifiedInterface, worldTypeEntryInterface, worldTypeEntryPackages, worldTypeEntryInterfaceBody, worldTypeCanonicalInterfaceAdmission, VerifiedWorldDeclarationSurface, hydrateWorldDeclarationInputs, verifiedWorldDeclarationTypeInputs, verifiedWorldDeclarationInterface, verifiedWorldDeclarationExports
+  , WorldTypeClosureEntry, readWorldTypeInputs, mergeWorldTypeInputs, worldTypeEntryArtifact, worldTypeEntryEvidence, worldTypeEntryVerifiedInterface, worldTypeEntryInterface, worldTypeEntryPackages, worldTypeEntryInterfaceBody, worldTypeCanonicalInterfaceAdmission, WorldDeclarationBasis(..), VerifiedWorldDeclarationSurface, hydrateWorldDeclarationInputs, verifiedWorldDeclarationSourceHomes, verifiedWorldDeclarationTypeInputs, verifiedWorldDeclarationInterface, verifiedWorldDeclarationExports
   , WorldInputsFailure(..), WorldInputsFailureCause(..)
   , ActivationPreviewAdmission(..), scopeActivationPreview
   , scopeIncludePaths
@@ -3304,7 +3304,9 @@ stageWorldSupport (Just basis) (Just inputs) driver graph layout
           detach _ = pure Nothing
           selectedHomes = do
             [batch] <- pure (worldImportValidatedSources (wsibImports inputs))
-            homes <- validatedReusableHomes batch
+            homes <- validatedReusableHomes batch <|> case wsibDeclarations inputs of
+              declaration:_ -> verifiedWorldDeclarationSourceHomes declaration
+              [] -> Nothing
             let keys = Map.keysSet (validatedOriginalSourceModules batch)
                 homeKeys = Set.fromList [(exactUnit artifact,exactModule artifact)
                   | (artifact,_) <- hydratedInterfaceProducts homes]
@@ -4117,8 +4119,10 @@ runHeldWorldSource guard producer universe baseEnv timing attempt
     Just (WorldSupportAttempt _ _ (Just (SelectedWorldSupport issued owners _ (Just homes) _)) _)
       | issued == headerPolicy -> do
           emitCount timing "world.cell.committed_qualification_homes" (toInteger (Set.size owners))
-          pure homes
-    _ -> pure operandInputs
+          pure (HeldDeclarationSupport homes)
+    Just (WorldSupportAttempt (CompilerBootContext boot finderFacts) _ _ _) ->
+      pure (NewDeclarationSupport finderFacts boot)
+    _ -> pure (PrivateDeclarationInputs operandInputs)
   declarationInputs <- liftIO (hydrateWorldDeclarationInputs reader initialInputs withOperand facts)
   (current,privateInputs,verifiedDeclarations) <- either (\reason -> liftIO $ do
     emitWorldAcquisitionRejection "world declaration type input" path reason

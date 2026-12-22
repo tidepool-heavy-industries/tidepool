@@ -521,8 +521,16 @@ Compare these observations on the same driver, worker and source domain.
   A committed sibling can supply headers and edges on a worker that
   has never seen this exact World. Check `world.cell.canonical_headers_parsed`
   on the receiving request. `world.cell.committed_qualification_homes`
-  counts installed HOME allocations offered locally before declaration
-  hydration. Only actual overlap selects them.
+  counts locally available HOME allocations offered before declaration
+  hydration. Only actual overlap selects them. A declaration can require
+  the canonical sources before the driver's imports are qualified. The
+  worker can tie a closed set of source originals separately so their
+  details can outlive the request without its private declarations or
+  values. Compare the offer with `exact_scope.typechecked_interfaces`.
+  Each successful nonempty batch reports how many interfaces GHC actually
+  typechecked during exact hydration. For a successful request, a complete
+  detailed trace with no such event means no new batch ran. GHC can still
+  force lazy details later.
 * `world.cell.checked_expressions` counts successful direct expression checks.
   One multi-statement segment has one check, even when it produces several
   executable entries. Count declarations and support frontends separately.

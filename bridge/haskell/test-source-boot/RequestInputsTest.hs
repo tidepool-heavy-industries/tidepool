@@ -142,7 +142,7 @@ import Tidepool.ExactScope
   , readWorldSuccessorWithOwner, worldSuccessorFacts, worldSuccessorChangedAliases, worldInputsPayload
   , readWorldBindingInputs, worldBindingSymbol, worldBindingRow, worldBindingRowFactCID, worldBindingRowInterface
   , worldCellOperandIdentity, WorldCellOperandExposure(..), readWorldCellOperandWithOwner, worldCellOperandInterface, worldCellOperandTypes, worldCellOperandBinding, mergeWorldTypeInputs
-  , readWorldInputsWithOwner, readWorldStringMap, WorldInputFacts, worldInputsIdentity, worldInputsIdentityBytes, worldInputsCompilerIdentity, worldInputsCompilerIdentityBytes, worldInputsBindings, worldInputsBindingScope, worldInputsRetainedCharge, worldInputsPrimaryIsEmpty, worldHasSelectedPrimary, worldHasSelectedSource, readWorldTypeInputs, worldTypeEntryArtifact, worldTypeEntryInterface, worldTypeEntryPackages, worldTypeEntryEvidence, ExactInterfaceEvidence(..), canonicalOrigin, isSourceOriginal, hydrateWorldDeclarationInputs, verifiedWorldDeclarationInterface, verifiedWorldDeclarationExports, verifiedWorldDeclarationTypeInputs, WorldInputsFailure(..), WorldInputsFailureCause(..) )
+  , readWorldInputsWithOwner, readWorldStringMap, WorldInputFacts, worldInputsIdentity, worldInputsIdentityBytes, worldInputsCompilerIdentity, worldInputsCompilerIdentityBytes, worldInputsBindings, worldInputsBindingScope, worldInputsRetainedCharge, worldInputsPrimaryIsEmpty, worldHasSelectedPrimary, worldHasSelectedSource, readWorldTypeInputs, worldTypeEntryArtifact, worldTypeEntryInterface, worldTypeEntryPackages, worldTypeEntryEvidence, ExactInterfaceEvidence(..), canonicalOrigin, isSourceOriginal, WorldDeclarationBasis(..), hydrateWorldDeclarationInputs, verifiedWorldDeclarationInterface, verifiedWorldDeclarationExports, verifiedWorldDeclarationTypeInputs, WorldInputsFailure(..), WorldInputsFailureCause(..) )
 import Tidepool.FatIface (readPackageInterface)
 import Tidepool.CompilerRequest (withBoundCompilerRequest, runBoundWorldQuery, runBoundWorldCellPlan, boundWorldCellPreparation
   , prepareWorldCell, commitPreparedWorldDependencies, preparedCompilationPhasePreparationWork, preparedCompilationWarnings
@@ -2210,7 +2210,7 @@ semanticWorldInputControls published interfaceOnlyParcel handles work scopePath 
         liftIO (commitWorldInputRetention worker emptyWorldPayloads 0 (pure ()))
         primaryDecoder <- liftIO (newWorldPrimaryDecoder worker facts)
         owner <- liftIO (newWorldAdmissionReader observationPackageSource worker primaryDecoder)
-        result <- liftIO (hydrateWorldDeclarationInputs owner emptyHydratedInterfaceClosure environment facts)
+        result <- liftIO (hydrateWorldDeclarationInputs owner (PrivateDeclarationInputs emptyHydratedInterfaceClosure) environment facts)
         liftIO $ case result of
           Right (current,_,[verified]) | accept
             , (exactUnit (verifiedWorldDeclarationInterface verified),exactModule (verifiedWorldDeclarationInterface verified)) == key
@@ -4327,7 +4327,7 @@ worldCarriedImportFixture fixtureCase = withTiming $ withScratch $ \work ->
                 withResidentCompilerScopes [] $ \scopes -> scopes (pure ()) $ \compiler -> scopedRunGhc compiler $ do
                   environment <- getSession
                   inputOwner <- liftIO (newExactInputOwner >>= newWorldInputReader)
-                  admission <- liftIO (hydrateWorldDeclarationInputs inputOwner emptyHydratedInterfaceClosure environment selected)
+                  admission <- liftIO (hydrateWorldDeclarationInputs inputOwner (PrivateDeclarationInputs emptyHydratedInterfaceClosure) environment selected)
                   case admission of
                     Right (_,_,[declaration]) -> do
                       let key entry = let artifact = worldTypeEntryArtifact entry in (exactUnit artifact,exactModule artifact)
@@ -4739,6 +4739,45 @@ worldCanonicalOriginalReuse = withTiming $ withScratch $ \work ->
         unless (sum coldSeeds > 0)
           (fail "cold native World request did not decode its retained canonical Core")
         noSelectedFrontends names coldEvidence
+      -- A declaration can require the entire canonical graph before the
+      -- driver's imports are qualified. Its TYPE knot must be reusable too.
+      let declared = "CanonicalPartialConsumer"
+          originalEnv = prHscEnv (pprPipelineResult original)
+          declarationRoot = work </> "declared"
+      createDirectory declarationRoot
+      declaredHome <- maybe (fail "missing declaration HOME") pure
+        (lookupHpt (hsc_HPT originalEnv) (mkModuleName declared))
+      declaredExports <- interfaceExports originalEnv (hm_iface declaredHome)
+      declarationParcel <- decode contextParcel >>= \case
+        TList [context,TBytes primary,rows,durable,TList blocks,_] -> do
+          pairs <- forM blocks $ \case
+            TList [TBytes cid,TBytes body] -> pure (cid,body)
+            _ -> fail "missing canonical declaration block"
+          seal <- worldFixturePrimaryInterface pairs primary ("main",declared)
+          let surface = TList [TString "main",TString (T.pack declared),TBytes seal
+                ,TBytes (encodeDeclarationExports declaredExports)]
+              body = encode (TList [TString "TPCWLEX2",TList [],surface,TNull])
+          cid <- worldFixtureCID body
+          pure (encode (TList [context,TBytes primary,rows,durable
+            ,TList (TList [TBytes cid,TBytes body]:blocks),TBytes cid]))
+        _ -> fail "missing canonical declaration parcel"
+      (declarationPath,_) <- writeWorldCellAdmissionPacketWithSources handles declarationRoot producer profile declarationParcel admittedSources
+      declarationIdentity <- worldInputsIdentity <$> readWorldInputsWithOwner owner declarationPath
+      withQuietStdout $ withResidentCompilerScopes [] $ \runScope -> runScope (pure ()) $ \compiler -> do
+        reference <- scopedEnsureWorld compiler (ExactInputsRequest declarationIdentity (CompleteExactInputs declarationPath))
+          >>= requireReady
+        let run label generation = do
+              let homes = "world.cell.committed_qualification_homes"
+                  rebuilt = "exact_scope.typechecked_interfaces"
+              (result,evidence,diagnostics) <- captureDiagnosticsWithCounters [(homes,4),(rebuilt,8)] $
+                prepareSlice compiler declarationIdentity reference rootB label generation "CanonicalPartialConsumer.usePartial 7"
+              requireProducts expected result `onException` hPutStrLn stderr diagnostics
+              (,,) <$> either (fail . show) pure result <*> observed evidence homes <*> observed evidence rebuilt
+        (first,initial,cold) <- run "declared-cold" 136
+        (second,borrowed,warm) <- run "declared-warm" 137
+        let count = toInteger (length names)
+        unless (first == second && null initial && borrowed == [count] && cold == [count] && null warm)
+          (fail ("declaration repeated the canonical TYPE knot: " ++ show (initial,borrowed,cold,warm)))
       -- Start without any complete projection. The sibling must reissue
       -- checked groups from a partial donor under its own resolver. Reserve
       -- exactly two independent Worlds so a third admission evicts the donor.

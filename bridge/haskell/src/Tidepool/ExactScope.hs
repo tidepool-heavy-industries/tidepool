@@ -40,7 +40,7 @@ module Tidepool.ExactScope
   , WorldBinding, WorldBindingRow, worldInputsBindingScope, worldInputsBindings
   , WorldTypeClosureEntry, readWorldTypeInputs, mergeWorldTypeInputs
   , worldTypeEntryArtifact, worldTypeEntryVerifiedInterface, worldTypeEntryInterface, worldTypeEntryPackages, worldTypeEntryEvidence, worldTypeEntryInterfaceBody, worldTypeCanonicalInterfaceAdmission
-  , VerifiedWorldDeclarationSurface, hydrateWorldDeclarationInputs
+  , WorldDeclarationBasis(..), VerifiedWorldDeclarationSurface, hydrateWorldDeclarationInputs, verifiedWorldDeclarationSourceHomes
   , verifiedWorldDeclarationInterface, verifiedWorldDeclarationExports, verifiedWorldDeclarationTypeInputs
   , worldBindingSymbol, worldBindingSessionVar, worldBindingScope, worldBindingGeneration, worldBindingRow
   , worldBindingRowInterface, worldBindingCertifiedArtifact, worldBindingCompilerReceipt, worldBindingRowFactCID
@@ -99,7 +99,7 @@ import System.IO (IOMode(WriteMode), withBinaryFile)
 import System.IO.Error (isUserError)
 import System.Environment (lookupEnv)
 import Text.Read (readMaybe)
-import Tidepool.ExactHydration (ExactIfaceArtifact(..), sameExactInterfaceIdentity, checkedValueOwner, CheckedTemplateInterface(..), RequestIfaceDecoder, newRequestIfaceDecoder, newAdmissionIfaceDecoder, pruneRequestIfaceDecoder, CapturedInterfaceInputs, readCapturedExactIfaceArtifacts, readCapturedExactIfaceClosureWithCheckedValues, selectVerifiedExactInterfaceProducts, VerifiedExactInterface, verifiedExactInterface, verifiedExactInterfaceBody, capturedInterfaceInputs, hydratedExactEnvironment, hydratedExactInputs, admitCheckedValueInterface, admitCheckedValueInputs, HydratedInterfaceClosure, mergeHydratedInterfaceClosures, hydrateInterfaceInputsWithPrior)
+import Tidepool.ExactHydration (ExactIfaceArtifact(..), sameExactInterfaceIdentity, checkedValueOwner, CheckedTemplateInterface(..), RequestIfaceDecoder, newRequestIfaceDecoder, newAdmissionIfaceDecoder, pruneRequestIfaceDecoder, CapturedInterfaceInputs, readCapturedExactIfaceArtifacts, readCapturedExactIfaceClosureWithCheckedValues, selectVerifiedExactInterfaceProducts, VerifiedExactInterface, verifiedExactInterface, verifiedExactInterfaceBody, capturedInterfaceInputs, hydratedExactEnvironment, hydratedExactInputs, admitCheckedValueInterface, admitCheckedValueInputs, HydratedInterfaceClosure, mergeHydratedInterfaceClosures, PackageFinderFacts, hydrateClosedSourceHomes, hydrateInterfaceInputsWithPrior, emptyHydratedInterfaceClosure)
 import GHC.Unit.Module.ModIface (ModIface, mi_module)
 import Tidepool.ExactHydration (ActivationPreviewTarget(..), validateActivationPreviewTarget)
 import Tidepool.ArtifactBytes (ArtifactBytes, captureArtifactBytes, FileOffer, deliverArtifact, DeliveredArtifact, deliveredBody, deliveredByHost, artifactBytes, artifactDigestBytes, artifactSha256, checkArtifactSeal)
@@ -3259,7 +3259,10 @@ readManifestWorldTypeInputs (WorldInputReader _ source decoder) env facts custod
 
 -- An offered export vector is passive until it has been compared to GHC's
 -- normalized exports from the selected, hydrated exact interface.
-data VerifiedWorldDeclarationSurface = VerifiedWorldDeclarationSurface ExactIfaceArtifact [DeclarationExport] [WorldTypeClosureEntry] !HydratedInterfaceClosure
+data VerifiedWorldDeclarationSurface = VerifiedWorldDeclarationSurface ExactIfaceArtifact [DeclarationExport] [WorldTypeClosureEntry] !(Maybe HydratedInterfaceClosure)
+
+verifiedWorldDeclarationSourceHomes :: VerifiedWorldDeclarationSurface -> Maybe HydratedInterfaceClosure
+verifiedWorldDeclarationSourceHomes (VerifiedWorldDeclarationSurface _ _ _ homes) = homes
 
 verifiedWorldDeclarationInterface :: VerifiedWorldDeclarationSurface -> ExactIfaceArtifact
 verifiedWorldDeclarationInterface (VerifiedWorldDeclarationSurface artifact _ _ _) = artifact
@@ -3270,12 +3273,32 @@ verifiedWorldDeclarationExports (VerifiedWorldDeclarationSurface _ exports _ _) 
 verifiedWorldDeclarationTypeInputs :: VerifiedWorldDeclarationSurface -> [WorldTypeClosureEntry]
 verifiedWorldDeclarationTypeInputs (VerifiedWorldDeclarationSurface _ _ entries _) = entries
 
-hydrateWorldDeclarationInputs :: WorldInputReader -> HydratedInterfaceClosure -> HscEnv -> WorldInputFacts
+-- A private prefix or operand may supply prior details but can never lend
+-- them to another request. Support starts with a graph-free compiler fork.
+data WorldDeclarationBasis
+  = PrivateDeclarationInputs !HydratedInterfaceClosure
+  | NewDeclarationSupport !PackageFinderFacts !HscEnv
+  | HeldDeclarationSupport !HydratedInterfaceClosure
+
+hydrateWorldDeclarationInputs :: WorldInputReader -> WorldDeclarationBasis -> HscEnv -> WorldInputFacts
   -> IO (Either String (HscEnv,HydratedInterfaceClosure,[VerifiedWorldDeclarationSurface]))
-hydrateWorldDeclarationInputs owner initialInputs initialEnv facts = do
+hydrateWorldDeclarationInputs owner basis initialEnv facts = do
   hydrated <- foldM hydrate (Right (initialEnv,initialInputs,[])) (worldLexicalDeclarations (worldInputsLexicalSurface facts))
   pure (fmap (\(env,inputs,verified) -> (env,inputs,reverse verified)) hydrated)
   where
+    initialInputs = case basis of
+      PrivateDeclarationInputs inputs -> inputs
+      NewDeclarationSupport{} -> emptyHydratedInterfaceClosure
+      HeldDeclarationSupport inputs -> inputs
+    -- A lexical facade can require the source graph before qualification.
+    -- Tie only its dependency-closed source subset on the clean fork. This
+    -- keeps declaration and checked-value details out of the reusable knot.
+    sourceHomes entries = case basis of
+      PrivateDeclarationInputs _ -> pure Nothing
+      HeldDeclarationSupport homes -> pure (Just homes)
+      NewDeclarationSupport packages boot -> hydrateClosedSourceHomes packages boot
+        [worldTypeEntryVerifiedInterface entry | (key,entry) <- Map.toAscList entries
+          , worldHasSelectedSource facts key]
     hydrate (Left reason) _ = pure (Left reason)
     hydrate (Right (env,prior,verified)) offered = do
       let artifact = worldDeclarationInterface offered
@@ -3290,13 +3313,14 @@ hydrateWorldDeclarationInputs owner initialInputs initialEnv facts = do
           Just entry -> do
             inputs <- either throwIO pure (capturedInterfaceInputs
               [worldTypeEntryVerifiedInterface value | value <- Map.elems entries])
-            ownerInputs <- hydrateInterfaceInputsWithPrior env prior inputs
+            support <- if null verified then sourceHomes entries else pure Nothing
+            ownerInputs <- hydrateInterfaceInputsWithPrior env (maybe prior id support) inputs
             closure <- either throwIO pure (mergeHydratedInterfaceClosures [prior,hydratedExactInputs ownerInputs])
             let hydrated = hydratedExactEnvironment ownerInputs
             actual <- interfaceExports hydrated (worldTypeEntryInterface entry)
             let exports = normalizeDeclarationExports actual
             pure $ if maybe True ((== exports) . normalizeDeclarationExports) (worldDeclarationExports offered)
-              then Right (hydrated,closure,VerifiedWorldDeclarationSurface artifact exports (Map.elems entries) (hydratedExactInputs ownerInputs) : verified)
+              then Right (hydrated,closure,VerifiedWorldDeclarationSurface artifact exports (Map.elems entries) support : verified)
               else Left "world declaration exports differ from its selected exact interface"
 
 worldSelectedPrimary :: WorldInputFacts -> Map.Map InterfaceOwner WorldPrimaryAssociation
