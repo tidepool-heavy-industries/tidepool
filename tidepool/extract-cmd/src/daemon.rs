@@ -431,39 +431,42 @@ struct RetainedTraceWriter<W> {
     failure: Option<io::ErrorKind>,
 }
 
-impl<W: Write> Write for RetainedTraceWriter<W> {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+impl<W: Write> RetainedTraceWriter<W> {
+    fn attempt<T>(&mut self, mut operation: impl FnMut(&mut W) -> io::Result<T>) -> io::Result<T> {
         if let Some(kind) = self.failure {
             return Err(io::Error::new(
                 kind,
                 "compiler trace writer previously failed",
             ));
         }
-        let result = match self.writer.write(bytes) {
+        loop {
+            match operation(&mut self.writer) {
+                Ok(result) => return Ok(result),
+                // EINTR made no progress. Latching it would make write_all
+                // retry a cached failure forever without reaching the file.
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) => {
+                    self.failure = Some(error.kind());
+                    return Err(error);
+                }
+            }
+        }
+    }
+}
+
+impl<W: Write> Write for RetainedTraceWriter<W> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.attempt(|writer| match writer.write(bytes) {
             Ok(0) if !bytes.is_empty() => Err(io::Error::new(
                 io::ErrorKind::WriteZero,
                 "compiler trace writer made no progress",
             )),
             result => result,
-        };
-        if let Err(error) = &result {
-            self.failure = Some(error.kind());
-        }
-        result
+        })
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        if let Some(kind) = self.failure {
-            return Err(io::Error::new(
-                kind,
-                "compiler trace writer previously failed",
-            ));
-        }
-        let result = self.writer.flush();
-        if let Err(error) = &result {
-            self.failure = Some(error.kind());
-        }
-        result
+        self.attempt(Write::flush)
     }
 }
 
@@ -7228,6 +7231,49 @@ mod tests {
         assert_eq!(*bytes.lock().unwrap(), expected);
         assert!(flushes.load(Ordering::SeqCst) > 0);
         assert_eq!(errors.dropped_lines(), 0);
+    }
+
+    #[test]
+    fn retained_trace_resumes_interrupted_writes_and_flushes_without_duplicating_a_prefix() {
+        #[derive(Default)]
+        struct InterruptedOnce {
+            bytes: Vec<u8>,
+            writes: usize,
+            flushes: usize,
+        }
+
+        impl Write for InterruptedOnce {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                self.writes += 1;
+                match self.writes {
+                    1 => self.bytes.write(&bytes[..2]),
+                    2 => Err(io::ErrorKind::Interrupted.into()),
+                    _ => self.bytes.write(bytes),
+                }
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                self.flushes += 1;
+                if self.flushes == 1 {
+                    Err(io::ErrorKind::Interrupted.into())
+                } else {
+                    Ok(())
+                }
+            }
+        }
+
+        let mut writer = RetainedTraceWriter {
+            writer: InterruptedOnce::default(),
+            failure: None,
+        };
+        // Raw writes make the regression bounded. A permanently interrupted
+        // writer would keep write_all retrying the second prefix forever.
+        assert_eq!(writer.write(b"work\n").unwrap(), 2);
+        assert_eq!(writer.write(b"rk\n").unwrap(), 3);
+        writer.flush().unwrap();
+        assert_eq!(writer.write(b"done\n").unwrap(), 5);
+        assert_eq!(writer.writer.flushes, 2);
+        assert_eq!(writer.writer.bytes, b"work\ndone\n");
     }
 
     #[test]
