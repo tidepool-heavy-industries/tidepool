@@ -762,8 +762,9 @@ mod tests {
 
         let reopened_context = reopened.lib().current_exact_context_in(restored).unwrap();
         use crate::session::resident::world_cell_test_support::{
-            bootstrap_public_world_for, execute_fixture_cell_for, observe_declaration_facade_for,
-            source_action_with_original, FixtureOutput, InputRecipe,
+            assert_world_expression, bootstrap_public_world_for, execute_fixture_cell_for,
+            observation_scaffold, observe_declaration_facade_for, source_action_with_original,
+            FixtureOutput, InputRecipe,
         };
         use crate::session::{
             CertifiedDeclarationPublication, ExecutionPublication, PublicManifestCommit,
@@ -854,6 +855,17 @@ mod tests {
         assert_eq!(sender.owner(), receiving.owner());
         assert!(sender.source_admission().is_some());
         assert!(receiving.source_admission().is_none());
+        let scaffold = observation_scaffold(&recipe, vec![narrowed.module_name().to_owned()])
+            .with_declaration_projections(vec![narrowed.composition().clone()])
+            .unwrap();
+        assert_world_expression(
+            &mut resident,
+            &lease,
+            &recipe,
+            &Arc::new(scaffold),
+            "fromInstalled (Kept 41)",
+            "Int",
+        );
         observe_declaration_facade_for(&mut resident, &recipe, &lease, Some(narrowed));
         let overlapping = Arc::new(
             source_action_with_original(

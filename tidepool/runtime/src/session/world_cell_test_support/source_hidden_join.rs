@@ -2,9 +2,8 @@
 
 use super::*;
 use crate::session::{
-    finish_admitted_world_inspection, run_admitted_world_scope_inspection,
-    CertifiedDeclarationPublication, ModuleEnv, NameScope, PublicManifestCommit,
-    PublicationDecision, RecoveryPublicOwner, RuntimeCompileInputs, SessionId, SessionLib,
+    CertifiedDeclarationPublication, ModuleEnv, PublicManifestCommit, PublicationDecision,
+    RecoveryPublicOwner, SessionId, SessionLib,
 };
 use crate::CompileError;
 use tidepool_repr::SessionModule;
@@ -306,57 +305,19 @@ fn paired_join_compiles_source_hidden_checked_bind_in_fresh_worker() {
     let published_digest = context.semantic_sha256();
     inspect_published_nominal_types(&view, &recipe);
 
-    use tidepool_toolchain::compiler_world::{WorldObservationOutcome, WorldObservationQuestion};
-    use tidepool_toolchain::inspection::ScopedReply;
     let scaffold = Arc::new(observation_scaffold(&recipe, Vec::new()));
     for (expression, expected) in [
         ("PublicResult :: HiddenResult", "HiddenResult"),
         ("answer (41 :: Int)", "Int"),
         ("makeResult (41 :: Int)", "HiddenResult"),
     ] {
-        let pin = resident
-            .capture_inspection_scope_in(
-                public,
-                recipe.reference.bytes(),
-                &SourceImports::new(),
-                &RuntimeCompileInputs::default(),
-                None,
-                NameScope::Current,
-            )
-            .unwrap();
-        let admitted = resident
-            .capture_inspection_world_in(public, &recipe.reference, source.original_source())
-            .unwrap()
-            .with_observation_scaffold(scaffold.clone());
-        let settled = source
-            .original_source()
-            .with_source_compiler_transaction(
-                tidepool_toolchain::artifacts::CompileWorkload::Foreground,
-                crate::CompilerTransactionCancellation::new(),
-                None,
-                |_| {},
-                |owner, _| {
-                    run_admitted_world_scope_inspection(
-                        owner,
-                        admitted,
-                        || Ok(Some(recipe.sources.clone())),
-                        WorldObservationQuestion::Expression(expression.to_owned()),
-                        pin,
-                    )
-                },
-            )
-            .unwrap();
-        let completed = finish_admitted_world_inspection(settled).unwrap();
-        assert!(resident.consume_inspection_world_if_current(
-            &completed,
-            &recipe.reference,
-            source.original_source()
-        ));
-        assert!(
-            matches!(completed.answer(), WorldObservationOutcome::Answer(ScopedReply::Expression { expression: observed, display, .. })
-            if observed == expression && display.rsplit('.').next() == Some(expected)),
-            "{expression}: {:?}",
-            completed.answer()
+        assert_world_expression(
+            &mut resident,
+            &source,
+            &recipe,
+            &scaffold,
+            expression,
+            expected,
         );
     }
     let hidden_module = original.product().owner().module.as_str();
