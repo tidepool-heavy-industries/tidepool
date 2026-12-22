@@ -42,10 +42,11 @@ import System.IO
   , openBinaryFile, withBinaryFile, hPutStrLn, stderr, stdin, stdout )
 import System.Mem (performMajorGC)
 import System.Posix.Process (getProcessID)
+import System.Posix.Types (ProcessID)
 import Tidepool.DiagJson (Diag(..), DiagSeverity(..), ReportOutcome(..), renderDiagsJson)
 import Tidepool.ExtractRequest (EnsureExactInputsOutcome(..), encodeEnsureExactInputsOutcomeWithin, maxWorkerArgvBytes)
 import Tidepool.ExtractUtil (boundedUtf8, trySynchronous)
-import Tidepool.Logging (withCompilerDiagnostics, LogLevel(LogDebug), LogValue(LogBool, LogInteger), readLogger, loggerEnabled, logEventTo)
+import Tidepool.Logging (Logger, withCompilerDiagnostics, LogLevel(LogDebug), LogValue(LogBool, LogInteger), readLogger, loggerEnabled, logEventTo)
 import Tidepool.RequestCompletion
 import Tidepool.WorkerDiagnostics (CaptureAssessment(..), renderCompletion)
 import GHC.IO.Handle (hDuplicate, hDuplicateTo)
@@ -285,21 +286,27 @@ withOutputChannels use = do
 -- The callback's GHC scope must release before END is acknowledged. Unsafe
 -- request cleanup sends one diagnostic response, then unwinds that same scope.
 runWorkerLoop :: ((RequestHandler -> IO ()) -> IO ()) -> IO ()
-runWorkerLoop withTransaction = withOutputChannels $ \channels ->
-  runLane SerialLane stdin channels withTransaction
+runWorkerLoop withTransaction = withOutputChannels $ \channels -> do
+  runtime <- workerLog
+  runLane runtime SerialLane stdin channels withTransaction
 
 data Lane = SerialLane | SharedLane Int (IORef Word64)
 
-runLane :: Lane -> Handle -> OutputChannels -> ((RequestHandler -> IO ()) -> IO ()) -> IO ()
-runLane lane input channels@(OutputChannels protocol diagnostics) withTransaction = do
+-- Resolve process-wide diagnostics before starting any lanes. Replacement
+-- threads reuse the same settings and collect their own capability at emission.
+data WorkerLog = WorkerLog !Logger !ProcessID
+
+workerLog :: IO WorkerLog
+workerLog = WorkerLog <$> readLogger "worker_response" <*> getProcessID
+
+runLane :: WorkerLog -> Lane -> Handle -> OutputChannels -> ((RequestHandler -> IO ()) -> IO ()) -> IO ()
+runLane (WorkerLog logger pid) lane input channels@(OutputChannels protocol diagnostics) withTransaction = do
   gcDiagnostic <- case lane of
     SerialLane -> (== Just "1") <$> lookupEnv "TIDEPOOL_TRANSACTION_GC_DIAGNOSTIC"
     SharedLane _ _ -> pure False
   let laneFields = case lane of
         SerialLane -> []
         SharedLane index _ -> [("worker_lane", LogInteger (fromIntegral index))]
-  logger <- readLogger "worker_response"
-  pid <- getProcessID
   -- Captured diagnostics travel in the response itself. Keep progress on
   -- the retained handle so a blocked pipe cannot hide the last boundary.
   let progress transaction request event bytes = when (loggerEnabled logger LogDebug) $ do
@@ -779,6 +786,7 @@ data WorkerEvent = CancelLane BS.ByteString | ControlStopped (Either SomeExcepti
 -- The old lane must settle before its replacement can run.
 runConcurrentWorkerLoop :: ((RequestHandler -> IO ()) -> IO ()) -> IO ()
 runConcurrentWorkerLoop withTransaction = do
+  runtime <- workerLog
   raw <- getEnv "TIDEPOOL_WORKER_FDS"
   rearm <- getEnv "TIDEPOOL_WORKER_REARM_FD"
   (fds,listener) <- case (readMaybe ("[" ++ raw ++ "]"),readMaybe rearm) of
@@ -809,7 +817,7 @@ runConcurrentWorkerLoop withTransaction = do
               hSetBuffering stream NoBuffering
               done <- newEmptyMVar
               open <- newMVar True
-              let run = runLane lane stream (OutputChannels stream stderr) withTransaction
+              let run = runLane runtime lane stream (OutputChannels stream stderr) withTransaction
                   close handle = swapMVar open False >> hClose handle
                   owned = withCompletionRelease CaptureClose (pure stream) close
                     (const (captureCompletion (restore run))) >>= finishCompletion
@@ -859,7 +867,14 @@ runConcurrentWorkerLoop withTransaction = do
         done <- newEmptyMVar
         let finish result = putMVar done () >> writeChan events (ControlStopped result)
         bracket (forkFinally (restore readCommands) finish)
-          (\reader -> killThread reader >> readMVar done) (const (supervise lanes))
+          (\reader -> killThread reader >> readMVar done) $ \_ -> do
+            -- A package proof precedes descriptor acquisition. Confirm the
+            -- installed streams and the actual RTS grant only after launch.
+            capabilities <- getNumCapabilities
+            BS.hPut control ("TPLANE04" <> putU32LE (fromIntegral (length lanes))
+              <> putU32LE (fromIntegral capabilities))
+            hFlush control
+            supervise lanes
       -- Include partial startup. Stop all lanes before joining any, then
       -- propagate every release failure before compiler-universe cleanup.
       active <- readIORef acquired >>= mapM readIORef

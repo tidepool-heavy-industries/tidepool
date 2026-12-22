@@ -1064,6 +1064,12 @@ capabilities at startup. Route request diagnostics through
 worker threads. Interpret overlapping RTS and CPU deltas as process
 measurements.
 
+After installing every initial lane and the cancellation reader, v4 reports
+the number of installed lanes and the live RTS capability count to Rust.
+Write this one-time `TPLANE04` acknowledgement on the retained control handle
+after any package boot record. Partial setup releases acquired lanes without
+announcing readiness.
+
 On cancellation Rust connects a replacement socket to the inherited private
 listener and requests a join over the control pipe. The worker interrupts
 the handler, then shuts down its socket to wake any borrowed SOURCE calls

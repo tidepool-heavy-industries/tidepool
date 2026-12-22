@@ -3,6 +3,7 @@
 module WorkerResponseCases where
 
 import Foreign (Ptr, allocaArray, allocaBytes, peekElemOff, poke, peek, with)
+import Foreign.C.Error (eBADF, errnoToIOError)
 import Foreign.C (CInt(..), CUInt(..), CUShort, throwErrnoIfMinus1, throwErrnoIfMinus1_)
 import System.Posix.IO (FdOption(CloseOnExec), closeFd, fdToHandle, setFdOption)
 import System.Posix.Types (Fd(..))
@@ -17,14 +18,14 @@ import Data.Bits ((.|.), shiftL, shiftR)
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Char8 as BSC
 import Data.Word (Word8, Word32, Word64)
-import Data.List (isPrefixOf, isInfixOf, sort, stripPrefix)
+import Data.List (intercalate, isPrefixOf, isInfixOf, sort, stripPrefix)
 import Data.IORef (newIORef, readIORef, writeIORef, atomicModifyIORef')
 import System.Directory (createDirectory, doesFileExist, getTemporaryDirectory, listDirectory, removeFile, removeDirectoryRecursive)
 import System.Environment (lookupEnv, getEnvironment, setEnv)
 import System.Exit (ExitCode(..))
 import System.IO (Handle, hClose, hFlush, openTempFile, stdin, stdout, stderr)
 import System.Process (ProcessHandle, CreateProcess(..), StdStream(..), createProcess, getPid, proc, terminateProcess, waitForProcess, readProcessWithExitCode, withCreateProcess)
-import System.IO.Error (isFullError)
+import System.IO.Error (ioeGetErrorType, isFullError)
 import System.Timeout (timeout)
 import System.Posix.Files (setFileMode, createSymbolicLink)
 import GHC.Conc (getNumCapabilities, ThreadStatus(..), BlockReason(..), threadStatus)
@@ -1241,22 +1242,46 @@ withReplacement use = bracket open (closeFd . Fd) $ \listener ->
       use listener stream
   where open = throwErrnoIfMinus1 "worker socket" (unixSocket 1 1 0)
 
+withSharedWorker :: String -> CInt -> [CInt] -> (Handle -> Handle -> ProcessHandle -> IO ()) -> IO ()
+withSharedWorker role listener descriptors use = do
+  executable <- lookupEnv "TIDEPOOL_TEST_WORKER_RESPONSE_CHILD" >>= maybe
+    (fail "missing declared worker-response child executable") pure
+  inherited <- getEnvironment
+  let key = "TIDEPOOL_WORKER_FDS"
+      rearm = "TIDEPOOL_WORKER_REARM_FD"
+      options = (proc executable [role])
+        { env = Just ((key,intercalate "," (map show descriptors)) : (rearm,show listener)
+            : filter (\(k,_) -> k /= key && k /= rearm) inherited)
+        , std_in=CreatePipe, std_out=CreatePipe, std_err=Inherit, close_fds=False }
+  withCreateProcess options $ \input output _ child -> do
+    control <- maybe (fail "missing shared stdin") pure input
+    confirmation <- maybe (fail "missing shared stdout") pure output
+    use control confirmation child
+
+partialBootChild :: IO ()
+partialBootChild = do
+  failure <- try (runConcurrentWorkerLoop (\_ -> fail "unexpected transaction during boot"))
+  case failure of
+    Left e | ioeGetErrorType e == ioeGetErrorType (errnoToIOError "lane" eBADF Nothing Nothing) -> pure ()
+    Left e -> throwIO e
+    Right () -> fail "invalid descriptor was accepted"
+
+checkPartialLaneBoot :: IO ()
+checkPartialLaneBoot = withReplacement $ \listener _ ->
+  withLaneSocket $ \_ first ->
+    -- The second descriptor passes structural decoding but cannot be opened.
+    withSharedWorker "--shared-partial" listener [first, maxBound] $ \_ control child -> do
+      result <- timeout 10000000 ((,) <$> BS.hGet control 1 <*> waitForProcess child)
+      unless (result == Just (BS.empty, ExitSuccess))
+        (fail ("partial lane setup acknowledged or failed cleanup " ++ show result))
+
 checkSharedChannels :: SharedCase -> IO ()
 checkSharedChannels scenario = withReplacement $ \listener rearmed ->
   withLaneSocket $ \sibling first -> withLaneSocket $ \waiting second -> do
-    executable <- lookupEnv "TIDEPOOL_TEST_WORKER_RESPONSE_CHILD" >>= maybe
-      (fail "missing declared worker-response child executable") pure
-    inherited <- getEnvironment
-    let key = "TIDEPOOL_WORKER_FDS"
-        rearm = "TIDEPOOL_WORKER_REARM_FD"
-        descriptors = show first ++ "," ++ show second
-        role = case scenario of
+    let role = case scenario of
           RearmLane -> "--shared"
           RearmSource -> "--shared-source"
           FailRelease -> "--shared-unsafe"
-        options = (proc executable [role])
-          { env = Just ((key,descriptors) : (rearm,show listener) : filter (\(k,_) -> k /= key && k /= rearm) inherited)
-          , std_in=CreatePipe, std_out=CreatePipe, std_err=Inherit, close_fds=False }
         exchange channel tag = do
           BS.hPut channel (BS.singleton tag)
           hFlush channel
@@ -1265,9 +1290,11 @@ checkSharedChannels scenario = withReplacement $ \listener rearmed ->
           unless (code == 0 && out == successReport &&
               err == BSC.pack (label ++ "\nexecutor " ++ label ++ "\n")) $
             fail ("unexpected shared response " ++ show (code,out,err))
-    withCreateProcess options $ \input output _ child -> do
-      control <- maybe (fail "missing shared stdin") pure input
-      confirmation <- maybe (fail "missing shared stdout") pure output
+    withSharedWorker role listener [first, second] $ \control confirmation child -> do
+      -- The child uses the single-capability RTS with two inherited sockets.
+      boot <- timeout 10000000 (exact confirmation 16)
+      unless (boot == Just ("TPLANE04" <> put32 2 <> put32 1))
+        (fail ("unexpected shared boot " ++ show boot))
       result <- timeout 10000000 $ do
         exchange waiting 1
         let header = "TPNDX001" <> BS.replicate 136 9

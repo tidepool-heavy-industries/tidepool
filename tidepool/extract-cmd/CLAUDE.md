@@ -134,6 +134,14 @@ to the live host limit. A draining process keeps its memory charge and
 stops receiving grants until its replacement boots. The direct and
 single-lane worker loops use v3.
 
+A v4 worker confirms its installed lanes and actual RTS capability count
+on its private control pipe. After any package boot proof it writes
+`TPLANE04` followed by those two little-endian u32 values. Initial and
+replacement launches require this frame from the matched worker. Both boot
+checks share one deadline per launch. The daemon announces readiness only
+after all workers have started and the package association has succeeded.
+A failed boot follows the existing process retirement and scratch cleanup path.
+
 One accept owner checks epoch and deployment fences, then routes through
 bounded lane queues. Foreground reserves the first lane on an available
 process that is free of preparation work. Recompute that choice as processes

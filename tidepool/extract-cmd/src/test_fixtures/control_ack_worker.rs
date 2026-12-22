@@ -431,6 +431,25 @@ fn serve_lanes(directory: &std::path::Path) {
             })
         })
         .collect();
+
+    let capabilities = std::env::args()
+        .find_map(|arg| arg.strip_prefix("-N").map(|n| n.parse::<u32>().unwrap()))
+        .expect("shared worker requires a fixed capability count");
+    let hello = match std::fs::read(directory.join("next-boot")) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            let mut bytes = b"TPLANE04".to_vec();
+            bytes.extend((threads.len() as u32).to_le_bytes());
+            bytes.extend(capabilities.to_le_bytes());
+            bytes
+        }
+        Err(error) => panic!("cannot read boot fixture: {}", error),
+    };
+    std::io::stdout().write_all(&hello).unwrap();
+    std::io::stdout().flush().unwrap();
+    if directory.join("exit-after-boot").try_exists().unwrap() {
+        return;
+    }
     let mut cancel = [0; 4];
     while std::io::stdin().read_exact(&mut cancel).is_ok() {
         let lane = u32::from_be_bytes(cancel) as usize;

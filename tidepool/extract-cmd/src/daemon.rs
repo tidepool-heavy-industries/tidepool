@@ -2664,19 +2664,6 @@ fn serve_inner(
         .map(read_optional)
         .transpose()
         .map_err(FrontendError::Io)?;
-    let rotate_after = config.rotate_after.unwrap_or(DEFAULT_ROTATE_AFTER);
-    let AdmittedPool {
-        workers: worker_count,
-        rss_ceiling_mb,
-        capacity,
-        resources,
-    } = pool;
-    let budget_mb = resources.memory_budget_mb;
-    let request_deadline = config
-        .request_deadline_secs
-        .map(|seconds| Duration::from_secs(seconds.get()))
-        .unwrap_or(DEFAULT_REQUEST_DEADLINE);
-    let executable = std::env::current_exe().map_err(FrontendError::Io)?;
     let listener = owned_socket.bind(&config.socket)?;
     if let Some(configuration) =
         crate::package_source::ConfiguredSource::from_environment().map_err(FrontendError::Io)?
@@ -2716,60 +2703,18 @@ fn serve_inner(
             })
             .map_err(FrontendError::Io)?;
     }
-    let run_id = config.run_id.as_deref().unwrap_or("standalone");
-    tracing::info!(
-        run_id,
-        version = env!("CARGO_PKG_VERSION"),
-        executable = %executable.display(),
-        worker_path = %prepared.selection().display(),
-        producer = %hex(&producer),
-        daemon_pid = std::process::id(),
-        daemon_epoch = %hex(&epoch),
-        socket = %config.socket.display(),
-        available_mb = capacity.available_mb.unwrap_or(0),
-        available_cpus = capacity.cpus,
-        headroom_mb = crate::resources::HOST_HEADROOM_MB,
-        budget_mb,
-        workers = worker_count,
-        lanes = resources.lanes,
-        rss_ceiling_mb,
-        warm_worker_mb = WARM_WORKER_MB,
-        detailed_log = %config
-            .log_path
-            .as_deref()
-            .unwrap_or_else(|| Path::new("disabled"))
-            .display(),
-        "compiler daemon ready"
-    );
-    if config.persistent && rss_ceiling_mb < WARM_WORKER_MB {
-        tracing::warn!(
-            run_id,
-            budget_mb,
-            workers = worker_count,
-            rss_ceiling_mb,
-            warm_worker_mb = WARM_WORKER_MB,
-            explicit_workers = config.workers.is_some(),
-            "worker sizing cannot keep a worker warm: rss_ceiling_mb is below warm_worker_mb, \
-             so a worker rotates before it stays warm"
-        );
-    }
-
     retirement.extend(
-        (0..worker_count)
+        (0..pool.workers)
             .map(|_| std::sync::Arc::new(std::sync::Mutex::new(SlotRetirement::default()))),
     );
     serve_workers(
         config,
         &prepared,
         listener,
-        run_id,
         &boot_stamp,
         &epoch,
         &producer,
-        resources,
-        rotate_after,
-        rss_ceiling_mb,
-        request_deadline,
+        pool,
         retirement,
         owner.map(|o| o.as_ref()),
     )
@@ -3537,9 +3482,9 @@ fn accept_ready(
 
 /// One accept thread handles fences and PREFLIGHT/STOP for both ordinary and
 /// persistent modes. It reserves capacity with a nonblocking send, then
-/// acknowledges acceptance before the worker may start. Ordinary mode has no
-/// pending queue; persistent mode allows one pending job. Excess callers get
-/// a known-unsubmitted rejection, leaving the control path responsive.
+/// acknowledges acceptance before the worker may start. Only serial
+/// persistent workers can queue a single extra foreground job. Excess callers
+/// get a known-unsubmitted rejection, leaving the control path responsive.
 ///
 /// A persistent slot replaces a rotated worker in place. An ordinary slot
 /// signals retirement to the accept thread when its worker reaches a bound.
@@ -3553,24 +3498,47 @@ fn serve_workers(
     config: &DaemonConfig,
     prepared: &PreparedWorker,
     listener: &UnixListener,
-    run_id: &str,
     boot_stamp: &Option<Option<Vec<u8>>>,
     epoch: &[u8; 32],
     producer: &[u8; 32],
-    resources: std::sync::Arc<ResourceAdmission>,
-    rotate_after: u64,
-    rss_ceiling_mb: u64,
-    request_deadline: Duration,
+    pool: AdmittedPool,
     retirement: &[SlotRetirementOwner],
     owner: Option<&crate::frontend::OwnedServiceStartup>,
 ) -> Result<u8, FrontendError> {
+    let rotate_after = config.rotate_after.unwrap_or(DEFAULT_ROTATE_AFTER);
+    let AdmittedPool {
+        workers: worker_count,
+        rss_ceiling_mb,
+        capacity,
+        resources,
+    } = pool;
+    let budget_mb = resources.memory_budget_mb;
+    let request_deadline = config
+        .request_deadline_secs
+        .map(|seconds| Duration::from_secs(seconds.get()))
+        .unwrap_or(DEFAULT_REQUEST_DEADLINE);
+    let executable = std::env::current_exe().map_err(FrontendError::Io)?;
+    let run_id = config.run_id.as_deref().unwrap_or("standalone");
+    if config.persistent && rss_ceiling_mb < WARM_WORKER_MB {
+        tracing::warn!(
+            run_id,
+            budget_mb,
+            workers = worker_count,
+            rss_ceiling_mb,
+            warm_worker_mb = WARM_WORKER_MB,
+            explicit_workers = config.workers.is_some(),
+            "worker sizing cannot keep a worker warm: rss_ceiling_mb is below warm_worker_mb, \
+             so a worker rotates before it stays warm"
+        );
+    }
+
+    let boot_deadline = owner.map_or_else(|| Instant::now() + IO_TIMEOUT, |owner| owner.deadline);
     let consumed_worker = prepared.consumed_worker_identity();
     listener.set_nonblocking(true).map_err(FrontendError::Io)?;
     // The accept owner routes to the existing pool's bounded slot queues.
     // Preparation never consumes the lowest live slot. Resource permits
     // allow at most one pending foreground job across all slot queues.
     let lanes = resources.lanes;
-    let worker_count = retirement.len();
     let (job_txs, job_rxs): (Vec<_>, Vec<_>) = (0..worker_count * lanes)
         .map(|_| std::sync::mpsc::sync_channel::<PendingJob>(1))
         .unzip();
@@ -3594,14 +3562,14 @@ fn serve_workers(
                 if lanes > 1 {
                     return serve_shared(
                         config, prepared, run_id, epoch, slot, rotate_after, rss_ceiling_mb,
-                        request_deadline, retirement, owner.map(|o| o.deadline),
+                        request_deadline, retirement, Some(boot_deadline),
                         &resources, ready_tx, receivers, retire, &mut resident,
                     );
                 }
                 let Some(job_rx) = receivers.into_iter().next() else {
                     return Err(FrontendError::Daemon("compiler slot has no lane".into()));
                 };
-                let mut worker=Worker::spawn_in_slot(prepared,epoch,slot,Some(retirement),owner.map(|owner|owner.deadline))?;
+                let mut worker=Worker::spawn_in_slot(prepared,epoch,slot,Some(retirement),Some(boot_deadline))?;
                 let policy = ProcessPolicy { transaction_gc: TransactionGc::configured(), resources: &resources, slot, run_id, rotate_after, rss_ceiling_mb };
                 policy.boot(&worker);
                 tracing::info!(
@@ -3747,59 +3715,70 @@ fn serve_workers(
         }
         drop(ready_tx);
 
-        // Do not advertise the endpoint before at least one worker has started.
-        let mut boot_receipts = Vec::with_capacity(worker_count);
-        let started = (0..worker_count).all(|_| {
-            match ready_rx.recv_timeout(owner.map_or(IO_TIMEOUT, |owner| {
-                owner.deadline.saturating_duration_since(Instant::now())
-            })) {
-                Ok(receipt) => {
-                    boot_receipts.push(receipt);
-                    true
-                }
-                Err(_) => false,
+        let startup = (|| -> Result<_, FrontendError> {
+            let mut boot_receipts = Vec::with_capacity(worker_count);
+            for started in 0..worker_count {
+                let receipt = ready_rx
+                    .recv_timeout(boot_deadline.saturating_duration_since(Instant::now()))
+                    .map_err(|error| {
+                        FrontendError::Daemon(format!(
+                            "only {started} of {worker_count} compiler workers started: {error}"
+                        ))
+                    })?;
+                boot_receipts.push(receipt);
             }
-        });
-        let service_association_result = if started {
-            prepared
+            let association = prepared
                 .service_source
                 .as_ref()
                 .map(|source| source.association(&boot_receipts))
                 .transpose()
-        } else {
-            Ok(None)
-        };
-        let service_association = match service_association_result {
+                .map_err(FrontendError::Io)?;
+            if let Some(owner) = owner {
+                let identity = crate::CompilerIdentity::daemon(*producer, consumed_worker, *epoch);
+                owner
+                    .send(crate::service::ServiceMessage::Ready {
+                        endpoint: identity.to_hex(),
+                    })
+                    .map_err(FrontendError::Io)?;
+            }
+            Ok(association)
+        })();
+        let service_association = match startup {
             Ok(association) => association,
             Err(error) => {
                 drop(job_txs);
                 return collect_slot_retirement(
-                    Err(FrontendError::Io(error)),
+                    Err(error),
                     slots.into_iter().map(|slot| slot.join()),
                 );
             }
         };
-        if started {
-            if let Some(owner) = owner {
-                let identity = crate::CompilerIdentity::daemon(*producer, consumed_worker, *epoch);
-                if let Err(error) = owner.send(crate::service::ServiceMessage::Ready {
-                    endpoint: identity.to_hex(),
-                }) {
-                    drop(job_txs);
-                    return collect_slot_retirement(
-                        Err(FrontendError::Io(error)),
-                        slots.into_iter().map(|slot| slot.join()),
-                    );
-                }
-            }
-        }
+        tracing::info!(
+            run_id,
+            version = env!("CARGO_PKG_VERSION"),
+            executable = %executable.display(),
+            worker_path = %prepared.selection().display(),
+            producer = %hex(producer),
+            daemon_pid = std::process::id(),
+            daemon_epoch = %hex(epoch),
+            socket = %config.socket.display(),
+            available_mb = capacity.available_mb.unwrap_or(0),
+            available_cpus = capacity.cpus,
+            headroom_mb = crate::resources::HOST_HEADROOM_MB,
+            budget_mb,
+            workers = worker_count,
+            lanes = resources.lanes,
+            rss_ceiling_mb,
+            warm_worker_mb = WARM_WORKER_MB,
+            detailed_log = %config
+                .log_path
+                .as_deref()
+                .unwrap_or_else(|| Path::new("disabled"))
+                .display(),
+            "compiler daemon ready"
+        );
         let mut next_admission_id = AdmissionId(0);
         let outcome: Result<(), FrontendError> = 'accept: loop {
-            if !started {
-                break 'accept Err(FrontendError::Daemon(
-                    "all compiler worker slots failed to start".to_owned(),
-                ));
-            }
             if retire.load(Ordering::Acquire) {
                 break 'accept Ok(());
             }
@@ -4132,6 +4111,29 @@ struct LaneChannels {
     capabilities: usize,
 }
 impl LaneChannels {
+    /// The control pipe is private to this process. The worker reports the
+    /// installed streams and its live RTS capability count before
+    /// this pipe can carry any cancellation acknowledgements.
+    fn confirm_boot(&self, control: &mut ChildStdout, deadline: Instant) -> io::Result<()> {
+        let mut frame = [0; 16];
+        crate::process::read_exact_until(control, &mut frame, deadline, || false)?;
+        if &frame[..8] != b"TPLANE04" {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid shared compiler boot header",
+            ));
+        }
+        let lanes = u32::from_le_bytes(frame[8..12].try_into().unwrap()) as usize;
+        let capabilities = u32::from_le_bytes(frame[12..].try_into().unwrap()) as usize;
+        if lanes != self.child.len() || capabilities != self.capabilities {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, format!(
+                "shared compiler boot reported {lanes} lanes and {capabilities} capabilities, expected {} lanes and {} capabilities",
+                self.child.len(), self.capabilities
+            )));
+        }
+        Ok(())
+    }
+
     fn install(&self, command: &mut std::process::Command) {
         use std::os::unix::process::CommandExt;
         let mut fds: Vec<_> = self.child.iter().map(AsRawFd::as_raw_fd).collect();
@@ -4421,10 +4423,6 @@ fn serve_shared(
         rotate_after,
         rss_ceiling_mb,
     };
-    policy.boot(&initial.worker);
-    tracing::info!(run_id,daemon_pid=std::process::id(),daemon_epoch=%hex(epoch),worker_pid=initial.worker.pid(),worker_slot=slot,lanes=resources.lanes,"compiler worker ready");
-    ready.send(initial.worker.package_boot.clone()).ok();
-    drop(ready);
     let process = Arc::new(Mutex::new(initial));
     let control = Arc::new(Mutex::new(()));
     let drained = std::sync::Condvar::new();
@@ -4596,6 +4594,22 @@ fn serve_shared(
                 }
             });
         }
+        // Both ends are installed before the accept owner publishes this slot.
+        {
+            let current = process.lock().unwrap_or_else(|e| e.into_inner());
+            policy.boot(&current.worker);
+            tracing::info!(
+                run_id,
+                daemon_pid = std::process::id(),
+                daemon_epoch = %hex(epoch),
+                worker_pid = current.worker.pid(),
+                worker_slot = slot,
+                lanes = resources.lanes,
+                "compiler worker ready"
+            );
+            ready.send(current.worker.package_boot.clone()).ok();
+        }
+        drop(ready);
         drop(rotate_tx);
         for settled in rotate_rx {
             let mut state = process.lock().unwrap_or_else(|e| e.into_inner());
@@ -5783,16 +5797,26 @@ impl Worker {
                 .unwrap_or_else(|e| e.into_inner())
                 .register(worker_instance, worker.child.id());
         }
-        if let Some(source) = &prepared.service_source {
-            match read_package_boot(
-                worker.stdout(),
-                startup_deadline.unwrap_or_else(|| Instant::now() + IO_TIMEOUT),
-            )
-            .and_then(|bytes| source.check_boot(&bytes, &worker_instance))
-            {
-                Ok(receipt) => worker.package_boot = Some(receipt),
-                Err(error) => return Err(worker.fail_boot(error)),
+        // One deadline covers the package proof and lane acknowledgement.
+        // Rotation owns a fresh boot deadline after the old child is reaped.
+        let deadline = startup_deadline.unwrap_or_else(|| Instant::now() + IO_TIMEOUT);
+        let boot = (|| {
+            let package = prepared
+                .service_source
+                .as_ref()
+                .map(|source| {
+                    let bytes = read_package_boot(worker.stdout(), deadline)?;
+                    source.check_boot(&bytes, &worker_instance)
+                })
+                .transpose()?;
+            if let Some(channels) = channels {
+                channels.confirm_boot(worker.stdout(), deadline)?;
             }
+            Ok(package)
+        })();
+        match boot {
+            Ok(package) => worker.package_boot = package,
+            Err(error) => return Err(worker.fail_boot(error)),
         }
         Ok(worker)
     }
@@ -11201,6 +11225,144 @@ tidepool-reuse-error: witness failed\n";
         ));
         request_stop(&socket).unwrap();
         assert_eq!(server.join().unwrap().unwrap(), 0);
+    }
+
+    #[test]
+    fn shared_boot_refuses_missing_or_wrong_lane_setup_and_reaps_the_exact_child() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        fs::write(root.join("phase"), [19]).unwrap();
+        let prepared = PreparedWorker::for_test(compile_control_ack_worker(root)).unwrap();
+        let resources = ResourceAdmission::with_lanes(1, 2, 8, WARM_WORKER_MB, 1, 4);
+        let malformed = io::ErrorKind::InvalidData;
+        for (frame, expected) in [
+            (b"TPLANE03\x02\0\0\0\x04\0\0\0".as_slice(), malformed),
+            (b"TPLANE04\x01\0\0\0\x04\0\0\0", malformed),
+            (b"TPLANE04\x02\0\0\0\x08\0\0\0", malformed),
+            (b"", io::ErrorKind::TimedOut),
+            (b"TPLANE04\x02", io::ErrorKind::UnexpectedEof),
+        ] {
+            fs::write(root.join("next-boot"), frame).unwrap();
+            if expected == io::ErrorKind::UnexpectedEof {
+                fs::write(root.join("exit-after-boot"), []).unwrap();
+            }
+            let scratch = root.join("owned");
+            fs::create_dir(&scratch).unwrap();
+            let mut namespace =
+                BuildProductsNamespace::new("probe".into(), BuildProductsTransport::Daemon);
+            namespace.directories.insert(scratch.clone());
+            let owner = Arc::new(Mutex::new(SlotRetirement::default()));
+            let deadline = Instant::now() + Duration::from_secs(1);
+            let result = SharedProcess::spawn(
+                &prepared,
+                &mut namespace,
+                Some(owner.clone()),
+                Some(deadline),
+                &resources,
+            );
+            let error = result.err().expect("admitted an unconfirmed shared worker");
+            let FrontendError::WorkerBoot {
+                primary,
+                failures,
+                retained,
+                ..
+            } = error
+            else {
+                panic!("boot lost primary or retirement confirmation: {error:?}");
+            };
+            assert_eq!(primary.kind(), expected, "frame {frame:?}");
+            assert!(failures.is_empty() && retained.is_none());
+            let retirement = owner.lock().unwrap();
+            assert!(retirement.current.is_none() && retirement.outstanding.is_empty());
+            assert!(!scratch.try_exists().unwrap());
+        }
+    }
+
+    #[test]
+    fn shared_rotation_refuses_an_unconfirmed_successor_after_settling_prior_work() {
+        let trace = CapturedWriter::default();
+        let subscriber = tracing_subscriber(
+            CapturedWriter::default(),
+            CapturedWriter::default(),
+            trace.clone(),
+            tracing_subscriber::EnvFilter::new("info"),
+        );
+        let SharedControlWorker {
+            directory,
+            socket,
+            binding,
+            server,
+        } = tracing::subscriber::with_default(subscriber, || {
+            shared_control_worker(19, 1, u64::MAX)
+        });
+        let mut first = begin_transaction(&socket, &binding.epoch).unwrap();
+        let (pid, lane) = probe_shared_worker(directory.path(), &mut first);
+        assert!(pid > 0 && lane < 2);
+        fs::write(
+            directory.path().join("next-boot"),
+            b"TPLANE04\x01\0\0\0\x04\0\0\0",
+        )
+        .unwrap();
+        assert!(matches!(
+            end_transaction(&mut first),
+            Ok(DaemonClose::Clean(_))
+        ));
+        expect_shared_boot_refusal(server, &socket);
+        let records = trace.text();
+        assert_eq!(records.matches("compiler daemon ready").count(), 1);
+        assert_eq!(records.matches("compiler worker ready").count(), 1);
+        assert!(!records.contains("replaced shared compiler worker"));
+    }
+
+    #[test]
+    fn shared_worker_reports_ready_only_after_lane_boot() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        fs::write(root.join("phase"), [19]).unwrap();
+        fs::write(root.join("next-boot"), b"TPLANE04\x01\0\0\0\x04\0\0\0").unwrap();
+        let worker = PreparedWorker::for_test(compile_control_ack_worker(root)).unwrap();
+        let socket = root.join("compiler.sock");
+        let mut config = pool_config();
+        config.socket = socket.clone();
+        config.workers = Some(1);
+        config.allowances.lanes = std::num::NonZeroU32::new(2);
+        let trace = CapturedWriter::default();
+        let subscriber = tracing_subscriber(
+            CapturedWriter::default(),
+            CapturedWriter::default(),
+            trace.clone(),
+            tracing_subscriber::EnvFilter::new("info"),
+        );
+        let server = std::thread::spawn(move || {
+            tracing::subscriber::with_default(subscriber, || serve(&config, None, || Ok(worker)))
+        });
+        expect_shared_boot_refusal(server, &socket);
+        let records = trace.text();
+        assert!(!records.contains("compiler daemon ready"));
+        assert!(!records.contains("compiler worker ready"));
+    }
+
+    fn expect_shared_boot_refusal(
+        server: std::thread::JoinHandle<Result<u8, FrontendError>>,
+        socket: &Path,
+    ) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !server.is_finished() && Instant::now() < deadline {
+            std::thread::park_timeout(Duration::from_millis(10));
+        }
+        if !server.is_finished() {
+            if preflight_until(socket, Instant::now() + Duration::from_secs(1)).is_ok() {
+                let _ = request_stop(socket);
+            }
+            panic!("daemon failed to retire after rejecting the worker boot");
+        }
+        let result = server.join().unwrap();
+        assert!(
+            matches!(result, Err(FrontendError::DaemonSettlement(ref errors))
+            if errors.iter().any(|error| matches!(error, FrontendError::WorkerBoot { primary, .. } if primary.kind() == io::ErrorKind::InvalidData))),
+            "{result:?}"
+        );
+        assert!(!socket.try_exists().unwrap());
     }
 
     #[test]
