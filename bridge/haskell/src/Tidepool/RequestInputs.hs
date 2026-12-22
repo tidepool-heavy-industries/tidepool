@@ -8,6 +8,8 @@ module Tidepool.RequestInputs
   , CapturedOriginalContent, emptyCapturedOriginalContent, capturedOriginalContentBytes
   , OriginalInputReference(..), OwnedArenaRange, ownedArenaRange, continueRequestInputs, selectedOriginalContent
   , mergeCapturedOriginalContent, selectCapturedOriginalContent, capturedOriginalContentKeys
+  , RetainedBodies, emptyRetainedBodies, retainedBodyBytes
+  , retainInputBodies, releaseInputBodies, continueWithRetainedBodies, extendOriginalContent
   , requestCaptureByteLimit
   , capturedRequestInputToken
   , capturedRequestInput, mergeRequestInputs, aliasRequestInputs, requestInputRetained, retainRequestEncodedBytes, requestInputBytes, requestInputCount, requestInputBodies, transferRequestInputBodies, editDirectRequestInputBodies, revalidateRequestInputs, revalidateRequestInputsWith ) where
@@ -103,6 +105,50 @@ mergeCapturedOriginalContent :: CapturedOriginalContent -> CapturedOriginalConte
 mergeCapturedOriginalContent (CapturedOriginalContent selected) (CapturedOriginalContent previous) =
   CapturedOriginalContent (Map.union selected previous)
 
+-- The resident index owns body bytes only. Each distinct retained
+-- selection contributes its own path references, even when the bodies
+-- coincide. References never authorize a receiving path or a compiler row.
+data RetainedBodies = RetainedBodies !Integer !(Map.Map (String,Int) RetainedBody)
+data RetainedBody = RetainedBody !Int !ArtifactBytes
+
+emptyRetainedBodies :: RetainedBodies
+emptyRetainedBodies = RetainedBodies 0 Map.empty
+
+retainedBodyBytes :: RetainedBodies -> Integer
+retainedBodyBytes (RetainedBodies bytes _) = bytes
+
+retainInputBodies :: RequestOriginalInputs -> RetainedBodies -> RetainedBodies
+retainInputBodies (RequestOriginalInputs _ _ files _ _) initial =
+  Map.foldl' retain initial files
+  where
+    retain (RetainedBodies bytes known) body =
+      let add Nothing = (toInteger (artifactLength body),Just (RetainedBody 1 body))
+          add (Just (RetainedBody n prior)) = (0,Just (RetainedBody (n+1) prior))
+          (extra,updated) = Map.alterF add (artifactContentKey body) known
+      in RetainedBodies (bytes + extra) updated
+
+releaseInputBodies :: RequestOriginalInputs -> RetainedBodies -> Maybe RetainedBodies
+releaseInputBodies (RequestOriginalInputs _ _ files _ _) initial =
+  Map.foldl' release (Just initial) files
+  where
+    release current body = do
+      RetainedBodies bytes known <- current
+      let remove Nothing = (Nothing,Nothing)
+          remove (Just (RetainedBody 1 _)) = (Just (toInteger (artifactLength body)),Nothing)
+          remove (Just (RetainedBody n prior)) = (Just 0,Just (RetainedBody (n-1) prior))
+          (freed,updated) = Map.alterF remove (artifactContentKey body) known
+      amount <- freed
+      pure $! RetainedBodies (bytes - amount) updated
+
+-- Every accepted image remains eligible for decoding. Only bodies absent
+-- from both the World index and earlier images need another storage charge.
+extendOriginalContent :: RetainedBodies -> CapturedOriginalContent -> CapturedOriginalContent
+  -> (CapturedOriginalContent,Integer)
+extendOriginalContent (RetainedBodies _ bodies) (CapturedOriginalContent prior) (CapturedOriginalContent added) =
+  let fresh = Map.difference added prior
+      cost = Map.foldl' (\n body -> n + toInteger (artifactLength body)) 0 (Map.difference fresh bodies)
+  in (CapturedOriginalContent (Map.union prior fresh),cost)
+
 -- The range is a transport view, independent of logical path identity. Its
 -- issuer retains the sealed backing arena through worker request completion.
 data OwnedArenaRange = OwnedArenaRange !FilePath !Integer !Integer
@@ -164,22 +210,31 @@ requestCaptureByteLimit = do
 -- materialization; historical request paths never become fallback inputs.
 continueRequestInputs :: CapturedOriginalContent -> [OriginalInputReference]
   -> IO RequestOriginalInputs
-continueRequestInputs (CapturedOriginalContent content) references = do
+continueRequestInputs = continueWithRetainedBodies emptyRetainedBodies
+
+continueWithRetainedBodies :: RetainedBodies -> CapturedOriginalContent
+  -> [OriginalInputReference] -> IO RequestOriginalInputs
+continueWithRetainedBodies (RetainedBodies _ shared) (CapturedOriginalContent content) references = do
   limit <- requestCaptureByteLimit
-  fst <$> foldM select (RequestOriginalInputs limit 0 Map.empty Map.empty Map.empty,content) references
+  timing <- readTimingEnabled
+  fst <$> foldM (select timing) (RequestOriginalInputs limit 0 Map.empty Map.empty Map.empty,content) references
   where
-    select (receiving@(RequestOriginalInputs limit used files encoded aliases),available) reference = do
-      timing <- readTimingEnabled
+    select timing (receiving@(RequestOriginalInputs limit used files encoded aliases),available) reference = do
       let path = originalInputPath reference
           sha = originalInputSha256 reference
           count = originalInputLength reference
       when (count < 0 || count == maxBound) (fail "invalid original input length")
       either fail pure (validateOwnedArenaRange (originalInputTransport reference) count)
-      input <- case Map.lookup (sha,count) available of
+      -- Reuse the indexed allocation even if another owner also supplied
+      -- equal content. The receiving allowance still counts every path.
+      let retainedBody = case Map.lookup (sha,count) shared of
+            Just (RetainedBody _ body) -> Just body
+            Nothing -> Map.lookup (sha,count) available
+      (input,next) <- case retainedBody of
         Just retained -> do
           emitCount timing "original_inputs.content_hits" 1
           emitCount timing "original_inputs.content_hit_bytes" (toInteger count)
-          pure retained
+          pure (retained,available)
         Nothing -> do
           when (used + toInteger count > limit) (fail "continued original inputs exceed receiving byte budget")
           bytes <- readOwnedArenaRange (originalInputTransport reference) count
@@ -188,7 +243,7 @@ continueRequestInputs (CapturedOriginalContent content) references = do
             (fail "owned original materialization differs from its admitted bytes")
           emitCount timing "original_inputs.content_misses" 1
           emitCount timing "original_inputs.content_miss_bytes" (toInteger count)
-          pure body
+          pure (body,Map.insert (sha,count) body available)
       selected <- case Map.lookup (Map.findWithDefault path path aliases) files of
         Just old | old == input -> pure receiving
         Just _ -> fail "continued original inputs conflict at one receiving path"
@@ -200,7 +255,7 @@ continueRequestInputs (CapturedOriginalContent content) references = do
         [(origin,path,sha) | origin <- originalInputOrigins reference] selected)
       -- Equal image parts share one backing store even on a cold receiving
       -- request. Path obligations and the receiving charge remain independent.
-      pure (withOrigins,Map.insert (sha,count) input available)
+      pure (withOrigins,next)
 
 selectedOriginalContent :: [OriginalInputReference] -> RequestOriginalInputs
   -> Either String CapturedOriginalContent

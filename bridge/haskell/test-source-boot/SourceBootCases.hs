@@ -13,7 +13,7 @@ import Tidepool.CompilerRequest
   , PreparedArtifactOutput(..), paProgram, paPackageTarget )
 import Tidepool.ExtractRequest ( AdmittedWorkerRequest, admitWorkerRequest, WorkerRequest,RequestField(..), workerArgv, workerRequestFromArgv)
 
-import Tidepool.ExactScope (newExactInputOwner, commitWorldInputRetention, optionalInputByteLimit, exactInputRetentionLimits, reuseSupportEncoding, moduleRowRetention, freshOutputSealFacts, previewOriginalTarget)
+import Tidepool.ExactScope (newExactInputOwner, commitWorldInputRetention, emptyWorldPayloads, optionalInputByteLimit, exactInputRetentionLimits, reuseSupportEncoding, moduleRowRetention, freshOutputSealFacts, previewOriginalTarget)
 import Tidepool.ArtifactBytes (captureArtifactBytes, artifactSha256, artifactBytes)
 import Tidepool.RequestInputs (captureRequestInputTokens, transferRequestInputBodies)
 import Tidepool.PreparedStg.Internal (PreparedModule(..), PreparedCoverage(..))
@@ -2813,7 +2813,7 @@ originalConstructorMetadataClosure effects = withTiming $ withScratch $ \work ->
   when (case lookup requestOwner (settledModuleProductRows (settled warm (Set.singleton requestOwner))) of
           Just (Right (Just _)) -> True; _ -> False) $
     fail "withdrawn owner issued a row"
-  commitWorldInputRetention inputOwner (optionalInputByteLimit (exactInputRetentionLimits inputOwner)) (pure ())
+  commitWorldInputRetention inputOwner emptyWorldPayloads (optionalInputByteLimit (exactInputRetentionLimits inputOwner)) (pure ())
   forM_ forks $ \fork -> do
     retention <- originalProjectionRowRetention fork
     (hit,_,_) <- issue fork warmProducts (mutate 20)
@@ -2825,7 +2825,7 @@ originalConstructorMetadataClosure effects = withTiming $ withScratch $ \work ->
         && moduleProductBytes held == encodeModuleProducts [moduleProductInput held]
         && moduleProductDigest held == SHA.hash (moduleProductBytes held)) $
       fail "eviction changed a previously issued branch's semantic groups, interface or bytes"
-  commitWorldInputRetention inputOwner 0 (pure ())
+  commitWorldInputRetention inputOwner emptyWorldPayloads 0 (pure ())
   (restored,restoredRow) <- publish rowCache warmProducts iface
   unless (not restored && moduleProductBytes restoredRow == moduleProductBytes old) $
     fail "restoration changed the canonical singleton"
@@ -4196,7 +4196,7 @@ supportEncodingRetention = do
   require "changed edge" (False,changed) (hold (key 1 Nothing) changed)
   require "changed metadata" (False,original) (hold (key 1 (Just "site")) original)
   require "replacement" (False,original) (hold initial original)
-  commitWorldInputRetention owner allowance (pure ())
+  commitWorldInputRetention owner emptyWorldPayloads allowance (pure ())
   require "eviction" (False,changed) (hold initial changed)
   require "zero residual" (False,changed) (hold initial changed)
   require "released charge" (0,0,0) (moduleRowRetention owner)

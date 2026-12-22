@@ -980,9 +980,15 @@ or active-only with the required storage reservation and byte limit; neither is
 a permanent worker lease. The shared optional input/backing allowance defaults
 to 128 MiB (`TIDEPOOL_RETAINED_ORIGINAL_INPUT_BYTES`). Original-image counts
 bound only original images. World/node/product counts are diagnostics, not heap
-limits. Shared source backing is charged once through its actual lease account;
-payload reservations remain conservative per World where physical sharing has
-no owning identity. Encoded bytes do not measure GHC heap residency. Process RSS
+limits. Charge source backing once per live lease account and metadata once
+per selected payload. Retained Worlds and ordinary original images share
+immutable input bodies by digest and length. The World index counts direct
+path references for each distinct payload. The ordinary image store reserves
+only its additional bodies. Publish both views of the reservation together
+under the compiler index gate. Every receiving path still consumes allowance
+and needs its own current seal and selection. Bind each proof strictly to its
+selected bodies so dropping one row can release its last reference.
+Encoded bytes do not measure GHC heap residency. Process RSS
 admission and rotation retain that separate responsibility. END restores mutable
 attempt state before releasing active custody; failed cleanup remains uncertain
 and charged until confirmed worker retirement.

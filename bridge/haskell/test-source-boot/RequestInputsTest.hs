@@ -132,7 +132,7 @@ import Tidepool.ExactScope
   , FreshOutputSeals, emptyFreshOutputSeals, freshOutputSealsFromWrites, freshOutputSealFacts, appendFreshOutputSeals, writeFreshOutputStream
   , newWorldPrimaryDecoder, newWorldAdmissionReader, worldInputsSamePrimary
   , newExactInputOwner, newWorldInputReader, worldIfaceDecoder, readExactScopeWithOwner, scopeInterfaceBytes, readScopedInterfaces, reuseWorldDependencyEncoding
-  , exactInputRetentionLimits, optionalInputByteLimit, commitWorldInputRetention, publishModuleRowDonor, moduleRowRetention
+  , exactInputRetentionLimits, optionalInputByteLimit, commitWorldInputRetention, emptyWorldPayloads, publishModuleRowDonor, moduleRowRetention
   , acquireWorldPackageRelation
   , worldInputsLexicalSurface, worldLexicalImportLines, worldLexicalDeclaration, worldDeclarationInterface
   , WorldObservationProfile(..), worldLexicalObservation, worldObservationProfile
@@ -217,6 +217,8 @@ import Tidepool.CompilerProducts (productVersionFromDigests, prepareCompilerProj
   , stagedOriginalOutputFiles, publishStagedOriginalProducts, CertifiedOriginalProducts, certifiedOriginalProducts, certifiedSourceOriginals
   , stagedOriginalReference, stagedOriginalBinders, validateStagedPriorHomeGroups, preparedProductInventory)
 import Tidepool.ExecutionProjection (omitAbsentArguments, ProjectionContext(..), ProjectionError(..), preparedModuleProductOutcomes, preparedTopIdentities, preparedTargetReferences)
+import System.Mem (performMajorGC)
+import System.Mem.Weak qualified as Weak
 import System.Mem.StableName (makeStableName)
 import Tidepool.ExecutionEncode (prepareProjectedGroupEncoding, moduleProductInput, moduleProductSize, prepareModuleProductEncoding,
   moduleProductBytes, moduleProductDigest, ModuleProductGroups(..), retainModuleProductDonor)
@@ -765,7 +767,7 @@ worldDependencyEvidenceHistory = withScratch $ \scratch -> do
   (_,used,limit) <- moduleRowRetention owner
   unless (used > toInteger (BS.length expected) && used <= limit)
     (fail "retention charge omitted the World dependency key or exceeded its allowance")
-  commitWorldInputRetention owner limit (pure ())
+  commitWorldInputRetention owner emptyWorldPayloads limit (pure ())
   cleared <- moduleRowRetention owner
   unless (cleared == (0,0,0)) (fail "World backing did not displace dependency encoding")
   void (warm False offer changed)
@@ -1020,6 +1022,20 @@ missingOwnedPartsRefuse path = do
     unchanged <- BS.readFile (originalInputPath reference)
     unless (unchanged == trap) (fail "missing-part refusal changed its original trap")
 
+-- Hold one real proof across collection after its request is gone. Observe
+-- the allocation actually in the map, independent of ArtifactBytes equality.
+{-# NOINLINE bindWithoutSibling #-}
+bindWithoutSibling :: FilePath -> RequestOriginalInputs -> CanonicalInterfaceProof
+  -> IO (CanonicalInterfaceProof,Weak.Weak ArtifactBytes)
+bindWithoutSibling key custody proof = do
+  bytes <- BS.readFile (canonicalCertificatePath proof)
+  let sibling = captureArtifactBytes (BS.cons 0 bytes)
+  incoming <- either fail pure (transferRequestInputBodies [(key,sibling)] custody)
+  observed <- evaluate (requestInputBodies incoming Map.! key)
+  weak <- Weak.mkWeakPtr observed Nothing
+  bound <- evaluate (bindCanonicalProofInputs incoming proof)
+  pure (bound,weak)
+
 missingCapturedProofPartsRefuse :: ExactScope -> IO ()
 missingCapturedProofPartsRefuse scope = do
   (key,proof,core) <- case [(key,proof,core) | (key,proof) <- Map.toAscList (scopeModuleInterfaceProofs scope)
@@ -1036,7 +1052,11 @@ missingCapturedProofPartsRefuse scope = do
       acquire paths = snd <$> captureRequestInputs Nothing (\reader ->
         mapM_ (\path -> reader path (64 * 1024 * 1024)) paths)
   full <- acquire (required ++ native)
-  _ <- captureCanonicalProofs Nothing [(bindCanonicalProofInputs full proof,ExecutableInterfaceUse)]
+  (bound,other) <- bindWithoutSibling (exactPath iface ++ ".sibling") full proof
+  performMajorGC >> performMajorGC
+  extra <- Weak.deRefWeak other
+  when (isJust extra) (fail "a retained proof owns an unrelated request body")
+  _ <- captureCanonicalProofs Nothing [(bound,ExecutableInterfaceUse)]
   forM_ required $ \missing -> do
     trap <- BS.readFile missing
     partial <- acquire (filter (/=missing) (required ++ native))
@@ -1104,7 +1124,7 @@ worldHistoricalValueTypeSelections = withTiming $ withScratch $ \work ->
     withRootedCompilerEnvironment work $
       withResidentCompilerScopes [] $ \runScope -> runScope (pure ()) $ \compiler -> scopedRunGhc compiler $ do
         environment <- getSession
-        liftIO (commitWorldInputRetention owner 0 (pure ()))
+        liftIO (commitWorldInputRetention owner emptyWorldPayloads 0 (pure ()))
         reader <- liftIO (newWorldInputReader owner)
         let demand alias = liftIO $ captureDiagnostics $
               readWorldBindingInputs reader environment facts [alias] >>= either fail (pure . (\(_,_,types) -> types))
@@ -2187,7 +2207,7 @@ semanticWorldInputControls published interfaceOnlyParcel handles work scopePath 
         environment <- getSession
         worker <- liftIO newExactInputOwner
         -- Remove original-image retention to isolate the primary decoder.
-        liftIO (commitWorldInputRetention worker 0 (pure ()))
+        liftIO (commitWorldInputRetention worker emptyWorldPayloads 0 (pure ()))
         primaryDecoder <- liftIO (newWorldPrimaryDecoder worker facts)
         owner <- liftIO (newWorldAdmissionReader observationPackageSource worker primaryDecoder)
         result <- liftIO (hydrateWorldDeclarationInputs owner emptyHydratedInterfaceClosure environment facts)
@@ -2799,17 +2819,17 @@ ownedScopeInputReuse = withTiming $ withScratch $ \work ->
               reserved = limit - imageBytes - charge
               publish = publishModuleRowDonor shared (unit,name) token donor
           unless (reserved > 0 && imageBytes > 0) (fail "combined retention lacks disjoint positive owners")
-          commitWorldInputRetention shared reserved (pure ())
+          commitWorldInputRetention shared emptyWorldPayloads reserved (pure ())
           publish
           (_,combined) <- captureDiagnostics (readExactScopeWithOwner shared thirdPath >>= either fail pure)
           full <- moduleRowRetention shared
           unless (full == (1,charge,charge) && total "original_inputs.shared_optional_charged_bytes" combined == limit)
             (fail "shared image/World/row charge differs from its configured limit")
-          commitWorldInputRetention shared (reserved+1) (pure ())
+          commitWorldInputRetention shared emptyWorldPayloads (reserved+1) (pure ())
           afterWorld <- moduleRowRetention shared
           unless (afterWorld == (0,0,charge-1)) (fail "World growth failed to evict the optional row first")
-          commitWorldInputRetention shared limit (pure ())
-          commitWorldInputRetention shared (reserved+1) (pure ())
+          commitWorldInputRetention shared emptyWorldPayloads limit (pure ())
+          commitWorldInputRetention shared emptyWorldPayloads (reserved+1) (pure ())
           publish
           (count,_,_) <- moduleRowRetention shared
           unless (count == 1) (fail "released image retention did not admit the row")
@@ -2828,7 +2848,7 @@ ownedScopeInputReuse = withTiming $ withScratch $ \work ->
       -- leaves the existing image retention policy unchanged.
       shared <- newExactInputOwner
       sharedLive <- readExactScopeWithOwner shared thirdPath >>= either fail pure
-      commitWorldInputRetention shared 0 (pure ())
+      commitWorldInputRetention shared emptyWorldPayloads 0 (pure ())
       (_,unreserved) <- captureDiagnostics (readExactScopeWithOwner shared thirdPath >>= either fail pure)
       unless (total "original_inputs.retained_encoded_bytes" unreserved > 0
           && total "original_inputs.certificate.hits" unreserved > 0)
@@ -2839,7 +2859,7 @@ ownedScopeInputReuse = withTiming $ withScratch $ \work ->
       before <- mapM (scopeInterfaceBytes sharedLive) interfaces
       _ <- decode
       published <- newIORef False
-      commitWorldInputRetention shared byteLimit (writeIORef published True)
+      commitWorldInputRetention shared emptyWorldPayloads byteLimit (writeIORef published True)
       installed <- readIORef published
       unless installed (fail "shared retention did not publish its world reservation")
       _ <- decode
@@ -2853,7 +2873,7 @@ ownedScopeInputReuse = withTiming $ withScratch $ \work ->
         (fail "legacy acquisition ignored the shared world reservation")
       after <- mapM (scopeInterfaceBytes sharedLive) interfaces
       unless (before == after) (fail "world reservation revoked live raw input custody")
-      commitWorldInputRetention shared 0 (pure ())
+      commitWorldInputRetention shared emptyWorldPayloads 0 (pure ())
       _ <- readExactScopeWithOwner shared thirdPath >>= either fail pure
       (_,released) <- captureDiagnostics (readExactScopeWithOwner shared thirdPath >>= either fail pure)
       unless (total "original_inputs.retained_encoded_bytes" released > 0
@@ -5715,7 +5735,7 @@ packageRelationRetention = do
     (\invalid -> case issuePackageRelation invalid of
       Left _ -> pure ()
       Right _ -> fail "package relation accepted a missing import, duplicate export or malformed seal")
-  commitWorldInputRetention owner allowance (pure ())
+  commitWorldInputRetention owner emptyWorldPayloads allowance (pure ())
   miss inputs
   miss inputs
   kept <- moduleRowRetention owner
@@ -7495,6 +7515,63 @@ worldResidencyHistories handles work producer profile parcel scopePath = do
     case sizes of
       [first,second] -> pure (first,second)
       _ -> fail "residency history lost an actual acquisition"
+  -- The source captures differ, as do the logical and physical Worlds.
+  -- Their independently checked compiler rows select the same arena bodies.
+  -- Measure the cold physical input once, then test the exact shared boundary.
+  let capture root path runScope = captureDiagnostics $ runScope (pure ()) $ \compiler ->
+        scopedEnsureWorld compiler (ExactInputsRequest root (CompleteExactInputs path)) >>= ready root retained
+      misses = sum . counterValues "original_inputs.content_miss_bytes"
+      hits = sum . counterValues "original_inputs.content_hit_bytes"
+  sharedBytes <- withResidentCompilerScopes [] $ \runScope -> do
+    (_,cold) <- capture firstRoot firstPath runScope
+    (_,warm) <- capture secondRoot secondPath runScope
+    unless (misses cold > 0 && misses warm == 0 && hits warm == hits cold + misses cold)
+      (fail ("independent World capture lost sealed original sharing (cold/warm misses,hits): "
+        ++ show [(misses rows,hits rows) | rows <- [cold,warm]]))
+    pure (misses cold)
+  -- World storage and the ordinary original-image store share a budget.
+  -- Compare both orders with cold acquisition. The second request must
+  -- observe exactly the intersection, including at the tight boundary.
+  let interleave firstWorld = withResidentCompilerScopes [] $ \runScope -> do
+        let world = snd <$> capture firstRoot firstPath runScope
+            ordinary = snd <$> captureDiagnostics (runScope (pure ()) $ \compiler ->
+              scopedReadExactScope compiler scopePath >>= either fail (const (pure ())))
+        (w,o) <- if firstWorld then (,) <$> world <*> ordinary
+          else flip (,) <$> ordinary <*> world
+        repeated <- ordinary
+        pure (misses w,misses o,misses repeated,repeated)
+  (_,warmScope,_,_) <- interleave True
+  (warmWorld,coldScope,_,_) <- interleave False
+  let overlap = coldScope - warmScope
+      combined = firstBytes + coldScope - overlap
+  unless (overlap > 0 && sharedBytes - warmWorld == overlap)
+    (fail ("World and ordinary original sharing depends on order (cold/warm): "
+      ++ show (sharedBytes,warmWorld,coldScope,warmScope)))
+  forM_ [True,False] $ \order ->
+    withFixtureEnvironment "TIDEPOOL_RETAINED_ORIGINAL_INPUT_BYTES" (show combined) $ do
+      (_,_,again,details) <- interleave order
+      let charged = counterValues "original_inputs.shared_optional_charged_bytes" details
+      unless (again == 0 && charged == [combined])
+        (fail ("ordinary capture lost bytes or double charged World bodies: "
+          ++ show (order,combined,again,charged)))
+  let together = firstBytes + secondBytes - sharedBytes
+  unless (together > max firstBytes secondBytes) (fail "residency fixture lacks independent source charges")
+  forM_ [together,together - 1] $ \limit ->
+    withFixtureEnvironment "TIDEPOOL_RETAINED_ORIGINAL_INPUT_BYTES" (show limit) $
+      withResidentCompilerScopes [] $ \runScope -> do
+        (first,_) <- capture firstRoot firstPath runScope
+        (second,_) <- capture secondRoot secondPath runScope
+        unless (first /= second) (fail "shared input bytes aliased independent World realizations")
+        runScope (pure ()) $ \compiler -> do
+          found <- scopedEnsureWorld compiler (ExactInputsRequest firstRoot (ResidentExactInputs first))
+          if limit == together then void (ready firstRoot retained found) else requireMiss firstRoot found
+        runScope (pure ()) $ \compiler ->
+          void (scopedEnsureWorld compiler (ExactInputsRequest secondRoot (ResidentExactInputs second))
+            >>= ready secondRoot retained)
+        when (limit < together) $ do
+          (_,remaining) <- capture firstRoot firstPath runScope
+          unless (misses remaining == 0 && hits remaining >= sharedBytes)
+            (fail "eviction of a sibling dropped a still-owned body")
   -- The empty binding root is still reserved for every realization's
   -- demand index. Count its encoded bytes independently of the cache.
   owner <- newExactInputOwner
@@ -8763,7 +8840,47 @@ requestInputHistories = do
       $ classify aliasDrift "receiving alias drift"
       $ ioProperty (continued (BS.pack [if bit then 1 else 0 | bit <- take 64 (generated :: [Bool])]) originDrift aliasDrift)
   unless (isSuccess continuation) (fail "continued original input history property failed")
+  resident <- quickCheckWithResult stdArgs {maxSuccess=80,maxSize=24} $
+    \steps -> let edits = [(slot `mod` 5,map (`mod` 4) (take 5 parts)) | (slot,parts) <- steps]
+                  keys = concatMap snd edits
+              in classify (any (null . snd) edits) "release"
+                $ classify (length keys /= length (nub keys)) "equal bodies"
+                $ classify (length (nub keys) > 1) "distinct bodies"
+                $ ioProperty (residency edits)
+  unless (isSuccess resident) (fail "shared input residency disagreed with live path model")
   where
+    -- Independently recompute the union of all live paths after each edit.
+    -- Compare actual allocations as well as charged and receiving byte counts.
+    residency :: [(Int,[Int])] -> IO Bool
+    residency edits = withSealedInputBytes (BS.concat values) $ \endpoint -> do
+      let reference (path,key) = let body = values !! key
+                                in OriginalInputReference path (digest body) (BS.length body) []
+                                  (either error id (ownedArenaRange endpoint (size [0..3]) (size [0..key-1])))
+          remove old bodies = maybe (fail "lost a live body") pure (releaseInputBodies old bodies)
+          change (live,bodies) (slot,parts) = do
+            let paths = zipWith (\i key -> ("/owner-" ++ show slot ++ "-" ++ show i,key)) [0::Int ..] parts
+            current <- continueWithRetainedBodies bodies emptyCapturedOriginalContent (map reference paths)
+            unless (requestInputBytes current == size parts) (fail "body sharing erased a receiving charge")
+            let extended = retainInputBodies current bodies
+            updated <- case Map.lookup slot live of
+              Nothing -> pure extended
+              Just (_,old) -> remove old extended
+            let kept = if null paths then Map.delete slot live else Map.insert slot (paths,current) live
+            allocations <- fmap concat $ forM (Map.elems kept) $ \(owners,custody) ->
+              forM owners $ \(path,key) -> do
+                held <- capturedRequestInput custody path (digest (values !! key))
+                unless (held == values !! key) (fail "wrong body after shared selection")
+                pure (key,BSI.toForeignPtr held)
+            let keys = nub (map fst allocations)
+            unless (length (nub allocations) == length keys && retainedBodyBytes updated == size keys)
+              (fail "resident content has duplicate allocations or incorrect physical charge")
+            pure (kept,updated)
+      (_,settled) <- foldM change (Map.empty,emptyRetainedBodies)
+        (edits ++ [(key,[]) | key <- [0..4]])
+      pure (retainedBodyBytes settled == 0)
+      where
+        values = map BS.pack [[1],[2],[1,2],[1,2,3]]
+        size = sum . map (toInteger . BS.length . (values !!))
     continued values originDrift aliasDrift = withScratch $ \directory ->
       withSealedInputBytes values $ \endpoint -> do
         let bytes = values

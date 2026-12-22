@@ -391,7 +391,8 @@ import Tidepool.ExactScope
   , WorldInputReader, worldIfaceDecoder
   , WorldPrimaryDecoder, newWorldPrimaryDecoder, newWorldAdmissionReader
   , exactInputRetentionLimits, optionalInputByteLimit, originalImageCountLimit, commitWorldInputRetention
-  , WorldInputFacts, WorldInputPayload, worldInputsPayload, WorldBinding, CapturedWorldSources, readWorldInputsWithOwner, readWorldSuccessorWithOwner, WorldSuccessorInputs, worldSuccessorFacts, worldSuccessorChangedAliases, worldInputsIdentity, worldInputsIdentityBytes, worldInputsProducer, worldInputsProfile
+  , WorldPayloads, emptyWorldPayloads, retainWorldPayload, releaseWorldPayload
+  , WorldInputFacts, WorldBinding, CapturedWorldSources, readWorldInputsWithOwner, readWorldSuccessorWithOwner, WorldSuccessorInputs, worldSuccessorFacts, worldSuccessorChangedAliases, worldInputsIdentity, worldInputsIdentityBytes, worldInputsProducer, worldInputsProfile
   , worldInputsCompilerIdentity, worldInputsCompilerIdentityBytes, worldInputsSources, worldSourceRoots, worldSourceFiles, worldSourceDomainSha256, worldInputsSourceModuleHints, worldInputsSamePrimary, worldInputsRetainedCharge, worldInputCharges, WorldInputCharges(..), worldInputsBindings, worldInputsBindingScope
   , worldInputsLexicalSurface, worldLexicalImportLines, worldLexicalDeclaration, worldDeclarationInterface
   , worldLexicalObservation, WorldObservationScaffold, worldObservationRequestTypes, worldObservationInputType
@@ -2862,12 +2863,12 @@ data CompilerWorldCache = CompilerWorldCache
   , nextCompilerWorldTicket :: !Integer
   , compilerWorldRetainedBytes :: !Integer
   , compilerWorldRetainedNodes :: !Int
-  , compilerWorldPayloadOwners :: !(Map.Map WorldInputPayload Int)
+  , compilerWorldPayloads :: !WorldPayloads
   , compilerWorldBackingAccounts :: Map.Map FilePath WorldBackingAccounting
   }
 
 emptyCompilerWorldCache :: CompilerWorldCache
-emptyCompilerWorldCache = CompilerWorldCache Map.empty Map.empty 0 0 0 Map.empty Map.empty
+emptyCompilerWorldCache = CompilerWorldCache Map.empty Map.empty 0 0 0 emptyWorldPayloads Map.empty
 
 lookupCompilerWorld :: String -> CompilerWorldCache -> Maybe HeldCompilerWorld
 lookupCompilerWorld root cache =
@@ -2952,23 +2953,20 @@ removeCompilerWorld :: String -> CompilerWorldCache -> CompilerWorldCache
 removeCompilerWorld root cache = case Map.lookup root (cachedCompilerWorlds cache) of
   Nothing -> cache
   Just (CachedCompilerWorld ticket charge entries (HeldCompilerWorld facts _ materialized _)) ->
-    case (Map.lookup key (compilerWorldBackingAccounts cache),Map.lookup payload owners) of
-      (Just (WorldBackingAccounting live resident size),Just count) | resident > 0 && count > 0 ->
+    case (Map.lookup key (compilerWorldBackingAccounts cache),releaseWorldPayload facts (compilerWorldPayloads cache)) of
+      (Just (WorldBackingAccounting live resident size),Just (remaining,(shared,rows))) | resident > 0 ->
         let (bytes,nodes) = if resident == 1 then indexedBackingCharge size else (0,0)
-            (shared,rows) = if count == 1 then payloadCharge (worldInputCharges facts) else (0,0)
         in cache
         {cachedCompilerWorlds=Map.delete root (cachedCompilerWorlds cache)
         ,cachedCompilerWorldOrder=Map.delete ticket (cachedCompilerWorldOrder cache)
         ,compilerWorldRetainedBytes=compilerWorldRetainedBytes cache-charge-shared-bytes
         ,compilerWorldRetainedNodes=compilerWorldRetainedNodes cache-entries-rows-nodes
-        ,compilerWorldPayloadOwners=if count == 1 then Map.delete payload owners else Map.insert payload (count-1) owners
+        ,compilerWorldPayloads=remaining
         ,compilerWorldBackingAccounts=Map.insert key (WorldBackingAccounting live (resident-1) size)
           (compilerWorldBackingAccounts cache)}
       _ -> throw WorldQueryCorrupt
     where
       key = worldMaterializationKey materialized
-      payload = worldInputsPayload facts
-      owners = compilerWorldPayloadOwners cache
 
 admitCompilerWorld :: Integer -> String -> HeldCompilerWorld -> CompilerWorldCache
   -> (CompilerWorldCache,[HeldCompilerWorld])
@@ -2984,18 +2982,15 @@ admitCompilerWorld byteLimit root world@(HeldCompilerWorld facts _ materialized 
         ,nextCompilerWorldTicket=ticket+1
         ,compilerWorldRetainedBytes=compilerWorldRetainedBytes cache+charge+shared+backingBytes
         ,compilerWorldRetainedNodes=compilerWorldRetainedNodes cache+entries+rows+backingNodes
-        ,compilerWorldPayloadOwners=Map.insertWith (+) payload 1 owners
+        ,compilerWorldPayloads=payloads
         ,compilerWorldBackingAccounts=Map.insert key (WorldBackingAccounting live (resident+1) size)
           (compilerWorldBackingAccounts cache)}
       Nothing -> throw WorldQueryCorrupt
   where
     ticket = nextCompilerWorldTicket cache
     key = worldMaterializationKey materialized
-    payload = worldInputsPayload facts
-    owners = compilerWorldPayloadOwners cache
-    charges = worldInputCharges facts
-    (shared,rows) = if Map.member payload owners then (0,0) else payloadCharge charges
-    (raw,rawEntries) = realizationCharge charges
+    (payloads,(shared,rows)) = retainWorldPayload facts (compilerWorldPayloads cache)
+    (raw,rawEntries) = realizationCharge (worldInputCharges facts)
     (charge,entries) = (raw,rawEntries+1)
     trim evicted selected
       | compilerWorldRetainedBytes selected <= byteLimit = (selected,reverse evicted)
@@ -11549,7 +11544,8 @@ withCompilerUniverse mode baseIncludes useRequests = do
                         selected <- readIORef universe
                         let (nextWorlds,evicted) = admitCompilerWorld
                               (optionalInputByteLimit (exactInputRetentionLimits (universeOriginalInputs selected))) root world (universeWorlds selected)
-                            retiredWorlds = removeCompilerWorld root nextWorlds
+                            retiredWorlds = if null evicted then universeWorlds selected
+                              else removeCompilerWorld root nextWorlds
                         _ <- evaluate (toInteger (length evicted) + fst (compilerWorldCacheCharge retiredWorlds))
                         retired <- evaluate (selected {universeWorlds=retiredWorlds})
                         held <- evaluate (Just world)
@@ -11569,15 +11565,16 @@ withCompilerUniverse mode baseIncludes useRequests = do
                         released <- captureCompletion (pure ())
                         finishCompletion (appendCleanupFailures released failures)
                         settled <- readIORef universe
-                        let (settledWorlds,unexpected) = admitCompilerWorld
-                              (optionalInputByteLimit (exactInputRetentionLimits (universeOriginalInputs settled))) root world (universeWorlds settled)
+                        let (settledWorlds,unexpected) = if null evicted then (nextWorlds,[])
+                              else admitCompilerWorld
+                                (optionalInputByteLimit (exactInputRetentionLimits (universeOriginalInputs settled))) root world (universeWorlds settled)
                             finalNext = settled {universeWorlds=settledWorlds}
                             settledBytes = fst (compilerWorldCacheCharge settledWorlds)
                         unless (null unexpected) (throwIO WorldQueryCorrupt)
                         _ <- evaluate finalNext
                         finalResult <- evaluate (ready,world,finalNext)
                         -- No fallible or interruptible work follows decoder commit.
-                        commitWorldInputRetention (universeOriginalInputs selected) settledBytes $ do
+                        commitWorldInputRetention (universeOriginalInputs selected) (compilerWorldPayloads settledWorlds) settledBytes $ do
                           writeIORef universe finalNext
                           writeIORef heldWorld held
                         pure finalResult

@@ -26,6 +26,7 @@ module Tidepool.ExactScope
   , WorldPrimaryDecoder, newWorldPrimaryDecoder, newWorldAdmissionReader
   , InputRetentionLimits, optionalInputByteLimit, originalImageCountLimit
   , exactInputRetentionLimits, commitWorldInputRetention
+  , WorldPayloads, emptyWorldPayloads, retainWorldPayload, releaseWorldPayload
   , readExactScope, ExactScopeValidationReason(..), revalidateExactScope, revalidateExactScopesAt, validateExactScopeEnvironment, ExactScopeRequestFailure(..), validateExactScopeRequest, scopeValueInterfaces
   , scopeInterfaceBytes, scopeInterfaceToken, scopeOriginalBytes, readScopedInterfaces, readScopedInterfaceClosure, admittedInterfaceCoreBytes, admittedInterfaceCoreBody
   , extendSourceSelectedOriginals
@@ -102,7 +103,10 @@ import Tidepool.ExactHydration (ExactIfaceArtifact(..), sameExactInterfaceIdenti
 import GHC.Unit.Module.ModIface (ModIface, mi_module)
 import Tidepool.ExactHydration (ActivationPreviewTarget(..), validateActivationPreviewTarget)
 import Tidepool.ArtifactBytes (ArtifactBytes, captureArtifactBytes, FileOffer, deliverArtifact, DeliveredArtifact, deliveredBody, deliveredByHost, artifactBytes, artifactDigestBytes, artifactSha256, checkArtifactSeal)
-import Tidepool.RequestInputs (RequestOriginalInputs, RequestInputReader, RequestInputTokenReader, withCapturedRequestInputTokens, capturedRequestInputToken, requestInputRetained, requestInputCount, retainRequestEncodedBytes, captureRequestInputs, captureRequestInputTokens, mergeRequestInputs, aliasRequestInputs, capturedRequestInput, CapturedOriginalContent, emptyCapturedOriginalContent, OriginalInputReference(..), continueRequestInputs, selectedOriginalContent, capturedOriginalContentBytes, capturedOriginalContentKeys, mergeCapturedOriginalContent, requestCaptureByteLimit, requestInputBytes, requestInputBodies, transferRequestInputBodies, editDirectRequestInputBodies)
+import Tidepool.RequestInputs
+  ( RetainedBodies, emptyRetainedBodies, retainedBodyBytes, retainInputBodies
+  , releaseInputBodies, continueWithRetainedBodies, extendOriginalContent )
+import Tidepool.RequestInputs (RequestOriginalInputs, RequestInputReader, RequestInputTokenReader, withCapturedRequestInputTokens, capturedRequestInputToken, requestInputRetained, requestInputCount, retainRequestEncodedBytes, captureRequestInputs, captureRequestInputTokens, mergeRequestInputs, aliasRequestInputs, capturedRequestInput, CapturedOriginalContent, emptyCapturedOriginalContent, OriginalInputReference(..), selectedOriginalContent, capturedOriginalContentBytes, capturedOriginalContentKeys, mergeCapturedOriginalContent, requestCaptureByteLimit, requestInputBytes, requestInputBodies, transferRequestInputBodies, editDirectRequestInputBodies)
 import Tidepool.Session (Generation(..), SessionModule(..), SessionModuleKind(..), parseSessionModule, isReservedSessionModuleName, sessionModuleString)
 import Tidepool.DeclarationJoin (DeclarationExport(..), decodeDeclarationExports, interfaceExports, normalizeDeclarationExports)
 import Tidepool.CheckedCell
@@ -307,7 +311,7 @@ data CanonicalInterfaceProof = CanonicalInterfaceProof
   , proofInterfaceInput :: InterfaceRow
   , proofNativeInput :: Maybe (FilePath,String)
   , proofExecutionGraphs :: [ExecutionSourceGraph]
-  , proofInputCustody :: CanonicalInputCustody
+  , proofInputCustody :: !CanonicalInputCustody
   , canonicalFacts :: CanonicalModuleCertificate
   }
 
@@ -416,7 +420,7 @@ appendFreshOutputSeals (FreshOutputSeals n a left) (FreshOutputSeals m b right)
 
 -- Metadata validation grants no executable bytes. Promotion and exact-scope
 -- admission bind a proof to the single budgeted request input owner.
-data CanonicalInputCustody = DescriptorInputs | CapturedCanonicalInputs (Map.Map FilePath ArtifactBytes)
+data CanonicalInputCustody = DescriptorInputs | CapturedCanonicalInputs !(Map.Map FilePath ArtifactBytes)
 
 -- Encoded Core is excluded from proof comparisons: its artifact digest already
 -- certifies equality. Comparing the retained payload would turn every scope
@@ -471,7 +475,7 @@ canonicalSourceImports proof = case canonicalOrigin proof of
   _ -> Nothing
 
 data ExactInterfaceEvidence
-  = ModuleInterfaceEvidence CanonicalInterfaceProof
+  = ModuleInterfaceEvidence !CanonicalInterfaceProof
   | LocalNativeDeclarationEvidence LocalNativeDeclarationAdmission
   | LexicalJoinEvidence
   | CheckedValueEvidence
@@ -490,7 +494,7 @@ type InterfaceOwner = (String,String)
 
 -- Rows and their admitted role have one owner. The ordered index preserves
 -- transport order; package facts are issued once from their sealed sidecars.
-data ScopeInterfaceInput = ScopeInterfaceInput InterfaceRow ExactInterfaceEvidence
+data ScopeInterfaceInput = ScopeInterfaceInput InterfaceRow !ExactInterfaceEvidence
   deriving (Eq, Show)
 -- Native availability is an immutable projection of the original receipt. It
 -- adds no selected executable groups to the scope.
@@ -519,7 +523,15 @@ data CapturedScopeInputs = CapturedScopeInputs RequestOriginalInputs RequestIfac
 -- own exact selection, allowance, paths and publication obligations.
 data ExactInputOwner = ExactInputOwner Integer (MVar RetainedOriginalInputs)
 data RetainedOriginalInputs = RetainedOriginalInputs
-  [(String,CapturedOriginalContent)] RequestIfaceDecoder DecodedOriginalFacts !Integer !RowEntries
+  !OriginalImages RequestIfaceDecoder DecodedOriginalFacts !WorldReservation !RowEntries
+
+-- Keep the ordered image selection and its content projection together.
+-- The byte count excludes bytes already charged to the World reservation.
+data OriginalImages = OriginalImages ![(String,CapturedOriginalContent)] !CapturedOriginalContent !Integer
+
+-- The exact input owner borrows the immutable index already charged to
+-- Worlds. It never acquires their source, binding or scratch authority.
+data WorldReservation = WorldReservation !Integer !RetainedBodies
 
 -- An admission shares physical decodes across independently selected TYPE
 -- closures. The custody and semantic rows still come from each demand.
@@ -571,7 +583,7 @@ newExactInputOwner = do
   -- Inactive acceleration is deliberately smaller than a request allowance.
   -- RSS admission/rotation continues to own total GHC residency.
   let limit = min allowance retention
-  ExactInputOwner limit <$> newMVar (RetainedOriginalInputs [] decoder emptyDecodedOriginalFacts 0
+  ExactInputOwner limit <$> newMVar (RetainedOriginalInputs (OriginalImages [] emptyCapturedOriginalContent 0) decoder emptyDecodedOriginalFacts (WorldReservation 0 emptyRetainedBodies)
     (RowEntries limit 0 0 Map.empty Map.empty (HeldEncodings Nothing Nothing Nothing Nothing)))
 
 -- The input owner retains row bytes only in the space left by World backing
@@ -723,7 +735,7 @@ publishModuleRowDonor (ExactInputOwner _ ref) owner token donor = modifyMVarMask
 
 -- Original bytes and optional world backing consume this one byte allowance.
 -- The count limit belongs only to original images, never World graph entries.
--- The world index belongs to CompilerUniverse; this owner stores only its bytes.
+-- CompilerUniverse publishes the World charge together with its body index.
 data InputRetentionLimits = InputRetentionLimits
   { optionalInputByteLimit :: !Integer
   , originalImageCountLimit :: !Int
@@ -737,40 +749,41 @@ exactInputRetentionLimits (ExactInputOwner limit _) = InputRetentionLimits limit
 maxRetainedOriginalImages :: Int
 maxRetainedOriginalImages = 4096
 
-selectRetainedOriginalInputs :: Integer -> Integer
-  -> [(String,CapturedOriginalContent)] -> [(String,CapturedOriginalContent)]
-selectRetainedOriginalInputs limit worldBytes =
-  take maxRetainedOriginalImages . keep emptyCapturedOriginalContent
+selectRetainedOriginalInputs :: Integer -> WorldReservation
+  -> [(String,CapturedOriginalContent)] -> OriginalImages
+selectRetainedOriginalInputs limit (WorldReservation worldBytes bodies) =
+  keep maxRetainedOriginalImages [] emptyCapturedOriginalContent 0
   where
-    keep _ [] = []
-    keep content (entry@(_,more):rest)
-      | capturedOriginalContentBytes combined + worldBytes <= limit = entry : keep combined rest
-      | otherwise = keep content rest
-      where combined = mergeCapturedOriginalContent content more
+    keep 0 kept content used _ = OriginalImages (reverse kept) content used
+    keep _ kept content used [] = OriginalImages (reverse kept) content used
+    keep remaining kept content used (entry@(_,more):rest)
+      | worldBytes + next <= limit = keep (remaining-1) (entry:kept) combined next rest
+      | otherwise = keep remaining kept content used rest
+      where
+        (combined,cost) = extendOriginalContent bodies content more
+        next = used + cost
 
 -- The sole world consumer preforces its successor before entering this masked
 -- commit. Publication performs only nonblocking owner writes after decoder
 -- pruning, just like exact-scope raw/decoder publication below.
-commitWorldInputRetention :: ExactInputOwner -> Integer -> IO () -> IO ()
-commitWorldInputRetention (ExactInputOwner limit state) worldBytes publish =
-  modifyMVarMasked state $ \(RetainedOriginalInputs retained decoder
+commitWorldInputRetention :: ExactInputOwner -> WorldPayloads -> Integer -> IO () -> IO ()
+commitWorldInputRetention (ExactInputOwner limit state) (WorldPayloads _ bodies) worldBytes publish =
+  modifyMVarMasked state $ \(RetainedOriginalInputs (OriginalImages retained _ _) decoder
       (DecodedOriginalFacts certificates packages native graphs) _ donors) -> do
-    unless (worldBytes >= 0 && worldBytes <= limit)
+    unless (worldBytes >= retainedBodyBytes bodies && worldBytes <= limit)
       (fail "optional world retention exceeds the shared input allowance")
-    let settled = selectRetainedOriginalInputs limit worldBytes retained
-        content = foldl (\known (_,more) -> mergeCapturedOriginalContent known more)
-          emptyCapturedOriginalContent settled
+    let reservation = WorldReservation worldBytes bodies
+        settled@(OriginalImages images content extra) = selectRetainedOriginalInputs limit reservation retained
         seals = Set.map fst (capturedOriginalContentKeys content)
         certificateFacts = Map.restrictKeys certificates seals
         packageFacts = Map.filterWithKey (\(sha,_,_,_) _ -> sha `Set.member` seals) packages
         nativeFacts = Map.restrictKeys native seals
         graphFacts = Map.restrictKeys graphs seals
         next = RetainedOriginalInputs settled decoder
-          (DecodedOriginalFacts certificateFacts packageFacts nativeFacts graphFacts) worldBytes
-          (trimRows (limit - worldBytes - capturedOriginalContentBytes content) donors)
-    _ <- evaluate (length settled + Set.size seals + Map.size certificateFacts
+          (DecodedOriginalFacts certificateFacts packageFacts nativeFacts graphFacts) reservation
+          (trimRows (limit - worldBytes - extra) donors)
+    _ <- evaluate (length images + Set.size seals + Map.size certificateFacts
       + Map.size packageFacts + Map.size nativeFacts + Map.size graphFacts)
-    _ <- evaluate (capturedOriginalContentBytes content)
     _ <- evaluate next
     ready <- evaluate (next,())
     _ <- pruneRequestIfaceDecoder seals decoder
@@ -1875,7 +1888,7 @@ readExactScopeWithOwner (ExactInputOwner retentionLimit state) path = do
     | kind <- ["certificate","packages","census","graph"], suffix <- [".hits",".misses"]])
   timing <- readTimingEnabled
   (result,decodedCount) <- mask $ \restore ->
-    modifyMVarMasked state $ \previous@(RetainedOriginalInputs retained decoder (DecodedOriginalFacts certificates packages native graphs) worldBytes donors) -> do
+    modifyMVarMasked state $ \previous@(RetainedOriginalInputs (OriginalImages retained available _) decoder (DecodedOriginalFacts certificates packages native graphs) reservation@(WorldReservation worldBytes bodies) donors) -> do
     captured <- try (restore $ do
       certificatesState <- newIORef certificates
       packagesState <- newIORef packages
@@ -1896,15 +1909,13 @@ readExactScopeWithOwner (ExactInputOwner retentionLimit state) path = do
               pure (bytes,decoded)
           let images = case acquisition of FreshFiles -> []; ContinueOwnedOriginals values -> values
               imageReferences = [reference | OriginalInputImage _ _ _ parts <- images, (_,reference) <- parts]
-              available = foldl (\content (_,more) -> mergeCapturedOriginalContent content more)
-                emptyCapturedOriginalContent retained
           case acquisition of
             FreshFiles -> pure ()
             ContinueOwnedOriginals _ -> validateOwnedInputImages offered descriptors interfaceEvidence nativeDescriptors historicalDescriptors images
           base <- case acquisition of
             FreshFiles -> pure envelope
             ContinueOwnedOriginals _ -> do
-              selected <- continueRequestInputs available imageReferences
+              selected <- continueWithRetainedBodies bodies available imageReferences
               either fail pure (mergeRequestInputs selected [envelope])
           let captureOriginals = case acquisition of
                 FreshFiles -> captureRequestInputTokens (Just base)
@@ -1987,18 +1998,19 @@ readExactScopeWithOwner (ExactInputOwner retentionLimit state) path = do
               candidates = additions ++ filter ((`Set.notMember` keys) . fst) retained
               unionContent entries = foldl (\content (_,more) -> mergeCapturedOriginalContent content more)
                 emptyCapturedOriginalContent entries
-              settled = selectRetainedOriginalInputs retentionLimit worldBytes candidates
-              retainedContent = unionContent settled
+              settled@(OriginalImages chosen retainedContent extra) =
+                selectRetainedOriginalInputs retentionLimit reservation candidates
               bytesRetained = capturedOriginalContentBytes retainedContent
               bytesBefore = capturedOriginalContentBytes (unionContent candidates)
-              settledDonors@(RowEntries _ donorBytes _ _ _ _) = trimRows (retentionLimit - worldBytes - bytesRetained) donors
+              settledDonors@(RowEntries _ donorBytes _ _ _ _) = trimRows (retentionLimit - worldBytes - extra) donors
           emitCount timing "original_inputs.retained_encoded_bytes" bytesRetained
           emitCount timing "original_inputs.evicted_encoded_bytes" (bytesBefore - bytesRetained)
           emitCount timing "original_inputs.live_request_encoded_bytes" (requestInputBytes originals)
           emitCount timing "original_inputs.receiving_images" (fromIntegral (length images))
           emitCount timing "original_inputs.receiving_encoded_bytes" (capturedOriginalContentBytes (unionContent additions))
           emitCount timing "original_inputs.world_reserved_bytes" worldBytes
-          emitCount timing "original_inputs.shared_optional_charged_bytes" (bytesRetained + worldBytes + donorBytes)
+          emitCount timing "original_inputs.world_shared_encoded_bytes" (bytesRetained - extra)
+          emitCount timing "original_inputs.shared_optional_charged_bytes" (extra + worldBytes + donorBytes)
           let seals = Set.map fst (capturedOriginalContentKeys retainedContent)
           certificateFacts <- Map.restrictKeys <$> readIORef certificatesState <*> pure seals
           packageFacts <- Map.filterWithKey (\(sha,_,_,_) _ -> sha `Set.member` seals) <$> readIORef packagesState
@@ -2007,14 +2019,14 @@ readExactScopeWithOwner (ExactInputOwner retentionLimit state) path = do
           emitCount timing "original_inputs.decoded_content_facts" (fromIntegral
             (Map.size certificateFacts + Map.size packageFacts + Map.size nativeFacts + Map.size graphFacts))
           let next = RetainedOriginalInputs settled decoder
-                (DecodedOriginalFacts certificateFacts packageFacts nativeFacts graphFacts) worldBytes
+                (DecodedOriginalFacts certificateFacts packageFacts nativeFacts graphFacts) reservation
                 settledDonors
               staged = (seals,complete,next)
           -- Force the candidate's retention metadata while cancellation and all
           -- acquisition/timing failures still restore the previous owner.
-          _ <- evaluate (Set.size seals + length settled + Map.size certificateFacts
+          _ <- evaluate (Set.size seals + length chosen + Map.size certificateFacts
             + Map.size packageFacts + Map.size nativeFacts + Map.size graphFacts)
-          _ <- evaluate (bytesRetained + bytesBefore)
+          _ <- evaluate extra
           _ <- evaluate complete
           _ <- evaluate next
           evaluate staged)
@@ -3302,24 +3314,56 @@ worldHasSelectedSource facts key = case Map.lookup key (worldSelectedPrimary fac
     _ -> False
   _ -> False
 
+-- A passive successor shares its entire payload. Independent selections
+-- can share immutable bodies without sharing their paths, semantic rows or
+-- decoder authority. Only the first and last owner walk a payload's parts.
+data WorldPayloads = WorldPayloads !(Map.Map WorldInputPayload Int) !RetainedBodies
+
+emptyWorldPayloads :: WorldPayloads
+emptyWorldPayloads = WorldPayloads Map.empty emptyRetainedBodies
+
+retainWorldPayload :: WorldInputFacts -> WorldPayloads -> (WorldPayloads,(Integer,Int))
+retainWorldPayload facts (WorldPayloads owners bodies) =
+  let payload = worldInputsPayload facts
+      (old,next) = Map.insertLookupWithKey (\_ _ n -> n+1) payload 1 owners
+  in case old of
+    Just _ -> (WorldPayloads next bodies,(0,0))
+    Nothing ->
+      let updated = retainInputBodies (worldInputsCustody payload) bodies
+      in (WorldPayloads next updated,payloadDelta facts updated bodies)
+
+releaseWorldPayload :: WorldInputFacts -> WorldPayloads -> Maybe (WorldPayloads,(Integer,Int))
+releaseWorldPayload facts (WorldPayloads owners bodies) = do
+  let payload = worldInputsPayload facts
+  n <- Map.lookup payload owners
+  if n > 1 then pure (WorldPayloads (Map.insert payload (n-1) owners) bodies,(0,0))
+    else do
+      updated <- releaseInputBodies (worldInputsCustody payload) bodies
+      pure (WorldPayloads (Map.delete payload owners) updated,payloadDelta facts bodies updated)
+
+payloadDelta :: WorldInputFacts -> RetainedBodies -> RetainedBodies -> (Integer,Int)
+payloadDelta facts larger smaller =
+  let (metadata,entries) = payloadMetadataCharge (worldInputCharges facts)
+  in (metadata + retainedBodyBytes larger - retainedBodyBytes smaller, entries)
+
 -- A single World must fit on its own, even if all siblings are evicted.
 worldInputsRetainedCharge :: WorldInputFacts -> (Integer,Int)
 worldInputsRetainedCharge facts =
   let WorldInputCharges (bytes,entries) (shared,rows) (sources,files) = worldInputCharges facts
-  in (bytes+shared+sources,entries+rows+files)
+  in (bytes+shared+sources+requestInputBytes (worldInputsCustody (worldInputsPayload facts)),entries+rows+files)
 
 -- Each realization owns its demand index. An unchanged successor inherits
 -- the payload, while even a changed successor inherits the source lease.
 data WorldInputCharges = WorldInputCharges
   { realizationCharge :: !(Integer,Int)
-  , payloadCharge :: !(Integer,Int)
+  , payloadMetadataCharge :: !(Integer,Int)
   , capturedSourceCharge :: !(Integer,Int)
   }
 
 worldInputCharges :: WorldInputFacts -> WorldInputCharges
 worldInputCharges facts = WorldInputCharges
   (demandBytes,demandEntries)
-  (requestInputBytes custody + bindingBytes + primaryBytes + lexicalBytes + frontierBytes + rowBytes
+  (bindingBytes + primaryBytes + lexicalBytes + frontierBytes + rowBytes
     ,requestInputCount custody + bindingEntries + primaryEntries + lexicalEntries + frontierEntries + rowEntries)
   (worldInputsSourceCharge payload)
   where
@@ -3451,12 +3495,11 @@ admitWorldRows state producer acquisition offered = do
   -- selected semantic rows. Only those rows select images for capture; passive
   -- images neither authorize types nor require access to their DATA endpoints.
   selectedParts <- mapM (selectWorldRowParts producer images) offered
-  retained <- if null offered then pure [] else do
-    RetainedOriginalInputs values _ _ _ _ <- readMVar state
-    pure values
-  let available = foldl' (\content (_,more) -> mergeCapturedOriginalContent content more)
-        emptyCapturedOriginalContent retained
-  originals <- continueRequestInputs available (concat selectedParts)
+  (available,bodies) <- if null offered then pure (emptyCapturedOriginalContent,emptyRetainedBodies) else do
+    RetainedOriginalInputs (OriginalImages _ content _) _ _ (WorldReservation _ bodies) _ <- readMVar state
+    pure (content,bodies)
+  originals <- continueWithRetainedBodies bodies available (concat selectedParts)
+  let capturedBodies = requestInputBodies originals
   (rows,_) <- withCapturedRequestInputTokens originals $ \readToken -> do
     let verified artifact cap sha = do
           token <- readToken artifact cap
@@ -3473,7 +3516,7 @@ admitWorldRows state producer acquisition offered = do
           forM_ (descriptorCore descriptor) $ \core -> do
             _ <- verified (canonicalCorePath core) (32 * 1024 * 1024) (canonicalCoreSha256 core)
             pure ()
-          pure (ModuleInterfaceEvidence (bindCanonicalProofInputs originals proof))
+          pure (ModuleInterfaceEvidence (bindCanonicalBodies capturedBodies proof))
         ParsedJoinEvidence -> pure LexicalJoinEvidence
         ParsedValueEvidence -> pure CheckedValueEvidence
       semantic <- toStrictByteString <$> worldSemanticRowEncoding producer entry
@@ -3481,7 +3524,6 @@ admitWorldRows state producer acquisition offered = do
             | (path,sha) <- worldOfferedSeals entry] + toInteger (BS.length semantic),1)
       pure (WorldAdmittedRow entry (ScopeInterfaceInput row admitted) semantic charge packageFacts)
   let users = Map.fromListWith (+) [(path,1) | entry <- offered, (path,_) <- worldOfferedSeals entry]
-  let capturedBodies = requestInputBodies originals
   selected <- forM (Map.keys users) $ \path -> do
     body <- maybe (worldCorrupt "world row part lost its captured body") pure (Map.lookup path capturedBodies)
     pure (path,body)
