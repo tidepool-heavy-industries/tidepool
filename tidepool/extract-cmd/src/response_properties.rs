@@ -312,7 +312,7 @@ proptest! {
         let mut expected = vec![TRANSACTION_REQUEST];
         expected.extend_from_slice(&8u32.to_le_bytes());
         expected.extend_from_slice(b"/fixture");
-        let payload = b"TPREQ033\0\x01\0\0\0\x01\0\0\0\x01\0\0\0\x01\x07\0\0\0Expr.hs";
+        let payload = b"TPREQ034\0\x01\0\0\0\x01\0\0\0\x01\0\0\0\x01\x07\0\0\0Expr.hs";
         expected.extend_from_slice(&(payload.len() as u32).to_le_bytes());
         expected.extend_from_slice(payload);
         prop_assert_eq!(&emitted, &expected);

@@ -925,7 +925,7 @@ workerRequestFlag = "--worker-request-v" ++ show workerRequestVersion
 
 -- The launcher flag and byte framing describe the same grammar version.
 workerRequestVersion :: Int
-workerRequestVersion = 33
+workerRequestVersion = 34
 
 -- The daemon bounds the cwd and all argv payload bytes before reading their frames.
 maxWorkerArgvBytes :: Int

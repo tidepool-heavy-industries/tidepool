@@ -193,7 +193,7 @@ Standalone toolchain APIs retain their resolution contract in
 
 ## Exact-scope transport
 
-Worker requests use `TPREQ033`. Field 57 acquires one world without source
+Worker requests use `TPREQ034`. Field 57 acquires one world without source
 request fields; field 58 queries public module metadata through the same
 `CompilerRequest` executor admission. Field 64 projects the logical World,
 ordered lexical import lines and optional declaration module for syntax planning

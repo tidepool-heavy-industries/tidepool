@@ -49,7 +49,7 @@ missing configuration refuses. [CanonicalProducerIdentity](../tidepool/toolchain
 is SHA-256 of stable producer bytes, distinct from endpoint identity. The current
 matched readers accept TPCERT versions 13, 14, 16 and 17 and TPHOMEOWNERS versions 6
 and 7. Live World preparation uses TPCWSOURCE7 and TPCWPREP11 over
-[worker request v33](../tidepool/extract-cmd/src/request.rs). The ordered stage
+[worker request v34](../tidepool/extract-cmd/src/request.rs). The ordered stage
 manifest identifies every selected module singleton. The request pins which
 bodies the host can supply. The compiler writes the remaining bodies into a
 separately authenticated pack. A second offer pins finalized outputs, package
