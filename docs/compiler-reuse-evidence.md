@@ -44,6 +44,227 @@ cannot enter this SOURCE capture, and an unused predecessor binder issues no
 inherited query. Final execution reachability selects the stage's terminals
 again; available capture evidence is not executable demand.
 
+## Planning, projection and installed code
+
+The hosted display clock starts when the scripted actor submits the cell and
+ends when the next model request carries its output. It excludes inference.
+Use the production profile and the [compiler profiling guide](compiler-profiling.md).
+Keep diagnostics off for comparisons. The warm workload measures 50 displays
+with distinct sources after 10 warmups. The shared session issues 10 waves of
+eight actors on a pool of resident compiler workers. Both use minimal tracing.
+
+The shared-session test scripts the provider. It uses the hosted Engine,
+real Haskell tool, retained actor state, compiler, execution and store.
+Each actor binds its own `actorSeed` in warmup. All measured cells display
+small expressions using that seed. A barrier holds each actor at the next
+provider request until all eight finish. Setup, typed replies, verification
+between waves and shutdown are outside the measured intervals.
+A live swarm also has staggered requests, inference delays and a mix of
+cell shapes.
+
+### Controlling for build load
+
+Two executions of the same baseline (`fdce012ca5`) gave 1,069 and 690 ms
+median, with the same worker, producer, frontend and host binaries. Median
+preparation allocation was 380 and 379 MB. The slower run overlapped a
+production build in another checkout. Buck's host user and system CPU
+counters showed about 30 busy logical CPUs out of 32 during the first 20
+turns, when mean latency was 1,275 ms. Turns 31–35 averaged 754 ms with about
+12 CPUs busy. Those observations support contention. They cannot assign a
+precise fraction of the slowdown to any one build.
+
+### Warm comparison after the builds finished
+
+The order was baseline, candidate, candidate, baseline. Each run started a
+fresh hosted session. Median latency changed from 775 to 676 ms in the first
+pair and from 778 to 674 ms in the reverse pair. The candidate finished
+sooner on 87 of 100 matched turns. Pooling the two histories per revision
+gives the following results. The 100 turns include repeated inputs and
+shared worker histories.
+
+| Warm displays | `fdce012ca5` | `6d97a9731f` |
+|---|---:|---:|
+| Endpoint median / p95 (ms) | 775 / 1,048 | 674 / 890 |
+| Endpoint mean (ms) | 825 | 706 |
+| Preparation mean including GC (ms) | 485 | 427 |
+| Preparation GC elapsed mean (ms) | 123 | 102 |
+| Preparation allocation median / mean (decimal MB) | 380 / 399 | 348 / 378 |
+| Worker request bytes per display, mean | 225,083 | 112,249 |
+| Physical requests across 100 turns | 400 | 300 |
+
+About 30 ms of the 120 ms mean improvement came from shorter intervals
+before the plan reservation and between reservations. Staging Original
+products inside preparation took 93 ms on average before and 67 ms after.
+The GHC compile cycle itself averaged 198 and 194 ms. GC can land in
+different phases on different turns. Sampled worker PSS remained around
+3.6 GiB, with seven or eight observations per measured history and some
+unavailable process readings in the second baseline.
+
+### Which work disappeared
+
+The [warm display and distinct-actor workloads](swarm-builds.md) were part
+of an eight-workload comparison of `fdce012ca5` and `09712de118`. It covered
+136 measured displays and 272 admissions per revision. The number of
+physical requests across those admissions fell from 583 to 425. The
+155 input checks previously performed in planning disappeared entirely.
+The admission count stayed fixed.
+
+The plan uses lexical input. Each display still needs two reservations,
+one to plan and one to prepare. On worker changes, preparation can bear the
+cost of loading the World. The two compiler calls now carry binary requests.
+The daemon now wakes on socket readiness between retirement checks.
+
+The shared session at `09712de118` had two persistent compiler processes.
+Each ran one cell at a time with two GHC capabilities. One compiled 42 cells
+and the other compiled 38. All 80 compile summaries reported 80 modules,
+with exactly one typecheck, one lowering and one interface emission per cell.
+The 256 physical requests comprised 80 plans, 80 preparations and 96 checks.
+
+Total Haskell preparation allocation fell from 43.08 to 42.33 GB. Service
+across both processes fell from 64.06 to 63.01 worker-seconds. Time with
+both workers active also fell from 27.60 to 25.90 seconds.
+Throughput was effectively flat at 1.96 and 1.92 displays per second.
+Median latency was 2,423 and 2,398 ms. The p95 was 4,369 and 4,178 ms.
+Sampled peak combined worker PSS was 8,951 and 8,694 MiB over eight and
+nine samples during measured waves. Placement varied,
+and these single runs cannot establish a change in retained memory.
+
+The same-worker and switched-worker controls measured one display each.
+The same-worker turn took 976 and 897 ms, and the switched-worker turn
+took 2,076 and 1,365 ms. On the switch, exact input checks fell from
+154 to 0 ms in planning and rose from 15 to 131 ms in preparation.
+Removing the earlier check deferred most of that work.
+
+### Worker assignment and queueing
+
+In the 41.67-second run at `09712de118`, the 80 plans occupied a worker
+for about 14 ms each. Mean time from scheduling to a plan reservation
+was 624 ms. The accepted plan then spent another 127 ms in the worker
+queue on average. The first interval includes host work and retry time.
+A minimal trace cannot charge that entire interval to worker contention.
+
+The daemon accepts one extra foreground transaction and immediately puts
+it on a particular worker's channel. At that point it knows the workload
+and an optional affinity hint. The client learns the actual worker instance
+at transaction start and sends the request body later. Delaying worker
+selection can preserve the admission ID and resource budget, but the
+daemon cannot yet identify a planning transaction from that preamble.
+
+The raw reservation and request intervals showed 2.55 seconds when one
+worker was active, its peer had no reservation, and another accepted
+transaction was queued behind the active worker. The baseline showed 0.60 s.
+In wave 3, admission 104 waited 1,130 ms to plan, including 1,054 ms with
+the other worker free. Changing assignment could address these intervals.
+It cannot remove the single-actor tail after the other seven actors finish.
+A different assignment policy needs a separate measurement.
+
+### Adding a compiler worker
+
+Two runs of the same `6d97a9731f` binary measured the 80 distinct cells.
+Only `--compiler-workers` changed. Each worker retained two capabilities
+and two jobs. These runs followed the warm comparison after builds ended.
+
+| Eight actors, ten waves | 2 workers | 3 workers |
+|---|---:|---:|
+| Wave time summed (s) | 35.24 | 28.21 |
+| Displays per second | 2.27 | 2.84 |
+| Endpoint median / p95 (ms) | 2,142 / 3,589 | 1,867 / 3,223 |
+| Mean active workers | 1.56 | 2.10 |
+| Physical service (worker-seconds) | 54.80 | 59.14 |
+| Prior display on a different worker, out of 72 | 9 | 29 |
+| Input checks / worker-seconds | 93 / 1.84 | 113 / 8.01 |
+| Compiler cgroup peak including startup (MiB) | 8,213 | 10,870 |
+
+Nine waves ran faster with three workers. One wave accounts for 3.84 s
+of the 7.03 s difference, so the throughput gain needs replication.
+Each continuation on the previous worker needed one input check. Every
+move needed a second check. Two checks on the third worker took 3.76 s
+combined. The trace has no GC counters for those checks. The startup
+budget of 21 GiB reserves 7 GiB per worker.
+
+### What a warm display reused
+
+The full diagnostic display at `6d97a9731f` reused 79 driver dependencies,
+removed 120 private Core groups before simplification and used a held
+projection of 680 package groups. Another 18 groups reused individual
+products. No group needed fresh package lowering. Rust linked 19 new
+occurrences and reused 29 HOME and 659 package occurrences. The measured
+closure walk visited 48 nodes and no inherited interior. Those Rust
+occurrences and the Haskell projection groups count different things.
+
+On the seed, the compiler read 6,225,081 bytes of package interfaces.
+On the following display, `09712de118` still read 1,091,604 bytes across
+33 files. Their importers already had finalized Core, so the ordinary
+package lookup had never populated their service observations. A verified
+physical read now records the digest and size for the exact rooted route.
+The warm display at `6d97a9731f` accepted all 6,225,081 bytes from matching
+offers and read zero at this boundary. Both versions also carried 7,093,219
+bytes from earlier inputs. These counters cover interface capture only.
+
+### The scripted Persona history
+
+On `09712de118`, all 30 admissions for this 13-cell history used one
+compiler process. The full trace adds work compared with minimal tracing.
+The repeated source display took 888 ms and the repeated context read took
+1,470 ms. From display to read, compiler reservations rose from 665 to
+781 ms, Rust sealing from 90 to 424 ms and resident checkout from 103 to
+227 ms. These are individual turns. The read published three values.
+
+The read issued 28, 27 and 28 physical type rows for generations 41–43.
+The observed interface edges identify 30 distinct qualified bindings.
+All three values share 26 dependencies. The counters report no candidate
+owners visited and no row lookups. Ordered issuance accounts for about
+64 MB of repeated promotion reads, 99 MB of repeated hashing and 51 MB
+of repeated writes. These are logical operation bytes, with overlapping
+categories. Capture took 222 ms including the work that must remain.
+The trace cannot identify the particular transition at which each owner
+became unreachable.
+
+Across the history the compiler decoded 51 new value interfaces.
+[SessionArtifacts](../bridge/haskell/src/Tidepool/SessionArtifacts.hs)
+builds a thin interface from existing types and writes it. The
+[installation path](../bridge/haskell/src/Tidepool/Session.hs) reads the
+bytes, copies them to a temporary file, then reads them through GHC using
+the receiver's name cache. This installs global names without recompiling
+the expression. Removing the round trip must preserve name identity,
+binding evidence and exact agreement with cold recovery.
+
+### What remains
+
+A discard still needs an executable entry and exact dependencies. Demand
+analysis resolves names to select inputs. The generated driver then
+resolves them under the admitted imports and passes through GHC's usual
+typechecker and simplifier. Its tidy and interface construction step took
+a median 12.5 ms across the 100 warm candidate displays.
+The driver interface authenticates the native entry even when no new name
+escapes. To remove that work, a private entry would have to carry its own
+evidence through linking, installation and recovery. Named bindings would
+still need the types and value interfaces that later cells can use.
+Sharing physical type rows between sibling values is a separate opportunity.
+Only matching dependencies can share custody. The value itself still needs
+its own issuer and a checked closure.
+
+### Verification and records
+
+The [retained campaign](/srv/swarm/evidence/inanna/expr-dec22/) includes
+commands, revisions, logs, exit codes and artifact identities. Under `V/`,
+`M0q-vs-M4q` and `M0s-vs-M4s` cover the warm pairs, `M0-vs-M3` covers
+the eight workloads, `pool-M4-M4x` compares pool sizes and `M4-captures`
+records the sidecar change. The `noise/` directory holds the host-load and
+Persona analyses.
+
+Revision `09712de118` passed the eight hosted workloads, both display
+attribution cases, all three scripted harness histories and the authored
+Persona startup test. Revision `6d97a9731f` includes the subsequent sidecar
+correction. It passed the production display probe, nine source-boot
+cases, one finite history, ten runtime cases and 1,052 fixture programs
+in 12 cohorts. The focused transport set passed 60 cases on `09712de118`.
+Two additional cases, `daemon_integration` and
+`production_main_reports_once_after_direct_and_framed_completion`, required
+native product configuration absent from their portable fixture. Both
+also failed on the earlier `ec6133569e` control. The full daemon suite
+and frozen release remain unqualified.
+
 ## Hosted World reuse measurements
 
 Sharing the primary decoder removed 83 repeated interface reads on a worker

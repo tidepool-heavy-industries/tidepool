@@ -26,6 +26,23 @@ smallest additional measurement that distinguishes competing explanations.
 
 ## Measure host preparation and compiler residence
 
+Finish builds before comparing latency. Repeat the same binary and reverse
+the order of paired runs when machine load varies. For each measured window
+record other work on the host. An overlapping Buck log's one-second
+`Snapshot` records can recover average busy logical CPUs from the change
+in `host_cpu_usage_user_ms` plus `host_cpu_usage_system_ms` divided by
+elapsed milliseconds. Check the timestamps cover the window and the
+counters are monotone. A cgroup's CPU pressure alone misses competition
+for shared cores and caches.
+
+For a two-worker run, intersect physical service intervals with each wave.
+Two simultaneous calls count twice in worker time and once in elapsed time.
+Split single-worker intervals by whether the peer has a reservation and
+whether a second accepted transaction is queued. This distinguishes a
+straggler after other actors finish from a queue pinned to a busy worker.
+The [hosted comparison](compiler-reuse-evidence.md#worker-assignment-and-queueing)
+shows how a reduction in worker time can coincide with lower throughput.
+
 The hosted display benchmarks emit `hosted-campaign-phases` after
 shutdown. Join the recorded operation IDs and physical compiler requests
 to the same daemon epoch. Setup, warmup seeds, measured waves, replies and
