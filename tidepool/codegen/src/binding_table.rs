@@ -481,11 +481,6 @@ impl SourceSelectionView {
                 return Err(BindingPromotionError::ConflictingSourceOrigin);
             }
             merged.current = completed.current;
-            if latest.current == admitted.current
-                && !completed.domains.contains_key(&admitted.current)
-            {
-                merged.domains.remove(&admitted.current);
-            }
         }
 
         let mut domains = completed
@@ -511,17 +506,25 @@ impl SourceSelectionView {
                     tracing::warn!(target: "tidepool_codegen::source_selection", reason = "removed_domain_changed", ?domain, "private source delta refused");
                     return Err(BindingPromotionError::ConflictingSourceOrigin);
                 }
-                merged.domains.remove(&domain);
+                merged.domains.remove_mut(&domain);
                 continue;
             }
-            let latest_record = match latest_record {
-                Some(record) => Some(record),
-                None if admitted_record.is_none() => None,
-                None => {
-                    tracing::warn!(target: "tidepool_codegen::source_selection", reason = "changed_domain_absent", ?domain, "private source delta refused");
-                    return Err(BindingPromotionError::ConflictingSourceOrigin);
+            if let (None, Some(before), Some(after)) =
+                (latest_record, admitted_record, completed_record)
+            {
+                // Public removal already covers every private deletion. An
+                // addition or replacement cannot restore the missing domain.
+                if after.selected.is_subset(&before.selected)
+                    && after
+                        .authored
+                        .iter()
+                        .all(|(owner, origin)| before.authored.get(owner) == Some(origin))
+                {
+                    continue;
                 }
-            };
+                tracing::warn!(target: "tidepool_codegen::source_selection", reason = "changed_domain_absent", ?domain, "private source delta refused");
+                return Err(BindingPromotionError::ConflictingSourceOrigin);
+            }
 
             let mut selected = admitted_record
                 .into_iter()
@@ -556,20 +559,13 @@ impl SourceSelectionView {
                 let before = admitted_record.is_some_and(|record| record.selected.contains(&key));
                 let after = completed_record.is_some_and(|record| record.selected.contains(&key));
                 let current = latest_record.is_some_and(|record| record.selected.contains(&key));
-                if before == after {
+                if before == after || current == after {
                     continue;
-                }
-                if current != before {
-                    if current == after {
-                        continue;
-                    }
-                    tracing::warn!(target: "tidepool_codegen::source_selection", reason = "selected_key_diverged", ?domain, ?key, before, after, current, "private source delta refused");
-                    return Err(BindingPromotionError::ConflictingSourceOrigin);
                 }
                 if after {
                     record.selected.insert_mut(key);
                 } else {
-                    record.selected.remove(&key);
+                    record.selected.remove_mut(&key);
                 }
             }
             for owner in authored {
@@ -591,7 +587,7 @@ impl SourceSelectionView {
                         record.authored.insert_mut(owner, origin.clone());
                     }
                     None => {
-                        record.authored.remove(&owner);
+                        record.authored.remove_mut(&owner);
                     }
                 }
             }
@@ -1140,16 +1136,89 @@ mod source_selection_delta_tests {
             ],
         );
         let completed = view(next, &[(next, &[key(1)])], &[(next, owner(1), next)]);
-        let latest = admitted.clone();
+        let merged =
+            SourceSelectionView::compose_private_delta(&admitted, &admitted, &completed).unwrap();
+        assert_eq!(merged, completed);
+    }
 
+    #[test]
+    fn private_selection_delta_preserves_public_domain_absence_and_relabel() {
+        let old = domain(0);
+        let new = domain(1);
+        let admitted = view(old, &[(old, &[key(1), key(2)])], &[(old, owner(1), old)]);
+        let latest = view(new, &[(new, &[])], &[]);
+        let removal = view(old, &[(old, &[key(2)])], &[]);
+        let addition = view(old, &[(old, &[key(2)])], &[(old, owner(2), old)]);
+        let new_key = view(old, &[(old, &[key(3)])], &[]);
+        for completed in [&admitted, &removal] {
+            assert_eq!(
+                SourceSelectionView::compose_private_delta(&latest, &admitted, completed).unwrap(),
+                latest,
+                "private removals cannot recreate a publicly retired domain",
+            );
+        }
+        for completed in [&addition, &new_key] {
+            assert_eq!(
+                SourceSelectionView::compose_private_delta(&latest, &admitted, completed),
+                Err(BindingPromotionError::ConflictingSourceOrigin),
+                "private additions cannot revive a publicly retired domain",
+            );
+        }
+    }
+
+    #[test]
+    fn private_removals_keep_public_sibling_winners() {
+        let here = domain(0);
+        let gone = domain(1);
+        let admitted = view(
+            here,
+            &[(here, &[key(1)]), (gone, &[])],
+            &[(here, owner(1), here)],
+        );
+        let completed = view(here, &[(here, &[])], &[]);
+        let latest = view(
+            here,
+            &[(here, &[key(1), key(2)]), (gone, &[])],
+            &[(here, owner(1), here), (here, owner(2), here)],
+        );
+        let expected = view(here, &[(here, &[key(2)])], &[(here, owner(2), here)]);
         let merged =
             SourceSelectionView::compose_private_delta(&latest, &admitted, &completed).unwrap();
-        assert_eq!(merged.current, next);
-        let record = merged.domains.get(&next).unwrap();
-        assert!(record.selected.contains(&key(1)));
-        assert!(!record.selected.contains(&key(2)));
-        assert!(record.authored.contains_key(&owner(1)));
-        assert!(!record.authored.contains_key(&owner(2)));
+        assert_eq!(merged, expected);
+        let advanced = view(
+            here,
+            &[(here, &[key(1)]), (gone, &[key(2)])],
+            &[(here, owner(1), here)],
+        );
+        assert_eq!(
+            SourceSelectionView::compose_private_delta(&advanced, &admitted, &completed),
+            Err(BindingPromotionError::ConflictingSourceOrigin),
+            "private removal cannot discard a concurrent public domain change"
+        );
+    }
+
+    proptest::proptest! {
+        // Each bit toggles one lease or one fixed owner from a common base.
+        // Simultaneous toggles of the same member always agree.
+        #[test]
+        fn sibling_membership_edits_commute(base: u8, public: u8, private: u8) {
+            fn selection(bits: u8) -> SourceSelectionView {
+                let current = domain(0);
+                let selected: Vec<_> = (0..4).filter(|i| bits & (1 << i) != 0).map(key).collect();
+                let authored: Vec<_> = (0..4).filter(|i| bits & (16 << i) != 0)
+                    .map(|i| (current, owner(i), current)).collect();
+                view(current, &[(current, &selected)], &authored)
+            }
+
+            let admitted = selection(base);
+            let latest = selection(base ^ public);
+            let completed = selection(base ^ private);
+            let expected = selection(base ^ (public | private));
+            for (first, second) in [(&latest, &completed), (&completed, &latest)] {
+                let result = SourceSelectionView::compose_private_delta(first, &admitted, second);
+                proptest::prop_assert_eq!(result.as_ref(), Ok(&expected));
+            }
+        }
     }
 
     #[test]
@@ -1364,79 +1433,6 @@ mod promotion_tests {
         assert!(table.drain_scope(descendant).is_empty());
         assert!(table.drain_scope(captured).is_empty());
         assert!(table.collect_observations().is_empty());
-    }
-
-    #[test]
-    fn private_selection_delta_preserves_public_domain_absence_and_relabel() {
-        use tidepool_repr::execution_schema::{CachedHomeOwner, ModuleVersion};
-
-        let admitted_domain =
-            crate::prepared_program::SourceInstanceDomain::in_view(BindingTipId(11), 0);
-        let latest_domain =
-            crate::prepared_program::SourceInstanceDomain::in_view(BindingTipId(12), 0);
-        let owner = CachedHomeOwner {
-            unit: "unit".into(),
-            module: "Source".into(),
-            module_version: ModuleVersion([1; 32]),
-            skinny_iface_sha256: [2; 32],
-            product_sha256: [3; 32],
-        };
-        let mut admitted_record = SourceDomainRecord::empty();
-        admitted_record.authored.insert_mut(
-            owner.clone(),
-            AuthoredSourceOrigin {
-                domain: admitted_domain,
-                support: None,
-            },
-        );
-        let admitted = SourceSelectionView {
-            current: admitted_domain,
-            domains: [(admitted_domain, admitted_record)].into_iter().collect(),
-        };
-        let latest = SourceSelectionView {
-            current: latest_domain,
-            domains: [(latest_domain, SourceDomainRecord::empty())]
-                .into_iter()
-                .collect(),
-        };
-
-        let unchanged =
-            SourceSelectionView::compose_private_delta(&latest, &admitted, &admitted).unwrap();
-        assert_eq!(unchanged, latest, "unchanged A preserves B exactly");
-        assert!(!unchanged.domains.contains_key(&admitted_domain));
-
-        let mut completed = admitted.clone();
-        completed
-            .domains
-            .get_mut(&admitted_domain)
-            .unwrap()
-            .authored
-            .remove(&owner);
-        let removal =
-            SourceSelectionView::compose_private_delta(&latest, &admitted, &completed).unwrap();
-        assert_eq!(removal, latest, "private removal cannot recreate absent A");
-
-        let mut divergent = admitted.clone();
-        divergent
-            .domains
-            .get_mut(&admitted_domain)
-            .unwrap()
-            .authored
-            .insert_mut(
-                CachedHomeOwner {
-                    module: "Other".into(),
-                    ..owner
-                },
-                AuthoredSourceOrigin {
-                    domain: admitted_domain,
-                    support: None,
-                },
-            );
-        assert_eq!(
-            SourceSelectionView::compose_private_delta(&latest, &admitted, &divergent),
-            Err(BindingPromotionError::ConflictingSourceOrigin),
-            "a private authored addition cannot revive a public-removed domain"
-        );
     }
 }
 
