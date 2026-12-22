@@ -1191,8 +1191,13 @@ orderedInferenceSegments = do
       assertEqual "generated instances follow each declaration, including a reused type name"
         [(["Visible"], ["(Visible a)"]), (["Visible"], ["(Visible)"])]
         (map observed [firstRun, secondRun])
-      assertEqual "retrying an earlier declaration does not install later companions"
-        [] (cellPlanGenericDeclarations (omitCellInstances ["Visible"] [] firstRun))
+      let retry rejection = observed (retryCellInstancePlan [rejection "Visible"] firstRun)
+      assertEqual "an authored Generic supports this declaration's Display"
+        ([], ["(Visible a)"]) (retry GenericDuplicate)
+      assertEqual "an authored Display keeps this declaration's Generic"
+        (["Visible"], []) (retry StructuralDisplayCompanionDuplicate)
+      assertEqual "an unsupported Generic removes both companions"
+        ([], []) (retry UnsupportedGeneric)
     _ -> fail "shadowed declarations lost an inference boundary"
   importedType <- analyzeOrderedCell template "import Data.List\ndata Imported = Imported"
     >>= either (fail . renderCellSplitError) pure
@@ -2766,7 +2771,7 @@ genericDerivationRecovery fixture explicit automatic =
   withGenericCompiler fixture $ \compile plan -> do
     -- The exact authored derives are valid without their generated duplicates.
     -- Retain the automatic-only companions while checking this prerequisite.
-    (_, baseline) <- checkCellInstances compile (omitCellInstances explicit [] plan)
+    (_, baseline) <- checkCellInstances compile (retryCellInstancePlan (map GenericDuplicate explicit) plan)
     assertGenericInstances (explicit ++ automatic) baseline
     assertEqual "parser retains candidates until GHC resolves their class" True
       (all (`elem` map genericDeclarationTarget (cellPlanGenericDeclarations plan)) (explicit ++ automatic))
@@ -2799,11 +2804,11 @@ authoredGenericConflictsRemainErrors =
     -- before either conflict refusal is allowed to satisfy this control.
     source <- readFile "test-cell-splitter/fixtures/explicit-generic/AuthoredConflictBaseline.cell.hs"
     baselinePlan <- genericDeclarationPlan source
-    (_, baseline) <- checkCellInstances compile (omitCellInstances ["Conflicting"] [] baselinePlan)
+    (_, baseline) <- checkCellInstances compile (retryCellInstancePlan [GenericDuplicate "Conflicting"] baselinePlan)
     assertGenericInstances ["Conflicting"] baseline
     -- Removing the generated candidate leaves the real authored conflict.
     -- Recovery must preserve that refusal rather than authorizing either one.
-    authored <- try (compile (omitCellInstances ["Conflicting"] [] plan))
+    authored <- try (compile (retryCellInstancePlan [GenericDuplicate "Conflicting"] plan))
       :: IO (Either SomeException CheckedEnvironmentResult)
     requireRefusal authored
     recovered <- try (checkCellInstances compile plan)

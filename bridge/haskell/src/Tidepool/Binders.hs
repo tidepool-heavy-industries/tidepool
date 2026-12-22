@@ -36,7 +36,7 @@ module Tidepool.Binders
   , cellPlanGenericDeclarations, cellPlanStructuralDisplayTargets
   , clearDeclarationText, cellAnalysisSource
   , cellInferenceSegments
-  , omitCellInstances
+  , GeneratedInstanceFailure(..), retryCellInstancePlan
   , declarationSourceWithTemplate
   , declarationSourceWithTemplateFlags
   , renderDeclarationForTemplate
@@ -410,14 +410,25 @@ cellInferenceSegments plan = runs (cellPlanItems plan)
           let (same, remaining) = span (not . isDeclaration) rest
            in plan {cellPlanItems = item : same} : runs remaining
 
-omitCellInstances :: [String] -> [String] -> CellSourcePlan -> CellSourcePlan
-omitCellInstances generics displays plan = plan {cellPlanItems = map omit (cellPlanItems plan)}
+data GeneratedInstanceFailure
+  = GenericDuplicate String
+  | UnsupportedGeneric String
+  | StructuralDisplayCompanionDuplicate String
+  deriving (Eq, Ord, Show)
+
+-- An existing Generic can serve the generated Display. A type GHC cannot
+-- derive Generic for must lose both companions in the same retry.
+retryCellInstancePlan :: [GeneratedInstanceFailure] -> CellSourcePlan -> CellSourcePlan
+retryCellInstancePlan failures plan = plan {cellPlanItems = map omit (cellPlanItems plan)}
   where
+    rejected = Set.fromList failures
+    keep duplicate name = duplicate name `Set.notMember` rejected
+      && UnsupportedGeneric name `Set.notMember` rejected
     omit item = case cellItemText item of
       DeclarationText source declarations targets rendering ->
         item { cellItemText = DeclarationText source
-          (filter ((`notElem` generics) . genericDeclarationTarget) declarations)
-          (filter ((`notElem` displays) . structuralDisplayTargetName) targets) rendering }
+          (filter (keep GenericDuplicate . genericDeclarationTarget) declarations)
+          (filter (keep StructuralDisplayCompanionDuplicate . structuralDisplayTargetName) targets) rendering }
       SubmittedText _ -> item
 
 structuralDisplayInstance :: String -> CellStructuralDisplayTarget -> String

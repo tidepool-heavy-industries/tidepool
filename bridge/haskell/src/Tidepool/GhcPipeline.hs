@@ -253,7 +253,7 @@ import Data.Foldable (toList)
 import Data.Unique qualified as RequestUnique
 import Data.Word (Word64)
 import Tidepool.CborEncode (encodeCellOut)
-import Tidepool.Binders (analyzeOrderedCellWithFlags, analyzeOrderedCellWithImports, sourceModuleFlags, renderCellSplitError, CellAnalysisItem(..), CellBindingForm(..), TurnKind(..), StmtBinders(..), cellInferenceSegments, CellSourceSpan(..), PreparedTypedSegmentSource(..), SegmentTemplate(..), preparedSegmentUsesWorldEnvironment, prepareWorldTypedSegmentSource, CheckedBinderPin(..), CellSourcePlan(..), SourcePrologue(..), LocatedPragma(..), LocatedImport, ImportIntent(..), CellGenericDeclaration(..), CellStructuralDisplayTarget(..), CellExpressionPlan(..), ExpressionLiftPlan(..), omitCellInstances, cellAnalysisSource, cellPlanGenericDeclarations, cellPlanStructuralDisplayTargets)
+import Tidepool.Binders (analyzeOrderedCellWithFlags, analyzeOrderedCellWithImports, sourceModuleFlags, renderCellSplitError, CellAnalysisItem(..), CellBindingForm(..), TurnKind(..), StmtBinders(..), cellInferenceSegments, CellSourceSpan(..), PreparedTypedSegmentSource(..), SegmentTemplate(..), preparedSegmentUsesWorldEnvironment, prepareWorldTypedSegmentSource, CheckedBinderPin(..), CellSourcePlan(..), SourcePrologue(..), LocatedPragma(..), LocatedImport, ImportIntent(..), CellGenericDeclaration(..), CellStructuralDisplayTarget(..), CellExpressionPlan(..), ExpressionLiftPlan(..), GeneratedInstanceFailure(..), retryCellInstancePlan, cellAnalysisSource, cellPlanGenericDeclarations, cellPlanStructuralDisplayTargets)
 import Tidepool.CheckedCell (CheckedSignature, captureCheckedSignature, rewriteHostInputType, rewriteRequestTypes
   , NativeParsedModule, unannotatedModule, nativeParsedModule, nativeImportSyntax, mapNativeModule, typecheckNativeModuleWithDiagnostics, typecheckSegmentExpressionWithDiagnostics
   , ResolvedNativeSlots, resolveNativeAnnotations, annotateNativeModule)
@@ -971,12 +971,6 @@ checkCellInstances compile plan = do
         then throwIO failure
         else checkCellInstances compile remaining
 
-retryCellInstancePlan :: [GeneratedInstanceFailure] -> CellSourcePlan -> CellSourcePlan
-retryCellInstancePlan rejected plan = omitCellInstances generic structural plan
-  where
-    generic = [name | GenericDuplicate name <- rejected] ++ [name | UnsupportedGeneric name <- rejected]
-    structural = [name | StructuralDisplayCompanionDuplicate name <- rejected] ++ [name | UnsupportedGeneric name <- rejected]
-
 -- | Capture native expression types and effect lifting without probing display
 -- instances. Output is an explicit authored effect.
 cellExpressionPlans :: CheckedEnvironmentResult -> IO [CellExpressionPlan]
@@ -1149,12 +1143,6 @@ cellGeneratedInstanceRecipe plan = GeneratedInstanceRecipe
   , generatedGenericTargets = map genericDeclarationTarget (cellPlanGenericDeclarations plan)
   , generatedStructuralTargets = map structuralDisplayTargetName (cellPlanStructuralDisplayTargets plan)
   }
-
-data GeneratedInstanceFailure
-  = GenericDuplicate String
-  | UnsupportedGeneric String
-  | StructuralDisplayCompanionDuplicate String
-  deriving (Eq, Show)
 
 data GeneratedInstanceRejection = GeneratedInstanceRejection SourceError [GeneratedInstanceFailure]
 
