@@ -129,7 +129,7 @@ use crate::request::{RequestRegistry, RequestReservationOwner};
 use crate::resident_workbench::{
     AgentStopProjection, ContextCheckpointBoundary, PreparedCell, ResidentActorBoundary,
     ResidentActorStartupStep, ResidentKernelBoundary, ResidentWorkbenchFragment,
-    ResidentWorkbenchStep, ResidentWorkbenchSuspension,
+    ResidentWorkbenchStep,
 };
 use crate::{
     ActorDescriptor, ActorExitKind, ActorMachineRegistry, ActorRef, ActorSessionContext,
@@ -3334,6 +3334,16 @@ fn install_cell_preparation(
         }
         Err(source) => return Err(workbench_failure(&[], 0, 1, source)),
     };
+    if checked.items.len() != prepared.items.len() {
+        return Err(workbench_failure(
+            &[],
+            0,
+            1,
+            ResidentActorWorkbenchError::CompileInfrastructure(
+                "the checker and prepared cell disagree on the number of units".into(),
+            ),
+        ));
+    }
     request.install_cell_items(
         checked
             .items
@@ -3346,9 +3356,8 @@ fn install_cell_preparation(
         dependencies,
     } = prepared;
     cursor.dependencies = Some(dependencies.into());
-    cursor.prepared_cell = Some(items.into_iter().map(Some).collect::<Vec<_>>());
+    cursor.prepared_cell = items.into_iter();
     cursor.cell_check = Some(checked);
-    cursor.preparation_done = true;
     Ok(None)
 }
 
@@ -3523,27 +3532,29 @@ struct WorkbenchEffectState {
     reservation_owner: RequestReservationOwner,
     invocation_work: Arc<InvocationWork>,
     publication: CheckpointPublication,
-    /// The nested slot borrows this execution and cannot recursively invoke itself.
-    after_tool_active: bool,
     terminal_transfer: Option<Arc<AcceptedTerminalTransfer>>,
 }
 
+impl WorkbenchEffectState {
+    fn resident_tool(&self) -> Option<&Arc<crate::resident_workbench::AdmittedToolCall>> {
+        use exomonad_tool::EndpointExecution::*;
+        self.operation.selected().filter(|call| {
+            match call.selected().endpoint().plan().execution() {
+                ResidentConcurrent(_) | ResidentContextOrdered(_) => true,
+                HaskellConcurrent | HaskellContextOrdered => false,
+            }
+        })
+    }
+}
+
 struct WorkbenchCursor {
-    preparation_done: bool,
-    dispatch_initialized: bool,
-    prepared_cell: Option<Vec<Option<crate::resident_workbench::PreparedCellItem>>>,
+    prepared_cell: std::vec::IntoIter<crate::resident_workbench::PreparedCellItem>,
     dependencies: Option<crate::resident_workbench::CellPreparationLease>,
     cell_check: Option<tidepool_runtime::session::CellCheck>,
     receipts: Vec<WorkbenchItemReceipt>,
     cell_display_remaining: usize,
     index: usize,
-    running: Option<WorkbenchFragmentExecution>,
-    starting: Option<owned_workbench::WorkbenchUnitStart>,
-    started: Option<Result<ResidentWorkbenchStep, ResidentActorWorkbenchError>>,
     unit: WorkbenchUnitState,
-    resident_tool: bool,
-    completed: Option<WorkbenchItemReceipt>,
-    after_tool: Option<WorkbenchAfterToolExecution>,
 }
 
 enum WorkbenchAfterToolAnswer {
@@ -3554,40 +3565,100 @@ enum WorkbenchAfterToolAnswer {
 struct WorkbenchAfterToolExecution {
     frame: after_tool_wait::AfterToolFrame,
     receipt: WorkbenchItemReceipt,
-    prepared: Option<Result<ResidentWorkbenchStep, ResidentActorWorkbenchError>>,
-    answer: Option<WorkbenchAfterToolAnswer>,
     span: tracing::Span,
 }
 
-struct WorkbenchFragmentExecution {
-    native_start: Option<owned_workbench::WorkbenchFragmentRequest>,
-    native_result:
-        Option<Result<owned_workbench::WorkbenchFragmentAdvance, ResidentActorWorkbenchError>>,
-    parked_effect: Option<ParkedWorkbenchEffect>,
-    inflight_effect: Option<WorkbenchEffectStamp>,
-    resume_failure: Option<ResidentActorWorkbenchError>,
-    fragment: Option<ResidentWorkbenchFragment>,
-    outcome: Option<ResidentOutcome>,
-    scopes: Vec<scopes::ScopeFrame>,
-    execution: green::InvocationExecution<green_notebook::EffectCompletion>,
+/// The return address of a unit. A hook borrows the enclosing unit's
+/// evidence and must return its original receipt, including on hook failure.
+enum WorkbenchTarget {
+    Unit,
+    AfterTool(Box<WorkbenchAfterToolExecution>),
 }
 
-impl WorkbenchFragmentExecution {
-    fn new(fragment: ResidentWorkbenchFragment, outcome: ResidentWorkbenchSuspension) -> Self {
-        Self {
-            native_start: None,
-            native_result: None,
-            parked_effect: None,
-            inflight_effect: None,
-            resume_failure: None,
-            fragment: Some(fragment),
-            outcome: Some(outcome.into()),
-            scopes: Vec::new(),
-            execution: Default::default(),
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WorkbenchSlot {
+    Unit,
+    AfterTool,
+}
+
+impl WorkbenchTarget {
+    fn slot(&self) -> WorkbenchSlot {
+        match self {
+            Self::Unit => WorkbenchSlot::Unit,
+            Self::AfterTool(_) => WorkbenchSlot::AfterTool,
+        }
+    }
+
+    fn span(&self) -> tracing::Span {
+        match self {
+            Self::Unit => tracing::Span::none(),
+            Self::AfterTool(hook) => hook.span.clone(),
         }
     }
 }
 
+/// Pending Green siblings and the active scope stack travel with each yield.
+/// A discarded fenced completion owns these just as a running task does.
+#[derive(Default)]
+struct WorkbenchFragmentExecution {
+    scopes: Vec<scopes::ScopeFrame>,
+    execution: green::InvocationExecution<green_notebook::EffectCompletion>,
+}
+
+impl Drop for WorkbenchFragmentExecution {
+    fn drop(&mut self) {
+        self.execution.cancel_parent();
+    }
+}
+
+struct FragmentFrame {
+    target: WorkbenchTarget,
+    current: WorkbenchFragmentExecution,
+}
+
+/// Effects and Green waits suspend the fragment intact. Native requests
+/// instead take custody of the fragment that they advance or settle.
+struct SuspendedFragment {
+    frame: Box<FragmentFrame>,
+    fragment: ResidentWorkbenchFragment,
+}
+
+impl SuspendedFragment {
+    fn resume(
+        self,
+        outcome: Result<ResidentOutcome, ResidentActorWorkbenchError>,
+    ) -> WorkbenchResume {
+        WorkbenchResume::Fragment(
+            self.frame,
+            Ok(owned_workbench::WorkbenchFragmentAdvance::Resumed {
+                fragment: self.fragment,
+                outcome,
+            }),
+        )
+    }
+}
+
+impl WorkbenchFragmentExecution {
+    fn resume(
+        &self,
+        fragment: ResidentWorkbenchFragment,
+        outcome: ResidentOutcome,
+    ) -> FragmentAdvance {
+        let realm = self
+            .scopes
+            .last()
+            .map(|scope| scope.realm)
+            .or_else(|| self.execution.active_realm());
+        FragmentAdvance::native(match realm {
+            Some(realm) => owned_workbench::WorkbenchFragmentRequest::Scoped {
+                fragment,
+                outcome,
+                realm,
+            },
+            None => owned_workbench::WorkbenchFragmentRequest::Settle { fragment, outcome },
+        })
+    }
+}
 #[derive(Default)]
 struct WorkbenchUnitState {
     semantic_value: Option<serde_json::Value>,
@@ -3602,32 +3673,15 @@ struct WorkbenchUnitState {
 impl Default for WorkbenchCursor {
     fn default() -> Self {
         Self {
-            preparation_done: false,
-            dispatch_initialized: false,
-            prepared_cell: None,
+            prepared_cell: Default::default(),
             dependencies: None,
             cell_check: None,
             receipts: Vec::new(),
             cell_display_remaining: 8192,
             index: 0,
-            running: None,
-            starting: None,
-            started: None,
             unit: WorkbenchUnitState::default(),
-            resident_tool: false,
-            completed: None,
-            after_tool: None,
         }
     }
-}
-
-struct WorkbenchEffectStamp {
-    display: Option<WorkbenchDisplayOutput>,
-    display_settlement: Option<Arc<DisplayOperationSettlement>>,
-    success_disposition: WorkbenchOperationDisposition,
-    ordinal: usize,
-    effect: String,
-    started: std::time::Instant,
 }
 
 struct ParkedWorkbenchEffect {
@@ -3642,6 +3696,7 @@ struct ParkedWorkbenchEffect {
 enum OwnedWorkbenchWait {
     Display {
         boundary: ResidentActorBoundary,
+        settlement: Option<Arc<DisplayOperationSettlement>>,
         allowance: i64,
         operation: Option<WorkbenchOperationId>,
     },
@@ -3725,21 +3780,67 @@ impl OwnedWorkbenchWait {
     }
 }
 
+/// Fenced completions carry their result to the next actor turn. There is
+/// no separately writable pending request or result in the receipt cursor.
+enum WorkbenchResume {
+    Next,
+    Fragment(
+        Box<FragmentFrame>,
+        Result<owned_workbench::WorkbenchFragmentAdvance, ResidentActorWorkbenchError>,
+    ),
+    Receipt(WorkbenchItemReceipt),
+}
+
+impl WorkbenchResume {
+    fn started(
+        target: WorkbenchTarget,
+        result: Result<ResidentWorkbenchStep, ResidentActorWorkbenchError>,
+    ) -> Self {
+        let advance = result.map(|step| match step {
+            ResidentWorkbenchStep::Running { fragment, outcome } => {
+                owned_workbench::WorkbenchFragmentAdvance::Resumed {
+                    fragment: *fragment,
+                    outcome: Ok((*outcome).into()),
+                }
+            }
+            step => owned_workbench::WorkbenchFragmentAdvance::Settled(step),
+        });
+        Self::Fragment(
+            Box::new(FragmentFrame {
+                target,
+                current: Default::default(),
+            }),
+            advance,
+        )
+    }
+}
+
 enum WorkbenchRunAdvance {
     Complete(KernelStep<WorkbenchResponse>),
-    ParkUnit,
-    ParkNative,
-    ParkEffect,
-    ParkGreen,
-    ParkAfterToolStart,
-    ParkAfterToolFinish,
+    Unit(Box<owned_workbench::WorkbenchUnitStart>),
+    Fragment(Box<FragmentFrame>, Box<FragmentWait>),
+    AfterToolStart(Box<WorkbenchAfterToolExecution>),
+    AfterToolFinish(Box<WorkbenchAfterToolExecution>, WorkbenchAfterToolAnswer),
+}
+
+enum FragmentWait {
+    Native(owned_workbench::WorkbenchFragmentRequest),
+    Effect(ResidentWorkbenchFragment, ParkedWorkbenchEffect),
+    Green(ResidentWorkbenchFragment),
 }
 
 enum FragmentAdvance {
     Settled(ResidentWorkbenchStep),
-    ParkEffect,
-    ParkNative,
-    ParkGreen,
+    Park(Box<FragmentWait>),
+}
+
+impl FragmentAdvance {
+    fn native(request: owned_workbench::WorkbenchFragmentRequest) -> Self {
+        Self::Park(Box::new(FragmentWait::Native(request)))
+    }
+    fn effect(fragment: ResidentWorkbenchFragment, pending: ParkedWorkbenchEffect) -> Self {
+        Self::Park(Box::new(FragmentWait::Effect(fragment, pending)))
+    }
 }
 
 /// Structured actor turns retain actor publication authority. Workbench effects
@@ -3749,6 +3850,7 @@ enum CurrentEffectOwner<'a> {
     Workbench(
         &'a WorkbenchEffectState,
         Option<&'a Arc<crate::resident_workbench::ExecutionPrivateScope>>,
+        WorkbenchSlot,
     ),
     Scoped {
         base: Box<CurrentEffectOwner<'a>>,
@@ -3775,7 +3877,7 @@ impl CurrentEffectOwner<'_> {
     fn private_execution(&self) -> Option<Arc<crate::resident_workbench::ExecutionPrivateScope>> {
         match self {
             Self::Scoped { base, .. } => base.private_execution(),
-            Self::Workbench(_, private) => private.cloned(),
+            Self::Workbench(_, private, _) => private.cloned(),
             Self::Tool { .. } | Self::Actor { .. } => None,
         }
     }
@@ -3783,7 +3885,7 @@ impl CurrentEffectOwner<'_> {
     fn callback_scope(&self) -> Option<Arc<tidepool_runtime::session::RuntimeLexicalScopeLease>> {
         match self {
             Self::Scoped { base, .. } => base.callback_scope(),
-            Self::Workbench(execution, _) => execution.callback_scope.clone(),
+            Self::Workbench(execution, _, _) => execution.callback_scope.clone(),
             Self::Actor { callback_scope, .. } => callback_scope.clone(),
             Self::Tool { .. } => None,
         }
@@ -3792,7 +3894,7 @@ impl CurrentEffectOwner<'_> {
     fn issued_snapshot(&self) -> Option<&crate::resident_workbench::ActorRequestSnapshot> {
         match self {
             Self::Scoped { base, .. } => base.issued_snapshot(),
-            Self::Workbench(execution, _) => execution.issued_snapshot.as_ref(),
+            Self::Workbench(execution, _, _) => execution.issued_snapshot.as_ref(),
             Self::Tool {
                 issued_snapshot, ..
             }
@@ -3807,7 +3909,7 @@ impl CurrentEffectOwner<'_> {
     fn effect_keys(&self) -> Option<&[exomonad_tool::ToolEffectKey]> {
         match self {
             Self::Scoped { base, .. } => base.effect_keys(),
-            Self::Workbench(execution, _) => {
+            Self::Workbench(execution, _, slot) => {
                 if execution.initial_context {
                     Some(
                         &execution
@@ -3819,7 +3921,7 @@ impl CurrentEffectOwner<'_> {
                             .as_ref()?
                             .effect_keys,
                     )
-                } else if execution.after_tool_active {
+                } else if *slot == WorkbenchSlot::AfterTool {
                     Some(
                         &execution
                             .issued_snapshot
@@ -3850,9 +3952,7 @@ impl CurrentEffectOwner<'_> {
     fn reply_activation(&self) -> Option<Arc<crate::RequestReplyActivation>> {
         match self {
             Self::Scoped { base, .. } => base.reply_activation(),
-            Self::Workbench(execution, _)
-                if !execution.after_tool_active && !execution.initial_context =>
-            {
+            Self::Workbench(execution, _, WorkbenchSlot::Unit) if !execution.initial_context => {
                 execution
                     .operation
                     .selected()
@@ -3865,10 +3965,8 @@ impl CurrentEffectOwner<'_> {
     fn admits_reload(&self, actor: ActorRef) -> bool {
         match self {
             Self::Scoped { base, .. } => base.admits_reload(actor),
-            Self::Workbench(execution, _)
-                if !execution.after_tool_active
-                    && !execution.initial_context
-                    && execution.context.actor == actor =>
+            Self::Workbench(execution, _, WorkbenchSlot::Unit)
+                if !execution.initial_context && execution.context.actor == actor =>
             {
                 execution
                     .operation
@@ -3883,9 +3981,7 @@ impl CurrentEffectOwner<'_> {
         match self {
             Self::Scoped { base, .. } => base.context_binding(),
 
-            Self::Workbench(execution, _) if !execution.after_tool_active => {
-                execution.context_binding.clone()
-            }
+            Self::Workbench(execution, _, WorkbenchSlot::Unit) => execution.context_binding.clone(),
             _ => None,
         }
     }
@@ -3893,7 +3989,7 @@ impl CurrentEffectOwner<'_> {
         match self {
             Self::Scoped { base, .. } => base.model(),
 
-            Self::Workbench(execution, _) => execution.model.clone(),
+            Self::Workbench(execution, _, _) => execution.model.clone(),
             Self::Actor { ephemeral_work, .. } => ephemeral_work.model(),
             Self::Tool { work, .. } => work.model(),
         }
@@ -3903,7 +3999,7 @@ impl CurrentEffectOwner<'_> {
         match self {
             Self::Scoped { base, .. } => base.invocation_work(),
 
-            Self::Workbench(execution, _) => {
+            Self::Workbench(execution, _, _) => {
                 assert!(execution
                     .invocation_work
                     .matches(execution.context.actor, &execution.reservation_owner));
@@ -3927,7 +4023,7 @@ impl CurrentEffectOwner<'_> {
         match self {
             Self::Scoped { base, .. } => base.publication(),
 
-            Self::Workbench(execution, _) => &execution.publication,
+            Self::Workbench(execution, _, _) => &execution.publication,
             Self::Actor { publication, .. } | Self::Tool { publication, .. } => publication,
         }
     }
@@ -3935,7 +4031,7 @@ impl CurrentEffectOwner<'_> {
     fn interaction_control(&self) -> Option<Arc<crate::WorkbenchExecutionControl>> {
         match self {
             Self::Scoped { base, .. } => base.interaction_control(),
-            Self::Workbench(execution, _) => execution.control.clone(),
+            Self::Workbench(execution, _, _) => execution.control.clone(),
             Self::Actor { control, .. } => control.clone(),
             Self::Tool { control, .. } => Some(control.clone()),
         }
@@ -3947,7 +4043,7 @@ impl CurrentEffectOwner<'_> {
                 base, wait_control, ..
             } => wait_control.clone().or_else(|| base.control()),
 
-            Self::Workbench(execution, _) => execution.control.clone(),
+            Self::Workbench(execution, _, _) => execution.control.clone(),
             Self::Actor { control, .. } => control.clone(),
             Self::Tool { control, .. } => Some(control.clone()),
         }
@@ -3957,7 +4053,7 @@ impl CurrentEffectOwner<'_> {
         match self {
             Self::Scoped { base, .. } => base.admitted_source(),
 
-            Self::Workbench(execution, _) => Some(&execution.admitted_source),
+            Self::Workbench(execution, _, _) => Some(&execution.admitted_source),
             Self::Actor {
                 issued_snapshot, ..
             }
@@ -3973,7 +4069,7 @@ impl CurrentEffectOwner<'_> {
         match self {
             Self::Scoped { scope, .. } => Some(scope.reservation_owner()),
 
-            Self::Workbench(execution, _) => Some(execution.reservation_owner.clone()),
+            Self::Workbench(execution, _, _) => Some(execution.reservation_owner.clone()),
             Self::Actor {
                 reservation_owner, ..
             } => reservation_owner.clone(),
@@ -3991,7 +4087,7 @@ impl CurrentEffectOwner<'_> {
     fn after_tool_active(&self) -> bool {
         match self {
             Self::Scoped { base, .. } => base.after_tool_active(),
-            Self::Workbench(execution, _) => execution.after_tool_active,
+            Self::Workbench(_, _, slot) => *slot == WorkbenchSlot::AfterTool,
             Self::Actor { .. } | Self::Tool { .. } => false,
         }
     }
@@ -4889,21 +4985,6 @@ impl<H, O> ResidentKernelBehavior<H, O> {
         }
     }
 
-    /// `changes_only` applies to the concise view: once this actor has a
-    /// previous summary-family roster, render only rows whose text changed.
-    async fn status_text(
-        &self,
-        kernel: &KernelContext,
-        actor: ActorRef,
-        view: StatusView,
-        changes_only: bool,
-    ) -> String {
-        let candidates = self.environment.actors.lock().keys().copied().collect();
-        let (observable, descendants) =
-            Self::status_observations(kernel, actor, candidates, view).await;
-        self.status_text_observed(actor, view, changes_only, &observable, &descendants)
-    }
-
     async fn status_observations(
         kernel: &KernelContext,
         actor: ActorRef,
@@ -4932,6 +5013,7 @@ impl<H, O> ResidentKernelBehavior<H, O> {
         (observable, descendants)
     }
 
+    /// The concise view can compare the new roster with the previous summary.
     fn status_text_observed(
         &self,
         actor: ActorRef,
@@ -5299,21 +5381,6 @@ impl<H, O> ResidentKernelBehavior<H, O> {
         }
     }
 
-    /// The revision identities this actor works against, all read from
-    /// observations the host already publishes (no Git here): the root's
-    /// checkout head for the operator checkout, this actor's own checked
-    /// head and source layer drift, its current assignment base, and each
-    /// live descendant's checked head.
-    async fn revision_identities(
-        &self,
-        kernel: &KernelContext,
-        actor: ActorRef,
-    ) -> Result<RevisionIdentities, crate::local_actor::run_control::DirectoryError> {
-        let candidates = self.environment.actors.lock().keys().copied().collect();
-        let descendants = Self::creation_descendants(kernel, actor, candidates).await?;
-        Ok(self.revision_identities_observed(actor, &descendants))
-    }
-
     async fn creation_descendants(
         kernel: &KernelContext,
         actor: ActorRef,
@@ -5373,11 +5440,6 @@ impl<H, O> ResidentKernelBehavior<H, O> {
     }
 
     /// The `status` tool's `revisions` view.
-    async fn revisions_status_text(&self, kernel: &KernelContext, actor: ActorRef) -> String {
-        let revisions = self.revision_identities(kernel, actor).await;
-        self.revisions_status_text_observed(actor, revisions.as_ref())
-    }
-
     fn revisions_status_text_observed(
         &self,
         actor: ActorRef,
@@ -5448,21 +5510,6 @@ impl<H, O> ResidentKernelBehavior<H, O> {
     /// that the binary-revision comparison is unavailable, rather than
     /// inventing one. Source-layer identities and issued/active notebook
     /// generations come from the explicit revisions refresh owner.
-    async fn live_status_text(
-        &self,
-        kernel: &KernelContext,
-        actor: ActorRef,
-        bindings: &[tidepool_runtime::session::WorkbenchBinding],
-    ) -> String {
-        let retained_jobs = self.environment.commands.snapshot();
-        let candidates = retained_jobs
-            .iter()
-            .flat_map(|job| std::iter::once(job.owner).chain(job.observers.iter().copied()))
-            .collect();
-        let observable = observable_actors(kernel, actor, candidates).await;
-        self.live_status_text_observed(actor, bindings, &observable)
-    }
-
     fn live_status_text_observed(
         &self,
         actor: ActorRef,
@@ -9810,860 +9857,689 @@ where
         execution_state: &'a mut WorkbenchEffectState,
         workbench: &'a crate::ResidentActorWorkbench<H, O>,
         current: &'a mut WorkbenchFragmentExecution,
+
+        slot: WorkbenchSlot,
+        native: owned_workbench::WorkbenchFragmentAdvance,
         unit: WorkbenchUnitExecution<'a>,
     ) -> futures_util::future::BoxFuture<'a, Result<FragmentAdvance, ResidentActorWorkbenchError>>
     {
         let future = async move {
-            loop {
-                self.runtime_observation.publish_workbench_posture(
-                    crate::ActorWorkbenchPosture::RunningUnit {
-                        input_unit_index: unit.input_unit_index,
-                        total: unit.total,
-                    },
-                );
-                let native = match current.native_result.take() {
-                    Some(Ok(result)) => result,
-                    Some(Err(error)) => {
-                        if current.scopes.is_empty() {
-                            return Err(error);
-                        }
-                        self.prepare_scope_finish(
+            self.runtime_observation.publish_workbench_posture(
+                crate::ActorWorkbenchPosture::RunningUnit {
+                    input_unit_index: unit.input_unit_index,
+                    total: unit.total,
+                },
+            );
+            let (mut fragment, boundary) = match native {
+                owned_workbench::WorkbenchFragmentAdvance::Resumed { fragment, outcome } => {
+                    return match outcome {
+                        Ok(outcome) => Ok(current.resume(fragment, outcome)),
+                        Err(error) if current.scopes.is_empty() => Err(error),
+                        Err(error) => self.prepare_scope_finish(
                             kernel,
                             context,
                             current,
+                            fragment,
                             Err(
                                 tidepool_bridge_effects::ScopeFailure::ScopeEvaluationFailed(
                                     error.to_string(),
                                 ),
                             ),
-                        )?;
-                        return Ok(FragmentAdvance::ParkNative);
-                    }
-                    None => {
-                        let request = match current.resume_failure.take() {
-                            Some(error) => {
-                                if current.scopes.is_empty() {
-                                    return Err(error);
-                                }
-                                self.prepare_scope_finish(
-                                kernel,
-                                context,
-                                current,
-                                Err(
-                                    tidepool_bridge_effects::ScopeFailure::ScopeEvaluationFailed(
-                                        error.to_string(),
-                                    ),
-                                ),
-                            )?;
-                                return Ok(FragmentAdvance::ParkNative);
-                            }
-                            None if !current.scopes.is_empty()
-                                || current.execution.active_realm().is_some() =>
-                            {
-                                owned_workbench::WorkbenchFragmentRequest::Scoped {
-                                    fragment: current
-                                        .fragment
-                                        .take()
-                                        .expect("scope retains parent fragment"),
-                                    outcome: current
-                                        .outcome
-                                        .take()
-                                        .expect("scope owns body frontier"),
-                                    realm: current
-                                        .scopes
-                                        .last()
-                                        .map(|scope| scope.realm)
-                                        .or_else(|| current.execution.active_realm())
-                                        .expect("active native resource scope"),
-                                }
-                            }
-                            None => owned_workbench::WorkbenchFragmentRequest::Settle {
-                                fragment: current
-                                    .fragment
-                                    .take()
-                                    .expect("running unit owns its fragment"),
-                                outcome: current
-                                    .outcome
-                                    .take()
-                                    .expect("running unit owns its outcome"),
-                            },
-                        };
-                        {
-                            assert!(
-                                current.native_start.is_none(),
-                                "one captured native request"
-                            );
-                            current.native_start = Some(request);
-                            return Ok(FragmentAdvance::ParkNative);
-                        }
-                    }
-                };
-                match native {
-                    owned_workbench::WorkbenchFragmentAdvance::ScopeFailed { fragment, error } => {
-                        current.fragment = Some(fragment);
-                        if current.scopes.is_empty() {
-                            return Err(error);
-                        }
-                        self.prepare_scope_finish(
-                            kernel,
-                            context,
-                            current,
-                            Err(
-                                tidepool_bridge_effects::ScopeFailure::ScopeEvaluationFailed(
-                                    error.to_string(),
-                                ),
-                            ),
-                        )?;
-                        return Ok(FragmentAdvance::ParkNative);
-                    }
-                    owned_workbench::WorkbenchFragmentAdvance::Resumed(outcome) => {
-                        current.outcome = Some(outcome);
-                        continue;
-                    }
-                    owned_workbench::WorkbenchFragmentAdvance::Captured { fragment, boundary } => {
-                        current.fragment = Some(fragment);
-                        if execution_state.initial_context
-                            && matches!(
-                                &boundary,
-                                ResidentActorBoundary::Form { .. }
-                                    | ResidentActorBoundary::Start(_)
-                                    | ResidentActorBoundary::Outbound(_)
-                                    | ResidentActorBoundary::RequestReservation(_)
-                                    | ResidentActorBoundary::RegisterReplyTool { .. }
-                                    | ResidentActorBoundary::RequestSubmission(_)
-                                    | ResidentActorBoundary::AgentSession(_)
-                                    | ResidentActorBoundary::AgentAttachment(_)
-                                    | ResidentActorBoundary::Receive(_)
-                                    | ResidentActorBoundary::ToolAwait(_)
-                            )
-                        {
-                            return Err(ResidentActorWorkbenchError::ActorProtocol(format!(
+                        ),
+                    };
+                }
+                owned_workbench::WorkbenchFragmentAdvance::Captured { fragment, boundary } => {
+                    (fragment, boundary)
+                }
+                owned_workbench::WorkbenchFragmentAdvance::Settled(step) => {
+                    return Ok(FragmentAdvance::Settled(step))
+                }
+            };
+            if execution_state.initial_context
+                && matches!(
+                    &boundary,
+                    ResidentActorBoundary::Form { .. }
+                        | ResidentActorBoundary::Start(_)
+                        | ResidentActorBoundary::Outbound(_)
+                        | ResidentActorBoundary::RequestReservation(_)
+                        | ResidentActorBoundary::RegisterReplyTool { .. }
+                        | ResidentActorBoundary::RequestSubmission(_)
+                        | ResidentActorBoundary::AgentSession(_)
+                        | ResidentActorBoundary::AgentAttachment(_)
+                        | ResidentActorBoundary::Receive(_)
+                        | ResidentActorBoundary::ToolAwait(_)
+                )
+            {
+                return Err(ResidentActorWorkbenchError::ActorProtocol(format!(
                                 "initial-context startup does not admit {}: its continuation is not qualified in this launch phase",
                                 boundary.operation(),
                             )));
-                        }
-                        if let ResidentActorBoundary::ScopeResumed { outcome } = boundary {
-                            current.outcome = Some(outcome);
-                            continue;
-                        }
-                        if let ResidentActorBoundary::ToolResultPublication {
-                            continuation,
-                            value,
-                        } = boundary
-                        {
-                            if !unit.named_tool
-                                || execution_state.after_tool_active
-                                || execution_state.initial_context
-                                || unit.semantic_value.is_some()
-                                || !current.scopes.is_empty()
-                                || current.execution.active_realm().is_some()
-                            {
-                                return Err(ResidentActorWorkbenchError::ActorProtocol(
+            }
+            if let ResidentActorBoundary::ScopeResumed { outcome } = boundary {
+                return Ok(current.resume(fragment, outcome));
+            }
+            if let ResidentActorBoundary::ToolResultPublication {
+                continuation,
+                value,
+            } = boundary
+            {
+                if !unit.named_tool
+                    || slot == WorkbenchSlot::AfterTool
+                    || execution_state.initial_context
+                    || unit.semantic_value.is_some()
+                    || !current.scopes.is_empty()
+                    || current.execution.active_realm().is_some()
+                {
+                    return Err(ResidentActorWorkbenchError::ActorProtocol(
                                     "semantic result publication requires the original unpublished named-tool invocation".into()));
-                            }
-                            // The native structural value is complete before the same
-                            // continuation can demand its pure presenter.
-                            *unit.semantic_value = Some(value);
-                            // Preserve explicitly authored Console/display output. The
-                            // return presenter can replace automatic command observations,
-                            // whose original evidence remains with the command owner.
-                            unit.effect_output.retain(|entry| {
-                                matches!(entry, WorkbenchEffectOutput::Explicit(_))
-                            });
-                            unit.display_budget.explicit = NAMED_TOOL_PRESENTATION_BYTES;
+                }
+                // The native structural value is complete before the same
+                // continuation can demand its pure presenter.
+                *unit.semantic_value = Some(value);
+                // Preserve explicitly authored Console/display output. The
+                // return presenter can replace automatic command observations,
+                // whose original evidence remains with the command owner.
+                unit.effect_output
+                    .retain(|entry| matches!(entry, WorkbenchEffectOutput::Explicit(_)));
+                unit.display_budget.explicit = NAMED_TOOL_PRESENTATION_BYTES;
+                let runner = self.environment.runner.clone();
+                let context = context.clone();
+                return Ok(FragmentAdvance::native(
+                    owned_workbench::WorkbenchFragmentRequest::ScopeResume {
+                        fragment,
+                        operation: Self::native_resume_tool_presentation(
+                            runner,
+                            context,
+                            continuation,
+                        ),
+                    },
+                ));
+            }
+            // The retained result also accompanies the separately admitted
+            // after-tool hook, whose ordinary effects are not the presenter.
+            if unit.semantic_value.is_some() && slot == WorkbenchSlot::Unit {
+                return Err(ResidentActorWorkbenchError::ActorProtocol(
+                    "a named-tool presenter attempted an effect after semantic publication".into(),
+                ));
+            }
+            let owner =
+                CurrentEffectOwner::Workbench(execution_state, workbench.private_execution(), slot);
+            let effect_owner = match current
+                .scopes
+                .last()
+                .map(|frame| frame.work.clone())
+                .or_else(|| current.execution.active_work())
+            {
+                Some(work) => CurrentEffectOwner::Scoped {
+                    base: Box::new(owner),
+                    scope: work,
+                    wait_control: current.execution.active_wait_control(),
+                },
+                None => owner,
+            };
+            let boundary = match boundary {
+                ResidentActorBoundary::Green(boundary) => {
+                    return self.prepare_green_boundary(
+                        kernel,
+                        context,
+                        &effect_owner,
+                        current,
+                        fragment,
+                        boundary,
+                    );
+                }
+                ResidentActorBoundary::Completed
+                    if current.execution.active_realm().is_some() && current.scopes.is_empty() =>
+                {
+                    return Err(ResidentActorWorkbenchError::ActorProtocol(
+                        "async body completed without publishing its result marker".into(),
+                    ));
+                }
+                ResidentActorBoundary::ScopeRun {
+                    continuation,
+                    callback,
+                } => {
+                    let (work, realm) = match self.register_resource_scope(context, &effect_owner) {
+                        Ok(registered) => registered,
+                        Err(detail) => {
                             let runner = self.environment.runner.clone();
                             let context = context.clone();
-                            current.native_start =
-                                Some(owned_workbench::WorkbenchFragmentRequest::ScopeResume {
-                                    fragment: current
-                                        .fragment
-                                        .take()
-                                        .expect("publication retains its original fragment"),
-                                    operation: Self::native_resume_tool_presentation(
+                            return Ok(FragmentAdvance::native(
+                                owned_workbench::WorkbenchFragmentRequest::ScopeResume {
+                                    fragment,
+                                    operation: Self::native_resume_scope_rejection(
                                         runner,
                                         context,
                                         continuation,
+                                        detail,
                                     ),
-                                });
-                            return Ok(FragmentAdvance::ParkNative);
+                                },
+                            ));
                         }
-                        // The retained result also accompanies the separately admitted
-                        // after-tool hook, whose ordinary effects are not the presenter.
-                        if unit.semantic_value.is_some() && !execution_state.after_tool_active {
-                            return Err(ResidentActorWorkbenchError::ActorProtocol(
-                                "a named-tool presenter attempted an effect after semantic publication".into()));
-                        }
-                        let effect_owner = match current
-                            .scopes
-                            .last()
-                            .map(|frame| frame.work.clone())
-                            .or_else(|| current.execution.active_work())
-                        {
-                            Some(work) => CurrentEffectOwner::Scoped {
-                                base: Box::new(CurrentEffectOwner::Workbench(
-                                    execution_state,
-                                    workbench.private_execution(),
-                                )),
-                                scope: work,
-                                wait_control: current.execution.active_wait_control(),
-                            },
-                            None => CurrentEffectOwner::Workbench(
-                                execution_state,
-                                workbench.private_execution(),
+                    };
+                    let frame = scopes::ScopeFrame {
+                        continuation,
+                        work,
+                        realm,
+                    };
+                    let token = frame.work.scope_token().expect("registered scope identity");
+                    let realm = frame.realm;
+                    let work = frame.work.clone();
+                    current.scopes.push(frame);
+                    return Ok(FragmentAdvance::native(
+                        owned_workbench::WorkbenchFragmentRequest::ScopeStart {
+                            fragment,
+                            callback,
+                            realm,
+                            token,
+                            work,
+                        },
+                    ));
+                }
+                ResidentActorBoundary::ScopeDone { token, .. } if !current.scopes.is_empty() => {
+                    let body = if current
+                        .scopes
+                        .last()
+                        .and_then(|frame| frame.work.scope_token())
+                        == Some(token)
+                    {
+                        Ok(())
+                    } else {
+                        Err(
+                            tidepool_bridge_effects::ScopeFailure::ScopeEvaluationFailed(
+                                "scope completion belongs to a different delimiter".into(),
                             ),
-                        };
-                        let boundary = match boundary {
-                            ResidentActorBoundary::Green(boundary) => {
-                                return self.prepare_green_boundary(
-                                    kernel,
-                                    context,
-                                    &effect_owner,
-                                    current,
-                                    boundary,
-                                );
-                            }
-                            ResidentActorBoundary::Completed
-                                if current.execution.active_realm().is_some()
-                                    && current.scopes.is_empty() =>
-                            {
-                                return Err(ResidentActorWorkbenchError::ActorProtocol(
-                                    "async body completed without publishing its result marker"
-                                        .into(),
-                                ));
-                            }
-                            ResidentActorBoundary::ScopeResumed { outcome } => {
-                                current.outcome = Some(outcome);
-                                continue;
-                            }
-                            ResidentActorBoundary::ScopeRun {
-                                continuation,
-                                callback,
-                            } => {
-                                let (work, realm) = match self
-                                    .register_resource_scope(context, &effect_owner)
-                                {
-                                    Ok(registered) => registered,
-                                    Err(detail) => {
-                                        let runner = self.environment.runner.clone();
-                                        let context = context.clone();
-                                        current.native_start = Some(
-                                        owned_workbench::WorkbenchFragmentRequest::ScopeResume {
-                                            fragment: current
-                                                .fragment
-                                                .take()
-                                                .expect("scope retains parent fragment"),
-                                            operation: Self::native_resume_scope_rejection(runner, context, continuation, detail),
-                                        },
-                                    );
-                                        return Ok(FragmentAdvance::ParkNative);
-                                    }
-                                };
-                                let frame = scopes::ScopeFrame {
-                                    continuation,
-                                    work,
-                                    realm,
-                                };
-                                let token =
-                                    frame.work.scope_token().expect("registered scope identity");
-                                let realm = frame.realm;
-                                let work = frame.work.clone();
-                                current.scopes.push(frame);
-                                current.native_start =
-                                    Some(owned_workbench::WorkbenchFragmentRequest::ScopeStart {
-                                        fragment: current
-                                            .fragment
-                                            .take()
-                                            .expect("scope retains parent fragment"),
-                                        callback,
-                                        realm,
-                                        token,
-                                        work,
-                                    });
-                                return Ok(FragmentAdvance::ParkNative);
-                            }
-                            ResidentActorBoundary::ScopeDone { token, .. }
-                                if !current.scopes.is_empty() =>
-                            {
-                                let body = if current
-                                    .scopes
-                                    .last()
-                                    .and_then(|frame| frame.work.scope_token())
-                                    == Some(token)
-                                {
-                                    Ok(())
-                                } else {
-                                    Err(
-                                    tidepool_bridge_effects::ScopeFailure::ScopeEvaluationFailed(
-                                        "scope completion belongs to a different delimiter".into(),
-                                    ),
-                                )
-                                };
-                                self.prepare_scope_finish(kernel, context, current, body)?;
-                                return Ok(FragmentAdvance::ParkNative);
-                            }
-                            ResidentActorBoundary::Completed if !current.scopes.is_empty() => {
-                                self.prepare_scope_finish(
-                                kernel,
-                                context,
-                                current,
-                                Err(
-                                    tidepool_bridge_effects::ScopeFailure::ScopeEvaluationFailed(
-                                        "scope body completed without its result marker".into(),
-                                    ),
-                                ),
-                            )?;
-                                return Ok(FragmentAdvance::ParkNative);
-                            }
-                            boundary => boundary,
-                        };
-                        let next_fragment = current
-                            .fragment
-                            .as_mut()
-                            .expect("captured effect retains its fragment");
-                        let success_disposition = boundary.success_disposition();
-                        let effect = boundary.operation().to_owned();
-                        self.runtime_observation.publish_workbench_posture(
-                            crate::ActorWorkbenchPosture::AwaitingEffect {
+                        )
+                    };
+                    return self.prepare_scope_finish(kernel, context, current, fragment, body);
+                }
+                ResidentActorBoundary::Completed if !current.scopes.is_empty() => {
+                    return self.prepare_scope_finish(
+                        kernel,
+                        context,
+                        current,
+                        fragment,
+                        Err(
+                            tidepool_bridge_effects::ScopeFailure::ScopeEvaluationFailed(
+                                "scope body completed without its result marker".into(),
+                            ),
+                        ),
+                    );
+                }
+                boundary => boundary,
+            };
+            let next_fragment = &mut fragment;
+            let success_disposition = boundary.success_disposition();
+            let effect = boundary.operation().to_owned();
+            self.runtime_observation.publish_workbench_posture(
+                crate::ActorWorkbenchPosture::AwaitingEffect {
+                    input_unit_index: unit.input_unit_index,
+                    total: unit.total,
+                    effect: effect.clone(),
+                },
+            );
+            let ordinal = *unit.effect_ordinal;
+            *unit.effect_ordinal += 1;
+            // Timed from here, not from `capture_boundary` above:
+            // this brackets the boundary's own service work, which
+            // is what `record_workbench_operation` reports as
+            // `elapsed_ms` once the match below settles it.
+            let effect_started = std::time::Instant::now();
+            let display_settlement = if matches!(
+                &boundary,
+                ResidentActorBoundary::DisplayPublish { .. }
+                    | ResidentActorBoundary::DisplaySelect { .. }
+                    | ResidentActorBoundary::DisplayExpand { .. }
+            ) {
+                unit.execution.map(|execution| {
+                    Arc::new(DisplayOperationSettlement::new(
+                        WorkbenchOperationId {
+                            execution: execution.clone(),
+                            input_unit_index: unit.input_unit_index,
+                            effect_ordinal: ordinal,
+                        },
+                        effect.clone(),
+                        success_disposition,
+                    ))
+                })
+            } else {
+                None
+            };
+            if let Some(settlement) = &display_settlement {
+                let owner = execution_state
+                    .display_receipt_owner
+                    .as_ref()
+                    .ok_or_else(|| {
+                        ResidentActorWorkbenchError::ActorProtocol(
+                            "display has no original admitted receipt owner".into(),
+                        )
+                    })?;
+                owner.retain(settlement.clone())?;
+            }
+            // The effect level. The boundary's own service work is
+            // spread across the match below, so this is an event on
+            // the input-unit span rather than a span of its own;
+            // its disposition arrives with the unit's receipt.
+            tracing::info!(
+                input_unit_index = unit.input_unit_index,
+                ordinal,
+                effect = %effect,
+                "effect boundary captured"
+            );
+            let mut boundary = prepare_execution_effect(context, &effect_owner, boundary);
+            if let Some(activation) = effect_owner.reply_activation() {
+                if !matches!(&boundary, ResidentActorBoundary::ReplyAttempt(attempt) if attempt.request == activation.request())
+                {
+                    return Err(ResidentActorWorkbenchError::ActorProtocol("request reply decoder attempted an effect other than its own terminal reply".into()));
+                }
+            }
+
+            match &mut boundary {
+                ResidentActorBoundary::Form { publication, .. }
+                | ResidentActorBoundary::RichView { publication, .. } => {
+                    publication.operation = unit.execution.map(|execution| WorkbenchOperationId {
+                        execution: execution.clone(),
+                        input_unit_index: unit.input_unit_index,
+                        effect_ordinal: ordinal,
+                    });
+                }
+                _ => {}
+            }
+            if matches!(
+                &boundary,
+                ResidentActorBoundary::DisplayPublish { .. }
+                    | ResidentActorBoundary::DisplaySelect { .. }
+                    | ResidentActorBoundary::DisplayExpand { .. }
+            ) {
+                return Ok(FragmentAdvance::effect(
+                    fragment,
+                    ParkedWorkbenchEffect {
+                        display: None,
+                        success_disposition,
+                        wait: OwnedWorkbenchWait::Display {
+                            boundary,
+                            settlement: display_settlement,
+                            allowance: display_character_allowance(unit.display_budget.explicit),
+                            operation: unit.execution.map(|execution| WorkbenchOperationId {
+                                execution: execution.clone(),
                                 input_unit_index: unit.input_unit_index,
-                                total: unit.total,
-                                effect: effect.clone(),
-                            },
-                        );
-                        let ordinal = *unit.effect_ordinal;
-                        *unit.effect_ordinal += 1;
-                        // Timed from here, not from `capture_boundary` above:
-                        // this brackets the boundary's own service work, which
-                        // is what `record_workbench_operation` reports as
-                        // `elapsed_ms` once the match below settles it.
-                        let effect_started = std::time::Instant::now();
-                        let display_settlement = if matches!(
-                            &boundary,
-                            ResidentActorBoundary::DisplayPublish { .. }
-                                | ResidentActorBoundary::DisplaySelect { .. }
-                                | ResidentActorBoundary::DisplayExpand { .. }
-                        ) {
-                            unit.execution.map(|execution| {
-                                Arc::new(DisplayOperationSettlement::new(
+                                effect_ordinal: ordinal,
+                            }),
+                        },
+                        ordinal,
+                        effect,
+                        started: effect_started,
+                    },
+                ));
+            }
+            let (boundary, display) = current
+                .execution
+                .native(&self.environment, context)
+                .prepare_display(
+                    boundary,
+                    display_character_allowance(unit.display_budget.explicit),
+                    unit.execution.map(|execution| WorkbenchOperationId {
+                        execution: execution.clone(),
+                        input_unit_index: unit.input_unit_index,
+                        effect_ordinal: ordinal,
+                    }),
+                    Some(DisplayReceiptSubmission {
+                        owner: execution_state.display_receipt_owner.clone(),
+                        settlement: display_settlement,
+                        fragment: &mut *next_fragment,
+                        remaining: &mut unit.display_budget.explicit,
+                    }),
+                    crate::request::sources::CallbackExecution::capture(
+                        context.clone(),
+                        execution_state.issued_snapshot.clone(),
+                        execution_state.callback_scope.clone(),
+                    ),
+                )
+                .await?;
+            if let Some(display) = &display {
+                let rendered = display.text.clone();
+                if !rendered.is_empty() {
+                    unit.effect_output
+                        .push(WorkbenchEffectOutput::Explicit(rendered));
+                }
+            }
+            if let ResidentActorBoundary::Console { text, .. } = &boundary {
+                let rendered = crate::workbench_display::bounded_output(
+                    text,
+                    (unit.display_budget.explicit).min(32768),
+                );
+                let rendered =
+                    next_fragment.present_output(&rendered, &mut unit.display_budget.explicit);
+                if !rendered.is_empty() {
+                    unit.effect_output
+                        .push(WorkbenchEffectOutput::Explicit(rendered));
+                }
+            }
+            let boundary = {
+                let captured = match boundary {
+                    ResidentActorBoundary::Start(start) => Ok(OwnedWorkbenchWait::Launch(
+                        self.prepare_child_launch(context, effect_owner.clone(), start),
+                    )),
+                    boundary => {
+                        // Only this actual admitted Reload boundary
+                        // issues its non-Clone diagnostic owner.
+                        let diagnostic =
+                            if matches!(&boundary, ResidentActorBoundary::Reload { .. })
+                                && effect_owner.admits_reload(context.actor)
+                            {
+                                let execution = unit
+                                    .execution
+                                    .ok_or(crate::WorkbenchDiagnosticRefusal::ExecutionMissing)?;
+                                Some(WorkbenchExecutions::admit_operation_diagnostic(
+                                    &self.workbench_executions,
                                     WorkbenchOperationId {
                                         execution: execution.clone(),
                                         input_unit_index: unit.input_unit_index,
                                         effect_ordinal: ordinal,
                                     },
-                                    effect.clone(),
-                                    success_disposition,
-                                ))
-                            })
-                        } else {
-                            None
-                        };
-                        if let Some(settlement) = &display_settlement {
-                            let owner = execution_state.display_receipt_owner.as_ref().ok_or_else(
-                                || {
-                                    ResidentActorWorkbenchError::ActorProtocol(
-                                        "display has no original admitted receipt owner".into(),
-                                    )
-                                },
-                            )?;
-                            owner.retain(settlement.clone())?;
-                        }
-                        current.inflight_effect = Some(WorkbenchEffectStamp {
-                            display: None,
-                            display_settlement: display_settlement.clone(),
-                            success_disposition,
-                            ordinal,
-                            effect: effect.clone(),
-                            started: effect_started,
-                        });
-                        // The effect level. The boundary's own service work is
-                        // spread across the match below, so this is an event on
-                        // the input-unit span rather than a span of its own;
-                        // its disposition arrives with the unit's receipt.
-                        tracing::info!(
-                            input_unit_index = unit.input_unit_index,
-                            ordinal,
-                            effect = %effect,
-                            "effect boundary captured"
-                        );
-                        let mut boundary =
-                            prepare_execution_effect(context, &effect_owner, boundary);
-                        if let Some(activation) = effect_owner.reply_activation() {
-                            if !matches!(&boundary, ResidentActorBoundary::ReplyAttempt(attempt) if attempt.request == activation.request())
-                            {
-                                return Err(ResidentActorWorkbenchError::ActorProtocol("request reply decoder attempted an effect other than its own terminal reply".into()));
-                            }
-                        }
-
-                        match &mut boundary {
-                            ResidentActorBoundary::Form { publication, .. }
-                            | ResidentActorBoundary::RichView { publication, .. } => {
-                                publication.operation =
-                                    unit.execution.map(|execution| WorkbenchOperationId {
-                                        execution: execution.clone(),
-                                        input_unit_index: unit.input_unit_index,
-                                        effect_ordinal: ordinal,
-                                    });
-                            }
-                            _ => {}
-                        }
+                                    unit.invocation,
+                                    &execution_state.invocation_work,
+                                )?)
+                            } else {
+                                None
+                            };
+                        self.prepare_invocation_wait(
+                            kernel,
+                            context,
+                            &effect_owner,
+                            boundary,
+                            diagnostic,
+                        )
+                        .await?
+                    }
+                };
+                match captured {
+                    Ok(wait) => {
                         if matches!(
-                            &boundary,
-                            ResidentActorBoundary::DisplayPublish { .. }
-                                | ResidentActorBoundary::DisplaySelect { .. }
-                                | ResidentActorBoundary::DisplayExpand { .. }
-                        ) {
-                            current.parked_effect = Some(ParkedWorkbenchEffect {
-                                display: None,
+                            &wait,
+                            OwnedWorkbenchWait::Watch(_)
+                                | OwnedWorkbenchWait::Sleep { .. }
+                                | OwnedWorkbenchWait::Exit { .. }
+                                | OwnedWorkbenchWait::Drain { .. }
+                        ) || matches!(&wait, OwnedWorkbenchWait::Command { request, .. }
+                                    if commands::waits_for_completion(request)
+                                        && self.descriptor.capabilities().effect_keys().contains(&crate::ActorEffectKey::Commands))
+                        {
+                            execution_state
+                                .control
+                                .get_or_insert_with(crate::WorkbenchExecutionControl::untracked)
+                                .arm_sleep();
+                        }
+                        return Ok(FragmentAdvance::effect(
+                            fragment,
+                            ParkedWorkbenchEffect {
+                                display,
                                 success_disposition,
-                                wait: OwnedWorkbenchWait::Display {
-                                    boundary,
-                                    allowance: display_character_allowance(
-                                        unit.display_budget.explicit,
-                                    ),
-                                    operation: unit.execution.map(|execution| {
-                                        WorkbenchOperationId {
-                                            execution: execution.clone(),
-                                            input_unit_index: unit.input_unit_index,
-                                            effect_ordinal: ordinal,
-                                        }
-                                    }),
-                                },
+                                wait,
                                 ordinal,
                                 effect,
                                 started: effect_started,
-                            });
-                            return Ok(FragmentAdvance::ParkEffect);
-                        }
-                        let (boundary, mut display) = current
-                            .execution
-                            .native(&self.environment, context)
-                            .prepare_display(
-                                boundary,
-                                display_character_allowance(unit.display_budget.explicit),
-                                unit.execution.map(|execution| WorkbenchOperationId {
-                                    execution: execution.clone(),
-                                    input_unit_index: unit.input_unit_index,
-                                    effect_ordinal: ordinal,
-                                }),
-                                Some(DisplayReceiptSubmission {
-                                    owner: execution_state.display_receipt_owner.clone(),
-                                    settlement: display_settlement,
-                                    fragment: &mut *next_fragment,
-                                    remaining: &mut unit.display_budget.explicit,
-                                }),
-                                crate::request::sources::CallbackExecution::capture(
-                                    context.clone(),
-                                    execution_state.issued_snapshot.clone(),
-                                    execution_state.callback_scope.clone(),
-                                ),
-                            )
-                            .await?;
-                        current
-                            .inflight_effect
-                            .as_mut()
-                            .expect("captured display retains its effect stamp")
-                            .display = display.clone();
-                        if let Some(display) = &mut display {
-                            let rendered = display.text.clone();
-                            current
-                                .inflight_effect
-                                .as_mut()
-                                .expect("display retains its effect stamp")
-                                .display = Some(display.clone());
-                            if !rendered.is_empty() {
-                                unit.effect_output
-                                    .push(WorkbenchEffectOutput::Explicit(rendered));
-                            }
-                        }
-                        if let ResidentActorBoundary::Console { text, .. } = &boundary {
-                            let rendered = crate::workbench_display::bounded_output(
-                                text,
-                                (unit.display_budget.explicit).min(32768),
-                            );
-                            let rendered = next_fragment
-                                .present_output(&rendered, &mut unit.display_budget.explicit);
-                            if !rendered.is_empty() {
-                                unit.effect_output
-                                    .push(WorkbenchEffectOutput::Explicit(rendered));
-                            }
-                        }
-                        let boundary = {
-                            let captured = match boundary {
-                                ResidentActorBoundary::Start(start) => {
-                                    Ok(OwnedWorkbenchWait::Launch(self.prepare_child_launch(
-                                        context,
-                                        effect_owner.clone(),
-                                        start,
-                                    )))
-                                }
-                                boundary => {
-                                    // Only this actual admitted Reload boundary
-                                    // issues its non-Clone diagnostic owner.
-                                    let diagnostic = if matches!(
-                                        &boundary,
-                                        ResidentActorBoundary::Reload { .. }
-                                    ) && effect_owner
-                                        .admits_reload(context.actor)
-                                    {
-                                        let execution = unit.execution.ok_or(
-                                            crate::WorkbenchDiagnosticRefusal::ExecutionMissing,
-                                        )?;
-                                        Some(WorkbenchExecutions::admit_operation_diagnostic(
-                                            &self.workbench_executions,
-                                            WorkbenchOperationId {
-                                                execution: execution.clone(),
-                                                input_unit_index: unit.input_unit_index,
-                                                effect_ordinal: ordinal,
-                                            },
-                                            unit.invocation,
-                                            &execution_state.invocation_work,
-                                        )?)
-                                    } else {
-                                        None
-                                    };
-                                    self.prepare_invocation_wait(
-                                        kernel,
-                                        context,
-                                        &effect_owner,
-                                        boundary,
-                                        diagnostic,
-                                    )
-                                    .await?
-                                }
-                            };
-                            match captured {
-                                Ok(wait) => {
-                                    if matches!(
-                                        &wait,
-                                        OwnedWorkbenchWait::Watch(_)
-                                            | OwnedWorkbenchWait::Sleep { .. }
-                                            | OwnedWorkbenchWait::Exit { .. }
-                                            | OwnedWorkbenchWait::Drain { .. }
-                                    ) || matches!(&wait, OwnedWorkbenchWait::Command { request, .. }
-                                    if commands::waits_for_completion(request)
-                                        && self.descriptor.capabilities().effect_keys().contains(&crate::ActorEffectKey::Commands))
-                                    {
-                                        execution_state
-                                            .control
-                                            .get_or_insert_with(
-                                                crate::WorkbenchExecutionControl::untracked,
-                                            )
-                                            .arm_sleep();
-                                    }
-                                    current.parked_effect = Some(ParkedWorkbenchEffect {
-                                        display: display.clone(),
-                                        success_disposition: current
-                                            .inflight_effect
-                                            .as_ref()
-                                            .expect("parked effect retains its boundary stamp")
-                                            .success_disposition,
-                                        wait,
-                                        ordinal,
-                                        effect,
-                                        started: effect_started,
-                                    });
-                                    return Ok(FragmentAdvance::ParkEffect);
-                                }
-                                Err(boundary) => boundary,
-                            }
-                        };
-                        match boundary {
-                            ResidentActorBoundary::ReplyAttempt(attempt) => match self
-                                .begin_reply_for_effect(
-                                    context.actor,
-                                    attempt.request,
-                                    &effect_owner,
-                                )? {
-                                Ok(claim) => {
-                                    current.inflight_effect = None;
-                                    record_workbench_operation(
-                                        unit.operations,
-                                        unit.execution,
-                                        unit.input_unit_index,
-                                        ordinal,
-                                        &effect,
-                                        display.clone(),
-                                        effect_started.elapsed(),
-                                        WorkbenchOperationDisposition::Committed,
-                                    );
-                                    return Ok(FragmentAdvance::Settled(
-                                        ResidentWorkbenchStep::Replied {
-                                            continuation: attempt.continuation,
-                                            claim,
-                                            request: attempt.request,
-                                            result: attempt.result,
-                                            preview: attempt.preview,
-                                        },
-                                    ));
-                                }
-                                Err(error) if attempt.recoverable => {
-                                    tracing::info!(rejection = ?error, "reply rejected");
-                                    current.inflight_effect = None;
-                                    record_workbench_operation(
-                                        unit.operations,
-                                        unit.execution,
-                                        unit.input_unit_index,
-                                        ordinal,
-                                        &effect,
-                                        display.clone(),
-                                        effect_started.elapsed(),
-                                        WorkbenchOperationDisposition::Rejected,
-                                    );
-                                    drop(attempt.result);
-                                    if !execution_state.after_tool_active {
-                                        current.native_start = Some(
-                                        owned_workbench::WorkbenchFragmentRequest::ReplyRejection {
-                                            continuation: attempt.continuation,
-                                            error,
-                                        },
-                                    );
-                                        return Ok(FragmentAdvance::ParkNative);
-                                    }
-                                    current.outcome = Some(
-                                        current
-                                            .execution
-                                            .native(&self.environment, context)
-                                            .resume_reply_rejection(attempt.continuation, error)
-                                            .await?,
-                                    );
-                                    continue;
-                                }
-                                Err(error) => {
-                                    tracing::info!(rejection = ?error, "reply rejected");
-                                    current.inflight_effect = None;
-                                    record_workbench_operation(
-                                        unit.operations,
-                                        unit.execution,
-                                        unit.input_unit_index,
-                                        ordinal,
-                                        &effect,
-                                        display.clone(),
-                                        effect_started.elapsed(),
-                                        WorkbenchOperationDisposition::Rejected,
-                                    );
-                                    drop(attempt.result);
-                                    return Ok(FragmentAdvance::Settled(
-                                        ResidentWorkbenchStep::Rejected(
-                                            settlement_refusal("reply", attempt.request, error)
-                                                .into(),
-                                        ),
-                                    ));
-                                }
                             },
-                            ResidentActorBoundary::CancellationAcknowledgement(acknowledgement) => {
-                                match self
-                                    .environment
-                                    .requests
-                                    .begin_cancellation_acknowledgement(
-                                        context.actor,
-                                        acknowledgement.request,
-                                    ) {
-                                    Ok(claim) => {
-                                        current.inflight_effect = None;
-                                        record_workbench_operation(
-                                            unit.operations,
-                                            unit.execution,
-                                            unit.input_unit_index,
-                                            ordinal,
-                                            &effect,
-                                            display.clone(),
-                                            effect_started.elapsed(),
-                                            WorkbenchOperationDisposition::Committed,
-                                        );
-                                        return Ok(FragmentAdvance::Settled(
-                                            ResidentWorkbenchStep::CancellationAcknowledged {
-                                                claim,
-                                            },
-                                        ));
-                                    }
-                                    Err(error) if acknowledgement.recoverable => {
-                                        current.inflight_effect = None;
-                                        record_workbench_operation(
-                                            unit.operations,
-                                            unit.execution,
-                                            unit.input_unit_index,
-                                            ordinal,
-                                            &effect,
-                                            display.clone(),
-                                            effect_started.elapsed(),
-                                            WorkbenchOperationDisposition::Rejected,
-                                        );
-                                        if !execution_state.after_tool_active {
-                                            current.native_start = Some(
-                                            owned_workbench::WorkbenchFragmentRequest::ReplyRejection {
-                                                continuation: acknowledgement.continuation,
-                                                error,
-                                            },
-                                        );
-                                            return Ok(FragmentAdvance::ParkNative);
-                                        }
-                                        current.outcome = Some(
-                                            current
-                                                .execution
-                                                .native(&self.environment, context)
-                                                .resume_reply_rejection(
-                                                    acknowledgement.continuation,
-                                                    error,
-                                                )
-                                                .await?,
-                                        );
-                                        continue;
-                                    }
-                                    Err(error) => {
-                                        current.inflight_effect = None;
-                                        record_workbench_operation(
-                                            unit.operations,
-                                            unit.execution,
-                                            unit.input_unit_index,
-                                            ordinal,
-                                            &effect,
-                                            display.clone(),
-                                            effect_started.elapsed(),
-                                            WorkbenchOperationDisposition::Rejected,
-                                        );
-                                        return Ok(FragmentAdvance::Settled(
-                                            ResidentWorkbenchStep::Rejected(
-                                                settlement_refusal(
-                                                    "cancellation acknowledgement",
-                                                    acknowledgement.request,
-                                                    error,
-                                                )
-                                                .into(),
-                                            ),
-                                        ));
-                                    }
-                                }
-                            }
-                            boundary => {
-                                let presentation = match &boundary {
-                                    ResidentActorBoundary::Command {
-                                        request:
-                                            crate::generated::commands::CommandsReq::CommandPresentWith(
-                                                job,
-                                                presentation,
-                                            ),
-                                        ..
-                                    } => Some((job.clone(), presentation.clone())),
-                                    _ => None,
-                                };
-                                if let Some((job, presentation)) = presentation {
-                                    let prepared = current
-                                        .execution
-                                        .native(&self.environment, context)
-                                        .prepare_command_presentation(
-                                            command_presentation::CommandPresentationRequest {
-                                                job,
-                                                presentation,
-                                                summarize: !unit.named_tool
-                                                    && next_fragment.summarizes_bound_commands(),
-                                                named_tool: unit.named_tool,
-                                                display_remaining: unit
-                                                    .display_budget
-                                                    .command_allowance(unit.named_tool),
-                                            },
-                                            self.descriptor
-                                                .capabilities()
-                                                .effect_keys()
-                                                .contains(&crate::ActorEffectKey::Commands),
-                                        )
-                                        .await?;
-                                    prepared.apply(
-                                        &self.environment.commands,
-                                        context.actor,
-                                        next_fragment,
-                                        unit.display_budget.command_remaining(unit.named_tool),
-                                        unit.effect_output,
-                                        unit.recovered_bindings,
-                                    )?;
-                                }
-                                let (resolved, effect_disposition) = match boundary {
-                                    ResidentActorBoundary::Command {
-                                        continuation,
-                                        request,
-                                    } => {
-                                        let exec_started = std::time::Instant::now();
-                                        let environment = self.environment.clone();
-                                        let resolved = current
-                                            .execution
-                                            .native(&environment, context)
-                                            .resolve_command(
-                                                self,
-                                                kernel,
-                                                continuation,
-                                                request,
-                                                Some(execution_state.invocation_work.as_ref()),
-                                            )
-                                            .await;
-                                        crate::call_timing::add_exec_ms(
-                                            exec_started.elapsed().as_millis(),
-                                        );
-                                        (resolved.outcome, Some(resolved.disposition))
-                                    }
-                                    boundary => {
-                                        let ancestry = crate::CallAncestry::begin(context.actor);
-                                        let environment = self.environment.clone();
-                                        let outcome = current
-                                            .execution
-                                            .native(&environment, context)
-                                            .resolve_effect(
-                                                self,
-                                                kernel,
-                                                effect_owner.clone(),
-                                                &ancestry,
-                                                boundary,
-                                            )
-                                            .await;
-                                        (outcome.outcome, Some(outcome.disposition))
-                                    }
-                                };
-                                current.outcome = Some(match resolved {
-                                    Ok(outcome) => {
-                                        current.inflight_effect = None;
-                                        record_workbench_operation(
-                                            unit.operations,
-                                            unit.execution,
-                                            unit.input_unit_index,
-                                            ordinal,
-                                            &effect,
-                                            display.clone(),
-                                            effect_started.elapsed(),
-                                            scoped_operation_disposition(
-                                                success_disposition,
-                                                effect_disposition.unwrap_or(
-                                                    WorkbenchOperationDisposition::Committed,
-                                                ),
-                                            ),
-                                        );
-                                        outcome
-                                    }
-                                    Err(error) => {
-                                        current.inflight_effect = None;
-                                        record_workbench_operation(
-                                            unit.operations,
-                                            unit.execution,
-                                            unit.input_unit_index,
-                                            ordinal,
-                                            &effect,
-                                            display.clone(),
-                                            effect_started.elapsed(),
-                                            scoped_operation_disposition(
-                                                success_disposition,
-                                                effect_disposition.unwrap_or_else(|| {
-                                                    disposition_for_non_command_failure(&error)
-                                                }),
-                                            ),
-                                        );
-                                        if current.scopes.is_empty() {
-                                            return Err(error);
-                                        }
-                                        self.prepare_scope_finish(kernel, context, current, Err(tidepool_bridge_effects::ScopeFailure::ScopeEvaluationFailed(error.to_string())))?;
-                                        return Ok(FragmentAdvance::ParkNative);
-                                    }
-                                });
-                            }
+                        ));
+                    }
+                    Err(boundary) => boundary,
+                }
+            };
+            match boundary {
+                ResidentActorBoundary::ReplyAttempt(attempt) => match self.begin_reply_for_effect(
+                    context.actor,
+                    attempt.request,
+                    &effect_owner,
+                )? {
+                    Ok(claim) => {
+                        record_workbench_operation(
+                            unit.operations,
+                            unit.execution,
+                            unit.input_unit_index,
+                            ordinal,
+                            &effect,
+                            display.clone(),
+                            effect_started.elapsed(),
+                            WorkbenchOperationDisposition::Committed,
+                        );
+                        return Ok(FragmentAdvance::Settled(ResidentWorkbenchStep::Replied {
+                            continuation: attempt.continuation,
+                            claim,
+                            request: attempt.request,
+                            result: attempt.result,
+                            preview: attempt.preview,
+                        }));
+                    }
+                    Err(error) if attempt.recoverable => {
+                        tracing::info!(rejection = ?error, "reply rejected");
+                        record_workbench_operation(
+                            unit.operations,
+                            unit.execution,
+                            unit.input_unit_index,
+                            ordinal,
+                            &effect,
+                            display.clone(),
+                            effect_started.elapsed(),
+                            WorkbenchOperationDisposition::Rejected,
+                        );
+                        drop(attempt.result);
+                        return Ok(FragmentAdvance::native(
+                            owned_workbench::WorkbenchFragmentRequest::ReplyRejection {
+                                fragment,
+                                continuation: attempt.continuation,
+                                error,
+                            },
+                        ));
+                    }
+                    Err(error) => {
+                        tracing::info!(rejection = ?error, "reply rejected");
+                        record_workbench_operation(
+                            unit.operations,
+                            unit.execution,
+                            unit.input_unit_index,
+                            ordinal,
+                            &effect,
+                            display.clone(),
+                            effect_started.elapsed(),
+                            WorkbenchOperationDisposition::Rejected,
+                        );
+                        drop(attempt.result);
+                        return Ok(FragmentAdvance::Settled(ResidentWorkbenchStep::Rejected(
+                            settlement_refusal("reply", attempt.request, error).into(),
+                        )));
+                    }
+                },
+                ResidentActorBoundary::CancellationAcknowledgement(acknowledgement) => {
+                    match self
+                        .environment
+                        .requests
+                        .begin_cancellation_acknowledgement(context.actor, acknowledgement.request)
+                    {
+                        Ok(claim) => {
+                            record_workbench_operation(
+                                unit.operations,
+                                unit.execution,
+                                unit.input_unit_index,
+                                ordinal,
+                                &effect,
+                                display.clone(),
+                                effect_started.elapsed(),
+                                WorkbenchOperationDisposition::Committed,
+                            );
+                            return Ok(FragmentAdvance::Settled(
+                                ResidentWorkbenchStep::CancellationAcknowledged { claim },
+                            ));
+                        }
+                        Err(error) if acknowledgement.recoverable => {
+                            record_workbench_operation(
+                                unit.operations,
+                                unit.execution,
+                                unit.input_unit_index,
+                                ordinal,
+                                &effect,
+                                display.clone(),
+                                effect_started.elapsed(),
+                                WorkbenchOperationDisposition::Rejected,
+                            );
+                            return Ok(FragmentAdvance::native(
+                                owned_workbench::WorkbenchFragmentRequest::ReplyRejection {
+                                    fragment,
+                                    continuation: acknowledgement.continuation,
+                                    error,
+                                },
+                            ));
+                        }
+                        Err(error) => {
+                            record_workbench_operation(
+                                unit.operations,
+                                unit.execution,
+                                unit.input_unit_index,
+                                ordinal,
+                                &effect,
+                                display.clone(),
+                                effect_started.elapsed(),
+                                WorkbenchOperationDisposition::Rejected,
+                            );
+                            return Ok(FragmentAdvance::Settled(ResidentWorkbenchStep::Rejected(
+                                settlement_refusal(
+                                    "cancellation acknowledgement",
+                                    acknowledgement.request,
+                                    error,
+                                )
+                                .into(),
+                            )));
                         }
                     }
-                    owned_workbench::WorkbenchFragmentAdvance::Settled(step) => {
-                        return Ok(FragmentAdvance::Settled(step));
+                }
+                boundary => {
+                    let presentation = match &boundary {
+                        ResidentActorBoundary::Command {
+                            request:
+                                crate::generated::commands::CommandsReq::CommandPresentWith(
+                                    job,
+                                    presentation,
+                                ),
+                            ..
+                        } => Some((job.clone(), presentation.clone())),
+                        _ => None,
+                    };
+                    if let Some((job, presentation)) = presentation {
+                        let prepared = current
+                            .execution
+                            .native(&self.environment, context)
+                            .prepare_command_presentation(
+                                command_presentation::CommandPresentationRequest {
+                                    job,
+                                    presentation,
+                                    summarize: !unit.named_tool
+                                        && next_fragment.summarizes_bound_commands(),
+                                    named_tool: unit.named_tool,
+                                    display_remaining: unit
+                                        .display_budget
+                                        .command_allowance(unit.named_tool),
+                                },
+                                self.descriptor
+                                    .capabilities()
+                                    .effect_keys()
+                                    .contains(&crate::ActorEffectKey::Commands),
+                            )
+                            .await?;
+                        prepared.apply(
+                            &self.environment.commands,
+                            context.actor,
+                            next_fragment,
+                            unit.display_budget.command_remaining(unit.named_tool),
+                            unit.effect_output,
+                            unit.recovered_bindings,
+                        )?;
+                    }
+                    let (resolved, effect_disposition) = match boundary {
+                        ResidentActorBoundary::Command {
+                            continuation,
+                            request,
+                        } => {
+                            let exec_started = std::time::Instant::now();
+                            let environment = self.environment.clone();
+                            let resolved = current
+                                .execution
+                                .native(&environment, context)
+                                .resolve_command(
+                                    self,
+                                    kernel,
+                                    continuation,
+                                    request,
+                                    Some(execution_state.invocation_work.as_ref()),
+                                )
+                                .await;
+                            crate::call_timing::add_exec_ms(exec_started.elapsed().as_millis());
+                            (resolved.outcome, Some(resolved.disposition))
+                        }
+                        boundary => {
+                            let ancestry = crate::CallAncestry::begin(context.actor);
+                            let environment = self.environment.clone();
+                            let outcome = current
+                                .execution
+                                .native(&environment, context)
+                                .resolve_effect(
+                                    self,
+                                    kernel,
+                                    effect_owner.clone(),
+                                    &ancestry,
+                                    boundary,
+                                )
+                                .await;
+                            (outcome.outcome, Some(outcome.disposition))
+                        }
+                    };
+                    match resolved {
+                        Ok(outcome) => {
+                            record_workbench_operation(
+                                unit.operations,
+                                unit.execution,
+                                unit.input_unit_index,
+                                ordinal,
+                                &effect,
+                                display.clone(),
+                                effect_started.elapsed(),
+                                scoped_operation_disposition(
+                                    success_disposition,
+                                    effect_disposition
+                                        .unwrap_or(WorkbenchOperationDisposition::Committed),
+                                ),
+                            );
+                            Ok(current.resume(fragment, outcome))
+                        }
+                        Err(error) => {
+                            record_workbench_operation(
+                                unit.operations,
+                                unit.execution,
+                                unit.input_unit_index,
+                                ordinal,
+                                &effect,
+                                display.clone(),
+                                effect_started.elapsed(),
+                                scoped_operation_disposition(
+                                    success_disposition,
+                                    effect_disposition.unwrap_or_else(|| {
+                                        disposition_for_non_command_failure(&error)
+                                    }),
+                                ),
+                            );
+                            if current.scopes.is_empty() {
+                                return Err(error);
+                            }
+                            self.prepare_scope_finish(
+                                kernel,
+                                context,
+                                current,
+                                fragment,
+                                Err(
+                                    tidepool_bridge_effects::ScopeFailure::ScopeEvaluationFailed(
+                                        error.to_string(),
+                                    ),
+                                ),
+                            )
+                        }
                     }
                 }
             }
@@ -10678,7 +10554,8 @@ where
         &'a mut self,
         kernel: &'a KernelContext,
         execution_state: &'a mut WorkbenchExecutionState,
-        admitted_workbench: Option<&'a crate::ResidentActorWorkbench<H, O>>,
+        workbench: &'a crate::ResidentActorWorkbench<H, O>,
+        resume: Box<WorkbenchResume>,
     ) -> futures_util::future::BoxFuture<'a, Result<WorkbenchRunAdvance, WorkbenchExecutionFailure>>
     {
         let cell_span = execution_state.cell_span.clone();
@@ -10701,371 +10578,158 @@ where
             let context = &context;
             let installed_tools = effects.operation.installation().cloned();
             let execution = request.execution_id().cloned();
-            let builtin_call = if effects.operation.selected().is_none() {
-                request.tool_call()
-            } else {
-                None
-            };
-            let status_call = builtin_call
-                .filter(|call| call.name == crate::status_tool::STATUS_TOOL)
-                .cloned();
-            if !cursor.dispatch_initialized {
-                cursor.resident_tool = effects.operation.selected().is_some_and(|call| {
-                    if !matches!(call.selected().endpoint().plan().execution(), exomonad_tool::EndpointExecution::ResidentConcurrent(_) | exomonad_tool::EndpointExecution::ResidentContextOrdered(_)) { return false; }
-                    let tools = call.selected().lease().tools().expect("selected installation retained");
-                    tracing::info!(actor = %context.actor, tool = %call.selected().endpoint().plan().name(), spec = %tools.provenance(), "hosted tool call served by an installed spec");
-                    true
-                });
-                cursor.dispatch_initialized = true;
-            }
-            let default_workbench = if admitted_workbench.is_none() {
-                Some(
-                    self.active_workbench()
-                        .ok_or_else(|| {
-                            workbench_failure(
-                                &[],
-                                0,
-                                request.items.len(),
-                                ResidentActorWorkbenchError::ActorProtocol(
-                                    "actor application has no active Haskell workbench".into(),
-                                ),
-                            )
-                        })?
-                        .with_json_input(
-                            request
-                                .input
-                                .as_ref()
-                                .map(tidepool_runtime::session::normalize_workbench_input),
-                        ),
-                )
-            } else {
-                None
-            };
-            let workbench = admitted_workbench
-                .or(default_workbench.as_ref())
-                .expect("selected workbench");
-            if let Some(call) = status_call {
-                let query = crate::status_tool::parse(call.arguments).map_err(|error| {
-                    workbench_failure(
-                        &[],
-                        0,
-                        1,
-                        ResidentActorWorkbenchError::ActorProtocol(error.to_string()),
-                    )
-                })?;
-                let output = self
-                    .workbench_status(
-                        kernel,
-                        context,
-                        workbench,
-                        effects.issued_snapshot.as_ref(),
-                        query,
-                    )
-                    .await?;
-                return Ok(WorkbenchRunAdvance::Complete(KernelStep::Continue(
-                    workbench_response(
-                        WorkbenchRunStatus::Committed,
-                        vec![WorkbenchItemReceipt {
-                            after_tool: None,
-                            presentation: None,
-                            diagnostics: Vec::new(),
-                            index: 0,
-                            kind: None,
-                            span: None,
-                            source_items: Vec::new(),
-                            status: WorkbenchItemStatus::Committed,
-                            output,
-                            value: None,
-                            warnings: Vec::new(),
-                            installed_bindings: Vec::new(),
-                            operations: Vec::new(),
-                            terminal_transfer: None,
-                            failure_layer: None,
-                        }],
-                        1,
-                        1,
-                        None,
-                    ),
-                )));
-            }
-            if !cursor.preparation_done {
-                if let Some(cell_source) = request.cell_source() {
-                    let prepared = Self::native_prepare_cell(
-                        workbench,
-                        context.clone(),
-                        cell_source.to_owned(),
-                    )
-                    .await;
-                    if let Some(step) = install_cell_preparation(request, cursor, prepared)? {
-                        return Ok(WorkbenchRunAdvance::Complete(step));
-                    }
-                } else {
-                    cursor.preparation_done = true;
-                }
-            }
+            let mut resume = *resume;
             while cursor.index < request.items.len() {
-                let source = request.items[cursor.index].clone();
-                if let Some(mut receipt) = cursor.completed.take() {
-                    let command_prefix = render_effect_output(&cursor.unit.effect_output);
-                    if let Some(checked) = &cursor.cell_check {
-                        let spent = if checked.items[cursor.index].verdict.kind
-                            == tidepool_runtime::session::TurnKind::Expr
-                        {
-                            receipt.output.chars().count()
-                        } else {
-                            command_prefix.chars().count()
-                        };
-                        cursor.cell_display_remaining =
-                            cursor.cell_display_remaining.saturating_sub(spent);
-                    }
-
-                    receipt.operations = std::mem::take(&mut cursor.unit.operations);
-                    cursor.receipts.push(receipt);
-                    cursor.index += 1;
-                    if effects.supersession.is_some() {
-                        return Ok(WorkbenchRunAdvance::Complete(KernelStep::Continue(
-                            workbench_response(
-                                if cursor.index < request.items.len() {
-                                    WorkbenchRunStatus::Completed
-                                } else {
-                                    WorkbenchRunStatus::Committed
-                                },
-                                std::mem::take(&mut cursor.receipts),
-                                cursor.index,
-                                request.items.len(),
-                                cursor
-                                    .cell_check
-                                    .as_ref()
-                                    .map(|checked| checked.items.as_slice()),
-                            ),
-                        )));
-                    }
-                    continue;
-                }
-                if cursor.after_tool.is_some() {
-                    let prepared = cursor
-                        .after_tool
-                        .as_mut()
-                        .expect("same after-tool frame")
-                        .prepared
-                        .take();
-                    let mut settled = match prepared {
-                        Some(Ok(ResidentWorkbenchStep::Running { fragment, outcome })) => {
-                            cursor.running =
-                                Some(WorkbenchFragmentExecution::new(*fragment, *outcome));
-                            None
+                let (mut frame, native) = match resume {
+                    WorkbenchResume::Receipt(mut receipt) => {
+                        let command_prefix = render_effect_output(&cursor.unit.effect_output);
+                        if let Some(checked) = &cursor.cell_check {
+                            let spent = if checked.items[cursor.index].verdict.kind
+                                == tidepool_runtime::session::TurnKind::Expr
+                            {
+                                receipt.output.chars().count()
+                            } else {
+                                command_prefix.chars().count()
+                            };
+                            cursor.cell_display_remaining =
+                                cursor.cell_display_remaining.saturating_sub(spent);
                         }
-                        Some(step) => Some(step),
-                        None => None,
-                    };
-                    if cursor.running.is_some() {
+
+                        receipt.operations = std::mem::take(&mut cursor.unit.operations);
+                        cursor.receipts.push(receipt);
+                        cursor.index += 1;
+                        if effects.supersession.is_some() {
+                            return Ok(WorkbenchRunAdvance::Complete(KernelStep::Continue(
+                                workbench_response(
+                                    if cursor.index < request.items.len() {
+                                        WorkbenchRunStatus::Completed
+                                    } else {
+                                        WorkbenchRunStatus::Committed
+                                    },
+                                    std::mem::take(&mut cursor.receipts),
+                                    cursor.index,
+                                    request.items.len(),
+                                    cursor
+                                        .cell_check
+                                        .as_ref()
+                                        .map(|checked| checked.items.as_slice()),
+                                ),
+                            )));
+                        }
+                        resume = WorkbenchResume::Next;
+                        continue;
+                    }
+                    WorkbenchResume::Fragment(frame, native) => (frame, native),
+                    WorkbenchResume::Next => {
+                        let source = request.items[cursor.index].clone();
+                        cursor.unit = WorkbenchUnitState::default();
+                        // Leave room for a later stop/error receipt without hiding offered command output.
+                        let display_budget = if request.tool_call().is_some() {
+                            NAMED_TOOL_PRESENTATION_BYTES
+                        } else {
+                            60usize * 1024
+                        };
+                        cursor.unit.display_budget = WorkbenchDisplayBudget::new(
+                            display_budget.saturating_sub(
+                                cursor
+                                    .receipts
+                                    .iter()
+                                    .map(|item| item.output.len() + 1)
+                                    .sum::<usize>(),
+                            ),
+                        );
+                        if request.tool_call().is_none() {
+                            cursor.unit.display_budget.explicit = cursor
+                                .unit
+                                .display_budget
+                                .explicit
+                                .min(cursor.cell_display_remaining);
+                        }
+                        let block = ParsedBlock {
+                            ordinal: cursor.index + 1,
+                            total: request.items.len(),
+                            source,
+                        };
+                        // The input-unit level of the span tree. Held across this
+                        // iteration's two await points by instrumenting the futures
+                        // themselves, never by a guard.
+                        let unit_span = tracing::info_span!(
+                            "unit",
+                            index = cursor.index,
+                            total = request.items.len(),
+                            kind = if request.tool_call().is_some() {
+                                "tool"
+                            } else {
+                                "cell"
+                            },
+                        );
+                        tracing::info!(
+                            target: "exomonad::content",
+                            parent: &unit_span,
+                            index = cursor.index,
+                            source = %block.source,
+                            "input unit source"
+                        );
+                        self.runtime_observation.publish_workbench_posture(
+                            crate::ActorWorkbenchPosture::RunningUnit {
+                                input_unit_index: cursor.index,
+                                total: request.items.len(),
+                            },
+                        );
+                        let request_start = if effects.initial_context {
+                            owned_workbench::WorkbenchUnitStartRequest::InitialContext {
+                                dispatch: installed_tools
+                                    .as_ref()
+                                    .and_then(crate::InstalledToolLease::tools)
+                                    .expect("startup admission retains installed dispatcher")
+                                    .dispatch
+                                    .clone(),
+                                input: request.input.clone().expect("startup input"),
+                            }
+                        } else if let Some(call) = effects.resident_tool() {
+                            let tool = call.selected();
+                            let tools = tool
+                                .lease()
+                                .tools()
+                                .expect("selected installation retained");
+                            tracing::info!(actor = %context.actor, tool = %tool.endpoint().plan().name(),
+                                spec = %tools.provenance(), "hosted tool call served by an installed spec");
+                            owned_workbench::WorkbenchUnitStartRequest::Tool { call: call.clone() }
+                        } else {
+                            let prepared = cursor.prepared_cell.next().ok_or_else(|| {
+                                workbench_failure(
+                                    &cursor.receipts,
+                                    cursor.index,
+                                    request.items.len(),
+                                    ResidentActorWorkbenchError::CompileInfrastructure(
+                                        "authored unit has no remaining prepared item".into(),
+                                    ),
+                                )
+                            })?;
+                            owned_workbench::WorkbenchUnitStartRequest::Prepared {
+                                block,
+                                item: prepared,
+                            }
+                        };
+                        let start = owned_workbench::WorkbenchUnitStart {
+                            request: request_start,
+                            span: unit_span,
+                        };
+                        return Ok(WorkbenchRunAdvance::Unit(Box::new(start)));
+                    }
+                };
+                let settled = match native {
+                    Err(error) => Err(error),
+                    Ok(native) => {
                         match self
                             .settle_fragment_effects(
                                 kernel,
                                 context,
                                 effects,
                                 workbench,
-                                cursor
-                                    .running
-                                    .as_mut()
-                                    .expect("after-tool retains original fragment cursor"),
-                                WorkbenchUnitExecution {
-                                    execution: execution.as_ref(),
-                                    invocation: invocation.as_ref(),
-                                    input_unit_index: cursor.index,
-                                    total: request.items.len(),
-                                    named_tool: true,
-                                    operations: &mut cursor.unit.operations,
-                                    effect_ordinal: &mut cursor.unit.effect_ordinal,
-                                    display_budget: &mut cursor.unit.display_budget,
-                                    effect_output: &mut cursor.unit.effect_output,
-                                    recovered_bindings: &mut cursor.unit.recovered_bindings,
-                                    semantic_value: &mut cursor.unit.semantic_value,
-                                },
-                            )
-                            .await
-                        {
-                            Ok(FragmentAdvance::ParkEffect) => {
-                                return Ok(WorkbenchRunAdvance::ParkEffect);
-                            }
-                            Ok(FragmentAdvance::ParkNative) => {
-                                return Ok(WorkbenchRunAdvance::ParkNative);
-                            }
-                            Ok(FragmentAdvance::ParkGreen) => {
-                                return Ok(WorkbenchRunAdvance::ParkGreen);
-                            }
-                            Ok(FragmentAdvance::Settled(step)) => settled = Some(Ok(step)),
-                            Err(error) => settled = Some(Err(error)),
-                        }
-                        cursor.running = None;
-                    }
-                    let answer = match settled.expect("after-tool settles or yields one owned task")
-                    {
-                        Ok(ResidentWorkbenchStep::Committed { output, .. }) => {
-                            crate::after_tool::Annotation::decode(&output)
-                                .map_err(ResidentActorWorkbenchError::ActorProtocol)
-                        }
-                        Ok(ResidentWorkbenchStep::Rejected(rejection)) => {
-                            Err(ResidentActorWorkbenchError::ActorProtocol(rejection.output))
-                        }
-                        Ok(_) => Err(ResidentActorWorkbenchError::ActorProtocol(
-                            "the after-tool slot ended in a transfer instead of an annotation"
-                                .into(),
-                        )),
-                        Err(error) => Err(error),
-                    };
-                    let after_tool = cursor
-                        .after_tool
-                        .as_mut()
-                        .expect("same completed slot frame");
-                    after_tool.answer = Some(WorkbenchAfterToolAnswer::Finished(answer));
-                    return Ok(WorkbenchRunAdvance::ParkAfterToolFinish);
-                }
-                let mut step = None;
-                if cursor.running.is_none() {
-                    let started = match cursor.started.take() {
-                        Some(started) => started,
-                        None => {
-                            cursor.unit = WorkbenchUnitState::default();
-                            // Leave room for a later stop/error receipt without hiding offered command output.
-                            let display_budget = if request.tool_call().is_some() {
-                                NAMED_TOOL_PRESENTATION_BYTES
-                            } else {
-                                60usize * 1024
-                            };
-                            cursor.unit.display_budget = WorkbenchDisplayBudget::new(
-                                display_budget.saturating_sub(
-                                    cursor
-                                        .receipts
-                                        .iter()
-                                        .map(|item| item.output.len() + 1)
-                                        .sum::<usize>(),
-                                ),
-                            );
-                            if request.tool_call().is_none() {
-                                cursor.unit.display_budget.explicit = cursor
-                                    .unit
-                                    .display_budget
-                                    .explicit
-                                    .min(cursor.cell_display_remaining);
-                            }
-                            let block = ParsedBlock {
-                                ordinal: cursor.index + 1,
-                                total: request.items.len(),
-                                source,
-                            };
-                            // The input-unit level of the span tree. Held across this
-                            // iteration's two await points by instrumenting the futures
-                            // themselves, never by a guard.
-                            let unit_span = tracing::info_span!(
-                                "unit",
-                                index = cursor.index,
-                                total = request.items.len(),
-                                kind = if request.tool_call().is_some() {
-                                    "tool"
-                                } else {
-                                    "cell"
-                                },
-                            );
-                            tracing::info!(
-                                target: "exomonad::content",
-                                parent: &unit_span,
-                                index = cursor.index,
-                                source = %block.source,
-                                "input unit source"
-                            );
-                            self.runtime_observation.publish_workbench_posture(
-                                crate::ActorWorkbenchPosture::RunningUnit {
-                                    input_unit_index: cursor.index,
-                                    total: request.items.len(),
-                                },
-                            );
-                            let request_start = if effects.initial_context {
-                                owned_workbench::WorkbenchUnitStartRequest::InitialContext {
-                                    dispatch: installed_tools
-                                        .as_ref()
-                                        .and_then(crate::InstalledToolLease::tools)
-                                        .expect("startup admission retains installed dispatcher")
-                                        .dispatch
-                                        .clone(),
-                                    input: request.input.clone().expect("startup input"),
-                                }
-                            } else if cursor.resident_tool {
-                                owned_workbench::WorkbenchUnitStartRequest::Tool {
-                                    call: effects
-                                        .operation
-                                        .selected()
-                                        .expect("admitted resident endpoint call")
-                                        .clone(),
-                                }
-                            } else {
-                                let Some(items) = cursor.prepared_cell.as_mut() else {
-                                    let source = ResidentActorWorkbenchError::CompileInfrastructure(
-                                        "authored cell reached execution without compiler preparation".into(),
-                                    );
-                                    return Err(workbench_failure(
-                                        &cursor.receipts,
-                                        cursor.index,
-                                        request.items.len(),
-                                        source,
-                                    ));
-                                };
-                                let prepared = items[cursor.index].take().ok_or_else(|| {
-                                    workbench_failure(
-                                        &cursor.receipts,
-                                        cursor.index,
-                                        request.items.len(),
-                                        ResidentActorWorkbenchError::CompileInfrastructure(
-                                            "prepared cell item was already consumed".into(),
-                                        ),
-                                    )
-                                })?;
-                                owned_workbench::WorkbenchUnitStartRequest::Prepared {
-                                    block,
-                                    item: prepared,
-                                }
-                            };
-                            let start = owned_workbench::WorkbenchUnitStart {
-                                request: request_start,
-                                span: unit_span,
-                            };
-                            {
-                                assert!(cursor.starting.is_none(), "one pending native unit");
-                                cursor.starting = Some(start);
-                                return Ok(WorkbenchRunAdvance::ParkUnit);
-                            }
-                        }
-                    };
-                    let started = match started {
-                        Ok(step) => step,
-                        Err(source) => {
-                            return Err(workbench_failure_from_active_unit(
-                                cursor,
-                                request.items.len(),
-                                source,
-                            ));
-                        }
-                    };
-                    match started {
-                        ResidentWorkbenchStep::Running { fragment, outcome } => {
-                            cursor.running =
-                                Some(WorkbenchFragmentExecution::new(*fragment, *outcome));
-                        }
-                        settled => step = Some(settled),
-                    }
-                }
-                if cursor.running.is_some() {
-                    step = Some(
-                        match self
-                            .settle_fragment_effects(
-                                kernel,
-                                context,
-                                effects,
-                                &workbench,
-                                cursor
-                                    .running
-                                    .as_mut()
-                                    .expect("cell retained its running unit"),
+                                &mut frame.current,
+                                frame.target.slot(),
+                                native,
                                 WorkbenchUnitExecution {
                                     execution: execution.as_ref(),
                                     invocation: invocation.as_ref(),
@@ -11082,40 +10746,59 @@ where
                             )
                             .await
                         {
-                            Ok(FragmentAdvance::Settled(step)) => step,
-                            Ok(FragmentAdvance::ParkEffect) => {
-                                return Ok(WorkbenchRunAdvance::ParkEffect);
+                            Ok(FragmentAdvance::Park(wait)) => {
+                                return Ok(WorkbenchRunAdvance::Fragment(frame, wait))
                             }
-                            Ok(FragmentAdvance::ParkNative) => {
-                                return Ok(WorkbenchRunAdvance::ParkNative);
-                            }
-                            Ok(FragmentAdvance::ParkGreen) => {
-                                return Ok(WorkbenchRunAdvance::ParkGreen);
-                            }
-                            Err(source)
-                                if cursor.unit.semantic_value.is_some()
-                                    && source.failure_facts().fallback().permits_presentation() =>
-                            {
-                                let detail =
-                                    crate::bound_workbench_display(&source.to_string(), 2048);
-                                cursor.unit.presentation = Some(tidepool_runtime::session::WorkbenchPresentationOutcome::Failed { detail });
-                                ResidentWorkbenchStep::Committed {
+                            Ok(FragmentAdvance::Settled(step)) => Ok(step),
+                            Err(error) => Err(error),
+                        }
+                    }
+                };
+                if let WorkbenchTarget::AfterTool(hook) = frame.target {
+                    let answer = match settled {
+                        Ok(ResidentWorkbenchStep::Committed { output, .. }) => {
+                            crate::after_tool::Annotation::decode(&output)
+                                .map_err(ResidentActorWorkbenchError::ActorProtocol)
+                        }
+                        Ok(ResidentWorkbenchStep::Rejected(rejection)) => {
+                            Err(ResidentActorWorkbenchError::ActorProtocol(rejection.output))
+                        }
+                        Ok(_) => Err(ResidentActorWorkbenchError::ActorProtocol(
+                            "the after-tool slot ended in a transfer instead of an annotation"
+                                .into(),
+                        )),
+                        Err(error) => Err(error),
+                    };
+                    return Ok(WorkbenchRunAdvance::AfterToolFinish(
+                        hook,
+                        WorkbenchAfterToolAnswer::Finished(answer),
+                    ));
+                }
+                let step = match settled {
+                    Ok(step) => step,
+                    Err(source)
+                        if cursor.unit.semantic_value.is_some()
+                            && source.failure_facts().fallback().permits_presentation() =>
+                    {
+                        let detail = crate::bound_workbench_display(&source.to_string(), 2048);
+                        cursor.unit.presentation = Some(
+                            tidepool_runtime::session::WorkbenchPresentationOutcome::Failed {
+                                detail,
+                            },
+                        );
+                        ResidentWorkbenchStep::Committed {
                                     output: "Tool completed; its presentation failed. Inspect the retained result.".into(),
                                     value: None, warnings: Vec::new(), installed_bindings: Vec::new(),
                                 }
-                            }
-                            Err(source) => {
-                                return Err(workbench_failure_from_active_unit(
-                                    cursor,
-                                    request.items.len(),
-                                    source,
-                                ));
-                            }
-                        },
-                    );
-                    cursor.running = None;
-                }
-                let step = step.expect("a unit settled or returned its owned watch");
+                    }
+                    Err(source) => {
+                        return Err(workbench_failure_from_active_unit(
+                            cursor,
+                            request.items.len(),
+                            source,
+                        ));
+                    }
+                };
                 let command_prefix = render_effect_output(&cursor.unit.effect_output);
                 match step {
                     ResidentWorkbenchStep::Committed {
@@ -11124,7 +10807,7 @@ where
                         warnings,
                         installed_bindings,
                     } => {
-                        if cursor.resident_tool
+                        if effects.resident_tool().is_some()
                             && !effects.initial_context
                             && cursor.unit.semantic_value.is_none()
                         {
@@ -11165,7 +10848,7 @@ where
                         // produce no hook call, keeping their repair routes usable.
                         let hosted_call = request
                             .tool_call()
-                            .filter(|_| cursor.resident_tool)
+                            .filter(|_| effects.resident_tool().is_some())
                             .cloned();
                         let cell_call = if hosted_call.is_none() && cursor.cell_check.is_some() {
                             installed_tools
@@ -11234,30 +10917,25 @@ where
                                         actor = %context.actor,
                                         revision = %frame.revision(), ordinal = frame.ordinal(),
                                     );
-                                    cursor.after_tool = Some(WorkbenchAfterToolExecution {
+                                    let hook = Box::new(WorkbenchAfterToolExecution {
                                         frame,
                                         receipt,
-                                        prepared: None,
-                                        answer: None,
                                         span,
                                     });
-                                    effects.after_tool_active = true;
                                     if effects.supersession.is_some() {
-                                        cursor
-                                            .after_tool
-                                            .as_mut()
-                                            .expect("actual hook frame")
-                                            .answer =
-                                            Some(WorkbenchAfterToolAnswer::Skipped(
-                                                tidepool_runtime::session::workbench::WorkbenchAfterToolSkipReason::GenerationSuperseded,
-                                            ));
-                                        return Ok(WorkbenchRunAdvance::ParkAfterToolFinish);
+                                        use tidepool_runtime::session::workbench::WorkbenchAfterToolSkipReason;
+                                        let answer = WorkbenchAfterToolAnswer::Skipped(
+                                            WorkbenchAfterToolSkipReason::GenerationSuperseded,
+                                        );
+                                        return Ok(WorkbenchRunAdvance::AfterToolFinish(
+                                            hook, answer,
+                                        ));
                                     }
-                                    return Ok(WorkbenchRunAdvance::ParkAfterToolStart);
+                                    return Ok(WorkbenchRunAdvance::AfterToolStart(hook));
                                 }
                             }
                         }
-                        cursor.completed = Some(receipt);
+                        resume = WorkbenchResume::Receipt(receipt);
                         continue;
                     }
                     ResidentWorkbenchStep::Rejected(rejection) => {
@@ -16581,8 +16259,7 @@ mod tests {
             assert!(failure.publication.is_none());
             assert!(request.items.is_empty());
             assert_eq!(request.cell_source(), Some(":}"));
-            assert!(!cursor.preparation_done);
-            assert!(cursor.prepared_cell.is_none());
+            assert_eq!(cursor.prepared_cell.len(), 0);
             match failure.source {
                 ResidentActorWorkbenchError::CompileInfrastructure(diagnostic) => {
                     assert_eq!(diagnostic, expected)

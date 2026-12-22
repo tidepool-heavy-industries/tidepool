@@ -154,7 +154,6 @@ fn execution_with_id(
                 reservation_owner,
                 invocation_work,
                 publication: CheckpointPublication::Resident,
-                after_tool_active: false,
                 terminal_transfer: None,
             },
             request,
@@ -447,6 +446,7 @@ async fn owned_preparation_keeps_execution_ancestry_across_yields_and_blocking_w
     let step = |owned, probe: u64| {
         Behavior::run_owned_step(
             owned,
+            tracing::Span::none(),
             move |_owned| {
                 Box::pin(async move {
                     tokio::task::yield_now().await;
@@ -760,7 +760,11 @@ async fn items_callbacks_and_after_tool_prepare_on_the_original_model_binding_wi
     let mut work = Vec::new();
     for (index, request) in requests.into_iter().enumerate() {
         execution.state.cursor.index = index;
-        execution.state.effects.after_tool_active = index == 2;
+        let slot = if index == 2 {
+            WorkbenchSlot::AfterTool
+        } else {
+            WorkbenchSlot::Unit
+        };
         let mut table = tidepool_repr::DataConTable::new();
         table.set_field_labels(
             tidepool_repr::DataConId(73),
@@ -768,7 +772,11 @@ async fn items_callbacks_and_after_tool_prepare_on_the_original_model_binding_wi
         );
         let boundary = prepare_execution_effect(
             &execution.state.effects.context,
-            &CurrentEffectOwner::Workbench(&execution.state.effects, execution.private.as_ref()),
+            &CurrentEffectOwner::Workbench(
+                &execution.state.effects,
+                execution.private.as_ref(),
+                slot,
+            ),
             ResidentActorBoundary::Model {
                 continuation: ResidentHole::plain(format!("model-{index}")),
                 request,
@@ -938,14 +946,21 @@ async fn context_authority_cannot_escape_to_after_tool_or_actor_callbacks_with_p
     };
     let routed = prepare_execution_effect(
         &execution.state.effects.context,
-        &CurrentEffectOwner::Workbench(&execution.state.effects, execution.private.as_ref()),
+        &CurrentEffectOwner::Workbench(
+            &execution.state.effects,
+            execution.private.as_ref(),
+            WorkbenchSlot::Unit,
+        ),
         boundary(),
     );
     assert!(matches!(routed, ResidentActorBoundary::External { .. }));
     assert_eq!(binding.prepared.load(Ordering::SeqCst), 1);
-    execution.state.effects.after_tool_active = true;
     let owners = [
-        CurrentEffectOwner::Workbench(&execution.state.effects, execution.private.as_ref()),
+        CurrentEffectOwner::Workbench(
+            &execution.state.effects,
+            execution.private.as_ref(),
+            WorkbenchSlot::AfterTool,
+        ),
         CurrentEffectOwner::Actor {
             issued_snapshot: None,
             callback_scope: None,

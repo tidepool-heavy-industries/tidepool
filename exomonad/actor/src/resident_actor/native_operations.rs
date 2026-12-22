@@ -1,7 +1,5 @@
 //! Construct native operations before they enter the invocation's polling adapter.
 //! Adapter factories own the allocation previously made by `InvocationExecution::drive`.
-//! Workbench status, cell preparation, and reply staging also have separate boxes
-//! so their concrete futures are not retained in the cell executor's future.
 //! No operation is polled, spawned, or transferred to another scheduler here.
 use super::*;
 use futures_util::future::BoxFuture;
@@ -173,18 +171,6 @@ where
     }
 
     #[inline(never)]
-    pub(super) fn native_prepare_cell<'a>(
-        workbench: &'a crate::ResidentActorWorkbench<H, O>,
-        context: ActorSessionContext,
-        source: String,
-    ) -> BoxFuture<
-        'a,
-        Result<(tidepool_runtime::session::CellCheck, PreparedCell), ResidentActorWorkbenchError>,
-    > {
-        Box::pin(workbench.prepare_cell(context, source))
-    }
-
-    #[inline(never)]
     pub(super) fn native_resume_tool_presentation(
         runner: ResidentActorRunner<H, O>,
         context: ActorSessionContext,
@@ -211,109 +197,6 @@ where
                     ),
                 )
                 .await
-        })
-    }
-
-    #[inline(never)]
-    pub(super) fn workbench_status<'a>(
-        &'a mut self,
-        kernel: &'a KernelContext,
-        context: &'a ActorSessionContext,
-        workbench: &'a crate::ResidentActorWorkbench<H, O>,
-        issued_snapshot: Option<&'a crate::resident_workbench::ActorRequestSnapshot>,
-        query: crate::status_tool::StatusQuery,
-    ) -> BoxFuture<'a, Result<String, WorkbenchExecutionFailure>> {
-        Box::pin(async move {
-            Ok(match query.view() {
-                crate::status_tool::StatusView::Operation => {
-                    let after = query.after().cloned();
-                    match query.into_operation() {
-                        Some(operation) => {
-                            let reader =
-                                self.environment.operation_reader.as_ref().ok_or_else(|| {
-                                    workbench_failure(
-                                        &[],
-                                        0,
-                                        1,
-                                        ResidentActorWorkbenchError::ActorProtocol(
-                                            "operation observation owner is unavailable".into(),
-                                        ),
-                                    )
-                                })?;
-                            reader(context.actor, operation)
-                                .await
-                                .map_err(|error| {
-                                    workbench_failure(
-                                        &[],
-                                        0,
-                                        1,
-                                        ResidentActorWorkbenchError::ActorProtocol(
-                                            error.to_string(),
-                                        ),
-                                    )
-                                })?
-                                .to_string()
-                        }
-                        None => self.operation_references_text(after.as_ref()),
-                    }
-                }
-                crate::status_tool::StatusView::Changed => {
-                    self.status_text(kernel, context.actor, StatusView::Concise, true)
-                        .await
-                }
-                crate::status_tool::StatusView::Summary => {
-                    self.status_text(kernel, context.actor, StatusView::Concise, false)
-                        .await
-                }
-                crate::status_tool::StatusView::Revisions => {
-                    source_effect::refresh_source_observation(
-                        self.environment.source_inspection.clone(),
-                        self.installed_tools.clone(),
-                        self.runtime_observation.clone(),
-                        issued_snapshot.cloned(),
-                    )
-                    .await;
-                    self.revisions_status_text(kernel, context.actor).await
-                }
-                crate::status_tool::StatusView::Detailed => {
-                    self.status_text(kernel, context.actor, StatusView::Expanded, false)
-                        .await
-                }
-                crate::status_tool::StatusView::Lineage => {
-                    self.status_text(kernel, context.actor, StatusView::Lineage, false)
-                        .await
-                }
-                crate::status_tool::StatusView::Trace => {
-                    self.status_text(kernel, context.actor, StatusView::Trace, false)
-                        .await
-                }
-                crate::status_tool::StatusView::Watches => {
-                    self.status_text(kernel, context.actor, StatusView::Watches, false)
-                        .await
-                }
-                crate::status_tool::StatusView::Recovery => workbench
-                    .status_discovery(
-                        context.clone(),
-                        crate::status_tool::StatusDiscovery::Recovery,
-                    )
-                    .await
-                    .map_err(|error| workbench_failure(&[], 0, 1, error))?,
-                crate::status_tool::StatusView::Bindings => workbench
-                    .status_discovery(
-                        context.clone(),
-                        crate::status_tool::StatusDiscovery::Bindings,
-                    )
-                    .await
-                    .map_err(|error| workbench_failure(&[], 0, 1, error))?,
-                crate::status_tool::StatusView::Live => {
-                    let bindings = workbench
-                        .live_bindings(context.clone())
-                        .await
-                        .map_err(|error| workbench_failure(&[], 0, 1, error))?;
-                    self.live_status_text(kernel, context.actor, &bindings)
-                        .await
-                }
-            })
         })
     }
 

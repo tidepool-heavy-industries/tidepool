@@ -109,6 +109,54 @@ fn parent_cancellation_fences_every_child_and_releases_all_effect_futures() {
 }
 
 #[test]
+fn losing_a_notebook_continuation_closes_children_before_releasing_their_waits() {
+    struct PendingLease(Arc<InvocationWork>, Arc<AtomicUsize>);
+    impl Drop for PendingLease {
+        fn drop(&mut self) {
+            if self.0.with_admission(|| ()).is_err() {
+                self.1.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+    }
+
+    let releases_after_close = Arc::new(AtomicUsize::new(0));
+    let mut green = GreenInvocation::<green_notebook::EffectCompletion>::default();
+    let mut children = Vec::new();
+    for id in [1, 2] {
+        let child = thread(0);
+        children.push(child.work.clone());
+        let lease = PendingLease(child.work.clone(), releases_after_close.clone());
+        green.threads.insert(id, child);
+        green.active = id;
+        green.enqueue_frontier(
+            Vec::new(),
+            Box::pin(async move {
+                let _lease = lease;
+                std::future::pending().await
+            }),
+        );
+    }
+    let resume = WorkbenchResume::Fragment(
+        Box::new(FragmentFrame {
+            target: WorkbenchTarget::Unit,
+            current: WorkbenchFragmentExecution {
+                scopes: Vec::new(),
+                execution: InvocationExecution::from_green(green),
+            },
+        }),
+        Err(protocol("controlled native failure")),
+    );
+    assert!(children
+        .iter()
+        .all(|work| work.with_admission(|| ()).is_ok()));
+    drop(resume);
+    assert_eq!(releases_after_close.load(Ordering::SeqCst), 2);
+    assert!(children
+        .iter()
+        .all(|work| work.with_admission(|| ()).is_err()));
+}
+
+#[test]
 fn join_validates_all_handles_and_observes_terminal_input_order() {
     let mut green = GreenInvocation::<()> {
         threads: [(1, thread(0)), (2, thread(0))].into(),

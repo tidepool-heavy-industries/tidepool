@@ -660,7 +660,6 @@ mod cancellation_receipt_tests {
                         operation: crate::kernel::WorkbenchToolOperation::Unbound(None),
                         admitted_source: Default::default(),
                         publication: CheckpointPublication::Resident,
-                        after_tool_active: false,
                         terminal_transfer: None,
                     },
                 };
@@ -678,7 +677,11 @@ mod cancellation_receipt_tests {
                 assert!(error
                     .to_string()
                     .contains(&format!("resident invocation cancelled: {cause}")));
-                assert!(state.cursor.after_tool.is_none() && behavior.after_tool.rows().is_empty());
+                assert!(behavior.after_tool.rows().is_empty());
+                assert!(error
+                    .receipts()
+                    .iter()
+                    .all(|receipt| receipt.after_tool.is_none()));
                 assert!(
                     state.effects.supersession.is_none()
                         && control.generation_supersession().is_none()

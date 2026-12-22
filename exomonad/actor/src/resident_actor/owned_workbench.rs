@@ -516,22 +516,22 @@ pub(super) enum WorkbenchFragmentRequest {
         outcome: ResidentOutcome,
     },
     ReplyRejection {
+        fragment: ResidentWorkbenchFragment,
         continuation: ResidentHole,
         error: crate::ReplyError,
     },
 }
 
 pub(super) enum WorkbenchFragmentAdvance {
-    ScopeFailed {
-        fragment: ResidentWorkbenchFragment,
-        error: ResidentActorWorkbenchError,
-    },
     Captured {
         fragment: ResidentWorkbenchFragment,
         boundary: ResidentActorBoundary,
     },
     Settled(ResidentWorkbenchStep),
-    Resumed(ResidentOutcome),
+    Resumed {
+        fragment: ResidentWorkbenchFragment,
+        outcome: Result<ResidentOutcome, ResidentActorWorkbenchError>,
+    },
 }
 
 /// Native settlement and boundary decoding wait only on the original checkout.
@@ -546,101 +546,83 @@ where
     H: DispatchEffect<O> + Send + 'static,
     O: OutputSink + Sync + 'static,
 {
-    let scoped = match request {
-        WorkbenchFragmentRequest::Scoped {
+    use WorkbenchFragmentAdvance::{Captured, Resumed, Settled};
+    use WorkbenchFragmentRequest::*;
+    let (fragment, outcome, realm) = match request {
+        Scoped {
             fragment,
             outcome,
             realm,
-        } => Some((fragment, Ok(outcome), Some(realm))),
-        WorkbenchFragmentRequest::ScopeStart {
+        } => (fragment, Ok(outcome), realm),
+        ScopeStart {
             fragment,
             callback,
             realm,
             token,
             work,
-        } => Some((
+        } => (
             fragment,
             runner
                 .run_owned_scope_callback(context.clone(), callback, realm, token, work)
                 .await,
-            Some(realm),
-        )),
-        WorkbenchFragmentRequest::ScopeResume {
+            realm,
+        ),
+        ScopeResume {
             fragment,
             operation,
         } => {
-            return Ok(match operation.await {
-                Ok(outcome) => WorkbenchFragmentAdvance::Captured {
-                    fragment,
-                    boundary: ResidentActorBoundary::ScopeResumed { outcome },
-                },
-                Err(error) => WorkbenchFragmentAdvance::ScopeFailed { fragment, error },
-            });
+            return Ok(Resumed {
+                fragment,
+                outcome: operation.await,
+            })
         }
-        request => return advance_unscoped(workbench, runner, context, request).await,
-    };
-    let (fragment, outcome, realm) = scoped.expect("scoped request");
-    let boundary = match outcome {
-        Ok(outcome) => {
-            runner
-                .capture_boundary(context, outcome, realm.expect("body realm"))
-                .await
-        }
-        Err(error) => Err(error),
-    };
-    Ok(match boundary {
-        Ok(boundary) => WorkbenchFragmentAdvance::Captured { fragment, boundary },
-        Err(error) => WorkbenchFragmentAdvance::ScopeFailed { fragment, error },
-    })
-}
-
-async fn advance_unscoped<H, O>(
-    workbench: &crate::ResidentActorWorkbench<H, O>,
-    runner: &ResidentActorRunner<H, O>,
-    context: ActorSessionContext,
-    request: WorkbenchFragmentRequest,
-) -> Result<WorkbenchFragmentAdvance, ResidentActorWorkbenchError>
-where
-    H: DispatchEffect<O> + Send + 'static,
-    O: OutputSink + Sync + 'static,
-{
-    let step = match request {
-        WorkbenchFragmentRequest::Settle { fragment, outcome } => {
-            workbench
-                .settle_item(context.clone(), fragment, outcome)
-                .await?
-        }
-        WorkbenchFragmentRequest::Scoped { .. }
-        | WorkbenchFragmentRequest::ScopeStart { .. }
-        | WorkbenchFragmentRequest::ScopeResume { .. } => {
-            unreachable!("scoped request routed before fragment settlement")
-        }
-        WorkbenchFragmentRequest::ReplyRejection {
+        ReplyRejection {
+            fragment,
             continuation,
             error,
         } => {
-            return runner
-                .resume_reply_rejection(context, continuation, error)
-                .await
-                .map(WorkbenchFragmentAdvance::Resumed);
-        }
-    };
-    match step {
-        ResidentWorkbenchStep::Running { fragment, outcome } => {
-            let boundary = runner
-                .capture_boundary(
-                    context.clone(),
-                    (*outcome).into(),
-                    context.placement.resource_scope,
-                )
-                .await?;
-            Ok(WorkbenchFragmentAdvance::Captured {
-                fragment: *fragment,
-                boundary,
+            return Ok(Resumed {
+                fragment,
+                outcome: runner
+                    .resume_reply_rejection(context, continuation, error)
+                    .await,
             })
         }
-        step => Ok(WorkbenchFragmentAdvance::Settled(step)),
-    }
+        Settle { fragment, outcome } => {
+            return Ok(
+                match workbench
+                    .settle_item(context.clone(), fragment, outcome)
+                    .await?
+                {
+                    ResidentWorkbenchStep::Running { fragment, outcome } => {
+                        let boundary = runner
+                            .capture_boundary(
+                                context.clone(),
+                                (*outcome).into(),
+                                context.placement.resource_scope,
+                            )
+                            .await?;
+                        Captured {
+                            fragment: *fragment,
+                            boundary,
+                        }
+                    }
+                    step => Settled(step),
+                },
+            );
+        }
+    };
+    let boundary = match outcome {
+        Ok(outcome) => runner.capture_boundary(context, outcome, realm).await,
+        Err(error) => Err(error),
+    };
+    Ok(match boundary {
+        Ok(boundary) => Captured { fragment, boundary },
+        Err(error) => Resumed {
+            fragment,
+            outcome: Err(error),
+        },
+    })
 }
 
 impl<H, O> OwnedExecution<H, O> {
@@ -830,6 +812,7 @@ where
     /// result before this synchronous application can touch actor-owned state.
     fn owned_step_task<T, Run, Apply>(
         owned: OwnedExecution<H, O>,
+        span: tracing::Span,
         run: Run,
         apply: Apply,
     ) -> OwnedWorkbenchTask<Self>
@@ -857,11 +840,12 @@ where
             owned_bytes = std::mem::size_of::<OwnedExecution<H, O>>(),
             "actor async step layout"
         );
-        OwnedWorkbenchTask::new(Box::pin(Self::run_owned_step(owned, run, apply)))
+        OwnedWorkbenchTask::new(Box::pin(Self::run_owned_step(owned, span, run, apply)))
     }
 
     async fn run_owned_step<T, Run, Apply>(
         mut owned: OwnedExecution<H, O>,
+        span: tracing::Span,
         run: Run,
         apply: Apply,
     ) -> OwnedWorkbenchCompletion<Self>
@@ -882,13 +866,6 @@ where
         let cell_span = owned.state.cell_span.clone();
         async move {
             let (timing, cleanup) = owned.scopes();
-            let span = owned
-                .state
-                .cursor
-                .after_tool
-                .as_ref()
-                .map(|slot| slot.span.clone())
-                .unwrap_or_else(tracing::Span::none);
             let retirement = owned.retirement.clone();
             let model = owned.state.effects.model.clone();
             let control = owned
@@ -1142,7 +1119,6 @@ where
                         boundary: request.checkpoint_boundary().cloned(),
                         capture,
                     },
-                    after_tool_active: false,
                     terminal_transfer: None,
                 },
                 request,
@@ -1173,6 +1149,7 @@ where
         let runner = self.environment.runner.clone();
         WorkbenchDispatch::Owned(Self::owned_step_task(
             owned,
+            tracing::Span::none(),
             move |owned| {
                 Box::pin(async move {
                     let decision = owned
@@ -1260,8 +1237,6 @@ where
                         }
                         Ok(None) => {}
                     }
-                } else {
-                    owned.state.cursor.preparation_done = true;
                 }
                 behavior.runtime_observation.publish_workbench_posture(
                     crate::ActorWorkbenchPosture::RunningUnit {
@@ -1269,7 +1244,10 @@ where
                         total: owned.state.request.items.len(),
                     },
                 );
-                Ok(WorkbenchAdvance::Park(Self::continue_owned_task(owned)))
+                Ok(WorkbenchAdvance::Park(Self::continue_owned_task(
+                    owned,
+                    WorkbenchResume::Next,
+                )))
             },
         ))
     }
@@ -1313,6 +1291,7 @@ where
         };
         Self::owned_step_task(
             owned,
+            tracing::Span::none(),
             move |owned| {
                 Box::pin(async move {
                     if view == View::Revisions {
@@ -1446,7 +1425,11 @@ where
 
     /// The existing serial driver keeps all unconverted handlers and terminal
     /// cleanup. It resumes this same cursor and yields its captured effect wait.
-    fn continue_owned_task(mut owned: OwnedExecution<H, O>) -> OwnedWorkbenchTask<Self> {
+    fn continue_owned_task(
+        mut owned: OwnedExecution<H, O>,
+        resume: WorkbenchResume,
+    ) -> OwnedWorkbenchTask<Self> {
+        let resume = Box::new(resume);
         OwnedWorkbenchTask::new(Box::pin(async move {
             OwnedWorkbenchCompletion::advance_async(move |behavior: &mut Self, kernel| {
                 Box::pin(async move {
@@ -1462,11 +1445,19 @@ where
                         let retirement = owned.retirement.clone();
                         let advance = crate::resident_workbench::with_execution_control(
                             control.clone(),
-                            timing.scope(cleanup.scope(behavior.execute_workbench(
-                                kernel,
-                                &mut owned.state,
-                                owned.workbench.as_ref(),
-                            ))),
+                            timing.scope(
+                                cleanup.scope(
+                                    behavior.execute_workbench(
+                                        kernel,
+                                        &mut owned.state,
+                                        owned
+                                            .workbench
+                                            .as_ref()
+                                            .expect("admitted execution owns its workbench"),
+                                        resume,
+                                    ),
+                                ),
+                            ),
                         );
                         tokio::pin!(advance);
                         tokio::select! {
@@ -1484,24 +1475,42 @@ where
                         }
                     };
                     let task = match result {
-                        Ok(WorkbenchRunAdvance::ParkEffect) => {
-                            behavior.owned_effect_task(owned, kernel.clone())
+                        Ok(WorkbenchRunAdvance::Unit(start)) => {
+                            Self::owned_unit_task(owned, *start)
                         }
-                        Ok(WorkbenchRunAdvance::ParkGreen) => behavior.owned_green_task(owned),
-                        Ok(WorkbenchRunAdvance::ParkUnit) => Self::owned_unit_task(owned),
-                        Ok(WorkbenchRunAdvance::ParkNative) => behavior.owned_fragment_task(owned),
-                        Ok(WorkbenchRunAdvance::ParkAfterToolStart) => {
-                            Self::begin_owned_after_tool_task(owned)
+                        Ok(WorkbenchRunAdvance::Fragment(frame, wait)) => match *wait {
+                            FragmentWait::Native(request) => {
+                                behavior.owned_fragment_task(owned, frame, request)
+                            }
+                            FragmentWait::Green(fragment) => behavior
+                                .owned_green_task(owned, SuspendedFragment { frame, fragment }),
+                            FragmentWait::Effect(fragment, pending) => behavior.owned_effect_task(
+                                owned,
+                                kernel.clone(),
+                                SuspendedFragment { frame, fragment },
+                                pending,
+                            ),
+                        },
+                        Ok(WorkbenchRunAdvance::AfterToolStart(hook)) => {
+                            Self::begin_owned_after_tool_task(owned, hook)
                         }
-                        Ok(WorkbenchRunAdvance::ParkAfterToolFinish) => {
-                            behavior.finish_owned_after_tool_task(owned, kernel.clone())
+                        Ok(WorkbenchRunAdvance::AfterToolFinish(hook, answer)) => behavior
+                            .finish_owned_after_tool_task(owned, kernel.clone(), hook, answer),
+                        Ok(WorkbenchRunAdvance::Complete(step)) => {
+                            return Self::begin_owned_finalization(
+                                behavior,
+                                kernel,
+                                owned,
+                                Ok(step),
+                            )
                         }
-                        result => {
-                            let result = result.map(|advance| match advance {
-                                WorkbenchRunAdvance::Complete(step) => step,
-                                _ => unreachable!("owned execution yielded above"),
-                            });
-                            return Self::begin_owned_finalization(behavior, kernel, owned, result);
+                        Err(error) => {
+                            return Self::begin_owned_finalization(
+                                behavior,
+                                kernel,
+                                owned,
+                                Err(error),
+                            )
                         }
                     };
                     Ok(WorkbenchAdvance::Park(task))
@@ -1510,15 +1519,13 @@ where
         }))
     }
 
-    fn owned_unit_task(mut owned: OwnedExecution<H, O>) -> OwnedWorkbenchTask<Self> {
-        let start = owned
-            .state
-            .cursor
-            .starting
-            .take()
-            .expect("one native unit is captured before its checkout");
+    fn owned_unit_task(
+        owned: OwnedExecution<H, O>,
+        start: WorkbenchUnitStart,
+    ) -> OwnedWorkbenchTask<Self> {
         Self::owned_step_task(
             owned,
+            tracing::Span::none(),
             move |owned| {
                 let context = owned.state.effects.context.clone();
                 let workbench = owned
@@ -1527,74 +1534,54 @@ where
                     .expect("native unit retains original admitted workbench");
                 Box::pin(begin_unit(workbench, context, start))
             },
-            |_behavior, _kernel, mut owned, started| {
-                assert!(
-                    owned.state.cursor.started.is_none(),
-                    "one native result per unit"
-                );
-                owned.state.cursor.started = Some(started);
-                Ok(WorkbenchAdvance::Park(Self::continue_owned_task(owned)))
+            |_behavior, _kernel, owned, result| {
+                let next = WorkbenchResume::started(WorkbenchTarget::Unit, result);
+                Ok(WorkbenchAdvance::Park(Self::continue_owned_task(
+                    owned, next,
+                )))
             },
         )
     }
 
-    fn begin_owned_after_tool_task(mut owned: OwnedExecution<H, O>) -> OwnedWorkbenchTask<Self> {
-        let budget = owned
-            .state
-            .cursor
-            .after_tool
-            .as_ref()
-            .expect("original slot budget")
-            .frame
-            .remaining_display_budget();
-        owned.state.cursor.unit.display_budget.explicit =
-            owned.state.cursor.unit.display_budget.explicit.min(budget);
+    fn begin_owned_after_tool_task(
+        mut owned: OwnedExecution<H, O>,
+        hook: Box<WorkbenchAfterToolExecution>,
+    ) -> OwnedWorkbenchTask<Self> {
+        let budget = hook.frame.remaining_display_budget();
+        let remaining = &mut owned.state.cursor.unit.display_budget.explicit;
+        *remaining = (*remaining).min(budget);
         Self::owned_step_task(
             owned,
-            |owned| {
-                let context = owned.state.effects.context.clone();
-                let frame = &owned
-                    .state
-                    .cursor
-                    .after_tool
-                    .as_ref()
-                    .expect("one admitted after-tool frame")
-                    .frame;
-                let workbench = owned
-                    .workbench
-                    .as_ref()
-                    .expect("original admitted workbench");
-                Box::pin(after_tool_wait::prepare(frame, workbench, context))
+            hook.span.clone(),
+            move |owned| {
+                Box::pin(async move {
+                    let context = owned.state.effects.context.clone();
+                    let workbench = owned
+                        .workbench
+                        .as_ref()
+                        .expect("admitted hook owns its workbench");
+                    let result = after_tool_wait::prepare(&hook.frame, workbench, context).await;
+                    WorkbenchResume::started(WorkbenchTarget::AfterTool(hook), result)
+                })
             },
-            |_behavior, _kernel, mut owned, result| {
-                owned
-                    .state
-                    .cursor
-                    .after_tool
-                    .as_mut()
-                    .expect("same after-tool frame")
-                    .prepared = Some(result);
-                Ok(WorkbenchAdvance::Park(Self::continue_owned_task(owned)))
+            |_behavior, _kernel, owned, next| {
+                Ok(WorkbenchAdvance::Park(Self::continue_owned_task(
+                    owned, next,
+                )))
             },
         )
     }
 
     fn finish_owned_after_tool_task(
         &self,
-        mut owned: OwnedExecution<H, O>,
+        owned: OwnedExecution<H, O>,
         kernel: KernelContext,
+        mut slot: Box<WorkbenchAfterToolExecution>,
+        answer: WorkbenchAfterToolAnswer,
     ) -> OwnedWorkbenchTask<Self> {
-        let answer = owned
-            .state
-            .cursor
-            .after_tool
-            .as_mut()
-            .expect("one completed after-tool invocation")
-            .answer
-            .take()
-            .expect("one after-tool answer");
         Self::owned_step_task(
             owned,
+            slot.span.clone(),
             move |owned| {
                 let context = owned.state.effects.context.clone();
                 let registration = owned.cleanup.registration();
@@ -1617,15 +1604,7 @@ where
                     (answer, Ok(()))
                 })
             },
-            |behavior, _kernel, mut owned, (answer, cleanup)| {
-                let mut slot = owned
-                    .state
-                    .cursor
-                    .after_tool
-                    .take()
-                    .expect("same after-tool invocation");
-                owned.state.effects.after_tool_active = false;
-                owned.state.cursor.running = None;
+            move |behavior, _kernel, owned, (answer, cleanup)| {
                 if let Err(error) = &cleanup {
                     tracing::warn!(actor = %slot.frame.actor(), ordinal = slot.frame.ordinal(),
                         %error, "after-tool presentation cleanup failed");
@@ -1635,8 +1614,10 @@ where
                     &mut slot.receipt,
                     &owned.state.cursor.unit.recovered_bindings,
                 );
-                owned.state.cursor.completed = Some(slot.receipt);
-                Ok(WorkbenchAdvance::Park(Self::continue_owned_task(owned)))
+                Ok(WorkbenchAdvance::Park(Self::continue_owned_task(
+                    owned,
+                    WorkbenchResume::Receipt(slot.receipt),
+                )))
             },
         )
     }
@@ -1725,73 +1706,51 @@ where
         })
     }
 
-    fn owned_fragment_task(&self, mut owned: OwnedExecution<H, O>) -> OwnedWorkbenchTask<Self> {
-        let request = owned
-            .state
-            .cursor
-            .running
-            .as_mut()
-            .expect("native advance retains its original fragment cursor")
-            .native_start
-            .take()
-            .expect("one captured native advance");
+    fn owned_fragment_task(
+        &self,
+        owned: OwnedExecution<H, O>,
+        mut frame: Box<FragmentFrame>,
+        request: WorkbenchFragmentRequest,
+    ) -> OwnedWorkbenchTask<Self> {
         let environment = self.environment.clone();
         Self::owned_step_task(
             owned,
+            frame.target.span(),
             move |owned| {
-                let context = owned.state.effects.context.clone();
-                let workbench = owned
-                    .workbench
-                    .as_ref()
-                    .expect("native advance retains original admitted workbench");
-                let execution = &mut owned
-                    .state
-                    .cursor
-                    .running
-                    .as_mut()
-                    .expect("original fragment execution")
-                    .execution;
                 Box::pin(async move {
-                    execution
+                    let context = owned.state.effects.context.clone();
+                    let workbench = owned
+                        .workbench
+                        .as_ref()
+                        .expect("native advance retains original admitted workbench");
+                    let result = frame
+                        .current
+                        .execution
                         .native(&environment, &context)
                         .advance_fragment(workbench, request)
-                        .await
+                        .await;
+                    WorkbenchResume::Fragment(frame, result)
                 })
             },
-            |_behavior, _kernel, mut owned, result| {
-                let current = owned
-                    .state
-                    .cursor
-                    .running
-                    .as_mut()
-                    .expect("same native fragment cursor after fenced completion");
-                assert!(
-                    current.native_result.is_none(),
-                    "one native result per advance"
-                );
-                current.native_result = Some(result);
-                Ok(WorkbenchAdvance::Park(Self::continue_owned_task(owned)))
+            |_behavior, _kernel, owned, next| {
+                Ok(WorkbenchAdvance::Park(Self::continue_owned_task(
+                    owned, next,
+                )))
             },
         )
     }
 
     fn owned_effect_task(
         &self,
-        mut owned: OwnedExecution<H, O>,
+        owned: OwnedExecution<H, O>,
         kernel: KernelContext,
+        mut suspended: SuspendedFragment,
+        pending: ParkedWorkbenchEffect,
     ) -> OwnedWorkbenchTask<Self> {
-        let pending = owned
-            .state
-            .cursor
-            .running
-            .as_mut()
-            .expect("effect wait retains running fragment")
-            .parked_effect
-            .take()
-            .expect("one captured effect wait");
         let pending = match pending.wait {
             OwnedWorkbenchWait::Display {
                 boundary,
+                settlement,
                 allowance,
                 operation,
             } => {
@@ -1799,22 +1758,15 @@ where
                 let context = owned.state.effects.context.clone();
                 return Self::owned_step_task(
                     owned,
+                    suspended.frame.target.span(),
                     move |owned| {
                         Box::pin(async move {
                             let cursor = &mut owned.state.cursor;
-                            let current = cursor.running.as_mut().expect("same display fragment");
+                            let current = &mut suspended.frame.current;
                             let receipt = DisplayReceiptSubmission {
                                 owner: owned.state.effects.display_receipt_owner.clone(),
-                                settlement: current
-                                    .inflight_effect
-                                    .as_ref()
-                                    .expect("captured display effect")
-                                    .display_settlement
-                                    .clone(),
-                                fragment: current
-                                    .fragment
-                                    .as_mut()
-                                    .expect("display owns its fragment"),
+                                settlement,
+                                fragment: &mut suspended.fragment,
                                 remaining: &mut cursor.unit.display_budget.explicit,
                             };
                             let prepared = current
@@ -1833,14 +1785,6 @@ where
                                 )
                                 .await;
                             if let Ok((_, Some(display))) = &prepared {
-                                let cursor = &mut owned.state.cursor;
-                                let current =
-                                    cursor.running.as_mut().expect("same display fragment");
-                                current
-                                    .inflight_effect
-                                    .as_mut()
-                                    .expect("captured display effect")
-                                    .display = Some(display.clone());
                                 let rendered = display.text.clone();
                                 if !rendered.is_empty() {
                                     cursor
@@ -1849,10 +1793,10 @@ where
                                         .push(WorkbenchEffectOutput::Explicit(rendered));
                                 }
                             }
-                            prepared
+                            (suspended, prepared)
                         })
                     },
-                    move |behavior, kernel, mut owned, prepared| match prepared {
+                    move |behavior, kernel, mut owned, (suspended, prepared)| match prepared {
                         Ok((boundary, display)) => {
                             let context = &owned.state.effects.context;
                             let runner = behavior.environment.runner.clone();
@@ -1892,18 +1836,11 @@ where
                             Ok(WorkbenchAdvance::Park(behavior.resume_owned_effect_task(
                                 owned,
                                 kernel.clone(),
+                                suspended,
                                 pending,
                             )))
                         }
                         Err(error) => {
-                            let current = owned
-                                .state
-                                .cursor
-                                .running
-                                .as_mut()
-                                .expect("same display fragment");
-                            current.inflight_effect = None;
-                            current.resume_failure = Some(error);
                             record_workbench_operation(
                                 &mut owned.state.cursor.unit.operations,
                                 owned.state.request.execution_id(),
@@ -1914,7 +1851,10 @@ where
                                 pending.started.elapsed(),
                                 WorkbenchOperationDisposition::Unknown,
                             );
-                            Ok(WorkbenchAdvance::Park(Self::continue_owned_task(owned)))
+                            Ok(WorkbenchAdvance::Park(Self::continue_owned_task(
+                                owned,
+                                suspended.resume(Err(error)),
+                            )))
                         }
                     },
                 );
@@ -1925,6 +1865,7 @@ where
                 let launch_kernel = kernel.clone();
                 return Self::owned_step_task(
                     owned,
+                    suspended.frame.target.span(),
                     move |_| {
                         Box::pin(child_launch::await_launch(
                             environment,
@@ -1940,18 +1881,15 @@ where
                             resume,
                         ));
                         let pending = ParkedWorkbenchEffect {
-                            display: pending.display,
                             wait: OwnedWorkbenchWait::Prepared(
                                 commands::CommandResolution::ordinary(operation),
                             ),
-                            ordinal: pending.ordinal,
-                            effect: pending.effect,
-                            started: pending.started,
-                            success_disposition: pending.success_disposition,
+                            ..pending
                         };
                         Ok(WorkbenchAdvance::Park(behavior.resume_owned_effect_task(
                             owned,
                             kernel.clone(),
+                            suspended,
                             pending,
                         )))
                     },
@@ -1968,17 +1906,7 @@ where
             let request = command_presentation::CommandPresentationRequest {
                 job: job.clone(),
                 presentation: presentation.clone(),
-                summarize: !named_tool
-                    && owned
-                        .state
-                        .cursor
-                        .running
-                        .as_ref()
-                        .expect("same presentation fragment")
-                        .fragment
-                        .as_ref()
-                        .expect("presentation retains its fragment")
-                        .summarizes_bound_commands(),
+                summarize: !named_tool && suspended.fragment.summarizes_bound_commands(),
                 named_tool,
                 display_remaining: owned
                     .state
@@ -1993,101 +1921,75 @@ where
                 .capabilities()
                 .effect_keys()
                 .contains(&crate::ActorEffectKey::Commands);
-            return OwnedWorkbenchTask::new(Box::pin(async move {
-                let (timing, cleanup) = owned.scopes();
-                let control = owned
-                    .state
-                    .effects
-                    .control
-                    .clone()
-                    .expect("original cancellation owner");
-                let model = owned.state.effects.model.clone();
-                let retirement = owned.retirement.clone();
-                let preparing = crate::resident_workbench::with_execution_control(
-                    control.clone(),
-                    timing.scope(cleanup.scope(command_presentation::prepare(
-                        &environment.commands,
-                        &owned.state.effects.context,
-                        request,
-                        permitted,
-                    ))),
-                );
-                let prepared =
-                    join_execution_step(preparing, control.clone(), retirement, model.clone())
-                        .await;
-                OwnedWorkbenchCompletion::advance(move |behavior: &mut Self, _kernel| {
-                    let (timing, cleanup) = owned.scopes();
-                    timing.sync_scope(|| {
-                        cleanup.sync_scope(|| {
-                            let result = prepared.and_then(|prepared| {
-                                if control.cancellation_requested() {
-                                    return Err(ResidentActorWorkbenchError::ActorProtocol(
-                                        "command presentation cancelled before acceptance".into(),
-                                    ));
-                                }
-                                let cursor = &mut owned.state.cursor;
-                                let fragment = cursor
-                                    .running
-                                    .as_mut()
-                                    .expect("same presentation fragment")
-                                    .fragment
-                                    .as_mut()
-                                    .expect("presentation retains its fragment");
-                                prepared.apply(
-                                    &environment.commands,
-                                    owned.state.effects.context.actor,
-                                    fragment,
-                                    cursor.unit.display_budget.command_remaining(named_tool),
-                                    &mut cursor.unit.effect_output,
-                                    &mut cursor.unit.recovered_bindings,
-                                )
-                            });
-                            if let Err(error) = result {
-                                owned
-                                    .state
-                                    .cursor
-                                    .running
-                                    .as_mut()
-                                    .expect("same effect fragment")
-                                    .inflight_effect = None;
-                                record_workbench_operation(
-                                    &mut owned.state.cursor.unit.operations,
-                                    owned.state.request.execution_id(),
-                                    owned.state.cursor.index,
-                                    pending.ordinal,
-                                    &pending.effect,
-                                    pending.display.clone(),
-                                    pending.started.elapsed(),
-                                    WorkbenchOperationDisposition::Unknown,
-                                );
-                                owned
-                                    .state
-                                    .cursor
-                                    .running
-                                    .as_mut()
-                                    .expect("same presentation fragment")
-                                    .resume_failure = Some(error);
-                                return Ok(WorkbenchAdvance::Park(Self::continue_owned_task(
-                                    owned,
-                                )));
-                            }
-                            // Rendering, display budget and page receipt advance together
-                            // before the native continuation receives this acknowledgement.
-                            Ok(WorkbenchAdvance::Park(
-                                behavior.resume_owned_effect_task(owned, kernel, pending),
-                            ))
-                        })
+            return Self::owned_step_task(
+                owned,
+                suspended.frame.target.span(),
+                move |owned| {
+                    Box::pin(async move {
+                        let context = &owned.state.effects.context;
+                        let result = suspended
+                            .frame
+                            .current
+                            .execution
+                            .native(&environment, context)
+                            .prepare_command_presentation(request, permitted)
+                            .await;
+                        (suspended, environment, result)
                     })
-                })
-            }));
+                },
+                move |behavior, _kernel, mut owned, (mut suspended, environment, prepared)| {
+                    let result = prepared.and_then(|prepared| {
+                        if owned
+                            .state
+                            .effects
+                            .control
+                            .as_ref()
+                            .is_some_and(|c| c.cancellation_requested())
+                        {
+                            return Err(ResidentActorWorkbenchError::ActorProtocol(
+                                "command presentation cancelled before acceptance".into(),
+                            ));
+                        }
+                        let cursor = &mut owned.state.cursor;
+                        prepared.apply(
+                            &environment.commands,
+                            owned.state.effects.context.actor,
+                            &mut suspended.fragment,
+                            cursor.unit.display_budget.command_remaining(named_tool),
+                            &mut cursor.unit.effect_output,
+                            &mut cursor.unit.recovered_bindings,
+                        )
+                    });
+                    if let Err(error) = result {
+                        record_workbench_operation(
+                            &mut owned.state.cursor.unit.operations,
+                            owned.state.request.execution_id(),
+                            owned.state.cursor.index,
+                            pending.ordinal,
+                            &pending.effect,
+                            pending.display,
+                            pending.started.elapsed(),
+                            WorkbenchOperationDisposition::Unknown,
+                        );
+                        return Ok(WorkbenchAdvance::Park(Self::continue_owned_task(
+                            owned,
+                            suspended.resume(Err(error)),
+                        )));
+                    }
+                    Ok(WorkbenchAdvance::Park(behavior.resume_owned_effect_task(
+                        owned, kernel, suspended, pending,
+                    )))
+                },
+            );
         }
-        self.resume_owned_effect_task(owned, kernel, pending)
+        self.resume_owned_effect_task(owned, kernel, suspended, pending)
     }
 
     fn resume_owned_effect_task(
         &self,
         owned: OwnedExecution<H, O>,
         kernel: KernelContext,
+        mut suspended: SuspendedFragment,
         pending: ParkedWorkbenchEffect,
     ) -> OwnedWorkbenchTask<Self> {
         let environment = self.environment.clone();
@@ -2105,21 +2007,10 @@ where
             .unwrap_or_else(crate::WorkbenchExecutionControl::untracked);
         let invocation = owned.state.effects.invocation_work.clone();
         let model = owned.state.effects.model.clone();
-        if owned
-            .state
-            .cursor
-            .running
-            .as_ref()
-            .is_some_and(|current| current.execution.has_green())
-        {
-            let (wait, receipt) = green_notebook::EffectReceipt::split(pending);
-            let control = owned
-                .state
-                .cursor
-                .running
-                .as_ref()
-                .and_then(|current| current.execution.active_wait_control())
-                .unwrap_or(control);
+        let (wait, receipt) = green_notebook::EffectReceipt::split(pending);
+        let current = &mut suspended.frame.current;
+        if current.execution.has_green() {
+            let control = current.execution.active_wait_control().unwrap_or(control);
             // Each child's expiry claim is independent. Whole-cell cancellation
             // is still observed by the original owned Green task.
             control.arm_sleep();
@@ -2133,94 +2024,48 @@ where
                 invocation,
                 model,
             ));
-            let mut owned = owned;
-            let current = owned
-                .state
-                .cursor
-                .running
-                .as_mut()
-                .expect("async original fragment");
-            current.inflight_effect = None;
             current.execution.enqueue_frontier(
                 std::mem::take(&mut current.scopes),
                 Box::pin(async move { receipt.attach(operation.await) }),
             );
-            return self.owned_green_task(owned);
+            return self.owned_green_task(owned, suspended);
         }
-        let observed_child = pending.wait.observe_after_resume();
         Self::owned_step_task(
             owned,
+            suspended.frame.target.span(),
             move |_| {
                 Box::pin(await_effect(
                     environment,
                     kernel,
                     context,
                     control,
-                    pending.wait,
+                    wait,
                     commands_permitted,
                     invocation,
                     model,
                 ))
             },
-            move |behavior, _kernel, mut owned, mut result| {
-                if let Some(supersession) = result.supersession.take() {
-                    if supersession.matches(
-                        owned.state.effects.context.actor,
-                        owned
-                            .state
-                            .effects
-                            .control
-                            .as_ref()
-                            .expect("admitted execution control"),
-                    ) {
-                        owned.state.effects.supersession = Some(supersession);
-                    } else {
-                        result.outcome = Err(ResidentActorWorkbenchError::ActorProtocol(
-                            "generation supersession belongs to another execution".into(),
-                        ));
-                    }
-                }
-                owned
-                    .state
-                    .cursor
-                    .running
-                    .as_mut()
-                    .expect("same effect fragment")
-                    .inflight_effect = None;
-                record_workbench_operation(
-                    &mut owned.state.cursor.unit.operations,
-                    owned.state.request.execution_id(),
-                    owned.state.cursor.index,
-                    pending.ordinal,
-                    &pending.effect,
-                    pending.display.clone(),
-                    pending.started.elapsed(),
-                    scoped_operation_disposition(pending.success_disposition, result.disposition),
-                );
-                let current = owned
-                    .state
-                    .cursor
-                    .running
-                    .as_mut()
-                    .expect("same effect fragment");
-                match result.outcome {
-                    Ok(outcome) => {
-                        if let Some(child) = observed_child {
-                            behavior.record_child_observation(child);
-                        }
-                        current.outcome = Some(outcome);
-                    }
-                    Err(error) => current.resume_failure = Some(error),
-                }
-                Ok(WorkbenchAdvance::Park(Self::continue_owned_task(owned)))
+            move |behavior, _kernel, mut owned, result| {
+                let (outcome, completion) = receipt.attach(result);
+                let outcome =
+                    behavior.apply_workbench_effect(&mut owned.state, completion, outcome);
+                Ok(WorkbenchAdvance::Park(Self::continue_owned_task(
+                    owned,
+                    suspended.resume(outcome),
+                )))
             },
         )
     }
 
-    fn owned_green_task(&self, owned: OwnedExecution<H, O>) -> OwnedWorkbenchTask<Self> {
+    fn owned_green_task(
+        &self,
+        owned: OwnedExecution<H, O>,
+        mut suspended: SuspendedFragment,
+    ) -> OwnedWorkbenchTask<Self> {
         Self::owned_step_task(
             owned,
-            |owned| {
+            suspended.frame.target.span(),
+            move |owned| {
                 Box::pin(async move {
                     let control = owned
                         .state
@@ -2228,38 +2073,42 @@ where
                         .control
                         .clone()
                         .expect("original async cancellation owner");
-                    let execution = &mut owned
-                        .state
-                        .cursor
-                        .running
-                        .as_mut()
-                        .expect("original async fragment")
-                        .execution;
-                    tokio::select! {
+                    let execution = &mut suspended.frame.current.execution;
+                    let next = tokio::select! {
                         biased;
                         cause = control.wait_for_cancellation() => {
                             execution.cancel_parent();
                             Err(ResidentActorWorkbenchError::InvocationCancelled(cause))
                         }
                         ready = execution.next() => ready,
-                    }
+                    };
+                    (suspended, next)
                 })
             },
-            |behavior, kernel, mut owned, result| {
+            |behavior, _kernel, mut owned, (mut suspended, result)| {
                 let applied = result.and_then(|completion| {
-                    behavior.apply_green_completion(&mut owned.state, completion)
+                    behavior.apply_green_completion(
+                        &mut owned.state,
+                        &mut suspended.frame.current,
+                        completion,
+                    )
                 });
                 match applied {
-                    Ok(true) => Ok(WorkbenchAdvance::Park(Self::continue_owned_task(owned))),
-                    Ok(false) => Ok(WorkbenchAdvance::Park(behavior.owned_green_task(owned))),
-                    Err(error) => {
-                        let failure = workbench_failure_from_active_unit(
-                            &mut owned.state.cursor,
-                            owned.state.request.items.len(),
-                            error,
-                        );
-                        Self::begin_owned_finalization(behavior, kernel, owned, Err(failure))
+                    Ok(green_notebook::GreenProgress::Resume(outcome)) => {
+                        Ok(WorkbenchAdvance::Park(Self::continue_owned_task(
+                            owned,
+                            suspended.resume(outcome),
+                        )))
                     }
+                    Ok(green_notebook::GreenProgress::Wait) => Ok(WorkbenchAdvance::Park(
+                        behavior.owned_green_task(owned, suspended),
+                    )),
+                    // An error in the scheduler ends this fragment. Its target
+                    // decides whether that fails the unit or just its annotation.
+                    Err(error) => Ok(WorkbenchAdvance::Park(Self::continue_owned_task(
+                        owned,
+                        WorkbenchResume::Fragment(suspended.frame, Err(error)),
+                    ))),
                 }
             },
         )
@@ -2442,13 +2291,11 @@ where
         let runner = environment.runner.clone();
         Self::owned_step_task(
             owned,
+            tracing::Span::none(),
             move |owned| {
                 Box::pin(async move {
                     // The claimed checkout aborts remaining native frames before
                     // runtime settles the original private checked execution.
-                    if let Some(running) = owned.state.cursor.running.as_mut() {
-                        running.execution.cancel_parent();
-                    }
                     if let Some(dependencies) = owned.state.cursor.dependencies.as_mut() {
                         dependencies.retire_input_for_publication().await?;
                     }
@@ -2491,6 +2338,7 @@ where
         let runner = environment.runner.clone();
         Self::owned_step_task(
             owned,
+            tracing::Span::none(),
             move |owned| {
                 let private = owned
                     .private
@@ -2631,6 +2479,7 @@ where
     ) -> OwnedWorkbenchTask<Self> {
         Self::owned_step_task(
             owned,
+            tracing::Span::none(),
             move |owned| {
                 Box::pin(async move {
                     let mut result =

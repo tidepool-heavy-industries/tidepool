@@ -313,24 +313,23 @@ where
         kernel: &KernelContext,
         context: &ActorSessionContext,
         current: &mut WorkbenchFragmentExecution,
+        fragment: ResidentWorkbenchFragment,
         body: Result<(), ScopeFailure>,
-    ) -> Result<(), ResidentActorWorkbenchError> {
+    ) -> Result<FragmentAdvance, ResidentActorWorkbenchError> {
         let frame = current.scopes.pop().ok_or_else(|| {
             ResidentActorWorkbenchError::ActorProtocol("scope stack is empty".into())
         })?;
-        current.native_start = Some(owned_workbench::WorkbenchFragmentRequest::ScopeResume {
-            fragment: current
-                .fragment
-                .take()
-                .expect("scope retains parent fragment"),
-            operation: finish_scope(
-                self.environment.clone(),
-                kernel.clone(),
-                context.clone(),
-                frame,
-                body,
-            ),
-        });
-        Ok(())
+        Ok(FragmentAdvance::native(
+            owned_workbench::WorkbenchFragmentRequest::ScopeResume {
+                fragment,
+                operation: finish_scope(
+                    self.environment.clone(),
+                    kernel.clone(),
+                    context.clone(),
+                    frame,
+                    body,
+                ),
+            },
+        ))
     }
 }

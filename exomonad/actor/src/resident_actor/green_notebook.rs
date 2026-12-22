@@ -53,6 +53,11 @@ impl EffectReceipt {
     }
 }
 
+pub(super) enum GreenProgress {
+    Resume(Result<ResidentOutcome, ResidentActorWorkbenchError>),
+    Wait,
+}
+
 impl<H, O> ResidentKernelBehavior<H, O>
 where
     H: DispatchEffect<O> + Send + 'static,
@@ -64,6 +69,7 @@ where
         context: &ActorSessionContext,
         owner: &CurrentEffectOwner<'_>,
         current: &mut WorkbenchFragmentExecution,
+        fragment: ResidentWorkbenchFragment,
         boundary: green::GreenBoundary,
     ) -> Result<FragmentAdvance, ResidentActorWorkbenchError> {
         let advance = current.execution.prepare(
@@ -80,82 +86,82 @@ where
                 realm,
                 token,
                 work,
-            } => {
-                current.native_start =
-                    Some(owned_workbench::WorkbenchFragmentRequest::ScopeStart {
-                        fragment: current
-                            .fragment
-                            .take()
-                            .expect("async child borrows original fragment"),
-                        callback,
-                        realm,
-                        token,
-                        work,
-                    });
-                Ok(FragmentAdvance::ParkNative)
-            }
-            GreenAdvance::Wait => Ok(FragmentAdvance::ParkGreen),
+            } => Ok(FragmentAdvance::native(
+                owned_workbench::WorkbenchFragmentRequest::ScopeStart {
+                    fragment,
+                    callback,
+                    realm,
+                    token,
+                    work,
+                },
+            )),
+            GreenAdvance::Wait => Ok(FragmentAdvance::Park(Box::new(FragmentWait::Green(
+                fragment,
+            )))),
         }
     }
 
     pub(super) fn apply_green_completion(
         &mut self,
         state: &mut WorkbenchExecutionState,
+        current: &mut WorkbenchFragmentExecution,
         completion: Completion<EffectCompletion>,
-    ) -> Result<bool, ResidentActorWorkbenchError> {
-        let current = state
-            .cursor
-            .running
-            .as_mut()
-            .expect("original async fragment");
+    ) -> Result<GreenProgress, ResidentActorWorkbenchError> {
         let Some(mut completion) =
             current
                 .execution
                 .apply(self, &state.effects.context, completion)?
         else {
-            return Ok(false);
+            return Ok(GreenProgress::Wait);
         };
         let mut outcome = completion.result.take().expect("ready native frontier");
         current.scopes = completion.scopes;
-        current.inflight_effect = None;
-        if let Some(mut attachment) = completion.attachment {
-            let receipt = attachment.receipt;
-            if let Some(supersession) = attachment.supersession.take() {
-                if supersession.matches(
-                    state.effects.context.actor,
-                    state
-                        .effects
-                        .control
-                        .as_ref()
-                        .expect("admitted execution control"),
-                ) {
-                    state.effects.supersession = Some(supersession);
-                } else {
-                    outcome = Err(ResidentActorWorkbenchError::ActorProtocol(
-                        "generation supersession belongs to another execution".into(),
-                    ));
-                }
-            }
-            record_workbench_operation(
-                &mut state.cursor.unit.operations,
-                state.request.execution_id(),
-                state.cursor.index,
-                receipt.ordinal,
-                &receipt.effect,
-                receipt.display,
-                receipt.started.elapsed(),
-                scoped_operation_disposition(receipt.success_disposition, attachment.disposition),
-            );
-            if outcome.is_ok() {
-                if let Some(child) = receipt.observed_child {
-                    self.record_child_observation(child);
-                }
+        if let Some(attachment) = completion.attachment {
+            outcome = self.apply_workbench_effect(state, attachment, outcome);
+        }
+        Ok(GreenProgress::Resume(outcome))
+    }
+
+    /// Serial and Green waiters record the same operation exactly once, after
+    /// the scheduler accepts their completion for this invocation.
+    pub(super) fn apply_workbench_effect(
+        &mut self,
+        state: &mut WorkbenchExecutionState,
+        mut attachment: EffectCompletion,
+        mut outcome: Result<ResidentOutcome, ResidentActorWorkbenchError>,
+    ) -> Result<ResidentOutcome, ResidentActorWorkbenchError> {
+        let receipt = attachment.receipt;
+        if let Some(supersession) = attachment.supersession.take() {
+            if supersession.matches(
+                state.effects.context.actor,
+                state
+                    .effects
+                    .control
+                    .as_ref()
+                    .expect("admitted execution control"),
+            ) {
+                state.effects.supersession = Some(supersession);
+            } else {
+                outcome = Err(ResidentActorWorkbenchError::ActorProtocol(
+                    "generation supersession belongs to another execution".into(),
+                ));
             }
         }
-        match outcome {
-            Ok(outcome) => current.outcome = Some(outcome),
-            Err(error) => current.resume_failure = Some(error),
+        record_workbench_operation(
+            &mut state.cursor.unit.operations,
+            state.request.execution_id(),
+            state.cursor.index,
+            receipt.ordinal,
+            &receipt.effect,
+            receipt.display,
+            receipt.started.elapsed(),
+            scoped_operation_disposition(receipt.success_disposition, attachment.disposition),
+        );
+        if outcome.is_ok() {
+            if let Some(child) = receipt.observed_child {
+                self.record_child_observation(child);
+            }
         }
-        Ok(true)
+        outcome
     }
 }
