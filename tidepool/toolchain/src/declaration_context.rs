@@ -14470,7 +14470,7 @@ impl PendingWorldExecutableStage {
         // inputs before a later stage can borrow them. Subsequent discards
         // retain the current continuation, including any preceding native item.
         if self.items.is_empty() {
-            let output = IssuedOriginalOutput::from_segment_originals(&self.segment.originals)?;
+            let output = IssuedOriginalOutput::from_segment_physical(&self.segment.originals);
             self.segment
                 .admit_program_support(program, &output, &produced.for_item(ordinal)?)?;
             self.segment.continuation.private_input = Some(Arc::clone(&output.inputs));
