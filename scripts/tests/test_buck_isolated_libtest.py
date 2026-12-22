@@ -1144,29 +1144,41 @@ class IsolatedLibtestTests(unittest.TestCase):
             'requested_preparation_jobs': 16, 'worker_processes': 2})
 
     def test_shared_compiler_lanes_forward_to_owner_independently_of_workers(self):
-        root = Path(self.tmp.name) / 'shared-compiler'
-        record = {}
-        options = self.parse_arguments([str(self.binary), '--compiler-lanes', '4'])
-        self.assertIsNone(options.compiler_workers)
+        resources = self.owned_service_resources()
+        contract = self.contract_arguments(default=self.requirement('owned-rooted', resources=resources))
 
         def run(args, timeout, environment=None):
-            self.assertEqual(args[3:6], ['--lanes', '4', '--'])
-            (root / 'compiler').mkdir()
-            write_owned_service_report(root / 'compiler')
+            if discovered := self.discover(args):
+                return discovered
+            self.assertEqual(args[1], '--owned-daemon-run')
+            launches.append(args[3:args.index('--')])
+            owner = Path(args[2])
+            owner.mkdir()
+            write_owned_service_report(owner)
             return completed_process(args, 0, 'test result: ok. 1 passed; 0 failed; 0 ignored;\n', '')
 
-        with patch.dict(os.environ, {'TIDEPOOL_EXTRACT': str(self.binary)}), \
-             patch.object(runner, 'execute', side_effect=run):
-            passed, _, _ = self.run_case(str(self.binary), 'suite::works', False, 10, record,
-                artifact_root=root, compiler='owned-rooted', compiler_lanes=options.compiler_lanes)
-        self.assertTrue(passed)
-        self.assertEqual(record['compiler_allowances']['worker_processes'], 1)
-        self.assertEqual(record['compiler_allowances']['requested_lanes_per_worker'], 4)
+        for workers, options, expected in (
+            (1, [], ['--lanes', '4']),
+            (2, ['--compiler-workers', '2'], ['--workers', '2', '--lanes', '4']),
+        ):
+            with self.subTest(workers=workers), patch.dict(os.environ, resources):
+                root = Path(self.tmp.name) / f'shared-compiler-{workers}'
+                launches = []
+                result, _, errors = self.invoke([
+                    '--exact', 'suite::works', '--expected-count', '1', '--output-dir', str(root),
+                    '--compiler-lanes', '4', *options, *contract,
+                    *[word for name in resources for word in ('--resource-env', name)]], run)
+                self.assertEqual(result, 0, errors)
+                self.assertEqual(launches, [expected])
+                report, = root.glob('*.json')
+                allowances = json.loads(report.read_text())['execution']['compiler_allowances']
+                self.assertEqual(allowances['worker_processes'], workers)
+                self.assertEqual(allowances['requested_lanes_per_worker'], 4)
         with self.assertRaises(ValueError):
             self.run_case(str(self.binary), 'suite::works', False, 10, compiler_lanes=2)
         with self.assertRaises(ValueError):
             self.run_case(str(self.binary), 'suite::works', False, 10, compiler='owned-rooted',
-                          compiler_lanes=2, artifact_root=root, trace_profile='full',
+                          compiler_lanes=2, artifact_root=Path(self.tmp.name) / 'gc', trace_profile='full',
                           retain_artifacts=True, transaction_gc_diagnostic=True)
 
     def test_cold_worker_family_requires_distinct_owned_processes_for_physical_jobs(self):

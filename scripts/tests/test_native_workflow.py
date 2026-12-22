@@ -171,7 +171,7 @@ class NativeWorkflowTests(unittest.TestCase):
                    (['--resource-env', 'FORGED_INPUT'], ValueError),
                    (['--declared-exact', 'suite::first'], ValueError),
                    (['--declared-exact', 'suite::first', '--declared-count', '1'], ValueError),
-                   (['--foreground-jobs', '2'], ValueError)]
+                   (['--foreground-jobs', '2'], ValueError), (['--compiler-lanes', '2'], ValueError)]
         for arguments, error_type in invalid:
             with self.subTest(arguments=arguments), patch.object(workflow, 'roster', return_value=data), \
                  patch.object(workflow, 'buck') as buck, contextlib.redirect_stderr(io.StringIO()), self.assertRaises(error_type):
