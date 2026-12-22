@@ -19277,6 +19277,97 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn preview_archive_requires_the_only_fresh_driver_and_retained_support() {
+        use tidepool_repr::execution_schema::ActivationPreviewProducts;
+
+        // One retained module falls back to complete lowering while its
+        // neighbor contributes only the two selected groups.
+        let fixture =
+            |module| original_groups_fixture(module, vec![(3, vec![])], 1, &BTreeMap::new());
+        let driver = fixture("Driver");
+        let fallback = fixture("Fallback");
+        let support = fixture_slice_product("Support", &[64, 65], [4; 32]);
+        let members = [
+            (
+                support.owner(),
+                support.product_bytes(),
+                support.package_imports_bytes(),
+            ),
+            (
+                driver.owner(),
+                driver.product_bytes(),
+                driver.package_imports_bytes(),
+            ),
+            (
+                fallback.owner(),
+                fallback.product_bytes(),
+                fallback.package_imports_bytes(),
+            ),
+        ];
+        let bytes = receipt_bytes(&value_array([
+            value_text("TPEXECMOD"),
+            Value::Integer(1.into()),
+            Value::Array(
+                members
+                    .iter()
+                    .map(|(_, body, _)| Value::Bytes(body.to_vec()))
+                    .collect(),
+            ),
+        ]));
+        let packages = crate::module_candidates::tests::package_bundle_with_sidecars(
+            members
+                .iter()
+                .map(|(owner, _, packages)| {
+                    (owner.unit.clone(), owner.module.clone(), packages.to_vec())
+                })
+                .collect(),
+        );
+        // Ordinary admission must refuse even with matching package sidecars.
+        assert!(ParsedModuleProducts::decode(&bytes, &packages).is_err());
+        assert!(crate::module_candidates::CandidateProduct::decode(bytes.clone()).is_none());
+        let requirements = crate::prepared_artifact::production_requirements().unwrap();
+        let operation = InventoryOperation::new(Default::default());
+        let ActivationPreviewProducts::ExecutionArchive(rows) = operation
+            .parse_activation_preview_products(&bytes, &requirements)
+            .unwrap()
+        else {
+            panic!("preview lost its selection boundary")
+        };
+        let identity = |owner: &CachedHomeOwner| crate::declaration_join::ExactModuleIdentity {
+            unit: owner.unit.clone(),
+            module: owner.module.clone(),
+        };
+        let entry = identity(driver.owner());
+        let source = "module Driver where";
+        let mut modules = members.map(|(owner, _, _)| {
+            let mut row = receipt(&bytes, &evidence(source), source);
+            row.unit.clone_from(&owner.unit);
+            row.module.clone_from(&owner.module);
+            row.origin = ProductOrigin::RetainedCore;
+            row
+        });
+        modules[1].origin = ProductOrigin::Fresh;
+        let validate = |root: &crate::declaration_join::ExactModuleIdentity,
+                        receipts: &[CertifiedModuleReceipt]| {
+            validate_preview_archive_root(&rows, receipts, root)
+        };
+        validate(&entry, &modules).unwrap();
+        assert!(validate(&entry, &modules[..2]).is_err());
+        assert!(validate(&identity(fallback.owner()), &modules).is_err());
+        for index in [0, 2] {
+            for origin in [ProductOrigin::Fresh, ProductOrigin::Cached] {
+                let mut wrong = modules.clone();
+                wrong[index].origin = origin;
+                assert!(validate(&entry, &wrong).is_err());
+            }
+        }
+        modules[1].origin = ProductOrigin::RetainedCore;
+        assert!(validate(&entry, &modules).is_err());
+        modules[0].origin = ProductOrigin::Fresh;
+        assert!(validate(&identity(support.owner()), &modules).is_err());
+    }
+
+    #[test]
     fn selected_retained_support_requires_canonical_promotion_and_distinct_root() {
         let producer = [4; 32];
         let slice = fixture_slice_product("Retained", &[17], producer);
@@ -19307,22 +19398,24 @@ pub(crate) mod tests {
             unit: accepted.unit.clone(),
             module: accepted.module.clone(),
         };
-        let validate = |receipt: &CertifiedModuleReceipt, root| {
+        let validate = |receipt: &CertifiedModuleReceipt, packages: &[u8], root| {
             validate_retained_support_promotion(
                 canonical,
                 receipt,
                 producer,
                 &BTreeMap::new(),
                 framed,
-                slice.package_imports_bytes(),
+                packages,
                 root,
             )
         };
-        validate(&accepted, Some(&entry)).unwrap();
-        assert!(validate(&accepted, None).is_err());
-        assert!(validate(&accepted, Some(&support)).is_err());
+        let packages = slice.package_imports_bytes();
+        validate(&accepted, packages, Some(&entry)).unwrap();
+        assert!(validate(&accepted, &[], Some(&entry)).is_err());
+        assert!(validate(&accepted, packages, None).is_err());
+        assert!(validate(&accepted, packages, Some(&support)).is_err());
         accepted.dependency_witness_sha256[0] ^= 1;
-        assert!(validate(&accepted, Some(&entry)).is_err());
+        assert!(validate(&accepted, packages, Some(&entry)).is_err());
     }
 
     #[test]
