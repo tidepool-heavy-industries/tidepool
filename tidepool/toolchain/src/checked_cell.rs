@@ -918,13 +918,24 @@ impl CellProgram {
         checked: Arc<ExactCheckedCell>,
         items: Vec<CellProgramItem>,
     ) -> Result<Arc<Self>, CompileError> {
-        if items.len() != checked.item_count()
-            || items.iter().enumerate().any(|(ordinal, item)| {
-                let item = item.checked_item();
-                item.index() != ordinal || !Arc::ptr_eq(&item.cell, &checked)
-            })
-        {
-            return Err(failure("items do not form this checked cell in order"));
+        if items.len() != checked.item_count() {
+            return Err(failure("program length differs from the checked cell"));
+        }
+        // Typed segments cover only bindings and expressions. Check the
+        // runtime step against its proof here so declarations are covered too.
+        for (ordinal, issued) in items.iter().enumerate() {
+            let item = issued.checked_item();
+            if item.index() != ordinal || !Arc::ptr_eq(&item.cell, &checked) {
+                return Err(failure("items do not form this checked cell in order"));
+            }
+            let requirement = match issued.step() {
+                CellProgramStep::Declaration(_) => CheckedItemRequirement::Declaration,
+                CellProgramStep::PureDiscard(_) => CheckedItemRequirement::PureDiscard,
+                CellProgramStep::Executable(_) => CheckedItemRequirement::Executable,
+            };
+            if requirement != item.requirement() {
+                return Err(failure("program step differs from its checked item"));
+            }
         }
         let program = Self { checked, items };
         program.validate_typed_entries()?;
@@ -964,7 +975,6 @@ impl CellProgram {
                 {
                     if segment_digest != plan.digest()
                         || entry != planned.entry()
-                        || !matches!(issued.step(), CellProgramStep::PureDiscard(_))
                         || !matches!(planned.body(), CheckedTypedSegmentBody::Observation { .. })
                     {
                         return Err(failure(
@@ -981,8 +991,6 @@ impl CellProgram {
                     || proof.origin().occurrence != plan.root()
                     || proof.entry().occurrence != planned.entry()
                     || native.generation() != planned.generation()
-                    || native.item().index() != planned.ordinal()
-                    || !Arc::ptr_eq(&native.item().cell, &self.checked)
                 {
                     return Err(failure(
                         "native typed entry differs from the normalized ordered item",

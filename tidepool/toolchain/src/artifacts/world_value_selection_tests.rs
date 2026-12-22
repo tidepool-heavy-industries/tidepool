@@ -588,6 +588,22 @@ fn real_world_value_selection_preserves_physical_owner_and_item_prefix() {
         crate::declaration_context::borrowed_type_admission_control_count() > controls_before,
         "the visible prior-request declaration must execute exact, omitted, and changed TYPE admission controls"
     );
+    // A declaration has no typed segment. Its exact item and context must
+    // still refuse a discard step claiming the same cell and ordinal.
+    let declaration = &program.items()[0];
+    assert!(program.typed_segments().is_empty());
+    let mistagged = crate::checked_cell::CellProgramItem {
+        context: crate::checked_cell::CellProgramItemContext {
+            context: Arc::clone(declaration.compiler_context()),
+            source_lexical: declaration.source_lexical().to_vec(),
+        },
+        step: crate::checked_cell::CellProgramStep::PureDiscard(declaration.checked_item().clone()),
+    };
+    assert!(
+        crate::checked_cell::CellProgram::seal(Arc::clone(program.checked_cell()), vec![mistagged])
+            .is_err(),
+        "a discard cannot stand in for a checked declaration"
+    );
     enum InputFixture {
         AvailableOperand,
         ImportedOperand,
