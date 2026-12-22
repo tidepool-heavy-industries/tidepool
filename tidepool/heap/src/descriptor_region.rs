@@ -5,6 +5,7 @@
 //! destination owned through native unwind. Only seal a complete copied prefix.
 
 use crate::execution_descriptor::{DescriptorState, DescriptorTraceError, ObjectDescriptor};
+use crate::gc::raw::DescriptorSpace;
 use crate::managed_reference::{tag_of, tag_valid, untag};
 use std::{cell::UnsafeCell, collections::HashMap, ops::Range, sync::Arc};
 
@@ -57,7 +58,29 @@ pub struct DescriptorArena {
     words: Box<[UnsafeCell<u64>]>,
     used: usize,
     starts: Vec<u64>,
-    descriptors: HashMap<usize, Arc<ObjectDescriptor>>,
+    descriptors: ArenaDescriptors,
+}
+
+type LayoutIndex = HashMap<usize, Arc<ObjectDescriptor>>;
+
+/// A completed arena owns only the layouts that occur at its exact
+/// object starts. A common singleton needs no private hash table.
+enum ArenaDescriptors {
+    Building(LayoutIndex),
+    Single(Arc<ObjectDescriptor>),
+    Indexed(LayoutIndex),
+}
+
+impl ArenaDescriptors {
+    fn get(&self, header: usize) -> Option<&ObjectDescriptor> {
+        match self {
+            Self::Building(_) => None,
+            Self::Single(owner) => {
+                (owner.initial_header_word() == header).then_some(owner.as_ref())
+            }
+            Self::Indexed(owners) => owners.get(&header).map(Arc::as_ref),
+        }
+    }
 }
 
 impl DescriptorArena {
@@ -65,7 +88,7 @@ impl DescriptorArena {
     /// Installing this owner in OldSpace precedes handing its buffer to GC.
     pub fn reserve(
         bytes: usize,
-        descriptors: impl IntoIterator<Item = Arc<ObjectDescriptor>>,
+        space: &mut DescriptorSpace,
     ) -> Result<Self, DescriptorTraceError> {
         let count = bytes
             .checked_add(7)
@@ -82,18 +105,13 @@ impl DescriptorArena {
             .try_reserve_exact(bits)
             .map_err(|_| DescriptorTraceError::MetadataAllocation)?;
         starts.resize(bits, 0);
-        let mut owners = HashMap::new();
-        for descriptor in descriptors {
-            owners
-                .try_reserve(1)
-                .map_err(|_| DescriptorTraceError::MetadataAllocation)?;
-            owners.insert(descriptor.initial_header_word(), descriptor);
-        }
+        // A complete managed object occupies at least two words.
+        let owners = space.reserve_arena_index(count / 2)?;
         Ok(Self {
             words: words.into_boxed_slice(),
             used: 0,
             starts,
-            descriptors: owners,
+            descriptors: ArenaDescriptors::Building(owners),
         })
     }
 
@@ -117,20 +135,36 @@ impl DescriptorArena {
 
     /// Validate headers and build exact starts without further allocation.
     /// Edges were checked by copying; this operation proves allocation shape.
-    pub fn seal(&mut self, used: usize) -> Result<(), DescriptorTraceError> {
+    pub fn seal(
+        &mut self,
+        used: usize,
+        space: &mut DescriptorSpace,
+    ) -> Result<(), DescriptorTraceError> {
         if used > self.words.len() * 8 || !used.is_multiple_of(8) {
             return Err(DescriptorTraceError::InvalidRange);
         }
+        let ArenaDescriptors::Building(owners) = &mut self.descriptors else {
+            return Err(DescriptorTraceError::MetadataIntegrity);
+        };
+        owners.clear();
         self.starts.fill(0);
         let mut offset = 0;
         while offset < used {
             let object = unsafe { self.words.as_ptr().cast::<u8>().add(offset) };
             let header = unsafe { object.cast::<usize>().read() };
-            let descriptor = self.descriptors.get(&(header & !7)).ok_or(
-                DescriptorTraceError::UnknownDescriptor {
-                    address: header & !7,
-                },
-            )?;
+            let key = header & !7;
+            let descriptor = if let Some(pinned) = owners.get(&key) {
+                pinned
+            } else {
+                let owner = space
+                    .descriptor_owner(key)
+                    .ok_or(DescriptorTraceError::UnknownDescriptor { address: key })?;
+                if owners.len() == owners.capacity() {
+                    return Err(DescriptorTraceError::MetadataIntegrity);
+                }
+                owners.insert(key, Arc::clone(owner));
+                owner
+            };
             let extent = descriptor.allocation_extent() as usize;
             let state = unsafe { descriptor.state(object, used - offset) }?;
             if state == DescriptorState::Forwarded {
@@ -142,8 +176,31 @@ impl DescriptorArena {
             self.starts[offset / 8 / 64] |= 1 << (offset / 8 % 64);
             offset += extent;
         }
+        let mut pins = std::mem::take(owners);
+        self.descriptors = if pins.len() <= 1 {
+            let pin = pins.drain().next();
+            space.recycle_arena_index(pins);
+            match pin {
+                Some((_, owner)) => ArenaDescriptors::Single(owner),
+                None => ArenaDescriptors::Indexed(HashMap::new()),
+            }
+        } else {
+            ArenaDescriptors::Indexed(pins)
+        };
         self.used = used;
         Ok(())
+    }
+
+    /// Every distinct layout retained by this sealed copy.
+    pub(crate) fn headers(&self) -> impl Iterator<Item = usize> + '_ {
+        let (single, indexed) = match &self.descriptors {
+            ArenaDescriptors::Single(owner) => (Some(owner.initial_header_word()), None),
+            ArenaDescriptors::Indexed(pins) => (None, Some(pins)),
+            ArenaDescriptors::Building(_) => (None, None),
+        };
+        single
+            .into_iter()
+            .chain(indexed.into_iter().flat_map(|pins| pins.keys().copied()))
     }
 
     /// Exact-start membership for an evacuating copy, with the readable
@@ -179,7 +236,7 @@ impl DescriptorArena {
             // starts and extents `seal` validated against these descriptors.
             let object = unsafe { base.add(offset) };
             let header = unsafe { object.cast::<usize>().read() };
-            let descriptor = self.descriptors.get(&(header & !7)).ok_or(
+            let descriptor = self.descriptors.get(header & !7).ok_or(
                 DescriptorTraceError::UnknownDescriptor {
                     address: header & !7,
                 },
@@ -210,11 +267,12 @@ impl DescriptorArena {
             return Err(DescriptorTraceError::InvalidManagedPointer { address });
         }
         let header = unsafe { (address as *const usize).read() };
-        let descriptor = self.descriptors.get(&(header & !7)).ok_or(
-            DescriptorTraceError::UnknownDescriptor {
-                address: header & !7,
-            },
-        )?;
+        let descriptor =
+            self.descriptors
+                .get(header & !7)
+                .ok_or(DescriptorTraceError::UnknownDescriptor {
+                    address: header & !7,
+                })?;
         let state = unsafe { descriptor.state(address as *const u8, self.used - offset) }?;
         if state == DescriptorState::Forwarded {
             return Err(DescriptorTraceError::ForwardedObject);
@@ -265,6 +323,97 @@ mod tests {
     use crate::execution_descriptor::ObjectKind;
     use tidepool_repr::execution_schema::{testing, RuntimeRep, StorageLayout};
 
+    fn leaf() -> Arc<ObjectDescriptor> {
+        Arc::new(
+            ObjectDescriptor::constructor(
+                1,
+                StorageLayout::for_reps(&testing::target(), &[]).unwrap(),
+                None,
+            )
+            .unwrap(),
+        )
+    }
+
+    #[test]
+    fn arena_retains_only_descriptors_of_sealed_objects() {
+        let library: Vec<_> = (0..1024).map(|_| leaf()).collect();
+        let held = Arc::downgrade(&library[17]);
+        let unrelated = Arc::downgrade(&library[33]);
+        let extent = library[17].allocation_extent() as usize;
+        let mut space = DescriptorSpace::new(library.iter().cloned()).unwrap();
+        let mut arena = DescriptorArena::reserve(extent * 2, &mut space).unwrap();
+        for object in arena.destination().chunks_exact_mut(extent) {
+            // SAFETY: each chunk holds one complete, fieldless constructor.
+            unsafe { library[17].initialize_header(object.as_mut_ptr()) };
+        }
+        arena.seal(extent * 2, &mut space).unwrap();
+        assert!(matches!(arena.descriptors, ArenaDescriptors::Single(_)));
+        drop(space);
+        drop(library);
+        assert_eq!(
+            unrelated.strong_count(),
+            0,
+            "an unrelated layout survived the library"
+        );
+        assert_eq!(
+            held.strong_count(),
+            1,
+            "two values share one descriptor owner"
+        );
+        let base = arena.allocation_range().start;
+        assert_eq!(arena.admit(base | 1).unwrap(), Some(base | 1));
+        assert_eq!(
+            arena.admit((base + extent) | 1).unwrap(),
+            Some((base + extent) | 1)
+        );
+        drop(arena);
+        assert_eq!(held.strong_count(), 0);
+    }
+
+    #[test]
+    fn seal_authenticates_every_distinct_descriptor_before_publication() {
+        let a = leaf();
+        let b = leaf();
+        let missing = leaf();
+        let extent = a.allocation_extent() as usize;
+        let mut space = DescriptorSpace::new([a.clone(), b.clone()]).unwrap();
+        let mut arena = DescriptorArena::reserve(extent * 4, &mut space).unwrap();
+        let fill = |arena: &mut DescriptorArena, last: &ObjectDescriptor| {
+            for (object, desc) in arena
+                .destination()
+                .chunks_exact_mut(extent)
+                .zip([&*a, &*b, &*a, last])
+            {
+                // SAFETY: one complete constructor per chunk.
+                unsafe { desc.initialize_header(object.as_mut_ptr()) };
+            }
+        };
+        fill(&mut arena, &missing);
+        assert_eq!(
+            arena.seal(extent * 4, &mut space),
+            Err(DescriptorTraceError::UnknownDescriptor {
+                address: missing.initial_header_word()
+            })
+        );
+        assert_eq!(arena.bytes_used(), 0);
+        assert_eq!(arena.headers().count(), 0);
+
+        fill(&mut arena, &b);
+        arena.seal(extent * 4, &mut space).unwrap();
+        drop(space);
+        let mut actual = arena.headers().collect::<Vec<_>>();
+        let mut expected = [a.initial_header_word(), b.initial_header_word()];
+        expected.sort_unstable();
+        actual.sort_unstable();
+        assert_eq!(actual, expected);
+        assert_eq!(Arc::strong_count(&a), 2);
+        assert_eq!(Arc::strong_count(&b), 2);
+        assert_eq!(
+            arena.seal(0, &mut DescriptorSpace::new([]).unwrap()),
+            Err(DescriptorTraceError::MetadataIntegrity)
+        );
+    }
+
     #[test]
     fn w5_a5_region_rejects_descriptor_shaped_interior_words() {
         let descriptor = Arc::new(
@@ -275,7 +424,8 @@ mod tests {
             )
             .unwrap(),
         );
-        let mut arena = DescriptorArena::reserve(32, [Arc::clone(&descriptor)]).unwrap();
+        let mut space = DescriptorSpace::new([Arc::clone(&descriptor)]).unwrap();
+        let mut arena = DescriptorArena::reserve(32, &mut space).unwrap();
         let base = arena.destination().as_mut_ptr();
         unsafe {
             descriptor.initialize_header(base);
@@ -286,7 +436,7 @@ mod tests {
                 .write(descriptor.initial_header_word());
             descriptor.initialize_header(base.add(16));
         }
-        arena.seal(32).unwrap();
+        arena.seal(32, &mut space).unwrap();
         assert_eq!(
             arena.admit(base as usize | 1).unwrap(),
             Some(base as usize | 1)

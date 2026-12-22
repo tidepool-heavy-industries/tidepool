@@ -9,7 +9,7 @@
 //! published in the machine's root-block table at the image's slot so the
 //! same compiled image runs on any machine that installed it; its contribution
 //! to the shared heap (pinned descriptor layouts, instantiated static image)
-//! is folded into the machine-wide `descriptors`/`descriptor_registry`/
+//! is folded into the machine-wide `descriptor_registry`/
 //! `statics` sets and the shared `MachineState`'s descriptor space at install
 //! time, not kept per-program.
 //!
@@ -65,7 +65,6 @@ use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use tidepool_bridge::HaskellValue;
 use tidepool_effect::{EffectRunPolicy, LivePayloadPolicy};
-use tidepool_heap::execution_descriptor::ObjectDescriptor;
 use tidepool_repr::execution_schema::{ResultContract, RuntimeRep, SymbolIdentity, ValueId};
 use tidepool_repr::{DataConId, PrincipalId};
 
@@ -318,11 +317,6 @@ pub struct PreparedMachine<'code> {
     /// after the first successful installation and is then shared directly
     /// by collection and non-moving observation.
     static_catalog: Option<Rc<RefCell<tidepool_heap::static_region::StaticRegionCatalog>>>,
-    /// Union of every installed program's pinned descriptor layouts, passed
-    /// to `retain_prepared`/`promote_prepared` so a promoted value's
-    /// transitive graph is covered no matter which program produced the
-    /// objects it reaches.
-    pub(super) descriptors: Vec<Arc<ObjectDescriptor>>,
     /// One descriptor per constructor identity across every installed
     /// program ([`super::DescriptorInterner`]): later programs compile
     /// against it through [`Self::compile_for_install`], so their `Case`,
@@ -693,7 +687,6 @@ impl<'build, 'machine, 'code> ManagedBuilder<'build, 'machine, 'code> {
                 &self.machine.machine,
                 &mut self.machine.vmctx,
                 &[source],
-                &self.machine.descriptors,
             )
         };
         self.machine.machine.clear_prepared_old_space();
@@ -920,7 +913,6 @@ impl<'code> PreparedMachine<'code> {
             vmctx: VMContext::new(std::ptr::null_mut(), std::ptr::null()),
             old_space: Box::new(OldSpace::new()),
             static_catalog: None,
-            descriptors: Vec::new(),
             descriptor_registry: BTreeMap::new(),
             interner: super::DescriptorInterner::default(),
             header_owners: HashMap::new(),
@@ -1215,17 +1207,18 @@ impl<'code> PreparedMachine<'code> {
         Ok((used, size))
     }
 
-    /// All fallible staging and static-catalog acquisition has completed.
-    /// Parcel linking needs descriptor evidence before dispatch publication.
-    /// A later commit can see those exact entries again, as well as shared
-    /// constructors and external layouts from previous installations.
-    pub(super) fn extend_instance_descriptors(&mut self, instance: &InstanceImage) {
-        debug_assert_eq!(self.descriptors.len(), self.descriptor_registry.len());
+    /// Parcel linking can stage observation metadata before publishing
+    /// dispatch. Only vacant entries belong to that transaction's rollback.
+    pub(super) fn extend_instance_descriptors(
+        &mut self,
+        instance: &InstanceImage,
+        mut inserted: impl FnMut(usize),
+    ) {
         for (&header, metadata) in &instance.descriptor_registry {
             if let std::collections::btree_map::Entry::Vacant(slot) =
                 self.descriptor_registry.entry(header)
             {
-                self.descriptors.push(Arc::clone(&metadata.descriptor));
+                inserted(header);
                 slot.insert(metadata.clone());
             }
         }
@@ -1239,7 +1232,7 @@ impl<'code> PreparedMachine<'code> {
         instance: &InstanceImage,
         environment: &InstallationEnvironment,
     ) {
-        self.extend_instance_descriptors(instance);
+        self.extend_instance_descriptors(instance, |_| {});
         self.machine.register_prepared_constructors(
             compiled
                 .interned_constructors
@@ -1443,22 +1436,6 @@ impl<'code> PreparedMachine<'code> {
                 .check_prepared_descriptor_space()
                 .map_err(|cause| runtime_error(&self.machine, cause))?;
         }
-        // Filter the shared descriptor vector once for the settled retirement
-        // batch. Deferred programs still own every header they need.
-        let retired_headers: HashSet<_> = releasing
-            .iter()
-            .flat_map(|id| {
-                self.programs.retained[id]
-                    .instance
-                    .owned_headers()
-                    .iter()
-                    .copied()
-            })
-            .collect();
-        if !retired_headers.is_empty() {
-            self.descriptors
-                .retain(|descriptor| !retired_headers.contains(&descriptor.initial_header_word()));
-        }
         // 2-8. Nothing below can fail.
         for id in releasing {
             receipt.block_words += self.release_metadata(id);
@@ -1480,7 +1457,7 @@ impl<'code> PreparedMachine<'code> {
         // machine's own, installed for the whole call.
         unsafe {
             self.old_space
-                .compact_prepared(&self.machine, &mut self.vmctx, &self.descriptors)
+                .compact_prepared(&self.machine, &mut self.vmctx)
         }
         .map_err(|cause| runtime_error(&self.machine, cause))
     }
@@ -2004,7 +1981,6 @@ impl<'code> PreparedMachine<'code> {
                 &self.machine,
                 &mut self.vmctx,
                 &mut self.old_space,
-                &self.descriptors,
                 &mut self.handles,
                 &statics,
                 &self.descriptor_registry,
@@ -2187,12 +2163,8 @@ impl<'code> PreparedMachine<'code> {
             }
             unsafe { self.machine.install_prepared_old_space(&self.old_space) };
             let retained = unsafe {
-                self.old_space.retain_prepared(
-                    &self.machine,
-                    &mut self.vmctx,
-                    &selected,
-                    &self.descriptors,
-                )
+                self.old_space
+                    .retain_prepared(&self.machine, &mut self.vmctx, &selected)
             };
             self.machine.clear_prepared_old_space();
             let roots = retained.map_err(|cause| runtime_error(&self.machine, cause))?;
@@ -2407,12 +2379,8 @@ impl<'code> PreparedMachine<'code> {
         }
         unsafe { self.machine.install_prepared_old_space(&self.old_space) };
         let retained = unsafe {
-            self.old_space.retain_prepared(
-                &self.machine,
-                &mut self.vmctx,
-                &[source],
-                &self.descriptors,
-            )
+            self.old_space
+                .retain_prepared(&self.machine, &mut self.vmctx, &[source])
         };
         self.machine.clear_prepared_old_space();
         let mut roots = retained.map_err(|cause| runtime_error(&self.machine, cause))?;
@@ -2743,7 +2711,6 @@ impl<'code> PreparedMachine<'code> {
             &self.machine,
             &mut self.vmctx,
             &mut self.old_space,
-            &self.descriptors,
             &mut self.handles,
             &static_catalog,
             &self.descriptor_registry,
@@ -2969,7 +2936,6 @@ impl<'code> InstalledProgram<'code> {
         machine: &Rc<MachineState>,
         vmctx: &mut VMContext,
         old_space: &mut OldSpace,
-        descriptors: &[Arc<ObjectDescriptor>],
         handles: &mut ResourceLedger,
         statics: &tidepool_heap::static_region::StaticRegionCatalog,
         descriptor_registry: &BTreeMap<usize, DescriptorMetadata>,
@@ -3167,8 +3133,7 @@ impl<'code> InstalledProgram<'code> {
             // Promotion mutates OldSpace, so its admission pointer is scoped
             // manually rather than held through an immutable Rust borrow.
             unsafe { machine.install_prepared_old_space(old_space) };
-            let retained =
-                unsafe { old_space.retain_prepared(machine, vmctx, &slots, descriptors) };
+            let retained = unsafe { old_space.retain_prepared(machine, vmctx, &slots) };
             machine.clear_prepared_old_space();
             let roots = retained.map_err(|cause| runtime_error(machine, cause))?;
             if roots.len() != slots.len() {
@@ -4121,7 +4086,6 @@ mod tests {
         let (mut refusing, b) = PreparedMachine::new(first(&collision_b), options).unwrap();
         let before = (
             refusing.handle_count(),
-            refusing.descriptors.len(),
             refusing.descriptor_registry.len(),
             refusing.residency().programs,
         );
@@ -4142,7 +4106,6 @@ mod tests {
             before,
             (
                 refusing.handle_count(),
-                refusing.descriptors.len(),
                 refusing.descriptor_registry.len(),
                 refusing.residency().programs
             )
@@ -12232,7 +12195,7 @@ mod tests {
         // Prepared old-space bytes join the flat check: each collection
         // compacts the descriptor arenas down to the live objects, so the
         // figure is the same after warm-up as every other counter.
-        let mut baseline: Option<(ResidencyCounts, usize)> = None;
+        let mut baseline: Option<ResidencyCounts> = None;
         let mut old_bytes: Option<usize> = None;
         let mut answer_handle: Option<PreparedHandle> = None;
         for iteration in 0..iterations {
@@ -12283,12 +12246,8 @@ mod tests {
             assert_eq!(pressure.programs, counts.programs);
             assert_eq!(pressure.descriptor_rows, counts.descriptor_rows);
             match baseline {
-                None => baseline = Some((counts, machine.descriptors.len())),
-                Some(baseline) => assert_eq!(
-                    (counts, machine.descriptors.len()),
-                    baseline,
-                    "iteration {iteration}"
-                ),
+                None => baseline = Some(counts),
+                Some(baseline) => assert_eq!(counts, baseline, "iteration {iteration}"),
             }
             // Retiring blocks are detached before compaction, so a retiring
             // program's objects leave in the same collection: bytes are flat

@@ -10,7 +10,6 @@ use crate::{
 };
 use std::collections::HashMap;
 use std::rc::Rc;
-use std::sync::Arc;
 use tidepool_heap::{
     descriptor_region::{DescriptorArena, DescriptorOldSpace, DescriptorSourceSpace},
     execution_descriptor::{DescriptorState, DescriptorTraceError, ObjectDescriptor},
@@ -293,7 +292,6 @@ impl super::OldSpace {
         &mut self,
         machine: &MachineState,
         vmctx: &mut VMContext,
-        descriptors: &[Arc<ObjectDescriptor>],
     ) -> Result<PreparedCompactionStats, RuntimeError> {
         let before_bytes = self.prepared_bytes_used();
         if self.prepared_arenas.is_empty() {
@@ -366,7 +364,7 @@ impl super::OldSpace {
                 }));
                 ranges
             };
-            let arena = DescriptorArena::reserve(before_bytes, descriptors.iter().cloned())
+            let arena = DescriptorArena::reserve(before_bytes, &mut prepared.space)
                 .map_err(preparation_error)?;
             self.prepared_arenas.reserve_destination()?;
             // Ownership/range publication precede mutation; a failed
@@ -451,7 +449,6 @@ impl super::OldSpace {
         machine: &Rc<MachineState>,
         vmctx: &mut VMContext,
         selected: &[*mut *mut u8],
-        descriptors: &[Arc<ObjectDescriptor>],
     ) -> Result<Vec<super::OwnedRootCell>, RuntimeError> {
         // Every fallible bookkeeping step is completed before promotion
         // mutates the nursery.  After promotion only infallible ownership
@@ -476,7 +473,7 @@ impl super::OldSpace {
         // No native call, callback or program-liveness collection runs until
         // the caller publishes the cells into the ledger. Physical registration
         // alone would not retain program code. Refusal drops candidate owners.
-        self.promote_prepared(machine, vmctx, selected, descriptors)?;
+        self.promote_prepared(machine, vmctx, selected)?;
         Ok(retained)
     }
 
@@ -489,7 +486,6 @@ impl super::OldSpace {
         machine: &MachineState,
         vmctx: &mut VMContext,
         selected: &[*mut *mut u8],
-        descriptors: &[Arc<ObjectDescriptor>],
     ) -> Result<(), RuntimeError> {
         if machine.prepared_call_status() != crate::prepared_control::CallStatus::Success {
             return Err(machine
@@ -555,8 +551,8 @@ impl super::OldSpace {
                     .map_err(|_| RuntimeError::HeapOverflow)?;
                 prepared.spare.resize(active.len(), 0);
             }
-            let arena = DescriptorArena::reserve(used, descriptors.iter().cloned())
-                .map_err(preparation_error)?;
+            let arena =
+                DescriptorArena::reserve(used, &mut prepared.space).map_err(preparation_error)?;
             self.prepared_arenas.reserve_destination()?;
             // Ownership/range publication precede mutation; a failed destination
             // remains owned but is never observed by a terminal invocation.
@@ -699,7 +695,9 @@ fn preparation_error(error: DescriptorTraceError) -> RuntimeError {
 mod tests {
     use super::*;
     use std::collections::HashSet;
+    use std::sync::Arc;
     use tidepool_heap::external_storage::ExternalStorageKind;
+    use tidepool_heap::gc::raw::DescriptorSpace;
     use tidepool_repr::execution_schema::{
         Architecture, Endianness, StorageLayout, TargetDescriptor,
     };
@@ -710,13 +708,15 @@ mod tests {
         let layout = StorageLayout::for_reps(&target, &[]).unwrap();
         let leaf = Arc::new(ObjectDescriptor::constructor(1, layout, None).unwrap());
         let extent = leaf.allocation_extent() as usize;
-        let reserve = || DescriptorArena::reserve(extent * 4, [leaf.clone()]).unwrap();
-        let seal = |arena: &mut DescriptorArena, count| {
+        let mut space = DescriptorSpace::new([leaf.clone()]).unwrap();
+        let reserve =
+            |space: &mut DescriptorSpace| DescriptorArena::reserve(extent * 4, space).unwrap();
+        let seal = |arena: &mut DescriptorArena, count, space: &mut DescriptorSpace| {
             for object in arena.destination().chunks_exact_mut(extent).take(count) {
                 // SAFETY: one complete, otherwise empty leaf per chunk.
                 unsafe { leaf.initialize_header(object.as_mut_ptr()) };
             }
-            arena.seal(extent * count).unwrap();
+            arena.seal(extent * count, space).unwrap();
         };
         let check = |arenas: &PreparedArenas, count| {
             let sealed = arenas
@@ -736,25 +736,25 @@ mod tests {
         let mut arenas = PreparedArenas::default();
         check(&arenas, 0);
         for n in [1, 2] {
-            let (_, tail) = arenas.begin_copy(reserve());
-            seal(tail, n);
+            let (_, tail) = arenas.begin_copy(reserve(&mut space));
+            seal(tail, n, &mut space);
         }
         check(&arenas, 3);
 
         // Imports arrive pre-sealed. Refusal restores the previous tail.
-        let mut parcel = reserve();
-        seal(&mut parcel, 4);
+        let mut parcel = reserve(&mut space);
+        seal(&mut parcel, 4, &mut space);
         arenas.push(parcel);
         check(&arenas, 7);
         arenas.pop().unwrap();
         check(&arenas, 3);
 
         // A failed copy can leave an owned, unsealed destination.
-        let (_, tail) = arenas.begin_copy(reserve());
-        assert!(tail.seal(5 * extent).is_err());
+        let (_, tail) = arenas.begin_copy(reserve(&mut space));
+        assert!(tail.seal(5 * extent, &mut space).is_err());
         check(&arenas, 3);
-        let (retiring, tail) = arenas.begin_copy(reserve());
-        seal(tail, 2);
+        let (retiring, tail) = arenas.begin_copy(reserve(&mut space));
+        seal(tail, 2, &mut space);
         assert_eq!(retiring.source_bytes(), 3 * extent);
         check(&arenas, 5);
         arenas.finish_compaction();
@@ -798,11 +798,11 @@ mod tests {
         vmctx.machine_state = &machine as *const _ as *mut _;
         vmctx.alloc_ptr = unsafe { start.add(extent) };
         let mut old = super::super::OldSpace::new();
-        unsafe { old.promote_prepared(&machine, &mut vmctx, &[&mut root], &descriptors) }.unwrap();
+        unsafe { old.promote_prepared(&machine, &mut vmctx, &[&mut root]) }.unwrap();
         assert_eq!(machine.remembered_slots_count(), 1);
         let slot = payload.wrapping_add(8).cast::<*mut u8>();
         machine.store_external_element(payload, 0, root).unwrap();
-        let copied = unsafe { old.compact_prepared(&machine, &mut vmctx, &descriptors) }.unwrap();
+        let copied = unsafe { old.compact_prepared(&machine, &mut vmctx) }.unwrap();
         assert_eq!(copied.after_bytes, extent);
         assert_eq!(
             unsafe { slot.read() },
@@ -819,7 +819,7 @@ mod tests {
         } else {
             machine.truncate_rust_roots(0);
         }
-        let copied = unsafe { old.compact_prepared(&machine, &mut vmctx, &descriptors) }.unwrap();
+        let copied = unsafe { old.compact_prepared(&machine, &mut vmctx) }.unwrap();
         assert_eq!(
             copied.after_bytes, 0,
             "an array's own element is not its owner"
@@ -905,15 +905,7 @@ mod tests {
         vmctx.machine_state = &machine as *const _ as *mut _;
         vmctx.alloc_ptr = unsafe { start.add(used) };
         let mut old = super::super::OldSpace::new();
-        unsafe {
-            old.promote_prepared(
-                &machine,
-                &mut vmctx,
-                &[&mut root],
-                &[wrapper.clone(), leaf.clone()],
-            )
-        }
-        .unwrap();
+        unsafe { old.promote_prepared(&machine, &mut vmctx, &[&mut root]) }.unwrap();
         assert_eq!(machine.remembered_slots_count(), 1);
         machine
             .commit_external_sweep(machine.plan_external_minor_sweep(&HashSet::new()).unwrap())
@@ -983,15 +975,7 @@ mod tests {
         vmctx.machine_state = &machine as *const _ as *mut _;
         vmctx.alloc_ptr = unsafe { start.add(w + 2 * l) };
         let mut old = super::super::OldSpace::new();
-        unsafe {
-            old.promote_prepared(
-                &machine,
-                &mut vmctx,
-                &[&mut root_o, &mut root_g],
-                &descriptors,
-            )
-        }
-        .unwrap();
+        unsafe { old.promote_prepared(&machine, &mut vmctx, &[&mut root_o, &mut root_g]) }.unwrap();
         assert_eq!(old.prepared_bytes_used(), w + 2 * l);
         root_g = std::ptr::null_mut();
         let promoted_leaf = unsafe { element(payload_o).read() };
@@ -1023,8 +1007,8 @@ mod tests {
         machine.register_rust_root(&mut root_n);
         vmctx.alloc_ptr = unsafe { cursor.add(l + w) };
 
-        let stats = unsafe { old.compact_prepared(&machine, &mut vmctx, &descriptors) }
-            .expect("compaction succeeds");
+        let stats =
+            unsafe { old.compact_prepared(&machine, &mut vmctx) }.expect("compaction succeeds");
         assert_eq!(
             stats,
             PreparedCompactionStats {

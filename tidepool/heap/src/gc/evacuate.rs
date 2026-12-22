@@ -16,9 +16,7 @@
 //! only at a quiescent point.
 
 use crate::descriptor_region::{DescriptorArena, DescriptorOldSpace, DescriptorSourceSpace};
-use crate::execution_descriptor::{
-    DescriptorState, DescriptorTraceError, ObjectDescriptor, ObjectKind,
-};
+use crate::execution_descriptor::{DescriptorState, DescriptorTraceError, ObjectKind};
 use crate::external_storage::{
     ExternalPayloadOwner, ExternalPointerSlots, ExternalStorageKind, ExternalStorageValidationError,
 };
@@ -28,7 +26,6 @@ use crate::gc::raw::{
 use crate::managed_reference::untag;
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::sync::Arc;
 
 /// The shape of one external payload as its owning ledger records it, so an
 /// export can copy exactly the published bytes.
@@ -167,8 +164,8 @@ impl Parcel {
     }
 
     /// Every distinct header word an object in the arena carries.
-    pub fn headers(&self) -> Result<Vec<usize>, DescriptorTraceError> {
-        self.descriptor_headers()
+    pub fn headers(&self) -> impl Iterator<Item = usize> + '_ {
+        self.arena.headers()
     }
 
     /// Every distinct address the parcel refers to outside its own arena: a
@@ -226,23 +223,6 @@ impl Parcel {
     /// scratch bound on import.
     pub fn externals(&self) -> usize {
         self.externals
-    }
-
-    /// Every descriptor an object in this parcel names, so an importer can
-    /// check that it installed the images they belong to.
-    pub fn descriptor_headers(&self) -> Result<Vec<usize>, DescriptorTraceError> {
-        let mut headers = Vec::new();
-        self.arena.walk_sealed(|_, descriptor| {
-            let header = descriptor.initial_header_word();
-            if !headers.contains(&header) {
-                headers
-                    .try_reserve(1)
-                    .map_err(|_| DescriptorTraceError::MetadataAllocation)?;
-                headers.push(header);
-            }
-            Ok(())
-        })?;
-        Ok(headers)
     }
 
     /// Refuse a parcel that could not be a settled value: a continuation is a
@@ -307,7 +287,7 @@ impl Parcel {
             descriptors,
         )?
         .copy(admitted, Some(external))?;
-        destination.seal(copied.bytes_copied)?;
+        destination.seal(copied.bytes_copied, descriptors)?;
         Ok((
             slots.into_iter().map(|slot| slot as usize).collect(),
             copied,
@@ -419,7 +399,6 @@ pub unsafe fn export_reachable(
     source: &dyn DescriptorSourceSpace,
     external_handles: usize,
     descriptors: &mut DescriptorSpace,
-    arena_descriptors: &[Arc<ObjectDescriptor>],
     exporter: &dyn PayloadExporter,
 ) -> Result<Parcel, DescriptorTraceError> {
     let payloads = ExportPayloads {
@@ -428,7 +407,7 @@ pub unsafe fn export_reachable(
         index: RefCell::new(HashMap::new()),
         failure: RefCell::new(None),
     };
-    let mut arena = DescriptorArena::reserve(capacity, arena_descriptors.iter().cloned())?;
+    let mut arena = DescriptorArena::reserve(capacity, descriptors)?;
     let mut slots: Vec<*mut u8> = roots.iter().map(|&root| root as *mut u8).collect();
     let root_ptrs: Vec<*mut *mut u8> = slots.iter_mut().map(|slot| slot as *mut *mut u8).collect();
     let outcome = copy_reachable_from_space(
@@ -441,7 +420,7 @@ pub unsafe fn export_reachable(
     );
     match outcome {
         Ok(copied) => {
-            arena.seal(copied.bytes_copied)?;
+            arena.seal(copied.bytes_copied, descriptors)?;
             let map = payloads.map();
             rewrite_payload_slots(&arena, &map)?;
             let mut externals = 0;
@@ -592,7 +571,9 @@ pub fn names_machine_storage(spaces: &MachineSpaces<'_>, encoded: usize) -> bool
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::execution_descriptor::ObjectDescriptor;
     use std::cell::Cell;
+    use std::sync::Arc;
     use tidepool_repr::execution_schema::testing;
 
     struct CountingPayloads {
@@ -637,7 +618,8 @@ mod tests {
         let descriptors = vec![Arc::clone(&array), Arc::clone(&bytes)];
         let children = 4200;
         let capacity = (children + 1) * 16;
-        let mut source = DescriptorArena::reserve(capacity, descriptors.iter().cloned()).unwrap();
+        let mut space = DescriptorSpace::new(descriptors.iter().cloned()).unwrap();
+        let mut source = DescriptorArena::reserve(capacity, &mut space).unwrap();
         let base = source.destination().as_mut_ptr();
         let mut slots = vec![2 * children as u64];
         for child in 0..children {
@@ -682,24 +664,13 @@ mod tests {
                     .write(exporter.payloads[child + 1].1.as_ptr().cast_mut().cast());
             }
         }
-        source.seal(capacity).unwrap();
+        source.seal(capacity, &mut space).unwrap();
         let source_before =
             unsafe { std::slice::from_raw_parts(base.cast::<u64>(), capacity / 8) }.to_vec();
         let payload_before = exporter.payloads[0].1.to_vec();
         let roots = [base as usize | usize::from(array.tag()); 2];
-        let mut space = DescriptorSpace::new(descriptors.iter().cloned()).unwrap();
         assert!(matches!(
-            unsafe {
-                export_reachable(
-                    &roots,
-                    16,
-                    &source,
-                    children + 1,
-                    &mut space,
-                    &descriptors,
-                    &exporter,
-                )
-            },
+            unsafe { export_reachable(&roots, 16, &source, children + 1, &mut space, &exporter,) },
             Err(DescriptorTraceError::InsufficientSpace { .. })
         ));
         assert_eq!(
@@ -715,7 +686,6 @@ mod tests {
                 &source,
                 children + 1,
                 &mut space,
-                &descriptors,
                 &exporter,
             )
         }

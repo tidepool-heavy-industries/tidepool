@@ -39,7 +39,7 @@ use tidepool_repr::shared_union::{SharedUnion, SharedUnionVisitor};
 /// callback can move these objects between the copy and publication.
 struct PendingParcel<'a, 'code> {
     receiver: &'a mut PreparedMachine<'code>,
-    descriptor_start: usize,
+    inserted_headers: Vec<usize>,
     payload_map: HashMap<usize, *mut u8>,
     added_arena: bool,
     committed: bool,
@@ -66,10 +66,9 @@ impl Drop for PendingParcel<'_, '_> {
             let released = receiver.machine.release_external_storage(payload);
             debug_assert!(released);
         }
-        for layout in receiver.descriptors.drain(self.descriptor_start..) {
-            receiver
-                .descriptor_registry
-                .remove(&layout.initial_header_word());
+        for header in self.inserted_headers.drain(..) {
+            let removed = receiver.descriptor_registry.remove(&header);
+            debug_assert!(removed.is_some());
         }
     }
 }
@@ -427,7 +426,6 @@ impl PreparedMachine<'_> {
                     &spaces,
                     nursery_externals + arena_externals,
                     &mut prepared.space,
-                    &self.descriptors,
                     &*self.machine,
                 )
             }
@@ -541,12 +539,11 @@ impl PreparedMachine<'_> {
                     .contains_key(&entry.descriptor.initial_header_word())
             })
             .collect();
-        let headers = parcel.headers().map_err(ExecutionError::Evacuation)?;
         self.handles.try_reserve_handles(1).map_err(|_| {
             runtime_error(&self.machine, crate::host_fns::RuntimeError::HeapOverflow)
         })?;
         let mut pending = PendingParcel {
-            descriptor_start: self.descriptors.len(),
+            inserted_headers: Vec::with_capacity(new_constructors.len()),
             receiver: self,
             payload_map: HashMap::with_capacity(parcel.payloads().len()),
             added_arena: false,
@@ -554,6 +551,7 @@ impl PreparedMachine<'_> {
         };
         let PendingParcel {
             receiver,
+            inserted_headers,
             payload_map,
             added_arena,
             ..
@@ -563,13 +561,13 @@ impl PreparedMachine<'_> {
             import_reps,
             &mapped_sites[1..],
             |receiver| {
-                receiver.descriptors.reserve(new_constructors.len());
                 for entry in &new_constructors {
                     let header = entry.descriptor.initial_header_word();
-                    receiver.descriptors.push(Arc::clone(&entry.descriptor));
-                    receiver.descriptor_registry.insert(
-                        header,
-                        super::DescriptorMetadata {
+                    if let std::collections::btree_map::Entry::Vacant(slot) =
+                        receiver.descriptor_registry.entry(header)
+                    {
+                        inserted_headers.push(header);
+                        slot.insert(super::DescriptorMetadata {
                             descriptor: Arc::clone(&entry.descriptor),
                             meaning: super::DescriptorMeaning::Constructor(
                                 super::ConstructorObservation {
@@ -577,28 +575,25 @@ impl PreparedMachine<'_> {
                                     fields: entry.declaration.field_reps.clone(),
                                 },
                             ),
-                        },
-                    );
+                        });
+                    }
                 }
 
                 // Observation of evaluated imports needs the pending layouts.
                 // Native dispatch and constructor identities stay unpublished.
                 for (_, entry) in &missing {
-                    receiver.extend_instance_descriptors(&entry.instance);
+                    receiver.extend_instance_descriptors(&entry.instance, |header| {
+                        inserted_headers.push(header)
+                    });
                 }
-                // The arena only owns descriptors that occur in this copy.
-                let layouts = headers
-                    .into_iter()
-                    .map(|header| {
-                        receiver
-                            .descriptor_registry
-                            .get(&header)
-                            .map(|metadata| Arc::clone(&metadata.descriptor))
-                            .ok_or(ExecutionError::Evacuation(
-                                DescriptorTraceError::UnknownDescriptor { address: header },
-                            ))
-                    })
-                    .collect::<Result<Vec<_>, _>>()?;
+                // Authenticate all distinct layouts before staging payloads.
+                for header in parcel.headers() {
+                    if !receiver.descriptor_registry.contains_key(&header) {
+                        return Err(ExecutionError::Evacuation(
+                            DescriptorTraceError::UnknownDescriptor { address: header },
+                        ));
+                    }
+                }
 
                 // Payloads first: the copier expands them through this machine's
                 // ledger, so the parcel must already point at ledger allocations.
@@ -647,7 +642,7 @@ impl PreparedMachine<'_> {
                     if parcel.bytes() == 0 {
                         return Ok(parcel.roots().to_vec());
                     }
-                    let mut arena = DescriptorArena::reserve(parcel.bytes(), layouts)
+                    let mut arena = DescriptorArena::reserve(parcel.bytes(), &mut prepared.space)
                         .map_err(ExecutionError::Evacuation)?;
                     receiver
                         .old_space

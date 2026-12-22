@@ -408,12 +408,8 @@ impl<'code> PreparedInvocation<'code> {
                 .cast::<*mut u8>()
         };
         let result = unsafe {
-            self.old_space.promote_prepared(
-                &self.machine,
-                &mut self.vmctx,
-                &[slot],
-                &self.instance.descriptors,
-            )
+            self.old_space
+                .promote_prepared(&self.machine, &mut self.vmctx, &[slot])
         };
         result.map_err(|cause| runtime_error(&self.machine, cause))
     }

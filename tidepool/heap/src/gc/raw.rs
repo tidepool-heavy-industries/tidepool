@@ -73,6 +73,8 @@ pub struct DescriptorSpace {
     static_catalog: Rc<RefCell<crate::static_region::StaticRegionCatalog>>,
     static_metrics: crate::static_region::StaticLookupMetrics,
     descriptors: HashMap<usize, Arc<ObjectDescriptor>>,
+    /// Reused when a promotion contains at most one distinct layout.
+    arena_scratch: HashMap<usize, Arc<ObjectDescriptor>>,
     object_starts: Vec<u64>,
     root_slots: Vec<usize>,
     selected_slots: Vec<usize>,
@@ -167,7 +169,31 @@ impl DescriptorSpace {
     /// Resolve a live header through this space's pinned descriptor owner.
     /// This validates metadata identity, not the provenance of an object pointer.
     pub fn live_descriptor(&self, header: usize) -> Option<&ObjectDescriptor> {
-        self.descriptors.get(&header).map(Arc::as_ref)
+        self.descriptor_owner(header).map(Arc::as_ref)
+    }
+
+    pub(crate) fn descriptor_owner(&self, header: usize) -> Option<&Arc<ObjectDescriptor>> {
+        self.descriptors.get(&header)
+    }
+
+    /// Even a full destination cannot pin more distinct layouts than
+    /// there are objects or descriptors. Reserve before forwarding.
+    pub(crate) fn reserve_arena_index(
+        &mut self,
+        max_objects: usize,
+    ) -> Result<HashMap<usize, Arc<ObjectDescriptor>>, DescriptorTraceError> {
+        let mut index = std::mem::take(&mut self.arena_scratch);
+        index
+            .try_reserve(max_objects.min(self.descriptors.len()))
+            .map_err(|_| DescriptorTraceError::MetadataAllocation)?;
+        Ok(index)
+    }
+
+    pub(crate) fn recycle_arena_index(&mut self, index: HashMap<usize, Arc<ObjectDescriptor>>) {
+        debug_assert!(index.is_empty());
+        if index.capacity() > self.arena_scratch.capacity() {
+            self.arena_scratch = index;
+        }
     }
 
     /// Pin the layouts that may occur in a prepared heap. The reusable bitmap
@@ -188,6 +214,7 @@ impl DescriptorSpace {
             )),
             static_metrics: crate::static_region::StaticLookupMetrics::new("collector"),
             descriptors: owners,
+            arena_scratch: HashMap::new(),
             object_starts: Vec::new(),
             root_slots: Vec::new(),
             selected_slots: Vec::new(),
@@ -590,6 +617,14 @@ pub(super) struct PreparedCopy<'a> {
 }
 
 impl PreparedCopy<'_> {
+    pub(super) fn seal_promoted(
+        &mut self,
+        arena: &mut crate::descriptor_region::DescriptorArena,
+        used: usize,
+    ) -> Result<(), DescriptorTraceError> {
+        arena.seal(used, self.descriptors)
+    }
+
     /// # Safety
     /// The caller must keep the raw source and every root slot live and
     /// exclusively owned from preparation through this copy. When promotion
@@ -3514,7 +3549,8 @@ mod descriptor_copy_tests {
         let result_extent = result.allocation_extent() as usize;
         let mut from = vec![0_u64; thunk_extent / 8];
         let mut to = vec![0_u64; thunk_extent / 8];
-        let mut old = DescriptorArena::reserve(result_extent, [Arc::clone(&result)]).unwrap();
+        let mut space = DescriptorSpace::new([Arc::clone(&thunk), Arc::clone(&result)]).unwrap();
+        let mut old = DescriptorArena::reserve(result_extent, &mut space).unwrap();
         let old_value = unsafe {
             let object = old.destination().as_mut_ptr();
             result.initialize_header(object);
@@ -3524,8 +3560,7 @@ mod descriptor_copy_tests {
             );
             object
         };
-        old.seal(result_extent).unwrap();
-        let mut space = DescriptorSpace::new([Arc::clone(&thunk), Arc::clone(&result)]).unwrap();
+        old.seal(result_extent, &mut space).unwrap();
         unsafe {
             let updated = write_object(
                 from.as_mut_ptr().cast(),

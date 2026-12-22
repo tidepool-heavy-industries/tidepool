@@ -192,7 +192,7 @@ unsafe fn promote_and_fixup_inner(
         descriptors,
     )
     .map_err(Preparation)?;
-    let (promoted, siblings) = match both.promote(previous, external) {
+    let (promoted, mut siblings) = match both.promote(previous, external) {
         Ok(result) => result,
         Err(cause) => {
             return Err(Incomplete(PromotionDiagnostic::copying(
@@ -212,8 +212,8 @@ unsafe fn promote_and_fixup_inner(
             ))
         })?;
     promoted_external_payloads.extend(siblings.visited_external_payloads());
-    destination
-        .seal(promoted.bytes_copied)
+    siblings
+        .seal_promoted(destination, promoted.bytes_copied)
         .map_err(|cause| Incomplete(PromotionDiagnostic::post_copy(cause)))?;
     let admitted = PromotedAndOld {
         promoted: destination,
@@ -301,7 +301,7 @@ pub unsafe fn compact_descriptor_arenas(
         })?;
     compacted_external_payloads.extend(descriptors.visited_external_payloads());
     destination
-        .seal(copied.bytes_copied)
+        .seal(copied.bytes_copied, descriptors)
         .map_err(|cause| Incomplete(PromotionDiagnostic::post_copy(cause)))?;
     Ok(CompactionResult {
         bytes_copied: copied.bytes_copied,
@@ -402,8 +402,7 @@ mod tests {
         let mut source = vec![0_u64; source_bytes / 8];
         let mut spare = vec![0_u64; source_bytes / 8];
         let mut descriptors = DescriptorSpace::new([Arc::clone(&descriptor)]).unwrap();
-        let mut destination =
-            DescriptorArena::reserve(source_bytes, [Arc::clone(&descriptor)]).unwrap();
+        let mut destination = DescriptorArena::reserve(source_bytes, &mut descriptors).unwrap();
         let (a, b, c) = unsafe {
             let base = source.as_mut_ptr().cast::<u8>();
             let c = write_node(base, extent * 2, &descriptor, std::ptr::null_mut());
@@ -479,7 +478,7 @@ mod tests {
                 }
                 let mut source = vec![0u64; bytes / 8];
                 let mut spare = vec![0u64; bytes / 8];
-                let mut arena = DescriptorArena::reserve(bytes, [descriptor.clone()]).unwrap();
+                let mut arena = DescriptorArena::reserve(bytes, &mut descriptors).unwrap();
                 let base = source.as_mut_ptr().cast::<u8>();
                 let mut roots = [0, 1, 2].map(|i| unsafe {
                     let child = if edges[i] == 3 {
@@ -548,8 +547,8 @@ mod tests {
         let extent = descriptor.allocation_extent() as usize;
         let mut source = vec![0u64; extent / 8];
         let mut spare = vec![0u64; extent / 8 - 1];
-        let mut arena = DescriptorArena::reserve(extent, [descriptor.clone()]).unwrap();
         let mut descriptors = DescriptorSpace::new([descriptor.clone()]).unwrap();
+        let mut arena = DescriptorArena::reserve(extent, &mut descriptors).unwrap();
         let base = source.as_mut_ptr().cast::<u8>();
         let mut root = unsafe { write_node(base, 0, &descriptor, std::ptr::null_mut()) };
         let roots = [std::ptr::from_mut(&mut root)];
@@ -583,8 +582,7 @@ mod tests {
         let mut source = vec![0_u64; source_bytes / 8];
         let mut spare = vec![0_u64; source_bytes / 8];
         let mut descriptors = DescriptorSpace::new([Arc::clone(&descriptor)]).unwrap();
-        let mut destination =
-            DescriptorArena::reserve(source_bytes, [Arc::clone(&descriptor)]).unwrap();
+        let mut destination = DescriptorArena::reserve(source_bytes, &mut descriptors).unwrap();
         let root_object = unsafe {
             let base = source.as_mut_ptr().cast::<u8>();
             write_node(base, 0, &descriptor, (base as usize + 8) as *mut u8)
@@ -632,8 +630,7 @@ mod tests {
         for corrupt_sibling in [true, false] {
             let mut source = vec![0_u64; extent / 8];
             let mut spare = vec![0_u64; extent / 8];
-            let mut destination =
-                DescriptorArena::reserve(extent, [Arc::clone(&descriptor)]).unwrap();
+            let mut destination = DescriptorArena::reserve(extent, &mut descriptors).unwrap();
             let mut selected = unsafe {
                 write_node(
                     source.as_mut_ptr().cast(),
@@ -702,8 +699,8 @@ mod tests {
         let extent = thunk.allocation_extent() as usize;
         let mut source = vec![0_u64; extent / 8];
         let mut spare = vec![0_u64; extent / 8];
-        let mut destination = DescriptorArena::reserve(extent, [Arc::clone(&thunk)]).unwrap();
         let mut descriptors = DescriptorSpace::new([Arc::clone(&thunk)]).unwrap();
+        let mut destination = DescriptorArena::reserve(extent, &mut descriptors).unwrap();
         let invalid = 0xdead_0008;
         let mut root = source.as_mut_ptr().cast::<u8>();
         unsafe {
@@ -758,8 +755,8 @@ mod tests {
         let mut source = vec![0_u64; extent / 8];
         let mut spare = vec![0_u64; extent / 8];
         let mut descriptors = DescriptorSpace::new([Arc::clone(&descriptor)]).unwrap();
-        let mut destination = DescriptorArena::reserve(extent, [Arc::clone(&descriptor)]).unwrap();
-        let mut previous = DescriptorArena::reserve(extent, [Arc::clone(&descriptor)]).unwrap();
+        let mut destination = DescriptorArena::reserve(extent, &mut descriptors).unwrap();
+        let mut previous = DescriptorArena::reserve(extent, &mut descriptors).unwrap();
         let source_object = unsafe {
             write_node(
                 source.as_mut_ptr().cast(),
@@ -783,7 +780,7 @@ mod tests {
             );
             object
         };
-        previous.seal(extent).unwrap();
+        previous.seal(extent, &mut descriptors).unwrap();
         let old_field =
             unsafe { old_object.add(descriptor.trace_offsets()[0] as usize) as *mut *mut u8 };
         let mut source_root = source_object;
@@ -837,8 +834,9 @@ mod tests {
     fn arena_compaction_copies_a_shared_cross_arena_graph_once() {
         let descriptor = descriptor();
         let extent = descriptor.allocation_extent() as usize;
-        let mut first = DescriptorArena::reserve(extent * 2, [Arc::clone(&descriptor)]).unwrap();
-        let mut second = DescriptorArena::reserve(extent, [Arc::clone(&descriptor)]).unwrap();
+        let mut descriptors = DescriptorSpace::new([Arc::clone(&descriptor)]).unwrap();
+        let mut first = DescriptorArena::reserve(extent * 2, &mut descriptors).unwrap();
+        let mut second = DescriptorArena::reserve(extent, &mut descriptors).unwrap();
         let tag = usize::from(descriptor.tag());
         let child = unsafe {
             let child = write_node(
@@ -852,8 +850,8 @@ mod tests {
             write_node(base, extent, &descriptor, std::ptr::null_mut());
             child
         };
-        first.seal(extent * 2).unwrap();
-        second.seal(extent).unwrap();
+        first.seal(extent * 2, &mut descriptors).unwrap();
+        second.seal(extent, &mut descriptors).unwrap();
         let parent = first.destination().as_mut_ptr();
         let arenas = [first, second];
         let mut parent_root = (parent as usize | tag) as *mut u8;
@@ -862,9 +860,7 @@ mod tests {
             &mut parent_root as *mut *mut u8,
             &mut child_root as *mut *mut u8,
         ];
-        let mut descriptors = DescriptorSpace::new([Arc::clone(&descriptor)]).unwrap();
-        let mut destination =
-            DescriptorArena::reserve(extent * 3, [Arc::clone(&descriptor)]).unwrap();
+        let mut destination = DescriptorArena::reserve(extent * 3, &mut descriptors).unwrap();
         let result = unsafe {
             compact_descriptor_arenas(
                 &roots,
@@ -904,7 +900,7 @@ mod tests {
         );
 
         let invalid = 0xdead_0008;
-        let mut broken = DescriptorArena::reserve(extent, [Arc::clone(&descriptor)]).unwrap();
+        let mut broken = DescriptorArena::reserve(extent, &mut descriptors).unwrap();
         let mut root = unsafe {
             write_node(
                 broken.destination().as_mut_ptr(),
@@ -913,10 +909,10 @@ mod tests {
                 invalid as *mut u8,
             )
         };
-        broken.seal(extent).unwrap();
+        broken.seal(extent, &mut descriptors).unwrap();
         let source = [broken];
         let roots = [&mut root as *mut *mut u8];
-        let mut destination = DescriptorArena::reserve(extent, [Arc::clone(&descriptor)]).unwrap();
+        let mut destination = DescriptorArena::reserve(extent, &mut descriptors).unwrap();
         let failure = unsafe {
             compact_descriptor_arenas(
                 &roots,
@@ -1005,9 +1001,7 @@ mod tests {
         let mut spare = vec![0_u64; source_bytes / 8];
         let mut descriptors =
             DescriptorSpace::new([Arc::clone(&external), Arc::clone(&leaf)]).unwrap();
-        let mut destination =
-            DescriptorArena::reserve(source_bytes, [Arc::clone(&external), Arc::clone(&leaf)])
-                .unwrap();
+        let mut destination = DescriptorArena::reserve(source_bytes, &mut descriptors).unwrap();
         let (selected_object, sibling_object, leaf_object, payload) = unsafe {
             let base = source.as_mut_ptr().cast::<u8>();
             let leaf_object = write_node(base, extent * 2, &leaf, std::ptr::null_mut());
@@ -1061,8 +1055,7 @@ mod tests {
         unsafe { *payload.0.get() = invalid as *mut u8 };
         let mut next_source = vec![0_u64; extent / 8];
         let mut next_spare = vec![0_u64; extent / 8];
-        let mut next_destination =
-            DescriptorArena::reserve(extent, [Arc::clone(&external)]).unwrap();
+        let mut next_destination = DescriptorArena::reserve(extent, &mut descriptors).unwrap();
         let mut next_root = unsafe {
             write_external(
                 next_source.as_mut_ptr().cast(),
