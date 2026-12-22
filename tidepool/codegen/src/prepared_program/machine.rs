@@ -72,6 +72,37 @@ mod batch;
 mod native_slots;
 pub use native_slots::{PreparedWorldNativeSlots, WorldNativeInstanceWitness};
 #[cfg(test)]
+fn interrupt_installation(install: impl FnOnce()) {
+    use tracing_subscriber::layer::SubscriberExt;
+
+    struct InterruptPublication;
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for InterruptPublication {
+        fn on_event(
+            &self,
+            event: &tracing::Event<'_>,
+            _: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            if (event.metadata().target() == "tidepool_codegen::image_install"
+                && event.metadata().fields().field("image_instance").is_some())
+                || event
+                    .metadata()
+                    .fields()
+                    .field("absorption_added_storage_entries")
+                    .is_some()
+            {
+                std::panic::panic_any(InterruptPublication);
+            }
+        }
+    }
+
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let subscriber = tracing_subscriber::registry().with(InterruptPublication);
+        tracing::subscriber::with_default(subscriber, install);
+    }));
+    assert!(result.unwrap_err().is::<InterruptPublication>());
+}
+
+#[cfg(test)]
 mod literal_manifest_tests;
 pub use batch::{
     BatchDependencyComponent, BatchDependencyGraph, BatchImport, BatchInstallReceipt,
@@ -811,16 +842,12 @@ struct InstallTransaction<'a, 'code> {
     /// Nursery cursor after any capacity collection and before candidate
     /// objects. Rollback must not leave unregistered objects in the scan range.
     candidate_alloc_start: Option<*mut u8>,
-    provisional_handles: Vec<PreparedHandle>,
     committed: bool,
 }
 
 impl Drop for InstallTransaction<'_, '_> {
     fn drop(&mut self) {
         if !self.committed {
-            for handle in self.provisional_handles.drain(..) {
-                self.machine.release(handle);
-            }
             if let Some(start) = self.candidate_alloc_start {
                 self.machine.vmctx.alloc_ptr = start;
             }
@@ -1231,7 +1258,7 @@ impl<'code> PreparedMachine<'code> {
         compiled: &CompiledProgram,
         instance: &InstanceImage,
         environment: &InstallationEnvironment,
-    ) {
+    ) -> super::static_bytes::PinnedBytesAbsorption {
         self.extend_instance_descriptors(instance, |_| {});
         self.machine.register_prepared_constructors(
             compiled
@@ -1248,7 +1275,7 @@ impl<'code> PreparedMachine<'code> {
         self.interner.commit_externals(&compiled.externals);
         // Publish exact literal storage only after all fallible install steps.
         self.machine
-            .absorb_interned_bytes(compiled.bytes.allocations());
+            .absorb_interned_bytes(compiled.bytes.allocations())
     }
 
     fn install_catalog_after_stage(

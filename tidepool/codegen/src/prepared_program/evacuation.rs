@@ -546,7 +546,7 @@ impl PreparedMachine<'_> {
             added_arena,
             ..
         } = &mut pending;
-        let payload = receiver.install_parcel_images(
+        let (payload, mut absorbed) = receiver.install_parcel_images(
             &missing,
             import_reps,
             &mapped_sites[1..],
@@ -672,7 +672,7 @@ impl PreparedMachine<'_> {
 
         // No fallible steps remain. A settled constructor can retain
         // literal bytes after the last image that named them has retired.
-        receiver.machine.absorb_interned_bytes(&literals);
+        absorbed += receiver.machine.absorb_interned_bytes(&literals);
         if *added_arena {
             receiver.machine.arm_write_barrier();
         }
@@ -689,15 +689,13 @@ impl PreparedMachine<'_> {
                 .interner
                 .commit_declaration(&entry.declaration, &entry.descriptor);
         }
-        let rep = rep.runtime_rep();
-        let raw = receiver.handles.insert_handle(payload, realm, rep);
-        receiver
-            .handles
-            .extend_handle_sites(raw, mapped_sites[0].clone());
         pending.committed = true;
-        pending
-            .receiver
-            .trace_installation(missing.iter().map(|(id, _)| *id));
+        drop(pending);
+        self.trace_installation(missing.iter().map(|(id, _)| *id), absorbed);
+        let rep = rep.runtime_rep();
+        let raw =
+            self.handles
+                .insert_handle_with_sites(payload, realm, rep, mapped_sites[0].clone());
         let programs = image_programs
             .into_iter()
             .zip(images.into_iter().map(|image| image.image))

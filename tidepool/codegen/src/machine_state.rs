@@ -2694,16 +2694,15 @@ impl MachineState {
     pub(crate) fn absorb_interned_bytes(
         &self,
         other: &crate::prepared_program::static_bytes::LiteralAllocations,
-    ) {
+    ) -> crate::prepared_program::static_bytes::PinnedBytesAbsorption {
         let mut pool = self.interned_bytes.borrow_mut();
         if pool.contains_allocations(other) {
-            return;
+            return Default::default();
         }
         // Copy the lookup tables only while an outstanding compile still
         // holds this pool snapshot. Compiled images own their used manifest
         // independently, so installed images do not prolong that snapshot.
-        let absorption = Arc::make_mut(&mut pool).absorb(other);
-        pool.report_residency(absorption);
+        Arc::make_mut(&mut pool).absorb(other)
     }
 
     /// Resolve a literal `Addr#` against the one permanent pool.

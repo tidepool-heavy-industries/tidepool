@@ -1,5 +1,6 @@
 //! Atomic installation of mutually importing native group images.
 
+use super::super::static_bytes::PinnedBytesAbsorption;
 use super::super::{
     DemandedPackageImage, InheritedSourceDemand, NativeInstanceLease, PackageInstanceLease,
     PreparedNativeCode, SourceBinder, SourceInstanceLease,
@@ -577,9 +578,18 @@ impl<'code, I> Candidate<'code, I> {
     }
 }
 
+/// The cell unregisters itself if publication or its observer unwinds.
+/// Only a delivered lease needs a handle in the machine ledger.
+struct StagedLease {
+    root: crate::old_space::OwnedRootCell,
+    rep: RuntimeRep,
+    sites: SiteDependencies,
+}
+
 struct PublishedBatch<T> {
     programs: Vec<ProgramId>,
-    handles: Vec<PreparedHandle>,
+    staged: Vec<StagedLease>,
+    literals: PinnedBytesAbsorption,
     heap_reserve: usize,
     result: T,
 }
@@ -1000,34 +1010,14 @@ impl<'code> PreparedMachine<'code> {
 
         let PublishedBatch {
             programs: ids,
-            handles,
+            staged,
+            literals,
             heap_reserve,
             result: (),
         } = self.install_candidates(candidates, &requests, |machine, candidates| {
             machine.link_batch(candidates, &external)
         })?;
-        let mut source_attachments = Vec::new();
-        let leases = requests
-            .into_iter()
-            .zip(handles)
-            .map(|(request, handle)| {
-                let domain = request.export.domain;
-                self.handles.retain_native_instance(
-                    handle.raw,
-                    ids[request.group],
-                    request.export.binding,
-                );
-                let lease = request
-                    .export
-                    .into_lease(GroupInstanceId::from(ids[request.group]), handle);
-                source_attachments.push(super::super::NativeInstanceAttachment::installed(
-                    domain,
-                    lease.clone(),
-                ));
-                lease
-            })
-            .collect();
-        self.trace_installation(ids.iter().copied());
+        self.trace_installation(ids.iter().copied(), literals);
         if let (Some(started), Some(summary)) = (observation, closure_summary) {
             tracing::debug!(target: "tidepool_codegen::image_install",
                 candidates = ids.len(), imports = summary.imports,
@@ -1046,6 +1036,34 @@ impl<'code> PreparedMachine<'code> {
                 batch_total_ns = started.elapsed().as_nanos() as u64,
                 "native batch closure summary");
         }
+        let mut source_attachments = Vec::new();
+        let leases = requests
+            .into_iter()
+            .zip(staged)
+            .map(|(request, lease)| {
+                let raw = self.handles.insert_handle_with_sites(
+                    lease.root,
+                    RealmId::ROOT,
+                    lease.rep,
+                    lease.sites,
+                );
+                let handle = PreparedHandle::new(raw, lease.rep);
+                let domain = request.export.domain;
+                self.handles.retain_native_instance(
+                    handle.raw,
+                    ids[request.group],
+                    request.export.binding,
+                );
+                let lease = request
+                    .export
+                    .into_lease(GroupInstanceId::from(ids[request.group]), handle);
+                source_attachments.push(super::super::NativeInstanceAttachment::installed(
+                    domain,
+                    lease.clone(),
+                ));
+                lease
+            })
+            .collect();
         Ok(BatchInstallReceipt {
             programs: ids,
             dependencies,
@@ -1059,7 +1077,9 @@ impl<'code> PreparedMachine<'code> {
     pub(in crate::prepared_program) fn trace_installation(
         &self,
         programs: impl IntoIterator<Item = ProgramId>,
+        literals: PinnedBytesAbsorption,
     ) {
+        literals.report(&self.machine);
         if !tracing::enabled!(target: "tidepool_codegen::image_install", tracing::Level::INFO) {
             return;
         }
@@ -1111,7 +1131,6 @@ impl<'code> PreparedMachine<'code> {
             owners,
             stack_maps,
             candidate_alloc_start: None,
-            provisional_handles: Vec::with_capacity(requests.len()),
             committed: false,
         };
         let result = transaction.machine.stage_batch(
@@ -1120,11 +1139,9 @@ impl<'code> PreparedMachine<'code> {
             &mut transaction.candidate_alloc_start,
             link,
         )?;
-        transaction.machine.stage_batch_leases(
-            &candidates,
-            requests,
-            &mut transaction.provisional_handles,
-        )?;
+        let staged = transaction
+            .machine
+            .stage_batch_leases(&candidates, requests)?;
         let catalog = transaction.machine.install_catalog_after_stage()?;
         let roots = candidates.iter().try_fold(0usize, |total, candidate| {
             total
@@ -1136,9 +1153,8 @@ impl<'code> PreparedMachine<'code> {
             .machine
             .try_reserve_persistent_roots(roots)
             .map_err(|cause| runtime_error(&transaction.machine.machine, cause))?;
-        transaction.machine.commit_batch_metadata(&candidates);
+        let literals = transaction.machine.commit_batch_metadata(&candidates);
         transaction.committed = true;
-        let handles = std::mem::take(&mut transaction.provisional_handles);
         drop(transaction);
         if let Some(catalog) = catalog {
             self.static_catalog = Some(catalog);
@@ -1181,7 +1197,8 @@ impl<'code> PreparedMachine<'code> {
         }
         Ok(PublishedBatch {
             programs: ids,
-            handles,
+            staged,
+            literals,
             heap_reserve,
             result,
         })
@@ -1240,10 +1257,10 @@ impl<'code> PreparedMachine<'code> {
         bind_exact_imports(compiled, &candidate.roots, |_, slot| {
             self.native_export(*bindings.get(&slot.identity)?)
         })?;
-        self.install_candidates(vec![candidate], &[], |machine, candidates| {
+        let installed = self.install_candidates(vec![candidate], &[], |machine, candidates| {
             machine.link_handles(candidates, &external)
         })?;
-        self.trace_installation([id]);
+        self.trace_installation(installed.programs, installed.literals);
         Ok(id)
     }
 
@@ -1305,7 +1322,7 @@ impl<'code> PreparedMachine<'code> {
         reps: &[super::super::evacuation::ParcelRootRep],
         sites: &[SiteDependencies],
         copy: impl FnOnce(&mut Self) -> Result<Vec<usize>, ExecutionError>,
-    ) -> Result<crate::old_space::OwnedRootCell, ExecutionError> {
+    ) -> Result<(crate::old_space::OwnedRootCell, PinnedBytesAbsorption), ExecutionError> {
         let mut candidates = Vec::with_capacity(missing.len());
         for &(id, image) in missing {
             let range = image.imports.clone();
@@ -1356,15 +1373,15 @@ impl<'code> PreparedMachine<'code> {
             crate::old_space::OwnedRootCell::new(&machine.machine, *value as *mut u8)
                 .map_err(|cause| runtime_error(&machine.machine, cause))
         })?;
-        Ok(installed.result)
+        Ok((installed.result, installed.literals))
     }
 
     fn stage_batch_leases<I>(
-        &mut self,
+        &self,
         candidates: &[Candidate<'code, I>],
         requests: &[BatchLeaseRequest],
-        provisional: &mut Vec<PreparedHandle>,
-    ) -> Result<(), ExecutionError> {
+    ) -> Result<Vec<StagedLease>, ExecutionError> {
+        let mut staged = Vec::with_capacity(requests.len());
         for request in requests {
             let candidate = &candidates[request.group];
             let export = &candidate.program.get().top_exports[&request.export.binding];
@@ -1376,20 +1393,16 @@ impl<'code> PreparedMachine<'code> {
             if word == 0 {
                 return Err(ExecutionError::MissingEntry(request.export.binding));
             }
-            // Candidate objects are fully initialized. No collection runs
-            // before commit or rollback, and rollback releases this root.
             let root = crate::old_space::OwnedRootCell::new(&self.machine, word as *mut u8)
                 .map_err(|cause| runtime_error(&self.machine, cause))?;
             let sites = SiteDependencies::union_many(candidate.sites.values());
-            let raw = self
-                .handles
-                .insert_handle_with_sites(root, RealmId::ROOT, export.rep, sites);
-            provisional.push(PreparedHandle {
-                raw,
+            staged.push(StagedLease {
+                root,
                 rep: export.rep,
+                sites,
             });
         }
-        Ok(())
+        Ok(staged)
     }
 
     fn stage_batch<I, T>(
@@ -1424,7 +1437,11 @@ impl<'code> PreparedMachine<'code> {
     /// No fallible work remains after catalog acquisition. In particular,
     /// raw code/environment pointers must not enter the dispatch table while
     /// an installation error can still drop their owners.
-    fn commit_batch_metadata<I>(&mut self, candidates: &[Candidate<'code, I>]) {
+    fn commit_batch_metadata<I>(
+        &mut self,
+        candidates: &[Candidate<'code, I>],
+    ) -> PinnedBytesAbsorption {
+        let mut literals = PinnedBytesAbsorption::default();
         for candidate in candidates {
             // Every dynamic top and import slot was just initialized in
             // this private block. Registration cannot move the heap.
@@ -1435,12 +1452,13 @@ impl<'code> PreparedMachine<'code> {
                     .expect("each initialized slot is within the candidate block");
                 self.machine.register_persistent_root(address);
             }
-            self.commit_install_metadata(
+            literals += self.commit_install_metadata(
                 candidate.program.get(),
                 &candidate.instance,
                 &candidate.environment,
             );
         }
+        literals
     }
 }
 
@@ -2383,35 +2401,14 @@ mod tests {
 
     #[test]
     fn image_install_tracing_can_only_observe_a_whole_committed_cycle() {
-        use tracing_subscriber::layer::SubscriberExt;
-
-        struct InterruptPublication;
-        impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for InterruptPublication {
-            fn on_event(
-                &self,
-                event: &tracing::Event<'_>,
-                _: tracing_subscriber::layer::Context<'_, S>,
-            ) {
-                if event.metadata().target() == "tidepool_codegen::image_install"
-                    && event.metadata().fields().field("image_instance").is_some()
-                {
-                    std::panic::panic_any(InterruptPublication);
-                }
-            }
-        }
-
         let batch = cyclic_pair();
         let mut machine = PreparedMachine::empty(PreparedMachineOptions {
             nursery_bytes: 4096,
         })
         .unwrap();
-        let published = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let subscriber = tracing_subscriber::registry().with(InterruptPublication);
-            tracing::subscriber::with_default(subscriber, || {
-                machine.install_shared_batch(batch()).unwrap()
-            })
-        }));
-        assert!(published.unwrap_err().is::<InterruptPublication>());
+        interrupt_installation(|| {
+            machine.install_shared_batch(batch()).unwrap();
+        });
         // Every published dispatch pointer and root block must still have its owner.
         assert_eq!(machine.programs.retained.len(), 2);
         let retired = machine.collect_major(machine.quiesce().unwrap()).unwrap();
@@ -3256,6 +3253,29 @@ mod tests {
         ));
         assert_eq!(machine.residency(), before);
         assert_eq!(machine.disposition(), MachineDisposition::Unavailable);
+    }
+
+    #[test]
+    fn interrupted_installation_releases_undelivered_leases() {
+        let export = caf_export();
+        let mut machine = PreparedMachine::empty(PreparedMachineOptions {
+            nursery_bytes: 4096,
+        })
+        .unwrap();
+        interrupt_installation(|| {
+            machine
+                .install_shared_batch_with_leases(
+                    vec![BatchProgram {
+                        image: Arc::clone(&export.image),
+                        imports: vec![],
+                    }],
+                    vec![BatchLeaseRequest::new(0, export)],
+                )
+                .unwrap();
+        });
+        assert_eq!(machine.handle_count(), 0);
+        let retired = machine.collect_major(machine.quiesce().unwrap()).unwrap();
+        assert_eq!(retired.programs.len(), 1);
     }
 
     #[test]

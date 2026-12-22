@@ -158,6 +158,30 @@ fn shared_image_admits_reused_and_new_literal_addresses_without_retaining_source
 }
 
 #[test]
+fn interrupted_literal_parcel_keeps_images_and_releases_the_undelivered_handle() {
+    let (mut source, image, _, _) = source_and_image();
+    let source_id = source.install_shared(image, ImportBindings::new()).unwrap();
+    let entry = source.retain_top(source_id, ValueId(0)).unwrap();
+    let parcel = source.export_parcel(entry).unwrap();
+    assert_eq!(parcel.images().len(), 1);
+    let retry = source.export_parcel(entry).unwrap();
+    drop(source);
+
+    let mut receiver = receiver();
+    interrupt_installation(|| {
+        receiver.import_parcel(parcel, RealmId::ROOT).unwrap();
+    });
+    assert_eq!(receiver.programs.retained.len(), 2);
+    assert_eq!(receiver.handle_count(), 0);
+    // The receiver's original image and the imported one are both unpinned.
+    let retired = receiver.collect_major(receiver.quiesce().unwrap()).unwrap();
+    assert_eq!(retired.programs.len(), 2);
+    assert_eq!(receiver.handle_count(), 0);
+    let imported = receiver.import_parcel(retry, RealmId::ROOT).unwrap();
+    assert!(receiver.release(imported.value));
+}
+
+#[test]
 fn parcel_image_admits_reused_literal_after_source_machine_drop() {
     let (mut source, image, unrelated_owner, reused_address) = source_and_image();
     let source_id = source
@@ -226,9 +250,11 @@ fn repeated_literals_allocate_payload_once_across_plan_publish_and_snapshot() {
         assert_eq!(image.logical_suffix(address), Some(value.as_slice()));
         assert_eq!(retained.len(), size + 1);
         assert_eq!(retained[size], 0);
-        let install = measure(|| machine.absorb_interned_bytes(image.allocations()))
-            .1
-            .requested_bytes();
+        let install = measure(|| {
+            machine.absorb_interned_bytes(image.allocations());
+        })
+        .1
+        .requested_bytes();
         let snapshot = machine.interned_bytes();
         let warm = measure(|| {
             let reused = plan(&program);
@@ -237,9 +263,11 @@ fn repeated_literals_allocate_payload_once_across_plan_publish_and_snapshot() {
         .1
         .requested_bytes();
         let delta = plan(&byte_program("Delta", None));
-        let extend = measure(|| machine.absorb_interned_bytes(delta.allocations()))
-            .1
-            .requested_bytes();
+        let extend = measure(|| {
+            machine.absorb_interned_bytes(delta.allocations());
+        })
+        .1
+        .requested_bytes();
         assert!(snapshot.get(REUSED).is_none());
         assert!(machine.interned_bytes().get(REUSED).is_some());
         [cold, install, warm, extend]

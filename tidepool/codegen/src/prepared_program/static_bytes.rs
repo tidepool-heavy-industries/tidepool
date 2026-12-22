@@ -85,6 +85,30 @@ pub(crate) struct PinnedBytesAbsorption {
     storage_bytes: usize,
 }
 
+impl std::ops::AddAssign for PinnedBytesAbsorption {
+    fn add_assign(&mut self, other: Self) {
+        self.storage_entries += other.storage_entries;
+        self.storage_bytes += other.storage_bytes;
+    }
+}
+
+impl PinnedBytesAbsorption {
+    pub(super) fn report(self, machine: &crate::machine_state::MachineState) {
+        if self.storage_entries == 0
+            || std::env::var("TIDEPOOL_MEMORY_DETAIL").as_deref() != Ok("1")
+        {
+            return;
+        }
+        let pool = machine.interned_bytes();
+        tracing::info!(target: "tidepool_codegen::prepared_compile",
+            lifetime_storage_entries = pool.storage_entries(),
+            lifetime_storage_bytes = pool.storage_bytes(),
+            absorption_added_storage_entries = self.storage_entries,
+            absorption_added_storage_bytes = self.storage_bytes,
+            "permanent literal pool residency");
+    }
+}
+
 impl PinnedBytes {
     /// A package or source import already has backing storage. A fresh
     /// local literal needs exactly one allocation with GHC's implicit NUL.
@@ -207,25 +231,6 @@ impl PinnedBytes {
             }
         }
         added
-    }
-
-    /// Physical storage includes duplicate content at distinct embedded addresses.
-    pub(crate) fn report_residency(&self, absorption: PinnedBytesAbsorption) {
-        if std::env::var("TIDEPOOL_MEMORY_DETAIL").as_deref() == Ok("1") {
-            let lifetime_storage_entries = self.allocations.by_address.len();
-            let lifetime_storage_bytes: usize = self
-                .allocations
-                .by_address
-                .values()
-                .map(|literal| literal.storage.len())
-                .sum();
-            tracing::info!(target: "tidepool_codegen::prepared_compile",
-                lifetime_storage_entries,
-                lifetime_storage_bytes,
-                absorption_added_storage_entries = absorption.storage_entries,
-                absorption_added_storage_bytes = absorption.storage_bytes,
-                "permanent literal pool residency");
-        }
     }
 
     /// Observe only logical literal bytes, excluding the implicit terminal NUL.
