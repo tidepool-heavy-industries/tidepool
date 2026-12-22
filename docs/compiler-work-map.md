@@ -105,6 +105,13 @@ generated file again. The host keeps a checked index with the pinned base
 and borrows its rows through the generated insertions. Ordinary recovery
 keeps a complete filesystem document.
 
+On initial qualification the worker can borrow a committed sibling's
+diagnostic-free headers and ordered HOME edges. The selected primary,
+dependency policy and physical owner set must agree. The receiving driver
+still checks reachability and exclusions and supplies its own locations.
+The same ticket scan offers canonical bodies for independent version checks.
+The sibling supplies no mutable header table or installed HOME details.
+
 A successor with the same authenticated primary selection can also borrow
 its predecessor's interface decoder. A closed canonical selection may retain
 its exact HOME allocations when GHC tied the details in the worker boot
@@ -169,12 +176,29 @@ It keeps the full defining identities and module context. Admitted nonlocal
 groups are imports. If an auxiliary root or local edge needs a HOME binder
 outside that partition, ordinary recovery supplies the diagnostic or body.
 
+An executable item selects the final projection validated by its own
+stage. Its certificate can carry that projection's executable digest,
+ordered global witnesses and Original uses directly. Another projection
+with identical bytes cannot supply the proof. The item still checks physical
+package custody and derives its own retained inputs.
+
+When Rust selects the reachable native closure, it carries the actual
+occurrences and their ordered import slots. An inherited edge within a single
+issued closure already has both endpoints checked. A crossing to another
+owner requires a new check. Recovery validates the recorded rows independently.
+
 The Rust installer follows physical dependencies of a checked execution
 entry. Acquired components outside that closure still participate in
 constructor validation. A resident engine can provide its existing apply
 helper after the current selection passes validation. Batch installation
 checks constructor conflicts across the entire ordered input before committing
 metadata once.
+
+For a saturated call to an evaluated global with an exact entry signature
+and concrete result contract, the installer can supply the entry address and
+defining environment from the verified batch or native lease. The closure
+itself stays in a traced root. An ordinary handle or parcel uses the dynamic
+dispatcher. Count the resolver calls separately from the compiled slots.
 
 An issued Rust view carries separate membership for selected roots and
 for all retained roots. Reopening the view can reuse those memberships.
@@ -257,6 +281,17 @@ requires the current source observation, canonical interface, native edges and
 package custody. Each turn still issues its own compiler roles, executable
 selection and installation permissions. Durable records carry the existing
 self-contained products and need no live support file to reopen.
+
+A checked pure expression has an ordered item and a stage, but no native
+target. Its `TPCWDISCARD1` proof must agree with the checked lift and segment.
+An effectful expression or wildcard bind still executes and can suspend.
+The continuation carries the decision to discard the result through resume.
+Neither path needs to present an unused value. A binding or declaration
+still publishes through its own checked operation.
+
+Every item advances the ordered position. If there is no primary update,
+binding occurrence delta or change in query scope, the next position shares
+the restoration and worker residency hint. Residency is rechecked on use.
 
 The initial request fixes external native acquisition and its inventory owner.
 Each accepted item can advance compiler source/TYPE support and retain its exact
@@ -541,7 +576,7 @@ component fixture and compiler-test setup failures are recorded separately.
 |---|---|
 | Compiler boundary qualification | At `0197741519`, affected production/cfg compilation passes. The [checked-value type-closure leaf](/srv/swarm/evidence/inanna/g2-sol-tranche-20261022/validation/linked-0197-checked-value-one.log) executes 1/1 and reaches all four explicit/inferred and normal/delayed branches, complete TYPE closure, owner refusals and the SOURCE/TYPE distinction. Nested actual-candidate 1/1 and codec 4/4 passes retain their separate scope. The [Context9 control](/srv/swarm/evidence/inanna/g2-sol-tranche-20261022/validation/linked-1d5c-context-nine-one.log) passes 1/1 at `1d5c7d86f8`, covering omitted fields, missing roots, restore and unchanged reuse. Broader snapshot histories remain unqualified; earlier target/TYPE/prefix/package/support results belong to their recorded predecessor sources. |
 | Runtime selection/publication | Current runtime production compilation is not an executed runtime history. Staged World, runtime recovery from acquired-owner/Context9 snapshots, Text/Display, acknowledgement and ordinary publication remain unqualified. The native target-proof and checked-import completion boundaries are source-reviewed; their component results do not qualify the ordinary journey. V's warm lane owns exact source pins and terminal reports. |
-| World expression reservation | Expressions have generation-free placement and zero capture binders or Val interfaces. Admission digests bind each fresh parser allocation, while clones retain the same identity. Original typechecking and native entry/site/source/prefix authentication remain mandatory. Focused semantic histories cover bare/effectful execution, callback lifetime and cleanup. |
+| World expression reservation | Expressions have generation-free placement and zero capture binders or Val interfaces. Admission digests bind each fresh parser allocation, while clones retain the same identity. All items require typechecking and authenticated source and prefix. Executable items also require a native entry and site checks. Pure discards require their checked-only proof. Focused semantic histories cover bare/effectful execution, callback lifetime and cleanup. |
 | Native build and custody qualification | Native actions require `bind_owned` and declared compiler-service resources; portable actions remain direct. Qualify actual catalog production and the exact frozen bundle through [package qualification](../build/package/qualification.py). Retain exact-source limits on custody/recovery passes. |
 | Joined ordinary workflow | Execute finite source → installer → public World → repeated package-using cells, A retirement and new B execution with genuine captured-A refusal. Qualify discovery, private inputs, reload and caller loss before selected Persona startup and real DeepSeek smoke on one bundle. |
 
