@@ -121,6 +121,9 @@ pub enum HostWorkCounter {
     /// Previously issued nodes and internal child edges retained on this demand.
     NativeClosureReuseNode,
     NativeClosureReuseEdge,
+    /// Exact inherited closure owners adopted and interior members visited.
+    NativeClosureWholeOwnerReuse,
+    NativeClosureInheritedInteriorVisit,
     /// Construction passes and edge validation or selector issuance.
     NativeClosureConstructionNodeVisit,
     NativeClosureConstructionEdgeVisit,
@@ -286,6 +289,8 @@ impl HostWorkCounter {
         Self::NativeClosureDemandEdgeVisit,
         Self::NativeClosureReuseNode,
         Self::NativeClosureReuseEdge,
+        Self::NativeClosureWholeOwnerReuse,
+        Self::NativeClosureInheritedInteriorVisit,
         Self::NativeClosureConstructionNodeVisit,
         Self::NativeClosureConstructionEdgeVisit,
         Self::NativeTargetSelectedHomeGroup,
