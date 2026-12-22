@@ -2915,15 +2915,30 @@ fn seal_turn_outputs_with_validation(
             "turn source changed after worker compile".into(),
         ));
     }
+    let preview = offer
+        .activation_preview
+        .as_ref()
+        .map(|preview| {
+            preview.seal(
+                output_dir,
+                request_admission.ok_or_else(|| {
+                    CompileError::ExtractFailed("preview requires exact request admission".into())
+                })?,
+                source,
+                prepared,
+            )
+        })
+        .transpose()?;
     let product_bytes = CompilerSidecar::ModuleProducts.read_observed(output_dir, validation)?;
     let packages = CompilerSidecar::ModulePackageImports.read_observed(output_dir, validation)?;
     let evidence_bytes = CompilerSidecar::Dependencies.read_observed(output_dir, validation)?;
     timing::record_inventory_work("products.decode.before", output_dir, &validation.inventory);
     let start = Instant::now();
-    let ordinary_products = certified_products::ParsedModuleProducts::decode_with_operation(
+    let ordinary_products = certified_products::ParsedModuleProducts::decode_turn_with_operation(
         &product_bytes,
         &packages,
         validation.inventory.clone(),
+        preview.as_ref().map(|authority| authority.request()),
     )
     .map_err(compiler_evidence_failure)?;
     timing::record_inventory_work("products.decode.after", output_dir, &validation.inventory);
@@ -3033,18 +3048,6 @@ fn seal_turn_outputs_with_validation(
         .unwrap_or(&no_inherited_inputs);
     let package_selection =
         physical_native_output.ordinary_package_selection(target, program, certified.data())?;
-    let preview = offer
-        .activation_preview
-        .as_ref()
-        .map(|preview| {
-            preview.seal(
-                output_dir,
-                request_admission.expect("preview has exact request admission"),
-                source,
-                prepared,
-            )
-        })
-        .transpose()?;
     let admitted = admit_native_target_products(
         physical_native_output,
         &certified,
@@ -3144,6 +3147,7 @@ fn seal_turn_outputs_with_validation(
     drop(post_target_span);
     let _publication_span = tracing::debug_span!(target: "exomonad_harness::timing", "products.publication", inclusive = true).entered();
     if publication == OriginalOutputPublication::Transaction
+        && !fresh_products.is_preview_archive()
         && request_admission.is_none_or(|admission| empty_exact_context(admission.context()))
     {
         let version_origin = exact.map_or(

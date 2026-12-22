@@ -264,6 +264,9 @@ impl ActivationPreviewOffer {
             return Err(failure("pure activation preview emitted suspension sites"));
         }
         Ok(SealedPreviewNativeAuthority {
+            request: SealedPreviewRequest(Arc::from(
+                request.physical_request().request_sha256.as_str(),
+            )),
             basis: request.compiler_inputs().shared_compiler_source_support(),
             preview: Arc::new(ExactCompiledActivationPreview {
                 prototype: self.prototype.clone(),
@@ -474,12 +477,33 @@ impl std::fmt::Debug for PreviewSourceChoices {
     }
 }
 
+/// Only an issued activation receipt can authorize a selected inventory.
+/// Recheck the physical request when its products meet the source evidence.
+#[derive(Clone)]
+pub(crate) struct SealedPreviewRequest(Arc<str>);
+
+impl SealedPreviewRequest {
+    pub(crate) fn matches(
+        &self,
+        admission: &crate::declaration_context::ExactProductAdmission<'_>,
+    ) -> bool {
+        admission
+            .exact_request_identity()
+            .is_ok_and(|request| request.request_sha256() == self.0.as_ref())
+    }
+}
+
 pub(crate) struct SealedPreviewNativeAuthority {
+    request: SealedPreviewRequest,
     preview: Arc<ExactCompiledActivationPreview>,
     basis: Arc<crate::artifact_inventory::CompilerSourceSupport>,
 }
 
 impl SealedPreviewNativeAuthority {
+    pub(crate) fn request(&self) -> &SealedPreviewRequest {
+        &self.request
+    }
+
     pub(crate) fn into_preview(self) -> Arc<ExactCompiledActivationPreview> {
         self.preview
     }

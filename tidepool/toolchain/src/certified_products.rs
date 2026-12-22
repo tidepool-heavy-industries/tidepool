@@ -5643,6 +5643,36 @@ fn validate_selected_fresh_support(
     Ok(())
 }
 
+/// The exact source issuer names the generated driver. The common receipt
+/// pass matches every emitted row uniquely, authenticates each promotion
+/// against its inherited original and excludes cached rows from this archive.
+fn validate_preview_archive_root(
+    products: &[FramedModuleProduct],
+    modules: &[CertifiedModuleReceipt],
+    root: &crate::declaration_join::ExactModuleIdentity,
+) -> CertResult<()> {
+    let driver = matching_product(products, &root.unit, &root.module)?;
+    let mut fresh = modules
+        .iter()
+        .filter(|row| row.origin == ProductOrigin::Fresh);
+    if driver.coverage() != ModuleProductCoverage::Complete
+        || !fresh
+            .next()
+            .is_some_and(|row| row.unit == root.unit && row.module == root.module)
+        || fresh.next().is_some()
+        || modules
+            .iter()
+            .filter(|row| row.origin != ProductOrigin::Cached)
+            .count()
+            != products.len()
+    {
+        return Err(CertificationError::Mismatch(
+            "preview archive driver or support origin",
+        ));
+    }
+    Ok(())
+}
+
 fn validate_retained_support_promotion(
     canonical: &CertifiedModuleInterface,
     accepted: &CertifiedModuleReceipt,
@@ -5662,12 +5692,9 @@ fn validate_retained_support_promotion(
         package_imports,
     )?;
     if framed.coverage() == ModuleProductCoverage::Selected {
-        let root =
-            selected_root.ok_or(CertificationError::Mismatch("selected World support root"))?;
+        let root = selected_root.ok_or(CertificationError::Mismatch("selected support root"))?;
         if accepted.unit == root.unit && accepted.module == root.module {
-            return Err(CertificationError::Mismatch(
-                "selected World support origin",
-            ));
+            return Err(CertificationError::Mismatch("selected support origin"));
         }
     }
     Ok(())
@@ -14419,20 +14446,27 @@ enum ParsedModuleInventory {
         bytes: Arc<[u8]>,
         products: Vec<FramedModuleProduct>,
     },
+    PreviewArchive {
+        bytes: Arc<[u8]>,
+        products: Vec<FramedModuleProduct>,
+        request: crate::activation_preview::SealedPreviewRequest,
+    },
     World(Arc<WorldModuleProducts>),
 }
 
 impl ParsedModuleInventory {
     fn digest(&self) -> ([u8; 32], usize) {
         match self {
-            Self::Aggregate { bytes, .. } => (sha(bytes), bytes.len()),
+            Self::Aggregate { bytes, .. } | Self::PreviewArchive { bytes, .. } => {
+                (sha(bytes), bytes.len())
+            }
             Self::World(products) => (*products.manifest_sha256(), 0),
         }
     }
 
     fn products(&self) -> &[FramedModuleProduct] {
         match self {
-            Self::Aggregate { products, .. } => products,
+            Self::Aggregate { products, .. } | Self::PreviewArchive { products, .. } => products,
             Self::World(products) => products.products(),
         }
     }
@@ -14440,6 +14474,9 @@ impl ParsedModuleInventory {
     fn into_products(self, operation: &InventoryOperation) -> CertResult<Vec<FramedModuleProduct>> {
         match self {
             Self::Aggregate { products, .. } => Ok(products),
+            Self::PreviewArchive { .. } => Err(CertificationError::Mismatch(
+                "preview archive in ordinary product publication",
+            )),
             Self::World(products) => {
                 if products
                     .products()
@@ -14482,11 +14519,40 @@ impl ParsedModuleProducts {
         package_bundle: &[u8],
         operation: Arc<InventoryOperation>,
     ) -> CertResult<Self> {
+        Self::decode_turn_with_operation(bytes, package_bundle, operation, None)
+    }
+
+    pub(crate) fn decode_turn_with_operation(
+        bytes: &[u8],
+        package_bundle: &[u8],
+        operation: Arc<InventoryOperation>,
+        preview: Option<&crate::activation_preview::SealedPreviewRequest>,
+    ) -> CertResult<Self> {
+        use tidepool_repr::execution_schema::ActivationPreviewProducts;
         #[cfg(test)]
         MODULE_PRODUCT_INVENTORY_DECODES.with(|count| count.set(count.get() + 1));
         let requirements = crate::prepared_artifact::production_requirements()
             .map_err(|_| CertificationError::Mismatch("production requirements"))?;
-        let products = operation.parse_module_products_with_framing(bytes, &requirements)?;
+        let products = match preview {
+            None => operation.parse_module_products_with_framing(bytes, &requirements)?,
+            Some(request) => {
+                match operation.parse_activation_preview_products(bytes, &requirements)? {
+                    ActivationPreviewProducts::CompleteInventory(products) => products,
+                    ActivationPreviewProducts::ExecutionArchive(products) => {
+                        operation.charge(bytes.len())?;
+                        return Self::with_packages(
+                            ParsedModuleInventory::PreviewArchive {
+                                bytes: Arc::from(bytes),
+                                products,
+                                request: request.clone(),
+                            },
+                            package_bundle,
+                            operation,
+                        );
+                    }
+                }
+            }
+        };
         operation.charge(bytes.len())?;
         Self::with_packages(
             ParsedModuleInventory::Aggregate {
@@ -14496,6 +14562,10 @@ impl ParsedModuleProducts {
             package_bundle,
             operation,
         )
+    }
+
+    pub(crate) fn is_preview_archive(&self) -> bool {
+        matches!(self.inventory, ParsedModuleInventory::PreviewArchive { .. })
     }
 
     pub(crate) fn from_world(
@@ -14530,6 +14600,11 @@ impl ParsedModuleProducts {
     #[cfg(test)]
     pub(crate) fn copy_for_publication(&self) -> CertResult<Self> {
         let inventory = match &self.inventory {
+            ParsedModuleInventory::PreviewArchive { .. } => {
+                return Err(CertificationError::Mismatch(
+                    "preview archive in ordinary product publication",
+                ))
+            }
             ParsedModuleInventory::Aggregate { bytes, products } => {
                 self.operation
                     .reserve::<FramedModuleProduct>(products.len())?;
@@ -14560,7 +14635,8 @@ impl ParsedModuleProducts {
 
     pub(crate) fn aggregate_bytes_len(&self) -> usize {
         match &self.inventory {
-            ParsedModuleInventory::Aggregate { bytes, .. } => bytes.len(),
+            ParsedModuleInventory::Aggregate { bytes, .. }
+            | ParsedModuleInventory::PreviewArchive { bytes, .. } => bytes.len(),
             ParsedModuleInventory::World(products) => products.expanded_len(),
         }
     }
@@ -15338,27 +15414,44 @@ fn certify_products_with_support(
     // can still select fresh support alongside retained Core. Bind the actual
     // manifest and source to the terminal executable stage, including after
     // an import prologue, even on body hits.
-    let selected_root = if parsed_fresh
-        .iter()
-        .any(|row| row.coverage() == ModuleProductCoverage::Selected)
-    {
-        let ParsedModuleInventory::World(rows) = &fresh_products.inventory else {
-            return Err(CertificationError::Mismatch(
-                "selected module outside World support",
-            ));
-        };
-        if world_support.is_none()
-            || authored.is_some()
-            || !matches!(
-                receipt.source_recipe,
-                WorkerExecutionSource::WorldUnavailable { .. }
-            )
-        {
-            return Err(CertificationError::Mismatch("selected World support stage"));
+    let selected_root = match &fresh_products.inventory {
+        ParsedModuleInventory::PreviewArchive {
+            request, products, ..
+        } => {
+            let exact = exact
+                .filter(|admission| request.matches(admission))
+                .ok_or(CertificationError::Mismatch("selected preview request"))?;
+            if world_support.is_some()
+                || authored.is_some()
+                || !matches!(
+                    receipt.source_recipe,
+                    WorkerExecutionSource::ExactAvailable { .. }
+                        | WorkerExecutionSource::ExactUnavailable(_)
+                )
+            {
+                return Err(CertificationError::Mismatch("selected preview stage"));
+            }
+            let root = exact.source().generated_source_owner();
+            validate_preview_archive_root(products, &receipt.modules, &root)?;
+            Some(root)
         }
-        Some(payloads.selected_support_root(rows, source)?)
-    } else {
-        None
+        ParsedModuleInventory::World(rows)
+            if parsed_fresh
+                .iter()
+                .any(|row| row.coverage() == ModuleProductCoverage::Selected) =>
+        {
+            if world_support.is_none()
+                || authored.is_some()
+                || !matches!(
+                    receipt.source_recipe,
+                    WorkerExecutionSource::WorldUnavailable { .. }
+                )
+            {
+                return Err(CertificationError::Mismatch("selected World support stage"));
+            }
+            Some(payloads.selected_support_root(rows, source)?)
+        }
+        ParsedModuleInventory::World(_) | ParsedModuleInventory::Aggregate { .. } => None,
     };
     let mut source_packages = BTreeMap::new();
     for product in parsed_fresh {
