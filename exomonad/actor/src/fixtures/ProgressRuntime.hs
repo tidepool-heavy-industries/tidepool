@@ -14,11 +14,11 @@ publishNote request = reportRequestProgress (ProgressSink (RequestId request)) (
 publishInt :: Int -> Eff '[Replies] (Either ReplyError ())
 publishInt request = reportRequestProgress (ProgressSink (RequestId request)) (41 :: Int)
 
-observeNote :: Int -> Eff '[Replies] Bool
+observeNote :: Int -> Eff '[Replies] Int
 observeNote request = do
   state <- pollProgress (Progress (RequestId request))
   case state of
-    ProgressUpdate (ProgressCursor 1) (ProgressNote 41) -> pure True
+    ProgressUpdate (ProgressCursor revision) (ProgressNote 41) -> pure revision
     _ -> error "correct nominal progress observer lost its typed snapshot"
 
 observeInt :: Int -> Eff '[Replies] Bool

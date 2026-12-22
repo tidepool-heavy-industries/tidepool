@@ -57,10 +57,10 @@ use tidepool_runtime::session::registry::{CheckoutError, SessionRegistry};
 use tidepool_runtime::session::resident::{CheckedImageRequest, CheckedItemImages, CheckedStep};
 use tidepool_runtime::session::{
     hide_preamble_exports, insert_preamble_imports, render_turn_compile_rejection, BoundBinder,
-    CellCheck, CompiledTurn, HostBindingAuthority, HostBindingType, HostPayload, OutputSink,
-    ParsedBlock, RequestReceiverEntry, ResidentContinuationEvent, ResidentError, ResidentHole,
-    ResidentOutcome, ResidentResumeError, ResidentSession, RootCustody, SourceImports,
-    TurnClassification, TurnKind, TurnResult,
+    CellCheck, CompiledTurn, HostBindingType, HostPayload, OutputSink, ParsedBlock,
+    RequestReceiverEntry, ResidentContinuationEvent, ResidentError, ResidentHole, ResidentOutcome,
+    ResidentResumeError, ResidentSession, RootCustody, SourceImports, TurnClassification, TurnKind,
+    TurnResult,
 };
 #[cfg(test)]
 use tidepool_runtime::session::{resident_workbench_templates, run_turn, TurnRequest};
@@ -31409,12 +31409,10 @@ let execution = Arc::new(execution);
         )
     }
 
-    fn suspended_source_binding(
-        session: &mut ResidentSession<frunk::HNil, tidepool_mcp::CapturedOutput>,
-        session_id: tidepool_repr::SessionId,
+    fn compile_sleep_binding(
         root: &std::path::Path,
-        source: Arc<tidepool_runtime::session::RuntimeLexicalScopeLease>,
-    ) -> ResidentHole {
+    ) -> (CompiledTurn, BoundBinder, tidepool_repr::Generation) {
+        let generation = tidepool_repr::Generation(872);
         let effects = tidepool_testing::effect_surface::TestEffectSurface::minimal(&[
             tidepool_mcp::sleep_decl(),
         ])
@@ -31433,13 +31431,13 @@ let execution = Arc::new(execution);
             run_turn(
                 TurnRequest {
                     exact_context: None,
-                    session_id: Some(session_id),
+                    session_id: None,
                     turn_text: "lazySourceBinding <- (sleep (minutes 0) >> pure ())",
                     templates: &templates,
                     include: &include,
                     session_root: root,
                     inject_modules: &[],
-                    gen: 872,
+                    gen: generation.0,
                     verdict: None,
                     retained_imports: &[],
                 },
@@ -31451,33 +31449,10 @@ let execution = Arc::new(execution);
             bound, compiled, ..
         } = turn
         else {
-            panic!("fixture must be a legacy binding");
+            panic!("fixture must be a binding");
         };
-        let outcome = session
-            .with_source_compiler_transaction(
-                source.original_source().clone(),
-                tidepool_toolchain::artifacts::CompileWorkload::Foreground,
-                tidepool_runtime::CompilerTransactionCancellation::new(),
-                None,
-                |_| {},
-                |session, settlement| {
-                    session.run_bind_with_sites(
-                        "lazy_source_binding",
-                        compiled.code(),
-                        &bound[0],
-                        tidepool_repr::Generation(872),
-                        settlement,
-                    )
-                },
-            )
-            .unwrap()
-            .into_outcome()
-            .action
-            .unwrap();
-        let ResidentOutcome::Suspended { hole, .. } = outcome else {
-            panic!("fixture must suspend before binding publication");
-        };
-        hole
+        let [binder] = bound.try_into().unwrap();
+        (compiled, binder, generation)
     }
 
     #[test]
@@ -31562,8 +31537,11 @@ let execution = Arc::new(execution);
         use super::generation_admission::{
             BootstrapWorld, GenerationAdmissionError, GenerationDependency, SourceDependency,
         };
+        let root = tempfile::tempdir().unwrap();
+        let (compiled, binder, generation) = compile_sleep_binding(root.path());
         for kind in 0..3 {
-            let (mut session, root) = bare_session_at(tidepool_repr::SessionId(870 + kind));
+            let (mut session, _session_root) =
+                bare_session_at(tidepool_repr::SessionId(870 + kind));
             let parent_scope = session.mint_notebook_scope_with_lease(None).unwrap();
             let parent = GenerationDependency::new(
                 crate::ActorRef::first(crate::ActorId(870)),
@@ -31603,12 +31581,23 @@ let execution = Arc::new(execution);
             dependency
                 .adopt_final_scope(&mut session, scope.scope())
                 .unwrap();
-            let hole = suspended_source_binding(
+            let suspended = with_bare_source(
                 &mut session,
-                tidepool_repr::SessionId(870 + kind),
-                root.path(),
-                dependency.source_lease().unwrap(),
-            );
+                &dependency.source_lease().unwrap(),
+                |session, settlement| {
+                    session.run_bind_with_sites(
+                        "lazy_source_binding",
+                        compiled.code(),
+                        &binder,
+                        generation,
+                        settlement,
+                    )
+                },
+            )
+            .unwrap();
+            let ResidentOutcome::Suspended { hole, .. } = suspended else {
+                panic!("fixture must suspend before binding publication");
+            };
             assert!(!session
                 .binding_names_in(scope.scope())
                 .iter()
@@ -31655,14 +31644,35 @@ let execution = Arc::new(execution);
                 .binding_names_in(scope.scope())
                 .iter()
                 .any(|name| name == "lazySourceBinding"));
+            let busy = GenerationAdmissionError::BootstrapBusy {
+                claims: 0,
+                unconfirmed: 1,
+            };
+            assert_eq!(
+                scope.source_admission().fence_if_idle().err(),
+                Some(busy.clone())
+            );
             match &dependency {
-                SourceDependency::Generation(generation) => assert!(matches!(
-                    generation.runtime_lease().admit_source(),
-                    Err(GenerationAdmissionError::Unconfirmed { .. })
-                )),
-                SourceDependency::World(world) => assert!(
-                    matches!(world.begin_publication(&target), Err(GenerationAdmissionError::BootstrapBusy { unconfirmed, .. }) if unconfirmed > 0)
+                SourceDependency::Generation(generation) => assert_eq!(
+                    generation.runtime_lease().admit_source().err(),
+                    Some(GenerationAdmissionError::Unconfirmed {
+                        scope: scope.scope(),
+                        count: 1
+                    })
                 ),
+                SourceDependency::World(world) => {
+                    // Publication must acquire its prerequisite before fencing the target.
+                    assert_eq!(dependency.claim().err(), Some(busy.clone()));
+                    let first_refusal = if world.prerequisite().is_some() {
+                        GenerationAdmissionError::Unconfirmed {
+                            scope: parent_scope.scope(),
+                            count: 1,
+                        }
+                    } else {
+                        busy
+                    };
+                    assert_eq!(world.begin_publication(&target).err(), Some(first_refusal));
+                }
                 _ => unreachable!(),
             }
         }
@@ -31719,13 +31729,17 @@ let execution = Arc::new(execution);
             std::env::var_os("TIDEPOOL_EXTRACT_DAEMON_SOCKET").is_some(),
             "the declared owned-resident compiler is required"
         );
+        let compiler_root = tempfile::tempdir().unwrap();
+        let (compiled, binder, binding_generation) = compile_sleep_binding(compiler_root.path());
+        let effects = tidepool_testing::effect_surface::TestEffectSurface::minimal(&[
+            tidepool_mcp::sleep_decl(),
+        ])
+        .unwrap();
+        let (source, source_owner) =
+            world_query_test_source_files_with_support(&[], effects.include_paths());
         for kind in 0..3 {
             let root = tempfile::tempdir().unwrap();
             let id = tidepool_repr::SessionId(8870 + kind);
-            let effects = tidepool_testing::effect_surface::TestEffectSurface::minimal(&[
-                tidepool_mcp::sleep_decl(),
-            ])
-            .unwrap();
             let mut lib = SessionLib::open(id, root.path(), ModuleEnv::standalone_default())
                 .unwrap()
                 .with_validation_include(effects.include_paths().to_vec());
@@ -31756,7 +31770,7 @@ let execution = Arc::new(execution);
             let generation = GenerationDependency::new(
                 crate::ActorRef::first(crate::ActorId(8871 + kind)),
                 tidepool_runtime::session::NotebookGenerationId::INITIAL,
-                crate::CheckpointSourceLayer::default(),
+                source.clone(),
                 &public_scope,
                 (kind == 2).then(|| parent.clone().into()),
             );
@@ -31784,6 +31798,38 @@ let execution = Arc::new(execution);
                 _ => panic!("fixture needs an actually committed, ready durable public owner"),
             };
             assert!(readiness.is_current() && readiness.is_ready());
+            // Durable initialization publishes a new epoch. Only that epoch's
+            // installed World can admit the private execution below.
+            let reference = &source_owner.evidence.reference;
+            let admitted = session
+                .capture_inspection_world_in(
+                    public_scope.scope(),
+                    reference,
+                    public_scope.original_source(),
+                )
+                .unwrap();
+            let settled = public_scope
+                .with_source_compiler_transaction(
+                    tidepool_toolchain::artifacts::CompileWorkload::Foreground,
+                    tidepool_runtime::CompilerTransactionCancellation::new(),
+                    None,
+                    |_| {},
+                    |owner, _| {
+                        tidepool_runtime::session::run_admitted_compiler_world(
+                            owner,
+                            admitted,
+                            || Ok(source.capture_compiler_sources().unwrap()),
+                        )
+                    },
+                )
+                .unwrap();
+            let completed =
+                tidepool_runtime::session::finish_admitted_compiler_world(settled).unwrap();
+            assert!(session.install_compiler_world_if_current(
+                &completed,
+                reference,
+                public_scope.original_source()
+            ));
             let retained = crate::RetainedActorExit::new();
             let services = crate::capabilities::WorkbenchServices::new();
             let owner =
@@ -31833,45 +31879,6 @@ let execution = Arc::new(execution);
                 .current_decl_heads_in(target.scope())
                 .iter()
                 .any(|(name, _)| name == "lazySourceBinding"));
-            let view = session.compile_view_in(target.scope()).unwrap();
-            let imports =
-                view.turn_imports(&SourceImports::from_specs(["Tidepool.Duration (minutes)"]));
-            let templates =
-                resident_workbench_templates(effects.preamble(), effects.row(), &imports);
-            let paths = view.include_paths(effects.include_paths());
-            let include = paths.iter().map(PathBuf::as_path).collect::<Vec<_>>();
-            let injected = view.injected_module_names();
-            let turn = CompilerWorkTicket::run_source_transaction(
-                &mut session,
-                owner.admit_continuation().unwrap(),
-                &dependency,
-                |session, settlement| {
-                    session.admit_source_mutation(target.scope()).unwrap();
-                    run_turn(
-                        TurnRequest {
-                            exact_context: view.exact_compile_context(),
-                            session_id: Some(id),
-                            turn_text: "lazySourceBinding <- (sleep (minutes 0) >> pure ())",
-                            templates: &templates,
-                            include: &include,
-                            session_root: view.session_root(),
-                            inject_modules: &injected,
-                            gen: 8872,
-                            verdict: None,
-                            retained_imports: &[],
-                        },
-                        settlement,
-                    )
-                },
-            )
-            .unwrap()
-            .unwrap();
-            let TurnResult::Bind {
-                bound, compiled, ..
-            } = turn
-            else {
-                panic!("fixture must produce an actual legacy binding");
-            };
             let suspended = CompilerWorkTicket::run_source_transaction(
                 &mut session,
                 owner.admit_continuation().unwrap(),
@@ -31880,8 +31887,8 @@ let execution = Arc::new(execution);
                     session.run_bind_with_sites(
                         "durable_sleep_binding",
                         compiled.code(),
-                        &bound[0],
-                        tidepool_repr::Generation(8872),
+                        &binder,
+                        binding_generation,
                         settlement,
                     )
                 },
@@ -32440,8 +32447,43 @@ let execution = Arc::new(execution);
     type BareLease = Arc<tidepool_runtime::session::RuntimeLexicalScopeLease>;
 
     struct BareSource {
+        id: tidepool_repr::SessionId,
         root: tempfile::TempDir,
         lease: BareLease,
+    }
+
+    impl BareSource {
+        fn actor_context(
+            &self,
+            session: &mut BareSession,
+            actor: crate::ActorRef,
+            label: &str,
+        ) -> crate::ActorSessionContext {
+            use super::generation_admission::{GenerationDependency, SourceDependency};
+            let lexical_scope = self.lease.scope();
+            session
+                .set_run_context(tidepool_runtime::session::SessionRunContext {
+                    lexical_scope,
+                    ..tidepool_runtime::session::SessionRunContext::ROOT
+                })
+                .unwrap();
+            crate::ActorDescriptor::new(
+                label,
+                crate::ActorPlacement {
+                    session: self.id,
+                    resource_scope: RealmId::ROOT,
+                    lexical_scope,
+                },
+            )
+            .with_source_dependency(SourceDependency::Generation(GenerationDependency::new(
+                actor,
+                tidepool_runtime::session::NotebookGenerationId::INITIAL,
+                crate::CheckpointSourceLayer::default(),
+                &self.lease,
+                None,
+            )))
+            .session_context(actor)
+        }
     }
 
     fn source_session(
@@ -32450,7 +32492,7 @@ let execution = Arc::new(execution);
     ) -> (BareSession, BareSource) {
         let (mut session, root) = bare_session_with_images(id, images);
         let lease = session.mint_isolated_scope_with_lease().unwrap();
-        (session, BareSource { root, lease })
+        (session, BareSource { id, root, lease })
     }
 
     fn with_bare_source<T>(
@@ -32926,23 +32968,20 @@ let execution = Arc::new(execution);
         tidepool_testing::eval_harness::require_extract();
         let surface = tidepool_testing::effect_surface::TestEffectSurface::minimal(&[]).unwrap();
         let session_id = tidepool_repr::SessionId(0xCA03);
-        let (mut session, root) = bare_session_at(session_id);
+        let (mut session, source) = source_session(session_id, Arc::default());
         std::fs::write(
-            root.path().join("AwaitRuntime.hs"),
+            source.root.path().join("AwaitRuntime.hs"),
             include_str!("fixtures/AwaitRuntime.hs"),
         )
         .unwrap();
-        let preamble = insert_preamble_imports(
-            surface.preamble(),
-            "qualified AwaitRuntime\nimport qualified Tidepool.Agent.Watch as AwaitW",
-        );
+        let preamble = insert_preamble_imports(surface.preamble(), "qualified AwaitRuntime");
         let templates = resident_workbench_templates(
             &preamble,
             "'[AwaitW.Watches]",
             "qualified Tidepool.Agent.Watch as AwaitW",
         );
         let mut include = surface.include_path_refs();
-        include.push(root.path());
+        include.push(source.root.path());
         let statement = format!("projected <- AwaitRuntime.{entry}");
         let TurnResult::Bind { compiled, .. } = tidepool_testing::with_settlement(|settlement| {
             run_turn(
@@ -32952,7 +32991,7 @@ let execution = Arc::new(execution);
                     turn_text: &statement,
                     templates: &templates,
                     include: &include,
-                    session_root: root.path(),
+                    session_root: source.root.path(),
                     inject_modules: &[],
                     gen: 1,
                     verdict: None,
@@ -32964,11 +33003,15 @@ let execution = Arc::new(execution);
         .unwrap() else {
             panic!("named-watch fixture must compile a bind");
         };
+        let owner = crate::ActorRef::first(crate::ActorId(0xCA03));
+        let mut context = source.actor_context(&mut session, owner, "named-observer");
+        context.effect_policy = EffectRunPolicy::SuspendAll;
+        context.haskell_effects_alias = "'[AwaitW.Watches]".into();
         session.set_effect_execution(
             EffectRunPolicy::SuspendAll,
             LivePayloadPolicy::HASKELL_EFFECT_VALUE,
         );
-        let mut outcome = tidepool_testing::with_settlement(|settlement| {
+        let mut outcome = with_bare_source(&mut session, &source.lease, |session, settlement| {
             session.run_with_sites("nested-named", compiled.code(), settlement)
         })
         .unwrap();
@@ -32979,18 +33022,6 @@ let execution = Arc::new(execution);
             machines,
             (source).bind_preparation(preparation_client.clone()),
         );
-        let owner = crate::ActorRef::first(crate::ActorId(0xCA03));
-        let mut context = crate::ActorDescriptor::new(
-            "named-observer",
-            crate::ActorPlacement {
-                session: session_id,
-                resource_scope: RealmId::ROOT,
-                lexical_scope: ScopeId::ROOT,
-            },
-        )
-        .session_context(owner);
-        context.effect_policy = EffectRunPolicy::SuspendAll;
-        context.haskell_effects_alias = "'[AwaitW.Watches]".into();
         let registry = RequestRegistry::default();
         let mut sources = Vec::new();
         let mut projections = 0;
@@ -33176,15 +33207,18 @@ let execution = Arc::new(execution);
         let publisher_id = tidepool_repr::SessionId(0xCA01);
         let observer_id = tidepool_repr::SessionId(0xCA02);
         let images = Arc::new(tidepool_runtime::session::ImageRegistry::new());
-        let (mut publisher, publisher_root) =
-            bare_session_with_images(publisher_id, images.clone());
-        let (mut observer, observer_root) = bare_session_with_images(observer_id, images);
+        let (mut publisher, publisher_source) = source_session(publisher_id, images.clone());
+        let (mut observer, observer_source) = source_session(observer_id, images);
         let fixture =
             tidepool_testing::fixture_source("exomonad/actor/src/fixtures/ProgressRuntime.hs");
-        std::fs::write(publisher_root.path().join("ProgressRuntime.hs"), fixture).unwrap();
+        std::fs::write(
+            publisher_source.root.path().join("ProgressRuntime.hs"),
+            fixture,
+        )
+        .unwrap();
         let preamble = insert_preamble_imports(
             surface.preamble(),
-            "qualified ProgressRuntime\nimport qualified Tidepool.Effects.Core as ProgressCore",
+            "qualified ProgressRuntime\nqualified Tidepool.Effects.Core as ProgressCore",
         );
         let templates = resident_workbench_templates(
             &preamble,
@@ -33197,7 +33231,7 @@ let execution = Arc::new(execution);
             "qualified Tidepool.Agent.Reply.Internal as TidepoolReplies",
         );
         let mut include = surface.include_path_refs();
-        include.push(publisher_root.path());
+        include.push(publisher_source.root.path());
         let compile = |text: &str, source: bool| {
             let templates = if source {
                 &source_templates
@@ -33214,7 +33248,7 @@ let execution = Arc::new(execution);
                         turn_text: text,
                         templates,
                         include: &include,
-                        session_root: publisher_root.path(),
+                        session_root: publisher_source.root.path(),
                         inject_modules: &[],
                         gen: 1,
                         verdict: None,
@@ -33241,19 +33275,32 @@ let execution = Arc::new(execution);
         let [verifier_binder] = verifier_binders.as_slice() else {
             panic!("source verifier must have one compiler-issued binder")
         };
-        let verified = tidepool_testing::with_settlement(|settlement| {
-            observer.run_bind_with_sites(
-                "source-verifier",
-                verifier.code(),
-                verifier_binder,
-                tidepool_repr::Generation(1),
-                settlement,
-            )
-        })
+        let owner = crate::ActorRef::first(crate::ActorId(0xCA01));
+        let context = observer_source.actor_context(&mut observer, owner, "progress-observer");
+        let publisher_context =
+            publisher_source.actor_context(&mut publisher, owner, "correct-progress-observer");
+        let verified = with_bare_source(
+            &mut observer,
+            &observer_source.lease,
+            |session, settlement| {
+                session.run_bind_with_sites(
+                    "source-verifier",
+                    verifier.code(),
+                    verifier_binder,
+                    tidepool_repr::Generation(1),
+                    settlement,
+                )
+            },
+        )
         .unwrap();
         assert!(matches!(verified, ResidentOutcome::Completed { .. }));
+        let scope = observer_source.lease.scope();
+        let verifier_id = observer
+            .current_binding_in(scope, "sourceVerifier")
+            .unwrap()
+            .0;
         let source_verifier = observer
-            .retain_binding_custody("sourceVerifier")
+            .retain_binding_custody_in(scope, "sourceVerifier", verifier_id)
             .unwrap()
             .unwrap();
         let expected = Arc::new(
@@ -33275,7 +33322,6 @@ let execution = Arc::new(execution);
             ResidentOutcome::Suspended { hole, .. } => hole,
             other => panic!("progress fixture did not suspend: {other:?}"),
         };
-        let owner = crate::ActorRef::first(crate::ActorId(0xCA01));
         let target = crate::ActorRef::first(crate::ActorId(0xCA02));
         let registry = Arc::new(RequestRegistry::default());
         let request = registry.reserve_native(owner, target);
@@ -33340,27 +33386,41 @@ let execution = Arc::new(execution);
                 &[(0, request, RequestSourceKind::Progress)],
             )
             .unwrap();
-        let baseline = publisher.value_handle_count();
-        let hole = suspend(
-            tidepool_testing::with_settlement(|settlement| {
-                publisher.run_with_sites("wrong-progress", wrong.code(), settlement)
-            })
-            .unwrap(),
-        );
-        let token = publisher
-            .capture_progress_publication(&hole, RealmId::ROOT)
-            .unwrap();
-        publisher.abort_continuation(hole.cont_id()).unwrap();
+        let mut publish =
+            |registry: &RequestRegistry, request, label: &str, compiled: &CompiledTurn| {
+                let custody = publisher.outstanding_custody();
+                let hole = suspend(
+                    with_bare_source(
+                        &mut publisher,
+                        &publisher_source.lease,
+                        |session, settlement| {
+                            session.run_with_sites(label, compiled.code(), settlement)
+                        },
+                    )
+                    .unwrap(),
+                );
+                let token = publisher
+                    .capture_progress_publication(&hole, RealmId::ROOT)
+                    .unwrap();
+                publisher.abort_continuation(hole.cont_id()).unwrap();
+                // The first installation can add persistent code roots. Only the
+                // captured payload belongs to this publication.
+                let handles = publisher.value_handle_count();
+                assert_eq!(publisher.outstanding_custody(), custody + 1);
+                let result = registry.publish_progress(target, request, token, publisher_id);
+                assert_eq!(
+                    publisher.outstanding_custody(),
+                    custody + usize::from(result.is_ok())
+                );
+                assert_eq!(
+                    publisher.value_handle_count() + usize::from(result.is_err()),
+                    handles
+                );
+                result
+            };
         assert_eq!(
-            registry
-                .publish_progress(target, request, token, publisher_id)
-                .unwrap_err(),
+            publish(&registry, request, "wrong-progress", &wrong).unwrap_err(),
             crate::ReplyError::ProgressTypeMismatch
-        );
-        assert_eq!(
-            publisher.value_handle_count(),
-            baseline,
-            "refused publication releases its private root"
         );
         assert!(matches!(
             registry.observe_progress(owner, request),
@@ -33374,19 +33434,8 @@ let execution = Arc::new(execution);
             source_events.try_recv().is_err(),
             "refused publication cannot enqueue a source event"
         );
-        let hole = suspend(
-            tidepool_testing::with_settlement(|settlement| {
-                publisher.run_with_sites("correct-progress", note.code(), settlement)
-            })
-            .unwrap(),
-        );
-        let token = publisher
-            .capture_progress_publication(&hole, RealmId::ROOT)
-            .unwrap();
-        publisher.abort_continuation(hole.cont_id()).unwrap();
-        let (revision, notifications) = registry
-            .publish_progress(target, request, token, publisher_id)
-            .unwrap();
+        let (revision, notifications) =
+            publish(&registry, request, "correct-progress", &note).unwrap();
         assert_eq!(revision, 1, "refusal does not consume a revision");
         assert_eq!(
             notifications.len(),
@@ -33405,20 +33454,8 @@ let execution = Arc::new(execution);
             .unwrap()
             .0
             .unwrap();
-        let hole = suspend(
-            tidepool_testing::with_settlement(|settlement| {
-                publisher.run_with_sites("wrong-progress-retry", wrong.code(), settlement)
-            })
-            .unwrap(),
-        );
-        let token = publisher
-            .capture_progress_publication(&hole, RealmId::ROOT)
-            .unwrap();
-        publisher.abort_continuation(hole.cont_id()).unwrap();
         assert_eq!(
-            registry
-                .publish_progress(target, request, token, publisher_id)
-                .unwrap_err(),
+            publish(&registry, request, "wrong-progress-retry", &wrong).unwrap_err(),
             crate::ReplyError::ProgressTypeMismatch
         );
         let current = registry
@@ -33431,7 +33468,6 @@ let execution = Arc::new(execution);
             Arc::ptr_eq(&current.value, &snapshot.value),
             "refusal preserves the previous publication"
         );
-        assert_eq!(publisher.value_handle_count(), baseline + 1);
         assert!(
             source_events.try_recv().is_err(),
             "wrong retry cannot emit another source revision"
@@ -33445,58 +33481,41 @@ let execution = Arc::new(execution);
         no_progress
             .present_with_progress_type(target, request_without_progress, None)
             .unwrap();
-        let hole = suspend(
-            tidepool_testing::with_settlement(|settlement| {
-                publisher.run_with_sites("absent-progress-contract", note.code(), settlement)
-            })
-            .unwrap(),
-        );
-        let token = publisher
-            .capture_progress_publication(&hole, RealmId::ROOT)
-            .unwrap();
-        publisher.abort_continuation(hole.cont_id()).unwrap();
         assert_eq!(
-            no_progress
-                .publish_progress(target, request_without_progress, token, publisher_id)
-                .unwrap_err(),
+            publish(
+                &no_progress,
+                request_without_progress,
+                "absent-progress-contract",
+                &note
+            )
+            .unwrap_err(),
             crate::ReplyError::ProgressTypeMismatch,
             "an admitted request with no progress contract cannot publish"
         );
-        assert_eq!(publisher.value_handle_count(), baseline + 1);
 
         // The erased representations are equal, but the observer's nominal
         // witness differs. The common resume path must refuse BEFORE importing.
-        let warm = suspend(
-            tidepool_testing::with_settlement(|settlement| {
-                observer.run_with_sites("observer-publication-image", note.code(), settlement)
-            })
-            .unwrap(),
-        );
-        observer.abort_continuation(warm.cont_id()).unwrap();
-        let observer_handles = observer.value_handle_count();
+        let custody = observer.outstanding_custody();
         let observer_hole = suspend(
-            tidepool_testing::with_settlement(|settlement| {
-                observer.run_with_sites("wrong-observer", wrong_observer.code(), settlement)
-            })
+            with_bare_source(
+                &mut observer,
+                &observer_source.lease,
+                |session, settlement| {
+                    session.run_with_sites("wrong-observer", wrong_observer.code(), settlement)
+                },
+            )
             .unwrap(),
         );
+        let observer_handles = observer.value_handle_count();
         let machines = Arc::new(ActorMachineRegistry::new());
-        machines.insert_idle(publisher_id, Box::new(publisher));
+        // Keep the publisher out of reach through both mismatch cases. An
+        // attempted cross-session export would fail before either could resume.
         machines.insert_idle(observer_id, Box::new(observer));
         let source = ActorWorkbenchSource::new(preamble, surface.include_paths().to_vec());
         let runner = ResidentActorRunner::new(
             Arc::clone(&machines),
             (source).bind_preparation(preparation_client.clone()),
         );
-        let context = crate::ActorDescriptor::new(
-            "progress-observer",
-            crate::ActorPlacement {
-                session: observer_id,
-                resource_scope: RealmId::ROOT,
-                lexical_scope: ScopeId::ROOT,
-            },
-        )
-        .session_context(owner);
         runner
             .resume_progress_observation(
                 context.clone(),
@@ -33511,23 +33530,25 @@ let execution = Arc::new(execution);
                 "count-refused-progress-import",
                 observer_id,
                 None,
-                |session, _| Ok(session.value_handle_count()),
+                |session, _| Ok((session.outstanding_custody(), session.value_handle_count())),
             )
             .await
             .unwrap();
         assert_eq!(
-            after, observer_handles,
-            "wrong nominal observation never imports a payload root"
+            after,
+            (custody, observer_handles),
+            "wrong nominal observation must release its frame without importing a payload root"
         );
         let mut entries = Vec::new();
         for (label, compiled) in [
             ("wrong-source", wrong_source),
             ("correct-source", correct_source),
         ] {
+            let lease = Arc::clone(&observer_source.lease);
             let outcome = runner
                 .access
                 .with_host_machine(label, observer_id, None, move |session, _| {
-                    tidepool_testing::with_settlement(|settlement| {
+                    with_bare_source(session, &lease, |session, settlement| {
                         session.run_with_sites(label, compiled.code(), settlement)
                     })
                     .map_err(Into::into)
@@ -33573,11 +33594,12 @@ let execution = Arc::new(execution);
             .unwrap();
         let verifier = Arc::new(source_verifier);
         let verify_message = |message: crate::MailboxValue| {
+            let lease = Arc::clone(&observer_source.lease);
             let verifier = verifier.clone();
             runner
                 .access
                 .with_machine(context.clone(), move |session, _, _| {
-                    tidepool_testing::with_settlement(|settlement| {
+                    with_bare_source(session, &lease, |session, settlement| {
                         session.run_rooted_application(
                             "verify-progress-source",
                             &verifier,
@@ -33617,8 +33639,10 @@ let execution = Arc::new(execution);
         );
         assert!(source_events.try_recv().is_err());
 
+        machines.insert_idle(publisher_id, Box::new(publisher));
         let correct_observer = Arc::new(correct_observer);
         let retained_observer = correct_observer.clone();
+        let lease = Arc::clone(&publisher_source.lease);
         let correct_hole = runner
             .access
             .with_host_machine(
@@ -33626,7 +33650,7 @@ let execution = Arc::new(execution);
                 publisher_id,
                 None,
                 move |session, _| {
-                    tidepool_testing::with_settlement(|settlement| {
+                    with_bare_source(session, &lease, |session, settlement| {
                         session.run_with_sites(
                             "correct-observer",
                             correct_observer.code(),
@@ -33638,16 +33662,13 @@ let execution = Arc::new(execution);
             )
             .await
             .unwrap();
-        let publisher_context = crate::ActorDescriptor::new(
-            "correct-progress-observer",
-            crate::ActorPlacement {
-                session: publisher_id,
-                resource_scope: RealmId::ROOT,
-                lexical_scope: ScopeId::ROOT,
-            },
-        )
-        .session_context(owner);
-        runner
+        let observed_revision = |outcome| {
+            let ResidentOutcome::Completed { result, .. } = outcome else {
+                panic!("progress observer must return the captured revision");
+            };
+            u64::try_from(i64::from_value(result.value(), result.table()).unwrap()).unwrap()
+        };
+        let same_session = runner
             .resume_progress_observation(
                 publisher_context,
                 suspend(correct_hole),
@@ -33655,6 +33676,7 @@ let execution = Arc::new(execution);
             )
             .await
             .unwrap();
+        assert_eq!(observed_revision(same_session), 1);
         let correct_message = runner
             .map_source(
                 context.clone(),
@@ -33675,6 +33697,7 @@ let execution = Arc::new(execution);
             )
             .unwrap();
         assert!(initial.is_empty());
+        let lease = Arc::clone(&publisher_source.lease);
         let later = runner
             .access
             .with_host_machine(
@@ -33683,7 +33706,7 @@ let execution = Arc::new(execution);
                 None,
                 move |session, _| {
                     let ResidentOutcome::Suspended { hole, .. } =
-                        tidepool_testing::with_settlement(|settlement| {
+                        with_bare_source(session, &lease, |session, settlement| {
                             session.run_with_sites("later-note", note.code(), settlement)
                         })?
                     else {
@@ -33747,6 +33770,7 @@ let execution = Arc::new(execution);
                 .unwrap();
             assert_eq!(captured.0.as_ref().unwrap().revision, revision);
             let retained_observer = retained_observer.clone();
+            let lease = Arc::clone(&observer_source.lease);
             let observed = runner
                 .access
                 .with_host_machine(
@@ -33754,7 +33778,7 @@ let execution = Arc::new(execution);
                     observer_id,
                     None,
                     move |session, _| {
-                        tidepool_testing::with_settlement(|settlement| {
+                        with_bare_source(session, &lease, |session, settlement| {
                             session.run_with_sites(
                                 "captured-note",
                                 retained_observer.code(),
@@ -33766,10 +33790,11 @@ let execution = Arc::new(execution);
                 )
                 .await
                 .unwrap();
-            runner
+            let projected = runner
                 .resume_progress_observation(context.clone(), suspend(observed), Ok(captured))
                 .await
                 .unwrap();
+            assert_eq!(observed_revision(projected), revision);
         }
         drop(sources);
         assert!(matches!(
@@ -33792,7 +33817,6 @@ let execution = Arc::new(execution);
         source_task.await.unwrap();
         directory_task.abort();
         assert!(source_events.try_recv().is_err());
-        drop(observer_root);
     }
 
     /// [`ResidentActorRunner::import_shared_custody`]: the non-consuming,
