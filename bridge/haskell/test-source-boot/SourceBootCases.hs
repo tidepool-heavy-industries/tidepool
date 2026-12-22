@@ -2892,9 +2892,10 @@ originalConstructorMetadataClosure effects = withTiming $ withScratch $ \work ->
   rowCache <- newOriginalProjectionCacheWithRowOwner inputOwner
   capturedInterfaces <- newPreparedOriginalInterfaceArtifacts produced work
   iface <- originalInterfaceBody capturedInterfaces requestOwner >>= maybe (fail "missing actual request interface") pure
-  let issue store products body = case lookup requestOwner (settledModuleProductRows products) of
-        Just (Right (Just selection)) -> encodeSettledModuleProduct (Just store) selection body
+  let encode store products body = case lookup requestOwner (settledModuleProductRows products) of
+        Just (Right (Just selection)) -> encodeSettledModuleProduct store selection body
         _ -> fail "request owner lacks its settled groups"
+      issue = encode . Just
       publish store products body = do
         (hit,encoding,save) <- issue store products body
         save
@@ -2909,9 +2910,15 @@ originalConstructorMetadataClosure effects = withTiming $ withScratch $ \work ->
     (hit,held) <- publish fork disabledProducts iface
     unless (hit && moduleProductInput held == moduleProductInput old && moduleProductBytes held == moduleProductBytes old) $
       fail "a recovery fork lost its current semantic groups or shared donor"
-  (changedRaw,current) <- publish rowCache coldProducts iface
-  unless (not changedRaw && moduleProductBytes current == moduleProductBytes old) $
-    fail "independently issued raw projection donated a row by nominal identity"
+  -- Independent lowering can supply identical ordered wire inputs. Check
+  -- both the hit and the current semantic result against a fresh encoder.
+  (uncached,fresh,_) <- encode Nothing coldProducts iface
+  (shared,current) <- publish rowCache coldProducts iface
+  unless (not uncached && shared && moduleProductInput current == moduleProductInput fresh
+      && moduleProductBytes fresh == moduleProductBytes old
+      && moduleProductBytes current == moduleProductBytes fresh
+      && moduleProductDigest current == moduleProductDigest fresh) $
+    fail "independent lowering lost an exact row hit or changed current evidence"
   (sameRaw,_) <- publish rowCache warmProducts iface
   unless sameRaw (fail "matching settled projection missed its published row")
   (firstByte,rest) <- maybe (fail "empty original interface") pure (BS.uncons (artifactBytes iface))
