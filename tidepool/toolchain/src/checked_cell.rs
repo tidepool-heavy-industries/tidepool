@@ -521,7 +521,7 @@ pub(crate) struct CheckedItem {
     kind: CheckedItemKind,
     source: String,
     binders: Vec<String>,
-    expression: Option<Value>,
+    expression: Option<(CheckedExpressionLift, Value)>,
     signatures: Vec<ExactCheckedSignature>,
 }
 
@@ -930,8 +930,8 @@ impl CellProgram {
     pub fn typed_segments(&self) -> &[CheckedTypedSegmentPlan] {
         &self.checked.typed_segments
     }
-    /// Validate the exact native entry issued for every normalized item before
-    /// the runtime opens an ordered execution prefix.
+    /// Validate the issued native entry or checked discard for every normalized
+    /// item before the runtime opens an ordered execution prefix.
     pub fn validate_typed_entries(&self) -> Result<(), CompileError> {
         for plan in self.typed_segments() {
             for planned in plan.items() {
@@ -3832,15 +3832,13 @@ impl ExactCheckedItem {
         }
     }
     pub fn expression_lift(&self) -> Result<Option<CheckedExpressionLift>, CompileError> {
-        let Some(expression) = &self
+        Ok(self
             .cell
             .checked_item_observation(self.index)
             .expect("exact checked item belongs to its World output")
             .expression
-        else {
-            return Ok(None);
-        };
-        Ok(Some(decode_expression_lift(expression)?))
+            .as_ref()
+            .map(|(lift, _)| *lift))
     }
     pub fn same_cell(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.cell, &other.cell)
@@ -3895,7 +3893,7 @@ impl ExactCheckedItem {
         let expected_expressions = self
             .cell
             .checked_items()
-            .filter_map(|item| item.expression.as_ref())
+            .filter_map(|item| item.expression.as_ref().map(|(_, row)| row))
             .collect::<Vec<_>>();
         if source != expected.source
             || kind != expected.kind
@@ -4271,27 +4269,22 @@ fn decode_checked_items<'a>(
             };
             let expression = if kind == CheckedItemKind::Expression {
                 let item = typed_item.ok_or_else(typed_metadata_failure)?;
-                Some(
-                    unique_key(expressions, &item.entry, 4)
-                        .map_err(|_| typed_metadata_failure())?,
-                )
+                let row = unique_key(expressions, &item.entry, 4)
+                    .map_err(|_| typed_metadata_failure())?;
+                let lift = decode_expression_lift(&row).map_err(|_| typed_metadata_failure())?;
+                Some((lift, row))
             } else {
                 None
             };
             let keys = match typed_item {
-                Some(item) => {
-                    if let Some(expression) = &expression {
-                        decode_expression_lift(expression).map_err(|_| typed_metadata_failure())?;
-                    }
-                    match &item.body {
-                        CheckedTypedSegmentBody::Action { captures, .. }
-                        | CheckedTypedSegmentBody::Let { captures, .. } => captures
-                            .iter()
-                            .map(|capture| typed_capture_signature_key(&item.entry, capture))
-                            .collect(),
-                        CheckedTypedSegmentBody::Observation { .. } => Vec::new(),
-                    }
-                }
+                Some(item) => match &item.body {
+                    CheckedTypedSegmentBody::Action { captures, .. }
+                    | CheckedTypedSegmentBody::Let { captures, .. } => captures
+                        .iter()
+                        .map(|capture| typed_capture_signature_key(&item.entry, capture))
+                        .collect(),
+                    CheckedTypedSegmentBody::Observation { .. } => Vec::new(),
+                },
                 None => Vec::new(),
             };
             let item_signatures = keys
@@ -4395,12 +4388,7 @@ pub(crate) fn admit_world_checked_items(
             crate::cell_plan::ParsedCellPlanKind::Bind => CheckedItemKind::Bind,
             crate::cell_plan::ParsedCellPlanKind::Expression => CheckedItemKind::Expression,
         };
-        let pure = item
-            .expression
-            .as_ref()
-            .map(decode_expression_lift)
-            .transpose()?
-            == Some(CheckedExpressionLift::Pure);
+        let pure = matches!(item.expression, Some((CheckedExpressionLift::Pure, _)));
         if pure
             != matches!(
                 proof.kind(),
