@@ -4442,7 +4442,7 @@ worldCanonicalOriginalReuse = withTiming $ withScratch $ \work ->
     original <- runPipelineSessionSelected (PreparedProducts Nothing) Set.empty CertifyHomeProductsCompile
       Nothing (rootA </> "CanonicalPartialConsumer.hs") [rootA] Nothing
     fixture <- capturePreparedFixture rootA original
-    (scopePath,_) <- writeGenuineExecutionScopeWithContext names names rootA fixture
+    (scopePath,nativeParcel) <- writeGenuineExecutionScopeWithContext names names rootA fixture
     scope <- readExactScope scopePath >>= either fail pure
     (metadataScopePath,contextParcel) <- writeGenuineMetadataScopeWithContext names names rootA fixture
     metadataScope <- readExactScope metadataScopePath >>= either fail pure
@@ -4481,10 +4481,10 @@ worldCanonicalOriginalReuse = withTiming $ withScratch $ \work ->
       ,rootA </> "FreshCanonicalBridge.hs","-e","FreshCanonicalBridge.semantic"] ""
     unless (oracleExit == ExitSuccess && words oracleValue == ["42"])
       (fail ("fresh canonical importer GHC oracle failed: " ++ oracleValue ++ oracleErrors))
-    (packetPath,_) <- writeWorldCellAdmissionPacketWithSources handles rootB producer profile contextParcel
-      (("SourceCoordinateFamily.hs",coordinateSource):("SourceCoordinateDependent.hs",dependentSource)
-        :("FreshCanonicalBridge.hs",bridgeSource):("Obstructed.hs/Child.hs","module Child where")
-        :("SignatureOnly.hsig","signature SignatureOnly where"):sources)
+    let admittedSources = ("SourceCoordinateFamily.hs",coordinateSource):("SourceCoordinateDependent.hs",dependentSource)
+          :("FreshCanonicalBridge.hs",bridgeSource):("Obstructed.hs/Child.hs","module Child where")
+          :("SignatureOnly.hsig","signature SignatureOnly where"):sources
+    (packetPath,_) <- writeWorldCellAdmissionPacketWithSources handles rootB producer profile contextParcel admittedSources
     owner <- newExactInputOwner
     facts <- readWorldInputsWithOwner owner packetPath
     let identity = worldInputsIdentity facts
@@ -4733,7 +4733,16 @@ worldCanonicalOriginalReuse = withTiming $ withScratch $ \work ->
       -- Start without any complete projection. The sibling must reissue
       -- checked groups from a partial donor under its own resolver. Reserve
       -- exactly two independent Worlds so a third admission evicts the donor.
-      let twoWorlds = 2 * fst (worldInputsRetainedCharge facts)
+      let nativeRoot = work </> "native-primary"
+      createDirectory nativeRoot
+      (nativePath,_) <- writeWorldCellAdmissionPacketWithSources handles nativeRoot producer profile nativeParcel admittedSources
+      nativeFacts <- readWorldInputsWithOwner owner nativePath
+      unless (worldSourceDomainSha256 (worldInputsSources nativeFacts) == worldSourceDomainSha256 (worldInputsSources facts)
+          && not (worldInputsSamePrimary facts nativeFacts))
+        (fail "native control requires the same source domain and a different selected primary")
+      let nativeIdentity = worldInputsIdentity nativeFacts
+          charge = fst . worldInputsRetainedCharge
+          twoWorlds = charge facts + max (charge facts) (charge nativeFacts)
           bounded = withFixtureEnvironment "TIDEPOOL_RETAINED_ORIGINAL_INPUT_BYTES" (show twoWorlds)
       bounded $ withQuietStdout $ withResidentCompilerScopes [] $ \runScope -> do
         let narrow = "CanonicalPartialConsumer.usePartial 7"
@@ -4809,9 +4818,17 @@ worldCanonicalOriginalReuse = withTiming $ withScratch $ \work ->
             (fail ("canonical sibling lost selected group evidence: " ++ show (fresh,offers,reused,sibling == first)))
           pure reference
         runScope (pure ()) $ \compiler -> do
-          _ <- scopedEnsureWorld compiler (ExactInputsRequest partialIdentity (CompleteExactInputs partialPath))
+          -- Same names, source bytes and compiler. A different selected
+          -- primary cannot borrow the committed interface-only qualification.
+          -- Import its types without demanding a native execution recipe.
+          reference <- scopedEnsureWorld compiler (ExactInputsRequest nativeIdentity (CompleteExactInputs nativePath))
             >>= requireReady
-          pure ()
+          (result,evidence,diagnostics) <- captureDiagnosticsWithCounters [(key,8) | (key,_) <- coldWork] $
+            issueCanonical compiler nativeIdentity reference (nativeRoot </> "slice-native") 164
+              ["import qualified CanonicalPartialConsumer"] "let answer = (7 :: Int)"
+              [(0,PlannedBind 164)] (const (pure ()))
+          either (fail . show) pure result `onException` hPutStrLn stderr diagnostics
+          requireHeaders "slice-native" evidence coldWork
         runScope (pure ()) $ \compiler -> do
           missing <- scopedEnsureWorld compiler (ExactInputsRequest identity (ResidentExactInputs donor))
           unless (missing == ExactInputsNeedsAcquisition identity WorldNotResidentOnThisWorker)
