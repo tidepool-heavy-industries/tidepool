@@ -1635,9 +1635,17 @@ impl ModuleProductCoverage {
     }
 }
 
+/// Keep the preview archive distinct from complete inventory through
+/// admission. Only the latter can enter ordinary module publication.
+#[derive(Debug, Eq, PartialEq)]
+pub enum ActivationPreviewProducts {
+    CompleteInventory(Vec<FramedModuleProduct>),
+    ExecutionArchive(Vec<FramedModuleProduct>),
+}
+
 enum ModuleEnvelope {
     CompleteInventory,
-    WorldSingleton,
+    Singleton,
 }
 
 /// A module and its canonical singleton framing issued by one bounded decode.
@@ -1949,18 +1957,16 @@ impl InventoryOperation {
         bytes: &[u8],
         requirements: &ProgramRequirements,
     ) -> Result<Vec<RawModuleProduct>, ParseError> {
-        let mut budget = self
-            .budget
-            .lock()
-            .map_err(|_| ParseError::LimitExceeded("accounting owner"))?;
-        parse_module_products_inner(
-            bytes,
-            requirements,
-            self.limits,
-            &mut *budget,
-            ModuleEnvelope::CompleteInventory,
-            |product, _, _, _, _| Ok(product),
-        )
+        self.with_budget(|budget| {
+            parse_module_rows(
+                module_header(bytes, self.limits, budget)?,
+                requirements,
+                self.limits,
+                budget,
+                ModuleEnvelope::CompleteInventory,
+                |product, _, _, _, _| Ok(product),
+            )
+        })
     }
 
     /// Reopen an already sealed singleton. Preserve the coverage required
@@ -1971,12 +1977,12 @@ impl InventoryOperation {
         requirements: &ProgramRequirements,
     ) -> Result<(RawModuleProduct, ModuleProductCoverage), ParseError> {
         self.with_budget(|budget| {
-            let mut rows = parse_module_products_inner(
-                bytes,
+            let mut rows = parse_module_rows(
+                module_header(bytes, self.limits, budget)?,
                 requirements,
                 self.limits,
                 budget,
-                ModuleEnvelope::WorldSingleton,
+                ModuleEnvelope::Singleton,
                 |product, coverage, row, size, budget| {
                     if coverage == ModuleProductCoverage::Selected {
                         budget.charge(bytes.len())?;
@@ -1998,23 +2004,147 @@ impl InventoryOperation {
         bytes: &[u8],
         requirements: &ProgramRequirements,
     ) -> Result<Vec<FramedModuleProduct>, ParseError> {
-        let mut budget = self
-            .budget
-            .lock()
-            .map_err(|_| ParseError::LimitExceeded("accounting owner"))?;
-        parse_module_products_inner(
-            bytes,
-            requirements,
-            self.limits,
-            &mut budget,
-            ModuleEnvelope::CompleteInventory,
-            frame_module_product,
-        )
+        self.with_budget(|budget| {
+            parse_module_rows(
+                module_header(bytes, self.limits, budget)?,
+                requirements,
+                self.limits,
+                budget,
+                ModuleEnvelope::CompleteInventory,
+                frame_module_product,
+            )
+        })
+    }
+
+    /// An activation preview may use ordinary complete inventory or a mix
+    /// of canonical complete and selected singletons. The caller certifies
+    /// the complete driver and each selected support owner's provenance.
+    pub fn parse_activation_preview_products(
+        &self,
+        bytes: &[u8],
+        requirements: &ProgramRequirements,
+    ) -> Result<ActivationPreviewProducts, ParseError> {
+        self.with_budget(|budget| {
+            let header = module_header(bytes, self.limits, budget)?;
+            if header.tag != "TPEXECMOD" {
+                return parse_module_rows(
+                    header,
+                    requirements,
+                    self.limits,
+                    budget,
+                    ModuleEnvelope::CompleteInventory,
+                    frame_module_product,
+                )
+                .map(ActivationPreviewProducts::CompleteInventory);
+            }
+            let mut members = header.rows;
+            budget.reserve::<FramedModuleProduct>(members.len())?;
+            let mut products = Vec::with_capacity(members.len());
+            while let Some(member) = members.next(budget)? {
+                let body = member.bytes().ok_or_else(|| {
+                    ParseError::Malformed("preview module requires singleton bytes".into())
+                })?;
+                products.push(parse_framed_singleton(
+                    body,
+                    requirements,
+                    self.limits,
+                    budget,
+                )?);
+            }
+
+            let mut owners = std::collections::BTreeSet::new();
+            let mut selected = false;
+            let mut complete = false;
+            for product in &products {
+                budget.reserve_index::<(&str, &str)>(1)?;
+                let owner = (product.unit.as_str(), product.module.as_str());
+                if !owners.insert(owner) {
+                    return Err(ParseError::DuplicateDefinition(format!(
+                        "module {}:{}",
+                        owner.0, owner.1
+                    )));
+                }
+                match product.coverage() {
+                    ModuleProductCoverage::Complete => complete = true,
+                    ModuleProductCoverage::Selected => selected = true,
+                }
+            }
+            if !selected || !complete {
+                return Err(ParseError::Malformed(
+                    "preview archive requires complete and selected modules".into(),
+                ));
+            }
+            Ok(ActivationPreviewProducts::ExecutionArchive(products))
+        })
     }
 }
 
-fn parse_module_products_inner<T>(
-    bytes: &[u8],
+fn parse_framed_singleton(
+    body: &[u8],
+    requirements: &ProgramRequirements,
+    limits: InventoryDecodeLimits,
+    budget: &mut OperationBudget,
+) -> Result<FramedModuleProduct, ParseError> {
+    if body.len() > limits.max_module_bytes {
+        return Err(ParseError::ModuleByteLimit {
+            limit: limits.max_module_bytes,
+            actual: body.len(),
+        });
+    }
+    let mut products = parse_module_rows(
+        module_header(body, limits, budget)?,
+        requirements,
+        limits,
+        budget,
+        ModuleEnvelope::Singleton,
+        frame_module_product,
+    )?;
+    let product = products.pop().expect("checked singleton count");
+    budget.charge(body.len())?;
+    if product.framing() != body {
+        return Err(ParseError::Malformed(
+            "noncanonical singleton module framing".into(),
+        ));
+    }
+    Ok(product)
+}
+
+struct ModuleHeader<'a> {
+    tag: &'a str,
+    rows: wire::Array<'a>,
+}
+
+fn module_header<'a>(
+    bytes: &'a [u8],
+    inventory: InventoryDecodeLimits,
+    budget: &mut OperationBudget,
+) -> Result<ModuleHeader<'a>, ParseError> {
+    if bytes.len() > inventory.max_bytes {
+        return Err(ParseError::InventoryByteLimit {
+            limit: inventory.max_bytes,
+            actual: bytes.len(),
+        });
+    }
+    let item = wire::preflight(bytes, inventory.max_bytes, budget)?;
+    let header = item
+        .record(budget)?
+        .ok_or_else(|| ParseError::Malformed("module products require an array".into()))?;
+    if header.len() != 3 || header[1].unsigned() != Some(MODULE_PRODUCTS_VERSION) {
+        return Err(ParseError::Malformed(
+            "unsupported module products header".into(),
+        ));
+    }
+    let tag = header[0]
+        .text()
+        .ok_or_else(|| ParseError::Malformed("unsupported module products header".into()))?;
+    let rows = header[2]
+        .array()
+        .ok_or_else(|| ParseError::Malformed("module products require modules".into()))?;
+    Ok(ModuleHeader { tag, rows })
+}
+
+fn parse_module_rows<T>(
+    header: ModuleHeader<'_>,
     requirements: &ProgramRequirements,
     inventory: InventoryDecodeLimits,
     budget: &mut OperationBudget,
@@ -2027,25 +2157,10 @@ fn parse_module_products_inner<T>(
         &mut OperationBudget,
     ) -> Result<T, ParseError>,
 ) -> Result<Vec<T>, ParseError> {
-    if bytes.len() > inventory.max_bytes {
-        return Err(ParseError::InventoryByteLimit {
-            limit: inventory.max_bytes,
-            actual: bytes.len(),
-        });
-    }
     let limits = inventory.program;
-    let item = wire::preflight(bytes, inventory.max_bytes, budget)?;
-    let header = item
-        .record(budget)?
-        .ok_or_else(|| ParseError::Malformed("module products require an array".into()))?;
-    if header.len() != 3 || header[1].unsigned() != Some(MODULE_PRODUCTS_VERSION) {
-        return Err(ParseError::Malformed(
-            "unsupported module products header".into(),
-        ));
-    }
-    let coverage = match header[0].text() {
-        Some("TPMOD") => ModuleProductCoverage::Complete,
-        Some("TPSLICE") if matches!(envelope, ModuleEnvelope::WorldSingleton) => {
+    let coverage = match header.tag {
+        "TPMOD" => ModuleProductCoverage::Complete,
+        "TPSLICE" if matches!(envelope, ModuleEnvelope::Singleton) => {
             ModuleProductCoverage::Selected
         }
         _ => {
@@ -2054,10 +2169,8 @@ fn parse_module_products_inner<T>(
             ))
         }
     };
-    let mut modules = header[2]
-        .array()
-        .ok_or_else(|| ParseError::Malformed("module products require modules".into()))?;
-    if matches!(envelope, ModuleEnvelope::WorldSingleton) && modules.len() != 1 {
+    let mut modules = header.rows;
+    if matches!(envelope, ModuleEnvelope::Singleton) && modules.len() != 1 {
         return Err(ParseError::Malformed("expected one module product".into()));
     }
     budget.reserve::<T>(modules.len())?;
@@ -2076,7 +2189,7 @@ fn parse_module_products_inner<T>(
         let interface = fields[2].bytes().ok_or_else(invalid)?;
         let groups = fields[3].array().ok_or_else(invalid)?;
         if coverage == ModuleProductCoverage::Selected && groups.len() == 0 {
-            return Err(ParseError::Malformed("empty World module slice".into()));
+            return Err(ParseError::Malformed("empty selected module slice".into()));
         }
         if unit.is_empty()
             || name.is_empty()

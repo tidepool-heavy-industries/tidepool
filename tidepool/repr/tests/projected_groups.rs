@@ -40,6 +40,108 @@ fn symbol_value(symbol: &SymbolIdentity) -> Value {
 }
 
 #[test]
+fn activation_preview_archive_preserves_distinct_singleton_coverage_and_one_budget() {
+    let (group, required, entry) = fixture();
+    let packet = |tag: &str, rows: Vec<Value>| {
+        let mut bytes = Vec::new();
+        ciborium::ser::into_writer(&(tag, 1u64, rows), &mut bytes).unwrap();
+        bytes
+    };
+    let archive =
+        |rows: Vec<Vec<u8>>| packet("TPEXECMOD", rows.into_iter().map(Value::Bytes).collect());
+    let root = Value::Array(vec![
+        Value::Text(entry.unit.clone()),
+        Value::Text("PreviewDriver".into()),
+        Value::Bytes(vec![1]),
+        Value::Array(vec![]),
+    ]);
+    let support = Value::Array(vec![
+        Value::Text(entry.unit),
+        Value::Text(entry.module),
+        Value::Bytes(vec![2]),
+        Value::Array(vec![Value::Bytes(group)]),
+    ]);
+    let driver = packet("TPMOD", vec![root.clone()]);
+    let complete = packet("TPMOD", vec![support.clone()]);
+    let slice = packet("TPSLICE", vec![support.clone()]);
+    let bytes = archive(vec![slice.clone(), driver.clone()]);
+    let limits = InventoryDecodeLimits::default();
+    let operation = InventoryOperation::new(limits);
+    let ActivationPreviewProducts::ExecutionArchive(rows) = operation
+        .parse_activation_preview_products(&bytes, &required)
+        .unwrap()
+    else {
+        panic!("archive lost its selection boundary")
+    };
+    let work = operation.work_usage().unwrap().0;
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].coverage(), ModuleProductCoverage::Selected);
+    assert_eq!(rows[0].framing(), slice);
+    assert_eq!(rows[1].coverage(), ModuleProductCoverage::Complete);
+    assert_eq!(rows[1].framing(), driver);
+    assert!(operation
+        .parse_module_products_with_framing(&bytes, &required)
+        .is_err());
+    assert!(operation
+        .parse_recovery_module_product(&bytes, &required)
+        .is_err());
+    assert_eq!(
+        operation
+            .parse_activation_preview_products(&driver, &required)
+            .unwrap(),
+        ActivationPreviewProducts::CompleteInventory(rows[1..].to_vec())
+    );
+    assert!(matches!(
+        InventoryOperation::new(InventoryDecodeLimits {
+            max_work: work - 1,
+            ..limits
+        })
+        .parse_activation_preview_products(&bytes, &required),
+        Err(ParseError::LimitExceeded("work"))
+    ));
+    assert!(matches!(
+        InventoryOperation::new(InventoryDecodeLimits {
+            max_bytes: bytes.len() - 1,
+            ..limits
+        })
+        .parse_activation_preview_products(&bytes, &required),
+        Err(ParseError::InventoryByteLimit { .. })
+    ));
+    assert!(matches!(
+        InventoryOperation::new(InventoryDecodeLimits {
+            max_module_bytes: slice.len() - 1,
+            ..limits
+        })
+        .parse_activation_preview_products(&bytes, &required),
+        Err(ParseError::ModuleByteLimit { .. })
+    ));
+    assert!(matches!(
+        operation.parse_activation_preview_products(
+            &archive(vec![driver.clone(), slice.clone(), complete.clone()]),
+            &required
+        ),
+        Err(ParseError::DuplicateDefinition(_))
+    ));
+
+    let mut widened = vec![0x98, 3];
+    widened.extend_from_slice(&slice[1..]);
+    for invalid in [
+        slice.clone(),
+        archive(vec![slice.clone()]),
+        archive(vec![driver.clone(), complete]),
+        archive(vec![driver.clone(), widened]),
+        archive(vec![driver.clone(), bytes]),
+        archive(vec![driver, packet("TPSLICE", vec![root.clone()])]),
+        archive(vec![slice, packet("TPMOD", vec![root, support])]),
+        packet("TPEXECMOD", vec![Value::Null]),
+    ] {
+        assert!(operation
+            .parse_activation_preview_products(&invalid, &required)
+            .is_err());
+    }
+}
+
+#[test]
 fn module_framing_normalizes_outer_widths_and_preserves_opaque_group_bytes() {
     let (group, requirements, entry) = fixture();
     // The group itself has a valid nonminimal definite array width. TPMOD

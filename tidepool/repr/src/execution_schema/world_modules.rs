@@ -3,8 +3,8 @@
 //! Selection, certification, and publication still belong to the caller.
 
 use super::{
-    frame_module_product, parse_module_products_inner, wire, FramedModuleProduct,
-    InventoryDecodeLimits, InventoryOperation, OperationBudget, ParseError, ProgramRequirements,
+    parse_framed_singleton, wire, FramedModuleProduct, InventoryDecodeLimits, InventoryOperation,
+    OperationBudget, ParseError, ProgramRequirements,
 };
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
@@ -305,19 +305,7 @@ fn decode_row(
     if DigestBytes::from(Sha256::digest(body)) != entry.digest {
         return Err(malformed("module body digest differs from manifest"));
     }
-    let mut products = parse_module_products_inner(
-        body,
-        requirements,
-        limits,
-        budget,
-        super::ModuleEnvelope::WorldSingleton,
-        frame_module_product,
-    )?;
-    let product = products.pop().expect("checked singleton count");
-    budget.charge(body.len())?;
-    if product.framing() != body {
-        return Err(malformed("noncanonical singleton module framing"));
-    }
+    let product = parse_framed_singleton(body, requirements, limits, budget)?;
     product
         .0
         .framing_digest
