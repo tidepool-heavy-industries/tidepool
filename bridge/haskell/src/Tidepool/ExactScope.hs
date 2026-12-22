@@ -3134,13 +3134,13 @@ worldTypeEntryInterfaceBody (WorldTypeClosureEntry _ _ _ _ _ body) = body
 -- still authenticates the offered seal. Check installed bytes against the
 -- compiler source and require the current environment to select each path.
 readWorldPackageInputsWithCustody :: PackageRootSource -> HscEnv -> RequestOriginalInputs -> Map.Map InterfaceOwner WorldAdmittedRow
-  -> IO (Either String (Map.Map InterfaceOwner PackageImportEvidence))
+  -> IO (Either String (Map.Map InterfaceOwner (PackageImportEvidence,ArtifactBytes)))
 readWorldPackageInputsWithCustody source env custody rows = do
   packages <- Map.traverseWithKey (\_ (WorldAdmittedRow _ (ScopeInterfaceInput (_,path,sha) _) _ _ evidence) -> do
-    _ <- capturedRequestInputToken custody path sha
-    pure evidence) rows
+    body <- capturedRequestInputToken custody path sha
+    pure (evidence,body)) rows
   let inputs = Map.map (\row -> case worldAdmittedInput row of ScopeInterfaceInput input _ -> input) rows
-      readFacts row = pure $ maybe (Left "world package proof lost its selected owner") Right
+      readFacts row = pure $ maybe (Left "world package proof lost its selected owner") (Right . fst)
         (Map.lookup (rowOwner row) packages)
   admitted <- extendAdmittedPackageImportsWithFacts source readFacts emptyAdmittedPackageImports (Map.elems inputs)
   case admitted of
@@ -3198,9 +3198,6 @@ readManifestWorldTypeInputs (WorldInputReader _ source decoder) env facts custod
           pure (exactPath artifact,body)) artifacts
         let selectedBody artifact = maybe (fail "world type closure lost its captured interface token") pure
               (Map.lookup (exactPath artifact) bodies)
-        packageBodies <- Map.fromList <$> forM (Map.elems rows) (\(ScopeInterfaceInput (_,path,sha) _) -> do
-          body <- capturedRequestInputToken custody path sha
-          pure ((path,sha),body))
         closure <- readCapturedExactIfaceClosureWithCheckedValues decoder selectedBody env originals values
         pure $ do
           verified <- closure
@@ -3213,14 +3210,11 @@ readManifestWorldTypeInputs (WorldInputReader _ source decoder) env facts custod
             (artifact,iface) <- maybe (Left "world type closure lost its decoded interface") Right (Map.lookup key byOwner)
             unless (artifact == selectedArtifact)
               (Left "world type interface differs from its selected artifact")
-            evidence <- maybe (Left "world type closure lost its package proof") Right (Map.lookup key packageFacts)
+            (evidence,packageBody) <- maybe (Left "world type closure lost its package proof") Right (Map.lookup key packageFacts)
             body <- maybe (Left "world type closure lost its captured interface token") Right
               (Map.lookup (exactPath artifact) bodies)
             admitted <- case row of
-              ScopeInterfaceInput (_,path,sha) CheckedValueEvidence -> do
-                packageBody <- maybe (Left "world checked TYPE input lost its package token") Right
-                  (Map.lookup (path,sha) packageBodies)
-                admitCheckedValueInterface packageBody iface
+              ScopeInterfaceInput _ CheckedValueEvidence -> admitCheckedValueInterface packageBody iface
               _ -> Right iface
             (binding,semantic,_) <- maybe (Left "world TYPE input lost its exact binding") Right (Map.lookup key selected)
             pure (WorldTypeClosureEntry binding semantic row admitted evidence body)) rows
