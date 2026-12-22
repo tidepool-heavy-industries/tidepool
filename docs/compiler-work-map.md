@@ -47,7 +47,7 @@ boundaries, not disjoint timing phases.
 `CompilerScope`'s process producer and validated service-package association;
 missing configuration refuses. [CanonicalProducerIdentity](../tidepool/toolchain/src/artifact_inventory.rs)
 is SHA-256 of stable producer bytes, distinct from endpoint identity. The current
-matched readers accept TPCERT versions 13, 14 and 16 and TPHOMEOWNERS versions 6
+matched readers accept TPCERT versions 13, 14, 16 and 17 and TPHOMEOWNERS versions 6
 and 7. Live World preparation uses TPCWSOURCE7 and TPCWPREP11 over
 [worker request v33](../tidepool/extract-cmd/src/request.rs). The ordered stage
 manifest identifies every selected module singleton. The request pins which
@@ -226,26 +226,30 @@ inline, a stage with package occurrences uses TPCERT17. Its nine fields
 end in the package links, without a support reference. Both forms can
 carry selected support.
 
-In both World forms the package links v6 descriptor names a common file,
-`<sha256>.packages.cbor`. This TPCWPKG v1 relation contains the ordered
-occurrences, including their ordered import slots, and the package product
-table. The compiler keys the relation by target boundaries, ordered code
-owners and neutral group bytes. A hit under the shared input byte allowance
-reuses the envelopes, export maps, ordered slots and sealed relation.
-A v3 stage commitment binds the relation digest and length to the current target, HOME and Original
-use roots. Item selections bind that commitment. File offers change physical
+In both World forms, package links v7 bind an ordered directory of
+target labels and table descriptors. Each descriptor names a
+`<sha256>.packages.cbor` common file containing TPCWPKG v1 occurrences,
+ordered import slots and physical products for one target. The compiler
+matches ordered code owners and neutral group bytes in the preceding
+generation under the existing byte allowance. Repeated tables share files.
+Each target gets a disjoint ordinal range in stage order. The receiver
+checks local imports before applying offsets and checks target, HOME and
+Original roots against their target's range. A v4 stage commitment binds
+the directory and those roots. Item selections bind that commitment. File offers change physical
 delivery only. Ordinary receipts and inline World stages with no package
 occurrences retain the TPCERT13 or TPCERT14 inline format. The receiver
 checks both copies of the product table. Deploy the matched World reader
 and writer together. TPCERT17 requires the stage owner to resolve the
 relation and is excluded from the standalone reader.
 
-TPCWPREP11 makes a held package relation the sole delivery of that stage's
-product envelopes. The host can offer the relation only when all issued
+TPCWPREP11 allows all table offers together to deliver the stage's
+product envelopes. The host offers each table only when all its issued
 product and interface pins fit in one retention generation. The checked
 program commits to the sorted canonical envelope digests in either transfer
-mode. A partially retained generation can offer individual files. A stage
-cannot combine an offered relation with individual product references.
+mode. A partial hit transfers the tables physically and can offer individual
+products. A stage cannot combine held tables with individual product
+references. The live format requires a matched producer and receiver.
+The offline report reader can still inspect historical links v6 captures.
 
 Decoded tables carry no authority. After successful program admission the
 World can retain one generation of immutable Original facts. Reacquisition

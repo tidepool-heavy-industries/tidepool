@@ -327,7 +327,7 @@ pub struct PackageProductOutput {
 /// Wire (one paired value, version 5):
 /// ```text
 /// [5, stage_id, occurrences, target_roots, home_roots, original_use_roots, package_products]
-/// [6, stage_id, [digest, length], target_roots, home_roots, original_use_roots]
+/// [7, stage_id, [[target, [digest, length]], ..], target_roots, home_roots, original_use_roots]
 /// relation = ["TPCWPKG", 1, occurrences, package_products]
 /// occurrence = [id, envelope_sha256, unit, module,
 ///               defining_interface_sha256, defining_version_sha256, imports]
@@ -3749,22 +3749,30 @@ pub(crate) fn fixture_decoded_receipt(
     let relation = if string(&header[0])? == "TPCERT" && number(&header[1])? == 17 {
         let root = output_dir.ok_or(CertificationError::Receipt("World package directory"))?;
         let descriptor = inline_world_package_descriptor(header)?;
-        let reference = sized(descriptor, 2)?;
-        let digest = bytes32(&reference[0])?;
-        let path = root.join(format!("{}.packages.cbor", hex(&digest)));
-        let remaining =
-            COMPILER_RECEIPT_BYTES_LIMIT.min(operation.limits().max_bytes) - bytes.len();
-        let limit = number(&reference[1])?.min(remaining as u64);
-        let file = crate::compiler_world::WorldOutputFile::fixture(read_bounded_with_operation(
-            &path, limit, &operation,
-        )?);
-        Some(WorldPackageRelation::resolve(
+        Some(WorldPackageRelation::resolve_tables(
             descriptor,
-            root,
-            &BTreeMap::from([(path.clone(), *file.sha256())]),
-            &BTreeMap::from([(path, file)]),
             bytes.len(),
             &operation,
+            |descriptor, accounted| {
+                let reference = sized(descriptor, 2)?;
+                let digest = bytes32(&reference[0])?;
+                let path = root.join(format!("{}.packages.cbor", hex(&digest)));
+                let remaining = COMPILER_RECEIPT_BYTES_LIMIT
+                    .min(operation.limits().max_bytes)
+                    .saturating_sub(accounted);
+                let limit = number(&reference[1])?.min(remaining as u64);
+                let file = crate::compiler_world::WorldOutputFile::fixture(
+                    read_bounded_with_operation(&path, limit, &operation)?,
+                );
+                WorldPackageRelation::resolve(
+                    descriptor,
+                    root,
+                    &BTreeMap::from([(path.clone(), *file.sha256())]),
+                    &BTreeMap::from([(path, file)]),
+                    accounted,
+                    &operation,
+                )
+            },
         )?)
     } else {
         None
@@ -3775,7 +3783,7 @@ pub(crate) fn fixture_decoded_receipt(
         &operation,
         None,
         None,
-        relation.as_ref(),
+        relation.as_deref(),
     )?;
     let key = |global: &AcceptedGlobal| -> CertResult<Vec<u8>> {
         let mut bytes = vec![];
@@ -3888,7 +3896,7 @@ fn decode_receipt_value_in(
     operation: &InventoryOperation,
     prior: Option<&crate::declaration_context::PriorProgramSourceWitness<'_>>,
     support: Option<Vec<CertifiedModuleReceipt>>,
-    relation: Option<&Arc<WorldPackageRelation>>,
+    relation: Option<&[Arc<WorldPackageRelation>]>,
 ) -> CertResult<DecodedReceiptPacket> {
     // Only the World stage reader can supply resolved support or package files.
     let payload = if support.is_some() || relation.is_some() {
@@ -4430,14 +4438,21 @@ pub(crate) fn decode_world_segment_originals_with_operation(
     let limit = COMPILER_RECEIPT_BYTES_LIMIT.min(operation.limits().max_bytes);
     let value = decode_receipt_frame(bytes, operation)?;
     let header = sized(&value, 3)?;
-    let resolve = |descriptor: &Value, accounted| {
-        WorldPackageRelation::resolve(
-            descriptor,
-            namespace,
-            program.common_files(),
-            program.captured_files(),
-            accounted,
+    let resolve = |directory: &Value, total| {
+        WorldPackageRelation::resolve_tables(
+            directory,
+            total,
             operation,
+            |descriptor, accounted| {
+                WorldPackageRelation::resolve(
+                    descriptor,
+                    namespace,
+                    program.common_files(),
+                    program.captured_files(),
+                    accounted,
+                    operation,
+                )
+            },
         )
     };
     let mut relation = None;
@@ -4469,7 +4484,7 @@ pub(crate) fn decode_world_segment_originals_with_operation(
             });
         }
         if let [Value::Integer(version), ..] = array(&payload[8])? {
-            if *version == 6.into() {
+            if *version == 7.into() {
                 relation = Some(resolve(&sized(&payload[8], 6)?[2], combined)?);
             }
         }
@@ -4494,7 +4509,7 @@ pub(crate) fn decode_world_segment_originals_with_operation(
         operation,
         Some(prior),
         support.map(|(_, rows)| rows),
-        relation.as_ref(),
+        relation.as_deref(),
     )?;
     let mut inputs = decoded.bind_world_inventory(raw)?;
     inputs.support = summary;
@@ -4757,7 +4772,7 @@ fn decode_package_relation(
 /// authenticated against the exact receipt consumer.
 fn decode_package_links(
     value: &Value,
-    relation: Option<&Arc<WorldPackageRelation>>,
+    relation: Option<&[Arc<WorldPackageRelation>]>,
     legacy_products: Option<&[PackageProductOutput]>,
     targets: PackageLinkTargets<'_>,
     home_package_groups: &BTreeMap<(String, String, u32), usize>,
@@ -4766,15 +4781,18 @@ fn decode_package_links(
     let row = sized(value, if relation.is_some() { 6 } else { 7 })?;
     let version = number(&row[0])?;
     if match relation {
-        Some(_) => version != 6 || legacy_products.is_some(),
+        Some(_) => version != 7 || legacy_products.is_some(),
         None => version != 5 && !(version == 4 && legacy_products.is_some()),
     } {
         return Err(CertificationError::Receipt("package links version"));
     }
     let stage_id = bytes32(&row[1])?;
-    let (occurrences, products) = match relation {
-        Some(relation) => relation.bind(&row[2])?,
-        None => decode_package_relation(&row[2], &row[6], operation)?,
+    let (world, (occurrences, products)) = match relation {
+        Some(blocks) => {
+            let (reference, rows) = WorldPackageReference::bind(&row[2], blocks, operation)?;
+            (Some(reference), rows)
+        }
+        None => (None, decode_package_relation(&row[2], &row[6], operation)?),
     };
     if legacy_products.is_some_and(|outer| outer != products.as_ref()) {
         return Err(CertificationError::Receipt(
@@ -4880,7 +4898,7 @@ fn decode_package_links(
         }
     }
     let links = PackageLinks {
-        world: relation.map(WorldPackageReference::new),
+        world,
         version: version as u8,
         stage_id,
         occurrences,
@@ -4889,6 +4907,9 @@ fn decode_package_links(
         original_use_roots: Arc::new(original_use_roots),
         products,
     };
+    if let Some(world) = &links.world {
+        world.check_partitions(&links, operation)?;
+    }
     if package_stage_identity(&links, operation)? != stage_id {
         return Err(CertificationError::Receipt(
             "package stage identity differs from its manifest",
@@ -4921,7 +4942,7 @@ fn package_stage_identity(
     ];
     let value = if let Some(reference) = &links.world {
         value_array([
-            Value::Integer(3.into()),
+            Value::Integer(4.into()),
             reference.encode(),
             targets,
             home,
@@ -43078,15 +43099,16 @@ pub(crate) mod tests {
             &op()
         )
         .is_err());
+        let descriptor = value_array([value_array([value_text("target"), descriptor])]);
         let id = sha(&receipt_bytes(&value_array([
-            Value::Integer(3.into()),
+            Value::Integer(4.into()),
             descriptor.clone(),
             rows[3].clone(),
             rows[4].clone(),
             rows[5].clone(),
         ])));
         let mut stage = value_array([
-            Value::Integer(6.into()),
+            Value::Integer(7.into()),
             Value::Bytes(id.to_vec()),
             descriptor,
             rows[3].clone(),
@@ -43096,7 +43118,7 @@ pub(crate) mod tests {
         let decode = |stage: &Value| {
             decode_package_links(
                 stage,
-                Some(&again),
+                Some(std::slice::from_ref(&again)),
                 None,
                 PackageLinkTargets::Stage,
                 &BTreeMap::new(),
@@ -43120,6 +43142,68 @@ pub(crate) mod tests {
         assert_eq!(held.original_use_roots, full.original_use_roots);
         assert_ne!(held.stage_id, full.stage_id);
 
+        // A shared table has a fresh occurrence range per target, even
+        // where both roots and all defining products are identical.
+        let local = array(&array(&array(&stage).unwrap()[2]).unwrap()[0]).unwrap()[1].clone();
+        let shifted = |first: &str, root: u64| {
+            let directory = value_array([
+                value_array([value_text(first), local.clone()]),
+                value_array([value_text("target"), local.clone()]),
+            ]);
+            let targets = value_array([
+                value_array([value_text(first), value_array([package_links_local(1)])]),
+                value_array([
+                    value_text("target"),
+                    value_array([package_links_local(root)]),
+                ]),
+            ]);
+            let seal = sha(&receipt_bytes(&value_array([
+                Value::Integer(4.into()),
+                directory.clone(),
+                targets.clone(),
+                rows[4].clone(),
+                rows[5].clone(),
+            ])));
+            let wire = value_array([
+                Value::Integer(7.into()),
+                Value::Bytes(seal.to_vec()),
+                directory,
+                targets,
+                rows[4].clone(),
+                rows[5].clone(),
+            ]);
+            decode_package_links(
+                &wire,
+                Some(&[Arc::clone(&again), Arc::clone(&again)]),
+                None,
+                PackageLinkTargets::Stage,
+                &BTreeMap::new(),
+                &op(),
+            )
+        };
+        let pair = shifted("prefix", 3).unwrap();
+        assert_eq!(pair.products, held.products);
+        assert_eq!(pair.occurrences.len(), 4);
+        assert_eq!(
+            pair.occurrences[3]
+                .imports
+                .iter()
+                .map(PackageLink::occurrence)
+                .collect::<Vec<_>>(),
+            [2, 3]
+        );
+        assert_eq!(
+            held.occurrences[1]
+                .imports
+                .iter()
+                .map(PackageLink::occurrence)
+                .collect::<Vec<_>>(),
+            [0, 1]
+        );
+        assert_ne!(pair.stage_id, held.stage_id);
+        assert!(shifted("prefix", 1).is_err());
+        assert!(shifted("target", 3).is_err());
+
         // The same verified relation can accompany inline HOME rows. A
         // support pointer or a second product table cannot be appended.
         let mut inline = dictionary_receipt(&empty_product_facts());
@@ -43130,8 +43214,16 @@ pub(crate) mod tests {
         payload.truncate(8);
         payload.push(stage.clone());
         inline.as_array_mut().unwrap()[1] = Value::Integer(17.into());
-        let read =
-            |packet: &Value| decode_receipt_value_in(packet, None, &op(), None, None, Some(&again));
+        let read = |packet: &Value| {
+            decode_receipt_value_in(
+                packet,
+                None,
+                &op(),
+                None,
+                None,
+                Some(std::slice::from_ref(&again)),
+            )
+        };
         let packet = read(&inline).unwrap();
         assert_eq!(packet.receipt.package_links, held);
         let root = tempfile::tempdir().unwrap();
@@ -43172,9 +43264,7 @@ pub(crate) mod tests {
         crossed.as_array_mut().unwrap()[3] = value_array([]);
         assert!(matches!(
             decode(&crossed),
-            Err(CertificationError::Receipt(
-                "package stage identity differs from its manifest"
-            ))
+            Err(CertificationError::Mismatch("World package target range"))
         ));
         let mut changed = body;
         changed.as_array_mut().unwrap()[2].as_array_mut().unwrap()[1]
@@ -43184,7 +43274,11 @@ pub(crate) mod tests {
             .unwrap()
             .reverse();
         let seal = sha(&receipt_bytes(&changed));
-        stage.as_array_mut().unwrap()[2].as_array_mut().unwrap()[0] = Value::Bytes(seal.to_vec());
+        stage.as_array_mut().unwrap()[2].as_array_mut().unwrap()[0]
+            .as_array_mut()
+            .unwrap()[1]
+            .as_array_mut()
+            .unwrap()[0] = Value::Bytes(seal.to_vec());
         assert!(matches!(
             decode(&stage),
             Err(CertificationError::Mismatch(

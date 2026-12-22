@@ -2,8 +2,8 @@
 module Tidepool.PackageWitness
   ( PackageImportRoot(..), PackageImportEvidence(..), CompilerProvidedImport(..)
   , PackageRelation, packageOccurrenceCount, packageProducts, packageProductCount, packageProductBytes
-  , packageExports, packageRelationEncoding
-  , PackageInputs, PackageRelationKey, packageRelationKey, issuePackageRelation, packageRelationCharge
+  , packageExports, packageRelationEncodings, packageRelationProbe
+  , PackageInputs, PackageRelationKey, issuePackageRelation, packageRelationCharge
   , encodePackageProducts, encodeOccurrences, encodeLink
   , emptyPackageImports, encodeCompilerProvidedImport, packageImportRoot, validatePackageImportRoot
   , sealPackageImports, readPackageImports, revalidatePackageImports, encodePackageImports, decodeCapturedPackageImports
@@ -101,27 +101,66 @@ newtype PackageRelationKey = PackageRelationKey [[(PackageCodeOwner,BS.ByteStrin
 packageRelationKey :: PackageInputs -> PackageRelationKey
 packageRelationKey = PackageRelationKey . map (map (fmap projectedGroupEncodingBytes))
 
--- A single immutable issuance supplies the occurrence space, target-local
--- exports, physical envelopes and World relation. No GHC value is retained.
+-- Each target has its own binder namespace and ordered occurrence table.
+-- Another target can move the table without rewriting any of its edges.
+data PackageTable = PackageTable
+  { tableKey :: ![(PackageCodeOwner,BS.ByteString)]
+  , tableRows :: ![PackageOccurrence]
+  , tableProducts :: ![(FilePath,ArtifactBytes)]
+  , tableExports :: !(Map.Map SymbolIdentity Word32)
+  , tableEncoding :: ArtifactBytes
+  } deriving (Eq, Show)
+
 data PackageRelation = PackageRelation
   { packageOccurrenceCount :: !Word32
-  , packageOccurrences :: ![PackageOccurrence]
+  , packageTables :: ![PackageTable]
   , packageProducts :: ![(FilePath,ArtifactBytes)]
   , packageProductCount :: !Int
   , packageProductBytes :: !Integer
-  , packageExports :: ![Map.Map SymbolIdentity Word32]
-  , packageRelationEncoding :: ArtifactBytes
   } deriving (Eq, Show)
 
+packageRelationEncodings :: PackageRelation -> [ArtifactBytes]
+packageRelationEncodings = map tableEncoding . packageTables
+
+atOffsets :: (Word32 -> PackageTable -> a) -> PackageRelation -> [a]
+atOffsets f relation =
+  let tables = packageTables relation
+  in zipWith f (scanl (+) 0 (map (fromIntegral . length . tableRows) tables)) tables
+
+packageExports :: PackageRelation -> [Map.Map SymbolIdentity Word32]
+packageExports = atOffsets (\offset table -> if offset == 0 then tableExports table
+  else Map.map (+ offset) (tableExports table))
+
 issuePackageRelation :: PackageInputs -> Either String PackageRelation
-issuePackageRelation targets = do
-  let widths = map length targets
-      total = sum widths
-  when (toInteger total > toInteger (maxBound :: Word32))
-    (Left ("package occurrence count exceeds Word32: " ++ show total))
-  issued <- forM (zip (scanl (+) 0 widths) targets) $ \(offset,groups) -> do
+issuePackageRelation targets = snd <$> snd (packageRelationProbe targets) Nothing
+
+packageRelationProbe :: PackageInputs -> (PackageRelationKey,
+    Maybe PackageRelation -> Either String (Bool,PackageRelation))
+packageRelationProbe targets = (key,build)
+  where
+    key@(PackageRelationKey keys) = packageRelationKey targets
+    build prior = do
+      let total = sum (map (toInteger . length) targets)
+          held = [(tableKey table,table) | table <- maybe [] packageTables prior]
+      when (total > toInteger (maxBound :: Word32))
+        (Left ("package occurrence count exceeds Word32: " ++ show total))
+      tables <- forM (zip keys targets) $ \(facts,groups) -> case lookup facts held of
+        -- A partial hit shares neutral inputs with this generation's
+        -- charged key. Keep only one copy of equal bytes.
+        Just table -> pure (True,table {tableKey=facts})
+        Nothing -> (,) False <$> issueTable facts groups
+      let selected = map snd tables
+          products = case selected of
+            [table] -> tableProducts table
+            _ -> Map.toAscList (Map.fromList (concatMap tableProducts selected))
+          size = foldl' (\n (_,body) -> n + toInteger (artifactLength body)) 0 products
+      pure (not (null tables) && all fst tables,
+        PackageRelation (fromIntegral total) selected products (length products) size)
+
+issueTable :: [(PackageCodeOwner,BS.ByteString)] -> [(PackageCodeOwner,ProjectedGroupEncoding)] -> Either String PackageTable
+issueTable facts groups = do
     exports <- foldM addBinder Map.empty
-      [(binder,fromIntegral ordinal) | (ordinal,(_,group)) <- zip [offset..] groups
+      [(binder,fromIntegral ordinal) | (ordinal,(_,group)) <- zip [0 :: Int ..] groups
       , binder <- projectedBinders (projectedGroupEncodingInput group)]
     rows <- forM groups $ \(owner,group) -> do
       let PackageCodeOwner unit name producer profile interface version = owner
@@ -135,17 +174,12 @@ issuePackageRelation targets = do
           row = PackageOccurrence (artifactDigestBytes body) unit name interface version imports
           path = "package-products" </> artifactSha256 body ++ ".cbor"
       pure (row,(path,body))
-    pure (exports,rows)
-  let entries = concatMap snd issued
-      occurrences = map fst entries
-      distinct = Map.fromList (map snd entries)
-      products = Map.toAscList distinct
-      size = Map.foldl' (\n body -> n + toInteger (artifactLength body)) 0 distinct
-      encoded = captureArtifactBytes (toStrictByteString
-        (encodeListLen 4 <> encodeString "TPCWPKG" <> encodeWord 1
-          <> encodeOccurrenceRows True occurrences <> encodeProductRows products))
-  pure (PackageRelation (fromIntegral total) occurrences products (Map.size distinct) size
-    (map fst issued) encoded)
+    let occurrences = map fst rows
+        products = Map.toAscList (Map.fromList (map snd rows))
+        encoded = captureArtifactBytes (toStrictByteString
+          (encodeListLen 4 <> encodeString "TPCWPKG" <> encodeWord 1
+            <> encodeOccurrenceRows True occurrences <> encodeProductRows products))
+    pure (PackageTable facts occurrences products exports encoded)
   where
     addBinder exports (symbol,ordinal)
       | Map.member symbol exports = Left ("package target repeats an exported binder: " ++ show symbol)
@@ -156,10 +190,7 @@ issuePackageRelation targets = do
 packageRelationCharge :: PackageRelationKey -> PackageRelation -> Integer
 packageRelationCharge (PackageRelationKey inputs) relation =
   foldl' (\n rows -> foldl' inputBytes (n + 96) rows)
-    (foldl' (\n owners -> Map.foldlWithKey' exportBytes (n + 96) owners)
-      (foldl' occurrenceBytes (1024 + files + artifactOverhead
-        + bytes (artifactBytes (packageRelationEncoding relation))) (packageOccurrences relation))
-      (packageExports relation))
+    (foldl' tableBytes (1024 + 64 * toInteger (packageProductCount relation)) (packageTables relation))
     inputs
   where
     bytes = toInteger . BS.length
@@ -167,9 +198,12 @@ packageRelationCharge (PackageRelationKey inputs) relation =
     -- A rendered SHA-256 owns 64 boxed characters and the list spine.
     -- Include the digest and the strict byte-string headers in the charge.
     artifactOverhead = 64 * 48 + 256
-    files = packageProductBytes relation
-      + toInteger (packageProductCount relation) * (192 + artifactOverhead)
-      + foldl' (\n (path,_) -> n + 48 * toInteger (length path)) 0 (packageProducts relation)
+    tableBytes total table =
+      let files = foldl' (\n (path,file) -> n + 192 + artifactOverhead
+            + 48 * toInteger (length path) + bytes (artifactBytes file)) 0 (tableProducts table)
+          rows = foldl' occurrenceBytes
+            (total + 256 + files + artifactOverhead + bytes (artifactBytes (tableEncoding table))) (tableRows table)
+      in Map.foldlWithKey' exportBytes rows (tableExports table)
     inputBytes total (PackageCodeOwner u m p f i v,body) =
       total + 384 + text u + text m + bytes p + bytes f + bytes i + bytes v + bytes body
     exportBytes n (SymbolIdentity u m ns ident parent) ordinal = ordinal `seq`
@@ -188,7 +222,11 @@ encodeProductRows = encodeRows (\(path,body) ->
 -- The original stage seal omits occurrence positions. Both wire forms
 -- transmit the explicit ordinal alongside the same ordered occurrence fields.
 encodeOccurrences :: Bool -> PackageRelation -> Encoding
-encodeOccurrences indexed = encodeOccurrenceRows indexed . packageOccurrences
+encodeOccurrences indexed = encodeOccurrenceRows indexed . concat . atOffsets rebase
+  where
+    rebase offset table =
+      [ row { packageOccurrenceImports=map (+ offset) (packageOccurrenceImports row) }
+      | row <- tableRows table ]
 
 encodeOccurrenceRows :: Bool -> [PackageOccurrence] -> Encoding
 encodeOccurrenceRows indexed occurrences = encodeRows row (zip [0 :: Word32 ..] occurrences)

@@ -89,7 +89,7 @@ import Tidepool.OriginalProductRoots
 import Tidepool.ModuleCandidates
   ( CandidateGlobal(..), CandidateGroup(..), ModuleCandidate(..) )
 import Tidepool.PackageWitness
-  ( PackageRelation, packageOccurrenceCount, packageExports, packageRelationEncoding
+  ( PackageRelation, packageOccurrenceCount, packageExports, packageRelationEncodings
   , issuePackageRelation, encodePackageProducts, encodeOccurrences, encodeLink
   , PackageImportRoot(..), PackageImportEvidence(..), PackageRootSource, observationPackageSource
   , packageImportRootUsing, validatePackageImportRootUsing
@@ -112,11 +112,12 @@ data CertifiedProductKind = OrdinaryProductFacts | SegmentOriginalFacts
 
 type HomePackageCoordinate = (T.Text, PriorHomeGroup)
 
--- The stage owns one occurrence table. Each ordinary/item consumer retains its
+-- The stage assigns disjoint ordinal ranges to its target tables. Each ordinary/item consumer retains its
 -- ordered links, and fresh HOME groups retain the links issued by their actual
 -- product projection.
 data PackageLinkIndex = PackageLinkIndex
   { packageLinkIndexRelation :: !PackageRelation
+  , packageLinkIndexTargets :: ![T.Text]
   , packageLinkIndexTargetOwners :: Map.Map T.Text (Map.Map SymbolIdentity Word32)
   , packageLinkIndexTargetRoots :: Map.Map T.Text [Word32]
   , packageLinkIndexHomeRoots :: Map.Map HomePackageCoordinate [Word32]
@@ -127,16 +128,16 @@ data PackageLinkIndex = PackageLinkIndex
 
 -- Bind current labels by position, never by a prior target name. A physical
 -- product can occur at different offsets in two disjoint target tables.
-data PackageTargets = PackageTargets !PackageRelation !(Map.Map T.Text (Map.Map SymbolIdentity Word32))
+data PackageTargets = PackageTargets !PackageRelation ![T.Text] !(Map.Map T.Text (Map.Map SymbolIdentity Word32))
 
 packageTargetOwners :: PackageTargets -> Map.Map T.Text (Map.Map SymbolIdentity Word32)
-packageTargetOwners (PackageTargets _ owners) = owners
+packageTargetOwners (PackageTargets _ _ owners) = owners
 
 bindPackageTargets :: [T.Text] -> PackageRelation -> Either String PackageTargets
 bindPackageTargets names relation
   | length names /= length (packageExports relation) = Left "package target partition differs from projection"
   | Map.size owners /= length names = Left "package projections repeat a target"
-  | otherwise = Right (PackageTargets relation owners)
+  | otherwise = Right (PackageTargets relation names owners)
   where
     owners = Map.fromList (zip names (packageExports relation))
 
@@ -159,7 +160,7 @@ issuePackageLinkIndex
   -> Map.Map T.Text (Map.Map PriorHomeGroup [SymbolIdentity])
   -> Map.Map (T.Text,WorldOriginalReference,SymbolIdentity) [(SymbolIdentity,Word32)]
   -> Either String PackageLinkIndex
-issuePackageLinkIndex (PackageTargets relation owners) targetRoots homeRoots expected priorHomeGroups originalRoots
+issuePackageLinkIndex (PackageTargets relation names owners) targetRoots homeRoots expected priorHomeGroups originalRoots
   | Map.keysSet homeRoots /= expected =
       Left "fresh HOME package roots are incomplete or crossed"
   | not (Map.keysSet priorHomeGroups `Set.isSubsetOf` Map.keysSet owners)
@@ -179,7 +180,7 @@ issuePackageLinkIndex (PackageTargets relation owners) targetRoots homeRoots exp
       || any ((>= packageOccurrenceCount relation) . snd) roots)
       (Map.toAscList originalRoots) =
       Left "Original use package roots are invalid or name an unissued target"
-  | otherwise = Right (PackageLinkIndex relation owners targetRoots homeRoots expected priorHomeGroups originalRoots)
+  | otherwise = Right (PackageLinkIndex relation names owners targetRoots homeRoots expected priorHomeGroups originalRoots)
 
 data PackageDelivery = IndividualProducts | HeldPackageRelation
 
@@ -190,13 +191,20 @@ encodePackageLinks destination offered index = case destination of
     let seal = stage (encodeWord 2 : encodeOccurrences False relation : roots ++ [products])
     pure (seal,array (encodeWord 5 : encodeBytes seal : occurrences : roots ++ [products]),[],IndividualProducts)
   Just root -> do
-    let body = packageRelationEncoding relation
-        descriptor = array [encodeBytes (artifactDigestBytes body),encodeWord64 (fromIntegral (artifactLength body))]
-        seal = stage (encodeWord 3 : descriptor : roots)
-        path = root </> (artifactSha256 body ++ ".packages.cbor")
-    delivery <- deliverArtifact offered body (BS.writeFile path (artifactBytes body))
-    pure (seal,array (encodeWord 6 : encodeBytes seal : descriptor : roots),[(path,delivery)],
-      if deliveredByHost delivery then HeldPackageRelation else IndividualProducts)
+    let tables = zip (packageLinkIndexTargets index) (packageRelationEncodings relation)
+        reference body = (artifactDigestBytes body,fromIntegral (artifactLength body))
+        descriptor = list (\(name,body) -> let (digest,len) = reference body in
+          array [encodeString name,array [encodeBytes digest,encodeWord64 len]]) tables
+        seal = stage (encodeWord 4 : descriptor : roots)
+        files = Map.fromList [(root </> (artifactSha256 body ++ ".packages.cbor"),body) | (_,body) <- tables]
+        held = not (Map.null files) && all (\body -> Set.member (reference body) offered) files
+    -- A mixed offer retains individual product delivery. A held stage
+    -- transfers neither the tables nor their shared envelope union.
+    writes <- forM (Map.toAscList files) $ \(path,body) -> do
+      delivery <- deliverArtifact (if held then offered else mempty) body (BS.writeFile path (artifactBytes body))
+      pure (path,delivery)
+    pure (seal,array (encodeWord 7 : encodeBytes seal : descriptor : roots),writes,
+      if held then HeldPackageRelation else IndividualProducts)
   where
     relation = packageLinkIndexRelation index
     occurrences = encodeOccurrences True relation

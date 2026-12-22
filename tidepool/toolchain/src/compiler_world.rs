@@ -6122,9 +6122,12 @@ fn world_stage_ordinal(namespace: &str) -> Option<usize> {
 // Product paths in a World are canonical functions of their digest. A held
 // relation and the same sorted sequence of individually transferred envelopes
 // therefore commit to the same stage identity.
+pub(crate) type HeldPackageTables =
+    BTreeMap<[u8; 32], Arc<crate::certified_products::WorldPackageRelation>>;
+
 enum WorldPackageSet {
     Individual([u8; 32]),
-    Held(Arc<crate::certified_products::WorldPackageRelation>),
+    Held(HeldPackageTables, [u8; 32]),
 }
 
 fn package_product_namespace(path: &Path) -> Option<&Path> {
@@ -6149,6 +6152,7 @@ impl WorldPackageSet {
         operation: &tidepool_repr::execution_schema::InventoryOperation,
     ) -> Result<BTreeMap<PathBuf, Self>, CompileError> {
         let mut sets = BTreeMap::new();
+        let mut groups = BTreeMap::<PathBuf, HeldPackageTables>::new();
         let reject = || world_response_error(CompilerResponseRejection::ProvenanceMismatch);
         // Canonical paths for each stage are consecutive in the manifest.
         let mut files = common.iter().peekable();
@@ -6171,15 +6175,27 @@ impl WorldPackageSet {
                     .get(path)
                     .and_then(|file| file.package_relation.get())
                     .ok_or_else(reject)?;
-                let (_, charge) = relation.held_inventory().ok_or_else(reject)?;
-                operation
-                    .charge(charge)
-                    .map_err(|error| CompileError::CompilerEvidence(Box::new(error.into())))?;
-                (namespace, Self::Held(Arc::clone(relation)))
+                if groups
+                    .entry(namespace.to_owned())
+                    .or_default()
+                    .insert(*digest, Arc::clone(relation))
+                    .is_some()
+                {
+                    return Err(reject());
+                }
+                continue;
             } else {
                 continue;
             };
             if sets.insert(namespace.to_owned(), set).is_some() {
+                return Err(reject());
+            }
+        }
+        for (namespace, tables) in groups {
+            let seal =
+                crate::certified_products::WorldPackageRelation::held_inventory(&tables, operation)
+                    .map_err(|error| CompileError::CompilerEvidence(Box::new(error)))?;
+            if sets.insert(namespace, Self::Held(tables, seal)).is_some() {
                 return Err(reject());
             }
         }
@@ -6188,13 +6204,7 @@ impl WorldPackageSet {
 
     fn seal(&self) -> [u8; 32] {
         match self {
-            Self::Individual(hash) => *hash,
-            Self::Held(relation) => {
-                relation
-                    .held_inventory()
-                    .expect("checked package inventory")
-                    .0
-            }
+            Self::Individual(hash) | Self::Held(_, hash) => *hash,
         }
     }
 }
@@ -7136,7 +7146,10 @@ impl CheckedWorldCellProgram {
         let namespace = Path::new("stage-0");
         let relation = self
             .held_package_relation(namespace)
-            .expect("whole package transfer");
+            .expect("whole package transfer")
+            .values()
+            .next()
+            .unwrap();
         assert!(relation.pins_products(issued));
         let individual = &cold.output.package_sets[namespace];
         assert!(matches!(individual, WorldPackageSet::Individual(_)));
@@ -7395,12 +7408,9 @@ impl CheckedWorldCellProgram {
         &self.output.directory
     }
 
-    pub(crate) fn held_package_relation(
-        &self,
-        namespace: &Path,
-    ) -> Option<&Arc<crate::certified_products::WorldPackageRelation>> {
+    pub(crate) fn held_package_relation(&self, namespace: &Path) -> Option<&HeldPackageTables> {
         match self.output.package_sets.get(namespace)? {
-            WorldPackageSet::Held(relation) => Some(relation),
+            WorldPackageSet::Held(tables, _) => Some(tables),
             WorldPackageSet::Individual(_) => None,
         }
     }

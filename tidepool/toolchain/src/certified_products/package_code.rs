@@ -814,38 +814,91 @@ impl CertifiedPackageCodeProduct {
         validation
             .inventory
             .reserve::<Arc<Self>>(receipt.package_links.products().len())?;
-        let relation = receipt.package_links.world_relation();
+        let links = &receipt.package_links;
+        let operation = program.operation();
+        let tables = links.world_tables(operation)?;
         if let Some(held) = program.held_package_relation(relative_prefix) {
-            if !relation.as_ref().is_some_and(|r| Arc::ptr_eq(r, held)) {
+            if held.len() != tables.len()
+                || held.iter().any(|(key, relation)| {
+                    !tables
+                        .get(key)
+                        .is_some_and(|table| Arc::ptr_eq(table, relation))
+                })
+            {
                 return Err(CertificationError::Mismatch("World package delivery"));
             }
-            let issued = held.issued.get().ok_or(CertificationError::Mismatch(
-                "unissued World package relation",
-            ))?;
-            issued.acquire(program, receipt, interfaces)?;
-            return Ok(Arc::clone(&issued.products));
+            let mut union = BTreeMap::new();
+            for table in held.values() {
+                let issued = table.issued.get().ok_or(CertificationError::Mismatch(
+                    "unissued World package relation",
+                ))?;
+                issued.acquire(program, receipt, interfaces)?;
+                if held.len() == 1 {
+                    return Ok(Arc::clone(&issued.products));
+                }
+                operation.reserve::<([u8; 32], [usize; 8])>(issued.products.len())?;
+                for product in issued.products.iter() {
+                    if let Some(old) = union.insert(*product.envelope_sha256(), Arc::clone(product))
+                    {
+                        if !Arc::ptr_eq(&old, product) {
+                            return Err(CertificationError::Mismatch(
+                                "World package product custody",
+                            ));
+                        }
+                    }
+                }
+            }
+            return Ok(union.into_values().collect::<Vec<_>>().into());
         }
-        let operation = &validation.inventory;
-        let start = operation.work_usage()?.0;
-        let products: IssuedProducts = receipt
-            .package_links
-            .products()
+        let mut costs = Vec::new();
+        let split = tables.len() > 1;
+        if split {
+            operation.reserve::<usize>(links.products.len())?;
+        }
+        let first = operation.work_usage()?.0;
+        let products: IssuedProducts = links
+            .products
             .iter()
             .map(|output| {
                 crate::host_work::checkpoint().map_err(CertificationError::Interrupted)?;
-                Self::issue(
+                let before = if split { operation.work_usage()?.0 } else { 0 };
+                let product = Self::issue(
                     program,
                     relative_prefix,
                     output,
                     receipt,
                     interfaces,
                     validation,
-                )
+                )?;
+                if split {
+                    costs.push(operation.work_usage()?.0 - before);
+                }
+                Ok(product)
             })
             .collect::<CertResult<Vec<_>>>()?
             .into();
-        if let Some(relation) = relation.filter(|r| r.issued.get().is_none()) {
-            let operation = &validation.inventory;
+        let total = operation.work_usage()?.0 - first;
+        for relation in tables.values().filter(|table| table.issued.get().is_none()) {
+            let start = operation.work_usage()?.0;
+            let (products, issue_work) = if split {
+                operation.reserve::<Arc<Self>>(relation.products.len())?;
+                let mut selected = Vec::with_capacity(relation.products.len());
+                let mut charge = 0usize;
+                for output in relation.products.iter() {
+                    crate::host_work::checkpoint().map_err(CertificationError::Interrupted)?;
+                    let index = links
+                        .products
+                        .binary_search_by(|row| row.relative_path.cmp(&output.relative_path))
+                        .map_err(|_| {
+                            CertificationError::Mismatch("World package product subset")
+                        })?;
+                    selected.push(Arc::clone(&products[index]));
+                    charge = charge.saturating_add(costs[index]);
+                }
+                (IssuedProducts::from(selected), charge)
+            } else {
+                (Arc::clone(&products), total)
+            };
             let mut pins = BTreeMap::new();
             let mut imports = 0;
             for product in products.iter() {
@@ -883,7 +936,7 @@ impl CertifiedPackageCodeProduct {
                 products: Arc::clone(&products),
                 interfaces: pins,
                 occurrence_products: Default::default(),
-                work: operation.work_usage()?.0 - start,
+                work: issue_work.saturating_add(operation.work_usage()?.0 - start),
                 imports,
             });
         }
@@ -1200,37 +1253,186 @@ mod storage_tests {
     }
 }
 
-/// A v6 stage binds its fresh root coordinates to an ordered relation. Receipt
-/// custody must never keep a prior stage's unused products or grants alive.
+/// Tables remain target-local. The ordered directory binds this stage's
+/// labels and offsets, including repeated tables and empty targets. Weak
+/// pointers cannot extend a previous offer's authority or file lifetime.
 #[derive(Clone, Debug)]
 pub(super) struct WorldPackageReference {
-    digest: [u8; 32],
-    length: u64,
-    relation: std::sync::Weak<WorldPackageRelation>,
+    tables: Vec<TargetTable>,
+    occurrences: std::sync::Weak<[PackageOccurrenceRow]>,
+    products: std::sync::Weak<[PackageProductOutput]>,
 }
 
 impl PartialEq for WorldPackageReference {
     fn eq(&self, other: &Self) -> bool {
-        self.digest == other.digest && self.length == other.length
+        self.tables == other.tables
     }
 }
 
 impl Eq for WorldPackageReference {}
 
+#[derive(Clone, Debug)]
+struct TargetTable {
+    target: String,
+    digest: [u8; 32],
+    length: u64,
+    relation: std::sync::Weak<WorldPackageRelation>,
+}
+
+impl PartialEq for TargetTable {
+    fn eq(&self, other: &Self) -> bool {
+        self.target == other.target && self.digest == other.digest && self.length == other.length
+    }
+}
+
+impl Eq for TargetTable {}
+
 impl WorldPackageReference {
-    pub(super) fn new(relation: &Arc<WorldPackageRelation>) -> Self {
-        Self {
-            digest: relation.digest,
-            length: relation.length,
-            relation: Arc::downgrade(relation),
-        }
+    pub(super) fn encode(&self) -> Value {
+        value_array(self.tables.iter().map(|table| {
+            value_array([
+                value_text(&table.target),
+                value_array([
+                    Value::Bytes(table.digest.to_vec()),
+                    Value::Integer(table.length.into()),
+                ]),
+            ])
+        }))
     }
 
-    pub(super) fn encode(&self) -> Value {
-        value_array([
-            Value::Bytes(self.digest.to_vec()),
-            Value::Integer(self.length.into()),
-        ])
+    fn attach(tables: Vec<TargetTable>, rows: PackageRows) -> (Self, PackageRows) {
+        let reference = Self {
+            tables,
+            occurrences: Arc::downgrade(&rows.0),
+            products: Arc::downgrade(&rows.1),
+        };
+        (reference, rows)
+    }
+
+    // Only the decoder's exact offset-adjusted view may use (or populate)
+    // a table's checked occurrence-to-product assignment.
+    fn check_custody(&self, links: &PackageLinks) -> CertResult<()> {
+        if !self.occurrences.ptr_eq(&Arc::downgrade(&links.occurrences))
+            || !self.products.ptr_eq(&Arc::downgrade(&links.products))
+        {
+            return Err(CertificationError::Mismatch("World package table custody"));
+        }
+        Ok(())
+    }
+
+    pub(super) fn bind(
+        descriptor: &Value,
+        blocks: &[Arc<WorldPackageRelation>],
+        operation: &InventoryOperation,
+    ) -> CertResult<(Self, PackageRows)> {
+        let entries = array(descriptor)?;
+        if entries.len() != blocks.len() {
+            return Err(CertificationError::Mismatch(
+                "World package relation descriptor",
+            ));
+        }
+        operation.reserve::<TargetTable>(entries.len())?;
+        let mut tables = Vec::with_capacity(entries.len());
+        let mut rows = Vec::new();
+        let mut products = BTreeMap::new();
+        for (entry, table) in entries.iter().zip(blocks) {
+            crate::host_work::checkpoint().map_err(CertificationError::Interrupted)?;
+            let pair = sized(entry, 2)?;
+            let target = string(&pair[0])?;
+            let (local, files) = table.bind(&pair[1])?;
+            operation.charge(target.len())?;
+            tables.push(TargetTable {
+                target: target.to_owned(),
+                digest: table.digest,
+                length: table.length,
+                relation: Arc::downgrade(table),
+            });
+            if blocks.len() == 1 {
+                return Ok(Self::attach(tables, (local, files)));
+            }
+            // Existing stage consumers address occurrences by ordinal. Only
+            // multi-target receipts need an offset-adjusted view.
+            let offset = u32::try_from(rows.len())
+                .map_err(|_| CertificationError::Receipt("package offset"))?;
+            operation.reserve::<PackageOccurrenceRow>(local.len())?;
+            for original in local.iter() {
+                operation.charge(original.unit.len() + original.module.len())?;
+                operation.reserve::<PackageLink>(original.imports.len())?;
+                let mut row = original.clone();
+                let shift = |n: u32| {
+                    n.checked_add(offset)
+                        .ok_or(CertificationError::Receipt("package offset"))
+                };
+                row.id = shift(row.id)?;
+                for PackageLink::Local { occurrence } in &mut row.imports {
+                    *occurrence = shift(*occurrence)?;
+                }
+                rows.push(row);
+            }
+            for file in table.products.iter() {
+                operation.reserve::<(PackageProductOutput, [usize; 8])>(1)?;
+                operation.charge(file.relative_path.as_os_str().len())?;
+                if let Some(old) = products.insert(&file.relative_path, file) {
+                    if old != file {
+                        return Err(CertificationError::Mismatch("World package product path"));
+                    }
+                }
+            }
+        }
+        Ok(Self::attach(
+            tables,
+            (
+                rows.into(),
+                products.into_values().cloned().collect::<Vec<_>>().into(),
+            ),
+        ))
+    }
+
+    pub(super) fn check_partitions(
+        &self,
+        links: &PackageLinks,
+        operation: &InventoryOperation,
+    ) -> CertResult<()> {
+        let mismatch = || CertificationError::Mismatch("World package target range");
+        if self.tables.len() != links.target_roots.len() {
+            return Err(mismatch());
+        }
+        operation.reserve::<[usize; 10]>(self.tables.len())?;
+        let mut ranges = BTreeMap::new();
+        let mut start = 0usize;
+        for table in &self.tables {
+            let block = table.relation.upgrade().ok_or_else(mismatch)?;
+            let end = start
+                .checked_add(block.occurrences.len())
+                .ok_or_else(mismatch)?;
+            if ranges.insert(table.target.as_str(), start..end).is_some() {
+                return Err(mismatch());
+            }
+            start = end;
+        }
+        let check = |label: &str, slots: &[PackageLink]| {
+            let range = ranges.get(label).ok_or_else(mismatch)?;
+            if slots
+                .iter()
+                .all(|slot| range.contains(&(slot.occurrence() as usize)))
+            {
+                Ok(())
+            } else {
+                Err(mismatch())
+            }
+        };
+        for (target, slots) in links.target_roots.iter() {
+            check(target, slots)?;
+        }
+        for (key, slots) in links.home_roots.iter() {
+            check(&key.target, slots)?;
+        }
+        for (key, slots) in links.original_use_roots.iter() {
+            for (_, slot) in slots {
+                check(&key.target, std::slice::from_ref(slot))?;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -1263,15 +1465,52 @@ struct IssuedPackageRelation {
 }
 
 impl WorldPackageRelation {
-    pub(crate) fn held_inventory(&self) -> Option<([u8; 32], usize)> {
-        let issued = self.issued.get()?;
-        Some((issued.inventory, issued.capture_work))
+    pub(super) fn resolve_tables(
+        directory: &Value,
+        mut accounted: usize,
+        operation: &InventoryOperation,
+        mut resolve: impl FnMut(&Value, usize) -> CertResult<Arc<Self>>,
+    ) -> CertResult<Vec<Arc<Self>>> {
+        let entries = array(directory)?;
+        operation.reserve::<Arc<Self>>(entries.len())?;
+        entries
+            .iter()
+            .map(|entry| {
+                let table = resolve(&sized(entry, 2)?[1], accounted)?;
+                accounted = accounted.saturating_add(table.length as usize);
+                Ok(table)
+            })
+            .collect()
+    }
+
+    pub(crate) fn held_inventory(
+        tables: &BTreeMap<[u8; 32], Arc<Self>>,
+        operation: &InventoryOperation,
+    ) -> CertResult<[u8; 32]> {
+        let mut digests = BTreeSet::new();
+        for table in tables.values() {
+            crate::host_work::checkpoint().map_err(CertificationError::Interrupted)?;
+            let issued = table.issued.get().ok_or(CertificationError::Mismatch(
+                "unissued World package relation",
+            ))?;
+            operation.charge(issued.capture_work)?;
+            if tables.len() == 1 {
+                return Ok(issued.inventory);
+            }
+            operation.reserve::<([u8; 32], [usize; 6])>(table.products.len())?;
+            digests.extend(table.products.iter().map(|file| file.sha256));
+        }
+        let mut inventory = blake3::Hasher::new();
+        for digest in digests {
+            inventory.update(&digest);
+        }
+        Ok(*inventory.finalize().as_bytes())
     }
 
     pub(crate) fn pins_products(&self, products: &[Arc<CertifiedPackageCodeProduct>]) -> bool {
         self.issued
             .get()
-            .is_some_and(|issued| issued.same_products(products))
+            .is_some_and(|issued| issued.pinned_by(products))
     }
 
     pub(super) fn resolve(
@@ -1351,9 +1590,10 @@ impl WorldPackageRelation {
         products: &[Arc<CertifiedPackageCodeProduct>],
     ) -> Option<usize> {
         let issued = self.issued.get()?;
-        if products.is_empty() || !issued.same_products(products) {
+        if products.is_empty() || !issued.pinned_by(products) {
             return None;
         }
+        let products = issued.products.as_ref();
         // Body bytes and all parse work are already charged by the offer.
         let mut extra = issued.work.checked_add(std::mem::size_of_val(products))?;
         for product in products {
@@ -1382,6 +1622,17 @@ impl WorldPackageRelation {
 }
 
 impl IssuedPackageRelation {
+    // All offered tables come from the same sealed stage. A target can
+    // share physical envelopes with siblings but retains only its own pins.
+    fn pinned_by(&self, products: &[Arc<CertifiedPackageCodeProduct>]) -> bool {
+        self.same_products(products)
+            || self.products.iter().all(|pin| {
+                products
+                    .binary_search_by(|p| p.envelope_sha256().cmp(pin.envelope_sha256()))
+                    .is_ok_and(|i| Arc::ptr_eq(pin, &products[i]))
+            })
+    }
+
     fn same_products(&self, products: &[Arc<CertifiedPackageCodeProduct>]) -> bool {
         std::ptr::eq(self.products.as_ref(), products)
     }
@@ -1433,11 +1684,23 @@ impl IssuedPackageRelation {
 }
 
 impl PackageLinks {
-    fn world_relation(&self) -> Option<Arc<WorldPackageRelation>> {
-        let relation = self.world.as_ref()?.relation.upgrade()?;
-        (Arc::ptr_eq(&self.products, &relation.products)
-            && Arc::ptr_eq(&self.occurrences, &relation.occurrences))
-        .then_some(relation)
+    fn world_tables(
+        &self,
+        operation: &InventoryOperation,
+    ) -> CertResult<BTreeMap<[u8; 32], Arc<WorldPackageRelation>>> {
+        let mut tables = BTreeMap::new();
+        if let Some(reference) = &self.world {
+            reference.check_custody(self)?;
+            operation.reserve::<([u8; 32], [usize; 8])>(reference.tables.len())?;
+            for table in &reference.tables {
+                let block = table
+                    .relation
+                    .upgrade()
+                    .ok_or(CertificationError::Mismatch("expired World package table"))?;
+                tables.insert(table.digest, block);
+            }
+        }
+        Ok(tables)
     }
 
     /// Reconcile all rows once for the exact issuer and ordered product pins.
@@ -1447,22 +1710,60 @@ impl PackageLinks {
         products: &[Arc<CertifiedPackageCodeProduct>],
         output: &crate::artifacts::invocation_output::CapturedNativeOutput<'_>,
     ) -> CertResult<IssuedProducts> {
-        let relation = self.world_relation();
-        let issued = relation
-            .as_ref()
-            .and_then(|r| r.issued.get())
-            .filter(|issued| {
-                &issued.producer == output.producer_sha256()
-                    && &issued.profile == output.profile_sha256()
-                    && issued.same_products(products)
-            });
-        if let Some(rows) = issued.and_then(|issued| issued.occurrence_products.get()) {
+        let mut tables = Vec::new();
+        if let Some(reference) = &self.world {
+            reference.check_custody(self)?;
+            output
+                .operation()
+                .reserve::<Arc<WorldPackageRelation>>(reference.tables.len())?;
+            for table in &reference.tables {
+                let Some(block) = table.relation.upgrade() else {
+                    tables.clear();
+                    break;
+                };
+                if !block.issued.get().is_some_and(|issued| {
+                    &issued.producer == output.producer_sha256()
+                        && &issued.profile == output.profile_sha256()
+                        && issued.pinned_by(products)
+                }) {
+                    tables.clear();
+                    break;
+                }
+                tables.push(block);
+            }
+        }
+        if !tables.is_empty()
+            && tables.iter().all(|block| {
+                block
+                    .issued
+                    .get()
+                    .and_then(|i| i.occurrence_products.get())
+                    .is_some()
+            })
+        {
             crate::host_work::checkpoint().map_err(CertificationError::Interrupted)?;
             crate::host_work::record_host_work(
                 crate::host_work::HostWorkCounter::WorldPackageOccurrenceReuse,
-                rows.len() as u64,
+                self.occurrences.len() as u64,
             );
-            return Ok(Arc::clone(rows));
+            let mut joined = Vec::new();
+            for block in &tables {
+                let rows = block
+                    .issued
+                    .get()
+                    .and_then(|i| i.occurrence_products.get())
+                    .ok_or(CertificationError::Mismatch(
+                        "World package occurrence custody",
+                    ))?;
+                if tables.len() == 1 {
+                    return Ok(Arc::clone(rows));
+                }
+                output
+                    .operation()
+                    .reserve::<Arc<CertifiedPackageCodeProduct>>(rows.len())?;
+                joined.extend_from_slice(rows);
+            }
+            return Ok(joined.into());
         }
         let mut by_envelope = BTreeMap::new();
         for product in products {
@@ -1501,8 +1802,22 @@ impl PackageLinks {
             occurrence_products.push(Arc::clone(product));
         }
         let rows: IssuedProducts = occurrence_products.into();
-        if let Some(issued) = issued {
-            let _ = issued.occurrence_products.set(Arc::clone(&rows));
+        let mut start = 0;
+        for block in &tables {
+            let end = start + block.occurrences.len();
+            let issued = block.issued.get().ok_or(CertificationError::Mismatch(
+                "World package occurrence custody",
+            ))?;
+            let local = if tables.len() == 1 {
+                Arc::clone(&rows)
+            } else {
+                output
+                    .operation()
+                    .reserve::<Arc<CertifiedPackageCodeProduct>>(end - start)?;
+                Arc::from(&rows[start..end])
+            };
+            let _ = issued.occurrence_products.set(local);
+            start = end;
         }
         Ok(rows)
     }

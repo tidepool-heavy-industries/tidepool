@@ -469,7 +469,7 @@ impl<'a> CapturedNativeOutput<'a> {
     pub(crate) fn held_package_relation(
         &self,
         namespace: &Path,
-    ) -> Option<&Arc<certified_products::WorldPackageRelation>> {
+    ) -> Option<&crate::compiler_world::HeldPackageTables> {
         match &self.owner {
             NativeOutputOwner::World(program) => program.held_package_relation(namespace),
             NativeOutputOwner::Finite(..) => None,

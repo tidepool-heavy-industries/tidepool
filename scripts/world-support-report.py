@@ -171,13 +171,13 @@ class Stage:
                 support.append(row[1:3])
                 modules.append(row[:6] + digests + row[8:])
         links = fields[8 if version in (16, 17) else 9]
-        if links[:1] == (6,) and version not in (16, 17):
+        if links[:1] in ((6,), (7,)) and version not in (16, 17):
             raise ValueError("package relation outside World certificate")
-        if version == 17 and links[:1] != (6,):
+        if version == 17 and links[:1] not in ((6,), (7,)):
             raise ValueError("missing World package relation")
         self.links = check_package_stage(links, directory, backing)
-        relation = links[2] if links[0] == 6 else None
-        transferred = relation and backing[("packages", *relation)].parent == directory
+        relations = [ref for _, ref in links[2]] if links[0] == 7 else [links[2]] if links[0] == 6 else []
+        files = set(relations)
         self.support = set(support)
         self.modules = index((r[1:3], r) for r in modules)
         if {k for k, r in self.modules.items() if r[0] != "cached"} != self.bodies.keys():
@@ -207,9 +207,11 @@ class Stage:
             "certificate_sha256": sha256(certificate).hexdigest(),
             "certificate_bytes": len(certificate),
             "package_link_version": self.links[0],
-            "package_relation_seal": relation[0].hex() if relation else None,
-            "package_relation_bytes": relation[1] if relation else 0,
-            "package_relation_file_bytes": relation[1] if transferred else 0,
+            "package_relation_seal": relations[0][0].hex() if len(relations) == 1 else None,
+            "package_relation_seals": [digest.hex() for digest, _ in relations],
+            "package_relation_bytes": sum(size for _, size in files),
+            "package_relation_file_bytes": sum(size for digest, size in files
+                                               if backing[("packages", digest, size)].parent == directory),
             "support_file_bytes": sum(p.stat().st_size for p in directory.glob("*.support.cbor")),
             "support_modules": len(support),
             "support_context_sha256": context,
@@ -435,25 +437,69 @@ def check_package_stage(links, directory=None, backing=None):
     if links[:1] == (5,) and len(links) == 7:
         _, stage_id, occurrences, *tables = links
         payload = (2, tuple(row[1:] for row in occurrences), *tables)
-    elif links[:1] == (6,) and len(links) == 6:
+    elif links[:1] in ((6,), (7,)) and len(links) == 6:
         if directory is None or backing is None:
             raise ValueError("package relation requires stage transfer history")
         _, stage_id, reference, *roots = links
-        payload = (3, reference, *roots)
+        payload = (4 if links[0] == 7 else 3, reference, *roots)
     else:
         raise ValueError("unsupported package links")
     if sha256(commitment_cbor(payload)).digest() != stage_id:
         raise ValueError("package stage commitment mismatch")
+    if links[0] == 7:
+        # Target placement changes only the stage view of each immutable
+        # table. Check local edges before rebasing any of them.
+        rows, bounds, outputs = [], {}, {}
+        for target, ref in reference:
+            if target in bounds:
+                raise ValueError("duplicate package target")
+            local, products = package_table(directory, ref, backing)
+            first = len(rows)
+            bounds[target] = range(first, first + len(local))
+            for i, row in enumerate(local):
+                children = []
+                for kind, child in row[6]:
+                    if kind != "local" or type(child) is not int or child not in range(len(local)):
+                        raise ValueError("invalid local package link")
+                    children.append((kind, first + child))
+                rows.append((first + i, *row[1:6], tuple(children)))
+            for name, digest in products:
+                if outputs.setdefault(name, digest) != digest:
+                    raise ValueError("conflicting package products")
+        if index(roots[0]).keys() != bounds.keys():
+            raise ValueError("package target partition")
+        def check(target, slots):
+            if target not in bounds or any(kind != "local" or type(child) is not int
+                                           or child not in bounds[target] for kind, child in slots):
+                raise ValueError("package root outside target")
+        for target, slots in roots[0]:
+            check(target, slots)
+        for key, slots in roots[1]:
+            check(key[0], slots)
+        for key, slots in roots[2]:
+            check(key[0], [link for _, link in slots])
+        return (7, stage_id, tuple(rows), *roots, tuple(sorted(outputs.items())))
     if links[0] == 6:
-        magic, version, occurrences, products = common_table(directory, reference, backing, "packages")
-        if ((magic, version) != ("TPCWPKG", 1) or type(version) is not int
-                or not isinstance(occurrences, tuple) or not isinstance(products, tuple)):
-            raise ValueError("unsupported package relation")
-        links = (6, stage_id, occurrences, *roots, products)
+        # Historical captures use one stage-global relation.
+        occurrences, products = package_table(directory, reference, backing)
+        return (6, stage_id, occurrences, *roots, products)
+    check_indices(occurrences)
+    return links
+
+
+def package_table(directory, reference, backing):
+    magic, version, occurrences, products = common_table(directory, reference, backing, "packages")
+    if ((magic, version) != ("TPCWPKG", 1) or type(version) is not int
+            or not isinstance(occurrences, tuple) or not isinstance(products, tuple)):
+        raise ValueError("unsupported package relation")
+    check_indices(occurrences)
+    return occurrences, products
+
+
+def check_indices(occurrences):
     for i, row in enumerate(occurrences):
         if not isinstance(row, tuple) or len(row) != 7 or type(row[0]) is not int or row[0] != i:
             raise ValueError("invalid package index")
-    return links
 
 
 def compare_grants(demand, issued):
@@ -470,7 +516,7 @@ def compare_grants(demand, issued):
 def package_closure(stage_links, selection, selected):
     version, stage_id, rows, targets, home, originals, _ = stage_links
     item_version, parent, _, target, roots, item_home, item_originals = selection
-    if version not in (5, 6) or item_version != 3 or stage_id != parent:
+    if version not in (5, 6, 7) or item_version != 3 or stage_id != parent:
         raise ValueError("package stage mismatch")
     if originals or item_originals or index(targets) != {target: roots} or home != item_home:
         raise ValueError("expected a single current package selection")

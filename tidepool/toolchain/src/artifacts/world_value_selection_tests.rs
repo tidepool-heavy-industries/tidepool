@@ -1280,6 +1280,55 @@ fn real_world_package_item_keeps_exact_roots_for_a_later_cell() {
     repeat
         .seal(&repeat_admission)
         .expect("warm package receipt seals");
+    // A preceding item gives the same surviving target a different
+    // ordinal interval. The table and its products survive that shift.
+    let body = include_str!("../../tests/fixtures/world-native/PackageWorldItem.hs");
+    let (pair, pair_admission) = settle(|| {
+        let checked = prepare_package_checked(
+            &endpoint,
+            &world,
+            &source,
+            &format!("let prefix = reverse [1,2,3] :: [Int]\n{body}"),
+            &[(43, "prefix"), (44, "supplied")],
+        )?;
+        assert_eq!(checked.stages()[0].ordinals(), &[0, 1]);
+        prepare_world_cell_program(checked)
+    });
+    let table_products = Arc::clone(&pair.final_packages);
+    let pair = pair
+        .seal(&pair_admission)
+        .expect("two-target package proof");
+    assert!(pair.items()[0]
+        .native_products()
+        .unwrap()
+        .linked_native_target()
+        .unwrap()
+        .acquired()
+        .any(|item| matches!(item.code().body(), NativeCodeBody::Package(_))));
+    let observation = crate::host_work::HostWorkObservation::new();
+    let (shifted, shifted_admission) = settle(|| {
+        let checked =
+            prepare_package_checked(&endpoint, &world, &source, body, &[(45, "supplied")])?;
+        observation.scope(|| prepare_world_cell_program(checked))
+    });
+    let counts = observation.snapshot();
+    assert_eq!(
+        counts.get(HostWorkCounter::WorldPackageRelationRowReuse),
+        rows
+    );
+    assert_eq!(
+        counts.get(HostWorkCounter::WorldPackageOccurrenceReuse),
+        rows
+    );
+    assert_eq!(counts.get(HostWorkCounter::WorldPackageProductReuse), hits);
+    assert_eq!(shifted.final_packages.len(), issued.len());
+    assert!(shifted.final_packages.iter().all(|selected| table_products
+        .iter()
+        .any(|prior| Arc::ptr_eq(prior, selected))));
+    shifted
+        .seal(&shifted_admission)
+        .expect("single target rebound after preceding item");
+
     assert_eq!(first.items().len(), 1);
     let products = first.items()[0]
         .native_products()
@@ -1501,7 +1550,11 @@ fn real_cached_home_world_item_admits_its_package_roots() {
         0
     );
     assert!(!issued.is_empty());
-    assert!(Arc::ptr_eq(&issued, &repeat.final_packages));
+    assert_eq!(issued.len(), repeat.final_packages.len());
+    assert!(issued
+        .iter()
+        .zip(repeat.final_packages.iter())
+        .all(|(a, b)| Arc::ptr_eq(a, b)));
     repeat.seal(&next).expect("repeated cached HOME admission");
     crate::certified_products::assert_actual_world_original_package_refusals(&output);
     // The value prefix advances per item; template authority stays with each

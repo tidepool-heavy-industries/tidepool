@@ -126,7 +126,7 @@ import Tidepool.LocalNativeDeclaration
   ( LocalNativeDeclarationAdmission, localNativeOwner, localNativeProof )
 import Tidepool.PackageWitness
   ( PackageRootSource, observationPackageSource, PackageInputs, PackageRelation, PackageRelationKey
-  , packageRelationKey, issuePackageRelation, packageRelationCharge, packageProductCount, packageProductBytes
+  , packageRelationProbe, packageRelationCharge, packageProductCount, packageProductBytes
   , AdmittedPackageImports, PackageImportEvidence, decodeCapturedPackageImportsWithTiming, emptyAdmittedPackageImports, extendAdmittedPackageImportsWith, extendAdmittedPackageImportsWithFacts
   , revalidateAdmittedPackageImports, validateAdmittedPackageSelection )
 import Tidepool.OwnedInputTransport (OriginalInputKind(..), OriginalInputImage(..), InputAcquisition(..), decodeInputAcquisition)
@@ -630,8 +630,9 @@ reuseSupportEncoding = reuseEncoding heldSupport
 
 acquireWorldPackageRelation :: Maybe ExactInputOwner -> PackageInputs -> IO (Bool,PackageRelation)
 acquireWorldPackageRelation owner groups = reuseEncodingWith heldPackage
-  (\entry held -> held {heldPackage=Just entry}) (\key value -> Just (packageRelationCharge key value))
-  owner (packageRelationKey groups) (either fail pure (issuePackageRelation groups))
+  (\entry held -> held {heldPackage=Just entry}) (\query value -> Just (packageRelationCharge query value))
+  owner key (either fail pure . build)
+  where (key,build) = packageRelationProbe groups
 
 dependencyCharge :: WorldDependencyKey -> ArtifactBytes -> Maybe Integer
 dependencyCharge key body = Just (worldDependencyKeyCharge key + toInteger (BS.length (artifactBytes body)))
@@ -645,19 +646,19 @@ reuseEncoding :: Eq key => (HeldEncodings -> Maybe (HeldEncoding key body))
   -> (HeldEncoding key body -> HeldEncodings -> HeldEncodings) -> (key -> body -> Maybe Integer)
   -> Maybe ExactInputOwner -> key -> body -> IO (Bool,body)
 reuseEncoding lookupEntry insertEntry entryCharge owner key fresh =
-  reuseEncodingWith lookupEntry insertEntry entryCharge owner key (pure fresh)
+  reuseEncodingWith lookupEntry insertEntry entryCharge owner key (const (pure (False,fresh)))
 
 reuseEncodingWith :: Eq key => (HeldEncodings -> Maybe (HeldEncoding key body))
   -> (HeldEncoding key body -> HeldEncodings -> HeldEncodings) -> (key -> body -> Maybe Integer)
-  -> Maybe ExactInputOwner -> key -> IO body -> IO (Bool,body)
-reuseEncodingWith _ _ _ Nothing _ build = (,) False <$> build
+  -> Maybe ExactInputOwner -> key -> (Maybe body -> IO (Bool,body)) -> IO (Bool,body)
+reuseEncodingWith _ _ _ Nothing _ build = build Nothing
 reuseEncodingWith lookupEntry insertEntry entryCharge (Just (ExactInputOwner _ ref)) key build = do
   RetainedOriginalInputs _ _ _ _ (RowEntries _ _ _ _ _ held) <- readMVar ref
   case lookupEntry held of
     Just (HeldEncoding previous body _) | key == previous -> pure (True,body)
-    _ -> do
+    prior -> do
       -- Never evaluate a new encoding or traverse a key under the owner lock.
-      fresh <- build
+      (hit,fresh) <- build (fmap (\(HeldEncoding _ v _) -> v) prior)
       forM_ (entryCharge key fresh) $ \cost -> do
         charge <- evaluate cost
         modifyMVarMasked ref $ \current@(RetainedOriginalInputs images decoder facts world
@@ -668,7 +669,7 @@ reuseEncodingWith lookupEntry insertEntry entryCharge (Just (ExactInputOwner _ r
                   (insertEntry (HeldEncoding key fresh charge) old)
             inputs <- evaluate (RetainedOriginalInputs images decoder facts world updated)
             pure (inputs,())
-      pure (False,fresh)
+      pure (hit,fresh)
 
 moduleRowRetention :: ExactInputOwner -> IO (Int,Integer,Integer)
 moduleRowRetention (ExactInputOwner _ ref) = do

@@ -185,7 +185,7 @@ import Tidepool.ImportAdmission
   ( compilationScope, compilationSourceSelection
   , writeCheckedExactCompilation, writeRetainedExactCompilation
   , ExactCompilationPublication(..), writeRetainedExactCompilationWithOutputsAndPublication )
-import Tidepool.PackageWitness (issuePackageRelation, packageExports, packageProducts, packageRelationEncoding
+import Tidepool.PackageWitness (issuePackageRelation, packageExports, packageProducts, packageRelationEncodings
   , packageProductCount, packageProductBytes
   , observationPackageSource, PackageImportRoot(..), PackageImportEvidence(..), decodeCapturedPackageImports
   , PackageRootSource, packageImportRoot, validatePackageImportRootUsing)
@@ -5521,7 +5521,7 @@ packageRelationRetention = do
       inputs = [pair,pair]
       allowance = optionalInputByteLimit (exactInputRetentionLimits owner)
       shared relation = mapM (\body -> evaluate (artifactBytes body) >>= makeStableName)
-        (packageRelationEncoding relation : map snd (packageProducts relation))
+        (packageRelationEncodings relation ++ map snd (packageProducts relation))
       miss rows = do
         (reused,_) <- hold rows
         when reused (fail "package relation reuse crossed ordered facts or budget")
@@ -5533,25 +5533,37 @@ packageRelationRetention = do
       && map (Map.lookup (ident "A")) exported == [Just 0,Just 2]
       && map (Map.lookup (ident "B")) exported == [Just 1,Just 3])
     (fail "package relation collapsed distinct target occurrences")
-  wire <- worldFixtureTerm (artifactBytes (packageRelationEncoding relation))
+  [left,right] <- pure (packageRelationEncodings relation)
+  unless (artifactBytes left == artifactBytes right) (fail "same local rows changed at a different offset")
+  wire <- worldFixtureTerm (artifactBytes left)
   case wire of
     TList [TString "TPCWPKG",TInt 1,TList rows,_]
       | [[n | TList [TString "local",TInt n] <- children]
-        | TList [_,_,_,_,_,_,TList children] <- rows] == [[1,0],[],[3,2],[]] -> pure ()
+        | TList [_,_,_,_,_,_,TList children] <- rows] == [[1,0],[]] -> pure ()
     _ -> fail "shared envelope imports crossed target boundaries"
   (_,charge,_) <- moduleRowRetention owner
   unless (charge > sum [toInteger (BS.length (artifactBytes body)) |
-      body <- packageRelationEncoding relation : map snd products] && charge <= allowance)
+      body <- packageRelationEncodings relation ++ map snd products] && charge <= allowance)
     (fail "package relation did not charge its key and bodies together")
   (reused,again) <- hold inputs
   before <- shared relation
   after <- shared again
   unless (reused && before == after) (fail "hit rebuilt immutable package files")
-  forM_ [[reverse pair,pair],[pair],[[],pair,pair],[[first,second],[(code,group "A" ["A","B"]),second]]]
-    (\changed -> miss changed >> miss inputs)
+  (shifted,one) <- hold [pair]
+  unless (shifted && packageExports one == [head exported])
+    (fail "removing a preceding target rebuilt or misnumbered the surviving package table")
+  (appended,two) <- hold [[second],pair]
+  when appended (fail "unseen preceding item counted as a complete hit")
+  later <- evaluate (artifactBytes (last (packageRelationEncodings two))) >>= makeStableName
+  (survived,single) <- hold [pair]
+  earlier <- evaluate (artifactBytes (head (packageRelationEncodings single))) >>= makeStableName
+  unless (survived && later == earlier && packageExports single == packageExports one)
+    (fail "dropping a distinct earlier item rebuilt ordered package links")
+  forM_ [[reverse pair,pair],[[],pair,pair],[[first,second],[(code,group "A" ["A","B"]),second]]]
+    (\changed -> miss changed >> void (hold inputs))
   forM_ [code {Schema.packageCodeCompilerSha256=seal 5},code {Schema.packageCodeProfileSha256=seal 5}
         ,code {Schema.packageCodeInterfaceSha256=seal 5},code {Schema.packageCodeDefiningVersionSha256=seal 5}]
-    (\changed -> miss [[(changed,snd first),second],pair] >> miss inputs)
+    (\changed -> miss [[(changed,snd first),second],pair] >> void (hold inputs))
   forM_ [[[first],[second]],[[second,second]],[[(code {Schema.packageCodeProfileSha256=""},snd second)]]]
     (\invalid -> case issuePackageRelation invalid of
       Left _ -> pure ()
@@ -5610,13 +5622,13 @@ worldPackageRelationOffers = withCapturedWorldContext $ \handles work producer p
         TList [TString "TPCERT",TInt 16,TList fields] <- readCodecTerm (stage </> "certified-products.cbor")
         let links = reverse fields
         (bodySeal,size) <- case links of
-          _:TList [TInt 6,TBytes stageSeal,ref@(TList [TBytes sha,TInt len]),targets,homes,originals]:_ -> do
-            unless (stageSeal == SHA.hash (encode (TList [TInt 3,ref,targets,homes,originals])))
+          _:TList [TInt 7,TBytes stageSeal,ref@(TList [TList [owner,TList [TBytes sha,TInt len]]]),targets,homes,originals]:_ -> do
+            unless (stageSeal == SHA.hash (encode (TList [TInt 4,ref,targets,homes,originals])))
               (fail "World package stage did not commit to its relation and current roots")
             TList [TString "TPCERT",TInt 14,TList [TString "segment-item",_,_,TList
               [TInt 3,TBytes itemSeal,_,target,roots,itemHomes,itemOriginals]]] <-
               readCodecTerm (output </> "item-0" </> "certified-products.cbor")
-            unless (stageSeal == itemSeal && targets == TList [TList [target,roots]]
+            unless (owner == target && stageSeal == itemSeal && targets == TList [TList [target,roots]]
                 && homes == itemHomes && originals == itemOriginals)
               (fail "item selection lost its stage commitment or exact package roots")
             pure (sha,len)
@@ -5685,12 +5697,12 @@ worldPackageRelationOffers = withCapturedWorldContext $ \handles work producer p
           mapM_ (commitPreparedWorldDependencies request) completed
       TList [TString "TPCERT",TInt 17,TList
         [TString "segment-originals-manifest",_,TList [_],_,_,_,_,_
-        ,TList [TInt 6,TBytes stageSeal,ref@(TList [TBytes seal,TInt len]),targets,homes,originals]]] <-
+        ,TList [TInt 7,TBytes stageSeal,ref@(TList [TList [_,TList [TBytes seal,TInt len]]]),targets,homes,originals]]] <-
         readCodecTerm (inlineStage </> "certified-products.cbor")
       [file] <- filter (\name -> length name == 64 + length (".packages.cbor" :: String)
           && ".packages.cbor" `isSuffixOf` name) <$> listDirectory inlineStage
       body <- BS.readFile (inlineStage </> file)
-      unless (stageSeal == SHA.hash (encode (TList [TInt 3,ref,targets,homes,originals]))
+      unless (stageSeal == SHA.hash (encode (TList [TInt 4,ref,targets,homes,originals]))
           && SHA.hash body == seal && BS.length body == len && file == digest body ++ ".packages.cbor")
         (fail "inline HOME package roots lost their defining relation")
       TList [TString "TPCWPKG",TInt 1,TList (_:_),TList (_:_)] <- readCodecTerm (inlineStage </> file)
@@ -6202,7 +6214,7 @@ worldCellAdmissionParse = withCapturedWorldContext $ \handles work producer prof
                   case deserialiseFromBytes decodeTerm (BL.fromStrict certificate) of
                     Right (remaining,TList [TString "TPCERT",TInt 17,TList
                       [TString "segment-originals-manifest",TBytes manifestRoot,TList modules,_,_,_,TList
-                        [TString "world-unavailable",TBytes base,TBytes domain,TString "unsupported-source-recipe"],_,TList [TInt 6,TBytes _,TList [TBytes _,TInt _],_,_,_]]])
+                        [TString "world-unavailable",TBytes base,TBytes domain,TString "unsupported-source-recipe"],_,TList [TInt 7,TBytes _,TList [TList [_,TList [TBytes _,TInt _]]],_,_,_]]])
                       | BL.null remaining,manifestRoot == SHA.hash manifest,base == worldInputsIdentityBytes facts
                       , domain == worldSourceDomainSha256 (worldInputsSources facts) -> do
                           let freshVersions = [version | TList (TString "fresh":_:_:version:_) <- modules]

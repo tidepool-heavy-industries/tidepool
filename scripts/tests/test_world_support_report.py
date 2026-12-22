@@ -156,6 +156,34 @@ class ExecutionDemandTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "packages commitment"):
                 support.report(paths, demand=True)
 
+    def test_target_tables_preserve_duplicate_import_slots_across_item_shift(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp)
+            def write_table(children):
+                row = (0, b"x", "p", "X", b"h", b"v", children)
+                body = cbor(("TPCWPKG", 1, (row,), (("x", b"x"),)))
+                seal = sha256(body).digest()
+                (path / (seal.hex() + ".packages.cbor")).write_bytes(body)
+                return seal, len(body)
+            def stage(tables, targets):
+                payload = (4, tables, targets, (), ())
+                seal = sha256(support.commitment_cbor(payload)).digest()
+                return support.check_package_stage((7, seal, *payload[1:]), path, {})
+            ref = write_table((("local", 0), ("local", 0)))
+            first = ("a", (("local", 0),))
+            single = stage((("a", ref),), (first,))
+            both = (("a", ref), ("b", ref))
+            joined = stage(both, (first, ("b", (("local", 1),))))
+            self.assertEqual(joined[2][0], single[2][0])
+            self.assertEqual(joined[2][1][6], (("local", 1), ("local", 1)))
+            self.assertEqual(joined[6], single[6])
+            self.assertNotEqual(joined[1], single[1])
+            with self.assertRaisesRegex(ValueError, "outside target"):
+                stage(both, (first, ("b", first[1])))
+            invalid = write_table((("local", 1),))
+            with self.assertRaisesRegex(ValueError, "invalid local"):
+                stage((("a", invalid), ("b", ref)), (first, ("b", ())))
+
     def test_relation_rejects_wrong_lengths_versions_and_occurrence_positions(self):
         row = (0, b"x", "p", "X", b"h", b"v", ())
         with tempfile.TemporaryDirectory() as temp:
