@@ -5049,7 +5049,25 @@ worldCanonicalOriginalReuse = withTiming $ withScratch $ \work ->
           admitted <- boundWorldCellPreparation request >>= either throwIO pure
           _ <- scopedPrepareWorldCellStage compiler admitted >>= maybe (fail "coordinate World omitted its actual stage") pure
           completed <- scopedCompileWorldCell compiler admitted (PreparedProducts Nothing) Set.empty
-          actual <- coordinateFingerprints (prHscEnv (pprPipelineResult (completedCompilerResult completed)))
+          completion <- maybe (fail "coordinate World lacks its source owner") pure
+            (completedCompilerWorldCompletion completed)
+          let sources = worldCellSources (worldCompilerCompletionInputs completion)
+              prepared = completedCompilerResult completed
+              dependencies = preparedFreshDependencies prepared
+          forM_ ["SourceCoordinateFamily","SourceCoordinateDependent"] $ \name -> do
+            captured <- case WorldSources.lookupModule sources name False of
+              WorldSources.Present file -> pure file
+              _ -> fail ("coordinate World lost the captured source for " ++ name)
+            row <- case [node | node <- dependencyModules dependencies, dependencyModuleName node == name] of
+              [node] -> pure node
+              _ -> fail ("coordinate World lost its dependency module for " ++ name)
+            issued <- evaluate (WorldSources.sourceLabel captured) >>= makeStableName
+            retained <- evaluate (dependencyModuleSource row) >>= makeStableName
+            unless (issued == retained)
+              (fail ("World module evidence rebuilt or changed its captured coordinate for " ++ name))
+            unless (WorldSources.sourceEvidence captured `elem` dependencySources dependencies)
+              (fail ("World dependency evidence lost its captured source for " ++ name))
+          actual <- coordinateFingerprints (prHscEnv (pprPipelineResult prepared))
           unless (actual == expected)
             (fail ("fresh World changed the ordinary compiler-issued family ABI: " ++ show expected ++ " /= " ++ show actual))
       observed <- maybe (fail "coordinate source counter unavailable") pure

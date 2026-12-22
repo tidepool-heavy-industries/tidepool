@@ -10082,23 +10082,30 @@ compilePurposeLabel purpose = case purpose of
   GeneratedScaffoldCompile _ inner -> compilePurposeLabel inner
   GeneratedInstanceCheck _ inner -> compilePurposeLabel inner
 
--- | Hash every source and compare it with the fingerprint captured by GHC's
--- downsweep. A mismatch makes the evidence incomplete; publication re-hashes
--- the SHA-256 evidence once more before exposing the artifact bundle.
+-- | Exact membership in the immutable World proves the label is absolute
+-- and canonical. On a miss we still need to resolve aliases before deciding
+-- whether the path is a captured source or a generated target.
+withSummarySource :: SourceInputs -> FilePath -> (WS.WorldSource -> IO a) -> (FilePath -> IO a) -> IO a
+withSummarySource (HeldInputs sources _) path held _
+  | Just file <- WS.lookupSource sources path = held file
+withSummarySource _ path _ resolve = makeAbsolute path >>= resolve . normalise
+
+-- | Compare each source's fingerprint with GHC's downsweep fingerprint.
+-- A missing source or mismatch makes the evidence incomplete.
 captureDependencySources :: SourceInputs -> ModuleGraph -> IO ([DependencySource], Bool)
 captureDependencySources inputs graph = do
   captured <- forM [summary | ModuleNode _ summary <- mgModSummaries' graph] $ \summary ->
     case ml_hs_file (ms_location summary) of
       Nothing -> pure (Nothing, False)
       Just source -> do
-        absolute <- normalise <$> makeAbsolute source
+        let held file = pure (WS.sourceEvidence file,WS.sourceFingerprint file)
         -- GHC's summary fingerprint covers the source read during downsweep.
         -- Both hashes come from this same read, so no race can associate the
         -- compiler fingerprint for one version with SHA-256 for another.
-        (evidence, fingerprint) <- case inputs of
+        (evidence, fingerprint) <- withSummarySource inputs source held $ \absolute -> case inputs of
           DiskInputs -> sourceEvidenceWithFingerprint absolute
           HeldInputs sources generated -> case WS.lookupPath sources absolute of
-            WS.Present file -> pure (WS.sourceEvidence file,WS.sourceFingerprint file)
+            WS.Present file -> held file
             WS.Outside | Just target <- generated, capturedGeneratedScaffoldPath target == absolute ->
               case capturedResidentBody target of
                 Just body -> pure (DependencySource absolute (artifactSha256 body),fingerprintByteString (artifactBytes body))
@@ -10636,7 +10643,7 @@ dependencyEvidenceFor inputs env (sources, sourcesComplete) graph moduleFacts = 
   summarySources <- forM graphSummaries $ \summary ->
     case ml_hs_file (ms_location summary) of
       Nothing -> pure Nothing
-      Just source -> Just . normalise <$> makeAbsolute source
+      Just source -> Just <$> withSummarySource inputs source (evaluate . WS.sourceLabel) pure
   let selected = Map.fromList
         [ ((ms_mod_name summary, ms_hsc_src summary == HsBootFile), source)
         | (summary, Just source) <- zip graphSummaries summarySources
