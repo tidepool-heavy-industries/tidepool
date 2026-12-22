@@ -224,9 +224,7 @@ pub(super) fn observe_results(
         remaining: budget,
         limit: budget,
     };
-    let mut starts = Vec::new();
-    let mut scanned_words = 0;
-    let mut indexed_generation = machine.gc_generation();
+    let mut index = super::observe::NurseryIndex::default();
     let mut values = Vec::new();
     values
         .try_reserve_exact(result_slots.len())
@@ -256,16 +254,8 @@ pub(super) fn observe_results(
                     ));
                 }
                 if matches!(slot.rep, RuntimeRep::LiftedRef | RuntimeRep::UnliftedRef) {
-                    let heap = current_heap(
-                        machine,
-                        vmctx,
-                        statics,
-                        registry,
-                        old_space,
-                        &mut starts,
-                        &mut scanned_words,
-                        &mut indexed_generation,
-                    )?;
+                    let heap =
+                        current_heap(machine, vmctx, statics, registry, old_space, &mut index)?;
                     // Admission must happen before generated code can move or
                     // inspect the pointer. The heap borrow ends before force.
                     heap.validate_reference(roots.read(slot)?)?;
@@ -278,16 +268,7 @@ pub(super) fn observe_results(
                 // The reader borrows the active prefix only for this call.
                 // `expand` snapshots scalar/reference words, and no borrowed
                 // heap storage escapes into the recursive worklist.
-                let heap = current_heap(
-                    machine,
-                    vmctx,
-                    statics,
-                    registry,
-                    old_space,
-                    &mut starts,
-                    &mut scanned_words,
-                    &mut indexed_generation,
-                )?;
+                let heap = current_heap(machine, vmctx, statics, registry, old_space, &mut index)?;
                 let frame = heap.expand(seed, &mut observation_budget, policy)?;
                 let mapped: Result<super::observe::ObservationFrame<Frontier>, ExecutionError> =
                     match frame {
@@ -439,45 +420,20 @@ fn character(value: &HaskellValue) -> Option<char> {
     }
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "heap reconstruction independently borrows machine, VM and heap regions plus mutable generation-index custody"
-)]
 pub(super) fn current_heap<'a>(
     machine: &'a MachineState,
-    vmctx: &VMContext,
+    vmctx: &'a VMContext,
     statics: &'a StaticRegionCatalog,
     registry: &'a BTreeMap<usize, super::DescriptorMetadata>,
     old_space: &'a OldSpace,
-    starts: &mut Vec<u64>,
-    scanned_words: &mut usize,
-    indexed_generation: &mut u64,
+    index: &'a mut super::observe::NurseryIndex,
 ) -> Result<super::observe::ObservationHeap<'a>, ExecutionError> {
-    let (start, size) = machine
-        .gc_active_range()
-        .ok_or_else(|| super::run::runtime_error(machine, crate::host_fns::bad_pointer()))?;
-    let cursor = (vmctx.alloc_ptr as usize)
-        .checked_sub(start as usize)
-        .filter(|cursor| *cursor <= size && *cursor % std::mem::size_of::<u64>() == 0)
-        .ok_or_else(|| super::run::runtime_error(machine, crate::host_fns::bad_pointer()))?;
-    let words = cursor / std::mem::size_of::<u64>();
-    // The machine owns the active buffer until run cleanup. This borrow is
-    // deliberately confined to `ObservationHeap::expand`; no force occurs
-    // while the returned heap reader is live.
-    let nursery = unsafe { std::slice::from_raw_parts(start.cast::<u64>(), words) };
-    let generation = machine.gc_generation();
-    if generation != *indexed_generation {
-        starts.clear();
-        *scanned_words = 0;
-        *indexed_generation = generation;
-    }
-    super::observe::append_exact_starts(nursery, registry, starts, scanned_words)
-        .map_err(ExecutionError::from)?;
+    let nursery = super::observe::active_nursery(machine, vmctx)?;
     super::observe::ObservationHeap::new_with_static_catalog(
         nursery,
         statics,
         registry,
-        starts,
+        index,
         Some(old_space),
         machine,
     )

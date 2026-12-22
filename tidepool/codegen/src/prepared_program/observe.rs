@@ -1,5 +1,6 @@
 //! Non-forcing, bounded materialization while invocation storage remains owned.
 
+use std::borrow::Cow;
 use std::cell::Ref;
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -151,7 +152,7 @@ pub(super) struct ObservationHeap<'a> {
     static_metrics: tidepool_heap::static_region::StaticLookupMetrics,
     old_space: Option<&'a dyn tidepool_heap::descriptor_region::DescriptorOldSpace>,
     descriptors: DescriptorSource<'a>,
-    starts: Vec<u64>,
+    starts: Cow<'a, [u64]>,
     constructors: Option<&'a BTreeMap<usize, ConstructorObservation>>,
     registry: Option<&'a BTreeMap<usize, DescriptorMetadata>>,
     external_owner: Option<&'a crate::machine_state::MachineState>,
@@ -197,47 +198,81 @@ impl StaticRegions<'_> {
     }
 }
 
-/// Extend exact-start metadata across newly initialized nursery words. The
-/// caller resets `starts` and `scanned_words` after a GC generation changes.
-pub(super) fn append_exact_starts(
-    nursery: &[u64],
-    registry: &BTreeMap<usize, DescriptorMetadata>,
-    starts: &mut Vec<u64>,
-    scanned_words: &mut usize,
-) -> Result<(), ObservationFailure> {
-    starts.resize(nursery.len().div_ceil(64), 0);
-    let mut offset = *scanned_words;
-    while offset < nursery.len() {
-        let header = nursery[offset] as usize;
-        let descriptor = registry
-            .get(&(header & !7))
-            .map(|metadata| &metadata.descriptor)
-            .ok_or(DescriptorTraceError::UnknownDescriptor {
-                address: header & !7,
-            })?;
-        let available = (nursery.len() - offset) * 8;
-        let state = unsafe { descriptor.state(nursery.as_ptr().add(offset).cast(), available)? };
-        if !matches!(
-            state,
-            DescriptorState::Live | DescriptorState::Evaluating | DescriptorState::Updated
-        ) {
-            return Err(DescriptorTraceError::StateForKind {
-                state,
-                kind: descriptor.kind(),
+/// The initialized prefix is readable until the next force or collection.
+/// Both the machine and cursor stay borrowed while a view is alive.
+pub(super) fn active_nursery<'a>(
+    machine: &'a crate::machine_state::MachineState,
+    vmctx: &'a crate::context::VMContext,
+) -> Result<&'a [u64], super::ExecutionError> {
+    let invalid = || super::run::runtime_error(machine, crate::host_fns::bad_pointer());
+    let (start, size) = machine.gc_active_range().ok_or_else(invalid)?;
+    let used = (vmctx.alloc_ptr as usize)
+        .checked_sub(start as usize)
+        .filter(|used| *used <= size && used.is_multiple_of(8))
+        .ok_or_else(invalid)?;
+    // SAFETY: the machine owns the active buffer and the cursor bounds its initialized prefix.
+    Ok(unsafe { std::slice::from_raw_parts(start.cast::<u64>(), used / 8) })
+}
+
+/// The index carries its generation and scanned prefix together. A view
+/// borrows its bits only until the next force, even when the buffer moves
+/// back to the same address after multiple collections.
+#[derive(Default)]
+pub(super) struct NurseryIndex {
+    generation: u64,
+    base: usize,
+    words: usize,
+    starts: Vec<u64>,
+}
+
+impl NurseryIndex {
+    fn update(
+        &mut self,
+        nursery: &[u64],
+        generation: u64,
+        descriptors: &DescriptorSource<'_>,
+    ) -> Result<(), ObservationFailure> {
+        let base = nursery.as_ptr() as usize;
+        if self.generation != generation || self.base != base || self.words > nursery.len() {
+            self.starts.clear();
+            self.words = 0;
+            self.generation = generation;
+            self.base = base;
+        }
+        let rows = nursery.len().div_ceil(64);
+        self.starts
+            .try_reserve(rows.saturating_sub(self.starts.len()))
+            .map_err(|_| DescriptorTraceError::MetadataAllocation)?;
+        self.starts.resize(rows, 0);
+        while self.words < nursery.len() {
+            let offset = self.words;
+            let header = nursery[offset] as usize;
+            let descriptor =
+                descriptors
+                    .get(header & !7)
+                    .ok_or(DescriptorTraceError::UnknownDescriptor {
+                        address: header & !7,
+                    })?;
+            let available = (nursery.len() - offset) * 8;
+            // SAFETY: the slice bounds the entire initialized object prefix.
+            let state =
+                unsafe { descriptor.state(nursery.as_ptr().add(offset).cast(), available)? };
+            if state == DescriptorState::Forwarded {
+                return Err(DescriptorTraceError::StateForKind {
+                    state,
+                    kind: descriptor.kind(),
+                }
+                .into());
             }
-            .into());
+            let extent = descriptor.allocation_extent() as usize;
+            if extent < 16 || !extent.is_multiple_of(8) {
+                return Err(DescriptorTraceError::InvalidRange.into());
+            }
+            self.starts[offset / 64] |= 1_u64 << (offset % 64);
+            self.words += extent / 8;
         }
-        let extent = descriptor.allocation_extent() as usize;
-        if extent < 16 || !extent.is_multiple_of(8) {
-            return Err(DescriptorTraceError::InvalidRange.into());
-        }
-        starts[offset / 64] |= 1_u64 << (offset % 64);
-        offset = offset
-            .checked_add(extent / 8)
-            .ok_or(DescriptorTraceError::InvalidRange)?;
+        Ok(())
     }
-    *scanned_words = nursery.len();
-    Ok(())
 }
 
 impl<'a> ObservationHeap<'a> {
@@ -257,21 +292,23 @@ impl<'a> ObservationHeap<'a> {
         )
     }
 
-    pub(super) fn new_with_registry_and_starts(
+    pub(super) fn new_with_registry(
         nursery: &'a [u64],
         statics: Ref<'a, tidepool_heap::static_region::StaticRegionCatalog>,
         registry: &'a BTreeMap<usize, DescriptorMetadata>,
-        starts: &[u64],
         old_space: Option<&'a dyn tidepool_heap::descriptor_region::DescriptorOldSpace>,
         external_owner: &'a crate::machine_state::MachineState,
     ) -> Result<Self, ObservationFailure> {
+        let descriptors = DescriptorSource::Registry(registry);
+        let mut index = NurseryIndex::default();
+        index.update(nursery, external_owner.gc_generation(), &descriptors)?;
         Ok(Self {
             static_metrics: tidepool_heap::static_region::StaticLookupMetrics::new("observer"),
             nursery,
             statics: StaticRegions::Borrowed(statics),
             old_space,
-            descriptors: DescriptorSource::Registry(registry),
-            starts: starts.to_vec(),
+            descriptors,
+            starts: Cow::Owned(index.starts),
             constructors: None,
             registry: Some(registry),
             external_owner: Some(external_owner),
@@ -282,17 +319,20 @@ impl<'a> ObservationHeap<'a> {
         nursery: &'a [u64],
         statics: &'a tidepool_heap::static_region::StaticRegionCatalog,
         registry: &'a BTreeMap<usize, DescriptorMetadata>,
-        starts: &[u64],
+        index: &'a mut NurseryIndex,
         old_space: Option<&'a dyn tidepool_heap::descriptor_region::DescriptorOldSpace>,
         external_owner: &'a crate::machine_state::MachineState,
     ) -> Result<Self, ObservationFailure> {
+        let descriptors = DescriptorSource::Registry(registry);
+        index.update(nursery, external_owner.gc_generation(), &descriptors)?;
+        let starts = index.starts.as_slice();
         Ok(Self {
             static_metrics: tidepool_heap::static_region::StaticLookupMetrics::new("observer"),
             nursery,
             statics: StaticRegions::Catalog(statics),
             old_space,
-            descriptors: DescriptorSource::Registry(registry),
-            starts: starts.to_vec(),
+            descriptors,
+            starts: Cow::Borrowed(starts),
             constructors: None,
             registry: Some(registry),
             external_owner: Some(external_owner),
@@ -311,52 +351,34 @@ impl<'a> ObservationHeap<'a> {
             .into_iter()
             .map(|descriptor| (descriptor.initial_header_word(), descriptor))
             .collect();
-        let mut starts = Vec::new();
-        starts
-            .try_reserve_exact(nursery.len().div_ceil(64))
-            .map_err(|_| DescriptorTraceError::MetadataAllocation)?;
-        starts.resize(nursery.len().div_ceil(64), 0_u64);
-        let mut offset = 0;
-        while offset < nursery.len() {
-            let header = nursery[offset] as usize;
-            let descriptor =
-                descriptors
-                    .get(&(header & !7))
-                    .ok_or(DescriptorTraceError::UnknownDescriptor {
-                        address: header & !7,
-                    })?;
-            let available = (nursery.len() - offset) * 8;
-            // The borrowed slice proves allocation bounds before any object read.
-            let state =
-                unsafe { descriptor.state(nursery.as_ptr().add(offset).cast(), available)? };
-            if !matches!(
-                state,
-                DescriptorState::Live | DescriptorState::Evaluating | DescriptorState::Updated
-            ) {
-                return Err(DescriptorTraceError::StateForKind {
-                    state,
-                    kind: descriptor.kind(),
-                }
-                .into());
-            }
-            let extent = descriptor.allocation_extent() as usize;
-            if extent < 16 || !extent.is_multiple_of(8) {
-                return Err(DescriptorTraceError::InvalidRange.into());
-            }
-            starts[offset / 64] |= 1_u64 << (offset % 64);
-            offset += extent / 8;
-        }
+        let descriptors = DescriptorSource::Owned(descriptors);
+        let mut index = NurseryIndex::default();
+        index.update(nursery, 0, &descriptors)?;
         Ok(Self {
             static_metrics: tidepool_heap::static_region::StaticLookupMetrics::new("observer"),
             nursery,
             statics: StaticRegions::Owned(statics),
             old_space: None,
-            descriptors: DescriptorSource::Owned(descriptors),
-            starts,
+            descriptors,
+            starts: Cow::Owned(index.starts),
             constructors,
             registry,
             external_owner: None,
         })
+    }
+
+    /// Include every initialized object, even ones referenced only by a
+    /// remembered slot or by a nursery object outside the active roots.
+    pub(super) fn extend_nursery_roots(&self, work: &mut Vec<usize>) {
+        let base = self.nursery.as_ptr() as usize;
+        for (index, bits) in self.starts.iter().enumerate() {
+            let mut bits = *bits;
+            while bits != 0 {
+                let word = index * 64 + bits.trailing_zeros() as usize;
+                work.push(base + word * std::mem::size_of::<u64>());
+                bits &= bits - 1;
+            }
+        }
     }
 
     fn object(
@@ -1273,6 +1295,59 @@ mod tests {
             ),
         ]);
         (nursery, vec![parent, leaf], constructors, depth)
+    }
+
+    #[test]
+    fn repeated_forcing_views_reuse_the_active_start_index() {
+        let (nursery, layouts, mut constructors, _) = constructor_chain(256, false);
+        let registry = layouts
+            .into_iter()
+            .map(|descriptor| {
+                let header = descriptor.initial_header_word();
+                let meaning = DescriptorMeaning::Constructor(constructors.remove(&header).unwrap());
+                (
+                    header,
+                    DescriptorMetadata {
+                        descriptor,
+                        meaning,
+                    },
+                )
+            })
+            .collect();
+        let statics = tidepool_heap::static_region::StaticRegionCatalog::new();
+        let machine = crate::machine_state::MachineState::new();
+        let mut index = NurseryIndex::default();
+        for words in [2, 64, 128, nursery.len(), nursery.len()] {
+            let prefix = &nursery[..words];
+            let heap = ObservationHeap::new_with_static_catalog(
+                prefix, &statics, &registry, &mut index, None, &machine,
+            )
+            .unwrap();
+            let last = prefix.as_ptr().wrapping_add(words - 2) as usize;
+            heap.validate_reference(last | 1).unwrap();
+            assert!(heap.validate_reference((last + 8) | 1).is_err());
+            let borrowed = heap.starts.as_ptr();
+            drop(heap);
+            assert_eq!(
+                borrowed,
+                index.starts.as_ptr(),
+                "copied the entire nursery index for a single read"
+            );
+        }
+
+        // A semispace can be reused at the same address with a different
+        // allocation map. The old generation must never certify these words.
+        let mut nursery = nursery;
+        nursery[0] = 0;
+        machine.bump_gc_generation();
+        assert!(matches!(
+            ObservationHeap::new_with_static_catalog(
+                &nursery, &statics, &registry, &mut index, None, &machine
+            ),
+            Err(ObservationFailure::Integrity(
+                DescriptorTraceError::UnknownDescriptor { address: 0 }
+            ))
+        ));
     }
 
     #[test]

@@ -1594,9 +1594,7 @@ struct IntrinsicBuilder<'a> {
     vmctx: &'a mut VMContext,
     core: ConstructionCore,
     program: &'a CompiledProgram,
-    starts: Vec<u64>,
-    scanned_words: usize,
-    indexed_generation: u64,
+    nursery_index: super::observe::NurseryIndex,
 }
 
 impl Drop for IntrinsicBuilder<'_> {
@@ -1620,9 +1618,7 @@ impl<'a> IntrinsicBuilder<'a> {
             vmctx,
             core: ConstructionCore::new(program as *const _ as u64),
             program,
-            starts: Vec::new(),
-            scanned_words: 0,
-            indexed_generation: u64::MAX,
+            nursery_index: super::observe::NurseryIndex::default(),
         })
     }
 
@@ -1751,9 +1747,7 @@ impl<'a> IntrinsicBuilder<'a> {
                 statics,
                 registry,
                 old_space,
-                &mut self.starts,
-                &mut self.scanned_words,
-                &mut self.indexed_generation,
+                &mut self.nursery_index,
             )
             .map_err(|_| CallStatus::IntegrityFailure)?;
             heap.expand(

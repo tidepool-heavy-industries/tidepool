@@ -1475,7 +1475,7 @@ impl<'code> PreparedMachine<'code> {
         &self,
         roots: ProgramRoots,
     ) -> Result<BTreeSet<ProgramId>, ExecutionError> {
-        let (heap, nursery_base, nursery_starts) = self.observation_heap_and_starts()?;
+        let heap = self.observation_heap()?;
 
         let mut program_work = Vec::new();
         let mark_program = |id, live: &mut BTreeSet<_>, work: &mut Vec<_>| {
@@ -1534,14 +1534,7 @@ impl<'code> PreparedMachine<'code> {
                         .into_iter()
                         .map(|slot| unsafe { slot.read() } as usize),
                 );
-                for (index, bits) in nursery_starts.iter().enumerate() {
-                    let mut bits = *bits;
-                    while bits != 0 {
-                        let word = index * 64 + bits.trailing_zeros() as usize;
-                        work.push(nursery_base + word * std::mem::size_of::<u64>());
-                        bits &= bits - 1;
-                    }
-                }
+                heap.extend_nursery_roots(&mut work);
                 (live, work)
             }
         };
@@ -2205,49 +2198,20 @@ impl<'code> PreparedMachine<'code> {
     pub(super) fn observation_heap(
         &self,
     ) -> Result<super::observe::ObservationHeap<'_>, ExecutionError> {
-        self.observation_heap_and_starts().map(|(heap, _, _)| heap)
-    }
-
-    /// [`Self::observation_heap`] over the descriptor space's one static
-    /// catalog. Also returns the nursery base address and its exact-start
-    /// bitmap (bit `i` is the word at `base + 8 * i`).
-    fn observation_heap_and_starts(
-        &self,
-    ) -> Result<(super::observe::ObservationHeap<'_>, usize, Vec<u64>), ExecutionError> {
-        let (start, size) = self
-            .machine
-            .gc_active_range()
-            .ok_or_else(|| runtime_error(&self.machine, crate::host_fns::bad_pointer()))?;
-        let cursor = (self.vmctx.alloc_ptr as usize)
-            .checked_sub(start as usize)
-            .filter(|cursor| *cursor <= size && *cursor % std::mem::size_of::<u64>() == 0)
-            .ok_or_else(|| runtime_error(&self.machine, crate::host_fns::bad_pointer()))?;
-        let nursery = unsafe {
-            std::slice::from_raw_parts(start.cast::<u64>(), cursor / std::mem::size_of::<u64>())
-        };
-        let mut starts = Vec::new();
-        let mut scanned_words = 0;
-        super::observe::append_exact_starts(
-            nursery,
-            &self.descriptor_registry,
-            &mut starts,
-            &mut scanned_words,
-        )?;
+        let nursery = super::observe::active_nursery(&self.machine, &self.vmctx)?;
         let catalog = self
             .static_catalog
             .as_ref()
             .ok_or(ExecutionError::Invariant("observation: no static catalog"))?
             .borrow();
-        let heap = super::observe::ObservationHeap::new_with_registry_and_starts(
+        super::observe::ObservationHeap::new_with_registry(
             nursery,
             catalog,
             &self.descriptor_registry,
-            &starts,
             Some(&*self.old_space),
             &self.machine,
         )
-        .map_err(ExecutionError::from)?;
-        Ok((heap, start as usize, starts))
+        .map_err(ExecutionError::from)
     }
 
     #[cfg(test)]
@@ -2637,7 +2601,7 @@ impl<'code> PreparedMachine<'code> {
         if word == 0 {
             return None;
         }
-        let (heap, _, _) = self.observation_heap_and_starts().ok()?;
+        let heap = self.observation_heap().ok()?;
         match heap.trace_step(word, |_| {}).ok()? {
             super::observe::Traced::Object { header } => self.header_owners.get(&header).copied(),
             super::observe::Traced::Static { region_start } => {
