@@ -160,9 +160,11 @@ a valid incoming retirement. The close owner may still drain it from a
 known event boundary and must check the actual BEGIN slot if observed.
 Accepted requests are never replayed.
 
-Rotation may replace a worker that failed after the last END once both
-reap and scratch removal succeed. Final STOP reports unsuccessful worker
-exit. Neither path can ignore failed cleanup.
+Before the first BEGIN on an idle process, the slot checks for exit. An
+admission stays with its lane across replacement because no transaction
+has started. A failed or aborted process must be reaped and its scratch
+removed before replacement. Only an orderly shutdown with successful exit
+can preserve warm scratch. Final STOP reports unsuccessful worker exit.
 
 Daemon acceptance issues an admission identity before the queued worker starts.
 Only a successful worker BEGIN issues the actual daemon epoch, slot and existing

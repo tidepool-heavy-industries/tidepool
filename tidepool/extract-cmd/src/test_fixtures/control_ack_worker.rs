@@ -121,7 +121,9 @@ fn main() {
                 std::thread::sleep(std::time::Duration::from_secs(3600));
             }
             request_count += 1;
-            let stdout = if payload.windows(8).any(|w| w == b"Giant.hs") {
+            let stdout = if payload.windows(11).any(|w| w == b"Lifetime.hs") {
+                lifetime_probe(&directory.join("requests"), 0)
+            } else if payload.windows(8).any(|w| w == b"Giant.hs") {
                 "Q".repeat(8 * 1024 * 1024)
             } else if first_worker && phase == 17 {
                 "body-report-v1".to_owned()
@@ -338,6 +340,21 @@ fn native_exchange(
     output.flush().unwrap();
 }
 
+fn lifetime_probe(path: &std::path::Path, lane: usize) -> String {
+    let response = format!("{}:{}", std::process::id(), lane);
+    writeln!(
+        std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+            .unwrap(),
+        "{}",
+        response
+    )
+    .unwrap();
+    response
+}
+
 fn serve_lanes(directory: &std::path::Path) {
     use std::os::unix::io::FromRawFd;
     use std::os::unix::net::UnixStream;
@@ -350,6 +367,7 @@ fn serve_lanes(directory: &std::path::Path) {
         )
     };
     let spawn = |lane: usize, mut stream: UnixStream| {
+        let requests = directory.join("requests");
         let end_barrier = directory.join(format!("end-{lane}"));
         Some((
             stream.try_clone().unwrap(),
@@ -368,7 +386,9 @@ fn serve_lanes(directory: &std::path::Path) {
                         assert_eq!(command, [1]);
                         let _cwd = frame(&mut stream);
                         let body = frame(&mut stream);
-                        let response = if body.windows(8).any(|w| w == b"Giant.hs") {
+                        let response = if body.windows(11).any(|w| w == b"Lifetime.hs") {
+                            lifetime_probe(&requests, lane)
+                        } else if body.windows(8).any(|w| w == b"Giant.hs") {
                             "Q".repeat(8 * 1024 * 1024)
                         } else {
                             format!("{}:{}", std::process::id(), lane)

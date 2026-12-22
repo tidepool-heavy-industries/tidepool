@@ -3727,9 +3727,18 @@ fn serve_workers(
                             (connection, false, Some((cwd, prepared)))
                         }
                     };
+                    // This admission remains independent of any incarnation
+                    // until BEGIN. Never retry once handed to the worker.
+                    let ready = if worker.is_running() {
+                        Ok(())
+                    } else {
+                        transaction_ordinal = 0;
+                        policy.resources.retire_process(slot, ProcessState::Draining);
+                        worker.replace_serial(&policy, prepared, &mut served, &mut followed_rotation)
+                    };
                     let prior_worker_instance = worker.instance;
                     transaction_ordinal += 1;
-                    let outcome = service_transaction(
+                    let outcome = ready.and_then(|()| service_transaction(
                         connection,
                         &mut worker,
                         slot,
@@ -3746,7 +3755,7 @@ fn serve_workers(
                         &mut served,
                         &mut followed_rotation,
                         |connection| next_step(connection,transaction,&mut first_request,workload,grant,run_id,request_deadline),
-                    );
+                    ));
                     let outcome = match outcome {
                         Ok(ConnectionOutcome::Released(release)) => worker.settle_serial(
                             &policy, prepared, config.persistent, release, &mut served, &mut followed_rotation, &mut early_replacements,
@@ -4245,6 +4254,17 @@ struct SharedProcess {
 }
 
 impl SharedProcess {
+    fn retain_if_unconfirmed(&mut self, admission: RetainedAdmission) {
+        if let Some(FrontendError::UnconfirmedWorkers { retained, .. }) = &mut self.failed {
+            retained.admissions.push(admission);
+        } else if matches!(
+            self.aborted.as_ref().map(|r| &r.worker),
+            Some(crate::CompilerWorkerRetirement::WaitUnconfirmed(_))
+        ) {
+            self.retained.push(admission);
+        }
+    }
+
     fn spawn(
         prepared: &PreparedWorker,
         products: &mut BuildProductsNamespace,
@@ -4507,15 +4527,33 @@ fn serve_shared(
                             (connection, false, Some((cwd, request)))
                         }
                     };
+                    let mut state = process.lock().unwrap_or_else(|e| e.into_inner());
+                    // The first grant after an idle exit remains with its lane
+                    // while the slot owner replaces the process. No BEGIN yet.
+                    if state.failed.is_none()
+                        && !state.rotate
+                        && state.clients.is_empty()
+                        && !state.worker.is_running()
+                    {
+                        resources.retire_process(slot, ProcessState::Draining);
+                        state.rotate = true;
+                        if rotate_tx.send(None).is_err() {
+                            break;
+                        }
+                    }
                     let mut state = drained
-                        .wait_while(process.lock().unwrap_or_else(|e| e.into_inner()), |s| {
-                            // Existing grants may still run on a draining process.
-                            // Once the last transaction leaves, only the slot owner
-                            // can boot a replacement.
-                            s.rotate && s.clients.is_empty() && s.failed.is_none()
+                        .wait_while(state, |s| {
+                            // Existing grants may still run during an orderly
+                            // drain, but never on a process known to be lost.
+                            s.failed.is_none()
+                                && (s.aborted.is_some() || (s.rotate && s.clients.is_empty()))
                         })
                         .unwrap_or_else(|e| e.into_inner());
                     if state.failed.is_some() {
+                        state.retain_if_unconfirmed(RetainedAdmission {
+                            _resource_permit: pending.resource_permit,
+                            _admission_permit: pending.permit,
+                        });
                         break;
                     }
                     let Ok(client) = connection.try_clone() else {
@@ -4612,7 +4650,13 @@ fn serve_shared(
                     if state.rotate && state.clients.is_empty() && state.failed.is_none() {
                         // Only the last outstanding transaction delegates a
                         // rotation. No new BEGIN passes the gate until it finishes.
-                        if rotate_tx.send((permit, pending.permit)).is_err() {
+                        if rotate_tx
+                            .send(Some(RetainedAdmission {
+                                _resource_permit: permit,
+                                _admission_permit: pending.permit,
+                            }))
+                            .is_err()
+                        {
                             break;
                         }
                     }
@@ -4625,12 +4669,10 @@ fn serve_shared(
             });
         }
         drop(rotate_tx);
-        for (permit, admission) in rotate_rx {
+        for settled in rotate_rx {
             let mut state = process.lock().unwrap_or_else(|e| e.into_inner());
             let result = (|| {
-                if state.aborted.is_none() {
-                    state.worker.shutdown_for_rotation()?;
-                }
+                state.worker.shutdown_for_rotation()?;
                 let retirement = state.worker.service_retirement.clone();
                 SharedProcess::spawn(
                     prepared,
@@ -4652,20 +4694,16 @@ fn serve_shared(
                     );
                     *state = next;
                 }
-                Err(mut error) => {
-                    if let FrontendError::UnconfirmedWorkers { retained, .. } = &mut error {
+                Err(error) => {
+                    if matches!(error, FrontendError::UnconfirmedWorkers { .. }) {
                         resident.quarantine();
-                        retained.retain_admission(permit, admission);
-                    } else if matches!(
-                        state.abort().worker,
-                        crate::CompilerWorkerRetirement::WaitUnconfirmed(_)
-                    ) {
-                        state.retained.push(RetainedAdmission {
-                            _resource_permit: permit,
-                            _admission_permit: admission,
-                        });
+                    } else {
+                        state.abort();
                     }
                     state.failed = Some(error);
+                    if let Some(admission) = settled {
+                        state.retain_if_unconfirmed(admission);
+                    }
                 }
             }
 
@@ -6374,17 +6412,39 @@ impl Worker {
             if !persistent {
                 return Ok(ControlFlow::Break(()));
             }
-            self.shutdown_for_rotation()?;
         } else {
             policy
                 .resources
                 .retire_process(policy.slot, ProcessState::Draining);
         }
+        self.replace_serial(policy, prepared, served, followed_rotation)?;
+        Ok(ControlFlow::Continue(()))
+    }
+
+    fn replace_serial(
+        &mut self,
+        policy: &ProcessPolicy<'_>,
+        prepared: &PreparedWorker,
+        served: &mut u64,
+        followed_rotation: &mut bool,
+    ) -> Result<(), FrontendError> {
+        self.shutdown_for_rotation()?;
         self.respawn(prepared)?;
         policy.boot(self);
         *served = 0;
         *followed_rotation = true;
-        Ok(ControlFlow::Continue(()))
+        Ok(())
+    }
+
+    fn is_running(&mut self) -> bool {
+        match self.child.try_wait() {
+            Ok(status) => status.is_none(),
+            Err(error) => {
+                // Failed observation can trigger a drain, never authorize reuse.
+                tracing::warn!(worker_pid = self.child.id(), %error, "worker status unavailable, draining");
+                false
+            }
+        }
     }
 
     fn record_reaped(&self) {
@@ -6440,16 +6500,18 @@ impl Worker {
         }
     }
 
-    /// Rotation starts after the last transaction settles. A confirmed
-    /// nonzero exit discards this slot's scratch before the replacement
-    /// boots. Failed reap or cleanup still blocks reuse.
+    /// Only a successful orderly shutdown can pass warm scratch to a
+    /// successor. A lost or aborted child must first be reaped and cleaned.
     fn shutdown_for_rotation(&mut self) -> Result<(), FrontendError> {
+        let orderly = self.is_running();
         let status = self.reap_confirmed()?;
         if !status.success() {
             tracing::warn!(worker_pid = self.child.id(), %status, "compiler worker failed during rotation");
             self.build_products_namespace
                 .cleanup_checked()
                 .map_err(|scratch| FrontendError::WorkerClose { status, scratch })?;
+        } else if !orderly {
+            self.retire_reaped(status)?;
         }
         Ok(())
     }
@@ -7669,9 +7731,16 @@ mod tests {
 
     #[test]
     fn unsuccessful_worker_retirement_keeps_secondary_scratch_failure() {
-        for rotation in [false, true] {
+        for (rotation, aborted) in [(false, false), (true, false), (true, true)] {
             let (_directory, mut worker, owned, response) = scratch_failure_fixture();
-            worker.child.kill().unwrap();
+            if aborted {
+                assert!(matches!(
+                    worker.abort().worker,
+                    crate::CompilerWorkerRetirement::Reaped(_)
+                ));
+            } else {
+                worker.child.kill().unwrap();
+            }
             let result = if rotation {
                 worker.shutdown_for_rotation()
             } else {
@@ -10970,13 +11039,14 @@ tidepool-reuse-error: witness failed\n";
         rotate_after: u64,
         rss_ceiling_mb: u64,
     ) -> SharedControlWorker {
-        shared_control_worker_with_deadline(phase, rotate_after, rss_ceiling_mb, 10)
+        control_worker(phase, rotate_after, rss_ceiling_mb, 2, 10)
     }
 
-    fn shared_control_worker_with_deadline(
+    fn control_worker(
         phase: u8,
         rotate_after: u64,
         rss_ceiling_mb: u64,
+        lanes: usize,
         request_deadline_secs: u64,
     ) -> SharedControlWorker {
         let directory = tempfile::tempdir().unwrap();
@@ -10985,7 +11055,7 @@ tidepool-reuse-error: witness failed\n";
         let socket = directory.path().join("compiler.sock");
         let prepared = PreparedWorker::for_test(executable).unwrap();
         let config = DaemonConfig {
-            lanes: Some(2),
+            lanes: Some(lanes),
             socket: socket.clone(),
             rotate_after: Some(rotate_after),
             rss_ceiling_mb: Some(rss_ceiling_mb),
@@ -10998,7 +11068,10 @@ tidepool-reuse-error: witness failed\n";
             foreground_jobs: Some(1),
             preparation_jobs: None,
         };
-        let server = std::thread::spawn(move || serve(&config, prepared));
+        let dispatch = tracing::dispatcher::get_default(Clone::clone);
+        let server = std::thread::spawn(move || {
+            tracing::dispatcher::with_default(&dispatch, || serve(&config, prepared))
+        });
         let deadline = Instant::now() + Duration::from_secs(10);
         let binding = loop {
             if let Ok(binding) = preflight(&socket) {
@@ -11024,6 +11097,116 @@ tidepool-reuse-error: witness failed\n";
         let text = String::from_utf8(output.stdout).unwrap();
         let (pid, lane) = text.split_once(':').unwrap();
         (pid.parse::<u32>().unwrap(), lane.parse::<u32>().unwrap())
+    }
+
+    fn check_worker_death(lanes: usize, idle: bool) {
+        let trace = CapturedWriter::default();
+        let subscriber = tracing_subscriber(
+            CapturedWriter::default(),
+            CapturedWriter::default(),
+            trace.clone(),
+            tracing_subscriber::EnvFilter::new("info"),
+        );
+        let SharedControlWorker {
+            directory,
+            socket,
+            binding,
+            server,
+        } = tracing::subscriber::with_default(subscriber, || {
+            control_worker(29, 100, u64::MAX, lanes, 10)
+        });
+        let root = directory.path().join("products");
+        let argv = products_request(&root, Path::new("Lifetime.hs"));
+        let probe = |txn: &mut DaemonTransaction| {
+            let output = execute_test_transaction_request(txn, directory.path(), &argv).unwrap();
+            String::from_utf8(output.stdout).unwrap()
+        };
+        let mut first = begin_transaction(&socket, &binding.epoch).unwrap();
+        let old = probe(&mut first);
+        let (pid, lane) = old.split_once(':').unwrap();
+        let pid = pid.parse().unwrap();
+        let owned = root
+            .join(format!("daemon-{}", hex(&binding.epoch)))
+            .join(if lanes == 1 {
+                "0".to_owned()
+            } else {
+                format!("0-lane-{lane}")
+            });
+        fs::create_dir_all(&owned).unwrap();
+        let stale = owned.join("stale");
+        fs::write(&stale, b"abandoned").unwrap();
+
+        if idle {
+            assert!(matches!(
+                end_transaction(&mut first),
+                Ok(DaemonClose::Clean(_))
+            ));
+            // END acknowledgement can precede the final RSS observation. Kill
+            // only after the slot has actually returned its first permit.
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !trace.text().contains("compiler_capacity_release") {
+                assert!(
+                    Instant::now() < deadline,
+                    "no capacity release: {}",
+                    trace.text()
+                );
+                std::thread::park_timeout(Duration::from_millis(5));
+            }
+        }
+        assert!(stale.try_exists().unwrap());
+        crate::process::kill_process(pid).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !fs::read_to_string(format!("/proc/{pid}/status"))
+            .unwrap()
+            .lines()
+            .any(|l| l.starts_with("State:\tZ"))
+        {
+            assert!(Instant::now() < deadline, "child still running");
+            std::thread::park_timeout(Duration::from_millis(5));
+        }
+        if !idle {
+            let DaemonClose::Retired(status) = end_transaction(&mut first).unwrap() else {
+                panic!("started work must retire on worker death");
+            };
+            assert!(matches!(
+                status.worker,
+                crate::CompilerWorkerRetirement::Reaped(_)
+            ));
+        }
+        let mut next = begin_transaction(&socket, &binding.epoch).unwrap();
+        let fresh = probe(&mut next);
+        assert_ne!(fresh.split_once(':').unwrap().0, pid.to_string());
+        assert!(
+            !stale.try_exists().unwrap(),
+            "replacement inherited failed worker scratch"
+        );
+        assert!(matches!(
+            end_transaction(&mut next),
+            Ok(DaemonClose::Clean(_))
+        ));
+        request_stop(&socket).unwrap();
+        assert_eq!(server.join().unwrap().unwrap(), 0);
+        assert_eq!(
+            fs::read_to_string(directory.path().join("requests")).unwrap(),
+            format!("{old}\n{fresh}\n")
+        );
+    }
+
+    #[test]
+    fn idle_serial_worker_death_preserves_the_next_admission() {
+        check_worker_death(1, true)
+    }
+    #[test]
+    fn idle_shared_worker_death_preserves_the_next_admission() {
+        check_worker_death(2, true)
+    }
+    #[test]
+    fn active_serial_worker_death_discards_products_without_replay() {
+        check_worker_death(1, false)
+    }
+    #[test]
+    fn active_shared_worker_death_discards_products_without_replay() {
+        check_worker_death(2, false)
     }
 
     #[test]
@@ -11185,7 +11368,7 @@ tidepool-reuse-error: witness failed\n";
 
     #[test]
     fn trickled_initial_frame_cannot_hold_stop_behind_admission() {
-        let worker = shared_control_worker_with_deadline(19, 100, u64::MAX, 1);
+        let worker = control_worker(19, 100, u64::MAX, 2, 1);
         let mut trickle = UnixStream::connect(&worker.socket).unwrap();
         trickle.write_all(&TRANSACTION[..1]).unwrap();
         let mut stop = UnixStream::connect(&worker.socket).unwrap();
@@ -11215,7 +11398,7 @@ tidepool-reuse-error: witness failed\n";
 
     #[test]
     fn incomplete_one_shot_expires_before_admission_and_large_valid_frames_still_work() {
-        let worker = shared_control_worker_with_deadline(19, 100, u64::MAX, 1);
+        let worker = control_worker(19, 100, u64::MAX, 2, 1);
         let mut stalled = UnixStream::connect(&worker.socket).unwrap();
         stalled
             .set_read_timeout(Some(Duration::from_secs(3)))
@@ -11256,7 +11439,7 @@ tidepool-reuse-error: witness failed\n";
 
     #[test]
     fn command_frame_timeout_retires_only_the_incomplete_request_and_preserves_idle_time() {
-        let worker = shared_control_worker_with_deadline(19, 100, u64::MAX, 1);
+        let worker = control_worker(19, 100, u64::MAX, 2, 1);
         let begin = || begin_transaction(&worker.socket, &worker.binding.epoch).unwrap();
         let mut quiet = begin();
         let identity = probe_shared_worker(worker.directory.path(), &mut quiet);
@@ -11497,8 +11680,15 @@ tidepool-reuse-error: witness failed\n";
         // Both lanes have unfinished work in the same process. Lose the
         // process, let one lane observe it, and check its sibling receives
         // explicit retirement without sending another request.
+        let path = directory.path().join(format!("end-{}", 1 - lane));
+        let barrier = UnixListener::bind(&path).unwrap();
+        let closing = std::thread::spawn(move || end_transaction(&mut second));
+        let _held = accept_ready(&barrier, &AtomicBool::new(false), 5000)
+            .unwrap()
+            .expect("worker did not receive END");
+        std::fs::remove_file(path).unwrap();
         crate::process::kill_process(pid).unwrap();
-        let DaemonClose::Retired(fault) = end_transaction(&mut second).unwrap() else {
+        let DaemonClose::Retired(fault) = closing.join().unwrap().unwrap() else {
             panic!("a lost process cannot acknowledge END")
         };
         assert!(matches!(
