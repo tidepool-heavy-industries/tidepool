@@ -15,7 +15,7 @@ import Tidepool.WorldImportBasis
 import Tidepool.Identity (nameSymbolIdentity)
 
 import Control.Exception (AsyncException(ThreadKilled), Exception, IOException, SomeException, evaluate, bracket, bracket_, bracketOnError, onException, fromException, throwIO, try, finally, mask)
-import Control.Concurrent (ThreadId, forkIO, forkFinally, killThread, myThreadId, throwTo, newMVar, newEmptyMVar, putMVar, takeMVar, readMVar, threadDelay)
+import Control.Concurrent (ThreadId, forkIO, forkFinally, killThread, myThreadId, throwTo, newMVar, newEmptyMVar, putMVar, takeMVar, readMVar, tryReadMVar, threadDelay)
 import Control.Monad (filterM, (>=>), foldM, forM, forM_, unless, void, when)
 import qualified Data.ByteString.Char8 as BS8
 import qualified Data.ByteString as BS
@@ -8569,14 +8569,22 @@ fixtureIssuerCountingHistories = withTiming $ withScratch $ \work -> do
       when exists (removeFile marker)
       withFixtureEnvironment "TIDEPOOL_FIXTURE_FAULT" "CancelAfterIssuance" $ do
         done <- newEmptyMVar
-        worker <- forkIO (try action >>= putMVar done)
-        ready <- timeout 10000000 (let await = doesFileExist marker >>= \seen ->
-                                        unless seen (threadDelay 1000 >> await) in await)
-        killThread worker
-        outcome <- takeMVar done :: IO (Either SomeException ())
-        unless (ready == Just () && either
-          (\problem -> fromException problem == Just ThreadKilled) (const False) outcome)
-          (fail ("fixture cancellation did not propagate at " ++ name))
+        let describe = either (take 1024 . show) (const "completed normally")
+            await = do
+              seen <- doesFileExist marker
+              unless seen $ tryReadMVar done >>= \case
+                Just result -> fail ("fixture issuer exited before the cancellation marker at "
+                  ++ name ++ ": " ++ describe result)
+                Nothing -> threadDelay 10000 >> await
+        -- Authored packets boot an owned compiler and finish a full issuance
+        -- before the wrapper publishes its marker. Give cold start the same
+        -- minute as the other compiler handshakes. This is only a watchdog.
+        bracket (forkFinally action (putMVar done)) killThread $ \_ -> do
+          ready <- timeout 60000000 await
+          unless (ready == Just ()) (fail ("fixture issuer never reached cancellation marker at " ++ name))
+        outcome <- takeMVar done
+        unless (either (\problem -> fromException problem == Just ThreadKilled) (const False) outcome)
+          (fail ("fixture cancellation did not propagate at " ++ name ++ ": " ++ describe outcome))
         pid <- readFile marker
         gone <- timeout 5000000 (let await = doesDirectoryExist ("/proc" </> pid) >>= \alive ->
                                        when alive (threadDelay 1000 >> await) in await)
