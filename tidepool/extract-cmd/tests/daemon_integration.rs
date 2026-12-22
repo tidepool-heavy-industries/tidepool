@@ -308,8 +308,17 @@ struct TurnFixture<'a> {
     shape: TurnShape,
     output_dir: PathBuf,
     session_root: &'a Path,
-    inject: &'a [&'a str],
     includes: &'a [&'a Path],
+}
+
+fn home_value(module: &str, name: &str) -> SymbolIdentity {
+    SymbolIdentity {
+        unit: "main".into(),
+        module: module.into(),
+        namespace: "value".into(),
+        occurrence: name.into(),
+        record_parent: None,
+    }
 }
 
 /// Build the low-level resident-turn request used by production. Keeping this
@@ -332,8 +341,14 @@ fn turn_cmd(bin: &Path, dir: &Path, fixture: TurnFixture<'_>) -> ExtractCmd {
         .output_dir(&fixture.output_dir)
         .session_root(fixture.session_root)
         .bind_gen(1)
-        .inject_vals(fixture.inject.iter().copied())
         .includes(fixture.includes.iter().copied());
+    if let TurnShape::Expr = fixture.shape {
+        // Each reference imports x from the preceding G1 bind. Injection
+        // supplies the type and the retained generation identifies the value.
+        let owner = "Tidepool.Session.Val.G1";
+        cmd.inject_vals([owner])
+            .retained_generation(home_value(owner, "x"), 1);
+    }
     cmd
 }
 
@@ -401,6 +416,12 @@ fn cmd_for(bin: &Path, dir: &Path, out_dir: &str, target_file: &str, lib: &Path)
         .output_dir(dir.join(out_dir))
         .target("result")
         .include(lib);
+    cmd
+}
+
+fn portable_fixture(bin: &Path, dir: &Path, out: &str, file: &str, lib: &Path) -> ExtractCmd {
+    let mut cmd = portable_command(bin, &dir.join(file), &dir.join(out));
+    cmd.include(lib);
     cmd
 }
 
@@ -760,20 +781,12 @@ fn daemon_integration() {
     let socket = unique_socket_path("main");
     let daemon = spawn_daemon(&bin, &socket, &[]);
 
-    // (a) runs LAST, not first: it must exercise a WARM daemon session (its
-    // Unique counter already advanced by (b)/(c)/(d)'s many prior compiles),
-    // not a fresh daemon's very first request — see its own doc comment for
-    // why a first-request-only check would be a fresh-process-equals-
-    // fresh-process tautology that never actually exercises the risk
-    // stabilizeLocalUniques/externalizeInternalTops (GhcPipeline.hs,
-    // Translate.hs) exist to close.
+    // Compare bytes only after the daemon has compiled multiple modules
+    // and recovered from a real parse error.
     check_b_failing_program_same_diagnostics(&bin, &dir, &lib, &socket);
-    check_c_isolation_across_session_roots(&bin, &dir, &lib, &socket);
     check_d_relative_target_and_distinct_cwd(&bin, &dir, &lib, &socket);
     check_f_module_memo_follows_include_roots(&bin, &dir, &lib, &socket);
-    check_g_shim_dependent_module_warm_second_request(&bin, &dir, &lib, &socket);
     check_h_request_build_products_dir(&bin, &dir, &lib, &socket);
-    check_j_retained_generation_transitions_through_warm_daemon(&bin, &dir, &socket);
     let recovered_endpoint = check_k_parse_failure_preserves_endpoint(&bin, &dir, &lib, &socket);
     check_a_byte_identical_transport(&bin, &dir, &lib, &socket, &recovered_endpoint);
 
@@ -796,7 +809,7 @@ fn check_h_request_build_products_dir(bin: &Path, dir: &Path, lib: &Path, socket
     let products = dir.join("build-products-h");
     fs::create_dir_all(&products).unwrap();
 
-    let mut cmd = cmd_for(bin, dir, "out-h", "HBuildProducts.hs", lib);
+    let mut cmd = portable_fixture(bin, dir, "out-h", "HBuildProducts.hs", lib);
     cmd.build_products_dir(&products);
     let output = run_via_env_socket(&cmd, socket);
     assert!(
@@ -811,20 +824,8 @@ fn check_h_request_build_products_dir(bin: &Path, dir: &Path, lib: &Path, socket
     );
 }
 
-/// (a) Same fixture via daemon vs. direct spawn → byte-identical CBOR +
-/// diagnostics. Deliberately called LAST (see `daemon_integration`'s own
-/// ordering comment) so the daemon serving this request is WARM — its
-/// session-wide `Unique` counter has already advanced through many prior
-/// compiles ((b)'s failing compile, (c)'s eight bind/reference turns, (d)'s
-/// relative-path compile). This is the standing acceptance test for
-/// `stabilizeLocalUniques`/`externalizeInternalTops`'s determinism fix (a
-/// long-running session's advancing `Unique` counter must not leak into
-/// nested-Id VarIds or the extract-fidelity/D1 disambiguator): comparing a
-/// fresh daemon's FIRST request against a fresh direct spawn would be a
-/// fresh-process-equals-fresh-process tautology that never exercises the
-/// actual risk. If this fails, it names a real coverage gap in that pass,
-/// not flakiness — the fix is never to weaken this to a semantic-equality
-/// check or retry.
+/// Advancing GHC Uniques in a warm session must leave the prepared output
+/// byte-identical to a fresh compiler's output.
 fn check_a_byte_identical_transport(
     bin: &Path,
     dir: &Path,
@@ -839,11 +840,11 @@ fn check_a_byte_identical_transport(
     );
 
     let daemon_out = run_via_pinned_daemon(
-        &cmd_for(bin, dir, "out-a-daemon", "Expr.hs", lib),
+        &portable_fixture(bin, dir, "out-a-daemon", "Expr.hs", lib),
         socket,
         expected,
     );
-    let direct_out = run_direct(&cmd_for(bin, dir, "out-a-direct", "Expr.hs", lib));
+    let direct_out = run_direct(&portable_fixture(bin, dir, "out-a-direct", "Expr.hs", lib));
 
     assert!(daemon_out.status.success(), "daemon compile should succeed");
     assert!(direct_out.status.success(), "direct compile should succeed");
@@ -881,11 +882,17 @@ fn check_k_parse_failure_preserves_endpoint(
         "module Malformed where\nimport Tidepool.Prelude\nresult :: Int\nresult = )\n",
     );
     let daemon_out = run_via_pinned_daemon(
-        &cmd_for(bin, dir, "out-k-daemon", "Malformed.hs", lib),
+        &portable_fixture(bin, dir, "out-k-daemon", "Malformed.hs", lib),
         socket,
         &expected,
     );
-    let direct_out = run_direct(&cmd_for(bin, dir, "out-k-direct", "Malformed.hs", lib));
+    let direct_out = run_direct(&portable_fixture(
+        bin,
+        dir,
+        "out-k-direct",
+        "Malformed.hs",
+        lib,
+    ));
     assert!(
         !daemon_out.status.success(),
         "resident parse error succeeded"
@@ -923,8 +930,11 @@ fn check_b_failing_program_same_diagnostics(bin: &Path, dir: &Path, lib: &Path, 
         "module Bad where\nimport Tidepool.Prelude\nresult :: Int\nresult = \"not an int\"\n",
     );
 
-    let daemon_out = run_via_env_socket(&cmd_for(bin, dir, "out-b-daemon", "Bad.hs", lib), socket);
-    let direct_out = run_direct(&cmd_for(bin, dir, "out-b-direct", "Bad.hs", lib));
+    let daemon_out = run_via_env_socket(
+        &portable_fixture(bin, dir, "out-b-daemon", "Bad.hs", lib),
+        socket,
+    );
+    let direct_out = run_direct(&portable_fixture(bin, dir, "out-b-direct", "Bad.hs", lib));
 
     assert!(
         !daemon_out.status.success(),
@@ -950,12 +960,14 @@ fn check_b_failing_program_same_diagnostics(bin: &Path, dir: &Path, lib: &Path, 
     );
 }
 
-/// (c) THE isolation check: two independent session roots both minting
-/// `__result` / `Tidepool.Session.Val.G1` through ONE daemon each get their
-/// own correct output — proves `Tidepool.GhcPipeline.sanitizeMemo` actually
-/// prevents the design §2.2 leak (a request-spanning `GutsMemo` serving one
-/// session's guts to another's compile of the same name).
-fn check_c_isolation_across_session_roots(bin: &Path, dir: &Path, lib: &Path, socket: &Path) {
+/// Each session binds x in Tidepool.Session.Val.G1, with different types.
+fn check_c_isolation_across_session_roots(
+    bin: &Path,
+    dir: &Path,
+    lib: &Path,
+    socket: &Path,
+    endpoint: &CompilerIdentity,
+) {
     let session = |label: &str, bind_source: &str| -> PathBuf {
         let root = dir.join(format!("session-{label}-root"));
         fs::create_dir_all(&root).unwrap();
@@ -969,11 +981,10 @@ fn check_c_isolation_across_session_roots(bin: &Path, dir: &Path, lib: &Path, so
                 shape: TurnShape::Bind,
                 output_dir: dir.join(format!("out-c-{label}-bind")),
                 session_root: &root,
-                inject: &[],
                 includes: &[lib],
             },
         );
-        let out = run_via_env_socket(&bind_cmd, socket);
+        let out = run_via_pinned_daemon(&bind_cmd, socket, endpoint);
         assert!(
             out.status.success(),
             "bind turn ({label}) should succeed: {}",
@@ -996,11 +1007,10 @@ fn check_c_isolation_across_session_roots(bin: &Path, dir: &Path, lib: &Path, so
                 shape: TurnShape::Expr,
                 output_dir: dir.join(format!("out-c-{label}-ref")),
                 session_root: root,
-                inject: &["Tidepool.Session.Val.G1"],
                 includes: &[lib],
             },
         );
-        let out = run_via_env_socket(&ref_cmd, socket);
+        let out = run_via_pinned_daemon(&ref_cmd, socket, endpoint);
         assert!(
             out.status.success(),
             "reference turn ({label}) should succeed: {}",
@@ -1050,6 +1060,7 @@ fn check_d_relative_target_and_distinct_cwd(bin: &Path, dir: &Path, lib: &Path, 
     cmd.input("RelExpr.hs")
         .output_dir("out-d")
         .target("result")
+        .portable_output()
         .include(lib);
 
     let saved_cwd = std::env::current_dir().unwrap();
@@ -1107,13 +1118,8 @@ fn check_f_module_memo_follows_include_roots(bin: &Path, dir: &Path, lib: &Path,
     );
 
     // Request 1 warms the shared memo with the spawnSpec-less module.
-    let mut first_cmd = ExtractCmd::with_bin(ResolvedExtractBin::assume_resolved(bin));
-    first_cmd
-        .input(dir.join("FNarrow.hs"))
-        .output_dir(dir.join("out-f-narrow"))
-        .target("result")
-        .include(lib)
-        .include(&first_inc);
+    let mut first_cmd = portable_fixture(bin, dir, "out-f-narrow", "FNarrow.hs", lib);
+    first_cmd.include(&first_inc);
     let first_out = run_via_env_socket(&first_cmd, socket);
     assert!(
         first_out.status.success(),
@@ -1123,13 +1129,8 @@ fn check_f_module_memo_follows_include_roots(bin: &Path, dir: &Path, lib: &Path,
 
     // Request 2 through the same daemon must see its own include root's
     // `spawnSpec`, not request 1's stale binding.
-    let mut second_cmd = ExtractCmd::with_bin(ResolvedExtractBin::assume_resolved(bin));
-    second_cmd
-        .input(dir.join("FWide.hs"))
-        .output_dir(dir.join("out-f-wide-daemon"))
-        .target("result")
-        .include(lib)
-        .include(&second_inc);
+    let mut second_cmd = portable_fixture(bin, dir, "out-f-wide-daemon", "FWide.hs", lib);
+    second_cmd.include(&second_inc);
     let second_daemon_out = run_via_env_socket(&second_cmd, socket);
 
     assert!(
@@ -1147,13 +1148,8 @@ fn check_f_module_memo_follows_include_roots(bin: &Path, dir: &Path, lib: &Path,
     // Baseline: a direct spawn of the same second fixture never touches the
     // daemon's shared memo at all, so it is the ground truth for "what does
     // this request's own include dir actually resolve to".
-    let mut second_direct_cmd = ExtractCmd::with_bin(ResolvedExtractBin::assume_resolved(bin));
-    second_direct_cmd
-        .input(dir.join("FWide.hs"))
-        .output_dir(dir.join("out-f-wide-direct"))
-        .target("result")
-        .include(lib)
-        .include(&second_inc);
+    let mut second_direct_cmd = portable_fixture(bin, dir, "out-f-wide-direct", "FWide.hs", lib);
+    second_direct_cmd.include(&second_inc);
     let second_direct_out = run_direct(&second_direct_cmd);
     assert!(
         second_direct_out.status.success(),
@@ -1183,6 +1179,7 @@ fn check_g_shim_dependent_module_warm_second_request(
     dir: &Path,
     lib: &Path,
     socket: &Path,
+    endpoint: &CompilerIdentity,
 ) {
     let a_inc = dir.join("g-pin-a");
     let b_inc = dir.join("g-pin-b");
@@ -1227,11 +1224,10 @@ fn check_g_shim_dependent_module_warm_second_request(
                 shape: TurnShape::Bind,
                 output_dir: dir.join(format!("out-g-{label}-bind")),
                 session_root: &root,
-                inject: &[],
                 includes: &[lib],
             },
         );
-        let out = run_via_env_socket(&bind_cmd, socket);
+        let out = run_via_pinned_daemon(&bind_cmd, socket, endpoint);
         assert!(
             out.status.success(),
             "session bind ({label}) should succeed: {}",
@@ -1257,284 +1253,46 @@ fn check_g_shim_dependent_module_warm_second_request(
             shape: TurnShape::Expr,
             output_dir: dir.join("out-g-a-ref"),
             session_root: &root_a,
-            inject: &["Tidepool.Session.Val.G1"],
             includes: &[lib, &a_inc],
         },
     );
-    let a_out = run_via_env_socket(&a_cmd, socket);
+    let a_out = run_via_pinned_daemon(&a_cmd, socket, endpoint);
     assert!(
         a_out.status.success(),
         "request A (Pinned = Int) should succeed: {}",
         String::from_utf8_lossy(&a_out.stderr)
     );
 
-    // Request B, through the SAME warm daemon: `Tidepool.Companion`'s own
-    // source is byte-identical to request A's, so a self-hash-only memo
-    // check would wrongly reuse request A's compile — `companionVal`'s type
-    // would stay frozen to request A's `Pinned = Int` instead of request
-    // B's own `Pinned = Bool`, exactly like the real bug's
-    // `paginateResult = paginateTrunc` freezing a stale `Finalize Int` row.
-    // The byte-comparison assertions below (not necessarily a hard GHC
-    // diagnostic — confirmed empirically red pre-fix via a silent
-    // daemon-vs-direct-spawn CBOR divergence rather than a compile error
-    // here) are the actual oracle; a GHC-level "Couldn't match type" is
-    // rejected too, when it does surface.
-    let b_cmd = turn_cmd(
-        bin,
-        dir,
-        TurnFixture {
-            label: "g-b-ref",
-            source: "(if mine then 1 else 0) + x",
-            template: include_str!("daemon_integration/shim_ref_b.hs"),
-            shape: TurnShape::Expr,
-            output_dir: dir.join("out-g-b-daemon"),
-            session_root: &root_b,
-            inject: &["Tidepool.Session.Val.G1"],
-            includes: &[lib, &b_inc],
-        },
-    );
-    let b_daemon_out = run_via_env_socket(&b_cmd, socket);
-
-    let daemon_stderr = String::from_utf8_lossy(&b_daemon_out.stderr);
-    assert!(
-        b_daemon_out.status.success(),
-        "request B (Pinned = Bool), through the warm daemon, must compile: {daemon_stderr}"
-    );
-    assert!(
-        !daemon_stderr.contains("Couldn't match type"),
-        "must not be a type mismatch between request A's frozen Pinned expansion and request B's own: {daemon_stderr}"
-    );
-
-    // Baseline: a direct spawn of the SAME request-B fixture never touches
-    // the daemon's shared memo at all.
-    let b_direct_cmd = turn_cmd(
-        bin,
-        dir,
-        TurnFixture {
-            label: "g-b-ref",
-            source: "(if mine then 1 else 0) + x",
-            template: include_str!("daemon_integration/shim_ref_b.hs"),
-            shape: TurnShape::Expr,
-            output_dir: dir.join("out-g-b-direct"),
-            session_root: &root_b,
-            inject: &["Tidepool.Session.Val.G1"],
-            includes: &[lib, &b_inc],
-        },
-    );
-    let b_direct_out = run_direct(&b_direct_cmd);
-    assert!(
-        b_direct_out.status.success(),
-        "direct spawn baseline should succeed: {}",
-        String::from_utf8_lossy(&b_direct_out.stderr)
-    );
-
-    assert_eq!(
-        b_daemon_out.stdout, b_direct_out.stdout,
-        "diagnostics JSON must match between the warm-daemon-served request B and a direct spawn"
-    );
-    // See check_c's `reference` closure for why this is `__prepared.prepared.cbor`
-    // rather than `result.cbor` — a resident turn's compile target is always
-    // the fixed prepared scaffold binder.
-    let daemon_cbor = fs::read(dir.join("out-g-b-daemon/__prepared.prepared.cbor")).unwrap();
-    let direct_cbor = fs::read(dir.join("out-g-b-direct/__prepared.prepared.cbor")).unwrap();
-    assert_eq!(
-        daemon_cbor, direct_cbor,
-        "__prepared.prepared.cbor must be byte-identical — request B's own Pinned/companionVal must be what \
-         actually compiles, not a stale request-A Tidepool.Companion memo entry"
-    );
-    assert_eq!(
-        fs::read(dir.join("out-g-b-daemon/turn.cbor")).unwrap(),
-        fs::read(dir.join("out-g-b-direct/turn.cbor")).unwrap(),
-        "the resident-turn result must also be byte-identical across transports"
-    );
-}
-
-/// (j) The resident daemon reuses ONE GHC session across requests
-/// (`Tidepool.GhcPipeline`'s resident API), and `Tidepool.RetainedUnfoldings`
-/// withholds unfoldings for a request's declared retained-generation set so
-/// GHC's simplifier cannot inline/recover them into the target. This proves
-/// the withholding plugin reads that set PER REQUEST — recompiling as it
-/// changes — rather than latching onto whichever set first warmed the
-/// session: it drives the SAME warm daemon through the retained set
-/// growing, shrinking, and returning to empty, and after every step
-/// compares the daemon's artifact against a fresh one-shot (non-daemon)
-/// compile of the identical request.
-///
-/// Fixtures: `ImportProducerExposed.hs` declares `producerValue`/
-/// `producerFn` with NO `NOINLINE` pragma (unlike the plain `ImportProducer`
-/// pair used elsewhere in this crate) — nothing but the withholding plugin
-/// stops GHC from inlining them. `ImportConsumerExposed.hs`'s
-/// `consumerResult` imports and calls both. See
-/// `ExecutionProjectionTest.verifyRetainedImportProjectionExposed` (Haskell
-/// side) for the same contract proven directly against the pipeline API;
-/// this check proves it survives the daemon's resident-worker/wire
-/// boundary instead.
-///
-/// `tidepool-extract-cmd` is a dependency-leaf crate (see its own
-/// `CLAUDE.md`) and does not depend on `tidepool-repr`, so this check
-/// cannot decode the emitted `execution_schema::WireProgram` CBOR to read
-/// `GlobalDecl`/`required_generation` directly. Two things stand in:
-///   * daemon-vs-one-shot agreement is checked by exact CBOR BYTE equality
-///     of `consumerResult.prepared.cbor`, for every retained-set step;
-///   * the qualitative "recovered locally" vs. "global reference" split is
-///     checked by literal ASCII substring search over those same bytes,
-///     using the exact recovered-top marker names
-///     `ExecutionProjectionTest`'s own doc comment on `consumerResult`
-///     names: `producerValue1` (one of the floated list sub-bindings GHC's
-///     simplifier produces when it inlines `producerValue`'s literal list)
-///     and `$wproducerFn` (the specialised worker GHC produces when it
-///     inlines/specialises `producerFn`). CBOR text strings store their
-///     UTF-8 payload as contiguous raw bytes with no escaping, so a literal
-///     ASCII needle is a sound (if syntactic, not semantically decoded)
-///     presence/absence check.
-fn check_j_retained_generation_transitions_through_warm_daemon(
-    bin: &Path,
-    dir: &Path,
-    socket: &Path,
-) {
-    let lib = stdlib_lib_dir();
-    let fixture_dir = prepared_stg_fixture_dir();
-    assert!(
-        fixture_dir.join("ImportProducerExposed.hs").is_file(),
-        "expected fixture at {}",
-        fixture_dir.join("ImportProducerExposed.hs").display()
-    );
-    assert!(
-        fixture_dir.join("ImportConsumerExposed.hs").is_file(),
-        "expected fixture at {}",
-        fixture_dir.join("ImportConsumerExposed.hs").display()
-    );
-
-    let producer_value_id = SymbolIdentity {
-        unit: "main".to_owned(),
-        module: "ImportProducerExposed".to_owned(),
-        namespace: "value".to_owned(),
-        occurrence: "producerValue".to_owned(),
-        record_parent: None,
+    // The two Companion files match byte for byte. A stale compile against
+    // A's alias can silently change the artifact even when B typechecks.
+    let request_b = |out: &Path| {
+        turn_cmd(
+            bin,
+            dir,
+            TurnFixture {
+                label: "g-b-ref",
+                source: "(if mine then 1 else 0) + x",
+                template: include_str!("daemon_integration/shim_ref_b.hs"),
+                shape: TurnShape::Expr,
+                output_dir: out.to_owned(),
+                session_root: &root_b,
+                includes: &[lib, &b_inc],
+            },
+        )
     };
-    let producer_fn_id = SymbolIdentity {
-        unit: "main".to_owned(),
-        module: "ImportProducerExposed".to_owned(),
-        namespace: "value".to_owned(),
-        occurrence: "producerFn".to_owned(),
-        record_parent: None,
-    };
-
-    // Empty, {value, fn}, {fn} only, {value, fn} again, empty again — grows,
-    // narrows, regrows, and fully retreats, so a session that only ever
-    // reacts to warming up (not to the set actually changing back down)
-    // cannot pass this by accident.
-    let steps: [(&str, &[SymbolIdentity]); 5] = [
-        ("empty-1", &[]),
-        (
-            "both-1",
-            &[producer_value_id.clone(), producer_fn_id.clone()],
-        ),
-        ("fn-only", std::slice::from_ref(&producer_fn_id)),
-        (
-            "both-2",
-            &[producer_value_id.clone(), producer_fn_id.clone()],
-        ),
-        ("empty-2", &[]),
-    ];
-
-    let build_cmd = |out_dir: PathBuf, retained: &[SymbolIdentity]| -> ExtractCmd {
-        let mut cmd = ExtractCmd::with_bin(ResolvedExtractBin::assume_resolved(bin));
-        cmd.input(fixture_dir.join("ImportConsumerExposed.hs"))
-            .output_dir(out_dir)
-            .target("consumerResult")
-            .include(&lib)
-            .include(&fixture_dir);
-        for identity in retained {
-            cmd.retained_generation(identity.clone(), 11);
-        }
-        cmd
-    };
-
-    for (label, retained) in steps {
-        let daemon_out_dir = dir.join(format!("out-j-{label}-daemon"));
-        let direct_out_dir = dir.join(format!("out-j-{label}-direct"));
-
-        let daemon_cmd = build_cmd(daemon_out_dir.clone(), retained);
-        let daemon_result = run_via_env_socket(&daemon_cmd, socket);
-        assert!(
-            daemon_result.status.success(),
-            "daemon compile (retained set: {label}) should succeed: {}",
-            String::from_utf8_lossy(&daemon_result.stderr)
-        );
-
-        let direct_cmd = build_cmd(direct_out_dir.clone(), retained);
-        let direct_result = run_direct(&direct_cmd);
-        assert!(
-            direct_result.status.success(),
-            "one-shot compile (retained set: {label}) should succeed: {}",
-            String::from_utf8_lossy(direct_result.stderr.as_slice())
-        );
-
-        let daemon_cbor = fs::read(daemon_out_dir.join("consumerResult.prepared.cbor"))
-            .unwrap_or_else(|e| panic!("read daemon artifact ({label}): {e}"));
-        let direct_cbor = fs::read(direct_out_dir.join("consumerResult.prepared.cbor"))
-            .unwrap_or_else(|e| panic!("read one-shot artifact ({label}): {e}"));
+    let warm = dir.join("out-g-b-warm");
+    let cold = dir.join("out-g-b-cold");
+    let actual = run_via_pinned_daemon(&request_b(&warm), socket, endpoint);
+    let expected = run_cold_native(bin, &request_b(&cold));
+    assert!(actual.status.success(), "{actual:?}");
+    assert!(expected.status.success(), "{expected:?}");
+    assert_eq!(actual.stdout, expected.stdout);
+    for artifact in ["__prepared.prepared.cbor", "turn.cbor"] {
         assert_eq!(
-            daemon_cbor, direct_cbor,
-            "consumerResult.prepared.cbor must be byte-identical between the warm daemon and a \
-             fresh one-shot compile for retained set '{label}' — the daemon's resident GHC \
-             session must re-read the retained-generation set on every request, not reuse \
-             whatever set warmed it"
+            fs::read(warm.join(artifact)).unwrap(),
+            fs::read(cold.join(artifact)).unwrap(),
+            "warm alias changed {artifact}"
         );
-
-        let contains = |needle: &str| -> bool {
-            daemon_cbor
-                .windows(needle.len())
-                .any(|w| w == needle.as_bytes())
-        };
-        // Without a decoder, show where a marker occurs so a failure names the
-        // surrounding symbols instead of only asserting presence.
-        let context = |needle: &str| -> String {
-            daemon_cbor
-                .windows(needle.len())
-                .enumerate()
-                .filter(|(_, w)| *w == needle.as_bytes())
-                .map(|(at, _)| {
-                    let start = at.saturating_sub(96);
-                    let end = (at + needle.len() + 96).min(daemon_cbor.len());
-                    daemon_cbor[start..end]
-                        .iter()
-                        .map(|b| {
-                            if b.is_ascii_graphic() {
-                                *b as char
-                            } else {
-                                '.'
-                            }
-                        })
-                        .collect::<String>()
-                })
-                .collect::<Vec<_>>()
-                .join(" | ")
-        };
-        let retains_both = retained.len() == 2;
-        if retains_both {
-            assert!(
-                !contains("producerValue1"),
-                "retained set '{label}' retains both producer symbols, so producerValue's \
-                 floated list sub-bindings must not be recovered into the consumer artifact; \
-                 found at: {}",
-                context("producerValue1")
-            );
-            assert!(
-                !contains("$wproducerFn"),
-                "retained set '{label}' retains both producer symbols, so no specialised \
-                 producerFn worker should be recovered into the consumer artifact; found at: {}",
-                context("$wproducerFn")
-            );
-        } else if retained.is_empty() {
-            assert!(
-                contains("producerValue1") || contains("$wproducerFn"),
-                "retained set '{label}' is empty, so plain GHC behavior should recover at least \
-                 one of producerValue's floated sub-bindings or producerFn's specialised worker \
-                 into the consumer artifact"
-            );
-        }
     }
 }
 
@@ -1551,7 +1309,10 @@ fn check_e_rotation_then_fallback(bin: &Path, lib: &Path) {
 
     let daemon = spawn_daemon(bin, &socket, &["--rotate-after", "1"]);
 
-    let first = run_via_env_socket(&cmd_for(bin, &dir, "out-e-first", "Expr.hs", lib), &socket);
+    let first = run_via_env_socket(
+        &portable_fixture(bin, &dir, "out-e-first", "Expr.hs", lib),
+        &socket,
+    );
     assert!(first.status.success(), "rotation request should succeed");
 
     // The daemon should exit on its own shortly after serving the request —
@@ -1578,7 +1339,7 @@ fn check_e_rotation_then_fallback(bin: &Path, lib: &Path) {
     // The client's next call must fall back to Direct cleanly — never an
     // error surfaced to the caller, never a hang.
     let out = run_via_env_socket(
-        &cmd_for(bin, &dir, "out-e-fallback", "Expr.hs", lib),
+        &portable_fixture(bin, &dir, "out-e-fallback", "Expr.hs", lib),
         &socket,
     );
     assert!(
@@ -1605,7 +1366,10 @@ fn check_i_persistent_rotation_keeps_serving(bin: &Path, lib: &Path) {
     let mut daemon = spawn_daemon(bin, &socket, &["--rotate-after", "1", "--persistent"]);
 
     for output in ["out-i-first", "out-i-second"] {
-        let result = run_via_env_socket(&cmd_for(bin, &dir, output, "Expr.hs", lib), &socket);
+        let result = run_via_env_socket(
+            &portable_fixture(bin, &dir, output, "Expr.hs", lib),
+            &socket,
+        );
         assert!(
             result.status.success(),
             "persistent daemon request failed: {}",
@@ -1687,9 +1451,14 @@ fn producer_identity_survives_independent_daemon_boots() {
     clippy::disallowed_methods,
     reason = "bounded real rooted persistent service acceptance"
 )]
-fn owned_persistent_rooted_service(bin: &Path, lib: &Path, root: &Path) {
+fn with_owned_compiler<T>(
+    bin: &Path,
+    root: &Path,
+    name: &str,
+    action: impl FnOnce(&Path, &CompilerIdentity) -> T,
+) -> T {
     let owner = root.join("persistent-compiler");
-    let socket = unique_socket_path("owned-persistent");
+    let socket = unique_socket_path(name);
     let mut command = Command::new(bin);
     command
         .args(tidepool_extract_cmd::owned_daemon_serve_arguments(
@@ -1734,30 +1503,8 @@ fn owned_persistent_rooted_service(bin: &Path, lib: &Path, root: &Path) {
         "actual persistent compiler must acquire its configured source"
     );
     assert!(live.matches_endpoint(&endpoint));
-    let source = root.join("PersistentControl.hs");
-    fs::write(
-        &source,
-        "module PersistentControl where\nimport Tidepool.Prelude\nresult :: Int\nresult = 42\n",
-    )
-    .unwrap();
-    let output = Command::new(bin)
-        .arg("--connect")
-        .arg(&socket)
-        .arg(&source)
-        .arg("--output-dir")
-        .arg(root.join("persistent-result"))
-        .args(["--target", "result", "--include"])
-        .arg(lib)
-        .output()
-        .unwrap();
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    assert!(root
-        .join("persistent-result/result.prepared.cbor")
-        .is_file());
+    let result =
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| action(&socket, &endpoint)));
     assert!(handle.child.try_wait().unwrap().is_none());
     tidepool_extract_cmd::request_owned_compiler_service_stop(&live).unwrap();
     let deadline = Instant::now() + Duration::from_secs(40);
@@ -1777,6 +1524,50 @@ fn owned_persistent_rooted_service(bin: &Path, lib: &Path, root: &Path) {
     assert!(handle.child.wait().unwrap().success());
     assert!(!owner.join("cache").exists());
     assert!(!socket.exists());
+    result.unwrap_or_else(|error| std::panic::resume_unwind(error))
+}
+
+fn run_cold_native(bin: &Path, cmd: &ExtractCmd) -> std::process::Output {
+    let root = tempfile::tempdir().unwrap();
+    with_owned_compiler(bin, root.path(), "native-cold", |socket, identity| {
+        run_via_pinned_daemon(cmd, socket, identity)
+    })
+}
+
+#[allow(
+    clippy::disallowed_methods,
+    reason = "declared compiler service acceptance"
+)]
+fn owned_persistent_rooted_service(bin: &Path, lib: &Path, root: &Path) {
+    with_owned_compiler(bin, root, "owned-persistent", |socket, _| {
+        let source = root.join("PersistentControl.hs");
+        fs::write(
+            &source,
+            "module PersistentControl where\nimport Tidepool.Prelude\nresult :: Int\nresult = 42\n",
+        )
+        .unwrap();
+        let output = Command::new(bin)
+            .arg("--connect")
+            .arg(socket)
+            .arg(&source)
+            .arg("--output-dir")
+            .arg(root.join("persistent-result"))
+            .args(["--target", "result", "--include"])
+            .arg(lib)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(root
+            .join("persistent-result/result.prepared.cbor")
+            .is_file());
+        assert!(root
+            .join("persistent-result/module-products.cbor")
+            .is_file());
+    });
 }
 
 /// Transport control through the actual frontend/endpoint. The substitute
@@ -1924,8 +1715,7 @@ fn production_main_reports_once_after_direct_and_framed_completion() {
         } else {
             "products"
         });
-        let mut framed = ExtractCmd::with_bin(ResolvedExtractBin::assume_resolved(&frontend));
-        framed.input(&source).output_dir(&out).target("result");
+        let framed = portable_command(&frontend, &source, &out);
         let result = framed.bind_direct().unwrap().execute(&framed).unwrap();
         assert_eq!(
             result.success(),
@@ -1945,7 +1735,7 @@ fn production_main_reports_once_after_direct_and_framed_completion() {
         );
         assert_eq!(out.join("result.prepared.cbor").exists(), !source_fails);
         if !source_fails {
-            assert!(out.join("module-products.cbor").is_file());
+            assert!(out.join("portable-output.mode").is_file());
         }
     }
 }
@@ -2043,6 +1833,83 @@ fn direct_cli_explicit_portable_compiles_real_source_closure() {
 
 mod rooted_controls {
     use super::*;
+
+    #[test]
+    fn native_history_preserves_session_isolation() {
+        let (bin, lib) = daemon_toolchain();
+        let scratch = tempfile::tempdir().unwrap();
+        let dir = scratch.path();
+        with_owned_compiler(&bin, dir, "native-warm", |socket, endpoint| {
+            check_c_isolation_across_session_roots(&bin, dir, &lib, socket, endpoint);
+            check_g_shim_dependent_module_warm_second_request(&bin, dir, &lib, socket, endpoint);
+        });
+    }
+
+    const RETAINED_HISTORY: [&[(&str, u64)]; 8] = [
+        &[],
+        &[("producerValue", 11)],
+        &[("producerValue", 12)],
+        &[("producerValue", 11), ("producerFn", 11)],
+        &[("producerFn", 11)],
+        &[("producerFn", 12)],
+        &[("producerValue", 11), ("producerFn", 11)],
+        &[],
+    ];
+
+    /// Acquire the declared package profile once for each history. The cold
+    /// control rotates just GHC at every END, and verifies that rotation.
+    #[test]
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "matched owned service with explicit rotation policy"
+    )]
+    fn retained_generation_history_matches_cold_compilers() {
+        let (bin, _) = daemon_toolchain();
+        let root = tempfile::tempdir().unwrap();
+        let run = |name: &str, rotate: bool| {
+            let output = root.path().join(name);
+            let mut cmd = Command::new(&bin);
+            cmd.arg("--owned-daemon-run")
+                .arg(root.path().join(format!("{name}-owner")))
+                .args(["--workers", "1", "--lanes", "2"])
+                .env_remove("TIDEPOOL_TEST_ROTATE_EACH_REQUEST");
+            if rotate {
+                cmd.args(["--rotate-after", "1"])
+                    .env("TIDEPOOL_TEST_ROTATE_EACH_REQUEST", "1");
+            }
+            let result = cmd
+                .arg("--")
+                .arg(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "rooted_controls::process_helpers::retained_history_child",
+                    "--ignored",
+                    "--nocapture",
+                ])
+                .env("TIDEPOOL_TEST_RETAINED_HISTORY", &output)
+                .output()
+                .unwrap();
+            assert!(
+                result.status.success(),
+                "{name}: {}\n{}",
+                String::from_utf8_lossy(&result.stdout),
+                String::from_utf8_lossy(&result.stderr)
+            );
+            output
+        };
+        let warm = run("warm", false);
+        let cold = run("cold", true);
+        for (index, retained) in RETAINED_HISTORY.into_iter().enumerate() {
+            let file = |root: &Path| {
+                fs::read(
+                    root.join(index.to_string())
+                        .join("consumerResult.prepared.cbor"),
+                )
+                .unwrap()
+            };
+            assert_eq!(file(&warm), file(&cold), "step {index}, {retained:?}");
+        }
+    }
 
     #[test]
     #[ignore = "requires the declared rooted owned_compiler_lifecycle_test resources"]
@@ -2327,6 +2194,56 @@ mod rooted_controls {
 
     mod process_helpers {
         use super::*;
+
+        #[test]
+        #[ignore = "private child of the retained-generation history"]
+        fn retained_history_child() {
+            let (bin, lib) = daemon_toolchain();
+            let fixtures = prepared_stg_fixture_dir();
+            let root = PathBuf::from(std::env::var_os("TIDEPOOL_TEST_RETAINED_HISTORY").unwrap());
+            let cold = std::env::var_os("TIDEPOOL_TEST_ROTATE_EACH_REQUEST").is_some();
+            let mut workers = std::collections::BTreeSet::new();
+            let mut outputs = std::collections::BTreeMap::new();
+            for (index, retained) in RETAINED_HISTORY.into_iter().enumerate() {
+                let out = root.join(index.to_string());
+                let mut cmd = ExtractCmd::with_bin(ResolvedExtractBin::assume_resolved(&bin));
+                cmd.input(fixtures.join("ImportConsumerExposed.hs"))
+                    .output_dir(&out)
+                    .target("consumerResult")
+                    .include(&lib)
+                    .include(&fixtures);
+                for &(name, generation) in retained {
+                    cmd.retained_generation(home_value("ImportProducerExposed", name), generation);
+                }
+                let mut tx = cmd.bind_owned().unwrap().transaction().unwrap();
+                let result = tx.execute(&cmd).unwrap();
+                assert!(
+                    result.output.status.success(),
+                    "step {index}, {retained:?}: {}",
+                    String::from_utf8_lossy(&result.output.stderr)
+                );
+                assert!(tx.finish().is_clean());
+                let worker = result.worker_location.unwrap();
+                assert_eq!(
+                    workers.insert(*worker.instance()),
+                    cold || index == 0,
+                    "unexpected worker at step {index}"
+                );
+                assert!(out.join("module-products.cbor").is_file());
+                let bytes = fs::read(out.join("consumerResult.prepared.cbor")).unwrap();
+                let prior = outputs.entry(retained).or_insert_with(|| bytes.clone());
+                assert_eq!(
+                    &bytes, prior,
+                    "stale output after returning to {retained:?}"
+                );
+            }
+            // A local helper can own either import. Change only its requested
+            // generation to detect a dropped pin even if both compilers drop it.
+            for producer in ["producerValue", "producerFn"] {
+                let output = |generation| &outputs[&[(producer, generation)][..]];
+                assert_ne!(output(11), output(12), "ignored generation for {producer}");
+            }
+        }
 
         #[test]
         #[ignore = "private child of the owned compiler lifecycle acceptance case"]
