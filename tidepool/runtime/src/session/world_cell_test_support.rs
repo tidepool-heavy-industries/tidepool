@@ -17,6 +17,43 @@ use crate::session::{
     RuntimeLexicalScopeLease, RuntimeOriginalSource, SourceImports, WorldInspectionError,
 };
 
+/// Independent of installer occupancy and permit issuance. A typed capture
+/// can have proof-only dependencies that are absent from executable slots.
+pub(in crate::session) fn expected_execution_code(
+    target: &tidepool_toolchain::linked_native::LinkedNativeTarget,
+) -> (
+    u64,
+    std::collections::BTreeSet<tidepool_repr::native_code::NativeCodeId>,
+) {
+    use std::collections::BTreeSet;
+    use tidepool_repr::native_code::NativeCodeImport;
+    use tidepool_toolchain::linked_native::LinkedNativeTargetImport;
+
+    let mut pending = target
+        .imports()
+        .iter()
+        .filter_map(|slot| match slot {
+            LinkedNativeTargetImport::Code { acquired, .. } => Some(acquired.code().clone()),
+            LinkedNativeTargetImport::RetainedCapture(_) => None,
+        })
+        .collect::<Vec<_>>();
+    let direct = pending
+        .iter()
+        .map(|code| code.id())
+        .collect::<BTreeSet<_>>()
+        .len() as u64;
+    let mut required = BTreeSet::new();
+    while let Some(code) = pending.pop() {
+        if required.insert(code.id()) {
+            pending.extend(code.imports().filter_map(|slot| match slot {
+                NativeCodeImport::Code { code, .. } => Some(code),
+                NativeCodeImport::Retained(_) => None,
+            }));
+        }
+    }
+    (direct, required)
+}
+
 /// The same owned source bytes and includes supply the admission and compiler.
 pub(in crate::session) struct InputRecipe {
     pub(in crate::session) preamble: String,

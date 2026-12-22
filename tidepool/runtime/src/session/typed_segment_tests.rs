@@ -918,8 +918,7 @@ fn bare_expression_discards_lazy_bottom_without_binding_or_generation() {
 
 #[test]
 fn effectful_expression_runs_once_and_discards_lazy_result() {
-    use tidepool_repr::native_code::NativeCodeImport;
-    use tidepool_toolchain::linked_native::{LinkedNativeTargetImport, NativeOccurrenceId};
+    use tidepool_toolchain::linked_native::NativeOccurrenceId;
     use tidepool_toolchain::timing::{HostWorkCounter as C, HostWorkObservation};
 
     let mut session = SemanticSession::new();
@@ -985,30 +984,9 @@ fn effectful_expression_runs_once_and_discards_lazy_result() {
                 );
                 // Count the complete executable closure independently of live
                 // slot occupancy. The capture proof is outside that closure.
-                let mut pending = target
-                    .imports()
-                    .iter()
-                    .filter_map(|slot| match slot {
-                        LinkedNativeTargetImport::Code { acquired, .. } => {
-                            Some(acquired.code().clone())
-                        }
-                        LinkedNativeTargetImport::RetainedCapture(_) => None,
-                    })
-                    .collect::<Vec<_>>();
-                direct = pending
-                    .iter()
-                    .map(|code| code.id())
-                    .collect::<BTreeSet<_>>()
-                    .len() as u64;
-                let mut required = BTreeSet::new();
-                while let Some(code) = pending.pop() {
-                    if required.insert(code.id()) {
-                        pending.extend(code.imports().filter_map(|slot| match slot {
-                            NativeCodeImport::Code { code, .. } => Some(code),
-                            NativeCodeImport::Retained(_) => None,
-                        }));
-                    }
-                }
+                let (direct_count, required) =
+                    crate::session::world_cell_test_support::expected_execution_code(target);
+                direct = direct_count;
                 assert!(!required.is_empty());
                 assert!(!required.contains(&entry.code().id()));
                 dependencies = required.len() as u64;

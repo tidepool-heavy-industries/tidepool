@@ -860,7 +860,9 @@ fn public_package_expression_cell(
                     .linked_target
                     .as_ref()
                     .unwrap();
-                demanded.extend(target.execution_dependencies());
+                let (_, executable) =
+                    crate::session::world_cell_test_support::expected_execution_code(target);
+                demanded.extend(executable);
                 let completed = source_action(resident, |resident, settlement| {
                     resident.run_discarding_result(compiled.code(), settlement)
                 })
