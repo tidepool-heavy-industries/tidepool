@@ -18,7 +18,7 @@ import Tidepool.Metadata (DCMeta(..))
 import Tidepool.ExecutionEncode (encodeConstructorIdentity, encodeTypeIdentity)
 import Tidepool.Binders
   ( TurnOut(..), BoundBinder(..), ExportItem(..), ValueTier(..), HostBindingAuthority(..)
-  , CellSourcePlan(..), CellAnalysisItem(..), CellAnalysisSourceItem(..)
+  , CellSourcePlan(..), CellAnalysisItem(..), cellAnalysisSource, CellAnalysisSourceItem(..)
   , CellSourceSpan(..), CheckedBinderPin(..), SourcePrologue(..)
   , CellExpressionPlan
   , LocatedPragma(..), LocatedImport, locatedImportSpan, locatedImportSource, PragmaKind(..), DeclarationSource(..)
@@ -192,9 +192,8 @@ encodeCellSpan (CellSourceSpan startLine startColumn endLine endColumn) =
   <> encodeInt endColumn
 
 encodeCellItem :: CellAnalysisItem -> Encoding
-encodeCellItem CellAnalysisItem
+encodeCellItem item@CellAnalysisItem
   { cellAnalysisSpan = CellSourceSpan startLine startColumn endLine endColumn
-  , cellAnalysisSource = source
   , cellAnalysisVerdict = StmtBinders kind binders items
   , cellAnalysisSourceItems = sourceItems
   , cellAnalysisPrologueOnly = prologueOnly
@@ -206,7 +205,7 @@ encodeCellItem CellAnalysisItem
   <> encodeInt endLine
   <> encodeInt endColumn
   <> encodeString (T.pack (turnKindWireName kind))
-  <> encodeString (T.pack source)
+  <> encodeString (T.pack (cellAnalysisSource item))
   <> (encodeListLen 2
       <> encodeStringList binders
       <> encodeExportItems items)

@@ -1070,7 +1070,7 @@ compilerDefaultRecipeChecks = do
   unless (any ((== ProtectedCompilerImport) . locatedImportIntent)
       (prologueImports (cellPlanPrologue declarationPlan))) $
     fail "declaration default regression lacks its generated imports"
-  let declarationSource = DeclarationSource (cellPlanPrologue declarationPlan) (cellPlanDeclarationBase declarationPlan)
+  let declarationSource = DeclarationSource (cellPlanPrologue declarationPlan) (concatMap cellAnalysisSource (cellPlanItems declarationPlan))
   declaration <- either fail pure (renderDeclarationForTemplate declarationTemplate declarationSource)
   let noDefaultTemplate = "module DeclarationImports where\nimport Prelude\n{{CELL_IMPORTS}}\n__before = ()\n{{TURN}}\n"
       noDefaultSource = declarationSource
@@ -1180,6 +1180,20 @@ orderedInferenceSegments = do
             (length [() | suffix <- tails (cellAnalysisSource declaration)
                         , "answer =" `isPrefixOf` suffix])
         _ -> fail "import prologue and authored declarations share a segment"
+  shadowed <- analyzeOrderedCell template
+    "data Visible a = FirstVisible a\npure ()\ndata Visible = SecondVisible"
+    >>= either (fail . renderCellSplitError) pure
+  case cellInferenceSegments shadowed of
+    [firstRun, _, secondRun] -> do
+      let observed run =
+            ( map genericDeclarationTarget (cellPlanGenericDeclarations run)
+            , map structuralDisplayTargetApplication (cellPlanStructuralDisplayTargets run) )
+      assertEqual "generated instances follow each declaration, including a reused type name"
+        [(["Visible"], ["(Visible a)"]), (["Visible"], ["(Visible)"])]
+        (map observed [firstRun, secondRun])
+      assertEqual "retrying an earlier declaration does not install later companions"
+        [] (cellPlanGenericDeclarations (omitCellInstances ["Visible"] [] firstRun))
+    _ -> fail "shadowed declarations lost an inference boundary"
   importedType <- analyzeOrderedCell template "import Data.List\ndata Imported = Imported"
     >>= either (fail . renderCellSplitError) pure
   case cellInferenceSegments importedType of
@@ -2752,7 +2766,7 @@ genericDerivationRecovery fixture explicit automatic =
   withGenericCompiler fixture $ \compile plan -> do
     -- The exact authored derives are valid without their generated duplicates.
     -- Retain the automatic-only companions while checking this prerequisite.
-    (_, baseline) <- checkCellInstances compile (omitCellGenericDeclarations explicit plan)
+    (_, baseline) <- checkCellInstances compile (omitCellInstances explicit [] plan)
     assertGenericInstances (explicit ++ automatic) baseline
     assertEqual "parser retains candidates until GHC resolves their class" True
       (all (`elem` map genericDeclarationTarget (cellPlanGenericDeclarations plan)) (explicit ++ automatic))
@@ -2785,11 +2799,11 @@ authoredGenericConflictsRemainErrors =
     -- before either conflict refusal is allowed to satisfy this control.
     source <- readFile "test-cell-splitter/fixtures/explicit-generic/AuthoredConflictBaseline.cell.hs"
     baselinePlan <- genericDeclarationPlan source
-    (_, baseline) <- checkCellInstances compile (omitCellGenericDeclarations ["Conflicting"] baselinePlan)
+    (_, baseline) <- checkCellInstances compile (omitCellInstances ["Conflicting"] [] baselinePlan)
     assertGenericInstances ["Conflicting"] baseline
     -- Removing the generated candidate leaves the real authored conflict.
     -- Recovery must preserve that refusal rather than authorizing either one.
-    authored <- try (compile (omitCellGenericDeclarations ["Conflicting"] plan))
+    authored <- try (compile (omitCellInstances ["Conflicting"] [] plan))
       :: IO (Either SomeException CheckedEnvironmentResult)
     requireRefusal authored
     recovered <- try (checkCellInstances compile plan)
@@ -2938,7 +2952,7 @@ structuralDisplayCompilation OrdinaryDisplayTest effectsRoot = bracket structura
       (any ((`elem` ["Poly", "HiddenPoly", "Unboxed"]) . structuralDisplayTargetName) (cellPlanStructuralDisplayTargets accepted))
     assertEqual "authored Generic retains its structural companion" True
       (all (`elem` map structuralDisplayTargetName (cellPlanStructuralDisplayTargets accepted)) ["Authored", "Standalone"])
-    let generated = cellPlanStructuralDisplayDeclarations accepted
+    let generated = concatMap cellAnalysisSource (cellPlanItems accepted)
     assertContains "structural companion delegates once to Generic" ".genericDisplayTree" generated
     assertContains "parameterized representation context" ".Rep (Parameter a)" generated
     assertContains "symbolic datatype instance head" ".Display ((:+:) a b)" generated

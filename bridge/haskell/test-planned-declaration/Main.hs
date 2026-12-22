@@ -39,7 +39,7 @@ import GHC.Types.SourceError (SourceError)
 import GHC.Unit.Module (moduleNameString)
 import Control.Monad.IO.Class (liftIO)
 import Tidepool.Binders
-  (CellSourcePlan(..), CellAnalysisItem(..), StmtBinders(..), TurnKind(..), analyzeCell, renderCellCheckSource, defaultParserDynFlags, templateParserFlags)
+  (CellSourcePlan(..), CellAnalysisItem(..), cellAnalysisSource, cellPlanGenericDeclarations, cellPlanStructuralDisplayTargets, StmtBinders(..), TurnKind(..), analyzeCell, renderCellCheckSource, defaultParserDynFlags, templateParserFlags)
 import Tidepool.CheckedCell
   (CheckedSignature(..), CheckedSignatureName(..), NativeParsedModule, unannotatedModule, typecheckNativeModule)
 import Tidepool.ImportSyntax (captureImportSyntax, matchDriverImports, beginImportRefinement)

@@ -38,7 +38,7 @@ import GHC.Utils.Fingerprint (Fingerprint, fingerprintByteString)
 import GHC.Types.Name.Occurrence
   ( mkTcOcc, mkVarOcc, mkDataOcc )
 import Tidepool.Binders
-  ( CellSourcePlan(..), CellAnalysisItem(..), CellAnalysisSourceItem(..), CellSourceSpan(..)
+  ( CellSourcePlan(..), CellAnalysisItem(..), cellAnalysisSource, clearDeclarationText, CellAnalysisSourceItem(..), CellSourceSpan(..)
   , StmtBinders(..), TurnKind(..), ExportItem(..)
   , SourcePrologue(..), DeclarationSource(..), renderDeclarationForTemplateWithImports )
 import Tidepool.TurnSource (ImportRendering, importRenderingSource)
@@ -175,19 +175,12 @@ preparePlannedDeclaration reserved wrapper plan = do
   (source,lineOffset) <- either (Left . InvalidOriginalRendering) Right
     (renderDeclarationForTemplateWithImports originalWrapper
       (DeclarationSource (cellPlanPrologue plan) (cellAnalysisSource declaration)))
-  let cleared item
-        | sbKind (cellAnalysisVerdict item) == KDecl = item {cellAnalysisSource = ""}
-        | otherwise = item
-      prologue = cellPlanPrologue plan
+  let prologue = cellPlanPrologue plan
       check = plan
-        { cellPlanItems = map cleared (cellPlanItems plan)
+        { cellPlanItems = map clearDeclarationText (cellPlanItems plan)
         , cellPlanPrologue = prologue
             { prologueImports = prologueImports prologue ++
                 [LocatedImport (CellSourceSpan 1 1 1 1) ("import " ++ reserved) ProtectedCompilerImport [mkModuleName reserved]] }
-        , cellPlanDeclarationBase = ""
-        , cellPlanGenericDeclarations = []
-        , cellPlanStructuralDisplayDeclarations = ""
-        , cellPlanStructuralDisplayTargets = []
         }
   pure (PlannedDeclaration reserved (importRenderingSource source) source lineOffset check exports)
   where

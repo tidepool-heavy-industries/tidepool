@@ -33,10 +33,10 @@ module Tidepool.Binders
   , CellSourcePlan(..)
   , CellStructuralDisplayTarget(..)
   , CellGenericDeclaration(..)
-  , installCellStructuralDisplayDeclarations
+  , cellPlanGenericDeclarations, cellPlanStructuralDisplayTargets
+  , clearDeclarationText, cellAnalysisSource
   , cellInferenceSegments
-  , omitCellGenericDeclarations
-  , omitCellStructuralDisplayDeclarations
+  , omitCellInstances
   , declarationSourceWithTemplate
   , declarationSourceWithTemplateFlags
   , renderDeclarationForTemplate
@@ -77,8 +77,7 @@ import qualified GHC.Parser (parseModule)
 import qualified GHC.Parser as Parser (parseImport)
 import GHC.Parser.Header (getOptions)
 import GHC.Parser.Lexer
-  ( PState
-  , ParseResult(..)
+  ( P, ParseResult(..)
   , Token(..)
   , initParserState
   , lexTokenStream
@@ -96,7 +95,8 @@ import Control.Monad.IO.Class (liftIO)
 import Data.Char (isSpace)
 import Data.Foldable (toList)
 import Data.List (foldl', intercalate, isInfixOf, isPrefixOf, nub, partition, stripPrefix)
-import Data.Maybe (catMaybes, isJust, mapMaybe)
+import Data.Maybe (mapMaybe)
+import Data.Containers.ListUtils (nubOrd)
 import Data.Text (Text)
 import qualified Data.Text as T
 import Data.Word (Word64)
@@ -333,11 +333,7 @@ data DeclarationSource = DeclarationSource
 data CellSourcePlan = CellSourcePlan
   { cellPlanPrologue :: SourcePrologue
   , cellPlanItems :: [CellAnalysisItem]
-  , cellPlanStructuralDisplayTargets :: [CellStructuralDisplayTarget]
   , cellPlanStructuralDisplayAlias :: String
-  , cellPlanDeclarationBase :: String
-  , cellPlanGenericDeclarations :: [CellGenericDeclaration]
-  , cellPlanStructuralDisplayDeclarations :: String
   } deriving (Eq, Show)
 
 data CellGenericDeclaration = CellGenericDeclaration
@@ -350,91 +346,79 @@ data CellStructuralDisplayTarget = CellStructuralDisplayTarget
   , structuralDisplayTargetApplication :: String
   } deriving (Eq, Show)
 
--- Generated instances do not introduce authored source items or receipt ordinals.
-installCellStructuralDisplayDeclarations :: String -> CellSourcePlan -> CellSourcePlan
-installCellStructuralDisplayDeclarations generated plan = plan
-  { cellPlanItems = map replaceDeclaration (cellPlanItems plan)
-  , cellPlanStructuralDisplayDeclarations = generated }
+-- Each declaration run owns its companions. An intervening action can put
+-- two declarations with the same name in different inference environments.
+-- Keep the original receipt text until that run becomes a checking segment.
+data CellItemText
+  = SubmittedText String
+  | DeclarationText String [CellGenericDeclaration] [CellStructuralDisplayTarget] InstanceRendering
+  deriving (Eq, Show)
+
+data InstanceRendering = AuthoredOnly | IncludeInstances String
+  deriving (Eq, Show)
+
+cellAnalysisSource :: CellAnalysisItem -> String
+cellAnalysisSource item = case cellItemText item of
+  SubmittedText text -> text
+  DeclarationText text _ _ AuthoredOnly -> text
+  DeclarationText text generics targets (IncludeInstances qualifier) ->
+    text ++ concatMap genericDeclarationSource generics
+         ++ concatMap (structuralDisplayInstance qualifier) targets
+
+cellPlanGenericDeclarations :: CellSourcePlan -> [CellGenericDeclaration]
+cellPlanGenericDeclarations = itemGenerics . cellPlanItems
+
+itemGenerics :: [CellAnalysisItem] -> [CellGenericDeclaration]
+itemGenerics items =
+  [ declaration | DeclarationText _ declarations _ _ <- map cellItemText items
+                , declaration <- declarations ]
+
+cellPlanStructuralDisplayTargets :: CellSourcePlan -> [CellStructuralDisplayTarget]
+cellPlanStructuralDisplayTargets = itemDisplays . cellPlanItems
+
+itemDisplays :: [CellAnalysisItem] -> [CellStructuralDisplayTarget]
+itemDisplays items =
+  [ target | DeclarationText _ _ targets _ <- map cellItemText items, target <- targets ]
+
+-- The separate declaration checker imports the issued module. Preserve
+-- receipt coordinates without redeclaring either its source or instances.
+clearDeclarationText :: CellAnalysisItem -> CellAnalysisItem
+clearDeclarationText item
+  | isDeclaration item = item {cellItemText = SubmittedText ""}
+  | otherwise = item
+
+isDeclaration :: CellAnalysisItem -> Bool
+isDeclaration = (== KDecl) . sbKind . cellAnalysisVerdict
+
+includeInstances :: CellSourcePlan -> CellSourcePlan
+includeInstances plan = plan {cellPlanItems = map render (cellPlanItems plan)}
   where
-    replaceDeclaration item
-      | sbKind (cellAnalysisVerdict item) == KDecl = item
-          { cellAnalysisSource = declarationItemSource item plan ++ generated }
-      | otherwise = item
+    render item = case cellItemText item of
+      DeclarationText source generics targets _ -> item
+        { cellItemText = DeclarationText source generics targets (IncludeInstances (cellPlanStructuralDisplayAlias plan)) }
+      SubmittedText _ -> item
 
-    declarationItemSource item current =
-      let sourceItems = cellAnalysisSourceItems item
-          ownDeclarations = case
-            [ authored | authored <- cellPlanItems current
-                       , sbKind (cellAnalysisVerdict authored) == KDecl ] of
-            [_] -> cellPlanDeclarationBase current
-            _ -> concat
-              [ cellAnalysisSource authored
-              | authored <- cellPlanItems current
-              , sbKind (cellAnalysisVerdict authored) == KDecl
-              , any (`elem` sourceItems) (cellAnalysisSourceItems authored)
-              ]
-          ownTypes = [name | EType name _ <- sbDeclItems (cellAnalysisVerdict item)]
-          ownGeneric = concatMap genericDeclarationSource
-            (filter ((`elem` ownTypes) . genericDeclarationTarget) (cellPlanGenericDeclarations current))
-       in ownDeclarations ++ ownGeneric
-
--- | Preserve source order while separating each declaration run from each
--- executable run. Executable runs stay together so their statements receive
--- ordinary whole-do inference in one check.
+-- The parser has grouped adjacent authored declarations. A prologue has
+-- its own reserved original. Executable runs receive whole-do inference.
 cellInferenceSegments :: CellSourcePlan -> [CellSourcePlan]
-cellInferenceSegments plan = map makeSegment (runs (cellPlanItems plan))
+cellInferenceSegments plan = runs (cellPlanItems plan)
   where
     runs [] = []
-    -- The parser already groups adjacent authored declarations. A prologue
-    -- has its own reserved original owner and must not be combined with the
-    -- next declaration: rendering each item would repeat that declaration.
     runs (item : rest)
-      | isDeclaration item = (True, [item]) : runs rest
+      | isDeclaration item = includeInstances (plan {cellPlanItems = [item]}) : runs rest
       | otherwise =
           let (same, remaining) = span (not . isDeclaration) rest
-           in (False, item : same) : runs remaining
-    isDeclaration = (== KDecl) . sbKind . cellAnalysisVerdict
+           in plan {cellPlanItems = item : same} : runs remaining
 
-    makeSegment (declarations, items) =
-      let declarationItems = if declarations then items else []
-          ownTypes = nub
-            [ name
-            | item <- declarationItems
-            , EType name _ <- sbDeclItems (cellAnalysisVerdict item)
-            ]
-          ownSource = concatMap cellAnalysisSource declarationItems
-          ownGeneric = filter ((`elem` ownTypes) . genericDeclarationTarget)
-            (cellPlanGenericDeclarations plan)
-          ownTargets = filter ((`elem` ownTypes) . structuralDisplayTargetName)
-            (cellPlanStructuralDisplayTargets plan)
-          generatedSource = concatMap genericDeclarationSource ownGeneric
-          structuralDisplays = concatMap (structuralDisplayInstance (cellPlanStructuralDisplayAlias plan)) ownTargets
-          segmentedItems = if declarations
-            then map (\item -> item { cellAnalysisSource = ownSource ++ generatedSource ++ structuralDisplays }) items
-            else items
-       in plan
-          { cellPlanItems = segmentedItems
-          , cellPlanStructuralDisplayTargets = ownTargets
-          , cellPlanGenericDeclarations = ownGeneric
-          , cellPlanDeclarationBase = ownSource
-          , cellPlanStructuralDisplayDeclarations = structuralDisplays
-          }
-
-omitCellGenericDeclarations :: [String] -> CellSourcePlan -> CellSourcePlan
-omitCellGenericDeclarations targets plan =
-  let retained = plan
-        { cellPlanGenericDeclarations = filter ((`notElem` targets) . genericDeclarationTarget)
-            (cellPlanGenericDeclarations plan)
-        }
-  in installCellStructuralDisplayDeclarations
-       (concatMap (structuralDisplayInstance (cellPlanStructuralDisplayAlias retained)) (cellPlanStructuralDisplayTargets retained)) retained
-
-omitCellStructuralDisplayDeclarations :: [String] -> CellSourcePlan -> CellSourcePlan
-omitCellStructuralDisplayDeclarations targets plan =
-  let retained = plan { cellPlanStructuralDisplayTargets = filter ((`notElem` targets) . structuralDisplayTargetName)
-                         (cellPlanStructuralDisplayTargets plan) }
-   in installCellStructuralDisplayDeclarations
-        (concatMap (structuralDisplayInstance (cellPlanStructuralDisplayAlias retained)) (cellPlanStructuralDisplayTargets retained)) retained
+omitCellInstances :: [String] -> [String] -> CellSourcePlan -> CellSourcePlan
+omitCellInstances generics displays plan = plan {cellPlanItems = map omit (cellPlanItems plan)}
+  where
+    omit item = case cellItemText item of
+      DeclarationText source declarations targets rendering ->
+        item { cellItemText = DeclarationText source
+          (filter ((`notElem` generics) . genericDeclarationTarget) declarations)
+          (filter ((`notElem` displays) . structuralDisplayTargetName) targets) rendering }
+      SubmittedText _ -> item
 
 structuralDisplayInstance :: String -> CellStructuralDisplayTarget -> String
 structuralDisplayInstance qualifier target =
@@ -561,7 +545,7 @@ data CellBindingForm = ActionBinding | LetBinding | RecursiveBinding
 
 data CellAnalysisItem = CellAnalysisItem
   { cellAnalysisSpan :: CellSourceSpan
-  , cellAnalysisSource :: String
+  , cellItemText :: CellItemText
   , cellStatementBounds :: Maybe (Int, Int)
   , cellAnalysisVerdict :: StmtBinders
   , cellAnalysisSourceItems :: [CellAnalysisSourceItem]
@@ -621,35 +605,26 @@ analyzeCellWithGrouping ordered inherited dflags template source = do
     lexical <- lexCell effective source
     (prologue, headerItems, body) <- collectPrologue effective lexical
     statements <- concat <$> traverse (refineExecutableSourceItems effective) body
-    classified <- traverse (uncurry (classify effective)) (zip [length headerItems..] statements)
     -- Retained declaration imports are part of the next cell's namespace.
     let genericAlias = freshAlias "TidepoolCompilerGeneric" (template ++ source)
         displayAlias = freshAlias "TidepoolCompilerDisplay" (template ++ source)
-        generated = automaticGenericDeclarations effective genericAlias classified
-        grouped = groupDeclarations headerItems classified ""
-        targets = filter ((`elem` map genericDeclarationTarget generated) . structuralDisplayTargetName)
-          (structuralDisplayTargets effective classified)
+    classified <- traverse (uncurry (classify effective genericAlias)) (zip [length headerItems..] statements)
+    let grouped = groupDeclarations headerItems classified
         generatedImports =
           [ LocatedImport (CellSourceSpan 1 1 1 1) ("import qualified GHC.Generics as " ++ genericAlias) ProtectedCompilerImport
               [mkModuleName "GHC.Generics", mkModuleName genericAlias]
-          | not (null generated) ] ++
+          | not (null (itemGenerics grouped)) ] ++
           [ LocatedImport (CellSourceSpan 1 1 1 1) ("import qualified Tidepool.Inspection.Display as " ++ displayAlias) ProtectedCompilerImport
               [mkModuleName "Tidepool.Inspection.Display", mkModuleName displayAlias]
-          | not (null targets) ]
+          | not (null (itemDisplays grouped)) ]
         plan = CellSourcePlan
           { cellPlanPrologue = prologue
               { prologueImports = prologueImports prologue ++ generatedImports
               , prologueCompilerDefault = defaults }
           , cellPlanItems = grouped
-          , cellPlanStructuralDisplayTargets = targets
           , cellPlanStructuralDisplayAlias = displayAlias
-          , cellPlanDeclarationBase = concat
-              [ cellAnalysisSource item | item <- grouped, sbKind (cellAnalysisVerdict item) == KDecl ]
-          , cellPlanGenericDeclarations = generated
-          , cellPlanStructuralDisplayDeclarations = ""
           }
-    pure (if ordered then plan
-      else installCellStructuralDisplayDeclarations (concatMap (structuralDisplayInstance displayAlias) targets) plan)
+    pure (if ordered then plan else includeInstances plan)
   where
     freshAlias candidate authoredSource
       | mkModuleName candidate `Set.member` inheritedNamespaces
@@ -664,8 +639,9 @@ analyzeCellWithGrouping ordered inherited dflags template source = do
     -- the real problem. Reject it here, before any such wrapping, with a
     -- diagnostic that names the actual operator. Other verdicts (KBind,
     -- KDecl) are spliced without an enclosing section and are not at risk.
-    classify effective ordinal (fragment, (verdict, bindingForm)) =
+    classify effective qualifier ordinal (fragment, parsed) =
       let item = positionedExecutableSource fragment
+          verdict = parsedBinders parsed
        in if ordered && sbKind verdict /= KDecl && statementHasLocalFixity effective (cellSourceText item)
         then Left (CellUnsupportedLocalFixity (cellSourceSpan item))
         else case (sbKind verdict, cellSourceDanglingOperator item) of
@@ -673,7 +649,7 @@ analyzeCellWithGrouping ordered inherited dflags template source = do
             Left (CellDanglingOperatorFailure (cellSourceSpan item) operatorText)
           _ -> Right CellAnalysisItem
               { cellAnalysisSpan = cellSourceSpan item
-              , cellAnalysisSource = cellSourceText item
+              , cellItemText = companionText effective qualifier (cellSourceText item) (parsedDeclarations parsed)
               , cellStatementBounds = case fragment of
                   CompleteSourceLine _ bounds -> bounds
                   ParsedStatementSpan {} -> Nothing
@@ -686,24 +662,22 @@ analyzeCellWithGrouping ordered inherited dflags template source = do
                       }
                   ]
               , cellAnalysisPrologueOnly = False
-              , cellAnalysisBindingForm = bindingForm
+              , cellAnalysisBindingForm = parsedForm parsed
               }
-    groupDeclarations headerItems classified generated =
+    groupDeclarations headerItems classified =
       if ordered
-        then (if null headerItems then [] else [declarationGroup headerItems [] ""])
+        then (if null headerItems then [] else [declarationGroup headerItems []])
           ++ orderedRuns classified
         else case partition isDeclaration classified of
           ([], executable) | null headerItems -> executable
-          (declarations, executable) -> declarationGroup headerItems declarations generated : executable
+          (declarations, executable) -> declarationGroup headerItems declarations : executable
     orderedRuns [] = []
     orderedRuns remaining@(item : rest)
       | isDeclaration item =
           let (declarations, tailItems) = span isDeclaration remaining
-           in declarationGroup [] declarations "" : orderedRuns tailItems
+           in declarationGroup [] declarations : orderedRuns tailItems
       | otherwise = item : orderedRuns rest
-    isDeclaration =
-      (== KDecl) . sbKind . cellAnalysisVerdict
-    declarationGroup headerItems declarations generated =
+    declarationGroup headerItems declarations =
       case headerItems ++ concatMap cellAnalysisSourceItems declarations of
         [] -> error "declarationGroup requires a source item"
         sourceItems@(firstSource : _) ->
@@ -719,12 +693,10 @@ analyzeCellWithGrouping ordered inherited dflags template source = do
                 , cellEndLine = cellEndLine lastSpan'
                 , cellEndColumn = cellEndColumn lastSpan'
                 }
-            , cellAnalysisSource = concatMap locatedDeclaration declarations ++ generated
+            , cellItemText = DeclarationText (concatMap locatedDeclaration declarations)
+                (itemGenerics declarations) (itemDisplays declarations) AuthoredOnly
             , cellStatementBounds = Nothing
-            , cellAnalysisVerdict = StmtBinders
-                KDecl
-                (nub (concatMap sbBinders verdicts))
-                (concatMap sbDeclItems verdicts)
+            , cellAnalysisVerdict = declarationVerdict verdicts
             , cellAnalysisSourceItems = sourceItems
             , cellAnalysisPrologueOnly = not (null headerItems) && null declarations
             , cellAnalysisBindingForm = Nothing
@@ -757,16 +729,16 @@ positionedExecutableSource (ParsedStatementSpan sourceSpan source) = CellSourceI
 -- statement-list parser owns their boundaries, including nested layout and
 -- quotations; classification consumes those same parsed statements.
 refineExecutableSourceItems :: DynFlags -> CellSourceItem
-  -> Either CellSplitError [(ExecutableSourceFragment, (StmtBinders, Maybe CellBindingForm))]
+  -> Either CellSplitError [(ExecutableSourceFragment, ParsedTurn)]
 refineExecutableSourceItems flags item
-  | sbKind (fst originalClassification) == KDecl = unchanged
+  | sbKind (parsedBinders originalClassification) == KDecl = unchanged
   | otherwise = case unP parseStatement state of
-      POk parsedState statement -> case unLoc statement of
+      POk _ statement -> case unLoc statement of
         BodyStmt _ (L _ (HsDo _ (DoExpr Nothing) statements)) _ _ ->
           case reverse (unLoc statements) of
             terminal : reversed
               | length reversed > 1 && isSyntheticTerminal terminal ->
-                  traverse (refine parsedState) (reverse reversed)
+                  traverse refine (reverse reversed)
             terminal : [authored] | isSyntheticTerminal terminal -> do
               bounds <- case getLocA authored of
                 RealSrcSpan span' _ | elem ';' source -> do
@@ -775,7 +747,7 @@ refineExecutableSourceItems flags item
                   pure (Just (start,end))
                 _ -> pure Nothing
               Right [(CompleteSourceLine item bounds, classifyWithFlagsExactFormUsing flags source
-                (ParsedStatement parsedState authored))]
+                (Just authored))]
             _ -> parseFailure
         _ -> parseFailure
       PFailed _ -> parseFailure
@@ -799,7 +771,7 @@ refineExecutableSourceItems flags item
     isSyntheticTerminal statement = case getLocA statement of
       RealSrcSpan span' _ -> realSrcSpanStart span' == terminalLocation
       _ -> False
-    refine parsedState statement = case getLocA statement of
+    refine statement = case getLocA statement of
       RealSrcSpan span' _ -> do
         start <- sourceOffset (realSrcSpanStart span')
         end <- sourceOffset (realSrcSpanEnd span')
@@ -811,7 +783,7 @@ refineExecutableSourceItems flags item
                 (take (end - start) (drop start source))
         if end <= start then Left CellLexFailure
           else Right (authored, classifyWithFlagsExactFormUsing flags
-            (cellSourceText (positionedExecutableSource authored)) (ParsedStatement parsedState statement))
+            (cellSourceText (positionedExecutableSource authored)) (Just statement))
       _ -> Left CellLexFailure
     sourceOffset target = go 0 sourceLocation source
       where
@@ -821,42 +793,18 @@ refineExecutableSourceItems flags item
               character : rest -> go (offset + 1) (advanceSrcLoc location character) rest
               [] -> Left CellLexFailure
 
--- | Append standalone 'Generic' instances to the declaration item rather than
--- inventing source items. The original source coordinates and ordinals remain
--- the public receipt protocol; the generated declarations are compiled in both
--- the whole-cell check and the later staged declaration source.
-automaticGenericDeclarations :: DynFlags -> String -> [CellAnalysisItem] -> [CellGenericDeclaration]
-automaticGenericDeclarations flags _ _ | not (xopt StandaloneDeriving flags) = []
-automaticGenericDeclarations flags qualifier declarations =
-  case unP GHC.Parser.parseModule parserState of
-    POk _ parsed ->
-      let parsedDecls = hsmodDecls (unLoc parsed)
-          targets = mapMaybe genericTarget parsedDecls
-       in map renderTarget targets
-    PFailed _ -> []
+-- Companion eligibility is a projection of the same accepted declaration
+-- AST that issued the names. A structural Display requires both Generic
+-- and the recipe's permission to use an undecidable instance constraint.
+companionText :: DynFlags -> String -> String -> [GenericTarget] -> CellItemText
+companionText flags qualifier source targets
+  | not (xopt StandaloneDeriving flags) || null targets = SubmittedText source
+  | otherwise = DeclarationText source (map generic targets) displays AuthoredOnly
   where
-    source = concatMap cellAnalysisSource (filter ((== KDecl) . sbKind . cellAnalysisVerdict) declarations)
-    parserState = initParserState (initParserOpts flags)
-      (stringToStringBuffer source) (mkRealSrcLoc (mkFastString "<cell>") 1 1)
-    renderTarget target = CellGenericDeclaration (targetName target)
+    generic target = CellGenericDeclaration (targetName target)
       ("deriving instance " ++ qualifier ++ ".Generic " ++ targetApplication target ++ "\n")
-
--- | Structural companions are deterministic. GHC resolves class identities
--- and rejects only generated duplicates, so qualified unrelated classes never
--- suppress a companion merely because their occurrence names match. Their
--- representation-family constraint requires the recipe's UndecidableInstances
--- capability; an optional companion cannot widen authored typechecking flags.
-structuralDisplayTargets :: DynFlags -> [CellAnalysisItem] -> [CellStructuralDisplayTarget]
-structuralDisplayTargets flags _ | not (xopt UndecidableInstances flags) = []
-structuralDisplayTargets flags declarations = case unP GHC.Parser.parseModule parserState of
-  PFailed _ -> []
-  POk _ parsed ->
-    [ CellStructuralDisplayTarget (targetName target) (targetApplication target)
-    | target <- mapMaybe genericTarget (hsmodDecls (unLoc parsed)) ]
-  where
-    source = concatMap cellAnalysisSource (filter ((== KDecl) . sbKind . cellAnalysisVerdict) declarations)
-    parserState = initParserState (initParserOpts flags)
-      (stringToStringBuffer source) (mkRealSrcLoc (mkFastString "<cell>") 1 1)
+    displays = [CellStructuralDisplayTarget (targetName target) (targetApplication target)
+               | xopt UndecidableInstances flags, target <- targets]
 
 data GenericTarget = GenericTarget
   { targetName :: String
@@ -1377,41 +1325,35 @@ classifyWithFlags dflags0 src =
   classifyWithFlagsExact (foldl' xopt_set dflags0 stmtExtensions) src
 
 classifyWithFlagsExact :: DynFlags -> String -> StmtBinders
-classifyWithFlagsExact dflags src = fst (classifyWithFlagsExactForm dflags src)
+classifyWithFlagsExact dflags src = parsedBinders (classifyWithFlagsExactForm dflags src)
 
-classifyWithFlagsExactForm :: DynFlags -> String -> (StmtBinders, Maybe CellBindingForm)
-classifyWithFlagsExactForm dflags src = classifyWithFlagsExactFormUsing dflags src ParseOwnStatement
+data ParsedTurn = ParsedTurn
+  { parsedBinders :: StmtBinders
+  , parsedForm :: Maybe CellBindingForm
+  , parsedDeclarations :: [GenericTarget]
+  }
 
--- ParseResult is unlifted in GHC. Retain the successful parser-owned facts in
--- a lifted choice and reconstruct its result only when classifying the AST.
-data StatementClassificationSource
-  = ParseOwnStatement
-  | ParsedStatement PState (LStmt GhcPs (LHsExpr GhcPs))
+classifyWithFlagsExactForm :: DynFlags -> String -> ParsedTurn
+classifyWithFlagsExactForm dflags src = classifyWithFlagsExactFormUsing dflags src Nothing
 
+-- Lift GHC's unlifted ParseResult at each parser boundary. Declaration
+-- batches need the module parser, ordinary binds can skip both declaration
+-- parsers. A statement already parsed by the do parser needs no second AST.
 classifyWithFlagsExactFormUsing :: DynFlags -> String
-  -> StatementClassificationSource
-  -> (StmtBinders, Maybe CellBindingForm)
-classifyWithFlagsExactFormUsing dflags src retainedStatement = (verdict, bindingForm)
+  -> Maybe (LStmt GhcPs (LHsExpr GhcPs)) -> ParsedTurn
+classifyWithFlagsExactFormUsing dflags src retained =
+  classifyTurn (parse parseDeclaration) statement (parse GHC.Parser.parseModule)
   where
-    verdict = classifyTurn declRes stmtRes modRes
-    bindingForm | sbKind verdict == KBind = case stmtRes of
-      POk _ statement -> case unLoc statement of
-        BindStmt{} -> Just ActionBinding
-        LetStmt{} -> Just LetBinding
-        RecStmt{} -> Just RecursiveBinding
-        _ -> Nothing
-      _ -> Nothing
-                | otherwise = Nothing
-    popts  = initParserOpts dflags
-    loc    = mkRealSrcLoc (mkFastString "<turn>") 1 1
-    buf    = stringToStringBuffer src
-    -- Fresh parser state per attempt (the StringBuffer is immutable, so it
-    -- is safe to reuse; the mutable lexer state is not).
-    declRes = unP parseDeclaration (initParserState popts buf loc)
-    stmtRes = case retainedStatement of
-      ParsedStatement parsedState statement -> POk parsedState statement
-      ParseOwnStatement -> unP parseStatement (initParserState popts buf loc)
-    modRes  = unP GHC.Parser.parseModule (initParserState popts buf loc)
+    popts = initParserOpts dflags
+    loc = mkRealSrcLoc (mkFastString "<turn>") 1 1
+    buf = stringToStringBuffer src
+    parse :: P a -> Maybe a
+    parse parser = case unP parser (initParserState popts buf loc) of
+      POk _ value -> Just value
+      PFailed _ -> Nothing
+    statement = case retained of
+      Just _ -> retained
+      Nothing -> parse parseStatement
 
 -- A local fixity affects later statements in a do segment but is not part of
 -- the type-only Val interface. Refuse it before whole-cell admission rather
@@ -1468,37 +1410,37 @@ classifyBlock timing srcs = do
 --   6. Both parses failed → @"expr"@; the runtime recompiles through the
 --      bare-expression path and GHC reports the real error loudly.
 classifyTurn
-  :: ParseResult (LHsDecl GhcPs)
-  -> ParseResult (LStmt GhcPs (LHsExpr GhcPs))
-  -> ParseResult (Located (HsModule GhcPs))
-  -> StmtBinders
+  :: Maybe (LHsDecl GhcPs)
+  -> Maybe (LStmt GhcPs (LHsExpr GhcPs))
+  -> Maybe (Located (HsModule GhcPs))
+  -> ParsedTurn
 classifyTurn declRes stmtRes modRes
-  | POk _ lstmt <- stmtRes, isBindStmt lstmt =
-      StmtBinders KBind (map occStr (collectLStmtBinders CollNoDictBinders lstmt)) []
-  | POk _ ldecl <- declRes, Just sb <- declNameVerdict ldecl = sb
-  -- MULTI-DECLARATION items (a sig + its equation, mutually-referencing
-  -- equations — one turn, several top-level decls). `parseDeclaration` and
-  -- `parseStatement` are SINGLE-item parsers, so before this rule such items
-  -- fell all the way to the "expr" fallback, the runtime wrapped them in a
-  -- do-block, and the second line's `=` was a parse error — a regression the
-  -- old decl-first try-cascade masked and the verdict fast-path exposed. A
-  -- headerless decl sequence is a valid module, so the module parse is the
-  -- authority for this shape. Gated on >= 2 decls (single-item verdicts keep
-  -- their existing rules above/below, byte for byte) and on EVERY decl
-  -- declaring a name (a trailing bare call parses as a zero-binder splice
-  -- and must keep poisoning nothing — the item is then not a decl batch).
-  | POk _ lmod <- modRes
-  , decls <- hsmodDecls (unLoc lmod)
-  , length decls >= 2
-  , verdicts <- map declNameVerdict decls
-  , all isJust verdicts =
-      StmtBinders
-        KDecl
-        (nub (concatMap sbBinders (catMaybes verdicts)))
-        (concatMap sbDeclItems (catMaybes verdicts))
-  | POk _ _ <- stmtRes = StmtBinders KExpr [] []
-  | POk _ ldecl <- declRes = StmtBinders KDecl [] (declItems ldecl)
-  | otherwise = StmtBinders KExpr [] []
+  | Just stmt <- stmtRes, isBindStmt stmt =
+      let binders = map occStr (collectLStmtBinders CollNoDictBinders stmt)
+          form = case unLoc stmt of
+            BindStmt{} -> Just ActionBinding
+            LetStmt{} -> Just LetBinding
+            RecStmt{} -> Just RecursiveBinding
+            _ -> Nothing
+       in ParsedTurn (StmtBinders KBind binders []) form []
+  | Just decl <- declRes, Just verdict <- declNameVerdict decl =
+      declarations [decl] verdict
+  -- A headerless module can hold a signature and equations. A trailing
+  -- application parses as a splice and must not turn a cell into a batch.
+  | Just parsed <- modRes
+  , decls@(_ : _ : _) <- hsmodDecls (unLoc parsed)
+  , Just verdicts <- traverse declNameVerdict decls =
+      declarations decls (declarationVerdict verdicts)
+  | Just _ <- stmtRes = expression
+  | Just decl <- declRes = declarations [decl] (StmtBinders KDecl [] (declItems decl))
+  | otherwise = expression
+  where
+    expression = ParsedTurn (StmtBinders KExpr [] []) Nothing []
+    declarations decls verdict = ParsedTurn verdict Nothing (mapMaybe genericTarget decls)
+
+declarationVerdict :: [StmtBinders] -> StmtBinders
+declarationVerdict verdicts = StmtBinders KDecl
+  (nubOrd (concatMap sbBinders verdicts)) (concatMap sbDeclItems verdicts)
 
 -- | Whether a parsed statement introduces binders (@BindStmt@/@LetStmt@) rather
 -- than being a bare expression (@BodyStmt@).

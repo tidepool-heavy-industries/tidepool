@@ -106,7 +106,7 @@ import GHC.Unit.Module.Location (ml_hi_file)
 import GHC.Unit.Types (stringToUnit, unitString, GenWithIsBoot(..))
 import Language.Haskell.Syntax.ImpExp (IsBootInterface(..))
 import Tidepool.Binders (analyzeCellWithFlags, cellPlanPrologue, prologueImports, analyzeOrderedCellWithFlags, BoundBinder(..)
-  , CellSourcePlan(..), CellAnalysisItem(..), TurnKind(..), StmtBinders(..), cellInferenceSegments
+  , CellSourcePlan(..), CellAnalysisItem(..), cellAnalysisSource, TurnKind(..), StmtBinders(..), cellInferenceSegments
   , SegmentTemplate(..), prepareTypedSegmentSource, preparedTypedSegmentPlan, preparedTypedSegmentSource, preparedTypedSegmentOperations
   , preparedTypedSegmentTemplate, preparedTypedSegmentLineOffset, preparedTypedSegmentImports)
 import qualified Tidepool.WorldSources as WorldSources
