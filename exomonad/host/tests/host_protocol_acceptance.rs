@@ -806,9 +806,9 @@ fn retain_shared_compiler_evidence(workspace: &Workspace, run: &str, stopped: &V
             Some("compiler worker ready") => {
                 check_owner(fields);
                 assert_eq!(fields["worker_slot"], 0);
-                assert_eq!(fields["lanes"], boot.expect("daemon precedes worker").1);
+                let lanes = fields["lanes"].as_u64().unwrap();
                 let pid = fields["worker_pid"].as_u64().unwrap();
-                assert!(pid > 0 && initial_worker.replace(pid).is_none());
+                assert!(pid > 0 && initial_worker.replace((pid, lanes)).is_none());
             }
             Some("compiler request finished")
                 if event["span"]["request_mode"] == "world_cell_prepare"
@@ -820,8 +820,9 @@ fn retain_shared_compiler_evidence(workspace: &Workspace, run: &str, stopped: &V
                 assert_eq!(span["execution_layer"], "physical");
                 let lane = span["worker_lane"].as_u64().unwrap();
                 let worker = span["worker_pid"].as_u64().unwrap();
-                assert_eq!(Some(worker), initial_worker);
-                assert!(lane < boot.expect("daemon precedes admissions").1);
+                let (pid, lanes) = initial_worker.expect("worker precedes admissions");
+                assert_eq!(worker, pid);
+                assert!(lane < lanes);
                 let admission = span["admission_id"].as_u64().unwrap();
                 let ordinal = span["request_ordinal"].as_u64().unwrap();
                 let receipt = json!({
@@ -834,7 +835,8 @@ fn retain_shared_compiler_evidence(workspace: &Workspace, run: &str, stopped: &V
         }
     }
     let (workers, lanes) = boot.expect("one compiler daemon started for this run");
-    let pid = initial_worker.expect("a shared compiler worker started");
+    let (pid, worker_lanes) = initial_worker.expect("a shared compiler worker started");
+    assert_eq!(lanes, worker_lanes);
     assert!(
         requests.len() >= 2,
         "expected two distinct notebook preparations"
