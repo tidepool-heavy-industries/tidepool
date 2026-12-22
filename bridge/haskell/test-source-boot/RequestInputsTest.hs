@@ -5686,7 +5686,7 @@ unusedPackageEvidence = withCapturedWorldContext $ \handles work producer profil
       ExactInputsReady _ reference _ <- scopedEnsureWorld compiler
         (ExactInputsRequest identity (CompleteExactInputs packet))
       planArgs <- decodeWorldArgs [WorldCellPlan
-        (WorldCellPlanRequest identity reference recipe Nothing (work </> "plan.cbor"))]
+        (fixtureWorldPlan facts recipe Nothing (work </> "plan.cbor"))]
       plan <- (withBoundCompilerRequest (const (pure ())) compiler (admitFixtureRequest planArgs)
         >=> finishCompletion) runBoundWorldCellPlan
       let question = WorldCellPrepareRequest identity reference recipe Nothing plan
