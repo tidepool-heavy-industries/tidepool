@@ -13,7 +13,7 @@ module Tidepool.PackageWitness
   , extendAdmittedPackageImportsWithFacts
   , PackageRootSource, observationPackageSource, servicePackageSource
   , packageImportRootUsing, validatePackageImportRootUsing
-  , OfferedPackageInterface, offeredPackageInterface, offeredPackageSeal
+  , capturePackageInterface, OfferedPackageInterface, offeredPackageInterface, offeredPackageSeal
   , PackageRootObservations, withPackageRootObservations, withPackageRootObservationsUsing
   , packageImportRootWithin, validatePackageImportRootWithin
   , packageInputClosure
@@ -443,6 +443,25 @@ observePackageLeaf timing (RootedPackages leaves) unit path readRoot =
         _ <- evaluate (rnf (observedSha256 current,observedByteCount current))
         emitCount timing "package_source.acquired" 1
         pure (Just current,current)
+
+-- A selected sidecar may come from a previously compiled module whose
+-- imports were never observed by this service. Only a verified read of the
+-- routed path can supply its observation. Equal bytes from another route
+-- carry no such evidence.
+capturePackageInterface :: PackageRootSource -> T.Text -> FilePath -> T.Text
+  -> IO (Either String ArtifactBytes)
+capturePackageInterface source unit path seal = do
+  bytes <- try (BS.readFile path) :: IO (Either IOException BS.ByteString)
+  case bytes of
+    Left _ -> pure (Left "selected package interface is unavailable during capture")
+    Right value -> do
+      let body = captureArtifactBytes value
+          actual = FileObservation (artifactSha256 body) (artifactLength body)
+          changed = Left "selected package interface changed during capture"
+      if T.pack (observedSha256 actual) /= seal then pure changed else do
+        timing <- readTimingEnabled
+        known <- observePackageLeaf timing source (T.unpack unit) path (pure actual)
+        pure (if known == actual then Right body else changed)
 
 -- Physical delivery still needs the actual bytes. A receiver can supply
 -- them only for an already selected, previously observed immutable route.

@@ -94,7 +94,8 @@ import Tidepool.PackageWitness
   ( PackageRelation, packageOccurrenceCount, packageExports, packageRelationEncodings
   , issuePackageRelation, encodePackageProducts, encodeOccurrences, encodeLink
   , PackageImportRoot(..), PackageImportEvidence(..), PackageRootSource, observationPackageSource
-  , packageImportRootUsing, validatePackageImportRootUsing, OfferedPackageInterface, offeredPackageInterface, offeredPackageSeal
+  , packageImportRootUsing, validatePackageImportRootUsing, capturePackageInterface
+  , OfferedPackageInterface, offeredPackageInterface, offeredPackageSeal
   , decodeCapturedPackageImports )
 import Tidepool.FatIface
   ( readPackageInterface, readHomeInterface, OwnerInterfaceCache, lookupOwnerPackageCatalog
@@ -1951,13 +1952,7 @@ captureSelectedPackageWitnesses packageSource offered outDir captured witnesses 
         Just body -> pure (Right body)
         Nothing -> offeredPackageInterface packageSource offered unit source seal >>= \case
           Just proof -> pure (Right (OfferedInterface proof))
-          Nothing -> do
-            bytes <- try (BS.readFile source) :: IO (Either IOException BS.ByteString)
-            pure $ case bytes of
-              Left _ -> Left "selected package interface is unavailable during capture"
-              Right value -> let body = captureArtifactBytes value in
-                if T.pack (artifactSha256 body) == seal then Right (CapturedInterface body)
-                else Left "selected package interface changed during capture"
+          Nothing -> fmap CapturedInterface <$> capturePackageInterface packageSource unit source seal
       pure $ do
         body <- found
         Right (Map.insert owner seal rows,Map.insert seal body bodies)

@@ -188,9 +188,10 @@ import Tidepool.ImportAdmission
 import Tidepool.PackageWitness (issuePackageRelation, packageExports, packageProducts, packageRelationEncodings
   , packageProductCount, packageProductBytes
   , observationPackageSource, PackageImportRoot(..), PackageImportEvidence(..), decodeCapturedPackageImports
-  , PackageRootSource, packageImportRoot, validatePackageImportRootUsing)
+  , PackageRootSource, packageImportRoot, validatePackageImportRootUsing, offeredPackageInterface)
 import Tidepool.PackageWitness (readCompilerPackageBoot, requireObservationPackageEnvironment, captureSupportedPackageProfileWith)
 import Tidepool.ArtifactBytes
+import Tidepool.CertifiedProducts (captureSelectedPackageWitnesses)
 import Tidepool.RequestInputs
 import Tidepool.OwnedInputTransport (OriginalInputKind(..), inputImageDigest, inputKindTag)
 import Tidepool.OwnedInputTransport qualified as Transport
@@ -3226,11 +3227,37 @@ data BashRecipeReceiptExpectation
 -- The alternate path itself must remain mutable between validations.
 checkRootedPackageSelection :: FilePath -> PackageRootSource -> HscEnv -> IO ()
 checkRootedPackageSelection alternate source environment = do
-  owner <- findImportedModule environment (mkModuleName "Prelude") NoPkgQual >>= \found ->
+  owner <- findImportedModule environment (mkModuleName "Data.Complex") NoPkgQual >>= \found ->
     case found of
       Found _ selected -> pure selected
-      _ -> fail "rooted package control could not select Prelude"
+      _ -> fail "rooted package control could not select Data.Complex"
   expected <- packageImportRoot environment owner >>= either fail pure
+  -- This module is outside the fixture's imports. Its first rooted observation
+  -- must come from physically capturing the selected sidecar interface.
+  let unit = T.pack (packageUnit expected)
+      path = packagePath expected
+      seal = T.pack (packageSha256 expected)
+      capture offers wanted = captureSelectedPackageWitnesses source offers
+        (alternate ++ "-capture") Map.empty [(unit,T.pack (packageModule expected),path,wanted)]
+      readBytes = "certified_package_capture_read_bytes"
+      reusedBytes = "certified_package_capture_reused_bytes"
+  bytes <- BS.readFile path
+  let size = BS.length bytes
+      offer = Set.singleton (SHA.hash bytes,fromIntegral size)
+  capture offer (T.replicate 64 "0") >>= \case
+    Left _ -> pure ()
+    Right _ -> fail "capture accepted a contradictory package seal"
+  unprimed <- offeredPackageInterface source offer unit path seal
+  unless (isNothing unprimed) (fail "refused capture produced a rooted observation")
+  (_,counts,_) <- captureDiagnosticsWithCounters [(readBytes,2),(reusedBytes,2)] $ do
+    _ <- capture Set.empty seal >>= either fail pure
+    capture offer seal >>= either fail pure
+  unless (capturedDiagnosticCounterValues counts readBytes == Just [fromIntegral size,0]
+      && capturedDiagnosticCounterValues counts reusedBytes == Just [0,fromIntegral size])
+    (fail "verified sidecar capture did not supply the next exact package offer")
+  forM_ [(unit,alternate),("other-unit",path)] $ \(other,file) -> do
+    misplaced <- offeredPackageInterface source offer other file seal
+    unless (isNothing misplaced) (fail "package offer escaped its observed route")
   let validate = validatePackageImportRootUsing source
       refuse env witness = validate env witness >>= \checked -> case checked of
         Left _ -> pure ()
