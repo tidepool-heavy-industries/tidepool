@@ -4731,8 +4731,11 @@ worldCanonicalOriginalReuse = withTiming $ withScratch $ \work ->
           (fail "cold native World request did not decode its retained canonical Core")
         noSelectedFrontends names coldEvidence
       -- Start without any complete projection. The sibling must reissue
-      -- checked groups from a partial donor under its own resolver.
-      withQuietStdout $ withResidentCompilerScopes [] $ \runScope -> do
+      -- checked groups from a partial donor under its own resolver. Reserve
+      -- exactly two independent Worlds so a third admission evicts the donor.
+      let twoWorlds = 2 * fst (worldInputsRetainedCharge facts)
+          bounded = withFixtureEnvironment "TIDEPOOL_RETAINED_ORIGINAL_INPUT_BYTES" (show twoWorlds)
+      bounded $ withQuietStdout $ withResidentCompilerScopes [] $ \runScope -> do
         let narrow = "CanonicalPartialConsumer.usePartial 7"
             wide = "CanonicalPartialConsumer.independent 5 (" ++ narrow ++ ")"
             headerKeys phase event = ["world.cell." ++ phase ++ "_headers_" ++ event ++ ".main:" ++ name | name <- names]
@@ -4785,7 +4788,7 @@ worldCanonicalOriginalReuse = withTiming $ withScratch $ \work ->
                 (fail "canonical selection did not omit its unrelated exported group")
               requireHeaders label evidence expectedHeaders
               pure (rows,sum fresh,sum offers,sum reused)
-        (first,expanded) <- runScope (pure ()) $ \compiler -> do
+        (first,expanded,donor) <- runScope (pure ()) $ \compiler -> do
           reference <- scopedEnsureWorld compiler (ExactInputsRequest identity (CompleteExactInputs packetPath))
             >>= requireReady
           (cold,new,_,_) <- issue coldWork compiler identity reference "slice-cold" 141 narrow
@@ -4795,13 +4798,27 @@ worldCanonicalOriginalReuse = withTiming $ withScratch $ \work ->
           (grown,added,_,_) <- issue warmWork compiler identity reference "slice-grown" 156 wide
           unless (added == 1 && grown /= cold)
             (fail ("canonical donor did not acquire one independent group: " ++ show added))
-          pure (cold,grown)
-        runScope (pure ()) $ \compiler -> do
+          pure (cold,grown,reference)
+        receiver <- runScope (pure ()) $ \compiler -> do
           reference <- scopedEnsureWorld compiler (ExactInputsRequest siblingIdentity (CompleteExactInputs siblingPath))
             >>= requireReady
-          (sibling,fresh,offers,reused) <- issue coldWork compiler siblingIdentity reference "slice-sibling" 161 narrow
+          let siblingWork = [(scanned,[1]),(retained,[toInteger (length names)])
+                ,("world.cell.committed_qualification_homes",[])] ++ qualified ++ headers []
+          (sibling,fresh,offers,reused) <- issue siblingWork compiler siblingIdentity reference "slice-sibling" 161 narrow
           unless (fresh == 2 && offers == 2 && reused == 1 && sibling == first)
             (fail ("canonical sibling lost selected group evidence: " ++ show (fresh,offers,reused,sibling == first)))
+          pure reference
+        runScope (pure ()) $ \compiler -> do
+          _ <- scopedEnsureWorld compiler (ExactInputsRequest partialIdentity (CompleteExactInputs partialPath))
+            >>= requireReady
+          pure ()
+        runScope (pure ()) $ \compiler -> do
+          missing <- scopedEnsureWorld compiler (ExactInputsRequest identity (ResidentExactInputs donor))
+          unless (missing == ExactInputsNeedsAcquisition identity WorldNotResidentOnThisWorker)
+            (fail "canonical donor remained available past its eviction")
+        runScope (pure ()) $ \compiler -> do
+          reference <- scopedEnsureWorld compiler (ExactInputsRequest siblingIdentity (ResidentExactInputs receiver))
+            >>= requireReady
           -- Both relay and independent transferred, but only relay was reached.
           -- Growing the receiver must prepare independent once under its own resolver.
           (grown,added,_,_) <- issue warmWork compiler siblingIdentity reference "slice-sibling-grown" 166 wide

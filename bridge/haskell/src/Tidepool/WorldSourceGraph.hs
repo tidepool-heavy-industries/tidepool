@@ -5,7 +5,7 @@ module Tidepool.WorldSourceGraph
   ( WorldSourceGraph(..), WorldSourceHeaders, newWorldSourceHeaders, worldHeaderCount
   , cleanWorldSourceSummary, homeSourceCoordinate
   , clearWorldSearch, installWorldFinder, loadWorldSourceGraph
-  , WorldSummary, detachWorldSummary, bindWorldSummary
+  , WorldSummary, detachWorldSummary, bindWorldSummary, adoptWorldHeaders
   , installWorldDriverGraph
   ) where
 
@@ -161,7 +161,7 @@ homeSourceCoordinate owner path = unitString (moduleUnit owner) </>
 -- A clean FileArgs result belongs to the fixed worker and captured source
 -- generation. Keep resolved imports without the issuing session, its Finder,
 -- a parsed module or any of the three per-operation output paths.
-data WorldSummary = WorldSummary !Module !FilePath !Fingerprint !BS.ByteString !DynFlags
+data WorldSummary = WorldSummary !FilePath !Header !DynFlags
   ![(PkgQual, Located ModuleName)] !Bool
 
 detachWorldSummary :: WorldSourceHeaders -> ModSummary -> IO (Maybe WorldSummary)
@@ -178,16 +178,30 @@ detachWorldSummary headers@(WorldSourceHeaders table) summary = do
           evaluated = foldr (\(qualifier,name) rest -> qualifier `seq` name `seq` rest) () imports
       if ms_hsc_src summary == HsSrcFile && null (ms_srcimps summary)
           && null (importPaths flags) && workingDirectory flags == Nothing
-        then evaluated `seq` pure $! WorldSummary (ms_mod summary) path (ms_hs_hash summary) (headerBytes header)
+        then evaluated `seq` pure $! WorldSummary path header
           flags imports (ms_ghc_prim_import summary)
         else Nothing
 
 bindWorldSummary :: HscEnv -> WorldSummary -> ModSummary
-bindWorldSummary env (WorldSummary owner path fingerprint bytes flags imports prim) =
-  capturedSummary env owner NotBoot path fingerprint bytes effective [] imports prim
+bindWorldSummary env (WorldSummary path header flags imports prim) =
+  capturedSummary env (headerOwner header) NotBoot path (headerFingerprint header)
+    (headerBytes header) effective [] imports prim
   where
     current = hsc_dflags env
     effective = flags {hiDir=hiDir current, objectDir=objectDir current, stubDir=stubDir current}
+
+-- Only detached, warning-free headers can cross materializations. A receiving
+-- source domain has the same logical labels, but owns its own mutable table.
+-- Check the parser policy before making any row available to the driver.
+adoptWorldHeaders :: WorldSourceHeaders -> DynFlags -> [WorldSummary] -> IO Bool
+adoptWorldHeaders (WorldSourceHeaders table) flags summaries
+  | all compatible summaries = do
+      let admitted = Map.fromList [(path,header) | WorldSummary path header _ _ _ <- summaries]
+      modifyIORef' table (Map.union admitted)
+      pure True
+  | otherwise = pure False
+  where
+    compatible (WorldSummary _ header _ _ _) = headerOptionPolicy header == optionPolicy flags
 
 -- The fingerprint covers the complete original bytes, including any BOM.
 sourceBuffer :: BS.ByteString -> StringBuffer

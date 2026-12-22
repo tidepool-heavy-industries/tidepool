@@ -1852,9 +1852,19 @@ readWorldImportBasisWithRoots graphDemandedRoots headers owner environment facts
 worldImportEntries :: WorldImportBasis -> [WorldTypeClosureEntry]
 worldImportEntries = Map.elems . worldImportTypeInputs
 
-qualifyWorldImportSources :: IORef HydratedInterfaceClosure -> WorldSourceHeaders -> Maybe ModuleGraph
+-- Only the initial qualification can ask other Worlds for detached support.
+-- A later extension must qualify the actual newly reached HOME sources.
+type WorldSiblingQualification = Set.Set ModuleName -> IO (Maybe [WorldSupportNode])
+data WorldImportPass
+  = InitialWorldImports WorldSiblingQualification
+  | DiscoveredWorldImports ModuleGraph
+
+qualifyWorldImportSources :: IORef HydratedInterfaceClosure -> WorldSourceHeaders -> WorldImportPass
   -> WorldImportBasis -> Ghc WorldImportBasis
-qualifyWorldImportSources accumulated headers actual initial = do
+qualifyWorldImportSources accumulated headers pass initial = do
+  let (actual,sibling) = case pass of
+        InitialWorldImports borrow -> (Nothing,Just borrow)
+        DiscoveredWorldImports graph -> (Just graph,Nothing)
   reached <- either (liftIO . throwIO . WorldInputsFailure WorldInputsCorrupt) pure
     (reachedWorldImports actual initial)
   let entries = worldImportTypeInputs initial
@@ -1866,7 +1876,7 @@ qualifyWorldImportSources accumulated headers actual initial = do
     environment <- getSession
     private <- liftIO (readIORef accumulated)
     inputs <- either (liftIO . throwIO) pure
-      (hydratedClosureAsCapturedInputs private >>= \captured -> worldSourceValidationInputs headers entries captured proofs)
+      (hydratedClosureAsCapturedInputs private >>= \captured -> worldSourceValidationInputs headers sibling entries captured proofs)
     (validated,selectedKeys) <- withHeldWorldSourceRefusal $
       validateCanonicalSourceInputs inputs Nothing (hsc_mod_graph environment) (Map.keys proofs)
     unless (selectedKeys == Map.keysSet proofs) $
@@ -1928,7 +1938,7 @@ completeWorldImportBasis headers accumulated owner sourceEnvironment facts decla
       (mergeWorldImportCandidates (worldImportCandidates initial)
         (Map.map pendingWorldImportCandidate (stageImportCandidates discovered)))
     pure initial {worldImportTypeInputs=entries,worldImportCandidates=candidates}
-  completed <- qualifyWorldImportSources accumulated headers (Just graph) expanded
+  completed <- qualifyWorldImportSources accumulated headers (DiscoveredWorldImports graph) expanded
   if Set.null newRoots && length (worldImportValidatedSources completed) == length (worldImportValidatedSources initial)
     then do
       -- Hydration predates driver discovery. Keep the selected TYPE inputs
@@ -2448,24 +2458,44 @@ data WorldCanonicalCandidates = WorldCanonicalCandidates !WorldCanonicalRecovery
 noWorldCanonicalRecovery :: OriginalReceiver -> RecoveryWorkspace -> OriginalVersion -> IO ()
 noWorldCanonicalRecovery _ _ _ = pure ()
 
-committedCanonicalSiblings :: CompilerWorldCache -> WorldDependencyPolicy -> IssuedWorldRealization
-  -> IO [(Integer,WorldCanonicalRecovery)]
-committedCanonicalSiblings cache policy current = do
-  (examined,donors) <- foldM collect (0,[]) (Map.toDescList (cachedCompilerWorldOrder cache))
+-- Scan the retained tickets once. Canonical bodies have their own exact
+-- version check. A qualification additionally requires the same selected
+-- primary and every current physical owner. Only detached rows cross this
+-- boundary, never the donor's HPT, driver layout or mutable header table.
+committedWorldSiblings :: CompilerWorldCache -> WorldDependencyPolicy -> IssuedWorldRealization
+  -> Maybe (WorldInputFacts,Set.Set ModuleName)
+  -> IO ([(Integer,WorldCanonicalRecovery)],Maybe [WorldSupportNode])
+committedWorldSiblings cache policy current demand = do
+  (examined,donors,selected) <- foldM collect (0,[],Nothing) (Map.toDescList (cachedCompilerWorldOrder cache))
   timing <- readTimingEnabled
   emitCount timing "world.cell.sibling_tickets_examined" examined
-  pure (reverse donors)
+  pure (reverse donors,selected)
   where
     -- Ranks count all other retained tickets, including uncommitted plans.
-    collect previous@(count,donors) (_,root) = case lookupCompilerWorld root cache of
-      Just (HeldCompilerWorld _ issued _ prepared) | issued /= current -> do
+    collect previous@(count,donors,selected) (_,root) = case lookupCompilerWorld root cache of
+      Just (HeldCompilerWorld facts issued _ prepared) | issued /= current -> do
         rank <- evaluate (count + 1)
-        WorldPreparedModules _ _ completed _ _ <- readIORef prepared
+        WorldPreparedModules _ _ completed _ support <- readIORef prepared
         case completed of
           Just (WorldCompletedDependencies donor _ recovery@(WorldCanonicalRecovery versions))
-            | donor == policy, not (Map.null versions) -> pure (rank,(rank,recovery):donors)
-          _ -> pure (rank,donors)
+            | donor == policy -> do
+                let offered = if Map.null versions then donors else (rank,recovery):donors
+                chosen <- evaluate $ selected <|> do
+                  (receiver,required) <- demand
+                  SelectedWorldSupport sourcePolicy owners rows _ _ <- support
+                  guard (sourcePolicy == policy && owners == required && worldInputsSamePrimary receiver facts)
+                  pure rows
+                pure (rank,offered,chosen)
+          _ -> pure (rank,donors,selected)
       _ -> pure previous
+
+siblingQualification :: CompilerWorldCache -> WorldInputFacts -> WorldDependencyAttempt
+  -> WorldSiblingQualification
+siblingQualification cache facts
+    (WorldDependencyAttempt _ reference policy _ _ (WorldCanonicalCandidates _ siblings) _ _ _ _ _ _) owners = do
+  (donors,selected) <- committedWorldSiblings cache policy reference (Just (facts,owners))
+  writeIORef siblings (Just donors)
+  pure selected
 
 data WorldCompletedDependencies = WorldCompletedDependencies WorldDependencyPolicy WorldModuleVersions !WorldCanonicalRecovery
 
@@ -2699,7 +2729,7 @@ inheritWorldCanonicalRecovery cache policy reference
       donors <- readIORef siblings >>= \case
         Just offered -> pure offered
         Nothing -> do
-          offered <- committedCanonicalSiblings cache policy reference
+          (offered,_) <- committedWorldSiblings cache policy reference Nothing
           writeIORef siblings (Just offered)
           pure offered
       inherited <- inheritOriginalVersion receiver bodies version
@@ -3216,18 +3246,25 @@ stageWorldSupport _ _ _ _ _ = pure ()
 
 -- Source, package configuration and all negative HOME lookups are sealed by
 -- the same closed worker policy. Only locations depend on the new operation.
+eligibleWorldSupport :: WorldSourceHeaders -> [ModuleName] -> [ModuleName] -> Set.Set ModuleName -> Bool
+eligibleWorldSupport basis required excluded owners =
+  WS.sourceDomain (worldNamespace basis) == domain
+  && all (`Set.member` owners) required && all (`Set.notMember` owners) excluded
+  where WorldDependencyPolicy _ _ _ domain = worldHeaderPolicy basis
+
 selectedWorldGraph :: Maybe WorldSourceHeaders -> [ModuleName] -> Ghc (Maybe (ModuleGraph,Maybe DriverLayout))
 selectedWorldGraph (Just basis) excluded
   | Just (WorldSupportAttempt _ required (Just (SelectedWorldSupport issued owners rows _ layout)) _) <- worldSupportAttempt basis
   , issued == worldHeaderPolicy basis
-  , let WorldDependencyPolicy _ _ _ domain = issued
-  , WS.sourceDomain (worldNamespace basis) == domain
   , isJust (worldHeaderTable basis)
-  , all (`Set.member` owners) required, all (`Set.notMember` owners) excluded = do
+  , eligibleWorldSupport basis required excluded owners = do
       env <- getSession
-      pure $ Just (mkModuleGraph [ModuleNode edges (WG.bindWorldSummary env summary)
-        | WorldSupportNode edges summary <- rows],layout)
+      pure $ Just (bindWorldGraph env rows,layout)
 selectedWorldGraph _ _ = pure Nothing
+
+bindWorldGraph :: HscEnv -> [WorldSupportNode] -> ModuleGraph
+bindWorldGraph env rows = mkModuleGraph
+  [ModuleNode edges (WG.bindWorldSummary env summary) | WorldSupportNode edges summary <- rows]
 
 wholeGraphDiagnostics :: DynFlags -> Bool
 wholeGraphDiagnostics flags = wopt Opt_WarnMissingHomeModules flags || wopt Opt_WarnUnusedPackages flags
@@ -4001,8 +4038,15 @@ runHeldWorldSource guard producer universe baseEnv timing attempt
     WorldCellSource _ _ prefix _ _ _ -> worldCellPrefixLexicalOwners current prefix
     WorldObservationSource {} -> pure (WorldPrefixLexicalOwners Map.empty)
   setSession current
+  -- Demanded values have source-less owners. Dependencies retain their own
+  -- module-local policy; the target hook installs the resolved value policy.
+  let privateDependencies = case operation of
+        WorldCellSource _ _ (WorldCellPrefix _ _ _ previous _ _ _ _) _ _ _ -> previous
+        WorldObservationSource {} -> Nothing
+  dependencies <- liftIO (beginHeldWorldDependencyAttempt timing universe world privateDependencies)
   let headerTable = sourceInputs {worldSupportAttempt=supportAttempt}
-  importBasis <- qualifyWorldImportSources accumulated headerTable Nothing
+      initialImports = InitialWorldImports (siblingQualification (universeWorlds universe) facts dependencies)
+  importBasis <- qualifyWorldImportSources accumulated headerTable initialImports
     (WorldImportBasis (stageImportTypeInputs pendingImports)
       (Map.map pendingWorldImportCandidate (stageImportCandidates pendingImports)) [])
   qualifiedGraph <- if isJust supportAttempt
@@ -4025,12 +4069,6 @@ runHeldWorldSource guard producer universe baseEnv timing attempt
         traceStageIO "resolved-inputs-missing" []
         throwIO WorldCellCorrupt) pure
   importsRef <- liftIO (newIORef Nothing)
-  -- Demanded values have source-less owners. Dependencies retain their own
-  -- module-local policy; the target hook installs the resolved value policy.
-  let privateDependencies = case operation of
-        WorldCellSource _ _ (WorldCellPrefix _ _ _ previous _ _ _ _) _ _ _ -> previous
-        WorldObservationSource {} -> Nothing
-  dependencies <- liftIO (beginHeldWorldDependencyAttempt timing universe world privateDependencies)
   identity <- liftIO newTimingRequestIdentity
   start <- monotonicTime
   resources <- beginResourceTiming timing
@@ -12450,7 +12488,7 @@ withHeldWorldSourceRefusal action = reifyGhc $ \session ->
 -- module's own edges, or the search witnesses behind those edges.
 matchedWorldQualification :: SourceValidationInputs -> WorldImportBasis
   -> SourceGraphObservation -> Maybe (ValidatedOriginalSources,[DependencySource])
-matchedWorldQualification (SourceValidationInputs (WorldSourceValidation _) captured proofs _) basis
+matchedWorldQualification (SourceValidationInputs (WorldSourceValidation _ _) captured proofs _) basis
     (SourceGraphObservation graph observed _) = do
   [batch] <- pure (worldImportValidatedSources basis)
   let selected = Map.keysSet proofs
@@ -12536,7 +12574,7 @@ captureHeldWorldSourceSelection headers reuse facts accumulated imported (WorldP
         "demanded source lacks a validated physical candidate"
       throwIO WorldCellUnsupported
     private <- liftIO (readIORef accumulated)
-    inputs <- either (liftIO . throwIO) pure (hydratedClosureAsCapturedInputs private >>= \captured -> worldSourceValidationInputs headers typeEntries captured proofs)
+    inputs <- either (liftIO . throwIO) pure (hydratedClosureAsCapturedInputs private >>= \captured -> worldSourceValidationInputs headers Nothing typeEntries captured proofs)
     -- The selected SOURCE roots bring their entire exact TYPE requirement
     -- closure. The shared validator derives source-less Finder locations and
     -- downsweep exclusions from every noncanonical artifact in that closure.
@@ -12641,7 +12679,8 @@ data ValidatedOriginalSources = ValidatedOriginalSources
 sourceReuseDisabledForRequest :: IO Bool
 sourceReuseDisabledForRequest = (== Just "1") <$> lookupEnv "TIDEPOOL_DISABLE_SOURCE_REUSE"
 
-data SourceValidationPolicy = WorldSourceValidation WorldSourceHeaders | FiniteSourceValidation
+data SourceValidationPolicy = WorldSourceValidation WorldSourceHeaders (Maybe WorldSiblingQualification)
+  | FiniteSourceValidation
 
 data SourcePackageInputs = ExactScopeSourcePackages ExactScope
   | WorldSourcePackages (Map.Map (String,String) PackageImportEvidence)
@@ -12649,10 +12688,11 @@ data SourcePackageInputs = ExactScopeSourcePackages ExactScope
 data SourceValidationInputs = SourceValidationInputs SourceValidationPolicy CapturedInterfaceInputs
   (Map.Map (String,String) CanonicalInterfaceProof) SourcePackageInputs
 
-worldSourceValidationInputs :: WorldSourceHeaders -> Map.Map (String,String) WorldTypeClosureEntry
+worldSourceValidationInputs :: WorldSourceHeaders -> Maybe WorldSiblingQualification
+  -> Map.Map (String,String) WorldTypeClosureEntry
   -> CapturedInterfaceInputs -> Map.Map (String,String) CanonicalInterfaceProof
   -> Either InterfaceInputFailure SourceValidationInputs
-worldSourceValidationInputs headers entries private proofs = do
+worldSourceValidationInputs headers sibling entries private proofs = do
   primary <- capturedInterfaceInputs (map worldTypeEntryVerifiedInterface (Map.elems entries))
   let keys = Set.fromList [(exactUnit artifact,exactModule artifact)
         | entry <- Map.elems entries,let artifact = worldTypeEntryArtifact entry]
@@ -12661,7 +12701,7 @@ worldSourceValidationInputs headers entries private proofs = do
         , (exactUnit artifact,exactModule artifact) `Set.member` keys]
   retained <- selectCapturedInterfaceOwners private retainedKeys
   complete <- mergeCapturedInterfaceInputs [primary,retained]
-  pure (SourceValidationInputs (WorldSourceValidation headers) complete proofs
+  pure (SourceValidationInputs (WorldSourceValidation headers sibling) complete proofs
     (WorldSourcePackages (Map.map worldTypeEntryPackages entries)))
 
 sourceValidationPackages :: SourcePackageInputs -> (String,String) -> IO PackageImportEvidence
@@ -12709,9 +12749,9 @@ validateCanonicalSourceInputsWithViews
   -> Ghc (ValidatedOriginalSources,Set.Set (String,String))
 validateCanonicalSourceInputsWithViews interfaceViews
     (SourceValidationInputs policy captured proofs packages) driverRoot sourceGraph roots = do
-  let (worldOnly,headers) = case policy of
-        WorldSourceValidation offered -> (True,Just offered)
-        FiniteSourceValidation -> (False,Nothing)
+  let (worldOnly,headers,sibling) = case policy of
+        WorldSourceValidation offered borrow -> (True,Just offered,borrow)
+        FiniteSourceValidation -> (False,Nothing,Nothing)
       interfaces = map verifiedExactInterface (verifiedInterfaceProducts captured)
       inputArtifacts = map fst interfaces
       readPackages = sourceValidationPackages packages
@@ -12743,17 +12783,35 @@ validateCanonicalSourceInputsWithViews interfaceViews
       depanalSourceModules excluded >>= stabilizeSourceLocations (const False)
     Just inputs -> do
       setTargets []
-      offered <- if wholeGraphDiagnostics (hsc_dflags initial) then pure Nothing
-        else selectedWorldGraph headers excluded
+      -- Resolve every root in the receiver before lending any header. A
+      -- sibling must cover precisely these owners and no lexical exclusion.
+      let matches graph = sort [(ownerKey (ms_mod summary),ml_hs_file (ms_location summary))
+                              | ModuleNode _ summary <- mgModSummaries' graph]
+                        == sort [(key,Just path) | (key,path) <- resolved]
+      offered <- case (worldSupportAttempt inputs,worldHeaderTable inputs,sibling) of
+        _ | wholeGraphDiagnostics (hsc_dflags initial) -> pure Nothing
+        (Just (WorldSupportAttempt _ required Nothing _),Just table,Just borrow)
+          | let owners = Set.fromList [mkModuleName name | ((_,name),_) <- resolved]
+          , eligibleWorldSupport inputs required excluded owners -> liftIO $ do
+              rows <- borrow owners
+              case rows of
+                Just selected | let graph = bindWorldGraph currentEnv selected, matches graph -> do
+                  admitted <- WG.adoptWorldHeaders table (hsc_dflags currentEnv)
+                    [summary | WorldSupportNode _ summary <- selected]
+                  pure (if admitted then Just graph else Nothing)
+                _ -> pure Nothing
+        _ -> do
+          local <- selectedWorldGraph headers excluded
+          pure $ do
+            (graph,_) <- local
+            guard (matches graph)
+            pure graph
       case offered of
-        Just (graph,_)
-          | let actual = [(ownerKey (ms_mod summary),ml_hs_file (ms_location summary))
-                          | ModuleNode _ summary <- mgModSummaries' graph]
-          , sort actual == sort [(key,Just path) | (key,path) <- resolved] -> do
-              timing <- liftIO readTimingEnabled
-              liftIO (emitCount timing "world.cell.committed_qualification_reused_modules" (toInteger (length roots)))
-              setSession currentEnv {hsc_mod_graph=graph}
-              pure graph
+        Just graph -> do
+          timing <- liftIO readTimingEnabled
+          liftIO (emitCount timing "world.cell.committed_qualification_reused_modules" (toInteger (length roots)))
+          setSession currentEnv {hsc_mod_graph=graph}
+          pure graph
         _ -> WG.loadWorldSourceGraph (worldGraph prefix inputs) excluded
           (map (mkModuleName . snd) roots) (mkModuleGraph [])
   let summaries = Map.fromList [(ownerKey (ms_mod summary),summary)
