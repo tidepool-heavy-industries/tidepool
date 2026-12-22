@@ -278,6 +278,22 @@ impl DescriptorArena {
         used: usize,
         space: &mut DescriptorSpace,
     ) -> Result<(), DescriptorTraceError> {
+        self.seal_with(used, space, |_, _, _| Ok(()))
+    }
+
+    /// Visit a proven object while the destination is still private. A
+    /// failed visit leaves the entire arena unsealed. The visitor may
+    /// relocate payload pointers but must preserve headers and extents.
+    pub(crate) fn seal_with(
+        &mut self,
+        used: usize,
+        space: &mut DescriptorSpace,
+        mut visit: impl FnMut(
+            *mut u8,
+            &ObjectDescriptor,
+            DescriptorState,
+        ) -> Result<(), DescriptorTraceError>,
+    ) -> Result<(), DescriptorTraceError> {
         if used > self.words.len() * 8 || !used.is_multiple_of(8) {
             return Err(DescriptorTraceError::InvalidRange);
         }
@@ -289,7 +305,7 @@ impl DescriptorArena {
         self.starts.fill(0);
         let mut offset = 0;
         while offset < used {
-            let object = unsafe { self.words.as_ptr().cast::<u8>().add(offset) };
+            let object = unsafe { self.words.as_mut_ptr().cast::<u8>().add(offset) };
             let header = unsafe { object.cast::<usize>().read() };
             let key = header & !7;
             let pinned = if owners.is_empty() {
@@ -314,6 +330,7 @@ impl DescriptorArena {
             if extent < 16 || !extent.is_multiple_of(8) || extent > used - offset {
                 return Err(DescriptorTraceError::InvalidRange);
             }
+            visit(object, descriptor, state)?;
             self.starts[offset / 8 / 64] |= 1 << (offset / 8 % 64);
             offset += extent;
         }

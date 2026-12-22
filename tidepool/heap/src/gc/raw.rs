@@ -3279,6 +3279,7 @@ mod descriptor_copy_tests {
                     .include(alias, &thunk, DescriptorState::Updated)
                     .unwrap();
             }
+            let only_thunks = layout;
             layout
                 .include(untag(target), &leaf, DescriptorState::Live)
                 .unwrap();
@@ -3308,6 +3309,23 @@ mod descriptor_copy_tests {
                     space.updated_path.capacity()
                 );
             }
+
+            // Neither chain contributes destination bytes when both end at
+            // a static value. Their forwarding writes still need restoration.
+            let region = static_cycle();
+            let target = region
+                .entry(tidepool_repr::execution_schema::ValueId(1))
+                .unwrap();
+            space.extend_static_region(region).unwrap();
+            for alias in [aliases[1], aliases[3]] {
+                (alias as *mut usize).add(1).write(target);
+            }
+            let original = std::slice::from_raw_parts(base, total).to_vec();
+            let parcel =
+                export_reachable(&aliases, only_thunks, &source, &mut space, &NoPayloads).unwrap();
+            assert_eq!(parcel.bytes(), 0);
+            assert_eq!(parcel.roots(), &[target; 4]);
+            assert_eq!(std::slice::from_raw_parts(base, total), original.as_slice());
         }
     }
 

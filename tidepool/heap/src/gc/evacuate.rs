@@ -12,8 +12,7 @@
 //! parcel's instance manifest at the machine boundary.
 //!
 //! A parcel never contains a continuation or an object under evaluation:
-//! [`Parcel::check_transferable`] refuses both, so a value crosses machines
-//! only at a quiescent point.
+//! both discovery and sealing enforce quiescence.
 
 use crate::descriptor_region::{
     DescriptorArena, DescriptorOldSpace, DescriptorSourceSpace, NurseryIndex,
@@ -148,7 +147,6 @@ pub struct Parcel {
     /// value's images depend on.
     roots: Vec<usize>,
     payloads: Vec<ParcelPayload>,
-    externals: usize,
 }
 
 // SAFETY: a parcel's arena and payloads are owned allocations no machine
@@ -179,32 +177,6 @@ impl Parcel {
         &self.payloads
     }
 
-    /// Number of external objects in the arena, the copier's payload
-    /// scratch bound on import.
-    pub fn externals(&self) -> usize {
-        self.externals
-    }
-
-    /// Refuse a parcel that could not be a settled value: a continuation is a
-    /// parked frame of its machine, and an object under evaluation belongs
-    /// to a running thread.
-    pub fn check_transferable(&self) -> Result<(), DescriptorTraceError> {
-        let range = self.arena.allocation_range();
-        let used = self.arena.bytes_used();
-        self.arena.walk_sealed(|object, descriptor| {
-            let address = object as usize;
-            if descriptor.kind() == ObjectKind::Continuation {
-                return Err(DescriptorTraceError::ContinuationInParcel { address });
-            }
-            // SAFETY: walk_sealed proved the object start and extent.
-            let state = unsafe { descriptor.state(object, used - (address - range.start)) }?;
-            if state == DescriptorState::Evaluating {
-                return Err(DescriptorTraceError::EvaluatingInParcel { address });
-            }
-            Ok(())
-        })
-    }
-
     /// Point every external object in the arena at the payload `map` names
     /// for its current published pointer. The importer calls this after it
     /// registered each parcel payload with the destination ledger, so the
@@ -216,7 +188,12 @@ impl Parcel {
         &mut self,
         map: &HashMap<usize, *mut u8>,
     ) -> Result<(), DescriptorTraceError> {
-        rewrite_payload_slots(&self.arena, map)
+        if self.payloads.is_empty() {
+            return Ok(());
+        }
+        self.arena.walk_sealed(|object, descriptor| {
+            rewrite_payload_slot(object, descriptor, |published| map.get(&published).copied())
+        })
     }
 
     /// Copy this parcel's graph into `destination` (an arena the importing
@@ -242,7 +219,7 @@ impl Parcel {
         let copied = prepare_descriptor_copy_from_space(
             &root_ptrs,
             &self.arena,
-            self.externals,
+            self.payloads.len(),
             destination.destination()?,
             descriptors,
         )?
@@ -255,26 +232,20 @@ impl Parcel {
     }
 }
 
-/// Rewrite the published payload pointer of every external object in
-/// `arena` through `map`; an external object whose pointer the map does not
-/// name is an integrity failure.
-unsafe fn rewrite_payload_slots(
-    arena: &DescriptorArena,
-    map: &HashMap<usize, *mut u8>,
+/// The caller has checked the wrapper's exact start and extent.
+unsafe fn rewrite_payload_slot(
+    object: *mut u8,
+    descriptor: &ObjectDescriptor,
+    resolve: impl FnOnce(usize) -> Option<*mut u8>,
 ) -> Result<(), DescriptorTraceError> {
-    arena.walk_sealed(|object, descriptor| {
-        if descriptor.external_kind().is_none() {
-            return Ok(());
-        }
-        let extent = descriptor.allocation_extent() as usize;
-        let slot = descriptor.external_payload_slot(object, extent)?;
-        let published = std::ptr::read(slot) as usize;
-        let replacement = map
-            .get(&published)
-            .ok_or(DescriptorTraceError::MetadataIntegrity)?;
-        std::ptr::write(slot, *replacement);
-        Ok(())
-    })
+    if descriptor.external_kind().is_none() {
+        return Ok(());
+    }
+    let slot = descriptor.external_payload_slot(object, descriptor.allocation_extent() as usize)?;
+    let replacement =
+        resolve(slot.read() as usize).ok_or(DescriptorTraceError::MetadataIntegrity)?;
+    slot.write(replacement);
+    Ok(())
 }
 
 /// The payload owner an export hands the copier: every source payload it is
@@ -316,15 +287,6 @@ impl ExportPayloads<'_> {
             .map_err(|_| ExternalStorageValidationError::BookkeepingAllocation)?;
         self.index.borrow_mut().insert(published as usize, index);
         Ok(index)
-    }
-
-    fn map(&self) -> HashMap<usize, *mut u8> {
-        let copies = self.copies.borrow();
-        self.index
-            .borrow()
-            .iter()
-            .map(|(&published, &index)| (published, copies[index].published()))
-            .collect()
     }
 }
 
@@ -429,22 +391,24 @@ pub unsafe fn export_reachable(
     );
     match outcome {
         Ok(copied) => {
-            arena.seal(copied.bytes_copied, descriptors)?;
-            let map = payloads.map();
-            rewrite_payload_slots(&arena, &map)?;
-            let mut externals = 0;
-            arena.walk_sealed(|_, descriptor| {
-                externals += usize::from(descriptor.external_kind().is_some());
-                Ok(())
-            })?;
-            let parcel = Parcel {
+            let index = payloads.index.into_inner();
+            let copies = payloads.copies.into_inner();
+            arena.seal_with(
+                copied.bytes_copied,
+                descriptors,
+                |object, descriptor, state| {
+                    check_transferable_object(object as usize, descriptor, state)?;
+                    rewrite_payload_slot(object, descriptor, |published| {
+                        let slot = *index.get(&published)?;
+                        copies.get(slot).map(ParcelPayload::published)
+                    })
+                },
+            )?;
+            Ok(Parcel {
                 arena,
-                roots: slots.iter().map(|&slot| slot as usize).collect(),
-                payloads: payloads.copies.into_inner(),
-                externals,
-            };
-            parcel.check_transferable()?;
-            Ok(parcel)
+                roots: slots.into_iter().map(|slot| slot as usize).collect(),
+                payloads: copies,
+            })
         }
         Err(DescriptorTraceError::ExternalPayload(
             ExternalStorageValidationError::BookkeepingAllocation,
@@ -594,7 +558,9 @@ mod tests {
             )],
             calls: Cell::new(0),
         };
-        for child in 0..children {
+        // Two different wrappers share the final published byte array.
+        let distinct = children - 1;
+        for child in 0..distinct {
             exporter.payloads.push((
                 PayloadShape {
                     kind: ExternalStorageKind::Bytes,
@@ -622,10 +588,13 @@ mod tests {
                     .include(object as usize, &bytes, DescriptorState::Live)
                     .unwrap();
                 bytes.initialize_header(object);
-                bytes
-                    .external_payload_slot(object, 16)
-                    .unwrap()
-                    .write(exporter.payloads[child + 1].1.as_ptr().cast_mut().cast());
+                bytes.external_payload_slot(object, 16).unwrap().write(
+                    exporter.payloads[(child + 1).min(distinct)]
+                        .1
+                        .as_ptr()
+                        .cast_mut()
+                        .cast(),
+                );
             }
         }
         source.seal(capacity, &mut space).unwrap();
@@ -659,10 +628,28 @@ mod tests {
         assert!(capacity > 64 * 1024);
         assert_eq!(parcel.bytes(), capacity);
         assert_eq!(parcel.roots()[0], parcel.roots()[1]);
-        assert_eq!(parcel.payloads().len(), children + 1);
+        assert_eq!(parcel.payloads().len(), distinct + 1);
+        let mut owners: HashMap<_, usize> = parcel
+            .payloads()
+            .iter()
+            .map(|payload| (payload.published(), 0))
+            .collect();
+        parcel
+            .arena
+            .walk_sealed(|object, descriptor| {
+                // SAFETY: all wrappers are sealed and use the fixed external extent.
+                let pointer = unsafe { descriptor.external_payload_slot(object, 16)?.read() };
+                *owners
+                    .get_mut(&pointer)
+                    .expect("wrapper still points outside the parcel") += 1;
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(owners.values().filter(|&&uses| uses == 1).count(), distinct);
+        assert_eq!(owners.values().filter(|&&uses| uses == 2).count(), 1);
         assert_eq!(
             exporter.calls.get(),
-            children + 1,
+            distinct + 1,
             "one copy phase, one copy per published identity"
         );
         assert_eq!(
