@@ -1121,15 +1121,14 @@ impl ExtractCmd {
         self.request.encode()
     }
 
-    /// Exact argv consumed by the compiler worker: the version marker and
-    /// encoded typed request. Most callers should bind and execute an endpoint;
-    /// this is for endpoint infrastructure and tests that inspect the
-    /// transport encoding.
+    /// Select the workload declared before transaction admission.
     pub fn workload(&mut self, workload: CompileWorkload) -> &mut Self {
         self.request.set_workload(workload);
         self
     }
 
+    /// Version marker and hex payload for process command lines.
+    /// Bound endpoints carry the binary request directly.
     pub fn worker_argv(&self) -> Vec<OsString> {
         self.request.worker_argv()
     }
@@ -1491,7 +1490,7 @@ mod tests {
         // from that launched producer rather than a separate path scan.
         std::fs::write(
             &real,
-            b"#!/bin/sh\nprintf TPCID002\nhead -c 64 /dev/zero\ncat >/dev/null\n",
+            b"#!/bin/sh\nprintf TPCID003\nhead -c 64 /dev/zero\ncat >/dev/null\n",
         )
         .unwrap();
         let old_path = std::env::var_os("PATH");
@@ -1535,7 +1534,7 @@ mod tests {
         let fake = dir.join("fake-extract");
         std::fs::write(
             &fake,
-            b"#!/bin/sh\nprintf TPCID002\nhead -c 64 /dev/zero\ncat >/dev/null\nprintf '\\003\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000'\n",
+            b"#!/bin/sh\nprintf TPCID003\nhead -c 64 /dev/zero\ncat >/dev/null\nprintf '\\003\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000'\n",
         )
         .unwrap();
         std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -1608,7 +1607,7 @@ mod tests {
         let fake_bin = dir.join("fake-extract");
         std::fs::write(
             &fake_bin,
-            b"#!/bin/sh\nprintf TPCID002\nhead -c 64 /dev/zero\ncat >/dev/null\nprintf '\\000\\000\\000\\000\\015\\000\\000\\000fallback-ran\\012\\000\\000\\000\\000'\n",
+            b"#!/bin/sh\nprintf TPCID003\nhead -c 64 /dev/zero\ncat >/dev/null\nprintf '\\000\\000\\000\\000\\015\\000\\000\\000fallback-ran\\012\\000\\000\\000\\000'\n",
         )
         .unwrap();
         std::fs::set_permissions(&fake_bin, std::fs::Permissions::from_mode(0o755)).unwrap();

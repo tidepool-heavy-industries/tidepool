@@ -22,8 +22,8 @@ use crate::{daemon, process, CompileWorkload, ExtractCmd, ExtractRun, SpawnError
 static PHYSICAL_REQUEST_SEQUENCE: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(1);
 
-pub(crate) const BOUND_ENDPOINT_FLAG: &str = "--compiler-endpoint-v1";
-pub(crate) const IDENTITY_MAGIC: &[u8; 8] = b"TPCID002";
+pub(crate) const BOUND_ENDPOINT_FLAG: &str = "--compiler-endpoint-v2";
+pub(crate) const IDENTITY_MAGIC: &[u8; 8] = b"TPCID003";
 const DIRECT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 
 /// Actual daemon worker placement observed after worker BEGIN. This optional
@@ -2253,7 +2253,7 @@ impl CompilerEndpoint {
         let mut worker_location = None;
         let output = match &mut self.transport {
             Transport::Direct(endpoint) => {
-                let request = daemon::encode_request(&cwd, &cmd.request.worker_argv());
+                let request = daemon::encode_request(&cwd, &cmd.request);
                 let mut stdin = endpoint.stdin.take().ok_or_else(|| {
                     SpawnError::indeterminate(
                         endpoint.program.clone(),
@@ -3155,7 +3155,7 @@ impl CompilerTransaction {
         let mut worker_location = None;
         let output = match transport {
             TransactionTransport::Direct(endpoint) => {
-                let request = daemon::encode_request(&cwd, &cmd.request.worker_argv());
+                let request = daemon::encode_request(&cwd, &cmd.request);
                 let stdin = endpoint.stdin.as_mut().ok_or_else(|| {
                     SpawnError::indeterminate(
                         endpoint.program.clone(),
@@ -5515,7 +5515,7 @@ mod tests {
         );
         assert_eq!(primary.source.kind(), io::ErrorKind::UnexpectedEof);
         let CompilerTransactionClose::Unconfirmed(evidence) = outcome.close else {
-            panic!("legacy frontend cannot confirm direct v2 close");
+            panic!("legacy frontend cannot confirm direct transaction close");
         };
         assert_eq!(
             evidence.reason,
@@ -5591,7 +5591,7 @@ mod tests {
                     }
                     if &kind == b"TPDPF001" {
                         server_counts.lock().unwrap().preflights += 1;
-                        connection.write_all(b"TPDPI004").unwrap();
+                        connection.write_all(b"TPDPI005").unwrap();
                         connection.write_all(&[7; 32]).unwrap();
                         connection.write_all(&[8; 32]).unwrap();
                         connection

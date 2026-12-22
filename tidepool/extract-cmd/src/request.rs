@@ -480,7 +480,7 @@ impl WorldCellPrepareRequest {
     }
 
     /// Validate the mandatory fields and bound the combined optional row and file counts before taking a pin.
-    /// The physical envelope charges the cwd, request flag and hex expansion of every row.
+    /// The logical allowance charges the cwd, request flag and hex expansion of every row.
     pub fn row_offer_capacity(
         world: &str,
         realization: Option<&WorldRealizationRef>,
@@ -547,21 +547,20 @@ impl WorldCellPrepareRequest {
             + 8; // separate counts of offered module rows and file bodies
         Ok(
             remaining_worker_frame_bytes(binary_bytes, cwd.as_os_str().len())?
-                / (2 * ROW_OFFER_ENTRY_BYTES),
+                / ROW_OFFER_ENTRY_BYTES,
         )
     }
 }
 
-// read_request charges the cwd and argv PAYLOAD bytes, including this flag
-// and the typed request's hex expansion. The actual cwd is known only by the
-// physical transport; this borrowed preflight reserves the known argv part
-// before cloning/encoding/appending bulk source fields. It does not raise or
-// independently copy the daemon's operational receive limit.
+// The binary transport and the CLI share one logical request budget. Every
+// request must still fit the CLI's marker and hex payload plus its actual cwd.
+// Bulk builders reserve known costs before cloning source fields. The receiving
+// transport applies the same bound to declared lengths before reading bodies.
 fn check_world_cell_bytes(binary_bytes: usize) -> Result<(), ProtocolError> {
     remaining_worker_frame_bytes(binary_bytes, 0).map(|_| ())
 }
 
-fn remaining_worker_frame_bytes(
+pub(crate) fn remaining_worker_frame_bytes(
     binary_bytes: usize,
     cwd_bytes: usize,
 ) -> Result<usize, ProtocolError> {
@@ -574,7 +573,7 @@ fn remaining_worker_frame_bytes(
     if declared > u64::from(limit) {
         Err(ProtocolError::RequestBudgetExceeded { declared, limit })
     } else {
-        Ok((u64::from(limit) - declared) as usize)
+        Ok(((u64::from(limit) - declared) / 2) as usize)
     }
 }
 
@@ -777,7 +776,6 @@ impl ExtractRequest {
     pub fn workload(&self) -> CompileWorkload {
         self.workload
     }
-    #[cfg(test)]
     pub(crate) fn execution_grant(&self) -> ExecutionGrant {
         self.execution_grant
     }
@@ -1383,11 +1381,8 @@ impl ExtractRequest {
         Ok(request)
     }
 
-    /// Decode the complete argv accepted by the compiler worker.
-    ///
-    /// This is the inspection counterpart to the endpoint's private argv
-    /// renderer. Wrappers and tests can assert on typed request fields without
-    /// depending on the payload's hexadecimal transport representation.
+    /// Decode the complete typed CLI argument pair. Binary endpoints
+    /// pass the payload directly to [`Self::decode`].
     pub fn decode_worker_argv(args: &[OsString]) -> Result<Self, ProtocolError> {
         if args.len() != 2 || args[0] != WORKER_REQUEST_FLAG {
             return Err(ProtocolError::InvalidWorkerArgv);
@@ -1868,30 +1863,24 @@ impl ExtractRequest {
     }
 
     pub fn encode(&self) -> Vec<u8> {
-        self.encode_with_grant(self.execution_grant)
-    }
-
-    fn encode_with_grant(&self, grant: ExecutionGrant) -> Vec<u8> {
-        let mut out = MAGIC.to_vec();
-        out.push(self.workload.wire_tag());
-        out.extend_from_slice(&grant.jobs.to_le_bytes());
-        out.extend_from_slice(&grant.capabilities.to_le_bytes());
-        push_u32(&mut out, self.fields.len());
-        for field in &self.fields {
-            encode_field(&mut out, field);
-        }
+        let mut out = Vec::new();
+        self.encode_into_with_grant(&mut out, self.execution_grant);
         out
     }
 
-    pub(crate) fn worker_argv(&self) -> Vec<OsString> {
-        self.worker_argv_with_grant(self.execution_grant)
+    pub(crate) fn encode_into_with_grant(&self, out: &mut Vec<u8>, grant: ExecutionGrant) {
+        out.extend_from_slice(MAGIC);
+        out.push(self.workload.wire_tag());
+        out.extend_from_slice(&grant.jobs.to_le_bytes());
+        out.extend_from_slice(&grant.capabilities.to_le_bytes());
+        push_u32(out, self.fields.len());
+        for field in &self.fields {
+            encode_field(out, field);
+        }
     }
 
-    pub(crate) fn worker_argv_with_grant(&self, grant: ExecutionGrant) -> Vec<OsString> {
-        vec![
-            WORKER_REQUEST_FLAG.into(),
-            hex(&self.encode_with_grant(grant)).into(),
-        ]
+    pub(crate) fn worker_argv(&self) -> Vec<OsString> {
+        vec![WORKER_REQUEST_FLAG.into(), hex(&self.encode()).into()]
     }
 }
 
@@ -2097,7 +2086,7 @@ impl std::fmt::Display for ProtocolError {
             Self::InvalidWorldCell => f.write_str("invalid held world cell request"),
             Self::RequestBudgetExceeded { declared, limit } => write!(
                 f,
-                "compiler request needs {declared} known argv payload bytes; limit is {limit} before the actual cwd"
+                "compiler request needs {declared} logical payload bytes, limit is {limit}"
             ),
             Self::InvalidHeader => f.write_str("invalid worker request header"),
             Self::Truncated => f.write_str("truncated worker request"),

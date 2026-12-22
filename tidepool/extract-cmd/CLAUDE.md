@@ -255,11 +255,24 @@ the compiler CLI owns daemon process observability. Its wire formats are small,
 versioned, and implemented in-repo. Keep framing and field validation here;
 keep compiler interpretation in the Haskell worker.
 
-Daemon ingress parses one `ExtractRequest` and carries it through grant issuance,
-mode selection, diagnostic correlation and product placement. Encode only at the
-process transport boundary and for the grant-normalized correlation; do not
-round-trip the hex payload to recover already-owned facts. Correlation preserves
-the original cwd and field order and replaces only the grant with its default.
+Unix socket and bound stdio requests carry two little-endian u32-length
+frames, first the raw cwd and then one binary `ExtractRequest`. Daemon
+preflight returns `TPDPI005`. A one-shot Unix request uses `TPDRQ003` and
+a daemon transaction uses `TPDTR007`. A direct frontend bound through
+`--compiler-endpoint-v2` announces `TPCID003` and accepts `TPDTR008` for
+transactions. Both endpoints require matched peers. The resident worker loop
+uses the same body after placement. Only the process command line carries
+the worker marker and hex payload or parses human arguments.
+
+Client ingress keeps the 16 MiB logical request allowance. It charges raw cwd
+bytes, the CLI marker length and two bytes per encoded request byte. The same
+calculation bounds borrowed World inputs and file offers before allocation.
+The worker loop checks the actual cwd and binary request lengths after placement.
+
+Ingress decodes one `ExtractRequest` for grant issuance, mode selection,
+diagnostic correlation and product placement. `ingress_argument_bytes` counts
+binary request bytes. Correlation hashes the same two frames, preserving raw
+cwd and field order and replacing only the grant with its default.
 Compute it before late product placement; emitted worker bytes retain the admitted
 grant and physical paths. Scalar preparation events account ingress decoding,
 grant issuance, correlation and worker encoding, including work before the physical

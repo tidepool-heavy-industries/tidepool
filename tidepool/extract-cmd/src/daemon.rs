@@ -6,13 +6,13 @@
 //! module owns both ends; the Haskell worker sees a private stdin/stdout loop.
 //!
 //! ```text
-//! frame     ::= u32-LE length, then that many raw bytes (UTF-8 text)
+//! frame     ::= u32-LE length, then that many raw bytes
 //! preflight ::= "TPDPF001"
-//! identity  ::= "TPDPI004" producer[32] consumed_worker[32] boot_epoch[32] source-association
-//! request   ::= "TPDRQ002" expected_epoch[32]
-//!               frame(cwd) u32-LE(argc) frame(argv[0]) .. frame(argv[n-1])
-//! transaction ::= "TPDTR006" expected_epoch[32] workload:u8 affinity
-//!                 (request-tag request)* end-tag
+//! identity  ::= "TPDPI005" producer[32] consumed_worker[32] boot_epoch[32] source-association
+//! body      ::= frame(cwd) frame(typed-request)
+//! request   ::= "TPDRQ003" expected_epoch[32] body
+//! transaction ::= "TPDTR007" expected_epoch[32] workload:u8 affinity
+//!                 (request-tag body | native-tag exchange body)* end-tag
 //! affinity ::= 0u8 | 1u8 slot:u32-LE worker_instance[32]
 //! started ::= 3u8 epoch[32] slot:u32-LE worker_instance[32]
 //! stop      ::= "TPDST001"
@@ -78,10 +78,9 @@ pub(crate) const MAX_REQUEST_FRAME_BYTES: u32 = 16 * 1024 * 1024;
 pub(crate) const MAX_RESPONSE_PAYLOAD_BYTES: u32 = 16 * 1024 * 1024;
 const UNCONFIRMED_RESPONSE: &[u8; 8] = b"TPCU0001";
 const MAX_END_CAUSE_BYTES: u32 = 64 * 1024;
-const MAX_REQUEST_ARGS: u32 = 4096;
 const PREFLIGHT: &[u8; 8] = b"TPDPF001";
-const PREFLIGHT_RESPONSE: &[u8; 8] = b"TPDPI004";
-const REQUEST: &[u8; 8] = b"TPDRQ002";
+const PREFLIGHT_RESPONSE: &[u8; 8] = b"TPDPI005";
+const REQUEST: &[u8; 8] = b"TPDRQ003";
 /// A graceful-stop request: no epoch, no body. The daemon acks with a single
 /// byte while accepted requests continue, then retires its socket exactly as
 /// it does on a watched-stamp change. Unaccepted backlog clients receive an
@@ -89,10 +88,10 @@ const REQUEST: &[u8; 8] = b"TPDRQ002";
 const STOP: &[u8; 8] = b"TPDST001";
 const STOP_EPOCH: &[u8; 8] = b"TPDST002";
 const STOP_ACK: u8 = 1;
-pub(crate) const TRANSACTION: &[u8; 8] = b"TPDTR006";
-// Direct v3 exit0 confirms checked worker/scratch close, independently of
+pub(crate) const TRANSACTION: &[u8; 8] = b"TPDTR007";
+// Direct exit0 confirms checked worker/scratch close, independently of
 // the daemon's admission/BEGIN version and cleanup acknowledgement protocol.
-pub(crate) const DIRECT_TRANSACTION: &[u8; 8] = b"TPDTR003";
+pub(crate) const DIRECT_TRANSACTION: &[u8; 8] = b"TPDTR008";
 pub(crate) const TRANSACTION_END: u8 = 0;
 pub(crate) const TRANSACTION_REQUEST: u8 = 1;
 pub(crate) const TRANSACTION_OUTPUT: u8 = 0;
@@ -1093,10 +1092,8 @@ impl std::fmt::Display for DaemonError {
 
 impl std::error::Error for DaemonError {}
 
-/// Connect to `socket_path`, send `(cwd, worker argv)` as one request, and
-/// return the synthesized [`Output`] the daemon's response describes. The
-/// worker argv includes the versioned typed request payload used by a direct
-/// spawn, so both transports reach the same Haskell dispatch path.
+/// Send the typed request and its working directory to the daemon and
+/// synthesize the child output from its response.
 pub(crate) fn execute(
     socket_path: &Path,
     epoch: &[u8; 32],
@@ -1132,7 +1129,6 @@ fn execute_once(
     admission_timeout: Duration,
 ) -> Result<Output, DaemonError> {
     let admission_started = Instant::now();
-    let argv = request.worker_argv();
     let mut stream = UnixStream::connect(socket_path).map_err(DaemonError::Connect)?;
     stream
         .set_read_timeout(Some(admission_timeout))
@@ -1144,7 +1140,7 @@ fn execute_once(
     let mut req = Vec::new();
     req.extend_from_slice(REQUEST);
     req.extend_from_slice(epoch);
-    req.extend_from_slice(&encode_request(cwd, &argv));
+    append_request(&mut req, cwd, request, request.execution_grant());
     if let Err(error) = stream.write_all(&req) {
         // The daemon may reject and close before reading every byte. Only a
         // rejection it already sent proves nonacceptance; any other loss after
@@ -1457,7 +1453,6 @@ fn execute_transaction_request_inner(
         request,
     );
     let started = Instant::now();
-    let argv = request.worker_argv();
     let send = |writer: &mut dyn Write| -> io::Result<()> {
         writer.write_all(&[if native.is_some() {
             native_demand::REQUEST
@@ -1467,7 +1462,7 @@ fn execute_transaction_request_inner(
         if let Some((exchange, _)) = native.as_ref() {
             exchange.write(writer)?;
         }
-        writer.write_all(&encode_request(cwd, &argv))?;
+        writer.write_all(&encode_request(cwd, request))?;
         writer.flush()
     };
     let write = match native.as_ref() {
@@ -1893,16 +1888,26 @@ fn push_frame(buf: &mut Vec<u8>, bytes: &[u8]) {
     buf.extend_from_slice(bytes);
 }
 
-/// Encode the wire's `request` shape. `pub(crate)` (not private) so the unit
-/// tests below can pin its exact byte layout.
-pub(crate) fn encode_request(cwd: &Path, argv: &[OsString]) -> Vec<u8> {
-    let mut buf = Vec::new();
-    push_frame(&mut buf, cwd.as_os_str().as_bytes());
-    buf.extend_from_slice(&(argv.len() as u32).to_le_bytes());
-    for a in argv {
-        push_frame(&mut buf, a.as_bytes());
-    }
-    buf
+/// Both request transports use the same body. The request encoder writes
+/// directly into its frame, including after the one-shot epoch header.
+pub(crate) fn encode_request(cwd: &Path, request: &ExtractRequest) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    append_request(&mut bytes, cwd, request, request.execution_grant());
+    bytes
+}
+
+fn append_request(
+    bytes: &mut Vec<u8>,
+    cwd: &Path,
+    request: &ExtractRequest,
+    grant: ExecutionGrant,
+) {
+    push_frame(bytes, cwd.as_os_str().as_bytes());
+    let offset = bytes.len();
+    bytes.extend_from_slice(&0u32.to_le_bytes());
+    request.encode_into_with_grant(bytes, grant);
+    let len = (bytes.len() - offset - 4) as u32;
+    bytes[offset..offset + 4].copy_from_slice(&len.to_le_bytes());
 }
 
 fn read_exact_or_crash<R: Read>(r: &mut R, n: usize) -> Result<Vec<u8>, DaemonError> {
@@ -2735,7 +2740,7 @@ fn serve_inner(
 
 /// One connection handed from the accept thread to a free worker slot. Only
 /// the parts a slot's thread needs to keep servicing: the fence checks
-/// (epoch, watched-stamp) and the initial typed-argv decode already happened
+/// (epoch, watched-stamp) and the initial binary decode already happened
 /// on the accept thread, exactly as they did before pooling, so a rejection
 /// never crosses into a worker thread.
 enum Job {
@@ -3419,8 +3424,8 @@ fn serve_workers(
                     }
                     let (connection, transaction, mut first_request) = match job {
                         Job::Transaction(connection, _) => (connection, true, None),
-                        Job::Request(connection, cwd, argv) => {
-                            (connection, false, Some((cwd, argv)))
+                        Job::Request(connection, cwd, prepared) => {
+                            (connection, false, Some((cwd, prepared)))
                         }
                     };
                     let prior_worker_instance = worker.instance;
@@ -3460,14 +3465,14 @@ fn serve_workers(
                                                 Err(_) => return RequestStep::Malformed,
                                             }
                                         } else { None };
-                                        let (cwd, argv) = match read_request(connection) {
+                                        let (cwd, payload) = match read_request(connection) {
                                             Ok(request) => request,
                                             Err(error) => {
                                                 tracing::warn!(run_id, %error, "compiler transaction request was malformed");
                                                 return RequestStep::Malformed;
                                             }
                                         };
-                                        match prepare_worker_request(argv) {
+                                        match prepare_worker_request(payload) {
                                             Ok(mut prepared) => match grant_worker_request(&mut prepared, workload, grant) {
                                                 Ok(()) => match exchange {
                                                     Some(exchange) => RequestStep::NativeRequest(cwd, prepared, exchange),
@@ -3790,7 +3795,7 @@ fn serve_workers(
                 );
                 continue;
             }
-            let (cwd, argv) = match read_request(&mut connection) {
+            let (cwd, payload) = match read_request(&mut connection) {
                 Ok(request) => request,
                 Err(_) => {
                     tracing::warn!(run_id, "rejected malformed compiler request");
@@ -3802,7 +3807,7 @@ fn serve_workers(
                     continue;
                 }
             };
-            let prepared_request = match prepare_worker_request(argv) {
+            let prepared_request = match prepare_worker_request(payload) {
                 Ok(prepared) => prepared,
                 Err(_) => {
                     tracing::warn!(run_id, "rejected invalid typed compiler request");
@@ -4146,8 +4151,8 @@ pub(crate) fn compile_request_correlation(cwd: &Path, request: &ExtractRequest) 
 }
 
 fn compile_request_correlation_with_bytes(cwd: &Path, request: &ExtractRequest) -> (String, u64) {
-    let argv = request.worker_argv_with_grant(ExecutionGrant::default());
-    let bytes = encode_request(cwd, &argv);
+    let mut bytes = Vec::new();
+    append_request(&mut bytes, cwd, request, ExecutionGrant::default());
     let digest = blake3::hash(&bytes);
     (hex(&digest.as_bytes()[..8]), bytes.len() as u64)
 }
@@ -4512,72 +4517,36 @@ fn elapsed_ns(started: Instant) -> u64 {
     u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX)
 }
 
-pub(crate) fn prepare_worker_request(
-    argv: Vec<OsString>,
-) -> Result<PreparedRequest, FrontendError> {
+pub(crate) fn prepare_worker_request(payload: Vec<u8>) -> Result<PreparedRequest, FrontendError> {
     let started = Instant::now();
-    let ingress_argument_bytes = argv.iter().fold(0u64, |total, arg| {
-        total.saturating_add(arg.as_bytes().len() as u64)
-    });
-    let typed = matches!(argv.as_slice(), [flag, _] if flag == crate::request::WORKER_REQUEST_FLAG);
-    let request = if typed {
-        ExtractRequest::decode_worker_argv(&argv)?
-    } else {
-        if argv
-            .iter()
-            .any(|arg| arg == crate::request::WORKER_REQUEST_FLAG)
-        {
-            return Err(FrontendError::Usage(
-                "typed worker request must contain exactly a marker and payload".to_owned(),
-            ));
-        }
-        ExtractRequest::from_cli(&argv)?
-    };
+    let request = ExtractRequest::decode(&payload)?;
     Ok(PreparedRequest {
         request,
         preparation: RequestPreparation {
-            ingress_argument_bytes,
-            typed_decodes: u64::from(typed),
-            cli_parses: u64::from(!typed),
+            ingress_argument_bytes: payload.len() as u64,
+            typed_decodes: 1,
+            cli_parses: 0,
             decode_ns: elapsed_ns(started),
             grant_ns: 0,
         },
     })
 }
 
-pub(crate) fn read_request(
-    stream: &mut impl Read,
-) -> Result<(std::path::PathBuf, Vec<OsString>), FrontendError> {
-    let mut remaining = MAX_REQUEST_FRAME_BYTES;
-    let cwd = OsString::from_vec(read_request_frame(stream, &mut remaining)?).into();
-    let count = read_u32(stream).map_err(daemon_frontend_error)?;
-    if count > MAX_REQUEST_ARGS {
-        return Err(FrontendError::Daemon(format!(
-            "daemon request has {count} arguments"
-        )));
-    }
-    let mut argv = Vec::with_capacity(count as usize);
-    for _ in 0..count {
-        argv.push(OsString::from_vec(read_request_frame(
-            stream,
-            &mut remaining,
-        )?));
-    }
-    Ok((cwd, argv))
+pub(crate) fn read_request(stream: &mut impl Read) -> Result<(PathBuf, Vec<u8>), FrontendError> {
+    let cwd = read_request_frame(stream, MAX_REQUEST_FRAME_BYTES as usize)?;
+    let remaining = crate::request::remaining_worker_frame_bytes(0, cwd.len())?;
+    let payload = read_request_frame(stream, remaining)?;
+    Ok((OsString::from_vec(cwd).into(), payload))
 }
 
-fn read_request_frame(
-    stream: &mut impl Read,
-    remaining: &mut u32,
-) -> Result<Vec<u8>, FrontendError> {
-    let length = read_u32(stream).map_err(daemon_frontend_error)?;
-    if length > *remaining {
+fn read_request_frame(stream: &mut impl Read, remaining: usize) -> Result<Vec<u8>, FrontendError> {
+    let length = read_u32(stream).map_err(daemon_frontend_error)? as usize;
+    if length > remaining {
         return Err(FrontendError::Daemon(format!(
-            "daemon request frame is {length} bytes; remaining request budget is {remaining}"
+            "daemon request frame is {length} bytes, remaining request budget is {remaining}"
         )));
     }
-    *remaining -= length;
-    read_exact_or_crash(stream, length as usize).map_err(daemon_frontend_error)
+    read_exact_or_crash(stream, length).map_err(daemon_frontend_error)
 }
 
 pub(crate) fn write_response(
@@ -5076,18 +5045,15 @@ impl Worker {
         let diagnostics = self.build_products_namespace.place(cwd, request);
         let placement_ns = elapsed_ns(placement_started);
         let encoding_started = Instant::now();
-        // The private loop carries the granted request directly. Only the
-        // external argv transport needs an encoding without interior NULs.
-        let payload = request.encode();
-        let cwd = cwd.as_os_str().as_bytes();
-        if cwd.len().saturating_add(payload.len()) > MAX_REQUEST_FRAME_BYTES as usize {
-            return Err(FrontendError::Daemon(
-                "worker request exceeds frame limit".into(),
-            ));
+        // Late product placement may lengthen paths. The worker checks actual
+        // payload bytes, excluding both u32 length words.
+        let bytes = encode_request(cwd, request);
+        let payload_len = bytes.len() - 2 * std::mem::size_of::<u32>();
+        if payload_len > MAX_REQUEST_FRAME_BYTES as usize {
+            return Err(FrontendError::Daemon(format!(
+                "worker request has {payload_len} payload bytes, limit is {MAX_REQUEST_FRAME_BYTES}"
+            )));
         }
-        let mut bytes = Vec::with_capacity(8 + cwd.len() + payload.len());
-        push_frame(&mut bytes, cwd);
-        push_frame(&mut bytes, &payload);
         tracing::info!(
             execution_layer = "request_preparation",
             phase = "compiler_request_preparation",
@@ -5554,11 +5520,7 @@ mod tests {
     use super::*;
 
     fn test_request(argv: &[OsString]) -> ExtractRequest {
-        prepare_worker_request(argv.to_vec()).unwrap().request
-    }
-
-    fn test_worker_argv(argv: Vec<OsString>) -> Result<Vec<OsString>, FrontendError> {
-        prepare_worker_request(argv).map(|prepared| prepared.request.worker_argv())
+        ExtractRequest::from_cli(argv).unwrap()
     }
 
     fn execute_test_request(
@@ -6085,11 +6047,11 @@ mod tests {
                 )
                 .unwrap_err()
             } else {
-                execute_test_request(
+                super::execute(
                     &socket,
                     &[7; 32],
                     Path::new("/tmp"),
-                    &ExtractRequest::default().worker_argv(),
+                    &ExtractRequest::default(),
                 )
                 .unwrap_err()
             };
@@ -6375,13 +6337,13 @@ mod tests {
         });
         request.input("Source.hs");
         let original_cli = request.cli_argv();
-        let mut prepared = prepare_worker_request(request.worker_argv()).unwrap();
+        let mut prepared = prepare_worker_request(request.encode()).unwrap();
         let grant = ExecutionGrant {
             jobs: 4,
             capabilities: 4,
         };
         grant_worker_request(&mut prepared, CompileWorkload::Preparation, grant).unwrap();
-        let granted = ExtractRequest::decode_worker_argv(&prepared.request.worker_argv()).unwrap();
+        let granted = ExtractRequest::decode(&prepared.request.encode()).unwrap();
         assert_eq!(granted.execution_grant(), grant);
         assert_eq!(granted.cli_argv(), original_cli);
         assert!(grant_worker_request(&mut prepared, CompileWorkload::Foreground, grant).is_err());
@@ -6403,7 +6365,7 @@ mod tests {
         let mut request = ExtractRequest::default();
         request.input(input);
         request.build_products_dir(root);
-        request.worker_argv()
+        request.cli_argv()
     }
 
     fn products_response(worker: &mut Worker, cwd: &Path, argv: &[OsString]) -> Vec<String> {
@@ -7031,7 +6993,7 @@ mod tests {
         };
         let service_response = |worker: &mut Worker| {
             let (server, mut client) = UnixStream::pair().unwrap();
-            let mut request = Some(prepare_worker_request(argv.clone()).unwrap());
+            let mut request = Some(prepare_worker_request(test_request(&argv).encode()).unwrap());
             let mut served = 0;
             let mut rotated = false;
             let mut replacements = 0;
@@ -7126,7 +7088,7 @@ mod tests {
         let mut cli_namespace = BuildProductsNamespace::direct().unwrap();
         let mut cli_request = test_request(&argv);
         let diagnostic = cli_namespace.place(dir.path(), &mut cli_request);
-        assert_ne!(cli_request.worker_argv(), argv);
+        assert_ne!(cli_request.cli_argv(), argv);
         assert!(String::from_utf8(diagnostic)
             .unwrap()
             .starts_with("tidepool-build-products "));
@@ -7568,7 +7530,10 @@ mod tests {
         client.write_all(REQUEST).unwrap();
         client.write_all(&[3; 32]).unwrap();
         client
-            .write_all(&encode_request(Path::new("/tmp"), &["Expr.hs".into()]))
+            .write_all(&encode_request(
+                Path::new("/tmp"),
+                &test_request(&["Expr.hs".into()]),
+            ))
             .unwrap();
         socket.retire().unwrap();
         assert!(!path.exists());
@@ -7610,17 +7575,29 @@ mod tests {
 
     #[test]
     fn request_frames_share_one_allocation_budget() {
-        let mut remaining = 3;
+        // A maximum-sized binary request and one extra byte of cwd must fail
+        // before reading its declared body. Compute the bound independently.
+        let limit = MAX_REQUEST_FRAME_BYTES as usize;
+        let cwd = b"/dir";
+        let capacity = (limit - cwd.len() - crate::request::WORKER_REQUEST_FLAG.len()) / 2;
+        for (path, len) in [(cwd.as_slice(), capacity + 1), (b"/dirx", capacity)] {
+            let mut wire = Vec::new();
+            push_frame(&mut wire, path);
+            wire.extend_from_slice(&(len as u32).to_le_bytes());
+            let mut cursor = Cursor::new(wire);
+            assert!(
+                matches!(read_request(&mut cursor), Err(FrontendError::Daemon(message)) if message.contains("remaining request budget"))
+            );
+            assert_eq!(cursor.position() as usize, cursor.get_ref().len());
+        }
         let mut wire = Vec::new();
-        push_frame(&mut wire, b"abc");
-        push_frame(&mut wire, b"d");
-        let mut cursor = Cursor::new(wire);
-        assert_eq!(
-            read_request_frame(&mut cursor, &mut remaining).unwrap(),
-            b"abc"
+        push_frame(&mut wire, cwd);
+        push_frame(&mut wire, &vec![0u8; capacity]);
+        assert_eq!(read_request(&mut &wire[..]).unwrap().1.len(), capacity);
+        let mut oversized_cwd = Cursor::new((MAX_REQUEST_FRAME_BYTES + 1).to_le_bytes());
+        assert!(
+            matches!(read_request(&mut oversized_cwd), Err(FrontendError::Daemon(message)) if message.contains("remaining request budget"))
         );
-        assert!(read_request_frame(&mut cursor, &mut remaining).is_err());
-        assert_eq!(remaining, 0);
     }
 
     #[test]
@@ -7670,7 +7647,7 @@ mod tests {
                     jobs,
                     capabilities: jobs + 1,
                 };
-                let mut prepared = prepare_worker_request(request.worker_argv()).unwrap();
+                let mut prepared = prepare_worker_request(request.encode()).unwrap();
                 grant_worker_request(&mut prepared, workload, grant).unwrap();
                 assert_eq!(prepared.request.execution_grant(), grant);
                 assert_eq!(
@@ -7712,26 +7689,19 @@ mod tests {
             ]
         }) {
             for cwd in [Path::new("/tmp/work"), Path::new("/tmp/λ work")] {
+                let payload = payload
+                    .as_bytes()
+                    .chunks_exact(2)
+                    .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())
+                    .collect::<Vec<_>>();
                 let mut expected_frame = Vec::new();
-                for bytes in [cwd.as_os_str().as_bytes()] {
-                    expected_frame.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
-                    expected_frame.extend_from_slice(bytes);
-                }
-                expected_frame.extend_from_slice(&2u32.to_le_bytes());
-                for bytes in [b"--worker-request-v33".as_slice(), payload.as_bytes()] {
+                for bytes in [cwd.as_os_str().as_bytes(), payload.as_slice()] {
                     expected_frame.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
                     expected_frame.extend_from_slice(bytes);
                 }
                 let expected = hex(&blake3::hash(&expected_frame).as_bytes()[..8]);
-                let mut prepared = prepare_worker_request(vec![
-                    crate::request::WORKER_REQUEST_FLAG.into(),
-                    payload.as_str().into(),
-                ])
-                .unwrap();
-                assert_eq!(
-                    prepared.request.worker_argv()[1],
-                    OsString::from(payload.as_str())
-                );
+                let mut prepared = prepare_worker_request(payload).unwrap();
+                assert_eq!(encode_request(cwd, &prepared.request), expected_frame);
                 let workload = prepared.request.workload();
                 for jobs in [1, 2, 16] {
                     grant_worker_request(
@@ -7747,9 +7717,7 @@ mod tests {
                         compile_request_correlation(cwd, &prepared.request),
                         expected
                     );
-                    let emitted =
-                        ExtractRequest::decode_worker_argv(&prepared.request.worker_argv())
-                            .unwrap();
+                    let emitted = ExtractRequest::decode(&prepared.request.encode()).unwrap();
                     assert_eq!(
                         emitted.execution_grant(),
                         ExecutionGrant {
@@ -7760,7 +7728,7 @@ mod tests {
                 }
             }
         }
-        let left = prepare_worker_request(vec![
+        let left = ExtractRequest::from_cli(&[
             "Expr.hs".into(),
             "--include".into(),
             "a".into(),
@@ -7768,7 +7736,7 @@ mod tests {
             "b".into(),
         ])
         .unwrap();
-        let right = prepare_worker_request(vec![
+        let right = ExtractRequest::from_cli(&[
             "Expr.hs".into(),
             "--include".into(),
             "b".into(),
@@ -7777,8 +7745,8 @@ mod tests {
         ])
         .unwrap();
         assert_ne!(
-            compile_request_correlation(Path::new("/tmp"), &left.request),
-            compile_request_correlation(Path::new("/tmp"), &right.request)
+            compile_request_correlation(Path::new("/tmp"), &left),
+            compile_request_correlation(Path::new("/tmp"), &right)
         );
     }
 
@@ -7792,22 +7760,24 @@ mod tests {
             "--build-products-dir".into(),
             "products".into(),
         ];
-        let mut cli = prepare_worker_request(args).unwrap();
-        let typed = prepare_worker_request(cli.request.worker_argv()).unwrap();
-        assert_eq!(cli.request.worker_argv(), typed.request.worker_argv());
-        assert_eq!(cli.preparation.cli_parses, 1);
-        assert_eq!(typed.preparation.typed_decodes, 1);
-        let original = compile_request_correlation(cwd, &cli.request);
+        let typed = test_request(&args);
+        let mut prepared = prepare_worker_request(typed.encode()).unwrap();
+        assert_eq!(prepared.preparation.cli_parses, 0);
+        assert_eq!(prepared.preparation.typed_decodes, 1);
+        let original = compile_request_correlation(cwd, &typed);
         let grant = ExecutionGrant {
             jobs: 4,
             capabilities: 3,
         };
-        grant_worker_request(&mut cli, CompileWorkload::Foreground, grant).unwrap();
-        assert_eq!(compile_request_correlation(cwd, &cli.request), original);
+        grant_worker_request(&mut prepared, CompileWorkload::Foreground, grant).unwrap();
+        assert_eq!(
+            compile_request_correlation(cwd, &prepared.request),
+            original
+        );
         let mut placement =
             BuildProductsNamespace::new(PathBuf::from("epoch/0"), BuildProductsTransport::Daemon);
-        assert!(placement.place(cwd, &mut cli.request).is_empty());
-        let emitted = ExtractRequest::decode_worker_argv(&cli.request.worker_argv()).unwrap();
+        assert!(placement.place(cwd, &mut prepared.request).is_empty());
+        let emitted = ExtractRequest::decode(&prepared.request.encode()).unwrap();
         assert_eq!(emitted.execution_grant(), grant);
         let mut expected = ExtractRequest::from_cli(&[
             "Expr.hs".into(),
@@ -7818,9 +7788,9 @@ mod tests {
         ])
         .unwrap();
         expected.set_execution_grant(grant);
-        assert_eq!(emitted.worker_argv(), expected.worker_argv());
+        assert_eq!(emitted.encode(), expected.encode());
         assert_eq!(
-            typed.request.cli_argv(),
+            typed.cli_argv(),
             ExtractRequest::from_cli(&[
                 "Expr.hs".into(),
                 "--include".into(),
@@ -8257,64 +8227,37 @@ tidepool-reuse-error: witness failed\n";
     #[test]
     fn encode_request_matches_the_documented_wire_shape() {
         let cwd = Path::new("/tmp/work");
-        let argv = vec![OsString::from("Expr.hs"), OsString::from("--target")];
-        let bytes = encode_request(cwd, &argv);
-
-        // frame(cwd)
-        let mut expected = Vec::new();
-        expected.extend_from_slice(&9u32.to_le_bytes());
-        expected.extend_from_slice(b"/tmp/work");
-        // argc
-        expected.extend_from_slice(&2u32.to_le_bytes());
-        // frame(argv[0])
-        expected.extend_from_slice(&7u32.to_le_bytes());
-        expected.extend_from_slice(b"Expr.hs");
-        // frame(argv[1])
-        expected.extend_from_slice(&8u32.to_le_bytes());
-        expected.extend_from_slice(b"--target");
-
-        assert_eq!(bytes, expected);
+        let request = test_request(&["Expr.hs".into()]);
+        let payload = b"TPREQ033\0\x01\0\0\0\x01\0\0\0\x01\0\0\0\x01\x07\0\0\0Expr.hs";
+        let mut expected = b"\x09\0\0\0/tmp/work".to_vec();
+        expected.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        expected.extend_from_slice(payload);
+        assert_eq!(encode_request(cwd, &request), expected);
     }
 
     #[test]
     fn encode_request_round_trips_through_a_hand_rolled_decoder() {
-        // Decode with an independent inline parser to pin the documented
-        // external wire shape.
-        let cwd = Path::new("/a/b c/d");
-        let argv = vec![
-            OsString::from(""),
-            OsString::from("x y"),
-            OsString::from("z"),
-        ];
-        let bytes = encode_request(cwd, &argv);
-
-        let mut cur = Cursor::new(bytes);
-        let cwd_len = {
-            let mut b = [0u8; 4];
-            cur.read_exact(&mut b).unwrap();
-            u32::from_le_bytes(b) as usize
-        };
-        let mut cwd_bytes = vec![0u8; cwd_len];
-        cur.read_exact(&mut cwd_bytes).unwrap();
-        assert_eq!(path_from_bytes(cwd_bytes), cwd);
-
-        let mut argc_b = [0u8; 4];
-        cur.read_exact(&mut argc_b).unwrap();
-        let argc = u32::from_le_bytes(argc_b);
-        assert_eq!(argc as usize, argv.len());
-
-        let mut decoded_argv = Vec::new();
-        for _ in 0..argc {
-            let mut len_b = [0u8; 4];
-            cur.read_exact(&mut len_b).unwrap();
-            let len = u32::from_le_bytes(len_b) as usize;
-            let mut s = vec![0u8; len];
-            cur.read_exact(&mut s).unwrap();
-            decoded_argv.push(OsString::from_vec(s));
+        let cwd = path_from_bytes(b"/a/b c/\xff".to_vec());
+        let request = test_request(&["Expr.hs".into(), "--include".into(), "x y".into()]);
+        let bytes = encode_request(&cwd, &request);
+        let mut cur = Cursor::new(&bytes);
+        for expected in [cwd.as_os_str().as_bytes(), &request.encode()] {
+            let mut count = [0; 4];
+            cur.read_exact(&mut count).unwrap();
+            let mut raw = vec![0; u32::from_le_bytes(count) as usize];
+            cur.read_exact(&mut raw).unwrap();
+            assert_eq!(raw, expected);
         }
-        assert_eq!(decoded_argv, argv);
-        // The whole buffer was consumed — no trailing bytes.
-        assert_eq!(cur.position() as usize, cur.get_ref().len());
+        assert_eq!(cur.position() as usize, bytes.len());
+        for cut in 0..bytes.len() {
+            assert!(read_request(&mut &bytes[..cut]).is_err());
+        }
+        let (received_cwd, payload) = read_request(&mut &bytes[..]).unwrap();
+        assert_eq!(received_cwd, cwd);
+        assert_eq!(
+            prepare_worker_request(payload).unwrap().request.encode(),
+            request.encode()
+        );
     }
 
     #[test]
@@ -8327,27 +8270,18 @@ tidepool-reuse-error: witness failed\n";
     }
 
     #[test]
-    fn typed_worker_request_must_be_the_complete_argv() {
-        let valid = ExtractRequest::from_cli(&["Expr.hs".into()])
-            .unwrap()
-            .worker_argv();
-        assert_eq!(test_worker_argv(valid.clone()).unwrap(), valid);
-
-        let mixed = vec![
-            "Expr.hs".into(),
-            crate::request::WORKER_REQUEST_FLAG.into(),
-            "payload".into(),
-        ];
-        assert!(test_worker_argv(mixed).is_err());
-    }
-
-    #[test]
     fn malformed_typed_worker_request_is_rejected() {
-        let malformed = vec![
-            crate::request::WORKER_REQUEST_FLAG.into(),
-            "54505245513031320100000009".into(),
-        ];
-        assert!(test_worker_argv(malformed).is_err());
+        for payload in [b"Expr.hs".as_slice(), b"TPREQ033", b"--worker-request-v33"] {
+            assert!(prepare_worker_request(payload.to_vec()).is_err());
+        }
+        let mut old = Vec::new();
+        push_frame(&mut old, b"/tmp");
+        old.extend_from_slice(&2u32.to_le_bytes());
+        for arg in test_request(&["Expr.hs".into()]).worker_argv() {
+            push_frame(&mut old, arg.as_bytes());
+        }
+        let (_, payload) = read_request(&mut &old[..]).unwrap();
+        assert!(prepare_worker_request(payload).is_err());
     }
 
     fn encode_response_bytes(code: i32, stdout: &[u8], stderr: &[u8]) -> Vec<u8> {
@@ -8742,7 +8676,7 @@ tidepool-reuse-error: witness failed\n";
     }
 
     #[test]
-    fn transaction_v4_cannot_cross_a_legacy_daemon_acceptance_boundary() {
+    fn binary_transaction_cannot_cross_a_legacy_daemon_acceptance_boundary() {
         let directory = tempfile::tempdir().unwrap();
         let socket = directory.path().join("legacy.sock");
         let listener = UnixListener::bind(&socket).unwrap();
@@ -8750,8 +8684,8 @@ tidepool-reuse-error: witness failed\n";
             let (mut connection, _) = listener.accept().unwrap();
             let magic = read_exact_or_crash(&mut connection, 8).unwrap();
             // The predecessor owns a different grammar and never accepts this
-            // connection. No response frame can be decoded as a v5 event.
-            assert_ne!(magic, b"TPDTR004");
+            // connection. No response frame can be decoded as a current event.
+            assert_ne!(magic, b"TPDTR006");
             drop(connection);
             listener.set_nonblocking(true).unwrap();
             assert_eq!(
@@ -8978,11 +8912,9 @@ tidepool-reuse-error: witness failed\n";
                 let mut command = [0u8; 1];
                 connection.read_exact(&mut command).unwrap();
                 assert_eq!(command, [TRANSACTION_REQUEST]);
-                let (_, argv) = read_request(&mut connection).unwrap();
+                let (_, payload) = read_request(&mut connection).unwrap();
                 assert_eq!(
-                    ExtractRequest::decode_worker_argv(&argv)
-                        .unwrap()
-                        .cli_argv(),
+                    ExtractRequest::decode(&payload).unwrap().cli_argv(),
                     [OsString::from(expected)]
                 );
                 connection.write_all(&[TRANSACTION_OUTPUT]).unwrap();
@@ -9049,13 +8981,13 @@ tidepool-reuse-error: witness failed\n";
     fn transaction_queue_and_repeated_requests_have_exact_identities() {
         let dir = tempfile::tempdir().unwrap();
         let argv = vec![OsString::from("Expr.hs")];
-        let client_argv = test_worker_argv(argv.clone()).unwrap();
-        let client_digest = compile_request_correlation(dir.path(), &test_request(&client_argv));
+        let request = test_request(&argv);
+        let client_digest = compile_request_correlation(dir.path(), &request);
         let grant = ExecutionGrant {
             jobs: 2,
             capabilities: 2,
         };
-        let mut granted_request = prepare_worker_request(client_argv).unwrap();
+        let mut granted_request = prepare_worker_request(request.encode()).unwrap();
         grant_worker_request(&mut granted_request, CompileWorkload::Foreground, grant).unwrap();
         assert_eq!(granted_request.request.execution_grant(), grant);
         let worker_bin = compile_sleepy_fake_worker(dir.path(), &argv, 0);
@@ -9242,6 +9174,11 @@ tidepool-reuse-error: witness failed\n";
             assert_eq!(fields["request_ordinal"], ordinal);
             assert_eq!(fields["typed_decodes"], 1);
             assert_eq!(fields["cli_parses"], 0);
+            assert_eq!(fields["ingress_argument_bytes"], request.encode().len());
+            assert_eq!(
+                fields["correlation_encoded_bytes"],
+                encode_request(dir.path(), &request).len()
+            );
             for key in [
                 "decode_ns",
                 "grant_ns",
@@ -9333,11 +9270,9 @@ tidepool-reuse-error: witness failed\n";
                 let (mut stream, _) = listener.accept().unwrap();
                 let mut header = [0; 40];
                 stream.read_exact(&mut header).unwrap();
-                let (_, argv) = read_request(&mut stream).unwrap();
+                let (_, payload) = read_request(&mut stream).unwrap();
                 assert_eq!(
-                    ExtractRequest::decode_worker_argv(&argv)
-                        .unwrap()
-                        .cli_argv(),
+                    ExtractRequest::decode(&payload).unwrap().cli_argv(),
                     [OsString::from("same-request")]
                 );
                 if busy {
@@ -9415,7 +9350,7 @@ tidepool-reuse-error: witness failed\n";
             stream.read_exact(&mut command).unwrap();
             assert_eq!(command, [TRANSACTION_REQUEST]);
             assert_eq!(
-                ExtractRequest::decode_worker_argv(&read_request(&mut stream).unwrap().1)
+                ExtractRequest::decode(&read_request(&mut stream).unwrap().1)
                     .unwrap()
                     .cli_argv(),
                 [OsString::from("same-request")]
@@ -9609,8 +9544,8 @@ tidepool-reuse-error: witness failed\n";
     #[test]
     fn independently_exited_worker_is_not_a_client_disconnect() {
         let cwd = Path::new("/tmp");
-        let argv = test_worker_argv(vec![OsString::from("request")]).unwrap();
-        let request_bytes = encode_request(cwd, &argv).len() + 1;
+        let argv = [OsString::from("request")];
+        let request_bytes = encode_request(cwd, &test_request(&argv)).len() + 1;
         #[allow(
             clippy::disallowed_methods,
             reason = "test fixture: consumes one worker request and exits without replying"
@@ -9949,7 +9884,9 @@ tidepool-reuse-error: witness failed\n";
             let mut client = UnixStream::connect(&socket).unwrap();
             client.write_all(REQUEST).unwrap();
             client.write_all(&binding.epoch).unwrap();
-            client.write_all(&encode_request(&dir, &argv)).unwrap();
+            client
+                .write_all(&encode_request(&dir, &test_request(&argv)))
+                .unwrap();
             assert_eq!(read_exact_or_crash(&mut client, 1).unwrap(), [ACCEPTED]);
             read_exact_or_crash(&mut client, 8).unwrap();
             while !dir.join("stalled").exists() {
@@ -10086,7 +10023,7 @@ tidepool-reuse-error: witness failed\n";
             legacy
                 .set_read_timeout(Some(Duration::from_secs(1)))
                 .unwrap();
-            legacy.write_all(b"TPDTR004").unwrap();
+            legacy.write_all(b"TPDTR006").unwrap();
             let mut refused = [0];
             assert_eq!(
                 legacy.read(&mut refused).unwrap(),
@@ -10236,8 +10173,7 @@ tidepool-reuse-error: witness failed\n";
         // bytes (never reading the frames' contents) so it neither blocks
         // on a partial read nor races its own exit against the daemon's
         // write.
-        let worker_argv = test_worker_argv(argv.clone()).unwrap();
-        let payload_len = encode_request(&dir, &worker_argv).len();
+        let payload_len = encode_request(&dir, &test_request(&argv)).len();
         let source = dir.join("fake_worker.rs");
         std::fs::write(
             &source,
@@ -10398,8 +10334,7 @@ fn main() {{
         let release = dir.join("release");
         let second_started = dir.join("second-started");
         let argv = vec![OsString::from("Expr.hs")];
-        let worker_argv = test_worker_argv(argv.clone()).unwrap();
-        let payload_len = encode_request(&dir, &worker_argv).len();
+        let payload_len = encode_request(&dir, &test_request(&argv)).len();
         let source = dir.join("fake_worker.rs");
         std::fs::write(
             &source,
@@ -10501,7 +10436,9 @@ fn main() {{
         let mut queued = UnixStream::connect(&socket).unwrap();
         queued.write_all(REQUEST).unwrap();
         queued.write_all(&binding.epoch).unwrap();
-        queued.write_all(&encode_request(&dir, &argv)).unwrap();
+        queued
+            .write_all(&encode_request(&dir, &test_request(&argv)))
+            .unwrap();
         let mut decision = [0];
         queued.read_exact(&mut decision).unwrap();
         assert_eq!(decision, [ACCEPTED]);
@@ -10509,7 +10446,9 @@ fn main() {{
         let mut excess = UnixStream::connect(&socket).unwrap();
         excess.write_all(REQUEST).unwrap();
         excess.write_all(&binding.epoch).unwrap();
-        excess.write_all(&encode_request(&dir, &argv)).unwrap();
+        excess
+            .write_all(&encode_request(&dir, &test_request(&argv)))
+            .unwrap();
         excess.read_exact(&mut decision).unwrap();
         assert_eq!(decision, [BUSY]);
         drop(queued);
@@ -10556,8 +10495,7 @@ fn main() {{
         std::fs::write(&stamp, b"boot").unwrap();
         let started_sentinel = dir.join("started");
         let argv = vec![OsString::from("Expr.hs")];
-        let worker_argv = test_worker_argv(argv.clone()).unwrap();
-        let payload_len = encode_request(&dir, &worker_argv).len();
+        let payload_len = encode_request(&dir, &test_request(&argv)).len();
         let source = dir.join("fake_worker.rs");
         std::fs::write(
             &source,
@@ -10716,8 +10654,7 @@ fn main() {{
         argv: &[OsString],
         sleep_ms: u64,
     ) -> std::path::PathBuf {
-        let worker_argv = test_worker_argv(argv.to_vec()).unwrap();
-        let payload_len = encode_request(dir, &worker_argv).len();
+        let payload_len = encode_request(dir, &test_request(argv)).len();
         let started = dir.join("started");
         let source = dir.join("fake_worker.rs");
         std::fs::write(
@@ -10812,7 +10749,9 @@ fn main() {{
         let mut first = UnixStream::connect(&socket).unwrap();
         first.write_all(REQUEST).unwrap();
         first.write_all(&binding.epoch).unwrap();
-        first.write_all(&encode_request(&dir, &argv)).unwrap();
+        first
+            .write_all(&encode_request(&dir, &test_request(&argv)))
+            .unwrap();
         let mut decision = [0];
         first.read_exact(&mut decision).unwrap();
         assert_eq!(decision, [ACCEPTED]);
@@ -10820,7 +10759,9 @@ fn main() {{
         let mut excess = UnixStream::connect(&socket).unwrap();
         excess.write_all(REQUEST).unwrap();
         excess.write_all(&binding.epoch).unwrap();
-        excess.write_all(&encode_request(&dir, &argv)).unwrap();
+        excess
+            .write_all(&encode_request(&dir, &test_request(&argv)))
+            .unwrap();
         excess.read_exact(&mut decision).unwrap();
         assert_eq!(decision, [BUSY]);
         let output = decode_output(&mut first).unwrap();
@@ -10942,7 +10883,9 @@ fn main() {{
         let mut queued = UnixStream::connect(&socket).unwrap();
         queued.write_all(REQUEST).unwrap();
         queued.write_all(&binding.epoch).unwrap();
-        queued.write_all(&encode_request(&dir, &argv)).unwrap();
+        queued
+            .write_all(&encode_request(&dir, &test_request(&argv)))
+            .unwrap();
         let mut decision = [0];
         queued.read_exact(&mut decision).unwrap();
         assert_eq!(decision, [ACCEPTED]);
@@ -11671,8 +11614,7 @@ fn main() {
         std::fs::write(&stamp, b"boot").unwrap();
         let sentinel = dir.join("hung-once");
         let argv = vec![OsString::from("Expr.hs")];
-        let worker_argv = test_worker_argv(argv.clone()).unwrap();
-        let payload_len = encode_request(&dir, &worker_argv).len();
+        let payload_len = encode_request(&dir, &test_request(&argv)).len();
         let source = dir.join("fake_worker.rs");
         std::fs::write(
             &source,

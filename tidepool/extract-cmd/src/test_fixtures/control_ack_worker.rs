@@ -42,7 +42,7 @@ fn main() {
         );
         return;
     }
-    if std::env::args().any(|arg| arg == "--compiler-endpoint-v1") {
+    if std::env::args().any(|arg| arg == "--compiler-endpoint-v2") {
         direct_endpoint(directory, phase);
         return;
     }
@@ -173,7 +173,7 @@ fn direct_endpoint(directory: &std::path::Path, phase: u8) {
         output.flush().unwrap();
         return;
     }
-    output.write_all(b"TPCID002").unwrap();
+    output.write_all(b"TPCID003").unwrap();
     output.write_all(&[1; 32]).unwrap();
     output.write_all(&[2; 32]).unwrap();
     output.flush().unwrap();
@@ -186,7 +186,7 @@ fn direct_endpoint(directory: &std::path::Path, phase: u8) {
             return;
         }
     } else {
-        assert_eq!(&prefix, b"TPDTR003");
+        assert_eq!(&prefix, b"TPDTR008");
     }
     if phase == 4 {
         stall(b"begin");
@@ -223,11 +223,8 @@ fn direct_endpoint(directory: &std::path::Path, phase: u8) {
             input.read_exact(&mut context).unwrap();
         }
         let _cwd = frame(&mut input);
-        let mut argc = [0; 4];
-        input.read_exact(&mut argc).unwrap();
-        for _ in 0..u32::from_le_bytes(argc) {
-            let _ = frame(&mut input);
-        }
+        let payload = frame(&mut input);
+        assert!(payload.starts_with(b"TPREQ"));
         if native {
             output.write_all(&[4]).unwrap();
             output.write_all(&context).unwrap();

@@ -6024,7 +6024,7 @@ mod typed_site_tests {
         std::fs::write(
             &frontend,
             format!(
-                "#!/bin/sh\nprintf 'TPCID002{}{}'\nexec head -c 1 >> \"$0.received\"\n",
+                "#!/bin/sh\nprintf 'TPCID003{}{}'\nexec head -c 1 >> \"$0.received\"\n",
                 "a".repeat(32),
                 "b".repeat(32),
             ),
@@ -6088,7 +6088,7 @@ mod typed_site_tests {
             let identity = String::from_utf8(vec![identity_byte; 32]).unwrap();
             std::fs::write(
                 path,
-                format!("#!/bin/sh\nprintf 'TPCID002{identity}{identity}'\ncat >/dev/null\n"),
+                format!("#!/bin/sh\nprintf 'TPCID003{identity}{identity}'\ncat >/dev/null\n"),
             )
             .unwrap();
             std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();

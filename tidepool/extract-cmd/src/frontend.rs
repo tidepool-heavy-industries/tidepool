@@ -12,6 +12,19 @@ use crate::{daemon, ExtractRequest};
 const WORKER_ENV: &str = "TIDEPOOL_EXTRACT_WORKER";
 const USAGE: &str = "Usage: tidepool-extract [OPTIONS] <file.hs> ...";
 
+fn cli_request(args: &[OsString]) -> Result<ExtractRequest, FrontendError> {
+    if args.iter().any(|arg| arg == WORKER_REQUEST_FLAG) {
+        if !matches!(args, [flag, _] if flag == WORKER_REQUEST_FLAG) {
+            return Err(FrontendError::Usage(
+                "typed worker request must contain exactly a marker and payload".to_owned(),
+            ));
+        }
+        Ok(ExtractRequest::decode_worker_argv(args)?)
+    } else {
+        Ok(ExtractRequest::from_cli(args)?)
+    }
+}
+
 pub fn run(args: Vec<OsString>) -> Result<u8, FrontendError> {
     if args.as_slice() == [OsString::from(crate::EXTRACTOR_ROLE_PROBE_FLAG)] {
         io::stdout()
@@ -111,7 +124,7 @@ pub fn run(args: Vec<OsString>) -> Result<u8, FrontendError> {
         std::env::var("TIDEPOOL_TEST_TRACE_PROFILE").ok().as_deref(),
         std::env::var("TIDEPOOL_TIMING").ok().as_deref(),
     )?;
-    let mut request = daemon::prepare_worker_request(args)?.request;
+    let mut request = cli_request(&args)?;
     if request.requires_native_demand() {
         return Err(FrontendError::Usage(
             "World preparation requires native demand exchange capability in an explicit compiler transaction"
@@ -1378,8 +1391,8 @@ fn serve_bound_endpoint() -> Result<u8, FrontendError> {
                         } else {
                             None
                         };
-                        let (cwd, argv) = daemon::read_request(&mut stdin)?;
-                        let mut prepared_request = daemon::prepare_worker_request(argv)?;
+                        let (cwd, payload) = daemon::read_request(&mut stdin)?;
+                        let mut prepared_request = daemon::prepare_worker_request(payload)?;
                         if let Some(exchange) = exchange {
                             let response = worker.native_request(
                                 &cwd,
@@ -1431,8 +1444,8 @@ fn serve_bound_endpoint() -> Result<u8, FrontendError> {
         return result.map(|()| 0);
     }
     let mut request = io::Cursor::new(prefix).chain(stdin);
-    let (cwd, argv) = daemon::read_request(&mut request)?;
-    let mut prepared_request = daemon::prepare_worker_request(argv)?;
+    let (cwd, payload) = daemon::read_request(&mut request)?;
+    let mut prepared_request = daemon::prepare_worker_request(payload)?;
     let mut worker = daemon::Worker::spawn(&prepared)?;
     let mut received_before_failed_end = None;
     let result: Result<_, FrontendError> = (|| {
@@ -2429,8 +2442,22 @@ mod tests {
     }
 
     #[test]
+    fn typed_worker_request_must_be_the_complete_argv() {
+        let valid = ExtractRequest::from_cli(&["Expr.hs".into()])
+            .unwrap()
+            .worker_argv();
+        assert_eq!(cli_request(&valid).unwrap().worker_argv(), valid);
+        assert!(cli_request(&[
+            "Expr.hs".into(),
+            WORKER_REQUEST_FLAG.into(),
+            "payload".into()
+        ])
+        .is_err());
+    }
+
+    #[test]
     fn typed_worker_payload_must_decode() {
-        assert!(daemon::prepare_worker_request(vec![
+        assert!(cli_request(&[
             WORKER_REQUEST_FLAG.into(),
             "54505245513031320100000009".into(),
         ])

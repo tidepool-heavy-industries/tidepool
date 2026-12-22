@@ -899,7 +899,7 @@ fn native_demand_actual_direct_and_daemon_stalled_reply_keep_original_deadline()
                 socket
                     .set_read_timeout(Some(Duration::from_secs(4)))
                     .unwrap();
-                socket.write_all(b"TPDTR006").unwrap();
+                socket.write_all(b"TPDTR007").unwrap();
                 socket.write_all(&epoch).unwrap();
                 socket.write_all(&[0, 0]).unwrap();
                 let mut accepted = [0; 9];
@@ -914,7 +914,7 @@ fn native_demand_actual_direct_and_daemon_stalled_reply_keep_original_deadline()
                 let mut child = OwnedChild(
                     Command::new(FRONTEND)
                         .env("TIDEPOOL_EXTRACT_WORKER", root.join("worker"))
-                        .arg("--compiler-endpoint-v1")
+                        .arg("--compiler-endpoint-v2")
                         .stdin(Stdio::piped())
                         .stdout(Stdio::piped())
                         .stderr(Stdio::null())
@@ -925,8 +925,8 @@ fn native_demand_actual_direct_and_daemon_stalled_reply_keep_original_deadline()
                 let mut reader = child.0.stdout.take().unwrap();
                 let mut identity = [0; 72];
                 reader.read_exact(&mut identity).unwrap();
-                assert_eq!(&identity[..8], b"TPCID002");
-                writer.write_all(b"TPDTR003").unwrap();
+                assert_eq!(&identity[..8], b"TPCID003");
+                writer.write_all(b"TPDTR008").unwrap();
                 writer.flush().unwrap();
                 let mut begin = [0];
                 reader.read_exact(&mut begin).unwrap();
@@ -954,11 +954,7 @@ fn native_demand_actual_direct_and_daemon_stalled_reply_keep_original_deadline()
                 };
             input.write_all(&deadline.to_le_bytes()).unwrap();
             frame(&mut input, root.as_os_str().as_bytes());
-            let argv = command.worker_argv();
-            input.write_all(&(argv.len() as u32).to_le_bytes()).unwrap();
-            for arg in argv {
-                frame(&mut input, arg.as_os_str().as_bytes());
-            }
+            frame(&mut input, &command.request_bytes());
             input.flush().unwrap();
             let mut demand = [0; 161];
             output.read_exact(&mut demand).unwrap();
@@ -1018,7 +1014,7 @@ fn preflight_epoch(root: &Path) -> [u8; 32] {
     socket.write_all(b"TPDPF001").unwrap();
     let mut identity = [0; 104];
     socket.read_exact(&mut identity).unwrap();
-    assert_eq!(&identity[..8], b"TPDPI004");
+    assert_eq!(&identity[..8], b"TPDPI005");
     identity[72..104].try_into().unwrap()
 }
 
