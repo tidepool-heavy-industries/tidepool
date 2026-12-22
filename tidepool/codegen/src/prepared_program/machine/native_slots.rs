@@ -44,18 +44,12 @@ impl PreparedMachine<'_> {
     }
 
     fn check_world_native_group(
-        &self,
-        instance: GroupInstanceId,
+        installed: &InstalledProgram<'_>,
         permit: &WorldNativeSlotPermit,
     ) -> Result<(), ExecutionError> {
         let request = &permit.request;
-        let installed = self
-            .programs
-            .get(&instance.program())
-            .ok_or(ExecutionError::UnknownProgram(instance.program()))?;
         if permit.owner.upgrade().is_none()
             || !request.matches_image_evidence(installed.program.get())
-            || !installed.roots_attached
             || !std::ptr::eq(installed.program.get(), request.image.as_ref())
         {
             return Err(Self::native_request_error(permit));
@@ -78,22 +72,21 @@ impl PreparedMachine<'_> {
         instance: GroupInstanceId,
         permit: &WorldNativeSlotPermit,
     ) -> Result<Weak<WorldNativeGroupMarker>, ExecutionError> {
-        self.check_world_native_group(instance, permit)?;
+        let installed = self.programs.attached_mut(instance.program())?;
+        Self::check_world_native_group(installed, permit)?;
         let binding = permit.request.binding_key();
-        let installed = self
-            .programs
-            .get_mut(&instance.program())
-            .expect("checked native group");
-        if let Some(marker) = &installed.native_group {
-            if marker.binding != binding {
-                return Err(Self::native_request_error(permit));
+        match &installed.attachment {
+            RootAttachment::Native(marker) if marker.binding == binding => {
+                Ok(Arc::downgrade(marker))
             }
-        } else {
-            installed.native_group = Some(Arc::new(WorldNativeGroupMarker { binding }));
+            RootAttachment::Attached => {
+                let marker = Arc::new(WorldNativeGroupMarker { binding });
+                let witness = Arc::downgrade(&marker);
+                installed.attachment = RootAttachment::Native(marker);
+                Ok(witness)
+            }
+            _ => Err(Self::native_request_error(permit)),
         }
-        Ok(Arc::downgrade(
-            installed.native_group.as_ref().expect("native marker"),
-        ))
     }
 
     /// Reconcile an actual selected anchor before considering lazy occupancy.
@@ -118,7 +111,6 @@ impl PreparedMachine<'_> {
                 return Err(Self::native_request_error(permit));
             }
             self.handle_is_evaluated(anchor.handle())?;
-            self.check_world_native_group(anchor.instance(), permit)?;
             if occupied.is_some_and(|other| other != anchor.instance()) {
                 return Err(Self::native_request_error(permit));
             }
@@ -141,13 +133,13 @@ impl PreparedMachine<'_> {
         witness: &WorldNativeInstanceWitness,
         permit: &WorldNativeSlotPermit,
     ) -> Result<(), ExecutionError> {
-        self.check_world_native_group(witness.instance, permit)?;
-        let installed = &self.programs[&witness.instance.program()];
+        let installed = self.programs.attached(witness.instance.program())?;
+        Self::check_world_native_group(installed, permit)?;
         let valid = witness.domain.ptr_eq(&permit.owner)
-            && installed.native_group.as_ref().is_some_and(|marker| {
-                witness.marker.ptr_eq(&Arc::downgrade(marker))
-                    && marker.binding == permit.request.binding_key()
-            });
+            && matches!(&installed.attachment,
+                RootAttachment::Native(marker)
+                    if witness.marker.ptr_eq(&Arc::downgrade(marker))
+                        && marker.binding == permit.request.binding_key());
         if !valid {
             return Err(Self::native_request_error(permit));
         }
@@ -210,7 +202,10 @@ impl PreparedMachine<'_> {
     pub fn commit_world_native_slots(&mut self, prepared: PreparedWorldNativeSlots) {
         for (permit, instance) in &prepared.entries {
             assert!(
-                self.check_world_native_group(*instance, permit).is_ok(),
+                self.programs
+                    .attached(instance.program())
+                    .and_then(|installed| Self::check_world_native_group(installed, permit))
+                    .is_ok(),
                 "exclusive native commit remains current"
             );
         }
@@ -249,10 +244,6 @@ impl PreparedMachine<'_> {
     }
 
     pub(super) fn invalidate_world_native_group(&mut self, group: GroupInstanceId) {
-        if let Some(installed) = self.programs.get_mut(&group.program()) {
-            installed.native_group = None;
-            installed.roots_attached = false;
-        }
         if let Some(aliases) = self.native_groups.remove(&group) {
             for (domain, binding) in aliases {
                 if let Some(slots) = self.native_domains.get_mut(&domain) {
@@ -701,7 +692,7 @@ mod tests {
         assert!(!table.validate_native_slot_permit(&tree, a, &first));
         machine.collect_major(machine.quiesce().unwrap()).unwrap();
         assert!(
-            machine.programs.contains_key(&group.program()),
+            machine.programs.attached(group.program()).is_ok(),
             "retained closure keeps actual CAF group live without table source roots"
         );
         let b = tree.mint_isolated();
@@ -877,7 +868,7 @@ mod tests {
             machine.native_domains.is_empty(),
             "dead fork metadata disappears despite surviving closure"
         );
-        assert!(machine.programs.contains_key(&group.program()));
+        assert!(machine.programs.attached(group.program()).is_ok());
         assert!(machine.release(closure));
         machine.collect_major(machine.quiesce().unwrap()).unwrap();
         assert_eq!(machine.residency().programs, 0);
@@ -1176,7 +1167,7 @@ mod tests {
         let installed_literal = machine.install_shared_batch(closed).unwrap()[0];
         let slot = &literal_image.import_slots[0];
         assert_eq!(
-            machine.programs[&installed_literal]
+            machine.programs.retained[&installed_literal]
                 .roots
                 .read(slot.slot)
                 .unwrap(),
@@ -1269,7 +1260,7 @@ mod tests {
             "retained marker alone is not liveness authority"
         );
         assert!(
-            machine.programs.contains_key(&group.program()),
+            matches!(machine.programs.attached(group.program()), Err(ExecutionError::DetachedProgram(id)) if id == group.program()),
             "metadata may remain while block roots are detached"
         );
         assert!(machine
@@ -1339,7 +1330,10 @@ mod tests {
         let slot = &consumer.import_slots[0];
         assert!(slot.literal_source.is_some());
         assert_eq!(
-            machine.programs[&installed].roots.read(slot.slot).unwrap(),
+            machine.programs.retained[&installed]
+                .roots
+                .read(slot.slot)
+                .unwrap(),
             slot.literal.as_ref().unwrap().as_ptr() as u64
         );
         let before = machine.residency().programs;

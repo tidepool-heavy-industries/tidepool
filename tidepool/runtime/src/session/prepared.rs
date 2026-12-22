@@ -765,6 +765,7 @@ impl PreparedRuntimeError {
                 // An evacuation refusal leaves both machines as they were.
                 | ExecutionError::Evacuation(_)
                 | ExecutionError::UnknownProgram(_)
+                | ExecutionError::DetachedProgram(_)
                 | ExecutionError::UnknownContinuation(_)
                 | ExecutionError::Answer(_)
                 | ExecutionError::Invariant(_)
@@ -4924,8 +4925,13 @@ impl PreparedEngine {
         Ok((imported.value.raw(), imported.imports))
     }
 
-    pub(crate) fn pending_parcel_import_identities(&self, parcel: &Parcel) -> Vec<SymbolIdentity> {
-        self.machine.pending_parcel_import_identities(parcel)
+    pub(crate) fn pending_parcel_import_identities(
+        &self,
+        parcel: &Parcel,
+    ) -> Result<Vec<SymbolIdentity>, PreparedRuntimeError> {
+        self.machine
+            .pending_parcel_import_identities(parcel)
+            .map_err(PreparedRuntimeError::Install)
     }
 
     /// The persistent root slot behind a retained handle, by its bare

@@ -507,6 +507,7 @@ fn package_literal_parcel_keeps_image_bytes_after_sender_drop() {
     receiver.pin(ids[0]).unwrap();
     assert!(receiver
         .pending_parcel_import_identities(&parcel)
+        .unwrap()
         .is_empty());
     let crate::prepared_program::ImportedParcel {
         value: arrived,

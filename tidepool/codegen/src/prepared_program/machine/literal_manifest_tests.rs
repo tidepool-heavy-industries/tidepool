@@ -178,6 +178,7 @@ fn parcel_image_admits_reused_literal_after_source_machine_drop() {
     assert!(imports.is_empty());
     let id = receiver
         .programs
+        .retained
         .iter()
         .find_map(|(&id, installed)| {
             std::ptr::eq(installed.program.get(), image.as_ref()).then_some(id)

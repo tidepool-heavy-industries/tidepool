@@ -7377,7 +7377,7 @@ where
                     "cannot import a parcel: the prepared machine is not installed".into(),
                 )))
             })?
-            .pending_parcel_import_identities(&parcel)
+            .pending_parcel_import_identities(&parcel)?
             .into_iter()
             .filter_map(|identity| {
                 parcel_library_binding(&identity).map(|binding| (identity, binding))
@@ -16086,7 +16086,8 @@ mod authored_publication_tests {
                 .state
                 .prepared()
                 .unwrap()
-                .pending_parcel_import_identities(&parcel.native),
+                .pending_parcel_import_identities(&parcel.native)
+                .unwrap(),
             identities
         );
         let revision = destination.state.bindings().mutation_revision();
@@ -16149,7 +16150,8 @@ mod authored_publication_tests {
                 .state
                 .prepared()
                 .unwrap()
-                .pending_parcel_import_identities(&parcel.native),
+                .pending_parcel_import_identities(&parcel.native)
+                .unwrap(),
             identities
         );
         let residency = destination.residency();
@@ -16208,6 +16210,7 @@ mod authored_publication_tests {
             .prepared()
             .unwrap()
             .pending_parcel_import_identities(&repeated.native)
+            .unwrap()
             .is_empty());
         let repeated_custody =
             source_action(&mut destination, &destination_lease, |destination, _| {

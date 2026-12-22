@@ -450,21 +450,30 @@ impl PreparedMachine<'_> {
     /// Already installed instances preserve their existing bindings and add
     /// no identities. This read-only query uses the importer's exact instance
     /// selection so a session can refuse occupied IDs before native mutations.
-    #[must_use]
-    pub fn pending_parcel_import_identities(&self, parcel: &Parcel) -> Vec<SymbolIdentity> {
-        self.missing_parcel_images(&parcel.images)
+    pub fn pending_parcel_import_identities(
+        &self,
+        parcel: &Parcel,
+    ) -> Result<Vec<SymbolIdentity>, ExecutionError> {
+        let (_, missing) = self.select_parcel_images(&parcel.images)?;
+        Ok(missing
             .into_iter()
             .flat_map(|entry| entry.imports.iter().map(|(identity, _)| identity.clone()))
             .collect::<std::collections::BTreeSet<_>>()
             .into_iter()
-            .collect()
+            .collect())
     }
 
-    fn missing_parcel_images<'p>(&self, images: &'p [ParcelImage]) -> Vec<&'p ParcelImage> {
-        images
+    fn select_parcel_images<'p>(
+        &self,
+        images: &'p [ParcelImage],
+    ) -> Result<(Vec<Option<ProgramId>>, Vec<&'p ParcelImage>), ExecutionError> {
+        let selected = self.match_instances(images.iter().map(|image| &image.instance))?;
+        let missing = images
             .iter()
-            .filter(|entry| !self.has_instance(&entry.instance))
-            .collect()
+            .zip(&selected)
+            .filter_map(|(image, program)| program.is_none().then_some(image))
+            .collect();
+        Ok((selected, missing))
     }
 
     /// Import a parcel exported by another machine: its objects become one
@@ -533,7 +542,7 @@ impl PreparedMachine<'_> {
             }
         });
         checked_sites?;
-        let missing = self.missing_parcel_images(&images);
+        let (selected, missing) = self.select_parcel_images(&images)?;
         // Check the complete admission, including ownerless constructors and
         // conflicts between different incoming images, before any registration.
         self.interner.check_absorb(
@@ -580,7 +589,7 @@ impl PreparedMachine<'_> {
             runtime_error(&self.machine, crate::host_fns::RuntimeError::HeapOverflow)
         })?;
         let mut handles = Vec::with_capacity(roots);
-        let mut installed_ids = Vec::new();
+        let mut installed_ids = Vec::with_capacity(missing.len());
         let mut provisional_headers = Vec::new();
         let mut gc_provisional_headers = Vec::new();
         let mut static_admission = None;
@@ -764,16 +773,6 @@ impl PreparedMachine<'_> {
                 outcome?
             };
 
-            let missing: Vec<(Arc<CompiledProgram>, Arc<InstanceImage>, ParcelImports)> = missing
-                .into_iter()
-                .map(|entry| {
-                    (
-                        Arc::clone(&entry.image),
-                        Arc::clone(&entry.instance),
-                        entry.imports.clone(),
-                    )
-                })
-                .collect();
             // Kept, not released: the caller (session layer) roots these in the
             // persistent binding store, so a later compiled program's import
             // resolves against the SAME live value the images below install
@@ -788,12 +787,12 @@ impl PreparedMachine<'_> {
                 handles.push(PreparedHandle::new(raw, rep));
             }
             let mut imported: Vec<(SymbolIdentity, PreparedHandle)> = Vec::new();
-            let mut kept_indices: std::collections::HashSet<usize> =
-                std::collections::HashSet::new();
-            let mut binding_roots = std::collections::BTreeMap::<SymbolIdentity, usize>::new();
-            for (image, instance, imports) in missing {
+            let mut kept = vec![false; handles.len()];
+            let mut binding_roots = std::collections::BTreeMap::<&SymbolIdentity, usize>::new();
+            for image in &missing {
                 let mut bindings = ImportBindings::new();
-                for (identity, index) in imports {
+                for (identity, index) in &image.imports {
+                    let index = *index;
                     let handle = handles
                         .get(index)
                         .copied()
@@ -802,24 +801,29 @@ impl PreparedMachine<'_> {
                         ))?;
                     bindings.insert(identity.clone(), handle);
                     if let std::collections::btree_map::Entry::Vacant(entry) =
-                        binding_roots.entry(identity.clone())
+                        binding_roots.entry(identity)
                     {
                         entry.insert(index);
-                        imported.push((identity, handle));
-                        kept_indices.insert(index);
+                        imported.push((identity.clone(), handle));
+                        kept[index] = true;
                     }
                 }
-                installed_ids.push(self.install_instance(image, instance, bindings)?);
+                installed_ids.push(self.install_parcel_instance(
+                    &image.image,
+                    &image.instance,
+                    bindings,
+                )?);
             }
             // Only the successful exact instance map can remap issued owners.
             // Existing instances retain their current local import custody.
-            let image_programs = images
-                .iter()
-                .map(|image| {
-                    self.program_for_instance(&image.instance)
-                        .expect("installed parcel instance")
+            let mut installed = installed_ids.iter().copied();
+            let image_programs = selected
+                .into_iter()
+                .map(|id| {
+                    id.or_else(|| installed.next())
+                        .ok_or(ExecutionError::Invariant("missing parcel install result"))
                 })
-                .collect::<Vec<_>>();
+                .collect::<Result<Vec<_>, _>>()?;
             let mapped_sites = SharedUnion::try_map_roots(sites.iter(), |leaf| {
                 leaf.iter()
                     .map(|dependency| {
@@ -839,10 +843,7 @@ impl PreparedMachine<'_> {
                 self.handles
                     .extend_handle_sites(handle.raw(), sites.clone());
             }
-            for (image, program) in images.iter().zip(&image_programs) {
-                if !installed_ids.contains(program) {
-                    continue;
-                }
+            for (image, program) in missing.iter().zip(&installed_ids) {
                 self.retain_parcel_import_sites(*program, &image.imports, &mapped_sites)?;
             }
             // Returned bindings conservatively retain custody for aliases of
@@ -866,11 +867,11 @@ impl PreparedMachine<'_> {
                 );
             }
             for (index, handle) in handles.iter().copied().enumerate().skip(1) {
-                if !kept_indices.contains(&index) {
+                if !kept[index] {
                     self.release(handle);
                 }
             }
-            Ok((handles[0], imported))
+            Ok((handles[0], imported, image_programs))
         })();
         match result {
             Ok(imported) => {
@@ -881,15 +882,10 @@ impl PreparedMachine<'_> {
                 if let Some(admission) = &mut static_admission {
                     admission.committed();
                 }
-                let (value, imports) = imported;
-                let programs = images
+                let (value, imports, image_programs) = imported;
+                let programs = image_programs
                     .into_iter()
-                    .map(|image| {
-                        let program = self
-                            .program_for_instance(&image.instance)
-                            .expect("successful parcel import installs every exact instance");
-                        (program, image.image)
-                    })
+                    .zip(images.into_iter().map(|image| image.image))
                     .collect();
                 Ok(ImportedParcel {
                     value,

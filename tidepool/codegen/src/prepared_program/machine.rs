@@ -153,11 +153,47 @@ impl GroupInstanceId {
     }
 }
 
+/// Detachment expires every native witness even when remembered edges
+/// still require the installation's descriptors and dispatch metadata.
+enum RootAttachment {
+    Attached,
+    Native(Arc<native_slots::WorldNativeGroupMarker>),
+    Detached,
+}
+
+#[derive(Default)]
+struct Installations<'code> {
+    /// Only installation and collection can use records with detached roots.
+    retained: BTreeMap<ProgramId, InstalledProgram<'code>>,
+}
+
+impl<'code> Installations<'code> {
+    fn attached(&self, id: ProgramId) -> Result<&InstalledProgram<'code>, ExecutionError> {
+        let program = self
+            .retained
+            .get(&id)
+            .ok_or(ExecutionError::UnknownProgram(id))?;
+        program.require_attachment(id)?;
+        Ok(program)
+    }
+
+    fn attached_mut(
+        &mut self,
+        id: ProgramId,
+    ) -> Result<&mut InstalledProgram<'code>, ExecutionError> {
+        let program = self
+            .retained
+            .get_mut(&id)
+            .ok_or(ExecutionError::UnknownProgram(id))?;
+        program.require_attachment(id)?;
+        Ok(program)
+    }
+}
+
 /// One installation's code custody, instance identity, machine-local roots,
 /// and the descriptor/dispatch rows retirement must remove.
 struct InstalledProgram<'code> {
-    roots_attached: bool,
-    native_group: Option<Arc<native_slots::WorldNativeGroupMarker>>,
+    attachment: RootAttachment,
     program: ProgramCustody<'code>,
     instance: Arc<InstanceImage>,
     /// Collector-updated words for this machine's tops and imports.
@@ -230,7 +266,7 @@ pub struct PreparedMachine<'code> {
     native_domains: HashMap<usize, native_slots::NativeDomainSlots>,
     native_groups:
         HashMap<GroupInstanceId, HashSet<(usize, tidepool_repr::native_code::NativeCodeId)>>,
-    programs: BTreeMap<ProgramId, InstalledProgram<'code>>,
+    programs: Installations<'code>,
     /// The next id [`Self::install`] mints; never decremented.
     next_program: u32,
     /// Programs a caller holds live regardless of reachability
@@ -860,7 +896,7 @@ impl<'code> PreparedMachine<'code> {
     /// being with the first install, whichever program that is.
     pub fn empty(options: PreparedMachineOptions) -> Result<Self, ExecutionError> {
         Ok(Self {
-            programs: BTreeMap::new(),
+            programs: Installations::default(),
             native_domains: HashMap::new(),
             native_groups: HashMap::new(),
             next_program: 0,
@@ -989,28 +1025,48 @@ impl<'code> PreparedMachine<'code> {
         self.install(ProgramCustody::Shared(image), instance, &imports)
     }
 
-    pub(crate) fn install_instance(
+    /// Match a manifest in one pass over the receiver. Each instance owns
+    /// distinct descriptor and static addresses even for identical code.
+    /// Both sides keep the Arcs alive throughout this operation.
+    pub(super) fn match_instances<'a>(
+        &self,
+        instances: impl ExactSizeIterator<Item = &'a Arc<InstanceImage>>,
+    ) -> Result<Vec<Option<ProgramId>>, ExecutionError> {
+        let mut selected = vec![None; instances.len()];
+        if selected.is_empty() {
+            return Ok(selected);
+        }
+        let mut requested = HashMap::with_capacity(selected.len());
+        for (index, instance) in instances.enumerate() {
+            if requested.insert(Arc::as_ptr(instance), index).is_some() {
+                return Err(ExecutionError::Invariant("duplicate parcel image instance"));
+            }
+        }
+        for (&id, program) in &self.programs.retained {
+            if let Some(index) = requested.remove(&Arc::as_ptr(&program.instance)) {
+                program.require_attachment(id)?;
+                selected[index] = Some(id);
+                if requested.is_empty() {
+                    break;
+                }
+            }
+        }
+        Ok(selected)
+    }
+
+    /// The parcel importer already selected every missing instance under
+    /// the same exclusive machine borrow.
+    pub(super) fn install_parcel_instance(
         &mut self,
-        image: Arc<CompiledProgram>,
-        instance: Arc<InstanceImage>,
+        image: &Arc<CompiledProgram>,
+        instance: &Arc<InstanceImage>,
         imports: ImportBindings,
     ) -> Result<ProgramId, ExecutionError> {
-        if self.has_instance(&instance) {
-            return Err(ExecutionError::Invariant(
-                "instance already installed on machine",
-            ));
-        }
-        self.install(ProgramCustody::Shared(image), instance, &imports)
-    }
-
-    pub(crate) fn program_for_instance(&self, instance: &Arc<InstanceImage>) -> Option<ProgramId> {
-        self.programs
-            .iter()
-            .find_map(|(id, installed)| Arc::ptr_eq(&installed.instance, instance).then_some(*id))
-    }
-
-    pub(crate) fn has_instance(&self, instance: &Arc<InstanceImage>) -> bool {
-        self.program_for_instance(instance).is_some()
+        self.install(
+            ProgramCustody::Shared(Arc::clone(image)),
+            Arc::clone(instance),
+            &imports,
+        )
     }
 
     /// The program whose objects carry `header`, if any program owns it
@@ -1042,10 +1098,7 @@ impl<'code> PreparedMachine<'code> {
         ),
         ExecutionError,
     > {
-        let installed = self
-            .programs
-            .get(&id)
-            .ok_or(ExecutionError::UnknownProgram(id))?;
+        let installed = self.programs.attached(id)?;
         let image = installed
             .program
             .shared()
@@ -1072,10 +1125,7 @@ impl<'code> PreparedMachine<'code> {
         imports: &super::evacuation::ParcelImports,
         mapped_sites: &[SiteDependencies],
     ) -> Result<(), ExecutionError> {
-        let installed = self
-            .programs
-            .get_mut(&program)
-            .ok_or(ExecutionError::UnknownProgram(program))?;
+        let installed = self.programs.attached_mut(program)?;
         for (identity, root) in imports {
             let slot = installed
                 .program
@@ -1095,7 +1145,7 @@ impl<'code> PreparedMachine<'code> {
 
     fn native_export(&self, handle: PreparedHandle) -> Option<ExactExport<'_>> {
         let (program, binding) = self.handles.native_export(handle.raw)?;
-        let source = self.programs.get(&program)?;
+        let source = self.programs.attached(program).ok()?;
         Some(ExactExport {
             image: source.program.get(),
             environment: &source.environment,
@@ -1203,11 +1253,10 @@ impl<'code> PreparedMachine<'code> {
         if !statics.is_empty() {
             self.region_owners.insert(statics.address_range().start, id);
         }
-        self.programs.insert(
+        self.programs.retained.insert(
             id,
             InstalledProgram {
-                roots_attached: true,
-                native_group: None,
+                attachment: RootAttachment::Attached,
                 program,
                 instance,
                 roots,
@@ -1565,9 +1614,7 @@ impl<'code> PreparedMachine<'code> {
     /// closes the host's install-to-first-binding gap. Native-instance handles
     /// independently retain their defining program for their own lifetime.
     pub fn pin(&mut self, program: ProgramId) -> Result<(), ExecutionError> {
-        if !self.programs.contains_key(&program) {
-            return Err(ExecutionError::UnknownProgram(program));
-        }
+        self.programs.attached(program)?;
         self.pins.insert(program);
         Ok(())
     }
@@ -1605,9 +1652,10 @@ impl<'code> PreparedMachine<'code> {
     pub fn residency(&self) -> ResidencyCounts {
         let (callable_rows, enter_rows) = self.machine.prepared_entry_rows();
         ResidencyCounts {
-            programs: self.programs.len(),
+            programs: self.programs.retained.len(),
             block_words: self
                 .programs
+                .retained
                 .values()
                 .map(|installed| installed.roots.len())
                 .sum(),
@@ -1672,6 +1720,7 @@ impl<'code> PreparedMachine<'code> {
         let live = self.mark_live_programs(ProgramRoots::Machine)?;
         let retiring: BTreeSet<ProgramId> = self
             .programs
+            .retained
             .keys()
             .copied()
             .filter(|id| !live.contains(id))
@@ -1717,7 +1766,7 @@ impl<'code> PreparedMachine<'code> {
         // batch. Deferred programs still own every header they need.
         let retired_headers: HashSet<_> = releasing
             .iter()
-            .flat_map(|id| self.programs[id].owned_headers.iter().copied())
+            .flat_map(|id| self.programs.retained[id].owned_headers.iter().copied())
             .collect();
         if !retired_headers.is_empty() {
             self.descriptors
@@ -1743,7 +1792,7 @@ impl<'code> PreparedMachine<'code> {
         retiring: &BTreeSet<ProgramId>,
     ) -> Result<crate::old_space::PreparedCompactionStats, ExecutionError> {
         let mut block_roots = Vec::new();
-        for (id, installed) in &self.programs {
+        for (id, installed) in &self.programs.retained {
             if retiring.contains(id) {
                 continue;
             }
@@ -1854,7 +1903,7 @@ impl<'code> PreparedMachine<'code> {
         let mut visited: HashSet<usize> = HashSet::new();
         loop {
             if let Some(id) = program_work.pop() {
-                if let Some(installed) = self.programs.get(&id) {
+                if let Some(installed) = self.programs.retained.get(&id) {
                     site_visitor.visit_many(
                         installed.sites.values().map(SiteDependencies::graph),
                         |sites| {
@@ -1903,17 +1952,18 @@ impl<'code> PreparedMachine<'code> {
 
     /// Retirement step 1 for one unreachable program: deregister and zero
     /// its block roots and forget remembered slots inside its block and
-    /// statics. The program stays installed; its objects become garbage for
-    /// the next collection. Idempotent, so a deferred program detaches again.
+    /// statics. Once detached, metadata can wait for subsequent collections
+    /// without retaining any of its former environment.
     fn detach_roots(&mut self, id: ProgramId) -> Result<(), ExecutionError> {
-        if !self.programs.contains_key(&id) {
-            return Err(ExecutionError::UnknownProgram(id));
-        }
-        self.invalidate_world_native_group(GroupInstanceId::from(id));
         let installed = self
             .programs
-            .get(&id)
+            .retained
+            .get_mut(&id)
             .ok_or(ExecutionError::UnknownProgram(id))?;
+        if matches!(installed.attachment, RootAttachment::Detached) {
+            return Ok(());
+        }
+        installed.attachment = RootAttachment::Detached;
         let block = &installed.roots;
         let mut roots = Vec::with_capacity(block.len());
         for slot in 0..block.len() {
@@ -1932,6 +1982,7 @@ impl<'code> PreparedMachine<'code> {
         let range = installed.statics.address_range();
         self.machine
             .forget_remembered_range(range.start as *const u8, range.end as *const u8);
+        self.invalidate_world_native_group(GroupInstanceId::from(id));
         Ok(())
     }
 
@@ -1940,8 +1991,7 @@ impl<'code> PreparedMachine<'code> {
     /// the root-block words freed. Infallible: the caller checked the
     /// descriptor space is installed, and an unknown id releases nothing.
     fn release_metadata(&mut self, id: ProgramId) -> usize {
-        self.invalidate_world_native_group(GroupInstanceId::from(id));
-        let Some(installed) = self.programs.remove(&id) else {
+        let Some(installed) = self.programs.retained.remove(&id) else {
             return 0;
         };
         self.pins.remove(&id);
@@ -1984,8 +2034,11 @@ impl<'code> PreparedMachine<'code> {
         &mut self,
         imported: &[ProgramId],
     ) -> Result<(), ExecutionError> {
+        // Rollback has no external receipt. Preserve even previously detached
+        // metadata until a collection whose retirements the caller can drain.
         let temporary_pins: Vec<_> = self
             .programs
+            .retained
             .keys()
             .copied()
             .filter(|id| !imported.contains(id) && !self.pins.contains(id))
@@ -2335,10 +2388,7 @@ impl<'code> PreparedMachine<'code> {
             .continuation(id)
             .ok_or(ExecutionError::UnknownContinuation(id))?;
         let (realm, evidence) = (frame.realm, frame.evidence);
-        let program = self
-            .programs
-            .get(&evidence.runner)
-            .ok_or(ExecutionError::UnknownProgram(evidence.runner))?;
+        let program = self.programs.attached(evidence.runner)?;
         let statics = self
             .static_catalog
             .as_ref()
@@ -2648,7 +2698,7 @@ impl<'code> PreparedMachine<'code> {
 
     #[cfg(test)]
     pub(crate) fn persistent_roots_count(&self, id: ProgramId) -> usize {
-        let Some(program) = self.programs.get(&id) else {
+        let Some(program) = self.programs.retained.get(&id) else {
             return 0;
         };
         // A program-scoped count: the machine's registered persistent roots
@@ -2686,7 +2736,7 @@ impl<'code> PreparedMachine<'code> {
         id: ProgramId,
         identity: &tidepool_repr::execution_schema::SymbolIdentity,
     ) -> bool {
-        let Some(program) = self.programs.get(&id) else {
+        let Some(program) = self.programs.retained.get(&id) else {
             return false;
         };
         let compiled = program.program.get();
@@ -2706,7 +2756,7 @@ impl<'code> PreparedMachine<'code> {
     /// The program's top words (its block without the import words).
     #[cfg(test)]
     pub(crate) fn top_words(&self, id: ProgramId) -> Vec<u64> {
-        let Some(program) = self.programs.get(&id) else {
+        let Some(program) = self.programs.retained.get(&id) else {
             return Vec::new();
         };
         let compiled = program.program.get();
@@ -2741,10 +2791,7 @@ impl<'code> PreparedMachine<'code> {
         value: ValueId,
     ) -> Result<PreparedHandle, ExecutionError> {
         self.ensure_handle_access()?;
-        let installed = self
-            .programs
-            .get(&id)
-            .ok_or(ExecutionError::UnknownProgram(id))?;
+        let installed = self.programs.attached(id)?;
         let sites = SiteDependencies::union_many(installed.sites.values());
         let compiled = installed.program.get();
         if compiled.byte_tops.contains_key(&value) {
@@ -2945,12 +2992,7 @@ impl<'code> PreparedMachine<'code> {
             .filter(|(word, _)| *word != 0)
             .ok_or(ExecutionError::UnknownPreparedHandle)?;
         let cancel = self.handles.cancel_flag(realm);
-        let program = self
-            .programs
-            .get(&id)
-            .ok_or(ExecutionError::UnknownProgram(id))?
-            .program
-            .get();
+        let program = self.programs.attached(id)?.program.get();
         let native_stack =
             NativeStackScope::borrowed(&self.machine).map_err(runtime_error_without_machine)?;
         let admission = native_stack
@@ -3103,10 +3145,7 @@ impl<'code> PreparedMachine<'code> {
             .as_ref()
             .ok_or(ExecutionError::Invariant("run: no static catalog"))?
             .borrow();
-        let program = self
-            .programs
-            .get(&id)
-            .ok_or(ExecutionError::UnknownProgram(id))?;
+        let program = self.programs.attached(id)?;
         let native_stack =
             NativeStackScope::borrowed(&self.machine).map_err(runtime_error_without_machine)?;
         let admission = native_stack
@@ -3167,10 +3206,7 @@ impl<'code> PreparedMachine<'code> {
             .as_ref()
             .ok_or(ExecutionError::Invariant("run: no static catalog"))?
             .borrow();
-        let program = self
-            .programs
-            .get(&id)
-            .ok_or(ExecutionError::UnknownProgram(id))?;
+        let program = self.programs.attached(id)?;
         let native_stack =
             NativeStackScope::borrowed(&self.machine).map_err(runtime_error_without_machine)?;
         let admission = native_stack
@@ -3325,6 +3361,13 @@ fn bind_exact_imports<'a>(
 }
 
 impl<'code> InstalledProgram<'code> {
+    fn require_attachment(&self, id: ProgramId) -> Result<(), ExecutionError> {
+        match self.attachment {
+            RootAttachment::Detached => Err(ExecutionError::DetachedProgram(id)),
+            RootAttachment::Attached | RootAttachment::Native(_) => Ok(()),
+        }
+    }
+
     /// Use the same representation classification as root registration.
     fn reference_slots(&self) -> impl Iterator<Item = usize> + '_ {
         self.program.get().reference_slots()
@@ -6798,9 +6841,12 @@ mod tests {
         )
         .expect("right installs an unrelated base image");
         let before = right.residency().programs;
-        let pending = right.pending_parcel_import_identities(&parcel);
+        let pending = right.pending_parcel_import_identities(&parcel).unwrap();
         assert_eq!(pending, vec![thunk_to_closure_identity()]);
-        assert!(left.pending_parcel_import_identities(&parcel).is_empty());
+        assert!(left
+            .pending_parcel_import_identities(&parcel)
+            .unwrap()
+            .is_empty());
         assert_eq!(right.residency().programs, before);
         let crate::prepared_program::ImportedParcel {
             value: arrived,
@@ -6820,7 +6866,10 @@ mod tests {
         let repeated = left
             .export_parcel(entry)
             .expect("export the same instances again");
-        assert!(right.pending_parcel_import_identities(&repeated).is_empty());
+        assert!(right
+            .pending_parcel_import_identities(&repeated)
+            .unwrap()
+            .is_empty());
         let crate::prepared_program::ImportedParcel {
             value: repeated_value,
             imports: repeated_imports,
@@ -9539,8 +9588,8 @@ mod tests {
         let second_consumer = machine
             .install_shared(consumer_code, second_imports)
             .expect("same consumer code installs with another import");
-        let first_install = &machine.programs[&first_consumer];
-        let second_install = &machine.programs[&second_consumer];
+        let first_install = &machine.programs.retained[&first_consumer];
+        let second_install = &machine.programs.retained[&second_consumer];
         assert!(!Arc::ptr_eq(
             &first_install.instance,
             &second_install.instance
@@ -10892,7 +10941,7 @@ mod tests {
                 .unwrap();
             assert_ne!(dependency.owner(), issuer);
             assert_eq!(
-                receiver.programs[&dependency.owner()]
+                receiver.programs.retained[&dependency.owner()]
                     .program
                     .get()
                     .definition_facts()
@@ -11247,7 +11296,7 @@ mod tests {
                         .to_set()
                         .iter()
                         .map(|site| {
-                            machine.programs[&site.owner()]
+                            machine.programs.retained[&site.owner()]
                                 .program
                                 .get()
                                 .definition_facts()
@@ -11733,7 +11782,7 @@ mod tests {
     #[test]
     fn active_intrinsic_program_refuses_nesting_and_clears_on_scope_exit() {
         let (machine, program) = machine();
-        let compiled = machine.programs[&program].program.get();
+        let compiled = machine.programs.retained[&program].program.get();
         let statics = machine
             .static_catalog
             .as_ref()
@@ -12345,6 +12394,76 @@ mod tests {
     }
 
     #[test]
+    fn metadata_retained_for_remembered_slots_cannot_supply_a_parcel_installation() {
+        use tidepool_heap::external_storage::ExternalStorageKind::BoxedArray;
+        let image = Arc::new(managed_roundtrip_program());
+        let (mut machine, program) = PreparedMachine::new_shared(
+            image,
+            PreparedMachineOptions {
+                nursery_bytes: RunOptions::default().nursery_bytes,
+            },
+        )
+        .unwrap();
+        let handle = machine.retain_top(program, ValueId(1)).unwrap();
+        let parcel = machine.export_parcel(handle).unwrap();
+        let retry = machine.export_parcel(handle).unwrap();
+        assert!(parcel
+            .images()
+            .iter()
+            .any(|image| image.names_instance(&machine.programs.retained[&program].instance)));
+        let pointer = machine.handle_current_pointer(handle).unwrap() as *mut u8;
+        let payload = machine
+            .machine
+            .allocate_external_storage(BoxedArray, 1)
+            .unwrap();
+        machine
+            .machine
+            .store_external_element(payload, 0, pointer)
+            .unwrap();
+        machine
+            .machine
+            .retain_external_payloads(&[(payload as usize, BoxedArray)])
+            .unwrap();
+        assert!(machine.release(handle));
+        let receipt = machine.collect_major(machine.quiesce().unwrap()).unwrap();
+        assert_eq!(receipt.deferred, [program]);
+        assert!(machine.top_words(program).iter().all(|word| *word == 0));
+        let before = machine.residency();
+        let call = PreparedCallOptions {
+            observation_budget: 100,
+            collect_before_observation: false,
+        };
+        for result in [
+            machine.pending_parcel_import_identities(&parcel).map(drop),
+            machine.import_parcel(parcel, RealmId::ROOT).map(drop),
+            machine.pin(program),
+            machine.retain_top(program, ValueId(1)).map(drop),
+            machine
+                .run_entry(program, ValueId(0), &[], call, RealmId::ROOT)
+                .map(drop),
+            machine
+                .run_entry_retained(program, ValueId(0), &[], call, RealmId::ROOT)
+                .map(drop),
+        ] {
+            assert!(
+                matches!(result, Err(ExecutionError::DetachedProgram(id)) if id == program),
+                "{result:?}"
+            );
+        }
+        assert_eq!(machine.residency(), before);
+        machine
+            .machine
+            .store_external_element(payload, 0, std::ptr::null_mut())
+            .unwrap();
+        let receipt = machine.collect_major(machine.quiesce().unwrap()).unwrap();
+        assert_eq!(receipt.programs, [program]);
+        let restored = machine.import_parcel(retry, RealmId::ROOT).unwrap();
+        assert_eq!(restored.programs.len(), 1);
+        assert_ne!(restored.programs[0].0, program);
+        assert!(machine.release(restored.value));
+    }
+
+    #[test]
     fn remembered_static_function_defers_metadata_until_slot_clears() {
         check_remembered_target(managed_roundtrip_program(), ValueId(1));
     }
@@ -12379,7 +12498,7 @@ mod tests {
             imports,
         )
         .unwrap();
-        let installed = &machine.programs[&holder];
+        let installed = &machine.programs.retained[&holder];
         let slot = installed.program.get().top_slots[&ValueId(50)];
         let wrapper = installed.roots.read(slot).unwrap() as *mut u8;
         check_slot_lifetime(&mut machine, thunk, wrapper, deferred, holder);
@@ -12541,7 +12660,7 @@ mod tests {
             vec![id],
             "nothing references the byte-top program's own top, so it retires"
         );
-        assert!(machine.programs.is_empty());
+        assert!(machine.programs.retained.is_empty());
         assert_eq!(
             machine
                 .machine
@@ -12566,6 +12685,7 @@ mod tests {
         .expect("first byte-top program installs");
         let first_address = machine
             .programs
+            .retained
             .get(&first)
             .expect("just installed")
             .program
@@ -12623,7 +12743,7 @@ mod tests {
         let token = machine.quiesce().expect("quiescent");
         let receipt = machine.collect_major(token).expect("major collection");
         assert_eq!(receipt.programs, vec![first]);
-        assert!(machine.programs.contains_key(&second));
+        assert!(machine.programs.retained.contains_key(&second));
         assert_eq!(
             machine.machine.resolve_literal_bytes(|pool| pool
                 .read_range(second_address, 9)

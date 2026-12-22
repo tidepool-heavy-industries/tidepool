@@ -499,10 +499,7 @@ impl PreparedMachine<'_> {
             return Err(mismatch());
         }
         let value = requested.value();
-        let installed = self
-            .programs
-            .get(&anchor.instance().program())
-            .ok_or(ExecutionError::UnknownProgram(anchor.instance().program()))?;
+        let installed = self.programs.attached(anchor.instance().program())?;
         let image = installed.program.get();
         if image.certified_source.as_ref()
             != Some(&(requested.owner().clone(), requested.original_ordinal()))
@@ -555,10 +552,7 @@ impl PreparedMachine<'_> {
         self.handle_is_evaluated(requested.anchor().handle())?;
         let image = self
             .programs
-            .get(&requested.anchor().instance().program())
-            .ok_or(ExecutionError::UnknownProgram(
-                requested.anchor().instance().program(),
-            ))?
+            .attached(requested.anchor().instance().program())?
             .program
             .get();
         if image.certified_source.as_ref()
@@ -601,8 +595,7 @@ impl PreparedMachine<'_> {
         self.handle_is_evaluated(lease.handle())?;
         let image = self
             .programs
-            .get(&lease.instance().program())
-            .ok_or(ExecutionError::UnknownProgram(lease.instance().program()))?
+            .attached(lease.instance().program())?
             .program
             .get();
         let mismatch = || ExecutionError::BatchSourceContract(Box::new(lease.export().clone()));
@@ -1019,11 +1012,10 @@ impl PreparedMachine<'_> {
                 self.compiled_code_bytes += candidate.image.pipeline.code_bytes();
             }
             let image_instance = candidate.image.image_instance_id();
-            self.programs.insert(
+            self.programs.retained.insert(
                 id,
                 InstalledProgram {
-                    roots_attached: true,
-                    native_group: None,
+                    attachment: RootAttachment::Attached,
                     program: ProgramCustody::Shared(candidate.image),
                     statics: Arc::clone(&candidate.instance.statics),
                     instance: candidate.instance,
@@ -1688,7 +1680,10 @@ mod tests {
             payload,
             false,
         );
-        let offered_signature = machine.programs[&producer].program.get().top_exports[&ValueId(0)]
+        let offered_signature = machine.programs.retained[&producer]
+            .program
+            .get()
+            .top_exports[&ValueId(0)]
             .entry_signature
             .clone();
         let receipt = machine
@@ -1815,8 +1810,10 @@ mod tests {
                         .unwrap(),
                 );
             }
-            let offered_signature = machine.programs[&producer].program.get().top_exports
-                [&ValueId(0)]
+            let offered_signature = machine.programs.retained[&producer]
+                .program
+                .get()
+                .top_exports[&ValueId(0)]
                 .entry_signature
                 .clone();
             let mut issuers = Vec::new();
@@ -1875,7 +1872,7 @@ mod tests {
             let own_slot = chain_code.import_slots[0].slot;
             let target_slot = chain_code.import_slots[1].slot;
             for index in 0..n {
-                let slots = &machine.programs[&receipt.programs[index]].sites;
+                let slots = &machine.programs.retained[&receipt.programs[index]].sites;
                 assert_eq!(
                     slots[&own_slot]
                         .to_set()
@@ -1901,7 +1898,8 @@ mod tests {
                 .retain_top(receipt.programs[n - 1], ValueId(0))
                 .unwrap();
             let unrelated_program = receipt.programs[n];
-            let unrelated_instance = Arc::downgrade(&machine.programs[&unrelated_program].instance);
+            let unrelated_instance =
+                Arc::downgrade(&machine.programs.retained[&unrelated_program].instance);
             let original_owners = issuers[..n].iter().copied().collect::<BTreeSet<_>>();
             assert_eq!(
                 machine
@@ -1926,6 +1924,7 @@ mod tests {
                 let roots = machine.handles.site_dependency_roots().chain(
                     machine
                         .programs
+                        .retained
                         .values()
                         .flat_map(|program| program.sites.values()),
                 );
@@ -1946,11 +1945,11 @@ mod tests {
             // correct issuer for an individual imported slot.
             let chain_instances = receipt.programs[..n]
                 .iter()
-                .map(|program| Arc::downgrade(&machine.programs[program].instance))
+                .map(|program| Arc::downgrade(&machine.programs.retained[program].instance))
                 .collect::<Vec<_>>();
             let issuer_instances = issuers[..n]
                 .iter()
-                .map(|program| Arc::downgrade(&machine.programs[program].instance))
+                .map(|program| Arc::downgrade(&machine.programs.retained[program].instance))
                 .collect::<Vec<_>>();
             let parcel = machine.export_parcel(retained).unwrap();
             assert!(machine.release(retained));
@@ -1994,7 +1993,7 @@ mod tests {
                 .all(|site| !original_owners.contains(&site.owner())));
             for site in &mapped {
                 assert_eq!(
-                    receiver.programs[&site.owner()]
+                    receiver.programs.retained[&site.owner()]
                         .program
                         .get()
                         .definition_facts()
@@ -2006,6 +2005,7 @@ mod tests {
             let destination_for = |instance: &std::sync::Weak<InstanceImage>| {
                 let matches = receiver
                     .programs
+                    .retained
                     .iter()
                     .filter(|(_, program)| {
                         std::sync::Weak::ptr_eq(instance, &Arc::downgrade(&program.instance))
@@ -2022,7 +2022,7 @@ mod tests {
             let mut own_words = BTreeSet::new();
             let mut expected_binding_owners = BTreeSet::new();
             for (index, instance) in chain_instances.iter().enumerate() {
-                let program = &receiver.programs[&destination_for(instance)];
+                let program = &receiver.programs.retained[&destination_for(instance)];
                 let own_word = program.roots.read(own_slot).unwrap();
                 own_words.insert(own_word);
                 if own_word == binding_word {

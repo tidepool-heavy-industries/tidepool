@@ -100,6 +100,11 @@ pub enum ExecutionError {
     BatchImportContract(Box<BatchImportContractMismatch>),
     #[error("program {0:?} is not installed on this machine")]
     UnknownProgram(ProgramId),
+    /// A remembered edge still needs the descriptors, but the machine has
+    /// already dropped the installation's environment. Retry a parcel import
+    /// only after a subsequent collection has retired the metadata.
+    #[error("program {0:?} has detached roots pending retirement")]
+    DetachedProgram(ProgramId),
     /// No frame is parked under this id on this machine: never parked here,
     /// already taken by a resume or abort, or dropped when its resource scope closes.
     #[error("continuation {0:?} is not parked on this machine")]
