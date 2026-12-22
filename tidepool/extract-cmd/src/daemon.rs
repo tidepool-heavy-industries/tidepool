@@ -55,7 +55,7 @@ use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, ExitStatus, Output, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use serde::de::{self, MapAccess, Visitor};
@@ -3024,11 +3024,11 @@ impl Job {
     }
 }
 
-/// A reservation may outlive the acceptance write. Only a complete ACK
-/// transfers the job and the responsibility to settle its admission.
+/// A complete ACK transfers the job, its grants and responsibility for
+/// settling the admission together. An empty lane handoff owns none of them.
 struct PendingJob {
     queued_at: Instant,
-    accepted: std::sync::mpsc::Receiver<AwaitingBegin>,
+    accepted: AwaitingBegin,
     permit: Option<AdmissionPermit>,
     resource_permit: ResourcePermit,
 }
@@ -3759,10 +3759,49 @@ enum Admission {
 // Dropping one group wakes all its idle lanes. Its supervisor can then
 // finish when the last busy lane releases its rotation sender.
 struct ProcessSenders {
-    lanes: Vec<std::sync::mpsc::SyncSender<PendingJob>>,
+    lanes: Vec<LaneSender>,
 }
 
-type ProcessReceivers = Vec<std::sync::mpsc::Receiver<PendingJob>>;
+type LaneReceiver = mpsc::Receiver<mpsc::Receiver<PendingJob>>;
+type ProcessReceivers = Vec<LaneReceiver>;
+
+fn receive_accepted(lane: &LaneReceiver) -> Option<PendingJob> {
+    // An empty handoff can disconnect when superseded or at shutdown.
+    // Only closure of the lane itself ends the stream of accepted jobs.
+    lane.iter().flatten().next()
+}
+
+struct LaneSender {
+    queue: mpsc::SyncSender<mpsc::Receiver<PendingJob>>,
+    vacant: Option<mpsc::SyncSender<PendingJob>>,
+}
+
+impl LaneSender {
+    fn open() -> (Self, LaneReceiver) {
+        let (queue, rx) = mpsc::sync_channel(1);
+        (
+            Self {
+                queue,
+                vacant: None,
+            },
+            rx,
+        )
+    }
+
+    /// Check that the lane is still connected before acknowledging the job.
+    /// A failed ACK can leave an empty handoff in the one-entry queue. Reuse
+    /// it if still queued, or disconnect it if the lane already took it.
+    fn reserve(&mut self) -> Option<(&mut Self, mpsc::SyncSender<PendingJob>)> {
+        let (tx, rx) = mpsc::sync_channel(1);
+        let vacant = self.vacant.take();
+        let handoff = match self.queue.try_send(rx) {
+            Ok(()) => tx,
+            Err(mpsc::TrySendError::Full(_)) => vacant?,
+            Err(mpsc::TrySendError::Disconnected(_)) => return None,
+        };
+        Some((self, handoff))
+    }
+}
 
 // Only the accept thread can issue an admission. Both immediate and
 // queued grants publish their identity before the lane may begin work.
@@ -3788,9 +3827,7 @@ impl<'a> JobDispatcher<'a> {
             .len();
         let (senders, receivers) = (0..workers)
             .map(|_| {
-                let (lanes, receivers) = (0..resources.lanes)
-                    .map(|_| std::sync::mpsc::sync_channel(1))
-                    .unzip();
+                let (lanes, receivers) = (0..resources.lanes).map(|_| LaneSender::open()).unzip();
                 (Some(ProcessSenders { lanes }), receivers)
             })
             .unzip();
@@ -3902,26 +3939,20 @@ impl<'a> JobDispatcher<'a> {
         // Queue ownership includes the issued identity: receiver drop can release
         // an accepted permit before a worker ever observes the pending job.
         resource_permit.identity = Some((epoch, admission_id));
-        let (accepted_tx, accepted_rx) = std::sync::mpsc::sync_channel(1);
         tracing::info!(daemon_epoch = %hex(&epoch.0), admission_id = admission_id.get(),
         workload = ?workload, worker_slot, worker_lane,
         compiler_jobs = resource_permit.grant.jobs, compiler_capabilities = resource_permit.grant.capabilities,
         "compiler resources reserved");
-        let pending = PendingJob {
-            queued_at: Instant::now(),
-            accepted: accepted_rx,
-            permit,
-            resource_permit,
-        };
-        if !self.senders[worker_slot]
-            .as_ref()
-            .is_some_and(|process| process.lanes[worker_lane].try_send(pending).is_ok())
-        {
+        let queued_at = Instant::now();
+        let Some((lane, handoff)) = self.senders[worker_slot]
+            .as_mut()
+            .and_then(|process| process.lanes[worker_lane].reserve())
+        else {
             // A slot can disappear between reservation and delivery. Nothing
             // was accepted. Only the pool owner can decide the endpoint is lost.
             write_busy(&mut connection).ok();
             return Admission::Continue;
-        }
+        };
         if connection
             .write_all(&[ACCEPTED])
             .and_then(|()| connection.write_all(&admission_id.get().to_le_bytes()))
@@ -3929,12 +3960,15 @@ impl<'a> JobDispatcher<'a> {
             .is_ok()
         {
             // If the receiver retired during ACK, the returned job still
-            // owns its terminal. Never transfer a partially acknowledged job.
-            if let Err(std::sync::mpsc::SendError(unclaimed)) =
-                accepted_tx.send(AwaitingBegin::new(job, epoch, admission_id))
-            {
-                drop(unclaimed);
-            }
+            // owns its terminal. Only accepted jobs take permits into the lane.
+            drop(handoff.send(PendingJob {
+                queued_at,
+                accepted: AwaitingBegin::new(job, epoch, admission_id),
+                permit,
+                resource_permit,
+            }));
+        } else {
+            lane.vacant = Some(handoff);
         }
         Admission::Continue
     }
@@ -4254,21 +4288,12 @@ fn serve_workers(
                 // fresh worker's memo before it warmed up.
                 let mut early_replacements = 0u64;
                 let mut transaction_ordinal = 0u64;
-                loop {
-                    let pending = job_rx.recv();
-                    let Ok(pending) = pending else {
-                        break;
-                    };
+                while let Some(pending) = receive_accepted(&job_rx) {
                     let _permit = pending.permit;
                     let resource_permit = pending.resource_permit;
                     let workload = resource_permit.workload;
                     let grant = resource_permit.grant;
-                    // The accept thread reserves the slot before writing the
-                    // acceptance marker. A failed write drops this sender and
-                    // the worker must not execute that unacknowledged job.
-                    let Ok(accepted) = pending.accepted.recv() else {
-                        continue;
-                    };
+                    let accepted = pending.accepted;
                     // This admission remains independent of any incarnation
                     // until BEGIN. Never retry once handed to the worker.
                     let ready = if worker.is_running() {
@@ -5142,10 +5167,8 @@ fn serve_shared(
             let dispatch = tracing::dispatcher::get_default(Clone::clone);
             threads.spawn(move || {
                 let _dispatch = tracing::dispatcher::set_default(&dispatch);
-                for pending in rx {
-                    let Ok(accepted) = pending.accepted.recv() else {
-                        continue;
-                    };
+                while let Some(pending) = receive_accepted(&rx) {
+                    let accepted = pending.accepted;
                     let mut state = process.lock().unwrap_or_else(|e| e.into_inner());
                     // A grant remains independent of any process until BEGIN.
                     // Older clients may still be doing host work when the
@@ -8249,10 +8272,9 @@ mod tests {
         }
         assert_eq!(dispatcher.next, Some(test_admission(2)));
         assert_eq!(resources.usage.lock().unwrap().grant_count(None), 1);
-        let pending = receivers[0][0].try_recv().unwrap();
-        let accepted = pending.accepted.try_recv().unwrap();
-        assert_eq!(accepted.admission_id, AdmissionId::FIRST);
-        drop(accepted);
+        drop(dispatcher);
+        let pending = receive_accepted(&receivers[0][0]).unwrap();
+        assert_eq!(pending.accepted.admission_id, AdmissionId::FIRST);
         drop(pending);
         assert_eq!(resources.usage.lock().unwrap().grant_count(None), 0);
     }
@@ -8468,6 +8490,48 @@ mod tests {
     }
 
     #[test]
+    fn failed_acceptance_leaves_the_serial_successor_available_before_drain() {
+        let resources = ResourceAdmission::new(1, WARM_WORKER_MB);
+        let capacity = admission_capacity(4, WARM_WORKER_MB);
+        let active = resources
+            .acquire_with_capacity(CompileWorkload::Foreground, capacity)
+            .unwrap();
+        let (mut dispatcher, receivers) =
+            JobDispatcher::open(&resources, DaemonEpoch([9; 32]), true);
+        let (connection, peer) = UnixStream::pair().unwrap();
+        peer.shutdown(Shutdown::Read).unwrap();
+        dispatcher.admit_now(
+            CompileWorkload::Foreground,
+            Job::Transaction(connection, None),
+            capacity,
+        );
+        assert_eq!(dispatcher.next, Some(test_admission(2)));
+        assert_eq!(resources.usage.lock().unwrap().grant_count(None), 1);
+
+        // The active worker has not touched its queue. The next caller can
+        // already take the pending grant and must survive the STOP fence.
+        let (connection, mut peer) = UnixStream::pair().unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+        dispatcher.admit_now(
+            CompileWorkload::Foreground,
+            Job::Transaction(connection, None),
+            capacity,
+        );
+        assert_eq!(read_exact_or_crash(&mut peer, 1).unwrap(), [ACCEPTED]);
+        assert_eq!(read_admission_id(&mut peer).unwrap().get(), 2);
+        resources.retire.store(true, Ordering::Release);
+        drop(dispatcher);
+        assert!(active.successor_needed());
+        drop(receivers);
+        assert!(
+            matches!(read_transaction_event(&mut peer), Ok(TransactionEvent::Failed(DaemonFailure::NotStarted(proof))) if proof.epoch == [9; 32] && proof.admission_id.get() == 2)
+        );
+        assert!(!active.successor_needed());
+        drop(active);
+        assert_eq!(resources.usage.lock().unwrap().grant_count(None), 0);
+    }
+
+    #[test]
     fn failed_acceptance_releases_slot_and_grant_without_worker_execution() {
         for (workload, workers, slot) in [
             (CompileWorkload::Foreground, 1, 0),
@@ -8481,31 +8545,12 @@ mod tests {
             drop(peer);
 
             let (mut dispatcher, receivers) =
-                JobDispatcher::open(&resources, DaemonEpoch([9; 32]), true);
+                JobDispatcher::open(&resources, DaemonEpoch([9; 32]), false);
             assert!(matches!(
                 dispatcher.admit_now(workload, Job::Transaction(connection, None), capacity),
                 Admission::Continue
             ));
-            let pending = receivers[slot][0].recv().unwrap();
-            assert_eq!(pending.resource_permit.slot, slot);
-            assert!(pending.accepted.recv().is_err());
-            {
-                let usage = resources.usage.lock().unwrap();
-                assert_eq!(usage.grant_count(None), 1);
-                assert_eq!(
-                    usage.cpus,
-                    pending.resource_permit.grant.capabilities as usize
-                );
-                assert_eq!(
-                    usage.preparation_cpus,
-                    if workload == CompileWorkload::Preparation {
-                        usage.cpus
-                    } else {
-                        0
-                    }
-                );
-            }
-            drop(pending);
+            // Release capacity before the lane wakes.
             {
                 let usage = resources.usage.lock().unwrap();
                 assert_eq!(
@@ -8514,6 +8559,19 @@ mod tests {
                 );
                 assert!(usage.slots.iter().all(|used| *used == SlotOccupancy::Idle));
             }
+            // An idle lane may have already taken the empty handoff.
+            // Retry without draining it, including the ordinary busy permit.
+            let lane = &receivers[slot][0];
+            let prior = lane.try_recv().unwrap();
+            let (connection, mut peer) = UnixStream::pair().unwrap();
+            dispatcher.admit_now(workload, Job::Transaction(connection, None), capacity);
+            drop(dispatcher);
+            assert_eq!(read_exact_or_crash(&mut peer, 1).unwrap(), [ACCEPTED]);
+            assert_eq!(read_admission_id(&mut peer).unwrap().get(), 2);
+            assert!(prior.recv().is_err());
+            let pending = receive_accepted(lane).unwrap();
+            assert_eq!(pending.resource_permit.slot, slot);
+            drop(pending);
             let foreground = resources
                 .acquire_with_capacity(CompileWorkload::Foreground, capacity)
                 .unwrap();
@@ -9057,16 +9115,9 @@ mod tests {
             .unwrap();
         assert_eq!(queued.slot, 0);
         let (client, server) = UnixStream::pair().unwrap();
-        let (accepted, acceptance) = std::sync::mpsc::channel();
         let queued_busy = std::sync::Arc::new(AtomicBool::new(true));
-        let (tx, rx) = std::sync::mpsc::sync_channel(1);
-        tx.send(PendingJob {
-            queued_at: Instant::now(),
-            accepted: acceptance,
-            permit: Some(AdmissionPermit(std::sync::Arc::clone(&queued_busy))),
-            resource_permit: queued,
-        })
-        .unwrap();
+        let (mut lane, rx) = LaneSender::open();
+        let (_, accepted) = lane.reserve().unwrap();
         let mut guards = (0..2)
             .map(|slot| ResidentSlot {
                 resources: std::sync::Arc::clone(&resources),
@@ -9079,11 +9130,16 @@ mod tests {
         assert!(!resources.usage.lock().unwrap().processes[0].alive());
         assert!(!resources.usage.lock().unwrap().processes[1].alive());
         accepted
-            .send(AwaitingBegin::new(
-                Job::Transaction(server, None),
-                DaemonEpoch([9; 32]),
-                test_admission(99),
-            ))
+            .send(PendingJob {
+                queued_at: Instant::now(),
+                accepted: AwaitingBegin::new(
+                    Job::Transaction(server, None),
+                    DaemonEpoch([9; 32]),
+                    test_admission(99),
+                ),
+                permit: Some(AdmissionPermit(std::sync::Arc::clone(&queued_busy))),
+                resource_permit: queued,
+            })
             .unwrap();
         drop(rx); // Accepted queued work is never executed by an unavailable slot.
         assert!(!queued_busy.load(Ordering::Acquire));
@@ -9553,9 +9609,11 @@ mod tests {
                     assert_eq!(acknowledgement[0], ACCEPTED);
                     assert_eq!(&acknowledgement[1..], &17_u64.to_le_bytes());
                 }
-                assert_eq!(resources.usage.lock().unwrap().grant_count(None), 1);
-                // No worker receives this PendingJob. Dropping its queue must
-                // release both counters and the identity issued before ACCEPTED.
+                assert_eq!(
+                    resources.usage.lock().unwrap().grant_count(None),
+                    usize::from(acknowledge)
+                );
+                // Only accepted jobs transfer their permits to the queue.
                 drop(receivers);
                 if let Some(peer) = peer.as_mut() {
                     let mut bytes = Vec::new();
@@ -9595,6 +9653,16 @@ mod tests {
                 assert_eq!(event["fields"]["compiler_jobs"], 2);
             }
             assert!(releases[0]["fields"]["elapsed_ns"].as_u64().unwrap() > 0);
+
+            // Even an unused handoff cannot outlive the receiving lane.
+            let (connection, mut next) = UnixStream::pair().unwrap();
+            dispatcher.admit_now(
+                CompileWorkload::Foreground,
+                Job::Transaction(connection, None),
+                capacity,
+            );
+            assert_eq!(read_exact_or_crash(&mut next, 1).unwrap(), [BUSY]);
+            assert_eq!(resources.usage.lock().unwrap().grant_count(None), 0);
         }
     }
 
@@ -12619,12 +12687,8 @@ tidepool-reuse-error: witness failed\n";
         client.read_exact(&mut decision).unwrap();
         assert_eq!(decision, [ACCEPTED]);
         assert_eq!(read_admission_id(&mut client).unwrap().get(), 1);
-        assert!(receivers[0][0]
-            .try_recv()
-            .unwrap()
-            .accepted
-            .try_recv()
-            .is_ok());
+        drop(dispatcher);
+        assert!(receive_accepted(&receivers[0][0]).is_some());
     }
 
     fn queue_foreground(worker: &SharedControlWorker) -> UnixStream {
@@ -13582,6 +13646,41 @@ tidepool-reuse-error: witness failed\n";
             matches!(result,Err(FrontendError::DaemonSettlement(ref errors))
             if matches!(errors.as_slice(), [FrontendError::WorkerClose {status,..}] if status.exit_status().code()==Some(17))),
             "{result:?}"
+        );
+    }
+
+    #[test]
+    fn serial_stop_skips_rotation_after_failed_acceptance() {
+        let SharedControlWorker {
+            directory,
+            socket,
+            binding,
+            server,
+        } = control_worker(29, 1, u64::MAX, 1, 10);
+        let mut active = begin_transaction(&socket, &binding.epoch).unwrap();
+        execute_test_transaction_request(&mut active, directory.path(), &["Lifetime.hs".into()])
+            .unwrap();
+
+        // Send a valid transaction but refuse its ACK. The same accept
+        // thread handles STOP only after the failed delivery has returned.
+        let mut refused = UnixStream::connect(&socket).unwrap();
+        refused.shutdown(Shutdown::Read).unwrap();
+        refused.write_all(TRANSACTION).unwrap();
+        refused.write_all(&binding.epoch).unwrap();
+        refused
+            .write_all(&[CompileWorkload::Foreground.wire_tag(), 0])
+            .unwrap();
+        request_stop(&socket).unwrap();
+        assert!(matches!(
+            end_transaction(&mut active),
+            Ok(DaemonClose::Clean(_))
+        ));
+        assert_eq!(server.join().unwrap().unwrap(), 0);
+        let launched = fs::read_to_string(directory.path().join("worker-pids")).unwrap();
+        assert_eq!(
+            launched.lines().count(),
+            1,
+            "unneeded successor: {launched}"
         );
     }
 
