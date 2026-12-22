@@ -3271,6 +3271,49 @@ fn admit_job_observed(
     Admission::Continue
 }
 
+/// Wake on a queued connection. Worker retirement only sets an atomic flag,
+/// so the accept owner also needs a bounded wake when no client connects.
+fn accept_ready(
+    listener: &UnixListener,
+    retire: &AtomicBool,
+    retirement_check_ms: u16,
+) -> io::Result<Option<UnixStream>> {
+    let mut descriptor = libc::pollfd {
+        fd: listener.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    // SAFETY: the listener retains the fd and poll borrows one initialized descriptor.
+    let ready = unsafe { libc::poll(&mut descriptor, 1, retirement_check_ms.into()) };
+    if ready < 0 {
+        let error = io::Error::last_os_error();
+        return match error.kind() {
+            io::ErrorKind::Interrupted => Ok(None),
+            _ => Err(error),
+        };
+    }
+    if ready == 0 || retire.load(Ordering::Acquire) {
+        return Ok(None);
+    }
+    if descriptor.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
+        return Err(listener.take_error()?.unwrap_or_else(|| {
+            io::Error::new(io::ErrorKind::BrokenPipe, "compiler listener closed")
+        }));
+    }
+    match listener.accept() {
+        Ok((connection, _)) => Ok(Some(connection)),
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock
+            ) =>
+        {
+            Ok(None)
+        }
+        Err(error) => Err(error),
+    }
+}
+
 /// One accept thread handles fences and PREFLIGHT/STOP for both ordinary and
 /// persistent modes. It reserves capacity with a nonblocking send, then
 /// acknowledges acceptance before the worker may start. Ordinary mode has no
@@ -3579,16 +3622,9 @@ fn serve_workers(
             if retire.load(Ordering::Acquire) {
                 break 'accept Ok(());
             }
-            let (mut connection, _) = match listener.accept() {
-                Ok(connection) => connection,
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                    #[allow(
-                        clippy::disallowed_methods,
-                        reason = "dedicated synchronous accept thread polls worker retirement"
-                    )]
-                    std::thread::sleep(Duration::from_millis(10));
-                    continue;
-                }
+            let mut connection = match accept_ready(listener, &retire, 10) {
+                Ok(Some(connection)) => connection,
+                Ok(None) => continue,
                 Err(error) => break 'accept Err(FrontendError::Io(error)),
             };
             if connection
@@ -5529,6 +5565,66 @@ mod tests {
         argv: &[OsString],
     ) -> Result<Output, DaemonError> {
         super::execute_transaction_request(transaction, cwd, &test_request(argv))
+    }
+
+    #[test]
+    fn listener_wakes_for_a_connection_before_its_retirement_check() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("listener.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let retire = AtomicBool::new(false);
+        let (idle, waiting) = std::sync::mpsc::sync_channel(0);
+        let server = std::thread::spawn(move || {
+            assert!(accept_ready(&listener, &retire, 0).unwrap().is_none());
+            idle.send(()).unwrap();
+            // The client's guard expires before the idle retirement check.
+            let mut connection = accept_ready(&listener, &retire, 15_000)
+                .unwrap()
+                .expect("connection woke the listener");
+            connection.write_all(b"ready").unwrap();
+        });
+        waiting.recv().unwrap();
+        let mut client = UnixStream::connect(&path).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut ack = [0; 5];
+        client.read_exact(&mut ack).unwrap();
+        assert_eq!(&ack, b"ready");
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn listener_leaves_a_ready_connection_for_backlog_retirement() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("listener.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let retire = AtomicBool::new(false);
+        let mut client = UnixStream::connect(&path).unwrap();
+        client.write_all(STOP).unwrap();
+        retire.store(true, Ordering::Release);
+        assert!(accept_ready(&listener, &retire, 0).unwrap().is_none());
+        let (mut pending, _) = listener.accept().unwrap();
+        let mut request = [0; 8];
+        pending.read_exact(&mut request).unwrap();
+        assert_eq!(&request, STOP);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn listener_hangup_is_an_error_instead_of_an_idle_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let listener = UnixListener::bind(dir.path().join("listener.sock")).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        // SAFETY: the listener owns the open socket throughout shutdown.
+        assert_eq!(
+            unsafe { libc::shutdown(listener.as_raw_fd(), libc::SHUT_RDWR) },
+            0
+        );
+        let error = accept_ready(&listener, &AtomicBool::new(false), 0).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
     }
 
     #[test]
