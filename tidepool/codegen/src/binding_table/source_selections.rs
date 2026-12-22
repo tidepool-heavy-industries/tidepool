@@ -74,10 +74,6 @@ impl std::ops::Deref for SourceSelections {
 }
 
 impl SourceSelections {
-    pub(super) fn reserve(&mut self, additional: usize) {
-        self.views.reserve(additional);
-    }
-
     pub(super) fn prepare_replace(
         &mut self,
         scope: ScopeId,

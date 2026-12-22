@@ -341,14 +341,6 @@ impl<'a> ReservedDeclaration<'a> {
     }
 }
 
-struct PreparedCaptureLeases {
-    parent: ScopeId,
-    chunk: Arc<BindingLeaseChunk>,
-    history: CaptureLeaseHistory,
-    bindings: Vec<(SessionVarId, usize)>,
-    sources: Vec<(SourceLeaseKey, usize)>,
-}
-
 struct PreparedNameChanges {
     scope: ScopeId,
     writes: Vec<(BindingName, SessionVarId)>,
@@ -1540,7 +1532,7 @@ impl BindingTable {
         }
         self.declaration_revision(origin.as_ref(), &changes)?;
         if let Some(custody) = &changes.custody {
-            self.reserve_custody(custody)?;
+            self.reserve_custody(custody.added.iter(), custody.added_sources.iter())?;
         }
         let origin = origin.map(|origin| {
             self.source_selection
@@ -2859,7 +2851,6 @@ impl BindingTable {
             );
         }
         selection.domains.insert_mut(selection.current, record);
-        self.source_selection.reserve(1);
         self.scope_revisions.reserve(1);
         Ok(PreparedSourceOwnerOrigin {
             scope,
@@ -3041,7 +3032,7 @@ impl BindingTable {
         ids: &[SessionVarId],
     ) -> Result<PreparedBindingPromotion, BindingPromotionError> {
         let plan = self.binding_promotion_plan(source, target, ids)?;
-        self.prepare_promotion_install(plan, &[])
+        self.prepare_promotion_install(plan)
     }
 
     /// Read-only admission preflight. The publisher prepares reserved install
@@ -3067,7 +3058,7 @@ impl BindingTable {
         instances: &[SourceLeaseKey],
     ) -> Result<PreparedBindingPromotion, BindingPromotionError> {
         let plan = self.exact_publication_plan(tree, source, target, ids, instances)?;
-        self.prepare_promotion_install(plan, &[])
+        self.prepare_promotion_install(plan)
     }
 
     /// Include declaration shadowing in the same pre-durability preparation.
@@ -3217,31 +3208,16 @@ impl BindingTable {
     fn prepare_promotion_install(
         &mut self,
         mut plan: BindingPromotionPlan,
-        removed_names: &[String],
     ) -> Result<PreparedBindingPromotion, BindingPromotionError> {
         let target = plan.target;
-        let added = plan
-            .retained
-            .iter()
-            .filter(|id| {
-                !self
-                    .promoted
-                    .get(&target)
-                    .is_some_and(|set| set.contains(id))
-            })
-            .copied()
-            .collect::<Vec<_>>();
+        let added = self.unpromoted_bindings(target, plan.retained.iter());
+        let existing = self.promoted_source_instances.get(&target);
         let added_sources = plan
             .source_instances
             .iter()
-            .filter(|key| {
-                !self
-                    .promoted_source_instances
-                    .get(&target)
-                    .is_some_and(|set| set.contains(*key))
-            })
+            .filter(|key| !existing.is_some_and(|set| set.contains(*key)))
             .cloned()
-            .collect::<Vec<_>>();
+            .collect();
         let base = self
             .source_selection
             .get(&target)
@@ -3249,6 +3225,35 @@ impl BindingTable {
             .unwrap_or_else(|| SourceSelectionView::for_scope(target));
         let selection = Self::selection_for_promotion(&plan, &base)?;
 
+        let custody = self.prepare_binding_custody(target, added, added_sources);
+        let names = self.prepare_name_changes(target, std::mem::take(&mut plan.writes), &[]);
+        Ok(PreparedBindingPromotion {
+            baseline: self.preparation_baseline(),
+            plan,
+            names,
+            custody,
+            selection,
+        })
+    }
+
+    fn unpromoted_bindings<'a>(
+        &self,
+        target: ScopeId,
+        retained: impl Iterator<Item = &'a SessionVarId>,
+    ) -> Vec<SessionVarId> {
+        let existing = self.promoted.get(&target);
+        retained
+            .filter(|id| !existing.is_some_and(|set| set.contains(*id)))
+            .copied()
+            .collect()
+    }
+
+    fn prepare_binding_custody(
+        &mut self,
+        target: ScopeId,
+        added: Vec<SessionVarId>,
+        added_sources: Vec<SourceLeaseKey>,
+    ) -> PreparedBindingCustody {
         let new_promoted = if let Some(existing) = self.promoted.get_mut(&target) {
             existing.reserve(added.len());
             None
@@ -3313,23 +3318,13 @@ impl BindingTable {
         self.promoted.reserve(1);
         self.promoted_source_instances.reserve(1);
         self.capturable_membership.reserve(1);
-        self.source_selection.reserve(1);
-        self.scope_revisions.reserve(1);
-        let names =
-            self.prepare_name_changes(target, std::mem::take(&mut plan.writes), removed_names);
-        Ok(PreparedBindingPromotion {
-            baseline: self.preparation_baseline(),
-            plan,
-            names,
-            custody: PreparedBindingCustody {
-                added,
-                added_sources,
-                membership,
-                new_promoted,
-                new_promoted_sources,
-            },
-            selection,
-        })
+        PreparedBindingCustody {
+            added,
+            added_sources,
+            membership,
+            new_promoted,
+            new_promoted_sources,
+        }
     }
 
     fn prepare_name_changes(
@@ -3559,22 +3554,19 @@ impl BindingTable {
                     .collect(),
             })
         };
-        let retained = support.retained.iter().copied().collect::<HashSet<_>>();
-        if retained.iter().any(|id| !self.live.contains_key(id)) {
+        if support
+            .retained
+            .iter()
+            .any(|id| !self.live.contains_key(id))
+        {
             return Err(BindingPromotionError::MissingOrForeignBinding);
         }
-        let custody = if retained.iter().all(|id| {
-            self.promoted
-                .get(&scope)
-                .is_some_and(|ids| ids.contains(id))
-        }) {
+        let added = self.unpromoted_bindings(scope, support.retained.iter());
+        let custody = if added.is_empty() {
             None
         } else {
-            let mut plan = self.binding_promotion_plan(scope, scope, &[])?;
-            plan.retained = retained;
-            let custody = self.prepare_promotion_install(plan, &[])?.custody;
-            self.check_binding_lease_capacity(&custody.added)?;
-            Some(custody)
+            self.check_binding_lease_capacity(added.iter())?;
+            Some(self.prepare_binding_custody(scope, added, Vec::new()))
         };
         let mut changes =
             self.prepare_declaration_binding_changes_in(scope, captured, removed_names)?;
@@ -3757,7 +3749,7 @@ impl BindingTable {
         }
         prepared.source_domains = records;
         prepared.next_tip = Some(next_tip);
-        self.prepare_promotion_install(prepared, &[])
+        self.prepare_promotion_install(prepared)
     }
 
     /// Only a current plan can cross into the infallible publication stage.
@@ -3777,7 +3769,10 @@ impl BindingTable {
         prepared: PreparedBindingPromotion,
     ) -> Result<ReservedPromotion<'_>, BindingPromotionError> {
         self.promotion_revision(&prepared)?;
-        self.reserve_custody(&prepared.custody)?;
+        self.reserve_custody(
+            prepared.custody.added.iter(),
+            prepared.custody.added_sources.iter(),
+        )?;
         let selection = self
             .source_selection
             .prepare_replace(prepared.plan.target, Some(prepared.selection));
@@ -3808,11 +3803,11 @@ impl BindingTable {
         Ok(())
     }
 
-    fn check_binding_lease_capacity(
+    fn check_binding_lease_capacity<'a>(
         &self,
-        added: &[SessionVarId],
+        mut added: impl Iterator<Item = &'a SessionVarId>,
     ) -> Result<(), BindingPromotionError> {
-        if added.iter().any(|id| self.lease_count(*id) == usize::MAX) {
+        if added.any(|id| self.lease_count(*id) == usize::MAX) {
             return Err(BindingPromotionError::LeaseCountExhausted);
         }
         Ok(())
@@ -3820,12 +3815,14 @@ impl BindingTable {
 
     // Scope witnesses intentionally ignore standalone leases. Reserve and
     // check the delta against current counts under the final exclusive borrow.
-    fn reserve_custody(
+    fn reserve_custody<'a>(
         &mut self,
-        custody: &PreparedBindingCustody,
+        bindings: impl ExactSizeIterator<Item = &'a SessionVarId>,
+        sources: impl Iterator<Item = &'a SourceLeaseKey>,
     ) -> Result<(), BindingPromotionError> {
-        self.check_binding_lease_capacity(&custody.added)?;
-        for key in &custody.added_sources {
+        let additional = bindings.len();
+        self.check_binding_lease_capacity(bindings)?;
+        for key in sources {
             let lease = self
                 .source_instances
                 .get(key)
@@ -3834,7 +3831,7 @@ impl BindingTable {
                 return Err(BindingPromotionError::LeaseCountExhausted);
             }
         }
-        self.leases.reserve(custody.added.len());
+        self.leases.reserve(additional);
         Ok(())
     }
 
@@ -4232,8 +4229,8 @@ impl BindingTable {
             selected.domains.insert_mut(selected.current, record);
         }
         self.source_selection.replace(child, selected);
-        let membership = self.capture_membership(tree, parent);
-        let leases = self.capture_leases(parent, &membership);
+        let mut membership = self.capture_membership(tree, parent);
+        let leases = self.capture_leases(parent, &mut membership);
         let CaptureMembership {
             retained,
             source_instances,
@@ -4365,11 +4362,11 @@ impl BindingTable {
 
     // Metadata has one latest owner-local history entry. Its Weak chunk never
     // retains roots; captures and live tips own every physical lease.
-    fn prepare_capture_leases(
+    fn capture_leases(
         &mut self,
         parent: ScopeId,
-        membership: &CaptureMembership,
-    ) -> Result<PreparedCaptureLeases, BindingPromotionError> {
+        membership: &mut CaptureMembership,
+    ) -> Arc<BindingLeaseChunk> {
         let retained = &membership.retained;
         let source_instances = &membership.source_instances.keys;
         let previous = self.capture_history.get(&parent).and_then(|history| {
@@ -4400,7 +4397,7 @@ impl BindingTable {
             // membership authority. The exact accumulated additions suffice.
             let append_only = epoch.is_some() && epoch == membership.append_epoch;
             let bindings = if append_only {
-                membership.added_bindings.clone()
+                std::mem::take(&mut membership.added_bindings)
             } else if retained.ptr_eq(&covered) {
                 HashSet::new()
             } else {
@@ -4411,7 +4408,7 @@ impl BindingTable {
                     .collect()
             };
             let sources = if append_only {
-                membership.added_sources.clone()
+                std::mem::take(&mut membership.added_sources)
             } else if source_instances.ptr_eq(&covered_source) {
                 HashSet::new()
             } else {
@@ -4432,98 +4429,44 @@ impl BindingTable {
             // this temporary candidate cannot release that tip's custody.
             drop(chunk);
         }
-        let (chunk, bindings, sources) = match selected {
-            Some((chunk, bindings, sources)) if bindings.is_empty() && sources.is_empty() => {
-                (chunk, bindings, sources)
-            }
+        let chunk = match selected {
+            Some((chunk, bindings, sources)) if bindings.is_empty() && sources.is_empty() => chunk,
             Some((parent, bindings, sources)) => {
-                let chunk = Arc::new(BindingLeaseChunk {
-                    parents: vec![parent],
-                    bindings: bindings.clone(),
-                    source_instances: sources.clone(),
-                });
-                (chunk, bindings, sources)
+                self.acquire_chunk(vec![parent], bindings, sources)
             }
-            None => {
-                let bindings: HashSet<_> = retained.iter().copied().collect();
-                let sources: HashSet<_> = source_instances.iter().cloned().collect();
-                let chunk = Arc::new(BindingLeaseChunk {
-                    parents: Vec::new(),
-                    bindings: bindings.clone(),
-                    source_instances: sources.clone(),
-                });
-                (chunk, bindings, sources)
-            }
+            None => self.acquire_chunk(
+                Vec::new(),
+                retained.iter().copied().collect(),
+                source_instances.iter().cloned().collect(),
+            ),
         };
-        let bindings = bindings
-            .into_iter()
-            .map(|id| {
-                self.leases
-                    .get(&id)
-                    .copied()
-                    .unwrap_or(0)
-                    .checked_add(1)
-                    .map(|count| (id, count))
-                    .ok_or(BindingPromotionError::LeaseCountExhausted)
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        let sources = sources
-            .into_iter()
-            .map(|key| {
-                self.source_instances
-                    .get(&key)
-                    .ok_or(BindingPromotionError::MissingOrForeignSourceInstance)?
-                    .shares
-                    .checked_add(1)
-                    .map(|count| (key, count))
-                    .ok_or(BindingPromotionError::LeaseCountExhausted)
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        self.leases.reserve(bindings.len());
-        self.capture_history.reserve(1);
-        let history = CaptureLeaseHistory {
-            chunk: Arc::downgrade(&chunk),
-            retained: retained.clone(),
-            source_instances: source_instances.clone(),
-            append_epoch: membership.append_epoch,
-        };
-        Ok(PreparedCaptureLeases {
+        self.capture_history.insert(
             parent,
-            chunk,
-            history,
-            bindings,
-            sources,
-        })
+            CaptureLeaseHistory {
+                chunk: Arc::downgrade(&chunk),
+                retained: retained.clone(),
+                source_instances: source_instances.clone(),
+                append_epoch: membership.append_epoch,
+            },
+        );
+        chunk
     }
 
-    fn commit_capture_leases(&mut self, prepared: PreparedCaptureLeases) -> Arc<BindingLeaseChunk> {
-        for (id, count) in prepared.bindings {
-            self.leases.insert(id, count);
-        }
-        for (key, count) in prepared.sources {
-            self.source_instances
-                .get_mut(&key)
-                .expect("admitted source slot")
-                .shares = count;
-        }
-        self.capture_history
-            .insert(prepared.parent, prepared.history);
-        if let Some(projected) = self.capturable_membership.get_mut(&prepared.parent) {
-            projected.added_bindings.clear();
-            projected.added_sources.clear();
-        }
-        prepared.chunk
-    }
-
-    fn capture_leases(
+    fn acquire_chunk(
         &mut self,
-        parent: ScopeId,
-        membership: &CaptureMembership,
+        parents: Vec<Arc<BindingLeaseChunk>>,
+        bindings: HashSet<SessionVarId>,
+        source_instances: HashSet<SourceLeaseKey>,
     ) -> Arc<BindingLeaseChunk> {
-        let prepared = self
-            .prepare_capture_leases(parent, membership)
+        self.reserve_custody(bindings.iter(), source_instances.iter())
             .expect("capture custody counts and source slots admitted");
-        self.commit_capture_leases(prepared)
+        self.lease_exact_ids(&bindings);
+        self.acquire_source_shares(&source_instances);
+        Arc::new(BindingLeaseChunk {
+            parents,
+            bindings,
+            source_instances,
+        })
     }
 
     fn release_chunks(
