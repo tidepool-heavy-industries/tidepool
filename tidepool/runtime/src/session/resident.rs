@@ -9715,6 +9715,8 @@ where
         if self.state.mount_cancelled(self.run_context.resource_scope) {
             return Err(PreparedRuntimeError::Cancelled.into());
         }
+        self.state
+            .validate_lexical_scope_lease(admission.scope_lease.scope(), &admission.scope_lease)?;
         // Preview provenance retains its current-scope contract. Its executable
         // admission belongs to the separately issued detached scope below.
         // Binding claimed the admission exactly once; neither provenance
@@ -9727,8 +9729,6 @@ where
         )?;
         let provenance = self.provenance_for(&provenance_admission)?;
         drop(provenance_admission);
-        self.state
-            .validate_lexical_scope_lease(admission.scope_lease.scope(), &admission.scope_lease)?;
         self.state
             .source_transaction
             .as_ref()

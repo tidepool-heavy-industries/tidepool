@@ -658,12 +658,22 @@ impl InputFixture {
         binding_count: usize,
         original: Option<ProtocolOriginal>,
     ) -> TestSession {
-        let mut resident = TestSession::unbootstrapped(
+        let resident = TestSession::unbootstrapped(
             frunk::HNil,
             EmptyOutput,
             crate::DEFAULT_NURSERY_SIZE,
             Some(library),
         );
+        Self::install_receiver(resident, recipe, receiver_source, binding_count, original)
+    }
+
+    fn install_receiver(
+        mut resident: TestSession,
+        recipe: &InputRecipe,
+        receiver_source: &str,
+        binding_count: usize,
+        original: Option<ProtocolOriginal>,
+    ) -> TestSession {
         let public_context = resident.public_context();
         resident
             .set_actor_execution(
@@ -1710,7 +1720,7 @@ fn issued_captured_input_with_private(
     let before = resident.residency();
     let codegen = resident.codegen_totals();
     let visibility = resident.public_visibility_snapshot_in(scope).unwrap();
-    let owner = source_action(resident, |resident, _| {
+    let owner = source_action_with_original(resident, input.original_source(), |resident, _| {
         match private {
             Some((execution, snapshot)) => {
                 resident.admit_activation_input_for_execution(execution, snapshot, input)
@@ -1781,9 +1791,13 @@ fn mount_original(
     let custody = resident.outstanding_custody();
     let codegen = resident.codegen_totals();
     let submissions = tidepool_extract_cmd::extract_spawn_count();
-    let mounted = source_action(resident, |resident, settlement| {
-        resident.mount_activation_input(owner, interface.clone(), settlement)
-    })
+    let mounted = source_action_with_original(
+        resident,
+        owner.input.original_source(),
+        |resident, settlement| {
+            resident.mount_activation_input(owner, interface.clone(), settlement)
+        },
+    )
     .expect("mount the original value under its thin type interface");
     assert_eq!(
         tidepool_extract_cmd::extract_spawn_count(),
@@ -4970,11 +4984,7 @@ fn activation_preview_keeps_original_display_with_retained_prefix_and_refuses_ex
         tidepool_codegen::prepared_program::CompiledProgram::successful_image_compilations(),
         "Ready plan refusal never compiles"
     );
-    let ResidentOutcome::Completed { result, .. } =
-        source_action(&mut resident, |resident, settlement| {
-            resident.run_activation_preview(compiled, settlement)
-        })
-        .unwrap()
+    let ResidentOutcome::Completed { result, .. } = run_preview(&mut resident, compiled).unwrap()
     else {
         panic!("pure display must complete");
     };
@@ -5314,10 +5324,7 @@ fn activation_preview_executes_original_ordinary_home_custom_display_after_reade
         !compiled.admission().is_consumed(),
         "authored-turn refusal must not spend the affine preview admission"
     );
-    let ResidentOutcome::Completed { result, .. } =
-        source_action(&mut resident, |resident, settlement| {
-            resident.run_activation_preview(compiled, settlement)
-        })
+    let ResidentOutcome::Completed { result, .. } = run_preview(&mut resident, compiled)
         .expect("execute the original custom dictionary against the original mounted heap input")
     else {
         panic!("a pure custom input display must complete without suspension");
@@ -5407,34 +5414,48 @@ fn activation_preview_package_only_input_preserves_original_producer_and_renders
     );
 }
 
-#[test]
-fn display_owner_shares_specialization_across_two_child_machines_after_parent_failure() {
-    let fixture = InputFixture::compile(
-        include_str!("fixtures/activation-display-two-children.hs"),
-        false,
-        SessionId(1840),
-    );
-    let owners = Arc::new(ActivationDisplayOwners::default());
-    let images = Arc::new(ImageRegistry::new());
-    let mut parent = fixture.fresh();
-    parent.set_activation_display_owners(owners.clone());
-    parent.set_image_registry(images.clone());
-    let mut reservation = fixture.start(&mut parent);
-    let mut children = Vec::new();
-    let mut child_roots = Vec::new();
-    let mut last_submission = None;
-    for index in 0..2 {
-        let submission = settle_request_reservation(&mut parent, reservation, index + 1);
+struct DisplayChild {
+    machine: TestSession,
+    admission: Arc<RuntimeActivationPreviewAdmission>,
+    _root: tempfile::TempDir,
+}
+
+fn display_children(
+    fixture: &InputFixture,
+    parent: &mut TestSession,
+) -> ([DisplayChild; 2], ResidentHole) {
+    let dispatch = |parent: &mut TestSession, reservation, request: i64| {
+        let submission = settle_request_reservation(parent, reservation, request);
         let payload = parent
             .live_payload_handle(submission.cont_id())
             .unwrap()
             .unwrap();
         let parcel = parent.export_custody(payload).unwrap();
         let root = tempfile::tempdir().unwrap();
-        let mut child =
-            InputFixture::fresh_in(SessionId(1841 + index as u64), &root, &fixture.recipe);
-        child.set_activation_display_owners(owners.clone());
-        child.set_image_registry(images.clone());
+        let library = SessionLib::open(
+            SessionId(fixture.session.0 + request as u64),
+            root.path(),
+            ModuleEnv::standalone_default(),
+        )
+        .unwrap()
+        .with_validation_include(fixture.recipe.include.clone());
+        // A live native slot requires its exact image. Share the parent's
+        // registry before any receiver code is installed in the child.
+        let mut child = TestSession::unbootstrapped(
+            frunk::HNil,
+            EmptyOutput,
+            crate::DEFAULT_NURSERY_SIZE,
+            Some(library),
+        );
+        child.set_activation_display_owners(parent.display_owners.clone());
+        child.set_image_registry(parent.state.certified_image_registry());
+        let mut child = InputFixture::install_receiver(
+            child,
+            &fixture.recipe,
+            include_str!("fixtures/activation-input-receiver.hs"),
+            2,
+            None,
+        );
         let imported = child.import_parcel(parcel, RealmId::ROOT).unwrap();
         let receiver = child
             .retain_visible_binding_custody("activationReceiver")
@@ -5461,23 +5482,48 @@ fn display_owner_shares_specialization_across_two_child_machines_after_parent_fa
             .unwrap()
             .with_scoped_injection();
         let admission = child.admit_activation_preview(mounted, view).unwrap();
-        child_roots.push(root);
-        children.push((child, admission));
-        if index == 0 {
-            reservation = suspended(settle_request_submission(&mut parent, submission));
-        } else {
-            last_submission = Some(submission);
-            break;
-        }
-    }
+        assert!(Arc::ptr_eq(
+            &admission.original_source(),
+            parent.public_source.original_source()
+        ));
+        assert!(!Arc::ptr_eq(
+            &admission.original_source(),
+            child.public_source.original_source()
+        ));
+        (
+            DisplayChild {
+                machine: child,
+                admission,
+                _root: root,
+            },
+            submission,
+        )
+    };
+    let reservation = fixture.start(parent);
+    let (first, submission) = dispatch(parent, reservation, 1);
+    let reservation = suspended(settle_request_submission(parent, submission));
+    let (second, submission) = dispatch(parent, reservation, 2);
+    ([first, second], submission)
+}
+
+#[test]
+fn display_owner_shares_specialization_across_two_child_machines_after_parent_failure() {
+    let fixture = InputFixture::compile(
+        include_str!("fixtures/activation-display-two-children.hs"),
+        false,
+        SessionId(1840),
+    );
+    let mut parent = fixture.fresh();
+    let owners = parent.display_owners.clone();
+    let (mut children, last_submission) = display_children(&fixture, &mut parent);
     assert!(Arc::ptr_eq(
-        &children[0].1.mounted.renderer_owner,
-        &children[1].1.mounted.renderer_owner
+        &children[0].admission.mounted.renderer_owner,
+        &children[1].admission.mounted.renderer_owner
     ));
     let template = turn::assemble_activation_preview_module(512);
     let before = tidepool_extract_cmd::extract_spawn_count();
     let turn::ActivationPreviewCompilation::Ready(first) = compile_activation_preview(
-        children[0].1.clone(),
+        children[0].admission.clone(),
         &template,
         512,
         &fixture.recipe.include,
@@ -5489,18 +5535,21 @@ fn display_owner_shares_specialization_across_two_child_machines_after_parent_fa
     let renderer = Arc::downgrade(&first.renderer);
     let cached = first.renderer.clone();
     let failed = source_action(&mut parent, |parent, settlement| {
-        parent.resume(last_submission.unwrap(), Ok::<(), ()>(()), settlement)
+        parent.resume(last_submission, Ok::<(), ()>(()), settlement)
     });
     assert!(
         failed.is_err(),
         "parent continuation must really fail after dispatch"
     );
-    drop(parent);
+    // A failed continuation leaves its source issuer live. Retiring the
+    // machine would also revoke the children's pending preview admissions.
+    let original = children[0].admission.original_source();
+    original.validate_source_issuer().unwrap();
     // Two concurrent binders race for the second child's single admission.
     let (left, right) = std::thread::scope(|scope| {
         let cached = &cached;
-        let left_admission = children[1].1.clone();
-        let right_admission = children[1].1.clone();
+        let left_admission = children[1].admission.clone();
+        let right_admission = children[1].admission.clone();
         let left = scope.spawn(move || {
             turn::bind_activation_renderer(
                 left_admission,
@@ -5530,7 +5579,7 @@ fn display_owner_shares_specialization_across_two_child_machines_after_parent_fa
         ) => (second, binding),
         _ => panic!("exactly one concurrent binder must win"),
     };
-    assert_eq!(refused_binding, children[1].1.mounted.binding);
+    assert_eq!(refused_binding, children[1].admission.mounted.binding);
     assert!(Arc::ptr_eq(&first.renderer, &second.renderer));
     assert_eq!(
         tidepool_extract_cmd::extract_spawn_count(),
@@ -5538,13 +5587,8 @@ fn display_owner_shares_specialization_across_two_child_machines_after_parent_fa
         "later child specializes no second renderer"
     );
     for (index, preview) in [first, second].into_iter().enumerate() {
-        let child = &mut children[index].0;
-        let ResidentOutcome::Completed { result, .. } =
-            source_action(child, |child, settlement| {
-                child.run_activation_preview(preview, settlement)
-            })
-            .unwrap()
-        else {
+        let child = &mut children[index].machine;
+        let ResidentOutcome::Completed { result, .. } = run_preview(child, preview).unwrap() else {
             panic!("pure preview completes")
         };
         assert_eq!(
@@ -5553,18 +5597,18 @@ fn display_owner_shares_specialization_across_two_child_machines_after_parent_fa
         );
     }
     assert!(
-        children[0].1.is_consumed() && children[1].1.is_consumed(),
+        children[0].admission.is_consumed() && children[1].admission.is_consumed(),
         "a successful preview install spends its admission"
     );
     assert!(matches!(
-        children[0].1.try_bind(),
+        children[0].admission.try_bind(),
         Err(ResidentError::ActivationPreviewRefused { binding })
-            if binding == children[0].1.mounted.binding
+            if binding == children[0].admission.mounted.binding
     ));
     // Reuse of immutable renderer code still requires its own unconsumed
     // admission; the spent first-child permission cannot be resealed.
     let refused = turn::bind_activation_renderer(
-        children[0].1.clone(),
+        children[0].admission.clone(),
         &SharedActivationRenderer::Renderable(cached.clone()),
     );
     assert!(
@@ -5572,11 +5616,16 @@ fn display_owner_shares_specialization_across_two_child_machines_after_parent_fa
             refused,
             Err(turn::ActivationRendererFailure::Admission(
                 ResidentError::ActivationPreviewRefused { binding }
-            )) if binding == children[0].1.mounted.binding
+            )) if binding == children[0].admission.mounted.binding
         ),
         "a spent admission cannot bind cached renderer code"
     );
     drop(cached);
+    drop(parent);
+    assert!(matches!(
+        original.validate_source_issuer(),
+        Err(super::super::SourceAdmissionError::StaleSourceLease)
+    ));
     assert!(
         renderer.upgrade().is_some(),
         "child provenance retains native code"
@@ -5602,69 +5651,11 @@ fn activation_preview_revoked_original_lease_refuses_before_spend() {
         false,
         SessionId(1851),
     );
-    let owners = Arc::new(ActivationDisplayOwners::default());
-    let images = Arc::new(ImageRegistry::new());
     let mut parent = fixture.fresh();
-    parent.set_activation_display_owners(owners.clone());
-    parent.set_image_registry(images.clone());
-    let mut reservation = fixture.start(&mut parent);
-    let mut children = Vec::new();
-    let mut child_roots = Vec::new();
-    let mut last_submission = None;
-    for index in 0..2 {
-        let submission = settle_request_reservation(&mut parent, reservation, index + 1);
-        let payload = parent
-            .live_payload_handle(submission.cont_id())
-            .unwrap()
-            .unwrap();
-        let parcel = parent.export_custody(payload).unwrap();
-        let root = tempfile::tempdir().unwrap();
-        let mut child =
-            InputFixture::fresh_in(SessionId(1851 + index as u64), &root, &fixture.recipe);
-        child.set_activation_display_owners(owners.clone());
-        child.set_image_registry(images.clone());
-        let imported = child.import_parcel(parcel, RealmId::ROOT).unwrap();
-        let receiver = child
-            .retain_visible_binding_custody("activationReceiver")
-            .unwrap()
-            .unwrap();
-        let hole = suspended(
-            source_action(&mut child, |child, settlement| {
-                child.run_rooted_application(
-                    "revokedLeaseChild",
-                    &receiver,
-                    &imported,
-                    RealmId::ROOT,
-                    None,
-                    settlement,
-                )
-            })
-            .unwrap(),
-        );
-        let site = parked_site(&mut child, &hole);
-        let (input, interface) = issued_input(&mut child, &hole, site);
-        let mounted = mount_original(&mut child, input, interface);
-        let view = child
-            .compile_view_in(child.public_scope())
-            .unwrap()
-            .with_scoped_injection();
-        let admission = child.admit_activation_preview(mounted, view).unwrap();
-        child_roots.push(root);
-        children.push((child, admission));
-        if index == 0 {
-            reservation = suspended(settle_request_submission(&mut parent, submission));
-        } else {
-            last_submission = Some(submission);
-            break;
-        }
-    }
-    assert!(
-        last_submission.is_some(),
-        "parent retained its last request"
-    );
+    let (mut children, _last_submission) = display_children(&fixture, &mut parent);
     let template = turn::assemble_activation_preview_module(512);
     let turn::ActivationPreviewCompilation::Ready(first) = compile_activation_preview(
-        children[0].1.clone(),
+        children[0].admission.clone(),
         &template,
         512,
         &fixture.recipe.include,
@@ -5675,14 +5666,14 @@ fn activation_preview_revoked_original_lease_refuses_before_spend() {
     let cached = first.renderer.clone();
     // A revoked original lease refuses a fresh bind and leaves the admission
     // unspent, so the refusal cannot strand it in the bound phase.
-    let revoked_scope = children[1].1.scope_lease.scope();
-    let retired = children[1].0.retire_scope(revoked_scope);
+    let revoked_scope = children[1].admission.scope_lease.scope();
+    let retired = children[1].machine.retire_scope(revoked_scope);
     assert_eq!(
         retired.scopes_retired, 1,
         "the detached preview scope retires"
     );
     let refused = turn::bind_activation_renderer(
-        children[1].1.clone(),
+        children[1].admission.clone(),
         &SharedActivationRenderer::Renderable(cached.clone()),
     );
     assert!(
@@ -5697,28 +5688,27 @@ fn activation_preview_revoked_original_lease_refuses_before_spend() {
         "a revoked original lease refuses a fresh bind"
     );
     assert!(
-        !children[1].1.is_consumed(),
+        !children[1].admission.is_consumed(),
         "the refused bind leaves the preview admission unspent"
     );
     // The same revocation between bind and run refuses execution before the
     // spend, with a typed dead-scope failure that consumes nothing. The first
     // child's renderer is already bound, so only the execution lease stands
     // between the admission and its spend.
-    let revoked_scope = children[0].1.scope_lease.scope();
-    let retired = children[0].0.retire_scope(revoked_scope);
+    let revoked_scope = children[0].admission.scope_lease.scope();
+    let retired = children[0].machine.retire_scope(revoked_scope);
     assert_eq!(retired.scopes_retired, 1, "the bound preview scope retires");
-    let refused = source_action(&mut children[0].0, |child, settlement| {
-        child.run_activation_preview(first, settlement)
-    });
+    let refused = run_preview(&mut children[0].machine, first);
     assert!(
         matches!(
             refused,
             Err(ResidentError::Session(SessionError::DeadScope(scope))) if scope == revoked_scope
         ),
-        "a revoked original lease refuses execution before consumption"
+        "a revoked original lease refuses execution before consumption, got {:?}",
+        refused.as_ref().err()
     );
     assert!(
-        !children[0].1.is_consumed(),
+        !children[0].admission.is_consumed(),
         "revocation between bind and run does not spend the admission"
     );
     drop(parent);
@@ -5939,11 +5929,7 @@ fn display_owner_preserves_checked_segment_capture_demand_across_value_prefix() 
             assert!(!Arc::ptr_eq(previous, &preview.renderer));
         }
         previous_renderer = Some(preview.renderer.clone());
-        let ResidentOutcome::Completed { result, .. } =
-            source_action(&mut source, |source, settlement| {
-                source.run_activation_preview(preview, settlement)
-            })
-            .unwrap()
+        let ResidentOutcome::Completed { result, .. } = run_preview(&mut source, preview).unwrap()
         else {
             panic!("pure preview completes")
         };
@@ -6100,12 +6086,7 @@ fn execute_mounted_input_preview(
         tidepool_toolchain::activation_preview::ActivationPreviewDisposition::Rendered,
         "the universal Display fallback is a real renderer, not missing-instance evidence",
     );
-    let ResidentOutcome::Completed { result, .. } =
-        source_action(resident, |resident, settlement| {
-            resident.run_activation_preview(compiled, settlement)
-        })
-        .unwrap()
-    else {
+    let ResidentOutcome::Completed { result, .. } = run_preview(resident, compiled).unwrap() else {
         panic!("pure display must complete")
     };
     assert!(resident.state.bindings().get(binding).is_some());
@@ -8616,6 +8597,17 @@ fn checked_binding_survives_export_and_executes_in_later_cell() {
         "the old exact value artifact survives lawful source shadowing and original scope retirement");
     drop(interface);
     drop(resident);
+}
+
+fn run_preview(
+    resident: &mut TestSession,
+    preview: CompiledActivationPreview,
+) -> Result<ResidentOutcome, ResidentError> {
+    source_action_with_original(
+        resident,
+        preview.admission().original_source(),
+        |resident, settlement| resident.run_activation_preview(preview, settlement),
+    )
 }
 
 fn compile_activation_preview(
