@@ -1,9 +1,9 @@
 -- | Per-key loading shared by a defining interface's immutable outcomes.
 -- This module owns completion only; it cannot issue executable Core authority.
 module Tidepool.FatIface.Internal
-  ( LoadCache, newLoadCache, copyLoadCache, mergeLoadCaches, selectLoadCaches
-  , CompletedLoads, freezeLoadCache, thawLoadCache, selectCompletedLoads, restrictCompletedLoads, mergeCompletedLoads
-  , evictLoadCache, lookupLoadCache, lookupCompletedLoadCache, adjustCompletedLoad, mergeLoadCachesWith
+  ( LoadCache, newLoadCache
+  , CompletedLoads, freezeLoadCache, thawLoadCache, selectCompletedLoads, restrictCompletedLoads, unionCompletedLoads, mergeCompletedLoads
+  , evictLoadCache, lookupLoadCache, lookupCompletedLoadCache, adjustCompletedLoad
   , Entry, loadingEntry, lookupSharedLoad
   , privateComponents, withCapturedIface
   , OwnerInterfaceContext(..), issueOwnerInterfaceContext
@@ -132,6 +132,12 @@ freezeLoadCache (LoadCache ref) = do
 thawLoadCache :: CompletedLoads key value -> IO (LoadCache key value)
 thawLoadCache (CompletedLoads entries) = LoadCache <$> newMVar (Map.map Cached entries)
 
+-- Interface selection must not evaluate a deferred payload, even on
+-- duplicate keys. Only the component join needs to compute a new value.
+unionCompletedLoads :: Ord key => CompletedLoads key value -> CompletedLoads key value -> CompletedLoads key value
+unionCompletedLoads (CompletedLoads earlier) (CompletedLoads later) =
+  CompletedLoads (LazyMap.union earlier later)
+
 mergeCompletedLoads :: Ord key => (value -> value -> value)
   -> CompletedLoads key value -> CompletedLoads key value -> CompletedLoads key value
 mergeCompletedLoads choose (CompletedLoads earlier) (CompletedLoads later) =
@@ -185,44 +191,6 @@ privateComponents adjacency = collect (Map.keysSet adjacency) []
 
 newLoadCache :: IO (LoadCache key value)
 newLoadCache = LoadCache <$> newMVar Map.empty
-
--- | A failed attempt cannot transfer unfinished additions into a completed
--- context. Copies share immutable completed values but own their map.
-copyLoadCache :: LoadCache key value -> IO (LoadCache key value)
-copyLoadCache (LoadCache ref) = do
-  entries <- readMVar ref
-  LoadCache <$> newMVar (completedEntries (const True) entries)
-
--- | Select completed entries from each source before combining them. Earlier
--- sources win duplicate keys; in-flight ownership is never transferred.
-mergeLoadCaches :: Ord key => [(LoadCache key value, key -> Bool)] -> IO (LoadCache key value)
-mergeLoadCaches = mergeLoadCachesWith const
-
-mergeLoadCachesWith :: Ord key => (value -> value -> value)
-  -> [(LoadCache key value, key -> Bool)] -> IO (LoadCache key value)
-mergeLoadCachesWith combine sources = do
-  selected <- mapM (\(LoadCache ref, keep) -> completedEntries keep <$> readMVar ref) sources
-  LoadCache <$> newMVar (Map.unionsWith merge selected)
-  where
-    merge (Cached left) (Cached right) = Cached $! combine left right
-    merge earlier _ = earlier
-
--- | Resolve only the requested keys. Historical maps may contain many other
--- owners; selection neither visits their entries nor transfers loading cells.
-selectLoadCaches :: Ord key => [(LoadCache key value, Set.Set key)] -> IO (LoadCache key value)
-selectLoadCaches sources = do
-  selected <- mapM (\(LoadCache ref, keys) -> do
-    entries <- readMVar ref
-    pure (Map.fromAscList
-      [(key, Cached value) | key <- Set.toAscList keys
-        , Just (Cached value) <- [Map.lookup key entries]])) sources
-  LoadCache <$> newMVar (Map.unions selected)
-
-completedEntries :: (key -> Bool) -> Map.Map key (Entry value) -> Map.Map key (Entry value)
-completedEntries keep = Map.mapMaybeWithKey completed
-  where
-    completed key (Cached value) | keep key = Just (Cached value)
-    completed _ _ = Nothing
 
 evictLoadCache :: LoadCache key value -> (key -> Bool) -> IO ()
 evictLoadCache (LoadCache ref) stale =

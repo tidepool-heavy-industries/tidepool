@@ -27,8 +27,8 @@ module Tidepool.ExecutionProjection
   , ProjectedGroupEvidence, projectedGroupWire
   , RawModuleProducts, projectRawOriginalHomeModuleProducts, forceRawModuleProducts
   , OriginalProjectionSnapshot, mergeOriginalProjectionSnapshots, freezeOriginalProjectionCache, thawOriginalProjectionCache, restrictOriginalProjectionSnapshot
-  , OriginalProjectionCache, newOriginalProjectionCache, newOriginalProjectionCacheWithRowOwner, originalProjectionRowOwner, originalProjectionRowRetention, copyOriginalProjectionCache, selectOriginalProjectionCaches
-  , inheritOriginalProjectionOwner, inheritOriginalProjectionSnapshot, inheritReboundOriginalProjections, evictOriginalProjectionMatching, projectCachedOriginalHomeModuleProducts
+  , OriginalProjectionCache, newOriginalProjectionCache, newOriginalProjectionCacheWithRowOwner, originalProjectionRowOwner, originalProjectionRowRetention
+  , inheritOriginalProjectionSnapshot, inheritReboundOriginalProjections, evictOriginalProjectionMatching, projectCachedOriginalHomeModuleProducts
   , lookupCachedOriginalHomeModuleProducts, lookupCachedOriginalWithTops, projectCachedOriginalWithTops
   , IndexedOriginal, indexedOriginalModule, indexedOriginalRaw, indexedOriginalSymbols
   , assembleOriginalHomeIndex, extendPrivateHomeIndex, forceHomeNames
@@ -586,25 +586,6 @@ mergeOriginalProjectionSnapshots bodies (OriginalProjectionSnapshot store known)
     combine (SupportProjection old) (SupportProjection new) = SupportProjection $! Map.union old new
     combine old@CompleteProjection{} _ = old
     combine _ current = current
-
-copyOriginalProjectionCache :: OriginalProjectionCache -> IO OriginalProjectionCache
-copyOriginalProjectionCache cache = freezeOriginalProjectionCache cache >>= thawOriginalProjectionCache
-
-selectOriginalProjectionCaches :: [(OriginalProjectionCache, Set Module)] -> IO OriginalProjectionCache
-selectOriginalProjectionCaches [] = newOriginalProjectionCache
-selectOriginalProjectionCaches sources@((OriginalProjectionCache store _,_):_) = do
-  selected <- mapM (\(OriginalProjectionCache _ ref, owners) -> do
-    entries <- readMVar ref
-    pure (Map.fromAscList [(owner, alternatives) | owner <- Set.toAscList owners
-      , Just alternatives <- [Map.lookup owner entries]])) sources
-  OriginalProjectionCache store <$> newMVar (Map.unionsWith mergeOriginalProjectionAlternatives selected)
-
-inheritOriginalProjectionOwner :: OriginalProjectionCache -> OriginalProjectionCache -> Module -> IO Int
-inheritOriginalProjectionOwner target@(OriginalProjectionCache _ dest) source@(OriginalProjectionCache _ ref) owner
-  | dest == ref = pure 0
-  | otherwise = do
-      snapshot <- freezeOriginalProjectionCache source
-      inheritOriginalProjectionSnapshot target snapshot owner
 
 inheritOriginalProjectionSnapshot :: OriginalProjectionCache -> OriginalProjectionSnapshot -> Module -> IO Int
 inheritOriginalProjectionSnapshot (OriginalProjectionCache _ target) (OriginalProjectionSnapshot _ entries) owner =

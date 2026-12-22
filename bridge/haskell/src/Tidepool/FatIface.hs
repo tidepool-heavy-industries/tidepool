@@ -7,7 +7,7 @@
 -- PIT (Package Interface Table), which replaces mi_extra_decls with a panic
 -- thunk; package loadSysInterface therefore cannot supply defining bodies.
 module Tidepool.FatIface
-  ( FatIfaceCache, newFatIfaceCache, copyFatIfaceCache, selectFatIfaceCaches, evictFatIfaceMatching
+  ( FatIfaceCache, newFatIfaceCache, evictFatIfaceMatching
   , FatIfaceSnapshot, mergeFatIfaceSnapshots, freezeFatIfaceCache, thawFatIfaceCache, selectFatIfaceSnapshot, restrictFatIfaceSnapshot
   , OwnerInterfaceSnapshot, mergeOwnerInterfaceSnapshots, freezeOwnerInterfaceCache, thawOwnerInterfaceCache, selectOwnerInterfaceSnapshot, restrictOwnerInterfaceSnapshot, lookupOwnerInterfaceSnapshot
   , FatIfaceLookup(..), FatIfaceMissing(..), lookupFatIfaceExact, lookupFatIfaceBodies
@@ -21,7 +21,7 @@ module Tidepool.FatIface
   , ExactInterfaceFailure(..), readHomeInterface, readPackageInterface, readCapturedDefiningInterface
   , OwnerInterfaceContext, ownerInterfaceModIface, ownerInterfaceLocation, ownerInterfaceBytes, ownerInterfaceTyCons, ownerInterfaceEntries
   , sameOwnerInterfaceContext, ownerInterfaceMatchesOriginal, OwnerInterfaceCache, newOwnerInterfaceCache
-  , copyOwnerInterfaceCache, mergeOwnerInterfaceCaches, selectOwnerInterfaceCaches, lookupOwnerInterface
+  , lookupOwnerInterface
   , cacheOwnerInterface, evictOwnerInterfaceMatching
   , lookupOwnerPackageCatalog, PackageDeclarationCatalog(..), packageDeclarationCatalog, packageWiredGlobals
   ) where
@@ -207,7 +207,7 @@ newtype FatIfaceSnapshot = FatIfaceSnapshot (Shared.CompletedLoads Module FatIfa
 
 mergeFatIfaceSnapshots :: FatIfaceSnapshot -> FatIfaceSnapshot -> FatIfaceSnapshot
 mergeFatIfaceSnapshots (FatIfaceSnapshot earlier) (FatIfaceSnapshot later) =
-  FatIfaceSnapshot (Shared.mergeCompletedLoads const earlier later)
+  FatIfaceSnapshot (Shared.unionCompletedLoads earlier later)
 
 freezeFatIfaceCache :: FatIfaceCache -> IO FatIfaceSnapshot
 freezeFatIfaceCache (FatIfaceCache cache) = FatIfaceSnapshot <$> Shared.freezeLoadCache cache
@@ -225,13 +225,6 @@ restrictFatIfaceSnapshot owners (FatIfaceSnapshot snapshot) =
 
 newFatIfaceCache :: IO FatIfaceCache
 newFatIfaceCache = FatIfaceCache <$> Shared.newLoadCache
-
-copyFatIfaceCache :: FatIfaceCache -> IO FatIfaceCache
-copyFatIfaceCache (FatIfaceCache cache) = FatIfaceCache <$> Shared.copyLoadCache cache
-
-selectFatIfaceCaches :: [(FatIfaceCache, Set.Set Module)] -> IO FatIfaceCache
-selectFatIfaceCaches sources = FatIfaceCache <$> Shared.selectLoadCaches
-  [(cache, owners) | (FatIfaceCache cache, owners) <- sources]
 
 -- | Request-owned targets and changed private contexts can evict acceleration
 -- without replacing another in-flight generation's eventual publication.
@@ -538,27 +531,6 @@ lookupOwnerInterfaceSnapshot (OwnerInterfaceSnapshot entries) owner = Map.lookup
 
 newOwnerInterfaceCache :: IO OwnerInterfaceCache
 newOwnerInterfaceCache = OwnerInterfaceCache <$> newMVar Map.empty
-
--- | Copy the already-read owner contexts into an independent cache.
-copyOwnerInterfaceCache :: OwnerInterfaceCache -> IO OwnerInterfaceCache
-copyOwnerInterfaceCache (OwnerInterfaceCache cacheRef) =
-  OwnerInterfaceCache <$> (readMVar cacheRef >>= newMVar)
-
--- | Completed defining contexts are selected before their maps are combined.
--- Earlier sources win a selected duplicate owner.
-mergeOwnerInterfaceCaches :: [(OwnerInterfaceCache, Module -> Bool)] -> IO OwnerInterfaceCache
-mergeOwnerInterfaceCaches sources = do
-  selected <- mapM (\(OwnerInterfaceCache ref, keep) ->
-    Map.filterWithKey (\owner _ -> keep owner) <$> readMVar ref) sources
-  OwnerInterfaceCache <$> newMVar (Map.unions selected)
-
-selectOwnerInterfaceCaches :: [(OwnerInterfaceCache, Set.Set Module)] -> IO OwnerInterfaceCache
-selectOwnerInterfaceCaches sources = do
-  selected <- mapM (\(OwnerInterfaceCache ref, owners) -> do
-    entries <- readMVar ref
-    pure (Map.fromAscList [(owner, value) | owner <- Set.toAscList owners
-      , Just value <- [Map.lookup owner entries]])) sources
-  OwnerInterfaceCache <$> newMVar (Map.unions selected)
 
 lookupOwnerInterface :: OwnerInterfaceCache -> Module
   -> IO (Maybe OwnerInterfaceContext)

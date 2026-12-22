@@ -94,8 +94,8 @@ import Tidepool.FatIface
   ( newFatIfaceCache, newOwnerInterfaceCache, lookupFatIfaceComponents
   , FatIfaceComponentLookup(..), fatSelectionComponents
   , readPackageInterface, readCapturedDefiningInterface, lookupFatIfaceExact, FatIfaceLookup(..), FatIfaceMissing(..)
-  , OwnerInterfaceContext, ownerInterfaceModIface, copyOwnerInterfaceCache, lookupOwnerInterface, cacheOwnerInterface
-  , selectOwnerInterfaceCaches, evictOwnerInterfaceMatching, sameOwnerInterfaceContext
+  , OwnerInterfaceContext, ownerInterfaceModIface, lookupOwnerInterface, cacheOwnerInterface
+  , mergeOwnerInterfaceSnapshots, evictOwnerInterfaceMatching, sameOwnerInterfaceContext
   , freezeOwnerInterfaceCache, restrictOwnerInterfaceSnapshot, thawOwnerInterfaceCache )
 import Tidepool.PreparedRecovery
   ( RecoveryFailure(..), RecoveredClosure(..), extendRecoveryDemand
@@ -108,7 +108,7 @@ import Tidepool.PreparedStg
   ( PreparedCoverage(..), pmModule, pmIdentityResolver, pmCoverage, pmBindings, pmSiteRejections, RecoveredModuleFailure(..)
   , newPreparedBodyCache, freezePreparedBodyCache, restrictPreparedBodySnapshot, thawPreparedBodyCache
   , PackagePreparationContext, newPackagePreparationContext, newPreparedComponentUnitsPreparerWithPackages, PackagePreparationFailure(..)
-  , mergePreparedBodyCaches, packagePreparedBodySnapshot
+  , mergePreparedBodySnapshots, packagePreparedBodySnapshot
   , prepareModule, acquirePreparedModule, runPreparedModuleTask
   , prepareRecoveredBodies, newPreparedComponentUnitsPreparer, runPreparedComponentTask, preparedComponentModules
   , preparedComponentUnitRows, preparedUnitReferences, preparedUnitModule, samePreparedUnit
@@ -1148,15 +1148,18 @@ verifyContextHistories owner first second = do
                   cacheOwnerInterface (caches !! target) owner (contexts !! (if mutate then 0 else identity))
                   pure (caches,replace target (Just identity) expected)
                 CopyContext target source -> do
-                  copied <- copyOwnerInterfaceCache (caches !! source)
+                  copied <- freezeOwnerInterfaceCache (caches !! source) >>= thawOwnerInterfaceCache
                   pure (replace target copied caches,replace target (expected !! source) expected)
                 EvictContext target -> do
                   evictOwnerInterfaceMatching (caches !! target) (== owner)
                   pure (caches,replace target Nothing expected)
                 SelectContexts target left right keepLeft keepRight -> do
-                  selected <- selectOwnerInterfaceCaches
-                    [(caches !! left, if keepLeft then Set.singleton owner else Set.empty)
-                    ,(caches !! right,if keepRight then Set.singleton owner else Set.empty)]
+                  let select index keep = restrictOwnerInterfaceSnapshot
+                        (if keep then Set.singleton owner else Set.empty)
+                        <$> freezeOwnerInterfaceCache (caches !! index)
+                  earlier <- select left keepLeft
+                  later <- select right keepRight
+                  selected <- thawOwnerInterfaceCache (mergeOwnerInterfaceSnapshots earlier later)
                   let choose = case if keepLeft then expected !! left else Nothing of
                         Just value -> Just value
                         Nothing -> if keepRight then expected !! right else Nothing
@@ -1356,8 +1359,9 @@ packageGroupContextIsolation = withRootProjectionFixture $ \packages environment
   (directProducts,second,_) <- products bodies direct
   assert (first == second) "changed target roots re-lowered an already issued package group"
   untouched <- thawPreparedBodyCache before
-  merged <- mergePreparedBodyCaches [(untouched,const True),(bodies,const True)]
-  retained <- checkpoint merged >>= thawPreparedBodyCache
+  after <- checkpoint bodies
+  let join = mergePreparedBodySnapshots ownerSnapshot ownerSnapshot
+  retained <- thawPreparedBodyCache (join before after)
   (entryProducts,third,_) <- products retained entryOnly
   assert (first == third) "package checkpoint discarded projected groups added to existing units"
   (literalProducts,literal,_) <- products untouched direct
@@ -1381,6 +1385,15 @@ packageGroupContextIsolation = withRootProjectionFixture $ \packages environment
     "independent preparation borrowed an earlier unit's projection or changed its bytes"
   (_,afterMiss,_) <- products bodies direct
   assert (afterMiss == first) "a different physical unit displaced the retained projection"
+  (_,independentGroups,_) <- projectPreparedPackageGroups freshCache direct [fresh] freshReach
+    >>= either (fail . show) observe
+  independent <- checkpoint freshCache
+  combined <- thawPreparedBodyCache (join before independent)
+  (recovered,issued,_) <- products combined direct
+  assert (recovered == directProducts && issued /= independentGroups)
+    "an independent unit supplied a projection to a matching unprojected key"
+  (_,repeated,_) <- products combined direct
+  assert (repeated == issued) "a later independent unit displaced the selected preparation"
   let changed = direct { projectionProfile = "different-profile" }
   (different,_,_) <- products retained changed
   assert (different /= directProducts) "changed projection profile reused the old package envelope"

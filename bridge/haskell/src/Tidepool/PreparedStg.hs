@@ -17,7 +17,7 @@ module Tidepool.PreparedStg
   , RecoveredModuleFailure(..)
   , prepareRecoveredModule
   , prepareRecoveredBodies
-  , PreparedBodyCache, newPreparedBodyCache, copyPreparedBodyCache, mergePreparedBodyCaches, selectPreparedBodyCaches, inheritPreparedBodyOwner, preparedBodyHasOriginalVersion, evictPreparedBodyMatching
+  , PreparedBodyCache, newPreparedBodyCache, inheritPreparedBodyOwner, preparedBodyHasOriginalVersion, evictPreparedBodyMatching
   , OriginalReceiver, ReboundOriginal, reboundOriginalBodies, OriginalInheritance(..), inheritOriginalVersion
   , PreparedBodySnapshot, mergePreparedBodySnapshots, preparedOriginalAllocations, freezePreparedBodyCache, thawPreparedBodyCache, restrictPreparedBodySnapshot, packagePreparedBodySnapshot
   , PreparedBodyReuse(..), newPreparedOriginalModuleTaskPreparer, newPreparedCanonicalModuleTaskPreparer, newPreparedCanonicalModuleTaskPreparerWithLookup
@@ -604,42 +604,6 @@ data PreparedBodyKey
 newPreparedBodyCache :: IO PreparedBodyCache
 newPreparedBodyCache = PreparedBodyCache <$> newMVar Map.empty <*> newMVar Map.empty <*> newMVar Map.empty
 
--- | Attempt additions are private until their compiler context is promoted.
-copyPreparedBodyCache :: PreparedBodyCache -> IO PreparedBodyCache
-copyPreparedBodyCache cache = PreparedBodyCache
-  <$> (readMVar (cachedExactBodies cache) >>= newMVar)
-  <*> (readMVar (cachedOriginalModules cache) >>= newMVar)
-  <*> (readMVar (cachedFatComponents cache) >>= mapM Shared.copyLoadCache >>= newMVar)
-
--- | Select completed acceleration for the validated owner roster. Both exact
--- subsets and full canonical versions retain earlier-input key priority.
-mergePreparedBodyCaches :: [(PreparedBodyCache, Module -> Bool)] -> IO PreparedBodyCache
-mergePreparedBodyCaches sources = do
-  selected <- mapM (\(cache, keep) -> do
-    exact <- Map.filterWithKey (\owner _ -> keep owner) <$> readMVar (cachedExactBodies cache)
-    originals <- Map.filterWithKey (\owner _ -> keep owner)
-      <$> readMVar (cachedOriginalModules cache)
-    pure (exact, originals)) sources
-  components <- mapM (\(cache, keep) -> Map.filterWithKey (\owner _ -> keep owner)
-    <$> readMVar (cachedFatComponents cache)) sources >>= mergeComponentBuckets
-  PreparedBodyCache <$> newMVar (Map.unionsWith (Map.unionWith mergePreparedVariants) (map fst selected))
-    <*> newMVar (Map.unionsWith (Map.unionWith mergeOriginalAlternatives) (map snd selected))
-    <*> newMVar components
-
--- | Home activation reads only validated owner buckets. Within an owner,
--- exact subsets and canonical versions keep earlier-source key priority.
-selectPreparedBodyCaches :: [(PreparedBodyCache, Set.Set Module)] -> IO PreparedBodyCache
-selectPreparedBodyCaches sources = do
-  selected <- mapM (\(cache, owners) -> do
-    exact <- selectOwnerBuckets owners <$> readMVar (cachedExactBodies cache)
-    originals <- selectOwnerBuckets owners <$> readMVar (cachedOriginalModules cache)
-    pure (exact, originals)) sources
-  components <- mapM (\(cache, owners) -> selectOwnerBuckets owners
-    <$> readMVar (cachedFatComponents cache)) sources >>= mergeComponentBuckets
-  PreparedBodyCache <$> newMVar (Map.unionsWith (Map.unionWith mergePreparedVariants) (map fst selected))
-    <*> newMVar (Map.unionsWith (Map.unionWith mergeOriginalAlternatives) (map snd selected))
-    <*> newMVar components
-
 -- A request borrows immutable body alternatives for one exact demanded owner.
 -- The destination's mutable buckets remain private to the current completion.
 inheritPreparedBodyOwner :: PreparedBodyCache -> PreparedBodySnapshot -> Module -> IO ()
@@ -722,12 +686,6 @@ preparedBodyHasOriginalVersion :: PreparedBodyCache -> OriginalVersion -> IO Boo
 preparedBodyHasOriginalVersion cache version =
   isJust . lookupOwnerEntry (originalVersionOwner version) version <$> readMVar (cachedOriginalModules cache)
 
-mergeComponentBuckets :: [Map Module (Shared.LoadCache PreparedUnitKey CompletedFatComponent)]
-  -> IO (Map Module (Shared.LoadCache PreparedUnitKey CompletedFatComponent))
-mergeComponentBuckets sources = mapM
-  (Shared.mergeLoadCachesWith mergeFatComponent . map (\cache -> (cache,const True)))
-  (Map.unionsWith (++) (map (Map.map pure) sources))
-
 -- The first source chooses the unit. Other checkpoints can contribute
 -- ordinals only for that very same preparation.
 mergeFatComponent :: CompletedFatComponent -> CompletedFatComponent -> CompletedFatComponent
@@ -735,10 +693,6 @@ mergeFatComponent first@(CompletedFatComponent origin unit known) (CompletedFatC
   | origin == other && samePreparedUnit unit next =
       CompletedFatComponent origin unit (Map.union known additions)
   | otherwise = first
-
-selectOwnerBuckets :: Set.Set Module -> Map Module value -> Map Module value
-selectOwnerBuckets owners entries = Map.fromAscList
-  [(owner, value) | owner <- Set.toAscList owners, Just value <- [Map.lookup owner entries]]
 
 lookupOwnerEntry :: Ord key => Module -> key -> Map Module (Map key value) -> Maybe value
 lookupOwnerEntry owner key entries = Map.lookup owner entries >>= Map.lookup key

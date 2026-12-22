@@ -170,11 +170,11 @@ import Tidepool.ExecutionProjection
   , rawOriginalProductBinders, rawOriginalProductDemands )
 import Tidepool.ExecutionProjection (packageTargetGroups, packageTargetLocalHomeBindings, projectedPackageModule, projectedPackageInterfaceBody)
 import Tidepool.ExecutionProjection (newOriginalProjectionCacheWithRowOwner, freezeOriginalProjectionCache, thawOriginalProjectionCache, originalProjectionRowRetention, settledModuleProductRows, encodeSettledModuleProduct)
-import Tidepool.ExecutionProjection (OriginalGroupOmission(..), OriginalGroupOmissionReason(..), resolveTextPackageUnit, inheritOriginalProjectionOwner, lookupCachedOriginalHomeModuleProducts, projectCachedOriginalHomeModuleProducts, preparedModuleProductEncodings, preparedModuleProductOmissions, newOriginalProjectionCache)
+import Tidepool.ExecutionProjection (OriginalGroupOmission(..), OriginalGroupOmissionReason(..), resolveTextPackageUnit, inheritOriginalProjectionSnapshot, lookupCachedOriginalHomeModuleProducts, projectCachedOriginalHomeModuleProducts, preparedModuleProductEncodings, preparedModuleProductOmissions, newOriginalProjectionCache)
 import Tidepool.PreparedStg
   ( capturePreparedPackageInterfaces, filterPreparedBindings, newPreparedBodyCache, PreparedBodyReuse(..), pmIdentityResolver, pmSitedSiblings, newPreparedOriginalModuleTaskPreparer
   , acquirePreparedModuleWithSiteEnvironment, resolvePreparedSiteEnvironment
-  , runPreparedModuleTask, copyPreparedBodyCache, selectPreparedBodyCaches
+  , runPreparedModuleTask, thawPreparedBodyCache, restrictPreparedBodySnapshot
   , freezePreparedBodyCache, OriginalInheritance(..), inheritOriginalVersion, newPreparedCanonicalModuleTaskPreparer
   , preparedSiteDependenciesEquivalent )
 import Tidepool.GhcPipeline
@@ -2828,10 +2828,12 @@ originalConstructorMetadataClosure effects = withTiming $ withScratch $ \work ->
   unless (not restored && moduleProductBytes restoredRow == moduleProductBytes old) $
     fail "restoration changed the canonical singleton"
   inheritedCache <- newOriginalProjectionCache
-  inheritedCount <- inheritOriginalProjectionOwner inheritedCache cache requestOwner
+  initialRaw <- freezeOriginalProjectionCache cache
+  inheritedCount <- inheritOriginalProjectionSnapshot inheritedCache initialRaw requestOwner
   repeatedCounts <- forM [1 :: Int .. 3] $ \_ ->
-    inheritOriginalProjectionOwner inheritedCache cache requestOwner
-  selfCount <- inheritOriginalProjectionOwner inheritedCache inheritedCache requestOwner
+    inheritOriginalProjectionSnapshot inheritedCache initialRaw requestOwner
+  self <- freezeOriginalProjectionCache inheritedCache
+  selfCount <- inheritOriginalProjectionSnapshot inheritedCache self requestOwner
   inherited <- lookupCachedOriginalHomeModuleProducts (pprNativeInputBasis produced)
     inheritedCache env interfaces context requestPrepared
   unrelated <- forM (filter ((/= requestOwner) . pmModule) modules) $
@@ -2880,15 +2882,17 @@ originalConstructorMetadataClosure effects = withTiming $ withScratch $ \work ->
     fail "projection summary auxiliary-root control is already selected"
   checkSummary "changed relevant auxiliary root" withRoot False
   checkSummary "warm relevant auxiliary root" withRoot True
-  addedContexts <- inheritOriginalProjectionOwner inheritedCache cache requestOwner
-  repeatedContexts <- inheritOriginalProjectionOwner inheritedCache cache requestOwner
+  oldCount <- inheritOriginalProjectionSnapshot inheritedCache initialRaw requestOwner
+  expandedRaw <- freezeOriginalProjectionCache cache
+  addedContexts <- inheritOriginalProjectionSnapshot inheritedCache expandedRaw requestOwner
+  repeatedContexts <- inheritOriginalProjectionSnapshot inheritedCache expandedRaw requestOwner
   let lookupInherited selected = lookupCachedOriginalHomeModuleProducts
         (pprNativeInputBasis produced) inheritedCache env interfaces selected requestPrepared
       withGeneration generation = context {projectionRetainedGenerations=
         Map.insert requestIdentity generation (projectionRetainedGenerations context)}
   matchingContexts <- mapM lookupInherited [context, withGeneration 17, withGeneration 18, withRoot]
   missingContext <- lookupInherited (withGeneration 19)
-  unless (addedContexts == 3 && repeatedContexts == 0 && all isJust matchingContexts
+  unless (oldCount == 0 && addedContexts == 3 && repeatedContexts == 0 && all isJust matchingContexts
       && isNothing missingContext) $
     fail "canonical raw inheritance conflated distinct projection contexts"
   let emptyPrepared = filterPreparedBindings (const False) requestPrepared
@@ -4995,8 +4999,8 @@ candidateRequestSitedSiblingsAt work = do
   (restoredRawHit,_) <- rawFor cold
   unless (not coldRawHit && not changedRawHit && restoredRawHit) $
     fail "canonical original A/B/A views lost their completed raw projection handles"
-  copiedBodies <- copyPreparedBodyCache fullBodies
-  selectedBodies <- selectPreparedBodyCaches [(copiedBodies,Set.singleton fullOwner)]
+  completedBodies <- freezePreparedBodyCache fullBodies
+  selectedBodies <- thawPreparedBodyCache (restrictPreparedBodySnapshot (Set.singleton fullOwner) completedBodies)
   (selectedHit,selectedIdentity,_) <- acquireFull selectedBodies siblingsA
   unless (selectedHit && selectedIdentity == coldIdentity) $
     fail "completed original owner selection discarded its older matching site view"

@@ -59,13 +59,14 @@ import Tidepool.FatIface
   , lookupFatIfaceExact, lookupFatIfaceBodies
   , lookupFatIfaceComponents, privateOriginalDependencies
   , readHomeInterface, readPackageInterface, newFatIfaceCache
-  , ownerInterfaceEntries, newOwnerInterfaceCache, copyOwnerInterfaceCache
-  , lookupOwnerInterface, sameOwnerInterfaceContext, mergeOwnerInterfaceCaches, selectOwnerInterfaceCaches, evictOwnerInterfaceMatching
+  , ownerInterfaceEntries, newOwnerInterfaceCache, freezeOwnerInterfaceCache, thawOwnerInterfaceCache
+  , lookupOwnerInterface, sameOwnerInterfaceContext, evictOwnerInterfaceMatching
+  , mergeOwnerInterfaceSnapshots, selectOwnerInterfaceSnapshot, restrictOwnerInterfaceSnapshot
   )
 import Tidepool.FatIface.Internal
   ( newLoadCache, lookupLoadCache, lookupCompletedLoadCache
-  , copyLoadCache, mergeLoadCaches, selectLoadCaches, evictLoadCache
-  , freezeLoadCache, thawLoadCache, restrictCompletedLoads
+  , selectCompletedLoads, evictLoadCache
+  , freezeLoadCache, thawLoadCache, restrictCompletedLoads, unionCompletedLoads
   , privateComponents
   )
 import GHC.Conc (ThreadStatus(..), BlockReason(..), threadStatus)
@@ -90,7 +91,8 @@ import GHC.Unit.Home.ModInfo (HomePackageTable, lookupHpt, hm_iface, hm_details,
 import Tidepool.Resolve (ExactBodyLookup(..), recoverExactBody)
 import Tidepool.PreparedStg
   (newPreparedBodyCache, prepareRecoveredBodies, pmBindings, pmStableTopSpellings
-  , newPreparedComponentUnitsPreparer, runPreparedComponentTask, preparedComponentModules, selectPreparedBodyCaches)
+  , newPreparedComponentUnitsPreparer, runPreparedComponentTask, preparedComponentModules
+  , freezePreparedBodyCache, restrictPreparedBodySnapshot, mergePreparedBodySnapshots, thawPreparedBodyCache )
 import Tidepool.ExecutionProjection (topBinders)
 import Tidepool.GhcPipeline
   ( withResidentCompilerScopes, scopedCompile, PipelineSelection(..), CompilePurpose(..)
@@ -940,7 +942,9 @@ verifyPreparedReuse (PrivateOriginalFixture fixture (PrivateNames fatIdentityNam
         assert (Set.fromList (Map.elems (spellings disabledPrepared))
             == Set.fromList (Map.elems (spellings first)))
           "component body-disable calibration changed canonical private spellings"
-    selectedCache <- selectPreparedBodyCaches [(componentCache,Set.singleton privateOwner)]
+    selectedSnapshot <- restrictPreparedBodySnapshot (Set.singleton privateOwner)
+      <$> freezePreparedBodyCache componentCache
+    selectedCache <- thawPreparedBodyCache selectedSnapshot
     acquireSelected <- newPreparedComponentUnitsPreparer hsc privateOwners selectedCache
     selected <- lookupFatIfaceComponents hsc cache privateOwner [privateCallerName] >>= \case
       FatIfaceComponents selection -> pure selection
@@ -976,27 +980,50 @@ verifyPreparedReuse (PrivateOriginalFixture fixture (PrivateNames fatIdentityNam
     retained <- either (fail . show) (physicalBindings . preparedComponentModules) retainedAgain
     assert (retained == firstBindings)
       "another context's completion displaced the retained original context"
-  privateOwnerClone <- copyOwnerInterfaceCache privateOwners
+    -- Even a bucket containing an exact-key hit cannot cross the selected
+    -- declaring issuer. Probe the result with both original owners.
+    earlier <- freezeOwnerInterfaceCache privateOwners
+    later <- freezeOwnerInterfaceCache independentOwners
+    otherBodies <- freezePreparedBodyCache componentCache
+    joined <- thawPreparedBodyCache (mergePreparedBodySnapshots earlier later selectedSnapshot otherBodies)
+    let probe environment owners = do
+          acquire <- newPreparedComponentUnitsPreparer environment owners joined
+          task <- acquire Nothing selected >>= either (fail . show) pure
+          result <- runPreparedComponentTask task >>= either (fail . show) pure
+          physicalBindings (preparedComponentModules result)
+    retainedProbe <- probe hsc privateOwners
+    distinctProbe <- probe independentEnvironment independentOwners
+    assert (retainedProbe == firstBindings && distinctProbe /= independentBindings
+        && distinctProbe /= retainedProbe)
+      "snapshot merge retained components of a competing declaring context"
+    preferred <- thawOwnerInterfaceCache (mergeOwnerInterfaceSnapshots earlier later)
+    winner <- lookupOwnerInterface preferred privateOwner
+    assert (maybe False (sameOwnerInterfaceContext originalContext) winner)
+      "snapshot merge changed the selected declaring issuer"
+  privateSnapshot <- freezeOwnerInterfaceCache privateOwners
+  privateOwnerClone <- thawOwnerInterfaceCache privateSnapshot
   privateOwnerContext <- lookupOwnerInterface privateOwnerClone privateOwner
   assert (maybe False (const True) privateOwnerContext)
     "owner cache copy omitted a completed interface context"
-  selectedOwners <- mergeOwnerInterfaceCaches
-    [(privateOwners,const False),(privateOwnerClone,(== privateOwner))]
-  selectedOwnerContext <- lookupOwnerInterface selectedOwners privateOwner
-  assert (maybe False (const True) selectedOwnerContext)
-    "owner selection excluded the earlier map but lost a later selected context"
-  excludedOwners <- mergeOwnerInterfaceCaches [(privateOwnerClone,const False)]
+  clone <- freezeOwnerInterfaceCache privateOwnerClone
+  let retainsOriginal result = case (privateOwnerContext,result) of
+        (Just original,Just retained) -> sameOwnerInterfaceContext original retained
+        _ -> False
+      checkSelection left right = do
+        selected <- thawOwnerInterfaceCache (mergeOwnerInterfaceSnapshots left right)
+        context <- lookupOwnerInterface selected privateOwner
+        assert (retainsOriginal context) "owner selection lost the requested later context"
+  checkSelection (selectOwnerInterfaceSnapshot (const False) privateSnapshot)
+    (selectOwnerInterfaceSnapshot (== privateOwner) clone)
+  checkSelection (restrictOwnerInterfaceSnapshot Set.empty privateSnapshot)
+    (restrictOwnerInterfaceSnapshot (Set.singleton privateOwner) clone)
+  excludedOwners <- thawOwnerInterfaceCache (selectOwnerInterfaceSnapshot (const False) clone)
   excludedOwnerContext <- lookupOwnerInterface excludedOwners privateOwner
   assert (maybe True (const False) excludedOwnerContext)
-    "owner merge retained an excluded context"
-  indexedOwners <- selectOwnerInterfaceCaches
-    [(privateOwners,Set.empty),(privateOwnerClone,Set.singleton privateOwner)]
-  indexedOwnerContext <- lookupOwnerInterface indexedOwners privateOwner
-  assert (maybe False (const True) indexedOwnerContext)
-    "owner-indexed selection lost the requested later context"
+    "owner selection retained an excluded context"
   evictOwnerInterfaceMatching privateOwners (== privateOwner)
   clonedOwnerContext <- lookupOwnerInterface privateOwnerClone privateOwner
-  assert (maybe False (const True) clonedOwnerContext)
+  assert (retainsOriginal clonedOwnerContext)
     "evicting the source owner cache changed its independent copy"
   assert (any ((== "privateHelper") . occNameString . nameOccName . varName)
     (concatMap (topBinders . fst) (pmBindings privatePrepared)))
@@ -1038,7 +1065,8 @@ verifyCacheConcurrency = guardTime $ do
       other = 1 :: Int
   lazyCache <- newLoadCache
   _ <- lookupLoadCache lazyCache owner (pure (error "snapshot forced a completed payload" :: TestOutcome))
-  _ <- freezeLoadCache lazyCache >>= thawLoadCache
+  deferred <- freezeLoadCache lazyCache
+  _ <- thawLoadCache deferred
   cache <- newLoadCache
   entered <- newEmptyMVar
   release <- newEmptyMVar
@@ -1062,6 +1090,9 @@ verifyCacheConcurrency = guardTime $ do
       secondResult <- awaitLoad second
       assert (firstResult == NoExtra && secondResult == NoExtra) "same-key completion was not shared"
   completed <- freezeLoadCache cache
+  deferredMerge <- thawLoadCache (unionCompletedLoads deferred completed)
+  deferredWinner <- lookupCompletedLoadCache deferredMerge owner
+  assert (maybe False (const True) deferredWinner) "merge lost a deferred completed entry"
   selected <- thawLoadCache (restrictCompletedLoads (Set.singleton owner) completed)
   selectedOwner <- lookupLoadCache selected owner (fail "immutable snapshot lost completed owner")
   selectedOther <- lookupCompletedLoadCache selected other
@@ -1071,7 +1102,7 @@ verifyCacheConcurrency = guardTime $ do
   independentlyThawed <- thawLoadCache completed
   preserved <- lookupCompletedLoadCache independentlyThawed owner
   assert (preserved == Just NoExtra) "thaw mutation changed immutable completion"
-  clone <- copyLoadCache cache
+  clone <- thawLoadCache completed
   cloned <- lookupLoadCache clone owner (fail "completed entry was lost")
   assert (cloned == NoExtra) "cache copy lost its completed entry"
   evictLoadCache cache (== owner)
@@ -1088,7 +1119,7 @@ verifyCacheConcurrency = guardTime $ do
     frozenClone <- thawLoadCache frozenInFlight
     absent <- lookupCompletedLoadCache frozenClone owner
     assert (absent == Nothing) "immutable snapshot retained a loading cell"
-    inFlightClone <- copyLoadCache source
+    inFlightClone <- thawLoadCache frozenInFlight
     copied <- guardTime (lookupLoadCache inFlightClone owner (pure NoExtra))
     assert (copied == NoExtra) "copy inherited an in-flight generation"
     putMVar sourceRelease ()
@@ -1103,7 +1134,7 @@ verifyCacheConcurrency = guardTime $ do
   let failing = atomicModifyIORef' failureLoads (\count -> (count + 1, ())) >> pure (LoadFailure "read failed")
   firstFailure <- lookupLoadCache failures owner failing
   nextFailure <- lookupLoadCache failures owner failing
-  failureClone <- copyLoadCache failures
+  failureClone <- freezeLoadCache failures >>= thawLoadCache
   copiedFailure <- lookupLoadCache failureClone owner failing
   count <- readIORef failureLoads
   assert (count == 1 && all (== LoadFailure "read failed") [firstFailure, nextFailure, copiedFailure])
@@ -1159,7 +1190,7 @@ verifyCacheMerges = guardTime $ do
       subsets (key : rest) = let tails = subsets rest in tails ++ map (key :) tails
       sources = ["earlier", "later"]
       outcome source key = LoadFailure (source ++ show key)
-  caches <- forM sources $ \source -> do
+  [earlier,later] <- forM sources $ \source -> do
     cache <- newLoadCache
     forM_ keys $ \key -> do
       _ <- lookupLoadCache cache key (pure (outcome source key))
@@ -1167,11 +1198,15 @@ verifyCacheMerges = guardTime $ do
       assert (completed == Just (outcome source key))
         "completed-cache lookup omitted a settled value"
       pure ()
-    pure cache
+    freezeLoadCache cache
   forM_ (subsets keys) $ \firstSelection -> forM_ (subsets keys) $ \secondSelection -> do
     let selections = [firstSelection,secondSelection]
-    merged <- mergeLoadCaches (zip caches (map (flip elem) selections))
-    indexed <- selectLoadCaches (zip caches (map Set.fromList selections))
+        select selected = selectCompletedLoads (\key _ -> elem key selected)
+    merged <- thawLoadCache (unionCompletedLoads
+      (select firstSelection earlier) (select secondSelection later))
+    indexed <- thawLoadCache (unionCompletedLoads
+      (restrictCompletedLoads (Set.fromList firstSelection) earlier)
+      (restrictCompletedLoads (Set.fromList secondSelection) later))
     forM_ keys $ \key -> do
       let expected = case [outcome source key
               | (source,selected) <- zip sources selections, key `elem` selected] of
@@ -1183,7 +1218,7 @@ verifyCacheMerges = guardTime $ do
         ++ show (key,selections,found,expected))
       assert (indexedFound == expected) ("owner-indexed cache selection disagreed with first-match oracle: "
         ++ show (key,selections,indexedFound,expected))
-  empty <- mergeLoadCaches []
+  empty <- thawLoadCache (restrictCompletedLoads Set.empty earlier)
   emptyCompleted <- lookupCompletedLoadCache empty (0 :: Int)
   assert (emptyCompleted == Nothing) "completed-cache lookup issued a missing value"
   absent <- lookupLoadCache empty (0 :: Int) (pure NoExtra)
@@ -1203,9 +1238,11 @@ verifyCacheMerges = guardTime $ do
     assert (pendingCompleted == Nothing) "completed-cache lookup waited on an in-flight value"
     assert (completeValue == Just (LoadFailure "later completed"))
       "completed-cache lookup lost a settled outcome"
-    snapshot <- mergeLoadCaches [(pending,const True),(complete,const True)]
-    indexedSnapshot <- selectLoadCaches
-      [(pending,Set.singleton 0),(complete,Set.singleton 0)]
+    first <- freezeLoadCache pending
+    second <- freezeLoadCache complete
+    snapshot <- thawLoadCache (unionCompletedLoads first second)
+    let restrict = restrictCompletedLoads (Set.singleton 0)
+    indexedSnapshot <- thawLoadCache (unionCompletedLoads (restrict first) (restrict second))
     found <- guardTime (lookupLoadCache snapshot 0 (fail "merge copied an in-flight cell"))
     assert (found == LoadFailure "later completed") "in-flight earlier entry displaced completed later entry"
     indexedFound <- guardTime (lookupLoadCache indexedSnapshot 0 (fail "indexed selection copied an in-flight cell"))
