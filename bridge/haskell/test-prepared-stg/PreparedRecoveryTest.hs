@@ -102,6 +102,7 @@ import Tidepool.PreparedRecovery
   ( RecoveryFailure(..), RecoveredClosure(..), extendRecoveryDemand
   , RecoveryPublicationFailure(..), requirePreparedRecoveryPublication
   , recoverPreparedClosure, newPreparedRecovery, newPreparedRecoveryWithPackageRoots, newPreparedRecoveryWithDemand
+  , newPackageExpansionWork, emptyPackageExpansions, freezePackageExpansions, rebasePackageExpansions
   , newPreparedRecoveryWithDemandAndReuse, preparedRecoveryClosure, growPreparedRecovery )
 import Tidepool.CompilerExecution (withCompilerExecutor, compilerExecutionGrant)
 import Tidepool.CertifiedProducts (resolvePackageGlobal)
@@ -1212,7 +1213,7 @@ packageExpansionAuthority = withRootProjectionFixture $ \packages environment pr
   cache <- newFatIfaceCache
   owners <- newOwnerInterfaceCache
   bodies <- newPreparedBodyCache
-  slot <- newIORef Nothing
+  slot <- newPackageExpansionWork emptyPackageExpansions
   let recoverFor selected held live requested check = do
         let demand _ roots _ _ = pure [requested | null roots]
         run <- newPreparedRecoveryWithDemandAndReuse packages held check Nothing Nothing demand
@@ -1222,8 +1223,7 @@ packageExpansionAuthority = withRootProjectionFixture $ \packages environment pr
       units = Map.unions . map preparedComponentUnitRows . closureComponentSelections
       allow _ = pure ()
   cold <- recover bodies identifier allow
-  issued <- readIORef slot
-  assert (isJust issued && not (Map.null (units cold)))
+  assert (not (Map.null (units cold)))
     ("no completed package expansion for dependency control: " ++ show (closureFailures cold))
   -- An independent cold worklist with the same body cache must produce the
   -- same raw closure, even when the entry changes and bare uses overlap.
@@ -1233,7 +1233,7 @@ packageExpansionAuthority = withRootProjectionFixture $ \packages environment pr
                        in (keys (admittedTops reach),keys (reachedUniques reach),closureFailures closed)
       assemblies = mapM (evaluate >=> makeStableName) . closureComponentSelections
       freshFor selected = do
-        empty <- newIORef Nothing
+        empty <- newPackageExpansionWork emptyPackageExpansions
         recoverFor selected empty bodies identifier allow
   original <- assemblies cold
   warm <- recoverFor alternate slot bodies identifier allow
@@ -1252,7 +1252,7 @@ packageExpansionAuthority = withRootProjectionFixture $ \packages environment pr
   -- Identical package inputs can serve a different HOME entry, while
   -- changing only the projection profile still requires fresh code. The
   -- original projection remains addressable through the same checkpoint.
-  graphSlot <- newIORef Nothing
+  graphSlot <- newPackageExpansionWork emptyPackageExpansions
   let projectAt selected = do
         result <- newIORef Nothing
         prefix <- newIORef Nothing
@@ -1289,6 +1289,60 @@ packageExpansionAuthority = withRootProjectionFixture $ \packages environment pr
   -- A later wave must rebuild the reference ledger from the shared units.
   (extra,_) <- resolvePackageGlobal environment
     (SymbolIdentity "ghc-internal" "GHC.Internal.Base" "value" "id" Nothing) >>= either fail pure
+  -- Simulate two concurrent workspaces starting from the same empty
+  -- checkpoint. The join may retain both only under the selected issuers.
+  (mapper,_) <- resolvePackageGlobal environment
+    (SymbolIdentity "ghc-internal" "GHC.Internal.Base" "value" "map" Nothing) >>= either fail pure
+  let freshWork = newPackageExpansionWork emptyPackageExpansions
+      recoverRoots held requested = do
+        let demand _ roots _ _ = pure (if null roots then requested else [])
+        run <- newPreparedRecoveryWithDemandAndReuse packages held allow Nothing Nothing demand
+          environment cache owners bodies (Projection.prepareHomeSelection context index) []
+        closed <- preparedRecoveryClosure <$> run entry
+        assert (null (closureFailures closed) && not (Map.null (units closed)))
+          "alternate package history failed to recover its actual defining units"
+        (,) (observe closed) <$> assemblies closed
+  left <- freshWork
+  right <- freshWork
+  first <- recoverRoots left [identifier]
+  second <- recoverRoots right [mapper,extra]
+  selectedOwners <- freezeOwnerInterfaceCache owners
+  selectedBodies <- freezePreparedBodyCache bodies
+  prior <- freezePackageExpansions left
+  joined <- rebasePackageExpansions packages selectedOwners selectedBodies prior right
+  both <- newPackageExpansionWork joined
+  sameFirst <- recoverRoots both [identifier]
+  sameSecond <- recoverRoots both [extra,mapper]
+  assert (first == sameFirst && second == sameSecond)
+    "a compatible sibling package selection was rebuilt or changed during publication"
+
+  -- Even if the discarded bucket is later supplied again, it must not
+  -- resurrect an alternative the checkpoint never admitted.
+  missing <- newPreparedBodyCache >>= freezePreparedBodyCache
+  refusedMerge <- rebasePackageExpansions packages selectedOwners missing prior right
+  other <- newPackageExpansionWork refusedMerge
+  independentSecond <- recoverRoots other [mapper,extra]
+  assert (fst independentSecond == fst second && snd independentSecond /= snd second)
+    "sibling join retained a projection absent from the selected body snapshot"
+
+  -- The first snapshot remains independently usable after its successor
+  -- has more exact root sets than its retention budget.
+  mapM_ (recoverRoots both) [[extra],[identifier,extra],[identifier,mapper]]
+  advanced <- freezePackageExpansions both >>= newPackageExpansionWork
+  retainedSecond <- recoverRoots advanced [extra,mapper]
+  dropped <- recoverRoots advanced [identifier]
+  old <- newPackageExpansionWork prior >>= \work -> recoverRoots work [identifier]
+  assert (fst dropped == fst first && snd dropped /= snd first
+      && old == first && retainedSecond == second)
+    "bounded expansion retention changed reach, an older checkpoint, or a still-live alternative"
+  -- A stale request that only borrowed its basis cannot revive the
+  -- evictions of a newer publication.
+  inherited <- newPackageExpansionWork prior
+  stale <- rebasePackageExpansions packages selectedOwners selectedBodies emptyPackageExpansions inherited
+  rebuilt <- newPackageExpansionWork stale >>= \work -> recoverRoots work [identifier]
+  assert (fst rebuilt == fst first && snd rebuilt /= snd first)
+    "a stale checkpoint resurrected an inherited package selection"
+
   let extended held = do
         let more _ roots _ _ = pure $ case roots of
               [] -> [identifier]
@@ -1298,7 +1352,7 @@ packageExpansionAuthority = withRootProjectionFixture $ \packages environment pr
           environment cache owners bodies (Projection.prepareHomeSelection alternate index) []
         preparedRecoveryClosure <$> run (projectionEntry alternate)
   grown <- extended slot
-  restarted <- newIORef Nothing >>= extended
+  restarted <- newPackageExpansionWork emptyPackageExpansions >>= extended
   assert (observe grown == observe restarted && observe grown /= observe restored)
     "continued recovery from a shared expansion differed from a fresh worklist"
   checked <- newIORef False
@@ -1317,6 +1371,19 @@ packageExpansionAuthority = withRootProjectionFixture $ \packages environment pr
   assert (Map.keysSet (units cold) == Map.keysSet (units fresh)
       && not (or (Map.intersectionWith samePreparedUnit (units cold) (units fresh))))
     "a held expansion resurrected units absent from the consuming body cache"
+  -- Same keys do not establish a shared declaring body. Correlate a
+  -- proposal with both the losing and winning set of physical units.
+  proposed <- freshWork
+  newPhysical <- recoverFor context proposed replacement identifier allow >>= assemblies
+  independentBodies <- freezePreparedBodyCache replacement
+  let mergeInto snapshot = do
+        accepted <- rebasePackageExpansions packages selectedOwners snapshot emptyPackageExpansions proposed
+        branch <- newPackageExpansionWork accepted
+        recoverFor context branch replacement identifier allow >>= assemblies
+  lost <- mergeInto selectedBodies
+  accepted <- mergeInto independentBodies
+  assert (newPhysical == accepted && newPhysical /= lost)
+    "a stale sibling lent a selection across independently prepared physical units"
 
 -- Changing the consuming roots preserves the same package group. A second
 -- preparation with the same version and declaring context is a distinct owner.

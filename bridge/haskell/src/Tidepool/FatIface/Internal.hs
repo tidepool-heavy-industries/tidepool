@@ -3,7 +3,7 @@
 module Tidepool.FatIface.Internal
   ( LoadCache, newLoadCache
   , CompletedLoads, freezeLoadCache, thawLoadCache, selectCompletedLoads, restrictCompletedLoads, unionCompletedLoads, mergeCompletedLoads
-  , evictLoadCache, lookupLoadCache, lookupCompletedLoadCache, adjustCompletedLoad
+  , evictLoadCache, lookupLoadCache, lookupCompletedLoadCache, readCompletedLookup, lookupCompletedLoad, adjustCompletedLoad
   , Entry, loadingEntry, lookupSharedLoad
   , privateComponents, withCapturedIface
   , OwnerInterfaceContext(..), issueOwnerInterfaceContext
@@ -26,7 +26,7 @@ import GHC.Unit.Module.Location (ModLocation)
 import GHC.Utils.Fingerprint (Fingerprint)
 
 import Control.Concurrent.MVar
-  (MVar, modifyMVar, modifyMVar_, newEmptyMVar, newMVar, putMVar, readMVar, withMVar)
+  (MVar, modifyMVar, modifyMVar_, newEmptyMVar, newMVar, putMVar, readMVar)
 import Control.Exception (SomeException, bracket, evaluate, mask, throwIO, try, uninterruptibleMask_)
 import Control.Monad (unless)
 import qualified Data.ByteString as BS
@@ -150,13 +150,22 @@ selectCompletedLoads keep (CompletedLoads entries) = CompletedLoads (Map.filterW
 restrictCompletedLoads :: Ord key => Set.Set key -> CompletedLoads key value -> CompletedLoads key value
 restrictCompletedLoads keys (CompletedLoads entries) = CompletedLoads (Map.restrictKeys entries keys)
 
--- | A read-only completed lookup. In-flight entries are deliberately absent;
--- this never waits for or assumes ownership of another loader's completion.
-lookupCompletedLoadCache :: Ord key => LoadCache key value -> key -> IO (Maybe value)
-lookupCompletedLoadCache (LoadCache ref) key = withMVar ref $ \entries ->
-  pure $ case Map.lookup key entries of
+lookupCompletedLoad :: Ord key => CompletedLoads key value -> key -> Maybe value
+lookupCompletedLoad (CompletedLoads entries) key = Map.lookup key entries
+
+-- Observe one immutable bucket for the entire selection. In-flight rows
+-- remain invisible, without copying the bucket or awaiting any loader.
+readCompletedLookup :: Ord key => LoadCache key value -> IO (key -> Maybe value)
+readCompletedLookup (LoadCache ref) = do
+  entries <- readMVar ref
+  pure $ \key -> case Map.lookup key entries of
     Just (Cached value) -> Just value
     _ -> Nothing
+
+lookupCompletedLoadCache :: Ord key => LoadCache key value -> key -> IO (Maybe value)
+lookupCompletedLoadCache cache key = do
+  completed <- readCompletedLookup cache
+  evaluate (completed key)
 
 -- Only an already completed value may acquire additional immutable evidence.
 -- Never insert an evicted key or settle a concurrent loader.

@@ -1003,12 +1003,24 @@ recoveryOutputPublicationHistory = withTiming $ withRequestFixture $ \_ request 
     (fail "package recovery publication changed the authored executable target")
   (_,warmReceipt) <- writePreparedRequestProducts warmInterfaces warmProducts warmArtifacts
   finishPreparedSourceOutput warmReceipt
-  (_,_,_,_,_,changedFacts,changedCounts) <- prepare "changed-roots" "alternate"
+  (_,_,changedInterfaces,changedArtifacts,changedProducts,changedFacts,changedCounts) <- prepare "changed-roots" "alternate"
   unless (count "prepared_recover_package_expansion_hits" changedCounts == 0
       && count "prepared_recover_package_expansion_misses" changedCounts == 1
       && count "package_projection.held_groups" changedCounts == 0
       && changedFacts /= warmFacts)
     (fail ("changed package roots accepted stale expansion: " ++ show (counts changedCounts)))
+  (_,changedReceipt) <- writePreparedRequestProducts changedInterfaces changedProducts changedArtifacts
+  finishPreparedSourceOutput changedReceipt
+  let revisit directory name expected = do
+        (_,_,interfaces,artifacts,products,facts,observed) <- prepare directory name
+        unless (facts == expected && count "prepared_recover_package_expansion_hits" observed == 1
+            && count "prepared_recover_units_started" observed == 0
+            && count "package_projection.held_groups" observed == fromIntegral (length expected)) $
+          fail ("a completed alternative was rebuilt after changing package roots: " ++ show (name,counts observed))
+        (_,ticket) <- writePreparedRequestProducts interfaces products artifacts
+        finishPreparedSourceOutput ticket
+  revisit "return-to-original" "__result" warmFacts
+  revisit "return-to-alternate" "alternate" changedFacts
 
 checkedRequestOwnerBoundaries :: IO ()
 checkedRequestOwnerBoundaries = withCompilerFixture $ \scope work -> withInspectionWork $ \inspection -> do

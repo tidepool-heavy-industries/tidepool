@@ -55,7 +55,7 @@ module Tidepool.ExecutionProjection
   , preparedModuleReachFacts
   , preparedSeedUniques
   , PreparedHomeIndex, prepareHomeIndex, indexedHomeNames, indexedHomeModules, indexedPreparedSeedUniques
-  , preparedRootIdentity
+  , preparedRootIdentity, forceSymbol
   , PreparedReachability(..)
   , emptyPreparedReachability
   , admitReachFacts, closedPackageReach, attachPackageReach

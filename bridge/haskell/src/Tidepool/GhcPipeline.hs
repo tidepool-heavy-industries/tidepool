@@ -318,7 +318,9 @@ import Tidepool.Timing
   , readMemoTraceEnabled, MemoSelectionState(..), MemoSelectionTrace(..), MemoExecutableTrace(..)
   , emitMemoCycleGraph, emitMemoMissTrace )
 import Tidepool.PreparedJson (JsonSourceOrigins, captureCompletedJsonSourceOrigins)
-import Tidepool.PreparedRecovery (PackageExpansion)
+import Tidepool.PreparedRecovery
+  ( PackageExpansions, emptyPackageExpansions, PackageExpansionWork, newPackageExpansionWork
+  , freezePackageExpansions, rebasePackageExpansions )
 import Tidepool.PreparedStg (PackagePreparationContext, newPackagePreparationContext, packagePreparationEnvironment, samePackagePreparationContext,
   PreparedBodySnapshot, freezePreparedBodyCache, thawPreparedBodyCache, restrictPreparedBodySnapshot, packagePreparedBodySnapshot, PreparedModule, PreparedModuleTask, pmModule, preparedUsesSiteAuthority, resolvePreparedSiteEnvironment, preparedSiteDependenciesMatch, preparedSiteDependenciesEquivalent, acquirePreparedModuleWithSiteEnvironment, runPreparedModuleTask
   , PrivateDriver, tidyPrivateDriver, privateDriverGuts, privateDriverInstanceOwners, acquirePrivateDriver
@@ -2247,19 +2249,19 @@ exactReuseAdmission scope session
 data RecoveryWorkspace = RecoveryWorkspace PackagePreparationContext FatIfaceCache
   OwnerInterfaceCache PreparedBodyCache OriginalProjectionCache !PackageBranch
 
--- The single expansion belongs to a particular package checkpoint. Two
+-- The expansions belong to their package checkpoint. Two
 -- different demands can both match the same owner roster. A private stage
 -- hands its issued checkpoint to its successor before either is published.
 data PackageBranch = PackageBranch !(Maybe RequestUnique.Unique) !RequestUnique.Unique
-  !(IORef (Maybe PackageExpansion))
+  !PackageExpansionWork
 
 newPackageBranch :: Maybe PackageRecoveryCheckpoint -> IO PackageBranch
 newPackageBranch prior = case prior of
-  Nothing -> PackageBranch Nothing <$> RequestUnique.newUnique <*> newIORef Nothing
+  Nothing -> PackageBranch Nothing <$> RequestUnique.newUnique <*> newPackageExpansionWork emptyPackageExpansions
   Just (PackageRecoveryCheckpoint _ _ relation issued) ->
-    PackageBranch (Just issued) <$> RequestUnique.newUnique <*> newIORef relation
+    PackageBranch (Just issued) <$> RequestUnique.newUnique <*> newPackageExpansionWork relation
 
-compilerPackageExpansion :: RecoveryWorkspace -> IORef (Maybe PackageExpansion)
+compilerPackageExpansion :: RecoveryWorkspace -> PackageExpansionWork
 compilerPackageExpansion (RecoveryWorkspace _ _ _ _ _ (PackageBranch _ _ expansion)) = expansion
 
 compilerPackagePreparation :: RecoveryWorkspace -> PackagePreparationContext
@@ -2289,7 +2291,7 @@ data RecoverySnapshot = RecoverySnapshot
 data HomeRecoverySlice = HomeRecoverySlice !Module !PackagePreparationContext !RecoverySnapshot
 
 data PackageRecoveryCheckpoint = PackageRecoveryCheckpoint !PackagePreparationContext !RecoverySnapshot
-  !(Maybe PackageExpansion) !RequestUnique.Unique
+  !PackageExpansions !RequestUnique.Unique
 
 data PackageRecoveryOwner = PackageRecoveryOwner !PackagePreparationContext !(IORef PackageRecoveryCheckpoint)
 
@@ -2338,17 +2340,18 @@ selectHomeRecoverySlice packages (RecoverySnapshot fat owners bodies projections
       (restrictPreparedBodySnapshot selected bodies) (restrictOriginalProjectionSnapshot selected projections))
 
 freezePackageRecovery :: RecoveryWorkspace -> RecoverySnapshot -> IO PackageRecoveryCheckpoint
-freezePackageRecovery workspace@(RecoveryWorkspace _ _ _ _ _ (PackageBranch _ issued _))
-    (RecoverySnapshot fat owners bodies projections) = do
-  let packages = compilerPackagePreparation workspace
-      environment = packagePreparationEnvironment packages
+freezePackageRecovery (RecoveryWorkspace packages _ _ _ _ (PackageBranch _ issued work)) snapshot = do
+  expansions <- freezePackageExpansions work
+  evaluate (PackageRecoveryCheckpoint packages (selectPackageSnapshot packages snapshot) expansions issued)
+
+selectPackageSnapshot :: PackagePreparationContext -> RecoverySnapshot -> RecoverySnapshot
+selectPackageSnapshot packages (RecoverySnapshot fat owners bodies projections) =
+  let environment = packagePreparationEnvironment packages
       keep owner = not (isHomeUnit (hsc_home_unit environment) (moduleUnit owner))
       packageOwners = selectOwnerInterfaceSnapshot keep owners
-  expansion <- readIORef (compilerPackageExpansion workspace)
-  evaluate (PackageRecoveryCheckpoint packages (RecoverySnapshot
-    (selectFatIfaceSnapshot keep fat) packageOwners
-    (packagePreparedBodySnapshot packages packageOwners bodies)
-    (restrictOriginalProjectionSnapshot Set.empty projections)) expansion issued)
+  in RecoverySnapshot (selectFatIfaceSnapshot keep fat) packageOwners
+       (packagePreparedBodySnapshot packages packageOwners bodies)
+       (restrictOriginalProjectionSnapshot Set.empty projections)
 
 preparePackageRecoveryPublication :: PackageRecoveryOwner -> RecoveryWorkspace -> RecoverySnapshot -> IO (IO ())
 preparePackageRecoveryPublication owner@(PackageRecoveryOwner packages destination)
@@ -2356,14 +2359,14 @@ preparePackageRecoveryPublication owner@(PackageRecoveryOwner packages destinati
   PackageRecoveryCheckpoint previousBasis previous expansion current <- readPackageRecovery owner
   unless (samePackagePreparationContext packages basis && samePackagePreparationContext packages previousBasis)
     (throwIO WorldCellCorrupt)
-  proposed@(PackageRecoveryCheckpoint _ incoming _ _) <- freezePackageRecovery workspace snapshot
-  -- A workspace starts with every package entry in its base and only evicts
-  -- HOME targets. A concurrent commit needs a join. Its existing expansion
-  -- continues to refer to the same selected units, and the join is distinct
-  -- from either private checkpoint (including for a later private stage).
-  checkpoint <- if origin == Just current then pure proposed else do
+  -- A private successor may already be based on the issued checkpoint.
+  -- Preserve its identity only when the publication still has that base.
+  checkpoint <- if origin == Just current then freezePackageRecovery workspace snapshot else do
     joined <- RequestUnique.newUnique
-    evaluate (PackageRecoveryCheckpoint packages (mergeRecoverySnapshots previous incoming) expansion joined)
+    let merged@(RecoverySnapshot _ owners bodies _) =
+          mergeRecoverySnapshots previous (selectPackageSnapshot packages snapshot)
+    selected <- rebasePackageExpansions packages owners bodies expansion (compilerPackageExpansion workspace)
+    evaluate (PackageRecoveryCheckpoint packages merged selected joined)
   pure (writeIORef destination checkpoint)
 
 refreshModuleRecovery :: PackagePreparationContext -> RecoverySnapshot -> CompletedModuleVersion -> CompletedModuleVersion

@@ -31,7 +31,7 @@ module Tidepool.PreparedStg
   , preparedUnitTaskKey, preparedComponentTaskKnown, preparedComponentTaskPending
   , runPreparedUnitTask, finishPreparedComponentTask, preparedComponentUnitRows
   , PreparedUnit, preparedUnitModule, preparedUnitReferences, samePreparedUnit, preparedComponentUnits
-  , preparedUnitProjections, retainPreparedUnitProjections, packageComponentsCurrent
+  , preparedUnitProjections, retainPreparedUnitProjections, packageComponentsCurrent, packageComponentsSelected
   , preparedComponentModules, preparedComponentVersion, includesPreparedComponents, preparedComponentInterfaceBody, capturePreparedPackageInterfaces, validatePreparedComponents
   ) where
 
@@ -583,22 +583,40 @@ purePackageUnit universe owner (PreparedUnitKey (PreparedUnitOrigin version _) i
 -- Merging a concurrent publication or evicting an owner may withdraw one.
 packageComponentsCurrent :: PackagePreparationContext -> OwnerInterfaceCache -> PreparedBodyCache
   -> [PreparedComponents] -> IO Bool
-packageComponentsCurrent (PackagePreparationContext universe environment) owners cache selected = do
+packageComponentsCurrent basis owners cache selected = do
   disabled <- bodyReuseDisabled
   buckets <- readMVar (cachedFatComponents cache)
   if disabled then pure False else fmap and $ forM selected $ \components -> do
     let owner = fatOriginalOwner (preparedComponentVersion components)
     context <- lookupOwnerInterface owners owner
     case Map.lookup owner buckets of
-      Just bucket | not (isHomeUnit (hsc_home_unit environment) (moduleUnit owner))
-        , maybe False (sameOwnerInterfaceContext (componentsContext components)) context ->
-          fmap and $ forM (preparedComponentUnits components) $ \unit -> do
-            let key = preparedUnitKey unit
-            Shared.lookupCompletedLoadCache bucket key >>= \case
-              Just live -> pure (purePackageUnit universe context key live
-                && samePreparedUnit unit (completedFatUnit live))
-              Nothing -> pure False
-      _ -> pure False
+      Just bucket -> do
+        completed <- Shared.readCompletedLookup bucket
+        pure $! componentsSelected basis context completed components
+      Nothing -> pure False
+
+packageComponentsSelected :: PackagePreparationContext -> OwnerInterfaceSnapshot -> PreparedBodySnapshot
+  -> PreparedComponents -> Bool
+packageComponentsSelected basis owners (PreparedBodySnapshot _ _ buckets) components =
+  case Map.lookup owner buckets of
+    Nothing -> False
+    Just bucket -> componentsSelected basis (lookupOwnerInterfaceSnapshot owners owner)
+      (Shared.lookupCompletedLoad bucket) components
+  where owner = fatOriginalOwner (preparedComponentVersion components)
+
+componentsSelected :: PackagePreparationContext -> Maybe OwnerInterfaceContext
+  -> (PreparedUnitKey -> Maybe CompletedFatComponent) -> PreparedComponents -> Bool
+componentsSelected (PackagePreparationContext universe environment) context completed components =
+  not (isHomeUnit (hsc_home_unit environment) (moduleUnit owner))
+    && maybe False (sameOwnerInterfaceContext (componentsContext components)) context
+    && all selected (preparedComponentUnits components)
+  where
+    owner = fatOriginalOwner (preparedComponentVersion components)
+    selected unit =
+      let key = preparedUnitKey unit
+      in case completed key of
+        Just live -> purePackageUnit universe context key live && samePreparedUnit unit (completedFatUnit live)
+        Nothing -> False
 
 -- Defining-context wrappers retain their exact binder census. Canonical fat
 -- selections additionally seal the original body version. Every key retains

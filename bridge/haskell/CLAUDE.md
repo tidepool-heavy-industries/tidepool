@@ -919,6 +919,15 @@ At quiescence, component projection supplies actual exact original-package
 demand to the same ledger. Final candidate emission checks entry ABI and
 conflicting evidence before flattening the stable closure.
 
+A package checkpoint retains up to four completed expansions, covering
+the three recurring root sets of the eight-actor history plus a transient
+selection. This bounds retained reach and projected code by selection count.
+It does not restrict demand. A private branch records only new proposals.
+A concurrent publication keeps the current checkpoint's choices and admits
+a proposal only when the joined owner and physical units agree. Reuse still
+checks the consumer's roots, reach, dependencies and live units. HOME
+inputs and the final target program stay with the request.
+
 After changing translation or serialization, run `just fixtures-check`.
 Each native corpus producer compiles its declared module/targets and emits
 constructor metadata and prepared programs from that same graph. The native
