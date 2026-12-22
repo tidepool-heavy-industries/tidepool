@@ -4,6 +4,7 @@ module Tidepool.FatIface.Internal
   ( LoadCache, newLoadCache, copyLoadCache, mergeLoadCaches, selectLoadCaches
   , CompletedLoads, freezeLoadCache, thawLoadCache, selectCompletedLoads, restrictCompletedLoads
   , evictLoadCache, lookupLoadCache, lookupCompletedLoadCache, adjustCompletedLoad, mergeLoadCachesWith
+  , Entry, loadingEntry, lookupSharedLoad
   , privateComponents, withCapturedIface
   , OwnerInterfaceContext(..), issueOwnerInterfaceContext
   , CapturedPackage(..), PackageDeclarationCatalog(..), packageDeclarationCatalog, packageWiredGlobals
@@ -227,35 +228,53 @@ evictLoadCache (LoadCache ref) stale =
 -- an evicted generation still settles its existing callers, but cannot replace
 -- a newer generation. Cacheable failure values remain distinct from cancellation.
 lookupLoadCache :: Ord key => LoadCache key value -> key -> IO value -> IO value
-lookupLoadCache cache@(LoadCache ref) key load = mask $ \restore -> do
-  selected <- modifyMVar ref $ \entries -> case Map.lookup key entries of
-    Just (Cached value) -> pure (entries, UseCached value)
-    Just (Loading completion) -> pure (entries, AwaitLoad completion)
+lookupLoadCache (LoadCache ref) key load =
+  snd <$> lookupSharedLoad ref id const (\_ _ -> True) key load
+
+loadingEntry :: Entry value -> Bool
+loadingEntry (Loading _) = True
+loadingEntry (Cached _) = False
+
+-- A decoder selects its map by the issuing NameCache and can change the
+-- retention policy while a load runs. Both decisions belong to the map
+-- owner. Recheck retention on settlement and still deliver the immutable
+-- value to attached readers. Only the winning caller reports a miss.
+lookupSharedLoad :: Ord key => MVar state
+  -> (state -> Map.Map key (Entry value))
+  -> (Map.Map key (Entry value) -> state -> state)
+  -> (state -> value -> Bool)
+  -> key -> IO value -> IO (Bool,value)
+lookupSharedLoad ref select replace retain key load = mask $ \restore -> do
+  selected <- modifyMVar ref $ \state -> case Map.lookup key (select state) of
+    Just (Cached value) -> pure (state, UseCached value)
+    Just (Loading completion) -> pure (state, AwaitLoad completion)
     Nothing -> do
       completion <- newEmptyMVar
-      pure (Map.insert key (Loading completion) entries, StartLoad completion)
+      next <- evaluate (replace (Map.insert key (Loading completion) (select state)) state)
+      pure (next, StartLoad completion)
   case selected of
-    UseCached value -> pure value
+    UseCached value -> pure (True,value)
     AwaitLoad completion -> do
       settled <- restore (readMVar completion)
-      maybe (restore (lookupLoadCache cache key load)) pure settled
+      case settled of
+        Nothing -> restore (lookupSharedLoad ref select replace retain key load)
+        Just value -> pure (True,value)
     StartLoad completion -> do
+      let settle result = uninterruptibleMask_ $ do
+            modifyMVar_ ref $ \state -> do
+              let entries = select state
+              case Map.lookup key entries of
+                Just (Loading current) | current == completion -> do
+                  let next = case result of
+                        Just value | retain state value -> Map.insert key (Cached value) entries
+                        _ -> Map.delete key entries
+                  evaluate (replace next state)
+                _ -> pure state
+            putMVar completion result
       loaded <- try (restore load)
       case loaded of
-        Left exception -> do
-          uninterruptibleMask_ $ do
-            modifyMVar_ ref $ \entries -> pure $ case Map.lookup key entries of
-              Just (Loading current) | current == completion -> Map.delete key entries
-              _ -> entries
-            putMVar completion Nothing
-          throwIO (exception :: SomeException)
-        Right value -> do
-          uninterruptibleMask_ $ do
-            modifyMVar_ ref $ \entries -> pure $ case Map.lookup key entries of
-              Just (Loading current) | current == completion -> Map.insert key (Cached value) entries
-              _ -> entries
-            putMVar completion (Just value)
-          pure value
+        Left exception -> settle Nothing >> throwIO (exception :: SomeException)
+        Right value -> settle (Just value) >> pure (False,value)
 
 withCapturedIface :: Bool -> String -> BS.ByteString -> (FilePath -> IO a) -> IO a
 withCapturedIface timing owner bytes consume = do

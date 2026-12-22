@@ -68,7 +68,7 @@ import Tidepool.Timing (readTimingEnabled, emitCount, timeDetailPhase)
 import Tidepool.TypedSegment.Types (GeneratedSegmentOperations, generatedSegmentQualifier)
 import Tidepool.Session (SessionModule(..), SessionModuleKind(..), parseSessionModule, sessionModuleString, CapturedSessionInterface, capturedSessionInterfaceBody, capturedSessionInterface, capturedSessionInterfaceEvidence, capturedSessionInterfaceEvidenceBodies, capturedSessionCompilerProduct, sameCapturedSessionInterfaceOwner, captureHydratedSessionInterface)
 import Control.Monad (forM, forM_, unless, foldM, when)
-import Control.Concurrent.MVar (MVar, newMVar, modifyMVar, modifyMVarMasked)
+import Control.Concurrent.MVar (MVar, newMVar, modifyMVarMasked)
 import Control.Concurrent (myThreadId)
 import GHC.Types.Name.Cache (NameCache(nsNames,nsUniqChar), OrigNameCache)
 import Control.Monad.IO.Class (liftIO)
@@ -146,6 +146,7 @@ import GHC.Unit.Module.ModIface (ModIface, mi_module, mi_extra_decls, mi_exports
 import GHC.Builtin.Names (gHC_PRIM)
 import Tidepool.FatIface (readPackageInterface)
 import Tidepool.FatIface.Internal (withCapturedIface)
+import Tidepool.FatIface.Internal qualified as Shared
 import Tidepool.ResumePackage (resolveResumeInterface)
 import GHC.Unit.Types (unitString, unitIdString, stringToUnit, toUnitId, GenUnit(RealUnit), Definite(Definite))
 import Tidepool.FinalizedModule (FinalizedModule, finalizedHomeModInfo, CompletedModuleInterface, completedModuleInterfaceFinalized, completedModuleInterfaceHome, sameCompletedModuleInterfaceOwner, captureFinalizedInterface, finalizedInterfaceNameCache, homeInterfaceUsageOwners)
@@ -1465,7 +1466,9 @@ readExactIfaceArtifactsUsing readInterface env artifacts
 -- is valid only for the actual NameCache that issued those Names; a fresh cache
 -- decodes independently even when every input digest is identical.
 data RequestIfaceDecoder = RequestIfaceDecoder !(Maybe RequestIfaceDecoder)
-  !(MVar (IfaceRetention,[((Char,MVar OrigNameCache),Map.Map (String,String,String) ModIface)]))
+  !(MVar (IfaceRetention,[((Char,MVar OrigNameCache),IfaceDecodes)]))
+
+type IfaceDecodes = Map.Map (String,String,String) (Shared.Entry (Either String ModIface))
 
 data IfaceRetention = UnrestrictedIfaceRetention | RetainedIfaceSeals (Set.Set String)
 
@@ -1483,11 +1486,15 @@ newAdmissionIfaceDecoder parent = RequestIfaceDecoder (Just parent) <$> newMVar 
 pruneRequestIfaceDecoder :: Set.Set String -> RequestIfaceDecoder -> IO Int
 pruneRequestIfaceDecoder selected (RequestIfaceDecoder _ state) = modifyMVarMasked state $ \(_,universes) -> do
   let retained = [(cache,chosen) | (cache,facts) <- universes
-        , let chosen = Map.filterWithKey (\(_,_,sha) _ -> sha `Set.member` selected) facts
+        , let chosen = Map.filterWithKey (\(_,_,sha) entry ->
+                      Shared.loadingEntry entry || sha `Set.member` selected) facts
         , not (Map.null chosen)]
   -- Decoding follows scope acquisition. Later readers may use live captured
   -- inputs without reintroducing facts already excluded from inactive retention.
-  count <- evaluate (sum [Map.size facts | (_,facts) <- retained])
+  -- Outstanding readers keep their election through pruning. A loader
+  -- finishing after pruning will check the new policy before publication.
+  count <- evaluate (sum [Map.foldl' (\n entry -> if Shared.loadingEntry entry then n else n + 1) 0 facts
+    | (_,facts) <- retained])
   _ <- evaluate (Set.size selected)
   pure ((RetainedIfaceSeals selected,retained),count)
 
@@ -1513,33 +1520,36 @@ readCapturedVerifiedOne decoder readInput env artifact = do
   -- acquire their own package proofs and allocation ownership downstream.
   token <- readInput artifact
   unless (artifactSha256 token == exactSha256 artifact) (fail "captured interface token differs from requested seal")
-  decode token decoder
+  decoded <- decode token decoder
+  pure ((\iface -> VerifiedExactInterface artifact (DecodedTypeInterface iface) token cache) <$> decoded)
   where
     -- The mutable intern-table cell identifies the issuer even when HscEnv
     -- reboxes the NameCache record.
     names = hsc_NC env
     cache = (nsUniqChar names, nsNames names)
     key = (exactUnit artifact,exactModule artifact,exactSha256 artifact)
-    decode token (RequestIfaceDecoder parent state) = modifyMVar state $ \current@(retention,universes) -> do
-      let known = maybe Map.empty id (lookup cache universes)
-      case Map.lookup key known of
-        Just iface -> do
-          timing <- readTimingEnabled
-          emitCount timing ("exact_iface_decode_reuse." ++ exactModule artifact) 1
-          pure (current,Right (VerifiedExactInterface artifact (DecodedTypeInterface iface) token cache))
+    select (_,universes) = maybe Map.empty id (lookup cache universes)
+    replace entries (retention,universes) =
+      let rest = filter ((/= cache) . fst) universes
+          next = if Map.null entries then rest else (cache,entries) : rest
+      in length rest `seq` next `seq` (retention,next)
+    retain _ (Left _) = False
+    retain (UnrestrictedIfaceRetention,_) _ = True
+    retain (RetainedIfaceSeals selected,_) _ = exactSha256 artifact `Set.member` selected
+    decode token (RequestIfaceDecoder parent state) = do
+      (hit,result) <- Shared.lookupSharedLoad state select replace retain key $ case parent of
+        Just retained -> decode token retained
         Nothing -> do
-          result <- case parent of
-            Just retained -> decode token retained
-            Nothing -> readVerifiedOneTokenWith (const (pure token)) env artifact
-          -- Decide retention before returning the parent state. A deferred
-          -- decision would keep even a rejected admission token reachable.
-          case result of
-            Right verified | retains retention -> do
-              decoded <- evaluate (Map.insert key (snd (verifiedExactInterface verified)) known)
-              pure ((retention,(cache,decoded) : filter ((/= cache) . fst) universes),result)
-            _ -> pure (current,result)
-    retains UnrestrictedIfaceRetention = True
-    retains (RetainedIfaceSeals selected) = exactSha256 artifact `Set.member` selected
+          verified <- readVerifiedOneTokenWith (const (pure token)) env artifact
+          case verified of
+            Left failure -> pure (Left failure)
+            Right value -> do
+              iface <- evaluate (snd (verifiedExactInterface value))
+              pure (Right iface)
+      when hit $ do
+        timing <- readTimingEnabled
+        emitCount timing ("exact_iface_decode_reuse." ++ exactModule artifact) 1
+      pure result
 
 readOneWith :: (ExactIfaceArtifact -> IO BS.ByteString) -> HscEnv -> ExactIfaceArtifact
   -> IO (Either String (ExactIfaceArtifact, ModIface))

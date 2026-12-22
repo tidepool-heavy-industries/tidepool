@@ -5,7 +5,7 @@ import Test.Tasty qualified as Tasty
 
 import Control.Concurrent (ThreadId, forkFinally, killThread, yield)
 import Control.Concurrent.MVar
-  ( MVar, newEmptyMVar, putMVar, readMVar, takeMVar )
+  ( MVar, newEmptyMVar, putMVar, readMVar, takeMVar, tryPutMVar )
 import Control.Exception (SomeException, ErrorCall, try, bracket, onException, throwIO, evaluate)
 import Control.Monad (forM, forM_, foldM, unless)
 import Control.Monad.IO.Class (liftIO)
@@ -20,7 +20,8 @@ import GHC.Core (CoreBind, CoreExpr, Bind(..), maybeUnfoldingTemplate)
 import GHC.Builtin.Types (intTy, intTyCon)
 import GHC.Core.TyCon (tyConName)
 import GHC.Core.FVs (exprSomeFreeVars)
-import GHC.Driver.Env (HscEnv, hsc_HPT, hscUpdateHPT)
+import GHC.Driver.Env (HscEnv, hsc_HPT, hsc_NC, hscUpdateHPT)
+import GHC.Types.Name.Cache (NameCache(nsNames))
 import GHC.Driver.Session (gopt_unset, updOptLevel)
 import GHC.Types.Id (Id, realIdUnfolding, isFCallId)
 import GHC.IfaceToCore (tcTopIfaceBindings, typecheckIface)
@@ -69,7 +70,8 @@ import Tidepool.FatIface.Internal
   )
 import GHC.Conc (ThreadStatus(..), BlockReason(..), threadStatus)
 import Tidepool.ExactHydration (forkExactContext, freshExactContext, ExactIfaceArtifact(..), hydrateExactScope,
-  RequestIfaceDecoder, CapturedInterfaceInputs, verifiedInterfaceProducts, newRequestIfaceDecoder, readCapturedExactIfaceClosureWithCheckedValues,
+  RequestIfaceDecoder, CapturedInterfaceInputs, verifiedInterfaceProducts, newRequestIfaceDecoder, newAdmissionIfaceDecoder, pruneRequestIfaceDecoder,
+  readCapturedExactIfaceClosureWithCheckedValues,
   selectVerifiedExactInterfaceProducts, verifiedExactInterface, capturedInterfaceInputs,
   hydrateInterfaceInputs, retainInstalledInterfaceInputs, hydratedExactInterfaces, hydratedExactEnvironment, hydratedExactInputs, restoreHydratedInterfaceEnvironment,
   emptyHydratedInterfaceClosure, hydratedClosureAsCapturedInputs, selectHydratedInterfaceInputs, hydrateInterfaceInputsWithPrior, admitCheckedValueInterface,
@@ -121,6 +123,7 @@ tests = testGroup "test-prepared-stg"
         , Tasty.withResource (produced >>= checkThinFixture) (const (pure ())) $ \thin ->
             testGroup "thin TYPE"
               [ testCase "captured aliases and NameCache isolation" (thin >>= verifyCapturedThin)
+              , testCase "concurrent decodes respect NameCache and pruning" (thin >>= verifyConcurrentThin)
               , testCase "genuine INLINE cannot supply defining Core" (thin >>= verifyThinInlineRefusal)
               ]
         , Tasty.withResource (produced >>= checkInlineFixture) (const (pure ())) $ \inline ->
@@ -644,6 +647,41 @@ verifyCapturedThin (ThinTypeFixture fixture _ identifier) = do
     foreignPhase <- try (restoreHydratedInterfaceEnvironment installed other >> pure ()) :: IO (Either SomeException ())
     assert (case foreignPhase of Left _ -> True; Right () -> False)
       "phase restoration accepted another NameCache"
+
+-- Suspend one real GHC decode at its NameCache. The sibling admission
+-- sharing those Names must attach to it, while a different issuer can decode
+-- the identical bytes and pruning can proceed before the first one finishes.
+verifyConcurrentThin :: ThinTypeFixture -> IO ()
+verifyConcurrentThin (ThinTypeFixture fixture artifact _) = guardTime $ do
+  environment <- freshFixtureEnvironment fixture
+  decoder <- newRequestIfaceDecoder
+  gate <- newEmptyMVar
+  let names = hsc_NC environment
+      delayed = environment {hsc_NC=names {nsNames=gate}}
+      capture selected alias = do
+        child <- newAdmissionIfaceDecoder decoder
+        (_,inputs) <- admitThinFixture fixture selected child alias
+        case verifiedInterfaceProducts inputs of
+          [verified] -> evaluate (snd (verifiedExactInterface verified)) >>= makeStableName
+          _ -> fail "expected one captured interface"
+  original <- readMVar (nsNames names)
+  let release = tryPutMVar gate original >> pure ()
+  withLoad (capture delayed "leader/iface") $ \leader ->
+    (do
+      waitBlocked (fst leader)
+      withLoad (capture delayed "follower/iface") $ \follower -> do
+        waitBlocked (fst follower)
+        independent <- guardTime (capture environment "independent/iface")
+        remaining <- pruneRequestIfaceDecoder Set.empty decoder
+        assert (remaining == 0) "prune counted an outstanding decode as a retained fact"
+        release
+        first <- awaitLoad leader
+        second <- awaitLoad follower
+        assert (first == second && first /= independent)
+          "concurrent aliases lost their shared allocation or crossed NameCache owners"
+        retained <- pruneRequestIfaceDecoder (Set.singleton (exactSha256 artifact)) decoder
+        assert (retained == 0) "a late decode resurrected a pruned interface")
+      `onException` release
 
 verifyThinInlineRefusal :: ThinTypeFixture -> IO ()
 verifyThinInlineRefusal (ThinTypeFixture fixture artifact identifier) = do
