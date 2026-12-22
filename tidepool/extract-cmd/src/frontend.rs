@@ -1062,14 +1062,14 @@ fn owned_daemon(invocation: OwnedInvocation<'_>) -> Result<u8, FrontendError> {
         ));
         loop {
             owner.poll();
-            if let Some(status) = owner
+            if let Some(reaped) = owner
                 .workload
                 .as_mut()
                 .unwrap()
-                .0
-                .try_wait()
+                .observe()
                 .map_err(FrontendError::Io)?
             {
+                let status = reaped.status();
                 owner.report.action = crate::service::Observation::exited(
                     crate::service::ObservationStatus::Exited,
                     status,
@@ -1667,7 +1667,7 @@ pub enum FrontendError {
     },
     Usage(String),
     ScratchCleanup {
-        status: std::process::ExitStatus,
+        status: crate::CompilerProcessExit,
         failures: Vec<ScratchCleanupFailure>,
     },
     WorkerWait(io::Error),
@@ -1678,7 +1678,7 @@ pub enum FrontendError {
     },
     WorkerBoot {
         primary: io::Error,
-        status: std::process::ExitStatus,
+        status: crate::CompilerProcessExit,
         termination: Result<(), crate::endpoint::CompilerIoCause>,
         failures: Vec<ScratchCleanupFailure>,
         retained: Option<crate::daemon::RetainedCompilerScratch>,
@@ -1688,7 +1688,7 @@ pub enum FrontendError {
         prior: Option<Box<FrontendError>>,
     },
     WorkerClose {
-        status: std::process::ExitStatus,
+        status: crate::CompilerProcessExit,
         scratch: Vec<ScratchCleanupFailure>,
     },
     WorkerProtocol(crate::request::ProtocolError),

@@ -547,7 +547,7 @@ impl CompilerWorkerDiagnostic {
     fn worker(worker: &CompilerWorkerRetirement) -> Self {
         match worker {
             CompilerWorkerRetirement::LaneRetired(lane) => Self::LaneRetired { lane: *lane },
-            CompilerWorkerRetirement::Reaped(status) => Self::exit(status),
+            CompilerWorkerRetirement::Reaped(status) => Self::exit(&status.exit_status()),
             CompilerWorkerRetirement::WaitUnconfirmed(error) => Self::WaitUnconfirmed {
                 error: CompilerIoDiagnostic::from_cause(error),
             },
@@ -898,7 +898,7 @@ pub struct CompilerFrontendCloseReport {
 pub enum CompilerWorkerRetirement {
     /// Acknowledged lane cleanup. Other transactions in this process may still run.
     LaneRetired(u32),
-    Reaped(std::process::ExitStatus),
+    Reaped(crate::CompilerProcessExit),
     WaitUnconfirmed(CompilerIoCause),
 }
 
@@ -1062,7 +1062,7 @@ fn encode_failure_end(report: &CompilerFrontendCloseReport) -> io::Result<Vec<u8
         }
         CompilerWorkerRetirement::Reaped(status) => {
             append_close_bytes(&mut body, &[1])?;
-            append_close_bytes(&mut body, &status.into_raw().to_le_bytes())?;
+            append_close_bytes(&mut body, &status.exit_status().into_raw().to_le_bytes())?;
         }
         CompilerWorkerRetirement::WaitUnconfirmed(cause) => {
             append_close_bytes(&mut body, &[2])?;
@@ -1154,9 +1154,9 @@ fn decode_failure_end(body: &[u8]) -> io::Result<CompilerFrontendCloseReport> {
     }
     let mut decoder = CloseDecoder(body);
     let worker = match decoder.byte()? {
-        1 => CompilerWorkerRetirement::Reaped(std::process::ExitStatus::from_raw(
+        1 => CompilerWorkerRetirement::Reaped(crate::CompilerProcessExit::decode(
             i32::from_le_bytes(decoder.word()?),
-        )),
+        )?),
         2 => CompilerWorkerRetirement::WaitUnconfirmed(decoder.cause()?),
         _ => return Err(invalid_close("unknown compiler worker retirement")),
     };
@@ -1607,11 +1607,11 @@ fn retire_owned_child_observing(
         termination = request_child_termination(child);
     }
     loop {
-        match observe() {
+        match observe().and_then(crate::CompilerProcessExit::observed) {
             Ok(Some(status)) => {
                 return DirectCompilerRetirement {
                     worker_report: None,
-                    exit: Ok(status),
+                    exit: Ok(status.exit_status()),
                     termination,
                     _retained_child: None,
                 }
@@ -3630,7 +3630,9 @@ mod tests {
                     epoch: [1; 32],
                     admission_id: 1,
                     worker_slot: 0,
-                    worker: CompilerWorkerRetirement::Reaped(std::process::ExitStatus::from_raw(9)),
+                    worker: CompilerWorkerRetirement::Reaped(
+                        crate::CompilerProcessExit::decode(9).unwrap(),
+                    ),
                     termination: Ok(()),
                     failure: CompilerIoCause {
                         raw_os_error: None,
@@ -4316,7 +4318,7 @@ mod tests {
                                                 admission_id: 1,
                                                 worker_slot: 0,
                                                 worker: CompilerWorkerRetirement::Reaped(
-                                                    std::process::ExitStatus::from_raw(9),
+                                                    crate::CompilerProcessExit::decode(9).unwrap(),
                                                 ),
                                                 termination: Ok(()),
                                                 failure: CompilerIoCause {
@@ -5404,7 +5406,9 @@ mod tests {
 
     fn scratch_close_report() -> CompilerFrontendCloseReport {
         CompilerFrontendCloseReport {
-            worker: CompilerWorkerRetirement::Reaped(std::process::ExitStatus::from_raw(0)),
+            worker: CompilerWorkerRetirement::Reaped(
+                crate::CompilerProcessExit::decode(0).unwrap(),
+            ),
             scratch: CompilerScratchRetirement::Unconfirmed(vec![CompilerScratchFailure {
                 path: PathBuf::from(OsString::from_vec(b"/owned/products/invalid-\xff".to_vec())),
                 phase: crate::frontend::ScratchCleanupPhase::Products,
@@ -5551,9 +5555,37 @@ mod tests {
     }
 
     #[test]
+    fn close_report_requires_a_terminal_wait_status() {
+        let mut body = encode_failure_end(&scratch_close_report()).unwrap();
+        for raw in [0x137fi32, 0xffff, 0x80, 0x0109, 0x10000, -1] {
+            body[1..5].copy_from_slice(&raw.to_le_bytes());
+            assert_eq!(
+                decode_failure_end(&body).unwrap_err().kind(),
+                io::ErrorKind::InvalidData,
+                "raw {raw:#x}"
+            );
+        }
+        for raw in [
+            0i32,
+            0xff00,
+            libc::SIGTERM,
+            libc::SIGSEGV | 0x80,
+            libc::SIGRTMAX(),
+        ] {
+            body[1..5].copy_from_slice(&raw.to_le_bytes());
+            assert_eq!(
+                encode_failure_end(&decode_failure_end(&body).unwrap()).unwrap(),
+                body
+            );
+        }
+    }
+
+    #[test]
     fn close_codec_refuses_contradictory_worker_scratch_facts_and_count_growth() {
         let clean = CompilerFrontendCloseReport {
-            worker: CompilerWorkerRetirement::Reaped(std::process::ExitStatus::from_raw(0)),
+            worker: CompilerWorkerRetirement::Reaped(
+                crate::CompilerProcessExit::decode(0).unwrap(),
+            ),
             scratch: CompilerScratchRetirement::Confirmed,
         };
         assert!(

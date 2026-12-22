@@ -43,6 +43,7 @@ mod package_source;
 mod process;
 /// Construct an extractor-chain child with the existing parent-death policy.
 pub use process::command as compiler_process_command;
+pub use process::CompilerProcessExit;
 mod request;
 mod resources;
 mod service;

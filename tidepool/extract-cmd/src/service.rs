@@ -644,7 +644,8 @@ fn validate_report(r: &OwnedServiceReport, owner: &Path) -> io::Result<()> {
         if !allowed.contains(&o.status)
             || (!matches!(o.status, Exited | Reaped)
                 && (o.exit_code.is_some() || o.success.is_some() || o.signal.is_some()))
-            || o.signal.is_some_and(|signal| signal <= 0)
+            || o.signal
+                .is_some_and(|signal| !crate::process::valid_signal(signal))
             || (o.success == Some(true) && (o.exit_code != Some(0) || o.signal.is_some()))
         {
             return Err(invalid("owned service report has invalid observation"));
@@ -822,6 +823,22 @@ mod tests {
         r.artifact_retention = Observation::state(Removed);
         r.complete = true;
         r
+    }
+
+    #[test]
+    fn retired_process_signals_must_be_possible() {
+        let root = tempfile::tempdir().unwrap();
+        let mut report = completed_service_report(root.path());
+        report.daemon_reap.exit_code = Some(1);
+        report.daemon_reap.success = Some(false);
+        for signal in [libc::SIGKILL, libc::SIGRTMAX(), 0, -1, libc::SIGRTMAX() + 1] {
+            report.daemon_reap.signal = Some(signal);
+            assert_eq!(
+                validate_report(&report, root.path()).is_ok(),
+                (1..=libc::SIGRTMAX()).contains(&signal),
+                "signal {signal}"
+            );
+        }
     }
 
     #[test]
@@ -1303,6 +1320,15 @@ for name, complete in expected.items():
         assert decoded['acquisition']['status'] == 'acquired'
 owner = fixtures / 'complete'
 complete = codec.read_owned_service_report(owner)
+import signal
+for sig in (signal.SIGKILL, signal.SIGRTMAX, signal.SIGRTMAX + 1):
+    signaled = dict(complete['daemon_reap'], exit_code=1, success=False, signal=int(sig))
+    try:
+        codec.validate_owned_service_report(dict(complete, daemon_reap=signaled), owner)
+    except ValueError:
+        assert sig > signal.SIGRTMAX
+    else:
+        assert sig <= signal.SIGRTMAX
 pending_observation = codec.read_owned_service_report(fixtures / 'live-pending')['daemon_reap']
 pending = dict(complete, daemon_reap=pending_observation)
 incomplete = dict(pending, complete=False)

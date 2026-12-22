@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import re
+import signal
 import stat
 
 REPORT_LIMIT = 16 * 1024 * 1024
@@ -59,7 +60,7 @@ def validate_owned_service_report(report: dict, owner: Path) -> dict:
             raise ValueError("owned service report has invalid exit code")
         if value["success"] is not None and type(value["success"]) is not bool:
             raise ValueError("owned service report has invalid process success")
-        if value["signal"] is not None and (type(value["signal"]) is not int or value["signal"] <= 0):
+        if value["signal"] is not None and (type(value["signal"]) is not int or not 1 <= value["signal"] <= getattr(signal, "SIGRTMAX", 126)):
             raise ValueError("owned service report has invalid signal")
         if value["failure"] is not None and not isinstance(value["failure"], str):
             raise ValueError("owned service report has invalid failure")

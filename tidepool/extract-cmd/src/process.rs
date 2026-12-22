@@ -8,8 +8,69 @@
 
 use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, BorrowedFd};
-use std::process::Command;
+use std::os::unix::process::ExitStatusExt;
+use std::process::{Command, ExitStatus};
 use std::time::{Duration, Instant};
+
+/// A terminal process wait, shared by the process owner and both compiler
+/// retirement protocols. Lane settlement is independent of process exit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CompilerProcessExit(ExitStatus);
+
+impl CompilerProcessExit {
+    pub fn success(self) -> bool {
+        self.0.success()
+    }
+
+    pub fn exit_status(self) -> ExitStatus {
+        self.0
+    }
+
+    pub(crate) fn decode(raw: i32) -> io::Result<Self> {
+        Self::checked(ExitStatus::from_raw(raw))
+    }
+
+    fn checked(status: ExitStatus) -> io::Result<Self> {
+        // WIFEXITED and WIFSIGNALED ignore spare bits. Require the exact
+        // wait encoding so a stopped, continued or malformed status can
+        // never release resources on behalf of a still-live child.
+        let raw = status.into_raw();
+        let valid = match (status.code(), status.signal()) {
+            (Some(code), None) => raw == code << 8,
+            (None, Some(signal)) => {
+                valid_signal(signal)
+                    && raw == (signal | if status.core_dumped() { 0x80 } else { 0 })
+            }
+            _ => false,
+        };
+        if !valid {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("invalid terminal compiler wait status {raw:#x}"),
+            ));
+        }
+        Ok(Self(status))
+    }
+
+    pub(crate) fn observed(status: Option<ExitStatus>) -> io::Result<Option<Self>> {
+        status.map(Self::checked).transpose()
+    }
+}
+
+impl std::fmt::Display for CompilerProcessExit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+pub(crate) fn valid_signal(signal: i32) -> bool {
+    #[cfg(target_os = "linux")]
+    let max = libc::SIGRTMAX();
+    // The seven-bit wait field reserves 0 for exit and 127 for stop.
+    #[cfg(not(target_os = "linux"))]
+    let max = 126;
+    (1..=max).contains(&signal)
+}
 
 #[cfg(target_os = "linux")]
 const PR_SET_PDEATHSIG: std::os::raw::c_int = 1;
@@ -327,7 +388,7 @@ pub(crate) fn observe_child_until(
 ) -> crate::endpoint::CompilerWorkerRetirement {
     use crate::endpoint::{CompilerIoCause, CompilerWorkerRetirement};
     loop {
-        match observe() {
+        match observe().and_then(CompilerProcessExit::observed) {
             Ok(Some(status)) => return CompilerWorkerRetirement::Reaped(status),
             Err(error) => {
                 return CompilerWorkerRetirement::WaitUnconfirmed(CompilerIoCause::from(&error))
@@ -350,30 +411,33 @@ pub(crate) fn observe_child_until(
 pub(crate) struct OwnedChild(pub(crate) std::process::Child);
 pub(crate) struct OwnedChildReaped {
     pid: u32,
-    status: std::process::ExitStatus,
+    status: CompilerProcessExit,
 }
 impl OwnedChildReaped {
     pub(crate) fn pid(&self) -> u32 {
         self.pid
     }
     pub(crate) fn status(&self) -> std::process::ExitStatus {
-        self.status
+        self.status.exit_status()
     }
 }
 impl OwnedChild {
     pub(crate) fn observe(&mut self) -> io::Result<Option<OwnedChildReaped>> {
-        self.0.try_wait().map(|status| {
-            status.map(|status| OwnedChildReaped {
-                pid: self.0.id(),
-                status,
+        self.0
+            .try_wait()
+            .and_then(CompilerProcessExit::observed)
+            .map(|status| {
+                status.map(|status| OwnedChildReaped {
+                    pid: self.0.id(),
+                    status,
+                })
             })
-        })
     }
     pub(crate) fn terminate(
         &mut self,
         deadline: Instant,
     ) -> (io::Result<()>, crate::CompilerWorkerRetirement) {
-        let termination = match self.0.try_wait() {
+        let termination = match self.observe() {
             Ok(Some(_)) => Ok(()),
             _ => self.0.kill(),
         };

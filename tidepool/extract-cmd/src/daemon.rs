@@ -646,15 +646,29 @@ impl From<DaemonFailure> for DaemonClose {
     }
 }
 
+enum FailureBoundary<'a> {
+    Single(&'a [u8; 32], AdmissionId),
+    Ordered(&'a DaemonTransaction),
+}
+
 impl DaemonFailure {
-    fn matches(
-        &self,
-        epoch: &[u8; 32],
-        admission_id: AdmissionId,
-        location: Option<&crate::CompilerWorkerLocation>,
-        submitted: u64,
-        received: u64,
-    ) -> bool {
+    fn matches(&self, boundary: FailureBoundary<'_>) -> bool {
+        // Only ordered transactions send START. A client can submit before
+        // reading it, but the server cannot parse those requests before START.
+        let (epoch, admission_id, location, parse_limit, received) = match boundary {
+            FailureBoundary::Single(epoch, id) => (epoch, id, None, 1, 0),
+            FailureBoundary::Ordered(tx) => {
+                let location = tx.worker_location();
+                let limit = location.map_or(0, |_| tx.next_request.0 - 1);
+                (
+                    &tx.epoch.0,
+                    tx.admission_id,
+                    location,
+                    limit,
+                    tx.received_outputs,
+                )
+            }
+        };
         match self {
             Self::NotStarted(proof) => {
                 location.is_none()
@@ -667,7 +681,7 @@ impl DaemonFailure {
                     && terminal.admission_id == admission_id
                     && location.is_none_or(|location| location.slot() == terminal.worker_slot)
                     && terminal.emitted_outputs == received
-                    && (received..=submitted).contains(&terminal.parsed_requests)
+                    && (received..=parse_limit).contains(&terminal.parsed_requests)
                     && terminal.parsed_requests - received <= 1
             }
         }
@@ -829,9 +843,10 @@ fn read_daemon_failure(reader: &mut impl Read, tag: u8) -> Result<DaemonFailure,
                 }
             };
             let worker = match read_exact_or_crash(reader, 1)?[0] {
-                1 => {
-                    CompilerWorkerRetirement::Reaped(ExitStatus::from_raw(read_u32(reader)? as i32))
-                }
+                1 => CompilerWorkerRetirement::Reaped(
+                    crate::CompilerProcessExit::decode(read_u32(reader)? as i32)
+                        .map_err(|error| DaemonError::Protocol(error.to_string()))?,
+                ),
                 3 => CompilerWorkerRetirement::LaneRetired(read_u32(reader)?),
                 2 => CompilerWorkerRetirement::WaitUnconfirmed(
                     read_retirement_cause(reader).map_err(DaemonError::Io)?,
@@ -911,7 +926,7 @@ fn write_retirement(
         CompilerWorkerRetirement::Reaped(status) => {
             writer.write_all(&[1]).map_err(FrontendError::Io)?;
             writer
-                .write_all(&status.into_raw().to_le_bytes())
+                .write_all(&status.exit_status().into_raw().to_le_bytes())
                 .map_err(FrontendError::Io)?;
         }
         CompilerWorkerRetirement::LaneRetired(lane) => {
@@ -980,15 +995,7 @@ impl DaemonTransaction {
                 ));
             }
             if let TransactionEvent::Failed(failure) = &event {
-                if self.terminal.is_some()
-                    || !failure.matches(
-                        &self.epoch.0,
-                        self.admission_id,
-                        self.worker_location.as_ref(),
-                        self.next_request.0 - 1,
-                        self.received_outputs,
-                    )
-                {
+                if self.terminal.is_some() || !failure.matches(FailureBoundary::Ordered(self)) {
                     self.framing_known = false;
                     return Err(DaemonError::Protocol(
                         "failure differs from exact accepted transaction".into(),
@@ -2201,7 +2208,7 @@ fn decode_daemon_output(
         }
         let tag = read_exact_or_crash(reader, 1)?[0];
         let failure = read_daemon_failure(reader, tag)?;
-        if !failure.matches(epoch, admission_id, None, 1, 0) {
+        if !failure.matches(FailureBoundary::Single(epoch, admission_id)) {
             return Err(DaemonError::Protocol(
                 "failure differs from one-shot admission".into(),
             ));
@@ -6502,7 +6509,7 @@ impl Worker {
     /// A slot may retain its warm disk products only after its former child
     /// has been reaped. Never start two writers in the same namespace.
     fn respawn(&mut self, prepared: &PreparedWorker) -> Result<(), FrontendError> {
-        if self.child.try_wait().map_err(FrontendError::Io)?.is_none() {
+        if self.observe_exit().map_err(FrontendError::Io)?.is_none() {
             return Err(FrontendError::Daemon(
                 "cannot reuse compiler build products before worker is reaped".to_owned(),
             ));
@@ -7042,8 +7049,14 @@ impl Worker {
         Ok(())
     }
 
+    fn observe_exit(&mut self) -> io::Result<Option<crate::CompilerProcessExit>> {
+        self.child
+            .try_wait()
+            .and_then(crate::CompilerProcessExit::observed)
+    }
+
     fn is_running(&mut self) -> bool {
-        match self.child.try_wait() {
+        match self.observe_exit() {
             Ok(status) => status.is_none(),
             Err(error) => {
                 // Failed observation can trigger a drain, never authorize reuse.
@@ -7086,7 +7099,7 @@ impl Worker {
     }
 
     /// Close and reap this exact child without ending the slot's scratch owner.
-    fn reap_confirmed(&mut self) -> Result<ExitStatus, FrontendError> {
+    fn reap_confirmed(&mut self) -> Result<crate::CompilerProcessExit, FrontendError> {
         drop(self.stdin.take());
         match observe_aborted_worker(
             || self.child.try_wait(),
@@ -7122,7 +7135,7 @@ impl Worker {
         Ok(())
     }
 
-    fn retire_reaped(&mut self, status: ExitStatus) -> Result<(), FrontendError> {
+    fn retire_reaped(&mut self, status: crate::CompilerProcessExit) -> Result<(), FrontendError> {
         let scratch = self.build_products_namespace.cleanup_checked();
         if status.success() {
             scratch.map_err(|failures| FrontendError::ScratchCleanup { status, failures })
@@ -7144,10 +7157,10 @@ impl Worker {
 
 impl Drop for Worker {
     fn drop(&mut self) {
-        if !matches!(self.child.try_wait(), Ok(Some(_))) {
+        if !matches!(self.observe_exit(), Ok(Some(_))) {
             self.abort();
         }
-        if matches!(self.child.try_wait(), Ok(Some(_))) {
+        if matches!(self.observe_exit(), Ok(Some(_))) {
             self.record_reaped();
             self.build_products_namespace.cleanup();
         } else {
@@ -8617,7 +8630,7 @@ mod tests {
             };
             assert_eq!(primary.raw_os_error(), Some(libc::EPROTO));
             if let Some(expected_status) = expected_status {
-                assert_eq!(status, expected_status);
+                assert_eq!(status.exit_status(), expected_status);
             }
             assert!(
                 !response.is_empty(),
@@ -10827,7 +10840,9 @@ tidepool-reuse-error: witness failed\n";
             emitted_outputs: emitted,
             retirement: WorkerAbortRetirement {
                 termination: Ok(()),
-                worker: crate::CompilerWorkerRetirement::Reaped(ExitStatus::from_raw(9)),
+                worker: crate::CompilerWorkerRetirement::Reaped(
+                    crate::CompilerProcessExit::decode(9).unwrap(),
+                ),
             },
             failure: crate::CompilerIoCause::from(&io::Error::from_raw_os_error(libc::ECANCELED)),
         }
@@ -10946,6 +10961,72 @@ tidepool-reuse-error: witness failed\n";
         };
         assert_eq!(observed.retirement.worker, terminal.retirement.worker);
         assert_eq!(observed.failure, terminal.failure);
+    }
+
+    #[test]
+    fn transaction_failure_before_start_cannot_have_parsed_a_submitted_request() {
+        for started in [false, true] {
+            for parsed in [0, 1] {
+                let (client, mut server) = UnixStream::pair().unwrap();
+                let mut transaction = DaemonTransaction::for_test(client);
+                transaction.next_request = RequestOrdinal(2);
+                if started {
+                    write_worker_started(&mut server, &[0; 32], 2, &[1; 32]).unwrap();
+                }
+                write_retirement(&mut server, &retirement_fixture(parsed, 0)).unwrap();
+                let result = transaction.read_event(Instant::now() + Duration::from_secs(1));
+                if started || parsed == 0 {
+                    assert!(matches!(
+                        result,
+                        Ok(TransactionEvent::Failed(DaemonFailure::Retired(_)))
+                    ));
+                } else {
+                    assert!(matches!(result, Err(DaemonError::Protocol(_))));
+                    assert!(!transaction.framing_known);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn one_shot_failure_requires_a_terminal_wait_status() {
+        // Single requests have no START frame and may already have been parsed.
+        let terminal = retirement_fixture(1, 0);
+        let mut wire = DAEMON_FAILURE.to_vec();
+        write_retirement(&mut wire, &terminal).unwrap();
+        let mut cause = Vec::new();
+        crate::endpoint::write_retirement_cause(&mut cause, &terminal.failure).unwrap();
+        let end = wire.len() - cause.len();
+        assert_eq!(&wire[end - 4..end], &9i32.to_le_bytes());
+        for (raw, valid) in [
+            (0x137fi32, false),
+            (0xffff, false),
+            (9, true),
+            (0xff00, true),
+        ] {
+            wire[end - 4..end].copy_from_slice(&raw.to_le_bytes());
+            let outcome = decode_daemon_output(&mut &wire[..], &[0; 32], AdmissionId::FIRST);
+            if valid {
+                assert!(
+                    matches!(outcome, Err(DaemonError::WorkerFailed(_))),
+                    "raw {raw:#x}"
+                );
+            } else {
+                assert!(
+                    matches!(outcome, Err(DaemonError::Protocol(_))),
+                    "raw {raw:#x}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn wait_observation_cannot_confirm_a_stopped_worker() {
+        let observed =
+            observe_aborted_worker(|| Ok(Some(ExitStatus::from_raw(0x137f))), Instant::now());
+        assert!(
+            matches!(observed, crate::CompilerWorkerRetirement::WaitUnconfirmed(ref cause) if cause.kind == io::ErrorKind::InvalidData)
+        );
     }
 
     #[test]
@@ -13379,7 +13460,7 @@ tidepool-reuse-error: witness failed\n";
         let result = server.join().unwrap();
         assert!(
             matches!(result,Err(FrontendError::DaemonSettlement(ref errors))
-            if matches!(errors.as_slice(), [FrontendError::WorkerClose {status,..}] if status.code()==Some(17)))
+            if matches!(errors.as_slice(), [FrontendError::WorkerClose {status,..}] if status.exit_status().code()==Some(17)))
         );
         assert!(!socket.exists());
     }
@@ -13812,7 +13893,7 @@ tidepool-reuse-error: witness failed\n";
         let result = server.join().unwrap();
         assert!(
             matches!(result,Err(FrontendError::DaemonSettlement(ref errors)) if matches!(
-                errors.as_slice(), [FrontendError::WorkerClose {status,..}] if status.code()==Some(17)
+                errors.as_slice(), [FrontendError::WorkerClose {status,..}] if status.exit_status().code()==Some(17)
             )),
             "daemon must not advertise successful retirement after worker bracket failure"
         );
