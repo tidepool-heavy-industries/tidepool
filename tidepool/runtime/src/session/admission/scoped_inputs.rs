@@ -624,11 +624,11 @@ impl PersistentSession {
             }
         }
         let own_values = program
+            .world_program()
+            .reservation()
             .slots()
-            .iter()
             .filter_map(|slot| match slot {
-                Slot::Bind { value } => Some(*value),
-                Slot::Expression => None,
+                Slot::Bind { value } => Some(value),
                 _ => None,
             })
             .collect::<std::collections::BTreeSet<_>>();

@@ -86,12 +86,11 @@ fn shipped_world_scaffold_scopes_equality_with_a_custom_prelude() {
         ("pure (1 :: Int)\n", ExpressionLift::Effectful),
     ] {
         let specification = fixture_cell_recipe(&recipe, cell, &SourceImports::new());
-        let (checked, program) = prepare(&recipe, specification)
+        let (checked, _program) = prepare(&recipe, specification)
             .expect("the shipped scaffold scopes equality under the custom Prelude");
         assert_eq!(checked.expression_plans.len(), 1);
         assert_eq!(checked.expression_plans[0].lift, lift);
         assert!(checked.warnings.is_empty(), "{:?}", checked.warnings);
-        program.validate_typed_entries().unwrap();
     }
 }
 
@@ -166,5 +165,4 @@ fn assert_prior_emitted(program: &SettledCellProgram) {
             .any(|owner| owner.unit == "main" && owner.module == "Prior")),
         "the referenced imported warning fixture must actually compile into a native stage"
     );
-    program.validate_typed_entries().unwrap();
 }

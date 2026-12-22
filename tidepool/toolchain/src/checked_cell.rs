@@ -873,10 +873,8 @@ fn decode_typed_segment_plan_facts(
 /// Complete immutable output of one admitted compiler transaction. Preparing
 /// interfaces never asserts that the corresponding native binding is live.
 pub struct CellProgram {
-    pub(crate) checked: Arc<ExactCheckedCell>,
-    pub(crate) world: Arc<crate::compiler_world::CheckedWorldCellProgram>,
-    pub(crate) slots: Vec<CheckedPlannedCellSlot>,
-    pub(crate) items: Vec<CellProgramItem>,
+    checked: Arc<ExactCheckedCell>,
+    items: Vec<CellProgramItem>,
 }
 
 impl std::fmt::Debug for CellProgram {
@@ -884,8 +882,6 @@ impl std::fmt::Debug for CellProgram {
         formatter
             .debug_struct("CellProgram")
             .field("checked", &self.checked)
-            .field("world_certificate", self.world.certificate_sha256())
-            .field("slots", &self.slots)
             .field("items", &self.items)
             .finish()
     }
@@ -918,17 +914,31 @@ pub struct ExecutableCellItem {
 }
 
 impl CellProgram {
+    pub(crate) fn seal(
+        checked: Arc<ExactCheckedCell>,
+        items: Vec<CellProgramItem>,
+    ) -> Result<Arc<Self>, CompileError> {
+        if items.len() != checked.item_count()
+            || items.iter().enumerate().any(|(ordinal, item)| {
+                let item = item.checked_item();
+                item.index() != ordinal || !Arc::ptr_eq(&item.cell, &checked)
+            })
+        {
+            return Err(failure("items do not form this checked cell in order"));
+        }
+        let program = Self { checked, items };
+        program.validate_typed_entries()?;
+        Ok(Arc::new(program))
+    }
+
     pub fn checked_cell(&self) -> &Arc<ExactCheckedCell> {
         &self.checked
     }
     pub fn world_program(&self) -> &Arc<crate::compiler_world::CheckedWorldCellProgram> {
-        &self.world
+        self.checked.world_program()
     }
     pub fn admission_digest(&self) -> [u8; 32] {
         self.checked.admission_digest()
-    }
-    pub fn slots(&self) -> &[CheckedPlannedCellSlot] {
-        &self.slots
     }
     pub fn items(&self) -> &[CellProgramItem] {
         &self.items
@@ -938,7 +948,7 @@ impl CellProgram {
     }
     /// Validate the issued native entry or checked discard for every normalized
     /// item before the runtime opens an ordered execution prefix.
-    pub fn validate_typed_entries(&self) -> Result<(), CompileError> {
+    fn validate_typed_entries(&self) -> Result<(), CompileError> {
         for plan in self.typed_segments() {
             for planned in plan.items() {
                 let issued = self
@@ -946,11 +956,6 @@ impl CellProgram {
                     .get(planned.ordinal())
                     .ok_or_else(|| failure("normalized item has no checked product"))?;
                 let item = issued.checked_item();
-                if item.index() != planned.ordinal() || !Arc::ptr_eq(&item.cell, &self.checked) {
-                    return Err(failure(
-                        "normalized item belongs to another checked product",
-                    ));
-                }
                 if let crate::compiler_world::WorldItemProofKind::PureDiscard {
                     segment_digest,
                     entry,
@@ -2476,6 +2481,9 @@ pub(crate) struct PlannedCheckedDeclaration {
 }
 
 impl ExactCheckedCell {
+    pub(crate) fn world_program(&self) -> &Arc<crate::compiler_world::CheckedWorldCellProgram> {
+        &self.world
+    }
     fn checked_item_observation(&self, index: usize) -> Option<&CheckedItem> {
         self.world
             .item(index)

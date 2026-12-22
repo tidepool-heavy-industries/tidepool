@@ -711,8 +711,6 @@ pub struct PreparedCellProgram {
     // The final stage alone can supply the next generation after successful seal.
     final_packages: Arc<[Arc<certified_products::CertifiedPackageCodeProduct>]>,
     checked: Arc<crate::checked_cell::ExactCheckedCell>,
-    world: Arc<crate::compiler_world::CheckedWorldCellProgram>,
-    slots: Vec<crate::checked_cell::CheckedPlannedCellSlot>,
     items: Vec<PreparedProgramItem>,
     produced_outputs: crate::checked_cell::ProducedValueTypeInterfaces,
 }
@@ -788,8 +786,6 @@ impl PreparedCellProgram {
         let Self {
             checked: cell,
             final_packages,
-            world,
-            slots,
             items: prepared,
             produced_outputs,
         } = self;
@@ -862,7 +858,7 @@ impl PreparedCellProgram {
                 })
                 .transpose()?;
             let output = prepared_native.output;
-            let placement = slots[index].clone();
+            let placement = cell.world_program().reservation().items()[index].slot();
             item_timing.advance("value_selection");
             let settled_values = completed.prepared_value_selection()?;
             item_timing.advance("seal_prepared");
@@ -894,12 +890,7 @@ impl PreparedCellProgram {
             item_timing.finish(true);
         }
         timing.advance("program_assembly");
-        let program = Arc::new(CellProgram {
-            checked: cell,
-            world,
-            slots,
-            items,
-        });
+        let program = CellProgram::seal(cell, items)?;
         cancellation.checkpoint()?;
         program
             .world_program()
@@ -1190,13 +1181,10 @@ fn prepare_world_cell_program_inner(
             native,
         });
     }
-    let slots = program.reservation().slots().collect();
     timing.finish(true);
     Ok(PreparedCellProgram {
         final_packages,
         checked,
-        world: program,
-        slots,
         items,
         produced_outputs,
     })
@@ -8438,9 +8426,6 @@ mod module_product_tests {
                 .type_product()
                 .leaf_parts()
                 .expect("the original value retains its actual row input owners");
-            program
-                .validate_typed_entries()
-                .expect("actual native entry belongs to normalized item");
         }
         if let Some(program) = terminal_refusal_control {
             // Retirement invalidates the compiler realization. Keep this terminal

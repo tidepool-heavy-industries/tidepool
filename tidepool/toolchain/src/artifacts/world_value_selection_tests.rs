@@ -663,7 +663,6 @@ fn real_world_value_selection_preserves_physical_owner_and_item_prefix() {
         assert!(item.native().is_none());
         assert!(item.native_turn_bytes().is_none());
         assert!(item.native_products().is_none());
-        program.validate_typed_entries().unwrap();
         let files = program
             .world_program()
             .captured_files()
@@ -691,7 +690,6 @@ fn real_world_value_selection_preserves_physical_owner_and_item_prefix() {
         prepare_world_cell_program(checked)
     });
     let program = prepared.seal(&admission).unwrap();
-    program.validate_typed_entries().unwrap();
     let [first, middle, last] = program.items() else {
         panic!("three ordered observations")
     };
@@ -1351,7 +1349,8 @@ fn real_world_package_item_keeps_exact_roots_for_a_later_cell() {
     );
     assert!(Arc::ptr_eq(&issued, &repeat.final_packages));
     repeat
-        .world
+        .checked_cell()
+        .world_program()
         .assert_package_offer_bounds(first.world_program(), &repeat.final_packages);
     repeat
         .seal(&repeat_admission)

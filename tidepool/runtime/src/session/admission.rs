@@ -6302,20 +6302,9 @@ impl PersistentSession {
         let scope = admission.scope;
         self.validate_lexical_scope_lease(scope, &admission._retained_scope)?;
         original_source.validate_source_issuer()?;
-        program.validate_typed_entries()?;
         if !admission.belongs_to(self)
             || !Arc::ptr_eq(checked.reservation(), reservation)
             || program.admission_digest() != admission.digest()
-            || program
-                .slots()
-                .iter()
-                .cloned()
-                .ne(reservation.items().iter().map(|item| item.slot()))
-            || program.items().len() != checked.items().len()
-            || program.items().iter().enumerate().any(|(ordinal, item)| {
-                item.checked_item().index() != ordinal
-                    || item.checked_item().admission_digest() != admission.digest()
-            })
             || association.base.scope != scope
             || !self.retained_world_base_is_current(&association.base, source, original_source)?
             || !association.base.target.matches(&admission._retained_scope)
