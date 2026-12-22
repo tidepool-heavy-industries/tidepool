@@ -22,7 +22,8 @@ import Data.Maybe (isJust, isNothing)
 import Data.IORef (IORef, newIORef, readIORef, writeIORef, modifyIORef')
 import System.Mem.StableName (makeStableName)
 import System.Mem (performGC)
-import System.Mem.Weak (mkWeakPtr, deRefWeak)
+import System.Mem.Weak (Weak, mkWeakPtr, deRefWeak)
+import GHC.Utils.TmpFs (TmpFs, initTmpFs)
 import Data.Map.Strict qualified as Map
 import Data.Set qualified as Set
 import Data.Text qualified as Text
@@ -30,7 +31,7 @@ import GHC
 import GHC.Data.Maybe qualified as MaybeErr
 import GHC.Driver.Env (HscEnv(..), hsc_HPT)
 import GHC.Unit.Home.ModInfo (lookupHpt)
-import Tidepool.ConstructorIdentity (ResolverCensus(..), censusIssuedResolvers, TypeIdentityFailure(..), unionIdentityResolvers, captureIdentityResolver, resolveTypeIdentity, issueConstructor, issuedDataCon, issuedConstructorIdentity, issuedConstructorHostId)
+import Tidepool.ConstructorIdentity (IdentityResolver, ResolverCensus(..), censusIssuedResolvers, TypeIdentityFailure(..), unionIdentityResolvers, captureIdentityResolver, resolveTypeIdentity, issueConstructor, issuedDataCon, issuedConstructorIdentity, issuedConstructorHostId)
 import Tidepool.FinalizedModule (newFinalizedModule)
 import GHC.Driver.Main (hscTidy)
 import GHC.Unit.Module.ModGuts (cg_binds)
@@ -130,7 +131,7 @@ tests = testGroup "test-prepared-stg"
   , testCase "component histories agree with complete reachability recomputation" reachHistoryProperty
   , testCase "overlapping recovery demand retains every sibling" assertOverlapDemand
   , testCase "duplicate and subset recovery demand do not invalidate selection" assertRepeatedDemand
-  , testCase "resolver census observes demanded physical maps without forcing wired-in custody" resolverCensusRegression
+  , testCase "resolver census observes demanded indices without forcing wired-in custody" resolverCensusRegression
   , testCase "declaration ABI identities survive source edits and retained interfaces" declarationAbiIdentityRegression
   , testCase "prepared identity resolver stays with acquisition across a later compile" preparedIdentityResolverCaptureRegression
   , testCase "homonymous real compiler units preserve closure and refuse host alias" homonymousUnitProperty
@@ -164,6 +165,16 @@ packageRecoveryUniverseIsolation = do
 
 -- Real interfaces provide the identity oracle; counts do not manufacture
 -- declarations or weaken their conflicting-ABI refusal.
+-- An unused resolver outlives the compiling lane. Referencing a lazy HOME
+-- projection must not keep its scratch directory or hooks alive.
+{-# NOINLINE captureDormantResolver #-}
+captureDormantResolver :: HscEnv -> IO (IdentityResolver, Weak TmpFs)
+captureDormantResolver env = do
+  tmp <- initTmpFs >>= evaluate
+  witness <- mkWeakPtr tmp Nothing
+  resolver <- captureIdentityResolver env {hsc_tmpfs = tmp} Nothing
+  pure (resolver, witness)
+
 resolverCensusRegression :: IO ()
 resolverCensusRegression = bracket scratch removePathForcibly $ \directory -> do
   libdir <- getLibdir
@@ -196,12 +207,19 @@ resolverCensusRegression = bracket scratch removePathForcibly $ \directory -> do
         dc <- case tyConDataCons tc of
           con : _ -> pure con
           [] -> fail "resolver census family lacks constructors"
+        (dormant, weakScratch) <- captureDormantResolver env
+        performGC >> performGC
+        heldScratch <- isJust <$> deRefWeak weakScratch
+        assert (not heldScratch) "dormant identity resolver retained its request scratch"
         fresh <- captureIdentityResolver env (Just iface)
         issued <- require (issueConstructor fresh dc)
+        awakened <- require (issueConstructor dormant dc)
+        assert (issuedConstructorIdentity awakened == issuedConstructorIdentity issued)
+          "releasing the task lost the captured HOME declaration"
         one <- censusIssuedResolvers [issued]
         repeated <- censusIssuedResolvers (replicate 16 issued)
         assert (resolverReferences one == 1 && resolverUnobservedReferences one == 0
-            && resolverObservedMaps one == 1 && resolverObservedMapEntries one > 0
+            && resolverObservedIndices one == 1 && resolverIndexedOwners one > 0
             && resolverDemandedOwnerRows one == 1 && resolverDemandedAlternatives one == 1
             && resolverDistinctDemandedInterfaces one == 1
             && repeated == one {resolverReferences=16})
@@ -223,9 +241,9 @@ resolverCensusRegression = bracket scratch removePathForcibly $ \directory -> do
         decodedOnly <- censusIssuedResolvers [second]
         separate <- censusIssuedResolvers [issued,second]
         assert (resolverReferences separate == 2 && resolverUnobservedReferences separate == 0
-            && resolverObservedMaps separate == 2
-            && resolverObservedMapEntries separate == resolverObservedMapEntries one
-              + resolverObservedMapEntries decodedOnly
+            && resolverObservedIndices separate == 2
+            && resolverIndexedOwners separate == resolverIndexedOwners one
+              + resolverIndexedOwners decodedOnly
             && resolverDemandedOwnerRows separate == 2
             && resolverDemandedAlternatives separate == 2
             && resolverDistinctDemandedInterfaces separate == 2)
@@ -239,7 +257,7 @@ resolverCensusRegression = bracket scratch removePathForcibly $ \directory -> do
         Left (AmbiguousTypeDeclarationHash _ versions) | length versions == 2 -> pure ()
         other -> fail ("resolver census control lost conflicting ABI refusal: " ++ show other)
       distinct <- censusIssuedResolvers [firstIssued,secondIssued]
-      assert (resolverObservedMaps distinct == 2 && resolverDistinctDemandedInterfaces distinct == 2)
+      assert (resolverObservedIndices distinct == 2 && resolverDistinctDemandedInterfaces distinct == 2)
         "separately valid conflicting issuers lost distinct physical custody"
     _ -> fail "resolver census fixture lost a variant"
   wired <- case splitTyConApp_maybe boolTy of
@@ -248,7 +266,7 @@ resolverCensusRegression = bracket scratch removePathForcibly $ \directory -> do
     Nothing -> fail "wired-in census control lacks Bool"
   unobserved <- censusIssuedResolvers wired
   assert (resolverReferences unobserved == 2 && resolverUnobservedReferences unobserved == 2
-      && resolverObservedMaps unobserved == 0 && resolverObservedMapEntries unobserved == 0
+      && resolverObservedIndices unobserved == 0 && resolverIndexedOwners unobserved == 0
       && resolverDemandedOwnerRows unobserved == 0 && resolverDemandedAlternatives unobserved == 0
       && resolverDistinctDemandedInterfaces unobserved == 0)
     ("wired-in resolver custody was fabricated: " ++ show unobserved)

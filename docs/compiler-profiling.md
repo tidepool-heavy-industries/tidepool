@@ -111,23 +111,26 @@ captures; the `identity_resolver_capture_source_module`,
 `identity_resolver_capture_recovered_home`, and
 `identity_resolver_capture_recovered_package` counters classify prepared-body
 captures. The total also includes other capture callers, such as session binding
-publication. These are acquisition counts, not retained map counts.
+publication. These are acquisition counts, not retained snapshot counts.
 
 Additionally setting `TIDEPOOL_RESOLVER_CENSUS=1` enables
 `raw_projection_resolver_census`, one module aggregate at the existing raw
 projection completion boundary, measured inside `raw_resolver_census`. Its scope
-is successful groups' issued constructor references. `observed_physical_maps`
-and `observed_map_entries` count distinct demanded map allocations and their
-complete cached entry counts. `demanded_owner_rows` and
-`demanded_interface_alternatives` cover only owner rows already traversed by
-successful non-wired constructor identity issuance. Physical interface identity
-is counted only within those rows. A repeated row contributes once per map;
-repeated alternatives within a row remain separate references. Other owner rows
-are unobserved, and interface object counts do not establish declaration-payload
-bytes or sharing.
+is successful groups' issued constructor references. `observed_resolver_indices`
+counts distinct demanded resolver objects. `indexed_resolver_owners` counts the
+visible module keys once per resolver, including all its snapshots. Snapshots
+share GHC's immutable package index and overlay the captured HOME and defining
+interfaces. These counts cannot establish physical memory consumption.
 
-Wired-in constructors do not demand their resolver maps. Their
-`unobserved_resolver_references` cannot be converted to a distinct map count.
+`demanded_owner_rows` and `demanded_interface_alternatives` cover only owner
+rows already traversed by successful non-wired constructor identity issuance.
+The census compares physical interface identity only within those rows.
+A repeated row contributes once per resolver. Repeated alternatives within a
+row remain separate references. The index census enumerates keys without
+reading unrelated interface payloads.
+
+Wired-in constructors do not demand a resolver lookup. Their
+`unobserved_resolver_references` cannot establish a distinct resolver count.
 Prepared modules without emitted constructors, refused groups, the whole-program
 resolver union and its input-reference multiplicity, and constructor consumers
 outside this raw module projection boundary are outside coverage. StableName

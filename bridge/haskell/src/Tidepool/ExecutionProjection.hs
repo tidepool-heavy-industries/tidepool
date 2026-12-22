@@ -919,8 +919,8 @@ forceRawModuleProducts raw = do
     emitModuleCounts True "raw_projection_resolver_census" owner
       [ ("constructor_resolver_references", toInteger (resolverReferences census))
       , ("unobserved_resolver_references", toInteger (resolverUnobservedReferences census))
-      , ("observed_physical_maps", toInteger (resolverObservedMaps census))
-      , ("observed_map_entries", toInteger (resolverObservedMapEntries census))
+      , ("observed_resolver_indices", toInteger (resolverObservedIndices census))
+      , ("indexed_resolver_owners", toInteger (resolverIndexedOwners census))
       , ("demanded_owner_rows", toInteger (resolverDemandedOwnerRows census))
       , ("demanded_interface_alternatives", toInteger (resolverDemandedAlternatives census))
       , ("distinct_demanded_physical_interfaces", toInteger (resolverDistinctDemandedInterfaces census))
