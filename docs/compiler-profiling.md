@@ -494,9 +494,11 @@ Compare these observations on the same driver, worker and source domain.
   join with this operation's canonical qualification. That qualification
   may itself borrow the graph. Avoid adding these counts to
   `world.cell.committed_qualification_reused_modules` as distinct modules.
-  A retained graph skips header processing entirely.
-  `world.cell.committed_qualification_homes` counts allocations offered
-  before declaration hydration. Only actual overlap selects them.
+  A committed sibling can supply headers and edges on a worker that
+  has never seen this exact World. Check `world.cell.canonical_headers_parsed`
+  on the receiving request. `world.cell.committed_qualification_homes`
+  counts installed HOME allocations offered locally before declaration
+  hydration. Only actual overlap selects them.
 * `world.cell.direct_driver_modules` counts the checked support roster
   underneath a fresh driver that bypassed Make. Compare actual target
   frontends, demand resolutions, rebindings and post-load work.
@@ -506,8 +508,9 @@ Compare these observations on the same driver, worker and source domain.
 * Compare `package_declaration.catalog_reused` with
   `package_declaration.interface_read` per phase. Resolving a previously
   unrepresented import can read an interface after recovery hit its catalog.
-* `world.cell.sibling_tickets_examined` covers one scan at first local
-  miss. `world.cell.sibling_donor_rank.*` counts the chosen ticket's
+* `world.cell.sibling_tickets_examined` counts tickets scanned for initial
+  qualification or the first local body miss. Both can use the same scan.
+  `world.cell.sibling_donor_rank.*` counts the chosen body donor's
   position among other Worlds, including pending plans. Correlate a
   contribution with that stage's projection work.
 * Compare `package_source.acquired`, `package_source.reused` and
@@ -525,16 +528,32 @@ Compare these observations on the same driver, worker and source domain.
 Use `python3 scripts/world-support-report.py STAGE0 STAGE1 ...` on retained
 World stage directories in execution order, starting with the cold transfer.
 The report expands local witness indices before comparing groups and computes
-the support context from the transmitted facts. For package links v6 it checks
-the current stage commitment and resolves the package relation by role, digest
-and length from this stage or an earlier transfer. Compare logical
+the support context from the transmitted facts. For package links v7 it checks
+the stage commitment and resolves each target table by role, digest and
+length from this stage or an earlier transfer. It checks local edges before
+rebasing them and verifies that each root falls within its target's range.
+Historical v6 captures use one table for the stage. Compare logical
 `package_relation_bytes` with physical `package_relation_file_bytes`.
-The worker counter `world_package_relation_reused` records reuse of the
-ordered package relation before envelope construction. It is independent
-of host delivery. Compare `WorldPackageBodyReuse` with
+The worker counter `world_package_relation_reused` records a complete
+hit before envelope construction. A partial hit can reuse a target table
+even if a preceding target changed. Compare `package_relation_seals` in
+target order. Physical delivery depends on the host's file offer.
+Compare `WorldPackageBodyReuse` with
 `WorldPackageRelationRowReuse` and `WorldPackageProductReuse` to distinguish
 individual parses from a complete retained relation. A stage can use a
 host-held relation on a different worker.
+
+On detailed runs, `certified_item_reused_global_witnesses` and
+`certified_item_reused_original_uses` count evidence carried into
+executable item certification. Pure discards have no executable item
+encoding. Include the next cell when checking for deferred costs.
+
+In the host seal phase, `NativeClosureDemandNodeVisit` and
+`NativeClosureDemandEdgeVisit` measure reachability. `NativeClosureReuseNode`
+and `NativeClosureReuseEdge` count inherited members and edges checked by
+their common issuer. Construction counters now exclude the demand walk.
+Report both counts. Older construction totals included three passes over
+selected members and excluded the earlier root selection.
 `NativeProofOnlyImageSkipped` counts acquired entries outside physical
 execution demand. Compare `NativeApplySupportPrepared` and
 `NativeApplySupportPinned` on cold and repeated turns.
