@@ -491,6 +491,13 @@ mod process_helpers {
     }
 }
 
+fn recovery_command() -> Command {
+    let mut command =
+        tidepool_extract_cmd::compiler_process_command(std::env::current_exe().unwrap());
+    command.args(["--exact", PROCESS_TEST, "--ignored", "--nocapture"]);
+    command
+}
+
 #[test]
 fn production_recovery_helper_refuses_missing_required_settings() {
     for missing in [
@@ -498,8 +505,7 @@ fn production_recovery_helper_refuses_missing_required_settings() {
         "TIDEPOOL_RECOVERY_TEST_PHASE",
     ] {
         let root = tempfile::tempdir().unwrap();
-        let output = Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", PROCESS_TEST, "--ignored", "--nocapture"])
+        let output = recovery_command()
             .env("TIDEPOOL_RECOVERY_TEST_ROOT", root.path())
             .env("TIDEPOOL_RECOVERY_TEST_PHASE", "missing-settings-control")
             .env_remove(missing)
@@ -595,7 +601,7 @@ fn start_crashing(root: &Path, phase: &str, checkpoint: &str) -> Process {
 }
 
 fn launch(root: &Path, phase: &str, expectation: RecoveryExpectation<'_>) -> Process {
-    let mut command = Command::new(std::env::current_exe().unwrap());
+    let mut command = recovery_command();
     // Only actor observations need a predecessor. For malformed journals
     // the production process must be the first reader to attempt recovery.
     let previous = match expectation {
@@ -611,7 +617,6 @@ fn launch(root: &Path, phase: &str, expectation: RecoveryExpectation<'_>) -> Pro
     let output = std::fs::File::create(root.join(format!("{phase}.log"))).unwrap();
     Process(
         command
-            .args(["--exact", PROCESS_TEST, "--ignored", "--nocapture"])
             .env("TIDEPOOL_RECOVERY_TEST_ROOT", root)
             .env("TIDEPOOL_RECOVERY_TEST_PHASE", phase)
             .stdout(Stdio::from(output.try_clone().unwrap()))

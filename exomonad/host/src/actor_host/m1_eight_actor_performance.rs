@@ -845,7 +845,7 @@ impl IdleTransaction {
         epoch: &str,
         pids: &mut [Option<u64>; 2],
     ) -> Self {
-        let transaction = tokio::task::spawn_blocking(|| {
+        let transaction = tidepool_runtime::spawn_blocking_in_span(|| {
             ExtractCmd::new()
                 .unwrap()
                 .bind_owned()
@@ -896,7 +896,7 @@ impl IdleTransaction {
     }
 
     async fn close(self, trace: &mut DaemonTrace) -> Vec<Value> {
-        let close = tokio::task::spawn_blocking(move || self.transaction.finish())
+        let close = tidepool_runtime::spawn_blocking_in_span(move || self.transaction.finish())
             .await
             .unwrap();
         assert_eq!(close, CompilerTransactionClose::Clean);
@@ -935,7 +935,7 @@ async fn cancel_before_display(trace: &mut DaemonTrace, pid: u64, expected_lane:
         with_compiler_transaction_cancellable, CompilerCloseReasonDiagnostic,
         CompilerRetirementDiagnostic, CompilerTransactionCancellation, CompilerWorkerDiagnostic,
     };
-    let close = tokio::task::spawn_blocking(|| {
+    let close = tidepool_runtime::spawn_blocking_in_span(|| {
         let cancel = CompilerTransactionCancellation::new();
         let mut observed = None;
         let result = with_compiler_transaction_cancellable(
