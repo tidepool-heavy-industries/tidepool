@@ -179,11 +179,18 @@ a valid incoming retirement. The close owner may still drain it from a
 known event boundary and must check the actual BEGIN slot if observed.
 Accepted requests are never replayed.
 
-Before the first BEGIN on an idle process, the slot checks for exit. An
-admission stays with its lane across replacement because no transaction
-has started. A failed or aborted process must be reaped and its scratch
-removed before replacement. Only an orderly shutdown with successful exit
-can preserve warm scratch. Final STOP reports unsuccessful worker exit.
+While waiting for a client command, its body or a native reply, the
+daemon waits on the worker's output descriptor alongside the client.
+The worker owes no frame at those boundaries. Output or closure fails
+the transaction even if the client stays quiet. END has a separate
+acknowledgement reader.
+
+Before each BEGIN the slot checks for process exit, including when other
+lanes still have clients. An admission stays with its lane across replacement
+because no transaction has started. A failed or aborted process must be
+reaped and its scratch removed before replacement. Only an orderly shutdown
+with successful exit can preserve warm scratch. Final STOP reports
+unsuccessful worker exit.
 
 Daemon acceptance issues an admission identity before the queued worker starts.
 Only a successful worker BEGIN issues the actual daemon epoch, slot and existing

@@ -42,7 +42,7 @@ use std::ffi::OsString;
 use std::fs;
 use std::io::{self, Read, Write};
 use std::net::Shutdown;
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -2022,16 +2022,30 @@ fn decode_output_with_budget(
     )?))
 }
 
-/// One step of a connection's request stream, as `service_transaction`'s
-/// caller supplies it: a real transaction reads a command byte off the wire
-/// each time; a plain request is a one-request transaction whose supplier
-/// yields its single already-parsed request and then an orderly end.
-enum RequestStep {
-    Request(std::path::PathBuf, PreparedRequest),
-    NativeRequest(std::path::PathBuf, PreparedRequest, Exchange),
-    End,
-    Disconnected,
-    Malformed,
+/// Only the daemon reads this client stream. Between complete responses,
+/// and while awaiting a native reply, its worker must remain suspended.
+struct ClientInput<'a, R> {
+    client: &'a mut R,
+    worker: BorrowedFd<'a>,
+    deadline: Instant,
+}
+
+impl<R: Read + AsRawFd> Read for ClientInput<'_, R> {
+    fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+        crate::process::read_while_worker_quiet(self.client, bytes, self.deadline, self.worker)?;
+        Ok(bytes.len())
+    }
+}
+
+enum ClientRequests {
+    Ordered,
+    Single(Option<(PathBuf, PreparedRequest)>),
+}
+
+struct RequestStep {
+    cwd: PathBuf,
+    prepared: PreparedRequest,
+    exchange: Option<Exchange>,
 }
 
 /// One policy per process. Transaction lanes never own a second memory
@@ -2175,7 +2189,7 @@ impl ClientHandoff {
 /// memory, drain remaining transactions and replace the child.
 #[allow(clippy::too_many_arguments)]
 fn service_transaction(
-    mut connection: UnixStream,
+    job: Job,
     worker: &mut impl WorkerTransport,
     worker_slot: usize,
     transaction_ordinal: Option<u64>,
@@ -2187,11 +2201,16 @@ fn service_transaction(
     workload: CompileWorkload,
     grant: ExecutionGrant,
     request_deadline: Duration,
-    transaction: bool,
     served: &mut u64,
     followed_rotation: &mut bool,
-    mut next_request: impl FnMut(&mut UnixStream) -> RequestStep,
 ) -> Result<ConnectionOutcome, FrontendError> {
+    let (mut connection, mut client_requests) = match job {
+        Job::Transaction(client, _) => (client, ClientRequests::Ordered),
+        Job::Request(client, cwd, prepared) => {
+            (client, ClientRequests::Single(Some((cwd, prepared))))
+        }
+    };
+    let transaction = matches!(client_requests, ClientRequests::Ordered);
     let compiler_workload = match workload {
         CompileWorkload::Foreground => "foreground",
         CompileWorkload::Preparation => "preparation",
@@ -2226,34 +2245,27 @@ fn service_transaction(
             tracing::info!(run_id, daemon_epoch=%hex(epoch),worker_pid=worker.pid(),worker_slot,worker_lane=worker.lane(),admission_id=admission_id.0,"compiler transaction started");
         }
     }
-    let mut orderly_end = false;
     let mut one_shot_response = None;
     let mut request_ordinal = RequestOrdinal(0);
     let mut emitted_outputs = 0u64;
     while transaction_failed.is_none() {
-        match next_request(&mut connection) {
-            RequestStep::End => {
-                orderly_end = true;
+        match client_requests.next_step(
+            &mut connection,
+            worker.stdout().as_fd(),
+            workload,
+            grant,
+            request_deadline,
+        ) {
+            Ok(None) => break,
+            Err(error) => {
+                transaction_failed = Some(error);
                 break;
             }
-            RequestStep::Disconnected => {
-                transaction_failed = Some(FrontendError::WorkerClientDisconnected);
-                break;
-            }
-            RequestStep::Malformed => {
-                transaction_failed = Some(FrontendError::Daemon(
-                    "invalid accepted compiler request".into(),
-                ));
-                break;
-            }
-            step @ (RequestStep::Request(..) | RequestStep::NativeRequest(..)) => {
-                let (cwd, mut prepared_request, mut exchange) = match step {
-                    RequestStep::Request(cwd, request) => (cwd, request, None),
-                    RequestStep::NativeRequest(cwd, request, exchange) => {
-                        (cwd, request, Some(exchange))
-                    }
-                    _ => unreachable!(),
-                };
+            Ok(Some(RequestStep {
+                cwd,
+                prepared: mut prepared_request,
+                mut exchange,
+            })) => {
                 request_ordinal =
                     RequestOrdinal(request_ordinal.0.checked_add(1).ok_or_else(|| {
                         FrontendError::Daemon("compiler request ordinal exhausted".into())
@@ -2483,7 +2495,7 @@ fn service_transaction(
             },
         ));
     }
-    if transaction && orderly_end {
+    if transaction {
         log_reject_failure(
             run_id,
             "transaction accepted",
@@ -2728,6 +2740,20 @@ fn serve_inner(
 enum Job {
     Transaction(UnixStream, Option<crate::CompilerWorkerLocation>),
     Request(UnixStream, std::path::PathBuf, PreparedRequest),
+}
+
+impl Job {
+    fn client(&self) -> &UnixStream {
+        match self {
+            Job::Transaction(connection, _) | Job::Request(connection, ..) => connection,
+        }
+    }
+
+    /// An accepted transaction's half-close still owns a retirement
+    /// response even before its first worker use.
+    fn abandoned(&self) -> bool {
+        matches!(self, Job::Request(client, ..) if peer_disconnected(client))
+    }
 }
 
 struct PendingJob {
@@ -3606,21 +3632,9 @@ fn serve_workers(
                     if pending.accepted.recv().is_err() {
                         continue;
                     }
-                    let job = pending.job;
-                    let connection = match &job {
-                        Job::Transaction(connection, _) | Job::Request(connection, ..) => connection,
-                    };
-                    // An accepted transaction's half-close still owns a
-                    // retirement response, even before its first worker use.
-                    if matches!(&job, Job::Request(..)) && peer_disconnected(connection) {
+                    if pending.job.abandoned() {
                         continue;
                     }
-                    let (connection, transaction, mut first_request) = match job {
-                        Job::Transaction(connection, _) => (connection, true, None),
-                        Job::Request(connection, cwd, prepared) => {
-                            (connection, false, Some((cwd, prepared)))
-                        }
-                    };
                     // This admission remains independent of any incarnation
                     // until BEGIN. Never retry once handed to the worker.
                     let ready = if worker.is_running() {
@@ -3633,7 +3647,7 @@ fn serve_workers(
                     let prior_worker_instance = worker.instance;
                     transaction_ordinal += 1;
                     let outcome = ready.and_then(|()| service_transaction(
-                        connection,
+                        pending.job,
                         &mut worker,
                         slot,
                         Some(transaction_ordinal),
@@ -3645,10 +3659,8 @@ fn serve_workers(
                         workload,
                         grant,
                         request_deadline,
-                        transaction,
                         &mut served,
                         &mut followed_rotation,
-                        |connection| next_step(connection,transaction,&mut first_request,workload,grant,run_id,request_deadline),
                     ));
                     let outcome = match outcome {
                         Ok(ConnectionOutcome::Released(release)) => worker.settle_serial(
@@ -4024,85 +4036,68 @@ fn serve_workers(
     })
 }
 
-fn next_step(
-    connection: &mut UnixStream,
-    transaction: bool,
-    first_request: &mut Option<(PathBuf, PreparedRequest)>,
-    workload: CompileWorkload,
-    grant: ExecutionGrant,
-    run_id: &str,
-    request_deadline: Duration,
-) -> RequestStep {
-    if transaction {
-        // Host work between requests can outlast the transfer budget. Keep
-        // the idle policy until the first command byte has actually arrived.
-        let mut command = [0u8; 1];
-        if connection.read_exact(&mut command).is_err() {
-            return RequestStep::Disconnected;
-        }
-        match command[0] {
-            TRANSACTION_END => RequestStep::End,
-            command @ (TRANSACTION_REQUEST | native_demand::REQUEST) => {
-                let mut frame = TransactionReader::ingress(connection, request_deadline);
-                let exchange = if command == native_demand::REQUEST {
-                    match Exchange::read(&mut frame) {
-                        Ok(exchange) => {
-                            let Ok(deadline) = exchange.control(None).instant() else {
-                                return RequestStep::Malformed;
-                            };
-                            frame.deadline = frame.deadline.min(deadline);
-                            Some(exchange)
-                        }
-                        Err(_) => return RequestStep::Malformed,
-                    }
-                } else {
-                    None
-                };
-                let (cwd, payload) = match read_request(&mut frame) {
-                    Ok(request) => request,
-                    Err(error) => {
-                        tracing::warn!(run_id, %error, "compiler transaction request was malformed");
-                        return RequestStep::Malformed;
-                    }
-                };
-                match prepare_worker_request(payload) {
-                    Ok(mut prepared) => {
-                        match grant_worker_request(&mut prepared, workload, grant) {
-                            Ok(()) => match exchange {
-                                Some(exchange) => {
-                                    RequestStep::NativeRequest(cwd, prepared, exchange)
-                                }
-                                None => RequestStep::Request(cwd, prepared),
-                            },
-                            Err(_) => RequestStep::Malformed,
-                        }
-                    }
-                    Err(error) => {
-                        tracing::warn!(run_id, %error, "compiler transaction request was invalid");
-                        RequestStep::Malformed
-                    }
-                }
-            }
-            other => {
-                tracing::warn!(
-                    run_id,
-                    command = other,
-                    "unknown compiler transaction command"
-                );
-                RequestStep::Malformed
-            }
-        }
-    } else {
-        match first_request.take() {
-            Some((cwd, mut prepared)) => match grant_worker_request(&mut prepared, workload, grant)
-            {
-                Ok(()) => RequestStep::Request(cwd, prepared),
-                Err(_) => RequestStep::Malformed,
+impl ClientRequests {
+    fn next_step(
+        &mut self,
+        client: &mut UnixStream,
+        worker: BorrowedFd<'_>,
+        workload: CompileWorkload,
+        grant: ExecutionGrant,
+        request_deadline: Duration,
+    ) -> Result<Option<RequestStep>, FrontendError> {
+        let (cwd, mut prepared, exchange) = match self {
+            Self::Single(request) => match request.take() {
+                Some((cwd, prepared)) => (cwd, prepared, None),
+                None => return Ok(None),
             },
-            None => RequestStep::End,
-        }
+            Self::Ordered => {
+                // Host work can outlast a transfer. Keep the idle deadline
+                // through the command byte and bound the whole frame thereafter.
+                let mut input = ClientInput {
+                    client,
+                    worker,
+                    deadline: Instant::now() + IO_TIMEOUT,
+                };
+                let mut command = [0u8; 1];
+                input
+                    .read_exact(&mut command)
+                    .map_err(|error| match error.kind() {
+                        io::ErrorKind::UnexpectedEof => FrontendError::WorkerClientDisconnected,
+                        _ => FrontendError::Io(error),
+                    })?;
+                input.deadline = Instant::now() + client_frame_window(request_deadline);
+                let exchange = match command[0] {
+                    TRANSACTION_END => return Ok(None),
+                    TRANSACTION_REQUEST => None,
+                    native_demand::REQUEST => {
+                        let exchange = Exchange::read(&mut input).map_err(FrontendError::Io)?;
+                        input.deadline = input.deadline.min(
+                            exchange
+                                .control(None)
+                                .instant()
+                                .map_err(FrontendError::Io)?,
+                        );
+                        Some(exchange)
+                    }
+                    other => {
+                        return Err(FrontendError::Daemon(format!(
+                            "unknown compiler transaction command {other}"
+                        )))
+                    }
+                };
+                let (cwd, payload) = read_request(&mut input)?;
+                (cwd, prepare_worker_request(payload)?, exchange)
+            }
+        };
+        grant_worker_request(&mut prepared, workload, grant)?;
+        Ok(Some(RequestStep {
+            cwd,
+            prepared,
+            exchange,
+        }))
     }
 }
+
 /// The daemon owns every transport. Give the child only its ends of the
 /// socket pairs, leaving stdin/stdout for cancellation and package boot.
 struct LaneChannels {
@@ -4280,7 +4275,6 @@ impl LaneOwner {
         self.receipt.get_or_init(|| self.cancel()).clone()
     }
     fn rearm(&self, deadline: Instant) -> Result<UnixStream, FrontendError> {
-        use std::os::fd::AsFd;
         let mut state = self.process.lock().unwrap_or_else(|e| e.into_inner());
         // Duplicate only during cancellation. Persistent extra writers would
         // suppress stdin EOF at orderly process shutdown.
@@ -4459,27 +4453,25 @@ fn serve_shared(
                     if pending.accepted.recv().is_err() {
                         continue;
                     }
-                    let (connection, transaction, mut first_request) = match pending.job {
-                        Job::Transaction(connection, _) => (connection, true, None),
-                        Job::Request(connection, cwd, request) => {
-                            if peer_disconnected(&connection) {
-                                continue;
-                            }
-                            (connection, false, Some((cwd, request)))
-                        }
-                    };
+                    if pending.job.abandoned() {
+                        continue;
+                    }
                     let mut state = process.lock().unwrap_or_else(|e| e.into_inner());
-                    // The first grant after an idle exit remains with its lane
-                    // while the slot owner replaces the process. No BEGIN yet.
+                    // A grant remains independent of any process until BEGIN.
+                    // Older clients may still be doing host work when the
+                    // worker exits. Let their last release drive replacement.
                     if state.failed.is_none()
-                        && !state.rotate
-                        && state.clients.is_empty()
+                        && state.aborted.is_none()
                         && !state.worker.is_running()
                     {
                         resources.retire_process(slot, ProcessState::Draining);
-                        state.rotate = true;
-                        if rotate_tx.send(None).is_err() {
-                            break;
+                        if !state.clients.is_empty() {
+                            state.abort();
+                        } else if !state.rotate {
+                            state.rotate = true;
+                            if rotate_tx.send(None).is_err() {
+                                break;
+                            }
                         }
                     }
                     let mut state = drained
@@ -4497,7 +4489,7 @@ fn serve_shared(
                         });
                         break;
                     }
-                    let Ok(client) = connection.try_clone() else {
+                    let Ok(client) = pending.job.client().try_clone() else {
                         continue;
                     };
                     let Ok(channel) = state.sockets[index].try_clone() else {
@@ -4524,7 +4516,7 @@ fn serve_shared(
                     let (workload, grant) = (permit.workload, permit.grant);
                     let mut requests = prior_served;
                     let outcome = service_transaction(
-                        connection,
+                        pending.job,
                         &mut lane,
                         slot,
                         None,
@@ -4536,20 +4528,8 @@ fn serve_shared(
                         workload,
                         grant,
                         request_deadline,
-                        transaction,
                         &mut requests,
                         &mut cold,
-                        |connection| {
-                            next_step(
-                                connection,
-                                transaction,
-                                &mut first_request,
-                                workload,
-                                grant,
-                                run_id,
-                                request_deadline,
-                            )
-                        },
                     );
                     let mut state = process.lock().unwrap_or_else(|e| e.into_inner());
                     state.clients.remove(&index);
@@ -5926,7 +5906,7 @@ impl Interrupt {
 
 pub(crate) trait WorkerTransport: Sized + Send {
     type Input: Write + AsRawFd;
-    type Output: Read + AsRawFd;
+    type Output: Read + AsFd + AsRawFd;
     fn stdin(&mut self) -> Result<&mut Self::Input, FrontendError>;
     fn stdout(&mut self) -> &mut Self::Output;
     fn pid(&self) -> u32;
@@ -6100,7 +6080,12 @@ pub(crate) trait WorkerTransport: Sized + Send {
                         .frame(&mut reader)
                         .map_err(FrontendError::Io)?;
                     send_demand(stage, sequence, &payload)?;
-                    let mut client = control.read_reply(client, self.stdout().as_raw_fd());
+                    let output = self.stdout();
+                    let mut client = ClientInput {
+                        client,
+                        worker: output.as_fd(),
+                        deadline: control.instant().map_err(FrontendError::Io)?,
+                    };
                     let reply = native_demand::read_reply(
                         &mut client,
                         exchange,
@@ -6110,7 +6095,8 @@ pub(crate) trait WorkerTransport: Sized + Send {
                     )
                     .map_err(FrontendError::Io)?;
                     protocol.reply(&reply);
-                    native_demand::ensure_worker_quiet(self.stdout().as_raw_fd())
+                    control.checkpoint().map_err(FrontendError::Io)?;
+                    native_demand::ensure_worker_quiet(self.stdout().as_fd())
                         .map_err(FrontendError::Io)?;
                     let stdin = self.stdin()?;
                     let mut writer = control.writer(stdin).map_err(FrontendError::Io)?;
@@ -8023,8 +8009,9 @@ mod tests {
         let (server, mut client) = UnixStream::pair().unwrap();
         let mut served = 0;
         let mut rotated = false;
+        client.write_all(&[TRANSACTION_END]).unwrap();
         let outcome = service_transaction(
-            server,
+            Job::Transaction(server, None),
             &mut worker,
             0,
             Some(1),
@@ -8039,10 +8026,8 @@ mod tests {
                 capabilities: 1,
             },
             Duration::from_secs(1),
-            true,
             &mut served,
             &mut rotated,
-            |_| RequestStep::End,
         )
         .unwrap();
         let ConnectionOutcome::Quarantine(retirement) = outcome else {
@@ -8267,12 +8252,12 @@ mod tests {
         };
         let service_response = |worker: &mut Worker| {
             let (server, mut client) = UnixStream::pair().unwrap();
-            let mut request = Some(prepare_worker_request(test_request(&argv).encode()).unwrap());
+            let request = prepare_worker_request(test_request(&argv).encode()).unwrap();
             let mut served = 0;
             let mut rotated = false;
             let mut replacements = 0;
             let outcome = service_transaction(
-                server,
+                Job::Request(server, dir.path().to_owned(), request),
                 worker,
                 0,
                 Some(1),
@@ -8287,13 +8272,8 @@ mod tests {
                     capabilities: 1,
                 },
                 Duration::from_secs(5),
-                false,
                 &mut served,
                 &mut rotated,
-                |_| match request.take() {
-                    Some(request) => RequestStep::Request(dir.path().to_owned(), request),
-                    None => RequestStep::End,
-                },
             )
             .unwrap();
             let ConnectionOutcome::Released(release) = outcome else {
@@ -10333,9 +10313,22 @@ tidepool-reuse-error: witness failed\n";
         tracing::subscriber::with_default(subscriber, || {
             for (transaction_ordinal, admission, request_count) in [(1, 41, 2), (2, 42, 0)] {
                 let (connection, mut client) = UnixStream::pair().unwrap();
-                let mut remaining = request_count;
+                for ordinal in 1..=request_count {
+                    identify_request(
+                        DaemonEpoch([9; 32]),
+                        AdmissionId(admission),
+                        RequestOrdinal(ordinal),
+                        dir.path(),
+                        &request,
+                    );
+                    client.write_all(&[TRANSACTION_REQUEST]).unwrap();
+                    client
+                        .write_all(&encode_request(dir.path(), &request))
+                        .unwrap();
+                }
+                client.write_all(&[TRANSACTION_END]).unwrap();
                 let outcome = service_transaction(
-                    connection,
+                    Job::Transaction(connection, None),
                     &mut worker,
                     0,
                     Some(transaction_ordinal),
@@ -10347,24 +10340,8 @@ tidepool-reuse-error: witness failed\n";
                     CompileWorkload::Foreground,
                     grant,
                     Duration::from_secs(10),
-                    true,
                     &mut served,
                     &mut followed_rotation,
-                    |_| {
-                        if remaining == 0 {
-                            RequestStep::End
-                        } else {
-                            remaining -= 1;
-                            identify_request(
-                                DaemonEpoch([9; 32]),
-                                AdmissionId(admission),
-                                RequestOrdinal(request_count - remaining),
-                                dir.path(),
-                                &granted_request.request,
-                            );
-                            RequestStep::Request(dir.path().to_path_buf(), granted_request.clone())
-                        }
-                    },
                 )
                 .unwrap();
                 let ConnectionOutcome::Released(release) = outcome else {
@@ -11075,6 +11052,19 @@ tidepool-reuse-error: witness failed\n";
         (pid.parse::<u32>().unwrap(), lane.parse::<u32>().unwrap())
     }
 
+    fn kill_before_worker_use(pid: u32) {
+        crate::process::kill_process(pid).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !fs::read_to_string(format!("/proc/{pid}/status"))
+            .unwrap()
+            .lines()
+            .any(|l| l.starts_with("State:\tZ"))
+        {
+            assert!(Instant::now() < deadline, "child still running");
+            std::thread::park_timeout(Duration::from_millis(5));
+        }
+    }
+
     fn check_worker_death(lanes: usize, idle: bool) {
         let trace = CapturedWriter::default();
         let subscriber = tracing_subscriber(
@@ -11130,24 +11120,30 @@ tidepool-reuse-error: witness failed\n";
             }
         }
         assert!(stale.try_exists().unwrap());
-        crate::process::kill_process(pid).unwrap();
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while !fs::read_to_string(format!("/proc/{pid}/status"))
-            .unwrap()
-            .lines()
-            .any(|l| l.starts_with("State:\tZ"))
-        {
-            assert!(Instant::now() < deadline, "child still running");
-            std::thread::park_timeout(Duration::from_millis(5));
-        }
-        if !idle {
-            let DaemonClose::Retired(status) = end_transaction(&mut first).unwrap() else {
-                panic!("started work must retire on worker death");
-            };
-            assert!(matches!(
-                status.worker,
-                crate::CompilerWorkerRetirement::Reaped(_)
-            ));
+        if idle {
+            kill_before_worker_use(pid);
+        } else {
+            // No lane is waiting for a worker response. None of the clients
+            // will send another command or END to drive retirement.
+            let mut active = vec![first];
+            for _ in 1..lanes {
+                let mut sibling = begin_transaction(&socket, &binding.epoch).unwrap();
+                assert_eq!(probe_shared_worker(directory.path(), &mut sibling).0, pid);
+                active.push(sibling);
+            }
+            crate::process::kill_process(pid).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            for mut transaction in active {
+                let TransactionEvent::Retired(terminal) = transaction.read_event(deadline).unwrap()
+                else {
+                    panic!("started work must retire on worker death");
+                };
+                assert_eq!((terminal.parsed_requests, terminal.emitted_outputs), (1, 1));
+                assert!(matches!(
+                    terminal.retirement.worker,
+                    crate::CompilerWorkerRetirement::Reaped(_)
+                ));
+            }
         }
         let mut next = begin_transaction(&socket, &binding.epoch).unwrap();
         let fresh = probe(&mut next);
@@ -11183,6 +11179,48 @@ tidepool-reuse-error: witness failed\n";
     #[test]
     fn active_shared_worker_death_discards_products_without_replay() {
         check_worker_death(2, false)
+    }
+
+    #[test]
+    fn worker_loss_during_partial_command_retires_before_the_body_deadline() {
+        let worker = shared_control_worker(19, 100, u64::MAX);
+        let begin = || begin_transaction(&worker.socket, &worker.binding.epoch).unwrap();
+        let mut partial = begin();
+        let (pid, _) = probe_shared_worker(worker.directory.path(), &mut partial);
+        // Leave one byte outstanding in a frame larger than the socket buffer.
+        // The reader must notice worker loss while it waits for the tail.
+        let payload = vec![0u8; 1024 * 1024];
+        partial.stream.write_all(&[TRANSACTION_REQUEST]).unwrap();
+        partial.stream.write_all(&1u32.to_le_bytes()).unwrap();
+        partial.stream.write_all(b"/").unwrap();
+        partial
+            .stream
+            .write_all(&(payload.len() as u32).to_le_bytes())
+            .unwrap();
+        partial.stream.write_all(&payload[1..]).unwrap();
+        crate::process::kill_process(pid).unwrap();
+        let TransactionEvent::Retired(terminal) = partial
+            .read_event(Instant::now() + Duration::from_secs(3))
+            .unwrap()
+        else {
+            panic!("unfinished command did not retire");
+        };
+        assert_eq!((terminal.parsed_requests, terminal.emitted_outputs), (1, 1));
+        assert!(matches!(
+            terminal.retirement.worker,
+            crate::CompilerWorkerRetirement::Reaped(_)
+        ));
+        let mut fresh = begin();
+        assert_ne!(
+            probe_shared_worker(worker.directory.path(), &mut fresh).0,
+            pid
+        );
+        assert!(matches!(
+            end_transaction(&mut fresh),
+            Ok(DaemonClose::Clean(_))
+        ));
+        request_stop(&worker.socket).unwrap();
+        assert_eq!(worker.server.join().unwrap().unwrap(), 0);
     }
 
     #[test]
@@ -11722,16 +11760,19 @@ tidepool-reuse-error: witness failed\n";
         let valid = execute_transaction_request(&mut peer, directory.path(), &giant).unwrap();
         assert_eq!(valid.stdout.len(), 8 * 1024 * 1024);
         assert!(valid.stdout.iter().all(|b| *b == b'Q'));
-        stalled.stream.write_all(&[TRANSACTION_REQUEST]).unwrap();
-        stalled
-            .stream
-            .write_all(&encode_request(directory.path(), &giant))
-            .unwrap();
-        let mut header = [0u8; 9];
-        stalled.stream.read_exact(&mut header).unwrap();
-        assert_eq!(header[0], TRANSACTION_OUTPUT);
-        assert_eq!(&header[1..5], &[0; 4]);
-        assert_eq!(&header[5..], &(8 * 1024 * 1024u32).to_le_bytes());
+        let stall = |stalled: &mut DaemonTransaction| {
+            stalled.stream.write_all(&[TRANSACTION_REQUEST]).unwrap();
+            stalled
+                .stream
+                .write_all(&encode_request(directory.path(), &giant))
+                .unwrap();
+            let mut header = [0u8; 9];
+            stalled.stream.read_exact(&mut header).unwrap();
+            assert_eq!(header[0], TRANSACTION_OUTPUT);
+            assert_eq!(&header[1..5], &[0; 4]);
+            assert_eq!(&header[5..], &(8 * 1024 * 1024u32).to_le_bytes());
+        };
+        stall(&mut stalled);
         // The daemon has the complete response. Leave this reader open
         // without draining the body, even across process loss and STOP.
         crate::process::kill_process(pid).unwrap();
@@ -11763,9 +11804,16 @@ tidepool-reuse-error: witness failed\n";
                 result => break result.unwrap(),
             }
         };
-        assert_ne!(request(&mut fresh).0, pid);
+        let replacement = request(&mut fresh).0;
+        assert_ne!(replacement, pid);
+        // This time the surviving lane is free. The only client is stalled
+        // in the response handoff, so a fresh grant observes the exit first.
+        stall(&mut fresh);
+        kill_before_worker_use(replacement);
+        let mut final_client = begin_transaction(&socket, &binding.epoch).unwrap();
+        assert_ne!(request(&mut final_client).0, replacement);
         assert!(matches!(
-            end_transaction(&mut fresh),
+            end_transaction(&mut final_client),
             Ok(DaemonClose::Clean(_))
         ));
         request_stop(&socket).unwrap();
@@ -11773,13 +11821,15 @@ tidepool-reuse-error: witness failed\n";
             .recv_timeout(Duration::from_secs(4))
             .expect("stalled response blocked STOP");
         assert_eq!(server.join().unwrap().unwrap(), 0);
-        let mut partial = Vec::new();
-        stalled.stream.read_to_end(&mut partial).unwrap();
-        assert!(partial.len() < 8 * 1024 * 1024);
-        assert!(
-            partial.iter().all(|b| *b == b'Q'),
-            "terminal bytes spliced into partial output"
-        );
+        for mut stalled in [stalled, fresh] {
+            let mut partial = Vec::new();
+            stalled.stream.read_to_end(&mut partial).unwrap();
+            assert!(partial.len() < 8 * 1024 * 1024);
+            assert!(
+                partial.iter().all(|b| *b == b'Q'),
+                "terminal bytes spliced into partial output"
+            );
+        }
     }
 
     #[test]

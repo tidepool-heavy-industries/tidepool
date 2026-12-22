@@ -253,17 +253,11 @@ pub(crate) struct ControlledReader<'a, R> {
     control: &'a NativeDemandControl,
 }
 
-/// While the client resolves a demand the worker must remain suspended. A
-/// terminal response or another demand before the reply is a poisoned stream.
-pub(crate) struct ReplyReader<'a, R> {
-    reader: &'a mut R,
-    control: &'a NativeDemandControl,
-    worker: std::os::fd::RawFd,
-}
-
-pub(crate) fn ensure_worker_quiet(worker: std::os::fd::RawFd) -> io::Result<()> {
+/// Recheck before answering the demand. Even a complete client reply
+/// does not license the worker to emit its next frame before we send it.
+pub(crate) fn ensure_worker_quiet(worker: std::os::fd::BorrowedFd<'_>) -> io::Result<()> {
     let mut descriptor = libc::pollfd {
-        fd: worker,
+        fd: worker.as_raw_fd(),
         events: libc::POLLIN,
         revents: 0,
     };
@@ -277,46 +271,6 @@ pub(crate) fn ensure_worker_quiet(worker: std::os::fd::RawFd) -> io::Result<()> 
         return Err(invalid("worker emitted output before native reply"));
     }
     Ok(())
-}
-
-impl NativeDemandControl {
-    pub(crate) fn read_reply<'a, R: Read + AsRawFd>(
-        &'a self,
-        reader: &'a mut R,
-        worker: std::os::fd::RawFd,
-    ) -> ReplyReader<'a, R> {
-        ReplyReader {
-            reader,
-            control: self,
-            worker,
-        }
-    }
-}
-
-impl<R: Read + AsRawFd> Read for ReplyReader<'_, R> {
-    fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
-        ensure_worker_quiet(self.worker)?;
-        crate::process::read_exact_until(self.reader, bytes, self.control.instant()?, || {
-            self.control.checkpoint().is_err() || ensure_worker_quiet(self.worker).is_err()
-        })
-        .map_err(|error| {
-            if let Err(primary) = self
-                .control
-                .checkpoint()
-                .and_then(|()| ensure_worker_quiet(self.worker))
-            {
-                return primary;
-            }
-            if error.kind() == io::ErrorKind::Interrupted {
-                io::Error::new(io::ErrorKind::ConnectionAborted, error)
-            } else {
-                error
-            }
-        })?;
-        self.control.checkpoint()?;
-        ensure_worker_quiet(self.worker)?;
-        Ok(bytes.len())
-    }
 }
 
 impl<R: Read + AsRawFd> Read for ControlledReader<'_, R> {

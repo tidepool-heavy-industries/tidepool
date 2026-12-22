@@ -7,7 +7,7 @@
 //! the one extractor launcher; callers must not reproduce process-tree policy.
 
 use std::io::{self, Read, Write};
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsRawFd, BorrowedFd};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
@@ -44,10 +44,36 @@ pub fn command(program: impl AsRef<std::ffi::OsStr>) -> Command {
 /// even when terminating the child fails to close its inherited output pipe.
 pub(crate) fn read_exact_until(
     reader: &mut (impl Read + AsRawFd),
-    mut bytes: &mut [u8],
+    bytes: &mut [u8],
     deadline: Instant,
     cancelled: impl Fn() -> bool,
 ) -> io::Result<()> {
+    read_watching(reader, bytes, deadline, ReadWatch::Cancellation(&cancelled))
+}
+
+/// The worker has handed control back to the client. Until the command or
+/// native reply arrives, the worker must stay quiet and connected.
+pub(crate) fn read_while_worker_quiet(
+    reader: &mut (impl Read + AsRawFd),
+    bytes: &mut [u8],
+    deadline: Instant,
+    worker: BorrowedFd<'_>,
+) -> io::Result<()> {
+    read_watching(reader, bytes, deadline, ReadWatch::Worker(worker))
+}
+
+enum ReadWatch<'a> {
+    Cancellation(&'a dyn Fn() -> bool),
+    Worker(BorrowedFd<'a>),
+}
+
+fn read_watching(
+    reader: &mut (impl Read + AsRawFd),
+    mut bytes: &mut [u8],
+    deadline: Instant,
+    watch: ReadWatch<'_>,
+) -> io::Result<()> {
+    let cancelled = || matches!(&watch, ReadWatch::Cancellation(stop) if stop());
     while !bytes.is_empty() {
         if cancelled() {
             return Err(io::Error::new(
@@ -62,15 +88,22 @@ pub(crate) fn read_exact_until(
                 "compiler handshake deadline exceeded",
             ));
         }
-        let timeout = remaining.min(Duration::from_millis(50)).as_millis().max(1) as libc::c_int;
-        let mut descriptor = libc::pollfd {
-            fd: reader.as_raw_fd(),
+        // A local cancellation token needs periodic checks. A suspended
+        // worker can wake the same poll as its client, even after a long
+        // idle period without timer traffic.
+        let (peer, wait) = match &watch {
+            ReadWatch::Cancellation(_) => (-1, remaining.min(Duration::from_millis(50))),
+            ReadWatch::Worker(worker) => (worker.as_raw_fd(), remaining),
+        };
+        let timeout = wait.as_millis().clamp(1, libc::c_int::MAX as u128) as libc::c_int;
+        let mut fds = [reader.as_raw_fd(), peer].map(|fd| libc::pollfd {
+            fd,
             events: libc::POLLIN,
             revents: 0,
-        };
-        // SAFETY: one initialized pollfd refers to a descriptor retained by
-        // this reader for the entire call; libc owns the platform's poll ABI.
-        let ready = unsafe { libc::poll(&mut descriptor, 1, timeout) };
+        });
+        // SAFETY: Both pollfds are initialized and every live descriptor
+        // remains borrowed for this call. poll ignores a negative descriptor.
+        let ready = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as _, timeout) };
         if ready < 0 {
             let error = io::Error::last_os_error();
             if error.kind() == io::ErrorKind::Interrupted {
@@ -93,7 +126,17 @@ pub(crate) fn read_exact_until(
                 "compiler handshake deadline exceeded",
             ));
         }
-        if descriptor.revents & libc::POLLNVAL != 0 {
+        if fds[1].revents != 0 {
+            return Err(io::Error::new(
+                if fds[1].revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
+                    io::ErrorKind::BrokenPipe
+                } else {
+                    io::ErrorKind::InvalidData
+                },
+                "compiler worker closed or sent unexpected output while awaiting client input",
+            ));
+        }
+        if fds[0].revents & libc::POLLNVAL != 0 {
             return Err(io::Error::new(
                 io::ErrorKind::BrokenPipe,
                 "compiler handshake pipe closed",
