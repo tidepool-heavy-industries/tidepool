@@ -14,7 +14,7 @@ mod workspace_inputs;
 use futures_util::FutureExt;
 use provider_http::{Provider, Round};
 use serde_json::{json, Value};
-use std::{panic::AssertUnwindSafe, time::Duration};
+use std::{panic::AssertUnwindSafe, path::Path, time::Duration};
 use workspace_inputs::Workspace;
 
 fn text(value: &Value) -> String {
@@ -76,6 +76,35 @@ fn check_notice_parser() {
         ["notice-1", "notice-1"],
         "duplicate delivery remains visible to the multiplicity assertion"
     );
+}
+
+// Files.writeFile creates the marker before finishing its direct write.
+// Keep observing the provider while the file is absent or incomplete.
+async fn await_entry_marker(path: &Path) {
+    const EXPECTED: &[u8] = b"waiting";
+    loop {
+        match std::fs::read(path) {
+            Ok(bytes) if bytes == EXPECTED => return,
+            Ok(bytes) if EXPECTED.starts_with(&bytes) => {}
+            Ok(bytes) => panic!("invalid await marker at {}: {bytes:?}", path.display()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => panic!("cannot read await marker at {}: {error}", path.display()),
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+fn check_entry_marker() {
+    let marker = tempfile::NamedTempFile::new().unwrap();
+    for partial in ["", "wait"] {
+        std::fs::write(marker.path(), partial).unwrap();
+        assert!(
+            await_entry_marker(marker.path()).now_or_never().is_none(),
+            "the entry signal is incomplete at {partial:?}"
+        );
+    }
+    std::fs::write(marker.path(), "waiting").unwrap();
+    assert_eq!(await_entry_marker(marker.path()).now_or_never(), Some(()));
 }
 
 async fn history(workspace: &Workspace, provider: &mut Provider, started: &Value) {
@@ -182,14 +211,15 @@ async fn history(workspace: &Workspace, provider: &mut Provider, started: &Value
         "{}",
         round.body
     );
+    let command_started = workspace.path.join("command-started");
     tokio::time::timeout(Duration::from_secs(30), async {
-        while !workspace.path.join("command-started").exists() {
+        while !command_started.try_exists().unwrap() {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
     .await
     .expect("actual command starts before independent progress is tested");
-    assert!(!effect.exists());
+    assert!(!effect.try_exists().unwrap());
     round.call(
         "public-progress",
         "haskell",
@@ -208,7 +238,7 @@ async fn history(workspace: &Workspace, provider: &mut Provider, started: &Value
         "the real notebook result reaches the next provider request: {progress}"
     );
     assert!(
-        !effect.exists(),
+        !effect.try_exists().unwrap(),
         "independent notebook progress precedes command release"
     );
     assert!(
@@ -228,7 +258,7 @@ async fn history(workspace: &Workspace, provider: &mut Provider, started: &Value
         refusal["error"].is_string(),
         "malformed arguments complete with a provider-visible failure: {refusal}"
     );
-    assert!(!effect.exists());
+    assert!(!effect.try_exists().unwrap());
     round.call(
         "public-after-refusal",
         "haskell",
@@ -247,7 +277,7 @@ async fn history(workspace: &Workspace, provider: &mut Provider, started: &Value
         "the same retained notebook survives refusal: {recovered}"
     );
     assert_eq!(round.output("public-launch"), launch);
-    assert!(!effect.exists());
+    assert!(!effect.try_exists().unwrap());
     assert!(
         completion_notice_keys(&round.body, &job, &owner, &terminal).is_empty(),
         "{}",
@@ -267,22 +297,18 @@ async fn history(workspace: &Workspace, provider: &mut Provider, started: &Value
         )}),
     );
     tokio::select! {
-        entered = tokio::time::timeout(Duration::from_secs(60), async {
-            while !entered.exists() {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        }) => {
-            entered.expect("the real await invocation reaches its authored entry effect");
-        }
+        biased;
         round = provider.next() => {
             panic!(
                 "provider continued before the command was released: {:?}",
                 round.optional_output("public-await-failure")
             );
         }
+        observed = tokio::time::timeout(Duration::from_secs(60), await_entry_marker(&entered)) => {
+            observed.expect("the real await invocation reaches its authored entry effect");
+        }
     }
-    assert_eq!(std::fs::read_to_string(&entered).unwrap(), "waiting");
-    assert!(!effect.exists());
+    assert!(!effect.try_exists().unwrap());
     std::fs::write(&gate, "release").unwrap();
     // The inbox wake may be batched with native failure or arrive on another
     // provider request. Neither delivery is another launch result.
@@ -517,20 +543,18 @@ async fn reply_history(
         )}),
     );
     tokio::select! {
-        observed = tokio::time::timeout(Duration::from_secs(60), async {
-            while !entered.exists() {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        }) => observed.expect("parent executes its pre-await effect before the child is released"),
+        biased;
         round = provider.next() => {
             if let Some(output) = round.optional_output("reply-await") {
                 retain_reply_output(workspace, "public-parent-await-before-marker.json", &output);
                 panic!("parent await settled before its pre-await marker: {output}");
             }
             panic!("unexpected continuation before the held child reply: {}", round.body);
-        },
+        }
+        observed = tokio::time::timeout(Duration::from_secs(60), await_entry_marker(&entered)) => {
+            observed.expect("parent executes its pre-await effect before the child is released");
+        }
     }
-    assert_eq!(std::fs::read_to_string(&entered).unwrap(), "waiting");
     let source = match binding {
         ReplyBinding::SameCell => include_str!("support/host_protocol/reply_same_cell.hs"),
         ReplyBinding::CommittedCell => include_str!("support/host_protocol/reply_retained.hs"),
@@ -569,6 +593,7 @@ async fn reply_history(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn public_persona_command_progress_and_refusal_recovery() {
     check_notice_parser();
+    check_entry_marker();
     run_public_history(History::Commands).await;
 }
 
@@ -762,7 +787,7 @@ async fn run_public_history(selected: History) {
 // lane count is insufficient: join actual notebook compilations to that owner.
 // The history is serial, so its requests can all use one lane.
 fn retain_shared_compiler_evidence(workspace: &Workspace, run: &str, stopped: &Value) {
-    use std::{collections::BTreeMap, fs, io::BufRead, path::Path};
+    use std::{collections::BTreeMap, fs, io::BufRead};
 
     let owner = Path::new(stopped["cleanup"]["compiler_owner"].as_str().unwrap());
     let service: Value =
