@@ -3458,10 +3458,12 @@ semicolonStatementRefinement flags = do
   declarations <- analyze "identity :: a -> a; identity value = value"
   assertEqual "same-line authored declarations remain one original" [KDecl]
     (map (sbKind . cellAnalysisVerdict) declarations)
-  malformed <- analyzeOrderedCellWithFlags flags checkTemplate "answer <- ; pure answer"
-  case malformed of
-    Left CellStatementParseFailure {} -> pure ()
-    _ -> fail ("invalid statement list received executable identities: " ++ show malformed)
+  forM_ ["answer <- ; pure answer", "answer <-", "answer <- do", "do", "answer <- do -- empty",
+         "answer <- pure 1 {-# LINE 42 \"other.hs\" #-}"] $ \source -> do
+    malformed <- analyzeOrderedCellWithFlags flags checkTemplate source
+    case malformed of
+      Left CellStatementParseFailure {} -> pure ()
+      _ -> fail ("invalid statement boundary for " ++ show source ++ ": " ++ show malformed)
   where
     analyze source = analyzeOrderedCellWithFlags flags checkTemplate source
       >>= either (fail . renderCellSplitError) (pure . cellPlanItems)
@@ -3667,6 +3669,13 @@ automaticGenericPlans flags = do
         assertContains "check source carries generated declaration"
           "deriving instance TidepoolCompilerGeneric.Generic (Packet a)" checked
       [] -> fail "automatic Generic cell omitted declaration item"
+  batch <- analyzeOrderedCellWithFlags flags checkTemplate
+    "{-# LANGUAGE StandaloneDeriving, UndecidableInstances #-}\ndata A = A; data B b = B b"
+    >>= either (fail . renderCellSplitError) pure
+  assertEqual "a declaration batch retains its ordered Generic candidates" ["A", "B"]
+    (map genericDeclarationTarget (cellPlanGenericDeclarations batch))
+  assertEqual "a declaration batch retains its ordered Display applications" ["(A)", "(B b)"]
+    (map structuralDisplayTargetApplication (cellPlanStructuralDisplayTargets batch))
   inheritedCompanionNamespaces flags
   parsedImportOriginChecks flags
   where

@@ -495,12 +495,12 @@ cellHeaderFlags defaults template source = do
 collectPrologue
   :: DynFlags
   -> [LexicalItem]
-  -> Either CellSplitError (SourcePrologue, [CellAnalysisSourceItem], [CellSourceItem])
+  -> Either CellSplitError (SourcePrologue, [CellAnalysisSourceItem], [LexicalItem])
 collectPrologue flags = go emptyPrologue [] False
   where
     go prologue headers _ [] = finish prologue headers []
-    go prologue headers seenImport items@(LexicalItem item header : rest) =
-      case header of
+    go prologue headers seenImport items@(line : rest) =
+      case lexicalHeader line of
         CellPragma pragma | not seenImport ->
           go prologue { prologuePragmas = pragma : prologuePragmas prologue }
             (item : headers) seenImport rest
@@ -522,6 +522,7 @@ collectPrologue flags = go emptyPrologue [] False
                in go prologue { prologueImports = imported : prologueImports prologue }
                     (item : headers) True rest
         _ -> finish prologue headers items
+      where item = lexicalSource line
 
     finish prologue headers items =
       case mapMaybe latePrologueItem items of
@@ -531,10 +532,11 @@ collectPrologue flags = go emptyPrologue [] False
           ( prologue { prologuePragmas = reverse (prologuePragmas prologue)
                      , prologueImports = reverse (prologueImports prologue) }
           , zipWith headerItem (reverse headers) [0..]
-          , map lexicalSource items )
+          , items )
 
-    latePrologueItem (LexicalItem _ CellBody) = Nothing
-    latePrologueItem (LexicalItem item _) = Just item
+    latePrologueItem line = case lexicalHeader line of
+      CellBody -> Nothing
+      _ -> Just (lexicalSource line)
 
     headerItem item ordinal = CellAnalysisSourceItem
       { cellAnalysisSourceOrdinal = ordinal
@@ -653,7 +655,7 @@ analyzeCellWithGrouping ordered inherited dflags template source = do
     classify effective qualifier ordinal (fragment, parsed) =
       let item = positionedExecutableSource fragment
           verdict = parsedBinders parsed
-       in if ordered && sbKind verdict /= KDecl && statementHasLocalFixity effective (cellSourceText item)
+       in if ordered && sbKind verdict /= KDecl && statementHasLocalFixity effective fragment
         then Left (CellUnsupportedLocalFixity (cellSourceSpan item))
         else case (sbKind verdict, cellSourceDanglingOperator item) of
           (KExpr, Just operatorText) ->
@@ -725,11 +727,11 @@ analyzeCellWithGrouping ordered inherited dflags template source = do
 -- line and an exact parsed statement span. Preserve that distinction until the
 -- parser issues the position-preserving source consumed by both renderers.
 data ExecutableSourceFragment
-  = CompleteSourceLine CellSourceItem (Maybe (Int,Int))
+  = CompleteSourceLine LexicalItem (Maybe (Int,Int))
   | ParsedStatementSpan CellSourceSpan String
 
 positionedExecutableSource :: ExecutableSourceFragment -> CellSourceItem
-positionedExecutableSource (CompleteSourceLine item _) = item
+positionedExecutableSource (CompleteSourceLine line _) = lexicalSource line
 positionedExecutableSource (ParsedStatementSpan sourceSpan source) = CellSourceItem
   { cellSourceSpan = sourceSpan
   , cellSourceText = replicate (cellStartColumn sourceSpan - 1) ' ' ++ source
@@ -739,33 +741,32 @@ positionedExecutableSource (ParsedStatementSpan sourceSpan source) = CellSourceI
 -- A physical source slice can contain several explicit do statements. GHC's
 -- statement-list parser owns their boundaries, including nested layout and
 -- quotations; classification consumes those same parsed statements.
-refineExecutableSourceItems :: DynFlags -> CellSourceItem
+refineExecutableSourceItems :: DynFlags -> LexicalItem
   -> Either CellSplitError [(ExecutableSourceFragment, ParsedTurn)]
-refineExecutableSourceItems flags item
-  | sbKind (parsedBinders originalClassification) == KDecl = unchanged
-  | otherwise = case unP parseStatement state of
-      POk _ statement -> case unLoc statement of
-        BodyStmt _ (L _ (HsDo _ (DoExpr Nothing) statements)) _ _ ->
-          case reverse (unLoc statements) of
-            terminal : reversed
-              | length reversed > 1 && isSyntheticTerminal terminal ->
-                  traverse refine (reverse reversed)
-            terminal : [authored] | isSyntheticTerminal terminal -> do
-              bounds <- case getLocA authored of
-                RealSrcSpan span' _ | elem ';' source -> do
-                  start <- sourceOffset (realSrcSpanStart span')
-                  end <- sourceOffset (realSrcSpanEnd span')
-                  pure (Just (start,end))
-                _ -> pure Nothing
-              Right [(CompleteSourceLine item bounds, classifyWithFlagsExactFormUsing flags source
-                (Just authored))]
-            _ -> parseFailure
-        _ -> parseFailure
-      PFailed _ -> parseFailure
+refineExecutableSourceItems flags line
+  | sbKind (parsedBinders classification) == KDecl = complete Nothing
+  | otherwise = case statements of
+      [authored] -> do
+        bounds <- case getLocA authored of
+          RealSrcSpan span' _ | elem ';' source -> do
+            start <- sourceOffset (realSrcSpanStart span')
+            end <- sourceOffset (realSrcSpanEnd span')
+            pure (Just (start,end))
+          _ -> pure Nothing
+        complete bounds
+      [] -> parseFailure
+      multiple -> traverse refine multiple
   where
+    item = lexicalSource line
     source = cellSourceText item
-    originalClassification = classifyWithFlagsExactForm flags source
-    unchanged = Right [(CompleteSourceLine item Nothing, originalClassification)]
+    classification = classifyParsedTurn flags source (StatementList statements)
+    complete bounds = Right [(CompleteSourceLine line bounds, classification)]
+    statements = case unP parseStatement state of
+      POk _ (L _ (BodyStmt _ (L _ (HsDo _ (DoExpr Nothing) body)) _ _)) ->
+        case reverse (unLoc body) of
+          terminal : reversed | isSyntheticTerminal terminal -> reverse reversed
+          _ -> []
+      _ -> []
     parseFailure = case cellSourceDanglingOperator item of
       Just operatorText -> Left (CellDanglingOperatorFailure (cellSourceSpan item) operatorText)
       Nothing -> Left (CellStatementParseFailure (cellSourceSpan item))
@@ -793,8 +794,8 @@ refineExecutableSourceItems flags item
                   (baseLine + srcSpanEndLine span') (srcSpanEndCol span'))
                 (take (end - start) (drop start source))
         if end <= start then Left CellLexFailure
-          else Right (authored, classifyWithFlagsExactFormUsing flags
-            (cellSourceText (positionedExecutableSource authored)) (Just statement))
+          else Right (authored, classifyParsedTurn flags
+            (cellSourceText (positionedExecutableSource authored)) (StatementList [statement]))
       _ -> Left CellLexFailure
     sourceOffset target = go 0 sourceLocation source
       where
@@ -901,7 +902,7 @@ declarationSourceWithTemplateFlags dflags template source = do
     lexical <- lexCell effective source
     (prologue, _, bodyItems) <- collectPrologue effective lexical
     let firstBodyLine = case bodyItems of
-          item : _ -> cellStartLine (cellSourceSpan item)
+          item : _ -> cellStartLine (cellSourceSpan (lexicalSource item))
           [] -> maxBound
     pure (DeclarationSource (prologue { prologueCompilerDefault = defaults }) (blankBeforeLine firstBodyLine source))
 
@@ -1155,12 +1156,13 @@ breakOn needle = go []
 splitCellWithFlags :: DynFlags -> String -> Either CellSplitError [CellSourceItem]
 splitCellWithFlags dflags source = map lexicalSource <$> lexCell dflags source
 
--- Project the header once while the original tokens and their spans are
--- available. Neither source receipts nor the prologue keep the lexer alive.
-data LexicalItem = LexicalItem CellSourceItem CellHeader
-
-lexicalSource :: LexicalItem -> CellSourceItem
-lexicalSource (LexicalItem item _) = item
+-- Project the header and local fixity facts while the original tokens and
+-- spans are available. Neither source receipts nor the prologue keep them.
+data LexicalItem = LexicalItem
+  { lexicalSource :: CellSourceItem
+  , lexicalHeader :: CellHeader
+  , lexicalHasFixity :: !Bool
+  }
 
 data CellHeader = CellPragma LocatedPragma | CellImport | CellBody
 
@@ -1239,7 +1241,7 @@ lexCell dflags source =
                 , cellSourceText = text
                 , cellSourceDanglingOperator = trailingOperatorText (reverse material)
                 }
-           in LexicalItem item (cellHeader lead) : rest
+           in LexicalItem item (cellHeader lead) (any (fixityToken . snd) material) : rest
 
 -- Offset of a one-based source line. Callers only supply lines from GHC spans.
 lineOffset :: String -> Int -> Int
@@ -1312,31 +1314,14 @@ templateSelectorWireName SBind        = "bind"
 templateSelectorWireName SBindDiscard = "binddiscard"
 templateSelectorWireName SExpr        = "expr"
 
--- | Classify @src@ against an already-obtained 'DynFlags' with GHC's own
--- parser (parse-only, no typecheck), letting GHC be the single authority for
--- the decl/bind/expr split (the Rust runtime never parses Haskell itself).
--- Session-independent: takes no session action itself, so both
--- Turn and block-classify modes share it — they cannot fork the verdict a
--- source gets because there is exactly one place the parse happens.
---
--- DECLARATION CONTEXT FIRST, then statement context. A top-level declaration
--- (@f x = e@, a signature @f :: T@, a bare @x = 5@) parses as a decl but fails
--- as a statement. Trying the declaration parse first also disambiguates
--- the genuinely two-faced @f :: T@: in decl
--- context GHC reads it as a signature (@"decl"@), not an annotated expression.
--- Order of precedence:
---
---   * parses as a top-level declaration → @"decl"@ + the declared name(s).
---   * else parses as a statement: @BindStmt@/@LetStmt@ → @"bind"@ + bound
---     names ('collectLStmtBinders'); @BodyStmt@ (a bare expression) → @"expr"@.
---   * else (both fail) → @"expr"@ (the runtime recompiles through the
---     bare-expression path, where GHC re-parses and reports the real error).
+-- | The standalone and notebook paths share GHC syntax classification.
+-- Standalone turns use the interactive extension defaults.
 classifyWithFlags :: DynFlags -> String -> StmtBinders
 classifyWithFlags dflags0 src =
   classifyWithFlagsExact (foldl' xopt_set dflags0 stmtExtensions) src
 
 classifyWithFlagsExact :: DynFlags -> String -> StmtBinders
-classifyWithFlagsExact dflags src = parsedBinders (classifyWithFlagsExactForm dflags src)
+classifyWithFlagsExact dflags src = parsedBinders (classifyParsedTurn dflags src StandaloneTurn)
 
 data ParsedTurn = ParsedTurn
   { parsedBinders :: StmtBinders
@@ -1344,17 +1329,45 @@ data ParsedTurn = ParsedTurn
   , parsedDeclarations :: [GenericTarget]
   }
 
-classifyWithFlagsExactForm :: DynFlags -> String -> ParsedTurn
-classifyWithFlagsExactForm dflags src = classifyWithFlagsExactFormUsing dflags src Nothing
+-- The notebook already parsed the statement list to establish authored
+-- boundaries. A failed list parse alone cannot distinguish declarations
+-- from expressions that GHC also admits as implicit declaration splices.
+data StatementInput
+  = StandaloneTurn
+  | StatementList [LStmt GhcPs (LHsExpr GhcPs)]
 
--- Lift GHC's unlifted ParseResult at each parser boundary. Declaration
--- batches need the module parser, ordinary binds can skip both declaration
--- parsers. A statement already parsed by the do parser needs no second AST.
-classifyWithFlagsExactFormUsing :: DynFlags -> String
-  -> Maybe (LStmt GhcPs (LHsExpr GhcPs)) -> ParsedTurn
-classifyWithFlagsExactFormUsing dflags src retained =
-  classifyTurn (parse parseDeclaration) statement (parse GHC.Parser.parseModule)
+-- Binding statements need no declaration parse. A signature such as
+-- @x :: T@ wins over its expression parse, while @f x@ remains an
+-- expression even though GHC accepts it as a declaration splice. Only
+-- a potential declaration batch needs the headerless module parser.
+classifyParsedTurn :: DynFlags -> String -> StatementInput -> ParsedTurn
+classifyParsedTurn dflags src input
+  | Just stmt <- stmtRes, isBindStmt stmt =
+      let binders = map occStr (collectLStmtBinders CollNoDictBinders stmt)
+          form = case unLoc stmt of
+            BindStmt{} -> Just ActionBinding
+            LetStmt{} -> Just LetBinding
+            RecStmt{} -> Just RecursiveBinding
+            _ -> Nothing
+       in ParsedTurn (StmtBinders KBind binders []) form []
+  | Just decl <- declRes, Just verdict <- declNameVerdict decl =
+      declarations [decl] verdict
+  | Just _ <- stmtRes = expression
+  -- A headerless module can hold a signature and equations. A trailing
+  -- application parses as a splice and must not turn a cell into a batch.
+  | Nothing <- declRes
+  , Just parsed <- modRes
+  , decls@(_ : _ : _) <- hsmodDecls (unLoc parsed)
+  , Just verdicts <- traverse declNameVerdict decls =
+      declarations decls (declarationVerdict verdicts)
+  | Just decl <- declRes, Nothing <- standalone =
+      declarations [decl] (StmtBinders KDecl [] (declItems decl))
+  | otherwise = expression
   where
+    expression = ParsedTurn (StmtBinders KExpr [] []) Nothing []
+    declarations decls verdict = ParsedTurn verdict Nothing (mapMaybe genericTarget decls)
+    declRes = parse parseDeclaration
+    modRes = parse GHC.Parser.parseModule
     popts = initParserOpts dflags
     loc = mkRealSrcLoc (mkFastString "<turn>") 1 1
     buf = stringToStringBuffer src
@@ -1362,23 +1375,29 @@ classifyWithFlagsExactFormUsing dflags src retained =
     parse parser = case unP parser (initParserState popts buf loc) of
       POk _ value -> Just value
       PFailed _ -> Nothing
-    statement = case retained of
-      Just _ -> retained
-      Nothing -> parse parseStatement
+    standalone = parse parseStatement
+    stmtRes = case input of
+      StandaloneTurn -> standalone
+      StatementList [authored] -> Just authored
+      StatementList _ -> Nothing
 
 -- A local fixity affects later statements in a do segment but is not part of
 -- the type-only Val interface. Refuse it before whole-cell admission rather
 -- than reparse a later prepared item with a different associativity.
-statementHasLocalFixity :: DynFlags -> String -> Bool
-statementHasLocalFixity flags source = case lexTokenStream (initParserOpts flags)
-    (stringToStringBuffer source) (mkRealSrcLoc (mkFastString "<turn>") 1 1) of
+statementHasLocalFixity :: DynFlags -> ExecutableSourceFragment -> Bool
+statementHasLocalFixity _ (CompleteSourceLine line _) = lexicalHasFixity line
+-- A semicolon-separated fragment owns only part of the lexical item.
+statementHasLocalFixity flags fragment = case lexTokenStream (initParserOpts flags)
+    (stringToStringBuffer (cellSourceText (positionedExecutableSource fragment)))
+    (mkRealSrcLoc (mkFastString "<turn>") 1 1) of
   POk _ tokens -> any (fixityToken . unLoc) tokens
   PFailed _ -> False
-  where
-    fixityToken ITinfix = True
-    fixityToken ITinfixl = True
-    fixityToken ITinfixr = True
-    fixityToken _ = False
+
+fixityToken :: Token -> Bool
+fixityToken ITinfix = True
+fixityToken ITinfixl = True
+fixityToken ITinfixr = True
+fixityToken _ = False
 
 -- | Classify a whole BLOCK of turns with one parser-defaults session, then run
 -- 'classifyWithFlags' once per item against those 'DynFlags'. This IS a whole
@@ -1400,55 +1419,6 @@ classifyBlock timing srcs = do
     liftIO (emitPhase timing "classify" classifyMs)
     pure sbs
 
--- | Combine the declaration- and statement-context parses into one verdict.
--- Neither context alone is sufficient: a bare @sq 7@ parses (spuriously) as a
--- top-level declaration — an implicit expression-splice, no binder — and a bare
--- signature @sq :: T@ parses as BOTH a signature-declaration and an annotated
--- expression. The precedence below is grounded in the syntax that is actually
--- unambiguous:
---
---   1. @<-@ / top-level @let@ are bind-only markers → @"bind"@.
---   2. A signature (@SigD@) is a declaration (this is how the two-faced
---      @sq :: T@ is resolved — decl, not annotated expr).
---   3. A value/function binding that actually BINDS A NAME (@ValD@ with ≥1
---      harvested binder) → @"decl"@ (@sq x = e@, @x = 5@, @(a,b) = p@).
---   4. A VALID BARE EXPRESSION (@BodyStmt@) → @"expr"@. This runs BEFORE the
---      other-decl catch-all so that @sq 7@ / @filter p xs@ / @pure e@ — which
---      @parseDeclaration@ spuriously accepts as a binder-less splice — classify
---      as expressions, not declarations.
---   5. Any remaining parsed declaration (a non-expression decl the lexical
---      classifier upstream didn't catch, e.g. @deriving instance …@) → @"decl"@.
---   6. Both parses failed → @"expr"@; the runtime recompiles through the
---      bare-expression path and GHC reports the real error loudly.
-classifyTurn
-  :: Maybe (LHsDecl GhcPs)
-  -> Maybe (LStmt GhcPs (LHsExpr GhcPs))
-  -> Maybe (Located (HsModule GhcPs))
-  -> ParsedTurn
-classifyTurn declRes stmtRes modRes
-  | Just stmt <- stmtRes, isBindStmt stmt =
-      let binders = map occStr (collectLStmtBinders CollNoDictBinders stmt)
-          form = case unLoc stmt of
-            BindStmt{} -> Just ActionBinding
-            LetStmt{} -> Just LetBinding
-            RecStmt{} -> Just RecursiveBinding
-            _ -> Nothing
-       in ParsedTurn (StmtBinders KBind binders []) form []
-  | Just decl <- declRes, Just verdict <- declNameVerdict decl =
-      declarations [decl] verdict
-  -- A headerless module can hold a signature and equations. A trailing
-  -- application parses as a splice and must not turn a cell into a batch.
-  | Just parsed <- modRes
-  , decls@(_ : _ : _) <- hsmodDecls (unLoc parsed)
-  , Just verdicts <- traverse declNameVerdict decls =
-      declarations decls (declarationVerdict verdicts)
-  | Just _ <- stmtRes = expression
-  | Just decl <- declRes = declarations [decl] (StmtBinders KDecl [] (declItems decl))
-  | otherwise = expression
-  where
-    expression = ParsedTurn (StmtBinders KExpr [] []) Nothing []
-    declarations decls verdict = ParsedTurn verdict Nothing (mapMaybe genericTarget decls)
-
 declarationVerdict :: [StmtBinders] -> StmtBinders
 declarationVerdict verdicts = StmtBinders KDecl
   (nubOrd (concatMap sbBinders verdicts)) (concatMap sbDeclItems verdicts)
@@ -1460,17 +1430,8 @@ isBindStmt lstmt = case unLoc lstmt of
   BodyStmt{} -> False
   _          -> True
 
--- | A NAME-DECLARING declaration's verdict, or 'Nothing' if this parsed
--- \"declaration\" declares no name (a zero-binder @ValD@ — a bare application
--- @parseDeclaration@ over-accepts as an implicit splice). A signature (@SigD@)
--- always qualifies, as does a TYPE/CLASS declaration (@TyClD@ — @data@/
--- @newtype@/@type@/@class@): it declares a TYPE name, contributing no VALUE
--- binders (the define path re-derives real exports GHC-side), but it is
--- unambiguously a declaration — without this arm, a model turn defining a
--- block of @data@ types classified as an EXPRESSION and died on a parse
--- error, with the retry prompt then teaching the model that declarations
--- are forbidden (companion dogfood, 2026-08-13). Everything else defers to
--- the caller's expr/other-decl precedence.
+-- A binderless value declaration may be an implicit expression splice.
+-- A data or class declaration remains a declaration without value binders.
 declNameVerdict :: LHsDecl GhcPs -> Maybe StmtBinders
 declNameVerdict ldecl = case unLoc ldecl of
   SigD _ sig  -> Just (StmtBinders KDecl (sigBinders sig) [])
