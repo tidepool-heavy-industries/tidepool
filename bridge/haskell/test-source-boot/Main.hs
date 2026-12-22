@@ -158,6 +158,7 @@ tests = testGroup "source-boot"
   , testCase "exact transaction reuse" $ exactTransactionReuse
   , testCase "exact transaction cancellation" $ exactTransactionCancellation
   , testCase "package finder releases request output paths" packageFinderLifetime
+  , testCase "package roots refuse the compiler primitive" packagePrimitiveRootRefusal
   , testCase "package finder enforces installed interface ways" packageFinderWays
   , testCase "package finder history isolation" packageFinderHistoryIsolation
   , testCase "compiler boot state survives END without HOME publication" compilerBootStateIsolation

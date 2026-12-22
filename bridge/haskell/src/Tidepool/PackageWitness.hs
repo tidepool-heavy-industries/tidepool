@@ -57,21 +57,18 @@ import Data.Set qualified as Set
 import GHC.Builtin.Names (gHC_PRIM)
 import GHC.Unit.Module.ModIface (mi_module, mi_usages, mi_deps)
 import GHC.Unit.Module.Deps (Usage(..), Dependencies(..))
-import Tidepool.FatIface (readPackageInterface)
+import Tidepool.FatIface (ExactInterfaceFailure(..), findPackageInterfaceFile, readPackageInterface)
 import Tidepool.ArtifactBytes (FileOffer, ArtifactBytes, artifactBytes, artifactDigestBytes, artifactLength, artifactSha256, captureArtifactBytes)
 import Tidepool.ExecutionEncode
   ( ProjectedGroupEncoding, encodePackageGroup, projectedGroupEncodingInput, projectedGroupEncodingBytes )
 import Tidepool.ExecutionSchema
   ( PackageCodeOwner(..), ProjectedGroup(..), ProjectedGroupBody(..), SymbolIdentity(..), globalIdentity )
 import Tidepool.ExtractUtil (shaHex, getLibdir)
-import GHC.Driver.Config.Finder (initFinderOpts)
-import GHC.Driver.Env (HscEnv(..), hsc_HUG, hsc_units, hsc_home_unit_maybe, hsc_home_unit)
-import GHC.Unit.Env (HomeUnitEnv(..))
+import GHC.Driver.Env (HscEnv(..), hsc_units, hsc_home_unit)
 import GHC.Unit.Home (isHomeUnit)
-import GHC.Unit.Finder (InstalledFindResult(..), findExactModule)
 import GHC.Unit.Module (Module, moduleUnit, moduleName, moduleNameString, mkModule, mkModuleName)
 import GHC.Unit.Module.Location (ml_hi_file)
-import GHC.Unit.Types (unitString, unitIdString, stringToUnit, toUnitId, GenWithIsBoot(..))
+import GHC.Unit.Types (unitString, unitIdString, stringToUnit, GenWithIsBoot(..))
 import Numeric (showHex)
 import System.Directory (removeFile, canonicalizePath)
 import System.FilePath (isAbsolute, takeDirectory, splitDirectories, takeFileName, takeExtension, (</>))
@@ -519,15 +516,10 @@ validatePackageImportRootWithin observations expected = do
     _ -> Left "package selection or interface bytes differ from the certified import root"
 
 selectedPackageInterface :: HscEnv -> Module -> IO (Either String FilePath)
-selectedPackageInterface env owner
-  | isHomeUnit (hsc_home_unit env) (moduleUnit owner) = pure (Left "package root refers to the home unit")
-  | otherwise = do
-      found <- findExactModule (hsc_FC env) (initFinderOpts (hsc_dflags env))
-        (fmap (initFinderOpts . homeUnitEnv_dflags) (hsc_HUG env))
-        (hsc_units env) (hsc_home_unit_maybe env) (toUnitId <$> owner)
-      pure $ case found of
-        InstalledFound location _ -> Right (ml_hi_file location)
-        _ -> Left "package interface does not resolve in the matched compiler"
+selectedPackageInterface env owner = findPackageInterfaceFile env owner >>= \case
+  Left (ExactInterfaceFinderFailure reason) -> pure (Left reason)
+  Left (ExactInterfaceReadFailure reason) -> pure (Left reason)
+  Right location -> pure (Right (ml_hi_file location))
 
 validatePackageImportRoot :: HscEnv -> PackageImportRoot -> IO (Either String ())
 validatePackageImportRoot = validatePackageImportRootUsing ObservePackages

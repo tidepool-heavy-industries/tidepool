@@ -18,7 +18,7 @@ module Tidepool.FatIface
   , FatIfaceSelection, fatSelectionVersion, fatSelectionComponents
   , fatSelectionDemandedGroupCount, fatSelectionPreparedGroupCount
   , FatIfaceComponentLookup(..), lookupFatIfaceComponents, privateOriginalDependencies
-  , ExactInterfaceFailure(..), readHomeInterface, readPackageInterface, readCapturedDefiningInterface
+  , ExactInterfaceFailure(..), readHomeInterface, readPackageInterface, findPackageInterfaceFile, readCapturedDefiningInterface
   , OwnerInterfaceContext, ownerInterfaceModIface, ownerInterfaceLocation, ownerInterfaceBytes, ownerInterfaceTyCons, ownerInterfaceEntries
   , sameOwnerInterfaceContext, ownerInterfaceMatchesOriginal, OwnerInterfaceCache, newOwnerInterfaceCache
   , lookupOwnerInterface
@@ -48,6 +48,8 @@ import GHC.Utils.Fingerprint (Fingerprint)
 import GHC.Utils.Outputable (showSDocUnsafe, ppr, text)
 
 import GHC.Driver.Config.Finder (initFinderOpts)
+import GHC.Builtin.Names (gHC_PRIM)
+import GHC.Unit.Module (installedModuleEq)
 import GHC.Unit.Finder (findExactModule, InstalledFindResult(..))
 import GHC.Unit.Env (HomeUnitEnv(..))
 import Tidepool.ArtifactBytes (ArtifactBytes, captureArtifactBytes, artifactBytes, artifactSha256)
@@ -281,32 +283,42 @@ readPackageInterface env owner
             (renderMissingInterfaceError failure)
           _ -> ExactInterfaceFinderFailure (renderMissingInterfaceError failure)
 
+-- GHC.Prim supplies a static ModIface but its ModLocation is deliberately
+-- absent. Keep physical package reads and witnesses on this stricter route.
+findPackageInterfaceFile :: HscEnv -> Module -> IO (Either ExactInterfaceFailure ModLocation)
+findPackageInterfaceFile env owner
+  | isHomeUnit (hsc_home_unit env) (moduleUnit owner) =
+      pure (Left (ExactInterfaceReadFailure "package root refers to the home unit"))
+  | installedModuleEq installed gHC_PRIM =
+      pure (Left (ExactInterfaceFinderFailure "GHC.Prim has no installed interface file"))
+  | otherwise = do
+      found <- findExactModule (hsc_FC env) (initFinderOpts (hsc_dflags env))
+        (fmap (initFinderOpts . homeUnitEnv_dflags) (hsc_HUG env))
+        (hsc_units env) (hsc_home_unit_maybe env) installed
+      pure $ case found of
+        InstalledFound location selected | selected == installed -> Right location
+        _ -> Left (ExactInterfaceFinderFailure "package interface does not resolve in the matched compiler")
+  where installed = toUnitId <$> owner
+
 -- Resolve once and decode exactly the captured bytes. The temporary decoder
 -- path never replaces the defining location used by CorePrep and provenance.
 readCapturedDefiningInterface :: HscEnv -> Module
   -> IO (Either ExactInterfaceFailure (ModIface, ModLocation, ArtifactBytes))
-readCapturedDefiningInterface env owner
-  | isHomeUnit (hsc_home_unit env) (moduleUnit owner) =
-      pure (Left (ExactInterfaceReadFailure "captured package interface reader cannot consume HOME"))
-  | otherwise = do
-      attempted <- trySynchronous $ do
-        found <- findExactModule (hsc_FC env) (initFinderOpts (hsc_dflags env))
-          (fmap (initFinderOpts . homeUnitEnv_dflags) (hsc_HUG env))
-          (hsc_units env) (hsc_home_unit_maybe env) (toUnitId <$> owner)
-        case found of
-          InstalledFound location _ -> do
-            captured <- captureArtifactBytes <$> BS.readFile (ml_hi_file location)
-            decoded <- Shared.withCapturedIface False (showSDocUnsafe (ppr owner))
-              (artifactBytes captured) $ readIface (hsc_dflags env) (hsc_NC env) owner
-            pure $ case decoded of
-              Succeeded iface | mi_module iface == owner ->
-                Right (iface, location, captured)
-              Succeeded _ -> Left (ExactInterfaceReadFailure "captured defining interface owner differs")
-              Failed failure -> Left (ExactInterfaceReadFailure (renderReadInterfaceError failure))
-          _ -> pure (Left (ExactInterfaceFinderFailure "defining package interface does not resolve"))
-      pure $ case attempted of
-        Left failure -> Left (ExactInterfaceReadFailure (displayException failure))
-        Right result -> result
+readCapturedDefiningInterface env owner = do
+  attempted <- trySynchronous $ findPackageInterfaceFile env owner >>= \case
+    Left failure -> pure (Left failure)
+    Right location -> do
+      captured <- captureArtifactBytes <$> BS.readFile (ml_hi_file location)
+      decoded <- Shared.withCapturedIface False (showSDocUnsafe (ppr owner))
+        (artifactBytes captured) $ readIface (hsc_dflags env) (hsc_NC env) owner
+      pure $ case decoded of
+        Succeeded iface | mi_module iface == owner ->
+          Right (iface, location, captured)
+        Succeeded _ -> Left (ExactInterfaceReadFailure "captured defining interface owner differs")
+        Failed failure -> Left (ExactInterfaceReadFailure (renderReadInterfaceError failure))
+  pure $ case attempted of
+    Left failure -> Left (ExactInterfaceReadFailure (displayException failure))
+    Right result -> result
 
 loadModuleExtraDeclsUnsafe :: HscEnv -> Module -> IO FatIfaceModule
 loadModuleExtraDeclsUnsafe hscEnv modl = do

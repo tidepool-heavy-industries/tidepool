@@ -262,7 +262,7 @@ import Tidepool.PackageWitness (observationPackageSource, PackageImportEvidence(
   , packageImportRoot, validatePackageImportRoot, withPackageRootObservations
   , packageImportRootWithin, validatePackageImportRootWithin)
 import Tidepool.PreparedStg (pmModule, pmCoverage, pmBindings, pmOriginalTopNames, pmYieldSites, pmSiteRejections)
-import Tidepool.FatIface (readPackageInterface, newOwnerInterfaceCache, lookupOwnerPackageCatalog)
+import Tidepool.FatIface (ExactInterfaceFailure(..), readCapturedDefiningInterface, readPackageInterface, newOwnerInterfaceCache, lookupOwnerPackageCatalog)
 import Tidepool.Session (SessionScope(..), emptySessionScope, capturedSessionCompilerProduct, injectSessionScopeWithCaptures, renderSessionModule
   , preparedResumeTargetName, preparedApplyEntryTargetName, preparedApplyValueTargetName)
 import Tidepool.RetainedUnfoldings (scopeRetainedSummaryHscEnv)
@@ -9427,6 +9427,45 @@ packageFinderLifetime = withScratch $ \work -> do
           unless (witness /= actualRoot && actualRoot == witness {packagePath=alternate}) $
             fail "detaching package locations erased a Finder reroute"
         _ -> fail "no retained package observation to check"
+
+-- A malformed sidecar can name the compiler primitive as the owner of a
+-- real installed interface. GHC.Prim.Ext is a distinct, ordinary package input.
+packagePrimitiveRootRefusal :: IO ()
+packagePrimitiveRootRefusal = do
+  libdir <- getLibdir
+  runGhc (Just libdir) $ do
+    flags <- getSessionDynFlags
+    _ <- setSessionDynFlags flags
+    env <- getSession
+    liftIO $ do
+      extension <- findImportedModule env (mkModuleName "GHC.Prim.Ext") NoPkgQual >>= \case
+        Found _ owner -> pure owner
+        _ -> fail "GHC did not resolve installed GHC.Prim.Ext"
+      ordinary <- packageImportRoot env extension >>= either fail pure
+      readCapturedDefiningInterface env extension >>= \case
+        Right (iface,location,body)
+          | mi_module iface == extension && ml_hi_file location == packagePath ordinary
+          , artifactSha256 body == packageSha256 ordinary -> pure ()
+        _ -> fail "the installed GHC.Prim.Ext interface did not match its package witness"
+      readPackageInterface env gHC_PRIM >>= \case
+        Right (iface,_) | mi_module iface == gHC_PRIM -> pure ()
+        _ -> fail "GHC lost its static primitive metadata"
+      readCapturedDefiningInterface env gHC_PRIM >>= \case
+        Left (ExactInterfaceFinderFailure _) -> pure ()
+        Left reason -> fail ("primitive lookup attempted a file read " ++ show reason)
+        Right _ -> fail "GHC.Prim acquired a captured interface file"
+      let malformed = ordinary
+            { packageUnit = unitString (moduleUnit gHC_PRIM)
+            , packageModule = moduleNameString (moduleName gHC_PRIM) }
+      withPackageRootObservations env $ \observations -> do
+        validatePackageImportRootWithin observations ordinary >>= either fail pure
+        validatePackageImportRootWithin observations malformed >>= \case
+          Left _ -> pure ()
+          Right () -> fail "GHC.Prim claimed the installed interface for GHC.Prim.Ext"
+        packageImportRootWithin observations gHC_PRIM >>= \case
+          Left _ -> pure ()
+          Right _ -> fail "the compiler primitive acquired a package path"
+        validatePackageImportRootWithin observations ordinary >>= either fail pure
 
 -- A single Finder/EPS may only serve one interface profile. GHC restores
 -- the active HOME unit's flags on module switches.
