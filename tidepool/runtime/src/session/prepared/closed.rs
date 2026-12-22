@@ -10,6 +10,7 @@ use tidepool_codegen::prepared_program::{
 use tidepool_repr::native_code::{
     NativeCodeBody, NativeCodeId, NativeCodeImport, NativeCodeRef, NativeRetainedRequirement,
 };
+use tidepool_toolchain::artifact_inventory::NativeGroupBinding;
 use tidepool_toolchain::checked_cell::ExactCheckedItem;
 use tidepool_toolchain::linked_native::{
     AcquiredNativeCode, AcquiredNativeImport, LinkedNativeTarget, LinkedNativeTargetImport,
@@ -591,7 +592,8 @@ struct FreshNativeOccurrence {
 /// does not replace the source transaction's actual prerequisite admission.
 pub(in crate::session) struct NativeInstallationSources {
     target: NativeSourceCustody,
-    programs: BTreeMap<NativeOccurrenceId, NativeInstallationSource>,
+    homes: BTreeMap<NativeGroupBinding, NativeInstallationSource>,
+    package_origin: super::super::resident::CapturedSourceOrigin,
 }
 
 pub(in crate::session) enum NativeInstallationSource {
@@ -624,7 +626,10 @@ impl NativeInstantiation {
         let mut originals = Vec::new();
         for (native, occurrence) in &self.fresh {
             for acquired in &occurrence.acquisitions {
-                if let NativeInstallationSource::Historical(choice) = &sources.programs[acquired] {
+                let NativeOccurrenceId::Home(binding) = acquired else {
+                    continue;
+                };
+                if let NativeInstallationSource::Historical(choice) = &sources.homes[binding] {
                     if choice.needs_source() {
                         let Some(source) = choice.original()? else {
                             return Err(self.missing_historical_source(native.program, *acquired));
@@ -668,23 +673,18 @@ impl NativeInstallationSources {
         plan: &NativeInstantiationPlan,
         current: &super::super::turn::CurrentNativeSources<'_>,
     ) -> Result<Self, PreparedRuntimeError> {
-        let target = current.target(&plan.linked)?;
-        let mut programs = BTreeMap::new();
+        let (target, package_origin) = current.target_and_package_origin(&plan.linked)?;
         // Equal executable identity never substitutes an acquired source grant.
-        for acquired in plan.linked.acquired() {
-            let source = match acquired.grant() {
-                NativeCodeGrant::Home { .. } => current.group(&plan.linked, &acquired)?,
-                NativeCodeGrant::Package { .. } => {
-                    NativeInstallationSource::Current(current.package(ClosedPackageDefinition {
-                        code: acquired.code(),
-                    }))
-                }
-            };
-            if programs.insert(acquired.occurrence(), source).is_some() {
-                return Err(PreparedRuntimeError::certified_target_owners());
-            }
-        }
-        Ok(Self { target, programs })
+        let homes = plan
+            .linked
+            .acquired_homes()
+            .map(|(binding, acquired)| Ok((binding, current.group(&plan.linked, &acquired)?)))
+            .collect::<Result<_, PreparedRuntimeError>>()?;
+        Ok(Self {
+            target,
+            homes,
+            package_origin,
+        })
     }
     pub(in crate::session) fn closed(
         plan: &ClosedInstantiationPlan,
@@ -692,13 +692,14 @@ impl NativeInstallationSources {
     ) -> Self {
         Self {
             target: origin.for_closed_definition(plan.target_definition()),
-            programs: plan
+            package_origin: origin.clone(),
+            homes: plan
                 .native
                 .linked
-                .acquired()
-                .map(|acquired| {
+                .acquired_homes()
+                .map(|(binding, acquired)| {
                     (
-                        acquired.occurrence(),
+                        binding,
                         NativeInstallationSource::Current(origin.for_closed_definition(
                             ClosedNativeDefinition {
                                 definitions: acquired.code().body().definitions(),
@@ -1033,10 +1034,10 @@ impl NativeInstantiationPlan {
             }
         }
         let mut retained_obligations = Vec::new();
-        for acquired in self
+        for (_, acquired) in self
             .linked
-            .retained_demanders()
-            .filter(|acquired| !bound.contains(&acquired.occurrence()))
+            .acquired_homes()
+            .filter(|(_, acquired)| !bound.contains(&acquired.occurrence()))
         {
             retained_obligations.extend(Self::authorize_retained_imports(
                 expected_execution,
@@ -1235,9 +1236,23 @@ impl PreparedEngine {
                 let program = &instantiation.programs[&occurrence.program];
                 let mut merged = NativeSourceCustody::default();
                 for acquired in &instantiation.fresh[occurrence].acquisitions {
-                    let source = match &sources.programs[acquired] {
-                        NativeInstallationSource::Current(current) => Some(current.clone()),
-                        NativeInstallationSource::Historical(choice) => choice.custody()?,
+                    let source = match acquired {
+                        NativeOccurrenceId::Home(binding) => match &sources.homes[binding] {
+                            NativeInstallationSource::Current(current) => Some(current.clone()),
+                            NativeInstallationSource::Historical(choice) => choice.custody()?,
+                        },
+                        NativeOccurrenceId::Package { .. } => {
+                            let selected = plan
+                                .linked
+                                .get(*acquired)
+                                .ok_or_else(PreparedRuntimeError::certified_target_owners)?;
+                            record_host_work(HostWorkCounter::NativePackageSourceSelection, 1);
+                            Some(sources.package_origin.for_closed_package_definition(
+                                ClosedPackageDefinition {
+                                    code: selected.code(),
+                                },
+                            ))
+                        }
                     };
                     match source {
                         Some(source) => merged.merge(&source),

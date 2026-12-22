@@ -913,21 +913,26 @@ impl LinkedNativeTarget {
             .flat_map(|node| node.code().body().definitions().constructors())
     }
 
-    /// Retained obligations also apply below a live parent. Select by actual
-    /// acquisition slot so equal code cannot discharge a sibling's obligation.
-    pub fn retained_demanders(&self) -> impl Iterator<Item = AcquiredNativeCode> + '_ {
+    /// The ordered HOME prefix includes proof-only and already-installed
+    /// members. Only these acquisitions carry retained slots or HOME sources.
+    pub fn acquired_homes(
+        &self,
+    ) -> impl Iterator<Item = (NativeGroupBinding, AcquiredNativeCode)> + '_ {
         self.closure
             .occurrences
             .iter()
-            .filter_map(|(occurrence, node)| {
-                node.slots()
-                    .iter()
-                    .any(|slot| matches!(slot, CheckedNativeSlot::Retained { .. }))
-                    .then(|| AcquiredNativeCode {
+            .map_while(|(occurrence, _)| {
+                let NativeOccurrenceId::Home(binding) = *occurrence else {
+                    return None;
+                };
+                Some((
+                    binding,
+                    AcquiredNativeCode {
                         owner: Arc::clone(&self.closure),
                         occurrence: *occurrence,
                         sources: Some(Arc::clone(&self.sources)),
-                    })
+                    },
+                ))
             })
     }
     pub fn get(&self, occurrence: NativeOccurrenceId) -> Option<AcquiredNativeCode> {

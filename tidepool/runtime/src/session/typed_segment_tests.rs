@@ -919,7 +919,7 @@ fn bare_expression_discards_lazy_bottom_without_binding_or_generation() {
 #[test]
 fn effectful_expression_runs_once_and_discards_lazy_result() {
     use tidepool_repr::native_code::NativeCodeImport;
-    use tidepool_toolchain::linked_native::LinkedNativeTargetImport;
+    use tidepool_toolchain::linked_native::{LinkedNativeTargetImport, NativeOccurrenceId};
     use tidepool_toolchain::timing::{HostWorkCounter as C, HostWorkObservation};
 
     let mut session = SemanticSession::new();
@@ -938,11 +938,14 @@ fn effectful_expression_runs_once_and_discards_lazy_result() {
         })
         .unwrap();
     assert_eq!(first.snapshot().get(C::NativeApplySupportPrepared), 1);
+    let cold_packages = first.snapshot().get(C::NativePackageSourceSelection);
+    assert!(cold_packages > 0);
     assert_eq!(session.observed(), [1]);
     assert_eq!(session.resident.binding_names_in(session.public), before);
     assert_eq!(session.resident.val_gen(), generation);
     let work = HostWorkObservation::new();
     let mut dependencies = 0;
+    let mut direct = 0;
     let first_lookups = images.hits() + images.misses();
     work.scope(|| {
         session.execute_observed(
@@ -962,6 +965,24 @@ fn effectful_expression_runs_once_and_discards_lazy_result() {
                     .linked_native_target()
                     .unwrap();
                 let entry = target.get(target.entry_occurrence().unwrap()).unwrap();
+                let homes = target
+                    .acquired()
+                    .filter_map(|row| match row.occurrence() {
+                        NativeOccurrenceId::Home(binding) => Some(binding),
+                        NativeOccurrenceId::Package { .. } => None,
+                    })
+                    .collect::<BTreeSet<_>>();
+                assert!(!homes.is_empty());
+                assert_eq!(
+                    homes,
+                    target
+                        .acquired_homes()
+                        .map(|(binding, row)| {
+                            assert_eq!(row.occurrence(), NativeOccurrenceId::Home(binding));
+                            binding
+                        })
+                        .collect()
+                );
                 // Count the complete executable closure independently of live
                 // slot occupancy. The capture proof is outside that closure.
                 let mut pending = target
@@ -974,6 +995,11 @@ fn effectful_expression_runs_once_and_discards_lazy_result() {
                         LinkedNativeTargetImport::RetainedCapture(_) => None,
                     })
                     .collect::<Vec<_>>();
+                direct = pending
+                    .iter()
+                    .map(|code| code.id())
+                    .collect::<BTreeSet<_>>()
+                    .len() as u64;
                 let mut required = BTreeSet::new();
                 while let Some(code) = pending.pop() {
                     if required.insert(code.id()) {
@@ -997,8 +1023,11 @@ fn effectful_expression_runs_once_and_discards_lazy_result() {
     let lookups = images.hits() + images.misses() - first_lookups;
     let requested = counts.get(C::NativeDependencyImageRequest);
     let anchors = counts.get(C::NativeSlotAnchorHit);
-    eprintln!("native image lookups first={first_lookups} followup={lookups} executable_dependencies={dependencies} requested={requested} anchors={anchors}");
+    let packages = counts.get(C::NativePackageSourceSelection);
+    eprintln!("native image lookups first={first_lookups} followup={lookups} executable_dependencies={dependencies} direct={direct} requested={requested} anchors={anchors} cold_package_sources={cold_packages} warm_package_sources={packages}");
     assert_eq!(lookups, requested + 1, "only the target is additional");
+    assert_eq!(requested, direct, "live direct imports must stop descent");
+    assert_eq!(packages, 0, "installed groups retain their own source");
     assert!(anchors > 0);
     assert!(
         requested < dependencies,

@@ -1583,23 +1583,25 @@ pub(super) struct CurrentNativeSources<'a> {
 }
 
 impl<'a> CurrentNativeSources<'a> {
-    pub(super) fn target(
+    pub(super) fn target_and_package_origin(
         &self,
         selection: &Arc<tidepool_toolchain::linked_native::LinkedNativeTarget>,
-    ) -> Result<super::resident::NativeSourceCustody, super::prepared::PreparedRuntimeError> {
+    ) -> Result<
+        (
+            super::resident::NativeSourceCustody,
+            super::resident::CapturedSourceOrigin,
+        ),
+        super::prepared::PreparedRuntimeError,
+    > {
         self.products
             .validate_source_target(selection)
             .map_err(|error| {
                 super::prepared::PreparedRuntimeError::NativeSourceEvidence(Box::new(error))
             })?;
-        Ok(self.source.for_current_target(self.products.target()))
-    }
-
-    pub(super) fn package(
-        &self,
-        definition: super::prepared::ClosedPackageDefinition<'_>,
-    ) -> super::resident::NativeSourceCustody {
-        self.source.for_closed_package_definition(definition)
+        Ok((
+            self.source.for_current_target(self.products.target()),
+            self.source.clone(),
+        ))
     }
 
     pub(super) fn group(

@@ -147,6 +147,8 @@ pub enum HostWorkCounter {
     NativeDependencyImageRequest,
     /// Acquired groups whose live instance stopped installation descent.
     NativeSlotAnchorHit,
+    /// Package acquisitions assigned fresh source custody by installation.
+    NativePackageSourceSelection,
     NativeApplySupportPrepared,
     NativeApplySupportPinned,
 
@@ -310,6 +312,7 @@ impl HostWorkCounter {
         Self::NativeOccurrenceDuplicateVisit,
         Self::NativeDependencyImageRequest,
         Self::NativeSlotAnchorHit,
+        Self::NativePackageSourceSelection,
         Self::NativeApplySupportPrepared,
         Self::NativeApplySupportPinned,
         Self::FrontierVerificationInputByte,
