@@ -280,6 +280,95 @@ pub(crate) struct ExternalPayloadView {
     pub(crate) pointer_slots: tidepool_heap::external_storage::ExternalPointerSlots,
 }
 
+/// What would remain if compaction dropped every retiring wrapper.
+/// A copied wrapper takes priority over both alternatives.
+enum RemainingWrapper {
+    None,
+    Nursery,
+}
+
+/// Only allocations actually owned by a retiring arena are candidates.
+/// Several wrappers may refer to the same allocation. Count each wrapper
+/// for the copier but settle the allocation just once.
+pub(crate) struct RetiringPayloads<'a> {
+    machine: &'a MachineState,
+    owners: HashMap<*mut u8, RemainingWrapper>,
+    wrappers: usize,
+}
+
+impl<'a> RetiringPayloads<'a> {
+    pub(crate) fn new(machine: &'a MachineState) -> Self {
+        Self {
+            machine,
+            owners: HashMap::new(),
+            wrappers: 0,
+        }
+    }
+
+    pub(crate) fn source(
+        &mut self,
+        published: *mut u8,
+        kind: ExternalStorageKind,
+    ) -> Result<(), ExternalStorageValidationError> {
+        MachineState::structural_external_record(
+            &self.machine.external_storage.borrow(),
+            published,
+            kind,
+        )?;
+        self.owners
+            .try_reserve(1)
+            .map_err(|_| ExternalStorageValidationError::BookkeepingAllocation)?;
+        self.owners.insert(published, RemainingWrapper::None);
+        self.wrappers += 1;
+        Ok(())
+    }
+
+    pub(crate) fn wrapper_count(&self) -> usize {
+        self.wrappers
+    }
+
+    pub(crate) fn nursery_alias(&mut self, published: *mut u8) {
+        if let Some(owner) = self.owners.get_mut(&published) {
+            *owner = RemainingWrapper::Nursery;
+        }
+    }
+
+    /// Retiring payloads travel through their live wrappers. Treating
+    /// their remembered slots as roots would keep dead cycles alive.
+    ///
+    /// # Safety
+    /// The caller has walked every sealed source arena on a quiescent
+    /// machine and must include every nursery edge into those arenas.
+    pub(crate) unsafe fn roots(&self) -> GcRootSnapshot {
+        self.machine.snapshot_roots(&[], Some(self))
+    }
+
+    /// Commit only after a successful copy with exclusive machine access.
+    /// No storage mutation or collection can intervene after preflight.
+    pub(crate) fn commit(mut self, copied: &[(usize, ExternalStorageKind)]) {
+        for &(address, _) in copied {
+            self.owners.remove(&(address as *mut u8));
+        }
+        for (address, owner) in self.owners {
+            match owner {
+                RemainingWrapper::None => {
+                    let released = self.machine.release_external_storage(address);
+                    debug_assert!(released, "validated compaction owner disappeared");
+                }
+                RemainingWrapper::Nursery => {
+                    self.machine
+                        .external_storage
+                        .borrow_mut()
+                        .get_mut(&address)
+                        .expect("validated nursery alias")
+                        .generation = ExternalGeneration::Young;
+                    self.machine.external_changed();
+                }
+            }
+        }
+    }
+}
+
 /// Allocation-bearing sweep plan produced before a major collector commits.
 /// Fields remain private so callers cannot fabricate a partial dead set.
 pub(crate) struct ExternalSweepPlan {
@@ -1773,8 +1862,20 @@ impl MachineState {
     }
 
     pub(crate) fn extend_remembered_slots(&self, out: &mut Vec<*mut *mut u8>) {
+        self.extend_remembered(out, None);
+    }
+
+    fn extend_remembered(
+        &self,
+        out: &mut Vec<*mut *mut u8>,
+        retiring: Option<&RetiringPayloads<'_>>,
+    ) {
         out.extend(self.remembered_slots.borrow().iter().copied());
-        self.visit_retained_arrays(|_, slots| out.extend(slots));
+        self.visit_retained_arrays(|address, slots| {
+            if !retiring.is_some_and(|set| set.owners.contains_key(&address)) {
+                out.extend(slots)
+            }
+        });
     }
 
     // --- cross-program call/enter resolution ------------------------------
@@ -2024,6 +2125,14 @@ impl MachineState {
         &self,
         stack_roots: &[*mut *mut u8],
     ) -> GcRootSnapshot {
+        self.snapshot_roots(stack_roots, None)
+    }
+
+    fn snapshot_roots(
+        &self,
+        stack_roots: &[*mut *mut u8],
+        retiring: Option<&RetiringPayloads<'_>>,
+    ) -> GcRootSnapshot {
         let mut slots = Vec::with_capacity(
             stack_roots.len()
                 + self.rust_roots.borrow().len()
@@ -2044,7 +2153,7 @@ impl MachineState {
         let stowed_end = slots.len();
         self.extend_code_roots(&mut slots);
         let code_end = slots.len();
-        self.extend_remembered_slots(&mut slots);
+        self.extend_remembered(&mut slots, retiring);
         let remembered_end = slots.len();
 
         GcRootSnapshot {

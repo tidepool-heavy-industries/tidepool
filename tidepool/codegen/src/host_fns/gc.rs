@@ -166,12 +166,9 @@ pub(crate) fn remembered_set_disabled_for_test() -> bool {
 /// set so `perform_gc` traces and rewrites it on every collection, exactly
 /// like a stack or persistent root.
 ///
-/// Boxed-array payload slots are NOT this barrier's job: a tenured array's
-/// external payload has every slot remembered once, at tenure
-/// (`MachineState::retain_external_payloads`), and a nursery array's payload
-/// is discovered by the collection's own reachability expansion
-/// (`trace_heap_region` -> `external_payload_view`). Array write sites
-/// therefore call no barrier.
+/// Retained boxed arrays contribute their current slot spans through the
+/// allocation ledger. The collector reaches nursery arrays through live
+/// wrappers. Neither kind of array needs a field write barrier.
 ///
 /// Cheap when unarmed: a relaxed load and return, before any hashing or
 /// `RefCell` borrow — same shape as `maybe_raise_gc_fault`'s disarmed check.

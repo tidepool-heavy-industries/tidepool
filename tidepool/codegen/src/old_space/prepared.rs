@@ -6,7 +6,7 @@
 use crate::{
     context::VMContext,
     host_fns::{RetentionPromotionDiagnostic, RuntimeError},
-    machine_state::{GcRootBoundaries, MachineState},
+    machine_state::{GcRootBoundaries, MachineState, RetiringPayloads},
 };
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -92,17 +92,30 @@ impl RetiringArenas<'_> {
             .any(|arena| arena.allocation_range().contains(&address))
     }
 
-    /// External objects the source may expose, bounding the copier's payload
-    /// scratch. Walked before any mutation.
-    fn external_handles(&self) -> Result<usize, DescriptorTraceError> {
-        let mut handles = 0;
+    /// Record owner identities in the same pass that sizes copier scratch.
+    fn payloads<'a>(
+        &self,
+        machine: &'a MachineState,
+    ) -> Result<RetiringPayloads<'a>, DescriptorTraceError> {
+        let mut payloads = RetiringPayloads::new(machine);
         for arena in self.0 {
-            arena.walk_sealed(|_, descriptor| {
-                handles += usize::from(descriptor.external_kind().is_some());
+            arena.walk_sealed(|object, descriptor| {
+                if let Some(kind) = descriptor.external_kind() {
+                    // SAFETY: walk_sealed proves the extent of this exact
+                    // wrapper. The ledger validates the payload before use.
+                    let address = unsafe {
+                        descriptor
+                            .external_payload_slot(object, descriptor.allocation_extent() as usize)?
+                            .read()
+                    };
+                    payloads
+                        .source(address, kind)
+                        .map_err(DescriptorTraceError::ExternalPayload)?;
+                }
                 Ok(())
             })?;
         }
-        Ok(handles)
+        Ok(payloads)
     }
 }
 
@@ -200,10 +213,8 @@ impl super::OldSpace {
     /// reference and external-payload slot that names old space, are joined
     /// here. A remembered slot inside a retiring arena is not a root: it
     /// travels with its object and is re-registered at the copied address.
-    /// Every other remembered slot is, exactly as in promotion: a retained
-    /// boxed-array payload remembers all of its slots, some of which name old
-    /// objects, and its owner may already be dead (payloads are not swept from
-    /// old space yet), so its slots must follow the move.
+    /// External slots belonging to these arenas also travel through their
+    /// wrappers. The nursery walk contributes any independently held aliases.
     ///
     /// # Safety
     /// No generated frame is live, no temporary root is registered and no
@@ -234,13 +245,16 @@ impl super::OldSpace {
                 .current_failure()
                 .map_or(crate::host_fns::bad_pointer(), |failure| failure.cause));
         }
-        let (snapshot, classes) = machine.complete_root_snapshot(&[]).into_classified_slots();
         let mut state = machine
             .take_gc_state()
             .ok_or_else(|| crate::host_fns::bad_pointer())?;
         // Always restore the owning GcState, including terminal failure: a
         // partially forwarded source still holds live pointers.
         let outcome: Result<PreparedCompactionStats, RuntimeError> = (|| {
+            let mut payloads = RetiringArenas(&self.prepared_arenas)
+                .payloads(machine)
+                .map_err(preparation_error)?;
+            let (snapshot, classes) = payloads.roots().into_classified_slots();
             let used = (vmctx.alloc_ptr as usize)
                 .checked_sub(state.active_start as usize)
                 .filter(|used| *used <= state.active_size && used % 8 == 0)
@@ -270,12 +284,10 @@ impl super::OldSpace {
                     state.active_start,
                     used,
                     &source,
+                    &mut payloads,
                     &mut roots,
                 )?
             };
-            let external_handles = RetiringArenas(&self.prepared_arenas)
-                .external_handles()
-                .map_err(preparation_error)?;
             let retiring_ranges: Vec<(*const u8, *const u8)> = {
                 let mut ranges = Vec::new();
                 ranges
@@ -303,7 +315,7 @@ impl super::OldSpace {
             let copied = compact_descriptor_arenas(
                 &roots,
                 &RetiringArenas(retiring),
-                external_handles,
+                payloads.wrapper_count(),
                 &mut destination[0],
                 &mut prepared.space,
                 Some(&nursery),
@@ -318,6 +330,7 @@ impl super::OldSpace {
 
             // The copy succeeded: the retiring arenas hold only forwarding
             // headers, so nothing below may leave them installed.
+            payloads.commit(&copied.compacted_external_payloads);
             for (start, end) in retiring_ranges {
                 machine.retire_old_space_arena(start, end);
             }
@@ -335,8 +348,7 @@ impl super::OldSpace {
             }
             self.prepared_arenas.drain(..last);
             // Re-register the old-to-young edges at their copied addresses.
-            // `retire_old_space_arena` forgot the source copies; edges out of
-            // external payloads were never in a retiring range and stand.
+            // External owners kept by the copy already provide their slots.
             self.prepared_arenas[0]
                 .walk_sealed(|object, descriptor| {
                     if descriptor.external_kind().is_some() {
@@ -551,6 +563,7 @@ unsafe fn scan_nursery_edges(
     start: *mut u8,
     used: usize,
     source: &RetiringArenas<'_>,
+    payloads: &mut RetiringPayloads<'_>,
     roots: &mut Vec<*mut *mut u8>,
 ) -> Result<NurseryObjects, RuntimeError> {
     let base = start as usize;
@@ -574,6 +587,7 @@ unsafe fn scan_nursery_edges(
                 .external_payload_slot(object, extent)
                 .map_err(preparation_error)?
                 .read();
+            payloads.nursery_alias(payload);
             let slots = external
                 .slots(payload, kind)
                 .map_err(|error| preparation_error(DescriptorTraceError::ExternalPayload(error)))?;
@@ -630,6 +644,101 @@ mod tests {
     use tidepool_repr::execution_schema::{
         Architecture, Endianness, StorageLayout, TargetDescriptor,
     };
+
+    fn compact_shared_payload(nursery_alias: bool) {
+        let target = TargetDescriptor {
+            architecture: Architecture::X86_64,
+            endianness: Endianness::Little,
+            pointer_width: 64,
+            word_width: 64,
+            abi: "sysv64".into(),
+            features: Vec::new(),
+        };
+        let wrapper =
+            Arc::new(ObjectDescriptor::external(ExternalStorageKind::BoxedArray, &target).unwrap());
+        let descriptors = [wrapper.clone()];
+        let machine = MachineState::new();
+        machine
+            .install_prepared_buffer(vec![0_u64; 64], descriptors.to_vec())
+            .unwrap();
+        let (start, size) = machine.gc_active_range().unwrap();
+        let extent = wrapper.allocation_extent() as usize;
+        let payload = machine
+            .allocate_external_storage(ExternalStorageKind::BoxedArray, 1)
+            .unwrap();
+        let init = |address| unsafe {
+            wrapper.initialize_header(address);
+            wrapper
+                .external_payload_slot(address, extent)
+                .unwrap()
+                .write(payload);
+        };
+        init(start);
+        let mut root = start;
+        machine.register_rust_root(&mut root);
+        let mut vmctx = unsafe { VMContext::new(start, start.add(size)) };
+        vmctx.machine_state = &machine as *const _ as *mut _;
+        vmctx.alloc_ptr = unsafe { start.add(extent) };
+        let mut old = super::super::OldSpace::new();
+        unsafe { old.promote_prepared(&machine, &mut vmctx, &[&mut root], &descriptors) }.unwrap();
+        assert_eq!(machine.remembered_slots_count(), 1);
+        let slot = payload.wrapping_add(8).cast::<*mut u8>();
+        machine.store_external_element(payload, 0, root).unwrap();
+        let copied =
+            unsafe { old.compact_prepared(&machine, &mut vmctx, &[], &descriptors) }.unwrap();
+        assert_eq!(copied.after_bytes, extent);
+        assert_eq!(
+            unsafe { slot.read() },
+            root,
+            "the live cycle follows the copy"
+        );
+        if nursery_alias {
+            machine
+                .store_external_element(payload, 0, std::ptr::null_mut())
+                .unwrap();
+            root = vmctx.alloc_ptr;
+            init(root);
+            vmctx.alloc_ptr = unsafe { root.add(extent) };
+        } else {
+            machine.truncate_rust_roots(0);
+        }
+        let copied =
+            unsafe { old.compact_prepared(&machine, &mut vmctx, &[], &descriptors) }.unwrap();
+        assert_eq!(
+            copied.after_bytes, 0,
+            "an array's own element is not its owner"
+        );
+        assert_eq!(machine.remembered_slots_count(), 0);
+        assert_eq!(
+            machine.external_storage_stats().live_objects,
+            usize::from(nursery_alias)
+        );
+        if nursery_alias {
+            machine
+                .external_active_view(payload, ExternalStorageKind::BoxedArray)
+                .expect("nursery alias remains readable");
+            machine.truncate_rust_roots(0);
+            machine
+                .commit_external_sweep(machine.plan_external_minor_sweep(&HashSet::new()).unwrap())
+                .unwrap();
+            assert_eq!(
+                machine.external_storage_stats().live_objects,
+                0,
+                "nursery owns the last alias"
+            );
+        }
+        machine.clear_gc_state();
+    }
+
+    #[test]
+    fn compaction_retires_an_unreachable_external_cycle() {
+        compact_shared_payload(false);
+    }
+
+    #[test]
+    fn compaction_returns_the_last_external_alias_to_nursery_ownership() {
+        compact_shared_payload(true);
+    }
 
     #[test]
     fn promotion_retains_external_payload_after_publishing_consistent_nursery() {

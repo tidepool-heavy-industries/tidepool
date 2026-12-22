@@ -6637,6 +6637,11 @@ mod tests {
         assert_eq!(arrived.rep(), RuntimeRep::UnliftedRef);
         // Native consumption and collection continue after the source owners drop.
         drop(source);
+        destination.pin(consumer).unwrap();
+        destination
+            .collect_major(destination.quiesce().unwrap())
+            .unwrap();
+        assert_eq!(destination.machine.external_storage_stats().live_objects, 1);
         let consumed = destination
             .run_entry_retained(
                 consumer,
@@ -6648,6 +6653,10 @@ mod tests {
             .expect("exact UnliftedRef consumer accepts the transferred value");
         assert_eq!(consumed.values, vec![PreparedResult::Scalar(7)]);
         assert!(destination.release(arrived));
+        destination
+            .collect_major(destination.quiesce().unwrap())
+            .unwrap();
+        assert_eq!(destination.machine.external_storage_stats().live_objects, 0);
     }
 
     #[test]
@@ -6869,11 +6878,9 @@ mod tests {
             .expect("a later import succeeds with the original parcel image");
     }
 
-    #[test]
-    fn refused_parcel_discards_copied_arrays_and_their_remembered_slots() {
-        let options = PreparedMachineOptions {
-            nursery_bytes: RunOptions::default().nursery_bytes,
-        };
+    fn retained_array(
+        options: PreparedMachineOptions,
+    ) -> (PreparedMachine<'static>, PreparedHandle) {
         let (mut source, producer) = PreparedMachine::new(
             super::super::retention_tests::boxed_array_program(),
             options,
@@ -6894,7 +6901,16 @@ mod tests {
         let [PreparedResult::Managed(root)] = batch.values.as_slice() else {
             panic!("fixture must return a boxed array");
         };
-        let parcel = source.export_parcel(*root).unwrap();
+        (source, *root)
+    }
+
+    #[test]
+    fn refused_parcel_discards_copied_arrays_and_their_remembered_slots() {
+        let options = PreparedMachineOptions {
+            nursery_bytes: RunOptions::default().nursery_bytes,
+        };
+        let (mut source, root) = retained_array(options);
+        let parcel = source.export_parcel(root).unwrap();
         assert!(!parcel.images().is_empty());
         let (mut receiver, base) = PreparedMachine::new(
             CompiledProgram::compile(&base_program(7_959)).unwrap(),
@@ -6935,7 +6951,7 @@ mod tests {
         receiver.pin(base).unwrap();
         receiver.collect_major(receiver.quiesce().unwrap()).unwrap();
         let retried = receiver
-            .import_parcel(source.export_parcel(*root).unwrap(), RealmId::ROOT)
+            .import_parcel(source.export_parcel(root).unwrap(), RealmId::ROOT)
             .unwrap();
         assert_eq!(
             receiver.machine.external_storage_stats().live_objects,
@@ -6943,6 +6959,51 @@ mod tests {
         );
         assert_eq!(receiver.machine.remembered_slots_count(), remembered + 1);
         assert!(receiver.release(retried.value));
+    }
+
+    #[test]
+    fn released_parcel_reclaims_only_its_copied_arrays_and_remembered_slots() {
+        let options = PreparedMachineOptions {
+            nursery_bytes: RunOptions::default().nursery_bytes,
+        };
+        let (mut source, root) = retained_array(options);
+        let (mut receiver, base) = PreparedMachine::new(
+            CompiledProgram::compile(&base_program(7_959)).unwrap(),
+            options,
+        )
+        .unwrap();
+        receiver.pin(base).unwrap();
+        let live = |machine: &PreparedMachine<'_>| {
+            let ledger = machine.machine.external_storage_stats();
+            (
+                ledger.live_objects,
+                ledger.live_bytes,
+                machine.machine.remembered_slots_count(),
+            )
+        };
+        let empty = live(&receiver);
+        let first = receiver
+            .import_parcel(source.export_parcel(root).unwrap(), RealmId::ROOT)
+            .unwrap();
+        let one = live(&receiver);
+        assert_eq!(one.0, empty.0 + 1);
+        assert_eq!(one.2, empty.2 + 1);
+        let second = receiver
+            .import_parcel(source.export_parcel(root).unwrap(), RealmId::ROOT)
+            .unwrap();
+        assert_eq!(live(&receiver).0, empty.0 + 2);
+        assert!(source.release(root));
+        source.collect_major(source.quiesce().unwrap()).unwrap();
+        assert_eq!(live(&source), (0, 0, 0), "original promoted array");
+        assert!(receiver.release(first.value));
+        receiver.collect_major(receiver.quiesce().unwrap()).unwrap();
+        assert_eq!(live(&receiver), one, "the other copy still has a handle");
+        receiver
+            .export_parcel(second.value)
+            .expect("survivor is still readable");
+        assert!(receiver.release(second.value));
+        receiver.collect_major(receiver.quiesce().unwrap()).unwrap();
+        assert_eq!(live(&receiver), empty, "no wrapper still owns this array");
     }
 
     fn rejected_parcel_restores_receiver(refuse_staged: bool, copied_heap: bool) {
