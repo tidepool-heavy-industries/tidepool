@@ -368,13 +368,14 @@ impl BatchDependencyGraph {
         &self.components
     }
 
-    fn from_candidates(candidates: &[Candidate]) -> Self {
+    fn from_candidates(candidates: &[Candidate<'_>]) -> Self {
         Self::from_edges(
             candidates
                 .iter()
                 .map(|candidate| {
                     candidate
-                        .image
+                        .program
+                        .get()
                         .import_slots
                         .iter()
                         .zip(&candidate.imports)
@@ -471,9 +472,80 @@ impl BatchDependencyGraph {
     }
 }
 
-struct Candidate<I = Vec<BatchImport>> {
+/// One non-moving view for the whole admission. The first import
+/// requiring evaluatedness creates it. The borrow ends before reservation
+/// for named handles, or before publication for already relocated parcels.
+struct ImportChecks<'a, 'code> {
+    machine: &'a PreparedMachine<'code>,
+    heap: Option<super::super::observe::ObservationHeap<'a>>,
+}
+
+impl<'a, 'code> ImportChecks<'a, 'code> {
+    fn new(machine: &'a PreparedMachine<'code>) -> Self {
+        Self {
+            machine,
+            heap: None,
+        }
+    }
+
+    fn handle(
+        &mut self,
+        slot: &super::super::plan::ImportSlot,
+        handle: PreparedHandle,
+    ) -> Result<&'a SiteDependencies, ExecutionError> {
+        self.require_rep(slot, handle.rep)?;
+        let entry = self
+            .machine
+            .handles
+            .handle(handle.raw)
+            .ok_or(ExecutionError::UnknownPreparedHandle)?;
+        self.require_value(slot, unsafe { entry.slot.current() } as usize)?;
+        Ok(&entry.sites)
+    }
+
+    fn require_rep(
+        &self,
+        slot: &super::super::plan::ImportSlot,
+        rep: RuntimeRep,
+    ) -> Result<(), ExecutionError> {
+        if slot.rep == rep {
+            return Ok(());
+        }
+        Err(ExecutionError::ImportShape {
+            identity: Box::new(slot.identity.clone()),
+            expected: ImportShapeFact::Representation(slot.rep),
+            found: ImportShapeFact::Representation(rep),
+        })
+    }
+
+    fn require_value(
+        &mut self,
+        slot: &super::super::plan::ImportSlot,
+        word: usize,
+    ) -> Result<(), ExecutionError> {
+        if word == 0 {
+            return Err(ExecutionError::UnknownPreparedHandle);
+        }
+        if slot.required_evaluated {
+            let heap = match &mut self.heap {
+                Some(heap) => heap,
+                None => self.heap.insert(self.machine.observation_heap()?),
+            };
+            if !heap.resolves_to_whnf_value(word)? {
+                return Err(ExecutionError::ImportShape {
+                    identity: Box::new(slot.identity.clone()),
+                    expected: ImportShapeFact::Evaluated(true),
+                    found: ImportShapeFact::Evaluated(false),
+                });
+            }
+        }
+        Ok(())
+    }
+}
+
+struct Candidate<'code, I = Vec<BatchImport>> {
     id: ProgramId,
-    image: Arc<CompiledProgram>,
+    program: ProgramCustody<'code>,
     instance: Arc<InstanceImage>,
     roots: RootWords,
     environment: Box<InstallationEnvironment>,
@@ -482,14 +554,14 @@ struct Candidate<I = Vec<BatchImport>> {
     sites: BTreeMap<usize, SiteDependencies>,
 }
 
-impl<I> Candidate<I> {
+impl<'code, I> Candidate<'code, I> {
     fn new(
         id: ProgramId,
-        image: Arc<CompiledProgram>,
+        program: ProgramCustody<'code>,
         instance: Arc<InstanceImage>,
         imports: I,
     ) -> Result<Self, ExecutionError> {
-        let roots = RootWords::new(image.root_words)?;
+        let roots = RootWords::new(program.get().root_words)?;
         let environment = Box::new(InstallationEnvironment {
             roots: roots.as_mut_ptr(),
             descriptors: instance.descriptor_words.as_ptr(),
@@ -497,7 +569,7 @@ impl<I> Candidate<I> {
         let heap_extent = heap_top_extent(&instance.heap_top_specs)?;
         Ok(Self {
             id,
-            image,
+            program,
             instance,
             roots,
             environment,
@@ -515,7 +587,7 @@ struct PublishedBatch<T> {
     result: T,
 }
 
-impl PreparedMachine<'_> {
+impl<'code> PreparedMachine<'code> {
     /// Root a newly demanded sibling binder from an exact lexical group
     /// instance already held by `anchor`. The original program's CAFs stay
     /// shared; this creates one new scoped handle without reinstalling code.
@@ -743,7 +815,10 @@ impl PreparedMachine<'_> {
         // allocating instance state. A source top must have the exact identity
         // and representation the global names.
         let mut external = Vec::new();
+        let mut checks = ImportChecks::new(self);
+        let mut imported_sites = Vec::with_capacity(batch.len());
         for (index, candidate) in batch.iter().enumerate() {
+            let mut sites = BTreeMap::new();
             if candidate.imports.len() != candidate.image.import_slots.len() {
                 return Err(ExecutionError::Invariant(
                     "batch import count differs from image",
@@ -799,32 +874,17 @@ impl PreparedMachine<'_> {
                                 },
                             )));
                         }
-                        if handle.rep != slot.rep {
-                            return Err(ExecutionError::ImportShape {
-                                identity: Box::new(slot.identity.clone()),
-                                expected: ImportShapeFact::Representation(slot.rep),
-                                found: ImportShapeFact::Representation(handle.rep),
-                            });
-                        }
-                        let retained = self
-                            .handles
-                            .handle(handle.raw)
-                            .ok_or(ExecutionError::UnknownPreparedHandle)?;
-                        if unsafe { retained.slot.current() }.is_null() {
-                            return Err(ExecutionError::UnknownPreparedHandle);
-                        }
-                        if slot.required_evaluated && !self.handle_is_evaluated(*handle)? {
-                            return Err(ExecutionError::ImportShape {
-                                identity: Box::new(slot.identity.clone()),
-                                expected: ImportShapeFact::Evaluated(true),
-                                found: ImportShapeFact::Evaluated(false),
-                            });
+                        let retained = checks.handle(slot, *handle)?;
+                        if !retained.is_empty() {
+                            sites.insert(slot.slot, retained.clone());
                         }
                         external.push((index, slot.slot, *handle));
                     }
                 }
             }
+            imported_sites.push(sites);
         }
+        drop(checks);
 
         // Check all images together in publication order, including conflicts
         // across images. commit_batch_metadata absorbs each admitted row once
@@ -832,24 +892,23 @@ impl PreparedMachine<'_> {
         self.interner.check_absorb(
             batch
                 .iter()
-                .flat_map(|candidate| candidate.image.constructor_declarations()),
+                .flat_map(|candidate| self.installation_constructors(&candidate.image)),
         )?;
 
         let mut candidates = Vec::with_capacity(batch.len());
-        for (id, item) in ids.zip(batch) {
+        for ((id, item), sites) in ids.zip(batch).zip(imported_sites) {
             let instance = InstanceImage::new(&item.image)?;
-            candidates.push(Candidate::new(id, item.image, instance, item.imports)?);
+            let mut candidate = Candidate::new(
+                id,
+                ProgramCustody::Shared(item.image),
+                instance,
+                item.imports,
+            )?;
+            candidate.sites = sites;
+            candidates.push(candidate);
         }
 
-        // Follow only this batch's admitted import graph. Source-group tops
-        // conservatively inherit their group's exact imported site tokens.
-        for &(index, slot, handle) in &external {
-            let entry = self
-                .handles
-                .handle(handle.raw)
-                .ok_or(ExecutionError::UnknownPreparedHandle)?;
-            candidates[index].sites.insert(slot, entry.sites.clone());
-        }
+        // A source top inherits the evidence of its dependency component.
         let closure_started = observation.map(|_| std::time::Instant::now());
         let dependencies = BatchDependencyGraph::from_candidates(&candidates);
         let mut component_sites =
@@ -868,7 +927,13 @@ impl PreparedMachine<'_> {
             component_sites.push(SiteDependencies::union_many(roots));
         }
         for candidate in &mut candidates {
-            for (slot, import) in candidate.image.import_slots.iter().zip(&candidate.imports) {
+            for (slot, import) in candidate
+                .program
+                .get()
+                .import_slots
+                .iter()
+                .zip(&candidate.imports)
+            {
                 if let BatchImport::Source { group, .. } = import {
                     if slot.literal.is_none() {
                         // A slot keeps its target component's evidence, not the
@@ -900,7 +965,8 @@ impl PreparedMachine<'_> {
                     .iter()
                     .map(|candidate| {
                         candidate
-                            .image
+                            .program
+                            .get()
                             .import_slots
                             .iter()
                             .zip(&candidate.imports)
@@ -1007,9 +1073,9 @@ impl PreparedMachine<'_> {
     /// possible collection and before any image can become callable.
     fn install_candidates<I, T>(
         &mut self,
-        candidates: Vec<Candidate<I>>,
+        candidates: Vec<Candidate<'code, I>>,
         requests: &[BatchLeaseRequest],
-        link: impl FnOnce(&mut Self, &[Candidate<I>]) -> Result<T, ExecutionError>,
+        link: impl FnOnce(&mut Self, &[Candidate<'code, I>]) -> Result<T, ExecutionError>,
     ) -> Result<PublishedBatch<T>, ExecutionError> {
         let heap_reserve = candidates.iter().try_fold(0usize, |total, candidate| {
             total
@@ -1024,13 +1090,8 @@ impl PreparedMachine<'_> {
             .map_err(ExecutionError::Runtime)?;
         let owners = self.machine.mark_prepared_descriptor_owners();
         let stack_maps = self.machine.stack_map_link_count();
-        let blocks = candidates
-            .iter()
-            .map(|candidate| (candidate.roots.as_mut_ptr(), candidate.roots.len()))
-            .collect();
         let mut transaction = InstallTransaction {
             machine: self,
-            blocks,
             owners,
             stack_maps,
             candidate_alloc_start: None,
@@ -1049,6 +1110,16 @@ impl PreparedMachine<'_> {
             &mut transaction.provisional_handles,
         )?;
         let catalog = transaction.machine.install_catalog_after_stage()?;
+        let roots = candidates.iter().try_fold(0usize, |total, candidate| {
+            total
+                .checked_add(candidate.program.get().root_slots().count())
+                .ok_or_else(|| runtime_error_without_machine(RuntimeError::HeapOverflow))
+        })?;
+        transaction
+            .machine
+            .machine
+            .try_reserve_persistent_roots(roots)
+            .map_err(|cause| runtime_error(&transaction.machine.machine, cause))?;
         transaction.machine.commit_batch_metadata(&candidates);
         transaction.committed = true;
         let handles = std::mem::take(&mut transaction.provisional_handles);
@@ -1065,11 +1136,12 @@ impl PreparedMachine<'_> {
             debug_assert_eq!(id.0, self.next_program);
             self.next_program += 1;
             let shared: HashSet<_> = candidate
-                .image
+                .program
+                .get()
                 .interned_constructors
                 .iter()
                 .map(|(_, descriptor)| descriptor.initial_header_word())
-                .chain(candidate.image.externals.headers())
+                .chain(candidate.program.get().externals.headers())
                 .collect();
             let owned_headers: Vec<_> = candidate
                 .instance
@@ -1084,17 +1156,16 @@ impl PreparedMachine<'_> {
                 self.region_owners
                     .insert(candidate.instance.statics.address_range().start, id);
             }
-            if candidate.image.charge_codegen_once() {
-                self.compiled_functions += candidate.image.pipeline.functions_defined();
-                self.compiled_code_bytes += candidate.image.pipeline.code_bytes();
+            if candidate.program.get().charge_codegen_once() {
+                self.compiled_functions += candidate.program.get().pipeline.functions_defined();
+                self.compiled_code_bytes += candidate.program.get().pipeline.code_bytes();
             }
-            let image_instance = candidate.image.image_instance_id();
+            let image_instance = candidate.program.get().image_instance_id();
             self.programs.retained.insert(
                 id,
                 InstalledProgram {
                     attachment: RootAttachment::Attached,
-                    program: ProgramCustody::Shared(candidate.image),
-                    statics: Arc::clone(&candidate.instance.statics),
+                    program: candidate.program,
                     instance: candidate.instance,
                     roots: candidate.roots,
                     environment: candidate.environment,
@@ -1113,9 +1184,12 @@ impl PreparedMachine<'_> {
         })
     }
 
-    fn link_batch(
+    /// The ledger keeps each handle rooted
+    /// through any reservation collection. Read its current address once
+    /// the batch can no longer move it.
+    fn link_handles<I>(
         &self,
-        candidates: &[Candidate],
+        candidates: &[Candidate<'code, I>],
         external: &[(usize, usize, PreparedHandle)],
     ) -> Result<(), ExecutionError> {
         for &(index, slot, handle) in external {
@@ -1127,8 +1201,66 @@ impl PreparedMachine<'_> {
                 .roots
                 .write(slot, unsafe { current.slot.current() } as u64)?;
         }
+        Ok(())
+    }
+
+    pub(super) fn install(
+        &mut self,
+        program: ProgramCustody<'code>,
+        instance: Arc<InstanceImage>,
+        bindings: &ImportBindings,
+    ) -> Result<ProgramId, ExecutionError> {
+        self.ensure_handle_access()?;
+        let id = self
+            .pending_programs(1)?
+            .next()
+            .expect("one pending installation");
+        let compiled = program.get();
+
+        self.interner
+            .check_absorb(self.installation_constructors(compiled))?;
+        let mut candidate = Candidate::new(id, program, instance, ())?;
+        let compiled = candidate.program.get();
+        let mut external = Vec::new();
+        let mut checks = ImportChecks::new(self);
+        for slot in &compiled.import_slots {
+            if let Some(literal) = &slot.literal {
+                candidate.roots.write(slot.slot, literal.as_ptr() as u64)?;
+                continue;
+            }
+            let handle = *bindings
+                .get(&slot.identity)
+                .ok_or(ExecutionError::UnknownPreparedHandle)?;
+            let sites = checks.handle(slot, handle)?;
+            if !sites.is_empty() {
+                candidate.sites.insert(slot.slot, sites.clone());
+            }
+            external.push((0, slot.slot, handle));
+        }
+        drop(checks);
+        bind_exact_imports(compiled, &candidate.roots, |_, slot| {
+            self.native_export(*bindings.get(&slot.identity)?)
+        })?;
+        self.install_candidates(vec![candidate], &[], |machine, candidates| {
+            machine.link_handles(candidates, &external)
+        })?;
+        Ok(id)
+    }
+
+    fn link_batch(
+        &self,
+        candidates: &[Candidate<'_>],
+        external: &[(usize, usize, PreparedHandle)],
+    ) -> Result<(), ExecutionError> {
+        self.link_handles(candidates, external)?;
         for candidate in candidates {
-            for (slot, origin) in candidate.image.import_slots.iter().zip(&candidate.imports) {
+            for (slot, origin) in candidate
+                .program
+                .get()
+                .import_slots
+                .iter()
+                .zip(&candidate.imports)
+            {
                 if let BatchImport::WorldNativeLiteral { .. } = origin {
                     let literal = slot
                         .literal
@@ -1143,7 +1275,7 @@ impl PreparedMachine<'_> {
                         continue;
                     }
                     let target = &candidates[*group];
-                    let top = target.image.top_slots[binding];
+                    let top = target.program.get().top_slots[binding];
                     candidate.roots.write(
                         slot.slot,
                         target
@@ -1155,22 +1287,20 @@ impl PreparedMachine<'_> {
             }
         }
         for candidate in candidates {
-            bind_exact_imports(
-                &candidate.image,
-                &candidate.roots,
-                |global, _| match &candidate.imports[global] {
+            bind_exact_imports(candidate.program.get(), &candidate.roots, |global, _| {
+                match &candidate.imports[global] {
                     BatchImport::Source { group, binding } => {
                         let source = &candidates[*group];
                         Some(ExactExport {
-                            image: &source.image,
+                            image: source.program.get(),
                             environment: &source.environment,
                             binding: *binding,
                         })
                     }
                     BatchImport::Existing { handle, .. } => self.native_export(*handle),
                     BatchImport::WorldNativeLiteral { .. } => None,
-                },
-            )?;
+                }
+            })?;
         }
         Ok(())
     }
@@ -1193,7 +1323,7 @@ impl PreparedMachine<'_> {
             ))?;
             let mut candidate = Candidate::new(
                 id,
-                Arc::clone(&image.image),
+                ProgramCustody::Shared(Arc::clone(&image.image)),
                 Arc::clone(&image.instance),
                 range,
             )?;
@@ -1214,16 +1344,27 @@ impl PreparedMachine<'_> {
                     "import_parcel: root dependency count differs",
                 ));
             }
+            let mut checks = ImportChecks::new(machine);
             for candidate in candidates {
-                machine.bind_instance_imports(
-                    &candidate.image,
-                    InstallImports::Parcel {
-                        words: dependencies,
-                        reps,
-                        indices: candidate.imports.clone(),
-                    },
-                    &candidate.roots,
-                )?;
+                let mut imports = candidate.imports.clone();
+                for slot in &candidate.program.get().import_slots {
+                    if let Some(literal) = &slot.literal {
+                        candidate.roots.write(slot.slot, literal.as_ptr() as u64)?;
+                        continue;
+                    }
+                    let index = imports.next().ok_or(ExecutionError::Invariant(
+                        "import_parcel: missing managed import",
+                    ))?;
+                    checks.require_rep(slot, reps[index].runtime_rep())?;
+                    let word = dependencies[index];
+                    checks.require_value(slot, word)?;
+                    candidate.roots.write(slot.slot, word as u64)?;
+                }
+                if !imports.is_empty() {
+                    return Err(ExecutionError::Invariant(
+                        "import_parcel: extra managed import",
+                    ));
+                }
             }
             crate::old_space::OwnedRootCell::new(&machine.machine, *value as *mut u8)
                 .map_err(|cause| runtime_error(&machine.machine, cause))
@@ -1233,14 +1374,14 @@ impl PreparedMachine<'_> {
 
     fn stage_batch_leases<I>(
         &mut self,
-        candidates: &[Candidate<I>],
+        candidates: &[Candidate<'code, I>],
         requests: &[BatchLeaseRequest],
         provisional: &mut Vec<PreparedHandle>,
     ) -> Result<(), ExecutionError> {
         for request in requests {
             let candidate = &candidates[request.group];
-            let export = &candidate.image.top_exports[&request.export.binding];
-            let slot = candidate.image.top_slots[&request.export.binding];
+            let export = &candidate.program.get().top_exports[&request.export.binding];
+            let slot = candidate.program.get().top_slots[&request.export.binding];
             let word = candidate
                 .roots
                 .read(slot)
@@ -1266,15 +1407,15 @@ impl PreparedMachine<'_> {
 
     fn stage_batch<I, T>(
         &mut self,
-        candidates: &[Candidate<I>],
+        candidates: &[Candidate<'code, I>],
         heap_reserve: usize,
         candidate_alloc_start: &mut Option<*mut u8>,
-        link: impl FnOnce(&mut Self, &[Candidate<I>]) -> Result<T, ExecutionError>,
+        link: impl FnOnce(&mut Self, &[Candidate<'code, I>]) -> Result<T, ExecutionError>,
     ) -> Result<T, ExecutionError> {
         let base = self.reserve_heap_tops(
             candidates
                 .iter()
-                .map(|candidate| (candidate.image.as_ref(), candidate.instance.as_ref())),
+                .map(|candidate| (candidate.program.get(), candidate.instance.as_ref())),
             heap_reserve,
         )?;
         *candidate_alloc_start = Some(base);
@@ -1293,7 +1434,7 @@ impl PreparedMachine<'_> {
                     (spec.id, (offset, &spec.descriptor))
                 })
                 .collect();
-            for (&id, &slot) in &candidate.image.top_slots {
+            for (&id, &slot) in &candidate.program.get().top_slots {
                 let address = if let Some(&(offset, descriptor)) = heap_tops.get(&id) {
                     (unsafe { base.add(used + offset) } as usize) + usize::from(descriptor.tag())
                 } else {
@@ -1303,7 +1444,8 @@ impl PreparedMachine<'_> {
                         .entry(id)
                         .or_else(|| {
                             candidate
-                                .image
+                                .program
+                                .get()
                                 .byte_tops
                                 .get(&id)
                                 .map(|v| v.as_ptr() as usize)
@@ -1321,36 +1463,35 @@ impl PreparedMachine<'_> {
                 object_start,
                 candidate.heap_extent,
                 &candidate.instance.heap_top_specs,
-                &candidate.image.top_slots,
+                &candidate.program.get().top_slots,
                 &candidate.roots,
                 &candidate.instance.statics,
-                &candidate.image.byte_tops,
-                &candidate.image.bytes,
-                &candidate.image.import_slots,
+                &candidate.program.get().byte_tops,
+                &candidate.program.get().bytes,
+                &candidate.program.get().import_slots,
             )
             .map_err(|error| runtime_error(&self.machine, error))?;
         }
         self.vmctx.alloc_ptr = unsafe { base.add(heap_reserve) };
-        for candidate in candidates {
-            for slot in candidate.image.root_slots() {
-                let root = candidate
-                    .roots
-                    .slot_address(slot)
-                    .ok_or(ExecutionError::Invariant("batch root slot is invalid"))?;
-                self.machine.register_persistent_root(root);
-            }
-        }
-
         Ok(result)
     }
 
     /// No fallible work remains after catalog acquisition. In particular,
     /// raw code/environment pointers must not enter the dispatch table while
     /// an installation error can still drop their owners.
-    fn commit_batch_metadata<I>(&mut self, candidates: &[Candidate<I>]) {
+    fn commit_batch_metadata<I>(&mut self, candidates: &[Candidate<'code, I>]) {
         for candidate in candidates {
+            // Every dynamic top and import slot was just initialized in
+            // this private block. Registration cannot move the heap.
+            for slot in candidate.program.get().root_slots() {
+                let address = candidate
+                    .roots
+                    .slot_address(slot)
+                    .expect("each initialized slot is within the candidate block");
+                self.machine.register_persistent_root(address);
+            }
             self.commit_install_metadata(
-                &candidate.image,
+                candidate.program.get(),
                 &candidate.instance,
                 &candidate.environment,
             );

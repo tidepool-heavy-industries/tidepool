@@ -529,7 +529,7 @@ impl PreparedMachine<'_> {
             constructors.iter().map(|entry| &entry.declaration).chain(
                 missing
                     .iter()
-                    .flat_map(|(_, entry)| entry.image.constructor_declarations()),
+                    .flat_map(|(_, entry)| self.installation_constructors(&entry.image)),
             ),
         )?;
         let new_constructors: Vec<&ParcelConstructor> = constructors

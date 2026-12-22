@@ -67,7 +67,6 @@ use std::sync::Arc;
 use tidepool_bridge::HaskellValue;
 use tidepool_effect::{EffectRunPolicy, LivePayloadPolicy};
 use tidepool_heap::execution_descriptor::ObjectDescriptor;
-use tidepool_heap::static_region::StaticRegion;
 use tidepool_repr::execution_schema::{ResultContract, RuntimeRep, SymbolIdentity, ValueId};
 use tidepool_repr::{DataConId, PrincipalId};
 
@@ -199,7 +198,6 @@ struct InstalledProgram<'code> {
     /// Collector-updated words for this machine's tops and imports.
     roots: RootWords,
     environment: Box<InstallationEnvironment>,
-    statics: Arc<StaticRegion>,
     owned_headers: Vec<usize>,
     /// Authenticated dependencies of the exact installed import slots. Entry
     /// results conservatively retain these and their admitted argument tokens.
@@ -719,17 +717,6 @@ impl PreparedHandle {
 /// [`ExecutionError::UnknownPreparedHandle`], never a silently-skipped slot.
 pub type ImportBindings = BTreeMap<SymbolIdentity, PreparedHandle>;
 
-/// Named handles come from the receiving machine. A parcel carries the exact
-/// compiled image, so its values already follow the managed import slot order.
-enum InstallImports<'a> {
-    Handles(&'a ImportBindings),
-    Parcel {
-        words: &'a [usize],
-        reps: &'a [super::evacuation::ParcelRootRep],
-        indices: std::ops::Range<usize>,
-    },
-}
-
 /// [`PreparedMachine::park`]'s policy/evidence bundle -- grouped so the
 /// method stays under clippy's argument-count lint alongside the two
 /// identity/root parameters (`continuation`, `realm`) and the payload root
@@ -795,12 +782,10 @@ impl Drop for TemporaryRoots<'_> {
 /// Candidate registrations are unpublished until install returns successfully.
 /// Undo only registration state: a completed collection may have moved live
 /// objects, whose updated roots and nursery cursor must survive rollback.
-/// `block` is the candidate program's root block, which the caller keeps
-/// alive until this transaction has dropped: every root registered into it
-/// is deregistered here before the block can be freed.
+/// Candidate blocks are private until publication. Only staged result
+/// handles need explicit release during rollback.
 struct InstallTransaction<'a, 'code> {
     machine: &'a mut PreparedMachine<'code>,
-    blocks: Vec<(*mut u64, usize)>,
     owners: Option<tidepool_heap::gc::raw::OwnersMark>,
     stack_maps: usize,
     /// Nursery cursor after any capacity collection and before candidate
@@ -818,20 +803,6 @@ impl Drop for InstallTransaction<'_, '_> {
             }
             if let Some(start) = self.candidate_alloc_start {
                 self.machine.vmctx.alloc_ptr = start;
-            }
-            let roots: Vec<*mut *mut u8> = self
-                .blocks
-                .iter()
-                .flat_map(|&(block, words)| {
-                    (0..words).map(move |slot| {
-                        // SAFETY: candidate root blocks outlive this transaction.
-                        unsafe { block.add(slot) }.cast::<*mut u8>()
-                    })
-                })
-                .collect();
-            self.machine.machine.deregister_persistent_roots(&roots);
-            for root in roots {
-                unsafe { root.write(std::ptr::null_mut()) };
             }
             while self.machine.machine.stack_map_link_count() > self.stack_maps {
                 self.machine.machine.pop_stack_map_registry();
@@ -879,7 +850,7 @@ impl PreparedMachine<'static> {
         let id = machine.install(
             ProgramCustody::Shared(program),
             instance,
-            InstallImports::Handles(&ImportBindings::new()),
+            &ImportBindings::new(),
         )?;
         Ok((machine, id))
     }
@@ -898,7 +869,7 @@ impl<'code> PreparedMachine<'code> {
         let id = machine.install(
             ProgramCustody::Borrowed(program),
             instance,
-            InstallImports::Handles(&ImportBindings::new()),
+            &ImportBindings::new(),
         )?;
         Ok((machine, id))
     }
@@ -972,8 +943,7 @@ impl<'code> PreparedMachine<'code> {
         // literal an earlier program interned. Any content this program
         // newly needs is minted into its own returned `bytes` view (never
         // mutating this snapshot or the machine's live pool directly);
-        // `install` folds it into the live pool once this program actually
-        // installs (see `Self::install_staged`).
+        // Installation absorbs it with the rest of the program's metadata.
         let existing_bytes = self.machine.interned_bytes();
         CompiledProgram::compile_with(linked, &mut staged, &existing_bytes)
     }
@@ -985,7 +955,7 @@ impl<'code> PreparedMachine<'code> {
     /// then compiles with no further machine access, so it may run after
     /// the checkout that produced this snapshot is released; the caller
     /// installs the result through [`Self::install_program`], whose
-    /// `install_staged`/`check_absorb` reconciles this snapshot's interner
+    /// constructor check reconciles the captured interner
     /// against whatever the machine absorbed while the compile was running
     /// off-checkout (see the interner's own overlay-and-absorb doc comment).
     #[must_use]
@@ -1033,11 +1003,32 @@ impl<'code> PreparedMachine<'code> {
         imports: ImportBindings,
     ) -> Result<ProgramId, ExecutionError> {
         let instance = InstanceImage::new(&image)?;
-        self.install(
-            ProgramCustody::Shared(image),
-            instance,
-            InstallImports::Handles(&imports),
-        )
+        self.install(ProgramCustody::Shared(image), instance, &imports)
+    }
+
+    pub(super) fn installation_constructors<'a>(
+        &self,
+        compiled: &'a CompiledProgram,
+    ) -> impl Iterator<Item = &'a tidepool_repr::execution_schema::ConstructorDecl> + Clone + 'a
+    {
+        if tracing::enabled!(target: "tidepool_codegen::constructor_custody", tracing::Level::TRACE)
+        {
+            for (declaration, descriptor) in &compiled.interned_constructors {
+                let existing = self.interner.by_host(declaration.host_id);
+                tracing::trace!(
+                    target: "tidepool_codegen::constructor_custody",
+                    machine = self as *const Self as usize,
+                    source = ?compiled.certified_source,
+                    declaration = ?declaration,
+                    descriptor = Arc::as_ptr(descriptor) as usize,
+                    strong = Arc::strong_count(descriptor),
+                    existing = ?existing.map(|(known, value)| (
+                        known, Arc::as_ptr(value) as usize, Arc::strong_count(value))),
+                    "constructor custody"
+                );
+            }
+        }
+        compiled.constructor_declarations()
     }
 
     /// Match a manifest in one pass over the receiver. Each instance owns
@@ -1111,302 +1102,6 @@ impl<'code> PreparedMachine<'code> {
             environment: &source.environment,
             binding,
         })
-    }
-
-    fn install(
-        &mut self,
-        program: ProgramCustody<'code>,
-        instance: Arc<InstanceImage>,
-        imports: InstallImports<'_>,
-    ) -> Result<ProgramId, ExecutionError> {
-        self.machine
-            .begin_prepared_call()
-            .map_err(ExecutionError::Runtime)?;
-        let owners = self.machine.mark_prepared_descriptor_owners();
-        let stack_maps = self.machine.stack_map_link_count();
-        let roots = RootWords::new(program.get().root_words)?;
-        let environment = Box::new(InstallationEnvironment {
-            roots: roots.as_mut_ptr(),
-            descriptors: instance.descriptor_words.as_ptr(),
-        });
-        let block = (roots.as_mut_ptr(), roots.len());
-        let mut transaction = InstallTransaction {
-            machine: self,
-            blocks: vec![block],
-            owners,
-            stack_maps,
-            candidate_alloc_start: None,
-            provisional_handles: Vec::new(),
-            committed: false,
-        };
-        let staged = transaction.machine.install_staged(
-            program.get(),
-            &instance,
-            imports,
-            &roots,
-            &mut transaction.candidate_alloc_start,
-        );
-        // Acquire the shared owner while the install transaction can still
-        // roll descriptors and the candidate static region back. A failed
-        // borrow must never commit metadata whose program custody will drop.
-        let catalog = if staged.is_ok() {
-            transaction.machine.install_catalog_after_stage()
-        } else {
-            Ok(None)
-        };
-        if staged.is_ok() && catalog.is_ok() {
-            transaction
-                .machine
-                .commit_install_metadata(program.get(), &instance, &environment);
-        }
-        transaction.committed = staged.is_ok() && catalog.is_ok();
-        // Rollback (if any) deregisters the candidate block's roots while
-        // `program` still owns the block.
-        drop(transaction);
-        let (statics, sites) = staged?;
-        if let Some(catalog) = catalog? {
-            self.static_catalog = Some(catalog);
-        }
-        let compiled = program.get();
-        let image_instance = compiled.image_instance_id();
-        // Shared descriptors (interned constructors, external wrappers) have
-        // no owner; retiring this program leaves them.
-        let shared: HashSet<usize> = compiled
-            .interned_constructors
-            .iter()
-            .map(|(_, descriptor)| descriptor.initial_header_word())
-            .chain(compiled.externals.headers())
-            .collect();
-        let owned_headers: Vec<usize> = instance
-            .descriptors
-            .iter()
-            .map(|descriptor| descriptor.initial_header_word())
-            .filter(|header| !shared.contains(header))
-            .collect();
-        // Codegen is charged to whichever install is first to pay for it --
-        // the machine that actually compiled this image, whether that
-        // happened here or on another machine that installed it earlier and
-        // handed it here as a `Shared` `Arc`. A shared install adds 0 to
-        // this machine's own lifetime counters, matching the field docs on
-        // `compiled_functions`/`compiled_code_bytes` ("how much code
-        // generation did THIS machine pay for").
-        if compiled.charge_codegen_once() {
-            self.compiled_functions += compiled.pipeline.functions_defined();
-            self.compiled_code_bytes += compiled.pipeline.code_bytes();
-        }
-        let id = ProgramId(self.next_program);
-        self.next_program += 1;
-        self.header_owners
-            .extend(owned_headers.iter().map(|&header| (header, id)));
-        if !statics.is_empty() {
-            self.region_owners.insert(statics.address_range().start, id);
-        }
-        self.programs.retained.insert(
-            id,
-            InstalledProgram {
-                attachment: RootAttachment::Attached,
-                program,
-                instance,
-                roots,
-                environment,
-                statics,
-                owned_headers,
-                sites,
-            },
-        );
-        tracing::info!(target: "tidepool_codegen::image_install", image_instance, process_id = std::process::id(), machine_owner = self as *const Self as usize, program = id.0, outcome = "machine_published", "native image install");
-        Ok(id)
-    }
-
-    fn bind_instance_imports(
-        &self,
-        compiled: &CompiledProgram,
-        mut imports: InstallImports<'_>,
-        block: &RootWords,
-    ) -> Result<BTreeMap<usize, SiteDependencies>, ExecutionError> {
-        let mut sites = BTreeMap::new();
-        let mut evaluated_checks: Vec<(usize, &super::plan::ImportSlot)> = Vec::new();
-        for slot in &compiled.import_slots {
-            if let Some(literal) = &slot.literal {
-                block.write(slot.slot, literal.as_ptr() as u64)?;
-                continue;
-            }
-            let require_rep = |rep| {
-                if rep != slot.rep {
-                    return Err(ExecutionError::ImportShape {
-                        identity: Box::new(slot.identity.clone()),
-                        expected: ImportShapeFact::Representation(slot.rep),
-                        found: ImportShapeFact::Representation(rep),
-                    });
-                }
-                Ok(())
-            };
-            let pointer = match &mut imports {
-                InstallImports::Handles(bindings) => {
-                    let handle = bindings
-                        .get(&slot.identity)
-                        .ok_or(ExecutionError::UnknownPreparedHandle)?;
-                    require_rep(handle.rep)?;
-                    let entry = self
-                        .handles
-                        .handle(handle.raw)
-                        .ok_or(ExecutionError::UnknownPreparedHandle)?;
-                    if !entry.sites.is_empty() {
-                        sites.insert(slot.slot, entry.sites.clone());
-                    }
-                    unsafe { entry.slot.current() as usize }
-                }
-                InstallImports::Parcel {
-                    words,
-                    reps,
-                    indices,
-                } => {
-                    let index = indices.next().ok_or(ExecutionError::Invariant(
-                        "import_parcel: missing managed import",
-                    ))?;
-                    require_rep(reps[index].runtime_rep())?;
-                    words[index]
-                }
-            };
-            if pointer == 0 {
-                return Err(ExecutionError::UnknownPreparedHandle);
-            }
-            if slot.required_evaluated {
-                evaluated_checks.push((pointer, slot));
-            }
-            block.write(slot.slot, pointer as u64)?;
-        }
-        // Pass 2, one observation heap built only if some verified import
-        // actually needs the evaluatedness check -- most installs need no
-        // heap read at all.
-        if !evaluated_checks.is_empty() {
-            let heap = self.observation_heap()?;
-            for (pointer, slot) in evaluated_checks {
-                if !heap.resolves_to_whnf_value(pointer)? {
-                    return Err(ExecutionError::ImportShape {
-                        identity: Box::new(slot.identity.clone()),
-                        expected: ImportShapeFact::Evaluated(true),
-                        found: ImportShapeFact::Evaluated(false),
-                    });
-                }
-            }
-        }
-
-        match imports {
-            InstallImports::Handles(bindings) => {
-                bind_exact_imports(compiled, block, |_, slot| {
-                    self.native_export(*bindings.get(&slot.identity)?)
-                })?;
-            }
-            InstallImports::Parcel { indices, .. } => {
-                if !indices.is_empty() {
-                    return Err(ExecutionError::Invariant(
-                        "import_parcel: extra managed import",
-                    ));
-                }
-            }
-        }
-        Ok(sites)
-    }
-
-    fn install_staged(
-        &mut self,
-        compiled: &CompiledProgram,
-        instance: &InstanceImage,
-        imports: InstallImports<'_>,
-        block: &RootWords,
-        candidate_alloc_start: &mut Option<*mut u8>,
-    ) -> Result<(Arc<StaticRegion>, BTreeMap<usize, SiteDependencies>), ExecutionError> {
-        if tracing::enabled!(target: "tidepool_codegen::constructor_custody", tracing::Level::TRACE)
-        {
-            for (declaration, descriptor) in &compiled.interned_constructors {
-                if declaration.identity.symbol.occurrence == "RunRequest"
-                    || declaration.identity.family.symbol.occurrence == "AgentProtocol"
-                    || declaration.host_id == tidepool_repr::DataConId(18347625841861181856)
-                {
-                    let existing = self.interner.by_host(declaration.host_id);
-                    tracing::trace!(
-                        target: "tidepool_codegen::constructor_custody",
-                        machine = self as *const Self as usize,
-                        source = ?compiled.certified_source,
-                        declaration = ?declaration,
-                        descriptor = Arc::as_ptr(descriptor) as usize,
-                        strong = Arc::strong_count(descriptor),
-                        existing = ?existing.map(|(known, value)| (
-                            known, Arc::as_ptr(value) as usize, Arc::strong_count(value))),
-                        "constructor custody"
-                    );
-                }
-            }
-        }
-        // A constructor identity this machine already shares must be
-        // declared identically, with the same descriptor, by the incoming
-        // program; otherwise nothing is absorbed and nothing else happens.
-        // Validate only: the machine's interner is extended at the very end,
-        // after every fallible step, so a refused install leaves it as is.
-        self.interner
-            .check_absorb(compiled.constructor_declarations())?;
-
-        // Fill the private block before any collection. Check every handle
-        // and representation before asking for an observation heap, which
-        // doesn't exist yet on the first install.
-        let sites = self.bind_instance_imports(compiled, imports, block)?;
-        let statics = Arc::clone(&instance.statics);
-        let heap_tops: HashSet<_> = instance.heap_top_specs.iter().map(|spec| spec.id).collect();
-        for (&id, &slot) in &compiled.top_slots {
-            if heap_tops.contains(&id) {
-                continue;
-            }
-            let value = statics
-                .entry(id)
-                .or_else(|| {
-                    compiled
-                        .byte_tops
-                        .get(&id)
-                        .map(|bytes| bytes.as_ptr() as usize)
-                })
-                .ok_or(ExecutionError::MissingEntry(id))?;
-            block.write(slot, value as u64)?;
-        }
-
-        let heap_reserve = heap_top_extent(&instance.heap_top_specs)?;
-        // A heap top can capture an import. Publish its traced slot before
-        // reserving space so initialization reads the post-collection address.
-        for slot in compiled.managed_imports() {
-            let root = block
-                .slot_address(slot.slot)
-                .ok_or(ExecutionError::UnknownPreparedHandle)?;
-            self.machine.register_persistent_root(root);
-        }
-        let base = self.reserve_heap_tops([(compiled, instance)], heap_reserve)?;
-        *candidate_alloc_start = Some(base);
-        let heap_used = initialize_heap_tops(
-            base,
-            heap_reserve,
-            &instance.heap_top_specs,
-            &compiled.top_slots,
-            block,
-            &statics,
-            &compiled.byte_tops,
-            &compiled.bytes,
-            &compiled.import_slots,
-        )
-        .map_err(|cause| runtime_error(&self.machine, cause))?;
-        self.vmctx.alloc_ptr = unsafe { base.add(heap_used) };
-
-        // Heap tops persist with the machine. They must not share the
-        // run-scoped registry that a call frame truncates on native unwind.
-        for spec in &instance.heap_top_specs {
-            if let Some(root) = compiled
-                .top_slots
-                .get(&spec.id)
-                .and_then(|&slot| block.slot_address(slot))
-            {
-                self.machine.register_persistent_root(root);
-            }
-        }
-
-        Ok((statics, sites))
     }
 
     /// From the returned cursor until commit or rollback, the caller owns
@@ -1964,7 +1659,7 @@ impl<'code> PreparedMachine<'code> {
         self.machine
             .retire_prepared_constructors(&installed.owned_headers);
         self.machine
-            .retire_prepared_descriptors(&installed.owned_headers, &installed.statics);
+            .retire_prepared_descriptors(&installed.owned_headers, &installed.instance.statics);
         // 4. Stack maps, by identity.
         self.machine
             .remove_stack_map_registry(&compiled.pipeline.stack_maps);
@@ -1975,7 +1670,7 @@ impl<'code> PreparedMachine<'code> {
         //    address and, unlike a static region, an interned literal
         //    cannot be proven ownerless by header identity alone.
         self.region_owners
-            .remove(&installed.statics.address_range().start);
+            .remove(&installed.instance.statics.address_range().start);
         // 6-8. The block, the receipt entry and the code go with `installed`.
         block.len()
     }
