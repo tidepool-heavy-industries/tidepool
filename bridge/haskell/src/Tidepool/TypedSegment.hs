@@ -449,8 +449,8 @@ closeTypedSegment environment globals pending = do
           applyInputs ordinal (substExpr substitution body) rest
     applyInputs ordinal _ _ = throwIO (UnprovedItemParameters ordinal)
 
--- Only the actual item roots become lexical exports of the executable target.
--- The private checker classes served inference and confer no published type.
+-- Item and ABI roots are the driver's only lexical exports. Interface metadata
+-- can require further local definitions even when no item calls them.
 installTypedSegmentRoots :: HscEnv -> PendingTypedSegment -> ModGuts -> IO (TypedSegment,ModGuts)
 installTypedSegmentRoots environment pending guts = do
   let segment = pendingSegmentValue pending
@@ -460,7 +460,7 @@ installTypedSegmentRoots environment pending guts = do
   let synthetic constructor = nameModule_maybe (tyConName constructor) == Just (mg_module guts)
         && occNameString (nameOccName (tyConName constructor)) `elem` ["TidepoolCellExpression", "TidepoolCellPure"]
       privateTypes = filter synthetic (mg_tcs guts)
-      mentionsPrivate ty = any (`elementOfUniqSet` tyConsOfType ty) privateTypes
+      mentionsPrivate = mentionsType privateTypes
       roots = typedSegmentRoots segment
       recordFields = [field
         | constructor <- mg_tcs guts, isAlgTyCon constructor
@@ -534,8 +534,11 @@ installTypedSegmentRoots environment pending guts = do
           ++ " unique=" ++ show (varUnique reference) ++ " bound=True type_eq=True"
       pure (demandedGroups current (nonDetEltsUniqSet (exprFreeVars core))))
       selected (bindingExpressions binding)) Map.empty roots
-  -- Shared demanded groups are checked once, with their complete Rec scope.
-  forM_ (Map.elems support) $ \binding -> do
+  -- The graph includes the issued roots too. Keep only the original prefix
+  -- here so a reference to another entry never emits or checks it twice.
+  let firstRoot = length (mg_binds guts)
+      helpers = Map.elems (Map.takeWhileAntitone (< firstRoot) support)
+  forM_ helpers $ \binding -> do
     checkBindingType (-1) binding
     forM_ (bindingExpressions binding) $ \rhs -> do
       checkReferences (-1) rhs
@@ -543,10 +546,13 @@ installTypedSegmentRoots environment pending guts = do
   -- The selected groups retain the original SCC order. Tidy synthesizes
   -- class selectors from mg_tcs and looks up every mg_insts dictionary, so
   -- retire a private checker together with its instances or keep it intact.
-  let selected = Map.elems support ++ roots
+  let selected = helpers ++ roots
       exported = guts { mg_exports = [Avail (idName identifier) | NonRec identifier _ <- roots] }
       executable
-        | canSliceDriver environment guts privateTypes selected =
+        -- Even a pure discard publishes its observed nominal type heads.
+        | not (any (mentionsPrivate . typedObservationValueType)
+            [value | item <- typedSegmentItems segment, Just value <- [typedItemObservation item]])
+        , canSliceDriver environment guts privateTypes selected =
             exported { mg_binds = selected, mg_tcs = [], mg_insts = []
                      , mg_inst_env = foldl' deleteDFunFromInstEnv (mg_inst_env guts)
                          (map instanceDFunId (mg_insts guts)) }
@@ -574,9 +580,13 @@ installTypedSegmentRoots environment pending guts = do
     bindingExpressions (NonRec _ rhs) = [rhs]
     bindingExpressions (Rec values) = map snd values
 
--- A value-only driver may discard all non-demanded declarations. An ordinary
--- local type, instance, pattern, foreign export or rule adds interface roots
--- independent of executable demand. Leave that graph for the module pipeline.
+mentionsType :: [TyCon] -> Type -> Bool
+mentionsType constructors ty = any (`elementOfUniqSet` mentioned) constructors
+  where mentioned = tyConsOfType ty
+
+-- A driver containing only value bindings and the private checker classes
+-- can lower the selected groups alone. Other declarations, rules and foreign
+-- exports introduce independent interface roots. Keep their full module.
 canSliceDriver :: HscEnv -> ModGuts -> [TyCon] -> [CoreBind] -> Bool
 canSliceDriver environment guts privateTypes selected =
   all checker (mg_tcs guts)
@@ -594,8 +604,7 @@ canSliceDriver environment guts privateTypes selected =
       Just cls -> map occurrence (classAllSelIds cls) ==
         ["__tidepoolCellExpression" | occNameString (nameOccName (className cls)) == "TidepoolCellExpression"]
       Nothing -> False
-    private ty = any (`elementOfUniqSet` constructors) privateTypes
-      where constructors = tyConsOfType ty
+    private = mentionsType privateTypes
     -- Free local Ids suffice for support selection, but class operations can
     -- be global Ids and a newtype dictionary can survive only in a coercion.
     -- Rules and stable unfoldings supply additional Core outside the RHS.

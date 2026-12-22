@@ -194,9 +194,10 @@ typedSegmentNativePreparation = bracket temporary removeDirectoryRecursive $ \ro
       includes = [root, fixtures, effects, prelude]
   withResidentPipelineSelectedRequests includes $ \runRequest ->
     forM_ (zip [0 :: Int ..] preparationCases) $ \(index, (name, expected)) -> do
-      fixtureBody <- if name == "live-checker"
-        then pure "_ <- invokeChecker (4 :: Int)\n"
-        else readFile (fixtures </> name ++ ".hs")
+      fixtureBody <- case name of
+        "live-checker" -> pure "_ <- invokeChecker (4 :: Int)\n"
+        "observed-checker" -> pure "(Proxy :: Proxy (TidepoolCellPure Int))\n"
+        _ -> readFile (fixtures </> name ++ ".hs")
       let body = (if name == "let-poly" then "import AliasShadowLabels\n" else "") ++ fixtureBody
       helpers <- case name of
         "template-helper-use" -> readFile (fixtures </> "template-helper-definitions.hs")
@@ -247,7 +248,7 @@ typedSegmentNativePreparation = bracket temporary removeDirectoryRecursive $ \ro
           let issued = bindersOfBinds (TypedSegment.typedSegmentRoots segment)
           owner <- maybe (fail (name ++ ": checked root lacks an owner")) pure
             (nameModule_maybe (varName (TypedSegment.typedSegmentOriginalRoot segment)))
-          when (name == "bare-bottom" && not (null issued))
+          when (name `elem` ["bare-bottom", "observed-checker"] && not (null issued))
             (fail "a bare pure observation retained executable or ABI roots")
           when (name `elem` ["wildcard-action", "bang-wildcard-action", "refutable-failure"]
               && null (mapMaybe TypedSegment.typedItemRoot (TypedSegment.typedSegmentItems segment)))
@@ -267,11 +268,11 @@ typedSegmentNativePreparation = bracket temporary removeDirectoryRecursive $ \ro
           let details = hm_details (finalizedHomeModInfo finalized)
               instances = instEnvElts (md_insts details)
               classes = typeEnvTyCons (md_types details)
-              live = name == "live-checker"
+              live = name `elem` ["live-checker", "observed-checker"]
           unless (length instances == (if live then 4 else 0)
               && length classes == (if live then 2 else 0)
               && ("__tidepoolCellExpression" `elem` map getOccString (Set.toList emitted)) == live)
-            (fail (name ++ ": finalized checker instances disagree with actual helper demand: "
+            (fail (name ++ ": finalized checker instances disagree with the live Core or observation type: "
               ++ show (map getOccString (Set.toList emitted))))
           forM_ issued $ \identifier -> unless
               (varName identifier `Set.member` pmOriginalTopNames target
@@ -662,7 +663,8 @@ preparationCases =
     , "lazy-nested-bottom", "applied-original", "substitution-shadow", "bare-bottom"
     , "constrained-open-let", "zero-let-lazy", "zero-let-bang", "zero-let-strict"
     , "strict-closure-let", "wildcard-action", "bang-wildcard-action"
-    , "refutable-failure", "authored-helper-alias", "template-helper-use", "live-checker" ]]
+    , "refutable-failure", "authored-helper-alias", "template-helper-use"
+    , "live-checker", "observed-checker" ]]
   ++ [(name, PrepareTypedRefusal) | name <-
     [ "unresolved-action", "unresolved-dependent"
     , "unresolved-phantom-action", "open-let", "cross-item-existential" ]]
