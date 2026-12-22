@@ -2,7 +2,7 @@
 -- Only the codecs below can complete its deferred encoded representations.
 module Tidepool.FinalizedModule.Internal
   ( FinalizedModule, newFinalizedModule, finalizedHomeModInfo, finalizedTidyGuts
-  , FinalizedCoreFailure(..), UnsupportedCoreMetadata(..), isUnsupportedFinalizedCore
+  , emptyForeignStubs, FinalizedCoreFailure(..), UnsupportedCoreMetadata(..), isUnsupportedFinalizedCore
   , captureFinalizedCore, captureFinalizedInterface, decodeFinalizedCore, attachFinalizedCore
   , finalizedCoreSiteInstances, serializeOriginalInterface, finalizedInterfaceNameCache, sameFinalizedInterfaceOwner
   , CompletedModuleInterface, retainCompletedModuleInterface, completedModuleInterfaceFinalized

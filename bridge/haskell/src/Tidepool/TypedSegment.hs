@@ -17,8 +17,9 @@ module Tidepool.TypedSegment
   , TypedSegmentFailure(..), captureTypedSegment, closeTypedSegment, installTypedSegmentRoots
   ) where
 
-import Data.Maybe (isJust)
+import Data.Maybe (isJust, isNothing)
 import Tidepool.TypedSegment.Types
+import Tidepool.FinalizedModule.Internal (emptyForeignStubs)
 import Control.Exception (throwIO, catch)
 import Tidepool.DiagJson (Diag(..), DiagSeverity(..), SourceRejection(..), spanOf)
 import Control.Monad (foldM, forM, forM_, unless, when)
@@ -38,6 +39,8 @@ import GHC.Driver.Config.Core.Lint (initLintConfig)
 import GHC.Core.Lint (lintExpr)
 import GHC.Data.Bag (bagToList)
 import GHC.Driver.Ppr (showSDoc)
+import GHC.Driver.Session (xopt)
+import GHC.LanguageExtensions.Type qualified as LangExt
 import GHC.Core.Make (mkCoreLets, mkCoreTup, mkCoreConApps)
 import GHC.Core.FVs (bindFreeVars, exprFreeVars, varTypeTyCoVars)
 import GHC.Core.Subst (mkEmptySubst, extendSubst, substExpr)
@@ -53,31 +56,32 @@ import GHC.Types.Basic (Boxity(..))
 import GHC.Builtin.Types (zonkAnyTyCon, unitTy, unitDataCon, manyDataConTy, intDataCon)
 import GHC.Builtin.Types.Prim (intPrimTy)
 import Data.Map.Strict qualified as Map
-import GHC.Core (Expr(..), Bind(..), CoreExpr, CoreBind, bindersOf, mkApps, mkLams, collectArgs)
+import GHC.Core (Expr(..), Bind(..), Alt(..), isStableUnfolding, CoreExpr, CoreBind, bindersOf, mkApps, mkLams, collectArgs)
 import GHC.Core.Type
-  ( Type, splitTyConApp_maybe, splitFunTy_maybe, getTyVar_maybe, tyConsOfType, tyCoVarsOfType, mkVisFunTyMany, mkTyVarTy )
-import GHC.Core.TyCo.Rep (Scaled(..))
+  ( splitTyConApp_maybe, splitFunTy_maybe, getTyVar_maybe, tyConsOfType, tyCoVarsOfType, mkVisFunTyMany, mkTyVarTy )
+import GHC.Core.TyCo.Rep (Scaled(..), Type(CoercionTy))
 import GHC.Core.TyCo.Compare (eqType)
-import GHC.Core.TyCon (TyCon, tyConName, isAlgTyCon, tyConDataCons)
+import GHC.Core.TyCon (TyCon, tyConName, isAlgTyCon, tyConDataCons, tyConClass_maybe)
 import GHC.Core.DataCon (dataConFieldLabels)
 import GHC.Core.PatSyn (patSynFieldLabels, patSynMatcher, patSynBuilder)
 import GHC.Types.FieldLabel (flSelector)
-import GHC.Types.Name.Set (mkNameSet, elemNameSet)
+import GHC.Types.Name.Set (mkNameSet, elemNameSet, isEmptyNameSet)
+import GHC.Types.DefaultEnv (defaultList, cd_class, cd_types)
 import GHC.Data.FastString (fsLit)
 import GHC.Driver.Env (HscEnv, hsc_HPT, hsc_dflags, hsc_NC)
 import GHC.Driver.Env.Types (hsc_unit_env)
 import GHC.Tc.Types (TcGblEnv, tcg_mod, tcg_type_env, tcg_binds, tcg_rn_decls, tcg_ev_binds)
 import GHC.Tc.Utils.TcType (tcSplitSigmaTy)
 import GHC.Types.Avail (AvailInfo(..), availNames)
-import GHC.Types.Id (Id, idName, idType, isLocalId, mkExportedVanillaId, setIdType, setIdExported, setIdNotExported, isClassOpId_maybe)
-import GHC.Core.Class (className)
-import GHC.Core.InstEnv (instanceDFunId)
+import GHC.Types.Id (Id, idName, idType, isLocalId, mkExportedVanillaId, setIdType, setIdExported, setIdNotExported, isClassOpId_maybe, idHasRules, realIdUnfolding)
+import GHC.Core.Class (className, classAllSelIds)
+import GHC.Core.InstEnv (instanceDFunId, is_cls_nm, deleteDFunFromInstEnv)
 import GHC.Core.ConLike (ConLike(..))
 import GHC.Types.Name (nameModule_maybe, nameOccName, nameSrcSpan)
 import GHC.Types.Name.Occurrence (occNameString)
 import GHC.Types.PkgQual (PkgQual(OtherPkg))
 import GHC.Types.TypeEnv (typeEnvIds)
-import GHC.Types.Var (TyVar, isId, varUnique)
+import GHC.Types.Var (TyVar, isId, varType, varUnique)
 import GHC.Unit.Env (ue_units)
 import GHC.Unit.Finder (FindResult(..), findImportedModule)
 import GHC.Unit.Home.ModInfo (lookupHpt, hm_iface, hm_details)
@@ -92,7 +96,7 @@ import System.IO (hPutStrLn, stderr)
 import Tidepool.ResumePackage (resolveResumeInterface)
 import GHC.IfaceToCore (typecheckIface)
 import GHC.Tc.Utils.Monad (initIfaceCheck)
-import Tidepool.Timing (readTimingEnabled)
+import Tidepool.Timing (readTimingEnabled, emitCount)
 import Tidepool.Json (jsonString)
 import GHC.Utils.Outputable (ppr)
 
@@ -512,9 +516,6 @@ installTypedSegmentRoots environment pending guts = do
         Just (_,index,binding) -> demandedGroups (Map.insert index binding selected)
           (nonDetEltsUniqSet (foldl' unionVarSet (bindFreeVars binding)
             (map varTypeTyCoVars (bindersOf binding))) ++ rest)
-  -- Keep the whole compiler graph, including support SCCs. Only issued roots
-  -- and metadata-mandated Ids remain externally retained. Ordinary GHC DCE
-  -- owns unused inference scaffolding; mg_exports names only the issued roots.
   support <- foldM (\selected binding -> do
     let ordinal = case [plannedItemOrdinal (typedItemPlan item)
           | item <- typedSegmentItems segment, Just root <- [typedItemRoot item], root `elem` bindersOf binding] of
@@ -539,8 +540,20 @@ installTypedSegmentRoots environment pending guts = do
     forM_ (bindingExpressions binding) $ \rhs -> do
       checkReferences (-1) rhs
       checkItemCore environment (-1) identifiers rhs
-  pure (segment, guts { mg_binds = bindings
-            , mg_exports = [Avail (idName identifier) | NonRec identifier _ <- roots] })
+  -- The selected groups retain the original SCC order. Tidy synthesizes
+  -- class selectors from mg_tcs and looks up every mg_insts dictionary, so
+  -- retire a private checker together with its instances or keep it intact.
+  let selected = Map.elems support ++ roots
+      exported = guts { mg_exports = [Avail (idName identifier) | NonRec identifier _ <- roots] }
+      executable
+        | canSliceDriver environment guts privateTypes selected =
+            exported { mg_binds = selected, mg_tcs = [], mg_insts = []
+                     , mg_inst_env = foldl' deleteDFunFromInstEnv (mg_inst_env guts)
+                         (map instanceDFunId (mg_insts guts)) }
+        | otherwise = exported { mg_binds = bindings }
+  emitCount timing "world.cell.driver_groups_removed"
+    (fromIntegral (length bindings - length (mg_binds executable)))
+  pure (segment, executable)
   where
     addDefinition graph (identifier,index,binding) = case lookupVarEnv graph identifier of
       Just _ -> throwIO (OpenItemCore (-1) [occurrence identifier])
@@ -560,6 +573,48 @@ installTypedSegmentRoots environment pending guts = do
     bindingPairs (Rec values) = values
     bindingExpressions (NonRec _ rhs) = [rhs]
     bindingExpressions (Rec values) = map snd values
+
+-- A value-only driver may discard all non-demanded declarations. An ordinary
+-- local type, instance, pattern, foreign export or rule adds interface roots
+-- independent of executable demand. Leave that graph for the module pipeline.
+canSliceDriver :: HscEnv -> ModGuts -> [TyCon] -> [CoreBind] -> Bool
+canSliceDriver environment guts privateTypes selected =
+  all checker (mg_tcs guts)
+  && all ((`elem` map tyConName privateTypes) . is_cls_nm) (mg_insts guts)
+  && null (mg_patsyns guts) && null (mg_fam_insts guts) && null (mg_rules guts)
+  && null (mg_complete_matches guts) && null (mg_anns guts)
+  && isEmptyNameSet (mg_boot_exports guts) && isNothing (mg_modBreaks guts)
+  && not (xopt LangExt.StaticPointers (hsc_dflags environment))
+  && null (mg_foreign_files guts) && emptyForeignStubs environment (mg_foreign guts)
+  && all (\d -> cd_class d `notElem` privateTypes && not (any private (cd_types d)))
+      (defaultList (mg_defaults guts))
+  && all independent selected
+  where
+    checker tc = tc `elem` privateTypes && case tyConClass_maybe tc of
+      Just cls -> map occurrence (classAllSelIds cls) ==
+        ["__tidepoolCellExpression" | occNameString (nameOccName (className cls)) == "TidepoolCellExpression"]
+      Nothing -> False
+    private ty = any (`elementOfUniqSet` constructors) privateTypes
+      where constructors = tyConsOfType ty
+    -- Free local Ids suffice for support selection, but class operations can
+    -- be global Ids and a newtype dictionary can survive only in a coercion.
+    -- Rules and stable unfoldings supply additional Core outside the RHS.
+    binder v = not (private (varType v))
+      && not (isId v && (idHasRules v || isStableUnfolding (realIdUnfolding v)))
+    independent (NonRec v rhs) = binder v && body rhs
+    independent (Rec pairs) = all (\(v,rhs) -> binder v && body rhs) pairs
+    body (Var v) = nameModule_maybe (idName v) /= Just (mg_module guts)
+      || (isLocalId v && not (private (idType v)))
+    body (Lit _) = True
+    body (App f a) = body f && body a
+    body (Lam v e) = binder v && body e
+    body (Let b e) = independent b && body e
+    body (Case e v ty alts) = body e && binder v && not (private ty)
+      && all (\(Alt _ vs rhs) -> all binder vs && body rhs) alts
+    body (Cast e co) = body e && not (private (CoercionTy co))
+    body (Tick _ e) = body e
+    body (Type ty) = not (private ty)
+    body (Coercion co) = not (private (CoercionTy co))
 
 checkClosedType :: Int -> Type -> IO ()
 checkClosedType ordinal ty = do

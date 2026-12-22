@@ -14,6 +14,7 @@ import qualified Data.Set as Set
 import qualified Data.Map.Strict as Map
 import GHC
 import GHC.Core (bindersOfBinds)
+import GHC.Core.InstEnv (instEnvElts)
 import GHC.Driver.Session (PackageDBFlag(..), PkgDbRef(..))
 import GHC.Driver.Env.Types (HscEnv, hsc_NC, hsc_unit_env)
 import GHC.Driver.Backend (noBackend)
@@ -30,14 +31,14 @@ import GHC.Types.Name (getOccString, nameModule_maybe, nameOccName, nameUnique)
 import GHC.Types.Name.Cache (NameCache(..), lookupOrigNameCache)
 import GHC.Types.Name.Occurrence (OccName)
 import GHC.Types.Avail (availNames)
-import GHC.Types.TypeEnv (typeEnvIds)
+import GHC.Types.TypeEnv (typeEnvIds, typeEnvTyCons)
 import GHC.Types.Var (varName)
 import GHC.Types.Id (idType)
 import GHC.Tc.Types (tcg_type_env)
 import GHC.Types.Unique (getKey)
 import GHC.Iface.Syntax (IfaceConDecl(..), IfaceConDecls(..), IfaceDecl(..))
 import GHC.Types.FieldLabel (FieldSelectors(..), flHasFieldSelector, flSelector)
-import GHC.Unit.Module.ModDetails (md_types)
+import GHC.Unit.Module.ModDetails (md_types, md_insts)
 import GHC.Unit.Module.ModIface (mi_decls, mi_exports, mi_module)
 import GHC.Unit.Home.ModInfo (hm_details, hm_iface, lookupHpt)
 import GHC.Driver.Env (hsc_HPT)
@@ -193,11 +194,14 @@ typedSegmentNativePreparation = bracket temporary removeDirectoryRecursive $ \ro
       includes = [root, fixtures, effects, prelude]
   withResidentPipelineSelectedRequests includes $ \runRequest ->
     forM_ (zip [0 :: Int ..] preparationCases) $ \(index, (name, expected)) -> do
-      fixtureBody <- readFile (fixtures </> name ++ ".hs")
+      fixtureBody <- if name == "live-checker"
+        then pure "_ <- invokeChecker (4 :: Int)\n"
+        else readFile (fixtures </> name ++ ".hs")
       let body = (if name == "let-poly" then "import AliasShadowLabels\n" else "") ++ fixtureBody
-      helpers <- if name == "template-helper-use"
-        then readFile (fixtures </> "template-helper-definitions.hs")
-        else pure ""
+      helpers <- case name of
+        "template-helper-use" -> readFile (fixtures </> "template-helper-definitions.hs")
+        "live-checker" -> pure "invokeChecker :: Int -> Eff '[] ()\ninvokeChecker = __tidepoolCellExpression"
+        _ -> pure ""
       let template = preparationTemplateWithHelpers ("TypedPrepared" ++ show index) helpers
       wholePlan <- analyzeOrderedCellWithFlags flags template body >>= either (fail . show) pure
       sourcePlan <- fixtureExecutableSegment name wholePlan
@@ -258,6 +262,17 @@ typedSegmentNativePreparation = bracket temporary removeDirectoryRecursive $ \ro
                 , identifier <- case binding of
                     Stg.StgNonRec identifier _ -> [identifier]
                     Stg.StgRec bindings -> map fst bindings]
+          finalized <- maybe (fail (name ++ ": missing finalized driver")) pure
+            (Map.lookup (moduleName owner) (pprFinalizedModules prepared))
+          let details = hm_details (finalizedHomeModInfo finalized)
+              instances = instEnvElts (md_insts details)
+              classes = typeEnvTyCons (md_types details)
+              live = name == "live-checker"
+          unless (length instances == (if live then 4 else 0)
+              && length classes == (if live then 2 else 0)
+              && ("__tidepoolCellExpression" `elem` map getOccString (Set.toList emitted)) == live)
+            (fail (name ++ ": finalized checker instances disagree with actual helper demand: "
+              ++ show (map getOccString (Set.toList emitted))))
           forM_ issued $ \identifier -> unless
               (varName identifier `Set.member` pmOriginalTopNames target
                 && varName identifier `Set.member` emitted)
@@ -647,7 +662,7 @@ preparationCases =
     , "lazy-nested-bottom", "applied-original", "substitution-shadow", "bare-bottom"
     , "constrained-open-let", "zero-let-lazy", "zero-let-bang", "zero-let-strict"
     , "strict-closure-let", "wildcard-action", "bang-wildcard-action"
-    , "refutable-failure", "authored-helper-alias", "template-helper-use" ]]
+    , "refutable-failure", "authored-helper-alias", "template-helper-use", "live-checker" ]]
   ++ [(name, PrepareTypedRefusal) | name <-
     [ "unresolved-action", "unresolved-dependent"
     , "unresolved-phantom-action", "open-let", "cross-item-existential" ]]
