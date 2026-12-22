@@ -14753,11 +14753,9 @@ mod authored_publication_tests {
     #[test]
     fn real_owner_transfer_refuses_stale_cell_source_under_unrelated_open_owner() {
         use crate::session::{
-            resident_cell_check_template, resident_workbench_templates, PersistentSession,
-            PublicManifestCommit, RecoveryPublicOwner, RecoveryRunAuthority,
-            RecoverySuccessorAuthority, SourceImports, TemplateSelector,
+            PersistentSession, PublicManifestCommit, RecoveryPublicOwner, RecoveryRunAuthority,
+            RecoverySuccessorAuthority,
         };
-        use tidepool_toolchain::checked_cell::CellRecipe;
         use tracing_subscriber::prelude::*;
 
         struct Successor {
@@ -14795,7 +14793,7 @@ mod authored_publication_tests {
                 _: &tracing::span::Id,
                 _: tracing_subscriber::layer::Context<'_, S>,
             ) {
-                if attrs.metadata().name() == "cell_program.prepare" {
+                if attrs.metadata().name() == "cell_program.setup" {
                     self.preparation.fetch_add(1, Ordering::SeqCst);
                 }
                 if attrs.metadata().target() == "tidepool_extract_cmd::endpoint"
@@ -14865,30 +14863,10 @@ mod authored_publication_tests {
             )
             .unwrap(),
         );
-        let view = execution.view().unwrap();
-        let imports = view.turn_imports(&SourceImports::new());
-        let templates = resident_workbench_templates(effects.preamble(), effects.row(), &imports);
-        let specification = CellRecipe::new(
-            "_ <- pure ()".to_string(),
-            resident_cell_check_template(effects.preamble(), effects.row(), &imports),
-            templates
-                .iter()
-                .map(|template| {
-                    let kind = match template.kind {
-                        TemplateSelector::Decl => "decl",
-                        TemplateSelector::Bind => "bind",
-                        TemplateSelector::BindDiscard => "binddiscard",
-                        TemplateSelector::Expr => "expr",
-                    };
-                    (kind.to_owned(), template.source.clone())
-                })
-                .collect(),
-            view.injected_module_names(),
-        )
-        .unwrap();
-        let admission = crate::session::world_cell_test_support::plan_fixture_specification_for(
+        let admission = crate::session::world_cell_test_support::plan_fixture_cell_for(
             &mut original,
-            crate::session::world_cell_test_support::world_recipe(&specification),
+            &recipe,
+            "_ <- pure ()",
             execution,
         )
         .unwrap();
@@ -14905,7 +14883,7 @@ mod authored_publication_tests {
         let observation = ProducerObservation::default();
         let subscriber = tracing_subscriber::registry().with(observation.clone());
         tracing::subscriber::with_default(subscriber, || {
-            let positive = unrelated
+            let positive = source
                 .with_source_compiler_transaction(
                     tidepool_toolchain::artifacts::CompileWorkload::Foreground,
                     crate::CompilerTransactionCancellation::new(),
@@ -14946,22 +14924,54 @@ mod authored_publication_tests {
                 .unwrap();
             assert_eq!(original.public_visibility_snapshot_in(source.scope()).unwrap(), original_before,
                 "sealing the fresh driver preserves its local visibility; it does not issue the durable predecessor");
+            // Open the transaction while A is valid, then transfer before
+            // this same transaction admits any compiler work.
+            let stale = source
+                .with_source_compiler_transaction(
+                    tidepool_toolchain::artifacts::CompileWorkload::Foreground,
+                    crate::CompilerTransactionCancellation::new(),
+                    None,
+                    |_| {},
+                    |transaction, report| {
+                        assert!(matches!(
+                            original
+                                .transfer_recovered_public_owner(
+                                    &owner(1),
+                                    owner(2),
+                                    source.scope(),
+                                    Arc::new(Successor {
+                                        run: recovery.owner.clone(),
+                                        predecessor: owner(1),
+                                        successor: owner(2),
+                                        session: SessionId(4504),
+                                        scope: source.scope(),
+                                    }),
+                                )
+                                .unwrap(),
+                            PublicManifestCommit::Durable
+                        ));
+                        super::super::turn::prepare_cell_program_admitted(
+                            transaction,
+                            admission.clone(),
+                            report,
+                        )
+                    },
+                )
+                .unwrap();
             assert!(matches!(
-                original
-                    .transfer_recovered_public_owner(
-                        &owner(1),
-                        owner(2),
-                        source.scope(),
-                        Arc::new(Successor {
-                            run: recovery.owner.clone(),
-                            predecessor: owner(1),
-                            successor: owner(2),
-                            session: SessionId(4504),
-                            scope: source.scope(),
-                        }),
-                    )
-                    .unwrap(),
-                PublicManifestCommit::Durable
+                stale
+                    .action()
+                    .as_ref()
+                    .err()
+                    .expect("transferred owner must refuse")
+                    .cause,
+                crate::session::CellCheckCause::SourceAdmission(
+                    super::super::SourceAdmissionError::StaleSourceLease
+                )
+            ));
+            assert!(matches!(
+                stale.close(),
+                crate::CompilerTransactionClose::NotStarted
             ));
             let transferred = original
                 .public_visibility_snapshot_in(source.scope())
@@ -15023,7 +15033,7 @@ mod authored_publication_tests {
             assert!(matches!(
                 failure.cause,
                 crate::session::CellCheckCause::SourceAdmission(
-                    super::super::SourceAdmissionError::StaleSourceLease
+                    super::super::SourceAdmissionError::DifferentOriginalSource
                 )
             ));
             assert!(matches!(

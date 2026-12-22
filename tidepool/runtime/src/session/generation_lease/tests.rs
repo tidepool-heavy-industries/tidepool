@@ -318,12 +318,27 @@ fn shared_ceiling_max_refuses_value_overflow_before_views_or_writes() {
     assert_eq!(run.store.work().unwrap(), work);
     drop(session);
     run.reopen();
+    use crate::session::world_cell_test_support::{
+        bootstrap_state_world_for, state_source_action, InputRecipe,
+    };
+    tidepool_testing::eval_harness::require_extract();
+    let effects = tidepool_testing::effect_surface::TestEffectSurface::minimal(&[]).unwrap();
+    let recipe = InputRecipe::capture(
+        effects.preamble().to_owned(),
+        effects.row().to_owned(),
+        effects.include_paths().to_vec(),
+    );
     let mut restored = crate::session::PersistentSession::new(Some(run.root()), 1024);
+    let public = restored.mint_notebook_scope_with_lease(None).unwrap();
+    bootstrap_state_world_for(&mut restored, &recipe, &public);
     let scopes = restored.scope_tree().len();
     let work = run.store.work().unwrap();
     assert!(restored.compile_view_in(ScopeId::ROOT).is_none());
+    assert!(restored.compile_view_in(public.scope()).is_none());
     assert!(matches!(
-        restored.begin_private_execution(ScopeId::ROOT),
+        state_source_action(&mut restored, public.original_source().clone(), |session| {
+            session.begin_private_execution(public.scope())
+        }),
         Err(crate::session::SessionError::GenerationExhausted(_))
     ));
     assert_eq!(restored.scope_tree().len(), scopes);
@@ -388,9 +403,10 @@ fn recovery_attachment_refuses_an_already_issued_ephemeral_value() {
 
 #[test]
 fn inherited_mixed_cell_keeps_its_reserved_value_identity_and_burns_crash_staging() {
-    use crate::session::turn::{compile_cell_program_admitted, TemplateSelector};
-    use crate::session::workbench::{resident_cell_check_template, resident_workbench_templates};
-    use tidepool_toolchain::checked_cell::CellRecipe;
+    use crate::session::turn::compile_cell_program_admitted;
+    use crate::session::world_cell_test_support::{
+        fixture_cell_recipe, plan_state_fixture_specification_for,
+    };
 
     tidepool_testing::eval_harness::require_extract();
     let effects = tidepool_testing::effect_surface::TestEffectSurface::minimal(&[]).unwrap();
@@ -414,35 +430,15 @@ fn inherited_mixed_cell_keeps_its_reserved_value_identity_and_burns_crash_stagin
         &public_source,
         &recipe,
     );
-    let view = session.compile_view_for_execution(&execution).unwrap();
-    let imports = view.turn_imports(&crate::session::SourceImports::new());
-    let specification = Arc::new(
-        CellRecipe::new(
-            include_str!("../fixtures/shared_allocation_cell.hs"),
-            resident_cell_check_template(effects.preamble(), effects.row(), &imports),
-            resident_workbench_templates(effects.preamble(), effects.row(), &imports)
-                .iter()
-                .map(|template| {
-                    let kind = match template.kind {
-                        TemplateSelector::Decl => "decl",
-                        TemplateSelector::Bind => "bind",
-                        TemplateSelector::BindDiscard => "binddiscard",
-                        TemplateSelector::Expr => "expr",
-                    };
-                    (kind.to_owned(), template.source.clone())
-                })
-                .collect(),
-            view.injected_module_names(),
-        )
-        .unwrap(),
+    let view = session.compile_view_in(execution.private_scope()).unwrap();
+    let specification = fixture_cell_recipe(
+        &recipe,
+        include_str!("../fixtures/shared_allocation_cell.hs"),
+        &crate::session::SourceImports::new(),
     );
-    let original = execution.original_source().unwrap();
-    let admission = crate::session::world_cell_test_support::plan_state_fixture_specification_for(
-        &mut session,
-        execution.clone(),
-        crate::session::world_cell_test_support::world_recipe(&specification),
-    )
-    .unwrap();
+    let admission =
+        plan_state_fixture_specification_for(&mut session, execution.clone(), specification)
+            .unwrap();
     assert_eq!(admission.initial_value_generation(), Generation(501));
     assert_eq!(
         view.next_value_generation(),
@@ -683,7 +679,12 @@ fn fenced_run_refuses_value_only_cell_and_private_scope_activation() {
     );
     assert_eq!(session.val_gen(), value_generation);
     assert_eq!(session.scope_tree().len(), scopes);
-    assert!(session.begin_private_execution(public.scope()).is_err());
+    assert!(matches!(
+        state_source_action(&mut session, public.original_source().clone(), |session| {
+            session.begin_private_execution(public.scope())
+        }),
+        Err(crate::session::SessionError::RecoveryStore(_))
+    ));
     assert_eq!(session.scope_tree().len(), scopes);
     assert_eq!(session.lib().generation(), Generation(0));
     assert!(accepted.world_reservation().items().len() == 1);
@@ -691,9 +692,10 @@ fn fenced_run_refuses_value_only_cell_and_private_scope_activation() {
 
 #[test]
 fn fenced_run_refuses_prepared_item_admission_and_native_start() {
-    use crate::session::turn::{compile_cell_program_admitted, TemplateSelector};
-    use crate::session::workbench::{resident_cell_check_template, resident_workbench_templates};
-    use tidepool_toolchain::checked_cell::CellRecipe;
+    use crate::session::turn::compile_cell_program_admitted;
+    use crate::session::world_cell_test_support::{
+        fixture_cell_recipe, plan_state_fixture_specification_for,
+    };
 
     tidepool_testing::eval_harness::require_extract();
     let effects = tidepool_testing::effect_surface::TestEffectSurface::minimal(&[]).unwrap();
@@ -719,36 +721,12 @@ fn fenced_run_refuses_prepared_item_admission_and_native_start() {
             &public_source,
             &recipe,
         );
-        let view = session.compile_view_for_execution(&execution).unwrap();
-        let imports = view.turn_imports(&crate::session::SourceImports::new());
-        let specification = Arc::new(
-            CellRecipe::new(
-                source.to_string(),
-                resident_cell_check_template(effects.preamble(), effects.row(), &imports),
-                resident_workbench_templates(effects.preamble(), effects.row(), &imports)
-                    .iter()
-                    .map(|template| {
-                        let kind = match template.kind {
-                            TemplateSelector::Decl => "decl",
-                            TemplateSelector::Bind => "bind",
-                            TemplateSelector::BindDiscard => "binddiscard",
-                            TemplateSelector::Expr => "expr",
-                        };
-                        (kind.to_owned(), template.source.clone())
-                    })
-                    .collect(),
-                view.injected_module_names(),
-            )
-            .unwrap(),
-        );
         let original = execution.original_source().unwrap();
+        let specification =
+            fixture_cell_recipe(&recipe, source, &crate::session::SourceImports::new());
         let admission =
-            crate::session::world_cell_test_support::plan_state_fixture_specification_for(
-                &mut session,
-                execution.clone(),
-                crate::session::world_cell_test_support::world_recipe(&specification),
-            )
-            .unwrap();
+            plan_state_fixture_specification_for(&mut session, execution.clone(), specification)
+                .unwrap();
         let (_, program) = tidepool_testing::with_settlement(|settlement| {
             compile_cell_program_admitted(admission.clone(), settlement)
         })
@@ -759,18 +737,19 @@ fn fenced_run_refuses_prepared_item_admission_and_native_start() {
         let native = item.native().cloned();
         let item = item.checked_item().clone();
         let prefix = session.begin_cell_program(program).unwrap().unwrap();
-        let mut missing_library = crate::session::PersistentSession::new(None, 1024 * 1024);
-        let missing_scopes = missing_library.scope_tree().len();
+        let mut unrelated = crate::session::PersistentSession::new(None, 1024 * 1024);
+        let unrelated_scopes = unrelated.scope_tree().len();
         assert!(matches!(
-            missing_library.admit_checked_item(prefix.clone(), item.clone()),
-            Err(crate::session::SessionError::MissingDeclarationLibrary)
+            unrelated.admit_checked_item(prefix.clone(), item.clone()),
+            Err(crate::session::SessionError::StaleStagedDeclaration)
         ));
-        assert_eq!(missing_library.scope_tree().len(), missing_scopes);
         assert!(matches!(
-            missing_library.begin_private_execution(ScopeId::ROOT),
-            Err(crate::session::SessionError::MissingDeclarationLibrary)
+            unrelated.begin_private_execution(ScopeId::ROOT),
+            Err(crate::session::SessionError::SourceAdmission(
+                crate::session::SourceAdmissionError::MissingTransaction
+            ))
         ));
-        assert_eq!(missing_library.scope_tree().len(), missing_scopes);
+        assert_eq!(unrelated.scope_tree().len(), unrelated_scopes);
         let generation = if native_start {
             Generation(0)
         } else {
@@ -807,7 +786,7 @@ fn fenced_run_refuses_prepared_item_admission_and_native_start() {
                 crate::session::world_cell_test_support::state_source_action(
                     &mut session,
                     original.clone(),
-                    |session| session.admit_checked_item(prefix.clone(), item)
+                    |session| session.admit_checked_item(prefix.clone(), item.clone())
                 ),
                 Err(crate::session::SessionError::RecoveryStore(_))
             ));
@@ -815,14 +794,46 @@ fn fenced_run_refuses_prepared_item_admission_and_native_start() {
         assert_eq!(prefix.snapshot().compiler_prefix().next_item(), 0);
         assert_eq!(session.scope_tree().len(), scopes);
         assert_eq!(session.lib().generation(), generation);
+
+        // Only a current owner with the right source can reach the library check.
+        let _library = session.take_lib().unwrap();
+        crate::session::world_cell_test_support::state_source_action(
+            &mut session,
+            original,
+            |session| {
+                assert!(matches!(
+                    session.admit_checked_item(prefix.clone(), item),
+                    Err(crate::session::SessionError::MissingDeclarationLibrary)
+                ));
+                assert!(matches!(
+                    session.begin_private_execution(public),
+                    Err(crate::session::SessionError::MissingDeclarationLibrary)
+                ));
+                assert!(matches!(
+                    session.begin_ephemeral_private_execution(public),
+                    Err(crate::session::SessionError::MissingDeclarationLibrary)
+                ));
+                let owner = crate::session::RecoveryPublicOwner::new(
+                    &tidepool_repr::ActorPath::parse("root/no-library").unwrap(),
+                    1,
+                )
+                .unwrap();
+                assert!(matches!(
+                    session.begin_durable_private_execution(&owner, public),
+                    Err(crate::session::SessionError::MissingDeclarationLibrary)
+                ));
+            },
+        );
+        assert_eq!(session.scope_tree().len(), scopes);
     }
 }
 
 #[test]
 fn checked_declaration_refusal_preserves_prefix_then_installs_prepared_successor() {
     use crate::session::turn::compile_cell_program_admitted;
-    use crate::session::workbench::resident_cell_check_template;
-    use tidepool_toolchain::checked_cell::CellRecipe;
+    use crate::session::world_cell_test_support::{
+        fixture_cell_recipe, plan_state_fixture_specification_for,
+    };
 
     tidepool_testing::eval_harness::require_extract();
     let effects = tidepool_testing::effect_surface::TestEffectSurface::minimal(&[]).unwrap();
@@ -857,24 +868,15 @@ fn checked_declaration_refusal_preserves_prefix_then_installs_prepared_successor
         .unwrap(),
     );
     let private = execution.private_scope();
-    let view = session.compile_view_for_execution(&execution).unwrap();
-    let imports = view.turn_imports(&crate::session::SourceImports::new());
-    let specification = Arc::new(
-        CellRecipe::new(
-            "preparedLeaseDeclaration :: Int\npreparedLeaseDeclaration = 42".to_string(),
-            resident_cell_check_template(effects.preamble(), effects.row(), &imports),
-            Vec::new(),
-            view.injected_module_names(),
-        )
-        .unwrap(),
-    );
     let source_owner = execution.original_source().unwrap();
-    let admission = crate::session::world_cell_test_support::plan_state_fixture_specification_for(
-        &mut session,
-        execution.clone(),
-        crate::session::world_cell_test_support::world_recipe(&specification),
-    )
-    .unwrap();
+    let specification = fixture_cell_recipe(
+        &recipe,
+        "preparedLeaseDeclaration :: Int\npreparedLeaseDeclaration = 42",
+        &crate::session::SourceImports::new(),
+    );
+    let admission =
+        plan_state_fixture_specification_for(&mut session, execution.clone(), specification)
+            .unwrap();
     let (_, program) = tidepool_testing::with_settlement(|settlement| {
         compile_cell_program_admitted(admission.clone(), settlement)
     })

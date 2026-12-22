@@ -4955,10 +4955,7 @@ impl PersistentSession {
     fn held_admission_store(
         &self,
     ) -> Result<Option<super::recovery_store::RunRecoveryStore>, SessionError> {
-        if !self.has_lib() {
-            return Err(SessionError::MissingDeclarationLibrary);
-        }
-        self.lib().held_recovery_store()
+        self.require_lib()?.held_recovery_store()
     }
 
     // Tickets issued before the first native installation must name the same
@@ -6949,7 +6946,7 @@ impl PersistentSession {
             scope: public_scope,
             reason,
         };
-        let lib = self.lib();
+        let lib = self.require_lib()?;
         let state = lib
             .durable_graph
             .as_ref()
@@ -7009,7 +7006,7 @@ impl PersistentSession {
             .source
             .clone();
         let source = self
-            .lib()
+            .require_lib()?
             .tips
             .get(&public_scope)
             .and_then(|state| state.inspection_world.as_ref())
@@ -7032,11 +7029,8 @@ impl PersistentSession {
             .as_ref()
             .ok_or(super::SourceAdmissionError::MissingTransaction)?;
         transaction.admit_original(original_source, None)?;
-        if !self.has_lib() {
-            return Err(SessionError::MissingDeclarationLibrary);
-        }
         let published = self
-            .lib()
+            .require_lib()?
             .tips
             .get(&public_scope)
             .and_then(|state| state.inspection_world.as_ref())
@@ -7221,7 +7215,7 @@ impl PersistentSession {
         public_scope: ScopeId,
     ) -> Result<PrivateExecutionAdmission, SessionError> {
         if self
-            .lib()
+            .require_lib()?
             .durable_public_scopes
             .values()
             .any(|scope| *scope == public_scope)
@@ -7447,9 +7441,7 @@ impl PersistentSession {
         }
         use tidepool_toolchain::cell_plan::ParsedCellPlanKind as Kind;
         self.reap_admission_leases();
-        if !self.has_lib() {
-            return Err(SessionError::MissingDeclarationLibrary);
-        }
+        let library = self.require_lib()?;
         if !self.scope_tree().is_live(scope) {
             return Err(SessionError::DeadScope(scope));
         }
@@ -7461,8 +7453,7 @@ impl PersistentSession {
             .clone();
         let published = match &private_preparation {
             Some(preparation) => preparation.association.clone(),
-            None => self
-                .lib()
+            None => library
                 .tips
                 .get(&scope)
                 .and_then(|state| state.inspection_world.as_ref())

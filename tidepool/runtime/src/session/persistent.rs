@@ -790,6 +790,13 @@ impl PersistentSession {
     pub fn has_lib(&self) -> bool {
         self.lib.is_some()
     }
+
+    pub(super) fn require_lib(&self) -> Result<&SessionLib, SessionError> {
+        self.lib
+            .as_ref()
+            .ok_or(SessionError::MissingDeclarationLibrary)
+    }
+
     pub(super) fn stage_checked_value_interface(
         &self,
         interface: Arc<tidepool_toolchain::checked_cell::CheckedValueArtifact>,
