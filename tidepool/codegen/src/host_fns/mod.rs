@@ -24,7 +24,7 @@ pub use gc::{
     rust_roots_mark, set_gc_poison, set_heap_verify, set_max_heap_bytes_for_test,
     set_remembered_set_disabled_for_test, truncate_rust_roots, write_barrier,
 };
-pub(crate) use gc::{prepared_gc_trigger, GcState, PreparedHeap};
+pub(crate) use gc::{can_install_without_collection, prepared_gc_trigger, GcState, PreparedHeap};
 
 pub(crate) use errors::MIN_VALID_ADDR;
 pub use errors::{

@@ -41,6 +41,7 @@ struct BatchClosureSummary {
     site_graph: tidepool_repr::shared_union::SharedUnionStats,
     site_leaf_tokens: usize,
     closure_elapsed: std::time::Duration,
+    generation_before_install: u64,
     installation_started: std::time::Instant,
 }
 
@@ -920,6 +921,7 @@ impl PreparedMachine<'_> {
                 site_graph,
                 site_leaf_tokens,
                 closure_elapsed,
+                generation_before_install: self.machine.gc_generation(),
                 installation_started: std::time::Instant::now(),
             }
         });
@@ -1066,6 +1068,8 @@ impl PreparedMachine<'_> {
                 site_graph_edges = summary.site_graph.edges,
                 site_graph_leaves = summary.site_graph.leaves,
                 site_leaf_tokens = summary.site_leaf_tokens,
+                heap_reserve_bytes = heap_reserve,
+                installation_collections = self.machine.gc_generation().wrapping_sub(summary.generation_before_install),
                 closure_ns = summary.closure_elapsed.as_nanos() as u64,
                 post_closure_install_ns = summary.installation_started.elapsed().as_nanos() as u64,
                 batch_total_ns = started.elapsed().as_nanos() as u64,
@@ -1119,60 +1123,12 @@ impl PreparedMachine<'_> {
         heap_reserve: usize,
         candidate_alloc_start: &mut Option<*mut u8>,
     ) -> Result<(), ExecutionError> {
-        let first = self.machine.gc_active_range().is_none();
-        for (index, candidate) in candidates.iter().enumerate() {
-            if first && index == 0 {
-                let nursery = try_words(
-                    self.nursery_bytes
-                        .max(heap_reserve)
-                        .div_ceil(std::mem::size_of::<u64>()),
-                )?;
-                self.machine
-                    .set_stack_map_registry(&candidate.image.pipeline.stack_maps);
-                self.machine
-                    .install_prepared_buffer_with_static_region(
-                        nursery,
-                        candidate.instance.descriptors.clone(),
-                        Some(Arc::clone(&candidate.instance.statics)),
-                    )
-                    .map_err(|error| runtime_error(&self.machine, error))?;
-            } else {
-                self.machine
-                    .push_stack_map_registry(&candidate.image.pipeline.stack_maps);
-                self.machine
-                    .extend_prepared_descriptors(
-                        candidate.instance.descriptors.clone(),
-                        Arc::clone(&candidate.instance.statics),
-                    )
-                    .map_err(|error| runtime_error(&self.machine, error))?;
-            }
-        }
-        if !first {
-            collect_on(
-                &self.machine,
-                &mut self.vmctx,
-                &self.old_space,
-                heap_reserve,
-            )?;
-        }
-        let (start, size) = self
-            .machine
-            .gc_active_range()
-            .ok_or(ExecutionError::Invariant(
-                "batch installed no active nursery",
-            ))?;
-        let cursor = if first {
-            0
-        } else {
-            (self.vmctx.alloc_ptr as usize)
-                .checked_sub(start as usize)
-                .filter(|cursor| *cursor <= size)
-                .ok_or(ExecutionError::Invariant("batch nursery cursor is invalid"))?
-        };
-        if heap_reserve > size - cursor {
-            return Err(runtime_error(&self.machine, RuntimeError::HeapOverflow));
-        }
-        let base = unsafe { start.add(cursor) };
+        let base = self.reserve_heap_tops(
+            candidates
+                .iter()
+                .map(|candidate| (candidate.image.as_ref(), candidate.instance.as_ref())),
+            heap_reserve,
+        )?;
         *candidate_alloc_start = Some(base);
         let mut offsets = Vec::with_capacity(candidates.len());
         let mut used = 0usize;
@@ -1278,11 +1234,6 @@ impl PreparedMachine<'_> {
             .map_err(|error| runtime_error(&self.machine, error))?;
         }
         self.vmctx.alloc_ptr = unsafe { base.add(heap_reserve) };
-        if first {
-            self.vmctx.alloc_limit = unsafe { start.add(size) };
-            self.vmctx.machine_state = Rc::as_ptr(&self.machine).cast_mut();
-        }
-
         for candidate in candidates {
             for slot in candidate.image.reference_slots() {
                 let root = candidate
@@ -2182,6 +2133,8 @@ mod tests {
         let first = machine
             .install_shared_batch_with_leases(batch(), vec![])
             .unwrap();
+        let _checks = CollectionOverrides::disabled();
+        crate::host_fns::set_gc_poison(true);
         let second = machine
             .install_shared_batch_with_leases(batch(), vec![])
             .unwrap();
@@ -2202,7 +2155,7 @@ mod tests {
             .filter(|line| line.contains("native batch closure summary"))
             .collect::<Vec<_>>();
         assert_eq!(summaries.len(), 2, "one summary per actual batch");
-        for summary in summaries {
+        for (collections, summary) in summaries.into_iter().enumerate() {
             for field in [
                 "candidates=3",
                 "imports=3",
@@ -2221,17 +2174,25 @@ mod tests {
                     "missing exact {field}: {summary}"
                 );
             }
-            let nanos = |field: &str| {
+            let value = |field: &str| {
                 summary
                     .split_whitespace()
                     .filter_map(|token| token.split_once('='))
                     .find_map(|(key, value)| (key == field).then_some(value))
                     .unwrap_or_else(|| panic!("missing {field}: {summary}"))
                     .parse::<u64>()
-                    .expect("numeric nanosecond duration")
+                    .expect("numeric field")
             };
+            assert_eq!(value("installation_collections"), collections as u64);
+            assert_eq!(
+                value("heap_reserve_bytes"),
+                [&a, &b, &c]
+                    .iter()
+                    .map(|image| heap_top_extent(&image.heap_top_specs).unwrap() as u64)
+                    .sum::<u64>()
+            );
             assert!(
-                nanos("closure_ns") + nanos("post_closure_install_ns") <= nanos("batch_total_ns")
+                value("closure_ns") + value("post_closure_install_ns") <= value("batch_total_ns")
             );
         }
     }
@@ -2803,6 +2764,101 @@ mod tests {
         assert_eq!(machine.residency().programs, 1);
     }
 
+    struct CollectionOverrides;
+
+    impl CollectionOverrides {
+        fn disabled() -> Self {
+            crate::host_fns::set_gc_poison(false);
+            crate::host_fns::set_heap_verify(false);
+            Self
+        }
+    }
+
+    impl Drop for CollectionOverrides {
+        fn drop(&mut self) {
+            crate::host_fns::clear_gc_poison_override();
+            crate::host_fns::clear_heap_verify_override();
+            crate::host_fns::clear_max_heap_bytes_override();
+        }
+    }
+
+    #[test]
+    fn installations_collect_only_when_the_heap_tops_do_not_fit() {
+        let _checks = CollectionOverrides::disabled();
+        let image = caf_group();
+        let extent = heap_top_extent(&image.heap_top_specs).unwrap();
+        assert!(extent > 0);
+        let batch = || {
+            vec![BatchProgram {
+                image: Arc::clone(&image),
+                imports: vec![],
+            }]
+        };
+        let mut machine = PreparedMachine::empty(PreparedMachineOptions {
+            nursery_bytes: 3 * extent,
+        })
+        .unwrap();
+        let first = machine.install_shared_batch(batch()).unwrap()[0];
+        let before = machine.machine.gc_generation();
+        let walks = machine.machine.native_frame_walks.get();
+        machine
+            .install_shared(Arc::clone(&image), ImportBindings::new())
+            .unwrap();
+        machine.install_shared_batch(batch()).unwrap();
+        assert_eq!(machine.machine.gc_generation(), before);
+        assert_eq!(
+            machine.vmctx.alloc_ptr.cast_const(),
+            machine.vmctx.alloc_limit
+        );
+        // A static-only installation fits even a completely full nursery.
+        let statics = static_group();
+        assert!(statics.heap_top_specs.is_empty());
+        machine
+            .install_shared(statics, ImportBindings::new())
+            .unwrap();
+        assert_eq!(machine.machine.gc_generation(), before);
+        assert_eq!(machine.machine.native_frame_walks.get(), walks);
+        machine.install_shared_batch(batch()).unwrap();
+        assert_eq!(machine.machine.gc_generation(), before + 1);
+        assert_eq!(machine.machine.native_frame_walks.get(), walks + 1);
+        let root = machine.retain_top(first, ValueId(0)).unwrap();
+        assert!(machine.release(root));
+    }
+
+    #[test]
+    fn installations_respect_a_heap_ceiling_below_the_nursery_size() {
+        let _checks = CollectionOverrides::disabled();
+        let image = caf_group();
+        let extent = heap_top_extent(&image.heap_top_specs).unwrap();
+        let (mut machine, first) = PreparedMachine::new_shared(
+            Arc::clone(&image),
+            PreparedMachineOptions {
+                nursery_bytes: 4 * extent,
+            },
+        )
+        .unwrap();
+        let before = machine.residency();
+        let generation = machine.machine.gc_generation();
+        // The second top fits the physical nursery and is individually below
+        // the limit. The live first top plus the reservation exceeds it.
+        crate::host_fns::set_max_heap_bytes_for_test(2 * extent - 8);
+        assert!(matches!(
+            machine.install_shared(Arc::clone(&image), ImportBindings::new()),
+            Err(ExecutionError::Runtime(MachineFailure {
+                cause: RuntimeError::HeapOverflow,
+                disposition: MachineDisposition::Reusable,
+            }))
+        ));
+        assert_eq!(machine.machine.gc_generation(), generation + 1);
+        assert_eq!(machine.residency(), before);
+        crate::host_fns::clear_max_heap_bytes_override();
+        machine
+            .install_shared(image, ImportBindings::new())
+            .unwrap();
+        let root = machine.retain_top(first, ValueId(0)).unwrap();
+        assert!(machine.release(root));
+    }
+
     #[test]
     fn batch_installs_independent_mutable_cafs() {
         let image = caf_group();
@@ -2856,8 +2912,7 @@ mod tests {
         assert_eq!(retired.programs.len(), 2);
     }
 
-    #[test]
-    fn late_failure_releases_provisional_source_lease() {
+    fn caf_export() -> NativeExportRequest {
         let groups = [certified_caf_group()];
         let demand = GroupInventory::new(&groups)
             .unwrap()
@@ -2869,12 +2924,144 @@ mod tests {
         let images = demand.compile(&ImageRegistry::new()).unwrap();
         let selected = &images[0];
         let code = linked_home(selected.group().code_identity(), &ImageRegistry::new());
-        let image = Arc::clone(code.image());
-        let request =
-            || BatchLeaseRequest::new(0, code.request(selected.domain(), ValueId(0)).unwrap());
+        code.request(selected.domain(), ValueId(0)).unwrap()
+    }
+
+    #[test]
+    fn installations_poll_and_rollback_across_a_moving_import() {
+        let export = caf_export();
+        let node = cyclic_heap_top("node", 20, "caf");
+        let import = testing::identity("Fixture", "caf");
+        for batch in [false, true] {
+            let _checks = CollectionOverrides::disabled();
+            let mut machine = PreparedMachine::empty(PreparedMachineOptions {
+                nursery_bytes: 4096,
+            })
+            .unwrap();
+            // Unlike retain_top, the issued lease roots a movable nursery object.
+            let source = machine
+                .install_shared_batch_with_leases(
+                    vec![BatchProgram {
+                        image: Arc::clone(&export.image),
+                        imports: vec![],
+                    }],
+                    vec![BatchLeaseRequest::new(0, export.clone())],
+                )
+                .unwrap();
+            let handle = source.leases[0].handle();
+            let install = |machine: &mut PreparedMachine<'_>| {
+                if batch {
+                    machine
+                        .install_shared_batch(vec![BatchProgram {
+                            image: Arc::clone(&node),
+                            imports: vec![BatchImport::Existing {
+                                handle,
+                                entry_signature: None,
+                            }],
+                        }])
+                        .map(|ids| ids[0])
+                } else {
+                    machine.install_shared(
+                        Arc::clone(&node),
+                        ImportBindings::from([(import.clone(), handle)]),
+                    )
+                }
+            };
+            let before = machine.residency();
+            let cursor = machine.vmctx.alloc_ptr;
+            let address = machine.handle_current_pointer(handle).unwrap();
+            let generation = machine.machine.gc_generation();
+            machine.machine.fail_prepared_at(
+                crate::prepared_control::PreparedSafepoint::Allocation,
+                1,
+                RuntimeError::Cancelled,
+            );
+            assert!(matches!(
+                install(&mut machine),
+                Err(ExecutionError::Runtime(MachineFailure {
+                    cause: RuntimeError::Cancelled,
+                    disposition: MachineDisposition::Reusable,
+                }))
+            ));
+            assert_eq!(machine.residency(), before);
+            assert_eq!(machine.vmctx.alloc_ptr, cursor);
+            assert_eq!(machine.machine.gc_generation(), generation);
+
+            // A late failure must rewind just the failed top. The moved
+            // source and its updated cursor survive.
+            crate::host_fns::set_gc_poison(true);
+            machine.fail_catalog_after_stage = true;
+            assert!(matches!(
+                install(&mut machine),
+                Err(ExecutionError::Invariant("injected static catalog failure"))
+            ));
+            assert_eq!(machine.residency(), before);
+            assert_eq!(machine.machine.gc_generation(), generation + 1);
+            let moved = machine.handle_current_pointer(handle).unwrap();
+            assert_ne!(moved, address);
+            assert_eq!(machine.top_words(source.programs[0])[0], moved as u64);
+            assert_eq!(
+                machine.installation_cursor().unwrap().0,
+                heap_top_extent(&export.image.heap_top_specs).unwrap()
+            );
+
+            crate::host_fns::set_gc_poison(false);
+            crate::host_fns::set_heap_verify(true);
+            machine.fail_catalog_after_stage = false;
+            let id = install(&mut machine).unwrap();
+            assert_eq!(machine.machine.gc_generation(), generation + 2);
+            assert_ne!(machine.handle_current_pointer(handle).unwrap(), moved);
+            assert!(machine.import_slot_is_registered_root(id, &import));
+            let root = machine.retain_top(id, ValueId(0)).unwrap();
+            let PreparedOuter::Constructor { fields, .. } =
+                machine.inspect_outer(root, RealmId::ROOT).unwrap();
+            let [PreparedResult::Managed(child)] = fields.as_slice() else {
+                panic!("node must contain its imported CAF")
+            };
+            assert_eq!(
+                machine.handle_current_pointer(*child),
+                machine.handle_current_pointer(handle)
+            );
+            for handle in [*child, root, handle] {
+                assert!(machine.release(handle));
+            }
+        }
+    }
+
+    #[test]
+    fn installations_refuse_an_invalid_cursor_before_initializing_tops() {
+        let image = caf_group();
+        let (mut machine, _) = PreparedMachine::new_shared(
+            Arc::clone(&image),
+            PreparedMachineOptions {
+                nursery_bytes: 4096,
+            },
+        )
+        .unwrap();
+        let before = machine.residency();
+        let (start, _) = machine.machine.gc_active_range().unwrap();
+        machine.vmctx.alloc_ptr = start.wrapping_sub(8);
+        assert!(matches!(
+            machine.install_shared_batch(vec![BatchProgram {
+                image,
+                imports: vec![]
+            }]),
+            Err(ExecutionError::Runtime(MachineFailure {
+                cause: RuntimeError::BadPointer { .. },
+                disposition: MachineDisposition::Unavailable,
+            }))
+        ));
+        assert_eq!(machine.residency(), before);
+        assert_eq!(machine.disposition(), MachineDisposition::Unavailable);
+    }
+
+    #[test]
+    fn late_failure_releases_provisional_source_lease() {
+        let export = caf_export();
+        let request = || BatchLeaseRequest::new(0, export.clone());
         let batch = || {
             vec![BatchProgram {
-                image: Arc::clone(&image),
+                image: Arc::clone(&export.image),
                 imports: vec![],
             }]
         };

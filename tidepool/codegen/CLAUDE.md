@@ -9,7 +9,10 @@ filter for one `native batch closure summary` per successful nonempty batch.
 It reports candidate/import counts, nonliteral source edges, dependency
 components and their direct edges, and the physical shared site graph's nodes,
 edges, leaves and leaf token entries. Leaf entries are not globally unique
-facts or bytes. Timings separate component construction and
+facts or bytes. `heap_reserve_bytes` measures the contiguous space requested for
+the batch's heap tops. `installation_collections` counts nursery collections
+during that installation, including collections forced by heap verification
+or from-space poisoning. Timings separate component construction and
 post-closure installation from total batch time. The remaining time includes
 pre-closure validation/preparation and the diagnostic counting traversal.
 The batch ends before the runtime's subsequent native source-custody unions;

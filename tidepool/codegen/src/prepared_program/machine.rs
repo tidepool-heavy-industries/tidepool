@@ -30,19 +30,11 @@
 //! this machine's own `RootHandleLedger` simply never saw it minted --
 //! ledger emptiness is what rejects a foreign handle.
 //!
-//! Install order for the second and later program (the first program's
-//! install additionally creates the shared `MachineState`/nursery/`vmctx`/
-//! `OldSpace`, since nothing exists yet): instantiate the program's own
-//! statics; write its non-heap-top root-block words; extend the shared
-//! descriptor space (layouts + static region) and
-//! the shared stack-map chain; run a real collection reserving room for this
-//! program's heap tops (`collect_on`, safe because no generated frames are
-//! live between installs); initialize this program's heap tops into the
-//! now-live shared nursery at the current `vmctx.alloc_ptr` (not nursery
-//! start -- the earlier program's objects are already there) and advance the
-//! cursor; register each as a persistent root; publish. Any failure before
-//! publish leaves every already-installed program's roots, root blocks and
-//! running state untouched (T3).
+//! Installation extends one descriptor space and stack-map chain, reserves
+//! space for all candidate heap tops, initializes them at the current nursery
+//! cursor, then registers their persistent roots. A capacity collection can
+//! move older programs' objects. Rollback preserves those moves and discards
+//! only the candidate objects and registrations.
 
 use super::instance::InstanceImage;
 use super::roots::{InstallationEnvironment, OldSpaceScope, RootWords};
@@ -967,11 +959,8 @@ impl<'code> PreparedMachine<'code> {
     /// import (an identity absent here is [`ExecutionError::UnknownPreparedHandle`]).
     /// Every import is verified -- handle known, representation matches, and
     /// (when the declaration requires it) the referenced value already
-    /// resolves to a settled, evaluated constructor -- before anything is
-    /// written; a single bad import leaves the table, the roots and every
-    /// already-installed program exactly as before, same as a capacity or
-    /// heap-reserve failure (see [`Self::install`]'s "reserve, verify all,
-    /// then publish" ordering).
+    /// resolves to a settled, evaluated constructor -- before extending the
+    /// shared heap. Reservation can relocate live objects before commit.
     pub fn install_program(
         &mut self,
         program: CompiledProgram,
@@ -984,7 +973,7 @@ impl<'code> PreparedMachine<'code> {
     /// `ImageRegistry` hit, or any other `Arc<CompiledProgram>` another
     /// machine (on another thread) already installed. Otherwise identical
     /// to [`Self::install_program`] -- same import verification, same
-    /// transactional reserve/verify/publish ordering, same descriptor and
+    /// transactional verify/reserve/publish ordering, same descriptor and
     /// static-region folding. Only the code-generation accounting differs:
     /// see [`CompiledProgram::charge_codegen_once`] and the `install` call
     /// site that consults it.
@@ -1270,22 +1259,8 @@ impl<'code> PreparedMachine<'code> {
         self.interner
             .check_absorb(compiled.constructor_declarations())?;
 
-        // Reserve (capacity/contiguity, above) then verify EVERY declared
-        // import before any other install side effect -- no statics
-        // instantiated, no descriptor/stack-map union extended, no heap
-        // touched. A bad import must look, from every already-installed
-        // program's perspective, exactly like an install that never
-        // happened. `link_program` already proved identity/signature/
-        // generation agreement for each declaration; only the runtime shape
-        // of the actual handle this caller supplied remains to check here.
-        // The handle's CURRENT pointer is deliberately NOT cached here: the
-        // second-or-later-program branch below runs its own `collect_on` to
-        // reserve heap-top room, which can relocate this very object (it is
-        // already reachable, and therefore a legitimate root, through
-        // whichever program produced it) -- publishing must re-read each
-        // handle's slot fresh, after every GC-triggering step, or the
-        // published cell would carry a pointer stale by exactly that
-        // collection.
+        // Verify imports before touching shared state. Keep handles, never
+        // raw pointers, across the possible nursery collection.
         let mut resolved_imports: Vec<(usize, ValueHandle)> =
             Vec::with_capacity(compiled.import_slots.len());
         // Pass 1, no heap access: every declared import must name a handle
@@ -1364,153 +1339,24 @@ impl<'code> PreparedMachine<'code> {
         }
 
         let heap_reserve = heap_top_extent(&instance.heap_top_specs)?;
-        // The heap, not the program table, says whether this is the first
-        // install: retirement can empty the table while the heap (handles,
-        // old space, nursery) lives on.
-        if self.machine.gc_active_range().is_none() {
-            // First program: nothing exists yet. Create the shared nursery
-            // and GcState from scratch, exactly as a single-program machine
-            // always did; every later program extends this same heap instead
-            // (the branch below).
-            let nursery = try_words(
-                self.nursery_bytes
-                    .max(heap_reserve)
-                    .div_ceil(std::mem::size_of::<u64>()),
-            )?;
-            self.machine
-                .set_stack_map_registry(&compiled.pipeline.stack_maps);
-            if let Err(error) = self.machine.install_prepared_buffer_with_static_region(
-                nursery,
-                instance.descriptors.clone(),
-                Some(Arc::clone(&statics)),
-            ) {
-                return Err(runtime_error(&self.machine, error));
-            }
-            let (start, size) = match self.machine.gc_active_range() {
-                Some(range) => range,
-                None => {
-                    // `install_prepared_buffer_with_static_region` just
-                    // returned `Ok`, which unconditionally sets this
-                    // machine's `GcState` before returning -- reaching here
-                    // means that postcondition did not hold, not that
-                    // anything already on the heap is untrustworthy.
-                    return Err(ExecutionError::Invariant(
-                        "install: heap buffer installed with no active range",
-                    ));
-                }
-            };
-            // Publish every verified import before this program's own heap
-            // tops initialize: a heap top's `ValueRef::Global` field can now
-            // only resolve by reading the import's word in the program's
-            // root block (see `run::write_atoms`'s `Global` arm), so it must
-            // already hold the import's live pointer by the time
-            // `initialize_heap_tops` runs. `resolved_imports` is always
-            // empty on this branch (the first program on a machine is
-            // always installed with no imports -- see `PreparedMachine::new`/
-            // `from_borrowed`), so this loop is a defensive no-op here, kept
-            // symmetric with the second-program branch below.
-            self.publish_imports(&resolved_imports, block)?;
-            *candidate_alloc_start = Some(start);
-            let heap_used = match initialize_heap_tops(
-                start,
-                size,
-                &instance.heap_top_specs,
-                &compiled.top_slots,
-                block,
-                &statics,
-                &compiled.byte_tops,
-                &compiled.bytes,
-                &compiled.import_slots,
-            ) {
-                Ok(heap_used) => heap_used,
-                Err(cause) => {
-                    return Err(runtime_error(&self.machine, cause));
-                }
-            };
-            self.vmctx.alloc_ptr = unsafe { start.add(heap_used) };
-            self.vmctx.alloc_limit = unsafe { start.add(size) };
-            self.vmctx.machine_state = Rc::as_ptr(&self.machine).cast_mut();
-        } else {
-            // Second-and-later program: the shared heap is already live,
-            // possibly holding an earlier program's persistent objects. Union
-            // this program's layouts/static image into the same descriptor
-            // space and stack-map chain (never swap), then reserve room in
-            // the LIVE nursery via a real collection -- sound because no
-            // generated frames are live between installs -- before writing
-            // this program's own heap tops at the current cursor (not
-            // nursery start).
-            self.machine
-                .push_stack_map_registry(&compiled.pipeline.stack_maps);
-            if let Err(error) = self
-                .machine
-                .extend_prepared_descriptors(instance.descriptors.clone(), Arc::clone(&statics))
-            {
-                return Err(runtime_error(&self.machine, error));
-            }
-            // Publish every verified import HERE, before `collect_on`: each
-            // published slot is registered as a persistent root below, so
-            // the collection just after this can (and, for a cross-program
-            // import, generally will) relocate the object it points at --
-            // registering the root first is exactly what lets a persistent
-            // root survive a collection at all (the same mechanism this
-            // program's OWN heap tops rely on once THEY are registered,
-            // just below). The published pointer is each handle's CURRENT
-            // one (re-read here, not the value observed during the earlier
-            // verification pass above `statics.instantiate()` -- nothing
-            // between that verification and here can move it, but nothing
-            // guarantees that stays true indefinitely, so this still reads
-            // fresh rather than trusting a stale local). Once `collect_on`
-            // runs, the registered root's slot is updated in place to the
-            // post-collection address, so `initialize_heap_tops` below (which
-            // resolves a `ValueRef::Global` field by reading this same slot,
-            // see `run::write_atoms`) always observes the correct address --
-            // it no longer needs imports published AFTER collection, because
-            // it is no longer imports' own relocation this ordering protects
-            // against: it is a heap top's *own* pointer to the import, which
-            // does not exist yet until `initialize_heap_tops` writes it, so
-            // there is nothing of this program's to go stale.
-            self.publish_imports(&resolved_imports, block)?;
-            collect_on(
-                &self.machine,
-                &mut self.vmctx,
-                &self.old_space,
-                heap_reserve,
-            )?;
-            let (start, size) = match self.machine.gc_active_range() {
-                Some(range) => range,
-                None => {
-                    return Err(runtime_error(&self.machine, crate::host_fns::bad_pointer()));
-                }
-            };
-            let cursor = match (self.vmctx.alloc_ptr as usize)
-                .checked_sub(start as usize)
-                .filter(|cursor| *cursor <= size)
-            {
-                Some(cursor) => cursor,
-                None => {
-                    return Err(runtime_error(&self.machine, crate::host_fns::bad_pointer()));
-                }
-            };
-            let remaining = size - cursor;
-            *candidate_alloc_start = Some(self.vmctx.alloc_ptr);
-            let heap_used = match initialize_heap_tops(
-                self.vmctx.alloc_ptr,
-                remaining,
-                &instance.heap_top_specs,
-                &compiled.top_slots,
-                block,
-                &statics,
-                &compiled.byte_tops,
-                &compiled.bytes,
-                &compiled.import_slots,
-            ) {
-                Ok(heap_used) => heap_used,
-                Err(cause) => {
-                    return Err(runtime_error(&self.machine, cause));
-                }
-            };
-            self.vmctx.alloc_ptr = unsafe { self.vmctx.alloc_ptr.add(heap_used) };
-        }
+        // A heap top can capture an import. Publish its traced slot before
+        // reserving space so initialization reads the post-collection address.
+        self.publish_imports(&resolved_imports, block)?;
+        let base = self.reserve_heap_tops([(compiled, instance)], heap_reserve)?;
+        *candidate_alloc_start = Some(base);
+        let heap_used = initialize_heap_tops(
+            base,
+            heap_reserve,
+            &instance.heap_top_specs,
+            &compiled.top_slots,
+            block,
+            &statics,
+            &compiled.byte_tops,
+            &compiled.bytes,
+            &compiled.import_slots,
+        )
+        .map_err(|cause| runtime_error(&self.machine, cause))?;
+        self.vmctx.alloc_ptr = unsafe { base.add(heap_used) };
 
         // Heap tops persist with the machine. They must not share the
         // run-scoped registry that a call frame truncates on native unwind.
@@ -1524,11 +1370,91 @@ impl<'code> PreparedMachine<'code> {
             }
         }
 
-        // Every verified import was already published above (before this
-        // program's own heap tops initialized -- see the per-branch comments
-        // above), so there is nothing left to publish here.
-
         Ok(statics)
+    }
+
+    /// From the returned cursor until commit or rollback, the caller owns
+    /// a contiguous range. All layouts must be registered before collection.
+    fn reserve_heap_tops<'a>(
+        &mut self,
+        images: impl IntoIterator<Item = (&'a CompiledProgram, &'a InstanceImage)>,
+        reserve: usize,
+    ) -> Result<*mut u8, ExecutionError> {
+        // Retirement can empty the program table without freeing the nursery.
+        let first = self.machine.gc_active_range().is_none();
+        for (index, (image, instance)) in images.into_iter().enumerate() {
+            if first && index == 0 {
+                let nursery = try_words(
+                    self.nursery_bytes
+                        .max(reserve)
+                        .div_ceil(std::mem::size_of::<u64>()),
+                )?;
+                self.machine
+                    .set_stack_map_registry(&image.pipeline.stack_maps);
+                self.machine
+                    .install_prepared_buffer_with_static_region(
+                        nursery,
+                        instance.descriptors.clone(),
+                        Some(Arc::clone(&instance.statics)),
+                    )
+                    .map_err(|cause| runtime_error(&self.machine, cause))?;
+            } else {
+                self.machine
+                    .push_stack_map_registry(&image.pipeline.stack_maps);
+                self.machine
+                    .extend_prepared_descriptors(
+                        instance.descriptors.clone(),
+                        Arc::clone(&instance.statics),
+                    )
+                    .map_err(|cause| runtime_error(&self.machine, cause))?;
+            }
+        }
+
+        if first {
+            let (start, size) = self
+                .machine
+                .gc_active_range()
+                .ok_or(ExecutionError::Invariant(
+                    "installation created no active nursery",
+                ))?;
+            self.vmctx.alloc_ptr = start;
+            self.vmctx.alloc_limit = start.wrapping_add(size);
+            self.vmctx.machine_state = Rc::as_ptr(&self.machine).cast_mut();
+        } else {
+            let (used, size) = self.installation_cursor()?;
+            if crate::host_fns::can_install_without_collection(used, size, reserve) {
+                // The collector polls before tracing. Preserve that exact
+                // allocation safepoint even for images without heap tops.
+                let status = self
+                    .machine
+                    .poll_prepared(crate::prepared_control::PreparedSafepoint::Allocation);
+                if status != CallStatus::Success {
+                    return Err(runtime_error_for_status(&self.machine, status));
+                }
+                return Ok(self.vmctx.alloc_ptr);
+            }
+            collect_on(&self.machine, &mut self.vmctx, &self.old_space, reserve)?;
+        }
+        let (used, size) = self.installation_cursor()?;
+        if reserve > size - used {
+            return Err(runtime_error(&self.machine, RuntimeError::HeapOverflow));
+        }
+        Ok(self.vmctx.alloc_ptr)
+    }
+
+    fn installation_cursor(&self) -> Result<(usize, usize), ExecutionError> {
+        let invalid = || runtime_error(&self.machine, crate::host_fns::bad_pointer());
+        let (start, size) = self.machine.gc_active_range().ok_or_else(invalid)?;
+        let used = (self.vmctx.alloc_ptr as usize)
+            .checked_sub(start as usize)
+            .filter(|used| *used <= size && used.is_multiple_of(8))
+            .ok_or_else(invalid)?;
+        if self.vmctx.alloc_limit != start.wrapping_add(size)
+            || !std::ptr::eq(self.vmctx.machine_state, Rc::as_ptr(&self.machine))
+        {
+            return Err(invalid());
+        }
+        Ok((used, size))
     }
 
     /// All fallible staging and static-catalog acquisition has completed.

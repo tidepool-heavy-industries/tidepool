@@ -394,6 +394,22 @@ fn gc_poison_enabled() -> bool {
     resolve_override(&GC_POISON_FORCE, env)
 }
 
+fn prepared_heap_ceiling() -> usize {
+    max_heap_bytes() & !7
+}
+
+/// Installation may skip tracing only when even counting all garbage as
+/// live fits the configured heap ceiling. Keep diagnostic collections moving.
+pub(crate) fn can_install_without_collection(used: usize, capacity: usize, reserve: usize) -> bool {
+    let ceiling = prepared_heap_ceiling();
+    ceiling >= 8
+        && used
+            .checked_add(reserve)
+            .is_some_and(|needed| needed <= capacity.min(ceiling))
+        && !heap_verify_enabled()
+        && !gc_poison_enabled()
+}
+
 /// The one heap-growth policy, shared by the legacy (`perform_gc_request`)
 /// and prepared (`collect_prepared`) collectors. After a copy that left
 /// `live_bytes` in a `from_size`-byte space, decide the space's next size
@@ -449,7 +465,7 @@ fn collect_prepared(
         .prepared
         .as_mut()
         .ok_or_else(|| crate::host_fns::bad_pointer())?;
-    let ceiling = max_heap_bytes() & !7;
+    let ceiling = prepared_heap_ceiling();
     if reserve > ceiling || ceiling < 8 {
         return Err(RuntimeError::HeapOverflow);
     }
