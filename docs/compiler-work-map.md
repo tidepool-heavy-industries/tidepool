@@ -339,6 +339,12 @@ package custody. Each turn still issues its own compiler roles, executable
 selection and installation permissions. Durable records carry the existing
 self-contained products and need no live support file to reopen.
 
+The matched worker and host use `TPREQ036`. The resident recipe supplies
+the authored cell, preamble and one effect row. GHC uses the recipe tag to
+select the checker and prepares a support header for imports, defaults
+and the row signature. The executable statements stay in the parser plan
+and are parsed at their cell locations under the selected flags.
+
 The resident compiler checks all statements of one executable segment as
 a single expression against the selected effect row. The scoped GHC check
 returns the zonked expression and its evidence together. Individual items
@@ -352,8 +358,9 @@ selected support and value owners. A published value still has its own thin
 interface. Fresh consumers use its issuing name cache and checked in-memory
 interface, and a cold consumer decodes the ordinary binary representation.
 
-A checked pure expression has an ordered item and a stage with no native
-target. Its `TPCWDISCARD2` proof must agree with the checked lift and segment.
+The private `PrivateBind` payload omits the stage source. The runtime gets
+it from the checked stage and rejects a second source in the item payload.
+A checked pure expression has an ordered item without a native target. Its `TPCWDISCARD2` proof must agree with the checked lift and segment.
 Custom templates retain the paired `TPCWITEM3` and `TPCWDISCARD1` formats.
 An effectful expression or wildcard bind still executes and can suspend.
 The continuation carries the decision to discard the result through resume.

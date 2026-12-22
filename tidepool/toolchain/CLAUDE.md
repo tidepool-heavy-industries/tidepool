@@ -76,8 +76,12 @@ receipts and inspection. A boot lookup uses the ordinary winner's companion.
 A directory at a candidate or a file above it prevents a closed-domain miss.
 The wire carries an empty candidate array. Validate the complete search against
 the capture once per immutable proof and check each receiving stage's claims.
-The generated source belongs to the stage and is sealed separately from
-captured home modules.
+Each stage owns a sealed range of the checked cell's UTF-8 source.
+For resident expressions the generated path is a logical manifest key.
+Verify the range against the receipt and use those bytes even if a file
+exists at that path. Declarations and custom templates also require the
+physical source to match. Only the resident recipe can issue a private
+entry, whose turn borrows its source from this stage.
 
 Completed compiler output uses `CompletedSourceEvidence` to retain validated
 consumed bytes, import owners and negative resolution witnesses even when
