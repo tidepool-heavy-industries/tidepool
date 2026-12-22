@@ -12,7 +12,8 @@ use crate::checked_cell::{
     CanonicalInputTypeWitness, ExactHostBindingInterface, ExactHostBindingPrototype,
 };
 use crate::declaration_context::{
-    CompletedOriginalExecution, ExactDeclarationContext, OriginalExecutionEvidence,
+    CompletedOriginalExecution, ExactDeclarationContext, OriginalDisplayProjection,
+    OriginalExecutionEvidence,
 };
 use crate::CompileError;
 
@@ -29,7 +30,7 @@ pub struct ActivationPreviewSpecification {
 #[derive(Clone, Debug)]
 pub struct OriginalDisplayContext {
     identity: [u8; 32],
-    declarations: Arc<ExactDeclarationContext>,
+    projection: OriginalDisplayProjection,
     execution: Arc<OriginalExecutionEvidence>,
     witness: CanonicalInputTypeWitness,
     input_interfaces: Arc<crate::declaration_context::SelectedTypeInterfaces>,
@@ -41,8 +42,7 @@ impl OriginalDisplayContext {
         original: CompletedOriginalExecution<'_>,
     ) -> Result<Arc<Self>, CompileError> {
         validate_original_display_context(prototype, &original)?;
-        let declarations =
-            Arc::new(original.original_display_projection(prototype.type_interfaces())?);
+        let projection = original.original_display_projection(prototype.type_interfaces())?;
         let witness = prototype
             .original_input_type()
             .expect("validated live input")
@@ -50,10 +50,14 @@ impl OriginalDisplayContext {
         let mut identity = blake3::Hasher::new();
         identity.update(b"TPEXACTDISPLAYEXECUTION1\0");
         identity.update(&original.evidence().identity());
-        identity.update(&declarations.display_identity(witness.original_bytes()));
+        identity.update(
+            &projection
+                .declarations()
+                .display_identity(witness.original_bytes()),
+        );
         Ok(Arc::new(Self {
             identity: *identity.finalize().as_bytes(),
-            declarations,
+            projection,
             execution: original.evidence().clone(),
             witness,
             input_interfaces: prototype.type_interfaces().clone(),
@@ -64,24 +68,13 @@ impl OriginalDisplayContext {
         self.identity
     }
     pub fn declarations(&self) -> &Arc<ExactDeclarationContext> {
-        &self.declarations
+        self.projection.declarations()
     }
     pub fn execution_evidence(&self) -> &Arc<OriginalExecutionEvidence> {
         &self.execution
     }
-    pub(crate) fn original_preview_interface_graph(
-        &self,
-    ) -> Result<
-        std::collections::BTreeMap<
-            crate::declaration_join::ExactModuleIdentity,
-            crate::declaration_context::TemplateInterfaceNode,
-        >,
-        CompileError,
-    > {
-        self.execution.preview_graph(&self.declarations)
-    }
     pub fn matches_prototype(&self, prototype: &ExactHostBindingPrototype) -> bool {
-        prototype.producer() == self.declarations.toolchain_identity_sha256()
+        prototype.producer() == self.declarations().toolchain_identity_sha256()
             && self
                 .input_interfaces
                 .same_authenticated_interfaces(prototype.type_interfaces())
@@ -98,7 +91,9 @@ impl OriginalDisplayContext {
     pub fn same_recorded_facts(&self, other: &Self) -> bool {
         std::ptr::eq(self, other)
             || (self.execution.same_recorded_facts(&other.execution)
-                && self.declarations.same_recorded_facts(&other.declarations)
+                && self
+                    .declarations()
+                    .same_recorded_facts(other.declarations())
                 && self.same_display_inputs(other))
     }
 
@@ -109,14 +104,14 @@ impl OriginalDisplayContext {
                 .execution
                 .same_authenticated_execution(&other.execution)
                 && self
-                    .declarations
-                    .same_authenticated_context(&other.declarations)
+                    .declarations()
+                    .same_authenticated_context(other.declarations())
                 && self.same_display_inputs(other))
     }
 
     fn same_display_inputs(&self, other: &Self) -> bool {
-        self.declarations
-            .same_display_observations(&other.declarations)
+        self.declarations()
+            .same_display_observations(other.declarations())
             && self.witness == other.witness
             && self.witness.original_bytes() == other.witness.original_bytes()
             && self
@@ -165,7 +160,7 @@ impl ActivationPreviewOffer {
         Ok(())
     }
 
-    pub(crate) fn authorization(&self, original_interfaces: Value) -> Result<Value, CompileError> {
+    pub(crate) fn authorization(&self) -> Result<Value, CompileError> {
         self.validate()?;
         let witness = self
             .prototype
@@ -178,7 +173,7 @@ impl ActivationPreviewOffer {
             text(hash(self.specification.template_source.as_bytes())),
             encode_signature(witness.signature()),
             Value::Bytes(witness.original_bytes().to_vec()),
-            original_interfaces,
+            self.display_context.projection.interface_evidence(),
             self.display_context.execution_evidence().preview_root(),
         ]))
     }
@@ -525,14 +520,11 @@ impl SealedPreviewNativeAuthority {
                 "preview native choices differ from the sealed request owner",
             ));
         }
-        let graph = self
-            .preview
-            .display_context
-            .original_preview_interface_graph()?;
+        let graph = self.preview.display_context.projection.interfaces();
         let mut roots = std::collections::BTreeMap::new();
         for reference in imports.owners() {
             crate::host_work::checkpoint()?;
-            if let Some(chosen) = selection.choose_preview_source(reference, &graph, operation)? {
+            if let Some(chosen) = selection.choose_preview_source(reference, graph, operation)? {
                 operation
                     .reserve::<(
                         crate::certified_products::ReceiptImportOwner,

@@ -10432,6 +10432,40 @@ pub(crate) struct TemplateInterfaceNode {
     pub(crate) imports: Vec<ExactModuleIdentity>,
 }
 
+/// Authorization and linking borrow the graph checked against both the
+/// original execution and its narrowed declaration context.
+#[derive(Clone, Debug)]
+pub(crate) struct OriginalDisplayProjection {
+    declarations: Arc<ExactDeclarationContext>,
+    interfaces: Arc<BTreeMap<ExactModuleIdentity, TemplateInterfaceNode>>,
+}
+
+impl OriginalDisplayProjection {
+    pub(crate) fn declarations(&self) -> &Arc<ExactDeclarationContext> {
+        &self.declarations
+    }
+
+    pub(crate) fn interfaces(&self) -> &BTreeMap<ExactModuleIdentity, TemplateInterfaceNode> {
+        &self.interfaces
+    }
+
+    pub(crate) fn interface_evidence(&self) -> Value {
+        Value::Array(
+            self.interfaces
+                .iter()
+                .map(|(owner, node)| {
+                    Value::Array(vec![
+                        text(&owner.unit),
+                        text(&owner.module),
+                        text(hex(&node.interface_sha256)),
+                        Value::Array(node.imports.iter().map(module_value).collect()),
+                    ])
+                })
+                .collect(),
+        )
+    }
+}
+
 /// Direct checker imports issued by the stage that produced the value.
 /// Only source-original interfaces in that output can supply retained custody.
 #[derive(Debug)]
@@ -17677,7 +17711,7 @@ impl ExactDeclarationContext {
         &self,
         input: &SelectedTypeInterfaces,
         original: &OriginalExecutionEvidence,
-    ) -> Result<Self, CompileError> {
+    ) -> Result<OriginalDisplayProjection, CompileError> {
         let graph = original.preview_graph(self)?;
         let mut context = self.clone().extend_type_interfaces(input)?;
         let input_ids = input.support.artifacts().artifact_ids();
@@ -17715,7 +17749,10 @@ impl ExactDeclarationContext {
                 "display projection changed original instance evidence",
             ));
         }
-        Ok(context)
+        Ok(OriginalDisplayProjection {
+            declarations: Arc::new(context),
+            interfaces: Arc::new(graph),
+        })
     }
 
     fn interface_graph_for_roots(

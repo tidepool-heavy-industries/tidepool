@@ -1666,33 +1666,7 @@ impl ModuleCandidateOffer {
             prototype,
             display_context,
         };
-        let original_interfaces = Value::Array(
-            offer
-                .display_context
-                .original_preview_interface_graph()?
-                .into_iter()
-                .map(|(owner, node)| {
-                    Value::Array(vec![
-                        Value::Text(owner.unit),
-                        Value::Text(owner.module),
-                        Value::Text(crate::checked_cell::hex(&node.interface_sha256)),
-                        Value::Array(
-                            node.imports
-                                .into_iter()
-                                .map(|owner| {
-                                    Value::Array(vec![
-                                        Value::Text(owner.unit),
-                                        Value::Text(owner.module),
-                                    ])
-                                })
-                                .collect(),
-                        ),
-                    ])
-                })
-                .collect(),
-        );
-        let authorization =
-            checked_search_authorization(offer.authorization(original_interfaces)?, include)?;
+        let authorization = checked_search_authorization(offer.authorization()?, include)?;
         let private = crate::activation_preview::original_native_declaration_inputs(
             &offer.display_context,
             producer,

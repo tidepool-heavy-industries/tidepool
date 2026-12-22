@@ -254,15 +254,10 @@ impl<'a> CompletedOriginalExecution<'a> {
     pub fn target(&self) -> &'a ExactModuleIdentity {
         self.evidence.target()
     }
-    pub(crate) fn original_preview_interface_graph(
-        &self,
-    ) -> Result<BTreeMap<ExactModuleIdentity, TemplateInterfaceNode>, CompileError> {
-        self.evidence.preview_graph(self.context())
-    }
     pub(crate) fn original_display_projection(
         &self,
         input: &super::SelectedTypeInterfaces,
-    ) -> Result<ExactDeclarationContext, CompileError> {
+    ) -> Result<OriginalDisplayProjection, CompileError> {
         self.context()
             .display_projection_for_target(input, self.evidence)
     }
