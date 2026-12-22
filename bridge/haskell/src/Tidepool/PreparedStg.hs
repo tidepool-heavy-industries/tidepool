@@ -454,7 +454,8 @@ acquireTypedBindingsWithEntryScope entries workers defining selected coverage en
     Just (environment, task) -> do
       (bodies, yields, issued, types, failures, evidence) <- timePhase timing "prepared_sites"
         (completePreparedSites resolver task)
-      pure (bodies, yields, issued, types, failures, Sites.preparedSiteRequestAuthority environment, Just evidence)
+      carrier <- evaluate (Sites.preparedSiteRequestAuthority environment)
+      pure (bodies, yields, issued, types, failures, carrier, Just evidence)
   let subset = case coverage of
         CompleteSourceModule -> []
         ExactBodySubset -> recoveredSubsetScope owner rewritten

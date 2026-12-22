@@ -11,14 +11,17 @@ import Data.ByteString qualified as BS
 import Data.Either (isLeft)
 import Data.Foldable (toList)
 import Data.IntMap.Strict qualified as IntMap
-import Data.IORef (modifyIORef')
+import Data.IORef (modifyIORef', newIORef, readIORef)
 import Data.List (find, isInfixOf, nub, sort, foldl')
+import Data.Maybe (isJust, isNothing)
 import Data.String (fromString)
 import Data.Set qualified as Set
 import Data.Text qualified as Text
 import Data.Text.Encoding qualified as TextEncoding
 import GHC (runGhc, getSession, setSession, moduleNameString, mkModuleName, ModSummary(ms_location), ms_mod_name)
 import GHC.Driver.Env (HscEnv(..), hsc_HPT, hsc_mod_graph, hscUpdateHPT)
+import GHC.Utils.TmpFs (TmpFs, initTmpFs)
+import GHC.Unit.Finder (initFinderCache)
 import GHC.Unit.Module.Graph (ModuleGraphNode(..), mgModSummaries')
 import GHC.Unit.Module.ModGuts (CgGuts(..))
 import GHC.Unit.Home.ModInfo (HomeModInfo(..), addToHpt, lookupHpt, delFromHpt)
@@ -58,6 +61,8 @@ import System.Directory
 import System.IO (openTempFile, hClose)
 import System.Environment (getEnv)
 import System.Mem.StableName (StableName, makeStableName)
+import System.Mem (performMajorGC)
+import System.Mem.Weak (Weak, deRefWeak, mkWeakPtr)
 import System.FilePath ((</>))
 import GHC.Types.SourceError (SourceError)
 import Tidepool.DiagJson (Diag(..), DiagSeverity(..), diagsFromSourceError)
@@ -1332,6 +1337,21 @@ recoveredFixtureInput name result = case
   _ -> error ("missing defining fixture location " ++ name)
   where guts = finalizedTidyGuts (finalizedFixtureOwner name result)
 
+-- Only the site issuer sees this scratch. Lowering and constructor lookup use
+-- the original context, so a live witness identifies a retained site input.
+{-# NOINLINE prepareWithPrivateSiteScratch #-}
+prepareWithPrivateSiteScratch :: PreparedPipelineResult -> IO (PreparedModule, Weak TmpFs)
+prepareWithPrivateSiteScratch result = do
+  let env = prHscEnv (pprPipelineResult result)
+      input = recoveredFixtureInput "TypedPreparationOwner" result
+      finalized = finalizedFixtureOwner "TypedPreparationOwner" result
+  scratch <- initTmpFs >>= evaluate
+  witness <- mkWeakPtr scratch Nothing
+  sites <- resolvePreparedSiteEnvironment (env {hsc_tmpfs = scratch})
+  prepared <- Prepared.prepareModuleWithSiteEnvironment sites env
+    (Prepared.recoveredLocation input) Map.empty finalized >>= evaluate
+  pure (prepared, witness)
+
 verifyRecoveredTypedPreparation :: FilePath -> IO ()
 verifyRecoveredTypedPreparation dir = do
   source <- writeTypedPreparationFixture dir
@@ -1382,6 +1402,50 @@ verifyRecoveredTypedPreparation dir = do
         _ -> False
   assert (any (any intrinsicRefused . snd) (Projection.preparedModuleProductOmissions products))
     "original product emission did not omit its unelaborated intrinsic definition"
+  verifyDetachedSites dir result
+
+verifyDetachedSites :: FilePath -> PreparedPipelineResult -> IO ()
+verifyDetachedSites dir result = do
+  let env = prHscEnv (pprPipelineResult result)
+      owner = preparedFixtureOwner "TypedPreparationOwner" result
+  (dormant, scratch) <- prepareWithPrivateSiteScratch result
+  performMajorGC >> performMajorGC
+  live <- deRefWeak scratch
+  assert (isNothing live)
+    "dormant site evidence retained its request scratch"
+  let units = hsc_unit_env env
+      unrelated = mkModule (stringToUnit "other-package") (mkModuleName "Unused")
+  external <- readIORef (euc_eps (ue_eps units))
+  isolated <- newIORef external {eps_PIT = extendModuleEnv (eps_PIT external) unrelated
+    (error "sibling lookup inspected an unrelated package interface")}
+  current <- resolvePreparedSiteEnvironment
+    (env {hsc_unit_env = units {ue_eps = ExternalUnitCache isolated}})
+  assert (preparedUsesSiteAuthority dormant
+      && map ysSite (pmYieldSites dormant) == map ysSite (pmYieldSites owner)
+      && preparedSiteDependenciesMatch current Map.empty dormant
+      && isJust (Prepared.pmRequestSiteTyCon dormant))
+    "detached evidence failed to preserve the issued site and carrier"
+  -- Keep the exact imported sibling while withholding its defining interface.
+  -- Elaboration still succeeds, but the missing version cannot issue a key.
+  let siblings = resolvePreparedSiblings
+        (cg_binds (finalizedTidyGuts (finalizedFixtureOwner "Tidepool.Actor" result)))
+      provider = mkModuleName "Tidepool.Actor"
+      input = recoveredFixtureInput "TypedPreparationOwner" result
+  assert (not (Map.null siblings) && preparedSiteDependenciesMatch current siblings dormant)
+    "the imported sibling failed its complete authority control"
+  removeFile (dir </> "Tidepool" </> "Actor.hs")
+  finder <- initFinderCache
+  private <- newIORef external
+  let hidden = hscUpdateHPT (flip delFromHpt provider)
+        (env {hsc_FC = finder, hsc_unit_env = units {ue_eps = ExternalUnitCache private}})
+  missing <- resolvePreparedSiteEnvironment hidden
+  unverifiable <- Prepared.prepareModuleWithSiteEnvironment missing env
+    (Prepared.recoveredLocation input) siblings (finalizedFixtureOwner "TypedPreparationOwner" result)
+  assert (map ysSite (pmYieldSites unverifiable) == map ysSite (pmYieldSites owner)
+      && not (preparedSiteDependenciesMatch missing siblings dormant)
+      && not (preparedSiteDependenciesEquivalent unverifiable unverifiable)
+      && isNothing (preparedSiteDependencies unverifiable >>= Sites.preparedSiteDependencyKey))
+    "a sibling without a selected interface issued reusable evidence"
 
 verifyTypedPreparationCacheLifetime :: FilePath -> IO ()
 verifyTypedPreparationCacheLifetime dir = do

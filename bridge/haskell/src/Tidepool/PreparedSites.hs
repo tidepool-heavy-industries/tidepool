@@ -18,7 +18,7 @@ module Tidepool.PreparedSites
   , requestReplyIndex
   ) where
 
-import Control.Exception (throwIO)
+import Control.Exception (evaluate, throwIO)
 import Control.Monad (forM, forM_, unless, when)
 import Control.Monad.State.Strict
 import Data.Bits ((.&.), (.|.), shiftL)
@@ -73,7 +73,7 @@ import GHC.Data.Maybe (MaybeErr(Succeeded, Failed))
 import GHC.Types.PkgQual (PkgQual(NoPkgQual))
 import GHC.Iface.Env (lookupOrig)
 import GHC.Iface.Load (importDecl)
-import GHC.Unit.Home.ModInfo (HomeModInfo(..), eltsHpt, lookupHpt)
+import GHC.Unit.Home.ModInfo (HomeModInfo(..), lookupHpt, lookupHptByModule)
 import GHC.Unit.Home (isHomeUnit, mkHomeModule)
 import GHC.Unit.Finder (FindResult(..), findImportedModule)
 import GHC.Unit.Module (Module, ModuleName, mkModuleName, moduleName, moduleNameString, moduleUnit)
@@ -81,7 +81,7 @@ import GHC.Unit.Module.ModDetails (md_types)
 import GHC.Unit.Module.ModIface (mi_module, mi_iface_hash, mi_final_exts, mi_decls)
 import GHC.Unit.External (ExternalPackageState(eps_PIT))
 import GHC.Unit.Env (lookupHugByModule)
-import GHC.Unit.Module.Env (moduleEnvToList, lookupModuleEnv)
+import GHC.Unit.Module.Env (lookupModuleEnv)
 import GHC.Iface.Syntax (IfaceDecl(..), ifaceDeclImplicitBndrs)
 import GHC.Types.TypeEnv (typeEnvIds, lookupTypeEnv)
 import GHC.Tc.Utils.Monad (initIfaceLoad)
@@ -180,10 +180,10 @@ data DeclarationIdentity
 
 data DependencyFact
   = MissingModule ModuleName
-  | MissingDeclaration Module Fingerprint Name
-  | KnownDeclaration Module Fingerprint DeclarationIdentity
-  | MembershipFact Bool [DependencyFact]
-  | SignatureOwnerFact Module
+  | MissingDeclaration !Module !Fingerprint !Name
+  | KnownDeclaration !Module !Fingerprint !DeclarationIdentity
+  | MembershipFact !Bool [DependencyFact]
+  | SignatureOwnerFact !Module
   | NoSelectedSibling
   | UnverifiableDependency
 
@@ -224,7 +224,7 @@ data PreparedSiteEnvironment = PreparedSiteEnvironment
   , environmentDeclarations :: Map AuthorityDeclaration (Maybe TyThing, DependencyFact)
   , environmentRecoveredSiblings :: Map String (Maybe Id, DependencyFact)
   , environmentInterfaceSiblings :: Map String Id
-  , environmentVersions :: Map Module Fingerprint
+  , environmentVersion :: Module -> Maybe Fingerprint
   , environmentSignatureContext :: HscEnv
   }
 
@@ -359,10 +359,13 @@ resolvePreparedSiteEnvironment env = do
   declarations <- Map.fromList <$> traverse resolveAuthority authorityDeclarations
   recovered <- Map.fromList <$> traverse resolveSibling sitedVerbs
   external <- hscEPS env
-  let versionsOf interfaces = Map.fromList
-        [(mi_module interface, mi_iface_hash (mi_final_exts interface)) | interface <- interfaces]
-      versions = Map.union (versionsOf (map hm_iface (eltsHpt (hsc_HPT env))))
-        (Map.union declarationVersions (versionsOf (map snd (moduleEnvToList (eps_PIT external)))))
+  -- Preserve the selected HOME and declaration precedence. The captured PIT
+  -- supplies a fallback only for the particular sibling being observed.
+  let versionFor owner
+        | Just home <- lookupHptByModule (hsc_HPT env) owner = Just (fingerprint (hm_iface home))
+        | Just version <- Map.lookup owner declarationVersions = Just version
+        | otherwise = fingerprint <$> lookupModuleEnv (eps_PIT external) owner
+      fingerprint = mi_iface_hash . mi_final_exts
       declarationVersions = Map.fromList
         [(owner, version) | fact <- map snd (Map.elems declarations) ++ map snd (Map.elems recovered)
           , (owner, version) <- case fact of
@@ -391,7 +394,7 @@ resolvePreparedSiteEnvironment env = do
       authority = SiteAuthority (tycon RequestCarrier) (tycon ResponseWrapper) (tycon ProgressWrapper)
         (Set.fromList (map key (raw ++ sited))) (Set.fromList (map key (raw ++ sited ++ sources)))
   pure (PreparedSiteEnvironment authority declarations recovered
-    (resolvePreparedInterfaceSiblings env) versions env)
+    (resolvePreparedInterfaceSiblings env) versionFor env)
   where
     resolveAuthority role = do
       let (owner, occurrence, nominal) = authorityDeclaration role
@@ -564,7 +567,7 @@ observeDependency environment owned imported query = case query of
       ++ map ProgressHelper progressAuthorities
       ++ protectedConstructorDeclarations ++ protectedHelperDeclarations
     identityFact identifier = case nameModule_maybe (idName identifier) >>= \owner ->
-      (owner,) <$> Map.lookup owner (environmentVersions environment) of
+      (owner,) <$> environmentVersion environment owner of
         Just (owner, version) -> KnownDeclaration owner version (ValueIdentity identifier)
         Nothing -> UnverifiableDependency
     membership identifiers name declarations =
@@ -573,7 +576,7 @@ observeDependency environment owned imported query = case query of
             , let (spelling, _, _) = authorityDeclaration declaration
             , maybe False ((== spelling) . moduleNameString . moduleName) (nameModule_maybe name)
             , let fact = snd (environmentDeclarations environment Map.! declaration)]
-      in MembershipFact present relevant
+      in foldr seq (MembershipFact present relevant) relevant
     orElse (Just value) _ = Just value
     orElse Nothing alternative = alternative
 
@@ -656,7 +659,10 @@ acquirePreparedSitesWithDependencies environment owned imported bindings = do
   (rewritten, pending, graph, failures, queries) <-
     acquirePreparedSitesTracked (environmentSignatureContext environment)
       (environmentAuthority environment) siblings bindings
-  let facts = Map.fromSet (observeDependency environment owned imported) queries
+  -- Seal every consumed decision, including nested membership observations,
+  -- while the request still owns the signature environment. Leave the GHC
+  -- declarations themselves lazy.
+  facts <- evaluate (Map.fromSet (observeDependency environment owned imported) queries)
   pure (PreparedSiteAcquisition rewritten pending graph failures (PreparedSiteDependencies owned facts))
 
 completePreparedSites :: IdentityResolver -> PreparedSiteAcquisition
