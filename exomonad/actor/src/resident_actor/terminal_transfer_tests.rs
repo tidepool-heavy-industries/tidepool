@@ -47,13 +47,16 @@ async fn private_three_item_cell_refusal_keeps_receipts_and_actor_live() {
             tidepool_runtime::DEFAULT_NURSERY_SIZE,
             Some(library),
         );
-        let (forest, _deployments) = ResidentForest::new(
-            ActorWorkbenchSource::new(effects.preamble().to_owned(), include),
+        let source = ActorWorkbenchSource::new(effects.preamble().to_owned(), include);
+        let (_, layers) = test_forest::captured_boot_source(&source, Arc::new(root));
+        let (mut forest, _deployments) = ResidentForest::new(
+            source,
             session,
             machine,
             None,
             crate::Incarnation::FIRST,
         ).await.expect("actual run-control owner");
+        forest.set_source_layers(layers);
         let actor = forest
             .new_workbench(
                 "private-publication-refusal".into(),
