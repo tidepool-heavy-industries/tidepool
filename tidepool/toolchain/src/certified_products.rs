@@ -14440,40 +14440,42 @@ fn certify_inherited_inventory_with_validation<W: Borrow<HomeCertification>>(
     Ok(result)
 }
 
-/// The logical product commitment is supplied by the format that issued it.
+/// Preserve the original framing commitment independently of normalized
+/// singletons. No consumer needs the raw aggregate after decoding.
+#[cfg_attr(test, derive(Clone))]
+struct ParsedAggregate {
+    sha256: [u8; 32],
+    encoded_len: usize,
+    products: Vec<FramedModuleProduct>,
+}
+
 enum ParsedModuleInventory {
-    Aggregate {
-        bytes: Arc<[u8]>,
-        products: Vec<FramedModuleProduct>,
-    },
+    Aggregate(ParsedAggregate),
     PreviewArchive {
-        bytes: Arc<[u8]>,
-        products: Vec<FramedModuleProduct>,
+        archive: ParsedAggregate,
         request: crate::activation_preview::SealedPreviewRequest,
     },
     World(Arc<WorldModuleProducts>),
 }
 
 impl ParsedModuleInventory {
-    fn digest(&self) -> ([u8; 32], usize) {
+    fn digest(&self) -> [u8; 32] {
         match self {
-            Self::Aggregate { bytes, .. } | Self::PreviewArchive { bytes, .. } => {
-                (sha(bytes), bytes.len())
-            }
-            Self::World(products) => (*products.manifest_sha256(), 0),
+            Self::Aggregate(archive) | Self::PreviewArchive { archive, .. } => archive.sha256,
+            Self::World(products) => *products.manifest_sha256(),
         }
     }
 
     fn products(&self) -> &[FramedModuleProduct] {
         match self {
-            Self::Aggregate { products, .. } | Self::PreviewArchive { products, .. } => products,
+            Self::Aggregate(archive) | Self::PreviewArchive { archive, .. } => &archive.products,
             Self::World(products) => products.products(),
         }
     }
 
     fn into_products(self, operation: &InventoryOperation) -> CertResult<Vec<FramedModuleProduct>> {
         match self {
-            Self::Aggregate { products, .. } => Ok(products),
+            Self::Aggregate(archive) => Ok(archive.products),
             Self::PreviewArchive { .. } => Err(CertificationError::Mismatch(
                 "preview archive in ordinary product publication",
             )),
@@ -14533,35 +14535,33 @@ impl ParsedModuleProducts {
         MODULE_PRODUCT_INVENTORY_DECODES.with(|count| count.set(count.get() + 1));
         let requirements = crate::prepared_artifact::production_requirements()
             .map_err(|_| CertificationError::Mismatch("production requirements"))?;
-        let products = match preview {
-            None => operation.parse_module_products_with_framing(bytes, &requirements)?,
+        let capture = |products| -> CertResult<ParsedAggregate> {
+            operation.charge(bytes.len())?;
+            Ok(ParsedAggregate {
+                sha256: sha(bytes),
+                encoded_len: bytes.len(),
+                products,
+            })
+        };
+        let inventory = match preview {
+            None => ParsedModuleInventory::Aggregate(capture(
+                operation.parse_module_products_with_framing(bytes, &requirements)?,
+            )?),
             Some(request) => {
                 match operation.parse_activation_preview_products(bytes, &requirements)? {
-                    ActivationPreviewProducts::CompleteInventory(products) => products,
+                    ActivationPreviewProducts::CompleteInventory(products) => {
+                        ParsedModuleInventory::Aggregate(capture(products)?)
+                    }
                     ActivationPreviewProducts::ExecutionArchive(products) => {
-                        operation.charge(bytes.len())?;
-                        return Self::with_packages(
-                            ParsedModuleInventory::PreviewArchive {
-                                bytes: Arc::from(bytes),
-                                products,
-                                request: request.clone(),
-                            },
-                            package_bundle,
-                            operation,
-                        );
+                        ParsedModuleInventory::PreviewArchive {
+                            archive: capture(products)?,
+                            request: request.clone(),
+                        }
                     }
                 }
             }
         };
-        operation.charge(bytes.len())?;
-        Self::with_packages(
-            ParsedModuleInventory::Aggregate {
-                bytes: Arc::from(bytes),
-                products,
-            },
-            package_bundle,
-            operation,
-        )
+        Self::with_packages(inventory, package_bundle, operation)
     }
 
     pub(crate) fn is_preview_archive(&self) -> bool {
@@ -14605,13 +14605,10 @@ impl ParsedModuleProducts {
                     "preview archive in ordinary product publication",
                 ))
             }
-            ParsedModuleInventory::Aggregate { bytes, products } => {
+            ParsedModuleInventory::Aggregate(archive) => {
                 self.operation
-                    .reserve::<FramedModuleProduct>(products.len())?;
-                ParsedModuleInventory::Aggregate {
-                    bytes: Arc::clone(bytes),
-                    products: products.clone(),
-                }
+                    .reserve::<FramedModuleProduct>(archive.products.len())?;
+                ParsedModuleInventory::Aggregate(archive.clone())
             }
             ParsedModuleInventory::World(products) => {
                 ParsedModuleInventory::World(Arc::clone(products))
@@ -14635,8 +14632,8 @@ impl ParsedModuleProducts {
 
     pub(crate) fn aggregate_bytes_len(&self) -> usize {
         match &self.inventory {
-            ParsedModuleInventory::Aggregate { bytes, .. }
-            | ParsedModuleInventory::PreviewArchive { bytes, .. } => bytes.len(),
+            ParsedModuleInventory::Aggregate(archive)
+            | ParsedModuleInventory::PreviewArchive { archive, .. } => archive.encoded_len,
             ParsedModuleInventory::World(products) => products.expanded_len(),
         }
     }
@@ -15415,9 +15412,7 @@ fn certify_products_with_support(
     // manifest and source to the terminal executable stage, including after
     // an import prologue, even on body hits.
     let selected_root = match &fresh_products.inventory {
-        ParsedModuleInventory::PreviewArchive {
-            request, products, ..
-        } => {
+        ParsedModuleInventory::PreviewArchive { request, .. } => {
             let exact = exact
                 .filter(|admission| request.matches(admission))
                 .ok_or(CertificationError::Mismatch("selected preview request"))?;
@@ -15432,7 +15427,7 @@ fn certify_products_with_support(
                 return Err(CertificationError::Mismatch("selected preview stage"));
             }
             let root = exact.source().generated_source_owner();
-            validate_preview_archive_root(products, &receipt.modules, &root)?;
+            validate_preview_archive_root(parsed_fresh, &receipt.modules, &root)?;
             Some(root)
         }
         ParsedModuleInventory::World(rows)
@@ -15451,7 +15446,7 @@ fn certify_products_with_support(
             }
             Some(payloads.selected_support_root(rows, source)?)
         }
-        ParsedModuleInventory::World(_) | ParsedModuleInventory::Aggregate { .. } => None,
+        ParsedModuleInventory::World(_) | ParsedModuleInventory::Aggregate(_) => None,
     };
     let mut source_packages = BTreeMap::new();
     for product in parsed_fresh {
@@ -15526,14 +15521,13 @@ fn certify_products_with_support(
         })
         .then(|| {
             let start = std::time::Instant::now();
-            let (commitment, hashed_bytes) = fresh_products.inventory.digest();
-            let digests = (commitment, sha(fresh_evidence_bytes));
+            let digests = (fresh_products.inventory.digest(), sha(fresh_evidence_bytes));
             crate::timing::record_stage(
                 crate::timing::NO_NODE,
                 crate::timing::NO_ROUND,
                 "products.certify_fresh_buffers",
                 start.elapsed(),
-                (hashed_bytes + fresh_evidence_bytes.len()) as u64,
+                fresh_evidence_bytes.len() as u64,
             );
             digests
         });
@@ -19274,6 +19268,38 @@ pub(crate) mod tests {
         evidence.modules.truncate(1);
         evidence.modules[0].product = ProductAvailability::InterfaceOnly;
         assert!(validate_selected_fresh_support(&accepted, &evidence.view(), &root).is_err());
+    }
+
+    #[test]
+    fn aggregate_commitment_preserves_wire_bytes_across_framing_and_publication() {
+        let module = original_groups_fixture("Driver", vec![(7, vec![])], 1, &BTreeMap::new());
+        let packages = crate::module_candidates::tests::package_bundle_with_sidecars(vec![(
+            module.owner().unit.clone(),
+            module.owner().module.clone(),
+            module.package_imports_bytes().to_vec(),
+        )]);
+        let canonical = module.product_bytes();
+        assert_eq!(canonical[0], 0x83);
+        let mut widened = vec![0x98, 3];
+        widened.extend_from_slice(&canonical[1..]);
+        let expected = sha(&widened);
+        let size = widened.len();
+        let parsed = ParsedModuleProducts::decode(&widened, &packages).unwrap();
+        drop(widened);
+        let copy = parsed.copy_for_publication().unwrap();
+        for sidecar in [parsed, copy] {
+            assert_eq!(sidecar.inventory.digest(), expected);
+            assert_eq!(sidecar.aggregate_bytes_len(), size);
+            assert_eq!(sidecar.products()[0].framing(), canonical);
+            assert_ne!(
+                sidecar.inventory.digest(),
+                *sidecar.products()[0].framing_sha256()
+            );
+            assert!(!sidecar.is_preview_archive());
+            let (_, products, paired) = sidecar.into_publication_parts().unwrap();
+            assert_eq!(products.len(), 1);
+            assert_eq!(paired.unwrap().len(), 1);
+        }
     }
 
     #[test]
