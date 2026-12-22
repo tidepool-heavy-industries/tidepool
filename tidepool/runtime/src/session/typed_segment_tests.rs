@@ -513,6 +513,12 @@ fn execute_semantic_cell(
                 source_action_with_original(resident, original.clone(), |resident, _| {
                     resident.adopt_checked_declaration(reservation)
                 })?;
+            } else if item.requirement()
+                == tidepool_toolchain::checked_cell::CheckedItemRequirement::PureDiscard
+            {
+                source_action_with_original(resident, original.clone(), |resident, _| {
+                    resident.adopt_checked_pure_discard(reservation)
+                })?;
             } else {
                 let TurnResult::Bind {
                     bound, compiled, ..
@@ -877,13 +883,29 @@ fn bare_expression_discards_lazy_bottom_without_binding_or_generation() {
     let mut session = SemanticSession::new();
     let before = session.resident.binding_names_in(session.public);
     let generation = session.resident.val_gen();
-    session
-        .execute(
-            "bare_bottom",
-            "error \"discarded expression bottom\" :: Int",
-            0,
-        )
+    use tidepool_toolchain::timing::{HostWorkCounter as C, HostWorkObservation};
+    let work = HostWorkObservation::new();
+    let (_, entries) = work
+        .scope(|| {
+            session.execute_observed(
+                "bare_bottom",
+                "error \"discarded expression bottom\" :: Int",
+                CellDeclarationExpectation::Total(0),
+                SemanticChecks::None,
+                &SourceImports::new(),
+                None,
+                |program| {
+                    let [item] = program.items() else {
+                        panic!("one pure observation")
+                    };
+                    assert!(item.native().is_none());
+                    assert!(item.native_products().is_none());
+                },
+            )
+        })
         .unwrap();
+    assert!(entries.is_empty());
+    assert_eq!(work.snapshot().get(C::NativeApplySupportPrepared), 0);
     assert!(session.observed().is_empty());
     assert_eq!(session.resident.binding_names_in(session.public), before);
     assert_eq!(session.resident.val_gen(), generation);

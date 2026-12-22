@@ -1494,7 +1494,10 @@ fn request_receiver_capture_preserves_exact_authority_and_refusal_cleanup() {
         )
     })
     .unwrap();
-    assert!(matches!(outcome, ResidentOutcome::CompletedWithoutResult { .. }));
+    assert!(matches!(
+        outcome,
+        ResidentOutcome::CompletedWithoutResult { .. }
+    ));
     publish_checked_fixture(&mut resident, &execution, binders.len());
     resident.set_run_context(resident.public_context()).unwrap();
     resident.retire_scope(execution.private_scope());

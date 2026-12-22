@@ -245,6 +245,32 @@ enum PrivateExecutionPhase {
     Closed,
 }
 
+impl PrivateExecutionState {
+    /// Prepare the next ordered cursor before any item publishes its writes.
+    /// Only the final item can turn the running cell into a settled frontier.
+    fn after_item(
+        &self,
+        prefix: &Arc<RuntimeCheckedPrefix>,
+        next: usize,
+        successor: &tidepool_toolchain::compiler_world::CheckedWorldSuccessor,
+    ) -> Result<PrivateAuthoredProgram, SessionError> {
+        let digest = prefix.admission.digest();
+        let settled = PrivateExecutionAdmission::active_terminal(self, digest)?;
+        if next == prefix.program.items().len() {
+            Ok(PrivateAuthoredProgram::Ready(
+                settled.complete_program(&prefix.program, successor)?,
+            ))
+        } else {
+            Ok(PrivateAuthoredProgram::Active {
+                prefix: Arc::downgrade(prefix),
+                admission_digest: digest,
+                settled: Arc::clone(settled),
+                predecessor: Arc::clone(successor.world()),
+            })
+        }
+    }
+}
+
 enum PrivateAuthoredProgram {
     Ready(Arc<PrivateSettledFrontier>),
     Active {
@@ -4430,32 +4456,18 @@ impl CheckedTurnCompletion {
             .iter()
             .map(|value| value.id().raw())
             .collect::<Vec<_>>();
-        let cell_complete = compiler_prefix.next_item() == self.prefix.program.items().len();
         let private = self.prefix.admission.private_execution();
         let mut lifecycle = private.map(|private| private.state.lock());
-        let terminal = lifecycle
+        let progress = lifecycle
             .as_ref()
-            .map(|lifecycle| -> Result<_, SessionError> {
-                let frontier = PrivateExecutionAdmission::active_terminal(
-                    lifecycle,
-                    self.prefix.admission.digest(),
-                )?;
-                if cell_complete {
-                    Ok(Some(
-                        frontier.complete_program(&self.prefix.program, &successor)?,
-                    ))
-                } else {
-                    Ok(None)
-                }
-            })
+            .map(|state| state.after_item(&self.prefix, compiler_prefix.next_item(), &successor))
             .transpose()?;
         let prepared = prepare_checked_snapshot(
             session,
             &state,
             &self.prefix.admission,
             compiler_prefix,
-            captured.row().cloned(),
-            &captured,
+            Some(&captured),
             successor,
         )?;
         let captured = captured.prepare_commit(session, ticket)?;
@@ -4472,19 +4484,8 @@ impl CheckedTurnCompletion {
                     &self.prefix.admission,
                     &self.prefix.program,
                 );
-                if let Some(lifecycle) = lifecycle.as_mut() {
-                    match terminal {
-                        Some(Some(frontier)) => {
-                            lifecycle.authored = PrivateAuthoredProgram::Ready(frontier)
-                        }
-                        _ => {
-                            if let PrivateAuthoredProgram::Active { predecessor, .. } =
-                                &mut lifecycle.authored
-                            {
-                                *predecessor = state.snapshot().world().clone();
-                            }
-                        }
-                    }
+                if let Some((state, progress)) = lifecycle.as_mut().zip(progress) {
+                    state.authored = progress;
                 }
                 if let Some((private, values)) = completed_values {
                     private.completed_values.lock().extend(values);
@@ -4525,8 +4526,7 @@ fn prepare_checked_snapshot(
     state: &RuntimeCheckedState,
     admission: &RuntimeCellAdmission,
     compiler_prefix: tidepool_toolchain::checked_cell::ExactCompiledPrefix,
-    interface: Option<Arc<tidepool_toolchain::checked_cell::CheckedValueArtifact>>,
-    captured: &super::resident::CapturedCheckedValueSet,
+    captured: Option<&super::resident::CapturedCheckedValueSet>,
     successor: tidepool_toolchain::compiler_world::CheckedWorldSuccessor,
 ) -> Result<PreparedCheckedSnapshot, SessionError> {
     let scope = admission.scope;
@@ -4535,7 +4535,7 @@ fn prepare_checked_snapshot(
         .ok_or(SessionError::DeadScope(scope))?;
     let mut interfaces = state.snapshot().interfaces.clone();
     let mut added_interface = None;
-    if let Some(interface) = &interface {
+    if let Some(interface) = captured.and_then(|values| values.row()) {
         let module = interface.owner();
         let digest = interfaces.interface_digest(interface.bytes_owned());
         match state.interface_index.get(&module.gen.0) {
@@ -4552,11 +4552,11 @@ fn prepare_checked_snapshot(
             }
         }
     }
-    let retained = Arc::clone(&admission._retained_scope);
-    let scoped_inputs = state
-        .snapshot()
-        .scoped_inputs
-        .with_captured(Arc::clone(&retained), captured)?;
+    let prior = &state.snapshot().scoped_inputs;
+    let scoped_inputs = match captured {
+        Some(values) => prior.with_captured(Arc::clone(&admission._retained_scope), values)?,
+        None => prior.clone(),
+    };
     session
         .compile_view_key_in(scope)
         .ok_or(SessionError::DeadScope(scope))?;
@@ -5306,6 +5306,52 @@ impl PersistentSession {
         super::complete_native_transition(admission)?;
         Ok(start)
     }
+
+    pub(super) fn adopt_checked_pure_discard(
+        &mut self,
+        admission: &RuntimeCheckedItemAdmission,
+    ) -> Result<(), SessionError> {
+        self.reap_admission_leases();
+        let prefix = &admission.prefix;
+        let owner = &prefix.admission;
+        let private = owner
+            .private_execution()
+            .ok_or(SessionError::StaleStagedDeclaration)?;
+        let mut state = prefix.state.lock();
+        let mut lifecycle = private.state.lock();
+        prefix.started.checkpoint()?;
+        if !owner.belongs_to(self)
+            || private.private_scope() != owner.scope
+            || state
+                .reservation()
+                .is_none_or(|ticket| !Arc::ptr_eq(ticket, &admission.ticket))
+            || !matches!(
+                admission.placement(),
+                tidepool_toolchain::checked_cell::CheckedPlannedCellSlot::Expression
+            )
+        {
+            return Err(SessionError::StaleStagedDeclaration);
+        }
+        let prior = admission.snapshot();
+        let item = admission.item();
+        owner.original_source()?.validate_source_issuer()?;
+        prior.scoped_inputs.validate_item(self, item)?;
+        let compiler_prefix = prior.compiler_prefix.append_pure_discard(item.clone())?;
+        let successor = prefix.program.item_successor(prior.world(), item, [])?;
+        let progress = lifecycle.after_item(prefix, compiler_prefix.next_item(), &successor)?;
+        let prepared =
+            prepare_checked_snapshot(self, &state, owner, compiler_prefix, None, successor)?;
+        owner.with_open_sources(|| {
+            prefix.started.checkpoint()?;
+            if !prior.is_current_predecessor_locked(owner, self, owner.scope, Some(&lifecycle))? {
+                return Err(SessionError::StaleStagedDeclaration);
+            }
+            prepared.commit(self, &mut state, owner, &prefix.program);
+            lifecycle.authored = progress;
+            Ok(())
+        })?
+    }
+
     /// Adopt the compiler-owned original declaration from this same checked
     /// offer. Its reserved identity and bytes are never rendered or recompiled.
     pub fn adopt_checked_declaration(
@@ -5442,16 +5488,10 @@ impl PersistentSession {
                     prepared.projection.composition(),
                 )?;
             timing.advance("validate_predecessor");
-            let final_item = item.index() + 1 == prefix.program.items().len();
-            let private = prefix.admission.private_execution();
-            let mut lifecycle = private.map(|private| private.state.lock());
-            let settled_frontier = lifecycle
-                .as_ref()
-                .map(|lifecycle| {
-                    PrivateExecutionAdmission::active_terminal(lifecycle, prefix.admission.digest())
-                        .cloned()
-                })
-                .transpose()?;
+            let mut lifecycle = prefix
+                .admission
+                .private_execution()
+                .map(|private| private.state.lock());
             let commit = {
                 let predecessor = state.snapshot().world().clone();
                 let source = prefix.admission.world_source_reference()?.clone();
@@ -5522,11 +5562,9 @@ impl PersistentSession {
                                 )
                             }))),
                     )?;
-                    let terminal = if final_item {
-                        settled_frontier.as_ref().map(|frontier| {
-                            frontier.complete_program(&prefix.program, &successor)
-                        }).transpose()?
-                    } else { None };
+                    let progress = lifecycle.as_ref()
+                        .map(|state| state.after_item(prefix, compiler_prefix.next_item(), &successor))
+                        .transpose()?;
                     let association = Arc::new(super::inspection::InspectionWorldAssociation {
                         base: super::inspection::InspectionWorldBase {
                             scope,
@@ -5562,12 +5600,8 @@ impl PersistentSession {
                         tip.native_sources.insert(authored_source);
                         tip.inspection_world = Some(association);
                         state.commit(next, &prefix.program);
-                        if let Some(lifecycle) = lifecycle.as_mut() {
-                            if let Some(frontier) = terminal {
-                                lifecycle.authored = PrivateAuthoredProgram::Ready(frontier);
-                            } else if let PrivateAuthoredProgram::Active { predecessor, .. } = &mut lifecycle.authored {
-                                *predecessor = state.snapshot().world().clone();
-                            }
+                        if let Some((state, progress)) = lifecycle.as_mut().zip(progress) {
+                            state.authored = progress;
                         }
                     })
                 },

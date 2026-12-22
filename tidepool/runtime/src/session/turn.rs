@@ -5512,6 +5512,11 @@ mod tests {
                                 == tidepool_toolchain::checked_cell::CheckedItemKind::Declaration;
                             let reservation =
                                 resident.admit_checked_item(prefix.clone(), item).unwrap();
+                            if reservation.item().requirement() == tidepool_toolchain::checked_cell::CheckedItemRequirement::PureDiscard {
+                                resident.adopt_checked_pure_discard(reservation).unwrap();
+                                assert_eq!(prefix.snapshot().compiler_prefix().next_item(), index + 1);
+                                continue;
+                            }
                             if declaration {
                                 resident.adopt_checked_declaration(reservation).unwrap();
                                 assert_eq!(
@@ -5902,9 +5907,21 @@ mod tests {
         assert_eq!(cell.admission.reserved_generations(), reserved.as_slice());
         let mut next_generation = initial;
         for (reserved, compiled) in reservation.items().iter().zip(cell.program.items()) {
+            if compiled.checked_item().expression_lift().unwrap()
+                == Some(CheckedExpressionLift::Pure)
+            {
+                assert!(matches!(
+                    reserved.slot(),
+                    tidepool_toolchain::checked_cell::CheckedPlannedCellSlot::Expression
+                ));
+                assert!(reserved.bindings().is_empty());
+                assert!(compiled.native().is_none());
+                assert!(compiled.native_products().is_none());
+                continue;
+            }
             let native = compiled
                 .native()
-                .expect("every item retains its original native target");
+                .expect("executable item retains its original native target");
             match reserved.slot() {
                 tidepool_toolchain::checked_cell::CheckedPlannedCellSlot::Bind { value } => {
                     assert_eq!(value, next_generation);

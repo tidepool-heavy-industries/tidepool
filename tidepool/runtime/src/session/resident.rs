@@ -4510,19 +4510,28 @@ pub(crate) fn finish_prepared<H: DispatchEffect<O>, O>(
         settlement = resumed.settlement;
     };
     match plan {
-        SettlePlan::Discard => Ok(PreparedRun::Done { handle, value: None }),
+        SettlePlan::Discard => Ok(PreparedRun::Done {
+            handle,
+            value: None,
+        }),
         // Transient entries materialize their result under a bounded observation
         // budget. Cuts use the oversize sentinel without invalidating completed
         // effects; persistent bindings use Bind or Project below.
         SettlePlan::Observe => match engine.observe_bounded(program, handle) {
-            Ok(value) => Ok(PreparedRun::Done { handle, value: Some(value) }),
+            Ok(value) => Ok(PreparedRun::Done {
+                handle,
+                value: Some(value),
+            }),
             Err(error) => {
                 engine.release(handle);
                 Err(error)
             }
         },
         SettlePlan::Protocol => match engine.observe_protocol(program, handle) {
-            Ok(value) => Ok(PreparedRun::Done { handle, value: Some(value) }),
+            Ok(value) => Ok(PreparedRun::Done {
+                handle,
+                value: Some(value),
+            }),
             Err(error) => {
                 engine.release(handle);
                 Err(error)
@@ -4531,7 +4540,10 @@ pub(crate) fn finish_prepared<H: DispatchEffect<O>, O>(
         // Exhausting the observation budget does not invalidate a retained
         // binding or its completed effects. Keep the handle and report the cut.
         SettlePlan::Bind(ValueTier::ForceData) => match engine.observe(program, handle) {
-            Ok(value) => Ok(PreparedRun::Done { handle, value: Some(value) }),
+            Ok(value) => Ok(PreparedRun::Done {
+                handle,
+                value: Some(value),
+            }),
             Err(error) if error.failure_facts().fallback().is_observation_budget() => {
                 Ok(PreparedRun::Done {
                     handle,
@@ -4548,7 +4560,10 @@ pub(crate) fn finish_prepared<H: DispatchEffect<O>, O>(
         },
         SettlePlan::Bind(ValueTier::RetainOpaque) => Ok(PreparedRun::Done {
             handle,
-            value: Some(HaskellValue::Con(tidepool_codegen::observation::CLOSURE_SENTINEL, Vec::new())),
+            value: Some(HaskellValue::Con(
+                tidepool_codegen::observation::CLOSURE_SENTINEL,
+                Vec::new(),
+            )),
         }),
         SettlePlan::Project(tiers) => {
             let fields = engine.fields(handle, realm, tiers.len());
@@ -5680,6 +5695,23 @@ where
         self.settle_dropped_custody();
         let reserved = self.state.reserve_checked_item_start(prefix, item)?;
         Ok(start(self, Arc::clone(reserved.admission())))
+    }
+
+    /// Settle the compiler's proof that this observation requires no execution.
+    pub fn adopt_checked_pure_discard(
+        &mut self,
+        admission: Arc<super::RuntimeCheckedItemAdmission>,
+    ) -> Result<Vec<String>, SessionError> {
+        if admission.prefix().admission().lexical_scope() != self.run_context.lexical_scope {
+            return Err(SessionError::StaleStagedDeclaration);
+        }
+        let warnings = admission
+            .item()
+            .pure_discard_warnings()
+            .ok_or(SessionError::StaleStagedDeclaration)?;
+        self.settle_dropped_custody();
+        self.state.adopt_checked_pure_discard(&admission)?;
+        Ok(warnings.to_vec())
     }
 
     pub fn adopt_checked_declaration(

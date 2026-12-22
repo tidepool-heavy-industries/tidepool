@@ -841,30 +841,39 @@ fn public_package_expression_cell(
     let before_generation = resident.val_gen();
     for (index, expected_lift) in expected_lifts.iter().enumerate() {
         assert_eq!(cell.prefix.snapshot().compiler_prefix().next_item(), index);
-        let (bound, compiled, reservation) = cell.compile_binding(resident, index);
-        assert!(Arc::ptr_eq(reservation.prefix(), &cell.prefix));
+        let item = cell.checked.checked_item(index).unwrap();
         assert_eq!(
-            reservation.item().kind(),
+            item.kind(),
             tidepool_toolchain::checked_cell::CheckedItemKind::Expression
         );
-        assert!(
-            reservation.item().binders().is_empty(),
-            "this successful item has zero authored names"
-        );
-        assert!(bound.is_empty());
-        assert!(reservation.generation().is_none());
-        assert_eq!(
-            reservation.item().expression_lift().unwrap(),
-            Some(*expected_lift)
-        );
-        let completed = source_action(resident, |resident, settlement| {
-            resident.run_with_sites("expression_discard", compiled.code(), settlement)
-        })
-        .unwrap();
-        assert!(
-            matches!(completed, ResidentOutcome::Completed { .. }),
-            "the expression completes without a value publication"
-        );
+        assert!(item.binders().is_empty());
+        assert_eq!(item.expression_lift().unwrap(), Some(*expected_lift));
+        match expected_lift {
+            tidepool_toolchain::checked_cell::CheckedExpressionLift::Pure => {
+                source_action(resident, |resident, _| {
+                    let reservation = resident
+                        .admit_checked_item(cell.prefix.clone(), item)
+                        .unwrap();
+                    assert!(reservation.generation().is_none());
+                    resident.adopt_checked_pure_discard(reservation)
+                })
+                .unwrap();
+            }
+            tidepool_toolchain::checked_cell::CheckedExpressionLift::Effectful => {
+                let (bound, compiled, reservation) = cell.compile_binding(resident, index);
+                assert!(Arc::ptr_eq(reservation.prefix(), &cell.prefix));
+                assert!(bound.is_empty());
+                assert!(reservation.generation().is_none());
+                let completed = source_action(resident, |resident, settlement| {
+                    resident.run_discarding_result(compiled.code(), settlement)
+                })
+                .unwrap();
+                assert!(matches!(
+                    completed,
+                    ResidentOutcome::CompletedWithoutResult { .. }
+                ));
+            }
+        }
         assert_eq!(
             cell.prefix.snapshot().compiler_prefix().next_item(),
             index + 1

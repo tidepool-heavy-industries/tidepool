@@ -12382,22 +12382,34 @@ where
                 session
                     .start_checked_item(prefix, item, |session, reservation| {
                         tracing::info!(target: "exomonad_actor::workbench_phase", phase = "checked_item_admitted", "workbench phase");
-                        if reservation.item().kind()
-                            == tidepool_toolchain::checked_cell::CheckedItemKind::Declaration
-                        {
-                            let binders = reservation.item().binders().to_vec();
-                            let prologue_only = reservation.item().source().is_empty();
-                            let commit = session
-                                .adopt_checked_declaration(reservation)
-                                .map_err(|error| {
-                                    ResidentActorWorkbenchError::Resident(ResidentError::Session(error))
-                                })?;
-                            return Ok(ResidentWorkbenchStep::Committed {
-                                output: declaration_receipt(&binders, prologue_only, commit.generation.0),
-                                value: None,
-                                warnings: Vec::new(),
-                                installed_bindings: binders,
-                            });
+                        use tidepool_toolchain::checked_cell::CheckedItemRequirement;
+                        match reservation.item().requirement() {
+                            CheckedItemRequirement::PureDiscard => {
+                                let warnings = session.adopt_checked_pure_discard(reservation)
+                                    .map_err(|error| ResidentActorWorkbenchError::Resident(ResidentError::Session(error)))?;
+                                return Ok(ResidentWorkbenchStep::Committed {
+                                    output: String::new(),
+                                    value: None,
+                                    warnings,
+                                    installed_bindings: Vec::new(),
+                                });
+                            }
+                            CheckedItemRequirement::Executable => {}
+                            CheckedItemRequirement::Declaration => {
+                                let binders = reservation.item().binders().to_vec();
+                                let prologue_only = reservation.item().source().is_empty();
+                                let commit = session
+                                    .adopt_checked_declaration(reservation)
+                                    .map_err(|error| {
+                                        ResidentActorWorkbenchError::Resident(ResidentError::Session(error))
+                                    })?;
+                                return Ok(ResidentWorkbenchStep::Committed {
+                                    output: declaration_receipt(&binders, prologue_only, commit.generation.0),
+                                    value: None,
+                                    warnings: Vec::new(),
+                                    installed_bindings: binders,
+                                });
+                            }
                         }
                         let ready = consume_admitted_cell_item(reservation, &block)?;
                         let ready = match ready {
@@ -12708,8 +12720,9 @@ where
     let warnings = compiled.warnings.warnings.clone();
     let outcome = match (&placement, bound.as_slice()) {
         (tidepool_toolchain::checked_cell::CheckedPlannedCellSlot::Expression, [])
-        | (tidepool_toolchain::checked_cell::CheckedPlannedCellSlot::Bind { .. }, []) => session
-            .run_discarding_result(compiled.into_code(), settlement),
+        | (tidepool_toolchain::checked_cell::CheckedPlannedCellSlot::Bind { .. }, []) => {
+            session.run_discarding_result(compiled.into_code(), settlement)
+        }
         (tidepool_toolchain::checked_cell::CheckedPlannedCellSlot::Bind { value }, [binder]) => {
             session.run_bind_with_sites(
                 "actor_interactive_bind",
@@ -12959,7 +12972,9 @@ where
             let installed_bindings = match fragment.display {
                 WorkbenchDisplay::Binding { binders, .. } => {
                     let names: Vec<_> = binders.into_iter().map(|binder| binder.name).collect();
-                    fragment.output.push(projected_binding_receipt(&names.join(", "), &output));
+                    fragment
+                        .output
+                        .push(projected_binding_receipt(&names.join(", "), &output));
                     names
                 }
                 WorkbenchDisplay::Discard | WorkbenchDisplay::Expression => {
@@ -36724,7 +36739,10 @@ let execution = Arc::new(execution);
             )
         })
         .unwrap();
-        assert!(matches!(outcome, ResidentOutcome::CompletedWithoutResult { .. }));
+        assert!(matches!(
+            outcome,
+            ResidentOutcome::CompletedWithoutResult { .. }
+        ));
         let intent = fixture_setup(&mut session, &fixture_source, |session| {
             session.freeze_private_execution(&execution).unwrap()
         });

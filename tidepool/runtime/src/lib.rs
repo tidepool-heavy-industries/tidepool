@@ -487,7 +487,9 @@ fn run_installed_program<U, H: DispatchEffect<U>>(
     )?;
     loop {
         match run {
-            PreparedRun::Done { value: Some(value), .. } => return Ok(value),
+            PreparedRun::Done {
+                value: Some(value), ..
+            } => return Ok(value),
             PreparedRun::Deferred { id, work, .. } => {
                 let response = match work {
                     DeferredEffect::Blocking(work) => {

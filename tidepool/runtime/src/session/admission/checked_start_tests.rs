@@ -311,6 +311,27 @@ fn cancelled_native_start_fails_reserved_and_next_cell_remains_usable() {
 }
 
 #[test]
+fn cancelled_pure_discard_fails_the_original_reservation() {
+    let mut fixture = Fixture::new(false);
+    let (execution, prefix, checked, cancellation) = fixture.prepare("42 :: Int");
+    let before = prefix.snapshot();
+    let result = fixture
+        .action(|session, _| {
+            session.start_checked_item(
+                prefix.clone(),
+                checked.checked_item(0).unwrap(),
+                |session, admission| {
+                    cancellation.cancel();
+                    session.adopt_checked_pure_discard(admission)
+                },
+            )
+        })
+        .unwrap();
+    assert!(result.is_err());
+    assert_failed(&execution, &prefix, &before);
+}
+
+#[test]
 fn cancelled_declaration_adoption_fails_reserved_without_publication() {
     let mut fixture = Fixture::new(false);
     let (execution, prefix, checked, cancellation) =
@@ -519,24 +540,24 @@ fn normal_declarations_values_and_parked_handoff_do_not_trigger_reserved_failure
     }
     let (execution, prefix, checked, _cancellation) = fixture.prepare("43 :: Int");
     let sibling = prefix.clone();
-    let outcome = fixture
-        .action(|session, report| {
+    fixture
+        .action(|session, _| {
             session.start_checked_item(
                 prefix,
                 checked.checked_item(0).unwrap(),
                 |session, admission| {
-                    assert_eq!(
-                        admission.item().kind(),
-                        tidepool_toolchain::checked_cell::CheckedItemKind::Expression
-                    );
                     assert!(admission.generation().is_none());
-                    run_value(session, admission, report)
+                    session
+                        .adopt_checked_pure_discard(Arc::clone(&admission))
+                        .unwrap();
+                    assert!(matches!(
+                        session.adopt_checked_pure_discard(admission),
+                        Err(SessionError::StaleStagedDeclaration)
+                    ));
                 },
             )
         })
-        .unwrap()
         .unwrap();
-    assert!(matches!(outcome, ResidentOutcome::Completed { .. }));
     assert!(execution.completed_values.lock().is_empty());
     assert!(matches!(sibling.state.lock().phase, CellPhase::Complete(_)));
     assert!(matches!(

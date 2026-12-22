@@ -56,7 +56,7 @@ settlement, presentation, provider loops, and lifecycle policy.
 
 An admitted cell publishes its declarations and authored bindings together on
 successful completion. Authenticated Expression items issue no capture bindings,
-value interfaces or retained result roots. Their native entry, source custody and
+value interfaces or retained result roots. Only an effectful expression needs a native entry. Source custody and
 ordered World completion still require the ordinary runtime checks. Neither
 binding names nor a frontend flag determine publication. Failure or cancellation
 before publication publishes no cell names. An accepted terminal reply may

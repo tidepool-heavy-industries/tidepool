@@ -8,8 +8,7 @@ use super::compiler_test_support::OwnedEnvironment;
 
 use tidepool_repr::SessionId;
 use tidepool_runtime::session::turn::{
-    consume_cell_program_item, finish_cell_program_admitted, prepare_cell_program_admitted,
-    TemplateSelector, TurnResult,
+    finish_cell_program_admitted, prepare_cell_program_admitted, TemplateSelector,
 };
 use tidepool_runtime::session::{
     resident_cell_check_template, resident_workbench_templates, ModuleEnv, ResidentSession,
@@ -130,19 +129,17 @@ fn fresh_checked_program_retains_reexported_quoter_across_slots_cold_and_warm(
             checked.checked_item(0).unwrap().source().trim(),
             "42 :: Int"
         );
-        for item in program.items() {
-            assert!(item.native().is_some());
-            assert!(item.native_products().is_some());
-        }
         let immutable_program = program.program().clone();
-        let first = &immutable_program.items()[0];
-        let expression = first.native().unwrap();
-        assert!(matches!(
-            expression.placement(),
-            tidepool_toolchain::checked_cell::CheckedPlannedCellSlot::Expression
-        ));
-        assert_eq!(expression.generation(), None);
-        assert!(expression.value_interface_certificate().is_none());
+        for index in [0, 2] {
+            let item = &immutable_program.items()[index];
+            assert_eq!(
+                item.checked_item().requirement(),
+                tidepool_toolchain::checked_cell::CheckedItemRequirement::PureDiscard
+            );
+            assert!(item.native().is_none());
+            assert!(item.native_products().is_none());
+        }
+        assert!(immutable_program.items()[1].native().is_some());
         let settled = session
             .with_source_compiler_transaction(
                 source_owner.original_source().clone(),
@@ -168,18 +165,7 @@ fn fresh_checked_program_retains_reexported_quoter_across_slots_cold_and_warm(
             tidepool_toolchain::checked_cell::CheckedPlannedCellSlot::Expression
         ));
         assert_eq!(reservation.generation(), None);
-        // An authored expression has one native item and no result binding.
-        let TurnResult::Bind {
-            compiled: _compiled_first,
-            binders,
-            bound,
-            ..
-        } = consume_cell_program_item(reservation).unwrap()
-        else {
-            panic!("the authored expression must retain its issued native item");
-        };
-        assert!(binders.is_empty());
-        assert!(bound.is_empty());
+        assert!(reservation.item().binders().is_empty());
         // Quotation expands during compilation. Only its own native item
         // supplies the facade original retained for durable recovery.
         let quoted_item = &immutable_program.items()[1];
