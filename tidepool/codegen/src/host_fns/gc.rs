@@ -141,15 +141,8 @@ pub unsafe fn remembered_slots_count(vmctx: *mut VMContext) -> usize {
         .unwrap_or(0)
 }
 
-/// Process-global test override: makes the remembered set refuse every new
-/// slot -- from the write barrier AND from tenure-time payload remembering
-/// (`MachineState::retain_external_payloads`) -- regardless of the machine's
-/// armed state. Default off. This is the mutation-check kill switch
-/// (#[doc(hidden)], test-only): flipping it on and re-running a test that
-/// depends on an old-to-young edge being remembered must reproduce the SAME
-/// pre-fix corruption signature, or the test proves nothing. It sits at the
-/// one sink both recording paths share, so it cannot be dodged by whichever
-/// path happens to cover a given scenario.
+/// Suppress old-field recording and retained-array slot projection
+/// together so tests can establish sensitivity to missing remembered edges.
 static REMEMBERED_SET_DISABLED_FOR_TEST: AtomicBool = AtomicBool::new(false);
 
 /// Test-only: disable (or re-enable) remembered-set recording process-wide.

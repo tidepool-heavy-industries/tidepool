@@ -292,7 +292,7 @@ fn w5_a5_promoted_array_remembers_young_store_through_minor_gc() {
     invocation.vmctx.alloc_ptr = unsafe { young.add(young_extent) };
     let young_reference = (young as usize | usize::from(constructor_descriptor.tag())) as *mut u8;
 
-    invocation.machine.clear_remembered_slots();
+    assert_eq!(invocation.machine.remembered_slots_count(), 1);
     invocation
         .machine
         .store_external_element(payload, 0, young_reference)

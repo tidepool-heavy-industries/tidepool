@@ -202,7 +202,6 @@ impl GcRootBoundaries {
 /// a checked native-frame walk with every ambient registry.
 pub(crate) struct GcRootSnapshot {
     slots: Vec<*mut *mut u8>,
-    remembered_slots: Vec<*mut *mut u8>,
     boundaries: GcRootBoundaries,
 }
 
@@ -211,8 +210,7 @@ impl GcRootSnapshot {
         self.into_classified_slots().0
     }
 
-    pub(crate) fn into_classified_slots(mut self) -> (Vec<*mut *mut u8>, GcRootBoundaries) {
-        self.slots.append(&mut self.remembered_slots);
+    pub(crate) fn into_classified_slots(self) -> (Vec<*mut *mut u8>, GcRootBoundaries) {
         (self.slots, self.boundaries)
     }
 
@@ -220,7 +218,9 @@ impl GcRootSnapshot {
     /// from old/external owners; they are not independent roots when deciding
     /// whether those owners themselves are live.
     #[cfg(test)]
-    pub(crate) fn into_major_slots(self) -> Vec<*mut *mut u8> {
+    pub(crate) fn into_major_slots(mut self) -> Vec<*mut *mut u8> {
+        self.slots
+            .truncate(self.boundaries.0[GcRootClass::Code as usize]);
         self.slots
     }
 }
@@ -460,15 +460,9 @@ pub struct MachineState {
     /// `host_fns::write_barrier` checks this FIRST and returns before any
     /// hashing/borrow when unarmed.
     write_barrier_armed: Cell<bool>,
-    /// The write barrier's remembered set: slot addresses of every recorded
-    /// old/external-to-young store (`host_fns::write_barrier`). A `HashSet`,
-    /// not a `Vec` — the same slot can be re-targeted by repeated writes
-    /// (e.g. a loop over `writeSmallArray#` on one index), and an unbounded
-    /// `Vec` would grow without limit. `perform_gc` folds this into
-    /// `root_slots` on every collection (both the initial Cheney pass and the
-    /// doubling re-evacuate, since both reuse the same `root_slots` vector),
-    /// so a remembered slot's target is evacuated and the slot rewritten in
-    /// place exactly like any other root.
+    /// Ordinary old-object fields recorded by the write barrier. Repeated
+    /// writes to one address retain a single entry. Boxed arrays supply
+    /// their slots as owner-scoped spans when the collector visits roots.
     remembered_slots: RefCell<HashSet<*mut *mut u8>>,
     /// Byte ranges of every currently-live old-space arena. `OldSpace` owns
     /// its arenas but hangs off `PreparedMachine`/`SessionState`, not
@@ -1470,12 +1464,7 @@ impl MachineState {
         // Defensive: a machine dropped mid-nested-child (a child panicked and
         // its guard unwound) must not leave a dangling stowed slot registered.
         self.clear_stowed_roots();
-        // Per-arena `retire_old_space_arena` calls (PreparedMachine::drop,
-        // before this runs) already forget slots pointing into old-space; this
-        // is the blanket net for anything left (e.g. a boxed-array payload
-        // slot, which lives in an external malloc'd buffer outside every
-        // arena range).
-        self.clear_remembered_slots();
+        self.remembered_slots.borrow_mut().clear();
         self.gc_state.borrow_mut().take();
     }
 
@@ -1742,10 +1731,8 @@ impl MachineState {
         self.write_barrier_armed.get()
     }
 
-    /// Record `slot` in the remembered set. The one sink for every
-    /// old-to-young edge recorder (`host_fns::write_barrier`,
-    /// `retain_external_payloads`); the test-only kill switch lives here so a
-    /// mutation check disables recording as a whole, not one recorder.
+    /// Remember one ordinary old-to-young field. A retained boxed
+    /// array supplies its complete span directly from the payload owner.
     pub(crate) fn register_remembered_slot(&self, slot: *mut *mut u8) {
         if crate::host_fns::remembered_set_disabled_for_test() {
             return;
@@ -1753,21 +1740,41 @@ impl MachineState {
         self.remembered_slots.borrow_mut().insert(slot);
     }
 
-    /// Number of remembered slots (test/diagnostic accessor).
+    /// Visit retained boxed spans once per owner. Retention validates
+    /// the entire allocation and only logical shrink can shorten it. The
+    /// generation lives in the ledger, so release also removes every edge.
+    fn visit_retained_arrays(
+        &self,
+        mut visit: impl FnMut(*mut u8, tidepool_heap::external_storage::ExternalPointerSlots),
+    ) {
+        if crate::host_fns::remembered_set_disabled_for_test() {
+            return;
+        }
+        for (&published, record) in self.external_storage.borrow().iter() {
+            if record.generation == ExternalGeneration::Retained
+                && record.kind == ExternalStorageKind::BoxedArray
+            {
+                // SAFETY: the storage borrow keeps every validated slot live.
+                let span = unsafe {
+                    tidepool_heap::external_storage::ExternalPointerSlots::from_validated(
+                        published.add(8).cast(),
+                        record.logical_len,
+                    )
+                };
+                visit(published, span);
+            }
+        }
+    }
+
     pub(crate) fn remembered_slots_count(&self) -> usize {
-        self.remembered_slots.borrow().len()
+        let mut count = self.remembered_slots.borrow().len();
+        self.visit_retained_arrays(|_, slots| count += slots.len());
+        count
     }
 
-    /// Clear all remembered slots (machine-teardown path, alongside
-    /// `clear_persistent_roots`).
-    pub(crate) fn clear_remembered_slots(&self) {
-        self.remembered_slots.borrow_mut().clear();
-    }
-
-    /// Append this machine's remembered slots to `out` — the remembered-set
-    /// sibling of `extend_stowed_roots`, used by `perform_gc`.
     pub(crate) fn extend_remembered_slots(&self, out: &mut Vec<*mut *mut u8>) {
         out.extend(self.remembered_slots.borrow().iter().copied());
+        self.visit_retained_arrays(|_, slots| out.extend(slots));
     }
 
     // --- cross-program call/enter resolution ------------------------------
@@ -2037,13 +2044,11 @@ impl MachineState {
         let stowed_end = slots.len();
         self.extend_code_roots(&mut slots);
         let code_end = slots.len();
-        let mut remembered_slots = Vec::with_capacity(self.remembered_slots.borrow().len());
-        self.extend_remembered_slots(&mut remembered_slots);
-        let remembered_end = slots.len() + remembered_slots.len();
+        self.extend_remembered_slots(&mut slots);
+        let remembered_end = slots.len();
 
         GcRootSnapshot {
             slots,
-            remembered_slots,
             boundaries: GcRootBoundaries([
                 stack_end,
                 rust_end,
@@ -2056,12 +2061,12 @@ impl MachineState {
         }
     }
 
-    /// Snapshot of every currently-remembered slot. Read-only; does not
-    /// affect GC. Read by `host_fns::gc`'s post-GC `verify_remembered_slots`
-    /// pass under `TIDEPOOL_HEAP_VERIFY`.
+    /// Inspect the same ordinary and external slots as the collector.
     #[cfg(test)]
     pub(crate) fn remembered_slots_snapshot(&self) -> Vec<*mut *mut u8> {
-        self.remembered_slots.borrow().iter().copied().collect()
+        let mut slots = Vec::new();
+        self.extend_remembered_slots(&mut slots);
+        slots
     }
 
     /// Remove every remembered slot whose address falls in `[start, end)`.
@@ -2244,9 +2249,8 @@ impl MachineState {
         Ok(record)
     }
 
-    /// Store an entire checked range without a safepoint between validation,
-    /// remembered-set admission, and writes. Young slots are not roots;
-    /// Retained slots are remembered before the values become visible.
+    /// Validate the entire write before changing any slot. Retained
+    /// arrays already expose their backing spans to ordinary collection.
     pub(crate) fn store_external_elements(
         &self,
         published: *mut u8,
@@ -2270,15 +2274,6 @@ impl MachineState {
         }
         // SAFETY: validation and the checked range place every slot in the allocation.
         let first = unsafe { published.add(8).cast::<*mut u8>().add(start) };
-        if record.generation == ExternalGeneration::Retained {
-            let mut remembered = self.remembered_slots.borrow_mut();
-            remembered
-                .try_reserve(values.len())
-                .map_err(|_| ExternalStorageValidationError::BookkeepingAllocation)?;
-            for index in 0..values.len() {
-                remembered.insert(unsafe { first.add(index) });
-            }
-        }
         for (index, &value) in values.iter().enumerate() {
             unsafe { first.add(index).write(value) };
         }
@@ -2290,7 +2285,7 @@ impl MachineState {
 
     /// Copy a mutable boxed-array range with memmove semantics. Authenticate both
     /// complete spans before allocation or mutation, snapshot the source, then
-    /// use the existing bulk store owner for retained-slot barriers and revision.
+    /// use the existing bulk store owner for validation and revision.
     /// No safepoint or callback may occur while the pointer snapshot is live.
     pub(crate) fn copy_external_elements(
         &self,
@@ -2940,7 +2935,7 @@ impl MachineState {
         Ok(copied)
     }
 
-    /// Checked compare-and-swap with the same owner barrier as ordinary writes.
+    /// A successful exchange changes the value in the owner's existing slot.
     pub(crate) fn compare_exchange_external_element(
         &self,
         published: *mut u8,
@@ -2961,13 +2956,6 @@ impl MachineState {
         let slot = unsafe { published.add(8).cast::<*mut u8>().add(index) };
         let old = unsafe { slot.read() };
         if old == expected {
-            if record.generation == ExternalGeneration::Retained {
-                let mut remembered = self.remembered_slots.borrow_mut();
-                remembered
-                    .try_reserve(1)
-                    .map_err(|_| ExternalStorageValidationError::BookkeepingAllocation)?;
-                remembered.insert(slot);
-            }
             // No callback or safepoint splits this operation.
             unsafe { slot.write(value) };
             self.external_changed();
@@ -2975,8 +2963,8 @@ impl MachineState {
         Ok(old)
     }
 
-    /// Validate and reserve all bookkeeping first, then mark selected payloads
-    /// Retained and remember their boxed slots.
+    /// Validate the whole selection before changing any generation. A retained
+    /// array contributes its current slots directly to each root snapshot.
     /// Called after both promotion copies succeed, before execution resumes.
     /// Failure at that point is incomplete promotion, never reusable.
     pub(crate) fn retain_external_payloads(
@@ -2984,36 +2972,14 @@ impl MachineState {
         selected: &[(usize, ExternalStorageKind)],
     ) -> Result<(), ExternalStorageValidationError> {
         let mut storage = self.external_storage.borrow_mut();
-        let mut slots = Vec::new();
         for &(address, kind) in selected {
-            let published = address as *mut u8;
-            let record = Self::structural_external_record(&storage, published, kind)?;
-            if kind == ExternalStorageKind::BoxedArray {
-                slots
-                    .try_reserve(record.logical_len)
-                    .map_err(|_| ExternalStorageValidationError::BookkeepingAllocation)?;
-                for index in 0..record.logical_len {
-                    // SAFETY: record validation proved the whole boxed span.
-                    slots.push(unsafe { published.add(8).cast::<*mut u8>().add(index) });
-                }
-            }
+            Self::structural_external_record(&storage, address as *mut u8, kind)?;
         }
-        let mut remembered = self.remembered_slots.borrow_mut();
-        remembered
-            .try_reserve(slots.len())
-            .map_err(|_| ExternalStorageValidationError::BookkeepingAllocation)?;
         for &(address, _) in selected {
             storage
                 .get_mut(&(address as *mut u8))
                 .expect("every selected payload was validated under this borrow")
                 .generation = ExternalGeneration::Retained;
-        }
-        // Same sink as `register_remembered_slot` (inlined to reuse the
-        // reserved borrow), so the test kill switch covers this recorder too.
-        if !crate::host_fns::remembered_set_disabled_for_test() {
-            for slot in slots {
-                remembered.insert(slot);
-            }
         }
         if !selected.is_empty() {
             self.external_changed();
@@ -3167,14 +3133,8 @@ impl MachineState {
     pub(crate) fn set_external_logical_len(&self, ptr: *mut u8, logical_len: usize) {
         if let Some(record) = self.external_storage.borrow_mut().get_mut(&ptr) {
             if record.logical_len != logical_len {
-                let old_len = record.logical_len;
-                let kind = record.kind;
+                assert!(logical_len <= record.logical_len);
                 record.logical_len = logical_len;
-                if kind == ExternalStorageKind::BoxedArray && logical_len < old_len {
-                    let start = (ptr as usize) + 8 + logical_len * 8;
-                    let end = (ptr as usize) + 8 + old_len * 8;
-                    self.forget_remembered_range(start as *const u8, end as *const u8);
-                }
                 self.external_changed();
             }
         }
@@ -3246,11 +3206,6 @@ impl MachineState {
         // SAFETY: validation proved the length prefix lies in the allocation.
         unsafe { published.cast::<u64>().write(new_len as u64) };
         record.logical_len = new_len;
-        if kind == ExternalStorageKind::BoxedArray {
-            let first = unsafe { published.add(8).cast::<*mut u8>().add(new_len) };
-            let end = unsafe { published.add(8).cast::<*mut u8>().add(old_len) };
-            self.forget_remembered_range(first.cast(), end.cast());
-        }
         self.external_changed();
         Ok(())
     }
@@ -4381,6 +4336,47 @@ mod tests {
     }
 
     #[test]
+    fn retained_arrays_supply_current_slots_from_their_storage_owner() {
+        let ms = MachineState::new();
+        let mut field = std::ptr::null_mut::<u8>();
+        ms.register_remembered_slot(&mut field);
+        let count = 8192;
+        let boxed = ms
+            .allocate_external_storage(ExternalStorageKind::BoxedArray, count)
+            .unwrap();
+        ms.retain_external_payloads(&[(boxed as usize, ExternalStorageKind::BoxedArray); 2])
+            .unwrap();
+        assert_eq!(
+            ms.remembered_slots.borrow().len(),
+            1,
+            "only the ordinary field needs a separate record"
+        );
+        assert_eq!(ms.remembered_slots_count(), count + 1);
+        ms.shrink_external_payload(boxed, ExternalStorageKind::BoxedArray, 2)
+            .unwrap();
+        let first = 41usize as *mut u8;
+        let second = 43usize as *mut u8;
+        ms.store_external_element(boxed, 0, first).unwrap();
+        ms.compare_exchange_external_element(boxed, 1, std::ptr::null_mut(), second)
+            .unwrap();
+        assert_eq!(ms.remembered_slots.borrow().len(), 1);
+        // SAFETY: the machine owns the initialized array, and the stack
+        // field remains live through the snapshot. Values are opaque here.
+        let mut slots = unsafe { ms.complete_root_snapshot(&[]) }.into_slots();
+        slots.sort_unstable();
+        let base = boxed.wrapping_add(8).cast::<*mut u8>();
+        let mut expected = [&mut field as *mut _, base, base.wrapping_add(1)];
+        expected.sort_unstable();
+        assert_eq!(slots, expected);
+        assert_eq!(
+            unsafe { [base.read(), base.add(1).read()] },
+            [first, second]
+        );
+        assert!(ms.release_external_storage(boxed));
+        assert_eq!(ms.remembered_slots_snapshot(), [&mut field as *mut _]);
+    }
+
+    #[test]
     fn w5_bulk_boxed_copy_remembers_retained_destination_slots() {
         let ms = MachineState::new();
         let source = ms
@@ -4394,14 +4390,13 @@ mod tests {
             .unwrap();
         ms.retain_external_payloads(&[(destination as usize, ExternalStorageKind::BoxedArray)])
             .unwrap();
-        // Isolate the copy's barrier admission from the retention transition.
-        ms.clear_remembered_slots();
         let before = ms.external_revision.get();
 
         ms.copy_external_elements(source, 0, destination, 1, 2)
             .unwrap();
 
-        assert_eq!(ms.remembered_slots_count(), 2);
+        assert_eq!(ms.remembered_slots_count(), 3);
+        assert!(ms.remembered_slots.borrow().is_empty());
         assert_ne!(ms.external_revision.get(), before);
         let slots = unsafe { std::slice::from_raw_parts(destination.add(8).cast::<*mut u8>(), 3) };
         assert_eq!(slots, [0usize, 1, 2].map(|value| value as *mut u8));
@@ -4507,13 +4502,14 @@ mod tests {
         );
         ms.retain_external_payloads(&[(boxed as usize, ExternalStorageKind::BoxedArray)])
             .unwrap();
-        ms.clear_remembered_slots();
+        assert_eq!(ms.remembered_slots_count(), 2);
         assert_eq!(
             ms.compare_exchange_external_element(boxed, 0, first, second)
                 .unwrap(),
             first
         );
-        assert_eq!(ms.remembered_slots_count(), 1);
+        assert_eq!(ms.remembered_slots_count(), 2);
+        assert!(ms.remembered_slots.borrow().is_empty());
         ms.store_external_elements(boxed, 0, &[first, first])
             .unwrap();
         assert_eq!(ms.remembered_slots_count(), 2);
