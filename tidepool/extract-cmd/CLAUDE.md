@@ -142,6 +142,11 @@ process rotation. `compiler_capacity_release` records the exact admission
 after release, including failed delivery and cancellation. STOP and deployment
 changes drain accepted work before rejecting the backlog.
 
+Once a shared lane enters END, client cancellation gives the worker a
+bounded chance to finish cleanup. The worker's acknowledgement proves
+release. The cancelled caller still cannot publish. If the worker stalls,
+the daemon interrupts and retires the lane within the close budget.
+
 On loss of a shared transaction the daemon queues a
 fresh connection on the inherited private listener `TIDEPOOL_WORKER_REARM_FD`
 and sends the lane index as a big-endian u32 on stdin. The worker echoes it
@@ -154,6 +159,10 @@ interrupts every unfinished lane in that process. A broken write can race
 a valid incoming retirement. The close owner may still drain it from a
 known event boundary and must check the actual BEGIN slot if observed.
 Accepted requests are never replayed.
+
+Rotation may replace a worker that failed after the last END once both
+reap and scratch removal succeed. Final STOP reports unsuccessful worker
+exit. Neither path can ignore failed cleanup.
 
 Daemon acceptance issues an admission identity before the queued worker starts.
 Only a successful worker BEGIN issues the actual daemon epoch, slot and existing

@@ -61,6 +61,9 @@ fn main() {
         // Exercise post-cancellation RSS settlement with a real resident set.
         let live = (phase == 28).then(|| vec![1u8; 4 * 1024 * 1024]);
         serve_lanes(directory);
+        if std::fs::remove_file(directory.join("fail-on-stop")).is_ok() {
+            std::process::exit(17);
+        }
         std::hint::black_box(live);
         return;
     }
@@ -347,6 +350,7 @@ fn serve_lanes(directory: &std::path::Path) {
         )
     };
     let spawn = |lane: usize, mut stream: UnixStream| {
+        let end_barrier = directory.join(format!("end-{lane}"));
         Some((
             stream.try_clone().unwrap(),
             std::thread::spawn(move || {
@@ -376,7 +380,23 @@ fn serve_lanes(directory: &std::path::Path) {
                         stream.write_all(response.as_bytes()).unwrap();
                         stream.write_all(&0u32.to_le_bytes()).unwrap();
                     }
-                    stream.write_all(&[1]).unwrap();
+                    if end_barrier.exists() {
+                        let mut hold = UnixStream::connect(&end_barrier).unwrap();
+                        hold.set_read_timeout(Some(std::time::Duration::from_secs(5)))
+                            .unwrap();
+                        let mut release = [0];
+                        hold.read_exact(&mut release).unwrap();
+                        if release == [0] {
+                            // Withhold the acknowledgement until the control
+                            // owner retires this exact lane socket.
+                            assert_eq!(stream.read(&mut command).unwrap(), 0);
+                            return;
+                        }
+                        assert_eq!(release, [1]);
+                    }
+                    if stream.write_all(&[1]).is_err() {
+                        return;
+                    }
                 }
             }),
         ))

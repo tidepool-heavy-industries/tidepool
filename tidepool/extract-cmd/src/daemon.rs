@@ -6194,6 +6194,14 @@ pub(crate) trait WorkerTransport: Sized + Send {
     ) -> Result<T, FrontendError> {
         let pid = self.pid();
         let interrupt = self.interrupt().map_err(FrontendError::Io)?;
+        // Once a lane owns END, an EOF from the client cannot revoke its
+        // cleanup. Interrupting a release while it waits on a sibling can
+        // poison the shared compiler. Only the worker's ACK proves release;
+        // the endpoint independently observes late cancellation.
+        let draining_end = matches!(
+            (&interrupt, operation),
+            (Interrupt::Lane(_), WorkerOperation::EndTransaction)
+        );
         let started = Instant::now();
         let result = std::thread::scope(|scope| {
             let (completed_tx, completed_rx) = std::sync::mpsc::sync_channel(1);
@@ -6202,6 +6210,7 @@ pub(crate) trait WorkerTransport: Sized + Send {
                 // deadline or disconnect branch below and dropped its end.
                 completed_tx.send(action(self)).ok();
             });
+            let mut disconnected_at = None;
             loop {
                 match completed_rx.recv_timeout(Duration::from_millis(50)) {
                     Ok(result) => {
@@ -6209,7 +6218,7 @@ pub(crate) trait WorkerTransport: Sized + Send {
                         // before the worker's reply reaches this monitor.
                         // That reply does not make the abandoned request safe
                         // to reuse or classify as a normal completion.
-                        if peer_disconnected(connection) {
+                        if !draining_end && peer_disconnected(connection) {
                             if let Err(error) = interrupt.stop() {
                                 tracing::warn!(pid, %error, "failed to interrupt disconnected worker transport");
                             }
@@ -6251,6 +6260,13 @@ pub(crate) trait WorkerTransport: Sized + Send {
                     )));
                 }
                 if peer_disconnected(connection) {
+                    // Use at most a quarter of the close budget for graceful
+                    // release. A stuck END still needs half for lane retirement
+                    // and the remainder for detection and terminal delivery.
+                    let since = *disconnected_at.get_or_insert(elapsed);
+                    if draining_end && elapsed - since < crate::endpoint::DIRECT_CLOSE_TIMEOUT / 4 {
+                        continue;
+                    }
                     if let Err(error) = interrupt.stop() {
                         tracing::warn!(pid, %error, "failed to interrupt disconnected worker transport");
                     }
@@ -6402,15 +6418,18 @@ impl Worker {
         }
     }
 
-    /// Successful rotation retains the same slot's products. A failed child
-    /// ends this owner and reports terminal scratch cleanup independently.
+    /// Rotation starts after the last transaction settles. A confirmed
+    /// nonzero exit discards this slot's scratch before the replacement
+    /// boots. Failed reap or cleanup still blocks reuse.
     fn shutdown_for_rotation(&mut self) -> Result<(), FrontendError> {
         let status = self.reap_confirmed()?;
-        if status.success() {
-            Ok(())
-        } else {
-            self.retire_reaped(status)
+        if !status.success() {
+            tracing::warn!(worker_pid = self.child.id(), %status, "compiler worker failed during rotation");
+            self.build_products_namespace
+                .cleanup_checked()
+                .map_err(|scratch| FrontendError::WorkerClose { status, scratch })?;
         }
+        Ok(())
     }
 
     fn retire_reaped(&mut self, status: ExitStatus) -> Result<(), FrontendError> {
@@ -10917,18 +10936,28 @@ tidepool-reuse-error: witness failed\n";
         fixture
     }
 
-    #[test]
-    fn a_cancelled_last_lane_still_observes_the_worker_rss_ceiling() {
+    struct SharedControlWorker {
+        directory: tempfile::TempDir,
+        socket: PathBuf,
+        binding: DaemonBinding,
+        server: std::thread::JoinHandle<Result<u8, FrontendError>>,
+    }
+
+    fn shared_control_worker(
+        phase: u8,
+        rotate_after: u64,
+        rss_ceiling_mb: u64,
+    ) -> SharedControlWorker {
         let directory = tempfile::tempdir().unwrap();
         let executable = compile_control_ack_worker(directory.path());
-        std::fs::write(directory.path().join("phase"), [28]).unwrap();
+        std::fs::write(directory.path().join("phase"), [phase]).unwrap();
         let socket = directory.path().join("compiler.sock");
         let prepared = PreparedWorker::for_test(executable).unwrap();
         let config = DaemonConfig {
             lanes: Some(2),
             socket: socket.clone(),
-            rotate_after: Some(100),
-            rss_ceiling_mb: Some(2),
+            rotate_after: Some(rotate_after),
+            rss_ceiling_mb: Some(rss_ceiling_mb),
             request_deadline_secs: Some(10),
             watch_stamp: None,
             persistent: true,
@@ -10951,14 +10980,152 @@ tidepool-reuse-error: witness failed\n";
             )]
             std::thread::sleep(Duration::from_millis(10));
         };
-        let request = |txn: &mut DaemonTransaction| {
-            let output =
-                execute_test_transaction_request(txn, directory.path(), &["Expr.hs".into()])
+        SharedControlWorker {
+            directory,
+            socket,
+            binding,
+            server,
+        }
+    }
+
+    fn probe_shared_worker(directory: &Path, txn: &mut DaemonTransaction) -> (u32, u32) {
+        let output = execute_test_transaction_request(txn, directory, &["Expr.hs".into()]).unwrap();
+        let text = String::from_utf8(output.stdout).unwrap();
+        let (pid, lane) = text.split_once(':').unwrap();
+        (pid.parse::<u32>().unwrap(), lane.parse::<u32>().unwrap())
+    }
+
+    #[test]
+    fn shared_end_drains_despite_late_cancellation() {
+        let SharedControlWorker {
+            directory,
+            socket,
+            binding,
+            server,
+        } = shared_control_worker(19, 100, u64::MAX);
+        let request = |txn: &mut DaemonTransaction| probe_shared_worker(directory.path(), txn);
+
+        let mut sibling = begin_transaction(&socket, &binding.epoch).unwrap();
+        let (pid, other_lane) = request(&mut sibling);
+        let lane = 1 - other_lane;
+        for acknowledge in [true, false] {
+            let cancel = crate::CompilerTransactionCancellation::new();
+            let mut first =
+                begin_transaction_with_cancellation(&socket, &binding.epoch, Some(&cancel))
                     .unwrap();
-            let text = String::from_utf8(output.stdout).unwrap();
-            let (pid, lane) = text.split_once(':').unwrap();
-            (pid.parse::<u32>().unwrap(), lane.parse::<u32>().unwrap())
-        };
+            assert_eq!(request(&mut first), (pid, lane));
+            let path = directory.path().join(format!("end-{lane}"));
+            let barrier = UnixListener::bind(&path).unwrap();
+            let closing = std::thread::spawn(move || end_transaction(&mut first));
+            let mut release = accept_ready(&barrier, &AtomicBool::new(false), 5000)
+                .unwrap()
+                .expect("worker did not receive END");
+            std::fs::remove_file(path).unwrap();
+            let control_path = directory.path().join("cancel-barrier");
+            let control = UnixListener::bind(&control_path).unwrap();
+            cancel.cancel();
+            // Hold cleanup across several 50ms peer checks. A cancellation
+            // command arriving at the worker here would interrupt release.
+            assert!(accept_ready(&control, &AtomicBool::new(false), 150)
+                .unwrap()
+                .is_none());
+            std::fs::remove_file(control_path).unwrap();
+            assert_eq!(request(&mut sibling), (pid, other_lane));
+            release.write_all(&[u8::from(acknowledge)]).unwrap();
+            let close = closing.join().unwrap().unwrap();
+            if acknowledge {
+                // This is evidence of physical release. The endpoint separately
+                // classifies the cancelled caller as retired, never publishable.
+                assert!(
+                    matches!(close, DaemonClose::Clean(_)),
+                    "cancel interrupted END release"
+                );
+            } else {
+                assert!(
+                    matches!(close,DaemonClose::Retired(observed)
+                    if observed.worker == crate::CompilerWorkerRetirement::LaneRetired(lane)),
+                    "a stuck release must still retire its lane"
+                );
+            }
+        }
+        let mut next = begin_transaction(&socket, &binding.epoch).unwrap();
+        assert_eq!(request(&mut next), (pid, lane));
+        assert!(matches!(
+            end_transaction(&mut next),
+            Ok(DaemonClose::Clean(_))
+        ));
+        assert!(matches!(
+            end_transaction(&mut sibling),
+            Ok(DaemonClose::Clean(_))
+        ));
+        request_stop(&socket).unwrap();
+        assert_eq!(server.join().unwrap().unwrap(), 0);
+    }
+
+    #[test]
+    fn shared_rotation_replaces_an_unsuccessfully_exited_worker_after_end() {
+        let SharedControlWorker {
+            directory,
+            socket,
+            binding,
+            server,
+        } = shared_control_worker(19, 1, u64::MAX);
+        let request = |txn: &mut DaemonTransaction| probe_shared_worker(directory.path(), txn);
+
+        let mut first = begin_transaction(&socket, &binding.epoch).unwrap();
+        let (pid, _) = request(&mut first);
+        std::fs::write(directory.path().join("fail-on-stop"), []).unwrap();
+        assert!(matches!(
+            end_transaction(&mut first),
+            Ok(DaemonClose::Clean(_))
+        ));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Path::new(&format!("/proc/{pid}")).try_exists().unwrap() {
+            assert!(
+                Instant::now() < deadline,
+                "worker was not reaped on rotation"
+            );
+            std::thread::park_timeout(Duration::from_millis(10));
+        }
+        assert!(!directory.path().join("fail-on-stop").exists());
+        let mut next = begin_transaction(&socket, &binding.epoch)
+            .expect("persistent daemon must survive failed worker exit");
+        assert_ne!(request(&mut next).0, pid);
+        assert!(matches!(
+            end_transaction(&mut next),
+            Ok(DaemonClose::Clean(_))
+        ));
+        request_stop(&socket).unwrap();
+        assert_eq!(server.join().unwrap().unwrap(), 0);
+    }
+
+    #[test]
+    fn shared_final_stop_reports_failed_worker_cleanup() {
+        let SharedControlWorker {
+            directory,
+            socket,
+            server,
+            ..
+        } = shared_control_worker(19, 100, u64::MAX);
+        std::fs::write(directory.path().join("fail-on-stop"), []).unwrap();
+        request_stop(&socket).unwrap();
+        let result = server.join().unwrap();
+        assert!(
+            matches!(result,Err(FrontendError::DaemonSettlement(ref errors))
+            if matches!(errors.as_slice(), [FrontendError::WorkerClose {status,..}] if status.code()==Some(17)))
+        );
+        assert!(!socket.exists());
+    }
+
+    #[test]
+    fn a_cancelled_last_lane_still_observes_the_worker_rss_ceiling() {
+        let SharedControlWorker {
+            directory,
+            socket,
+            binding,
+            server,
+        } = shared_control_worker(28, 100, 2);
+        let request = |txn: &mut DaemonTransaction| probe_shared_worker(directory.path(), txn);
         let cancellation = crate::CompilerTransactionCancellation::new();
         let mut first =
             begin_transaction_with_cancellation(&socket, &binding.epoch, Some(&cancellation))
@@ -11134,46 +11301,13 @@ tidepool-reuse-error: witness failed\n";
 
     #[test]
     fn shared_lanes_settle_cancellation_without_interrupting_sibling() {
-        let directory = tempfile::tempdir().unwrap();
-        let executable = compile_control_ack_worker(directory.path());
-        std::fs::write(directory.path().join("phase"), [19]).unwrap();
-        let socket = directory.path().join("compiler.sock");
-        let prepared = PreparedWorker::for_test(executable).unwrap();
-        let config = DaemonConfig {
-            lanes: Some(2),
-            socket: socket.clone(),
-            rotate_after: Some(100),
-            rss_ceiling_mb: Some(u64::MAX),
-            request_deadline_secs: Some(10),
-            watch_stamp: None,
-            persistent: true,
-            run_id: None,
-            log_path: None,
-            workers: Some(1),
-            foreground_jobs: Some(1),
-            preparation_jobs: None,
-        };
-        let server = std::thread::spawn(move || serve(&config, prepared));
-        let deadline = Instant::now() + Duration::from_secs(10);
-        let binding = loop {
-            if let Ok(binding) = preflight(&socket) {
-                break binding;
-            }
-            assert!(Instant::now() < deadline, "daemon did not become ready");
-            #[allow(
-                clippy::disallowed_methods,
-                reason = "test waits for actual daemon readiness"
-            )]
-            std::thread::sleep(Duration::from_millis(10));
-        };
-        let request = |txn: &mut DaemonTransaction| {
-            let output =
-                execute_test_transaction_request(txn, directory.path(), &["Expr.hs".into()])
-                    .unwrap();
-            let text = String::from_utf8(output.stdout).unwrap();
-            let (pid, lane) = text.split_once(':').unwrap();
-            (pid.parse::<u32>().unwrap(), lane.parse::<u32>().unwrap())
-        };
+        let SharedControlWorker {
+            directory,
+            socket,
+            binding,
+            server,
+        } = shared_control_worker(19, 100, u64::MAX);
+        let request = |txn: &mut DaemonTransaction| probe_shared_worker(directory.path(), txn);
         let cancellation = crate::CompilerTransactionCancellation::new();
         let mut first =
             begin_transaction_with_cancellation(&socket, &binding.epoch, Some(&cancellation))
