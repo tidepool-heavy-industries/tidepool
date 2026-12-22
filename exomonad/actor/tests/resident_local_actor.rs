@@ -1,7 +1,9 @@
 //! The real resident MCP policy driven directly by the canonical local actor.
 
 use exomonad_actor::WorkbenchRequest;
-use exomonad_actor::{ActorWorkbenchSource, LocalResidentDeployment, ResidentForest};
+use exomonad_actor::{
+    ActorEffectKey, ActorWorkbenchSource, LocalResidentDeployment, ResidentForest,
+};
 use exomonad_tool::{ToolArguments, ToolInvocation, ToolInvocationContext};
 use tidepool_bridge::HaskellValue;
 use tidepool_effect::dispatch::{DispatchEffect, EffectContext};
@@ -616,11 +618,8 @@ impl exomonad_actor::RetainedSourceLayer for NotebookSourceSnapshot {
     }
 }
 
-enum NotebookEffects {
-    Commands,
-    CommandsAndWatches,
-    CommandsWatchesAndSleep,
-}
+// Cmd.await suspends on a watch even when the cell only returns a Job.
+const COMMAND_EFFECTS: [ActorEffectKey; 2] = [ActorEffectKey::Commands, ActorEffectKey::Watches];
 
 struct NotebookSourceOwner {
     issuer: exomonad_actor::SourceLayerIssuer,
@@ -633,7 +632,7 @@ impl NotebookSourceOwner {
     fn capture(
         include: &[std::path::PathBuf],
         preamble: &str,
-        effects: NotebookEffects,
+        effects: &[ActorEffectKey],
         observation: std::sync::Arc<reload_uncertainty::SourceObservation>,
     ) -> (std::sync::Arc<Self>, String) {
         use std::io::Read;
@@ -642,38 +641,23 @@ impl NotebookSourceOwner {
         };
         // The policy entry and the private cell driver import the same named
         // row. Only the captured support module owns the type declaration.
-        let (row, watch_imports) = match effects {
-            NotebookEffects::Commands => ("'[AgentSession, ActorLocal Maybe, Commands]", false),
-            NotebookEffects::CommandsAndWatches => (
-                "'[AgentSession, ActorLocal Maybe, Commands, Watch.Watches]",
-                true,
-            ),
-            NotebookEffects::CommandsWatchesAndSleep => (
-                "'[AgentSession, ActorLocal Maybe, Commands, Watch.Watches, Sleep]",
-                true,
-            ),
-        };
+        let row = effects
+            .iter()
+            .map(|effect| effect.haskell_row_entry())
+            .collect::<Vec<_>>()
+            .join(", ");
         let preamble = insert_preamble_imports(
             preamble,
-            "Tidepool.Agent.Contract\nNotebookEffects (ActorEffects)",
+            "Tidepool.Agent.Contract\nNotebookEffects (ActorEffects)\n\
+             qualified Tidepool.Agent.Watch as Watch\nTidepool.Agent.Watch (Watches)",
         );
-        let (preamble, watch) = if watch_imports {
-            (
-                insert_preamble_imports(
-                    &preamble,
-                    "qualified Tidepool.Agent.Watch as Watch\nTidepool.Agent.Watch (Watches)",
-                ),
-                "import qualified Tidepool.Agent.Watch as Watch\n",
-            )
-        } else {
-            (preamble, "")
-        };
         let support = tempfile::tempdir().expect("notebook support module");
         std::fs::write(
             support.path().join("NotebookEffects.hs"),
             format!(
                 "{{-# LANGUAGE DataKinds #-}}\nmodule NotebookEffects (ActorEffects) where\n\
-                     import Tidepool.Effects\n{watch}type ActorEffects = {row}\n"
+                     import Tidepool.Effects\nimport Tidepool.Agent.Watch (Watches)\n\
+                     type ActorEffects = '[AgentSession, ActorLocal Maybe, {row}]\n"
             ),
         )
         .unwrap();
@@ -916,17 +900,14 @@ impl ConcurrentResident {
             tidepool_mcp::fs_read_decl(),
             tidepool_mcp::sleep_decl(),
         ];
-        let actor_effects = vec![
-            exomonad_actor::ActorEffectKey::Commands,
-            exomonad_actor::ActorEffectKey::Watches,
-        ];
+        let actor_effects = COMMAND_EFFECTS.to_vec();
         let effects = tidepool_mcp::ensure_effects_module(&declarations).expect("actor effects");
         let mut include = effects.include_paths().to_vec();
         include.push(eval_harness::prelude_path());
         let (layers, preamble) = NotebookSourceOwner::capture(
             &include,
             &tidepool_mcp::build_preamble(&declarations, false),
-            NotebookEffects::CommandsAndWatches,
+            &actor_effects,
             observation.unwrap_or_default(),
         );
         assert!(
@@ -1440,6 +1421,15 @@ enum WatchCase {
 }
 
 async fn resident_await_watch_case(case: WatchCase) {
+    const START_AND_AWAIT: &[&str] = &[
+        "command start",
+        "watch",
+        "awaitWatch",
+        "pollWatch command",
+        "forgetWatch",
+        "command job",
+    ];
+
     let interleaved = matches!(case, WatchCase::PrimaryInterleavedPublication);
     let structured_command = matches!(case, WatchCase::StructuredCommandPresentation);
     let binding_failure = matches!(case, WatchCase::PrimaryCommandRetainBindingFailure);
@@ -1515,14 +1505,13 @@ async fn resident_await_watch_case(case: WatchCase) {
     let mut include = effects.include_paths().to_vec();
     include.push(eval_harness::prelude_path());
     let preamble = tidepool_mcp::build_preamble(&declarations, false);
+    let mut actor_effects = COMMAND_EFFECTS.to_vec();
+    if !direct_binding_cell {
+        actor_effects.push(ActorEffectKey::Sleep);
+    }
     let (source_layers, preamble) = if primary {
-        let row = if direct_binding_cell {
-            NotebookEffects::Commands
-        } else {
-            NotebookEffects::CommandsWatchesAndSleep
-        };
         let (layers, preamble) =
-            NotebookSourceOwner::capture(&include, &preamble, row, Default::default());
+            NotebookSourceOwner::capture(&include, &preamble, &actor_effects, Default::default());
         include = layers.snapshot.paths.clone();
         (Some(layers), preamble)
     } else {
@@ -1622,17 +1611,7 @@ async fn resident_await_watch_case(case: WatchCase) {
         let prepared = preparation
             .scope(forest.new_program_root(
                 "resident-await-watch".into(),
-                exomonad_actor::ActorCapabilities::default().with_effect_keys(
-                    if direct_binding_cell {
-                        vec![exomonad_actor::ActorEffectKey::Commands]
-                    } else {
-                        vec![
-                            exomonad_actor::ActorEffectKey::Commands,
-                            exomonad_actor::ActorEffectKey::Watches,
-                            exomonad_actor::ActorEffectKey::Sleep,
-                        ]
-                    },
-                ),
+                exomonad_actor::ActorCapabilities::default().with_effect_keys(actor_effects),
                 std::sync::Arc::new(notebook.expect("primary notebook installation")),
             ))
             .await;
@@ -1835,18 +1814,13 @@ async fn resident_await_watch_case(case: WatchCase) {
             );
             assert!(!binding.contains("session_id:"), "{receipt:?}");
             assert_eq!(
-                receipt.operations.len(),
-                2,
-                "start and await committed before the later cell failure: {receipt:?}"
-            );
-            assert_eq!(
                 receipt
                     .operations
                     .iter()
                     .map(|operation| operation.effect.as_str())
                     .collect::<Vec<_>>(),
-                ["command start", "command wait"],
-                "start and await remain distinct Commands operations: {receipt:?}"
+                START_AND_AWAIT,
+                "start and await committed before the later cell failure: {receipt:?}"
             );
             for (ordinal, operation) in receipt.operations.iter().enumerate() {
                 assert_eq!(operation.id.effect_ordinal, ordinal);
@@ -1940,13 +1914,12 @@ async fn resident_await_watch_case(case: WatchCase) {
                 let operations = settled["items"][0]["operations"]
                     .as_array()
                     .expect("retained binding effect receipts");
-                assert_eq!(operations.len(), 2, "{settled:?}");
                 assert_eq!(
                     operations
                         .iter()
                         .map(|operation| operation["effect"].as_str().unwrap())
                         .collect::<Vec<_>>(),
-                    ["command start", "command wait"],
+                    START_AND_AWAIT,
                     "start and await do not emit a presentation operation: {settled:?}"
                 );
                 assert!(
@@ -1963,8 +1936,14 @@ async fn resident_await_watch_case(case: WatchCase) {
                 .expect("the retained binding can be used by a later cell");
                 assert_eq!(binding_read["status"], "committed", "{binding_read:?}");
                 assert_eq!(
-                    binding_read["items"][0]["operations"][0]["effect"], "command wait",
-                    "{binding_read:?}"
+                    binding_read["items"][0]["operations"]
+                        .as_array()
+                        .expect("second await effect receipts")
+                        .iter()
+                        .map(|operation| operation["effect"].as_str().unwrap())
+                        .collect::<Vec<_>>(),
+                    &START_AND_AWAIT[1..],
+                    "the later cell awaits the existing job without starting a new one: {binding_read:?}"
                 );
                 forest.shutdown().await;
                 return;
