@@ -1175,7 +1175,7 @@ def diagnostic_summaries(artifact_root, compiler_mode='direct'):
                                 if (queued[job]['queue_ms'] != elapsed
                                         or any(prior.get(key) != fields.get(key) for key in
                                                ('compiler_workload', 'compiler_jobs', 'compiler_capabilities',
-                                                'worker_pid', 'worker_slot', 'daemon_pid'))):
+                                                'worker_pid', 'worker_slot', 'worker_lane', 'daemon_pid'))):
                                     queue_unknown += 1
                             elif len(queued) < TRACE_QUEUE_LIMIT and queue_bytes + line_bytes <= TRACE_QUEUE_BYTE_LIMIT:
                                 queued[job] = {'daemon_epoch': epoch, 'admission_id': admission,

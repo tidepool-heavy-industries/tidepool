@@ -1970,13 +1970,15 @@ class IsolatedLibtestTests(unittest.TestCase):
         compiler.mkdir(parents=True)
         fields = {'phase': 'compiler_queue', 'queue_ms': 0, 'daemon_epoch': 'epoch-a',
                   'admission_id': 7, 'compiler_workload': 'foreground',
-                  'compiler_jobs': 2, 'compiler_capabilities': 2}
-        rows = [{'fields': fields}, {'fields': {**fields, 'compiler_jobs': 8}}]
-        (compiler / 'compiler.jsonl').write_text(''.join(json.dumps(row) + '\n' for row in rows))
-        summary = runner.diagnostic_summaries(root)
-        self.assertFalse(summary['compiler_job_queue']['complete'])
-        self.assertEqual(summary['compiler_job_queue']['unclassified_record_count'], 1)
-        self.assertFalse(runner.compiler_job_grants(summary['compiler_job_queue'], {})['complete'])
+                  'compiler_jobs': 2, 'compiler_capabilities': 2, 'worker_lane': 0}
+        for conflict in ({'compiler_jobs': 8}, {'worker_lane': 1}):
+            with self.subTest(conflict=conflict):
+                rows = [{'fields': fields}, {'fields': {**fields, **conflict}}]
+                (compiler / 'compiler.jsonl').write_text(''.join(json.dumps(row) + '\n' for row in rows))
+                summary = runner.diagnostic_summaries(root)
+                self.assertFalse(summary['compiler_job_queue']['complete'])
+                self.assertEqual(summary['compiler_job_queue']['unclassified_record_count'], 1)
+                self.assertFalse(runner.compiler_job_grants(summary['compiler_job_queue'], {})['complete'])
 
     def test_nested_owned_control_preserves_job_queue_separately_from_request_service(self):
         root = Path(self.tmp.name) / 'nested-control-artifacts'
