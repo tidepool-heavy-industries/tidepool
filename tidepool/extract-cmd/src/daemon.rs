@@ -2999,8 +2999,12 @@ impl ResourceAdmission {
         if live == 0 {
             return Err(AdmissionBlock::NoWorkers);
         }
+        // More host CPUs cannot widen a shared worker's fixed RTS pool.
+        // A second live process can still take preparation once it drains.
+        let no_spare_capacity =
+            live == 1 && (self.lanes == 1 || self.process_capabilities <= self.foreground_jobs);
         if workload == CompileWorkload::Preparation
-            && (live * self.lanes < 2 || capacity.cpus <= self.foreground_jobs)
+            && (no_spare_capacity || capacity.cpus <= self.foreground_jobs)
         {
             return Err(AdmissionBlock::Refuse(
                 CapacityRefusal::PreparationUnsupported,
@@ -6937,6 +6941,31 @@ mod tests {
     }
 
     #[test]
+    fn preparation_distinguishes_a_draining_sibling_from_a_fixed_rts_limit() {
+        let resources = ResourceAdmission::with_lanes(2, 2, 2, 2 * WARM_WORKER_MB, 2, 4);
+        // The host gained two CPUs after both processes started with -N2.
+        let capacity = admission_capacity(4, 2 * WARM_WORKER_MB);
+        let prepare = || resources.reserve(CompileWorkload::Preparation, capacity, None);
+        let foreground = || resources.acquire_with_capacity(CompileWorkload::Foreground, capacity);
+        let background = prepare().ok().unwrap();
+        assert_eq!((background.slot, background.grant.jobs), (2, 2));
+        let first = foreground().unwrap();
+        assert_eq!((first.slot, first.grant.jobs), (0, 2));
+        resources.retire_process(1, ProcessState::Draining);
+        drop((background, first));
+        assert!(matches!(prepare(), Err(AdmissionBlock::Busy)));
+
+        resources.retire_process(1, ProcessState::Released);
+        assert!(matches!(
+            prepare(),
+            Err(AdmissionBlock::Refuse(
+                CapacityRefusal::PreparationUnsupported
+            ))
+        ));
+        assert_eq!(foreground().unwrap().grant.jobs, 2);
+    }
+
+    #[test]
     fn shared_lanes_charge_one_resident_and_follow_process_affinity() {
         let capacity = admission_capacity(6, 2 * WARM_WORKER_MB);
         let resources =
@@ -7504,6 +7533,43 @@ mod tests {
 
     proptest::proptest! {
         #![proptest_config(admission_property_config())]
+        #[test]
+        fn idle_preparation_tracks_host_changes_and_preserves_foreground_width(
+            workers in 1usize..=3,
+            lanes in 1usize..=4,
+            extra_boot_cpus in 0usize..=4,
+            foreground_jobs in 1usize..=4,
+            preparation_jobs in 1usize..=8,
+            capacities in proptest::collection::vec(1usize..=12, 1..=16),
+        ) {
+            let boot_cpus = lanes + extra_boot_cpus;
+            let memory = workers as u64 * WARM_WORKER_MB;
+            let resources = ResourceAdmission::with_lanes(
+                workers, lanes, boot_cpus, memory, foreground_jobs, preparation_jobs,
+            );
+            // Place the foreground reservation in lane zero. A second lane
+            // needs one CPU on its own process in addition to that reservation.
+            let spare = (1..workers * lanes).any(|slot| {
+                let reserved = if slot / lanes == 0 { foreground_jobs } else { 0 };
+                reserved < boot_cpus
+            });
+            for cpus in capacities {
+                let capacity = admission_capacity(cpus, memory);
+                let foreground = || resources
+                    .acquire_with_capacity(CompileWorkload::Foreground, capacity)
+                    .unwrap();
+                let baseline = foreground().grant;
+                let preparation = match resources.reserve(CompileWorkload::Preparation, capacity, None) {
+                    Ok(permit) => Some(permit),
+                    Err(AdmissionBlock::Refuse(CapacityRefusal::PreparationUnsupported)) => None,
+                    Err(_) => panic!("an idle pool must admit or refuse preparation immediately"),
+                };
+                proptest::prop_assert_eq!(preparation.is_some(), spare && cpus > foreground_jobs);
+                proptest::prop_assert_eq!(foreground().grant, baseline);
+                drop(preparation);
+            }
+        }
+
         #[test]
         fn admission_histories_never_loan_foreground_or_exceed_cpu_capacity(
             cpus in 1usize..=32,
