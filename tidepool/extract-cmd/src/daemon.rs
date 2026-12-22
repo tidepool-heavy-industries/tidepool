@@ -669,6 +669,24 @@ struct TransactionReader<'a> {
     deadline: Instant,
     cancellation: Option<crate::CompilerTransactionCancellation>,
 }
+
+/// A local frame crosses the socket in either direction under the same
+/// budget. A peer cannot hold the accept owner or a lane beyond the close
+/// window by sending a byte just before each individual read times out.
+fn client_frame_window(request_deadline: Duration) -> Duration {
+    request_deadline.min(crate::endpoint::DIRECT_CLOSE_TIMEOUT)
+}
+
+impl<'a> TransactionReader<'a> {
+    fn ingress(stream: &'a mut UnixStream, request_deadline: Duration) -> Self {
+        Self {
+            stream,
+            deadline: Instant::now() + client_frame_window(request_deadline),
+            cancellation: None,
+        }
+    }
+}
+
 impl Read for TransactionReader<'_> {
     fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
         let expired = || {
@@ -2153,8 +2171,7 @@ pub(crate) struct ClientHandoff {
 impl ClientHandoff {
     fn new(request_deadline: Duration) -> Self {
         Self {
-            // A nonreading peer cannot hold a lane past the close window.
-            window: request_deadline.min(crate::endpoint::DIRECT_CLOSE_TIMEOUT),
+            window: client_frame_window(request_deadline),
             partial: false,
         }
     }
@@ -3728,7 +3745,7 @@ fn serve_workers(
                         transaction,
                         &mut served,
                         &mut followed_rotation,
-                        |connection| next_step(connection,transaction,&mut first_request,workload,grant,run_id),
+                        |connection| next_step(connection,transaction,&mut first_request,workload,grant,run_id,request_deadline),
                     );
                     let outcome = match outcome {
                         Ok(ConnectionOutcome::Released(release)) => worker.settle_serial(
@@ -3856,17 +3873,21 @@ fn serve_workers(
                 Ok(None) => continue,
                 Err(error) => break 'accept Err(FrontendError::Io(error)),
             };
-            if connection
-                .set_read_timeout(Some(Duration::from_secs(30)))
+            let mut incoming = TransactionReader::ingress(&mut connection, request_deadline);
+            if incoming
+                .stream
+                .set_read_timeout(Some(IO_TIMEOUT))
                 .and_then(|()| {
-                    connection.set_write_timeout(Some(crate::endpoint::DIRECT_CLOSE_TIMEOUT))
+                    incoming
+                        .stream
+                        .set_write_timeout(Some(crate::endpoint::DIRECT_CLOSE_TIMEOUT))
                 })
                 .is_err()
             {
                 continue;
             }
             let mut kind = [0u8; 8];
-            if connection.read_exact(&mut kind).is_err() {
+            if incoming.read_exact(&mut kind).is_err() {
                 continue;
             }
             if &kind == PREFLIGHT {
@@ -3896,7 +3917,7 @@ fn serve_workers(
             }
             if &kind == STOP || &kind == STOP_EPOCH {
                 if &kind == STOP_EPOCH {
-                    let expected = match read_exact_or_crash(&mut connection, 32) {
+                    let expected = match read_exact_or_crash(&mut incoming, 32) {
                         Ok(expected) => expected,
                         Err(_) => continue,
                     };
@@ -3920,7 +3941,7 @@ fn serve_workers(
                 break 'accept Ok(());
             }
             if &kind == TRANSACTION {
-                let expected_epoch = match read_exact_or_crash(&mut connection, 32) {
+                let expected_epoch = match read_exact_or_crash(&mut incoming, 32) {
                     Ok(bytes) => bytes,
                     Err(_) => continue,
                 };
@@ -3951,7 +3972,7 @@ fn serve_workers(
                         break 'accept Err(error);
                     }
                 }
-                let workload = match read_exact_or_crash(&mut connection, 1)
+                let workload = match read_exact_or_crash(&mut incoming, 1)
                     .ok()
                     .and_then(|bytes| CompileWorkload::from_wire(bytes[0]).ok())
                 {
@@ -3961,13 +3982,13 @@ fn serve_workers(
                         continue;
                     }
                 };
-                let hint = match read_exact_or_crash(&mut connection, 1)
+                let hint = match read_exact_or_crash(&mut incoming, 1)
                     .ok()
                     .map(|bytes| bytes[0])
                 {
                     Some(0) => None,
-                    Some(1) => match read_u32(&mut connection).and_then(|slot| {
-                        let instance = read_exact_or_crash(&mut connection, 32)?
+                    Some(1) => match read_u32(&mut incoming).and_then(|slot| {
+                        let instance = read_exact_or_crash(&mut incoming, 32)?
                             .try_into()
                             .expect("fixed instance width");
                         Ok(crate::CompilerWorkerLocation::started(
@@ -3985,11 +4006,6 @@ fn serve_workers(
                         continue;
                     }
                 };
-                log_send_failure(
-                    run_id,
-                    "transaction read timeout",
-                    connection.set_read_timeout(Some(IO_TIMEOUT)),
-                );
                 let worker_connection = connection.try_clone().map_err(FrontendError::Io)?;
                 if matches!(
                     admit_job(
@@ -4011,7 +4027,7 @@ fn serve_workers(
             if &kind != REQUEST {
                 continue;
             }
-            let expected_epoch = match read_exact_or_crash(&mut connection, 32) {
+            let expected_epoch = match read_exact_or_crash(&mut incoming, 32) {
                 Ok(bytes) => bytes,
                 Err(_) => continue,
             };
@@ -4024,7 +4040,7 @@ fn serve_workers(
                 );
                 continue;
             }
-            let (cwd, payload) = match read_request(&mut connection) {
+            let (cwd, payload) = match read_request(&mut incoming) {
                 Ok(request) => request,
                 Err(_) => {
                     tracing::warn!(run_id, "rejected malformed compiler request");
@@ -4070,11 +4086,6 @@ fn serve_workers(
                     break 'accept Err(error);
                 }
             }
-            log_send_failure(
-                run_id,
-                "request read timeout",
-                connection.set_read_timeout(Some(IO_TIMEOUT)),
-            );
             let worker_connection = connection.try_clone().map_err(FrontendError::Io)?;
             if matches!(
                 admit_job(
@@ -4106,8 +4117,11 @@ fn next_step(
     workload: CompileWorkload,
     grant: ExecutionGrant,
     run_id: &str,
+    request_deadline: Duration,
 ) -> RequestStep {
     if transaction {
+        // Host work between requests can outlast the transfer budget. Keep
+        // the idle policy until the first command byte has actually arrived.
         let mut command = [0u8; 1];
         if connection.read_exact(&mut command).is_err() {
             return RequestStep::Disconnected;
@@ -4115,15 +4129,22 @@ fn next_step(
         match command[0] {
             TRANSACTION_END => RequestStep::End,
             command @ (TRANSACTION_REQUEST | native_demand::REQUEST) => {
+                let mut frame = TransactionReader::ingress(connection, request_deadline);
                 let exchange = if command == native_demand::REQUEST {
-                    match Exchange::read(connection) {
-                        Ok(exchange) => Some(exchange),
+                    match Exchange::read(&mut frame) {
+                        Ok(exchange) => {
+                            let Ok(deadline) = exchange.control(None).instant() else {
+                                return RequestStep::Malformed;
+                            };
+                            frame.deadline = frame.deadline.min(deadline);
+                            Some(exchange)
+                        }
                         Err(_) => return RequestStep::Malformed,
                     }
                 } else {
                     None
                 };
-                let (cwd, payload) = match read_request(connection) {
+                let (cwd, payload) = match read_request(&mut frame) {
                     Ok(request) => request,
                     Err(error) => {
                         tracing::warn!(run_id, %error, "compiler transaction request was malformed");
@@ -4549,6 +4570,7 @@ fn serve_shared(
                                 workload,
                                 grant,
                                 run_id,
+                                request_deadline,
                             )
                         },
                     );
@@ -10948,6 +10970,15 @@ tidepool-reuse-error: witness failed\n";
         rotate_after: u64,
         rss_ceiling_mb: u64,
     ) -> SharedControlWorker {
+        shared_control_worker_with_deadline(phase, rotate_after, rss_ceiling_mb, 10)
+    }
+
+    fn shared_control_worker_with_deadline(
+        phase: u8,
+        rotate_after: u64,
+        rss_ceiling_mb: u64,
+        request_deadline_secs: u64,
+    ) -> SharedControlWorker {
         let directory = tempfile::tempdir().unwrap();
         let executable = compile_control_ack_worker(directory.path());
         std::fs::write(directory.path().join("phase"), [phase]).unwrap();
@@ -10958,7 +10989,7 @@ tidepool-reuse-error: witness failed\n";
             socket: socket.clone(),
             rotate_after: Some(rotate_after),
             rss_ceiling_mb: Some(rss_ceiling_mb),
-            request_deadline_secs: Some(10),
+            request_deadline_secs: Some(request_deadline_secs),
             watch_stamp: None,
             persistent: true,
             run_id: None,
@@ -11150,6 +11181,133 @@ tidepool-reuse-error: witness failed\n";
         request_stop(&socket).unwrap();
         assert_eq!(server.join().unwrap().unwrap(), 0);
         assert_ne!(pid, replacement, "lost RSS rotation on lane cancellation");
+    }
+
+    #[test]
+    fn trickled_initial_frame_cannot_hold_stop_behind_admission() {
+        let worker = shared_control_worker_with_deadline(19, 100, u64::MAX, 1);
+        let mut trickle = UnixStream::connect(&worker.socket).unwrap();
+        trickle.write_all(&TRANSACTION[..1]).unwrap();
+        let mut stop = UnixStream::connect(&worker.socket).unwrap();
+        stop.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        stop.write_all(STOP).unwrap();
+        // Keep one field on the wire for longer than the single frame window.
+        // Renewing the timeout on each read would keep STOP behind this client.
+        let producer = std::thread::spawn(move || {
+            for byte in TRANSACTION[1..].iter().chain(worker.binding.epoch.iter()) {
+                #[allow(
+                    clippy::disallowed_methods,
+                    reason = "fixture deliberately trickles bytes within each per-read timeout"
+                )]
+                std::thread::sleep(Duration::from_millis(200));
+                if trickle.write_all(&[*byte]).is_err() {
+                    return;
+                }
+            }
+        });
+        let mut ack = [0];
+        stop.read_exact(&mut ack)
+            .expect("trickle held the accept owner past its deadline");
+        assert_eq!(ack, [STOP_ACK]);
+        producer.join().unwrap();
+        assert_eq!(worker.server.join().unwrap().unwrap(), 0);
+    }
+
+    #[test]
+    fn incomplete_one_shot_expires_before_admission_and_large_valid_frames_still_work() {
+        let worker = shared_control_worker_with_deadline(19, 100, u64::MAX, 1);
+        let mut stalled = UnixStream::connect(&worker.socket).unwrap();
+        stalled
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        stalled.write_all(REQUEST).unwrap();
+        stalled.write_all(&worker.binding.epoch).unwrap();
+        stalled.write_all(&1u32.to_le_bytes()).unwrap();
+        stalled.write_all(b"/").unwrap();
+        stalled.write_all(&64u32.to_le_bytes()).unwrap();
+        assert!(matches!(
+            explicit_refusal(&mut stalled),
+            Some(DaemonError::NotAccepted(_))
+        ));
+
+        // Larger than the socket buffer. Reading a frame can require many
+        // readiness notifications without granting a new deadline.
+        let output = execute_test_request(
+            &worker.socket,
+            &worker.binding.epoch,
+            worker.directory.path(),
+            &[
+                "Expr.hs".into(),
+                "--include".into(),
+                "x".repeat(2 * 1024 * 1024).into(),
+            ],
+        )
+        .unwrap();
+        assert!(output.status.success());
+        let mut next = begin_transaction(&worker.socket, &worker.binding.epoch).unwrap();
+        assert_eq!(next.admission_id, AdmissionId(2));
+        assert!(matches!(
+            end_transaction(&mut next),
+            Ok(DaemonClose::Clean(_))
+        ));
+        request_stop(&worker.socket).unwrap();
+        assert_eq!(worker.server.join().unwrap().unwrap(), 0);
+    }
+
+    #[test]
+    fn command_frame_timeout_retires_only_the_incomplete_request_and_preserves_idle_time() {
+        let worker = shared_control_worker_with_deadline(19, 100, u64::MAX, 1);
+        let begin = || begin_transaction(&worker.socket, &worker.binding.epoch).unwrap();
+        let mut quiet = begin();
+        let identity = probe_shared_worker(worker.directory.path(), &mut quiet);
+        let idle = Instant::now();
+        let mut stalled = begin();
+        // Once the command starts, neither the cwd nor payload gets a
+        // fresh timeout. No request reaches the worker before a full body.
+        stalled.stream.write_all(&[TRANSACTION_REQUEST]).unwrap();
+        stalled.stream.write_all(&1u32.to_le_bytes()).unwrap();
+        stalled.stream.write_all(b"/").unwrap();
+        stalled.stream.write_all(&64u32.to_le_bytes()).unwrap();
+        let assert_unstarted = |txn: &mut DaemonTransaction| {
+            let TransactionEvent::Retired(terminal) = txn
+                .read_event(Instant::now() + Duration::from_secs(3))
+                .unwrap()
+            else {
+                panic!("incomplete body did not retire");
+            };
+            assert_eq!((terminal.parsed_requests, terminal.emitted_outputs), (0, 0));
+            assert!(
+                matches!(terminal.retirement.worker,crate::CompilerWorkerRetirement::LaneRetired(lane) if lane != identity.1)
+            );
+        };
+        assert_unstarted(&mut stalled);
+        assert!(idle.elapsed() >= Duration::from_secs(1));
+        assert_eq!(
+            probe_shared_worker(worker.directory.path(), &mut quiet),
+            identity
+        );
+        let mut expired = begin();
+        let mut exchange = Exchange::new(crate::NativeDemandOwner {
+            admission: [1; 32],
+            world: [2; 32],
+            inputs: [3; 32],
+        })
+        .unwrap();
+        assert!(exchange.limit_deadline(Duration::ZERO).is_err());
+        let mut frame = vec![native_demand::REQUEST];
+        exchange.write(&mut frame).unwrap();
+        frame.extend_from_slice(&encode_request(
+            worker.directory.path(),
+            &test_request(&["Expr.hs".into()]),
+        ));
+        expired.stream.write_all(&frame).unwrap();
+        assert_unstarted(&mut expired);
+        assert!(matches!(
+            end_transaction(&mut quiet),
+            Ok(DaemonClose::Clean(_))
+        ));
+        request_stop(&worker.socket).unwrap();
+        assert_eq!(worker.server.join().unwrap().unwrap(), 0);
     }
 
     #[test]
