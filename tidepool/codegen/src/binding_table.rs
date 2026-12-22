@@ -142,6 +142,7 @@ pub enum BindingPromotionError {
     MissingAuthoredBindingSupport,
     UnverifiableSourceSelection,
     StaleOrForeignDeclarationPreparation,
+    StaleOrForeignPromotion,
     LeaseCountExhausted,
     MutationWitnessExhausted { revision: u64, advances: usize },
 }
@@ -149,6 +150,7 @@ pub enum BindingPromotionError {
 /// Exact binding writes and dependency leases checked before a publication
 /// decision. The caller holds the owning machine checkout through commit.
 struct BindingPromotionPlan {
+    source: ScopeId,
     target: ScopeId,
     writes: Vec<(BindingName, SessionVarId)>,
     retained: HashSet<SessionVarId>,
@@ -158,15 +160,14 @@ struct BindingPromotionPlan {
     next_tip: Option<u64>,
 }
 
-/// Ready-to-install publication. Preparation reserves mutable index slots and
-/// constructs immutable paths while visibility and custody remain unchanged.
-/// The owning checkout must remain exclusive until installation or cancellation.
+/// Preview of a promotion. Only the issuing table may turn this into
+/// an exclusive reservation before claiming the durable commit.
 pub struct PreparedBindingPromotion {
+    baseline: BindingPreparationBaseline,
     plan: BindingPromotionPlan,
     names: PreparedNameChanges,
     custody: PreparedBindingCustody,
     selection: SourceSelectionView,
-    selection_install: PreparedSourceSelectionReplacement,
 }
 
 /// An admitted World execution's exact source-selection suffix. The binding
@@ -180,8 +181,8 @@ pub struct PreparedWorldExecutionSelection {
 }
 
 struct PreparedBindingCustody {
-    added: Vec<(SessionVarId, usize)>,
-    added_sources: Vec<(SourceLeaseKey, usize)>,
+    added: Vec<SessionVarId>,
+    added_sources: Vec<SourceLeaseKey>,
     membership: PreparedMembership,
     new_promoted: Option<HashSet<SessionVarId>>,
     new_promoted_sources: Option<HashSet<SourceLeaseKey>>,
@@ -234,7 +235,7 @@ impl<'a> PreparedPromotionProjection<'a> {
         let mut snapshot = self.table.scope_snapshot(self.tree, self.target_scope())?;
         snapshot
             .dependencies
-            .extend(self.prepared.custody.added.iter().map(|(id, _)| *id));
+            .extend(self.prepared.custody.added.iter().copied());
         snapshot.dependencies.sort_by_key(|id| id.raw());
         snapshot.dependencies.dedup();
         snapshot.selection = self.prepared.selection.clone();
@@ -246,8 +247,7 @@ pub struct PreparedSourceOwnerOrigin {
     scope: ScopeId,
     owner: tidepool_repr::execution_schema::CachedHomeOwner,
     selection: SourceSelectionView,
-    selection_install: PreparedSourceSelectionReplacement,
-    baseline: DeclarationPreparationBaseline,
+    baseline: BindingPreparationBaseline,
 }
 
 /// Exact observation preservation and declaration shadowing prepared before
@@ -255,14 +255,14 @@ pub struct PreparedSourceOwnerOrigin {
 pub struct PreparedDeclarationBindingChanges {
     names: PreparedNameChanges,
     observations: Vec<SessionVarId>,
-    baseline: DeclarationPreparationBaseline,
+    baseline: BindingPreparationBaseline,
     custody: Option<PreparedBindingCustody>,
     support: Option<Arc<FrozenDeclarationBindingSupport>>,
 }
 
 /// An observation of this table instance and its exact preparation revision.
 /// The marker has no binding, source, or resource ownership.
-struct DeclarationPreparationBaseline {
+struct BindingPreparationBaseline {
     table: Arc<()>,
     revision: u64,
 }
@@ -290,6 +290,54 @@ impl<'a> PreparedDeclarationProjection<'a> {
         &self,
     ) -> impl Iterator<Item = (&'a BindingName, Option<&'a BindingEntry>)> + '_ {
         self.changes.names.visible_changes(self.table, self.tree)
+    }
+}
+
+/// Keep exclusive ownership from the last fallible check through publication.
+#[must_use = "dropping the reservation cancels the promotion"]
+pub struct ReservedPromotion<'a> {
+    table: &'a mut BindingTable,
+    names: PreparedNameChanges,
+    custody: PreparedBindingCustody,
+    selection: PreparedSourceSelectionReplacement,
+    next_tip: Option<u64>,
+}
+
+impl<'a> ReservedPromotion<'a> {
+    /// Return the same table for native retirement while the checkout is held.
+    pub fn commit(self) -> &'a mut BindingTable {
+        let target = self.names.scope;
+        let table = self.table;
+        table.install_binding_custody(target, self.custody);
+        table.source_selection.commit(self.selection);
+        if let Some(next_tip) = self.next_tip {
+            table.next_tip = next_tip;
+        }
+        // Name changes and selection advance the witness together.
+        let advances = self.names.changes + 1;
+        table.install_name_changes(self.names);
+        table.changed_by(target, advances);
+        table
+    }
+}
+
+/// The declaration's source origin and native custody install together.
+#[must_use = "dropping the reservation cancels the declaration"]
+pub struct ReservedDeclaration<'a> {
+    table: &'a mut BindingTable,
+    origin: Option<PreparedSourceSelectionReplacement>,
+    changes: PreparedDeclarationBindingChanges,
+}
+
+impl<'a> ReservedDeclaration<'a> {
+    pub fn commit(self) -> &'a mut BindingTable {
+        let table = self.table;
+        if let Some(origin) = self.origin {
+            table.source_selection.commit(origin);
+            table.changed(self.changes.names.scope);
+        }
+        table.install_declaration_changes(self.changes);
+        table
     }
 }
 
@@ -903,7 +951,7 @@ pub struct BindingEntry {
 /// by scope — a `SessionVarId` is globally unique, and an already-compiled
 /// fragment resolves by id regardless of which frame minted it.
 pub struct BindingTable {
-    declaration_preparation_owner: Arc<()>,
+    preparation_owner: Arc<()>,
     /// Shadowing layer, one frame per scope: scope → (name → newest gen's id).
     /// A scope with no bindings has no frame (absent, not empty).
     current: HashMap<ScopeId, HashMap<BindingName, SessionVarId>>,
@@ -1385,7 +1433,7 @@ struct ObservationBinding {
 impl Default for BindingTable {
     fn default() -> Self {
         Self {
-            declaration_preparation_owner: Arc::new(()),
+            preparation_owner: Arc::new(()),
             current: HashMap::new(),
             capturable_names: HashMap::new(),
             capturable_membership: HashMap::new(),
@@ -1426,16 +1474,15 @@ impl Drop for BindingTable {
 }
 
 impl BindingTable {
-    fn declaration_preparation_baseline(&self) -> DeclarationPreparationBaseline {
-        DeclarationPreparationBaseline {
-            table: Arc::clone(&self.declaration_preparation_owner),
+    fn preparation_baseline(&self) -> BindingPreparationBaseline {
+        BindingPreparationBaseline {
+            table: Arc::clone(&self.preparation_owner),
             revision: self.revision,
         }
     }
 
-    fn matches_declaration_preparation(&self, baseline: &DeclarationPreparationBaseline) -> bool {
-        Arc::ptr_eq(&self.declaration_preparation_owner, &baseline.table)
-            && self.revision == baseline.revision
+    fn matches_preparation(&self, baseline: &BindingPreparationBaseline) -> bool {
+        Arc::ptr_eq(&self.preparation_owner, &baseline.table) && self.revision == baseline.revision
     }
 
     fn validate_declaration_preparation(
@@ -1445,9 +1492,9 @@ impl BindingTable {
         changes: Option<&PreparedDeclarationBindingChanges>,
     ) -> Result<(), BindingPromotionError> {
         if origin.is_some_and(|origin| {
-            origin.scope != scope || !self.matches_declaration_preparation(&origin.baseline)
+            origin.scope != scope || !self.matches_preparation(&origin.baseline)
         }) || changes.is_some_and(|changes| {
-            changes.names.scope != scope || !self.matches_declaration_preparation(&changes.baseline)
+            changes.names.scope != scope || !self.matches_preparation(&changes.baseline)
         }) {
             return Err(BindingPromotionError::StaleOrForeignDeclarationPreparation);
         }
@@ -1461,16 +1508,11 @@ impl BindingTable {
         }
     }
 
-    /// Predict the exact origin → observation removals → name changes commit.
-    /// Only the prepared observations, touched names, and lookup chain are read.
-    pub fn prepared_declaration_projection<'a>(
-        &'a self,
-        tree: &'a ScopeTree,
-        origin: Option<&'a PreparedSourceOwnerOrigin>,
-        changes: &'a PreparedDeclarationBindingChanges,
-    ) -> Result<PreparedDeclarationProjection<'a>, BindingPromotionError> {
-        let scope = changes.names.scope;
-        self.validate_declaration_preparation(scope, origin, Some(changes))?;
+    fn declaration_revision(
+        &self,
+        origin: Option<&PreparedSourceOwnerOrigin>,
+        changes: &PreparedDeclarationBindingChanges,
+    ) -> Result<u64, BindingPromotionError> {
         let advances = changes
             .observations
             .len()
@@ -1481,12 +1523,47 @@ impl BindingTable {
                 revision: self.revision,
                 advances: usize::MAX,
             })?;
-        let final_revision = self.revision_after(advances).ok_or(
-            BindingPromotionError::MutationWitnessExhausted {
-                revision: self.revision,
-                advances,
-            },
-        )?;
+        self.checked_revision_after(advances)
+    }
+
+    /// Validate the pair and reserve the final domain changes before COMMIT.
+    pub fn reserve_declaration<'a>(
+        &'a mut self,
+        tree: &'a ScopeTree,
+        origin: Option<PreparedSourceOwnerOrigin>,
+        changes: PreparedDeclarationBindingChanges,
+    ) -> Result<ReservedDeclaration<'a>, BindingPromotionError> {
+        let scope = changes.names.scope;
+        self.validate_declaration_preparation(scope, origin.as_ref(), Some(&changes))?;
+        if !tree.is_live(scope) {
+            return Err(BindingPromotionError::UnverifiableSourceSelection);
+        }
+        self.declaration_revision(origin.as_ref(), &changes)?;
+        if let Some(custody) = &changes.custody {
+            self.reserve_custody(custody)?;
+        }
+        let origin = origin.map(|origin| {
+            self.source_selection
+                .prepare_replace(scope, Some(origin.selection))
+        });
+        Ok(ReservedDeclaration {
+            table: self,
+            origin,
+            changes,
+        })
+    }
+
+    /// Predict the exact origin → observation removals → name changes commit.
+    /// Only the prepared observations, touched names, and lookup chain are read.
+    pub fn prepared_declaration_projection<'a>(
+        &'a self,
+        tree: &'a ScopeTree,
+        origin: Option<&'a PreparedSourceOwnerOrigin>,
+        changes: &'a PreparedDeclarationBindingChanges,
+    ) -> Result<PreparedDeclarationProjection<'a>, BindingPromotionError> {
+        let scope = changes.names.scope;
+        self.validate_declaration_preparation(scope, origin, Some(changes))?;
+        let final_revision = self.declaration_revision(origin, changes)?;
         let mut witness = self
             .scope_witness(tree, scope)
             .ok_or(BindingPromotionError::UnverifiableSourceSelection)?;
@@ -1614,16 +1691,10 @@ impl BindingTable {
         prepared: &PreparedBindingPromotion,
     ) -> Result<BindingScopeWitness, BindingPromotionError> {
         let scope = prepared.plan.target;
-        if scope != prepared.names.scope {
-            return Err(BindingPromotionError::UnverifiableSourceSelection);
+        let revision = self.promotion_revision(prepared)?;
+        if !tree.is_live(prepared.plan.source) {
+            return Err(BindingPromotionError::MissingOrForeignBinding);
         }
-        let advances = prepared.revision_advances();
-        let revision = self.revision_after(advances).ok_or(
-            BindingPromotionError::MutationWitnessExhausted {
-                revision: self.revision,
-                advances,
-            },
-        )?;
         let mut witness = self
             .scope_witness(tree, scope)
             .ok_or(BindingPromotionError::UnverifiableSourceSelection)?;
@@ -1709,7 +1780,7 @@ impl BindingTable {
                 changes
                     .and_then(|changes| changes.custody.as_ref())
                     .into_iter()
-                    .flat_map(|custody| custody.added.iter().map(|(id, _)| *id)),
+                    .flat_map(|custody| custody.added.iter().copied()),
             )
             .collect();
         dependencies.sort_by_key(|id| id.raw());
@@ -1816,6 +1887,14 @@ impl BindingTable {
 
     fn changed(&mut self, scope: ScopeId) {
         self.changed_by(scope, 1);
+    }
+
+    fn checked_revision_after(&self, advances: usize) -> Result<u64, BindingPromotionError> {
+        self.revision_after(advances)
+            .ok_or(BindingPromotionError::MutationWitnessExhausted {
+                revision: self.revision,
+                advances,
+            })
     }
 
     fn revision_after(&self, advances: usize) -> Option<u64> {
@@ -2785,19 +2864,9 @@ impl BindingTable {
         Ok(PreparedSourceOwnerOrigin {
             scope,
             owner,
-            selection_install: self
-                .source_selection
-                .prepare_replace(scope, Some(selection.clone())),
             selection,
-            baseline: self.declaration_preparation_baseline(),
+            baseline: self.preparation_baseline(),
         })
-    }
-
-    pub fn commit_source_owner_origin(&mut self, prepared: PreparedSourceOwnerOrigin) {
-        let mut selection_install = prepared.selection_install;
-        selection_install.set_view(prepared.selection);
-        self.source_selection.commit(selection_install);
-        self.changed(prepared.scope);
     }
 
     /// Exact custody in canonical order for publication and checked prefixes.
@@ -2961,7 +3030,7 @@ impl BindingTable {
         ids: &[SessionVarId],
     ) -> Result<(), BindingPromotionError> {
         let prepared = self.prepare_exact_binding_promotion_in(source, target, ids)?;
-        self.commit_exact_binding_promotion(prepared);
+        self.reserve_promotion_install(prepared)?.commit();
         Ok(())
     }
 
@@ -3007,11 +3076,14 @@ impl BindingTable {
         mut prepared: PreparedBindingPromotion,
         removed_names: &[String],
     ) -> Result<PreparedBindingPromotion, BindingPromotionError> {
-        prepared.names = self.prepare_name_changes(
-            prepared.plan.target,
-            prepared.plan.writes.clone(),
-            removed_names,
-        );
+        self.validate_promotion(&prepared)?;
+        if !removed_names.is_empty() {
+            prepared.names = self.prepare_name_changes(
+                prepared.plan.target,
+                prepared.names.writes,
+                removed_names,
+            );
+        }
         Ok(prepared)
     }
 
@@ -3077,7 +3149,8 @@ impl BindingTable {
     ) -> Result<PreparedBindingPromotion, BindingPromotionError> {
         let empty = SourceSelectionView::for_scope(target);
         let target_view = self.source_selection.get(&target).unwrap_or(&empty);
-        if prepared.plan.target != target {
+        self.validate_promotion(&prepared)?;
+        if prepared.plan.source != source || prepared.plan.target != target {
             tracing::warn!(target: "tidepool_codegen::source_selection", reason = "publication_target_changed", ?source, ?target, prepared_target = ?prepared.plan.target, "World source selection refused");
             return Err(BindingPromotionError::ConflictingSourceOrigin);
         }
@@ -3137,16 +3210,13 @@ impl BindingTable {
             tracing::warn!(target: "tidepool_codegen::source_selection", reason = "publication_native_selection_invalid", ?source, ?target, current = ?selection.current, ?error, "World source selection refused");
             BindingPromotionError::ConflictingSourceOrigin
         })?;
-        prepared.selection_install = self
-            .source_selection
-            .prepare_replace(target, Some(selection.clone()));
         prepared.selection = selection;
         Ok(prepared)
     }
 
     fn prepare_promotion_install(
         &mut self,
-        plan: BindingPromotionPlan,
+        mut plan: BindingPromotionPlan,
         removed_names: &[String],
     ) -> Result<PreparedBindingPromotion, BindingPromotionError> {
         let target = plan.target;
@@ -3159,16 +3229,8 @@ impl BindingTable {
                     .get(&target)
                     .is_some_and(|set| set.contains(id))
             })
-            .map(|id| {
-                self.leases
-                    .get(id)
-                    .copied()
-                    .unwrap_or(0)
-                    .checked_add(1)
-                    .map(|count| (*id, count))
-                    .ok_or(BindingPromotionError::LeaseCountExhausted)
-            })
-            .collect::<Result<Vec<_>, _>>()?;
+            .copied()
+            .collect::<Vec<_>>();
         let added_sources = plan
             .source_instances
             .iter()
@@ -3178,16 +3240,8 @@ impl BindingTable {
                     .get(&target)
                     .is_some_and(|set| set.contains(*key))
             })
-            .map(|key| {
-                self.source_instances
-                    .get(key)
-                    .ok_or(BindingPromotionError::MissingOrForeignSourceInstance)?
-                    .shares
-                    .checked_add(1)
-                    .map(|count| (key.clone(), count))
-                    .ok_or(BindingPromotionError::LeaseCountExhausted)
-            })
-            .collect::<Result<Vec<_>, _>>()?;
+            .cloned()
+            .collect::<Vec<_>>();
         let base = self
             .source_selection
             .get(&target)
@@ -3199,14 +3253,14 @@ impl BindingTable {
             existing.reserve(added.len());
             None
         } else {
-            Some(added.iter().map(|(id, _)| *id).collect())
+            Some(added.iter().copied().collect())
         };
         let new_promoted_sources =
             if let Some(existing) = self.promoted_source_instances.get_mut(&target) {
                 existing.reserve(added_sources.len());
                 None
             } else {
-                Some(added_sources.iter().map(|(key, _)| key.clone()).collect())
+                Some(added_sources.iter().cloned().collect())
             };
         let existing = self.capturable_membership.get(&target);
         let tip = self.tips.get(&target);
@@ -3220,13 +3274,13 @@ impl BindingTable {
             .unwrap_or_default();
         let mut added_bindings = Vec::new();
         let mut added_source_membership = Vec::new();
-        for (id, _) in &added {
+        for id in &added {
             if !retained.contains(id) {
                 retained.insert_mut(*id);
                 added_bindings.push(*id);
             }
         }
-        for (key, _) in &added_sources {
+        for key in &added_sources {
             if sources.insert_new(key) {
                 added_source_membership.push(key.clone());
             }
@@ -3260,10 +3314,11 @@ impl BindingTable {
         self.promoted_source_instances.reserve(1);
         self.capturable_membership.reserve(1);
         self.source_selection.reserve(1);
-        self.leases.reserve(added.len());
         self.scope_revisions.reserve(1);
-        let names = self.prepare_name_changes(target, plan.writes.clone(), removed_names);
+        let names =
+            self.prepare_name_changes(target, std::mem::take(&mut plan.writes), removed_names);
         Ok(PreparedBindingPromotion {
+            baseline: self.preparation_baseline(),
             plan,
             names,
             custody: PreparedBindingCustody {
@@ -3273,9 +3328,6 @@ impl BindingTable {
                 new_promoted,
                 new_promoted_sources,
             },
-            selection_install: self
-                .source_selection
-                .prepare_replace(target, Some(selection.clone())),
             selection,
         })
     }
@@ -3444,7 +3496,7 @@ impl BindingTable {
         Ok(PreparedDeclarationBindingChanges {
             names,
             observations,
-            baseline: self.declaration_preparation_baseline(),
+            baseline: self.preparation_baseline(),
             custody: None,
             support: None,
         })
@@ -3464,7 +3516,7 @@ impl BindingTable {
         removed_names: &[String],
         retained_ids: &[SessionVarId],
     ) -> Result<PreparedDeclarationBindingChanges, BindingPromotionError> {
-        if origin.scope != scope || !self.matches_declaration_preparation(&origin.baseline) {
+        if origin.scope != scope || !self.matches_preparation(&origin.baseline) {
             return Err(BindingPromotionError::StaleOrForeignDeclarationPreparation);
         }
         if !tree.is_live(scope) {
@@ -3520,7 +3572,9 @@ impl BindingTable {
         } else {
             let mut plan = self.binding_promotion_plan(scope, scope, &[])?;
             plan.retained = retained;
-            Some(self.prepare_promotion_install(plan, &[])?.custody)
+            let custody = self.prepare_promotion_install(plan, &[])?.custody;
+            self.check_binding_lease_capacity(&custody.added)?;
+            Some(custody)
         };
         let mut changes =
             self.prepare_declaration_binding_changes_in(scope, captured, removed_names)?;
@@ -3539,10 +3593,7 @@ impl BindingTable {
         Ok(changes)
     }
 
-    pub fn commit_declaration_binding_changes(
-        &mut self,
-        prepared: PreparedDeclarationBindingChanges,
-    ) {
+    fn install_declaration_changes(&mut self, prepared: PreparedDeclarationBindingChanges) {
         if let Some(custody) = prepared.custody {
             self.install_binding_custody(prepared.names.scope, custody);
             self.changed(prepared.names.scope);
@@ -3585,6 +3636,7 @@ impl BindingTable {
         }
         let retained = self.dependency_closure(ids.iter().copied());
         Ok(BindingPromotionPlan {
+            source,
             target,
             writes,
             retained,
@@ -3708,26 +3760,82 @@ impl BindingTable {
         self.prepare_promotion_install(prepared, &[])
     }
 
-    /// The checkout that prepared this promotion must still own the table;
-    /// there is no fallible operation after the public durability boundary.
-    pub fn commit_exact_binding_promotion(&mut self, prepared: PreparedBindingPromotion) {
-        let revision_advances = prepared.revision_advances();
-        let PreparedBindingPromotion {
-            plan,
-            names,
-            custody,
-            selection,
-            mut selection_install,
-        } = prepared;
-        let target = plan.target;
-        self.install_binding_custody(target, custody);
-        selection_install.set_view(selection);
-        self.source_selection.commit(selection_install);
-        if let Some(next_tip) = plan.next_tip {
-            self.next_tip = next_tip;
+    /// Only a current plan can cross into the infallible publication stage.
+    pub fn reserve_promotion<'a>(
+        &'a mut self,
+        tree: &'a ScopeTree,
+        prepared: PreparedBindingPromotion,
+    ) -> Result<ReservedPromotion<'a>, BindingPromotionError> {
+        if !tree.is_live(prepared.plan.source) || !tree.is_live(prepared.plan.target) {
+            return Err(BindingPromotionError::MissingOrForeignBinding);
         }
-        self.install_name_changes(names);
-        self.changed_by(target, revision_advances);
+        self.reserve_promotion_install(prepared)
+    }
+
+    fn reserve_promotion_install(
+        &mut self,
+        prepared: PreparedBindingPromotion,
+    ) -> Result<ReservedPromotion<'_>, BindingPromotionError> {
+        self.promotion_revision(&prepared)?;
+        self.reserve_custody(&prepared.custody)?;
+        let selection = self
+            .source_selection
+            .prepare_replace(prepared.plan.target, Some(prepared.selection));
+        Ok(ReservedPromotion {
+            table: self,
+            names: prepared.names,
+            custody: prepared.custody,
+            selection,
+            next_tip: prepared.plan.next_tip,
+        })
+    }
+
+    fn promotion_revision(
+        &self,
+        prepared: &PreparedBindingPromotion,
+    ) -> Result<u64, BindingPromotionError> {
+        self.validate_promotion(prepared)?;
+        self.checked_revision_after(prepared.revision_advances())
+    }
+
+    fn validate_promotion(
+        &self,
+        prepared: &PreparedBindingPromotion,
+    ) -> Result<(), BindingPromotionError> {
+        if !self.matches_preparation(&prepared.baseline) {
+            return Err(BindingPromotionError::StaleOrForeignPromotion);
+        }
+        Ok(())
+    }
+
+    fn check_binding_lease_capacity(
+        &self,
+        added: &[SessionVarId],
+    ) -> Result<(), BindingPromotionError> {
+        if added.iter().any(|id| self.lease_count(*id) == usize::MAX) {
+            return Err(BindingPromotionError::LeaseCountExhausted);
+        }
+        Ok(())
+    }
+
+    // Scope witnesses intentionally ignore standalone leases. Reserve and
+    // check the delta against current counts under the final exclusive borrow.
+    fn reserve_custody(
+        &mut self,
+        custody: &PreparedBindingCustody,
+    ) -> Result<(), BindingPromotionError> {
+        self.check_binding_lease_capacity(&custody.added)?;
+        for key in &custody.added_sources {
+            let lease = self
+                .source_instances
+                .get(key)
+                .ok_or(BindingPromotionError::MissingOrForeignSourceInstance)?;
+            if lease.shares == usize::MAX {
+                return Err(BindingPromotionError::LeaseCountExhausted);
+            }
+        }
+        self.leases.reserve(custody.added.len());
+        Ok(())
     }
 
     fn install_binding_custody(&mut self, target: ScopeId, custody: PreparedBindingCustody) {
@@ -3745,12 +3853,12 @@ impl BindingTable {
                 .promoted
                 .get_mut(&target)
                 .expect("reserved promotion slot");
-            for (id, _) in &added {
+            for id in &added {
                 existing.insert(*id);
             }
         }
-        for (id, count) in added {
-            self.leases.insert(id, count);
+        for id in added {
+            *self.leases.entry(id).or_default() += 1;
         }
         if let Some(new) = new_promoted_sources {
             self.promoted_source_instances.insert(target, new);
@@ -3759,15 +3867,15 @@ impl BindingTable {
                 .promoted_source_instances
                 .get_mut(&target)
                 .expect("reserved source slot");
-            for (key, _) in &added_sources {
+            for key in &added_sources {
                 existing.insert(key.clone());
             }
         }
-        for (key, count) in added_sources {
+        for key in added_sources {
             self.source_instances
                 .get_mut(&key)
                 .expect("admitted source slot")
-                .shares = count;
+                .shares += 1;
         }
         if let Some(new) = membership.new {
             self.capturable_membership.insert(target, new);
@@ -4481,7 +4589,8 @@ impl BindingTable {
 
     fn lease_exact_ids(&mut self, ids: &HashSet<SessionVarId>) {
         for id in ids {
-            *self.leases.entry(*id).or_default() += 1;
+            let count = self.leases.entry(*id).or_default();
+            *count = count.checked_add(1).expect("binding lease count exhausted");
         }
     }
 

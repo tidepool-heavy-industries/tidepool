@@ -488,7 +488,11 @@ impl Scenario {
                 .table
                 .prepare_exact_publication_in(&scenario.tree, owner, public, &[], &[key])
                 .unwrap();
-            scenario.table.commit_exact_binding_promotion(publish);
+            scenario
+                .table
+                .reserve_promotion(&scenario.tree, publish)
+                .unwrap()
+                .commit();
             scenario.tree.retire(owner);
             assert!(scenario
                 .table
@@ -941,7 +945,11 @@ fn overlapping_source_captures_diverge_on_addition_and_refuse_foreign_keys() {
     ));
     let prior_projection = Arc::downgrade(&common.0);
     drop(common);
-    scenario.table.commit_exact_binding_promotion(install);
+    scenario
+        .table
+        .reserve_promotion(&scenario.tree, install)
+        .unwrap()
+        .commit();
     assert!(
         prior_projection.upgrade().is_none(),
         "frozen lease tips need no prior ordered observation"
@@ -990,9 +998,15 @@ fn prepared_source_promotion_installs_native_custody_without_allocation() {
             .table
             .prepare_exact_publication_in(&scenario.tree, source, target, &[], &keys)
             .unwrap();
-        measure(|| scenario.table.commit_exact_binding_promotion(prepared))
-            .1
-            .assert_nonallocating();
+        let ready = scenario
+            .table
+            .reserve_promotion(&scenario.tree, prepared)
+            .unwrap();
+        measure(|| {
+            ready.commit();
+        })
+        .1
+        .assert_nonallocating();
     }
     assert_eq!(
         scenario
@@ -1045,9 +1059,12 @@ fn declarations_and_captures_share_exact_native_handles_through_last_release() {
     }
     assert_eq!(scenario.machine.handle_count(), 3);
     let child = scenario.tree.mint_isolated();
+    let ready = scenario
+        .table
+        .reserve_declaration(&scenario.tree, Some(origin), changes)
+        .unwrap();
     measure(|| {
-        scenario.table.commit_source_owner_origin(origin);
-        scenario.table.commit_declaration_binding_changes(changes);
+        ready.commit();
     })
     .1
     .assert_nonallocating();
@@ -1073,6 +1090,51 @@ fn declarations_and_captures_share_exact_native_handles_through_last_release() {
     let drained = scenario.table.drain_scope_with_sources(child);
     assert_eq!(drained.source_instances.len(), 3);
     scenario.release_sources(drained.source_instances);
+    assert_eq!(scenario.machine.handle_count(), 0);
+    assert!(scenario.table.is_empty());
+}
+
+#[test]
+fn promotion_install_reservation_refuses_changed_custody() {
+    let (image, binder) = source_image();
+    let mut scenario = Scenario::new(1, 1, &image, &binder);
+    let parent = scenario.unrelated;
+    let target = scenario.tree.mint_isolated();
+    let child = scenario.tree.mint_isolated();
+    let tree = &scenario.tree;
+    let table = &mut scenario.table;
+    let keys = table.source_instance_keys_in(tree, parent);
+    let stale = table
+        .prepare_exact_publication_in(tree, parent, target, &[], &keys)
+        .unwrap();
+    table.seed_detached_scope(tree, parent, child);
+    assert!(matches!(
+        table.reserve_promotion(tree, stale),
+        Err(BindingPromotionError::StaleOrForeignPromotion)
+    ));
+    assert!(table.source_instance_keys_in(tree, target).is_empty());
+    let fresh = table
+        .prepare_exact_publication_in(tree, parent, target, &[], &keys)
+        .unwrap();
+    let ready = table.reserve_promotion(tree, fresh).unwrap();
+    measure(|| {
+        ready.commit();
+    })
+    .1
+    .assert_nonallocating();
+    assert!(table
+        .retire_source_instances_in(parent, &keys)
+        .unwrap()
+        .is_empty());
+    let first = table.drain_scope_with_sources(target);
+    assert!(
+        first.source_instances.is_empty(),
+        "stale lease count lost sibling source"
+    );
+    for scope in [child, parent, scenario.child, scenario.parent] {
+        let drained = scenario.table.drain_scope_with_sources(scope);
+        scenario.release_sources(drained.source_instances);
+    }
     assert_eq!(scenario.machine.handle_count(), 0);
     assert!(scenario.table.is_empty());
 }

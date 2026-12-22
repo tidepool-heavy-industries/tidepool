@@ -1227,7 +1227,7 @@ mod tests {
         let custody = table
             .prepare_exact_publication_in(&tree, private, public, &[], &owned)
             .unwrap();
-        table.commit_exact_binding_promotion(custody);
+        table.reserve_promotion(&tree, custody).unwrap().commit();
         assert!(
             table
                 .native_domain_selection_in(&tree, public)
@@ -1260,7 +1260,7 @@ mod tests {
         let prepared = table
             .prepare_world_execution_selection(&tree, private, public, &private_selection, prepared)
             .unwrap();
-        table.commit_exact_binding_promotion(prepared);
+        table.reserve_promotion(&tree, prepared).unwrap().commit();
         let selected = table.native_domain_selection_in(&tree, public).unwrap();
         assert_eq!(selected.current(), domain);
         assert_eq!(
@@ -1365,7 +1365,10 @@ mod tests {
         let later_prepared = table
             .prepare_world_execution_selection(&tree, later, public, &later_delta, later_prepared)
             .unwrap();
-        table.commit_exact_binding_promotion(later_prepared);
+        table
+            .reserve_promotion(&tree, later_prepared)
+            .unwrap()
+            .commit();
         let merged_prepared = table
             .prepare_exact_publication_in(&tree, merged_private, public, &[], &merged_owned)
             .unwrap();
@@ -1378,7 +1381,10 @@ mod tests {
                 merged_prepared,
             )
             .unwrap();
-        table.commit_exact_binding_promotion(merged_prepared);
+        table
+            .reserve_promotion(&tree, merged_prepared)
+            .unwrap()
+            .commit();
         let latest = table.scope_snapshot(&tree, public).unwrap();
         let latest_roots = table
             .native_domain_selection_in(&tree, public)
@@ -1403,7 +1409,7 @@ mod tests {
         let unchanged = table
             .prepare_world_execution_selection(&tree, parked, public, &parked_delta, unchanged)
             .unwrap();
-        table.commit_exact_binding_promotion(unchanged);
+        table.reserve_promotion(&tree, unchanged).unwrap().commit();
         assert_eq!(table.scope_snapshot(&tree, public).unwrap(), latest);
         let after_roots = table
             .native_domain_selection_in(&tree, public)
@@ -1509,12 +1515,14 @@ mod tests {
                     &[],
                 )
                 .unwrap();
-            table.commit_source_owner_origin(origin);
-            table.commit_declaration_binding_changes(changes);
+            table
+                .reserve_declaration(&tree, Some(origin), changes)
+                .unwrap()
+                .commit();
             let prepared = table
                 .prepare_authored_source_publication_in(tree, source, target, &[], &[], &[owner])
                 .unwrap();
-            table.commit_exact_binding_promotion(prepared);
+            table.reserve_promotion(&tree, prepared).unwrap().commit();
         }
 
         let registry = ImageRegistry::new();
@@ -1575,7 +1583,7 @@ mod tests {
         let prepared = table
             .prepare_world_execution_selection(&tree, private, public, &private_selection, prepared)
             .unwrap();
-        table.commit_exact_binding_promotion(prepared);
+        table.reserve_promotion(&tree, prepared).unwrap().commit();
         assert!(table.drain_scope_with_sources(private).bindings.is_empty());
         let selected = table.native_domain_selection_in(&tree, public).unwrap();
         assert_eq!(selected.roots().len(), 2);
@@ -1649,7 +1657,10 @@ mod tests {
                 later_prepared,
             )
             .unwrap();
-        table.commit_exact_binding_promotion(later_prepared);
+        table
+            .reserve_promotion(&tree, later_prepared)
+            .unwrap()
+            .commit();
 
         let private_completed = table.scope_snapshot(&tree, disjoint_private).unwrap();
         let private_selection = table
@@ -1674,7 +1685,10 @@ mod tests {
                 private_prepared,
             )
             .unwrap();
-        table.commit_exact_binding_promotion(private_prepared);
+        table
+            .reserve_promotion(&tree, private_prepared)
+            .unwrap()
+            .commit();
         assert_eq!(
             table
                 .native_domain_selection_in(&tree, disjoint_public)
@@ -1749,7 +1763,10 @@ mod tests {
                 public_prepared,
             )
             .unwrap();
-        table.commit_exact_binding_promotion(public_prepared);
+        table
+            .reserve_promotion(&tree, public_prepared)
+            .unwrap()
+            .commit();
         let before = table
             .native_domain_selection_in(&tree, conflict_public)
             .unwrap()

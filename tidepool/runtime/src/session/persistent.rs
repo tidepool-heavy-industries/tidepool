@@ -2838,17 +2838,17 @@ impl PersistentSession {
                 next_epoch,
             )?;
             timing.advance("admit_declaration");
-            let bindings = &mut self.bindings;
+            let reservation = self
+                .bindings
+                .reserve_declaration(&self.scopes, source_origin, binding_changes)
+                .map_err(SessionError::InvalidPublicBindingPromotion)?;
             let machine = &mut self.machine;
             let epochs = &mut self.public_visibility_epochs;
             self.lib
                 .as_mut()
                 .ok_or(SessionError::StaleStagedDeclaration)?
                 .admit_staged_declaration_in(staged, &visible_values, |lib, generation| {
-                    if let Some(source_origin) = source_origin {
-                        bindings.commit_source_owner_origin(source_origin);
-                    }
-                    bindings.commit_declaration_binding_changes(binding_changes);
+                    let bindings = reservation.commit();
                     Self::settle_native_domain_retirements(bindings, machine.as_mut());
                     epochs.insert(scope, next_epoch);
                     activate(lib);
@@ -4785,6 +4785,10 @@ impl PersistentSession {
                 ));
             }
         }
+        let reservation = self
+            .bindings
+            .reserve_promotion(&self.scopes, prepared)
+            .map_err(SessionError::InvalidPublicBindingPromotion)?;
         let Some(claim) = claim() else {
             return Ok(super::PublicationAttempt::Settled(
                 PublicManifestCommit::Cancelled,
@@ -4792,7 +4796,6 @@ impl PersistentSession {
         };
         let Self {
             lib,
-            bindings,
             machine,
             public_visibility_epochs,
             ..
@@ -4821,7 +4824,7 @@ impl PersistentSession {
             .as_mut()
             .expect("preflight library")
             .publish_staged_public_manifest_unchecked(ticket, declaration, |lib| {
-                bindings.commit_exact_binding_promotion(prepared);
+                let bindings = reservation.commit();
                 Self::settle_native_domain_retirements(bindings, machine.as_mut());
                 public_visibility_epochs.insert(public_scope, next_epoch);
                 if let Some(world) = promoted_world {
@@ -6742,8 +6745,11 @@ pub(super) mod checkpoint_scope_tests {
                 retained,
             )
             .unwrap();
-        session.bindings.commit_source_owner_origin(origin);
-        session.bindings.commit_declaration_binding_changes(changes);
+        session
+            .bindings
+            .reserve_declaration(&session.scopes, Some(origin), changes)
+            .unwrap()
+            .commit();
     }
 
     fn assert_unrelated_certified_turn_admitted(
@@ -7009,12 +7015,18 @@ pub(super) mod checkpoint_scope_tests {
             .unwrap();
         session
             .bindings
-            .commit_exact_binding_promotion(authored_promotion);
+            .reserve_promotion(&session.scopes, authored_promotion)
+            .unwrap()
+            .commit();
         let custody = session
             .bindings
             .prepare_exact_publication_in(&session.scopes, unrelated, public, &[], &keys_b)
             .unwrap();
-        session.bindings.commit_exact_binding_promotion(custody);
+        session
+            .bindings
+            .reserve_promotion(&session.scopes, custody)
+            .unwrap()
+            .commit();
         assert_eq!(
             session
                 .bindings
@@ -7110,7 +7122,11 @@ pub(super) mod checkpoint_scope_tests {
                 &[owner.clone()],
             )
             .unwrap();
-        session.bindings.commit_exact_binding_promotion(accepted);
+        session
+            .bindings
+            .reserve_promotion(&session.scopes, accepted)
+            .unwrap()
+            .commit();
         let before = session.residency().unwrap();
         let revision = session.bindings.mutation_revision();
         assert!(matches!(
@@ -7234,7 +7250,11 @@ pub(super) mod checkpoint_scope_tests {
             )
             .unwrap();
         assert_eq!(session.bindings.mutation_revision(), publication_revision);
-        session.bindings.commit_exact_binding_promotion(prepared);
+        session
+            .bindings
+            .reserve_promotion(&session.scopes, prepared)
+            .unwrap()
+            .commit();
         assert_eq!(
             session
                 .bindings
@@ -7336,7 +7356,11 @@ pub(super) mod checkpoint_scope_tests {
                     &[owner],
                 )
                 .unwrap();
-            session.bindings.commit_exact_binding_promotion(publication);
+            session
+                .bindings
+                .reserve_promotion(&session.scopes, publication)
+                .unwrap()
+                .commit();
         }
         let later = session.mint_detached_scope(public).unwrap();
         let (target_late, _, _placement_late) =
@@ -7417,7 +7441,11 @@ pub(super) mod checkpoint_scope_tests {
                         &[owner.clone()],
                     )
                     .unwrap();
-                session.bindings.commit_exact_binding_promotion(prepared);
+                session
+                    .bindings
+                    .reserve_promotion(&session.scopes, prepared)
+                    .unwrap()
+                    .commit();
             }
             for target in [td, te] {
                 assert!(session.prepared_mut().unwrap().unpin(target));

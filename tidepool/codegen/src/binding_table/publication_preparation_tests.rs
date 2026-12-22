@@ -83,9 +83,11 @@ fn declaration_hidden_custody_survives_guard_retirement_and_publication_without_
     let snapshot = table
         .prepared_scope_snapshot_in(&tree, private, Some(&origin), Some(&changes))
         .unwrap();
+    let ready = table
+        .reserve_declaration(&tree, Some(origin), changes)
+        .unwrap();
     without_allocations(|| {
-        table.commit_source_owner_origin(origin);
-        table.commit_declaration_binding_changes(changes);
+        ready.commit();
     });
     assert_eq!(table.scope_witness(&tree, private), Some(witness));
     assert_eq!(table.scope_snapshot(&tree, private), Ok(snapshot));
@@ -118,16 +120,21 @@ fn declaration_hidden_custody_survives_guard_retirement_and_publication_without_
         .scope_witness()
         .clone();
     assert_ne!(projected, before);
+    let ready = table
+        .reserve_declaration(&tree, Some(origin), changes)
+        .unwrap();
     without_allocations(|| {
-        table.commit_source_owner_origin(origin);
-        table.commit_declaration_binding_changes(changes);
+        ready.commit();
     });
     assert_eq!(table.scope_witness(&tree, private), Some(projected));
     assert_eq!(table.lease_count(input), 1);
     let publication = table
         .prepare_authored_source_publication_in(&tree, private, public, &[], &[], &[owner])
         .unwrap();
-    without_allocations(|| table.commit_exact_binding_promotion(publication));
+    let ready = table.reserve_promotion(&tree, publication).unwrap();
+    without_allocations(|| {
+        ready.commit();
+    });
     assert!(table.iter_current_in(&tree, public).is_empty());
     assert_eq!(table.lease_count(input), 2);
     table.drain_scope(private);
@@ -252,9 +259,11 @@ fn declaration_custody_accepts_exact_ancestor_frozen_and_promoted_support() {
         let snapshot = table
             .prepared_scope_snapshot_in(&tree, scope, Some(&origin), Some(&changes))
             .unwrap();
+        let ready = table
+            .reserve_declaration(&tree, Some(origin), changes)
+            .unwrap();
         without_allocations(|| {
-            table.commit_source_owner_origin(origin);
-            table.commit_declaration_binding_changes(changes);
+            ready.commit();
         });
         assert_eq!(table.scope_witness(&tree, scope), Some(predicted));
         assert_eq!(table.scope_snapshot(&tree, scope), Ok(snapshot));
@@ -336,9 +345,9 @@ fn declaration_frozen_support_pairs_and_cannot_be_overwritten() {
     assert!(Arc::ptr_eq(&original, x.binding_support().unwrap()));
     assert_eq!(table.lease_count(first), 0);
     assert_eq!(table.lease_count(second), 0);
+    let ready = table.reserve_declaration(&tree, Some(x), dx).unwrap();
     without_allocations(|| {
-        table.commit_source_owner_origin(x);
-        table.commit_declaration_binding_changes(dx);
+        ready.commit();
     });
     assert!(matches!(
         table.prepare_authored_source_publication_in(
@@ -396,8 +405,10 @@ fn authored_promotion_exposes_only_issued_support_and_separate_writes_for_native
             &[selected],
         )
         .unwrap();
-    table.commit_source_owner_origin(origin);
-    table.commit_declaration_binding_changes(changes);
+    table
+        .reserve_declaration(&tree, Some(origin), changes)
+        .unwrap()
+        .commit();
     let prepared = table
         .prepare_authored_source_publication_in(&tree, source, target, &[ordinary], &[], &[owner])
         .unwrap();
@@ -418,17 +429,17 @@ fn authored_promotion_exposes_only_issued_support_and_separate_writes_for_native
             .collect::<Vec<_>>(),
         vec!["ordinary"]
     );
-    // The native preflight must observe a missing selected entry explicitly;
-    // it cannot turn an unavailable root into an empty successful inventory.
+    // A drained source invalidates the entire promotion before the native
+    // preflight can mistake missing entries for an empty inventory.
     table.drain_scope(source);
-    let projection = table
-        .prepared_promotion_projection(&tree, &prepared)
-        .unwrap();
-    let unavailable = projection.retained_bindings().collect::<Vec<_>>();
-    assert_eq!(unavailable.len(), 2);
-    assert!(unavailable
-        .into_iter()
-        .all(|entry| matches!(entry, Err(BindingPromotionError::MissingOrForeignBinding))));
+    assert!(matches!(
+        table.prepared_promotion_projection(&tree, &prepared),
+        Err(BindingPromotionError::StaleOrForeignPromotion)
+    ));
+    assert!(matches!(
+        table.reserve_promotion(&tree, prepared),
+        Err(BindingPromotionError::StaleOrForeignPromotion)
+    ));
     assert!(table.iter_current_in(&tree, target).is_empty());
 }
 
@@ -518,9 +529,9 @@ fn declaration_all_prospective_owners_require_same_issuance_even_for_equal_suppo
             .prepared_scope_snapshot_in(&tree, scope, Some(&x), Some(&dx))
             .unwrap();
         let expected_visible = visible(&table, &tree, scope);
+        let ready = table.reserve_declaration(&tree, Some(x), dx).unwrap();
         without_allocations(|| {
-            table.commit_source_owner_origin(x);
-            table.commit_declaration_binding_changes(dx);
+            ready.commit();
         });
         assert_eq!(table.scope_snapshot(&tree, scope).unwrap(), expected);
         table.seed_detached_scope(&tree, scope, child);
@@ -635,8 +646,10 @@ fn declaration_frozen_support_forks_exact_ids_and_excludes_unaccepted_owners() {
         if id == selected {
             issued = origin.binding_support().cloned();
         }
-        table.commit_source_owner_origin(origin);
-        table.commit_declaration_binding_changes(changes);
+        table
+            .reserve_declaration(&tree, Some(origin), changes)
+            .unwrap()
+            .commit();
     }
     let publication = table
         .prepare_authored_source_publication_in(&tree, source, public, &[], &[], &[owner.clone()])
@@ -646,7 +659,10 @@ fn declaration_frozen_support_forks_exact_ids_and_excludes_unaccepted_owners() {
         .unwrap()
         .scope_snapshot()
         .unwrap();
-    table.commit_exact_binding_promotion(publication);
+    table
+        .reserve_promotion(&tree, publication)
+        .unwrap()
+        .commit();
     assert_eq!(table.scope_snapshot(&tree, public).unwrap(), predicted);
     check_domains(&table, &tree, public, &owner);
     assert_eq!(table.lease_count(unrelated), 1);
@@ -678,7 +694,10 @@ fn declaration_frozen_support_forks_exact_ids_and_excludes_unaccepted_owners() {
             &[owner.clone()],
         )
         .unwrap();
-    table.commit_exact_binding_promotion(publication);
+    table
+        .reserve_promotion(&tree, publication)
+        .unwrap()
+        .commit();
     table.drain_scope(child);
     check_domains(&table, &tree, later_public, &owner);
     assert_eq!(table.get(selected).unwrap().id, selected);
@@ -696,7 +715,13 @@ fn declaration_missing_support_is_distinct_from_issued_empty_support() {
     let origin = table
         .prepare_source_owner_origin_in(&tree, source, missing.clone())
         .unwrap();
-    table.commit_source_owner_origin(origin);
+    let changes = table
+        .prepare_declaration_binding_changes_in(source, &[], &[])
+        .unwrap();
+    table
+        .reserve_declaration(&tree, Some(origin), changes)
+        .unwrap()
+        .commit();
     assert!(matches!(
         table.prepare_authored_source_publication_in(&tree, source, target, &[], &[], &[missing]),
         Err(BindingPromotionError::MissingAuthoredBindingSupport)
@@ -719,12 +744,17 @@ fn declaration_missing_support_is_distinct_from_issued_empty_support() {
     assert!(table
         .prepared_declaration_projection(&tree, Some(&origin), &changes)
         .is_ok());
-    table.commit_source_owner_origin(origin);
-    table.commit_declaration_binding_changes(changes);
+    table
+        .reserve_declaration(&tree, Some(origin), changes)
+        .unwrap()
+        .commit();
     let prepared = table
         .prepare_authored_source_publication_in(&tree, source, target, &[], &[], &[empty])
         .unwrap();
-    without_allocations(|| table.commit_exact_binding_promotion(prepared));
+    let ready = table.reserve_promotion(&tree, prepared).unwrap();
+    without_allocations(|| {
+        ready.commit();
+    });
     assert!(table.iter_current_in(&tree, target).is_empty());
 }
 
@@ -802,11 +832,9 @@ fn prepared_declaration_projection_matches_committed_observation_and_name_histor
                     assert_eq!(table.scope_snapshot(&tree, target).unwrap(), before);
                     assert_eq!(table.scope_witness(&tree, target).unwrap(), before_witness);
                     assert_eq!(table.mutation_revision(), before_revision);
+                    let ready = table.reserve_declaration(&tree, origin, changes).unwrap();
                     without_allocations(|| {
-                        if let Some(origin) = origin {
-                            table.commit_source_owner_origin(origin);
-                        }
-                        table.commit_declaration_binding_changes(changes);
+                        ready.commit();
                     });
                     assert_eq!(table.scope_witness(&tree, target), Some(predicted));
                     for (name, selected) in selections {
@@ -928,9 +956,11 @@ fn prepared_declaration_projection_refuses_revision_exhaustion_before_commit() {
         .unwrap()
         .scope_witness()
         .clone();
+    let ready = table
+        .reserve_declaration(&tree, Some(origin), changes)
+        .unwrap();
     without_allocations(|| {
-        table.commit_source_owner_origin(origin);
-        table.commit_declaration_binding_changes(changes);
+        ready.commit();
     });
     assert_eq!(table.scope_witness(&tree, ScopeId::ROOT), Some(predicted));
     assert_eq!(table.revision, u64::MAX);
@@ -984,9 +1014,11 @@ fn declaration_prepare_cancel_and_commit_preserve_exact_observation_history() {
         .prepared_scope_snapshot_in(&tree, child, Some(&origin), Some(&changes))
         .unwrap();
     let prospective_visible = vec![("first".to_owned(), first)];
+    let ready = table
+        .reserve_declaration(&tree, Some(origin), changes)
+        .unwrap();
     without_allocations(|| {
-        table.commit_source_owner_origin(origin);
-        table.commit_declaration_binding_changes(changes);
+        ready.commit();
     });
     assert_eq!(prospective, table.scope_snapshot(&tree, child).unwrap());
     assert_eq!(prospective_visible, visible(&table, &tree, child));
@@ -1025,7 +1057,10 @@ fn promotion_shadowing_keeps_hidden_dependency_custody_without_install_allocatio
     let promotion = table
         .prepare_binding_publication_removals(promotion, &["answer".into()])
         .unwrap();
-    without_allocations(|| table.commit_exact_binding_promotion(promotion));
+    let ready = table.reserve_promotion(&tree, promotion).unwrap();
+    without_allocations(|| {
+        ready.commit();
+    });
     assert!(table.resolve_in(&tree, target, "answer").is_none());
     assert_eq!(table.lease_count(root), 1);
     assert_eq!(table.lease_count(alias), 1);
@@ -1107,7 +1142,10 @@ fn prepared_projection_preserves_ancestor_after_local_removal() {
         .map(|(name, entry)| (name.0.clone(), entry.map(|entry| entry.id)))
         .collect::<Vec<_>>();
     assert_eq!(changes, vec![("ancestor".into(), Some(ancestor))]);
-    without_allocations(|| table.commit_exact_binding_promotion(token));
+    let ready = table.reserve_promotion(&tree, token).unwrap();
+    without_allocations(|| {
+        ready.commit();
+    });
     assert_eq!(
         table.resolve_in(&tree, target, "ancestor").unwrap().id,
         ancestor
@@ -1164,7 +1202,8 @@ proptest! {
             }
             prop_assert_eq!(table.scope_witness(&tree, target), Some(before.clone()));
             if commit {
-                without_allocations(|| table.commit_exact_binding_promotion(token));
+                let ready = table.reserve_promotion(&tree,token).unwrap();
+without_allocations(|| {ready.commit();});
                 prop_assert_eq!(table.scope_witness(&tree, target), Some(predicted));
                 prop_assert_eq!(table.scope_snapshot(&tree, target).unwrap(), predicted_snapshot);
                 prop_assert_eq!(visible(&table, &tree, target).into_iter().collect::<BTreeMap<_, _>>(), expected_visible);
@@ -1197,7 +1236,8 @@ proptest! {
             prop_assert_eq!(table.scope_snapshot(&tree, target).unwrap(), snapshot);
             prop_assert_eq!(table.mutation_revision(), revision);
             if commit {
-                without_allocations(|| table.commit_exact_binding_promotion(token));
+                let ready = table.reserve_promotion(&tree,token).unwrap();
+without_allocations(|| {ready.commit();});
                 if remove { model.remove(&name); } else { model.insert(name.clone(), id); }
                 prop_assert_eq!(table.lease_count(id), 1);
             } else {
@@ -1251,7 +1291,10 @@ fn prepared_promotion_witness_refuses_exhaustion_before_mutation() {
     let predicted = table
         .prepared_promotion_scope_witness(&tree, &token)
         .unwrap();
-    without_allocations(|| table.commit_exact_binding_promotion(token));
+    let ready = table.reserve_promotion(&tree, token).unwrap();
+    without_allocations(|| {
+        ready.commit();
+    });
     assert_eq!(table.mutation_revision(), Some(u64::MAX));
     assert_eq!(table.scope_witness(&tree, target), Some(predicted));
 }
@@ -1273,7 +1316,10 @@ fn cancelled_promotion_then_name_removal_does_not_grow_revision_index() {
         if generation == 1 {
             drop(prepared);
         } else {
-            without_allocations(|| table.commit_exact_binding_promotion(prepared));
+            let ready = table.reserve_promotion(&tree, prepared).unwrap();
+            without_allocations(|| {
+                ready.commit();
+            });
         }
     }
     assert!(visible(&table, &tree, target).is_empty());
@@ -1321,9 +1367,11 @@ fn detached_capture_after_adoption_preserves_hidden_dependencies() {
     );
     assert_eq!(next_tip, table.next_tip);
     assert!(table.tip_id(child).is_none());
+    let ready = table
+        .reserve_declaration(&tree, Some(origin), changes)
+        .unwrap();
     without_allocations(|| {
-        table.commit_source_owner_origin(origin);
-        table.commit_declaration_binding_changes(changes);
+        ready.commit();
     });
     table.seed_detached_scope(&tree, parent, child);
     assert!(table.resolve_in(&tree, child, "answer").is_none());
@@ -1381,10 +1429,8 @@ proptest! {
             if commit {
                 let mut prospective = visible(&table, &tree, parent);
                 prospective.retain(|(n, _)| !removals.contains(n));
-                without_allocations(|| {
-                    table.commit_source_owner_origin(origin);
-                    table.commit_declaration_binding_changes(changes);
-                });
+                let ready = table.reserve_declaration(&tree, Some(origin), changes).unwrap();
+without_allocations(|| {ready.commit();});
                 table.seed_detached_scope(&tree, parent, child);
                 prop_assert_eq!(visible(&table, &tree, child), prospective);
                 captured.push(child);
@@ -1434,4 +1480,100 @@ fn capture_counter_preflight_refuses_exhaustion_without_mutation() {
         })
     ));
     assert_eq!(visible(&table, &tree, scope), before);
+}
+
+#[test]
+fn declaration_install_reservation_tracks_independent_value_leases() {
+    let mut tree = ScopeTree::new();
+    let scope = tree.mint_isolated();
+    let mut table = BindingTable::new();
+    let value = table.bind_in(scope, entry("x", 21)).unwrap();
+    let prepare = |table: &mut BindingTable| {
+        let mut origin = table
+            .prepare_source_owner_origin_in(&tree, scope, declaration_owner(9))
+            .unwrap();
+        let changes = table
+            .prepare_declaration_binding_changes_with_custody_in(
+                &tree,
+                scope,
+                &mut origin,
+                &[],
+                &[],
+                &[value],
+            )
+            .unwrap();
+        (origin, changes)
+    };
+    let (origin, changes) = prepare(&mut table);
+    let witness = table.scope_witness(&tree, scope);
+    let retained = table.acquire_leases([value]);
+    assert_eq!(table.scope_witness(&tree, scope), witness);
+    let ready = table
+        .reserve_declaration(&tree, Some(origin), changes)
+        .unwrap();
+    without_allocations(|| {
+        ready.commit();
+    });
+    assert_eq!(table.lease_count(value), 2);
+    assert!(table.release_leases(retained).is_empty());
+    assert_eq!(table.lease_count(value), 1);
+    assert_eq!(table.drain_scope(scope).len(), 1);
+    assert!(table.is_empty());
+}
+
+#[test]
+fn reserve_promotion_requires_the_issuing_table_and_live_scopes() {
+    let mut tree = ScopeTree::new();
+    let source = tree.mint_isolated();
+    let target = tree.mint_isolated();
+    let mut issuer = BindingTable::new();
+    let mut other = BindingTable::new();
+    let requested = issuer.bind_in(source, entry("x", 22)).unwrap();
+    assert_eq!(other.bind_in(source, entry("x", 22)).unwrap(), requested);
+    assert_eq!(issuer.mutation_revision(), other.mutation_revision());
+
+    let prepare = |table: &mut BindingTable| {
+        table
+            .prepare_exact_binding_promotion_in(source, target, &[requested])
+            .unwrap()
+    };
+    let plan = prepare(&mut issuer);
+    assert!(matches!(
+        other.reserve_promotion(&tree, plan),
+        Err(BindingPromotionError::StaleOrForeignPromotion)
+    ));
+
+    let plan = prepare(&mut issuer);
+    issuer.leases.insert(requested, usize::MAX);
+    assert!(matches!(
+        issuer.reserve_promotion(&tree, plan),
+        Err(BindingPromotionError::LeaseCountExhausted)
+    ));
+    assert_eq!(issuer.lease_count(requested), usize::MAX);
+    issuer.leases.remove(&requested);
+
+    let plan = prepare(&mut issuer);
+    let grant = issuer.acquire_leases([requested]);
+    let reserved = issuer.reserve_promotion(&tree, plan).unwrap();
+    drop(reserved);
+    assert_eq!(issuer.lease_count(requested), 1);
+    let plan = prepare(&mut issuer);
+    assert!(issuer.release_leases(grant).is_empty());
+    let ready = issuer.reserve_promotion(&tree, plan).unwrap();
+    without_allocations(|| {
+        ready.commit();
+    });
+    assert_eq!(issuer.lease_count(requested), 1);
+    assert!(issuer.drain_scope(source).is_empty());
+    assert_eq!(issuer.drain_scope(target).len(), 1);
+    assert!(issuer.is_empty());
+
+    let plan = prepare(&mut other);
+    tree.retire(source);
+    assert!(matches!(
+        other.reserve_promotion(&tree, plan),
+        Err(BindingPromotionError::MissingOrForeignBinding)
+    ));
+    assert!(other.resolve_in(&tree, target, "x").is_none());
+    assert_eq!(other.lease_count(requested), 0);
 }

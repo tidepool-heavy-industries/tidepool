@@ -66,17 +66,6 @@ enum PreparedDomainOwner {
     Fresh(Arc<WorldNativeDomainOwner>),
 }
 
-impl PreparedSourceSelectionReplacement {
-    pub(super) fn set_view(&mut self, view: SourceSelectionView) {
-        assert!(self.view.as_ref().is_some_and(|old| old
-            .domains
-            .keys()
-            .all(|domain| view.domains.contains_key(domain))
-            && old.domains.size() == view.domains.size()));
-        self.view = Some(view);
-    }
-}
-
 impl std::ops::Deref for SourceSelections {
     type Target = HashMap<ScopeId, SourceSelectionView>;
     fn deref(&self) -> &Self::Target {
@@ -280,7 +269,7 @@ impl BindingTable {
             .owner;
         Ok(WorldNativeSlotPermit {
             owner: Arc::downgrade(owner),
-            table: Arc::downgrade(&self.declaration_preparation_owner),
+            table: Arc::downgrade(&self.preparation_owner),
             scope,
             request: request.clone(),
         })
@@ -296,7 +285,7 @@ impl BindingTable {
             && permit.scope == scope
             && permit
                 .table
-                .ptr_eq(&Arc::downgrade(&self.declaration_preparation_owner))
+                .ptr_eq(&Arc::downgrade(&self.preparation_owner))
             && self
                 .source_selection
                 .get(&scope)
