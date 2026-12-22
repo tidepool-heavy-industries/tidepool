@@ -2269,14 +2269,17 @@ fn checked_resume_uses_the_parked_owner_and_refuses_revocation_before_effects() 
                     fenced.lock().unwrap().is_some(),
                     "the actual consumed continuation reached capture"
                 );
-                assert!(matches!(
-                    refused,
-                    Err(ResidentResumeError::Consumed(ResidentError::Session(
-                        SessionError::SourceAdmission(
-                            crate::session::SourceAdmissionError::Closed { .. }
-                        )
-                    )))
-                ));
+                let failure = refused.expect_err("fenced source cannot publish the capture");
+                assert!(
+                    matches!(
+                        &failure,
+                        ResidentResumeError::Consumed(ResidentError::TurnFinalization { source, .. })
+                            if matches!(source.as_ref(), ResidentError::Session(
+                                SessionError::SourceAdmission(crate::session::SourceAdmissionError::Closed { .. })
+                            ))
+                    ),
+                    "{failure:?}"
+                );
                 assert_eq!(
                     session.observed(),
                     [1, 2],
