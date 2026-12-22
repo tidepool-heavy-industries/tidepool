@@ -208,9 +208,8 @@ impl super::OldSpace {
     ///
     /// This is the promotion copy with its source generalized: the retiring
     /// arenas replace the nursery range, and the NURSERY becomes the admitted
-    /// stable space. `program_roots` are the installed programs' root-block
-    /// words; the machine's complete root snapshot, and every nursery
-    /// reference and external-payload slot that names old space, are joined
+    /// stable space. The machine snapshot already contains all installed
+    /// program roots. Only the nursery edges into old space need joining
     /// here. A remembered slot inside a retiring arena is not a root: it
     /// travels with its object and is re-registered at the copied address.
     /// External slots belonging to these arenas also travel through their
@@ -225,7 +224,6 @@ impl super::OldSpace {
         &mut self,
         machine: &MachineState,
         vmctx: &mut VMContext,
-        program_roots: &[*mut *mut u8],
         descriptors: &[Arc<ObjectDescriptor>],
     ) -> Result<PreparedCompactionStats, RuntimeError> {
         let before_bytes = self.prepared_bytes_used();
@@ -267,7 +265,7 @@ impl super::OldSpace {
             // Every fallible step precedes the first forwarded header.
             let mut roots = Vec::new();
             roots
-                .try_reserve(snapshot.len() + program_roots.len())
+                .try_reserve(snapshot.len())
                 .map_err(|_| RuntimeError::HeapOverflow)?;
             let nursery = {
                 let source = RetiringArenas(&self.prepared_arenas);
@@ -277,7 +275,6 @@ impl super::OldSpace {
                         .copied()
                         .filter(|&slot| !source.covers_slot(slot as usize)),
                 );
-                roots.extend_from_slice(program_roots);
                 scan_nursery_edges(
                     &prepared.space,
                     machine,
@@ -684,8 +681,7 @@ mod tests {
         assert_eq!(machine.remembered_slots_count(), 1);
         let slot = payload.wrapping_add(8).cast::<*mut u8>();
         machine.store_external_element(payload, 0, root).unwrap();
-        let copied =
-            unsafe { old.compact_prepared(&machine, &mut vmctx, &[], &descriptors) }.unwrap();
+        let copied = unsafe { old.compact_prepared(&machine, &mut vmctx, &descriptors) }.unwrap();
         assert_eq!(copied.after_bytes, extent);
         assert_eq!(
             unsafe { slot.read() },
@@ -702,8 +698,7 @@ mod tests {
         } else {
             machine.truncate_rust_roots(0);
         }
-        let copied =
-            unsafe { old.compact_prepared(&machine, &mut vmctx, &[], &descriptors) }.unwrap();
+        let copied = unsafe { old.compact_prepared(&machine, &mut vmctx, &descriptors) }.unwrap();
         assert_eq!(
             copied.after_bytes, 0,
             "an array's own element is not its owner"
@@ -907,7 +902,7 @@ mod tests {
         machine.register_rust_root(&mut root_n);
         vmctx.alloc_ptr = unsafe { cursor.add(l + w) };
 
-        let stats = unsafe { old.compact_prepared(&machine, &mut vmctx, &[], &descriptors) }
+        let stats = unsafe { old.compact_prepared(&machine, &mut vmctx, &descriptors) }
             .expect("compaction succeeds");
         assert_eq!(
             stats,

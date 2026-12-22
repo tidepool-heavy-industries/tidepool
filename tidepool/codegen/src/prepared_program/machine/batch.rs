@@ -1332,7 +1332,7 @@ impl PreparedMachine<'_> {
         }
         self.vmctx.alloc_ptr = unsafe { base.add(heap_reserve) };
         for candidate in candidates {
-            for slot in candidate.image.reference_slots() {
+            for slot in candidate.image.root_slots() {
                 let root = candidate
                     .roots
                     .slot_address(slot)

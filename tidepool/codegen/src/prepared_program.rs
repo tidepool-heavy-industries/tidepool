@@ -626,23 +626,14 @@ impl CompiledProgram {
             .filter(|slot| slot.literal.is_none())
     }
 
-    /// Collector roots in an installation's block, classified by the admitted
-    /// runtime representation. Byte tops and Address imports contain literal
-    /// pool addresses, whose lifetime belongs to the machine's permanent pool.
-    fn reference_slots(&self) -> impl Iterator<Item = usize> + '_ {
-        self.top_slots
+    /// Only dynamic tops and managed imports can move or depend on
+    /// another program. A static top belongs to this installation's own
+    /// immutable region, and literal addresses belong to the machine pool.
+    fn root_slots(&self) -> impl Iterator<Item = usize> + '_ {
+        self.heap_top_specs
             .iter()
-            .filter_map(|(id, slot)| {
-                matches!(
-                    self.top_exports[id].rep,
-                    RuntimeRep::LiftedRef | RuntimeRep::UnliftedRef
-                )
-                .then_some(*slot)
-            })
-            .chain(self.import_slots.iter().filter_map(|slot| {
-                matches!(slot.rep, RuntimeRep::LiftedRef | RuntimeRep::UnliftedRef)
-                    .then_some(slot.slot)
-            }))
+            .map(|spec| self.top_slots[&spec.id])
+            .chain(self.managed_imports().map(|slot| slot.slot))
     }
 
     /// Compile with a fresh descriptor interner: a standalone program, or the

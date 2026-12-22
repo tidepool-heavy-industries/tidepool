@@ -1715,17 +1715,13 @@ impl<'code> PreparedMachine<'code> {
         let mut receipt = RetirementReceipt::default();
         // 1. Detach, then collect: the nursery keeps nothing only a
         //    retiring block reached.
-        for id in &retiring {
-            self.detach_roots(*id)?;
-        }
+        self.detach_roots(retiring.iter().copied());
         if !retiring.is_empty() {
             collect_on(&self.machine, &mut self.vmctx, &self.old_space, 0)?;
         }
         // Compaction commits before any metadata is released: every
         // descriptor a nursery or old object may carry is still installed.
-        receipt.compacted_bytes = self
-            .compact_old_space(&still_quiescent, &retiring)?
-            .reclaimed_bytes;
+        receipt.compacted_bytes = self.compact_old_space(&still_quiescent)?.reclaimed_bytes;
         let mut releasing = retiring;
         if !releasing.is_empty() {
             collect_on(&self.machine, &mut self.vmctx, &self.old_space, 0)?;
@@ -1769,37 +1765,18 @@ impl<'code> PreparedMachine<'code> {
         Ok(receipt)
     }
 
-    /// Compact the prepared descriptor arenas into one arena holding exactly
-    /// the objects reachable from the machine's roots, every non-`retiring`
-    /// installed program's root block, and the live nursery. Only a major
-    /// collection calls this, after ordinary collection, under its token.
+    /// Every attached block is already registered with the collector.
+    /// Detachment above removed exactly the retiring block roots.
     fn compact_old_space(
         &mut self,
         _quiescent: &Quiescent,
-        retiring: &BTreeSet<ProgramId>,
     ) -> Result<crate::old_space::PreparedCompactionStats, ExecutionError> {
-        let mut block_roots = Vec::new();
-        for (id, installed) in &self.programs.retained {
-            if retiring.contains(id) {
-                continue;
-            }
-            let block = &installed.roots;
-            block_roots.extend(
-                installed
-                    .reference_slots()
-                    .filter_map(|slot| block.slot_address(slot)),
-            );
-        }
         // SAFETY: the token proves no generated frame, temporary root or
         // observation borrow exists; machine, vmctx and old space are this
         // machine's own, installed for the whole call.
         unsafe {
-            self.old_space.compact_prepared(
-                &self.machine,
-                &mut self.vmctx,
-                &block_roots,
-                &self.descriptors,
-            )
+            self.old_space
+                .compact_prepared(&self.machine, &mut self.vmctx, &self.descriptors)
         }
         .map_err(|cause| runtime_error(&self.machine, cause))
     }
@@ -1901,7 +1878,7 @@ impl<'code> PreparedMachine<'code> {
                     );
                     // Only managed words participate. An exact call's code and
                     // environment have the lifetime of the traced import.
-                    for slot in installed.reference_slots() {
+                    for slot in installed.program.get().root_slots() {
                         let word = installed
                             .roots
                             .read(slot)
@@ -1937,40 +1914,31 @@ impl<'code> PreparedMachine<'code> {
         Ok(live)
     }
 
-    /// Retirement step 1 for one unreachable program: deregister and zero
-    /// its block roots and forget remembered slots inside its block and
-    /// statics. Once detached, metadata can wait for subsequent collections
-    /// without retaining any of its former environment.
-    fn detach_roots(&mut self, id: ProgramId) -> Result<(), ExecutionError> {
-        let installed = self
-            .programs
-            .retained
-            .get_mut(&id)
-            .ok_or(ExecutionError::UnknownProgram(id))?;
-        if matches!(installed.attachment, RootAttachment::Detached) {
-            return Ok(());
-        }
-        installed.attachment = RootAttachment::Detached;
-        let block = &installed.roots;
-        let mut roots = Vec::with_capacity(block.len());
-        for slot in 0..block.len() {
-            if let Some(root) = block.slot_address(slot) {
-                roots.push(root);
+    /// Remove the batch from the persistent registry in one pass. Blocks
+    /// and static images are never mutated by the heap-field barrier. Clear
+    /// even non-root words so detached metadata retains no old environment.
+    fn detach_roots(&mut self, retiring: impl IntoIterator<Item = ProgramId>) {
+        let mut roots = Vec::new();
+        for id in retiring {
+            let installed = self
+                .programs
+                .retained
+                .get_mut(&id)
+                .expect("retirement selects from this machine's installed programs");
+            if matches!(installed.attachment, RootAttachment::Detached) {
+                continue;
             }
+            installed.attachment = RootAttachment::Detached;
+            roots.extend(installed.program.get().root_slots().map(|slot| {
+                installed
+                    .roots
+                    .slot_address(slot)
+                    .expect("registered installation slot")
+            }));
+            installed.roots.clear();
+            self.invalidate_world_native_group(GroupInstanceId::from(id));
         }
         self.machine.deregister_persistent_roots(&roots);
-        for root in roots {
-            unsafe { root.write(std::ptr::null_mut()) };
-        }
-        let block_start = block.as_mut_ptr().cast::<u8>().cast_const();
-        self.machine.forget_remembered_range(block_start, unsafe {
-            block_start.add(block.len() * std::mem::size_of::<u64>())
-        });
-        let range = installed.statics.address_range();
-        self.machine
-            .forget_remembered_range(range.start as *const u8, range.end as *const u8);
-        self.invalidate_world_native_group(GroupInstanceId::from(id));
-        Ok(())
     }
 
     /// Retirement steps 2-8 for one detached program no heap object names:
@@ -3286,11 +3254,6 @@ impl<'code> InstalledProgram<'code> {
         }
     }
 
-    /// Use the same representation classification as root registration.
-    fn reference_slots(&self) -> impl Iterator<Item = usize> + '_ {
-        self.program.get().reference_slots()
-    }
-
     #[expect(
         clippy::too_many_arguments,
         reason = "retained entry execution independently borrows this program's own compiled entry alongside the machine-wide shared heap (machine, vmctx, old space, descriptor union) and the shared handle ledger"
@@ -4150,6 +4113,49 @@ mod tests {
             &MachineImports::default(),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn only_movable_top_slots_are_persistent_for_single_and_batch_installs() {
+        let options = PreparedMachineOptions { nursery_bytes: 512 };
+        let image = Arc::new(managed_roundtrip_program());
+
+        assert!(image.top_slots.len() > image.heap_top_specs.len());
+        let slot = image.top_slots[&ValueId(1)];
+        let expected = image.heap_top_specs.len();
+        assert!(expected > 0);
+        let (mut machine, first) =
+            PreparedMachine::new_shared(Arc::clone(&image), options).unwrap();
+        let second = machine
+            .install_shared(Arc::clone(&image), ImportBindings::new())
+            .unwrap();
+        let batch = machine
+            .install_shared_batch(vec![
+                BatchProgram {
+                    image: Arc::clone(&image),
+                    imports: Vec::new(),
+                },
+                BatchProgram {
+                    image,
+                    imports: Vec::new(),
+                },
+            ])
+            .unwrap();
+        assert_eq!(machine.persistent_roots_count(first), expected);
+        assert_eq!(machine.persistent_roots_count(second), expected);
+        assert_eq!(machine.persistent_roots_count(batch[0]), expected);
+        assert_eq!(machine.persistent_roots_count(batch[1]), expected);
+        assert_eq!(machine.total_persistent_roots(), 4 * expected);
+        machine.pin(batch[0]).unwrap();
+        machine.pin(batch[1]).unwrap();
+
+        let static_entry = machine.top_words(batch[0])[slot];
+        let collected = machine.collect_major(machine.quiesce().unwrap()).unwrap();
+        assert_eq!(collected.programs, [first, second]);
+        assert_eq!(machine.total_persistent_roots(), 2 * expected);
+        assert_eq!(machine.top_words(batch[0])[slot], static_entry);
+        machine.retain_top(batch[0], ValueId(0)).unwrap();
+        machine.retain_top(batch[1], ValueId(0)).unwrap();
     }
 
     #[test]

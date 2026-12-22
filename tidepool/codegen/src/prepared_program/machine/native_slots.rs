@@ -1254,7 +1254,7 @@ mod tests {
         assert!(machine.handle_is_evaluated(root_handle).is_err());
         assert!(machine.release(other.leases[0].handle()));
         let held_marker = witness.marker.upgrade().unwrap();
-        machine.detach_roots(group.program()).unwrap();
+        machine.detach_roots([group.program()]);
         assert!(
             witness.marker.upgrade().is_some(),
             "retained marker alone is not liveness authority"
@@ -1361,7 +1361,7 @@ mod tests {
             Err(ExecutionError::MissingEntry(ValueId(999)))
         ));
         let held = witness.marker.upgrade().unwrap();
-        machine.detach_roots(group.program()).unwrap();
+        machine.detach_roots([group.program()]);
         assert!(machine
             .world_native_literal_import(&witness, &permit)
             .is_err());

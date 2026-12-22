@@ -60,6 +60,12 @@ impl RootWords {
         UnsafeCell::raw_get(self.0.as_ptr())
     }
 
+    pub(super) fn clear(&mut self) {
+        for word in &mut self.0 {
+            *word.get_mut() = 0;
+        }
+    }
+
     pub(crate) fn len(&self) -> usize {
         self.0.len()
     }
