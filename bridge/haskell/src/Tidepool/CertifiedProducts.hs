@@ -79,7 +79,9 @@ import Tidepool.ExactScope
   ( ExactInputOwner, reuseSupportEncoding, ExactScope, scopeAvailableNativeGroupObservations, scopeHistoricalNativeGroups, scopeHistoricalSourceRequirements, originalCarrier, scopeNativeOriginalResolution, scopeProducts, scopeInterfaces, ExactProduct(..), ExactOriginalGroup(..), scopeValueInterfaces
   , WorldOriginalReference, worldOriginalReferenceOwner, worldOriginalReferenceBindings
   , CanonicalInterfaceProof, canonicalCertificateSha256, canonicalSourceSha256, originalGroupFromProjected
-  , canonicalInterfaceInput, canonicalProofOriginalBody )
+  , canonicalInterfaceInput, canonicalProofOriginalBody
+  , FreshOutputSeals, freshOutputSealFacts, emptyFreshOutputSeals, freshOutputSealsFromWrites
+  , appendOfferedPackageInterfaces, appendFreshOutputSeals )
 import qualified Tidepool.EffectSchema as Effect
 import Tidepool.CborEncode (encodeAsks)
 import Tidepool.NativeOriginalCensus qualified as Native
@@ -92,7 +94,7 @@ import Tidepool.PackageWitness
   ( PackageRelation, packageOccurrenceCount, packageExports, packageRelationEncodings
   , issuePackageRelation, encodePackageProducts, encodeOccurrences, encodeLink
   , PackageImportRoot(..), PackageImportEvidence(..), PackageRootSource, observationPackageSource
-  , packageImportRootUsing, validatePackageImportRootUsing
+  , packageImportRootUsing, validatePackageImportRootUsing, OfferedPackageInterface, offeredPackageInterface, offeredPackageSeal
   , decodeCapturedPackageImports )
 import Tidepool.FatIface
   ( readPackageInterface, readHomeInterface, OwnerInterfaceCache, lookupOwnerPackageCatalog
@@ -106,7 +108,7 @@ import Tidepool.FinalizedModuleArtifacts
 import Tidepool.Timing (readTimingEnabled, emitCount)
 import Tidepool.BoundedRead (readFileAtMost)
 import Tidepool.RequestInputs (capturedRequestInputToken)
-import Tidepool.ArtifactBytes (ArtifactBytes, FileOffer, DeliveredArtifact, deliverArtifact, deliveredBody, deliveredByHost, artifactBytes, artifactSha256, artifactLength, artifactDigestBytes, captureArtifactBytes)
+import Tidepool.ArtifactBytes (ArtifactBytes, FileOffer, DeliveredArtifact, deliverArtifact, artifactBytes, artifactSha256, artifactLength, artifactDigestBytes, captureArtifactBytes)
 
 data CertifiedProductKind = OrdinaryProductFacts | SegmentOriginalFacts
 
@@ -915,7 +917,7 @@ encodeCertifiedOriginalProductsWithPrior
   -> Maybe Inventory.StageNativeInventory
   -> [(String, WireProgram)] -> [PreparedPackageTarget]
   -> DependencyEvidence -> ArtifactBytes -> BS.ByteString
-  -> IO (Either String (BS.ByteString, Map.Map (String,String) String, TargetCertificationContext, [(FilePath,DeliveredArtifact)]))
+  -> IO (Either String (BS.ByteString, Map.Map (String,String) String, TargetCertificationContext, FreshOutputSeals))
 encodeCertifiedOriginalProductsWithPrior packageSource issuer offered outDir prior originalInterfaces capturedPackages packageLinks currentReferences kind typedMetadata retained emittedSeals reconciled env sourceRecipe interfaces finalized cached exact inventory targets validationTargets =
   encodeCertifiedOriginalProductsWithCapture packageSource issuer offered (Just outDir) prior originalInterfaces capturedPackages packageLinks currentReferences kind typedMetadata retained emittedSeals reconciled env sourceRecipe interfaces finalized exact targets (NativeTargets cached validationTargets inventory)
 
@@ -939,7 +941,7 @@ encodeCertifiedOriginalProductsWithCapture
   -> HscEnv -> WorkerExecutionSource -> Map.Map ModuleName ModIface -> FinalizedModuleArtifacts -> Maybe ExactScope
   -> [(String, WireProgram)] -> TargetValidation result
   -> DependencyEvidence -> ArtifactBytes -> BS.ByteString
-  -> IO (Either String (BS.ByteString, Map.Map (String,String) String, result, [(FilePath,DeliveredArtifact)]))
+  -> IO (Either String (BS.ByteString, Map.Map (String,String) String, result, FreshOutputSeals))
 encodeCertifiedOriginalProductsWithCapture packageSource issuer offered outputRoot prior originalInterfaces capturedPackages packageLinks currentReferences kind typedMetadata retained stageSeals reconciled env sourceRecipe interfaces finalized exact targets validation evidence productBody evidenceBytes = do
   let withTypedSites = case validation of
         DataOnlyTargets _ _ -> False
@@ -1183,12 +1185,9 @@ encodeCertifiedOriginalProductsWithCapture packageSource issuer offered outputRo
                 ,packagePath root,T.pack (packageSha256 root))
                | packages <- sidecarPackages, root <- packageInterfaces packages]
       owned <- case outputRoot of
-        Nothing -> pure (Right (selectedPackages,[]))
-        Just root -> fmap (fmap (\(captures,writes) ->
-          ([(unit,name,path,T.pack (artifactSha256 body))
-            | ((unit,name),(path,body)) <- Map.toAscList captures],writes))) $
-          captureSelectedPackageWitnesses offered root capturedPackages selectedPackages
-      let (packageWitnesses,packageInterfaceWrites) = either (const ([],[])) id owned
+        Nothing -> pure (Right (selectedPackages,emptyFreshOutputSeals))
+        Just root -> captureSelectedPackageWitnesses packageSource offered root capturedPackages selectedPackages
+      let (packageWitnesses,packageInterfaceSeals) = either (const ([],emptyFreshOutputSeals)) id owned
           packages = Map.fromListWith Set.union
             [ ((unit, name), Set.singleton (path, sha))
             | (unit, name, path, sha) <- packageWitnesses ]
@@ -1216,8 +1215,6 @@ encodeCertifiedOriginalProductsWithCapture packageSource issuer offered outputRo
       emitCount timing "certified_package_owner_revalidations" (fromIntegral (Map.size references))
       emitCount timing "certified_package_revalidation_bytes" (sum [size | (_, size, _) <- validated])
       emitCount timing "certified_package_reference_bytes" (sum [size | (_, _, size) <- validated])
-      emitCount timing "certified_package_captured_interface_bytes"
-        (sum [fromIntegral (artifactLength (deliveredBody output)) | (_,output) <- packageInterfaceWrites])
       let failures = [reason | (_,group,_) <- modules, Left reason <- [productGroupSites group]]
             ++ either (:[]) (const []) owned
             ++ [reason | Left reason <- retainedPackages]
@@ -1368,7 +1365,7 @@ encodeCertifiedOriginalProductsWithCapture packageSource issuer offered outputRo
                 (hsc_all_home_unit_ids env) homeModules
                 (Map.union currentPackages priorPackages)
                 (Set.union (maybe Set.empty targetHeldPackagePaths prior)
-                  (Set.fromList [path | (path,delivery) <- packageInterfaceWrites, deliveredByHost delivery]))
+                  (Set.fromList [path | (path,(_,Just _)) <- freshOutputSealFacts packageInterfaceSeals]))
                 (Set.unions [Map.keysSet originalReferences,Set.fromList (map fst binders),maybe Set.empty targetBinderAvailability prior])
                 (Map.union borrowedSeals (Map.union (Map.map Set.findMin interfaceSeals) previousSeals))
                 Map.empty packageSource deliveryMode
@@ -1476,7 +1473,9 @@ encodeCertifiedOriginalProductsWithCapture packageSource issuer offered outputRo
             if Map.keysSet homeRoots /= expectedHomeRoots
               then Left "fresh HOME package roots were not consumed exactly"
               else Right ()
-            Right (certificateBytes,versions,context,writes ++ relationWrites ++ packageInterfaceWrites)
+            files <- freshOutputSealsFromWrites [] (writes ++ relationWrites)
+              >>= appendFreshOutputSeals packageInterfaceSeals
+            Right (certificateBytes,versions,context,files)
 
 -- Only the exact final attachment validated by this stage can select an
 -- item. Local HOME binders seed the Original-use check, whereas retained
@@ -1903,17 +1902,19 @@ packageOwner resolvePackage packageRef identity = do
 capturedPackagePath :: T.Text -> FilePath
 capturedPackagePath seal = "package-interfaces" </> T.unpack seal ++ ".hi"
 
--- Capture only witnesses actually selected by this certification. Existing
--- tokens already own their bytes; digest-keyed sharing avoids rereading or
--- copying the same interface for multiple module references.
+data PackageCapture = CapturedInterface !ArtifactBytes | OfferedInterface !OfferedPackageInterface
+
+-- Select all interface seals before delivery. Uncaptured sidecar imports
+-- can use a matching rooted observation only when the receiver holds the
+-- exact file. A miss still checks the bytes at the selected source path.
 captureSelectedPackageWitnesses
-  :: FileOffer -> FilePath -> Map.Map (T.Text,T.Text) (FilePath,ArtifactBytes)
+  :: PackageRootSource -> FileOffer -> FilePath -> Map.Map (T.Text,T.Text) (FilePath,ArtifactBytes)
   -> [PackageWitness]
-  -> IO (Either String (Map.Map (T.Text,T.Text) (FilePath,ArtifactBytes),[(FilePath,DeliveredArtifact)]))
-captureSelectedPackageWitnesses offered outDir captured witnesses = do
+  -> IO (Either String ([PackageWitness],FreshOutputSeals))
+captureSelectedPackageWitnesses packageSource offered outDir captured witnesses = do
   let selected = Map.fromListWith Set.union
         [((unit,name),Set.singleton (path,seal)) | (unit,name,path,seal) <- witnesses]
-      initial = Map.fromList [(T.pack (artifactSha256 body),body) | (_,body) <- Map.elems captured]
+      initial = Map.fromList [(T.pack (artifactSha256 body),CapturedInterface body) | (_,body) <- Map.elems captured]
       conflicts = Map.intersectionWith (\options (_,body) ->
         any ((/= T.pack (artifactSha256 body)) . snd) (Set.toList options)) selected captured
   if or (Map.elems conflicts) || any ((/= 1) . Set.size . Set.map snd) (Map.elems selected)
@@ -1925,25 +1926,38 @@ captureSelectedPackageWitnesses offered outDir captured witnesses = do
         Right (rows,bodies) -> do
           let path seal = outDir </> capturedPackagePath seal
               used = Map.restrictKeys bodies (Set.fromList (Map.elems rows))
-              writes = [(path seal,body) | (seal,body) <- Map.toAscList used]
+              writes = [(path seal,body) | (seal,CapturedInterface body) <- Map.toAscList used]
+              held = [(path seal,proof) | (seal,OfferedInterface proof) <- Map.toAscList used]
           when (not (null writes)) $ createDirectoryIfMissing True (outDir </> "package-interfaces")
           delivered <- forM writes $ \(destination,body) -> do
             output <- deliverArtifact offered body (BS.writeFile destination (artifactBytes body))
             pure (destination,output)
-          pure (Right (Map.map (\seal -> (path seal,bodies Map.! seal)) rows,delivered))
+          timing <- readTimingEnabled
+          when timing $ do
+            let reused = sum [toInteger (snd (offeredPackageSeal proof)) | (_,proof) <- held]
+            emitCount timing "certified_package_capture_reused_bytes" reused
+            emitCount timing "certified_package_capture_read_bytes"
+              (sum [toInteger (artifactLength body) | (seal,CapturedInterface body) <- Map.toAscList used,Map.notMember seal initial])
+            emitCount timing "certified_package_captured_interface_bytes"
+              (reused + sum [toInteger (artifactLength body) | (_,body) <- writes])
+          pure $ do
+            seals <- freshOutputSealsFromWrites [] delivered >>= appendOfferedPackageInterfaces held
+            pure ([(unit,name,path seal,seal) | ((unit,name),seal) <- Map.toAscList rows],seals)
   where
     capture failure@(Left _) _ = pure failure
-    capture (Right (rows,bodies)) (owner,options) = do
+    capture (Right (rows,bodies)) (owner@(unit,_),options) = do
       let (source,seal) = Set.findMin options
       found <- case Map.lookup seal bodies of
         Just body -> pure (Right body)
-        Nothing -> do
-          bytes <- try (BS.readFile source) :: IO (Either IOException BS.ByteString)
-          pure $ case bytes of
-            Left _ -> Left "selected package interface is unavailable during capture"
-            Right value -> let body = captureArtifactBytes value in
-              if T.pack (artifactSha256 body) == seal then Right body
-              else Left "selected package interface changed during capture"
+        Nothing -> offeredPackageInterface packageSource offered unit source seal >>= \case
+          Just proof -> pure (Right (OfferedInterface proof))
+          Nothing -> do
+            bytes <- try (BS.readFile source) :: IO (Either IOException BS.ByteString)
+            pure $ case bytes of
+              Left _ -> Left "selected package interface is unavailable during capture"
+              Right value -> let body = captureArtifactBytes value in
+                if T.pack (artifactSha256 body) == seal then Right (CapturedInterface body)
+                else Left "selected package interface changed during capture"
       pure $ do
         body <- found
         Right (Map.insert owner seal rows,Map.insert seal body bodies)

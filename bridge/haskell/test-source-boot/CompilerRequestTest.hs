@@ -58,8 +58,8 @@ import Tidepool.ExecutionProjection (packageTargetGroups, projectedPackageEncodi
 import qualified Tidepool.ExecutionSchema as Wire
 import Tidepool.ExecutionSchema (WireProgram(..), SymbolIdentity(..), Group(..), TopBinding(..))
 import Tidepool.DependencyEvidence (DependencyEvidence(..), DependencyModule(..))
-import Tidepool.PackageWitness (requireObservationPackageEnvironment)
-import Tidepool.ExactScope (decodeWorldSources, worldSourceDomainSha256)
+import Tidepool.PackageWitness (requireObservationPackageEnvironment, observationPackageSource)
+import Tidepool.ExactScope (decodeWorldSources, worldSourceDomainSha256, freshOutputSealFacts)
 import qualified Tidepool.WorldSources as World
 import Tidepool.ExactHydration (CheckedTemplateImports(..), generatedCheckingTemplateRecipe)
 import Tidepool.DiagJson (InputRejection(..))
@@ -1321,21 +1321,22 @@ nativePackageOutputChecks = forM_ cases $ \(name,sourceLines,names,wantsCode) ->
                     token = Map.singleton owner (sourceCopy,body)
                 BS.writeFile sourceCopy (artifactBytes body)
                 removeFile sourceCopy
-                retained <- captureSelectedPackageWitnesses mempty (work </> "retained-package-check") token
+                retained <- captureSelectedPackageWitnesses observationPackageSource mempty (work </> "retained-package-check") token
                   (selected ++ [(unit,name,work </> "same-captured-interface.hi",seal)])
                   >>= either fail pure
-                unless (Map.size (fst retained) == 1 && length (snd retained) == 1)
+                unless (length (fst retained) == 1 && length (freshOutputSealFacts (snd retained)) == 1)
                   (fail "selected package token was not shared across duplicate references")
                 let refuse label result = case result of
                       Left _ -> pure ()
                       Right _ -> fail (label ++ " accepted invalid selected package custody")
-                captureSelectedPackageWitnesses mempty (work </> "missing-package-check") Map.empty selected
-                  >>= refuse "missing interface"
+                let exactOffer = Set.singleton (SHA256.hash (artifactBytes body),fromIntegral (BS.length (artifactBytes body)))
+                captureSelectedPackageWitnesses observationPackageSource exactOffer (work </> "missing-package-check") Map.empty selected
+                  >>= refuse "file offer without source custody"
                 BS.writeFile sourceCopy (artifactBytes body)
-                captureSelectedPackageWitnesses mempty (work </> "forged-package-check") Map.empty
+                captureSelectedPackageWitnesses observationPackageSource mempty (work </> "forged-package-check") Map.empty
                   [(unit,name,sourceCopy,Text.replicate 64 "0")]
                   >>= refuse "forged seal"
-                captureSelectedPackageWitnesses mempty (work </> "conflicting-package-check") token
+                captureSelectedPackageWitnesses observationPackageSource mempty (work </> "conflicting-package-check") token
                   (selected ++ [(unit,name,sourceCopy,Text.replicate 64 "0")])
                   >>= refuse "conflicting owner"
               [] -> fail "native output omitted all selected package witnesses"

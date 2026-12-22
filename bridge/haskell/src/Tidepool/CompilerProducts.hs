@@ -1842,7 +1842,7 @@ writeCertifiedProducts delivery includes originalInterfaces outDir prepared prod
         BS.writeFile (outDir </> "execution-source.cbor") bytes
         pure [(outDir </> "execution-source.cbor",bytes)]
       _ -> pure []
-    (targetContext,certificateBytes,packageInterfaceWrites) <- timeDetailPhase timing "module_products" "certify" $ do
+    (targetContext,certificateBytes,certifiedFiles) <- timeDetailPhase timing "module_products" "certify" $ do
       -- The strict map forces only the tuple. Leave the stage version lazy
       -- until certification chooses between it and the closed support version.
       let stageVersion module_ seals = case NativeInventory.emittedVersionBasis seals of
@@ -1937,10 +1937,10 @@ writeCertifiedProducts delivery includes originalInterfaces outDir prepared prod
           createDirectoryIfMissing True (takeDirectory path)
           BS.writeFile path (artifactBytes body)
         pure (path,output)
-    files <- either fail pure $ freshOutputSealsFromWrites
+    files <- either fail pure $ appendFreshOutputSeals certifiedFiles =<< freshOutputSealsFromWrites
       ([packageInventoryOutput,dependencyOutput] ++ executionOutput)
       ((fst productOutput,writtenArtifact (snd productOutput))
-        : dependencyBases ++ finalizedOutputs ++ certificateOutputs ++ packageOutputs ++ packageInterfaceWrites)
+        : dependencyBases ++ finalizedOutputs ++ certificateOutputs ++ packageOutputs)
     outputSeals <- case delivery of
       HeldPackageRelation -> either fail pure (chargeHeldProducts (packageLinkIndexRelation packageLinks) files)
       IndividualProducts -> pure files

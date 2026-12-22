@@ -5633,8 +5633,10 @@ worldPackageRelationOffers = withCapturedWorldContext $ \handles work producer p
       let question = WorldCellPrepareRequest identity reference recipe Nothing plan
             (BS.replicate 32 9) 17 [(0,PlannedBind 41)] output (output </> "prepared.cbor") [] []
           reuse = "world_package_relation_reused"
+          readBytes = "certified_package_capture_read_bytes"
+          reusedBytes = "certified_package_capture_reused_bytes"
       args <- decodeWorldArgs [WorldCellPrepare question]
-      (_,counts,_) <- captureDiagnosticsWithCounters [(reuse,2)] $ do
+      (_,counts,_) <- captureDiagnosticsWithCounters [(reuse,2),(readBytes,2),(reusedBytes,2)] $ do
         (withBoundCompilerRequest (const (pure ())) compiler (admitFixtureRequest args)
           >=> finishCompletion) $ \request -> do
             completed <- prepareWorldCell request >>= either (fail . show) pure
@@ -5693,12 +5695,22 @@ worldPackageRelationOffers = withCapturedWorldContext $ \handles work producer p
         checkOfferedWorldItem compiler question
         exists <- doesFileExist (stage </> file)
         when exists (fail "World rewrote its offered package relation")
+      let observed = capturedDiagnosticCounterValues counts
+      case (observed readBytes, observed reusedBytes) of
+        (Just [cold,0],Just [0,warm]) | cold > 0 && cold == warm -> pure ()
+        other -> fail ("World offered sidecar interfaces were reread or omitted: " ++ show other)
       unless (capturedDiagnosticCounterValues counts reuse == Just [0,1])
         (fail "World package relation did not reuse its sealed products and links")
 
       -- A package-using target without a HOME support table still owns its
       -- occurrence roots and a separate relation under the same contract.
-      let inlineDirectory = work </> "inline-package"
+      -- Replay previous package offers with the correct digests and
+      -- incorrect lengths. Every common interface must be written again.
+      TList [TString "TPCWPREP11",_,_,_,_,_,TList offeredFiles,_,_] <- readCodecTerm (worldCellPrepareOutput question)
+      let wrongSizes = Map.fromList [(sha,fromIntegral size + 1)
+            | TList [TString path,TBytes sha,TInt size] <- offeredFiles
+            , "stage-0/package-interfaces/" `T.isPrefixOf` path]
+          inlineDirectory = work </> "inline-package"
           inlineStage = inlineDirectory </> "stage-0"
           inlineTemplate = unlines (filter (/= "import qualified APackage") (lines template))
           inlineRecipe = WorldCellRecipe "let answer = (reverse :: [Int] -> [Int])" inlineTemplate []
@@ -5709,12 +5721,20 @@ worldPackageRelationOffers = withCapturedWorldContext $ \handles work producer p
         >=> finishCompletion) runBoundWorldCellPlan
       inlineArgs <- decodeWorldArgs [WorldCellPrepare question
         { worldCellPrepareRecipe=inlineRecipe, worldCellPreparePlan=inlinePlan
+        , worldCellPrepareFileOffer=Map.toAscList wrongSizes
         , worldCellPrepareSlots=[(0,PlannedBind 42)], worldCellPrepareDirectory=inlineDirectory
         , worldCellPrepareOutput=inlineDirectory </> "prepared.cbor" }]
       (withBoundCompilerRequest (const (pure ())) compiler (admitFixtureRequest inlineArgs)
         >=> finishCompletion) $ \request -> do
           completed <- prepareWorldCell request >>= either (fail . show) pure
           mapM_ (commitPreparedWorldDependencies request) completed
+      TList [TString "TPCWPREP11",_,_,_,_,_,TList inlineFiles,_,_] <- readCodecTerm (inlineDirectory </> "prepared.cbor")
+      let repeated = [(path,sha,rest) | TList (TString path:TBytes sha:rest) <- inlineFiles, Map.member sha wrongSizes]
+      when (null repeated) (fail "inline stage lacked a repeated interface for the wrong-size offer")
+      forM_ repeated $ \(path,sha,rest) -> do
+        bytes <- BS.readFile (inlineDirectory </> T.unpack path)
+        unless (null rest && SHA.hash bytes == sha && Map.lookup sha wrongSizes == Just (fromIntegral (BS.length bytes) + 1))
+          (fail "wrong-size offer replaced the selected package interface")
       TList [TString "TPCERT",TInt 17,TList
         [TString "segment-originals-manifest",_,TList [_],_,_,_,_,_
         ,TList [TInt 7,TBytes stageSeal,ref@(TList [TList [_,TList [TBytes seal,TInt len]]]),targets,homes,originals]]] <-

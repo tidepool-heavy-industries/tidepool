@@ -13,7 +13,7 @@ import Tidepool.CompilerRequest
   , PreparedArtifactOutput(..), paProgram, paPackageTarget )
 import Tidepool.ExtractRequest ( AdmittedWorkerRequest, admitWorkerRequest, WorkerRequest,RequestField(..), workerArgv, workerRequestFromArgv)
 
-import Tidepool.ExactScope (newExactInputOwner, commitWorldInputRetention, optionalInputByteLimit, exactInputRetentionLimits, reuseSupportEncoding, moduleRowRetention)
+import Tidepool.ExactScope (newExactInputOwner, commitWorldInputRetention, optionalInputByteLimit, exactInputRetentionLimits, reuseSupportEncoding, moduleRowRetention, freshOutputSealFacts)
 import Tidepool.ArtifactBytes (captureArtifactBytes, artifactSha256, artifactBytes)
 import Tidepool.RequestInputs (captureRequestInputTokens, transferRequestInputBodies)
 import Tidepool.PreparedStg.Internal (PreparedModule(..), PreparedCoverage(..))
@@ -8372,20 +8372,18 @@ verifyChangedPackageInterface producer identity encodeIn global = withScratch $ 
       encode = encodeIn environment [global identity Nothing, global identity Nothing]
       witness root = (T.pack (packageUnit root), T.pack (packageModule root),
         packagePath root, T.pack (packageSha256 root))
-      capture output known root = captureSelectedPackageWitnesses mempty (work </> output) known [witness root]
+      capture output known root = captureSelectedPackageWitnesses observationPackageSource mempty (work </> output) known [witness root]
       requireBytes (captured,writes) = do
-        unless (length writes == 1 && Map.size captured == 1)
-          (fail "one actual package owner must capture one immutable interface")
-        forM_ (Map.elems captured) $ \(owned,body) -> do
-          copied <- BS.readFile owned
-          unless (artifactBytes body == original && copied == original
-              && artifactSha256 body == digest original)
-            (fail "package capture lost its actual issued interface bytes or seal")
-        pure captured
+        [(unit,name,owned,seal)] <- pure captured
+        copied <- BS.readFile owned
+        unless (copied == original && seal == T.pack (digest original)
+            && freshOutputSealFacts writes == [(owned,(SHA.hash original,Nothing))])
+          (fail "package capture lost its actual issued interface bytes or seal")
+        pure (unit,name,owned)
   first <- encode >>= either fail pure
   (firstId, firstRoot) <- resolvePackageGlobal environment identity >>= either fail pure
   owners <- newOwnerInterfaceCache
-  _ <- capturePreparedPackageInterfaces environment owners [(owner,Nothing)] >>= either (fail . show) pure
+  tokens <- capturePreparedPackageInterfaces environment owners [(owner,Nothing)] >>= either (fail . show) pure
   let names = hsc_NC environment
       catalog env = lookupOwnerPackageCatalog env owners owner path (packageSha256 firstRoot)
   alternate <- readMVar (nsNames names) >>= newMVar
@@ -8394,7 +8392,9 @@ verifyChangedPackageInterface producer identity encodeIn global = withScratch $ 
   rerouted <- lookupOwnerPackageCatalog environment owners owner (ml_hi_file location) (packageSha256 firstRoot)
   unless (isJust same && isNothing different && isNothing rerouted)
     (fail "package catalog did not preserve its exact issuing NameCache and selected route")
-  captured <- capture "first" Map.empty firstRoot >>= either fail requireBytes
+  (unit,name,owned) <- capture "first" Map.empty firstRoot >>= either fail requireBytes
+  Just token <- pure (Map.lookup owner tokens)
+  let captured = Map.singleton (unit,name) (owned,token)
   (do
       BS.writeFile path "invalid interface"
       _ <- capture "held-after-drift" captured firstRoot >>= either fail requireBytes

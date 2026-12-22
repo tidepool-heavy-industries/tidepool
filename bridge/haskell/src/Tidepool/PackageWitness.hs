@@ -13,6 +13,7 @@ module Tidepool.PackageWitness
   , extendAdmittedPackageImportsWithFacts
   , PackageRootSource, observationPackageSource, servicePackageSource
   , packageImportRootUsing, validatePackageImportRootUsing
+  , OfferedPackageInterface, offeredPackageInterface, offeredPackageSeal
   , PackageRootObservations, withPackageRootObservations, withPackageRootObservationsUsing
   , packageImportRootWithin, validatePackageImportRootWithin
   , packageInputClosure
@@ -27,7 +28,7 @@ import Codec.CBOR.Decoding
 import Codec.CBOR.Encoding
 import Codec.CBOR.Read (deserialiseFromBytes)
 import Codec.CBOR.Write (toStrictByteString)
-import Control.Concurrent.MVar (MVar, newMVar, modifyMVar)
+import Control.Concurrent.MVar (MVar, newMVar, modifyMVar, readMVar)
 import Control.Exception (IOException, try, bracket, evaluate)
 import Control.DeepSeq (NFData(..))
 import Control.Monad (replicateM, unless, when, foldM, forM, forM_)
@@ -56,7 +57,7 @@ import GHC.Builtin.Names (gHC_PRIM)
 import GHC.Unit.Module.ModIface (mi_module, mi_usages, mi_deps)
 import GHC.Unit.Module.Deps (Usage(..), Dependencies(..))
 import Tidepool.FatIface (readPackageInterface)
-import Tidepool.ArtifactBytes (ArtifactBytes, artifactBytes, artifactDigestBytes, artifactLength, artifactSha256, captureArtifactBytes)
+import Tidepool.ArtifactBytes (FileOffer, ArtifactBytes, artifactBytes, artifactDigestBytes, artifactLength, artifactSha256, captureArtifactBytes)
 import Tidepool.ExecutionEncode
   ( ProjectedGroupEncoding, encodePackageGroup, projectedGroupEncodingInput, projectedGroupEncodingBytes )
 import Tidepool.ExecutionSchema
@@ -442,6 +443,27 @@ observePackageLeaf timing (RootedPackages leaves) unit path readRoot =
         _ <- evaluate (rnf (observedSha256 current,observedByteCount current))
         emitCount timing "package_source.acquired" 1
         pure (Just current,current)
+
+-- Physical delivery still needs the actual bytes. A receiver can supply
+-- them only for an already selected, previously observed immutable route.
+-- Neither the offer nor the sidecar alone proves the size or digest.
+data OfferedPackageInterface = OfferedPackageInterface !BS.ByteString !Int
+
+offeredPackageSeal :: OfferedPackageInterface -> (BS.ByteString,Int)
+offeredPackageSeal (OfferedPackageInterface sha size) = (sha,size)
+
+offeredPackageInterface :: PackageRootSource -> FileOffer -> T.Text -> FilePath -> T.Text
+  -> IO (Maybe OfferedPackageInterface)
+offeredPackageInterface (RootedPackages leaves) offers unit path seal
+  | not (Set.null offers), Just cell <- Map.lookup (unit,T.pack path) leaves = do
+      known <- readMVar cell
+      case known of
+        Just (FileObservation sha size) | size > 0, T.pack sha == seal -> do
+          digestBytes <- hexIdentity sha
+          pure $ if Set.member (digestBytes,fromIntegral size) offers
+            then Just (OfferedPackageInterface digestBytes size) else Nothing
+        _ -> pure Nothing
+offeredPackageInterface _ _ _ _ _ = pure Nothing
 
 -- Operation-scoped observations end before interface loading or compiler
 -- effects. Only source-backed leaves can survive the operation.

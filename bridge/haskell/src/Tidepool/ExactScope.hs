@@ -29,7 +29,7 @@ module Tidepool.ExactScope
   , readExactScope, ExactScopeValidationReason(..), revalidateExactScope, revalidateExactScopesAt, validateExactScopeEnvironment, ExactScopeRequestFailure(..), validateExactScopeRequest, scopeValueInterfaces
   , scopeInterfaceBytes, scopeInterfaceToken, scopeOriginalBytes, readScopedInterfaces, readScopedInterfaceClosure, admittedInterfaceCoreBytes, admittedInterfaceCoreBody
   , extendSourceSelectedOriginals
-  , FreshOutputSeals, emptyFreshOutputSeals, freshOutputSealsFromWrites, chargeHeldProducts, writeFreshOutputStream, appendFreshOutputSeals, freshOutputSealFacts
+  , FreshOutputSeals, emptyFreshOutputSeals, freshOutputSealsFromWrites, appendOfferedPackageInterfaces, chargeHeldProducts, writeFreshOutputStream, appendFreshOutputSeals, freshOutputSealFacts
   , revalidateExactScopesAtWithOutputs
   , extendExactExecutionSources, extendExactExecutionSourcesWithinBudget
   , scopeExecutionNativeOwners
@@ -127,6 +127,7 @@ import Tidepool.LocalNativeDeclaration
 import Tidepool.PackageWitness
   ( PackageRootSource, observationPackageSource, PackageInputs, PackageRelation, PackageRelationKey
   , packageRelationProbe, packageRelationCharge, packageProductCount, packageProductBytes
+  , OfferedPackageInterface, offeredPackageSeal
   , AdmittedPackageImports, PackageImportEvidence, decodeCapturedPackageImportsWithTiming, emptyAdmittedPackageImports, extendAdmittedPackageImportsWith, extendAdmittedPackageImportsWithFacts
   , revalidateAdmittedPackageImports, validateAdmittedPackageSelection )
 import Tidepool.OwnedInputTransport (OriginalInputKind(..), OriginalInputImage(..), InputAcquisition(..), decodeInputAcquisition)
@@ -371,6 +372,12 @@ freshOutputSealsFromWrites raw captured
     first [] = Nothing
     first (bytes:_) = Just bytes
     totalBytes = sum [toInteger (outputLength location) | (_,(_,_,location)) <- unique]
+
+appendOfferedPackageInterfaces :: [(FilePath,OfferedPackageInterface)] -> FreshOutputSeals
+  -> Either String FreshOutputSeals
+appendOfferedPackageInterfaces [] = Right
+appendOfferedPackageInterfaces interfaces = appendFreshOutputSeals (FreshOutputSeals 0 0
+  [(path,sha,ReceiverHeld size) | (path,proof) <- interfaces, let (sha,size) = offeredPackageSeal proof])
 
 -- The writer issues a physical seal over the chunks it actually wrote. Its
 -- caller has already budgeted the complete format, including framing.
