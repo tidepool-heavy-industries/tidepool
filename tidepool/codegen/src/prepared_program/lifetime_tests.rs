@@ -80,7 +80,7 @@ fn owner_constructor() -> ConstructorDecl {
 #[derive(Clone, Copy)]
 enum Callback {
     Invoke { garbage_allocations: usize },
-    ExportNull,
+    ExportAddress,
     ExportContents,
 }
 
@@ -89,16 +89,20 @@ fn address_callback(action: Callback) -> WireProgram {
         Callback::Invoke {
             garbage_allocations,
         } => (RuntimeRep::Word(8), garbage_allocations),
-        Callback::ExportNull | Callback::ExportContents => (RuntimeRep::LiftedRef, 0),
+        Callback::ExportAddress | Callback::ExportContents => (RuntimeRep::LiftedRef, 0),
     };
     let reference = RuntimeRep::UnliftedRef;
     let int = RuntimeRep::Int(64);
     let word = RuntimeRep::Word(8);
     let address = RuntimeRep::Address;
+    let (parameters, arguments) = match action {
+        Callback::ExportAddress => (vec![ValueId(2)], vec![address]),
+        _ => (vec![], vec![]),
+    };
     let mut wire = testing::wire_program();
     wire.signatures = vec![
         Signature {
-            arguments: vec![],
+            arguments,
             results: ResultContract::Returns(vec![result]),
         },
         Signature {
@@ -172,7 +176,7 @@ fn address_callback(action: Callback) -> WireProgram {
     ));
     let contents = nodes.len();
     nodes.push(match action {
-        Callback::ExportNull => ExprFrame::Return(vec![Atom::Scalar(ScalarLiteral::NullAddress)]),
+        Callback::ExportAddress => ExprFrame::Return(vec![local(2)]),
         _ => operation(2, vec![local(10)]),
     });
     let use_callback = match action {
@@ -190,7 +194,7 @@ fn address_callback(action: Callback) -> WireProgram {
             ));
             nodes.len() - 1
         }
-        Callback::ExportNull | Callback::ExportContents => {
+        Callback::ExportAddress | Callback::ExportContents => {
             nodes.push(ExprFrame::Return(vec![local(21)]));
             nodes.len() - 1
         }
@@ -239,7 +243,7 @@ fn address_callback(action: Callback) -> WireProgram {
             id: ValueId(0),
             rhs: HeapRhs::Function {
                 signature: SignatureId(0),
-                parameters: vec![],
+                parameters,
                 captures: vec![],
                 body: entry_body,
             },
@@ -448,25 +452,24 @@ fn keep_alive_retains_external_bytes_during_callback_gc() {
 }
 
 #[test]
-fn parcels_allow_null_but_refuse_a_closure_over_machine_local_bytes() {
+fn parcels_distinguish_null_literal_and_machine_local_closure_addresses() {
     use super::{
-        ExecutionError, PreparedCallOptions, PreparedMachine, PreparedMachineOptions,
-        PreparedResult,
+        ExecutionError, PreparedCallOptions, PreparedInput, PreparedMachine,
+        PreparedMachineOptions, PreparedResult,
     };
     use crate::suspension::RealmId;
     let options = PreparedMachineOptions { nursery_bytes: 512 };
-    // Generated closures have identical capture layouts. A null field
-    // has no owner, but mutableByteArrayContents# borrows sender storage.
-    let capture = |action| {
-        let prepared = testing::prepare(address_callback(action)).unwrap();
+    let compile = |wire| {
+        let prepared = testing::prepare(wire).unwrap();
         let linked = link_program(prepared, &MachineImports::default()).unwrap();
-        let (mut source, id) =
-            PreparedMachine::new(CompiledProgram::compile(&linked).unwrap(), options).unwrap();
+        CompiledProgram::compile(&linked).unwrap()
+    };
+    let capture = |source: &mut PreparedMachine<'_>, id, inputs: &[PreparedInput]| {
         let batch = source
             .run_entry_retained(
                 id,
                 ValueId(0),
-                &[],
+                inputs,
                 PreparedCallOptions {
                     observation_budget: 0,
                     collect_before_observation: false,
@@ -477,29 +480,72 @@ fn parcels_allow_null_but_refuse_a_closure_over_machine_local_bytes() {
         let [PreparedResult::Managed(value)] = batch.values.as_slice() else {
             panic!("expected one closure")
         };
-        (source, *value)
+        *value
     };
-    let (mut receiver, null) = capture(Callback::ExportNull);
-    let portable = receiver.export_parcel(null).unwrap();
+
+    // The callback's code has no literals. Only the escaped interior
+    // address can keep this unrelated program's exact allocation alive.
+    let (mut sender, callback) =
+        PreparedMachine::new(compile(address_callback(Callback::ExportAddress)), options).unwrap();
+    let mut wire = testing::wire_program();
+    wire.signatures[0].results = ResultContract::Returns(vec![RuntimeRep::Address]);
+    wire.expressions.nodes[0] = ExprFrame::Return(vec![Atom::Scalar(ScalarLiteral::Bytes(
+        b"prefix.suffix".to_vec(),
+    ))]);
+    let owner = compile(wire);
+    let storage = owner.bytes.get(b"prefix.suffix").unwrap();
+    let address = storage.as_ptr() as usize + b"prefix.".len();
+    let retained = Arc::downgrade(storage);
+    sender.install_program(owner, Default::default()).unwrap();
+    let null = capture(&mut sender, callback, &[PreparedInput::Scalar(0)]);
+    let literal = capture(
+        &mut sender,
+        callback,
+        &[PreparedInput::Scalar(address as u64)],
+    );
+    let empty = sender.export_parcel(null).unwrap();
+    let portable = sender.export_parcel(literal).unwrap();
     assert_eq!(portable.images().len(), 1);
-    let (mut source, captured) = capture(Callback::ExportContents);
-    let before = source.residency();
-    assert_eq!(source.machine.external_storage_stats().live_objects, 1);
-    let result = source.export_parcel(captured);
+    assert!(portable.images()[0]
+        .image
+        .bytes
+        .get(b"prefix.suffix")
+        .is_none());
+    drop(sender);
+    assert!(retained.upgrade().is_some());
+
+    let (mut receiver, callback) =
+        PreparedMachine::new(compile(address_callback(Callback::ExportContents)), options).unwrap();
+    let local = capture(&mut receiver, callback, &[]);
+    let before = receiver.residency();
+    assert_eq!(receiver.machine.external_storage_stats().live_objects, 1);
+    let result = receiver.export_parcel(local);
     assert!(
         matches!(result, Err(ExecutionError::NonTransferableAddress)),
         "unexpected result: {:?}",
         result.err()
     );
-    assert_eq!(source.residency(), before);
+    assert_eq!(receiver.residency(), before);
     assert_eq!(
-        source.disposition(),
+        receiver.disposition(),
         crate::machine_state::MachineDisposition::Reusable
     );
-    assert!(source.release(captured));
+    assert!(receiver.release(local));
+
+    let null = receiver.import_parcel(empty, RealmId::ROOT).unwrap().value;
+    assert!(receiver.release(null));
+    assert_eq!(receiver.machine.interned_bytes().storage_entries(), 0);
+    let value = receiver
+        .import_parcel(portable, RealmId::ROOT)
+        .unwrap()
+        .value;
+    assert_eq!(
+        receiver.machine.interned_bytes().logical_suffix(address),
+        Some(&b"suffix"[..])
+    );
+    assert!(receiver.release(value));
     drop(receiver);
-    let transferred = source.import_parcel(portable, RealmId::ROOT).unwrap().value;
-    assert!(source.release(transferred));
+    assert!(retained.upgrade().is_none());
 }
 
 #[test]
