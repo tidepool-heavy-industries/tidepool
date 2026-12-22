@@ -67,6 +67,13 @@ authenticated tool calls and checkpoint coordinates belong to `exomonad-actor`.
 Frontends own command meaning, execution
 settlement, presentation, provider loops, and lifecycle policy.
 
+See [Following a notebook cell](../../docs/notebook-execution.md) for the
+handoffs between the actor, compiler, machine and publication. Keep a
+single-use receipt together with the resource it settles. Move the pair
+on handoff or abandonment. Use explicit projections when a cloneable view
+would lose obligations, since Rust method lookup through `Deref` can silently
+select the view's `clone()` on a non-cloneable receipt.
+
 An admitted cell publishes its declarations and authored bindings together on
 successful completion. Authenticated Expression items issue no capture bindings,
 value interfaces or retained result roots. Only an effectful expression needs a native entry. Source custody and
