@@ -2037,6 +2037,7 @@ enum RequestStep {
 /// One policy per process. Transaction lanes never own a second memory
 /// budget and cannot independently reboot the process.
 struct ProcessPolicy<'a> {
+    transaction_gc: TransactionGc,
     resources: &'a ResourceAdmission,
     slot: usize,
     run_id: &'a str,
@@ -2051,15 +2052,29 @@ impl ProcessPolicy<'_> {
             .publish_process(self.slot, worker.instance, rss);
     }
 
-    fn settle(&self, pid: u32, served: u64, quiescent: bool, early_replacements: &mut u64) -> bool {
+    fn settle(
+        &self,
+        pid: u32,
+        served: u64,
+        release: WorkerRelease,
+        quiescent: bool,
+        early_replacements: &mut u64,
+    ) -> bool {
         let rss = worker_rss_mb(pid).map_err(|error| {
             tracing::warn!(run_id=self.run_id, pid, %error, "unknown settled worker RSS, draining");
         }).ok();
-        if TransactionGc::configured() == TransactionGc::ForceMajor {
+        if let (
+            TransactionGc::ForceMajor,
+            WorkerRelease::Ended {
+                transaction_ordinal,
+            },
+        ) = (self.transaction_gc, release)
+        {
             tracing::info!(
                 run_id = self.run_id,
                 worker_pid = pid,
                 worker_slot = self.slot,
+                transaction_ordinal,
                 worker_rss_mb = rss,
                 boundary = "orderly_end",
                 "compiler worker RSS after transaction GC diagnostic"
@@ -2104,7 +2119,10 @@ impl ProcessPolicy<'_> {
 
 #[derive(Clone, Copy)]
 enum WorkerRelease {
-    Healthy,
+    // Issued only after the worker acknowledges END. Carry the same
+    // ordinal through settlement even for a transaction with no requests.
+    Ended { transaction_ordinal: u64 },
+    LaneRetired,
     Reaped,
 }
 
@@ -2459,7 +2477,7 @@ fn service_transaction(
                 retirement.worker,
                 crate::CompilerWorkerRetirement::LaneRetired(_)
             ) {
-                WorkerRelease::Healthy
+                WorkerRelease::LaneRetired
             } else {
                 WorkerRelease::Reaped
             },
@@ -2485,7 +2503,9 @@ fn service_transaction(
         }
     }
     drop(connection);
-    Ok(ConnectionOutcome::Released(WorkerRelease::Healthy))
+    Ok(ConnectionOutcome::Released(WorkerRelease::Ended {
+        transaction_ordinal,
+    }))
 }
 
 fn validate_worker_footprint(workers: usize, budget_mb: u64) -> Result<(), FrontendError> {
@@ -3582,7 +3602,7 @@ fn serve_workers(
                     return Err(FrontendError::Daemon("compiler slot has no lane".into()));
                 };
                 let mut worker=Worker::spawn_in_slot(prepared,epoch,slot,Some(retirement),owner.map(|owner|owner.deadline))?;
-                let policy = ProcessPolicy { resources: &resources, slot, run_id, rotate_after, rss_ceiling_mb };
+                let policy = ProcessPolicy { transaction_gc: TransactionGc::configured(), resources: &resources, slot, run_id, rotate_after, rss_ceiling_mb };
                 policy.boot(&worker);
                 tracing::info!(
                     run_id,
@@ -4394,6 +4414,7 @@ fn serve_shared(
         }
     };
     let policy = ProcessPolicy {
+        transaction_gc: TransactionGc::Normal,
         resources,
         slot,
         run_id,
@@ -4527,10 +4548,11 @@ fn serve_shared(
                         Ok(ConnectionOutcome::Released(_)) if state.aborted.is_some() => {
                             resources.retire_process(slot, ProcessState::Draining);
                         }
-                        Ok(ConnectionOutcome::Released(_)) => {
+                        Ok(ConnectionOutcome::Released(release)) => {
                             let rotate = policy.settle(
                                 lane.pid,
                                 state.served,
+                                release,
                                 state.clients.is_empty(),
                                 &mut state.early_replacements,
                             );
@@ -6311,8 +6333,8 @@ impl Worker {
         early_replacements: &mut u64,
     ) -> Result<std::ops::ControlFlow<()>, FrontendError> {
         use std::ops::ControlFlow;
-        if matches!(release, WorkerRelease::Healthy) {
-            if !policy.settle(self.pid(), *served, true, early_replacements) {
+        if matches!(release, WorkerRelease::Ended { .. }) {
+            if !policy.settle(self.pid(), *served, release, true, early_replacements) {
                 return Ok(ControlFlow::Continue(()));
             }
             if !persistent {
@@ -8231,6 +8253,7 @@ mod tests {
                 resources: &resources,
                 slot: 0,
                 run_id: "products-rotation",
+                transaction_gc: TransactionGc::Normal,
                 rotate_after: 1,
                 rss_ceiling_mb: u64::MAX,
             };
@@ -10248,13 +10271,24 @@ tidepool-reuse-error: witness failed\n";
             tracing_subscriber::EnvFilter::new("debug"),
             compiler_trace_filter(None, Some(worker.trace_profile.name())),
         );
+        let resources = ResourceAdmission::new(1, WARM_WORKER_MB);
+        let policy = ProcessPolicy {
+            resources: &resources,
+            slot: 0,
+            run_id: "run-test",
+            rotate_after: u64::MAX,
+            rss_ceiling_mb: u64::MAX,
+            transaction_gc: TransactionGc::ForceMajor,
+        };
+        policy.boot(&worker);
+        let pid = worker.pid();
         let mut served = 0;
         let mut followed_rotation = false;
         tracing::subscriber::with_default(subscriber, || {
             for (transaction_ordinal, admission, request_count) in [(1, 41, 2), (2, 42, 0)] {
                 let (connection, mut client) = UnixStream::pair().unwrap();
                 let mut remaining = request_count;
-                service_transaction(
+                let outcome = service_transaction(
                     connection,
                     &mut worker,
                     0,
@@ -10287,6 +10321,21 @@ tidepool-reuse-error: witness failed\n";
                     },
                 )
                 .unwrap();
+                let ConnectionOutcome::Released(release) = outcome else {
+                    panic!("orderly END must release the worker");
+                };
+                assert!(worker
+                    .settle_serial(
+                        &policy,
+                        &prepared,
+                        config.persistent,
+                        release,
+                        &mut served,
+                        &mut followed_rotation,
+                        &mut 0,
+                    )
+                    .unwrap()
+                    .is_continue());
                 assert!(
                     matches!(read_transaction_event(&mut client).unwrap(), TransactionEvent::Started(location)
                     if location.epoch() == &[9; 32] && location.slot() == 0 && location.instance() == &worker.instance)
@@ -10321,6 +10370,23 @@ tidepool-reuse-error: witness failed\n";
             assert_eq!(row["fields"]["compiler_jobs"], 2);
             assert_eq!(row["fields"]["compiler_capabilities"], 2);
             assert!(row["fields"].get("request_ordinal").is_none());
+        }
+        // Both ENDs settle two cumulative requests. Only the BEGIN sequence
+        // can join the RSS samples to the corresponding worker collections.
+        let samples: Vec<_> = events
+            .iter()
+            .map(|event| &event["fields"])
+            .filter(|row| row["message"] == "compiler worker RSS after transaction GC diagnostic")
+            .collect();
+        assert_eq!(samples.len(), queued.len());
+        for (sample, begin) in samples.iter().zip(&queued) {
+            assert_eq!(sample["worker_pid"], pid);
+            assert_eq!(
+                sample["transaction_ordinal"],
+                begin["fields"]["transaction_ordinal"]
+            );
+            assert_eq!(sample["boundary"], "orderly_end");
+            assert!(sample["worker_rss_mb"].is_u64());
         }
         let finished: Vec<_> = events
             .iter()
