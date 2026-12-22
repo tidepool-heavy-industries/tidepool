@@ -41,9 +41,10 @@ a later Make graph as ordinary interface files.
 `CompilerRequest` binds normalized worker arguments, admitted exact scope and
 one compiler executor before mode dispatch. `CompilerScope` exposes ordinary
 operations, never public record-update labels. A `PreparedCompilation` retains
-its actual compiler result, selected recovery references and compilation-local
-original worklist; concrete projection consumes that completion rather than
-reading the most recent compilation's context. Checked and prepared request
+its actual compiler result, selected recovery references and any compilation-local
+original worklist. Concrete projection consumes that completion. Whole-product
+requests start the worklist during lowering. Terminal executable requests wait
+for their actual roots before selecting support. Checked and prepared request
 handles retain their issuing request and a distinct identity for each successful
 compilation. Public request selections cannot install raw GHC callbacks. Interface
 and session-binding operations derive their completion from opaque handles;
@@ -744,6 +745,14 @@ exact `WorkbenchDisplay` constraint; a missing instance permits opaque output.
 Missing code for a selected dependency remains unavailable. The final input
 argument must match the original canonical witness.
 
+The generated renderer remains a complete HOME product. Its retained Core
+support uses the terminal executable worklist shared with World cells. Follow
+lowered globals through whole recursive groups, preserving original ordinals.
+An imported carrier cannot also emit a HOME product. Only a matching bounded
+census can establish that a declared binder was withheld. Leave such edges
+unresolved until the executable projection distinguishes a selected dependency
+from an unrelated sibling. Unknown binders and broken ownership still fail.
+
 Successful compilation emits an expression turn and the seven-field
 `TPEXACTACTIVATIONRENDERER1` receipt. Missing selected original home dependencies
 instead emit the six-field `TPEXACTACTIVATIONRENDERERUNAVAILABLE1` result with no
@@ -827,15 +836,19 @@ Core is prepared from the original admitted canonical interface/Core pair.
 For one executable stage, with or without a leading checked prologue,
 include every executable item root in the worklist. The reader checks
 the prologue identity and all stage reservations and item proofs.
-Prefixes containing declarations, multiple executable stages, prior-stage
-recovery and exact-input recovery require whole products.
+Prefixes containing declarations, multiple executable stages and prior-stage
+recovery require whole products. Exact-input recovery requires whole products
+except for retained support of a pure activation renderer. Only such a mixed
+activation inventory uses `["TPEXECMOD", 1, rows]`. Each row is a CBOR byte
+string containing the original `TPMOD` or `TPSLICE` singleton, preserving the
+complete or selected coverage of that owner. All-complete archives use `TPMOD`.
 The retained owner keeps its original certificate, source identity, package
 imports and dependency seals. It grants neither current source selection nor
 a source execution recipe.
 Its module row seals the original certificate in the dependency-witness field.
 The product field seals the ordinary aggregate or the live stage manifest
-according to the issuing variant. Each contextual module version uses the
-complete canonical singleton. Advertised corrupt
+according to the issuing variant. Each contextual module version binds the
+canonical singleton with its actual coverage. Advertised corrupt
 inputs are refusals. Missing defining capability remains native unavailability.
 Fresh and retained complete originals share site elaboration and preparation;
 package body subsets retain their separate coverage and cannot issue original

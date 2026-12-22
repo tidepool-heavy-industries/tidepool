@@ -284,7 +284,7 @@ import Tidepool.ImportAdmission
 import Tidepool.ExactScope
   ( ExactScope, scopeManifestPath, scopeRequestSha256, scopeProducerSha256
   , scopeLexical, scopeSourceSelectedOwners, scopeProducts, scopeRecipeOriginals, scopeExecutionGraphs, scopeExecutionOwners, scopePurpose, scopeRequestTypes
-  , scopeInterfaces, scopeInterfaceEvidence, scopeAvailableOriginalProducts, scopeAvailableNativeGroupObservations, scopeHistoricalNativeGroups, scopeHistoricalSourceRequirements, originalCarrier, scopeNativeOriginalResolution, scopeOriginalBytes, extendExactScopeInputs, extendExactScopeGeneration, ExactScopePurpose(..), ExactScopeOriginal(..), ExactProduct(..), ExactOriginalGroup(..)
+  , scopeInterfaces, scopeInterfaceEvidence, scopeAvailableOriginalProducts, scopeWithholdsNativeBinders, scopeAvailableNativeGroupObservations, scopeHistoricalNativeGroups, scopeHistoricalSourceRequirements, originalCarrier, scopeNativeOriginalResolution, scopeOriginalBytes, extendExactScopeInputs, extendExactScopeGeneration, ExactScopePurpose(..), ExactScopeOriginal(..), ExactProduct(..), ExactOriginalGroup(..)
   , scopeValueInterfaces, scopeIncludePaths, readExactScope, revalidateExactScope, scopeInterfaceBytes, readScopedInterfaceClosure, validateExactScopeEnvironment
   , ExactScopeRequestFailure(..)
   , CanonicalOrigin(..), canonicalOrigin, isSourceOriginal
@@ -3786,6 +3786,18 @@ originalNativeAvailabilityChecks environment scope emitted = do
             | product <- boundedAvailable]
       unless (observed == expected) $
         fail "native dependency observations exceeded issued group availability"
+      let declared = Set.fromList (concatMap originalBinders full)
+          supplied = Set.fromList (concatMap originalBinders availability)
+          withheld = declared `Set.difference` supplied
+          unknown = SymbolIdentity "main" "ProjectionOwner" "value" "undeclared" Nothing
+          isWithheld = scopeWithholdsNativeBinders retained (originalCarrier snapshot)
+          other = snapshot {originalVersion=replicate 64 '0'}
+      unless (isWithheld withheld && not (isWithheld supplied)
+          && not (isWithheld (Set.insert unknown withheld))
+          && not (isWithheld (Set.union supplied withheld) && not (Set.null supplied))
+          && not (scopeWithholdsNativeBinders fullSelection (originalCarrier snapshot) withheld)
+          && not (scopeWithholdsNativeBinders retained (originalCarrier other) withheld)) $
+        fail "withheld dependency confused issued, unknown or differently owned binders"
       revalidateExactScope environment retained >>= either fail pure
       reconciled <- either fail pure (reconcile retained [])
       unless (scopeAvailableOriginalProducts retained == boundedAvailable

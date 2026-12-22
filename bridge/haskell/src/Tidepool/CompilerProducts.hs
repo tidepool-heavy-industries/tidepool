@@ -92,7 +92,7 @@ import Tidepool.ImportAdmission
 import Tidepool.ExactScope
   ( WorldOriginalReference, WorldInputFacts, worldInputsProducer, worldInputsProfile, ExactScope , scopeProducerSha256, scopeSemanticSha256, scopeProducts, scopeRecipeOriginals, scopeExecutionOwners, scopeInterfaces, ExactScopeOriginal(..), ExactProduct(..), ExactOriginalGroup(..), scopeValueInterfaces
   , ExactScopeValidationReason(..), revalidateExactScopesAtWithOutputs
-  , originalCarrier, scopeHistoricalSourceRequirements, scopeAvailableNativeGroupObservations, scopeActivationPreview
+  , originalCarrier, scopeHistoricalSourceRequirements, scopeAvailableNativeGroupObservations, scopeActivationPreview, scopeWithholdsNativeBinders
   , acquireWorldPackageRelation, chargeHeldProducts, FreshOutputSeals, freshOutputSealsFromWrites, freshOutputSealFacts, appendFreshOutputSeals, reuseWorldDependencyEncoding, writeWorldSourceSelection
   , ShippedSources, scopeInterfaceToken, canonicalProofInterfaceBody, canonicalProofOriginalBody, CanonicalInterfaceProof, CanonicalInterfaceAdmission(..), captureRecompiledMetadata, originalGroupFromProjected, ExactInterfaceEvidence(..), sameCanonicalCertificate)
 import Tidepool.ExecutionEncode
@@ -1314,16 +1314,17 @@ newOriginalProductWorklist demand pipelineBasis completedRaw cache executor reus
             _ -> Nothing
       report stage decision reason owner bytes = forM_ reuse $ \identity ->
         emitReuse timing identity stage decision reason owner 1 bytes
-      -- Imported native owners are never eligible for HOME emission. An
-      -- exact preview may reach an unissued group of an admitted carrier.
-      -- Leave that edge unresolved until executable projection distinguishes
-      -- a real dependency from a sibling of the generated entry.
-      acquireOriginal _ owner _ missing
-        | demand == ActivationExecutable
-        , Just (NativeInventory.ExactNativeModule _ product) <-
+      -- Leave withheld dependencies unresolved for executable projection.
+      -- Do not mark their owner attempted: a later group of the same owner
+      -- must independently prove its missing symbols were withheld.
+      recoverable
+        | demand == ActivationExecutable = Map.filterWithKey requiresAcquisition
+        | otherwise = id
+      requiresAcquisition owner missing
+        | Just (NativeInventory.ExactNativeModule scope product) <-
             Map.lookup owner (NativeInventory.inputBasisImportedModules basis)
-        , all (all (`Set.notMember` missing) . originalBinders) (originalGroups product) =
-            pure Nothing
+        , scopeWithholdsNativeBinders scope (originalCarrier product) missing = False
+        | otherwise = True
       acquireOriginal siblings owner producer missing = do
         _ <- either throwIO pure (homeModuleProjectionScope basis owner)
         local <- case sourceInputs of
@@ -1450,7 +1451,7 @@ newOriginalProductWorklist demand pipelineBasis completedRaw cache executor reus
         attempted <- readIORef attemptedRef
         known <- readIORef knownRef
         let missing = requested `Set.difference` known
-            pending = Map.fromListWith Set.union
+            pending = recoverable $ Map.fromListWith Set.union
               [(owner,Set.singleton identity) | identity <- Set.toAscList missing
                 , let owner = symbolOwner identity
                 , toUnitId (moduleUnit owner) `Set.member` hsc_all_home_unit_ids env
@@ -1513,6 +1514,9 @@ newOriginalProductWorklist demand pipelineBasis completedRaw cache executor reus
                 beginSupportSelection basis completedRaw env selected context original
               else pure Nothing
             row <- case selection of
+              Nothing | demand == ActivationExecutable ->
+                throwIO (NativeInventoryBackingFailure
+                  "activation support requires a complete original roster and matching interface")
               Nothing -> Left <$> lower selected original
               Just plan -> pure (Right (PendingSupport original version plan))
             pure (row,remember))

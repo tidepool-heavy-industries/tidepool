@@ -33,7 +33,7 @@ module Tidepool.ExactScope
   , revalidateExactScopesAtWithOutputs
   , extendExactExecutionSources, extendExactExecutionSourcesWithinBudget
   , scopeExecutionNativeOwners
-  , scopeAvailableOriginalProducts, scopeAvailableNativeGroupObservations, scopeHistoricalNativeGroups, scopeHistoricalSourceRequirements, originalCarrier, scopeNativeOriginalResolution
+  , scopeAvailableOriginalProducts, scopeWithholdsNativeBinders, scopeAvailableNativeGroupObservations, scopeHistoricalNativeGroups, scopeHistoricalSourceRequirements, originalCarrier, scopeNativeOriginalResolution
   , originalGroupFromProjected
   , WorldInputFacts, WorldInputPayload, worldInputsPayload, CapturedWorldSources, WorldSourceRoot
   , WorldBinding, WorldBindingRow, worldInputsBindingScope, worldInputsBindings
@@ -897,6 +897,19 @@ scopeAvailableOriginalProducts scope =
   | selected <- scopeProducts scope
   , let AdmittedOriginalCensus _ _ full _ availability =
           census Map.! (originalUnit selected,originalModule selected)]
+  where AdmittedScopeInputs _ _ _ census _ = scopeInputs scope
+
+-- A bounded import can legitimately lack code. Its authenticated census must
+-- still declare every missing symbol. Neither an unrelated carrier nor a
+-- broken lookup for an issued binder can establish unavailability.
+scopeWithholdsNativeBinders :: ExactScope -> Native.HomeOwner -> Set.Set SymbolIdentity -> Bool
+scopeWithholdsNativeBinders scope carrier@(unit,name,_,_,_) missing =
+  case Map.lookup (unit,name) census of
+    Just (AdmittedOriginalCensus _ _ full _ (IssuedGroups issued))
+      | carrier == originalCarrier full, not (Set.null missing) ->
+          all (all (`Set.notMember` missing) . originalBinders) issued
+            && missing `Set.isSubsetOf` Set.fromList (concatMap originalBinders (originalGroups full))
+    _ -> False
   where AdmittedScopeInputs _ _ _ census _ = scopeInputs scope
 
 -- Native dependency observations follow admitted availability, independently of

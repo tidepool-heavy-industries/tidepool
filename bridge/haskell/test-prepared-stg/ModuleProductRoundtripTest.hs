@@ -44,6 +44,7 @@ import System.Directory (copyFile, createDirectoryIfMissing, getFileSize, rename
 import System.FilePath ((</>), takeDirectory)
 import Numeric (showHex)
 import Tidepool.CompilerExecution (withCompilerExecutor, serialCompilerExecutionGrant)
+import Tidepool.CompilerRequest (PreviewOriginalDependenciesUnavailable, requirePreviewProjection)
 import Tidepool.RequestCompletion (finishCompletion)
 import Tidepool.ExtractUtil (getLibdir)
 import Tidepool.ExecutionProjection
@@ -441,7 +442,9 @@ verifyOriginalProductCatalogue work = do
     [] -> fail "catalogue fixture lacks a demanded nonzero ordinal"
   forM_ [shifted, filterPreparedBindings (const True) moduleA] $ \view ->
     case projectHome helper view (Set.singleton 0) of
-      Left (InvalidPreparedRepresentation _) -> pure ()
+      Left failure@(InvalidPreparedRepresentation _) -> do
+        refusal <- try (requirePreviewProjection (Left failure)) :: IO (Either IOError ())
+        either (const (pure ())) (const (fail "preview accepted a filtered original roster")) refusal
       _ -> fail "a filtered view issued an original HOME coordinate"
   separate <- either (fail . show) pure (predict sibling)
   let withSibling = targetContext { projectionAuxiliaryRoots = [projectionEntry sibling] }
@@ -638,6 +641,53 @@ verifyOriginalProductCatalogue work = do
   checkSupport support retainedContext False retainedRows
   checkSupport support retainedContext True retainedRows
   checkSupport collector targetContext True expectedRows
+  -- An executable can reach an unavailable import directly or through an
+  -- local helper. A different entry in the same cached support module
+  -- must still run. Compare actual projected bodies with the independent
+  -- traversal of the full emitted catalogue, including original ordinals.
+  coldSupport <- Products.newOriginalProjectionCollector
+  let selectSupport cache root = do
+        plan <- beginSupportSelection (pprNativeInputBasis result) cache env
+          (pprProductInterfaces result) targetContext moduleB
+          >>= maybe (fail "activation support lost its original roster") pure
+        let close demanded current =
+              let (next,imports) = extendSupportSelection demanded current
+              in if Set.null imports then next else close imports next
+        (_,row) <- finishSupportSelection (close (Set.singleton root) plan)
+        pure (\available -> settleOriginalHomeModuleProducts env available [indexedOriginalRaw row])
+      expectedSupport root = Map.filterWithKey
+        (\(_,name,_) _ -> name == moduleNameString (moduleName (pmModule moduleB)))
+        (baseline [root])
+      checkAvailable root (settled,missingImports) =
+        unless (Set.null missingImports && eagerRows settled == expectedSupport root) $
+          fail ("support selection leaked or lost a group " ++ show (root,missingImports,Map.keys (eagerRows settled)))
+      executable root = do
+        program <- either (fail . show) pure (selectedProgram [moduleB]
+          (Schema.symbolModule root) (Schema.symbolOccurrence root))
+        pure (\available -> Products.requireOriginalExecutableGlobals env available (Schema.programGlobals program))
+      indirect = projectionEntry driver
+      independent = projectionEntry sibling
+  unless (Map.size (expectedSupport indirect) > Map.size (expectedSupport entry)
+      && Map.member entryGroup (expectedSupport indirect)
+      && Map.disjoint (expectedSupport independent) (expectedSupport indirect)) $
+    fail "support fixture lost its transitive or independent entry"
+  forM_ [indirect,entry,independent] $ \root -> do
+    checkExecutable <- executable root
+    requirePreviewProjection (checkExecutable (Set.singleton safe))
+    forM_ [coldSupport,collector] $ \cache -> do
+      settle <- selectSupport cache root
+      checkAvailable root (settle (Set.singleton safe))
+      let unavailable@(withdrawn,missingImports) = settle Set.empty
+      case checkExecutable Set.empty of
+        Right () | root == independent -> checkAvailable root unavailable
+        Left failure@(UnavailableOriginalHomeDependencies [symbol])
+          | root /= independent, symbol == safe, missingImports == Set.singleton safe
+          , [(owner,Left reason)] <- preparedModuleProductOutcomes withdrawn
+          , owner == pmModule moduleB, reason == failure -> do
+              outcome <- try (requirePreviewProjection (checkExecutable Set.empty))
+                :: IO (Either PreviewOriginalDependenciesUnavailable ())
+              either (const (pure ())) (const (fail "missing executable dependency was accepted")) outcome
+        _ -> fail ("support availability disagrees with the projected executable " ++ show (root,missingImports))
   -- Auxiliary roots carry their answer types. Equal coordinates alone do
   -- not authorize reuse across a change of role, even for a known helper.
   unless (together == jointRows && changed together combined == Set.toAscList
