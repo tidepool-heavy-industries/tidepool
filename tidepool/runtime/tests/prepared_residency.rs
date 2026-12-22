@@ -769,14 +769,18 @@ fn custody_resume_classifies_rejected_frame_and_consumed_failure() {
 fn parcel_crosses_two_resident_sessions_sharing_one_image_registry() {
     use std::sync::Arc;
     use tidepool_runtime::session::ImageRegistry;
+    use tidepool_toolchain::timing::{HostWorkCounter as C, HostWorkObservation};
 
     let registry = Arc::new(ImageRegistry::new());
     let mut left = Notebook::with_images(&[], Arc::clone(&registry));
     let mut right = Notebook::with_images(&[], Arc::clone(&registry));
 
     let warm = left.prepare_expression("pure (0 :: Int)");
-    left.expression(&warm);
-    right.expression(&warm);
+    for machine in [&mut left, &mut right] {
+        let work = HostWorkObservation::new();
+        work.scope(|| machine.expression(&warm));
+        assert_eq!(work.snapshot().get(C::NativeApplySupportPrepared), 1);
+    }
 
     // Install the same immutable compiler output under each machine's source owner.
     let TurnResult::Bind {
@@ -809,12 +813,22 @@ fn parcel_crosses_two_resident_sessions_sharing_one_image_registry() {
         notebook.generation = generation.0;
         notebook.injected.push(binder.module.clone());
     };
-    install(&mut left);
+    let work = HostWorkObservation::new();
+    work.scope(|| install(&mut left));
     let hits_before_sibling = registry.hits();
-    install(&mut right);
+    let misses_before_sibling = registry.misses();
+    work.scope(|| install(&mut right));
+    let counts = work.snapshot();
+    assert_eq!(counts.get(C::NativeApplySupportPrepared), 0);
+    assert_eq!(counts.get(C::NativeApplySupportPinned), 2);
     assert!(
         registry.hits() > hits_before_sibling,
         "the sibling installation must reuse the original compiled image"
+    );
+    assert_eq!(
+        registry.misses(),
+        misses_before_sibling,
+        "the second installation must reuse both the support images and the binding"
     );
     let root = tidepool_codegen::scope::ScopeId::ROOT;
     let left_binding = left.session.current_binding_in(root, "held").unwrap();

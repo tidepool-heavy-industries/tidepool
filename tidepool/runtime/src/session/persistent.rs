@@ -1184,9 +1184,10 @@ impl PersistentSession {
         source.admit_original(&targets.source, target)?;
         let compiled = super::turn::CompiledTurn::from_runtime_target(targets, name)
             .map_err(|error| PreparedRuntimeError::NativeSourceEvidence(Box::new(error)))?;
-        let plan = super::prepared::ClosedInstantiationPlan::prepare(
+        let plan = super::prepared::ClosedInstantiationPlan::prepare_for_engine(
             &compiled,
             &self.certified_image_registry(),
+            self.prepared(),
         )?;
         let origin = super::resident::CapturedSourceOrigin::from_runtime_targets(targets);
         self.install_closed_turn_in(scope, compiled.table(), &plan, &origin)

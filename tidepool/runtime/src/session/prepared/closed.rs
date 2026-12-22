@@ -83,7 +83,7 @@ impl ClosedPackageDefinition<'_> {
 }
 
 /// Images borrow their bodies and ordered child choices from one linked owner.
-/// Closed plans retain all images. Checked plans start at direct imports.
+/// Closed plans retain all dependencies. Checked plans start at direct imports.
 /// They also hold every executable descendant, so the live permit
 /// walk can stop at installed slots or expand fresh ones without compiling.
 pub(in crate::session) struct NativeInstantiationPlan {
@@ -130,21 +130,23 @@ impl ClosedInstantiationPlan {
         compiled: &super::super::turn::CompiledTurn,
         registry: &ImageRegistry,
     ) -> Result<Self, PreparedRuntimeError> {
-        Self::prepare_code(&compiled.code(), registry)
+        Self::prepare_for_engine(compiled, registry, None)
     }
-    pub(in crate::session) fn prepare_code(
-        code: &super::super::turn::TurnCode<'_>,
+    pub(in crate::session) fn prepare_for_engine(
+        compiled: &super::super::turn::CompiledTurn,
         registry: &ImageRegistry,
+        engine: Option<&PreparedEngine>,
     ) -> Result<Self, PreparedRuntimeError> {
-        Self::restrict(Arc::new(NativeInstantiationPlan::prepare_code(
-            code, registry,
+        Self::restrict(Arc::new(NativeInstantiationPlan::prepare_for_engine(
+            &compiled.code(),
+            registry,
+            engine,
         )?))
     }
     pub(in crate::session) fn restrict(
         native: Arc<NativeInstantiationPlan>,
     ) -> Result<Self, PreparedRuntimeError> {
-        if !matches!(native.preparation, ImagePreparation::Closed)
-            || matches!(native.apply_support, ApplySupport::Pinned)
+        if native.is_checked()
             || native
                 .linked
                 .imports()
@@ -172,8 +174,13 @@ impl ClosedInstantiationPlan {
 
 #[derive(Clone, Copy)]
 pub(super) enum ImagePreparation {
+    /// Reusable startup, prototype and renderer plans carry their own helpers.
     Closed,
-    Checked { apply_pinned: bool },
+    /// An immediate installation can use the current engine's permanent helper.
+    ClosedWithPinnedSupport,
+    Checked {
+        apply_pinned: bool,
+    },
 }
 
 impl NativeInstantiationPlan {
@@ -203,10 +210,11 @@ impl NativeInstantiationPlan {
         if !Arc::ptr_eq(linked.prepared(), code.prepared_owner()) {
             return Err(PreparedRuntimeError::certified_target_owners());
         }
+        let apply_pinned = engine.is_some_and(|e| e.apply_host.is_some());
         let mode = if checked {
-            ImagePreparation::Checked {
-                apply_pinned: engine.is_some_and(|e| e.apply_host.is_some()),
-            }
+            ImagePreparation::Checked { apply_pinned }
+        } else if apply_pinned {
+            ImagePreparation::ClosedWithPinnedSupport
         } else {
             ImagePreparation::Closed
         };
@@ -219,7 +227,7 @@ impl NativeInstantiationPlan {
         mode: ImagePreparation,
     ) -> Result<Self, PreparedRuntimeError> {
         let mut programs = BTreeMap::new();
-        if !matches!(mode, ImagePreparation::Closed) {
+        if matches!(mode, ImagePreparation::Checked { .. }) {
             for slot in linked.imports() {
                 if let LinkedNativeTargetImport::Code { acquired, .. } = slot {
                     Self::prepare_dependency(acquired.code(), registry, &mut programs)?;
@@ -245,6 +253,7 @@ impl NativeInstantiationPlan {
         .map_err(PreparedRuntimeError::Compile)?;
         let pinned = match mode {
             ImagePreparation::Closed => false,
+            ImagePreparation::ClosedWithPinnedSupport => true,
             ImagePreparation::Checked { apply_pinned } => {
                 Self::prepare_descendants(registry, &mut programs)?;
                 apply_pinned
@@ -454,12 +463,20 @@ impl NativeInstantiationPlan {
                 .and_then(|certification| certification.linked_target.as_ref())
                 .is_some_and(|linked| Arc::ptr_eq(linked, &self.linked))
     }
-    pub(in crate::session) fn has_request_sites(&self) -> bool {
-        !self.linked.prepared().sites().is_empty()
-            || self
-                .programs
-                .values()
-                .any(|program| !program.code().body().definitions().sites().is_empty())
+    /// Only checked bundles are tied to a live machine admission. A reusable
+    /// closed bundle must install on a cold machine and carry no request sites.
+    pub(super) fn can_bundle(&self) -> bool {
+        match self.preparation {
+            ImagePreparation::Checked { .. } => true,
+            ImagePreparation::ClosedWithPinnedSupport => false,
+            ImagePreparation::Closed => {
+                self.linked.prepared().sites().is_empty()
+                    && self
+                        .programs
+                        .values()
+                        .all(|program| program.code().body().definitions().sites().is_empty())
+            }
+        }
     }
     pub(in crate::session) fn target_image(&self) -> &Arc<CompiledProgram> {
         &self.target

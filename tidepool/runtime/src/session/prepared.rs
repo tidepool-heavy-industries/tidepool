@@ -989,7 +989,7 @@ impl NativeImagePlan {
 
 impl NativeImageBundle {
     fn from_plan(plan: NativeInstantiationPlan) -> Result<Self, PreparedRuntimeError> {
-        if !plan.is_checked() && plan.has_request_sites() {
+        if !plan.can_bundle() {
             return Err(PreparedRuntimeError::certified_target_owners());
         }
         Ok(Self(NativeImagePlan::new(plan)?))
@@ -6097,6 +6097,98 @@ pub(super) mod tests {
             .expect("install the same complete producer in its actual target scope")
             .into_parts();
         (program, admission, placement)
+    }
+
+    #[test]
+    fn closed_turns_reuse_pinned_apply_support_only_for_immediate_installation() {
+        use crate::session::{resident::CapturedSourceOrigin, turn, PersistentSession};
+        use tidepool_codegen::scope::ScopeId;
+        use tidepool_toolchain::timing::{HostWorkCounter as C, HostWorkObservation};
+
+        tidepool_testing::eval_harness::require_extract();
+        let source = turn::assemble_expression_module(
+            "{-# LANGUAGE DataKinds #-}\nmodule ApplySupport where\nimport Control.Monad.Freer (Eff)\n",
+            "result", "'[]", "pure (42 :: Int)", turn::ExpressionLift::Effectful,
+        );
+        let target = turn::PREPARED_SCAFFOLD_TARGET;
+        let targets = tidepool_testing::with_settlement(|report| {
+            crate::compile_runtime_targets(
+                &tidepool_toolchain::artifacts::CompileInvocation {
+                    source: &source,
+                    targets: &[target],
+                    include: &[tidepool_testing::eval_harness::prelude_path()],
+                    fallback_module_name: "ApplySupport",
+                },
+                |_, _, _| {},
+                report,
+            )
+        })
+        .unwrap();
+        let compiled = turn::CompiledTurn::from_runtime_target(&targets, target).unwrap();
+        let mut warm = PersistentSession::new(None, crate::DEFAULT_NURSERY_SIZE);
+        let registry = warm.certified_image_registry();
+        let install = |machine: &mut PersistentSession| {
+            let (program, _placement) = targets.install_in(machine, target).unwrap();
+            let engine = machine.require_prepared().unwrap();
+            assert!(engine.unpin(program));
+            assert_isolated_apply_support(engine)
+        };
+        let original = install(&mut warm);
+        let work = HostWorkObservation::new();
+        assert_eq!(work.scope(|| install(&mut warm)), original);
+        assert_eq!(work.snapshot().get(C::NativeApplySupportPrepared), 0);
+        assert_eq!(work.snapshot().get(C::NativeApplySupportPinned), 1);
+
+        let prepare = |engine| {
+            NativeInstantiationPlan::prepare_for_engine(&compiled.code(), &registry, engine)
+                .unwrap()
+        };
+        assert!(matches!(
+            NativeImageBundle::from_plan(prepare(warm.prepared())),
+            Err(PreparedRuntimeError::CertifiedTargetOwners { .. })
+        ));
+        let NativeImagePlan::Closed(portable) =
+            NativeImageBundle::from_plan(prepare(None)).unwrap().0
+        else {
+            panic!("portable code must retain its own support");
+        };
+        let pinned =
+            ClosedInstantiationPlan::prepare_for_engine(&compiled, &registry, warm.prepared())
+                .unwrap();
+        let origin = CapturedSourceOrigin::from_runtime_targets(&targets);
+        let mut cold = PersistentSession::new(None, crate::DEFAULT_NURSERY_SIZE);
+        let settled = cold
+            .with_source_compiler_transaction(
+                targets.source.clone(),
+                tidepool_toolchain::artifacts::CompileWorkload::Foreground,
+                crate::CompilerTransactionCancellation::new(),
+                None,
+                |_| {},
+                |session, _| {
+                    assert!(matches!(
+                        session.install_closed_turn_in(
+                            ScopeId::ROOT,
+                            compiled.table(),
+                            &pinned,
+                            &origin
+                        ),
+                        Err(PreparedRuntimeError::SourceScopeAdmission)
+                    ));
+                    assert!(!session.is_bootstrapped());
+                    let (program, _, _) = session
+                        .install_closed_turn_in(ScopeId::ROOT, compiled.table(), &portable, &origin)
+                        .unwrap()
+                        .into_parts();
+                    let engine = session.require_prepared().unwrap();
+                    assert!(engine.unpin(program));
+                    assert_isolated_apply_support(engine);
+                },
+            )
+            .unwrap();
+        assert!(matches!(
+            settled.close(),
+            crate::CompilerTransactionClose::NotStarted
+        ));
     }
 
     #[test]
