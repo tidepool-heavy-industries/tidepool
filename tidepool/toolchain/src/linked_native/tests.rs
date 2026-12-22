@@ -453,6 +453,7 @@ pub(crate) fn assert_borrowed_cohort_witnesses(
         }
         if witnessed == 0 {
             assert_held_selection(&held, &original);
+            assert_package_slices(incoming, incoming_manifest_stage);
         }
         for node in original {
             let borrowed = &incoming.closure().occurrences[&node.occurrence()];
@@ -498,6 +499,129 @@ pub(crate) fn assert_borrowed_cohort_witnesses(
     witnessed
 }
 
+/// Compare a mixed target with the ordinary full projection from the same
+/// issued nodes, including the charges for skipped grants and selectors.
+fn assert_package_slices(target: &LinkedNativeTarget, current: [u8; 32]) {
+    use crate::host_work::{HostWorkCounter as C, HostWorkObservation};
+    let owner = target.closure();
+    let entry = match target.entry_occurrence() {
+        Some(NativeOccurrenceId::Home(binding)) => Some(binding),
+        _ => None,
+    };
+    let roots = owner
+        .acquired()
+        .filter(|node| matches!(node.occurrence(), NativeOccurrenceId::Home(_)))
+        .chain(target.imports().iter().filter_map(|import| match import {
+            LinkedNativeTargetImport::Code { acquired, .. }
+                if matches!(acquired.occurrence(), NativeOccurrenceId::Package { .. }) =>
+            {
+                Some(acquired.clone())
+            }
+            _ => None,
+        }))
+        .collect::<Vec<_>>();
+    let project = |cut| {
+        let operation = InventoryOperation::new(Default::default());
+        let mut nodes = BTreeMap::new();
+        let mut traversal = AcquiredOccurrenceTraversal::default();
+        let mut package_heads = vec![];
+        let mut observe = |candidate: NativeClosureCandidate| {
+            nodes.insert(candidate.node().occurrence(), candidate);
+            Ok(())
+        };
+        for root in &roots {
+            if cut && root.node().home_grant().is_some() {
+                traversal
+                    .visit_until(
+                        root,
+                        Some(&mut |head| package_heads.push(head)),
+                        &mut observe,
+                    )
+                    .unwrap();
+            } else {
+                traversal.visit(root, &mut observe).unwrap();
+            }
+        }
+        let packages = InheritedPackages::select(package_heads.iter(), current);
+        for head in package_heads {
+            if !packages.contains(&head.occurrence()) {
+                traversal.visit(&head, &mut observe).unwrap();
+            }
+        }
+        let (issued, _) = AcquiredNativeClosure::from_selection(
+            roots.iter().map(AcquiredNativeCode::occurrence).collect(),
+            entry,
+            packages,
+            &nodes,
+            crate::artifact_inventory::OrderedCustodyAssembly::begin(
+                &owner.artifacts().inventory().empty_view(),
+            )
+            .unwrap(),
+            &operation,
+        )
+        .unwrap();
+        assert_eq!(issued.recorded_facts(), owner.recorded_facts());
+        assert_eq!(issued.record_bytes(), owner.record_bytes());
+        assert_eq!(issued.identity(), owner.identity());
+        (issued, operation.work_usage().unwrap())
+    };
+    let full = HostWorkObservation::new();
+    let (_, charged) = full.scope(|| project(false));
+    let other = AcquiredNativeClosure::from_occurrences(
+        owner.acquired().map(|row| row.node().clone()).collect(),
+        crate::artifact_inventory::OrderedCustodyAssembly::begin(
+            &owner.artifacts().inventory().empty_view(),
+        )
+        .unwrap(),
+        &InventoryOperation::new(Default::default()),
+    )
+    .unwrap();
+    assert_eq!(other.record_bytes(), owner.record_bytes());
+    let cut = HostWorkObservation::new();
+    let (issued, reused) = cut.scope(|| project(true));
+    assert_eq!(charged, reused);
+    let full = full.snapshot();
+    let cut = cut.snapshot();
+    let mut skipped = 0;
+    for (&stage, slice) in &owner.occurrences.packages.0 {
+        if stage == current {
+            continue;
+        }
+        skipped += slice.members.len() as u64;
+        assert!(Arc::ptr_eq(&issued.occurrences.packages.0[&stage], slice));
+        let heads: Vec<_> = slice
+            .roots
+            .iter()
+            .map(|&id| owner.get(id).unwrap())
+            .collect();
+        assert_eq!(
+            InheritedPackages::select(heads.iter(), stage).len(),
+            0,
+            "current receipts require conflict checks"
+        );
+        assert_eq!(
+            InheritedPackages::select(heads.iter().skip(1), current).len(),
+            0,
+            "missing root"
+        );
+        let same_record = other.get(heads[0].occurrence()).unwrap();
+        assert_eq!(
+            InheritedPackages::select(heads.iter().chain([&same_record]), current).len(),
+            0,
+            "distinct owners with equal bytes"
+        );
+    }
+    assert!(skipped > 0);
+    for counter in [
+        C::NativeOccurrenceNodeVisit,
+        C::NativeClosureDemandNodeVisit,
+        C::NativeClosureConstructionNodeVisit,
+        C::NativeClosureInheritedInteriorVisit,
+    ] {
+        assert_eq!(full.get(counter) - cut.get(counter), skipped);
+    }
+}
+
 /// Compare a projected cohort with a cold check of its independently
 /// expanded exact rows. The enclosing compiler fixture supplies the grants.
 fn assert_held_selection(root: &AcquiredNativeCode, expected: &[NativeAcquiredOccurrence]) {
@@ -523,6 +647,8 @@ fn assert_held_selection(root: &AcquiredNativeCode, expected: &[NativeAcquiredOc
     let project = |rows: &BTreeMap<_, NativeClosureCandidate>, roots| {
         AcquiredNativeClosure::from_selection(
             roots,
+            None,
+            Default::default(),
             rows,
             begin(),
             &InventoryOperation::new(Default::default()),

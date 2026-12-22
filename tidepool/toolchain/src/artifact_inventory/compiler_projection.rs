@@ -1277,7 +1277,7 @@ pub(crate) fn link_native_target(
     let mut current = BTreeMap::new();
     let mut home_drafts = Vec::new();
     let mut prior_owners = Vec::new();
-    let mut held_nodes = BTreeMap::<NativeOccurrenceId, ObservedNativeOccurrence>::new();
+    let mut package_heads = Vec::new();
     let mut inherited_occurrences = crate::linked_native::AcquiredOccurrenceTraversal::default();
     let mut artifacts = super::OrderedCustodyAssembly::begin(
         &sources.acquired_artifacts().inventory().empty_view(),
@@ -1406,16 +1406,11 @@ pub(crate) fn link_native_target(
                             package: acquired.occurrence(),
                             closure: *acquired.closure().identity(),
                         });
-                        inherited_occurrences.visit(acquired, |retained| {
-                            merge_native_occurrence(
-                                &mut held_nodes,
-                                retained,
-                                Arc::clone(&origin),
-                                NativeOccurrenceConflictSite::HeldPackageDependency,
-                                &conflict_context,
-                                operation,
-                            )
-                        })?;
+                        package_heads.push((
+                            acquired.clone(),
+                            origin,
+                            NativeOccurrenceConflictSite::HeldPackageDependency,
+                        ));
                         DraftPackage::Held(acquired.clone())
                     };
                     drafts.insert(slot, draft);
@@ -1562,7 +1557,7 @@ pub(crate) fn link_native_target(
             "linked occurrence plan changed its selected cardinality",
         ));
     }
-    let mut nodes = held_nodes;
+    let mut nodes = BTreeMap::new();
     let mut linked = linked.into_iter();
     for (index, node) in linked.by_ref().take(home_rows.len()).enumerate() {
         if let Some(prior) = &prior_owners[index] {
@@ -1583,16 +1578,26 @@ pub(crate) fn link_native_target(
                 root: home_rows[index].binding(),
                 closure: *prior.closure().identity(),
             });
-            inherited_occurrences.visit(prior, |original| {
-                merge_native_occurrence(
-                    &mut nodes,
-                    original,
-                    Arc::clone(&origin),
-                    NativeOccurrenceConflictSite::SelectedHomeHistory,
-                    &conflict_context,
-                    operation,
-                )
-            })?;
+            inherited_occurrences.visit_until(
+                prior,
+                Some(&mut |package| {
+                    package_heads.push((
+                        package,
+                        Arc::clone(&origin),
+                        NativeOccurrenceConflictSite::SelectedHomeHistory,
+                    ));
+                }),
+                |original| {
+                    merge_native_occurrence(
+                        &mut nodes,
+                        original,
+                        Arc::clone(&origin),
+                        NativeOccurrenceConflictSite::SelectedHomeHistory,
+                        &conflict_context,
+                        operation,
+                    )
+                },
+            )?;
         } else {
             operation
                 .reserve::<NativeOccurrenceOrigin>(1)
@@ -1609,6 +1614,27 @@ pub(crate) fn link_native_target(
                     }),
                 },
             );
+        }
+    }
+    let packages = crate::linked_native::InheritedPackages::select(
+        package_heads.iter().map(|(head, _, _)| head),
+        stage_id,
+    );
+    operation
+        .reserve::<Arc<NativeOccurrenceOrigin>>(packages.len())
+        .map_err(|error| CompileError::CompilerEvidence(Box::new(error.into())))?;
+    for (head, origin, site) in package_heads {
+        if !packages.contains(&head.occurrence()) {
+            inherited_occurrences.visit(&head, |candidate| {
+                merge_native_occurrence(
+                    &mut nodes,
+                    candidate,
+                    Arc::clone(&origin),
+                    site,
+                    &conflict_context,
+                    operation,
+                )
+            })?;
         }
     }
     for (occurrence, node) in reached.iter().zip(linked) {
@@ -1638,8 +1664,14 @@ pub(crate) fn link_native_target(
         }),
         _ => None,
     }));
-    let (closure, linked_home) =
-        AcquiredNativeClosure::from_selection(roots, &nodes, artifacts, operation)?;
+    let (closure, linked_home) = AcquiredNativeClosure::from_selection(
+        roots,
+        sources.entry_binding(),
+        packages,
+        &nodes,
+        artifacts,
+        operation,
+    )?;
     drop(nodes);
     let current = Arc::new(current);
     let entry_occurrence = sources.entry_binding().map(NativeOccurrenceId::Home);

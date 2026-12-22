@@ -2750,6 +2750,12 @@ fn same_stage_home_package_history_is_coherent_for_later_demand() {
         let borrowed = work.get(C::NativeClosureReuseNode);
         let internal = work.get(C::NativeClosureReuseEdge);
         let constructed = work.get(C::NativeClosureConstructionNodeVisit);
+        let reused = work.get(C::NativeClosureWholeOwnerReuse);
+        let interior = work.get(C::NativeClosureInheritedInteriorVisit);
+        assert!(
+            reused > 0,
+            "the later target must adopt the shared package slice"
+        );
         let checked = work.get(C::NativeClosureConstructionEdgeVisit);
         assert_eq!(
             constructed, demanded,
@@ -2760,7 +2766,7 @@ fn same_stage_home_package_history_is_coherent_for_later_demand() {
             checked < 2 * edges,
             "inherited slots must avoid redundant checks and selector allocation"
         );
-        eprintln!("native closure reverse={reverse} demanded={demanded} slots={edges} held={borrowed} internal={internal} record_visits={constructed} checked_or_issued={checked}");
+        eprintln!("native closure reverse={reverse} demanded={demanded} slots={edges} held={borrowed} internal={internal} record_visits={constructed} checked_or_issued={checked} reused_slices={reused} inherited_visits={interior}");
         let targets = [0, 1, 3].map(|index| {
             program.items()[index]
                 .native_products()
