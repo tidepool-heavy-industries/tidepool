@@ -1177,12 +1177,9 @@ encodeSettledModuleProduct :: Maybe OriginalProjectionCache -> SettledModuleGrou
   -> IO (Bool, ModuleProductEncoding, IO ())
 encodeSettledModuleProduct cache (SettledModuleGroups owner origin evidence) interface =
   case origin of
-    -- A selected roster is reassembled for each consumer. The first leaf
-    -- narrows lookup only. The encoder checks every surviving leaf in order,
-    -- coverage, owner and the interface before sharing the singleton.
     Just (RawModuleProducts (OriginalModuleSemantics SelectedOriginal _ _) _) ->
-      issue (NE.head encoded) (SelectedModuleGroups encoded)
-    Just raw -> issue raw complete
+      issue (SelectedModuleGroups encoded)
+    Just _ -> issue complete
     Nothing -> freshRow complete
   where
     unit = Text.pack (unitString (moduleUnit owner))
@@ -1192,22 +1189,17 @@ encodeSettledModuleProduct cache (SettledModuleGroups owner origin evidence) int
     encoded = fmap projectedGroupEncoding evidence
     complete = CompleteModuleGroups (NE.toList encoded)
     freshRow groups = pure (False,prepareModuleProductEncodingFromGroups unit name bytes groups,pure ())
-    issue :: a -> ModuleProductGroups -> IO (Bool, ModuleProductEncoding, IO ())
-    issue anchor groups = case cache >>= originalProjectionRowOwner of
+    issue groups = case cache >>= originalProjectionRowOwner of
       Nothing -> freshRow groups
       Just inputs -> do
-        token <- evaluate anchor >>= makeStableName
-        previous <- lookupModuleRowDonor inputs key token
-        hit <- case previous of
-          Just donor -> reuseModuleProductDonor donor unit name (artifactDigestBytes interface) (BS.length bytes) groups
-          Nothing -> pure Nothing
-        case hit of
+        previous <- lookupModuleRowDonor inputs key
+        case previous >>= (\donor -> reuseModuleProductDonor donor unit name bytes groups) of
           Just encoding -> pure (True,encoding,pure ())
           Nothing -> do
             let (fresh,charge,materialize) = retainModuleProductDonor unit name bytes groups
                 publish = do
                   (_,_,available) <- moduleRowRetention inputs
-                  when (charge <= available) $ materialize >>= publishModuleRowDonor inputs key token
+                  when (charge <= available) $ materialize >>= publishModuleRowDonor inputs
             pure (False,fresh,publish)
 
 preparedModuleProductOmissions :: PreparedModuleProducts

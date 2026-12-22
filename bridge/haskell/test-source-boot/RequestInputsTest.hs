@@ -2818,13 +2818,12 @@ ownedScopeInputReuse = withTiming $ withScratch $ \work ->
             (encoded,charge,createDonor) = retainModuleProductDonor unit name interface (CompleteModuleGroups [])
             limit = sum imageSizes + charge + 4096
         donor <- createDonor
-        token <- makeStableName encoded
         withFixtureEnvironment "TIDEPOOL_RETAINED_ORIGINAL_INPUT_BYTES" (show limit) $ do
           shared <- newExactInputOwner
           (_,images) <- captureDiagnostics (readExactScopeWithOwner shared thirdPath >>= either fail pure)
           let imageBytes = total "original_inputs.retained_encoded_bytes" images
               reserved = limit - imageBytes - charge
-              publish = publishModuleRowDonor shared (unit,name) token donor
+              publish = publishModuleRowDonor shared donor
           unless (reserved > 0 && imageBytes > 0) (fail "combined retention lacks disjoint positive owners")
           commitWorldInputRetention shared emptyWorldPayloads reserved (pure ())
           publish
@@ -6247,8 +6246,8 @@ worldSelectedHomeSupport = withCapturedWorldContext $ \handles work producer pro
                 Just 0 | index == 0 -> pure ()
                 Just n | index > 0 && n > 0 -> pure ()
                 other -> fail ("unexpected checked HOME roster reuse for " ++ label ++ ": " ++ show other)
-              -- Each recipe has a new scaffold. Only the support owner
-              -- can hit, and it must satisfy the entire current demand.
+              -- Replaying the same input shares both support and scaffold
+              -- rows. A different expression can still share exact support.
               unless (stageCounter executableOffset hits == Just expectedHits
                   && (expectedRows == 0 || stageCounter executableOffset preparedHits == Just 1)
                   && (stageCount > 1 || stageCounter executableOffset rows == Just expectedRows)
@@ -6317,13 +6316,17 @@ worldSelectedHomeSupport = withCapturedWorldContext $ \handles work producer pro
   unless (afterDeclaration == complete)
     (fail "an earlier declaration was treated as an import prologue")
   [first,replayed,repeated,joint,otherOnly,expanded,afterComplete] <- runHistoryChecking (const False) checkDiagnostics
-    [("first",[entry],0,[2],0),("direct-replay",[entry],1,[0],1),("repeat",[repeatEntry],1,[0],1)
+    [("first",[entry],0,[2],0),("direct-replay",[entry],1,[0],2),("repeat",[repeatEntry],1,[0],1)
     ,("grow",[both],0,[1],0),("later",[sibling],1,[0],0)
-    ,("complete",[entry,sibling,later],0,[],0),("after-complete",[entry],1,[],0)]
+    ,("complete",[entry,sibling,later],0,[],0),("after-complete",[entry],1,[],1)]
   [reverseFirst,reverseJoint,reverseOther] <- runHistoryWith (== 1)
     [("reverse",[sibling],0,[1],0),("reverse-grow",[both],0,[2],0),("reverse-later",[entry],1,[0],0)]
   coldProducts <- readUnofferedWorldProducts (work </> "first" </> "stage-0")
   warmProducts <- readUnofferedWorldProducts (work </> "direct-replay" </> "stage-0")
+  -- The full support demand replaced the earlier selection. The original
+  -- scaffold can still hit, and the narrower support must be reissued.
+  afterProducts <- readUnofferedWorldProducts (work </> "after-complete" </> "stage-0")
+  unless (coldProducts == afterProducts) (fail "narrowing HOME demand changed an earlier cell's rows")
   let dependencies label = BS.readFile (work </> label </> "stage-0" </> "dependencies.cbor")
   coldDependencies <- dependencies "first"
   warmDependencies <- dependencies "direct-replay"

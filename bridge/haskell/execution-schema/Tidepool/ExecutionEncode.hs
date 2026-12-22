@@ -7,7 +7,7 @@ module Tidepool.ExecutionEncode
   ( encodeSymbol, encodeTypeIdentity, encodeConstructorIdentity, encodeWireProgram, encodeProjectedGroup, encodeModuleProducts
   , ModuleProductEncoding, prepareModuleProductEncoding
   , moduleProductInput, moduleProductBytes, moduleProductDigest, moduleProductSize, encodeModuleProductInventory
-  , ModuleProductDonor, retainModuleProductDonor, reuseModuleProductDonor, moduleProductDonorCharge
+  , ModuleProductDonor, retainModuleProductDonor, reuseModuleProductDonor, moduleProductDonorOwner, moduleProductDonorCharge
   , ProjectedGroupEncoding, prepareProjectedGroupEncoding, ModuleProductGroups(..), prepareModuleProductEncodingFromGroups
   , projectedGroupEncodingInput, projectedGroupEncodingBytes, encodePackageGroup
   ) where
@@ -16,7 +16,6 @@ import Codec.CBOR.Encoding
 import Codec.CBOR.Write (toStrictByteString)
 import Crypto.Hash.SHA256 qualified as SHA256
 import Control.Exception (evaluate)
-import System.Mem.StableName (StableName, makeStableName)
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
 import Data.ByteString.Builder (word64BE, toLazyByteString)
@@ -174,13 +173,25 @@ cborWidth len | len < 24 = 1
               | len <= 0xffffffff = 5
               | otherwise = 9
 
--- | A donor contains only wire bytes, their digests and non-owning physical
--- group identities. A restored result uses the current semantic groups.
-data ModuleProductDonor = ModuleProductDonor !ModuleProductFrame !Text !Text !ByteString !ByteString
-  ![StableName ProjectedGroupEncoding] !ByteString !ByteString !Integer
+-- A retained row owns one sealed wire allocation. Each slice points into
+-- that allocation, so the row neither pins a GHC session nor retains a
+-- second set of projected group encodings.
+data ModuleProductDonor = ModuleProductDonor
+  { donorFrame :: !ModuleProductFrame
+  , donorUnit :: !Text
+  , donorModule :: !Text
+  , donorInterface :: !ByteString
+  , donorGroups :: ![ByteString]
+  , donorBytes :: !ByteString
+  , donorDigest :: !ByteString
+  , donorCharge :: !Integer
+  }
 
 moduleProductDonorCharge :: ModuleProductDonor -> Integer
-moduleProductDonorCharge (ModuleProductDonor _ _ _ _ _ _ _ _ charge) = charge
+moduleProductDonorCharge = donorCharge
+
+moduleProductDonorOwner :: ModuleProductDonor -> (Text, Text)
+moduleProductDonorOwner donor = (donorUnit donor, donorModule donor)
 
 retainModuleProductDonor :: Text -> Text -> ByteString -> ModuleProductGroups
   -> (ModuleProductEncoding, Integer, IO ModuleProductDonor)
@@ -189,38 +200,40 @@ retainModuleProductDonor unit owner interface selected = (result, charge, publis
     (frame,groups) = framedGroups selected
     result = prepareModuleProductEncodingFromGroups unit owner interface selected
     -- Four bytes per name character cover UTF-8. Fixed and per-group
-    -- allowances cover digest, map/queue nodes and the stable-name list.
+    -- allowances cover the seal, map and queue nodes, and list of slices.
     charge = moduleProductSize result + 296
       + 4 * (toInteger (Text.length unit) + toInteger (Text.length owner)) + 64 * toInteger (length groups)
-    publish = do
-      keys <- mapM (\group -> evaluate group >>= makeStableName) groups
-      let bytes = moduleProductBytes result
-          -- These are the exact fields preceding the actual interface in the
-          -- singleton. Slicing here keeps one owned wire allocation.
-          prefix = toStrictByteString (moduleProductPrefix frame 1 <> encodeListLen 4
-            <> encodeString unit <> encodeString owner)
-          len = BS.length interface
-          iface = BS.take len (BS.drop (BS.length prefix + fromInteger (cborWidth (toInteger len))) bytes)
-      evaluate (ModuleProductDonor frame (Text.copy unit) (Text.copy owner) iface (SHA256.hash iface)
-        keys bytes (moduleProductDigest result) charge)
+    bytes = moduleProductBytes result
+    -- The singleton ends with the interface and a definite-length array
+    -- of byte strings. Peel the payloads from the end, forcing each slice
+    -- before publication so no thunk retains a projected group.
+    width = fromInteger . cborWidth . toInteger
+    peel (!end, !slices) group =
+      let len = BS.length (projectedGroupEncodingBytes group)
+          start = end - len
+          !payload = BS.take len (BS.drop start bytes)
+       in (start - width len, payload : slices)
+    (afterCount, payloads) = foldl' peel (BS.length bytes, []) (reverse groups)
+    interfaceEnd = afterCount - width (length groups)
+    iface = BS.take (BS.length interface) (BS.drop (interfaceEnd - BS.length interface) bytes)
+    publish = evaluate (ModuleProductDonor frame (Text.copy unit) (Text.copy owner)
+      iface payloads bytes (moduleProductDigest result) charge)
 
-reuseModuleProductDonor :: ModuleProductDonor -> Text -> Text -> ByteString -> Int
-  -> ModuleProductGroups -> IO (Maybe ModuleProductEncoding)
-reuseModuleProductDonor (ModuleProductDonor oldFrame oldUnit oldOwner interface interfaceSeal keys bytes digest _)
-    unit owner currentSeal currentLength selected
-  | oldFrame /= frame || oldUnit /= unit || oldOwner /= owner
-      || BS.length interface /= currentLength || interfaceSeal /= currentSeal = pure Nothing
-  | otherwise = do
-      matched <- sameGroups keys groups
-      pure (if matched then Just (ModuleProductEncoding
-        (unit,owner,interface,map projectedGroupEncodingInput groups) bytes digest (toInteger (BS.length bytes)) frame) else Nothing)
+-- Object identity is local to a projection. A row can be shared between
+-- lanes exactly when all inputs to the canonical encoder match. Keep the
+-- current semantic evidence even on a byte hit.
+reuseModuleProductDonor :: ModuleProductDonor -> Text -> Text -> ByteString
+  -> ModuleProductGroups -> Maybe ModuleProductEncoding
+reuseModuleProductDonor donor unit owner interface selected
+  | donorFrame donor /= frame || moduleProductDonorOwner donor /= (unit,owner)
+      || donorInterface donor /= interface
+      || donorGroups donor /= map projectedGroupEncodingBytes groups = Nothing
+  | otherwise = Just (ModuleProductEncoding
+      (unit,owner,interface,map projectedGroupEncodingInput groups)
+      bytes (donorDigest donor) (toInteger (BS.length bytes)) frame)
   where
     (frame,groups) = framedGroups selected
-    sameGroups [] [] = pure True
-    sameGroups (previous:rest) (group:more) = do
-      current <- evaluate group >>= makeStableName
-      if current == previous then sameGroups rest more else pure False
-    sameGroups _ _ = pure False
+    bytes = donorBytes donor
 
 prepareModuleProductEncoding :: (Text, Text, ByteString, [ProjectedGroup]) -> ModuleProductEncoding
 prepareModuleProductEncoding (unit,owner,interface,groups) =

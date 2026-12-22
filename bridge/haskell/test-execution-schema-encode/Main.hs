@@ -233,11 +233,11 @@ moduleProductEncodingChecks = do
       iface = moduleProductBytes firstProduct
       (_,_,saveDonor) = retainModuleProductDonor "u" "M" iface (CompleteModuleGroups selected)
   donor <- saveDonor
-  let reuse = reuseModuleProductDonor donor "u" "M" (moduleProductDigest firstProduct) (BS.length iface)
+  let reuse = reuseModuleProductDonor donor "u" "M" iface
         . CompleteModuleGroups
-  matching <- reuse selected
-  reversed <- reuse (reverse selected)
-  narrowed <- reuse (take 1 selected)
+  let matching = reuse selected
+      reversed = reuse (reverse selected)
+      narrowed = reuse (take 1 selected)
   assert (fmap moduleProductBytes matching == Just (legacyModuleProducts [("u","M",iface,[firstGroup,secondGroup])])
       && isNothing reversed && isNothing narrowed)
     "a row donor ignored a change in the current ordered group selection"
@@ -272,24 +272,50 @@ selectedModuleProductEncodingChecks = do
       [complete, make "ü" "λ" (BS.reverse iface) leaves, make "ü" "λ" iface (reverse leaves)])
     "selected seal lost coverage, interface or group order"
   forM_ [1,23,24,255,256] $ \count -> do
-    let row = make "ü" "λ" (BS.replicate count 1) (take count (cycle leaves))
+    let body = BS.replicate count 1
+        current = slice (take count (cycle leaves))
+        (row,_,saveRow) = retainModuleProductDonor "ü" "λ" body current
+    saved <- saveRow
+    let restored = reuseModuleProductDonor saved "ü" "λ" body current
+    assert (fmap moduleProductBytes restored == Just (moduleProductBytes row))
+      "a wire slice crossed a CBOR width boundary"
     assert (moduleProductSize row == toInteger (BS.length (moduleProductBytes row)))
       "selected singleton size differs at a CBOR width boundary"
   donor <- save
   partial <- saveSelected
-  let reuse held = reuseModuleProductDonor held "ü" "λ" (moduleProductDigest seed) (BS.length iface)
-  reused <- reuse donor (CompleteModuleGroups leaves)
+  let reuse held = reuseModuleProductDonor held "ü" "λ" (BS.copy iface)
+  let reused = reuse donor (CompleteModuleGroups leaves)
   assert (fmap moduleProductBytes reused == Just (legacyModuleProducts [("ü","λ",iface,groups)]))
     "complete donor returned selected framing for identical payloads"
-  hit <- reuse partial (slice leaves)
+  let hit = reuse partial (slice leaves)
   assert (fmap moduleProductInput hit == Just (moduleProductInput selected)
       && fmap moduleProductBytes hit == Just (moduleProductBytes selected)
       && fmap moduleProductDigest hit == Just (moduleProductDigest selected))
     "selected donor changed the interface slice, semantic groups or sealed bytes"
-  misses <- sequence [reuse donor (slice leaves), reuse partial (CompleteModuleGroups leaves)
-    , reuse partial (slice (reverse leaves)), reuse partial (slice (take 1 leaves))
-    , reuse partial (slice (take 1 leaves ++ take 1 leaves))
-    , reuseModuleProductDonor partial "ü" "λ" (moduleProductDigest complete) (BS.length iface) (slice leaves)]
+  -- A second lane can build distinct Haskell objects for the same ordered
+  -- selection. Keep the ordinal fixed when changing a single payload byte.
+  let regenerated literal = slice (map prepareProjectedGroupEncoding
+        [projectedGroup 7 (representativeWith (Return [Scalar
+          (IntLiteral 64 (BS.pack [0,0,0,0,0,0,0,literal]))])), projectedGroup 2 evidenceRepresentative])
+      rebuilt = regenerated 42
+      changed = regenerated 43
+      build = prepareModuleProductEncodingFromGroups "ü" "λ" iface
+  assert (moduleProductBytes (build rebuilt) == moduleProductBytes selected
+      && moduleProductSize (build changed) == moduleProductSize selected
+      && moduleProductBytes (build changed) /= moduleProductBytes selected)
+    "the fixture must distinguish identical encodings and a same-size payload change"
+  let acrossLanes = reuse partial rebuilt
+      changedBody = reuse partial changed
+  assert (fmap moduleProductBytes acrossLanes == Just (moduleProductBytes selected)
+      && isNothing changedBody)
+    "a donor must compare current ordered payloads, independently of object identity"
+  let misses =
+        [ reuse donor (slice leaves), reuse partial (CompleteModuleGroups leaves)
+        , reuse partial (slice (reverse leaves)), reuse partial (slice (take 1 leaves))
+        , reuse partial (slice (take 1 leaves ++ take 1 leaves))
+        , reuseModuleProductDonor partial "ü" "λ" (BS.reverse iface) (slice leaves)
+        , reuseModuleProductDonor partial "u" "λ" iface (slice leaves)
+        , reuseModuleProductDonor partial "ü" "M" iface (slice leaves) ]
   assert (all isNothing misses) "donor crossed coverage, ordered selection or interface identity"
   forM_ [[complete,selected],[selected,complete]] $ \rows -> do
     result <- try @ErrorCall (evaluate (encodeModuleProductInventory rows))

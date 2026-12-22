@@ -1,6 +1,5 @@
 {-# LANGUAGE OverloadedStrings #-}
 {-# LANGUAGE RankNTypes #-}
-{-# LANGUAGE ExistentialQuantification #-}
 {-# LANGUAGE ScopedTypeVariables #-}
 
 module Tidepool.ExactScope
@@ -112,8 +111,8 @@ import Tidepool.DeclarationJoin (DeclarationExport(..), decodeDeclarationExports
 import Tidepool.CheckedCell
   ( CheckedSignature(..), RequestTypeSignatures, RequestHelperRecipe(..), decodeCheckedSignature, decodeRequestTypeSignatures, encodeCheckedSignature, encodeRequestTypeSignatures
   , validateCheckedTypeWitnessBytes )
-import System.Mem.StableName (StableName, eqStableName, makeStableName)
-import Tidepool.ExecutionEncode (ModuleProductDonor, moduleProductDonorCharge)
+import System.Mem.StableName (makeStableName)
+import Tidepool.ExecutionEncode (ModuleProductDonor, moduleProductDonorOwner, moduleProductDonorCharge)
 import qualified Tidepool.ExecutionSchema as Schema
 import Tidepool.ExecutionSchema
   ( SymbolIdentity(..), ProjectedGroup(..), ProjectedGroupBody(..), GlobalDecl(..) )
@@ -587,9 +586,9 @@ newExactInputOwner = do
     (RowEntries limit 0 0 Map.empty Map.empty (HeldEncodings Nothing Nothing Nothing Nothing)))
 
 -- The input owner retains row bytes only in the space left by World backing
--- and original images. Stable names do not keep their GHC referents alive.
+-- and original images. Row donors own no compiler objects.
 type RowOwner = (T.Text,T.Text)
-data HeldRow = forall a. HeldRow !(StableName a) !ModuleProductDonor !Integer
+data HeldRow = HeldRow !ModuleProductDonor !Integer
 data RowEntries = RowEntries !Integer !Integer !Integer !(Map.Map RowOwner HeldRow) !(Map.Map Integer RowOwner)
   !HeldEncodings
 
@@ -696,17 +695,17 @@ moduleRowRetention (ExactInputOwner _ ref) = do
   RetainedOriginalInputs _ _ _ _ (RowEntries available used _ rows _ _) <- readMVar ref
   pure (Map.size rows,used,available)
 
-lookupModuleRowDonor :: ExactInputOwner -> RowOwner -> StableName a -> IO (Maybe ModuleProductDonor)
-lookupModuleRowDonor (ExactInputOwner _ ref) owner token = do
+lookupModuleRowDonor :: ExactInputOwner -> RowOwner -> IO (Maybe ModuleProductDonor)
+lookupModuleRowDonor (ExactInputOwner _ ref) owner = do
   RetainedOriginalInputs _ _ _ _ (RowEntries _ _ _ rows _ _) <- readMVar ref
   pure $ case Map.lookup owner rows of
-    Just (HeldRow old donor _) | eqStableName token old -> Just donor
-    _ -> Nothing
+    Just (HeldRow donor _) -> Just donor
+    Nothing -> Nothing
 
 removeRow :: RowOwner -> RowEntries -> RowEntries
 removeRow owner entries@(RowEntries allowance used next rows fifo held) = case Map.lookup owner rows of
   Nothing -> entries
-  Just (HeldRow _ donor age) -> RowEntries allowance (used - moduleProductDonorCharge donor) next
+  Just (HeldRow donor age) -> RowEntries allowance (used - moduleProductDonorCharge donor) next
     (Map.delete owner rows) (Map.delete age fifo) held
 
 trimRows :: Integer -> RowEntries -> RowEntries
@@ -722,16 +721,18 @@ trimRows allowance entries@(RowEntries _ used next rows fifo held)
   | used > allowance, Just (_,oldest) <- Map.lookupMin fifo = trimRows allowance (removeRow oldest entries)
   | otherwise = RowEntries allowance used next rows fifo held
 
-publishModuleRowDonor :: ExactInputOwner -> RowOwner -> StableName a -> ModuleProductDonor -> IO ()
-publishModuleRowDonor (ExactInputOwner _ ref) owner token donor = modifyMVarMasked ref $
+publishModuleRowDonor :: ExactInputOwner -> ModuleProductDonor -> IO ()
+publishModuleRowDonor (ExactInputOwner _ ref) donor = modifyMVarMasked ref $
   \previous@(RetainedOriginalInputs images decoder facts world entries@(RowEntries allowance _ _ _ _ _)) ->
     if charge > allowance then pure (previous,()) else do
       let RowEntries _ used next rows fifo held = trimRows (allowance-charge) (removeRow owner entries)
           updated = RowEntries allowance (used+charge) (next+1)
-            (Map.insert owner (HeldRow token donor next) rows) (Map.insert next owner fifo) held
+            (Map.insert owner (HeldRow donor next) rows) (Map.insert next owner fifo) held
       nextInputs <- evaluate (RetainedOriginalInputs images decoder facts world updated)
       pure (nextInputs,())
-  where charge = moduleProductDonorCharge donor
+  where
+    owner = moduleProductDonorOwner donor
+    charge = moduleProductDonorCharge donor
 
 -- Original bytes and optional world backing consume this one byte allowance.
 -- The count limit belongs only to original images, never World graph entries.
