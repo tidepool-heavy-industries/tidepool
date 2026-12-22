@@ -29,7 +29,7 @@ import qualified Data.Text.Encoding as TE
 
 import Tidepool.Binders
   ( classifyWithFlags, exportItemName, templateParserFlags
-  , analyzeOrderedCellWithFlags, PreparedTypedSegmentSource(..), CellSourcePlan(..), CellAnalysisItem(..), CellBindingForm(..), CellExpressionPlan(..), BoundBinder(..),
+  , analyzeOrderedCellWithFlags, CellSourcePlan(..), CellAnalysisItem(..), CellBindingForm(..), CellExpressionPlan(..), BoundBinder(..),
     SourcePrologue(..), LocatedPragma(..), ExpressionLiftPlan(..)
   , declarationSourceWithTemplateFlags, renderDeclarationForTemplate
   , TurnKind(..), parseTurnKind

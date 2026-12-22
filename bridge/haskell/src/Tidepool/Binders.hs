@@ -50,7 +50,9 @@ module Tidepool.Binders
   , defaultParserDynFlags, templateParserFlags, sourceModuleFlags
   , renderCellCheckSource, renderCellCheckSourceWithLineOffset
   , renderCellCheckSourceWithImports
-  , PreparedTypedSegmentSource(..), preparedSegmentUsesWorldEnvironment, prepareTypedSegmentSource
+  , PreparedTypedSegmentSource, preparedTypedSegmentPlan, preparedTypedSegmentSource
+  , preparedTypedSegmentTemplate, preparedTypedSegmentLineOffset, preparedTypedSegmentOperations
+  , preparedTypedSegmentImports, prepareTypedSegmentSource, issueTypedSegmentScaffold
   , SegmentTemplate(..), prepareWorldTypedSegmentSource
   , CellExpressionPlan(..), ExpressionLiftPlan(..)
   , CheckedBinderPin(..)
@@ -68,7 +70,9 @@ module Tidepool.Binders
 
 import GHC
 import qualified Data.Set as Set
-import Tidepool.ExactHydration (depanalSourceModules)
+import Tidepool.ExactHydration
+  ( depanalSourceModules, SegmentStorage(..), GeneratedScaffoldRecipe, CheckedTemplateImports(..)
+  , captureProtectedTemplateImportsAt, renderProtectedTemplateImports, generatedTypedSegmentRecipeWithImportRendering )
 import GHC.Driver.Session (xopt, xopt_set, parseDynamicFilePragma)
 import GHC.Utils.Outputable (showSDocOneLine, defaultSDocContext, ppr)
 import GHC.LanguageExtensions (Extension(..))
@@ -107,7 +111,7 @@ import Data.Word (Word64)
 import Tidepool.ExtractUtil (getLibdir)
 import Tidepool.TypedSegment.Types
   ( TypedSegmentPlan, typedSegmentPlanWithChecker, typedSegmentPlanDigest, GeneratedSegmentOperations(..)
-  , SegmentChecker(..), checkerModuleName, typedSegmentUsesWorldEnvironment
+  , SegmentChecker(..), checkerModuleName
   , TypedItemPlan(..), TypedItemPlacement(..), TypedItemBody(..) )
 import Tidepool.CheckedCell
   ( renderCheckedTypeWitness, renderRequestTypeSignatures
@@ -962,10 +966,22 @@ data PreparedTypedSegmentSource = PreparedTypedSegmentSource
   , preparedTypedSegmentLineOffset :: Int
   , preparedTypedSegmentOperations :: GeneratedSegmentOperations
   , preparedTypedSegmentImports :: ImportRendering
+  , preparedSegmentStorage :: SegmentStorage
   }
 
-preparedSegmentUsesWorldEnvironment :: PreparedTypedSegmentSource -> Bool
-preparedSegmentUsesWorldEnvironment = typedSegmentUsesWorldEnvironment . preparedTypedSegmentPlan
+-- Only the renderer knows whether the source includes a body. A standalone
+-- module can also use the shipped expression checker.
+issueTypedSegmentScaffold :: DynFlags -> PreparedTypedSegmentSource -> FilePath -> String -> IO GeneratedScaffoldRecipe
+issueTypedSegmentScaffold flags source path owner = do
+  let protected = preparedTypedSegmentTemplate source
+      storage = preparedSegmentStorage source
+  imports <- either fail pure (captureProtectedTemplateImportsAt "{{CELL_IMPORTS}}" flags protected)
+  mapped <- either fail pure (renderProtectedTemplateImports (preparedTypedSegmentLineOffset source) imports)
+  case storage of
+    FileSegment -> writeFile path (preparedTypedSegmentSource source)
+    ResidentSegment -> pure ()
+  generatedTypedSegmentRecipeWithImportRendering storage (preparedTypedSegmentOperations source) flags
+    (CheckedTemplateImports [] []) mapped protected (preparedTypedSegmentImports source) path owner >>= either fail pure
 
 prepareTypedSegmentSource :: SegmentTemplate -> CellSourcePlan -> String
   -> [(Int, TypedItemPlacement)] -> Either String PreparedTypedSegmentSource
@@ -1035,7 +1051,7 @@ renderTypedSegment context rendering sourcePlan reservation slots = do
           | any ((== ExpressionPlacement) . plannedItemPlacement) planned ->
               let alias = freshQualifier "TidepoolExpression"
               in (ShippedChecker alias, "import qualified " ++ checkerModuleName ++ " as " ++ moduleNameString alias ++ "\n")
-          | otherwise -> (WorldBindings,"")
+          | otherwise -> (BindingsOnly,"")
   plan <- either (Left . show) Right (typedSegmentPlanWithChecker checker reservation root planned)
   protected <- replaceOnce "{{CELL_PRAGMAS}}"
     "{{CELL_PRAGMAS}}\n{-# LANGUAGE PackageImports #-}" template
@@ -1044,17 +1060,19 @@ renderTypedSegment context rendering sourcePlan reservation slots = do
   tracked <- case context of
     StandaloneSegment -> pure (literalImportRendering protected)
     WorldSegment -> checkingModuleRendering protected
-  (rendered, generatedLineOffset) <- case (context,rendering) of
-    (WorldSegment,ResidentHeader _) -> renderCellPrologueWithImports tracked (cellPlanPrologue sourcePlan)
+  (storage, rendered, generatedLineOffset) <- case (context,rendering) of
+    (WorldSegment,ResidentHeader _) -> do
+      (header, offset) <- renderCellPrologueWithImports tracked (cellPlanPrologue sourcePlan)
+      pure (ResidentSegment, header, offset)
     _ -> do
       (body, offset) <- renderCellSourceWithImports False tracked sourcePlan
       renamed <- replaceImportRendering "__tidepool_cell_check ::" (literalImportRendering (root ++ " ::")) body
         >>= replaceImportRendering "__tidepool_cell_check =" (literalImportRendering (root ++ " ="))
-      pure (renamed, offset)
+      pure (FileSegment, renamed, offset)
   let sealed = appendImportRendering rendered (literalImportRendering
         ("\n-- tidepool-typed-segment-plan-v2 " ++ typedSegmentPlanDigest plan ++ "\n"))
   pure (tracked,PreparedTypedSegmentSource plan (importRenderingSource sealed) protected generatedLineOffset
-    (GeneratedSegmentOperations qualifier) sealed)
+    (GeneratedSegmentOperations qualifier) sealed storage)
 
 renderCellCheckSource :: String -> CellSourcePlan -> Either String String
 renderCellCheckSource template plan = fst <$> renderCellCheckSourceWithLineOffset template plan

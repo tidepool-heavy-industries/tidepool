@@ -11,19 +11,20 @@ module Tidepool.TypedSegment.Source
   ) where
 
 import Control.Exception (throwIO)
-import Control.Monad (forM, foldM, unless)
+import Control.Monad (forM, forM_, foldM, unless)
 import Control.Monad.State.Strict (StateT, runStateT, get, put, liftIO)
 import qualified Data.ByteString as BS
 import Data.Data (Data)
 import Data.Generics (everything, everythingBut, everywhere, everywhereM, mkQ, mkT, mkM, extQ)
 import Data.List (intersect, nub, sort, sortOn)
+import Data.Maybe (isJust)
 import qualified Data.Map.Strict as Map
 import qualified Data.Set as Set
 import GHC (ParsedSource, ParsedModule(..), ModSummary(..), ModLocation(..), ms_mod_name)
 import GHC.Data.Strict qualified as Strict
 import GHC.Driver.Session (DynFlags, GeneralFlag(Opt_HelpfulErrors,Opt_DeferOutOfScopeVariables), gopt_set, gopt_unset, xopt)
 import GHC.Driver.Errors.Types (GhcMessage(GhcTcRnMessage,GhcPsMessage))
-import Tidepool.DiagJson (diagsFromMessages)
+import Tidepool.DiagJson (Diag(..), DiagSeverity(DiagError), SourceRejection(SourceDiagnostics), diagsFromMessages, spanOf)
 import GHC.Driver.Env (HscEnv, hsc_NC, hscUpdateFlags)
 import GHC.Iface.Env (allocateGlobalBinder)
 import GHC.LanguageExtensions.Type qualified as LangExt
@@ -60,7 +61,7 @@ import System.Directory (canonicalizePath)
 import Tidepool.TypedSegment.Types
 import Tidepool.ExactHydration
   ( CapturedGeneratedImports, CapturedInterfaceInputs, capturedInterfaceInputs, capturedGeneratedScaffoldBytes, capturedGeneratedScaffoldPath
-  , capturedGeneratedImportSource, capturedGeneratedImportFlags, capturedGeneratedImportSyntax )
+  , capturedGeneratedImportSource, capturedGeneratedImportFlags, capturedGeneratedImportSyntax, capturedResidentBody )
 import Tidepool.ImportSyntax (capturedParsedSource)
 import Tidepool.ImportSyntax.Internal
   ( DriverImportSyntax, driverParsedModule, RefinedImportSyntax, refinedParsedModule
@@ -107,12 +108,42 @@ installResidentBody (ParsedModuleDemand captured _ _ body) parsed = do
     (throwIO ModuleDemandImportSourceMismatch)
   mapNativeModule (pure . appendBody body) parsed
 
+-- The private driver has no defining interface. Its imports may bring
+-- arbitrary declarations into scope, but its own support can only supply
+-- value helpers and defaults. Check the original header before adding the
+-- demand carrier or loading anything on behalf of the expression.
+checkResidentEnvironment :: CapturedGeneratedImports -> IO ()
+checkResidentEnvironment captured = forM_ (hsmodDecls (unLoc header)) $ \declaration ->
+  let reject kind = throwIO (SourceDiagnostics [Diag (spanOf (getLocA declaration)) DiagError
+        ("The resident expression environment cannot define " ++ kind ++ ". "
+          ++ "Move the declaration to a Haskell module and import it here.")])
+      named kind = case parsedDeclarationOccurrences declaration of
+        name:_ -> kind ++ " '" ++ occNameString name ++ "'"
+        [] -> kind
+  in case unLoc declaration of
+    ValD _ FunBind{} -> pure ()
+    ValD _ PatBind{} -> pure ()
+    SigD _ TypeSig{} -> pure ()
+    DefD{} -> pure ()
+    TyClD _ ClassDecl{} -> reject (named "a class")
+    TyClD{} -> reject (named "a type")
+    InstD{} -> reject "an instance"
+    DerivD{} -> reject "a derived instance"
+    ValD _ PatSynBind{} -> reject (named "a pattern synonym")
+    RuleD{} -> reject "a rewrite rule"
+    _ -> reject "declarations other than value helpers, their signatures and defaults"
+  where
+    header = capturedParsedSource (capturedGeneratedImportSyntax captured)
+
 prepareResidentSegmentDemand :: TypedSegmentPlan -> String -> CellSourcePlan
   -> CapturedGeneratedImports -> IO (Either TypedSegmentFailure ParsedSegmentDemand)
 prepareResidentSegmentDemand plan row source captured
-  | not (typedSegmentUsesWorldEnvironment plan) = pure (Left UnprovedSegmentOperations)
+  | LocalChecker <- typedSegmentChecker plan = pure (Left UnprovedSegmentOperations)
+  | Nothing <- capturedResidentBody (capturedGeneratedImportSource captured) =
+      pure (Left ModuleDemandImportSourceMismatch)
   | length items /= length (typedSegmentPlanItems plan) = pure (Left UnprovedRootAbstraction)
   | otherwise = do
+      checkResidentEnvironment captured
       (expected, typeWarnings) <- parseAt Parser.parseType "<effect row>" 1 ("Eff " ++ row ++ " ()")
       -- Complete lines retain their indentation and explicit-semicolon
       -- fragments already carry the padding up to their authored column.
@@ -294,7 +325,9 @@ checkedQuoteSites = everythingBut (liftA2 (++))
     splice _ = (Nothing,True)
 
 prepareModuleDemand :: CapturedGeneratedImports -> Either TypedSegmentFailure ParsedModuleDemand
-prepareModuleDemand captured = prepareDemand captured Nothing
+prepareModuleDemand captured
+  | isJust (capturedResidentBody (capturedGeneratedImportSource captured)) = Left ModuleDemandImportSourceMismatch
+  | otherwise = prepareDemand captured Nothing
 
 prepareDemand :: CapturedGeneratedImports -> Maybe ResidentBody -> Either TypedSegmentFailure ParsedModuleDemand
 prepareDemand captured body = case checkedQuoteSites parsed of
@@ -633,7 +666,7 @@ lowerItem operations checker flags item (L _ statement) continuation =
           method <- case checker of
             LocalChecker -> Right (unqualifiedVariable "__tidepoolCellExpression")
             ShippedChecker alias -> Right (nlHsVar (mkRdrQual alias (mkVarOcc "__tidepoolCellExpression")))
-            WorldBindings -> Left UnprovedSegmentOperations
+            BindingsOnly -> Left UnprovedSegmentOperations
           let checkerCall = mkHsApp (lazyLambda probe (mkHsApp method (variable probe))) (mkLHsPar rhs)
               unitContinuation = lazyLambda (probe ++ "_unit") continuation
           Right (segmentBind operations checkerCall unitContinuation)

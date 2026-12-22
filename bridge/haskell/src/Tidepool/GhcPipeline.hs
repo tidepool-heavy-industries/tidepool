@@ -255,7 +255,7 @@ import Data.Foldable (toList)
 import Data.Unique qualified as RequestUnique
 import Data.Word (Word64)
 import Tidepool.CborEncode (encodeCellOut)
-import Tidepool.Binders (analyzeOrderedCellWithFlags, analyzeOrderedCellWithImports, sourceModuleFlags, renderCellSplitError, CellAnalysisItem(..), CellBindingForm(..), TurnKind(..), StmtBinders(..), cellInferenceSegments, CellSourceSpan(..), PreparedTypedSegmentSource(..), SegmentTemplate(..), preparedSegmentUsesWorldEnvironment, prepareWorldTypedSegmentSource, CheckedBinderPin(..), CellSourcePlan(..), SourcePrologue(..), LocatedPragma(..), LocatedImport, ImportIntent(..), CellGenericDeclaration(..), CellStructuralDisplayTarget(..), CellExpressionPlan(..), ExpressionLiftPlan(..), GeneratedInstanceFailure(..), retryCellInstancePlan, cellAnalysisSource, cellPlanGenericDeclarations, cellPlanStructuralDisplayTargets)
+import Tidepool.Binders (analyzeOrderedCellWithFlags, analyzeOrderedCellWithImports, sourceModuleFlags, renderCellSplitError, CellAnalysisItem(..), CellBindingForm(..), TurnKind(..), StmtBinders(..), cellInferenceSegments, CellSourceSpan(..), PreparedTypedSegmentSource, preparedTypedSegmentPlan, preparedTypedSegmentOperations, SegmentTemplate(..), issueTypedSegmentScaffold, prepareWorldTypedSegmentSource, CheckedBinderPin(..), CellSourcePlan(..), SourcePrologue(..), LocatedPragma(..), LocatedImport, ImportIntent(..), CellGenericDeclaration(..), CellStructuralDisplayTarget(..), CellExpressionPlan(..), ExpressionLiftPlan(..), GeneratedInstanceFailure(..), retryCellInstancePlan, cellAnalysisSource, cellPlanGenericDeclarations, cellPlanStructuralDisplayTargets)
 import Tidepool.CheckedCell (CheckedSignature, captureCheckedSignature, rewriteHostInputType, rewriteRequestTypes
   , NativeParsedModule, unannotatedModule, nativeParsedModule, nativeImportSyntax, mapNativeModule, typecheckNativeModuleWithDiagnostics, typecheckSegmentExpressionWithDiagnostics
   , ResolvedNativeSlots, resolveNativeAnnotations, annotateNativeModule)
@@ -349,7 +349,7 @@ import Tidepool.ExecutionSchema (SymbolIdentity(..))
 import Tidepool.Identity (stableVarId, nameSymbolIdentity)
 import Tidepool.TurnSource (generatedScaffoldModuleName)
 import Tidepool.ExecutionEncode (encodeSymbol)
-import Tidepool.TypedSegment.Types (typedSegmentUsesWorldEnvironment, typedSegmentPlanDigest, TypedItemPlan(..), TypedItemPlacement(..), plannedItemGeneration, typedSegmentPlanItems)
+import Tidepool.TypedSegment.Types (typedSegmentPlanDigest, TypedItemPlan(..), TypedItemPlacement(..), plannedItemGeneration, typedSegmentPlanItems)
 import Tidepool.RetainedUnfoldings
   ( RetainedContext, retainedContext, ModuleUnfoldingPolicy
   , extendRetainedContext, withNativeDeclarationBoundary, moduleUnfoldingPolicyFor
@@ -376,8 +376,7 @@ import Tidepool.ExactHydration
   , capturedGeneratedImportOccurrenceSyntax, capturedGeneratedImportOccurrenceOrigin
   , CheckedTemplateImports(..), captureProtectedTemplateImportsAt, renderProtectedTemplateImports
   , generatedCheckingTemplateRecipe
-  , generatedTypedSegmentRecipeWithImportRendering, generatedCheckingTemplateRecipeWithImportRendering
-  , generatedResidentSegmentRecipe, capturedResidentBody
+  , generatedCheckingTemplateRecipeWithImportRendering, capturedResidentBody
   , GeneratedScaffoldImportAuthority, noGeneratedScaffoldImports, readGeneratedScaffoldImportAuthority, permitsGeneratedScaffoldImport, projectExactLexicalGraph )
 import Tidepool.TurnSource (importRenderingSource, ImportOrigin(..))
 import Tidepool.ImportAdmission (ExactCompilation, compilationScope, compilationExactImports, IssuedSourceImports, sourceImportsSnapshot, sourceImportsHomeRoles, writeCheckedExactCompilation)
@@ -4415,15 +4414,8 @@ renderHeldWorldCellStage flags question plan items offset = do
             ResidentWorldCell{} -> ResidentHeader checking
             WorldCellRecipe{} -> BodyTemplate checking
       (owner,source) <- either fail pure (prepareWorldTypedSegmentSource identity template plan reservation valueSlots)
-      let protected = preparedTypedSegmentTemplate source
-          path = directory </> owner ++ ".hs"
-      imports <- either fail pure (captureProtectedTemplateImportsAt "{{CELL_IMPORTS}}" flags protected)
-      mapped <- either fail pure (renderProtectedTemplateImports (preparedTypedSegmentLineOffset source) imports)
-      let resident = preparedSegmentUsesWorldEnvironment source
-          issue = if resident then generatedResidentSegmentRecipe else generatedTypedSegmentRecipeWithImportRendering
-      unless resident (writeFile path (preparedTypedSegmentSource source))
-      scaffold <- issue (preparedTypedSegmentOperations source) flags
-        (CheckedTemplateImports [] []) mapped protected (preparedTypedSegmentImports source) path owner >>= either fail pure
+      let path = directory </> owner ++ ".hs"
+      scaffold <- issueTypedSegmentScaffold flags source path owner
       let purpose = GeneratedScaffoldCompile scaffold (GeneratedInstanceCheck (cellGeneratedInstanceRecipe plan)
               (TypedSegmentCompile (preparedTypedSegmentPlan source) (preparedTypedSegmentOperations source)
                 (WorldSegmentCompile)))
@@ -8207,8 +8199,7 @@ runCompileCycle selection cycleState retained incarnation timing requestIdentity
     -- still session-wide in 'canonicalizeDFlags'
     -- (Opt_UseBytecodeRatherThanObjects).
     let plannedLoadGraph = pepLoadGraph plan
-        privateTarget = isWorldCell completedVariant
-          && maybe False typedSegmentUsesWorldEnvironment (typedPlanFor selection)
+        privateTarget = isWorldCell completedVariant && isJust (capturedTarget >>= capturedResidentBody)
         -- GHC 9.12's LoadDependenciesOf also builds the root. An acyclic
         -- checked leaf is owned by the deferred frontend. A private entry
         -- must be such a leaf even before Make's graph was narrowed.

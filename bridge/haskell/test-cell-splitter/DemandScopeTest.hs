@@ -26,9 +26,9 @@ import System.Directory
 import System.FilePath ((</>))
 import System.IO (hClose, openTempFile)
 import System.Mem.StableName (makeStableName)
-import Tidepool.DiagJson (Diag(dFile,dSeverity), DiagSeverity(DiagError), diagsFromMessages, diagsFromSourceError)
+import Tidepool.DiagJson (Diag(..), DiagSeverity(DiagError), SourceRejection(..), diagsFromMessages, diagsFromSourceError)
 import Tidepool.Binders (sourceModuleFlags, analyzeOrderedCellWithFlags, prepareWorldTypedSegmentSource,
-  PreparedTypedSegmentSource(..), SegmentTemplate(..), cellPlanItems)
+  preparedTypedSegmentPlan, preparedTypedSegmentSource, preparedTypedSegmentOperations, SegmentTemplate(..), cellPlanItems)
 import Tidepool.GhcPipeline (CompilePurpose(..))
 import TypedSegmentCases (typedSegmentFixturePurpose)
 import Tidepool.CheckedCell (applyNativeAnnotations, resolveNativeAnnotations,
@@ -135,11 +135,14 @@ residentSegmentSyntaxChecks = withDemandScope $ \directory -> do
   _ <- setSessionDynFlags defaults {backend=noBackend, ghcLink=NoLink, importPaths=[directory],
     packageDBFlags=[PackageDB GlobalPkgDb, ClearPackageDBs]}
   flags <- getSessionDynFlags
-  let template = unlines
-        [ "{-# LANGUAGE GHC2024, RecursiveDo, QuasiQuotes #-}", "{-# OPTIONS_GHC -Werror=tabs #-}"
+  let header = unlines
+        [ "{-# LANGUAGE GHC2024, RecursiveDo, QuasiQuotes, NamedDefaults, PatternSynonyms #-}", "{-# OPTIONS_GHC -Werror=tabs #-}"
         , "{{CELL_PRAGMAS}}", "module CellCheck where", "import Control.Monad.Freer (Eff)"
-        , "{{CELL_IMPORTS}}", "instance MonadFail (Eff effects) where fail = error" ]
-      build body = do
+        , "import ResidentEffects (ActorEffects)", "{{CELL_IMPORTS}}" ]
+      build = buildWith (header ++ unlines
+        [ "default Applicative (Eff ActorEffects)"
+        , "identityHelper :: a -> a", "identityHelper = id" ])
+      buildWith template body = do
         source <- analyzeOrderedCellWithFlags flags template body >>= either (fail . show) pure
         let slots = [(index,ValuePlacement (fromIntegral (index+1)))
                     | (index,_) <- zip [0..] (cellPlanItems source)]
@@ -150,16 +153,20 @@ residentSegmentSyntaxChecks = withDemandScope $ \directory -> do
             path = directory </> owner ++ ".hs"
         unless (not (any (flip isInfixOf rendered) ["<-", "π", typedSegmentPlanRoot plan]))
           (fail "resident support module retained the root or executable syntax")
-        writeFile path rendered
         GeneratedScaffoldCompile recipe _ <- typedSegmentFixturePurpose flags prepared path owner
         captured <- captureGeneratedScaffoldSource recipe path >>= either fail pure
         effective <- sourceModuleFlags flags rendered >>= either (fail . show) pure
         imports <- either fail pure (parseCapturedGeneratedImports effective captured)
-        demand <- prepareResidentSegmentDemand plan "'[]" source imports
+        case prepareModuleDemand imports of
+          Left ModuleDemandImportSourceMismatch -> pure ()
+          _ -> fail "ordinary module demand accepted a private expression header"
+        demand <- prepareResidentSegmentDemand plan "ActorEffects" source imports
         pure (path,owner,prepared,segmentModuleDemand <$> demand)
       parse body = do
         (path,owner,prepared,attempt) <- liftIO (build body)
         demand <- either (liftIO . fail . show) pure attempt
+        -- This isolated GHC parser uses a file only after resident admission.
+        liftIO (writeFile path (preparedTypedSegmentSource prepared))
         target <- guessTarget path Nothing Nothing
         setTargets [target]
         _ <- depanalSourceModules []
@@ -174,7 +181,31 @@ residentSegmentSyntaxChecks = withDemandScope $ \directory -> do
           let rewrite = mapNativeModule (rewriteParsedSegmentRoot (preparedTypedSegmentOperations prepared)
                 plan (ms_hspp_opts summary)) native
           pure (env,demand,rewrite,plan)
-      lead = "π <- pure (2 :: Int); _ <- pure "
+      lead = "π <- pure (identityHelper (2 :: Int)); _ <- pure "
+  liftIO $ forM_
+    [ ("type ActorEffects = '[]", "type")
+    , ("data Local = Local", "type")
+    , ("class TidepoolCellExpression a", "class")
+    , ("instance MonadFail (Eff effects) where fail = error", "instance")
+    , ("pattern Local = True", "pattern")
+    , ("{-# RULES \"identity\" forall x. id x = x #-}", "rule")
+    ] $ \(declaration,category) -> do
+      attempt <- try (buildWith (header ++ declaration ++ "\n") "x <- pure (0 :: Int)")
+      case attempt of
+        Left (SourceDiagnostics [Diag (Just (_,_,1,_,_)) DiagError message])
+          | all (`isInfixOf` message) ["resident",category,"import"] -> pure ()
+        Left problem -> fail ("wrong resident support diagnostic: " ++ show problem)
+        Right _ -> fail ("resident environment admitted " ++ declaration)
+  -- Pattern failure needs a real imported instance, just like the hosted row.
+  let support = directory </> "ResidentEffects.hs"
+  liftIO $ writeFile support (unlines
+    [ "{-# LANGUAGE DataKinds #-}", "module ResidentEffects where", "import Control.Monad.Freer (Eff)"
+    , "type ActorEffects = '[]", "instance MonadFail (Eff effects) where fail = error" ])
+  target <- guessTarget support Nothing Nothing
+  setTargets [target]
+  load LoadAllTargets >>= \case
+    Succeeded -> pure ()
+    Failed -> liftIO (fail "could not install resident effect support")
   (environment,demand,lower,plan) <- parse (unlines
     [ "", lead ++ "π", "let answer = π + 1", "    other = answer + 2", "_ <- pure other" ])
   liftIO $ do

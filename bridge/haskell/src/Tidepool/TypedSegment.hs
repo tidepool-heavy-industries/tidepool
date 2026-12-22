@@ -3,7 +3,7 @@
 
 module Tidepool.TypedSegment
   ( TypedSegmentPlan, typedSegmentPlan, typedSegmentPlanRoot
-  , GeneratedSegmentOperations, typedSegmentUsesWorldEnvironment, validateSegmentChecker
+  , GeneratedSegmentOperations, validateSegmentChecker
   , typedSegmentPlanItems, typedSegmentReservationDigest, typedSegmentPlanDigest
   , TypedItemPlan(..), TypedItemPlacement(..), plannedItemGeneration, TypedItemBody(..)
   , TypedSegment, typedSegmentOwner, typedSegmentItems, typedSegmentRoots
@@ -161,7 +161,7 @@ validateSegmentChecker sources admitted plan env = case typedSegmentChecker plan
 resolveSegmentChecker :: SegmentChecker -> HscEnv -> TcGblEnv -> IO Id
 resolveSegmentChecker checker environment checked = case checker of
   LocalChecker -> select (tcg_mod checked) (typeEnvIds (tcg_type_env checked))
-  WorldBindings -> throwIO UnprovedSegmentOperations
+  BindingsOnly -> throwIO UnprovedSegmentOperations
   ShippedChecker{} -> do
     home <- maybe (throwIO UnprovedSegmentOperations) pure
       (lookupHpt (hsc_HPT environment) (mkModuleName checkerModuleName))

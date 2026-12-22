@@ -664,6 +664,11 @@ native installers, catalogs, inspection and activation previews retain their
 distinct request paths.
 
 Each executable inference segment has one successful authored frontend.
+The renderer selects file or resident storage independently of the expression
+checker. A resident header may import declarations and supply value helpers,
+their type signatures and defaults. Put types and instances in an imported
+module. Validate the parsed header before attaching the cell body and keep
+the final typed check for declarations introduced during lowering.
 Resident expressions keep the tidied Core roots and ordered orphan and
 family-instance owners directly. The private driver cannot define a type,
 instance or rule and never enters the HOME interface table. Support and

@@ -96,7 +96,7 @@ import Tidepool.WorkerServer (NativeDemandExchange)
 import Tidepool.DependencyPlan
 import Tidepool.PreparedStg (PreparedModule, pmModule, pmYieldSites, pmIdentityResolver
   , capturePreparedPackageInterfaces, packagePreparationEnvironment)
-import Tidepool.ArtifactBytes (ArtifactBytes, artifactSha256)
+import Tidepool.ArtifactBytes (ArtifactBytes, artifactSha256, artifactDigestBytes)
 import Tidepool.PackageWitness (PackageImportEvidence(..), PackageImportRoot(..))
 import Tidepool.PreparedRecovery
   ( RecoveryFailure, RecoveredClosure(..), newPreparedRecoveryWithDemandAndReuse
@@ -136,7 +136,7 @@ import GHC.Driver.Ppr (showSDoc)
 import GHC.Utils.Outputable (ppr)
 import Tidepool.Binders
   ( ExportItem, extractBindersNamedGhc, BoundBinder(..), CellSourcePlan(..), CellAnalysisItem(..), CellExpressionPlan(..), ExpressionLiftPlan(..)
-  , PreparedTypedSegmentSource(..), preparedSegmentUsesWorldEnvironment, TurnOut(..), renderAskJson
+  , preparedTypedSegmentPlan, preparedTypedSegmentSource, TurnOut(..), renderAskJson
   , StmtBinders(..), TurnKind(..) )
 import Tidepool.CborEncode (encodeMetadata, encodeTurnOut, encodePrivateBind, encodeCellOut, encodeBoundBinder, encodeTypedSegmentPlan)
 import Tidepool.ExecutionEncode (encodeSymbol)
@@ -853,13 +853,14 @@ data TargetOwnership
   = PublishedTarget
   | PrivateTarget !BS.ByteString ![Module] ![Module]
 
-segmentTargetOwnership :: PreparedTypedSegmentSource -> PipelineResult -> IO TargetOwnership
-segmentTargetOwnership source result =
-  case (preparedSegmentUsesWorldEnvironment source, prPrivateDriverInstanceOwners result) of
-    (False, Nothing) -> pure PublishedTarget
-    (True, Just (orphans,families)) -> do
-      let sourceDigest = SHA256.hash (TE.encodeUtf8 (T.pack (preparedTypedSegmentSource source)))
-      pure (PrivateTarget sourceDigest orphans families)
+segmentTargetOwnership :: PreparedCompilation -> IO TargetOwnership
+segmentTargetOwnership completion = do
+  inputs <- maybe (throwIO WorldCellCorrupt) pure (preparedCompilationWorldInputs completion)
+  let result = pprPipelineResult (compilationResult completion)
+  case (worldCellResidentSource inputs, prPrivateDriverInstanceOwners result) of
+    (Nothing, Nothing) -> pure PublishedTarget
+    (Just body, Just (orphans,families)) ->
+      pure (PrivateTarget (artifactDigestBytes body) orphans families)
     _ -> throwIO WorldCellCorrupt
 
 encodeInstanceOwners :: [Module] -> Encoding
@@ -1478,7 +1479,7 @@ prepareWorldCellQuestion bound question = withCompilerTiming WorldPreparation $ 
             targets = [plannedItemEntry (typedItemPlan item) | item <- items, Just _ <- [typedItemRoot item]]
             bindingFacts = prBindingFacts result
             targetOwner = tcg_mod (prTargetTcGblEnv result)
-        ownership <- segmentTargetOwnership authored result
+        ownership <- segmentTargetOwnership completion
         actualTarget <- case [value | value <- pprModules prepared,pmModule value == targetOwner] of
           [value] -> pure value
           _ -> fail "world cell completion has no unique actual target"

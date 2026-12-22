@@ -45,9 +45,9 @@ module Tidepool.ExactHydration
   , captureProtectedTemplateImports, captureProtectedTemplateImportsAt, renderProtectedTemplateImports
   , GeneratedScaffoldRecipe, generatedScaffoldRecipe, generatedCheckingTemplateRecipe
   , generatedScaffoldRecipeWithProtectedImports, generatedCheckingTemplateRecipeWithProtectedImports
-  , generatedTypedSegmentRecipeWithProtectedImports
+  , SegmentStorage(..)
   , generatedCheckingTemplateRecipeWithImportRendering, generatedTypedSegmentRecipeWithImportRendering
-  , generatedResidentSegmentRecipe, capturedResidentBody
+  , capturedResidentBody
   , generatedScaffoldRecipeWithImportRendering
   , ActivationPreviewTarget(..), validateActivationPreviewTarget, generatedActivationPreviewRecipe
   , CapturedGeneratedScaffoldSource, captureGeneratedScaffoldSource
@@ -845,13 +845,6 @@ generatedCheckingTemplateRecipeWithProtectedImports :: DynFlags -> CheckedTempla
   -> IO (Either String GeneratedScaffoldRecipe)
 generatedCheckingTemplateRecipeWithProtectedImports = generatedScaffoldRecipeWithProtectedImportsFor CheckingCellTemplate
 
-generatedTypedSegmentRecipeWithProtectedImports :: GeneratedSegmentOperations -> DynFlags -> CheckedTemplateImports
-  -> RenderedProtectedTemplateImports -> String -> String -> FilePath -> String
-  -> IO (Either String GeneratedScaffoldRecipe)
-generatedTypedSegmentRecipeWithProtectedImports operations =
-  generatedScaffoldRecipeWithProtectedImportsFor (TypedSegmentTemplate operations FileSegment)
-
-
 generatedScaffoldRecipeFor :: GeneratedScaffoldPurpose -> DynFlags -> CheckedTemplateImports -> String -> String -> FilePath -> String
   -> IO (Either String GeneratedScaffoldRecipe)
 generatedScaffoldRecipeFor purpose flags imports protectedTemplate rendered path name =
@@ -882,15 +875,11 @@ generatedCheckingTemplateRecipeWithImportRendering :: DynFlags -> CheckedTemplat
   -> IO (Either String GeneratedScaffoldRecipe)
 generatedCheckingTemplateRecipeWithImportRendering = generatedScaffoldRecipeWithRenderingFor CheckingCellTemplate
 
-generatedTypedSegmentRecipeWithImportRendering :: GeneratedSegmentOperations -> DynFlags -> CheckedTemplateImports
-  -> RenderedProtectedTemplateImports -> String -> ImportRendering -> FilePath -> String
+generatedTypedSegmentRecipeWithImportRendering :: SegmentStorage -> GeneratedSegmentOperations -> DynFlags
+  -> CheckedTemplateImports -> RenderedProtectedTemplateImports -> String -> ImportRendering -> FilePath -> String
   -> IO (Either String GeneratedScaffoldRecipe)
-generatedTypedSegmentRecipeWithImportRendering operations = generatedScaffoldRecipeWithRenderingFor (TypedSegmentTemplate operations FileSegment)
-
-generatedResidentSegmentRecipe :: GeneratedSegmentOperations -> DynFlags -> CheckedTemplateImports
-  -> RenderedProtectedTemplateImports -> String -> ImportRendering -> FilePath -> String
-  -> IO (Either String GeneratedScaffoldRecipe)
-generatedResidentSegmentRecipe operations = generatedScaffoldRecipeWithRenderingFor (TypedSegmentTemplate operations ResidentSegment)
+generatedTypedSegmentRecipeWithImportRendering storage operations =
+  generatedScaffoldRecipeWithRenderingFor (TypedSegmentTemplate operations storage)
 
 generatedScaffoldRecipeWithRenderingFor :: GeneratedScaffoldPurpose -> DynFlags -> CheckedTemplateImports
   -> RenderedProtectedTemplateImports -> String -> ImportRendering -> FilePath -> String

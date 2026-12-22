@@ -28,11 +28,8 @@ newtype GeneratedSegmentOperations = GeneratedSegmentOperations
 -- Only the source renderer can introduce the protected checker import.
 -- This qualifier selects syntax. The selected source and Id are checked again
 -- against the compiler input and the current HOME interface before capture.
-data SegmentChecker = LocalChecker | WorldBindings | ShippedChecker ModuleName
+data SegmentChecker = LocalChecker | BindingsOnly | ShippedChecker ModuleName
   deriving (Eq, Show)
-
-typedSegmentUsesWorldEnvironment :: TypedSegmentPlan -> Bool
-typedSegmentUsesWorldEnvironment = (/= LocalChecker) . typedSegmentChecker
 
 checkerModuleName :: String
 checkerModuleName = "Tidepool.Internal.CellExpression"

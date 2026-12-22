@@ -108,7 +108,7 @@ import Language.Haskell.Syntax.ImpExp (IsBootInterface(..))
 import Tidepool.Binders (analyzeCellWithFlags, cellPlanPrologue, prologueImports, analyzeOrderedCellWithFlags, BoundBinder(..)
   , CellSourcePlan(..), CellAnalysisItem(..), cellAnalysisSource, TurnKind(..), StmtBinders(..), cellInferenceSegments
   , SegmentTemplate(..), prepareTypedSegmentSource, preparedTypedSegmentPlan, preparedTypedSegmentSource, preparedTypedSegmentOperations
-  , preparedTypedSegmentTemplate, preparedTypedSegmentLineOffset, preparedTypedSegmentImports)
+  , issueTypedSegmentScaffold)
 import qualified Tidepool.WorldSources as WorldSources
 import Tidepool.DependencyEvidence
   ( DependencyEvidence(..), DependencySource(..), DependencyResolution(..), DependencyModule(..)
@@ -117,8 +117,7 @@ import Tidepool.DependencyEvidence
   , DependencyImport(..), DependencyQualifier(..), ProductAvailability(..), encodeDependencyEvidence )
 import Tidepool.ExactHydration (emptyHydratedInterfaceClosure, ExactIfaceArtifact(..), hydrateExactScope
   , readCapturedExactIfaceArtifacts
-  , CheckedTemplateImports(..), captureProtectedTemplateImportsAt, renderProtectedTemplateImports
-  , generatedTypedSegmentRecipeWithImportRendering, hydratedExactInterfaces, hydratedInterfaceProduct
+  , hydratedExactInterfaces, hydratedInterfaceProduct
   , hydratedExactEnvironment, bindHydratedInterfacePhase, InterfaceInputFailure(..), PhaseHomeOperation(..), PhaseHomeConflictReason(..), PhaseHomeMetadata(..))
 import Tidepool.DeclarationJoin (DeclarationExport(..), ExportIdentity(..), interfaceExports, encodeDeclarationExports, normalizeDeclarationExports)
 import Tidepool.ExactScope
@@ -230,7 +229,7 @@ import qualified Tidepool.StageNativeInventory.Internal as NativeInventory
 import Tidepool.ConstructorIdentity (issuedConstructorIdentity)
 import Tidepool.EffectSchema qualified as Effect
 import Tidepool.PreparedStg (newPreparedBodyCache, pmModule, pmIdentityResolver, filterPreparedBindings)
-import Tidepool.DiagJson (Diag(..), InputRejection(..))
+import Tidepool.DiagJson (Diag(..), DiagSeverity(DiagError), InputRejection(..), SourceRejection(SourceDiagnostics))
 import Tidepool.SessionArtifacts (prepareTypedSegmentSessionBindings, typedSegmentSessionEnvironment
   , typedSegmentSessionGlobals, typedSegmentSessionInterfaces, resolveTypedSegmentBindings
   , resolvedTypedItemOrdinal, resolvedTypedItemBinders, resolvedTypedItemInterface)
@@ -6380,10 +6379,8 @@ privateWorldDrivers facts directory packet expected =
             ["{-# LANGUAGE DataKinds, NamedDefaults, FlexibleContexts #-}", "{{CELL_PRAGMAS}}"
             ,"module CellCheck where", "import Prelude", "import Control.Monad.Freer (Eff)"
             ,"import qualified Selection", "{{CELL_IMPORTS}}"]
-          prepare label statements slots = do
+          requestFor label recipe slots = do
             let output = directory </> label
-                stage = output </> "stage-0"
-                recipe = ResidentWorldCell (unlines statements) header "'[]"
             createDirectory output
             planArgs <- decodeWorldArgs [WorldCellPlan
               (fixtureWorldPlan facts recipe Nothing (output </> "plan.cbor"))]
@@ -6393,7 +6390,12 @@ privateWorldDrivers facts directory packet expected =
                   (BS.replicate 32 9) 17 (zip [0..] slots)
                   output (output </> "prepared.cbor") [] []
             args <- decodeWorldArgs [WorldCellPrepare question]
-            let driver = "world.cell.private_drivers"
+            pure (question,args)
+          prepare label statements slots = do
+            (question,args) <- requestFor label (ResidentWorldCell (unlines statements) header "'[]") slots
+            let output = worldCellPrepareDirectory question
+                stage = output </> "stage-0"
+                driver = "world.cell.private_drivers"
             (preparation,counts,_) <- captureDiagnosticsWithCounters [(driver,1)] $
               (withBoundCompilerRequest (const (pure ())) compiler (admitFixtureRequest args)
                 >=> finishCompletion) $ \request -> do
@@ -6454,6 +6456,20 @@ privateWorldDrivers facts directory packet expected =
             TList [TString "TPCWDISCARD2",_,_,_,TInt 2,TNull,_,_,_,_] <-
               readCodecTerm (output </> "item-2" </> "world-item.cbor")
             pure (preparation,products,source,binding)
+      -- A deployment declaration cannot escape through a private expression.
+      -- The rejected request leaves the same worker usable for the next cell.
+      let localRow = ResidentWorldCell "x <- pure (0 :: Int)"
+            (header ++ "type ActorEffects = '[]\n") "ActorEffects"
+      (rejected,arguments) <- requestFor "private-local-row" localRow [PlannedBind 41]
+      refused <- try ((withBoundCompilerRequest (const (pure ())) compiler (admitFixtureRequest arguments)
+        >=> finishCompletion) prepareWorldCell)
+      case refused of
+        Left (SourceDiagnostics [Diag (Just _) DiagError message])
+          | all (`isInfixOf` message) ["resident", "ActorEffects", "import"] -> pure ()
+        Left reason -> fail ("unexpected private declaration rejection: " ++ show reason)
+        Right _ -> fail "a local effect row did not produce a source diagnostic"
+      written <- doesFileExist (worldCellPrepareOutput rejected)
+      when written (fail "a refused private environment published a cell result")
       (_,cold,source,program) <- issue "private-first" True 42
       (preparation,warm,nextSource,nextProgram) <- issue "private-next" False 43
       unless (preparation == PhasePreparationWork 0 0 1 0 0) $
@@ -8428,13 +8444,8 @@ compilerTimingRoundtrip = withTiming $ withScratch $ \work -> do
           writeIORef completedBatch (Just batch)
           pure (typedSegmentSessionEnvironment batch, typedSegmentSessionGlobals batch,
             typedSegmentSessionInterfaces batch)
-    writeFile path (preparedTypedSegmentSource source)
-    let protected = preparedTypedSegmentTemplate source
-        operations = preparedTypedSegmentOperations source
-    imports <- either fail pure (captureProtectedTemplateImportsAt "{{CELL_IMPORTS}}" flags protected)
-    mapped <- either fail pure (renderProtectedTemplateImports (preparedTypedSegmentLineOffset source) imports)
-    scaffold <- generatedTypedSegmentRecipeWithImportRendering operations flags (CheckedTemplateImports [] [])
-      mapped protected (preparedTypedSegmentImports source) path "TelemetryTyped" >>= either fail pure
+    let operations = preparedTypedSegmentOperations source
+    scaffold <- issueTypedSegmentScaffold flags source path "TelemetryTyped"
     typed <- runPipelineSessionSelected
       (WithCompilerExecution grant executor
         (WithTypedSegmentPreparation prepare (PreparedSegmentProducts plan Nothing))) Set.empty

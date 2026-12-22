@@ -50,7 +50,7 @@ import GHC.Types.SrcLoc (noSrcSpan)
 import GHC.Tc.Utils.TcType (tcSplitSigmaTy)
 import GHC.Utils.Outputable (ppr, showSDocUnsafe)
 import System.Directory
-  ( createDirectory, createDirectoryIfMissing, getTemporaryDirectory, removeDirectoryRecursive, removeFile )
+  ( createDirectory, createDirectoryIfMissing, doesFileExist, getTemporaryDirectory, removeDirectoryRecursive, removeFile )
 import System.FilePath ((</>))
 import System.IO (hClose, openTempFile)
 import Tidepool.Binders
@@ -66,9 +66,7 @@ import Tidepool.CheckedPrefixImports (hydrateCompletedValueAliases, transformCom
 import Tidepool.CheckedCell (typecheckNativeModule, unannotatedModule, mapNativeModule,
   typecheckSegmentExpressionWithDiagnostics)
 import Tidepool.ImportSyntax (captureImportSyntax, matchDriverImports, beginImportRefinement)
-import Tidepool.ExactHydration (ExactIfaceArtifact(..), depanalSourceModules, emptyHydratedInterfaceClosure, retainInstalledInterfaceInputs, captureCompletedInterfaceInputs, hydratedExactEnvironment
-  , CheckedTemplateImports(..), captureProtectedTemplateImportsAt, renderProtectedTemplateImports
-  , generatedTypedSegmentRecipeWithImportRendering)
+import Tidepool.ExactHydration (ExactIfaceArtifact(..), depanalSourceModules, emptyHydratedInterfaceClosure, retainInstalledInterfaceInputs, captureCompletedInterfaceInputs, hydratedExactEnvironment)
 import Tidepool.Identity (nameSymbolIdentity)
 import Tidepool.ExecutionSchema (SymbolIdentity(..))
 import Tidepool.Test.Runner (requiredInput)
@@ -81,13 +79,9 @@ import Unsafe.Coerce (unsafeCoerce)
 -- actual generated source, without claiming a World reservation or admission.
 typedSegmentFixturePurpose :: DynFlags -> PreparedTypedSegmentSource -> FilePath -> String -> IO CompilePurpose
 typedSegmentFixturePurpose flags source path owner = do
-  let protected = preparedTypedSegmentTemplate source
-      operations = preparedTypedSegmentOperations source
-  imports <- either fail pure (captureProtectedTemplateImportsAt "{{CELL_IMPORTS}}" flags protected)
-  mapped <- either fail pure (renderProtectedTemplateImports (preparedTypedSegmentLineOffset source) imports)
-  scaffold <- generatedTypedSegmentRecipeWithImportRendering operations flags (CheckedTemplateImports [] [])
-    mapped protected (preparedTypedSegmentImports source) path owner >>= either fail pure
-  pure (GeneratedScaffoldCompile scaffold (TypedSegmentCompile (preparedTypedSegmentPlan source) operations GeneralCompile))
+  scaffold <- issueTypedSegmentScaffold flags source path owner
+  pure (GeneratedScaffoldCompile scaffold (TypedSegmentCompile
+    (preparedTypedSegmentPlan source) (preparedTypedSegmentOperations source) GeneralCompile))
 
 -- Consume an interface actually emitted by the whole-do/typed-batch issuer.
 -- This checks the real alias importer without constructing a world or value
@@ -293,8 +287,7 @@ typedSegmentNativePreparation = bracket temporary removeDirectoryRecursive $ \ro
                     _ -> TypedSegment.ValuePlacement (fromIntegral (index * 100 + ordinal + 1)))
             | (ordinal, item) <- zip [0 ..] (cellPlanItems sourcePlan)]
       source <- either fail pure (prepareTypedSegmentSource (if world then ResidentHeader template else BodyTemplate template) sourcePlan (replicate 64 'c') slots)
-      unless (preparedSegmentUsesWorldEnvironment source == world &&
-          ("import qualified Tidepool.Internal.CellExpression as " `isInfixOf` preparedTypedSegmentTemplate source)
+      unless (("import qualified Tidepool.Internal.CellExpression as " `isInfixOf` preparedTypedSegmentTemplate source)
             == (world && name /= "world-bind")) (fail (name ++ ": checker selection"))
       let path = root </> "TypedPrepared" ++ show index ++ ".hs"
           plan = preparedTypedSegmentPlan source
@@ -303,8 +296,9 @@ typedSegmentNativePreparation = bracket temporary removeDirectoryRecursive $ \ro
               (root </> "stage" ++ show index)
             pure (typedSegmentSessionEnvironment batch, typedSegmentSessionGlobals batch,
               typedSegmentSessionInterfaces batch)
-      writeFile path (preparedTypedSegmentSource source)
       purpose <- typedSegmentFixturePurpose flags source path ("TypedPrepared" ++ show index)
+      written <- doesFileExist path
+      unless written (fail (name ++ ": standalone segment missing its module"))
       result <- try (runRequest (pure ()) $ \compiler -> compiler
         (WithTypedSegmentPreparation prepare (PreparedSegmentProducts plan Nothing))
         mempty purpose Nothing path includes Nothing)
@@ -459,7 +453,6 @@ typedSegmentRecordMetadataProperty = bracket temporary removeDirectoryRecursive 
               (root </> "metadata-stage" ++ show index)
             pure (typedSegmentSessionEnvironment batch, typedSegmentSessionGlobals batch,
               typedSegmentSessionInterfaces batch)
-      writeFile path (preparedTypedSegmentSource source)
       purpose <- typedSegmentFixturePurpose flags source path owner
       products <- runRequest (pure ()) (\compiler -> compiler
         (WithTypedSegmentPreparation prepare (PreparedSegmentProducts plan Nothing))
