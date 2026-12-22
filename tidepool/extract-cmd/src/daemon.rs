@@ -3024,12 +3024,11 @@ impl Job {
     }
 }
 
-/// A complete ACK transfers the job, its grants and responsibility for
+/// A complete ACK transfers the job, its grant and responsibility for
 /// settling the admission together. An empty lane handoff owns none of them.
 struct PendingJob {
     queued_at: Instant,
     accepted: AwaitingBegin,
-    permit: Option<AdmissionPermit>,
     resource_permit: ResourcePermit,
 }
 
@@ -3093,21 +3092,6 @@ impl Drop for AwaitingBegin {
     }
 }
 
-struct AdmissionPermit(std::sync::Arc<AtomicBool>);
-
-impl Drop for AdmissionPermit {
-    fn drop(&mut self) {
-        self.0.store(false, Ordering::Release);
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum SlotOccupancy {
-    Idle,
-    Held(CompileWorkload),
-    ForegroundWithPending,
-}
-
 /// Allocation is held from before ACCEPTED through transaction cleanup. The
 /// existing worker pool owns its release, including failed acceptance and panic.
 #[derive(Default)]
@@ -3117,7 +3101,7 @@ struct ResourceUsage {
     wake: Option<Arc<UnixStream>>,
     cpus: usize,
     preparation_cpus: usize,
-    slots: Vec<SlotOccupancy>,
+    slots: Vec<Option<CompileWorkload>>,
     processes: Vec<ProcessUsage>,
 }
 
@@ -3170,20 +3154,9 @@ impl ResourceUsage {
     fn grant_count(&self, workload: Option<CompileWorkload>) -> usize {
         self.slots
             .iter()
-            .map(|slot| match *slot {
-                SlotOccupancy::Idle => 0,
-                SlotOccupancy::Held(class) => {
-                    usize::from(workload.is_none_or(|wanted| wanted == class))
-                }
-                SlotOccupancy::ForegroundWithPending => {
-                    if workload == Some(CompileWorkload::Preparation) {
-                        0
-                    } else {
-                        2
-                    }
-                }
-            })
-            .sum()
+            .flatten()
+            .filter(|held| workload.is_none_or(|wanted| wanted == **held))
+            .count()
     }
 
     fn footprint(&self) -> Footprint {
@@ -3247,34 +3220,30 @@ struct ResourcePermit {
 impl ResourcePermit {
     /// The last active transaction still holds its permit at this decision.
     /// Once admission stops, only another grant on this process can need a
-    /// successor. Serial workers can have two grants on the same lane.
+    /// successor. Each lane holds at most one grant.
     fn successor_needed(&self) -> bool {
         if !self.owner.retire.load(Ordering::Acquire) {
             return true;
         }
-        let usage = self.owner.usage.lock().unwrap_or_else(|p| p.into_inner());
         let lanes = self.owner.lanes;
+        if lanes == 1 {
+            return false;
+        }
+        let usage = self.owner.usage.lock().unwrap_or_else(|p| p.into_inner());
         let first = self.slot / lanes * lanes;
-        (first..first + lanes).any(|slot| match usage.slots[slot] {
-            SlotOccupancy::Idle => false,
-            SlotOccupancy::Held(_) => slot != self.slot,
-            SlotOccupancy::ForegroundWithPending => true,
-        })
+        (first..first + lanes).any(|slot| slot != self.slot && usage.slots[slot].is_some())
     }
 }
 
 impl Drop for ResourcePermit {
     fn drop(&mut self) {
         let mut usage = self.owner.usage.lock().unwrap_or_else(|p| p.into_inner());
-        // A cancelled pending send and a finished predecessor both leave
-        // exactly one foreground grant in the slot.
-        usage.slots[self.slot] = match usage.slots[self.slot] {
-            SlotOccupancy::ForegroundWithPending => {
-                SlotOccupancy::Held(CompileWorkload::Foreground)
-            }
-            SlotOccupancy::Held(_) => SlotOccupancy::Idle,
-            SlotOccupancy::Idle => unreachable!("released an idle compiler slot"),
-        };
+        let held = usage.slots[self.slot].take();
+        assert_eq!(
+            held,
+            Some(self.workload),
+            "released a mismatched compiler lane"
+        );
         let process = self.slot / self.owner.lanes;
         let cpus = self.grant.capabilities as usize;
         usage.processes[process].cpus -= cpus;
@@ -3340,7 +3309,7 @@ impl ResourceAdmission {
             retire: AtomicBool::new(false),
             withdrawn: AtomicBool::new(false),
             usage: Mutex::new(ResourceUsage {
-                slots: vec![SlotOccupancy::Idle; workers * lanes],
+                slots: vec![None; workers * lanes],
                 processes: vec![ProcessUsage::default(); workers],
                 ..ResourceUsage::default()
             }),
@@ -3530,11 +3499,10 @@ impl ResourceAdmission {
         let workers = usage.slots.len();
         // A drain can move the foreground reservation. Keep one available
         // stream for it, skipping lanes already occupied by preparation.
-        // Occupancy itself bounds the queue, even across slot retirement.
         let reserved_slot = (0..workers)
             .find(|&slot| {
                 usage.processes[slot / self.lanes].state == ProcessState::Available
-                    && usage.slots[slot] != SlotOccupancy::Held(CompileWorkload::Preparation)
+                    && usage.slots[slot] != Some(CompileWorkload::Preparation)
             })
             .ok_or(AdmissionBlock::Busy(CapacityWait::Pool))?;
         let foreground_cpus = capacity.cpus.min(self.foreground_jobs);
@@ -3558,40 +3526,24 @@ impl ResourceAdmission {
                 free
             }
         };
-        let eligible = |slot| {
-            (workload == CompileWorkload::Foreground || slot != reserved_slot)
+        // Affinity breaks ties between idle lanes. A waiting client owns
+        // neither a particular worker nor CPU capacity until it can run.
+        let eligible = |&slot: &usize| {
+            usage.slots[slot].is_none()
+                && (workload == CompileWorkload::Foreground || slot != reserved_slot)
                 && process_available(slot) > 0
         };
-        let preferred = hint.and_then(|hint| {
-            let process = usize::try_from(hint.slot()).ok()?;
-            (usage.processes.get(process)?.instance.as_ref() == Some(hint.instance()))
-                .then_some(process)
-        });
-        let choose = |occupancy| {
-            let eligible = |slot: &usize| eligible(*slot) && usage.slots[*slot] == occupancy;
-            preferred
-                .and_then(|p| (p * self.lanes..(p + 1) * self.lanes).find(eligible))
-                .or_else(|| (0..workers).find(eligible))
-        };
-        // Always use a free lane. A shared process never pins pending work
-        // behind a specific lane. Serial workers retain one pending foreground
-        // grant across the pool, never behind preparation.
-        // Retirement can change the live count during selection, so check
-        // for an outstanding queue grant under the same lock as issuance.
-        let (slot, occupancy) = if let Some(slot) = choose(SlotOccupancy::Idle) {
-            (slot, SlotOccupancy::Held(workload))
-        } else if workload == CompileWorkload::Foreground
-            && self.lanes == 1
-            && !usage.slots.contains(&SlotOccupancy::ForegroundWithPending)
-        {
-            (
-                choose(SlotOccupancy::Held(CompileWorkload::Foreground))
-                    .ok_or(AdmissionBlock::Busy(CapacityWait::Pool))?,
-                SlotOccupancy::ForegroundWithPending,
-            )
-        } else {
-            return Err(AdmissionBlock::Busy(CapacityWait::Pool));
-        };
+        let slot = hint
+            .and_then(|hint| {
+                let process = usize::try_from(hint.slot()).ok()?;
+                if usage.processes.get(process)?.instance.as_ref() != Some(hint.instance()) {
+                    return None;
+                }
+                let first = process * self.lanes;
+                (first..first + self.lanes).find(eligible)
+            })
+            .or_else(|| (0..workers).find(eligible))
+            .ok_or(AdmissionBlock::Busy(CapacityWait::Pool))?;
         let mut available = capacity
             .cpus
             .saturating_sub(usage.cpus)
@@ -3620,7 +3572,7 @@ impl ResourceAdmission {
             jobs: cpus as u32,
             capabilities: cpus as u32,
         };
-        usage.slots[slot] = occupancy;
+        usage.slots[slot] = Some(workload);
         let process = slot / self.lanes;
         usage.processes[process].cpus += cpus;
         usage.cpus += cpus;
@@ -3657,13 +3609,7 @@ struct QuarantinedSlot {
     worker: Worker,
     retirement: WorkerAbortRetirement,
     _resource_permit: Option<ResourcePermit>,
-    _admission_permit: Option<AdmissionPermit>,
     prior: Option<Box<FrontendError>>,
-}
-
-struct RetainedAdmission {
-    _resource_permit: ResourcePermit,
-    _admission_permit: Option<AdmissionPermit>,
 }
 
 /// Failed daemon shutdown retains the actual child, namespace and grants.
@@ -3671,7 +3617,7 @@ struct RetainedAdmission {
 /// grants remain retained for this process's lifetime, never reused as capacity.
 pub struct RetainedDaemonWorkers {
     workers: Vec<QuarantinedSlot>,
-    admissions: Vec<RetainedAdmission>,
+    admissions: Vec<ResourcePermit>,
 }
 
 impl RetainedDaemonWorkers {
@@ -3680,17 +3626,6 @@ impl RetainedDaemonWorkers {
             workers,
             admissions: Vec::new(),
         }
-    }
-
-    fn retain_admission(
-        &mut self,
-        resource_permit: ResourcePermit,
-        admission_permit: Option<AdmissionPermit>,
-    ) {
-        self.admissions.push(RetainedAdmission {
-            _resource_permit: resource_permit,
-            _admission_permit: admission_permit,
-        });
     }
 }
 
@@ -3808,7 +3743,6 @@ impl LaneSender {
 struct JobDispatcher<'a> {
     senders: Vec<Option<ProcessSenders>>,
     resources: &'a Arc<ResourceAdmission>,
-    ordinary_busy: Option<Arc<AtomicBool>>,
     epoch: DaemonEpoch,
     next: Option<AdmissionId>,
 }
@@ -3817,7 +3751,6 @@ impl<'a> JobDispatcher<'a> {
     fn open(
         resources: &'a Arc<ResourceAdmission>,
         epoch: DaemonEpoch,
-        persistent: bool,
     ) -> (Self, Vec<ProcessReceivers>) {
         let workers = resources
             .usage
@@ -3836,7 +3769,6 @@ impl<'a> JobDispatcher<'a> {
                 senders,
                 resources,
                 epoch,
-                ordinary_busy: (!persistent).then(|| Arc::new(AtomicBool::new(false))),
                 next: Some(AdmissionId::FIRST),
             },
             receivers,
@@ -3874,18 +3806,6 @@ impl<'a> JobDispatcher<'a> {
         capacity: crate::resources::ResourceCapacity,
     ) -> Admission {
         let mut connection = job.client();
-        let permit = if let Some(busy) = self.ordinary_busy.as_ref() {
-            if busy
-                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-                .is_err()
-            {
-                write_busy(&mut connection).ok();
-                return Admission::Continue;
-            }
-            Some(AdmissionPermit(std::sync::Arc::clone(busy)))
-        } else {
-            None
-        };
         let hint = match &job {
             Job::Transaction(_, hint) => hint.as_ref().filter(|hint| hint.epoch() == &self.epoch.0),
             Job::Request(..) => None,
@@ -3917,15 +3837,10 @@ impl<'a> JobDispatcher<'a> {
                 return Admission::Continue;
             }
         };
-        self.deliver(job, permit, resource_permit)
+        self.deliver(job, resource_permit)
     }
 
-    fn deliver(
-        &mut self,
-        job: Job,
-        permit: Option<AdmissionPermit>,
-        mut resource_permit: ResourcePermit,
-    ) -> Admission {
+    fn deliver(&mut self, job: Job, mut resource_permit: ResourcePermit) -> Admission {
         let mut connection = job.client();
         let workload = resource_permit.workload;
         let worker_slot = resource_permit.slot / resource_permit.owner.lanes;
@@ -3960,11 +3875,10 @@ impl<'a> JobDispatcher<'a> {
             .is_ok()
         {
             // If the receiver retired during ACK, the returned job still
-            // owns its terminal. Only accepted jobs take permits into the lane.
+            // owns its terminal. Only an accepted job takes its grant into the lane.
             drop(handoff.send(PendingJob {
                 queued_at,
                 accepted: AwaitingBegin::new(job, epoch, admission_id),
-                permit,
                 resource_permit,
             }));
         } else {
@@ -4050,6 +3964,13 @@ impl ForegroundQueue {
             Err(AdmissionBlock::Busy(wait)) => {
                 self.pending.push_front(waiter);
                 self.blocked = Some(wait);
+                if matches!(wait, CapacityWait::Pool) {
+                    tracing::debug!(
+                        phase = "compiler_foreground_blocked",
+                        waiting = self.pending.len(),
+                        "foreground waiting for an idle compiler lane"
+                    );
+                }
                 return Admission::Continue;
             }
             Err(AdmissionBlock::Closed) => {
@@ -4076,7 +3997,7 @@ impl ForegroundQueue {
             waiting = self.pending.len(),
             "foreground capacity available"
         );
-        dispatcher.deliver(Job::Transaction(connection, waiter.hint), None, permit)
+        dispatcher.deliver(Job::Transaction(connection, waiter.hint), permit)
     }
 
     fn reject_all(&mut self) {
@@ -4182,9 +4103,9 @@ fn accept_or_wake(
 
 /// One accept thread handles fences and PREFLIGHT/STOP for both ordinary and
 /// persistent modes. It reserves capacity with a nonblocking send, then
-/// acknowledges acceptance before the worker may start. Shared workers
-/// keep a bounded FIFO of foreground headers before reservation. Serial
-/// persistent workers can accept one pending job with its grant.
+/// acknowledges acceptance before the worker may start. Every persistent
+/// pool keeps foreground transaction headers in a bounded FIFO until a
+/// matching lane and CPU grant are both available.
 ///
 /// A persistent slot replaces a rotated worker in place. An ordinary slot
 /// signals retirement to the accept thread when its worker reaches a bound.
@@ -4237,12 +4158,12 @@ fn serve_workers(
     listener.set_nonblocking(true).map_err(FrontendError::Io)?;
     // Preparation preserves one live foreground lane.
     let lanes = resources.lanes;
-    let mut foreground = (config.persistent && lanes > 1)
+    let mut foreground = config
+        .persistent
         .then(ForegroundQueue::new)
         .transpose()
         .map_err(FrontendError::Io)?;
-    let (mut dispatcher, job_rxs) =
-        JobDispatcher::open(&resources, DaemonEpoch(*epoch), config.persistent);
+    let (mut dispatcher, job_rxs) = JobDispatcher::open(&resources, DaemonEpoch(*epoch));
     let retire = &resources.retire;
     std::thread::scope(|scope| -> Result<u8, FrontendError> {
         let (ready_tx, ready_rx) = std::sync::mpsc::channel();
@@ -4289,7 +4210,6 @@ fn serve_workers(
                 let mut early_replacements = 0u64;
                 let mut transaction_ordinal = 0u64;
                 while let Some(pending) = receive_accepted(&job_rx) {
-                    let _permit = pending.permit;
                     let resource_permit = pending.resource_permit;
                     let workload = resource_permit.workload;
                     let grant = resource_permit.grant;
@@ -4341,7 +4261,7 @@ fn serve_workers(
                             drop(job_rx);
                             return Ok(Some(QuarantinedSlot {
                                 worker, retirement, _resource_permit: Some(resource_permit),
-                                _admission_permit: _permit, prior: None,
+                                prior: None,
                             }));
                         }
                     };
@@ -4360,7 +4280,7 @@ fn serve_workers(
                                 // owns uncertain retirement. Preserve the exact
                                 // enclosing acceptance with that returned owner.
                                 resident.quarantine();
-                                retained.retain_admission(resource_permit, _permit);
+                                retained.admissions.push(resource_permit);
                                 drop(job_rx);
                                 return Err(error);
                             }
@@ -4376,7 +4296,7 @@ fn serve_workers(
                                 drop(job_rx);
                                 return Ok(Some(QuarantinedSlot {
                                     worker, retirement, _resource_permit: Some(resource_permit),
-                                    _admission_permit: _permit, prior: Some(Box::new(error)),
+                                    prior: Some(Box::new(error)),
                                 }));
                             }
                             return Err(error);
@@ -4387,7 +4307,7 @@ fn serve_workers(
                     let retirement=worker.abort();
                     if matches!(&retirement.worker,crate::CompilerWorkerRetirement::WaitUnconfirmed(_)) {
                         resident.quarantine();
-                        return Ok(Some(QuarantinedSlot {worker,retirement,_resource_permit:None,_admission_permit:None,prior:Some(Box::new(error))}));
+                        return Ok(Some(QuarantinedSlot {worker,retirement,_resource_permit:None,prior:Some(Box::new(error))}));
                     }
                     return Err(error);
                 }
@@ -4879,7 +4799,7 @@ struct SharedProcess {
     served: u64,
     early_replacements: u64,
     failed: Option<FrontendError>,
-    retained: Vec<RetainedAdmission>,
+    retained: Vec<ResourcePermit>,
 }
 
 impl SharedProcess {
@@ -4904,7 +4824,7 @@ impl SharedProcess {
         self.failed = Some(error);
     }
 
-    fn retain_if_unconfirmed(&mut self, admission: RetainedAdmission) {
+    fn retain_if_unconfirmed(&mut self, admission: ResourcePermit) {
         if let Some(FrontendError::UnconfirmedWorkers { retained, .. }) = &mut self.failed {
             retained.admissions.push(admission);
         } else if matches!(
@@ -5199,10 +5119,7 @@ fn serve_shared(
                         })
                         .unwrap_or_else(|e| e.into_inner());
                     if state.failed.is_some() {
-                        state.retain_if_unconfirmed(RetainedAdmission {
-                            _resource_permit: pending.resource_permit,
-                            _admission_permit: pending.permit,
-                        });
+                        state.retain_if_unconfirmed(pending.resource_permit);
                         break;
                     }
                     // Lock acquisition, sibling drain and successor startup
@@ -5287,23 +5204,14 @@ fn serve_shared(
                         Err(error) => state.fail(policy, error),
                     }
                     if state.failed.is_some() {
-                        state.retain_if_unconfirmed(RetainedAdmission {
-                            _resource_permit: permit,
-                            _admission_permit: pending.permit,
-                        });
+                        state.retain_if_unconfirmed(permit);
                         drained.notify_all();
                         break;
                     }
                     if state.rotate && state.clients.is_empty() {
                         // Only the last outstanding transaction delegates a
                         // rotation. No new BEGIN passes the gate until it finishes.
-                        if rotate_tx
-                            .send(Some(RetainedAdmission {
-                                _resource_permit: permit,
-                                _admission_permit: pending.permit,
-                            }))
-                            .is_err()
-                        {
+                        if rotate_tx.send(Some(permit)).is_err() {
                             break;
                         }
                     } else {
@@ -5393,7 +5301,6 @@ fn serve_shared(
             worker: state.worker,
             retirement,
             _resource_permit: None,
-            _admission_permit: None,
             prior: None,
         };
         return Err(FrontendError::UnconfirmedWorkers {
@@ -6547,7 +6454,6 @@ impl Worker {
                         worker: self,
                         retirement,
                         _resource_permit: None,
-                        _admission_permit: None,
                         prior: Some(Box::new(FrontendError::Io(primary))),
                     }]),
                     prior: None,
@@ -7847,7 +7753,7 @@ mod tests {
     }
 
     #[test]
-    fn pending_affinity_requires_a_live_foreground_instance_and_one_global_grant() {
+    fn serial_affinity_selects_only_idle_live_instances() {
         let resources = ResourceAdmission::new(3, 3 * WARM_WORKER_MB);
         let capacity = admission_capacity(16, 3 * WARM_WORKER_MB);
         for slot in 0..3 {
@@ -7863,33 +7769,18 @@ mod tests {
             .acquire_with_capacity(CompileWorkload::Preparation, capacity)
             .unwrap();
         assert_eq!((first.slot, spill.slot, preparation.slot), (0, 1, 2));
-        let queued = |slot, instance| {
+        let admit = |slot, instance| {
             let hint = crate::CompilerWorkerLocation::started([7; 32], slot, [instance; 32]);
             resources.acquire_with_affinity(CompileWorkload::Foreground, capacity, Some(&hint))
         };
-        assert_eq!(queued(1, 99).unwrap().slot, 0, "stale instance");
-        assert_eq!(
-            queued(2, 2).unwrap().slot,
-            0,
-            "never wait behind preparation"
-        );
-        let pending = queued(1, 1).unwrap();
-        assert_eq!(pending.slot, 1);
-        assert_eq!(pending.grant, spill.grant);
-        assert!(queued(0, 0).is_none(), "one pending grant across all slots");
+        assert!(admit(1, 1).is_none(), "no lane is idle despite spare CPUs");
         drop(first);
-        let available = queued(1, 1).unwrap();
-        assert_eq!(
-            available.slot, 0,
-            "the pending job cannot strand an idle worker"
-        );
+        assert_eq!(admit(1, 1).unwrap().slot, 0, "busy foreground");
+        assert_eq!(admit(2, 2).unwrap().slot, 0, "busy preparation");
         drop(spill);
-        assert_eq!(
-            queued(1, 1).unwrap().slot,
-            1,
-            "predecessor release restores queue capacity"
-        );
-        drop((pending, preparation, available));
+        assert_eq!(admit(1, 99).unwrap().slot, 0, "stale instance");
+        assert_eq!(admit(1, 1).unwrap().slot, 1, "idle matching instance");
+        drop(preparation);
         assert_eq!(resources.usage.lock().unwrap().grant_count(None), 0);
     }
 
@@ -7984,29 +7875,19 @@ mod tests {
     }
 
     #[test]
-    fn queued_foreground_grants_cannot_loan_preparation_the_reserved_cpu_budget() {
+    fn narrower_foreground_grants_cannot_loan_preparation_the_reserved_cpu_budget() {
         let resources = ResourceAdmission::new(2, 2 * WARM_WORKER_MB);
-        let capacity = admission_capacity(5, 2 * WARM_WORKER_MB);
-        let first = resources
-            .acquire_with_capacity(CompileWorkload::Foreground, capacity)
+        let narrow = resources
+            .acquire_with_capacity(
+                CompileWorkload::Foreground,
+                admission_capacity(1, 2 * WARM_WORKER_MB),
+            )
             .unwrap();
-        let spill = resources
-            .acquire_with_capacity(CompileWorkload::Foreground, capacity)
-            .unwrap();
-        let queued = resources
-            .acquire_with_capacity(CompileWorkload::Foreground, capacity)
-            .unwrap();
-        assert_eq!((first.slot, spill.slot, queued.slot), (0, 1, 0));
-        assert_eq!(
-            (
-                first.grant.capabilities,
-                spill.grant.capabilities,
-                queued.grant.capabilities
-            ),
-            (2, 2, 1)
-        );
-        drop((first, spill));
+        assert_eq!((narrow.slot, narrow.grant.capabilities), (0, 1));
 
+        // Host growth does not widen the already issued grant. Preparation
+        // must leave the full foreground allowance available to its successor.
+        let capacity = admission_capacity(5, 2 * WARM_WORKER_MB);
         let preparation = resources
             .acquire_with_capacity(CompileWorkload::Preparation, capacity)
             .unwrap();
@@ -8015,7 +7896,7 @@ mod tests {
             preparation.grant.capabilities, 3,
             "preparation cannot borrow the CPU missing from an immutable foreground grant"
         );
-        drop(queued);
+        drop(narrow);
         let foreground = resources
             .acquire_with_capacity(CompileWorkload::Foreground, capacity)
             .unwrap();
@@ -8044,7 +7925,7 @@ mod tests {
                 let (connection, mut client) = UnixStream::pair().unwrap();
 
                 let (mut dispatcher, _receivers) =
-                    JobDispatcher::open(&resources, DaemonEpoch([9; 32]), true);
+                    JobDispatcher::open(&resources, DaemonEpoch([9; 32]));
                 dispatcher.next = Some(test_admission(12));
                 let admission = dispatcher.admit_now(
                     CompileWorkload::Foreground,
@@ -8162,8 +8043,7 @@ mod tests {
         let resources = ResourceAdmission::new(2, 2 * WARM_WORKER_MB);
         let capacity = admission_capacity(4, 2 * WARM_WORKER_MB);
         let (connection, mut peer) = UnixStream::pair().unwrap();
-        let (mut dispatcher, mut receivers) =
-            JobDispatcher::open(&resources, DaemonEpoch([9; 32]), true);
+        let (mut dispatcher, mut receivers) = JobDispatcher::open(&resources, DaemonEpoch([9; 32]));
         receivers[0].clear(); // The receiver can go away before ResidentSlot drops.
         let result = dispatcher.admit_now(
             CompileWorkload::Foreground,
@@ -8194,8 +8074,7 @@ mod tests {
     fn withdrawal_disconnects_only_lost_processes_and_drains_accepted_work() {
         use std::sync::mpsc::TryRecvError;
         let resources = ResourceAdmission::with_lanes(3, 2, 8, u64::MAX, 1, 4);
-        let (mut dispatcher, receivers) =
-            JobDispatcher::open(&resources, DaemonEpoch([9; 32]), true);
+        let (mut dispatcher, receivers) = JobDispatcher::open(&resources, DaemonEpoch([9; 32]));
         let (connection, mut peer) = UnixStream::pair().unwrap();
         peer.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
         let capacity = admission_capacity(8, u64::MAX);
@@ -8236,8 +8115,7 @@ mod tests {
     #[test]
     fn shared_quarantine_fences_decoded_jobs_before_reservation() {
         let resources = ResourceAdmission::with_lanes(2, 2, 8, u64::MAX, 1, 1);
-        let (mut dispatcher, receivers) =
-            JobDispatcher::open(&resources, DaemonEpoch([9; 32]), true);
+        let (mut dispatcher, receivers) = JobDispatcher::open(&resources, DaemonEpoch([9; 32]));
         let capacity = admission_capacity(8, u64::MAX);
         let (connection, mut peer) = UnixStream::pair().unwrap();
         dispatcher.admit_now(
@@ -8297,8 +8175,7 @@ mod tests {
         assert!(resources.retire.load(Ordering::Acquire));
         let (connection, _peer) = UnixStream::pair().unwrap();
 
-        let (mut dispatcher, _receivers) =
-            JobDispatcher::open(&resources, DaemonEpoch([9; 32]), true);
+        let (mut dispatcher, _receivers) = JobDispatcher::open(&resources, DaemonEpoch([9; 32]));
         dispatcher.next = Some(test_admission(8));
         let admission = dispatcher.admit_now(
             CompileWorkload::Foreground,
@@ -8421,13 +8298,14 @@ mod tests {
         fn admission_histories_never_loan_foreground_or_exceed_cpu_capacity(
             cpus in 1usize..=32,
             workers in 1usize..=5,
+            lanes in 1usize..=4,
             foreground_jobs in 1usize..=4,
             preparation_jobs in 1usize..=8,
             history in proptest::collection::vec((0u8..3, 0usize..12), 1..100)
         ) {
             // The oracle recomputes occupancy/CPU from live permits. Shrinking
             // preserves explicit acquisition/release operations and logical handles.
-            let resources = ResourceAdmission::with_limits(workers, workers as u64 * WARM_WORKER_MB, foreground_jobs, preparation_jobs);
+            let resources = ResourceAdmission::with_lanes(workers, lanes, cpus.max(lanes), workers as u64 * WARM_WORKER_MB, foreground_jobs, preparation_jobs);
             let capacity = admission_capacity(cpus, workers as u64 * WARM_WORKER_MB);
             for slot in 0..workers {
                 resources.publish_process(slot, [slot as u8; 32], 0);
@@ -8465,15 +8343,10 @@ mod tests {
                     proptest::prop_assert_eq!(foreground.grant.capabilities as usize, cpus.min(foreground_jobs));
                     drop(foreground);
                 }
-                let mut slots = vec![Vec::new(); workers];
-                for permit in &held { slots[permit.slot].push(permit.workload); }
-                proptest::prop_assert!(slots.iter().filter(|slot| slot.len() > 1).count() <= 1);
-                let slots: Vec<_> = slots.iter().map(|slot| match slot.as_slice() {
-                    [] => SlotOccupancy::Idle,
-                    [workload] => SlotOccupancy::Held(*workload),
-                    [CompileWorkload::Foreground, CompileWorkload::Foreground] => SlotOccupancy::ForegroundWithPending,
-                    _ => panic!("invalid compiler slot occupancy: {slot:?}"),
-                }).collect();
+                let mut slots = vec![None; workers * lanes];
+                for permit in &held {
+                    proptest::prop_assert_eq!(slots[permit.slot].replace(permit.workload), None);
+                }
                 let actual = resources.usage.lock().unwrap();
                 proptest::prop_assert_eq!(actual.cpus, used);
                 proptest::prop_assert_eq!(actual.preparation_cpus, preparation_cpus);
@@ -8481,23 +8354,35 @@ mod tests {
                 proptest::prop_assert_eq!(actual.grant_count(Some(CompileWorkload::Foreground)), held.iter().filter(|permit| permit.workload == CompileWorkload::Foreground).count());
                 proptest::prop_assert_eq!(actual.grant_count(Some(CompileWorkload::Preparation)), held.iter().filter(|permit| permit.workload == CompileWorkload::Preparation).count());
                 proptest::prop_assert_eq!(&actual.slots, &slots);
+                for (process, usage) in actual.processes.iter().enumerate() {
+                    let mut total = 0;
+                    let mut preparation = 0;
+                    for permit in held.iter().filter(|permit| permit.slot / lanes == process) {
+                        let grant = permit.grant.capabilities as usize;
+                        total += grant;
+                        if permit.workload == CompileWorkload::Preparation {
+                            preparation += grant;
+                        }
+                    }
+                    proptest::prop_assert!(total <= resources.process_capabilities);
+                    proptest::prop_assert_eq!((usage.cpus, usage.preparation_cpus), (total, preparation));
+                }
             }
             drop(held);
             let actual = resources.usage.lock().unwrap();
             proptest::prop_assert_eq!((actual.cpus, actual.preparation_cpus, actual.grant_count(None)), (0, 0, 0));
-            proptest::prop_assert!(actual.slots.iter().all(|used| *used == SlotOccupancy::Idle));
+            proptest::prop_assert!(actual.slots.iter().all(Option::is_none));
         }
     }
 
     #[test]
-    fn failed_acceptance_leaves_the_serial_successor_available_before_drain() {
-        let resources = ResourceAdmission::new(1, WARM_WORKER_MB);
+    fn failed_acceptance_leaves_an_idle_lane_available_before_dequeue() {
+        let resources = ResourceAdmission::with_lanes(1, 2, 4, WARM_WORKER_MB, 2, 4);
         let capacity = admission_capacity(4, WARM_WORKER_MB);
         let active = resources
             .acquire_with_capacity(CompileWorkload::Foreground, capacity)
             .unwrap();
-        let (mut dispatcher, receivers) =
-            JobDispatcher::open(&resources, DaemonEpoch([9; 32]), true);
+        let (mut dispatcher, receivers) = JobDispatcher::open(&resources, DaemonEpoch([9; 32]));
         let (connection, peer) = UnixStream::pair().unwrap();
         peer.shutdown(Shutdown::Read).unwrap();
         dispatcher.admit_now(
@@ -8508,8 +8393,8 @@ mod tests {
         assert_eq!(dispatcher.next, Some(test_admission(2)));
         assert_eq!(resources.usage.lock().unwrap().grant_count(None), 1);
 
-        // The active worker has not touched its queue. The next caller can
-        // already take the pending grant and must survive the STOP fence.
+        // The idle lane has not taken its empty handoff. The next caller
+        // can still take that lane and must survive the STOP fence.
         let (connection, mut peer) = UnixStream::pair().unwrap();
         peer.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
         dispatcher.admit_now(
@@ -8544,8 +8429,7 @@ mod tests {
 
             drop(peer);
 
-            let (mut dispatcher, receivers) =
-                JobDispatcher::open(&resources, DaemonEpoch([9; 32]), false);
+            let (mut dispatcher, receivers) = JobDispatcher::open(&resources, DaemonEpoch([9; 32]));
             assert!(matches!(
                 dispatcher.admit_now(workload, Job::Transaction(connection, None), capacity),
                 Admission::Continue
@@ -8557,10 +8441,10 @@ mod tests {
                     (usage.grant_count(None), usage.cpus, usage.preparation_cpus),
                     (0, 0, 0)
                 );
-                assert!(usage.slots.iter().all(|used| *used == SlotOccupancy::Idle));
+                assert!(usage.slots.iter().all(Option::is_none));
             }
             // An idle lane may have already taken the empty handoff.
-            // Retry without draining it, including the ordinary busy permit.
+            // A new grant disconnects the stale handoff and wakes the lane.
             let lane = &receivers[slot][0];
             let prior = lane.try_recv().unwrap();
             let (connection, mut peer) = UnixStream::pair().unwrap();
@@ -9075,20 +8959,16 @@ mod tests {
     }
 
     #[test]
-    fn simultaneous_quarantines_retain_all_owners_and_release_only_queued_grants() {
-        let dir = tempfile::tempdir().unwrap();
+    fn simultaneous_quarantines_retain_all_owners_and_release_only_unstarted_grants() {
         let prepared = PreparedWorker::for_test(build_products_fixture().to_owned()).unwrap();
-        let resources = ResourceAdmission::with_limits(3, 10 * WARM_WORKER_MB, 1, 1);
+        let resources = ResourceAdmission::with_limits(4, 10 * WARM_WORKER_MB, 1, 1);
         let capacity = admission_capacity(8, 10 * WARM_WORKER_MB);
         let mut owners = Vec::new();
-        let mut busy = Vec::new();
         for expected_slot in 0..2 {
             let permit = resources
                 .acquire_with_capacity(CompileWorkload::Foreground, capacity)
                 .unwrap();
             assert_eq!(permit.slot, expected_slot);
-            let marker = std::sync::Arc::new(AtomicBool::new(true));
-            busy.push(std::sync::Arc::clone(&marker));
             let worker =
                 Worker::spawn_in_slot(&prepared, &[7; 32], expected_slot, None, None).unwrap();
             owners.push(QuarantinedSlot {
@@ -9102,7 +8982,6 @@ mod tests {
                     ),
                 },
                 _resource_permit: Some(permit),
-                _admission_permit: Some(AdmissionPermit(marker)),
                 prior: None,
             });
         }
@@ -9110,14 +8989,19 @@ mod tests {
             .acquire_with_capacity(CompileWorkload::Foreground, capacity)
             .unwrap();
         assert_eq!(third.slot, 2);
-        let queued = resources
-            .acquire_with_capacity(CompileWorkload::Foreground, capacity)
+        let (mut dispatcher, mut receivers) = JobDispatcher::open(&resources, DaemonEpoch([9; 32]));
+        let (mut client, server) = UnixStream::pair().unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(1)))
             .unwrap();
-        assert_eq!(queued.slot, 0);
-        let (client, server) = UnixStream::pair().unwrap();
-        let queued_busy = std::sync::Arc::new(AtomicBool::new(true));
-        let (mut lane, rx) = LaneSender::open();
-        let (_, accepted) = lane.reserve().unwrap();
+        dispatcher.admit_now(
+            CompileWorkload::Foreground,
+            Job::Transaction(server, None),
+            capacity,
+        );
+        assert_eq!(read_exact_or_crash(&mut client, 1).unwrap(), [ACCEPTED]);
+        let pending = read_admission_id(&mut client).unwrap();
+        assert_eq!(resources.usage.lock().unwrap().grant_count(None), 4);
         let mut guards = (0..2)
             .map(|slot| ResidentSlot {
                 resources: std::sync::Arc::clone(&resources),
@@ -9129,23 +9013,12 @@ mod tests {
         }
         assert!(!resources.usage.lock().unwrap().processes[0].alive());
         assert!(!resources.usage.lock().unwrap().processes[1].alive());
-        accepted
-            .send(PendingJob {
-                queued_at: Instant::now(),
-                accepted: AwaitingBegin::new(
-                    Job::Transaction(server, None),
-                    DaemonEpoch([9; 32]),
-                    test_admission(99),
-                ),
-                permit: Some(AdmissionPermit(std::sync::Arc::clone(&queued_busy))),
-                resource_permit: queued,
-            })
-            .unwrap();
-        drop(rx); // Accepted queued work is never executed by an unavailable slot.
-        assert!(!queued_busy.load(Ordering::Acquire));
-        let mut client = client;
+        // Withdrawing an unstarted lane releases only its own acceptance.
+        resources.retire_process(3, ProcessState::Released);
+        dispatcher.close_withdrawn();
+        drop(receivers.pop().unwrap());
         assert!(
-            matches!(read_transaction_event(&mut client), Ok(TransactionEvent::Failed(DaemonFailure::NotStarted(proof))) if proof.epoch == [9; 32] && proof.admission_id.get() == 99)
+            matches!(read_transaction_event(&mut client), Ok(TransactionEvent::Failed(DaemonFailure::NotStarted(proof))) if proof.epoch == [9; 32] && proof.admission_id.get() == pending.get())
         );
         assert_eq!(client.read(&mut [0u8; 1]).unwrap(), 0);
         assert_eq!(resources.usage.lock().unwrap().grant_count(None), 3);
@@ -9162,7 +9035,6 @@ mod tests {
             .unwrap_err()
         });
         assert_eq!(resources.usage.lock().unwrap().grant_count(None), 2);
-        assert!(busy.iter().all(|owner| owner.load(Ordering::Acquire)));
         let FrontendError::UnconfirmedWorkers { retained, prior } = &failure else {
             panic!("all quarantined owners must survive the existing join path");
         };
@@ -9174,9 +9046,7 @@ mod tests {
             .all(|owner| owner.worker.stdin.is_some()));
         drop(failure); // Explicit owner disposal; never a cleanup receipt.
         assert_eq!(resources.usage.lock().unwrap().grant_count(None), 0);
-        assert!(busy.iter().all(|owner| !owner.load(Ordering::Acquire)));
         drop(guards);
-        drop(dir);
     }
 
     #[test]
@@ -9190,7 +9060,6 @@ mod tests {
             )
             .unwrap();
         let slot = permit.slot;
-        let busy = std::sync::Arc::new(AtomicBool::new(true));
         let mut resident = ResidentSlot {
             resources: std::sync::Arc::clone(&resources),
             slot,
@@ -9215,7 +9084,6 @@ mod tests {
                 worker,
                 retirement,
                 _resource_permit: None,
-                _admission_permit: None,
                 prior: None,
             })))],
         )
@@ -9224,7 +9092,7 @@ mod tests {
             panic!("the actual uncertain child owner must survive joining");
         };
         resident.quarantine();
-        retained.retain_admission(permit, Some(AdmissionPermit(std::sync::Arc::clone(&busy))));
+        retained.admissions.push(permit);
         drop(resident);
         assert!(!resources.usage.lock().unwrap().processes[slot].alive());
         assert_eq!(resources.usage.lock().unwrap().grant_count(None), 1);
@@ -9234,7 +9102,7 @@ mod tests {
             1,
             "unconfirmed disposal must not free the enclosing acceptance"
         );
-        assert!(busy.load(Ordering::Acquire));
+        assert_eq!(resources.usage.lock().unwrap().cpus, 1);
     }
 
     #[test]
@@ -9546,24 +9414,26 @@ mod tests {
 
     impl CapturedWriter {
         fn await_release(&self, epoch: &[u8; 32], admission: AdmissionId) {
+            self.await_event("compiler_capacity_release", |fields| {
+                fields["admission_id"].as_u64() == Some(admission.get())
+                    && fields["daemon_epoch"] == hex(epoch)
+            });
+        }
+
+        fn await_event(&self, phase: &str, matches: impl Fn(&serde_json::Value) -> bool) {
             let deadline = Instant::now() + Duration::from_secs(10);
             loop {
                 let observed = self.text();
                 if observed
                     .lines()
                     .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
-                    .any(|row| {
-                        row["fields"]["phase"] == "compiler_capacity_release"
-                            && row["fields"]["admission_id"].as_u64() == Some(admission.get())
-                            && row["fields"]["daemon_epoch"] == hex(epoch)
-                    })
+                    .any(|row| row["fields"]["phase"] == phase && matches(&row["fields"]))
                 {
                     break;
                 }
                 assert!(
                     Instant::now() < deadline,
-                    "capacity release for admission {} absent: {observed}",
-                    admission.get()
+                    "event {phase} absent: {observed}"
                 );
                 std::thread::park_timeout(Duration::from_millis(5));
             }
@@ -9590,8 +9460,7 @@ mod tests {
                 trace.clone(),
                 tracing_subscriber::EnvFilter::new("info"),
             );
-            let (mut dispatcher, receivers) =
-                JobDispatcher::open(&resources, DaemonEpoch([9; 32]), true);
+            let (mut dispatcher, receivers) = JobDispatcher::open(&resources, DaemonEpoch([9; 32]));
             dispatcher.next = Some(test_admission(17));
             tracing::subscriber::with_default(subscriber, || {
                 assert!(matches!(
@@ -9629,7 +9498,7 @@ mod tests {
                     ),
                     (0, 0, 0)
                 );
-                assert!(usage.slots.iter().all(|held| *held == SlotOccupancy::Idle));
+                assert!(usage.slots.iter().all(Option::is_none));
             });
             let events = trace
                 .text()
@@ -12672,7 +12541,7 @@ tidepool-reuse-error: witness failed\n";
             .set_read_timeout(Some(Duration::from_secs(1)))
             .unwrap();
         let mut queue = ForegroundQueue::new().unwrap();
-        let (mut dispatcher, receivers) = JobDispatcher::open(&resources, epoch, true);
+        let (mut dispatcher, receivers) = JobDispatcher::open(&resources, epoch);
         queue.push(server, None);
         // An unreadable CPU controller reports zero even with idle lanes.
         // No active permit exists to signal a release in this case.
@@ -13162,6 +13031,15 @@ tidepool-reuse-error: witness failed\n";
         workers: usize,
         rotate_after: u64,
     ) -> (CapturedWriter, SharedControlWorker) {
+        traced_control_pool(19, workers, 2, rotate_after)
+    }
+
+    fn traced_control_pool(
+        phase: u8,
+        workers: usize,
+        lanes: usize,
+        rotate_after: u64,
+    ) -> (CapturedWriter, SharedControlWorker) {
         let trace = CapturedWriter::default();
         let subscriber = tracing_subscriber(
             CapturedWriter::default(),
@@ -13170,7 +13048,7 @@ tidepool-reuse-error: witness failed\n";
             tracing_subscriber::EnvFilter::new("info"),
         );
         let pool = tracing::subscriber::with_default(subscriber, || {
-            control_pool(19, rotate_after, u64::MAX, workers, 2, 10)
+            control_pool(phase, rotate_after, u64::MAX, workers, lanes, 10)
         });
         (trace, pool)
     }
@@ -13228,7 +13106,7 @@ tidepool-reuse-error: witness failed\n";
             crate::CompilerWorkerRetirement::WaitUnconfirmed(ref cause)
                 if cause.raw_os_error == Some(libc::ECHILD)));
         assert_eq!(retained.admissions.len(), 1);
-        let permit = &retained.admissions[0]._resource_permit;
+        let permit = &retained.admissions[0];
         assert_eq!(
             permit.identity,
             Some((DaemonEpoch(binding.epoch), next.admission_id))
@@ -13650,77 +13528,70 @@ tidepool-reuse-error: witness failed\n";
     }
 
     #[test]
-    fn serial_stop_skips_rotation_after_failed_acceptance() {
-        let SharedControlWorker {
-            directory,
-            socket,
-            binding,
-            server,
-        } = control_worker(29, 1, u64::MAX, 1, 10);
-        let mut active = begin_transaction(&socket, &binding.epoch).unwrap();
-        execute_test_transaction_request(&mut active, directory.path(), &["Lifetime.hs".into()])
-            .unwrap();
+    fn serial_stop_rejects_waiters_without_replacing_the_last_worker() {
+        let worker = control_worker(19, 1, u64::MAX, 1, 10);
+        let mut active = begin_transaction(&worker.socket, &worker.binding.epoch).unwrap();
+        execute_test_transaction_request(
+            &mut active,
+            worker.directory.path(),
+            &["Lifetime.hs".into()],
+        )
+        .unwrap();
 
-        // Send a valid transaction but refuse its ACK. The same accept
-        // thread handles STOP only after the failed delivery has returned.
-        let mut refused = UnixStream::connect(&socket).unwrap();
-        refused.shutdown(Shutdown::Read).unwrap();
-        refused.write_all(TRANSACTION).unwrap();
-        refused.write_all(&binding.epoch).unwrap();
-        refused
-            .write_all(&[CompileWorkload::Foreground.wire_tag(), 0])
-            .unwrap();
-        request_stop(&socket).unwrap();
+        let mut cancelled = queue_foreground(&worker);
+        cancelled.shutdown(Shutdown::Write).unwrap();
+        let cancellation = read_exact_or_crash(&mut cancelled, 1).unwrap();
+        let mut waiting = queue_foreground(&worker);
+        request_stop(&worker.socket).unwrap();
+        let refusal = read_exact_or_crash(&mut waiting, 1).unwrap();
         assert!(matches!(
             end_transaction(&mut active),
             Ok(DaemonClose::Clean(_))
         ));
-        assert_eq!(server.join().unwrap().unwrap(), 0);
-        let launched = fs::read_to_string(directory.path().join("worker-pids")).unwrap();
+        let result = worker.server.join().unwrap();
+        let launched = fs::read_to_string(worker.directory.path().join("worker-pids")).unwrap();
         assert_eq!(
             launched.lines().count(),
             1,
             "unneeded successor: {launched}"
         );
+        assert_eq!(cancellation, [BUSY]);
+        assert_eq!(refusal, [REJECTED]);
+        assert!(
+            matches!(result, Err(FrontendError::DaemonSettlement(ref errors))
+            if matches!(errors.as_slice(), [FrontendError::WorkerClose {status,..}]
+                if status.exit_status().code() == Some(17))),
+            "{result:?}"
+        );
     }
 
     #[test]
-    fn serial_stop_rotates_only_for_the_accepted_successor() {
-        let SharedControlWorker {
-            directory,
-            socket,
-            binding,
-            server,
-        } = control_worker(29, 1, u64::MAX, 1, 10);
-        let request = |txn: &mut DaemonTransaction| {
-            execute_test_transaction_request(txn, directory.path(), &["Lifetime.hs".into()])
-                .unwrap()
-                .stdout
-        };
-        let mut active = begin_transaction(&socket, &binding.epoch).unwrap();
-        let first = request(&mut active);
-        let mut queued = begin_transaction(&socket, &binding.epoch).unwrap();
-        request_stop(&socket).unwrap();
+    fn serial_reuses_the_idle_lane_immediately_after_failed_acceptance() {
+        let worker = control_worker(29, 100, u64::MAX, 1, 10);
+        // A failed ACK consumes its identity but confers no right to BEGIN.
+        let mut refused = UnixStream::connect(&worker.socket).unwrap();
+        refused.shutdown(Shutdown::Read).unwrap();
+        refused.write_all(TRANSACTION).unwrap();
+        refused.write_all(&worker.binding.epoch).unwrap();
+        refused
+            .write_all(&[CompileWorkload::Foreground.wire_tag(), 0])
+            .unwrap();
+
+        let mut active = begin_transaction(&worker.socket, &worker.binding.epoch).unwrap();
+        assert_eq!(active.admission_id, test_admission(2));
+        let reply = execute_test_transaction_request(
+            &mut active,
+            worker.directory.path(),
+            &["Expr.hs".into()],
+        )
+        .unwrap();
+        assert_eq!(reply.stdout, b"1");
+        request_stop(&worker.socket).unwrap();
         assert!(matches!(
             end_transaction(&mut active),
             Ok(DaemonClose::Clean(_))
         ));
-        assert_ne!(
-            request(&mut queued),
-            first,
-            "the queued grant must see rotation"
-        );
-        assert!(matches!(
-            end_transaction(&mut queued),
-            Ok(DaemonClose::Clean(_))
-        ));
-        assert_eq!(server.join().unwrap().unwrap(), 0);
-        let launched = fs::read_to_string(directory.path().join("worker-pids")).unwrap();
-        assert_eq!(
-            launched.lines().count(),
-            2,
-            "unneeded successor: {launched}"
-        );
+        assert_eq!(worker.server.join().unwrap().unwrap(), 0);
     }
 
     #[test]
@@ -14177,115 +14048,51 @@ tidepool-reuse-error: witness failed\n";
     }
 
     #[test]
-    fn accepted_queued_transaction_cancellation_spares_worker_without_replay() {
-        let directory = tempfile::tempdir().unwrap();
-        let worker_bin = compile_control_ack_worker(directory.path());
-        // The first ordinary job holds the only worker at its real END
-        // barrier. The second transaction is accepted but cannot yet start.
-        std::fs::write(directory.path().join("phase"), [2]).unwrap();
-        let socket = directory.path().join("daemon.sock");
-        let prepared = PreparedWorker::for_test(worker_bin).unwrap();
-        let config = DaemonConfig {
-            allowances: crate::CompilerJobAllowances::default(),
-            socket: socket.clone(),
-            rotate_after: Some(100),
-            rss_ceiling_mb: Some(u64::MAX),
-            request_deadline_secs: std::num::NonZeroU64::new(20),
-            watch_stamp: None,
-            persistent: true,
-            run_id: None,
-            log_path: None,
-            workers: Some(1),
+    fn cancelling_a_busy_transaction_stops_waiting_without_admission() {
+        let (trace, worker) = traced_control_pool(29, 1, 1, 100);
+        let mut active = begin_transaction(&worker.socket, &worker.binding.epoch).unwrap();
+        let request = |txn: &mut DaemonTransaction| {
+            execute_test_transaction_request(txn, worker.directory.path(), &["Expr.hs".into()])
+                .unwrap()
+                .stdout
         };
-        let (settled_tx, settled_rx) = std::sync::mpsc::channel();
-        let server = std::thread::spawn(move || {
-            let result = serve(&config, None, || Ok(prepared));
-            settled_tx.send(()).unwrap();
-            result
-        });
-        let deadline = Instant::now() + Duration::from_secs(10);
-        let binding = loop {
-            if let Ok(binding) = preflight(&socket) {
-                break binding;
-            }
-            assert!(Instant::now() < deadline, "daemon did not become ready");
-            #[allow(
-                clippy::disallowed_methods,
-                reason = "test waits for actual daemon readiness"
-            )]
-            std::thread::sleep(Duration::from_millis(10));
-        };
-        let request_dir = directory.path().to_owned();
-        let first_socket = socket.clone();
-        let first_epoch = binding.epoch;
-        let first = std::thread::spawn(move || {
-            execute_test_request(
-                &first_socket,
-                &first_epoch,
-                &request_dir,
-                &["Expr.hs".into()],
-            )
-        });
-        while !directory.path().join("stalled").exists() {
-            assert!(
-                Instant::now() < deadline,
-                "first worker never reached its END barrier"
-            );
-            #[allow(
-                clippy::disallowed_methods,
-                reason = "test waits for exact worker control barrier"
-            )]
-            std::thread::sleep(Duration::from_millis(10));
-        }
+        assert_eq!(request(&mut active), b"1");
+        let active_location = active.worker_location().cloned();
         let cancellation = crate::CompilerTransactionCancellation::new();
-        let mut queued =
-            begin_transaction_with_cancellation(&socket, &binding.epoch, Some(&cancellation))
-                .unwrap();
-        assert_eq!(
-            queued.admission_id,
-            test_admission(2),
-            "second actual admission is known before cancellation"
-        );
-        assert_eq!(
-            queued.next_request,
-            RequestOrdinal(1),
-            "queued transaction has submitted no request"
-        );
+        let waiting = std::thread::spawn({
+            let socket = worker.socket.clone();
+            let cancellation = cancellation.clone();
+            let epoch = worker.binding.epoch;
+            move || begin_transaction_with_cancellation(&socket, &epoch, Some(&cancellation))
+        });
+        trace.await_event("compiler_foreground_blocked", |fields| {
+            fields["waiting"] == 1
+        });
         cancellation.cancel();
-        // Cancellation synchronously attempts this edge; the oracle also
-        // checks successful half-close before allowing the slot to dequeue.
-        queued.stream.shutdown(Shutdown::Write).expect(
-            "accepted transaction write-half must close before releasing the worker barrier",
+        let result = waiting.join().unwrap();
+        assert!(
+            matches!(result, Err(DaemonError::CancelledBeforeSubmission)),
+            "{result:?}"
         );
-        let cancelled = std::thread::spawn(move || end_transaction(&mut queued));
-        std::fs::write(directory.path().join("release"), b"release first END").unwrap();
-        assert_eq!(first.join().unwrap().unwrap().stdout, b"1");
-        let result = cancelled.join().unwrap();
-        // Settle the daemon before checking the receipt so a missing
-        // terminal cannot leak a test-owned worker.
-        let recovered = execute_test_request(
-            &socket,
-            &binding.epoch,
-            directory.path(),
-            &["Expr.hs".into()],
-        )
-        .unwrap();
-        let pids = std::fs::read_to_string(directory.path().join("worker-pids")).unwrap();
-        request_stop(&socket).unwrap();
-        settled_rx
-            .recv_timeout(Duration::from_secs(4))
-            .expect("daemon did not settle");
-        assert_eq!(server.join().unwrap().unwrap(), 0);
-        let Ok(DaemonClose::NotStarted(proof)) = result else {
-            panic!("queued cancellation must settle without BEGIN: {result:?}");
-        };
-        assert_eq!(proof.epoch, binding.epoch);
-        assert_eq!(proof.admission_id.get(), 2);
+        assert!(matches!(
+            end_transaction(&mut active),
+            Ok(DaemonClose::Clean(_))
+        ));
+
+        let mut next = begin_transaction(&worker.socket, &worker.binding.epoch).unwrap();
         assert_eq!(
-            recovered.stdout, b"2",
-            "no cancelled work replay or worker reset"
+            next.admission_id,
+            test_admission(2),
+            "a waiter has no admission"
         );
-        assert_eq!(pids.lines().count(), 1, "the first worker must survive");
+        assert_eq!(request(&mut next), b"2", "no replay or worker reset");
+        assert_eq!(next.worker_location(), active_location.as_ref());
+        assert!(matches!(
+            end_transaction(&mut next),
+            Ok(DaemonClose::Clean(_))
+        ));
+        request_stop(&worker.socket).unwrap();
+        assert_eq!(worker.server.join().unwrap().unwrap(), 0);
     }
 
     #[test]
@@ -14814,159 +14621,57 @@ fn main() {{
     }
 
     #[test]
-    fn one_worker_keeps_control_responsive_and_bounds_pending_admission() {
-        let dir = std::env::temp_dir().join(format!("tp-control-{}", std::process::id()));
-        std::fs::remove_dir_all(&dir).ok();
-        std::fs::create_dir_all(&dir).unwrap();
-        let socket = dir.join("daemon.sock");
-        let started = dir.join("started");
-        let release = dir.join("release");
-        let second_started = dir.join("second-started");
-        let argv = vec![OsString::from("Expr.hs")];
-        let payload_len = encode_request(&dir, &test_request(&argv)).len();
-        let source = dir.join("fake_worker.rs");
-        std::fs::write(
-            &source,
-            format!(
-                r#"
-use std::io::{{Read, Write}};
-fn main() {{
-    let mut stdin = std::io::stdin();
-    let mut stdout = std::io::stdout();
-    let mut one = [0u8; 1];
-    let mut requests = 0;
-    while stdin.read_exact(&mut one).is_ok() {{
-        stdout.write_all(&[1]).unwrap();
-        stdout.flush().unwrap();
-        stdin.read_exact(&mut one).unwrap();
-        let mut payload = vec![0; {payload_len}];
-        stdin.read_exact(&mut payload).unwrap();
-        requests += 1;
-        if requests == 1 {{
-            std::fs::write(r"{started}", b"").unwrap();
-            while !std::path::Path::new(r"{release}").exists() {{
-                std::thread::sleep(std::time::Duration::from_millis(5));
-            }}
-        }} else {{
-            std::fs::write(r"{second_started}", b"").unwrap();
-        }}
-        stdout.write_all(&[0u8; 12]).unwrap();
-        stdout.flush().unwrap();
-        stdin.read_exact(&mut one).unwrap();
-        stdout.write_all(&[1]).unwrap();
-        stdout.flush().unwrap();
-    }}
-}}
-"#,
-                payload_len = payload_len,
-                started = started.display(),
-                release = release.display(),
-                second_started = second_started.display(),
-            ),
-        )
-        .unwrap();
-        let worker_bin = dir.join("fake-worker");
-        #[allow(
-            clippy::disallowed_methods,
-            reason = "test fixture: compiles a throwaway fake worker binary"
-        )]
-        let rustc = crate::process::command("rustc")
-            .arg(&source)
-            .arg("-o")
-            .arg(&worker_bin)
-            .status()
-            .unwrap();
-        assert!(rustc.success());
-        let prepared = PreparedWorker::for_test(worker_bin).unwrap();
-        let config = DaemonConfig {
-            allowances: crate::CompilerJobAllowances::default(),
-            socket: socket.clone(),
-            rotate_after: None,
-            rss_ceiling_mb: None,
-            request_deadline_secs: std::num::NonZeroU64::new(10),
-            watch_stamp: None,
-            persistent: true,
-            run_id: None,
-            log_path: None,
-            workers: Some(1),
-        };
-        let server = std::thread::spawn(move || serve(&config, None, || Ok(prepared)));
-        let ready_deadline = Instant::now() + Duration::from_secs(10);
-        let binding = loop {
-            if let Ok(binding) = preflight(&socket) {
-                break binding;
-            }
-            assert!(
-                Instant::now() < ready_deadline,
-                "daemon did not become ready"
-            );
-            #[allow(
-                clippy::disallowed_methods,
-                reason = "test polls a fake daemon startup sentinel"
-            )]
-            std::thread::sleep(Duration::from_millis(10));
-        };
-        let first_socket = socket.clone();
-        let first_dir = dir.clone();
-        let first_epoch = binding.epoch;
-        let first_argv = argv.clone();
-        let first = std::thread::spawn(move || {
-            execute_test_request(&first_socket, &first_epoch, &first_dir, &first_argv)
-        });
-        while !started.exists() {
-            assert!(Instant::now() < ready_deadline, "worker did not start");
-            #[allow(
-                clippy::disallowed_methods,
-                reason = "test polls a fake worker barrier sentinel"
-            )]
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        let mut queued = UnixStream::connect(&socket).unwrap();
-        queued.write_all(REQUEST).unwrap();
-        queued.write_all(&binding.epoch).unwrap();
-        queued
-            .write_all(&encode_request(&dir, &test_request(&argv)))
-            .unwrap();
-        let mut decision = [0];
-        queued.read_exact(&mut decision).unwrap();
-        assert_eq!(decision, [ACCEPTED]);
-
-        let mut excess = UnixStream::connect(&socket).unwrap();
-        excess.write_all(REQUEST).unwrap();
-        excess.write_all(&binding.epoch).unwrap();
-        excess
-            .write_all(&encode_request(&dir, &test_request(&argv)))
-            .unwrap();
-        excess.read_exact(&mut decision).unwrap();
-        assert_eq!(decision, [BUSY]);
-        drop(queued);
-
-        let retrying = std::thread::spawn({
+    fn serial_worker_refuses_payloads_while_the_active_request_drains() {
+        // Hold the first worker at its END acknowledgement. Its one-shot
+        // reply, slot, and CPU grant still belong to that admission.
+        let worker = control_worker(2, 100, u64::MAX, 1, 10);
+        let binding = &worker.binding;
+        let socket = &worker.socket;
+        let dir = worker.directory.path();
+        let argv = ["Lifetime.hs".into()];
+        let first = std::thread::spawn({
             let socket = socket.clone();
-            let dir = dir.clone();
-            let argv = argv.clone();
+            let directory = dir.to_owned();
             let epoch = binding.epoch;
-            move || execute_test_request(&socket, &epoch, &dir, &argv)
+            let argv = argv.clone();
+            move || execute_test_request(&socket, &epoch, &directory, &argv)
         });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !dir.join("stalled").exists() {
+            assert!(Instant::now() < deadline, "worker never reached END");
+            std::thread::park_timeout(Duration::from_millis(5));
+        }
 
-        let control_started = Instant::now();
-        assert_eq!(preflight(&socket).unwrap().epoch, binding.epoch);
-        request_stop(&socket).unwrap();
+        let mut payload = UnixStream::connect(socket).unwrap();
+        payload
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        payload.write_all(REQUEST).unwrap();
+        payload.write_all(&binding.epoch).unwrap();
+        payload
+            .write_all(&encode_request(dir, &test_request(&argv)))
+            .unwrap();
+        assert_eq!(read_exact_or_crash(&mut payload, 1).unwrap(), [BUSY]);
+
+        let mut waiting = queue_foreground(&worker);
+        assert_awaiting_grant(&waiting);
+        assert_eq!(preflight(socket).unwrap().epoch, binding.epoch);
+        request_stop(socket).unwrap();
+        assert_eq!(read_exact_or_crash(&mut waiting, 1).unwrap(), [REJECTED]);
         assert!(
-            control_started.elapsed() < Duration::from_secs(1),
-            "control messages waited on the held compile"
+            !first.is_finished(),
+            "control must progress before worker END"
         );
-        assert!(
-            !release.exists(),
-            "the compile was still held during control"
+        fs::write(dir.join("release"), []).unwrap();
+        assert!(first.join().unwrap().unwrap().status.success());
+        assert_eq!(worker.server.join().unwrap().unwrap(), 0);
+        assert_eq!(
+            fs::read_to_string(dir.join("requests"))
+                .unwrap()
+                .lines()
+                .count(),
+            1
         );
-        std::fs::write(&release, b"").unwrap();
-        assert_eq!(first.join().unwrap().unwrap().status.code(), Some(0));
-        assert_eq!(server.join().unwrap().unwrap(), 0);
-        let refusal = retrying.join().unwrap().unwrap_err();
-        assert!(refusal.is_not_accepted(), "{refusal}");
-        assert!(!second_started.exists(), "disconnected queued job ran");
-        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
@@ -15261,7 +14966,7 @@ fn main() {{
     }
 
     #[test]
-    fn saturated_daemon_serves_callers_beyond_its_pending_slot() {
+    fn saturated_daemon_serves_retrying_one_shot_callers() {
         let dir = std::env::temp_dir().join(format!("tp-busy-retry-{}", std::process::id()));
         std::fs::remove_dir_all(&dir).ok();
         std::fs::create_dir_all(&dir).unwrap();
@@ -15325,466 +15030,185 @@ fn main() {{
     }
 
     #[test]
-    fn cancelling_a_busy_transaction_stops_waiting_without_admission() {
-        let dir = std::env::temp_dir().join(format!("tp-busy-cancel-{}", std::process::id()));
-        std::fs::remove_dir_all(&dir).ok();
-        std::fs::create_dir_all(&dir).unwrap();
-        let socket = dir.join("daemon.sock");
-        let argv = vec![OsString::from("Expr.hs")];
-        let worker_bin = compile_sleepy_fake_worker(&dir, &argv, 800);
-        let prepared = PreparedWorker::for_test(worker_bin).unwrap();
-        let config = DaemonConfig {
-            allowances: crate::CompilerJobAllowances::default(),
-            socket: socket.clone(),
-            rotate_after: None,
-            rss_ceiling_mb: None,
-            request_deadline_secs: std::num::NonZeroU64::new(10),
-            watch_stamp: None,
-            persistent: true,
-            run_id: None,
-            log_path: None,
-            workers: Some(1),
-        };
-        let server = std::thread::spawn(move || serve(&config, None, || Ok(prepared)));
-        let deadline = Instant::now() + Duration::from_secs(10);
-        let binding = loop {
-            if let Ok(binding) = preflight(&socket) {
-                break binding;
-            }
-            assert!(Instant::now() < deadline, "daemon did not become ready");
-            #[allow(clippy::disallowed_methods, reason = "test polls fake daemon startup")]
-            std::thread::sleep(Duration::from_millis(10));
-        };
-        let first = std::thread::spawn({
-            let socket = socket.clone();
-            let dir = dir.clone();
-            let argv = argv.clone();
-            let epoch = binding.epoch;
-            move || execute_test_request(&socket, &epoch, &dir, &argv)
-        });
-        while !dir.join("started").exists() {
-            assert!(Instant::now() < deadline, "worker did not start");
-            #[allow(clippy::disallowed_methods, reason = "test polls fake worker sentinel")]
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        let mut queued = UnixStream::connect(&socket).unwrap();
-        queued.write_all(REQUEST).unwrap();
-        queued.write_all(&binding.epoch).unwrap();
-        queued
-            .write_all(&encode_request(&dir, &test_request(&argv)))
-            .unwrap();
-        let mut decision = [0];
-        queued.read_exact(&mut decision).unwrap();
-        assert_eq!(decision, [ACCEPTED]);
-
-        let cancellation = crate::CompilerTransactionCancellation::new();
-        let waiting = std::thread::spawn({
-            let socket = socket.clone();
-            let cancellation = cancellation.clone();
-            let epoch = binding.epoch;
-            move || begin_transaction_with_cancellation(&socket, &epoch, Some(&cancellation))
-        });
-        #[allow(
-            clippy::disallowed_methods,
-            reason = "test lets the waiting client receive Busy"
-        )]
-        std::thread::sleep(Duration::from_millis(50));
-        cancellation.cancel();
-        let result = waiting.join().unwrap();
-        assert!(
-            matches!(result, Err(DaemonError::CancelledBeforeSubmission)),
-            "{result:?}"
-        );
-        drop(queued);
-        assert_eq!(first.join().unwrap().unwrap().status.code(), Some(0));
-        assert_eq!(preflight(&socket).unwrap().epoch, binding.epoch);
-        request_stop(&socket).unwrap();
-        assert_eq!(server.join().unwrap().unwrap(), 0);
-        std::fs::remove_dir_all(&dir).ok();
-    }
-
-    #[test]
-    fn idle_affinity_falls_back_and_queued_rotation_reports_actual_instance() {
-        struct OwnedServer {
-            socket: PathBuf,
-            thread: Option<std::thread::JoinHandle<Result<u8, FrontendError>>>,
-        }
-        impl Drop for OwnedServer {
-            fn drop(&mut self) {
-                if let Some(thread) = self.thread.take() {
-                    request_stop(&self.socket).unwrap();
-                    assert_eq!(thread.join().unwrap().unwrap(), 0);
-                }
-            }
-        }
-        let dir = tempfile::tempdir().unwrap();
-        let argv = vec![OsString::from("Expr.hs")];
-        let worker_bin = compile_sleepy_fake_worker(dir.path(), &argv, 0);
+    fn serial_waiter_uses_the_first_idle_worker_even_with_busy_affinity() {
         for rotate in [false, true] {
-            let socket = dir.path().join(if rotate {
-                "rotation.sock"
-            } else {
-                "affinity.sock"
-            });
-            let prepared = PreparedWorker::for_test(worker_bin.clone()).unwrap();
-            let config = DaemonConfig {
-                allowances: crate::CompilerJobAllowances {
-                    foreground: std::num::NonZeroU32::new(1),
-                    preparation: std::num::NonZeroU32::new(1),
-                    ..Default::default()
-                },
-                socket: socket.clone(),
-                rotate_after: rotate.then_some(1),
-                rss_ceiling_mb: None,
-                request_deadline_secs: std::num::NonZeroU64::new(10),
-                watch_stamp: None,
-                persistent: true,
-                run_id: Some("actual-worker-affinity".into()),
-                log_path: None,
-                workers: Some(2),
+            let (trace, worker) = traced_control_pool(29, 2, 1, if rotate { 1 } else { 100 });
+            let begin = |hint: Option<&crate::CompilerWorkerLocation>| {
+                begin_transaction_for_workload_with_hint(
+                    &worker.socket,
+                    &worker.binding.epoch,
+                    CompileWorkload::Foreground,
+                    None,
+                    hint,
+                    Duration::from_secs(10),
+                )
+                .unwrap()
             };
-            let trace = CapturedWriter::default();
-            let subscriber = tracing_subscriber(
-                CapturedWriter::default(),
-                CapturedWriter::default(),
-                trace.clone(),
-                tracing_subscriber::EnvFilter::new("info"),
-            );
-            let server = std::thread::spawn(move || {
-                tracing::subscriber::with_default(subscriber, || {
-                    serve(&config, None, || Ok(prepared))
-                })
-            });
-            let _server = OwnedServer {
-                socket: socket.clone(),
-                thread: Some(server),
+            let run = |txn: &mut DaemonTransaction| {
+                assert!(
+                    txn.worker_location().is_none(),
+                    "acceptance cannot predict a worker instance"
+                );
+                let reply = execute_test_transaction_request(
+                    txn,
+                    worker.directory.path(),
+                    &["Expr.hs".into()],
+                )
+                .unwrap();
+                assert!(reply.status.success());
+                txn.worker_location().unwrap().clone()
             };
-            let ready_deadline = Instant::now() + Duration::from_secs(10);
-            let binding = loop {
-                if let Ok(binding) = preflight(&socket) {
-                    break binding;
-                }
-                assert!(Instant::now() < ready_deadline, "daemon readiness deadline");
-                #[allow(
-                    clippy::disallowed_methods,
-                    reason = "bounded test-owned daemon readiness polling"
-                )]
-                std::thread::sleep(Duration::from_millis(5));
+            let finish = |mut txn: DaemonTransaction| {
+                let id = txn.admission_id;
+                assert!(matches!(
+                    end_transaction(&mut txn),
+                    Ok(DaemonClose::Clean(_))
+                ));
+                trace.await_release(&worker.binding.epoch, id);
             };
-            let mut first = begin_transaction(&socket, &binding.epoch).unwrap();
-            assert!(
-                first.worker_location().is_none(),
-                "acceptance does not invent an executing instance"
-            );
-            assert!(
-                execute_test_transaction_request(&mut first, dir.path(), &argv)
-                    .unwrap()
-                    .status
-                    .success()
-            );
-            let first_location = first.worker_location().unwrap().clone();
-            let mut spill = begin_transaction(&socket, &binding.epoch).unwrap();
-            assert!(
-                execute_test_transaction_request(&mut spill, dir.path(), &argv)
-                    .unwrap()
-                    .status
-                    .success()
-            );
-            let spill_location = spill.worker_location().unwrap().clone();
+            let mut first = begin(None);
+            let first_location = run(&mut first);
+            let mut spill = begin(None);
+            let spill_location = run(&mut spill);
             assert_eq!((first_location.slot(), spill_location.slot()), (0, 1));
-            let mut queued = begin_transaction_for_workload_with_hint(
-                &socket,
-                &binding.epoch,
-                CompileWorkload::Foreground,
-                None,
-                Some(&spill_location),
-                IO_TIMEOUT,
-            )
-            .unwrap();
-            let accepted = queued.admission_id;
-            assert!(queued.worker_location().is_none());
-            end_transaction(&mut first).unwrap();
-            trace.await_release(&binding.epoch, first.admission_id);
-            // Slot 0 is now idle. The previously accepted job still belongs
-            // to the hinted slot and retains its original CPU grant.
-            queued.stream.set_nonblocking(true).unwrap();
+
+            let pending = std::thread::spawn({
+                let socket = worker.socket.clone();
+                let epoch = worker.binding.epoch;
+                let hint = spill_location.clone();
+                move || {
+                    begin_transaction_for_workload_with_hint(
+                        &socket,
+                        &epoch,
+                        CompileWorkload::Foreground,
+                        None,
+                        Some(&hint),
+                        Duration::from_secs(10),
+                    )
+                }
+            });
+            trace.await_event("compiler_foreground_blocked", |fields| {
+                fields["waiting"] == 1
+            });
+            finish(first);
+            let mut queued = pending.join().unwrap().unwrap();
+            let actual = run(&mut queued);
+            assert_eq!(actual.slot(), first_location.slot());
             assert_eq!(
-                queued.stream.read(&mut [0]).unwrap_err().kind(),
-                io::ErrorKind::WouldBlock
-            );
-            queued.stream.set_nonblocking(false).unwrap();
-            end_transaction(&mut spill).unwrap();
-            trace.await_release(&binding.epoch, spill.admission_id);
-            assert!(
-                execute_test_transaction_request(&mut queued, dir.path(), &argv)
-                    .unwrap()
-                    .status
-                    .success()
-            );
-            assert_eq!(queued.admission_id, accepted);
-            let actual = queued.worker_location().unwrap();
-            assert_eq!(actual.slot(), spill_location.slot());
-            assert_eq!(
-                actual.instance() != spill_location.instance(),
+                actual.instance() != first_location.instance(),
                 rotate,
-                "queued execution reports the instance that actually started"
+                "only the actual executing instance supplies START"
             );
-            end_transaction(&mut queued).unwrap();
-            trace.await_release(&binding.epoch, queued.admission_id);
+            finish(queued);
+            finish(spill);
+
+            // Both processes are now idle. Rotation invalidates the hint.
+            let mut preferred = begin(Some(&spill_location));
+            let location = run(&mut preferred);
             if rotate {
-                let mut stale = begin_transaction_for_workload_with_hint(
-                    &socket,
-                    &binding.epoch,
-                    CompileWorkload::Foreground,
-                    None,
-                    Some(&spill_location),
-                    IO_TIMEOUT,
-                )
-                .unwrap();
-                assert!(
-                    execute_test_transaction_request(&mut stale, dir.path(), &argv)
-                        .unwrap()
-                        .status
-                        .success()
-                );
-                assert_eq!(
-                    stale.worker_location().unwrap().slot(),
-                    0,
-                    "a rotated hint immediately falls back to ordinary admission"
-                );
-                end_transaction(&mut stale).unwrap();
+                assert_eq!(location.slot(), 0);
             } else {
-                let mut preferred = begin_transaction_for_workload_with_hint(
-                    &socket,
-                    &binding.epoch,
-                    CompileWorkload::Foreground,
-                    None,
-                    Some(&spill_location),
-                    IO_TIMEOUT,
-                )
-                .unwrap();
-                assert!(
-                    execute_test_transaction_request(&mut preferred, dir.path(), &argv)
-                        .unwrap()
-                        .status
-                        .success()
-                );
-                assert_eq!(
-                    preferred.worker_location(),
-                    Some(&spill_location),
-                    "the same eligible idle worker wins over the foreground default"
-                );
-                let mut fallback = begin_transaction_for_workload_with_hint(
-                    &socket,
-                    &binding.epoch,
-                    CompileWorkload::Foreground,
-                    None,
-                    Some(&spill_location),
-                    IO_TIMEOUT,
-                )
-                .unwrap();
-                assert!(
-                    execute_test_transaction_request(&mut fallback, dir.path(), &argv)
-                        .unwrap()
-                        .status
-                        .success()
-                );
-                assert_eq!(
-                    fallback.worker_location(),
-                    Some(&first_location),
-                    "a busy hint does not wait for its preferred instance"
-                );
-                end_transaction(&mut fallback).unwrap();
-                end_transaction(&mut preferred).unwrap();
+                assert_eq!(location, spill_location);
+                let mut fallback = begin(Some(&spill_location));
+                assert_eq!(run(&mut fallback), first_location);
+                finish(fallback);
             }
+            finish(preferred);
+            request_stop(&worker.socket).unwrap();
+            assert_eq!(worker.server.join().unwrap().unwrap(), 0);
         }
     }
 
-    /// Characterize the accepted connection's lease independently of compiler
-    /// activity. The ready-worker FIFO comparison is a proposed policy, not the
-    /// daemon's current contract.
     #[test]
-    fn completed_transaction_host_barrier_exposes_fixed_slot_overtaking_and_cancel_cleanup() {
-        let dir = tempfile::tempdir().unwrap();
-        let argv = vec![OsString::from("Expr.hs")];
-        let worker_bin = compile_sleepy_fake_worker(dir.path(), &argv, 0);
-        for cancel_pending in [false, true] {
-            let socket = dir.path().join(if cancel_pending {
-                "cancel.sock"
-            } else {
-                "close.sock"
-            });
-            let prepared = PreparedWorker::for_test(worker_bin.clone()).unwrap();
-            let config = DaemonConfig {
-                allowances: crate::CompilerJobAllowances {
-                    foreground: std::num::NonZeroU32::new(1),
-                    preparation: std::num::NonZeroU32::new(1),
-                    ..Default::default()
-                },
-                socket: socket.clone(),
-                rotate_after: None,
-                rss_ceiling_mb: None,
-                request_deadline_secs: std::num::NonZeroU64::new(10),
-                watch_stamp: None,
-                persistent: true,
-                run_id: Some("queue-host-barrier".into()),
-                log_path: None,
-                workers: Some(2),
-            };
-            let trace = CapturedWriter::default();
-            let subscriber = tracing_subscriber(
-                CapturedWriter::default(),
-                CapturedWriter::default(),
-                trace.clone(),
-                tracing_subscriber::EnvFilter::new("info"),
-            );
-            let server = std::thread::spawn(move || {
-                tracing::subscriber::with_default(subscriber, || {
-                    serve(&config, None, || Ok(prepared))
-                })
-            });
-            struct OwnedServer {
-                socket: std::path::PathBuf,
-                thread: Option<std::thread::JoinHandle<Result<u8, FrontendError>>>,
-            }
-            impl Drop for OwnedServer {
-                fn drop(&mut self) {
-                    request_stop(&self.socket).unwrap();
-                    assert_eq!(self.thread.take().unwrap().join().unwrap().unwrap(), 0);
-                }
-            }
-            // Declared before connections so unwind drops their leases first.
-            let _server = OwnedServer {
-                socket: socket.clone(),
-                thread: Some(server),
-            };
-            let ready_deadline = Instant::now() + Duration::from_secs(10);
-            let binding = loop {
-                if let Ok(binding) = preflight(&socket) {
-                    break binding;
-                }
-                assert!(Instant::now() < ready_deadline, "daemon readiness deadline");
-                #[allow(
-                    clippy::disallowed_methods,
-                    reason = "bounded test-owned daemon readiness polling"
-                )]
-                std::thread::sleep(Duration::from_millis(5));
-            };
-            let mut host = begin_transaction(&socket, &binding.epoch).unwrap();
-            let host_reply =
-                execute_test_transaction_request(&mut host, dir.path(), &argv).unwrap();
-            assert!(host_reply.status.success());
-            let mut spill = begin_transaction(&socket, &binding.epoch).unwrap();
-            assert!(
-                execute_test_transaction_request(&mut spill, dir.path(), &argv)
+    fn serial_fifo_never_strands_the_oldest_waiter_behind_host_work() {
+        for cancel_first in [false, true] {
+            let (trace, worker) = traced_control_pool(29, 2, 1, 100);
+            let begin = || begin_transaction(&worker.socket, &worker.binding.epoch).unwrap();
+            let request = |txn: &mut DaemonTransaction| {
+                execute_test_transaction_request(txn, worker.directory.path(), &["Expr.hs".into()])
                     .unwrap()
-                    .status
-                    .success()
-            );
-            let mut pending = begin_transaction(&socket, &binding.epoch).unwrap();
-            let oldest = pending.admission_id.get();
-            // Accepted on slot 0, but no physical request can execute there
-            // until the completed predecessor sends END after its host work.
-            let pending_control = pending.stream.try_clone().unwrap();
-            let pending_directory = dir.path().to_owned();
-            let pending_argv = argv.clone();
-            let pending_request = std::thread::spawn(move || {
-                let response = execute_test_transaction_request(
-                    &mut pending,
-                    &pending_directory,
-                    &pending_argv,
-                );
-                let close = end_transaction(&mut pending);
-                (response, close)
-            });
-            end_transaction(&mut spill).unwrap();
-            drop(spill);
-            let mut newer = Vec::new();
-            for _ in 0..4 {
-                let mut transaction = begin_transaction(&socket, &binding.epoch).unwrap();
-                newer.push(transaction.admission_id.get());
-                assert!(
-                    execute_test_transaction_request(&mut transaction, dir.path(), &argv)
-                        .unwrap()
-                        .status
-                        .success()
-                );
-                end_transaction(&mut transaction).unwrap();
+            };
+            let mut host = begin();
+            let host_reply = request(&mut host);
+            let mut spill = begin();
+            assert!(request(&mut spill).status.success());
+            let slot = spill.worker_location().unwrap().clone();
+            let mut expected = spill.admission_id.get() + 1;
+            let mut oldest = queue_foreground(&worker);
+            let newer = queue_foreground(&worker);
+            assert_awaiting_grant(&oldest);
+            assert_awaiting_grant(&newer);
+
+            if cancel_first {
+                oldest.shutdown(Shutdown::Write).unwrap();
+                assert_eq!(read_exact_or_crash(&mut oldest, 1).unwrap(), [BUSY]);
             }
+            // The host keeps its completed body and lease. Every live
+            // waiter must progress on the other process before host END.
+            assert!(matches!(
+                end_transaction(&mut spill),
+                Ok(DaemonClose::Clean(_))
+            ));
+            let serve = |client, id| {
+                let mut txn = transaction_admission(
+                    client,
+                    &worker.binding.epoch,
+                    Instant::now() + Duration::from_secs(5),
+                    None,
+                    Ok(()),
+                )
+                .unwrap();
+                assert_eq!(txn.admission_id.get(), id);
+                assert!(request(&mut txn).status.success());
+                assert_eq!(txn.worker_location(), Some(&slot));
+                txn
+            };
+            if !cancel_first {
+                let mut active = serve(oldest, expected);
+                assert_awaiting_grant(&newer);
+                assert!(matches!(
+                    end_transaction(&mut active),
+                    Ok(DaemonClose::Clean(_))
+                ));
+                expected += 1;
+            }
+            let mut active = serve(newer, expected);
+            assert!(matches!(
+                end_transaction(&mut active),
+                Ok(DaemonClose::Clean(_))
+            ));
+            assert_eq!(host_reply.stdout, b"1");
+            assert_eq!(request(&mut host).stdout, b"2");
+            assert!(matches!(
+                end_transaction(&mut host),
+                Ok(DaemonClose::Clean(_))
+            ));
+            assert_eq!(
+                preflight(&worker.socket).unwrap().epoch,
+                worker.binding.epoch
+            );
+            request_stop(&worker.socket).unwrap();
+            assert_eq!(worker.server.join().unwrap().unwrap(), 0);
+
             let rows: Vec<serde_json::Value> = trace
                 .text()
                 .lines()
                 .map(|line| serde_json::from_str(line).unwrap())
                 .collect();
-            let reserved = rows
+            let mut releases = rows
                 .iter()
-                .find(|row| {
-                    row["fields"]["message"] == "compiler resources reserved"
-                        && row["fields"]["admission_id"] == oldest
-                })
-                .unwrap();
-            assert_eq!(reserved["fields"]["worker_slot"], 0);
-            let dequeued: Vec<_> = rows
-                .iter()
-                .filter(|row| row["fields"]["message"] == "compiler job dequeued")
+                .filter(|row| row["fields"]["phase"] == "compiler_capacity_release")
                 .map(|row| row["fields"]["admission_id"].as_u64().unwrap())
-                .collect();
-            assert!(!dequeued.contains(&oldest));
-            assert!(newer.iter().all(|admission| dequeued.contains(admission)));
-            // Independent oldest-ready countermodel: no actor affinity has
-            // been declared, so the oldest accepted foreground connection
-            // would take the first worker released by `spill`.
-            let fifo_first = std::iter::once(oldest)
-                .chain(newer.iter().copied())
-                .min()
-                .unwrap();
-            assert_eq!(fifo_first, oldest);
-            assert_ne!(fifo_first, newer[0]);
-            if cancel_pending {
-                pending_control.shutdown(std::net::Shutdown::Both).unwrap();
-                end_transaction(&mut host).unwrap();
-                let (response, close) = pending_request.join().unwrap();
-                assert!(response.is_err());
-                assert!(close.is_err());
-            } else {
-                end_transaction(&mut host).unwrap();
-                let (response, close) = pending_request.join().unwrap();
-                assert!(response.unwrap().status.success());
-                assert!(matches!(close.unwrap(), DaemonClose::Clean(_)));
-            }
-            drop(pending_control);
-            // END neither replaces a completed body nor changes the epoch.
-            assert!(host_reply.status.success());
-            assert_eq!(preflight(&socket).unwrap().epoch, binding.epoch);
-            drop(host);
-            drop(_server);
-            let rows: Vec<serde_json::Value> = trace
-                .text()
-                .lines()
-                .map(|line| serde_json::from_str(line).unwrap())
-                .collect();
-            let served = rows
-                .iter()
-                .filter(|row| {
-                    row["fields"]["message"] == "compiler request started"
-                        && row["span"]["admission_id"] == oldest
-                })
-                .count();
+                .collect::<Vec<_>>();
+            releases.sort_unstable();
             assert_eq!(
-                served,
-                usize::from(!cancel_pending),
-                "cancelled pending work must not execute"
-            );
-            assert_eq!(
-                rows.iter()
-                    .filter(|row| row["fields"]["phase"] == "compiler_capacity_release"
-                        && row["fields"]["admission_id"] == oldest)
-                    .count(),
-                1
+                releases,
+                (1..=expected).collect::<Vec<_>>(),
+                "each actual admission releases exactly once"
             );
             if let Some(root) = std::env::var_os("TIDEPOOL_TEST_ARTIFACT_ROOT") {
                 std::fs::write(
-                    std::path::Path::new(&root).join(if cancel_pending {
+                    std::path::Path::new(&root).join(if cancel_first {
                         "queue-cancel.jsonl"
                     } else {
                         "queue-close.jsonl"
