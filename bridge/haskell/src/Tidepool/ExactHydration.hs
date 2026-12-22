@@ -62,6 +62,7 @@ module Tidepool.ExactHydration
   , projectExactLexicalGraph
   ) where
 
+import Tidepool.NameCacheIdentity (NameCacheIdentity, nameCacheIdentity, captureNameCacheIdentity)
 import Tidepool.ExactHydration.Phase.Internal
 import Tidepool.ArtifactBytes (ArtifactBytes, captureArtifactBytes, artifactBytes, artifactSha256)
 import Tidepool.Timing (readTimingEnabled, emitCount, timeDetailPhase)
@@ -70,7 +71,6 @@ import Tidepool.Session (SessionModule(..), SessionModuleKind(..), parseSessionM
 import Control.Monad (forM, forM_, unless, foldM, when)
 import Control.Concurrent.MVar (MVar, newMVar, modifyMVarMasked)
 import Control.Concurrent (myThreadId)
-import GHC.Types.Name.Cache (NameCache(nsNames,nsUniqChar), OrigNameCache)
 import Control.Monad.IO.Class (liftIO)
 import Data.Traversable (mapAccumM)
 import Control.Exception
@@ -396,7 +396,7 @@ captureCompletedInterfaceInputs environment previous captures finalized = do
         (\key (verified,aliases) -> (verified,nub (aliases ++ maybe [] snd (Map.lookup key replaced)))) combined)
   completedInputsAsHydratedClosure environment aliased
   where
-    expectedCache = (nsUniqChar (hsc_NC environment),nsNames (hsc_NC environment))
+    expectedCache = nameCacheIdentity (hsc_NC environment)
 
 selectCapturedInterfaceInputs :: CapturedInterfaceInputs -> [ExactIfaceArtifact]
   -> Either InterfaceInputFailure CapturedInterfaceInputs
@@ -593,7 +593,7 @@ admitCheckedValueInputs = foldM admit
       pure (CapturedInterfaceInputs (Map.insert key (owned,aliases) captured))
 
 data VerifiedExactInterface = VerifiedExactInterface !ExactIfaceArtifact CapturedCompilerInterface !ArtifactBytes
-  !(Char,MVar OrigNameCache)
+  !NameCacheIdentity
 
 verifiedExactInterface :: VerifiedExactInterface -> (ExactIfaceArtifact,ModIface)
 verifiedExactInterface (VerifiedExactInterface artifact product' _ _) = (artifact,case product' of
@@ -1319,7 +1319,7 @@ freshExactContext env = do
 -- This cache is independent of every attempt's finder, so a miss never walks
 -- completed environments. Its home inventory cannot become package authority.
 data PackageFinderFacts = PackageFinderFacts
-  !UnitId !NameCache !(IORef ExternalPackageState) !FinderCache
+  !UnitId !NameCacheIdentity !(IORef ExternalPackageState) !FinderCache
 
 newPackageFinderFacts :: HscEnv -> IO PackageFinderFacts
 newPackageFinderFacts env = do
@@ -1333,7 +1333,8 @@ newPackageFinderFacts env = do
   -- GHC retains all equations for lookup by module and installs the selected
   -- orphan equations in each importer's local typechecking environment.
   atomicModifyIORef' owner (\eps -> (scopePackageFamilies eps, ()))
-  PackageFinderFacts home (hsc_NC env) owner <$> initFinderCache
+  issuer <- captureNameCacheIdentity (hsc_NC env)
+  PackageFinderFacts home issuer owner <$> initFinderCache
 
 -- Standalone callers have no retained universe and share no finder facts.
 forkExactContext :: HscEnv -> IO HscEnv
@@ -1391,7 +1392,7 @@ forkExactContextWithPackageFacts :: PackageFinderFacts -> HscEnv -> IO HscEnv
 forkExactContextWithPackageFacts (PackageFinderFacts packageHome names packageOwner packages) env = do
   home <- requirePackageHome env
   unless (home == packageHome && euc_eps (ue_eps (hsc_unit_env env)) == packageOwner
-      && nsNames (hsc_NC env) == nsNames names && nsUniqChar (hsc_NC env) == nsUniqChar names) $
+      && nameCacheIdentity (hsc_NC env) == names) $
     throwIO ExactContextPackageOwnerMismatch
   localFinder <- initFinderCache
   let selected :: InstalledModuleWithIsBoot -> FinderCache
@@ -1469,7 +1470,7 @@ readExactIfaceArtifactsUsing readInterface env artifacts
 -- is valid only for the actual NameCache that issued those Names; a fresh cache
 -- decodes independently even when every input digest is identical.
 data RequestIfaceDecoder = RequestIfaceDecoder !(Maybe RequestIfaceDecoder)
-  !(MVar (IfaceRetention,[((Char,MVar OrigNameCache),IfaceDecodes)]))
+  !(MVar (IfaceRetention,[(NameCacheIdentity,IfaceDecodes)]))
 
 type IfaceDecodes = Map.Map (String,String,String) (Shared.Entry (Either String ModIface))
 
@@ -1526,10 +1527,7 @@ readCapturedVerifiedOne decoder readInput env artifact = do
   decoded <- decode token decoder
   pure ((\iface -> VerifiedExactInterface artifact (DecodedTypeInterface iface) token cache) <$> decoded)
   where
-    -- The mutable intern-table cell identifies the issuer even when HscEnv
-    -- reboxes the NameCache record.
-    names = hsc_NC env
-    cache = (nsUniqChar names, nsNames names)
+    !cache = nameCacheIdentity (hsc_NC env)
     key = (exactUnit artifact,exactModule artifact,exactSha256 artifact)
     select (_,universes) = maybe Map.empty id (lookup cache universes)
     replace entries (retention,universes) =
@@ -1584,6 +1582,7 @@ readVerifiedOneTokenWith readInput env artifact = do
       -- original bytes restored.
       let owner = mkModule (stringToUnit (exactUnit artifact))
             (mkModuleName (exactModule artifact))
+      issuer <- captureNameCacheIdentity (hsc_NC env)
       decoded <- try @SomeException (withCapturedIface timing (exactModule artifact) (artifactBytes body) $ \path -> do
         emitCount timing ("exact_iface_decode_reads." ++ exactModule artifact) 1
         readIface (hsc_dflags env) (hsc_NC env) owner path)
@@ -1599,8 +1598,7 @@ readVerifiedOneTokenWith readInput env artifact = do
                 Left ("interface owner mismatch: " ++ exactModule artifact)
             | isJust (mi_extra_decls iface) ->
                 Left ("interface contains defining Core: " ++ exactModule artifact)
-            | otherwise -> Right (VerifiedExactInterface artifact (DecodedTypeInterface iface) body
-                (nsUniqChar (hsc_NC env),nsNames (hsc_NC env)))
+            | otherwise -> Right (VerifiedExactInterface artifact (DecodedTypeInterface iface) body issuer)
 
 data OriginalInterfaceCaptureFailure
   = OriginalInterfaceChanged String String
@@ -1816,7 +1814,7 @@ data HydratedCompilerInterface = OwnedHomeInterface !CompletedInterfaceOwner
   | UnownedThinHomeInterface !HomeModInfo
 
 data VerifiedHydratedInterface = VerifiedHydratedInterface !ExactIfaceArtifact
-  !HydratedCompilerInterface !ArtifactBytes !(Char,MVar OrigNameCache)
+  !HydratedCompilerInterface !ArtifactBytes !NameCacheIdentity
 
 newtype HydratedInterfaceClosure = HydratedInterfaceClosure
   (Map.Map (String,String) (VerifiedHydratedInterface,[ExactIfaceArtifact]))
@@ -2177,7 +2175,7 @@ hydrateInterfaceInputsMaybe :: HasCallStack => Maybe PhaseHomeAuthority -> HscEn
 hydrateInterfaceInputsMaybe authority env inputs@(CapturedInterfaceInputs rows) = do
   let verified = verifiedInterfaceProducts inputs
   forM_ verified $ \(VerifiedExactInterface _ _ _ issuer) ->
-    unless (issuer == (nsUniqChar (hsc_NC env),nsNames (hsc_NC env)))
+    unless (issuer == nameCacheIdentity (hsc_NC env))
       (throwIO InterfaceNameCacheMismatch)
   initial <- foldM (selectPreKnotHome authority) env verified
   let pending = [(iface,reuse) | VerifiedExactInterface _ product' _ _ <- verified
@@ -2221,7 +2219,7 @@ hydrateInterfaceInputsMaybe authority env inputs@(CapturedInterfaceInputs rows) 
 completedInputsAsHydratedClosure :: HscEnv -> CapturedInterfaceInputs -> IO HydratedInterfaceClosure
 completedInputsAsHydratedClosure environment inputs@(CapturedInterfaceInputs rows) = do
   forM_ (Map.elems rows) $ \(VerifiedExactInterface _ _ _ issuer,_) ->
-    unless (issuer == (nsUniqChar (hsc_NC environment),nsNames (hsc_NC environment)))
+    unless (issuer == nameCacheIdentity (hsc_NC environment))
       (throwIO InterfaceNameCacheMismatch)
   either throwIO pure (capturedInputsAsOwnedClosure inputs)
 
@@ -2244,7 +2242,7 @@ restoreCompletedInterfaceInputsForPhase :: PhaseHomeAuthority -> HydratedInterfa
 restoreCompletedInterfaceInputsForPhase authority closure@(HydratedInterfaceClosure rows) = do
   let target = phaEnvironment authority
   forM_ (Map.elems rows) $ \(VerifiedHydratedInterface _ _ _ issuer,_) ->
-    unless (issuer == (nsUniqChar (hsc_NC target),nsNames (hsc_NC target)))
+    unless (issuer == nameCacheIdentity (hsc_NC target))
       (throwIO InterfaceNameCacheMismatch)
   (environment,homes) <- foldM select (target,Map.empty) (Map.toAscList rows)
   let selected = HydratedExactInterfaces {heiEnvironment=environment,heiClosure=closure,heiPhaseHomes=homes}
@@ -2351,7 +2349,7 @@ retainPhaseSelectedInterfaceInputs environment previous closure@(HydratedInterfa
   let HydratedInterfaceClosure priorRows = hydratedExactInputs bound
       imported = Map.restrictKeys rows (Map.keysSet priorRows)
       fresh = Map.withoutKeys rows (Map.keysSet priorRows)
-      issuer = (nsUniqChar (hsc_NC environment),nsNames (hsc_NC environment))
+      !issuer = nameCacheIdentity (hsc_NC environment)
   -- Completion can issue a new receiving alias while retaining old aliases.
   -- Authenticate that alias with its actual completion owner, and borrow using
   -- the prior handle's own issued alias.
@@ -2388,8 +2386,8 @@ sameInterfaceMetadata expected actual =
 
 requireSameHydrationIssuer :: HscEnv -> HscEnv -> IO ()
 requireSameHydrationIssuer original next =
-  unless ((nsUniqChar (hsc_NC original),nsNames (hsc_NC original))
-      == (nsUniqChar (hsc_NC next),nsNames (hsc_NC next)))
+  unless (nameCacheIdentity (hsc_NC original)
+      == nameCacheIdentity (hsc_NC next))
     (throwIO InterfaceNameCacheMismatch)
 
 -- Only selected typed ordinary products can add an installed ordinary home.
@@ -2443,7 +2441,7 @@ admitInjectedSessionPhase authority environment captures = do
     let (issuer,expected) = capturedSessionCompilerProduct capture
         owner = mi_module (hm_iface expected)
         key = (unitString (moduleUnit owner),moduleNameString (moduleName owner))
-    unless (issuer == (nsUniqChar (hsc_NC environment),nsNames (hsc_NC environment)))
+    unless (issuer == nameCacheIdentity (hsc_NC environment))
       (throwIO InterfaceNameCacheMismatch)
     present <- maybe (throwIO (InterfaceHydratedHomeMissing key)) pure
       (lookupHpt (hsc_HPT environment) (moduleName owner))
@@ -2528,7 +2526,7 @@ checkInstalledInterfaceAllocation operation key owner present = do
 retainInstalledInterfaceInputs :: HscEnv -> HydratedInterfaceClosure -> IO HydratedExactInterfaces
 retainInstalledInterfaceInputs environment closure@(HydratedInterfaceClosure rows) = do
   homes <- Map.traverseWithKey (\key (VerifiedHydratedInterface artifact compiler _ issuer,_) -> do
-    unless (issuer == (nsUniqChar (hsc_NC environment),nsNames (hsc_NC environment)))
+    unless (issuer == nameCacheIdentity (hsc_NC environment))
       (throwIO InterfaceNameCacheMismatch)
     owner <- case compiler of
       OwnedHomeInterface completed -> pure completed
@@ -2560,8 +2558,8 @@ retainInstalledInterfaceInputs environment closure@(HydratedInterfaceClosure row
 restoreHydratedInterfaceEnvironment :: HydratedExactInterfaces -> HscEnv -> IO HydratedExactInterfaces
 restoreHydratedInterfaceEnvironment previous@HydratedExactInterfaces {heiEnvironment=original,heiClosure=inputs,heiPhaseHomes=selectedHomes} phase = do
   let homes = hydratedExactInterfaces previous
-  unless ((nsUniqChar (hsc_NC original),nsNames (hsc_NC original))
-      == (nsUniqChar (hsc_NC phase),nsNames (hsc_NC phase)))
+  unless (nameCacheIdentity (hsc_NC original)
+      == nameCacheIdentity (hsc_NC phase))
     (throwIO InterfaceNameCacheMismatch)
   forM_ homes $ \(_,home) -> forM_ (lookupHpt (hsc_HPT phase) (moduleName (mi_module (hm_iface home)))) $ \present ->
     unless (mi_module (hm_iface present) == mi_module (hm_iface home)

@@ -1,14 +1,15 @@
 module TypedSessionCases
-  ( typedSessionHydrationPublicationChecks, typedSessionPrefixProperties ) where
+  ( nameCacheIssuerRetention, typedSessionHydrationPublicationChecks, typedSessionPrefixProperties ) where
 
 import Control.Concurrent.MVar (readMVar)
 import Control.Exception
-  ( AsyncException(ThreadKilled), Exception, IOException, SomeException, bracket, onException, throwIO, try )
+  ( AsyncException(ThreadKilled), Exception, IOException, SomeException, bracket, evaluate, onException, throwIO, try )
 import Control.Monad (forM, forM_, unless, void)
 import qualified Crypto.Hash.SHA256 as SHA256
 import Data.Bits (testBit)
 import Data.IORef (newIORef, readIORef, writeIORef)
 import Data.List (sort)
+import Data.Maybe (isJust)
 import qualified Data.ByteString as BS
 import qualified Data.Map.Strict as Map
 import qualified Data.Text as T
@@ -16,8 +17,9 @@ import GHC (getSessionDynFlags, runGhc)
 import GHC.Core.TyCo.Compare (eqType)
 import GHC.Core.Type (liftedTypeKind, mkInfForAllTy, mkInfForAllTys, mkTyVarTy, mkVisFunTyMany)
 import qualified GHC.Data.Strict as Strict
-import GHC.Driver.Env (HscEnv, hsc_HPT, hsc_home_unit, hsc_NC)
-import GHC.Types.Name.Cache (nsNames, lookupOrigNameCache)
+import GHC.Driver.Env (HscEnv, hsc_HPT, hsc_home_unit, hsc_NC, hsc_tmpfs)
+import GHC.Types.Name.Cache (NameCache(..), initNameCache, lookupOrigNameCache)
+import GHC.Utils.TmpFs (TmpFs, initTmpFs)
 import GHC.Types.Fixity (Fixity(..), FixityDirection(..))
 import GHC.Types.Id (Id, idName, idType)
 import GHC.Types.Name (mkInternalName, nameModule_maybe, nameOccName)
@@ -40,6 +42,8 @@ import System.Directory
   , getTemporaryDirectory, pathIsSymbolicLink, removeDirectoryRecursive, removeFile )
 import System.FilePath ((</>), takeDirectory)
 import System.IO (openTempFile, hClose)
+import System.Mem (performMajorGC)
+import System.Mem.Weak qualified as Weak
 import System.IO.Error (isAlreadyExistsError)
 import System.Posix.Files (createSymbolicLink, readSymbolicLink)
 import Test.Tasty (TestTree, testGroup, withResource)
@@ -55,6 +59,7 @@ import Tidepool.ExtractUtil (getLibdir)
 import Tidepool.DependencyEvidence (DependencyEvidence(..))
 import Tidepool.ExactHydration
   ( newOriginalInterfaceArtifactsWithSessionOutputs )
+import Tidepool.FinalizedModule (newFinalizedModule, finalizedHomeModInfo, finalizedTidyGuts, finalizedInterfaceNameCache)
 import Tidepool.FinalizedModuleArtifacts
   ( FinalizedModuleArtifacts, captureFinalizedModuleArtifacts
   , finalizedValueInterfaceSeals, finalizedInterfaceSeals )
@@ -62,7 +67,8 @@ import Tidepool.CheckedCell (captureCheckedSignature, resolveCheckedSignature)
 import Tidepool.ConstructorIdentity (captureIdentityResolver)
 import Tidepool.GhcPipeline
   ( PipelineSelection(..), CompilePurpose(GeneralCompile), withResidentPipelineSelectedRequests
-  , preparedSegmentCaptures, pprPipelineResult, prInjectedSessionInterfaces )
+  , preparedSegmentCaptures, pprPipelineResult, prInjectedSessionInterfaces
+  , runPipelineSessionSelected, prHscEnv, pprFinalizedModules )
 import Tidepool.Identity (stableVarId)
 import Tidepool.Session
   ( Generation(..), SessionModule(..), SessionModuleKind(..), SessionScope(..)
@@ -77,6 +83,50 @@ import Tidepool.TypedSegment
   , typedSegmentItems, pendingSegmentItems, typedItemCaptures, typedCaptureIdentifier
   , typedCaptureType, typedCaptureFixity, typedItemInputs, typedInputCapture
   , typedItemPlan, TypedItemPlan(..), TypedItemPlacement(..) )
+
+-- The baseline HMI and Core were produced before the disposable TmpFs.
+-- Only the issuance step can retain that particular request environment.
+{-# NOINLINE observeIssuer #-}
+observeIssuer :: HscEnv -> (HscEnv -> IO a) -> IO (Weak.Weak TmpFs, a)
+observeIssuer env issue = do
+  temporaryFiles <- initTmpFs >>= evaluate
+  probe <- Weak.mkWeakPtr temporaryFiles Nothing
+  value <- issue (env {hsc_tmpfs=temporaryFiles})
+  pure (probe,value)
+
+-- Keep a deliberately delayed environment selector as a positive control,
+-- independent of GHC's worker/wrapper and selector-thunk optimizations.
+{-# OPAQUE delayedCache #-}
+delayedCache :: HscEnv -> () -> NameCache
+delayedCache env () = hsc_NC env
+
+nameCacheIssuerRetention :: IO ()
+nameCacheIssuerRetention = bracket temporary removeDirectoryRecursive $ \root -> do
+  let path = root </> "CacheIssuer.hs"
+  writeFile path "module CacheIssuer where\nanswer :: Int\nanswer = 42\n"
+  prepared <- runPipelineSessionSelected (PreparedProducts Nothing) mempty GeneralCompile
+    Nothing path [root] Nothing
+  [original] <- pure (Map.elems (pprFinalizedModules prepared))
+  let env = prHscEnv (pprPipelineResult prepared)
+      issue candidate = newFinalizedModule candidate (finalizedHomeModInfo original) (finalizedTidyGuts original)
+  (kept, delayed) <- observeIssuer env (pure . delayedCache)
+  (dropped, strict) <- observeIssuer env (evaluate . hsc_NC)
+  (raw, issued) <- observeIssuer env issue
+  (forced, opened) <- observeIssuer env (\candidate -> issue candidate >>= evaluate)
+  performMajorGC >> performMajorGC
+  live <- mapM (fmap isJust . Weak.deRefWeak) [kept,dropped,raw,forced]
+  unless (live == [True,False,False,False]) $
+    fail ("unexpected TmpFs retention (delayed, strict, issued, evaluated): " ++ show live)
+  unless (nsNames (delayed ()) == nsNames strict) (fail "NameCache controls changed issuer")
+  let names = hsc_NC env
+      prefix = nsUniqChar names
+      otherPrefix = if prefix == 'x' then 'y' else 'x'
+      matches product' = finalizedInterfaceNameCache product' == finalizedInterfaceNameCache original
+  foreignNames <- initNameCache prefix []
+  changedTable <- issue (env {hsc_NC=foreignNames})
+  changedPrefix <- issue (env {hsc_NC=names {nsUniqChar=otherPrefix}})
+  unless (matches issued && matches opened && not (matches changedTable) && not (matches changedPrefix)) $
+    fail "finalized interface confused NameCache prefix or intern table identity"
 
 data SessionBoundaryFailure = HydrationCompletionRefused | PublicationCompletionRefused
   deriving (Eq, Show)

@@ -10,8 +10,6 @@ module Tidepool.PreparedJson
 
 import Control.Monad (void, forM_, unless)
 import Control.Exception (Exception, throwIO)
-import Control.Concurrent.MVar (MVar)
-import GHC.Types.Name.Cache (NameCache(nsUniqChar,nsNames), OrigNameCache)
 import qualified Crypto.Hash.SHA256 as SHA256
 import Numeric (showHex)
 import System.Directory (getTemporaryDirectory)
@@ -43,6 +41,7 @@ import GHC.Unit.Home.ModInfo (HomeModInfo(..), lookupHpt)
 import GHC.Unit.Module.ModDetails (md_types)
 import GHC.Unit.Module.ModIface (mi_module, mi_hsc_src, set_mi_extra_decls)
 import GHC.Types.SourceFile (HscSource(HsSrcFile))
+import Tidepool.NameCacheIdentity (NameCacheIdentity, nameCacheIdentity, captureNameCacheIdentity)
 import Tidepool.ExactHydration (ExactIfaceArtifact(..), serializeOriginalInterface)
 import GHC.Unit.State (lookupPackageName)
 import GHC.Unit.Types (Unit, unitString)
@@ -78,7 +77,7 @@ shippedScientificSource = BS.pack $(do
 
 -- Only completed source admissions are retained, never an earlier phase's
 -- DataCons or permission to execute its source/native bodies.
-data JsonSourceOrigins = JsonSourceOrigins !(Char,MVar OrigNameCache)
+data JsonSourceOrigins = JsonSourceOrigins !NameCacheIdentity
   !CanonicalInterfaceProof !CanonicalInterfaceProof
 
 data JsonSourceOriginFailure
@@ -100,19 +99,17 @@ captureCompletedJsonSourceOrigins environment completed = do
     (Just value,Just scientific) -> do
       valueMetadata <- captureCanonicalMetadata Nothing value
       scientificMetadata <- captureCanonicalMetadata Nothing scientific
-      let origins = JsonSourceOrigins (jsonNameCache environment)
+      issuer <- captureNameCacheIdentity (hsc_NC environment)
+      let origins = JsonSourceOrigins issuer
             (capturedCanonicalMetadataProof valueMetadata) (capturedCanonicalMetadataProof scientificMetadata)
       _ <- checkedJsonSourceOrigins environment origins
       pure (Just origins)
     _ -> pure Nothing
 
-jsonNameCache :: HscEnv -> (Char,MVar OrigNameCache)
-jsonNameCache environment = (nsUniqChar (hsc_NC environment),nsNames (hsc_NC environment))
-
 checkedJsonSourceOrigins :: HscEnv -> JsonSourceOrigins
   -> IO (Map.Map (String,String) CanonicalInterfaceAdmission)
 checkedJsonSourceOrigins environment (JsonSourceOrigins issuer value scientific) = do
-  unless (issuer == jsonNameCache environment) (throwIO JsonSourceIssuerMismatch)
+  unless (issuer == nameCacheIdentity (hsc_NC environment)) (throwIO JsonSourceIssuerMismatch)
   let artifact proof = let (selected,_,_) = canonicalInterfaceInput proof in selected
       owner selected = (exactUnit selected,exactModule selected)
       valueArtifact = artifact value

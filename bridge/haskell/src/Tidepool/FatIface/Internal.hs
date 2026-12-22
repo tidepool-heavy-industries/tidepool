@@ -13,7 +13,7 @@ module Tidepool.FatIface.Internal
 import Data.Unique (Unique, newUnique)
 import GHC.Core.TyCon (TyCon)
 import GHC.Types.Name (Name, getName, nameModule_maybe, nameOccName, wiredInNameTyThing_maybe)
-import GHC.Types.Name.Cache (NameCache(..), OrigNameCache)
+import GHC.Types.Name.Cache (NameCache)
 import GHC.Types.Name.Occurrence (OccName, isVarOcc)
 import GHC.Types.Avail (availNames)
 import GHC.Types.TyThing (TyThing(..), implicitTyThings)
@@ -32,6 +32,7 @@ import Control.Monad (unless)
 import qualified Data.ByteString as BS
 import System.Directory (getTemporaryDirectory, removeFile)
 import System.IO (openBinaryTempFile, hIsClosed, hClose)
+import Tidepool.NameCacheIdentity (NameCacheIdentity, nameCacheIdentity)
 import Tidepool.Timing (emitCount)
 import Tidepool.ArtifactBytes (ArtifactBytes)
 import qualified Data.Map.Strict as Map
@@ -54,7 +55,7 @@ data OwnerInterfaceContext = OwnerInterfaceContext
 
 -- The immutable declaring interface owns its lazy index. It shares the
 -- stripped declaration view, never the extra Core or a consuming HscEnv.
-data CapturedPackage = CapturedPackage !Char !(MVar OrigNameCache) !ArtifactBytes PackageDeclarationCatalog
+data CapturedPackage = CapturedPackage !NameCacheIdentity !ArtifactBytes PackageDeclarationCatalog
 
 data PackageDeclarationCatalog = PackageDeclarationCatalog
   { catalogOwner :: Module
@@ -106,9 +107,9 @@ issueOwnerInterfaceContext iface location capturedBytes loadDetails = do
     Just _ -> traverse (computeFingerprint putNameLiterally) (mi_extra_decls iface)
   identity <- newUnique
   let version = (mi_module defining, mi_iface_hash (mi_final_exts defining))
-      package = case capturedBytes of
+      !package = case capturedBytes of
         Nothing -> Nothing
-        Just (names,body) -> Just $! CapturedPackage (nsUniqChar names) (nsNames names) body
+        Just (names,body) -> Just $! CapturedPackage (nameCacheIdentity names) body
           (packageDeclarationCatalog (mi_module defining) defining)
   pure (OwnerInterfaceContext identity version defining location package core tycons entries)
 

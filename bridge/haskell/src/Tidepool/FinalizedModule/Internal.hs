@@ -36,7 +36,6 @@ import GHC.Tc.Utils.Monad (initIfaceCheck)
 import GHC.Types.ForeignStubs (ForeignStubs(..), CHeader(..), CStub(..))
 import GHC.Driver.Ppr (showSDoc)
 import GHC.Types.Name (Name, isExternalName, nameOccName)
-import GHC.Types.Name.Cache (NameCache(..), OrigNameCache)
 import GHC.Types.Name.Occurrence (occNameString)
 import GHC.Types.TyThing (TyThing(..))
 import GHC.Types.TypeEnv (lookupTypeEnv)
@@ -52,6 +51,7 @@ import GHC.Unit.Types (Module, UnitId)
 import GHC.Utils.Binary
   ( Binary(..), openBinMem, unsafeUnpackBinBuffer, withBinBuffer )
 import GHC.Utils.Outputable (text, pprCode)
+import Tidepool.NameCacheIdentity (NameCacheIdentity, nameCacheIdentity, captureNameCacheIdentity)
 import Tidepool.ArtifactBytes (ArtifactBytes, artifactBytes, artifactLength, captureArtifactBytes)
 import Tidepool.ExtractUtil (trySynchronous)
 import Tidepool.Timing (readTimingEnabled, emitCount)
@@ -64,7 +64,7 @@ import System.Mem.StableName (StableName, makeStableName)
 data FinalizedModule = FinalizedModule
   { ownedHomeModInfo :: HomeModInfo
   , ownedInterfaceIdentity :: !Unique
-  , ownedInterfaceNameCache :: !(Char,MVar OrigNameCache)
+  , ownedInterfaceNameCache :: !NameCacheIdentity
   , ownedTidyGuts :: CgGuts
   , ownedEncodingProfile :: !Profile
   , ownedForeignStubsEmpty :: !Bool
@@ -77,7 +77,7 @@ data CoreCapture = EncodedCore !ArtifactBytes | UnsupportedCore !UnsupportedCore
 finalizedHomeModInfo :: FinalizedModule -> HomeModInfo
 finalizedHomeModInfo = ownedHomeModInfo
 
-finalizedInterfaceNameCache :: FinalizedModule -> (Char,MVar OrigNameCache)
+finalizedInterfaceNameCache :: FinalizedModule -> NameCacheIdentity
 finalizedInterfaceNameCache = ownedInterfaceNameCache
 
 sameFinalizedInterfaceOwner :: FinalizedModule -> FinalizedModule -> Bool
@@ -91,7 +91,7 @@ data CompletedModuleInterface = CompletedModuleInterface FinalizedModule HomeMod
 
 retainCompletedModuleInterface :: HscEnv -> FinalizedModule -> HomeModInfo -> IO CompletedModuleInterface
 retainCompletedModuleInterface environment original current = do
-  unless (ownedInterfaceNameCache original == (nsUniqChar (hsc_NC environment),nsNames (hsc_NC environment)))
+  unless (ownedInterfaceNameCache original == nameCacheIdentity (hsc_NC environment))
     (throwIO FinalizedCoreCompilerMismatch)
   let produced = hm_iface (ownedHomeModInfo original)
       actual = hm_iface current
@@ -120,7 +120,8 @@ newFinalizedModule env home guts = do
   profile <- evaluate (targetProfile (hsc_dflags env))
   foreignEmpty <- evaluate (emptyForeignStubs env (cg_foreign guts))
   identity <- newUnique
-  FinalizedModule home identity (nsUniqChar (hsc_NC env),nsNames (hsc_NC env)) guts profile foreignEmpty
+  issuer <- captureNameCacheIdentity (hsc_NC env)
+  FinalizedModule home identity issuer guts profile foreignEmpty
     <$> newMVar Nothing <*> newMVar Nothing
 
 emptyForeignStubs :: HscEnv -> ForeignStubs -> Bool

@@ -13,7 +13,7 @@ import TypedSegmentCases
   ( typedSegmentNativePreparation, typedSegmentRecordMetadataProperty
   , typedSegmentRewriteSemantics, typedSegmentExpressionLowering
   )
-import TypedSessionCases (typedSessionHydrationPublicationChecks, typedSessionPrefixProperties)
+import TypedSessionCases (nameCacheIssuerRetention, typedSessionHydrationPublicationChecks, typedSessionPrefixProperties)
 import UnreachableCompileTimeTest (unreachableCompileTimeCompilation)
 import Tidepool.ExtractUtil (getLibdir)
 import GHC (runGhc, getSessionDynFlags)
@@ -67,6 +67,7 @@ tests = testGroup "cell-splitter"
   , testCase "typedSegmentNativePreparation" typedSegmentNativePreparation
   , testCase "typedSegmentRecordMetadataProperty" typedSegmentRecordMetadataProperty
   , testCase "typedSegmentRewriteSemantics" typedSegmentRewriteSemantics
+  , testCase "nameCacheIssuerRetention" nameCacheIssuerRetention
   , testCase "typedSessionHydrationPublicationChecks" typedSessionHydrationPublicationChecks
   , typedSessionPrefixProperties
   , testCase "sessionValueFinalizedDependency" sessionValueFinalizedDependency

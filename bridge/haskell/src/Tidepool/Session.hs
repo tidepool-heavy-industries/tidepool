@@ -83,6 +83,7 @@ module Tidepool.Session
   , evalUserBinder
   ) where
 
+import Tidepool.NameCacheIdentity (NameCacheIdentity, captureNameCacheIdentity)
 import Tidepool.ArtifactBytes
 import Tidepool.Timing (readTimingEnabled, emitCount)
 import Tidepool.BoundedRead (readFileAtMost)
@@ -133,9 +134,7 @@ import Control.Exception (bracket, evaluate)
 import System.Mem.StableName (makeStableName)
 import qualified Data.ByteString as BS
 import Control.Monad (foldM, forM, unless)
-import Control.Concurrent.MVar (MVar)
 import Data.Unique (Unique, newUnique)
-import GHC.Types.Name.Cache (NameCache(..), OrigNameCache)
 import Control.Monad.IO.Class (MonadIO, liftIO)
 import Data.Char (isDigit)
 import Data.List (isPrefixOf, stripPrefix, nub, sort)
@@ -337,7 +336,7 @@ injectSessionIface root sm hsc0 = fst <$> liftIO (injectSessionIfaceWithCapture 
 -- | The exact thin-interface bytes issued or consumed by this installation. This snapshot
 -- proves a type dependency; it carries neither source nor executable Core.
 data CapturedSessionInterface = CapturedSessionInterface Module ArtifactBytes
-  (Maybe (ArtifactBytes, ArtifactBytes, [(String,String)])) (Char,MVar OrigNameCache) HomeModInfo !Unique
+  (Maybe (ArtifactBytes, ArtifactBytes, [(String,String)])) !NameCacheIdentity HomeModInfo !Unique
 
 capturedSessionInterface :: CapturedSessionInterface -> (Module, BS.ByteString)
 capturedSessionInterface (CapturedSessionInterface owner bytes _ _ _ _) = (owner, artifactBytes bytes)
@@ -448,7 +447,7 @@ captureHydratedSessionInterface sm iface body packages required environment = do
           <> foldMap (\(unit,name) -> encodeListLen 2 <> encodeString (Text.pack unit) <> encodeString (Text.pack name)) actual))
   captureInjectedSessionInterface environment owner body (Just (packages,requirements,actual))
 
-capturedSessionCompilerProduct :: CapturedSessionInterface -> ((Char,MVar OrigNameCache),HomeModInfo)
+capturedSessionCompilerProduct :: CapturedSessionInterface -> (NameCacheIdentity,HomeModInfo)
 capturedSessionCompilerProduct (CapturedSessionInterface _ _ _ issuer home _) = (issuer,home)
 
 sameCapturedSessionInterfaceOwner :: CapturedSessionInterface -> CapturedSessionInterface -> Bool
@@ -462,8 +461,8 @@ captureInjectedSessionInterface environment owner body evidence = do
     (lookupHpt (hsc_HPT environment) (moduleName owner))
   unless (mi_module (hm_iface home) == owner) (fail "captured session interface has another HOME")
   identity <- newUnique
-  pure (CapturedSessionInterface owner body evidence
-    (nsUniqChar (hsc_NC environment),nsNames (hsc_NC environment)) home identity)
+  issuer <- captureNameCacheIdentity (hsc_NC environment)
+  pure (CapturedSessionInterface owner body evidence issuer home identity)
 
 sessionNominalOwners :: HscEnv -> [Id] -> [(String,String)]
 sessionNominalOwners env identifiers = sort . nub $

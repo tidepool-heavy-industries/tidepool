@@ -32,7 +32,6 @@ import GHC.Core.TyCon (TyCon)
 import GHC.Driver.Env (HscEnv, hsc_NC, hsc_dflags, hsc_FC, hsc_HUG, hsc_units, hsc_home_unit_maybe, hsc_home_unit, hsc_HPT)
 import GHC.Types.Name (Name, nameModule_maybe, isExternalName, nameOccName)
 import GHC.Types.Name.Occurrence (occNameString)
-import GHC.Types.Name.Cache (NameCache(nsNames,nsUniqChar))
 import qualified Data.Text as Text
 import GHC.Types.Var (Id, isId, isLocalId)
 import GHC.Types.Id (isFCallId, isPrimOpId_maybe)
@@ -42,6 +41,7 @@ import GHC.Types.Unique.Set (nonDetEltsUniqSet)
 import GHC.Types.Var.Env (emptyVarEnv, extendVarEnv, lookupVarEnv)
 import GHC.Unit.Types (Module, moduleUnit, moduleName, mkModule, toUnitId)
 import GHC.Unit.Module.ModGuts (CgGuts(..))
+import Tidepool.NameCacheIdentity (nameCacheIdentity)
 import Tidepool.FinalizedModule (FinalizedModule, finalizedTidyGuts)
 import GHC.Unit.Module.ModIface (ModIface, mi_module, mi_extra_decls, mi_iface_hash, mi_final_exts)
 import GHC.Utils.Fingerprint (Fingerprint)
@@ -539,7 +539,7 @@ lookupOwnerInterface (OwnerInterfaceCache cacheRef) owner =
 
 ownerInterfaceBytes :: OwnerInterfaceContext -> Maybe ArtifactBytes
 ownerInterfaceBytes context = do
-  CapturedPackage _ _ body _ <- ownerInterfacePackage context
+  CapturedPackage _ body _ <- ownerInterfacePackage context
   pure body
 
 -- Equal spellings or interface bytes in a different NameCache cannot
@@ -550,9 +550,8 @@ lookupOwnerPackageCatalog env cache owner path seal = do
   previous <- lookupOwnerInterface cache owner
   pure $ do
     context <- previous
-    CapturedPackage prefix names body catalog <- ownerInterfacePackage context
-    let current = hsc_NC env
-    if prefix == nsUniqChar current && names == nsNames current
+    CapturedPackage issuer body catalog <- ownerInterfacePackage context
+    if issuer == nameCacheIdentity (hsc_NC env)
         && fst (ownerInterfaceVersion context) == owner
         && ml_hi_file (ownerInterfaceLocation context) == path && artifactSha256 body == seal
       then Just catalog else Nothing

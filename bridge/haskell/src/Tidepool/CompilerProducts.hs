@@ -30,6 +30,7 @@ module Tidepool.CompilerProducts
   , currentReconciledOriginalProducts, currentOriginalGroupMetadata, lookupStageGroupMetadata, selectStageGroupMetadata
   ) where
 
+import Tidepool.NameCacheIdentity (NameCacheIdentity, nameCacheIdentity, captureNameCacheIdentity)
 import Tidepool.StageNativeInventory
   ( StageNativeInputBasis, TargetOutputRoots(..), requiredOutputRoots, NativeInventoryError(..), basisOriginalBindings, basisOriginalBinders, basisWorldOriginalReferences
   , basisRecoverableCanonicalSource, homeModuleProjectionScope )
@@ -44,8 +45,6 @@ import Codec.CBOR.Write (toStrictByteString)
 import Tidepool.WorldRowInventory (validateWorldRowSizes, writeWorldRowInventory)
 import Control.Applicative ((<|>))
 import Control.Exception (Exception, throwIO, evaluate)
-import Control.Concurrent.MVar (MVar)
-import GHC.Types.Name.Cache (NameCache(nsNames,nsUniqChar), OrigNameCache)
 import Control.Monad ((>=>), foldM, forM, forM_, unless, when)
 import Data.Bits (shiftR)
 import Data.List (foldl', partition)
@@ -272,11 +271,8 @@ data StagedProductFailure
   deriving Show
 instance Exception StagedProductFailure
 
-data CertifiedNameBindings = CertifiedNameBindings !(Char,MVar OrigNameCache)
+data CertifiedNameBindings = CertifiedNameBindings !NameCacheIdentity
   !(Map.Map Name SymbolIdentity) !(Map.Map Name SymbolIdentity)
-
-nameCacheIdentity :: HscEnv -> (Char,MVar OrigNameCache)
-nameCacheIdentity environment = let names = hsc_NC environment in (nsUniqChar names,nsNames names)
 
 mergeOriginalBindings :: Map.Map Name SymbolIdentity -> Map.Map Name SymbolIdentity
   -> IO (Map.Map Name SymbolIdentity)
@@ -517,7 +513,7 @@ stagedOriginalBinders (StagedOriginalProducts certified _ _ _ _) =
 stagedOriginalBindings :: PreparedPipelineResult -> StagedOriginalProducts -> IO (Map.Map Name SymbolIdentity)
 stagedOriginalBindings prepared (StagedOriginalProducts certified _ _ _ _) = do
   let CertifiedNameBindings names bindings _ = certifiedNameBindings certified
-  unless (names == nameCacheIdentity (prHscEnv (pprPipelineResult prepared)))
+  unless (names == nameCacheIdentity (hsc_NC (prHscEnv (pprPipelineResult prepared))))
     (throwIO StagedNameCacheMismatch)
   unless (case (preparedSourceRoute prepared,certifiedExecutionSource certified) of
       (PreparedWorldSource base domain,WorldExecutionSourceUnavailable oldBase oldDomain _) ->
@@ -1944,8 +1940,9 @@ writeCertifiedProducts delivery includes originalInterfaces outDir prepared prod
         currentNames = maybe Map.empty (NativeInventory.inventoryCurrentNames . currentNativeInventory) inventory
         externalNames = maybe Map.empty currentOriginalExternalNames inventory
     knownNames <- mergeOriginalBindings previousNames externalNames >>= (`mergeOriginalBindings` currentNames)
+    issuer <- captureNameCacheIdentity (hsc_NC hscEnv)
     let nativeNames = Map.filter (\identity -> identity `Set.member` maybe Set.empty certifiedContextBinders targetContext) knownNames
-        nameBindings = CertifiedNameBindings (nameCacheIdentity hscEnv) nativeNames
+        nameBindings = CertifiedNameBindings issuer nativeNames
           (Map.intersection currentNames nativeNames)
     -- Retain only Name and small identity facts, never lazy projections from
     -- the preparation's Id/details owner. The GHC details knots stay untouched.

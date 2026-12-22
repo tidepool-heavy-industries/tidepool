@@ -87,7 +87,6 @@ import GHC.Types.Var.Set (IdSet, elemVarSet, mkVarSet, unionVarSets)
 import GHC.Types.Unique.Set (nonDetEltsUniqSet)
 import GHC.Types.Unique (getKey)
 import GHC.Types.Var (Id, isId, varName, varUnique)
-import GHC.Types.Name.Cache (NameCache(nsNames,nsUniqChar))
 import GHC.Types.Name (Name, isExternalName, nameModule_maybe, wiredInNameTyThing_maybe)
 import GHC.Types.TyThing (TyThing(..))
 import GHC.Types.Name.Env (plusNameEnv, emptyNameEnv, disjointNameEnv)
@@ -101,6 +100,7 @@ import GHC.Unit.Module.ModDetails (md_types, md_insts, md_fam_insts, md_rules)
 import GHC.Unit.Module.ModGuts (CgGuts(..), ModGuts(..))
 import GHC.Types.TypeEnv (typeEnvTyCons, typeEnvIds, typeEnvElts)
 import GHC.Utils.Outputable (ppr, showSDocUnsafe, text)
+import Tidepool.NameCacheIdentity (nameCacheIdentity)
 import Tidepool.EffectSchema (YieldSite)
 import Tidepool.ArtifactBytes (ArtifactBytes, artifactDigestBytes)
 import qualified Data.ByteString as BS
@@ -1111,9 +1111,9 @@ newPreparedComponentUnitsPreparerUsing :: Maybe PackagePreparationContext -> Hsc
   -> IO (Maybe PreparedComponents -> FatIfaceSelection -> IO (Either RecoveredModuleFailure PreparedComponentTask))
 newPreparedComponentUnitsPreparerUsing packages env owners stable = do
   forM_ packages $ \selected -> do
-    let actual = hsc_NC env
-        expected = hsc_NC (packagePreparationEnvironment selected)
-    unless (nsUniqChar actual == nsUniqChar expected && nsNames actual == nsNames expected)
+    let actual = nameCacheIdentity (hsc_NC env)
+        expected = nameCacheIdentity (hsc_NC (packagePreparationEnvironment selected))
+    unless (actual == expected)
       (throwIO PackagePreparationNameCacheMismatch)
   disabled <- bodyReuseDisabled
   environment <- resolvePreparedSiteEnvironment env

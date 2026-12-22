@@ -163,6 +163,7 @@ library tidepool-extract-internal
     Tidepool.WorldSources
   other-modules:   Tidepool.ExactHydration.Phase.Internal
                    Tidepool.FinalizedModule.Internal
+                   Tidepool.NameCacheIdentity
                    Tidepool.ImportSyntax.Internal
                    Tidepool.ImportAdmission.Internal
                    Tidepool.CheckedCell.Internal
