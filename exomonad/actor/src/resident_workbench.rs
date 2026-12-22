@@ -380,10 +380,6 @@ impl ActorWorkbenchSource {
         }
     }
 
-    fn request_preamble(&self, request: crate::RequestId, effects_alias: &str) -> String {
-        self.request_preamble_for(request, effects_alias, PreambleBindings::Runtime)
-    }
-
     fn request_preamble_for(
         &self,
         request: crate::RequestId,
@@ -440,10 +436,6 @@ impl PreambleBindings {
             Self::TypeObservation => "(let observation = observation in observation)".to_owned(),
         }
     }
-}
-
-fn actor_preamble(preamble: &str, context: &crate::ActorSessionContext) -> String {
-    actor_preamble_for(preamble, context, PreambleBindings::Runtime)
 }
 
 fn current_model_source_profile(
@@ -563,7 +555,6 @@ pub const DEFAULT_CELL_CPU_LIMIT: std::time::Duration = std::time::Duration::fro
 pub struct ActorWorkbenchSource {
     preamble: Arc<str>,
     cell_cpu_limit: std::time::Duration,
-    observation_preamble: Option<Arc<str>>,
     base_include: Arc<[PathBuf]>,
     workbench_imports: SourceImports,
     /// The workspace's `[haskell] spec` key, when it names one. Rule two of
@@ -1049,7 +1040,6 @@ impl ActorWorkbenchSource {
         Self {
             preamble: preamble.into(),
             cell_cpu_limit: DEFAULT_CELL_CPU_LIMIT,
-            observation_preamble: None,
             toolset_support: base_include.clone().into(),
             toolset_support_manifests: Default::default(),
             base_include: base_include.into(),
@@ -6723,29 +6713,31 @@ impl ActorWorkbenchSource {
     }
 
     fn for_workbench(
-        mut self,
+        self,
         context: &crate::ActorSessionContext,
         request_scope: Option<&RequestWorkbenchScope>,
     ) -> Self {
-        let observation = match request_scope {
-            Some(scope) => self.request_preamble_for(
-                scope.request,
-                context.haskell_effects_alias.expression(),
-                PreambleBindings::TypeObservation,
-            ),
-            None => self.preamble.to_string(),
-        };
-        self.observation_preamble = Some(
-            actor_preamble_for(&observation, context, PreambleBindings::TypeObservation).into(),
-        );
+        self.with_helpers(context, request_scope, PreambleBindings::Runtime)
+    }
+
+    fn with_helpers(
+        mut self,
+        context: &crate::ActorSessionContext,
+        request_scope: Option<&RequestWorkbenchScope>,
+        bindings: PreambleBindings,
+    ) -> Self {
         if let Some(scope) = request_scope {
             self.request_helper_recipe =
                 tidepool_toolchain::declaration_join::RequestHelperRecipe::ActorReply;
             self.preamble = self
-                .request_preamble(scope.request, context.haskell_effects_alias.expression())
+                .request_preamble_for(
+                    scope.request,
+                    context.haskell_effects_alias.expression(),
+                    bindings,
+                )
                 .into();
         }
-        self.preamble = actor_preamble(&self.preamble, context).into();
+        self.preamble = actor_preamble_for(&self.preamble, context, bindings).into();
         self
     }
 
@@ -6759,7 +6751,8 @@ impl ActorWorkbenchSource {
     }
 
     fn observation_scaffold(
-        &self,
+        self,
+        request: Option<&RequestWorkbenchScope>,
         context: &crate::ActorSessionContext,
         profile: tidepool_toolchain::compiler_world::WorldObservationProfile,
         input: Option<&HostInputType>,
@@ -6770,14 +6763,10 @@ impl ActorWorkbenchSource {
         use tidepool_toolchain::compiler_world::{
             WorldObservationProfile, WorldObservationScaffold,
         };
-        let protected = self.observation_preamble.as_deref().ok_or_else(|| {
-            ResidentActorWorkbenchError::ActorProtocol(
-                "observation requires its common actor source producer".into(),
-            )
-        })?;
+        let source = self.with_helpers(context, request, PreambleBindings::TypeObservation);
         let mut fragment = cell_module_preamble(
             &hide_preamble_exports(
-                protected,
+                &source.preamble,
                 &[tidepool_runtime::session::ExportItem::Value {
                     name: "print".into(),
                 }],
@@ -6791,10 +6780,10 @@ impl ActorWorkbenchSource {
         let inert = PreambleBindings::TypeObservation.body(String::new);
         fragment.push_str(&format!("\n__tidepool_inspection_row :: Eff {effects} ()\n__tidepool_inspection_row = {inert}\n"));
         let mut type_interfaces = Vec::new();
-        let request_types = if self.request_helper_recipe
+        let request_types = if source.request_helper_recipe
             == tidepool_toolchain::declaration_join::RequestHelperRecipe::ActorReply
         {
-            let annotations = self
+            let annotations = source
                 .request_annotations()
                 .map_err(ResidentActorWorkbenchError::Compile)?
                 .ok_or_else(|| {
@@ -6846,7 +6835,7 @@ impl ActorWorkbenchSource {
             }
             None => None,
         };
-        let imports = self.template_imports(context);
+        let imports = source.template_imports(context);
         let selected = context
             .source_imports
             .exact_facades()?
@@ -11348,17 +11337,12 @@ where
         context: &crate::ActorSessionContext,
     ) -> Result<CapturedObservationScaffold, ResidentActorWorkbenchError> {
         let input = self.capture_cell_input_type(context).await?;
-        let scaffold = self
-            .access
-            .source
-            .config
-            .clone()
-            .for_workbench(context, self.request_scope.as_ref())
-            .observation_scaffold(
-                context,
-                tidepool_toolchain::compiler_world::WorldObservationProfile::Workbench,
-                input.as_ref(),
-            )?;
+        let scaffold = self.access.source.config.clone().observation_scaffold(
+            self.request_scope.as_ref(),
+            context,
+            tidepool_toolchain::compiler_world::WorldObservationProfile::Workbench,
+            input.as_ref(),
+        )?;
         Ok(CapturedObservationScaffold {
             scaffold,
             inspection: PrivateInspectionContext::capture(
@@ -11380,17 +11364,12 @@ where
             signature: Arc::new(prototype.signature().clone()),
             type_interfaces: prototype.type_interfaces().clone(),
         };
-        let scaffold = self
-            .access
-            .source
-            .config
-            .clone()
-            .for_workbench(context, self.request_scope.as_ref())
-            .observation_scaffold(
-                context,
-                tidepool_toolchain::compiler_world::WorldObservationProfile::Workbench,
-                Some(&input),
-            )?;
+        let scaffold = self.access.source.config.clone().observation_scaffold(
+            self.request_scope.as_ref(),
+            context,
+            tidepool_toolchain::compiler_world::WorldObservationProfile::Workbench,
+            Some(&input),
+        )?;
         Ok(CapturedObservationScaffold {
             scaffold,
             inspection: PrivateInspectionContext::capture(
@@ -18509,8 +18488,16 @@ pub(crate) mod request_tests {
         assert!(!first.contains("TidepoolReplies.reply sessionReply"));
         assert!(first.contains("let observation = observation in observation"));
         assert_ne!(
-            source.request_preamble(crate::RequestId(912341), "ActorEffects"),
-            source.request_preamble(crate::RequestId(912342), "ActorEffects")
+            source.request_preamble_for(
+                crate::RequestId(912341),
+                "ActorEffects",
+                PreambleBindings::Runtime
+            ),
+            source.request_preamble_for(
+                crate::RequestId(912342),
+                "ActorEffects",
+                PreambleBindings::Runtime
+            )
         );
     }
 
@@ -18552,7 +18539,8 @@ pub(crate) mod request_tests {
                 .unwrap(),
                 reasoning,
             ));
-            let rendered = actor_preamble("module Expr where\n", &context);
+            let rendered =
+                actor_preamble_for("module Expr where\n", &context, PreambleBindings::Runtime);
             assert!(rendered.contains(&format!(
                 "currentModel :: TidepoolModelSelection.Model TidepoolModelSelection.{family}\n"
             )));
