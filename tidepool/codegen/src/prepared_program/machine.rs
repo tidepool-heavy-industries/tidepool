@@ -1064,7 +1064,7 @@ impl<'code> PreparedMachine<'code> {
                 tracing::trace!(
                     target: "tidepool_codegen::constructor_custody",
                     machine = self as *const Self as usize,
-                    source = ?compiled.certified_source,
+                    source = ?compiled.certified_source(),
                     declaration = ?declaration,
                     descriptor = Arc::as_ptr(descriptor) as usize,
                     strong = Arc::strong_count(descriptor),
@@ -1134,7 +1134,10 @@ impl<'code> PreparedMachine<'code> {
                 .roots
                 .read(slot.slot)
                 .map_err(|cause| runtime_error(&self.machine, cause))?;
-            let root = super::evacuation::ParcelRoot::new(word as usize, slot.rep)?;
+            let root = super::evacuation::ParcelRoot {
+                word: word as usize,
+                rep: slot.rep,
+            };
             visit(root, installed.sites.get(&slot.slot));
         }
         Ok((image, Arc::clone(&installed.instance)))
@@ -2295,8 +2298,8 @@ impl<'code> PreparedMachine<'code> {
         let Some(address) = compiled
             .import_slots
             .iter()
-            .find(|candidate| &candidate.identity == identity)
-            .and_then(|candidate| program.roots.slot_address(candidate.slot))
+            .find(|candidate| candidate.identity() == identity)
+            .and_then(|candidate| program.roots.slot_address(candidate.slot()))
         else {
             return false;
         };
@@ -2883,11 +2886,15 @@ struct ExactExport<'a> {
 fn bind_exact_imports<'a>(
     image: &CompiledProgram,
     roots: &RootWords,
-    mut selected: impl FnMut(usize, &super::plan::ImportSlot) -> Option<ExactExport<'a>>,
+    mut selected: impl FnMut(usize, &super::plan::ManagedImport) -> Option<ExactExport<'a>>,
 ) -> Result<(), ExecutionError> {
     for (&global, &offset) in &image.dispatchers.exact_imports {
         let index = global.0 as usize;
-        let slot = &image.import_slots[index];
+        let slot = image.import_slots[index]
+            .managed()
+            .ok_or(ExecutionError::Invariant(
+                "an exact call requires a managed import",
+            ))?;
         let Some(owner) = selected(index, slot) else {
             continue;
         };

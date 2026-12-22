@@ -1,5 +1,6 @@
 //! Atomic installation of mutually importing native group images.
 
+use super::super::plan::{ImportSlot, ManagedImport, ManagedRep};
 use super::super::static_bytes::PinnedBytesAbsorption;
 use super::super::{
     DemandedPackageImage, InheritedSourceDemand, NativeInstanceLease, PackageInstanceLease,
@@ -78,7 +79,7 @@ impl BatchProgram {
         batch: &[Self],
         index: usize,
         import_position: usize,
-        slot: &super::super::plan::ImportSlot,
+        slot: &ImportSlot,
         group: usize,
         binding: ValueId,
     ) -> Result<(), ExecutionError> {
@@ -90,10 +91,11 @@ impl BatchProgram {
             .top_exports
             .get(&binding)
             .ok_or(ExecutionError::MissingEntry(binding))?;
-        if export.identity != slot.identity
-            || slot
-                .entry_signature
-                .as_ref()
+        let required_signature = slot
+            .managed()
+            .and_then(|import| import.entry_signature.as_ref());
+        if &export.identity != slot.identity()
+            || required_signature
                 .is_some_and(|expected| export.entry_signature.as_ref() != Some(expected))
         {
             return Err(ExecutionError::BatchImportContract(Box::new(
@@ -102,61 +104,58 @@ impl BatchProgram {
                     import_position,
                     owner: None,
                     selected: super::super::BatchImportSelection::Source { group, binding },
-                    required_identity: slot.identity.clone(),
+                    required_identity: slot.identity().clone(),
                     offered_identity: Some(export.identity.clone()),
-                    required_signature: slot.entry_signature.clone(),
+                    required_signature: required_signature.cloned(),
                     offered_signature: export.entry_signature.clone(),
                 },
             )));
         }
-        if export.rep != slot.rep {
+        if export.rep != slot.rep() {
             return Err(ExecutionError::ImportShape {
-                identity: Box::new(slot.identity.clone()),
-                expected: ImportShapeFact::Representation(slot.rep),
+                identity: Box::new(slot.identity().clone()),
+                expected: ImportShapeFact::Representation(slot.rep()),
                 found: ImportShapeFact::Representation(export.rep),
             });
         }
-        if slot.required_evaluated && !export.evaluated {
+        if !export.evaluated
+            && slot
+                .managed()
+                .is_none_or(|import| import.required_evaluated)
+        {
             return Err(ExecutionError::ImportShape {
-                identity: Box::new(slot.identity.clone()),
+                identity: Box::new(slot.identity().clone()),
                 expected: ImportShapeFact::Evaluated(true),
                 found: ImportShapeFact::Evaluated(false),
             });
         }
-        Self::validate_literal_producer(&target.image, slot, binding)?;
+        if let ImportSlot::Literal { literal, .. } = slot {
+            if !literal.matches_producer(&target.image, binding) {
+                return Err(ExecutionError::BatchSourceContract(Box::new(
+                    literal.identity().clone(),
+                )));
+            }
+        }
         Ok(())
     }
+}
 
-    pub(super) fn validate_literal_producer(
-        image: &CompiledProgram,
-        slot: &super::super::plan::ImportSlot,
-        binding: ValueId,
-    ) -> Result<(), ExecutionError> {
-        let export = image
-            .top_exports
-            .get(&binding)
-            .ok_or(ExecutionError::MissingEntry(binding))?;
-        if let Some(literal) = &slot.literal {
-            if image.byte_tops.get(&binding).map(Arc::as_ref) != Some(literal.as_ref()) {
-                return Err(ExecutionError::BatchSourceContract(Box::new(
-                    slot.identity.clone(),
-                )));
-            }
-        }
-        if let Some(source) = &slot.literal_source {
-            if image
-                .source_literal_producer
-                .as_ref()
-                .is_none_or(|(value, producer)| *value != binding || producer != source)
-                || export.identity != source.binder.binder
-                || source.binder.version != source.owner.module_version
-            {
-                return Err(ExecutionError::BatchSourceContract(Box::new(
-                    slot.identity.clone(),
-                )));
-            }
-        }
-        Ok(())
+impl CompiledProgram {
+    /// The checked batch's source edges that carry mutable state. A literal
+    /// already owns its bytes even when its producer occurs in this batch.
+    fn managed_sources<'a>(
+        &'a self,
+        imports: &'a [BatchImport],
+    ) -> impl Iterator<Item = (usize, usize, ValueId)> + 'a {
+        self.import_slots
+            .iter()
+            .zip(imports)
+            .filter_map(|(slot, origin)| match (slot, origin) {
+                (ImportSlot::Managed(import), BatchImport::Source { group, binding }) => {
+                    Some((import.slot, *group, *binding))
+                }
+                _ => None,
+            })
     }
 }
 
@@ -276,10 +275,7 @@ impl NativeExportRequest {
                 owner,
                 binder,
             } => {
-                image
-                    .certified_source
-                    .as_ref()
-                    .is_some_and(|(actual, ordinal)| actual == owner && ordinal == original_ordinal)
+                image.certified_source() == Some((owner, *original_ordinal))
                     && binder.version == owner.module_version
                     && binder.binder == export.identity
             }
@@ -377,15 +373,8 @@ impl BatchDependencyGraph {
                     candidate
                         .program
                         .get()
-                        .import_slots
-                        .iter()
-                        .zip(&candidate.imports)
-                        .filter_map(|(slot, import)| match import {
-                            BatchImport::Source { group, .. } if slot.literal.is_none() => {
-                                Some(*group)
-                            }
-                            _ => None,
-                        })
+                        .managed_sources(&candidate.imports)
+                        .map(|(_, group, _)| group)
                         .collect()
                 })
                 .collect(),
@@ -491,7 +480,7 @@ impl<'a, 'code> ImportChecks<'a, 'code> {
 
     fn handle(
         &mut self,
-        slot: &super::super::plan::ImportSlot,
+        slot: &ManagedImport,
         handle: PreparedHandle,
     ) -> Result<&'a SiteDependencies, ExecutionError> {
         self.require_rep(slot, handle.rep)?;
@@ -504,26 +493,18 @@ impl<'a, 'code> ImportChecks<'a, 'code> {
         Ok(&entry.sites)
     }
 
-    fn require_rep(
-        &self,
-        slot: &super::super::plan::ImportSlot,
-        rep: RuntimeRep,
-    ) -> Result<(), ExecutionError> {
-        if slot.rep == rep {
+    fn require_rep(&self, slot: &ManagedImport, rep: RuntimeRep) -> Result<(), ExecutionError> {
+        if slot.rep.runtime_rep() == rep {
             return Ok(());
         }
         Err(ExecutionError::ImportShape {
             identity: Box::new(slot.identity.clone()),
-            expected: ImportShapeFact::Representation(slot.rep),
+            expected: ImportShapeFact::Representation(slot.rep.runtime_rep()),
             found: ImportShapeFact::Representation(rep),
         })
     }
 
-    fn require_value(
-        &mut self,
-        slot: &super::super::plan::ImportSlot,
-        word: usize,
-    ) -> Result<(), ExecutionError> {
+    fn require_value(&mut self, slot: &ManagedImport, word: usize) -> Result<(), ExecutionError> {
         if word == 0 {
             return Err(ExecutionError::UnknownPreparedHandle);
         }
@@ -614,8 +595,7 @@ impl<'code> PreparedMachine<'code> {
         let value = requested.value();
         let installed = self.programs.attached(anchor.instance().program())?;
         let image = installed.program.get();
-        if image.certified_source.as_ref()
-            != Some(&(requested.owner().clone(), requested.original_ordinal()))
+        if image.certified_source() != Some((requested.owner(), requested.original_ordinal()))
             || image
                 .top_exports
                 .get(&anchor.value())
@@ -668,8 +648,7 @@ impl<'code> PreparedMachine<'code> {
             .attached(requested.anchor().instance().program())?
             .program
             .get();
-        if image.certified_source.as_ref()
-            != Some(&(requested.owner().clone(), requested.original_ordinal()))
+        if image.certified_source() != Some((requested.owner(), requested.original_ordinal()))
             || image
                 .top_exports
                 .get(&requested.value())
@@ -714,8 +693,7 @@ impl<'code> PreparedMachine<'code> {
         let mismatch = || ExecutionError::BatchSourceContract(Box::new(lease.export().clone()));
         match lease {
             NativeInstanceLease::Home(home) => {
-                if image.certified_source.as_ref()
-                    != Some(&(home.owner().clone(), home.original_ordinal()))
+                if image.certified_source() != Some((home.owner(), home.original_ordinal()))
                     || home.binder().version != home.owner().module_version
                 {
                     return Err(mismatch());
@@ -793,8 +771,7 @@ impl<'code> PreparedMachine<'code> {
                     binder,
                     ..
                 } => {
-                    candidate.image.certified_source.as_ref()
-                        == Some(&(owner.clone(), *original_ordinal))
+                    candidate.image.certified_source() == Some((owner, *original_ordinal))
                         && export.identity == binder.binder
                         && binder.version == owner.module_version
                         && binder.binder.unit == owner.unit
@@ -856,11 +833,11 @@ impl<'code> PreparedMachine<'code> {
                         handle,
                         entry_signature,
                     } => {
-                        if slot.literal.is_some() {
+                        let ImportSlot::Managed(slot) = slot else {
                             return Err(ExecutionError::BatchSourceContract(Box::new(
-                                slot.identity.clone(),
+                                slot.identity().clone(),
                             )));
-                        }
+                        };
                         if slot
                             .entry_signature
                             .as_ref()
@@ -934,23 +911,12 @@ impl<'code> PreparedMachine<'code> {
             component_sites.push(SiteDependencies::union_many(roots));
         }
         for candidate in &mut candidates {
-            for (slot, import) in candidate
-                .program
-                .get()
-                .import_slots
-                .iter()
-                .zip(&candidate.imports)
-            {
-                if let BatchImport::Source { group, .. } = import {
-                    if slot.literal.is_none() {
-                        // A slot keeps its target component's evidence, not the
-                        // broader aggregate of the importing component.
-                        candidate.sites.insert(
-                            slot.slot,
-                            component_sites[dependencies.component_for_program[*group]].clone(),
-                        );
-                    }
-                }
+            for (slot, group, _) in candidate.program.get().managed_sources(&candidate.imports) {
+                // Keep the target component's exact evidence at this slot.
+                candidate.sites.insert(
+                    slot,
+                    component_sites[dependencies.component_for_program[group]].clone(),
+                );
             }
         }
 
@@ -974,13 +940,7 @@ impl<'code> PreparedMachine<'code> {
                         candidate
                             .program
                             .get()
-                            .import_slots
-                            .iter()
-                            .zip(&candidate.imports)
-                            .filter(|(slot, import)| {
-                                slot.literal.is_none()
-                                    && matches!(import, BatchImport::Source { .. })
-                            })
+                            .managed_sources(&candidate.imports)
                             .count()
                     })
                     .sum(),
@@ -1271,27 +1231,18 @@ impl<'code> PreparedMachine<'code> {
     ) -> Result<(), ExecutionError> {
         self.link_handles(candidates, external)?;
         for candidate in candidates {
-            for (slot, origin) in candidate
-                .program
-                .get()
-                .import_slots
-                .iter()
-                .zip(&candidate.imports)
+            for (slot, group, binding) in
+                candidate.program.get().managed_sources(&candidate.imports)
             {
-                if slot.literal.is_some() {
-                    continue;
-                }
-                if let BatchImport::Source { group, binding } = origin {
-                    let target = &candidates[*group];
-                    let top = target.program.get().top_slots[binding];
-                    candidate.roots.write(
-                        slot.slot,
-                        target
-                            .roots
-                            .read(top)
-                            .map_err(|error| runtime_error(&self.machine, error))?,
-                    )?;
-                }
+                let target = &candidates[group];
+                let top = target.program.get().top_slots[&binding];
+                candidate.roots.write(
+                    slot,
+                    target
+                        .roots
+                        .read(top)
+                        .map_err(|error| runtime_error(&self.machine, error))?,
+                )?;
             }
         }
         for candidate in candidates {
@@ -1319,7 +1270,7 @@ impl<'code> PreparedMachine<'code> {
     pub(in crate::prepared_program) fn install_parcel_images(
         &mut self,
         missing: &[(ProgramId, &super::super::ParcelImage)],
-        reps: &[super::super::evacuation::ParcelRootRep],
+        reps: &[ManagedRep],
         sites: &[SiteDependencies],
         copy: impl FnOnce(&mut Self) -> Result<Vec<usize>, ExecutionError>,
     ) -> Result<(crate::old_space::OwnedRootCell, PinnedBytesAbsorption), ExecutionError> {
@@ -1540,8 +1491,21 @@ mod tests {
     }
 
     fn group_with_imports(name: &str, ordinal: u32, others: &[&str]) -> Arc<CompiledProgram> {
+        importing_group(name, ordinal, others, RuntimeRep::LiftedRef)
+    }
+
+    fn importing_group(
+        name: &str,
+        ordinal: u32,
+        others: &[&str],
+        expected_result: RuntimeRep,
+    ) -> Arc<CompiledProgram> {
         let mut wire = testing::wire_program();
         wire.signatures[0].results = ResultContract::Returns(vec![RuntimeRep::LiftedRef]);
+        wire.signatures.push(Signature {
+            arguments: vec![],
+            results: ResultContract::Returns(vec![expected_result]),
+        });
         wire.expressions.nodes[0] =
             ExprFrame::Return(vec![Atom::Ref(ValueRef::Global(GlobalId(0)))]);
         if let tidepool_repr::execution_schema::Group::NonRecursive(top) = &mut wire.bindings[0] {
@@ -1554,7 +1518,7 @@ mod tests {
                 wire.globals.push(GlobalDecl {
                     identity: imported.clone(),
                     rep: RuntimeRep::LiftedRef,
-                    entry_signature: Some(SignatureId(0)),
+                    entry_signature: Some(SignatureId(1)),
                     required_evaluated: false,
                     required_generation: None,
                 });
@@ -2075,8 +2039,8 @@ mod tests {
                     .sum::<usize>(),
                 n - 1
             );
-            let own_slot = chain_code.import_slots[0].slot;
-            let target_slot = chain_code.import_slots[1].slot;
+            let own_slot = chain_code.import_slots[0].slot();
+            let target_slot = chain_code.import_slots[1].slot();
             for index in 0..n {
                 let slots = &machine.programs.retained[&receipt.programs[index]].sites;
                 assert_eq!(
@@ -2831,12 +2795,8 @@ mod tests {
 
     #[test]
     fn source_signature_mismatch_rejects_entire_batch() {
-        let mut a = group("a", 2, "b");
+        let a = importing_group("a", 2, &["b"], RuntimeRep::Int(64));
         let b = group("b", 7, "a");
-        Arc::get_mut(&mut a).unwrap().import_slots[0].entry_signature = Some(Signature {
-            arguments: vec![],
-            results: ResultContract::Returns(vec![RuntimeRep::Int(64)]),
-        });
         let mut machine = PreparedMachine::empty(PreparedMachineOptions {
             nursery_bytes: 4096,
         })

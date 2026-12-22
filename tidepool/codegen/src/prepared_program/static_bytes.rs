@@ -122,10 +122,10 @@ impl PinnedBytes {
         &mut self,
         import: &super::package_literals::LiteralImport,
         existing: &Self,
-    ) {
-        self.pin(import.logical_bytes(), existing, || {
-            Arc::clone(import.storage())
-        })
+    ) -> super::package_literals::LiteralImport {
+        let value = import.logical_bytes();
+        self.pin(value, existing, || Arc::clone(import.storage()));
+        import.pinned(Arc::clone(self.get(value).expect("import just pinned")))
     }
 
     fn pin(&mut self, value: &[u8], existing: &Self, mint: impl FnOnce() -> Arc<[u8]>) {

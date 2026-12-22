@@ -38,6 +38,7 @@ mod emit;
 mod image;
 mod image_registry;
 mod package_literals;
+use package_literals::ImageOrigin;
 pub use package_literals::{LiteralOwner, PackageLiteral, SourceLiteral};
 mod instance;
 #[cfg(test)]
@@ -453,6 +454,13 @@ enum HostEntries {
     DefinitionsOnly,
 }
 
+/// Keep the producer until the image records both its definitions and origin.
+enum ImageSource<'a> {
+    Target(&'a PreparedProgram),
+    Home(&'a CertifiedGroupCode),
+    Package(&'a PackageGroupCode),
+}
+
 /// Pins generated entries, descriptors and immutable images together. Each run
 /// owns its mutable heap; materialization may force values before releasing it.
 pub struct CompiledProgram {
@@ -472,14 +480,10 @@ pub struct CompiledProgram {
     /// installation uses this to authenticate exact inter-group imports
     /// before allocating any mutable installation state.
     pub(crate) top_exports: BTreeMap<ValueId, TopExport>,
-    /// Original owner of a worker-certified group image. A target/ordinary
-    /// prepared image has no source certificate and cannot mint source leases.
-    pub(crate) certified_source: Option<(tidepool_repr::execution_schema::CachedHomeOwner, u32)>,
-    /// Only an independent original Bytes group can produce a source literal.
-    pub(crate) source_literal_producer: Option<(ValueId, package_literals::SourceLiteralOwner)>,
+    origin: ImageOrigin,
     /// Admitted imports' slots -- see [`plan::ImportSlot`]. Indexed by
     /// `GlobalId`, occupying the block range right after `top_slots`.
-    pub(crate) import_slots: Vec<plan::ImportSlot>,
+    import_slots: Vec<plan::ImportSlot>,
     /// Top and import words followed by unmanaged exact call pairs.
     /// Only reference slots are collector roots.
     pub(crate) root_words: usize,
@@ -621,10 +625,10 @@ impl CompiledProgram {
 
     /// Immutable byte addresses stay with their literal owner. Only managed
     /// slots consume values from the parcel and participate in tracing.
-    fn managed_imports(&self) -> impl Iterator<Item = &plan::ImportSlot> {
+    fn managed_imports(&self) -> impl Iterator<Item = &plan::ManagedImport> {
         self.import_slots
             .iter()
-            .filter(|slot| slot.literal.is_none())
+            .filter_map(plan::ImportSlot::managed)
     }
 
     /// Only dynamic tops and managed imports can move or depend on
@@ -672,8 +676,8 @@ impl CompiledProgram {
         literals: &package_literals::GroupPackageLiterals,
         host_entries: HostEntries,
     ) -> Result<Self, CompileError> {
-        let mut image = Self::compile_definitions_with_literals(
-            group.definitions(),
+        Self::compile_definitions_with_literals(
+            ImageSource::Home(group),
             &mut DescriptorInterner::default(),
             &Arc::new(static_bytes::PinnedBytes::empty()),
             literals,
@@ -684,10 +688,7 @@ impl CompiledProgram {
                 refusal.source_group = Some((group.owner().clone(), group.original_ordinal()));
             }
             error
-        })?;
-        image.certified_source = Some((group.owner().clone(), group.original_ordinal()));
-        image.source_literal_producer = package_literals::SourceLiteralOwner::from_code(group);
-        Ok(image)
+        })
     }
 
     /// Compile an original group's code with immutable storage facts only.
@@ -763,7 +764,7 @@ impl CompiledProgram {
         )?;
         registry.get_or_compile_literal_package_group(group, &literals, || {
             Self::compile_definitions_with_literals(
-                group.definitions(),
+                ImageSource::Package(group),
                 &mut DescriptorInterner::default(),
                 &Arc::new(static_bytes::PinnedBytes::empty()),
                 &literals,
@@ -795,7 +796,7 @@ impl CompiledProgram {
     /// its reachable source groups install as one batch.
     pub fn compile_prepared_definitions(prepared: &PreparedProgram) -> Result<Self, CompileError> {
         Self::compile_definitions(
-            prepared.definitions(),
+            prepared,
             &mut DescriptorInterner::default(),
             &Arc::new(static_bytes::PinnedBytes::empty()),
         )
@@ -843,7 +844,7 @@ impl CompiledProgram {
     ) -> Result<Arc<Self>, CompileError> {
         registry.get_or_compile_literal_prepared(prepared, literals, || {
             Self::compile_definitions_with_literals(
-                prepared.definitions(),
+                ImageSource::Target(prepared),
                 &mut DescriptorInterner::default(),
                 &Arc::new(static_bytes::PinnedBytes::empty()),
                 literals,
@@ -870,16 +871,16 @@ impl CompiledProgram {
         interner: &mut DescriptorInterner,
         existing_bytes: &std::sync::Arc<static_bytes::PinnedBytes>,
     ) -> Result<Self, CompileError> {
-        Self::compile_definitions(linked.prepared().definitions(), interner, existing_bytes)
+        Self::compile_definitions(linked.prepared(), interner, existing_bytes)
     }
 
     fn compile_definitions(
-        definitions: DefinitionsView<'_>,
+        prepared: &PreparedProgram,
         interner: &mut DescriptorInterner,
         existing_bytes: &Arc<static_bytes::PinnedBytes>,
     ) -> Result<Self, CompileError> {
         Self::compile_definitions_with_literals(
-            definitions,
+            ImageSource::Target(prepared),
             interner,
             existing_bytes,
             &package_literals::GroupPackageLiterals::default(),
@@ -888,12 +889,22 @@ impl CompiledProgram {
     }
 
     fn compile_definitions_with_literals(
-        definitions: DefinitionsView<'_>,
+        source: ImageSource<'_>,
         interner: &mut DescriptorInterner,
         existing_bytes: &Arc<static_bytes::PinnedBytes>,
         literals: &package_literals::GroupPackageLiterals,
         host_entries: HostEntries,
     ) -> Result<Self, CompileError> {
+        let (definitions, origin) = match source {
+            ImageSource::Target(prepared) => (prepared.definitions(), ImageOrigin::Target),
+            ImageSource::Home(group) => (group.definitions(), ImageOrigin::home(group)),
+            ImageSource::Package(group) => (
+                group.definitions(),
+                ImageOrigin::Package {
+                    interface_digest: group.owner().interface_sha256,
+                },
+            ),
+        };
         let target = &definitions.envelope().target;
         let host_matches = cfg!(all(target_os = "linux", target_arch = "x86_64"))
             && target.architecture == Architecture::X86_64;
@@ -1642,8 +1653,7 @@ impl CompiledProgram {
                     )
                 })
                 .collect(),
-            certified_source: None,
-            source_literal_producer: None,
+            origin,
             import_slots: plan.import_slots,
             root_words: plan.root_words + 2 * dispatchers.exact_imports.len(),
             interned_constructors: plan.interned_constructors,

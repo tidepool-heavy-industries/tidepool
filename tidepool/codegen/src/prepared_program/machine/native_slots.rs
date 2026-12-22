@@ -306,32 +306,20 @@ impl PreparedMachine<'_> {
         self.validate_world_native_witness(witness, permit)?;
         let request = &permit.request;
         let export = &request.image.top_exports[&request.binding];
-        let valid = slot.rep == tidepool_repr::execution_schema::RuntimeRep::Address
-            && export.rep == slot.rep
-            && slot.identity == export.identity
-            && slot
-                .entry_signature
-                .as_ref()
-                .is_none_or(|expected| export.entry_signature.as_ref() == Some(expected))
-            && (!slot.required_evaluated || export.evaluated)
-            && slot.literal.is_some()
-            && match &request.evidence {
-                super::batch::LeaseRequestEvidence::Home {
-                    original_ordinal,
-                    owner,
-                    binder,
-                    ..
-                } => slot.literal_source.as_ref().is_some_and(|source| {
-                    &source.owner == owner
-                        && source.original_ordinal == *original_ordinal
-                        && &source.binder == binder
-                }),
-                super::batch::LeaseRequestEvidence::Package { .. } => slot.literal_source.is_none(),
-            };
-        if !valid {
+        let Some(literal) = slot.literal() else {
+            return Err(Self::native_request_error(permit));
+        };
+        // Witness validation above already matched this request's HOME or
+        // PACKAGE evidence with the exact attached producer image.
+        if export.rep != tidepool_repr::execution_schema::RuntimeRep::Address
+            || !export.evaluated
+            || export.entry_signature.is_some()
+            || &export.identity != literal.identity()
+            || !literal.matches_producer(&request.image, request.binding)
+        {
             return Err(Self::native_request_error(permit));
         }
-        BatchProgram::validate_literal_producer(&request.image, slot, request.binding)
+        Ok(())
     }
 }
 
@@ -426,6 +414,10 @@ mod tests {
     }
 
     fn fixture_bytes(bytes: &[u8]) -> (Arc<PreparedNativeCode>, Arc<CompiledProgram>) {
+        (package_bytes(bytes, [3; 32]), consumer_fixture())
+    }
+
+    fn package_bytes(bytes: &[u8], interface_sha256: [u8; 32]) -> Arc<PreparedNativeCode> {
         let package = fixture_wire(bytes);
         let code = PackageGroupCode::admit(
             PackageCodeOwner {
@@ -433,17 +425,16 @@ mod tests {
                 module: "Fixture".into(),
                 compiler_sha256: [1; 32],
                 profile_sha256: [2; 32],
-                interface_sha256: [3; 32],
+                interface_sha256,
                 defining_version_sha256: [4; 32],
             },
             testing::projected_group(package, 3).unwrap(),
         )
         .unwrap();
-        let package = crate::prepared_program::native_code_tests::prepare_closed(
+        crate::prepared_program::native_code_tests::prepare_closed(
             tidepool_repr::native_code::NativeCodeBody::Package(code),
             &ImageRegistry::new(),
-        );
-        (package, consumer_fixture())
+        )
     }
 
     fn consumer_fixture() -> Arc<CompiledProgram> {
@@ -497,15 +488,22 @@ mod tests {
             testing::projected_group(wire, 8).unwrap(),
         )
         .unwrap();
+        let interface_digest = package
+            .package_image()
+            .unwrap()
+            .group()
+            .owner()
+            .interface_sha256;
+        let literal = package.package_literal(ValueId(2)).unwrap();
         CompiledProgram::prepare_package_group_code(
             &code,
             &[Some(crate::prepared_program::LiteralOwner::Package {
                 unit: binder.unit.clone(),
                 module: binder.module.clone(),
-                binder,
-                interface_digest: [3; 32],
+                binder: binder.clone(),
+                interface_digest,
             })],
-            &package.image().package_literals(|_, _| Some([3; 32])),
+            &std::collections::BTreeMap::from([(binder, literal)]),
             &Default::default(),
             &ImageRegistry::new(),
         )
@@ -1112,6 +1110,54 @@ mod tests {
     }
 
     #[test]
+    fn package_literal_batch_requires_the_selected_interface_and_producer_kind() {
+        let package = package_bytes(b"same bytes", [3; 32]);
+        let consumer = literal_consumer(&package);
+        let inventory =
+            |producer: &PreparedNativeCode| producer.image().package_literals(|_, _| Some([3; 32]));
+        assert_eq!(inventory(&package).len(), 1);
+        let batch = |producer: &PreparedNativeCode, binding| {
+            vec![
+                BatchProgram {
+                    image: consumer.clone(),
+                    imports: vec![BatchImport::Source { group: 1, binding }],
+                },
+                BatchProgram {
+                    image: producer.image().clone(),
+                    imports: vec![],
+                },
+            ]
+        };
+        let mut machine = PreparedMachine::empty(PreparedMachineOptions {
+            nursery_bytes: 4096,
+        })
+        .unwrap();
+        let valid = batch(&package, ValueId(2));
+        BatchProgram::validate_closed(&valid).unwrap();
+        machine.install_shared_batch(valid).unwrap();
+        let before = machine.residency();
+        for (producer, value) in [
+            (package_bytes(b"same bytes", [4; 32]), ValueId(2)),
+            (home_literal(b"same bytes", home_owner(1), 3), ValueId(0)),
+        ] {
+            assert!(
+                inventory(&producer).is_empty(),
+                "cannot relabel an issued producer"
+            );
+            let invalid = batch(&producer, value);
+            assert!(matches!(
+                BatchProgram::validate_closed(&invalid),
+                Err(ExecutionError::BatchSourceContract(_))
+            ));
+            assert!(matches!(
+                machine.install_shared_batch(invalid),
+                Err(ExecutionError::BatchSourceContract(_))
+            ));
+            assert_eq!(machine.residency(), before);
+        }
+    }
+
+    #[test]
     fn native_slot_commit_refuses_failed_admission_conflicts_and_detached_group() {
         let (package, _) = fixture();
         let mut machine = PreparedMachine::empty(PreparedMachineOptions {
@@ -1169,25 +1215,27 @@ mod tests {
         assert_eq!(
             machine.programs.retained[&installed_literal]
                 .roots
-                .read(slot.slot)
+                .read(slot.slot())
                 .unwrap(),
-            slot.literal.as_ref().unwrap().as_ptr() as u64,
+            slot.literal().unwrap().storage().as_ptr() as u64,
             "literal imports use the importing image's authenticated bytes"
         );
-        let (wrong_bytes, _) = fixture_bytes(b"different-package-slot");
         let before = machine.residency().programs;
-        assert!(
-            machine
-                .install_shared_batch(vec![BatchProgram {
-                    image: literal_consumer(&wrong_bytes),
+        for other in [
+            package_bytes(b"different-package-slot", [3; 32]),
+            package_bytes(b"package-slot", [4; 32]),
+        ] {
+            assert!(matches!(
+                machine.install_shared_batch(vec![BatchProgram {
+                    image: literal_consumer(&other),
                     imports: vec![machine
                         .world_native_literal_import(&literal_witness, &address)
                         .unwrap()]
-                }])
-                .is_err(),
-            "same identity with different literal bytes refuses before installation"
-        );
-        assert_eq!(machine.residency().programs, before);
+                }]),
+                Err(ExecutionError::BatchSourceContract(_))
+            ));
+            assert_eq!(machine.residency().programs, before);
+        }
         let value = permit(&mut table, &tree, scope, &package, 1);
         let witness = machine
             .lookup_world_native_slot(&value, None)
@@ -1328,13 +1376,13 @@ mod tests {
             }])
             .unwrap()[0];
         let slot = &consumer.import_slots[0];
-        assert!(slot.literal_source.is_some());
+        assert!(consumer.authenticated_source_literal(GlobalId(0)).is_some());
         assert_eq!(
             machine.programs.retained[&installed]
                 .roots
-                .read(slot.slot)
+                .read(slot.slot())
                 .unwrap(),
-            slot.literal.as_ref().unwrap().as_ptr() as u64
+            slot.literal().unwrap().storage().as_ptr() as u64
         );
         let before = machine.residency().programs;
         for other in [

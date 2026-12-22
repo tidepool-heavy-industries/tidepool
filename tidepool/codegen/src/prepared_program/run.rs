@@ -280,8 +280,8 @@ impl TopBlock<'_> {
             return Err(ExecutionError::MissingEntry(top.id));
         }
         for slot in &self.program.import_slots {
-            if let Some(literal) = &slot.literal {
-                self.roots.write(slot.slot, literal.as_ptr() as u64)?;
+            if let super::plan::ImportSlot::Literal { slot, literal } = slot {
+                self.roots.write(*slot, literal.storage().as_ptr() as u64)?;
             }
         }
         Ok(())

@@ -471,15 +471,15 @@ fn package_literal_batch_rejects_managed_source_and_existing_handle() {
     assert_eq!(machine.residency().programs, 0);
 }
 
-fn closure_caller() -> Arc<CompiledProgram> {
+fn closure_caller(results: Vec<RuntimeRep>) -> Arc<CompiledProgram> {
     let mut wire = testing::wire_program();
     wire.signatures[0] = Signature {
         arguments: vec![RuntimeRep::LiftedRef],
-        results: ResultContract::Returns(vec![RuntimeRep::Address]),
+        results: ResultContract::Returns(results.clone()),
     };
     wire.signatures.push(Signature {
         arguments: vec![],
-        results: ResultContract::Returns(vec![RuntimeRep::Address]),
+        results: ResultContract::Returns(results),
     });
     wire.expressions.nodes[0] = ExprFrame::Call {
         callee: Atom::Ref(ValueRef::Local(ValueId(1))),
@@ -562,7 +562,7 @@ fn package_literal_parcel_keeps_image_bytes_after_sender_drop() {
     let mut receiver = machine();
     let ids = receiver
         .install_shared_batch(vec![BatchProgram {
-            image: closure_caller(),
+            image: closure_caller(vec![RuntimeRep::Address]),
             imports: vec![],
         }])
         .unwrap();
@@ -587,6 +587,150 @@ fn package_literal_parcel_keeps_image_bytes_after_sender_drop() {
     receiver.collect_major(receiver.quiesce().unwrap()).unwrap();
     assert_eq!(receiver.residency().programs, 0);
     assert_bytes(*address);
+}
+
+#[test]
+fn mixed_imports_share_bytes_but_only_trace_and_transfer_the_managed_slot() {
+    let registry = ImageRegistry::new();
+    let package = compile_target(BYTES);
+    let source = source_literal_producer(literal_owner(), 1, BYTES, &registry);
+    let managed = compile_target(b"managed");
+    let entry = testing::identity("Fixture", "entry");
+    let binder = source_literal_identity();
+    let mut wire = group_wire(false, true);
+    let Group::NonRecursive(top) = &mut wire.bindings[0] else {
+        unreachable!()
+    };
+    top.identity = testing::identity("Consumer", "mixed");
+    wire.globals.push(GlobalDecl {
+        identity: entry.clone(),
+        rep: RuntimeRep::LiftedRef,
+        entry_signature: None,
+        required_evaluated: true,
+        required_generation: None,
+    });
+    wire.globals.push(GlobalDecl {
+        identity: binder.clone(),
+        ..wire.globals[0].clone()
+    });
+    let results = vec![
+        RuntimeRep::Address,
+        RuntimeRep::LiftedRef,
+        RuntimeRep::Address,
+    ];
+    wire.signatures[0].results = ResultContract::Returns(results.clone());
+    wire.expressions.nodes[0] = ExprFrame::Return(
+        (0..3)
+            .map(|id| Atom::Ref(ValueRef::Global(GlobalId(id))))
+            .collect(),
+    );
+    let target = CompiledProgram::prepare_target_code(
+        &testing::prepare(wire).unwrap(),
+        &[
+            Some(LiteralOwner::Package {
+                unit: "package".into(),
+                module: "Package".into(),
+                binder: identity(),
+                interface_digest: DIGEST,
+            }),
+            None,
+            Some(LiteralOwner::Source {
+                version: literal_owner().module_version,
+                binder: binder.clone(),
+            }),
+        ],
+        &tokens(&package),
+        &source.source_literals(),
+        &registry,
+    )
+    .unwrap();
+    assert_eq!(target.authenticated_source_literal(GlobalId(0)), None);
+    assert_eq!(
+        target
+            .authenticated_source_literal(GlobalId(2))
+            .unwrap()
+            .binder,
+        binder
+    );
+    let mut batch = vec![BatchProgram {
+        image: target.clone(),
+        imports: vec![
+            BatchImport::Source {
+                group: 1,
+                binding: ValueId(1),
+            },
+            BatchImport::Source {
+                group: 2,
+                binding: ValueId(0),
+            },
+            BatchImport::Source {
+                group: 3,
+                binding: ValueId(0),
+            },
+        ],
+    }];
+    for image in [package, managed, source.image().clone()] {
+        batch.push(BatchProgram {
+            image,
+            imports: vec![],
+        });
+    }
+    BatchProgram::validate_closed(&batch).unwrap();
+    let mut sender = machine();
+    let receipt = sender
+        .install_shared_batch_with_leases(batch, vec![])
+        .unwrap();
+    let components = receipt.dependencies.components();
+    let caller = components
+        .iter()
+        .find(|part| part.members() == [0])
+        .unwrap();
+    let [edge] = caller.dependencies() else {
+        panic!("only the managed import creates a dependency")
+    };
+    assert_eq!(components[*edge].members(), [2]);
+    let id = receipt.programs[0];
+    assert!(!sender.import_slot_is_registered_root(id, &identity()));
+    assert!(sender.import_slot_is_registered_root(id, &entry));
+    assert!(!sender.import_slot_is_registered_root(id, &binder));
+    let closure = sender.retain_top(id, ValueId(0)).unwrap();
+    let retired = sender.collect_major(sender.quiesce().unwrap()).unwrap();
+    assert!(retired.programs.contains(&receipt.programs[1]));
+    assert!(retired.programs.contains(&receipt.programs[3]));
+    assert!(!retired.programs.contains(&receipt.programs[2]));
+    let parcel = sender.export_parcel(closure).unwrap();
+    let manifest = parcel
+        .images()
+        .iter()
+        .find(|image| Arc::ptr_eq(&image.image, &target))
+        .unwrap();
+    assert_eq!(manifest.imports.len(), 1);
+    drop((sender, target, source));
+    let mut receiver = machine();
+    let caller = receiver
+        .install_shared(closure_caller(results), Default::default())
+        .unwrap();
+    receiver.pin(caller).unwrap();
+    let arrived = receiver.import_parcel(parcel, RealmId::ROOT).unwrap();
+    let result = receiver
+        .run_entry_retained(
+            caller,
+            ValueId(0),
+            &[PreparedInput::Managed(arrived.value)],
+            call(),
+            RealmId::ROOT,
+        )
+        .unwrap();
+    let [PreparedResult::Scalar(left), PreparedResult::Managed(handle), PreparedResult::Scalar(right)] =
+        result.values.as_slice()
+    else {
+        panic!("both addresses and the intervening managed import must survive")
+    };
+    assert_eq!(left, right);
+    assert_bytes(*left);
+    assert!(receiver.release(*handle));
+    assert!(receiver.release(arrived.value));
+    assert!(receiver.unpin(caller));
 }
 
 fn literal_owner() -> CachedHomeOwner {

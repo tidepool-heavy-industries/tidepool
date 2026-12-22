@@ -1262,7 +1262,7 @@ fn bind_captures(
                 if plan
                     .import_slots
                     .get(id.0 as usize)
-                    .is_some_and(|slot| slot.literal.is_some())
+                    .is_some_and(|slot| slot.literal().is_some())
                 {
                     // A selected immutable literal is still addressed by its
                     // exact global slot. The image pins its static capture;
@@ -1666,9 +1666,10 @@ fn atom_value(
 ) -> Result<Value, CompileError> {
     let actual = match atom {
         Atom::Ref(ValueRef::Local(id)) => plan.value_reps.get(id).copied(),
-        Atom::Ref(ValueRef::Global(id)) => {
-            plan.import_slots.get(id.0 as usize).map(|slot| slot.rep)
-        }
+        Atom::Ref(ValueRef::Global(id)) => plan
+            .import_slots
+            .get(id.0 as usize)
+            .map(super::plan::ImportSlot::rep),
         Atom::Scalar(literal) => Some(literal.rep()),
         Atom::Rubbish(rep) => Some(*rep),
         Atom::Void => Some(RuntimeRep::Void),
@@ -1691,7 +1692,7 @@ fn atom_value(
             let Some(slot) = plan.import_slots.get(id.0 as usize) else {
                 return Err(unsupported(owner, node));
             };
-            Ok(root_slot_value(builder, slot.slot, expected))
+            Ok(root_slot_value(builder, slot.slot(), expected))
         }
         Atom::Scalar(scalar) => scalar_value(builder, scalar, expected, plan, owner, node),
         Atom::Rubbish(rep) => rubbish_value(builder, *rep, owner, node),

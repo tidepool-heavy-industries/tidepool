@@ -35,43 +35,78 @@ impl PackageLiteral {
 /// provenance cannot be supplied by a caller with an arbitrary address or handle.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub struct SourceLiteral {
-    source: SourceLiteralOwner,
+    source: Arc<SourceLiteralOwner>,
     storage: Arc<[u8]>,
 }
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
-pub(crate) struct SourceLiteralOwner {
-    pub owner: CachedHomeOwner,
-    pub original_ordinal: u32,
-    pub binder: SourceBinder,
+pub(super) struct SourceLiteralOwner {
+    owner: CachedHomeOwner,
+    original_ordinal: u32,
+    binder: SourceBinder,
 }
 
-impl SourceLiteralOwner {
-    pub(super) fn from_code(group: &CertifiedGroupCode) -> Option<(ValueId, Self)> {
+/// A group image keeps the owner that issued its definitions. A standalone
+/// target may supply package bytes under the caller's checked interface.
+/// Once a producer is known, a caller cannot relabel its bytes.
+pub(super) enum ImageOrigin {
+    Target,
+    Package {
+        interface_digest: [u8; 32],
+    },
+    Home {
+        owner: CachedHomeOwner,
+        ordinal: u32,
+    },
+    HomeBytes {
+        value: ValueId,
+        source: Arc<SourceLiteralOwner>,
+    },
+}
+
+impl ImageOrigin {
+    pub(super) fn home(group: &CertifiedGroupCode) -> Self {
         let definitions = group.definitions();
-        let [Group::NonRecursive(top)] = definitions.bindings() else {
-            return None;
-        };
-        let [binder] = group.binders() else {
-            return None;
-        };
-        if binder != &top.identity
-            || !matches!(top.binding.rhs, HeapRhs::Bytes(_))
-            || !definitions.globals().is_empty()
-        {
-            return None;
+        if let ([Group::NonRecursive(top)], [binder]) = (definitions.bindings(), group.binders()) {
+            if binder == &top.identity
+                && matches!(top.binding.rhs, HeapRhs::Bytes(_))
+                && definitions.globals().is_empty()
+            {
+                return Self::HomeBytes {
+                    value: top.binding.id,
+                    source: Arc::new(SourceLiteralOwner {
+                        owner: group.owner().clone(),
+                        original_ordinal: group.original_ordinal(),
+                        binder: SourceBinder {
+                            version: group.owner().module_version.clone(),
+                            binder: binder.clone(),
+                        },
+                    }),
+                };
+            }
         }
-        Some((
-            top.binding.id,
-            Self {
-                owner: group.owner().clone(),
-                original_ordinal: group.original_ordinal(),
-                binder: SourceBinder {
-                    version: group.owner().module_version.clone(),
-                    binder: binder.clone(),
-                },
-            },
-        ))
+        Self::Home {
+            owner: group.owner().clone(),
+            ordinal: group.original_ordinal(),
+        }
+    }
+
+    fn permits_package(&self, digest: &[u8; 32]) -> bool {
+        match self {
+            Self::Target => true,
+            Self::Package { interface_digest } => interface_digest == digest,
+            Self::Home { .. } | Self::HomeBytes { .. } => false,
+        }
+    }
+}
+
+impl CompiledProgram {
+    pub(super) fn certified_source(&self) -> Option<(&CachedHomeOwner, u32)> {
+        match &self.origin {
+            ImageOrigin::Home { owner, ordinal } => Some((owner, *ordinal)),
+            ImageOrigin::HomeBytes { source, .. } => Some((&source.owner, source.original_ordinal)),
+            ImageOrigin::Target | ImageOrigin::Package { .. } => None,
+        }
     }
 }
 
@@ -94,11 +129,39 @@ impl LiteralImport {
         &storage[..storage.len() - 1]
     }
 
-    pub(super) fn source(&self) -> Option<&SourceLiteralOwner> {
+    pub(super) fn identity(&self) -> &SymbolIdentity {
         match self {
-            Self::Package(_) => None,
-            Self::Source(literal) => Some(&literal.source),
+            Self::Package(literal) => &literal.identity,
+            Self::Source(literal) => &literal.source.binder.binder,
         }
+    }
+
+    /// Keep the resolved contract when another literal already owns these
+    /// bytes in the receiving pool. Generated addresses must use that storage.
+    pub(super) fn pinned(&self, storage: Arc<[u8]>) -> Self {
+        match self {
+            Self::Package(literal) => Self::Package(PackageLiteral {
+                storage,
+                identity: literal.identity.clone(),
+                interface_digest: literal.interface_digest,
+            }),
+            Self::Source(literal) => Self::Source(SourceLiteral {
+                storage,
+                source: Arc::clone(&literal.source),
+            }),
+        }
+    }
+
+    pub(super) fn matches_producer(&self, image: &CompiledProgram, binding: ValueId) -> bool {
+        let valid_owner = match self {
+            Self::Package(literal) => image.origin.permits_package(&literal.interface_digest),
+            Self::Source(literal) => matches!(
+                &image.origin,
+                ImageOrigin::HomeBytes { value, source }
+                    if *value == binding && source == &literal.source
+            ),
+        };
+        valid_owner && image.byte_tops.get(&binding) == Some(self.storage())
     }
 }
 
@@ -255,10 +318,9 @@ impl DemandedImage {
     pub fn source_literals(&self) -> BTreeMap<SourceBinder, SourceLiteral> {
         if self
             .image()
-            .certified_source
-            .as_ref()
+            .certified_source()
             .is_none_or(|(owner, ordinal)| {
-                owner != self.group().owner() || *ordinal != self.group().original_ordinal()
+                owner != self.group().owner() || ordinal != self.group().original_ordinal()
             })
         {
             return BTreeMap::new();
@@ -273,13 +335,13 @@ impl CompiledProgram {
     pub fn import_is_literal(&self, id: GlobalId) -> Option<bool> {
         self.import_slots
             .get(id.0 as usize)
-            .map(|slot| slot.literal.is_some())
+            .map(|slot| slot.literal().is_some())
     }
 
     /// Literal storage issued by compilation of a validated original Bytes group.
     pub fn source_literals(&self) -> BTreeMap<SourceBinder, SourceLiteral> {
         let image = self;
-        let Some((value, source)) = image.source_literal_producer.as_ref() else {
+        let ImageOrigin::HomeBytes { value, source } = &image.origin else {
             return BTreeMap::new();
         };
         let Some(export) = image.top_exports.get(value) else {
@@ -296,11 +358,10 @@ impl CompiledProgram {
         {
             return BTreeMap::new();
         }
-        let key = source.binder.clone();
         BTreeMap::from([(
-            key.clone(),
+            source.binder.clone(),
             SourceLiteral {
-                source: source.clone(),
+                source: Arc::clone(source),
                 storage: Arc::clone(storage),
             },
         )])
@@ -311,11 +372,10 @@ impl CompiledProgram {
     /// The exact source binder authenticated for this immutable import slot.
     /// Address representation alone never exempts a managed source lease.
     pub fn authenticated_source_literal(&self, id: GlobalId) -> Option<&SourceBinder> {
-        self.import_slots
-            .get(id.0 as usize)?
-            .literal_source
-            .as_ref()
-            .map(|source| &source.binder)
+        match self.import_slots.get(id.0 as usize)?.literal()? {
+            LiteralImport::Source(literal) => Some(&literal.source.binder),
+            LiteralImport::Package(_) => None,
+        }
     }
 
     /// Inventory actual immutable byte tops under caller-supplied interface
@@ -349,6 +409,7 @@ impl CompiledProgram {
         let export = self.top_exports.get(&value)?;
         let storage = self.byte_tops.get(&value)?;
         if digest == [0; 32]
+            || !self.origin.permits_package(&digest)
             || export.identity != *identity
             || export.rep != RuntimeRep::Address
             || export.entry_signature.is_some()

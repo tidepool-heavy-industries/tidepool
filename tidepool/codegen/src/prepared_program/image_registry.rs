@@ -966,8 +966,11 @@ mod tests {
         let reordered = prepare_package(&package_code(wire(b"literal"), 93), &registry);
         assert!(Arc::ptr_eq(&first, &reordered));
         assert!(first.entries.is_empty());
-        assert!(first.certified_source.is_none());
-        assert!(first.source_literal_producer.is_none());
+        assert!(first.certified_source().is_none());
+        assert!(matches!(
+            &first.origin,
+            super::super::ImageOrigin::Package { .. }
+        ));
         assert!(first.source_literals().is_empty());
         assert!(!Arc::ptr_eq(
             &first,
@@ -998,7 +1001,9 @@ mod tests {
             weak.upgrade().is_none(),
             "registry retains no package image"
         );
-        assert!(prepare_package(&code, &registry).certified_source.is_none());
+        assert!(prepare_package(&code, &registry)
+            .certified_source()
+            .is_none());
     }
 
     #[test]
@@ -1141,7 +1146,7 @@ mod tests {
             before,
             "literal refusal precedes cache admission"
         );
-        assert!(first.certified_source.is_none());
+        assert!(first.certified_source().is_none());
         assert!(first.source_literals().is_empty());
     }
 

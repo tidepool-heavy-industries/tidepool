@@ -20,6 +20,7 @@
 
 use super::instance::InstanceImage;
 use super::machine::{PreparedHandle, PreparedMachine, ProgramId};
+use super::plan::ManagedRep;
 use super::run::runtime_error;
 use super::static_bytes::LiteralAllocations;
 use super::{CompiledProgram, ExecutionError};
@@ -31,7 +32,7 @@ use tidepool_heap::descriptor_region::{DescriptorArena, NurseryIndex};
 use tidepool_heap::execution_descriptor::{DescriptorTraceError, ObjectDescriptor};
 use tidepool_heap::external_storage::ExternalStorageKind;
 use tidepool_heap::gc::evacuate::{export_reachable, ExportLayout, MachineSpaces};
-use tidepool_repr::execution_schema::{ConstructorDecl, RuntimeRep};
+use tidepool_repr::execution_schema::ConstructorDecl;
 use tidepool_repr::shared_union::{SharedUnion, SharedUnionVisitor};
 
 /// Rollback owns only this copy. The image transaction undoes nursery and
@@ -78,43 +79,11 @@ struct ParcelSelection<'a> {
     missing: Vec<(ProgramId, &'a ParcelImage)>,
 }
 
-/// Logical evidence for a managed parcel root. Descriptor shape cannot tell
-/// lifted and unlifted references apart; addresses travel with literal owners.
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-pub(super) enum ParcelRootRep {
-    Lifted,
-    Unlifted,
-}
-
-impl ParcelRootRep {
-    pub(super) fn runtime_rep(self) -> RuntimeRep {
-        match self {
-            Self::Lifted => RuntimeRep::LiftedRef,
-            Self::Unlifted => RuntimeRep::UnliftedRef,
-        }
-    }
-}
-
 /// One exact machine root and its retained semantic representation.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub(super) struct ParcelRoot {
-    word: usize,
-    rep: ParcelRootRep,
-}
-
-impl ParcelRoot {
-    pub(super) fn new(word: usize, rep: RuntimeRep) -> Result<Self, ExecutionError> {
-        let rep = match rep {
-            RuntimeRep::LiftedRef => ParcelRootRep::Lifted,
-            RuntimeRep::UnliftedRef => ParcelRootRep::Unlifted,
-            _ => {
-                return Err(ExecutionError::Invariant(
-                    "export_parcel: a root has a non-managed representation",
-                ))
-            }
-        };
-        Ok(Self { word, rep })
-    }
+    pub(super) word: usize,
+    pub(super) rep: ManagedRep,
 }
 
 /// One exact installation. The immutable image already identifies and orders
@@ -156,7 +125,7 @@ struct ParcelSiteDependency {
 pub struct Parcel {
     heap: tidepool_heap::gc::evacuate::Parcel,
     /// In heap-root order; the heap owner alone retains relocated words.
-    root_reps: Vec<ParcelRootRep>,
+    root_reps: Vec<ManagedRep>,
     images: Vec<ParcelImage>,
     literals: LiteralAllocations,
     constructors: Vec<ParcelConstructor>,
@@ -215,7 +184,12 @@ impl PreparedMachine<'_> {
             // SAFETY: the ledger keeps the slot registered while the handle
             // is live, and the machine is quiescent.
             (
-                ParcelRoot::new(unsafe { entry.slot.current() } as usize, entry.rep)?,
+                ParcelRoot {
+                    word: unsafe { entry.slot.current() } as usize,
+                    rep: ManagedRep::from_runtime(entry.rep).ok_or(ExecutionError::Invariant(
+                        "export_parcel: a root has a non-managed representation",
+                    ))?,
+                },
                 entry.sites.clone(),
             )
         };

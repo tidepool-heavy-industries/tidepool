@@ -1,5 +1,6 @@
 //! Checked binder and closure layout facts used by every emitter consumer.
 
+use super::package_literals::LiteralImport;
 use super::static_bytes::PinnedBytes;
 use super::CompileError;
 use std::collections::{BTreeMap, BTreeSet};
@@ -30,26 +31,82 @@ pub(super) struct ThunkPlan<'a> {
     pub descriptor_slot: DescriptorSlot,
 }
 
-/// One admitted import's machine-wide top-table slot. Imports occupy the
-/// contiguous range immediately after this program's own top slots (see
-/// [`ProgramPlan::top_slots`]), so `PreparedMachine::install_program`'s
-/// contiguity check spans both without distinguishing them. `rep` and
-/// `required_evaluated` are copied from the checked [`GlobalDecl`] --
-/// identity/signature/generation agreement was already proven by
-/// `tidepool_repr::execution_schema::link_program` before this program
-/// reached [`admission`](super::admission); only the runtime shape (handle
-/// representation, evaluatedness) remains for the installing machine to
-/// re-verify against the live handle it is actually given.
-pub(crate) struct ImportSlot {
+/// A managed root keeps its liftedness through installation and parcel
+/// transfer. The live descriptor cannot recover that distinction.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub(super) enum ManagedRep {
+    Lifted,
+    Unlifted,
+}
+
+impl ManagedRep {
+    pub(super) fn from_runtime(rep: RuntimeRep) -> Option<Self> {
+        match rep {
+            RuntimeRep::LiftedRef => Some(Self::Lifted),
+            RuntimeRep::UnliftedRef => Some(Self::Unlifted),
+            _ => None,
+        }
+    }
+
+    pub(super) fn runtime_rep(self) -> RuntimeRep {
+        match self {
+            Self::Lifted => RuntimeRep::LiftedRef,
+            Self::Unlifted => RuntimeRep::UnliftedRef,
+        }
+    }
+}
+
+pub(super) struct ManagedImport {
     pub identity: SymbolIdentity,
     pub slot: usize,
-    pub rep: RuntimeRep,
+    pub rep: ManagedRep,
     pub entry_signature: Option<Signature>,
     pub required_evaluated: bool,
-    /// Native-local immutable bytes, authenticated before specialization.
-    /// This word is initialized internally and is never a managed GC root.
-    pub literal: Option<Arc<[u8]>>,
-    pub literal_source: Option<super::package_literals::SourceLiteralOwner>,
+}
+
+/// Both kinds occupy one word after the local tops, in GlobalId order.
+/// Only a managed word consumes a live binding and participates in GC.
+/// A literal keeps its exact PACKAGE or HOME evidence with the pinned bytes.
+pub(super) enum ImportSlot {
+    Managed(ManagedImport),
+    Literal { slot: usize, literal: LiteralImport },
+}
+
+impl ImportSlot {
+    pub(super) fn slot(&self) -> usize {
+        match self {
+            Self::Managed(import) => import.slot,
+            Self::Literal { slot, .. } => *slot,
+        }
+    }
+
+    pub(super) fn identity(&self) -> &SymbolIdentity {
+        match self {
+            Self::Managed(import) => &import.identity,
+            Self::Literal { literal, .. } => literal.identity(),
+        }
+    }
+
+    pub(super) fn rep(&self) -> RuntimeRep {
+        match self {
+            Self::Managed(import) => import.rep.runtime_rep(),
+            Self::Literal { .. } => RuntimeRep::Address,
+        }
+    }
+
+    pub(super) fn managed(&self) -> Option<&ManagedImport> {
+        match self {
+            Self::Managed(import) => Some(import),
+            Self::Literal { .. } => None,
+        }
+    }
+
+    pub(super) fn literal(&self) -> Option<&LiteralImport> {
+        match self {
+            Self::Managed(_) => None,
+            Self::Literal { literal, .. } => Some(literal),
+        }
+    }
 }
 
 /// Admission and emission share the same call classification. A saturated
@@ -281,8 +338,32 @@ impl<'a> ProgramPlan<'a> {
             collect_binding_literals(binding, &mut bytes, existing_bytes);
         }
 
-        for (_, literal) in literals.iter() {
-            bytes.pin_import(literal, existing_bytes);
+        let mut import_slots = Vec::with_capacity(program.globals().len());
+        for (index, declaration) in program.globals().iter().enumerate() {
+            let id = GlobalId(index as u32);
+            let slot = top_slots.len() + index;
+            let import = match literals.get(id) {
+                Some(literal) => ImportSlot::Literal {
+                    slot,
+                    literal: bytes.pin_import(literal, existing_bytes),
+                },
+                None => ImportSlot::Managed(ManagedImport {
+                    slot,
+                    identity: declaration.identity.clone(),
+                    rep: ManagedRep::from_runtime(declaration.rep).ok_or_else(|| {
+                        super::unsupported_global(
+                            &program,
+                            id,
+                            super::GlobalRefusalPhase::NonReferenceRepresentation,
+                        )
+                    })?,
+                    entry_signature: declaration
+                        .entry_signature
+                        .map(|signature| program.signatures()[signature.0 as usize].clone()),
+                    required_evaluated: declaration.required_evaluated,
+                }),
+            };
+            import_slots.push(import);
         }
 
         for frame in &program.expressions().nodes {
@@ -477,40 +558,11 @@ impl<'a> ProgramPlan<'a> {
             }
         }
 
-        // Imports occupy the contiguous range immediately after this
-        // program's own top slots. Admission already proved every declared
-        // global's representation is supported, so no rep check is repeated
-        // here -- this pass only assigns slots in `GlobalId` order.
-        let import_slots = program
-            .globals()
-            .iter()
-            .enumerate()
-            .map(|(index, declaration)| ImportSlot {
-                identity: declaration.identity.clone(),
-                slot: top_slots.len() + index,
-                rep: declaration.rep,
-                entry_signature: declaration
-                    .entry_signature
-                    .map(|signature| program.signatures()[signature.0 as usize].clone()),
-                required_evaluated: declaration.required_evaluated,
-                literal: literals
-                    .get(tidepool_repr::execution_schema::GlobalId(index as u32))
-                    .map(|literal| {
-                        Arc::clone(
-                            bytes
-                                .get(literal.logical_bytes())
-                                .expect("selected literal is pinned by this plan"),
-                        )
-                    }),
-                literal_source: literals
-                    .get(tidepool_repr::execution_schema::GlobalId(index as u32))
-                    .and_then(|literal| literal.source().cloned()),
-            })
-            .collect::<Vec<_>>();
         let root_words = top_slots.len() + import_slots.len();
 
-        let heap_tops =
-            super::image::heap_top_partition(&top_bindings, |id| literals.get(id).is_some());
+        let heap_tops = super::image::heap_top_partition(&top_bindings, |id| {
+            import_slots[id.0 as usize].literal().is_some()
+        });
         let pap_layouts = super::apply::layouts(
             target,
             functions

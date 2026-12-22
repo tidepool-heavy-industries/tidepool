@@ -116,7 +116,12 @@ pub(super) fn build_heap_layout(plan: &ProgramPlan<'_>) -> Result<HeapTopLayout,
             let field = match field {
                 TopField::Managed(reference) => TopField::Managed(match reference {
                     ValueRef::Local(id) => plan.top_slots[id],
-                    ValueRef::Global(global) => plan.import_slots[global.0 as usize].slot,
+                    ValueRef::Global(global) => {
+                        plan.import_slots[global.0 as usize]
+                            .managed()
+                            .ok_or_else(|| invalid_top_value(plan))?
+                            .slot
+                    }
                 }),
                 TopField::Literal(value) => TopField::Literal(value),
             };
@@ -295,7 +300,8 @@ fn resolve_address(plan: &ProgramPlan<'_>, value: &ValueRef) -> Result<usize, Co
         ValueRef::Global(id) => plan
             .import_slots
             .get(id.0 as usize)
-            .and_then(|slot| slot.literal.as_ref())
+            .and_then(super::plan::ImportSlot::literal)
+            .map(super::package_literals::LiteralImport::storage)
             .ok_or_else(|| {
                 CompileError::Unsupported(super::unsupported_global(
                     &plan.program,
