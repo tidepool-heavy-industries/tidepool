@@ -6,7 +6,6 @@ import Codec.CBOR.Read (deserialiseFromBytes)
 import Codec.CBOR.Encoding (encodeBytes, encodeListLen, encodeString, encodeWord64)
 import Codec.CBOR.Term (Term(..), decodeTerm)
 import Codec.CBOR.Write (toStrictByteString)
-import Control.Exception (ErrorCall, evaluate, try)
 import Control.Monad (forM_, unless)
 import Data.ByteString qualified as BS
 import Data.ByteString.Lazy qualified as BL
@@ -317,11 +316,12 @@ selectedModuleProductEncodingChecks = do
         , reuseModuleProductDonor partial "u" "λ" iface (slice leaves)
         , reuseModuleProductDonor partial "ü" "M" iface (slice leaves) ]
   assert (all isNothing misses) "donor crossed coverage, ordered selection or interface identity"
-  forM_ [[complete,selected],[selected,complete]] $ \rows -> do
-    result <- try @ErrorCall (evaluate (encodeModuleProductInventory rows))
-    case result of
-      Left _ -> pure ()
-      Right _ -> fail "ordinary TPMOD archive accepted a selected World singleton"
+  -- An executable carries the original singleton framing for each owner.
+  -- In particular a selection containing every group stays a selection.
+  forM_ [[seed,selected],[selected,seed]] $ \rows ->
+    assert (decode (encodeModuleProductInventory rows) ==
+      TList [TString "TPEXECMOD", TInt 1, TList (map (TBytes . moduleProductBytes) rows)])
+      "executable inventory lost coverage, singleton bytes or owner order"
 
 -- The pre-retention TPMOD framing is an independent byte-equivalence oracle.
 legacyModuleProducts :: [(T.Text, T.Text, BS.ByteString, [ProjectedGroup])] -> BS.ByteString

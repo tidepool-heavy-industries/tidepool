@@ -113,8 +113,7 @@ encodeProjectedGroup group = toStrictByteString $ array
 encodeModuleProducts :: [(Text, Text, ByteString, [ProjectedGroup])] -> ByteString
 encodeModuleProducts = encodeModuleProductInventory . map prepareModuleProductEncoding
 
--- A World selection keeps its own framing even if it happens to contain
--- every group. Only complete products can populate ordinary archives.
+-- Selected coverage is an issuance decision, even when every group was reached.
 data ModuleProductFrame = CompleteModuleFrame | SelectedModuleFrame
   deriving stock (Eq)
 
@@ -246,16 +245,20 @@ prepareModuleProductEncoding :: (Text, Text, ByteString, [ProjectedGroup]) -> Mo
 prepareModuleProductEncoding (unit,owner,interface,groups) =
   prepareModuleProductEncodingFromGroups unit owner interface (CompleteModuleGroups (map prepareProjectedGroupEncoding groups))
 
--- | Each row is already framed within its canonical singleton. Change only
--- the outer list length when several products share the same output packet.
+-- | A complete inventory shares one TPMOD header. Executables with selected
+-- support keep each singleton intact so the receiver authenticates the same
+-- coverage and bytes that the compiler used to identify its dependencies.
 encodeModuleProductInventory :: [ModuleProductEncoding] -> ByteString
 encodeModuleProductInventory [product'] = moduleProductBytes product'
-encodeModuleProductInventory modules = BS.concat
-  (toStrictByteString (moduleProductPrefix CompleteModuleFrame (length modules)) : map row modules)
+encodeModuleProductInventory modules = case traverse completeRow modules of
+  Just rows -> BS.concat
+    (toStrictByteString (moduleProductPrefix CompleteModuleFrame (length rows)) : rows)
+  Nothing -> toStrictByteString $ array
+    [encodeString "TPEXECMOD", encodeWord64 1, list (encodeBytes . moduleProductBytes) modules]
   where
-    row (ModuleProductEncoding _ bytes _ _ frame) = case frame of
-      CompleteModuleFrame -> BS.drop (singletonPrefixLength CompleteModuleFrame) bytes
-      SelectedModuleFrame -> error "selected World HOME products require singleton delivery"
+    completeRow (ModuleProductEncoding _ bytes _ _ frame) = case frame of
+      CompleteModuleFrame -> Just (BS.drop (singletonPrefixLength CompleteModuleFrame) bytes)
+      SelectedModuleFrame -> Nothing
 
 moduleProductPrefix :: ModuleProductFrame -> Int -> Encoding
 moduleProductPrefix frame count = encodeListLen 3 <> encodeString magic <> encodeWord64 1
