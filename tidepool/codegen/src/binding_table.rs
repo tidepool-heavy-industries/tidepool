@@ -430,6 +430,65 @@ impl SourceDomainRecord {
             authored: HashTrieMapSync::new_sync(),
         }
     }
+
+    /// Only needed when both branches changed the same retained domain.
+    fn with_private_edits(
+        &self,
+        domain: crate::prepared_program::SourceInstanceDomain,
+        before: &Self,
+        completed: &Self,
+    ) -> Result<Self, BindingPromotionError> {
+        let mut record = self.clone();
+        if before.selected != completed.selected {
+            for key in before.selected.iter() {
+                if !completed.selected.contains(key) && self.selected.contains(key) {
+                    record.selected.remove_mut(key);
+                }
+            }
+            for key in completed.selected.iter() {
+                if !before.selected.contains(key) && !self.selected.contains(key) {
+                    record.selected.insert_mut(key.clone());
+                }
+            }
+        }
+
+        // Keep deterministic conflict order without cloning every owner
+        // and its module and unit strings for one changed origin.
+        let mut edits = Vec::new();
+        if before.authored != completed.authored {
+            for (owner, old) in before.authored.iter() {
+                let new = completed.authored.get(owner);
+                if Some(old) != new {
+                    edits.push((owner, Some(old), new));
+                }
+            }
+            for (owner, new) in completed.authored.iter() {
+                if !before.authored.contains_key(owner) {
+                    edits.push((owner, None, Some(new)));
+                }
+            }
+        }
+        edits.sort_unstable_by_key(|(owner, _, _)| *owner);
+        for (owner, before, after) in edits {
+            let current = self.authored.get(owner);
+            if current == after {
+                continue;
+            }
+            if current != before {
+                tracing::warn!(target: "tidepool_codegen::source_selection", reason = "authored_origin_diverged", ?domain, ?owner, admitted = ?before.map(|origin| origin.domain), completed = ?after.map(|origin| origin.domain), latest = ?current.map(|origin| origin.domain), "private source delta refused");
+                return Err(BindingPromotionError::ConflictingSourceOrigin);
+            }
+            match after {
+                Some(origin) => {
+                    record.authored.insert_mut(owner.clone(), origin.clone());
+                }
+                None => {
+                    record.authored.remove_mut(owner);
+                }
+            }
+        }
+        Ok(record)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -465,6 +524,13 @@ impl SourceSelectionView {
         self.domains.insert_mut(domain, record);
     }
 
+    fn checked_current(self) -> Result<Self, BindingPromotionError> {
+        if !self.domains.contains_key(&self.current) {
+            return Err(BindingPromotionError::MissingSourceDomain);
+        }
+        Ok(self)
+    }
+
     /// Apply exactly the private changes between `admitted` and `completed`
     /// over the latest public selection. An unchanged private selection keeps
     /// every newer public choice. A private edit whose slot already changed
@@ -474,6 +540,14 @@ impl SourceSelectionView {
         admitted: &Self,
         completed: &Self,
     ) -> Result<Self, BindingPromotionError> {
+        // The persistent maps compare shared roots in constant time. Only
+        // concurrent changes on both sides require a three-way merge.
+        if completed == admitted {
+            return latest.clone().checked_current();
+        }
+        if latest == admitted {
+            return completed.clone().checked_current();
+        }
         let mut merged = latest.clone();
         if completed.current != admitted.current {
             if latest.current != admitted.current && latest.current != completed.current {
@@ -495,108 +569,45 @@ impl SourceSelectionView {
             let admitted_record = admitted.domains.get(&domain);
             let completed_record = completed.domains.get(&domain);
             let latest_record = latest.domains.get(&domain);
-            if admitted_record == completed_record {
+            if admitted_record == completed_record || latest_record == completed_record {
                 continue;
             }
-            if completed_record.is_none() {
-                if latest_record.is_none() {
-                    continue;
+            if latest_record == admitted_record {
+                match completed_record {
+                    Some(record) => merged.domains.insert_mut(domain, record.clone()),
+                    None => {
+                        merged.domains.remove_mut(&domain);
+                    }
                 }
-                if latest_record != admitted_record {
-                    tracing::warn!(target: "tidepool_codegen::source_selection", reason = "removed_domain_changed", ?domain, "private source delta refused");
-                    return Err(BindingPromotionError::ConflictingSourceOrigin);
-                }
-                merged.domains.remove_mut(&domain);
                 continue;
             }
-            if let (None, Some(before), Some(after)) =
-                (latest_record, admitted_record, completed_record)
-            {
-                // Public removal already covers every private deletion. An
-                // addition or replacement cannot restore the missing domain.
-                if after.selected.is_subset(&before.selected)
-                    && after
-                        .authored
-                        .iter()
-                        .all(|(owner, origin)| before.authored.get(owner) == Some(origin))
-                {
+            let Some(completed_record) = completed_record else {
+                tracing::warn!(target: "tidepool_codegen::source_selection", reason = "removed_domain_changed", ?domain, "private source delta refused");
+                return Err(BindingPromotionError::ConflictingSourceOrigin);
+            };
+            let Some(latest_record) = latest_record else {
+                // Public removal covers every private deletion. An addition
+                // or replacement cannot restore the missing domain.
+                if admitted_record.is_some_and(|before| {
+                    completed_record.selected.is_subset(&before.selected)
+                        && completed_record
+                            .authored
+                            .iter()
+                            .all(|(owner, origin)| before.authored.get(owner) == Some(origin))
+                }) {
                     continue;
                 }
                 tracing::warn!(target: "tidepool_codegen::source_selection", reason = "changed_domain_absent", ?domain, "private source delta refused");
                 return Err(BindingPromotionError::ConflictingSourceOrigin);
-            }
+            };
 
-            let mut selected = admitted_record
-                .into_iter()
-                .flat_map(|record| record.selected.iter())
-                .chain(
-                    completed_record
-                        .into_iter()
-                        .flat_map(|record| record.selected.iter()),
-                )
-                .cloned()
-                .collect::<Vec<_>>();
-            selected.sort();
-            selected.dedup();
-
-            let mut authored = admitted_record
-                .into_iter()
-                .flat_map(|record| record.authored.keys())
-                .chain(
-                    completed_record
-                        .into_iter()
-                        .flat_map(|record| record.authored.keys()),
-                )
-                .cloned()
-                .collect::<Vec<_>>();
-            authored.sort();
-            authored.dedup();
-
-            let mut record = latest_record
+            let before = admitted_record
                 .cloned()
                 .unwrap_or_else(SourceDomainRecord::empty);
-            for key in selected {
-                let before = admitted_record.is_some_and(|record| record.selected.contains(&key));
-                let after = completed_record.is_some_and(|record| record.selected.contains(&key));
-                let current = latest_record.is_some_and(|record| record.selected.contains(&key));
-                if before == after || current == after {
-                    continue;
-                }
-                if after {
-                    record.selected.insert_mut(key);
-                } else {
-                    record.selected.remove_mut(&key);
-                }
-            }
-            for owner in authored {
-                let before = admitted_record.and_then(|record| record.authored.get(&owner));
-                let after = completed_record.and_then(|record| record.authored.get(&owner));
-                let current = latest_record.and_then(|record| record.authored.get(&owner));
-                if before == after {
-                    continue;
-                }
-                if current != before {
-                    if current == after {
-                        continue;
-                    }
-                    tracing::warn!(target: "tidepool_codegen::source_selection", reason = "authored_origin_diverged", ?domain, ?owner, admitted = ?before.map(|origin| origin.domain), completed = ?after.map(|origin| origin.domain), latest = ?current.map(|origin| origin.domain), "private source delta refused");
-                    return Err(BindingPromotionError::ConflictingSourceOrigin);
-                }
-                match after {
-                    Some(origin) => {
-                        record.authored.insert_mut(owner, origin.clone());
-                    }
-                    None => {
-                        record.authored.remove_mut(&owner);
-                    }
-                }
-            }
+            let record = latest_record.with_private_edits(domain, &before, completed_record)?;
             merged.domains.insert_mut(domain, record);
         }
-        if !merged.domains.contains_key(&merged.current) {
-            return Err(BindingPromotionError::MissingSourceDomain);
-        }
-        Ok(merged)
+        merged.checked_current()
     }
 
     /// Relabel the retained semantic graph; physical leases remain unchanged.
@@ -1139,6 +1150,7 @@ mod source_selection_delta_tests {
         let merged =
             SourceSelectionView::compose_private_delta(&admitted, &admitted, &completed).unwrap();
         assert_eq!(merged, completed);
+        assert!(merged.domains.ptr_eq(&completed.domains));
     }
 
     #[test]
@@ -1222,6 +1234,56 @@ mod source_selection_delta_tests {
     }
 
     #[test]
+    fn unchanged_world_publication_reuses_latest_selection_root() {
+        let mut tree = ScopeTree::new();
+        let public = tree.mint_isolated();
+        let private = tree.mint_isolated();
+        let mut table = BindingTable::new();
+        let admitted = table.scope_snapshot(&tree, public).unwrap();
+        table
+            .seed_world_execution_scope(&tree, public, private, &admitted)
+            .unwrap();
+        let completed = table.scope_snapshot(&tree, private).unwrap();
+        let delta = table
+            .prepare_world_execution_selection_delta(&tree, private, &completed)
+            .unwrap();
+
+        let mut origin = table
+            .prepare_source_owner_origin_in(&tree, public, owner(1))
+            .unwrap();
+        let changes = table
+            .prepare_declaration_binding_changes_with_custody_in(
+                &tree,
+                public,
+                &mut origin,
+                &[],
+                &[],
+                &[],
+            )
+            .unwrap();
+        table
+            .reserve_declaration(&tree, Some(origin), changes)
+            .unwrap()
+            .commit();
+        let latest = table.scope_snapshot(&tree, public).unwrap();
+        assert_ne!(latest.selection, admitted.selection);
+
+        let plan = table
+            .prepare_exact_publication_in(&tree, private, public, &[], &[])
+            .unwrap();
+        let prepared = table
+            .prepare_world_execution_selection(&tree, private, public, &delta, plan)
+            .unwrap();
+        table.reserve_promotion(&tree, prepared).unwrap().commit();
+        let published = table.scope_snapshot(&tree, public).unwrap();
+        assert_eq!(published, latest);
+        assert!(published
+            .selection
+            .domains
+            .ptr_eq(&latest.selection.domains));
+    }
+
+    #[test]
     fn divergent_authored_edit_refuses_without_mutating_latest() {
         let current = domain(0);
         let private_origin = domain(1);
@@ -1233,21 +1295,23 @@ mod source_selection_delta_tests {
         );
         let completed = view(
             current,
-            &[(current, &[key(1)])],
+            &[(current, &[key(1)]), (private_origin, &[])],
             &[(current, owner(1), private_origin)],
         );
         let latest = view(
             current,
-            &[(current, &[key(1)])],
+            &[(current, &[key(1)]), (public_origin, &[])],
             &[(current, owner(1), public_origin)],
         );
         let before = latest.clone();
-
-        assert_eq!(
-            SourceSelectionView::compose_private_delta(&latest, &admitted, &completed),
-            Err(BindingPromotionError::ConflictingSourceOrigin)
-        );
-        assert_eq!(latest, before);
+        let removed = view(current, &[(current, &[key(1)])], &[]);
+        for private in [&completed, &removed] {
+            assert_eq!(
+                SourceSelectionView::compose_private_delta(&latest, &admitted, private),
+                Err(BindingPromotionError::ConflictingSourceOrigin)
+            );
+            assert_eq!(latest, before);
+        }
     }
 }
 
@@ -3151,15 +3215,16 @@ impl BindingTable {
         for (domain, record) in &plan.source_domains {
             selection.domains.insert_mut(*domain, record.clone());
         }
-        let mut record = selection
+        if plan.source_origins.is_empty() {
+            return selection.checked_current();
+        }
+        let record = selection
             .domains
-            .get(&selection.current)
-            .cloned()
+            .get_mut(&selection.current)
             .ok_or(BindingPromotionError::MissingSourceDomain)?;
         for (owner, origin) in &plan.source_origins {
             record.authored.insert_mut(owner.clone(), origin.clone());
         }
-        selection.domains.insert_mut(selection.current, record);
         Ok(selection)
     }
 
@@ -3182,11 +3247,8 @@ impl BindingTable {
             .world_execution_admissions
             .get(&source)
             .ok_or(BindingPromotionError::UnverifiableSourceSelection)?;
-        SourceSelectionView::compose_private_delta(
-            &admitted.selection,
-            &admitted.selection,
-            &completed.selection,
-        )?;
+        // The scope snapshot already checked the completed selection. The
+        // public base is observed at publication, where conflicts can arise.
         Ok(PreparedWorldExecutionSelection {
             admitted: admitted.clone(),
             completed: completed.clone(),
