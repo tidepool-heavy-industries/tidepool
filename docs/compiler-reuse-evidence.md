@@ -44,6 +44,73 @@ cannot enter this SOURCE capture, and an unused predecessor binder issues no
 inherited query. Final execution reachability selects the stage's terminals
 again; available capture evidence is not executable demand.
 
+## Hosted World reuse measurements
+
+Sharing the primary decoder removed 83 repeated interface reads on a worker
+switch. The warm and eight-actor runs showed no consistent latency improvement.
+
+Each column is one production-profile run per workload on a shared host.
+The clock stops at the next scripted model request carrying the display and
+excludes inference. The baseline is `140231b445`. The middle column measures
+`8a6ed7b76e`, which reuses sibling headers, target-local package tables and
+issued native edges. The last column adds only the decoder change.
+
+| Measurement | Baseline | Before decoder sharing | With decoder sharing |
+|---|---:|---:|---:|
+| Warm median / p95, 50 turns (ms) | 709 / 1,017 | 733 / 929 | 777 / 1,023 |
+| Warm mean (ms) | 784 | 775 | 793 |
+| Warm median preparation allocation (MB) | 378 | 379 | 380 |
+| Eight actors, median / p95, 80 turns (ms) | 2,339 / 4,197 | 2,267 / 3,866 | 2,392 / 4,445 |
+| Eight actors, displays per second | 1.99 | 1.99 | 2.05 |
+| Eight actors, total preparation allocation (GB) | 48.00 | 44.90 | 44.62 |
+| Eight actors, median preparation allocation (MB) | 522 | 532 | 543 |
+| Two workers, sampled peak combined PSS (MiB) | 9,447 | 9,571 | 8,902 |
+| Switched worker, one turn (ms) | 1,537 | 1,579 | 1,621 |
+| Switched worker, preparation allocation (MB) | 914 | 743 | 692 |
+
+Allocation counts bytes allocated during Haskell preparation. Proportional
+set size (PSS) measures resident memory. Each eight-actor run yielded 27 paired
+samples, eight during display. Two process readings were unavailable during
+teardown of the last run. Worker moves varied across runs (18, 22 and 25).
+
+### Why placement matters
+
+In both optimized runs, activation preview ran on the other worker. The
+receiving worker decoded 83 interfaces during setup and reused 79 module
+headers on the measured turn. Sharing its primary decoder reduced that turn
+from 84 interface reads to one new value interface. Verification fell from
+91 to 5 ms. The baseline preview warmed the receiving worker, so its two
+reads are a poor control for decoder reuse.
+
+Across the three switched turns, preparation took 945, 884 and 870 ms.
+The separate exact-input requests took 71, 153 and 226 ms. Each included
+a full admission charged for about 17 MB and 942 entries. The measurements
+locate an offsetting cost but leave its cause open.
+
+### Reproduction and verification
+
+The decoder comparison used `d1173863a1` in a detached checkout. To recreate
+its tree from branch history, start at `8a6ed7b76e` in a clean checkout and
+apply the Haskell change from `6cf211df95`.
+
+```sh
+git diff 6cf211df95^ 6cf211df95 -- bridge/haskell | git apply --index
+git write-tree
+```
+
+The resulting tree is `beded5538cb19d1f457b6329f118da704cde115e`.
+Follow [compiler profiling](compiler-profiling.md) with the minimal trace
+for warm and eight-actor runs and the full trace for the worker switch.
+The [retained comparisons](/srv/swarm/evidence/inanna/delta-dec21/V/)
+include producer hashes, workload identities and request joins. Compare
+`K3-vs-L1` for all eight workloads and `K3-vs-L2-warm-eight-switched-partial`
+for the three repeated workloads.
+
+The integrated revision `6cf211df95` also includes the empty package inventory
+correction. It passed the hosted display smoke test, eight source-boot cases
+and 1,052 fixture programs across 12 cohorts. These checks cover development
+builds. Frozen bundle qualification remains separate.
+
 ## Reuse tracing
 
 Reuse is a decision at an owning stage, not a synonym for a fast request.
