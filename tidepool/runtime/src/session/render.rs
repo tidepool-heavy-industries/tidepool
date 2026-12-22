@@ -653,7 +653,7 @@ impl DeclLog {
         generation: Generation,
     ) -> Option<Arc<tidepool_toolchain::declaration_join::AcceptedJoin>> {
         match self.turns.get(&generation)? {
-            DeclarationSlot::Joined(joined) => Some(joined.evidence.receipt().clone()),
+            DeclarationSlot::Joined(joined) => Some(joined.evidence.composition().join().clone()),
             DeclarationSlot::Reserved
             | DeclarationSlot::Committed(_)
             | DeclarationSlot::CertifiedAuthored { .. }
@@ -726,7 +726,7 @@ impl DeclLog {
             DeclarationSlot::CertifiedAuthored { prepared, .. } => {
                 Some(prepared.projection.receipt().exports())
             }
-            DeclarationSlot::Joined(joined) => Some(joined.evidence.exports()),
+            DeclarationSlot::Joined(joined) => Some(joined.evidence.composition().join().exports()),
             DeclarationSlot::Recovered(recovered) => Some(recovered.evidence.exports()),
             DeclarationSlot::Reserved | DeclarationSlot::Committed(_) => None,
         }

@@ -4,11 +4,11 @@ use super::*;
 pub(in crate::session) fn assert_reused_projection(accepted: &AcceptedDeclarationPublication) {
     assert!(
         matches!(
-            accepted.receipt,
+            accepted.evidence,
             PublicationEvidence::ReusedProjection { .. }
         ),
         "unexpected declaration recompile: {:?}",
-        accepted.receipt.recompilation_reason()
+        accepted.evidence.recompilation_reason()
     );
 }
 
@@ -17,7 +17,7 @@ pub(in crate::session) fn assert_preserved_certificate(
     transition: impl FnOnce(AcceptedDeclarationPublication) -> super::super::CertifiedPublication,
 ) -> super::super::CertifiedPublication {
     let reservation = accepted.reserved_generation();
-    let receipt = accepted.receipt.receipt().clone();
+    let receipt = accepted.accepted_join_for_test().clone();
     let intent = accepted.intent().clone();
     let semantics = paired_version(&accepted.base.public);
     let result = transition(accepted);
@@ -25,7 +25,7 @@ pub(in crate::session) fn assert_preserved_certificate(
         panic!("declaration certificate")
     };
     assert_eq!(after.reserved_generation(), reservation);
-    assert!(Arc::ptr_eq(after.receipt.receipt(), &receipt));
+    assert!(Arc::ptr_eq(after.accepted_join_for_test(), &receipt));
     assert!(Arc::ptr_eq(after.intent(), &intent));
     assert_eq!(paired_version(&after.base.public), semantics);
     result

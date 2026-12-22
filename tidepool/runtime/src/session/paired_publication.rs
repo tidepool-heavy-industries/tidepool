@@ -9,10 +9,10 @@ use tidepool_codegen::scope::ScopeId;
 use tidepool_repr::{Generation, SessionModule, SessionVarId};
 use tidepool_toolchain::compiler_world::CompletedPrivateCompilerProgress;
 use tidepool_toolchain::declaration_join::{
-    AcceptedJoin, CertifiedAuthoredDeclaration, CertifiedPublicationJoin, DeclarationExport,
-    DeclarationWrite, ExactDeclarationContext, ExactModuleIdentity, ExportIdentity,
-    ExportNamespace, InstanceInventory, JoinDecision, JoinRejection, ModuleSnapshot,
-    PublicationComposition, RejectedJoin, ReservedJoin,
+    CertifiedAuthoredDeclaration, CertifiedPublicationJoin, DeclarationExport, DeclarationWrite,
+    ExactDeclarationContext, ExactModuleIdentity, ExportIdentity, ExportNamespace,
+    InstanceInventory, JoinDecision, JoinRejection, ModuleSnapshot, PublicationComposition,
+    RejectedJoin, ReservedJoin,
 };
 
 use super::persistent::PersistentSession;
@@ -189,12 +189,12 @@ pub enum CertifiedDeclarationPublication {
 
 pub struct AcceptedDeclarationPublication {
     pub(super) base: DeclarationPublicationBase,
-    receipt: PublicationEvidence,
+    evidence: PublicationEvidence,
 }
 
-/// A publication keeps the compiler's nominal interface identity. Reusing a
-/// projection binds it to a new logical publication generation, not a new
-/// compiler request or a renamed interface.
+/// A projection keeps its own compiler receipt, including its original inputs.
+/// Reuse binds that interface to a new publication generation. The publication
+/// base owns the current writes and reservation.
 #[derive(Clone, Debug)]
 pub(crate) enum PublicationEvidence {
     NewJoin {
@@ -207,18 +207,13 @@ pub(crate) enum PublicationEvidence {
     },
 }
 
+static_assertions::assert_not_impl_any!(PublicationEvidence: std::ops::Deref);
+
 impl PublicationEvidence {
     pub(super) fn composition(&self) -> &PublicationComposition {
         match self {
             Self::NewJoin { composition, .. } => composition,
             Self::ReusedProjection { projection, .. } => projection.composition(),
-        }
-    }
-
-    pub(super) fn receipt(&self) -> &Arc<AcceptedJoin> {
-        match self {
-            Self::NewJoin { composition, .. } => composition.join(),
-            Self::ReusedProjection { projection, .. } => projection.receipt(),
         }
     }
 
@@ -246,14 +241,6 @@ impl PublicationEvidence {
             Self::NewJoin { reason, .. } => Some(reason),
             Self::ReusedProjection { .. } => None,
         }
-    }
-}
-
-impl std::ops::Deref for PublicationEvidence {
-    type Target = AcceptedJoin;
-
-    fn deref(&self) -> &Self::Target {
-        self.receipt()
     }
 }
 
@@ -366,14 +353,15 @@ fn issued_tip(
     })?;
     let (owner, exports, instances, families) = if let Some(joined) = lib.log.joined_at(generation)
     {
+        let receipt = joined.evidence.composition().join();
         (
             ExactModuleIdentity {
-                unit: joined.evidence.reserved().unit.clone(),
-                module: joined.evidence.reserved().module.clone(),
+                unit: receipt.reserved().unit.clone(),
+                module: receipt.reserved().module.clone(),
             },
-            joined.evidence.exports(),
-            joined.evidence.instances(),
-            joined.evidence.family_closure(),
+            receipt.exports(),
+            receipt.instances(),
+            receipt.family_closure(),
         )
     } else if let Some(recovered) = lib.log.recovered_at(generation) {
         (
@@ -1271,7 +1259,7 @@ impl DeclarationPublicationBase {
                 Ok(CertifiedDeclarationPublication::Accepted(
                     AcceptedDeclarationPublication {
                         base: self,
-                        receipt: PublicationEvidence::ReusedProjection {
+                        evidence: PublicationEvidence::ReusedProjection {
                             generation,
                             projection,
                         },
@@ -1375,7 +1363,7 @@ impl DeclarationPublicationBase {
             CertifiedPublicationJoin::Accepted(composition) => Ok(
                 CertifiedDeclarationPublication::Accepted(AcceptedDeclarationPublication {
                     base: self,
-                    receipt: PublicationEvidence::NewJoin {
+                    evidence: PublicationEvidence::NewJoin {
                         composition,
                         reason,
                     },
@@ -1394,12 +1382,14 @@ impl DeclarationPublicationBase {
 impl AcceptedDeclarationPublication {
     #[cfg(test)]
     pub(crate) fn recompilation_reason_for_test(&self) -> Option<&ProjectionRecompileReason> {
-        self.receipt.recompilation_reason()
+        self.evidence.recompilation_reason()
     }
 
     #[cfg(test)]
-    pub(crate) fn accepted_join_for_test(&self) -> &Arc<AcceptedJoin> {
-        self.receipt.receipt()
+    pub(crate) fn accepted_join_for_test(
+        &self,
+    ) -> &Arc<tidepool_toolchain::declaration_join::AcceptedJoin> {
+        self.evidence.composition().join()
     }
     pub fn reserved_generation(&self) -> Generation {
         self.base.reservation.generation
@@ -1420,9 +1410,10 @@ impl AcceptedDeclarationPublication {
         SessionError,
     > {
         let base = &self.base;
-        let receipt = &self.receipt;
+        let composition = self.evidence.composition();
+        let receipt = composition.join();
         tracing::debug!(target: "exomonad_harness::timing",
-            recompilation_reason = ?receipt.recompilation_reason(),
+            recompilation_reason = ?self.evidence.recompilation_reason(),
             "stage declaration publication");
         let public = &base.public;
         let binding_custody = receipt.native_binding_custody_requirements()?;
@@ -1437,7 +1428,7 @@ impl AcceptedDeclarationPublication {
                 .map_err(|error| recovery::graph_error(error_path, error))?;
             let (admitted, prepared) = graph.stage_compiler_context(
                 root,
-                &recovery::ScopedCompilerContext::new(receipt.composition().context().clone()),
+                &recovery::ScopedCompilerContext::new(composition.context().clone()),
                 previous
                     .as_ref()
                     .and_then(|surface| surface.context_root.as_ref()),
@@ -1528,7 +1519,7 @@ impl AcceptedDeclarationPublication {
 
     fn prepare_declaration(&self) -> Result<PreparedDeclarationPublication, SessionError> {
         let base = &self.base;
-        let receipt = &self.receipt;
+        let receipt = self.evidence.composition().join();
         let previous = base.basis.declaration().map(|tip| &tip.turn);
         let template = previous
             .or_else(|| base.intent.writes().first().map(|write| &write.turn))
@@ -1622,7 +1613,7 @@ impl AcceptedDeclarationPublication {
             declared_names,
             joined: JoinedDeclaration {
                 turn,
-                evidence: receipt.clone(),
+                evidence: self.evidence.clone(),
                 surface: base.surface.clone(),
             },
         })
@@ -1719,7 +1710,7 @@ pub(in crate::session) mod tests {
         let mut selection = first.base.selected_facts(report).unwrap();
         assert_eq!(
             selection.exports,
-            canonical_exports(first.receipt.exports())
+            canonical_exports(first.accepted_join_for_test().exports())
         );
         let export = selection
             .exports
@@ -1774,7 +1765,7 @@ pub(in crate::session) mod tests {
     pub(in crate::session) fn reused_projection(
         publication: &AcceptedDeclarationPublication,
     ) -> &Arc<super::super::CertifiedDeclarationProjection> {
-        match &publication.receipt {
+        match &publication.evidence {
             PublicationEvidence::ReusedProjection { projection, .. } => projection,
             PublicationEvidence::NewJoin { reason, .. } => {
                 panic!(
@@ -1850,14 +1841,14 @@ pub(in crate::session) mod tests {
     pub(in crate::session) fn canonical_join_exports(
         publication: &AcceptedDeclarationPublication,
     ) -> Vec<DeclarationExport> {
-        canonical_exports(publication.receipt.exports())
+        canonical_exports(publication.accepted_join_for_test().exports())
     }
 
     pub(in crate::session) fn projection_is_reused(
         publication: &AcceptedDeclarationPublication,
     ) -> bool {
         matches!(
-            &publication.receipt,
+            &publication.evidence,
             PublicationEvidence::ReusedProjection { .. }
         )
     }
