@@ -1667,12 +1667,9 @@ readWorldImportBasis = readWorldImportBasisWithRoots Set.empty
 readWorldImportBasisWithRoots :: Set.Set (String,String) -> WorldSourceHeaders -> WorldInputReader -> HscEnv -> WorldInputFacts
   -> [VerifiedWorldDeclarationSurface] -> [ImportIntent] -> ParsedModuleDemand -> IO WorldImportStageInputs
 readWorldImportBasisWithRoots graphDemandedRoots headers owner environment facts declarations intents parsed = do
-  -- Exact TYPE hydration registers source-less locations in its Finder. Source
-  -- presence must instead be observed under the actual captured search roots;
-  -- the subsequent canonical validator checks bytes, imports and package facts.
-  finder <- initFinderCache
-  sourceEnvironment <- WG.installWorldFinder (worldGraph "world.cell.source_headers_" headers)
-    environment {hsc_FC=finder}
+  -- The World Finder gives captured sources a fresh HOME search, excluding
+  -- source-less TYPE locations while preserving this compiler's package facts.
+  sourceEnvironment <- WG.installWorldFinder (worldGraph "world.cell.source_headers_" headers) environment
   forM_ (moduleImportRequests parsed) $ \(name,raw,boot) -> do
     let qualifier = renameRawPkgQual (hsc_unit_env environment) name raw
         home = homeUnitId (hsc_home_unit environment)
@@ -13211,12 +13208,12 @@ validateCanonicalSourceInputsWithViews interfaceViews
       originals = Map.fromList [((exactUnit artifact,exactModule artifact),iface) | (artifact,iface) <- interfaces]
       excluded = [mkModuleName (exactModule artifact) | artifact <- inputArtifacts
         , Map.notMember (exactUnit artifact,exactModule artifact) proofs]
-  finder <- liftIO initFinderCache
   let prefix = "world.cell.canonical_headers_"
-      isolated = initial {hsc_FC=finder}
   currentEnv <- case headers of
-    Nothing -> pure isolated
-    Just inputs -> liftIO (WG.installWorldFinder (worldGraph prefix inputs) isolated)
+    Nothing -> do
+      finder <- liftIO initFinderCache
+      pure initial {hsc_FC=finder}
+    Just inputs -> liftIO (WG.installWorldFinder (worldGraph prefix inputs) initial)
   setSession currentEnv
   resolved <- forM roots $ \key@(_,name) -> do
     unless (Map.member key proofs && not ("Tidepool.Session." `isPrefixOf` name)) $
