@@ -125,25 +125,13 @@ impl CheckedExecution {
         text: &str,
         extra_imports: &str,
     ) -> Arc<tidepool_extract_cmd::WorldCellRecipe> {
-        use tidepool_runtime::session::turn::TemplateSelector;
         use tidepool_runtime::session::{resident_cell_check_template, SourceImports};
         let imports = SourceImports::from_specs(extra_imports.lines()).template_text();
-        let templates = resident_workbench_templates(&self.preamble, &self.row, &imports);
         Arc::new(tidepool_extract_cmd::WorldCellRecipe {
             source: text.to_owned(),
-            template: resident_cell_check_template(&self.preamble, &self.row, &imports),
-            turn_templates: templates
-                .iter()
-                .map(|template| {
-                    let selector = match template.kind {
-                        TemplateSelector::Decl => "decl",
-                        TemplateSelector::Bind => "bind",
-                        TemplateSelector::BindDiscard => "binddiscard",
-                        TemplateSelector::Expr => "expr",
-                    };
-                    (selector.to_owned(), template.source.clone())
-                })
-                .collect(),
+            environment: tidepool_extract_cmd::WorldCellEnvironment::Custom(
+                resident_cell_check_template(&self.preamble, &self.row, &imports),
+            ),
         })
     }
 

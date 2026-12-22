@@ -16,7 +16,7 @@ import GHC.Core.Type (Type)
 import GHC.Types.Fixity (Fixity)
 import GHC.Types.Id (Id, idType)
 import GHC.Types.Unique.Set (elementOfUniqSet)
-import GHC.Unit.Module (ModuleName)
+import GHC.Unit.Module (Module, ModuleName)
 import Numeric (showHex)
 
 -- The source factory reserves this qualifier before the authored frontend.
@@ -25,10 +25,23 @@ newtype GeneratedSegmentOperations = GeneratedSegmentOperations
   { generatedSegmentQualifier :: ModuleName
   } deriving (Eq, Show)
 
+-- Only the source renderer can introduce the protected checker import.
+-- This qualifier selects syntax. The selected source and Id are checked again
+-- against the compiler input and the current HOME interface before capture.
+data SegmentChecker = LocalChecker | WorldBindings | ShippedChecker ModuleName
+  deriving (Eq, Show)
+
+typedSegmentUsesWorldEnvironment :: TypedSegmentPlan -> Bool
+typedSegmentUsesWorldEnvironment = (/= LocalChecker) . typedSegmentChecker
+
+checkerModuleName :: String
+checkerModuleName = "Tidepool.Internal.CellExpression"
+
 -- Reservations are inputs to the compiler transformation, not derived from
 -- simplified groups. The complete ordered plan has one semantic identity.
 data TypedSegmentPlan = TypedSegmentPlan
   { typedSegmentPlanRoot :: String
+  , typedSegmentChecker :: SegmentChecker
   , typedSegmentPlanItems :: [TypedItemPlan]
   , typedSegmentReservationDigest :: String
   , typedSegmentPlanDigest :: String
@@ -57,7 +70,11 @@ data TypedItemBody
 
 typedSegmentPlan :: String -> String -> [TypedItemPlan]
   -> Either TypedSegmentFailure TypedSegmentPlan
-typedSegmentPlan reservation root items = do
+typedSegmentPlan = typedSegmentPlanWithChecker LocalChecker
+
+typedSegmentPlanWithChecker :: SegmentChecker -> String -> String -> [TypedItemPlan]
+  -> Either TypedSegmentFailure TypedSegmentPlan
+typedSegmentPlanWithChecker checker reservation root items = do
   unlessPlan (length reservation == 64 && all isHexDigit reservation) InvalidReservationDigest
   unlessPlan (not (null root) && not (null items)) EmptySegmentPlan
   let ordinals = map plannedItemOrdinal items
@@ -69,7 +86,7 @@ typedSegmentPlan reservation root items = do
   unlessPlan (all validBody items) InvalidItemCaptures
   let digest = hex (SHA256.hash (BS.concat (map frame
         (["tidepool-typed-segment-plan-v2", reservation, root] ++ concatMap fields items))))
-  pure (TypedSegmentPlan root items reservation digest)
+  pure (TypedSegmentPlan root checker items reservation digest)
   where
     unique values = length values == length (nub values)
     unlessPlan condition failure = if condition then Right () else Left failure
@@ -93,9 +110,9 @@ typedSegmentPlan reservation root items = do
       replicate (2 - length rendered) '0' ++ rendered) . BS.unpack
 
 -- Only the successful frontend/extraction owner constructs these products.
--- The item sequence retains its actual enclosing-root predecessor witness.
+-- The item sequence retains the predecessor chain of the checked expression.
 data TypedSegment = TypedSegment
-  { typedSegmentOriginalRoot :: Id
+  { typedSegmentOwner :: Module
   , typedSegmentItems :: [TypedItem]
   , typedSegmentAuxiliaryRoots :: [CoreBind]
   }
@@ -106,6 +123,8 @@ data TypedSegment = TypedSegment
 data PendingTypedSegment = PendingTypedSegment
   { pendingSegmentValue :: TypedSegment
   , pendingSegmentTopIdentifiers :: [Id]
+  -- Only a checked module binding can be referenced by another declaration.
+  , pendingSegmentOriginalRoot :: Maybe Id
   }
 
 pendingSegmentItems :: PendingTypedSegment -> [TypedItem]

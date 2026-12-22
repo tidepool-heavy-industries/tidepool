@@ -1,5 +1,5 @@
 module TypedSegmentCases
-  ( typedSegmentRewriteSemantics, typedSegmentNativePreparation
+  ( typedSegmentRewriteSemantics, typedSegmentNativePreparation, typedSegmentExpressionLowering
   , typedSegmentRecordMetadataProperty, typedSegmentFixturePurpose
   ) where
 
@@ -41,7 +41,9 @@ import GHC.Types.FieldLabel (FieldSelectors(..), flHasFieldSelector, flSelector)
 import GHC.Unit.Module.ModDetails (md_types, md_insts)
 import GHC.Unit.Module.ModIface (mi_decls, mi_exports, mi_module)
 import GHC.Unit.Home.ModInfo (hm_details, hm_iface, lookupHpt)
-import GHC.Driver.Env (hsc_HPT)
+import GHC.Driver.Env (hsc_HPT, hscSetFlags)
+import GHC.Driver.Main (hscDesugar)
+import GHC.Unit.Module.ModGuts (mg_binds)
 import qualified GHC.Stg.Syntax as Stg
 import GHC.Types.SourceError (SourceError)
 import GHC.Types.SrcLoc (noSrcSpan)
@@ -54,14 +56,15 @@ import System.IO (hClose, openTempFile)
 import Tidepool.Binders
 import Tidepool.ExtractUtil (getLibdir, shaHex)
 import Tidepool.FinalizedModule (finalizedHomeModInfo)
-import Tidepool.DiagJson (Diag(..), SourceRejection(..), diagsFromSourceError)
+import Tidepool.DiagJson (Diag(..), DiagSeverity(DiagError), SourceRejection(..), diagsFromSourceError)
 import Tidepool.GhcPipeline
 import Tidepool.PreparedStg (pmModule, pmBindings, pmOriginalTopNames)
 import Tidepool.PackageWitness (PackageImportEvidence(..), PackageImportRoot(..))
 import Tidepool.SessionArtifacts
 import qualified Tidepool.Session as Session
 import Tidepool.CheckedPrefixImports (hydrateCompletedValueAliases, transformCompletedValueAliases, refineParsedDeclarationImports)
-import Tidepool.CheckedCell (typecheckNativeModule, unannotatedModule)
+import Tidepool.CheckedCell (typecheckNativeModule, unannotatedModule, mapNativeModule,
+  typecheckSegmentExpressionWithDiagnostics)
 import Tidepool.ImportSyntax (captureImportSyntax, matchDriverImports, beginImportRefinement)
 import Tidepool.ExactHydration (ExactIfaceArtifact(..), depanalSourceModules, emptyHydratedInterfaceClosure, retainInstalledInterfaceInputs, captureCompletedInterfaceInputs, hydratedExactEnvironment
   , CheckedTemplateImports(..), captureProtectedTemplateImportsAt, renderProtectedTemplateImports
@@ -174,6 +177,75 @@ typedValueAliasControl libdir root prepared = do
       check "qualifiedOriginal" boolTy
       check "shadow" boolTy
 
+-- The support module cannot supply the missing action, solver evidence or
+-- its desugar diagnostics. Exercise the real item and helper closure together.
+typedSegmentExpressionLowering :: IO ()
+typedSegmentExpressionLowering = bracket temporary removeDirectoryRecursive $ \root -> do
+  libdir <- getLibdir
+  runGhc (Just libdir) $ do
+    flags <- getSessionDynFlags
+    void (setSessionDynFlags flags {backend=noBackend, ghcLink=NoLink, importPaths=[root],
+      packageDBFlags=[PackageDB GlobalPkgDb, ClearPackageDBs]})
+    forM_ [False,True] $ \incomplete -> do
+      let owner = if incomplete then "IncompleteAction" else "CheckedAction"
+          path = root </> owner ++ ".hs"
+          template = unlines
+            [ "{-# LANGUAGE GHC2024 #-}", "{-# OPTIONS_GHC -Werror=incomplete-patterns #-}"
+            , "{{CELL_PRAGMAS}}", "module " ++ owner ++ " where"
+            , "import Control.Monad.Freer (Eff)", "{{CELL_IMPORTS}}"
+            , "instance MonadFail (Eff effects) where fail = error"
+            , "{{CELL_DECLS}}", "helper :: Int", "helper = 4"
+            , "__tidepool_cell_check :: Eff '[] ()"
+            , "__tidepool_cell_check = do { {{CELL_BODY}} ; pure () }" ]
+          prefix = "_ <- pure ("
+          action = if incomplete then "case helper > 0 of { True -> helper }" else "helper + 1"
+      source <- liftIO $ do
+        plan <- analyzeOrderedCellWithFlags flags template (prefix ++ action ++ ")\n")
+          >>= either (fail . show) pure
+        prepared <- either fail pure (prepareTypedSegmentSource (BodyTemplate template) plan
+          (replicate 64 'a') [(0,TypedSegment.ValuePlacement 1)])
+        writeFile path (preparedTypedSegmentSource prepared)
+        pure prepared
+      target <- guessTarget path Nothing Nothing
+      setTargets [target]
+      void (depanal [] False)
+      summary <- getModSummary (mkModuleName owner)
+      parsed <- parseModule summary
+      env <- hscSetFlags (ms_hspp_opts summary) <$> getSession
+      liftIO $ do
+        let plan = preparedTypedSegmentPlan source
+            rootName = TypedSegment.typedSegmentPlanRoot plan
+        syntax <- either (fail . show) pure (captureImportSyntax (pm_parsed_source parsed))
+        driver <- either (fail . show) pure (matchDriverImports syntax parsed)
+        native <- mapNativeModule (rewriteParsedSegmentRoot (preparedTypedSegmentOperations source)
+          plan (ms_hspp_opts summary)) (unannotatedModule (beginImportRefinement driver))
+        ((scope,expression),_) <- typecheckSegmentExpressionWithDiagnostics env plan native
+        when (rootName `elem` map getOccString (typeEnvIds (tcg_type_env scope)))
+          (fail "expression lowering retained a module checker binding")
+        result <- try (TypedSegment.captureTypedExpression env expression)
+        case (incomplete,result) of
+          (True, Left failure) -> do
+            let diagnostics = diagsFromSourceError failure
+                start = length prefix + 1
+                authored = Just ("<cell>",1,start,1,start + length action)
+            unless (map (\d -> (dFile d, dSeverity d)) diagnostics == [(authored,DiagError)])
+              (fail ("missing desugar error at the authored source: " ++ show diagnostics))
+          (True, Right _) -> fail "expression lowering lost a fatal pattern warning"
+          (False, Left failure) -> fail (show (diagsFromSourceError failure))
+          (False, Right pending) -> do
+            assertTypedSegmentItemRootsRegistered env pending
+            unless ("helper" `elem` map getOccString (TypedSegment.pendingSegmentSupportRoots pending))
+              (fail "the action lost its reference to the real helper")
+            closed <- TypedSegment.closeTypedSegment env [] pending
+            support <- hscDesugar env summary scope
+            (segment,installed) <- TypedSegment.installTypedSegmentRoots env closed support
+            let roots = bindersOfBinds (TypedSegment.typedSegmentRoots segment)
+                names = map varName (bindersOfBinds (mg_binds installed))
+            unless (TypedSegment.typedSegmentOwner segment == ms_mod summary
+                && length roots == 4 && all ((`elem` names) . varName) roots
+                && all ((/= rootName) . getOccString) names)
+              (fail "the expression did not install one item and its three native ABI roots")
+
 -- The owning selector performs the actual whole-source frontend, typed
 -- extraction, real thin-interface hydration, simplify and prepared STG.
 -- Execution of those item roots belongs to the runtime semantic suite.
@@ -195,6 +267,15 @@ typedSegmentNativePreparation = bracket temporary removeDirectoryRecursive $ \ro
   withResidentPipelineSelectedRequests includes $ \runRequest ->
     forM_ (zip [0 :: Int ..] preparationCases) $ \(index, (name, expected)) -> do
       fixtureBody <- case name of
+        "world-default" -> pure "import qualified Data.Proxy as TidepoolExpression\npure (3 :: Int)\n(4 :: Int)\n"
+        "world-shadow" -> do
+          shipped <- readFile (prelude </> "Tidepool/Internal/CellExpression.hs")
+          writeFile (shadowDirectory </> "CellExpression.hs") (shipped ++ "\n-- shadow\n")
+          pure "(1 :: Int)\n"
+        "world-bind" -> pure "_ <- pure ()\nanswer <- pure (4 :: Int)\nlet next = answer + 1\n"
+        "world-overlap" -> pure "import qualified Data.Proxy as TidepoolExpression\nerror \"ambiguous\"\n"
+        "world-io" -> pure "(pure () :: IO ())\n"
+        "world-wrong" -> pure "otherRow\n"
         "live-checker" -> pure "_ <- invokeChecker (4 :: Int)\n"
         "observed-checker" -> pure "(Proxy :: Proxy (TidepoolCellPure Int))\n"
         _ -> readFile (fixtures </> name ++ ".hs")
@@ -203,14 +284,18 @@ typedSegmentNativePreparation = bracket temporary removeDirectoryRecursive $ \ro
         "template-helper-use" -> readFile (fixtures </> "template-helper-definitions.hs")
         "live-checker" -> pure "invokeChecker :: Int -> Eff '[] ()\ninvokeChecker = __tidepoolCellExpression"
         _ -> pure ""
-      let template = preparationTemplateWithHelpers ("TypedPrepared" ++ show index) helpers
+      let world = "world-" `isPrefixOf` name
+          template = preparationTemplateWithChecker world ("TypedPrepared" ++ show index) helpers
       wholePlan <- analyzeOrderedCellWithFlags flags template body >>= either (fail . show) pure
       sourcePlan <- fixtureExecutableSegment name wholePlan
       let slots = [(ordinal, case sbKind (cellAnalysisVerdict item) of
                     KExpr -> TypedSegment.ExpressionPlacement
                     _ -> TypedSegment.ValuePlacement (fromIntegral (index * 100 + ordinal + 1)))
             | (ordinal, item) <- zip [0 ..] (cellPlanItems sourcePlan)]
-      source <- either fail pure (prepareTypedSegmentSource template sourcePlan (replicate 64 'c') slots)
+      source <- either fail pure (prepareTypedSegmentSource (if world then ResidentHeader template else BodyTemplate template) sourcePlan (replicate 64 'c') slots)
+      unless (preparedSegmentUsesWorldEnvironment source == world &&
+          ("import qualified Tidepool.Internal.CellExpression as " `isInfixOf` preparedTypedSegmentTemplate source)
+            == (world && name /= "world-bind")) (fail (name ++ ": checker selection"))
       let path = root </> "TypedPrepared" ++ show index ++ ".hs"
           plan = preparedTypedSegmentPlan source
           prepare packageSource sources environment admissions segment = do
@@ -246,8 +331,7 @@ typedSegmentNativePreparation = bracket temporary removeDirectoryRecursive $ \ro
                 (fail (name ++ ": expression retained a capture or generation"))
               TypedSegment.ValuePlacement _ -> pure ()
           let issued = bindersOfBinds (TypedSegment.typedSegmentRoots segment)
-          owner <- maybe (fail (name ++ ": checked root lacks an owner")) pure
-            (nameModule_maybe (varName (TypedSegment.typedSegmentOriginalRoot segment)))
+              owner = TypedSegment.typedSegmentOwner segment
           when (name `elem` ["bare-bottom", "observed-checker"] && not (null issued))
             (fail "a bare pure observation retained executable or ABI roots")
           when (name `elem` ["wildcard-action", "bang-wildcard-action", "refutable-failure"]
@@ -287,6 +371,10 @@ typedSegmentNativePreparation = bracket temporary removeDirectoryRecursive $ \ro
                 [value] -> pure value
                 _ -> fail (name ++ ": missing unique semantic witness " ++ binder)
           case name of
+            "world-default" -> unless
+              (mapMaybe (fmap TypedSegment.typedObservationLift . TypedSegment.typedItemObservation)
+                (TypedSegment.typedSegmentItems segment) == [TypedSegment.EffectfulObservation,TypedSegment.PureObservation])
+              (fail "World checker lost named effect defaulting or pure discard")
             "numeric-action-mr" -> capture "number" >>= assertInt name
             "numeric-action-nomr" -> capture "number" >>= assertInt name
             "read-later" -> capture "number" >>= assertInt name
@@ -309,10 +397,20 @@ typedSegmentNativePreparation = bracket temporary removeDirectoryRecursive $ \ro
                   && "concrete type annotation" `isInfixOf` dMessage diagnostic) diagnostics)
                 (fail (name ++ ": unresolved authored type lost its location or guidance"))
           | Just failure <- fromException exception, captureRefusal failure -> pure ()
+        (PrepareCheckerRefusal, Left exception)
+          | Just TypedSegment.UnprovedSegmentOperations <- fromException exception -> pure ()
         (PrepareSourceRefusal, Left exception)
-          | Just sourceError <- fromException exception ->
-              unless (not (null (diagsFromSourceError (sourceError :: SourceError))))
-                (fail (name ++ ": GHC source refusal has no diagnostics"))
+          | Just sourceError <- fromException exception -> do
+              let diagnostics = diagsFromSourceError (sourceError :: SourceError)
+                  expectedMessage = case name of
+                    "world-overlap" ->
+                      ["Overlapping instances for Tidepool.Internal.CellExpression.TidepoolCellExpression"
+                      ,"TidepoolExpressionX.__tidepoolCellExpression"
+                      ,"The choice depends on the instantiation of"]
+                    "world-io" -> ["native IO actions cannot run in notebook cells"]
+                    _ -> []
+              unless (any (\diagnostic -> all (\part -> part `isInfixOf` dMessage diagnostic) expectedMessage) diagnostics)
+                (fail (name ++ ": unexpected GHC source refusal: " ++ show diagnostics))
         (_, Left exception) -> fail (name ++ ": unexpected compiler failure " ++ show exception)
         (_, Right _) -> fail (name ++ ": expected compiler refusal was accepted")
   putStrLn ("native typed preparation: " ++ show (length preparationCases) ++ " fixture requests")
@@ -352,7 +450,7 @@ typedSegmentRecordMetadataProperty = bracket temporary removeDirectoryRecursive 
                     _ -> TypedSegment.ValuePlacement (fromIntegral (index * 10 + ordinal + 1)))
             | (ordinal, item) <- zip [0 ..] (cellPlanItems sourcePlan)]
       source <- either fail pure
-        (prepareTypedSegmentSource template sourcePlan (replicate 64 'a') slots)
+        (prepareTypedSegmentSource (BodyTemplate template) sourcePlan (replicate 64 'a') slots)
       let path = root </> owner ++ ".hs"
           plan = preparedTypedSegmentPlan source
           prepare packageSource sources environment admissions segment = do
@@ -637,7 +735,7 @@ assertTypedSegmentItemRootsRegistered environment pending = do
       ("repeated typed segment item root allocation changed its exact Name: "
         ++ renderNameWithUnique name ++ "; returned=" ++ renderNameWithUnique repeated)
 
-data PreparationExpected = PrepareAccepted | PrepareTypedRefusal | PrepareSourceRefusal
+data PreparationExpected = PrepareAccepted | PrepareTypedRefusal | PrepareSourceRefusal | PrepareCheckerRefusal
 
 -- The parser retains pragmas/imports as a prologue-only declaration receipt.
 -- Use its executable segment, as the production caller does, retaining that
@@ -656,7 +754,7 @@ fixtureExecutableSegment name whole = do
 preparationCases :: [(String, PreparationExpected)]
 preparationCases =
   [(name, PrepareAccepted) | name <-
-    [ "let-poly", "num-mr", "num-nomr", "num-scalar-nomr"
+    [ "world-bind", "world-default", "let-poly", "num-mr", "num-nomr", "num-scalar-nomr"
     , "numeric-action-mr", "numeric-action-nomr", "read-later", "dependent-later"
     , "nondefaultable-let", "rank-n-value", "explicit-poly", "phantom-let"
     , "scoped-equality", "nested-existential", "patterns", "strict-patterns"
@@ -668,13 +766,17 @@ preparationCases =
   ++ [(name, PrepareTypedRefusal) | name <-
     [ "unresolved-action", "unresolved-dependent"
     , "unresolved-phantom-action", "open-let", "cross-item-existential" ]]
-  ++ [(name, PrepareSourceRefusal) | name <- ["wrong-row", "wrong-observation-row", "unresolved-read"]]
+  ++ [(name, PrepareSourceRefusal) | name <- ["wrong-row", "wrong-observation-row", "unresolved-read", "world-io", "world-wrong", "world-overlap"]]
+  ++ [("world-shadow",PrepareCheckerRefusal)]
 
 preparationTemplate :: String -> String
 preparationTemplate owner = preparationTemplateWithHelpers owner ""
 
 preparationTemplateWithHelpers :: String -> String -> String
-preparationTemplateWithHelpers owner helpers = unlines
+preparationTemplateWithHelpers = preparationTemplateWithChecker False
+
+preparationTemplateWithChecker :: Bool -> String -> String -> String
+preparationTemplateWithChecker world owner helpers = unlines $
   [ "{-# LANGUAGE GHC2024, NamedDefaults, ScopedTypeVariables, TypeApplications, BangPatterns, UndecidableInstances, ExtendedDefaultRules #-}"
   , "{{CELL_PRAGMAS}}"
   , "module " ++ owner ++ " where"
@@ -689,13 +791,15 @@ preparationTemplateWithHelpers owner helpers = unlines
   , preambleDefaultDeclaration
   , "default Applicative (Eff '[])"
   , "default Monad (Eff '[])"
-  , "class TidepoolCellPure value"
+  ] ++ (if world then [] else
+  [ "class TidepoolCellPure value"
   , "instance {-# OVERLAPPABLE #-} TidepoolCellPure value"
   , "instance {-# OVERLAPPING #-} TidepoolWorkbenchTypeError.Unsatisfiable ('TidepoolWorkbenchTypeError.Text \"an Eff action must use the current workbench effect row\") => TidepoolCellPure (Eff effects value)"
   , "class TidepoolCellExpression value where { __tidepoolCellExpression :: value -> Eff '[] () }"
   , "instance {-# OVERLAPPING #-} (effects ~ '[]) => TidepoolCellExpression (Eff effects value) where { __tidepoolCellExpression action = action >> pure () }"
   , "instance {-# OVERLAPPABLE #-} TidepoolCellPure value => TidepoolCellExpression value where { __tidepoolCellExpression _ = pure () }"
-  , "{{CELL_DECLS}}"
+  ]) ++
+  [ "{{CELL_DECLS}}"
   , helpers
   , "__tidepool_cell_check :: Eff '[] ()"
   , "__tidepool_cell_check = do {"
@@ -732,7 +836,7 @@ typedSegmentRewriteSemantics = bracket temporary removeDirectoryRecursive $ \roo
       let slots = [(ordinal, TypedSegment.ValuePlacement (fromIntegral (ordinal + 1)))
             | ordinal <- [0 .. length (cellPlanItems parsed) - 1]]
       prepared <- either fail pure
-        (prepareTypedSegmentSource template parsed (replicate 64 'b') slots)
+        (prepareTypedSegmentSource (BodyTemplate template) parsed (replicate 64 'b') slots)
       let original = preparedTypedSegmentSource prepared
           sourcePath = root </> ordinary ++ ".hs"
       writeFile sourcePath (original ++ oracleEntry (preparedTypedSegmentPlan prepared))

@@ -193,14 +193,16 @@ Standalone toolchain APIs retain their resolution contract in
 
 ## Exact-scope transport
 
-Worker requests use `TPREQ034`. Field 57 acquires one world without source
+Worker requests use `TPREQ036`. Field 57 acquires one world without source
 request fields; field 58 queries public module metadata through the same
 `CompilerRequest` executor admission. Field 64 projects the logical World,
 ordered lexical import lines and optional declaration module for syntax planning
 under the rooted worker's producer and parser flags. It neither acquires a World
 nor authorizes source selection. Field 60 re-parses the recipe against the held
 World and checks the plan and reserved slots before preparation. Field 59 is
-retired. `TPCELLPLAN9` binds an operand semantic identity
+retired. `TPCELLPLAN10` binds the authored source and the exact tagged environment.
+The resident variant carries its header and one effect row. Custom environments
+carry a complete checking template. The receipt also binds an operand semantic identity
 (exposure and full selected reference including its row-fact CID), independent
 of request-local descriptor paths. Preparation verifies the descriptor SHA256
 and recomputes that identity after exact row/dependency admission, before
@@ -244,10 +246,12 @@ the actual item/native-group witnesses and published declaration runtime roots.
 Those roots include all published instance dictionaries, class defaults and
 pattern implementations; an unpublished unused helper creates no runtime value
 obligation. Earlier captures retain their original scope, seal and stage
-witness. `TPCWPREP11` reports typed plans, per-item proofs and an ordered
-stage table. The matched worker and host accept `TPCWDISCARD1` for a checked
-pure observation alongside `TPCWITEM3` and `TPCWORIGINAL1`. Older hosts refuse
-the new item shape. The enclosing manifest still binds each item by digest.
+witness. `TPCWPREP12` reports typed plans, per-item proofs and an ordered
+stage table. Resident expressions use `TPCWPRIVATE1` for executable entries
+and `TPCWDISCARD2` for checked pure observations. Custom templates retain
+`TPCWITEM3` and `TPCWDISCARD1`. Declarations use `TPCWORIGINAL1`. The
+environment determines the allowed entry kind before linking. The enclosing
+manifest binds each item by digest.
 Each stage carries its exact compiler
 input references separately from its selected runtime references and names its
 sealed source, ordered module manifest and certificate under
@@ -272,8 +276,13 @@ union of selected references is derived only for native preparation. A transitiv
 capture, preserving its original witness. The table grants no runtime
 value permission.
 
-The private `TPCWSOURCE7` receipt binds the stage identity and the 32-byte
-captured source domain seal at field 10 (zero-based). Worker-local root labels
+The private `TPCWSOURCE8` receipt binds the stage identity and the 32-byte
+captured source domain seal at field 10 (zero-based). HOME role masks combine
+authored (1), inherited (2) and compiler-protected (4) occurrences. Only a
+protected import parsed from the checker itself adds bit 8 alongside bit 4.
+Compiler-inserted imports such as automatic Generic and Display support retain
+bit 4 alone. The checked value uses bit 8 to select roots within the matching
+stage's original canonical custody. Worker-local root labels
 stay inside the compiler. Each live stage seals `dependencies.cbor` as its
 fresh dependency evidence. Its `TPCWDEPS2` descriptor binds the source domain,
 generated source and module rows with their insertion positions, and the
@@ -289,8 +298,13 @@ paths. Only the fresh descriptor can name `@generated-source`. World resolution
 rows keep the import key and selected path with an empty `candidates` array.
 The ordered capture determines the complete search. Stage issuance checks
 support bytes and import winners once through `Tidepool.WorldSources`.
-Completion consumes that stage's receipt and rechecks the generated target
-on disk against its issued snapshot.
+Private expressions retain their generated target in memory. TPCWPREP12
+binds each stage path and UTF-8 byte length to the ordered checked source.
+Rust consumes every byte exactly once and verifies the common output digest
+for that stage. A private item's `PrivateBind` turn carries only binder names,
+variant, captures and sites. Its checked item supplies the source range.
+Custom templates and declaration stages still require a
+physical file checked against its issued snapshot at completion.
 Ordinary and exact compilation retain their physical `dependencies.json`.
 Exact source selections still embed physical evidence and recheck earlier
 filesystem candidates.
@@ -632,7 +646,7 @@ signatures supply the exact type authority.
 
 Parser receipts use `TPCELLPLAN3`, including the parser-owned
 action/let/recursive binding form. The parser-only `--cell-plan` operation
-supplies syntax decisions. World cell planning uses `TPCELLPLAN9` and parses the
+supplies syntax decisions. World cell planning uses `TPCELLPLAN10` and parses the
 recipe with its projected lexical syntax. The receipt binds
 the logical World, producer, recipe and operand seal, and survives END and worker
 replacement. Receiving admission validates its current physical realization
@@ -644,10 +658,15 @@ Native preparation owns source validation, checking and executable captures. Ret
 native installers, catalogs, inspection and activation previews retain their
 distinct request paths.
 
-Each executable inference segment has one successful authored frontend and
-one canonical finalized module with all its kept entry roots. Descriptors retain
-actual GHC capture Ids, their types and Name-keyed fixities; Session's existing
-decoder supplies the global Ids substituted into later roots before simplification.
+Each executable inference segment has one successful authored frontend.
+Resident expressions keep the tidied Core roots and ordered orphan and
+family-instance owners directly. The private driver cannot define a type,
+instance or rule and never enters the HOME interface table. Support and
+declaration modules retain their own finalized interfaces. Descriptors retain
+actual GHC capture Ids, their types and Name-keyed fixities. Session typechecks
+the freshly issued thin interface with the issuing NameCache and substitutes
+its HPT globals into later roots before simplification. External readers decode
+the captured bytes with their own NameCache before the same typecheck.
 Held-world item identities pair the admitted authored source fingerprint with
 its reserved ordinal and slot before segment rendering. Original and executable
 receipt writers consume that issued identity. Generated instances and retry

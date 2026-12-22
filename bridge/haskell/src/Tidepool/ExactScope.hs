@@ -100,6 +100,7 @@ import System.Environment (lookupEnv)
 import Text.Read (readMaybe)
 import Tidepool.ExactHydration (ExactIfaceArtifact(..), sameExactInterfaceIdentity, checkedValueOwner, CheckedTemplateInterface(..), RequestIfaceDecoder, newRequestIfaceDecoder, newAdmissionIfaceDecoder, pruneRequestIfaceDecoder, CapturedInterfaceInputs, readCapturedExactIfaceArtifacts, readCapturedExactIfaceClosureWithCheckedValues, selectVerifiedExactInterfaceProducts, VerifiedExactInterface, verifiedExactInterface, verifiedExactInterfaceBody, capturedInterfaceInputs, hydratedExactEnvironment, hydratedExactInputs, admitCheckedValueInterface, admitCheckedValueInputs, HydratedInterfaceClosure, mergeHydratedInterfaceClosures, hydrateInterfaceInputsWithPrior)
 import GHC.Unit.Module.ModIface (ModIface, mi_module)
+import Tidepool.ExactHydration (ActivationPreviewTarget(..), validateActivationPreviewTarget)
 import Tidepool.ArtifactBytes (ArtifactBytes, captureArtifactBytes, FileOffer, deliverArtifact, DeliveredArtifact, deliveredBody, deliveredByHost, artifactBytes, artifactDigestBytes, artifactSha256, checkArtifactSeal)
 import Tidepool.RequestInputs (RequestOriginalInputs, RequestInputReader, RequestInputTokenReader, withCapturedRequestInputTokens, capturedRequestInputToken, requestInputRetained, requestInputCount, retainRequestEncodedBytes, captureRequestInputs, captureRequestInputTokens, mergeRequestInputs, aliasRequestInputs, capturedRequestInput, CapturedOriginalContent, emptyCapturedOriginalContent, OriginalInputReference(..), continueRequestInputs, selectedOriginalContent, capturedOriginalContentBytes, capturedOriginalContentKeys, mergeCapturedOriginalContent, requestCaptureByteLimit, requestInputBytes, requestInputBodies, transferRequestInputBodies, editDirectRequestInputBodies)
 import Tidepool.Session (Generation(..), SessionModule(..), SessionModuleKind(..), parseSessionModule, isReservedSessionModuleName, sessionModuleString)
@@ -247,7 +248,7 @@ data ActivationPreviewAdmission = ActivationPreviewAdmission
   , previewInputSignature :: CheckedSignature
   , previewInputWitness :: BS.ByteString
   , previewOriginalInterfaces :: [CheckedTemplateInterface]
-  , previewOriginalTarget :: (String,String)
+  , previewOriginalTarget :: ActivationPreviewTarget
   } deriving (Eq, Show)
 
 scopeActivationPreview :: ExactScope -> Maybe ActivationPreviewAdmission
@@ -2052,18 +2053,21 @@ bindCapturedPurposeValues scope inputs = do
 
 validatePreviewOriginalTarget :: ExactScope -> Map.Map (String,String) ExactInterfaceEvidence -> IO ()
 validatePreviewOriginalTarget scope evidence = forM_ (scopeActivationPreview scope) $ \admission -> do
-  let target = previewOriginalTarget admission
-      selected = [interface | interface <- previewOriginalInterfaces admission
-        , (templateInterfaceUnit interface,templateInterfaceModule interface) == target]
-  seal <- case selected of
-    [interface] -> pure (templateInterfaceSha256 interface)
-    _ -> fail "activation preview lacks its exact original target graph owner"
-  unless (any (\(interface,_,_) -> (exactUnit interface,exactModule interface) == target
-      && exactSha256 interface == seal) (scopeInterfaces scope))
-    (fail "activation preview original target interface differs from its graph seal")
-  case Map.lookup target evidence of
-    Just ModuleInterfaceEvidence{} -> pure ()
-    _ -> fail "activation preview original target lacks canonical module authority"
+  let captured = Map.fromList [((exactUnit iface,exactModule iface),exactSha256 iface)
+        | (iface,_,_) <- scopeInterfaces scope]
+  forM_ (previewOriginalInterfaces admission) $ \iface ->
+    unless (Map.lookup (templateInterfaceUnit iface,templateInterfaceModule iface) captured
+        == Just (templateInterfaceSha256 iface))
+      (fail "activation preview original interface differs from its graph seal")
+  case previewOriginalTarget admission of
+    InterfacePreviewTarget target -> case Map.lookup target evidence of
+      Just ModuleInterfaceEvidence{} -> pure ()
+      _ -> fail "activation preview original target lacks canonical module authority"
+    PrivatePreviewTarget target _ _ orphans families -> do
+      when (Map.member target captured)
+        (fail "activation preview private target conflicts with a captured interface")
+      unless (all (\key -> fst key /= "main" || Map.member key captured) (orphans ++ families))
+        (fail "activation preview private HOME witness is not retained")
 
 -- A bounded read also closes the stat/read growth race without allocating an
 -- unbounded input.
@@ -4988,11 +4992,15 @@ decodeScope = do
         originalInputs <- templateInterfaces
         unless (all ((== "main") . templateInterfaceUnit) originalInputs)
           (fail "activation renderer original graph belongs to another home unit")
-        array 2
-        originalTarget <- (,) <$> nonempty <*> nonempty
-        unless (originalTarget `elem` [(templateInterfaceUnit input,templateInterfaceModule input)
-            | input <- originalInputs])
-          (fail "activation renderer original target leaves its sealed graph")
+        originalTarget <- decodeListLen >>= \case
+          2 -> InterfacePreviewTarget <$> ((,) <$> nonempty <*> nonempty)
+          6 -> do
+            magic <- string
+            unless (magic == "TPCWPRIVATE1") (fail "unsupported activation preview private target")
+            PrivatePreviewTarget <$> owner <*> decodeBytes <*> bounded 4096 owner
+              <*> bounded 65536 owner <*> bounded 65536 owner
+          _ -> fail "invalid activation preview original target"
+        either fail pure (validateActivationPreviewTarget originalInputs originalTarget)
         paths <- includePaths
         pure (ExactActivationPreviewPurpose (ActivationPreviewAdmission originalDigest budget
           templateSha native witness originalInputs originalTarget) paths)

@@ -235,15 +235,15 @@ pub use view::{hide_preamble_exports, HaskellTypeSource, SessionCompileView, Sou
 pub use workbench::WorkbenchPresentationOutcome;
 pub use workbench::{
     classify_workbench_item, escape_workbench_haskell_string, normalize_workbench_input,
-    resident_cell_check_template, resident_workbench_templates, run_block_sequence,
-    ActorOutputReference, BlockExecution, BlockSequenceOutcome, CommittedBlock, MetaCommandLine,
-    ParsedBlock, WorkSequence, WorkbenchBinding, WorkbenchBindingKind, WorkbenchCellItemKind,
-    WorkbenchCellSourceItem, WorkbenchDiscovery, WorkbenchDisplayOutput, WorkbenchDisplayPage,
-    WorkbenchDisplayPublication, WorkbenchDisplayPublicationIdentity, WorkbenchExecutionId,
-    WorkbenchFailureLayer, WorkbenchFailurePoint, WorkbenchItem, WorkbenchItemReceipt,
-    WorkbenchItemStatus, WorkbenchNotPublishedReason, WorkbenchOperationDisposition,
-    WorkbenchOperationId, WorkbenchOperationReceipt, WorkbenchPublicationOutcome,
-    WorkbenchResponse, WorkbenchRunStatus, WorkbenchTerminalTransfer,
+    resident_cell_check_template, resident_workbench_templates, resident_world_cell_environment,
+    run_block_sequence, ActorOutputReference, BlockExecution, BlockSequenceOutcome, CommittedBlock,
+    MetaCommandLine, ParsedBlock, WorkSequence, WorkbenchBinding, WorkbenchBindingKind,
+    WorkbenchCellItemKind, WorkbenchCellSourceItem, WorkbenchDiscovery, WorkbenchDisplayOutput,
+    WorkbenchDisplayPage, WorkbenchDisplayPublication, WorkbenchDisplayPublicationIdentity,
+    WorkbenchExecutionId, WorkbenchFailureLayer, WorkbenchFailurePoint, WorkbenchItem,
+    WorkbenchItemReceipt, WorkbenchItemStatus, WorkbenchNotPublishedReason,
+    WorkbenchOperationDisposition, WorkbenchOperationId, WorkbenchOperationReceipt,
+    WorkbenchPublicationOutcome, WorkbenchResponse, WorkbenchRunStatus, WorkbenchTerminalTransfer,
 };
 
 pub use turn::{

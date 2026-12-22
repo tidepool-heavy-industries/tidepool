@@ -61,11 +61,12 @@ fn shipped_world_scaffold_scopes_equality_with_a_custom_prelude() {
     );
     let specification = fixture_cell_recipe(&recipe, "1 :: Int\n", &SourceImports::new());
     let mut unqualified = (*specification).clone();
-    assert!(unqualified.template.contains("TidepoolWorkbenchEquality.~"));
-    unqualified.template = unqualified
-        .template
-        .replace("TidepoolWorkbenchEquality.~", "~");
-    // The immutable source recipe, submitted cell and turn templates are identical.
+    let tidepool_extract_cmd::WorldCellEnvironment::Custom(template) = &mut unqualified.environment
+    else {
+        panic!("fixture requires a custom scaffold");
+    };
+    assert!(template.contains("TidepoolWorkbenchEquality.~"));
+    *template = template.replace("TidepoolWorkbenchEquality.~", "~");
     // Only the equality operator in the shipped whole-cell scaffold changes.
     let error = prepare(&recipe, Arc::new(unqualified))
         .expect_err("the custom Prelude does not supply the unqualified equality operator");

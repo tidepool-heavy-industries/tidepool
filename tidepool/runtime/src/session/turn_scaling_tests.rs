@@ -1359,7 +1359,10 @@ fn assert_checked_native_entries<H>(
         .unwrap();
     let requirements = context
         .artifact_view()
-        .native_requirements_from_roots(&[first_native.typed_entry().native_requirement_root()])
+        .native_requirements_from_roots(&[first_native
+            .typed_entry()
+            .native_requirement_root()
+            .expect("HOME fixture")])
         .unwrap();
     assert!(
         !requirements.bindings.is_empty(),
@@ -1408,7 +1411,10 @@ pub(super) fn assert_checked_capture_refusals(
         .unwrap();
     let requirements = context
         .artifact_view()
-        .native_requirements_from_roots(&[proof.typed_entry().native_requirement_root()])
+        .native_requirements_from_roots(&[proof
+            .typed_entry()
+            .native_requirement_root()
+            .expect("HOME fixture")])
         .unwrap();
     let settled = reservation
         .snapshot()
@@ -1511,7 +1517,10 @@ fn assert_segment_shape(
         // The entry stub can call a selected original helper that demands
         // a live capture. Inspect that sealed group closure, not the
         // stub's direct globals or every group in the source capsule.
-        let root = native.typed_entry().native_requirement_root();
+        let root = native
+            .typed_entry()
+            .native_requirement_root()
+            .expect("HOME fixture");
         assert!(matches!(
             root,
             tidepool_toolchain::artifact_inventory::NativeRequirementRoot::Group { .. }
@@ -1523,8 +1532,7 @@ fn assert_segment_shape(
         let prior_captures = program.items()[..index]
             .iter()
             .flat_map(|prior| {
-                let DecodedTurnOut::Bind { bound, .. } =
-                    decode_turn_out(prior.native_turn_bytes().unwrap()).unwrap()
+                let DecodedTurnOut::Bind { bound, .. } = decode_checked_turn_out(prior).unwrap()
                 else {
                     panic!("the count gate's prior action must issue actual bindings");
                 };
@@ -1562,9 +1570,7 @@ fn assert_segment_shape(
             );
         } else if matches!(shape, SegmentWorkShape::CaptureChain(_)) {
             let prior = &program.items()[index - 1];
-            let DecodedTurnOut::Bind { bound, .. } =
-                decode_turn_out(prior.native_turn_bytes().unwrap()).unwrap()
-            else {
+            let DecodedTurnOut::Bind { bound, .. } = decode_checked_turn_out(prior).unwrap() else {
                 panic!("the count gate's prior action must issue an actual binding");
             };
             assert_eq!(bound.len(), 1);
@@ -3288,8 +3294,7 @@ fn generic_program_admission_preserves_delayed_capture_prefix() {
             let captures = program.items()[..6]
                 .iter()
                 .map(|item| {
-                    let DecodedTurnOut::Bind { bound, .. } =
-                        decode_turn_out(item.native_turn_bytes().unwrap()).unwrap()
+                    let DecodedTurnOut::Bind { bound, .. } = decode_checked_turn_out(item).unwrap()
                     else {
                         panic!("action must have a bind recipe")
                     };
@@ -3317,7 +3322,9 @@ fn generic_program_admission_preserves_delayed_capture_prefix() {
                 let entry = native.typed_entry();
                 let requirements = context
                     .artifact_view()
-                    .native_binding_requirements_from_roots(&[entry.native_requirement_root()])
+                    .native_binding_requirements_from_roots(&[entry
+                        .native_requirement_root()
+                        .expect("HOME fixture")])
                     .unwrap();
                 if index < 3 {
                     assert!(
@@ -3325,7 +3332,7 @@ fn generic_program_admission_preserves_delayed_capture_prefix() {
                         "early independent item demanded a future capture"
                     );
                     let NativeRequirementRoot::Group { artifact, .. } =
-                        entry.native_requirement_root()
+                        entry.native_requirement_root().expect("HOME fixture")
                     else {
                         panic!("typed entry must select one exact group")
                     };

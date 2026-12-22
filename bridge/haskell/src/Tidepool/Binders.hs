@@ -42,7 +42,7 @@ module Tidepool.Binders
   , renderDeclarationForTemplate
   , renderDeclarationForTemplateWithImports, locatedImportsRendering
   , splitCellWithFlags
-  , CellAnalysisItem(..), CellBindingForm(..)
+  , CellAnalysisItem(..), CellBindingForm(..), cellStatementSource
   , CellAnalysisSourceItem(..)
   , analyzeCellWithFlags
   , analyzeCell
@@ -50,7 +50,8 @@ module Tidepool.Binders
   , defaultParserDynFlags, templateParserFlags, sourceModuleFlags
   , renderCellCheckSource, renderCellCheckSourceWithLineOffset
   , renderCellCheckSourceWithImports
-  , PreparedTypedSegmentSource(..), prepareTypedSegmentSource, prepareWorldTypedSegmentSource
+  , PreparedTypedSegmentSource(..), preparedSegmentUsesWorldEnvironment, prepareTypedSegmentSource
+  , SegmentTemplate(..), prepareWorldTypedSegmentSource
   , CellExpressionPlan(..), ExpressionLiftPlan(..)
   , CheckedBinderPin(..)
     -- * Turn-mode template selection (--turn)
@@ -101,7 +102,8 @@ import qualified Data.Text as T
 import Data.Word (Word64)
 import Tidepool.ExtractUtil (getLibdir)
 import Tidepool.TypedSegment.Types
-  ( TypedSegmentPlan, typedSegmentPlan, typedSegmentPlanDigest, GeneratedSegmentOperations(..)
+  ( TypedSegmentPlan, typedSegmentPlanWithChecker, typedSegmentPlanDigest, GeneratedSegmentOperations(..)
+  , SegmentChecker(..), checkerModuleName, typedSegmentUsesWorldEnvironment
   , TypedItemPlan(..), TypedItemPlacement(..), TypedItemBody(..) )
 import Tidepool.CheckedCell
   ( renderCheckedTypeWitness, renderRequestTypeSignatures
@@ -578,11 +580,27 @@ data CellBindingForm = ActionBinding | LetBinding | RecursiveBinding
 data CellAnalysisItem = CellAnalysisItem
   { cellAnalysisSpan :: CellSourceSpan
   , cellAnalysisSource :: String
+  , cellStatementBounds :: Maybe (Int, Int)
   , cellAnalysisVerdict :: StmtBinders
   , cellAnalysisSourceItems :: [CellAnalysisSourceItem]
   , cellAnalysisPrologueOnly :: Bool
   , cellAnalysisBindingForm :: Maybe CellBindingForm
   } deriving (Eq, Show)
+
+-- A complete line can include empty statement separators. Keep the complete
+-- source and span in the receipt. Only the standalone statement parser needs
+-- those separators blanked, outside GHC's own statement span.
+cellStatementSource :: CellAnalysisItem -> String
+cellStatementSource item = case cellStatementBounds item of
+  Nothing -> source
+  Just (start,end) ->
+    let (before,fromStart) = splitAt start source
+        (statement,after) = splitAt (end - start) fromStart
+     in map blankSeparator before ++ statement ++ map blankSeparator after
+  where
+    source = cellAnalysisSource item
+    blankSeparator ';' = ' '
+    blankSeparator character = character
 
 -- | One original source item retained beneath its execution item. Declaration
 -- items are compiled as one group, but receipts still need their individual
@@ -679,6 +697,9 @@ analyzeCellWithGrouping ordered inherited dflags template source = do
           _ -> Right CellAnalysisItem
               { cellAnalysisSpan = cellSourceSpan item
               , cellAnalysisSource = cellSourceText item
+              , cellStatementBounds = case fragment of
+                  CompleteSourceLine _ bounds -> bounds
+                  ParsedStatementSpan {} -> Nothing
               , cellAnalysisVerdict = verdict
               , cellAnalysisSourceItems =
                   [ CellAnalysisSourceItem
@@ -722,6 +743,7 @@ analyzeCellWithGrouping ordered inherited dflags template source = do
                 , cellEndColumn = cellEndColumn lastSpan'
                 }
             , cellAnalysisSource = concatMap locatedDeclaration declarations ++ generated
+            , cellStatementBounds = Nothing
             , cellAnalysisVerdict = StmtBinders
                 KDecl
                 (nub (concatMap sbBinders verdicts))
@@ -743,11 +765,11 @@ analyzeCellWithGrouping ordered inherited dflags template source = do
 -- line and an exact parsed statement span. Preserve that distinction until the
 -- parser issues the position-preserving source consumed by both renderers.
 data ExecutableSourceFragment
-  = CompleteSourceLine CellSourceItem
+  = CompleteSourceLine CellSourceItem (Maybe (Int,Int))
   | ParsedStatementSpan CellSourceSpan String
 
 positionedExecutableSource :: ExecutableSourceFragment -> CellSourceItem
-positionedExecutableSource (CompleteSourceLine item) = item
+positionedExecutableSource (CompleteSourceLine item _) = item
 positionedExecutableSource (ParsedStatementSpan sourceSpan source) = CellSourceItem
   { cellSourceSpan = sourceSpan
   , cellSourceText = replicate (cellStartColumn sourceSpan - 1) ' ' ++ source
@@ -768,8 +790,14 @@ refineExecutableSourceItems flags item
             terminal : reversed
               | length reversed > 1 && isSyntheticTerminal terminal ->
                   traverse (refine parsedState) (reverse reversed)
-            terminal : [authored] | isSyntheticTerminal terminal ->
-              Right [(CompleteSourceLine item, classifyWithFlagsExactFormUsing flags source
+            terminal : [authored] | isSyntheticTerminal terminal -> do
+              bounds <- case getLocA authored of
+                RealSrcSpan span' _ | elem ';' source -> do
+                  start <- sourceOffset (realSrcSpanStart span')
+                  end <- sourceOffset (realSrcSpanEnd span')
+                  pure (Just (start,end))
+                _ -> pure Nothing
+              Right [(CompleteSourceLine item bounds, classifyWithFlagsExactFormUsing flags source
                 (ParsedStatement parsedState authored))]
             _ -> parseFailure
         _ -> parseFailure
@@ -777,7 +805,7 @@ refineExecutableSourceItems flags item
   where
     source = cellSourceText item
     originalClassification = classifyWithFlagsExactForm flags source
-    unchanged = Right [(CompleteSourceLine item, originalClassification)]
+    unchanged = Right [(CompleteSourceLine item Nothing, originalClassification)]
     parseFailure = case cellSourceDanglingOperator item of
       Just operatorText -> Left (CellDanglingOperatorFailure (cellSourceSpan item) operatorText)
       Nothing -> Left (CellStatementParseFailure (cellSourceSpan item))
@@ -990,18 +1018,28 @@ data PreparedTypedSegmentSource = PreparedTypedSegmentSource
   , preparedTypedSegmentImports :: ImportRendering
   }
 
-prepareTypedSegmentSource :: String -> CellSourcePlan -> String
+preparedSegmentUsesWorldEnvironment :: PreparedTypedSegmentSource -> Bool
+preparedSegmentUsesWorldEnvironment = typedSegmentUsesWorldEnvironment . preparedTypedSegmentPlan
+
+prepareTypedSegmentSource :: SegmentTemplate -> CellSourcePlan -> String
   -> [(Int, TypedItemPlacement)] -> Either String PreparedTypedSegmentSource
 prepareTypedSegmentSource template sourcePlan reservation slots =
-  snd <$> renderTypedSegment (Right . literalImportRendering) template sourcePlan reservation slots
+  snd <$> renderTypedSegment StandaloneSegment template sourcePlan reservation slots
 
--- The admission identity commits to the canonical CellCheck source. The final
+data SegmentTemplate = BodyTemplate String | ResidentHeader String
+
+-- Standalone probes also exercise the shipped checker under the ordinary
+-- module frontend. Only a resident World owns a separate statement plan.
+data SegmentContext = StandaloneSegment | WorldSegment
+
+-- The World identity includes the sealed source plan. Resident cells keep
+-- their statements in that plan and render only the support module. The final
 -- TidepoolScaffold_<hex> name cannot introduce a reserved __tidepool_segment_
 -- identifier or TidepoolResume qualifier, so the same freshness decisions hold.
-prepareWorldTypedSegmentSource :: [String] -> String -> CellSourcePlan -> String
+prepareWorldTypedSegmentSource :: [String] -> SegmentTemplate -> CellSourcePlan -> String
   -> [(Int, TypedItemPlacement)] -> Either String (String,PreparedTypedSegmentSource)
 prepareWorldTypedSegmentSource fields checking sourcePlan reservation slots = do
-  (protected,canonical) <- renderTypedSegment checkingModuleRendering checking sourcePlan reservation slots
+  (protected,canonical) <- renderTypedSegment WorldSegment checking sourcePlan reservation slots
   let owner = generatedScaffoldModuleName (fields ++ [reservation,preparedTypedSegmentSource canonical])
   template <- fillCheckingModule owner protected
   source <- fillCheckingModule owner (preparedTypedSegmentImports canonical)
@@ -1010,10 +1048,13 @@ prepareWorldTypedSegmentSource fields checking sourcePlan reservation slots = do
                         , preparedTypedSegmentImports=source })
 
 -- Private helpers avoid authored syntax, including capture companions.
-renderTypedSegment :: (String -> Either String ImportRendering) -> String -> CellSourcePlan -> String
+renderTypedSegment :: SegmentContext -> SegmentTemplate -> CellSourcePlan -> String
   -> [(Int, TypedItemPlacement)] -> Either String (ImportRendering,PreparedTypedSegmentSource)
-renderTypedSegment capture template sourcePlan reservation slots = do
-  let items = cellPlanItems sourcePlan
+renderTypedSegment context rendering sourcePlan reservation slots = do
+  let template = case rendering of
+        BodyTemplate body -> body
+        ResidentHeader header -> header
+      items = cellPlanItems sourcePlan
       occupied = template ++ concatMap cellAnalysisSource items
       fresh candidate | candidate `isInfixOf` occupied = fresh (candidate ++ "X")
                       | otherwise = candidate
@@ -1042,17 +1083,29 @@ renderTypedSegment capture template sourcePlan reservation slots = do
           Right (TypedItemPlan ordinal entry ExpressionPlacement (ObservationItem (reserve "probe" ordinal)))
         _ -> Left "typed segment reservation differs from its parser statement form"
     | (item, (ordinal, placement)) <- zip items slots ]
-  plan <- either (Left . show) Right (typedSegmentPlan reservation root planned)
-  -- The compiler support import selects its pinned package rather than home source.
+  let (checker,checkerImport) = case rendering of
+        BodyTemplate _ -> (LocalChecker,"")
+        ResidentHeader _
+          | any ((== ExpressionPlacement) . plannedItemPlacement) planned ->
+              let alias = freshQualifier "TidepoolExpression"
+              in (ShippedChecker alias, "import qualified " ++ checkerModuleName ++ " as " ++ moduleNameString alias ++ "\n")
+          | otherwise -> (WorldBindings,"")
+  plan <- either (Left . show) Right (typedSegmentPlanWithChecker checker reservation root planned)
   protected <- replaceOnce "{{CELL_PRAGMAS}}"
     "{{CELL_PRAGMAS}}\n{-# LANGUAGE PackageImports #-}" template
     >>= replaceOnce "{{CELL_IMPORTS}}"
-      ("import qualified \"tidepool-resume\" Tidepool.Internal.Resume as " ++ moduleNameString qualifier ++ "\n{{CELL_IMPORTS}}")
-  tracked <- capture protected
-  (rendered, generatedLineOffset) <- renderCellSourceWithImports False tracked sourcePlan
-  renamedRoot <- replaceImportRendering "__tidepool_cell_check ::" (literalImportRendering (root ++ " ::")) rendered
-    >>= replaceImportRendering "__tidepool_cell_check =" (literalImportRendering (root ++ " ="))
-  let sealed = appendImportRendering renamedRoot (literalImportRendering
+      ("import qualified \"tidepool-resume\" Tidepool.Internal.Resume as " ++ moduleNameString qualifier ++ "\n" ++ checkerImport ++ "{{CELL_IMPORTS}}")
+  tracked <- case context of
+    StandaloneSegment -> pure (literalImportRendering protected)
+    WorldSegment -> checkingModuleRendering protected
+  (rendered, generatedLineOffset) <- case (context,rendering) of
+    (WorldSegment,ResidentHeader _) -> renderCellPrologueWithImports tracked (cellPlanPrologue sourcePlan)
+    _ -> do
+      (body, offset) <- renderCellSourceWithImports False tracked sourcePlan
+      renamed <- replaceImportRendering "__tidepool_cell_check ::" (literalImportRendering (root ++ " ::")) body
+        >>= replaceImportRendering "__tidepool_cell_check =" (literalImportRendering (root ++ " ="))
+      pure (renamed, offset)
+  let sealed = appendImportRendering rendered (literalImportRendering
         ("\n-- tidepool-typed-segment-plan-v2 " ++ typedSegmentPlanDigest plan ++ "\n"))
   pure (tracked,PreparedTypedSegmentSource plan (importRenderingSource sealed) protected generatedLineOffset
     (GeneratedSegmentOperations qualifier) sealed)
@@ -1071,21 +1124,25 @@ renderCellSourceWithLineOffset checking template plan = do
   (rendered, offset) <- renderCellSourceWithImports checking (literalImportRendering template) plan
   pure (importRenderingSource rendered, offset)
 
-renderCellSourceWithImports :: Bool -> ImportRendering -> CellSourcePlan -> Either String (ImportRendering,Int)
-renderCellSourceWithImports checking template plan = do
+renderCellPrologueWithImports :: ImportRendering -> SourcePrologue -> Either String (ImportRendering,Int)
+renderCellPrologueWithImports template prologue = do
+  let pragmas = concatMap ((++ "\n") . locatedPragmaSource) (prologuePragmas prologue)
+      imports = locatedImportsRendering (prologueImports prologue)
   withPragmas <- replaceImportRendering "{{CELL_PRAGMAS}}" (literalImportRendering pragmas) template
   withImports <- replaceImportRendering "{{CELL_IMPORTS}}" imports withPragmas
-  (prepared, defaultLineOffset) <- qualifyCompilerDefaultRendering (prologueCompilerDefault (cellPlanPrologue plan))
-    (concatMap locatedImportNamespaces (prologueImports (cellPlanPrologue plan))) withImports
+  (prepared, defaultLineOffset) <- qualifyCompilerDefaultRendering (prologueCompilerDefault prologue)
+    (concatMap locatedImportNamespaces (prologueImports prologue)) withImports
+  pure (prepared, length (filter (== '\n') pragmas) + defaultLineOffset)
+
+renderCellSourceWithImports :: Bool -> ImportRendering -> CellSourcePlan -> Either String (ImportRendering,Int)
+renderCellSourceWithImports checking template plan = do
+  (prepared, offset) <- renderCellPrologueWithImports template (cellPlanPrologue plan)
   withDecls <- replaceImportRendering "{{CELL_DECLS}}" (literalImportRendering declarations) prepared
   renderedBody <- body
   rendered <- replaceImportRendering "{{CELL_BODY}}" (literalImportRendering renderedBody) withDecls
-  pure (rendered, length (filter (== '\n') pragmas) + defaultLineOffset)
+  pure (rendered, offset)
   where
     items = cellPlanItems plan
-    prologue = cellPlanPrologue plan
-    pragmas = concatMap ((++ "\n") . locatedPragmaSource) (prologuePragmas prologue)
-    imports = locatedImportsRendering (prologueImports prologue)
     declarations = concat
       [ linePragma item ++ cellAnalysisSource item ++ trailingNewline (cellAnalysisSource item)
       | item <- items

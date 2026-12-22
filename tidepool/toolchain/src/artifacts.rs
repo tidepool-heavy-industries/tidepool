@@ -719,7 +719,10 @@ pub struct PreparedCellProgram {
 
 pub(crate) struct ProgramItemAdmission {
     pub(crate) context: crate::checked_cell::CellProgramItemContext,
-    pub(crate) output: Option<ProgramNativeOutput>,
+    pub(crate) output: Option<(
+        ProgramNativeOutput,
+        Arc<crate::declaration_context::WorldTemplateRoots>,
+    )>,
 }
 
 struct PreparedProgramItem {
@@ -800,6 +803,7 @@ impl PreparedCellProgram {
             Some(cell.item(0)?.initial_prefix()?)
         };
         let mut items = Vec::with_capacity(cell.item_count());
+        let mut capture = crate::declaration_context::CheckedValueCapture::default();
         timing.advance("items");
         for (index, prepared) in prepared.into_iter().enumerate() {
             crate::host_work::record_host_work(crate::host_work::HostWorkCounter::CellItemVisit, 1);
@@ -865,6 +869,7 @@ impl PreparedCellProgram {
                 context,
                 value_support.as_ref(),
                 &produced_outputs.for_segment(index..index + 1)?,
+                &mut capture,
             )?;
             item_timing.advance("prefix_append");
             let next = completed.append(native.clone())?;
@@ -1082,9 +1087,10 @@ fn prepare_world_cell_program_inner(
                     let entry = checked_cell::CheckedTypedEntry::issue_world_item(
                         &program,
                         index,
-                        &target,
+                        &package_program,
                         &generated,
                         &certified.data().recovery_products,
+                        &produced_outputs,
                     )?;
                     let prefix_artifacts = segment.native_prefix_artifacts()?;
                     let cursor = SegmentItemDemand {
@@ -1141,7 +1147,6 @@ fn prepare_world_cell_program_inner(
                         )?
                         .clone(),
                         products: Some(products.clone()),
-                        source: segment.source_text().to_owned(),
                     };
                     item_timing.advance("admit_item");
                     pending.admit_item(&program, output, &stage_produced)?;
@@ -1162,13 +1167,14 @@ fn prepare_world_cell_program_inner(
     for (index, admission) in admissions.into_iter().enumerate() {
         let native = match admission.output {
             None => None,
-            Some(output) => {
+            Some((output, template_roots)) => {
                 let slot = program.reservation().items()[index].slot();
                 let checked = checked_cell::PreparedCheckedItemOutput::capture(
                     &checked.item(index)?,
                     slot,
                     &output,
                     &program,
+                    template_roots,
                 )?;
                 Some(PreparedProgramNativeItem { output, checked })
             }
@@ -2005,7 +2011,6 @@ impl SelectedModuleCandidateOffer {
             program,
             turn: turn.clone(),
             metadata: native.bundle.metadata().into(),
-            source: source.to_owned(),
             products: None,
         };
         let deserialize_start = Instant::now();
@@ -2042,6 +2047,7 @@ impl SelectedModuleCandidateOffer {
         Ok((
             Some(turn),
             Some(NativeTurnOutput {
+                source: source.to_owned(),
                 output,
                 table,
                 warnings,
@@ -2059,7 +2065,6 @@ pub(crate) struct ProgramNativeOutput {
     turn: Arc<[u8]>,
     metadata: Arc<[u8]>,
     products: Option<Arc<SealedTurnProducts>>,
-    source: String,
 }
 
 #[derive(Clone)]
@@ -2108,9 +2113,6 @@ impl ProgramNativeOutput {
     pub(crate) fn directory(&self) -> &Path {
         &self.directory
     }
-    pub(crate) fn source(&self) -> &str {
-        &self.source
-    }
     pub(crate) fn target(&self) -> &Arc<PreparedProgram> {
         &self.target
     }
@@ -2133,6 +2135,7 @@ impl ProgramNativeOutput {
 /// Reading the diagnostic directory cannot change this compiled bundle.
 #[derive(Debug)]
 pub struct NativeTurnOutput {
+    source: String,
     output: ProgramNativeOutput,
     table: DataConTable,
     warnings: MetaWarnings,
@@ -2158,7 +2161,7 @@ impl NativeTurnOutput {
         self.output.products.as_ref()
     }
     pub fn source(&self) -> &str {
-        &self.output.source
+        &self.source
     }
 }
 
@@ -2382,6 +2385,11 @@ impl<'a> ResolvedNativeSourceProduct<'a> {
 }
 
 impl<'a> ResolvedNativeSourceProducts<'a> {
+    pub(crate) fn private_slots(
+        &self,
+    ) -> Option<&std::collections::BTreeMap<u32, crate::artifact_inventory::ArtifactBinding>> {
+        self._resolved.private_slots()
+    }
     pub(crate) fn entry_binding(&self) -> Option<crate::artifact_inventory::NativeGroupBinding> {
         self._resolved.entry_binding()
     }
@@ -7910,11 +7918,10 @@ mod module_product_tests {
                                 "let answer = (1 :: Int)"
                             }
                             .into(),
-                            template: include_str!(
-                                "../tests/fixtures/world-native/CellTemplate.hs"
-                            )
-                            .into(),
-                            turn_templates: Vec::new(),
+                            environment: tidepool_extract_cmd::WorldCellEnvironment::Custom(
+                                include_str!("../tests/fixtures/world-native/CellTemplate.hs")
+                                    .into(),
+                            ),
                         }),
                         None,
                     )?;
@@ -8496,11 +8503,10 @@ mod module_product_tests {
                             source: std::iter::repeat_n("let answer = (1 :: Int)", item_count)
                                 .collect::<Vec<_>>()
                                 .join("\n"),
-                            template: include_str!(
-                                "../tests/fixtures/world-native/CellTemplate.hs"
-                            )
-                            .into(),
-                            turn_templates: Vec::new(),
+                            environment: tidepool_extract_cmd::WorldCellEnvironment::Custom(
+                                include_str!("../tests/fixtures/world-native/CellTemplate.hs")
+                                    .into(),
+                            ),
                         }),
                         None,
                     )?;
@@ -8685,7 +8691,9 @@ mod module_product_tests {
                     .map(|(_, path)| path)
                     .collect::<Vec<_>>()
             );
-            eprintln!("world shadow row paths (only last should survive): {value_paths:?}");
+            eprintln!(
+                "world shadow row aliases (only last namespace should survive): {value_paths:?}"
+            );
             assert!(predecessor_worlds
                 .iter()
                 .all(|world| world.upgrade().is_none()));
@@ -8707,16 +8715,19 @@ mod module_product_tests {
                     .all(|row| row.upgrade().is_none()),
                 "old exact row issuers must not survive through a predecessor frontier"
             );
-            assert!(value_paths[..item_count - 1]
-                .iter()
-                .all(|path| !path.exists()));
+            assert!(value_paths[..item_count - 1].iter().all(|path| !path
+                .parent()
+                .unwrap()
+                .try_exists()
+                .unwrap()));
             assert!(value_rows[item_count - 1].upgrade().is_some());
             assert!(value_physical_rows[item_count - 1].upgrade().is_some());
             assert_eq!(
                 frontier, 0,
                 "settled Worlds retain immutable facts, not compiler input arenas"
             );
-            assert!(value_paths[item_count - 1].exists());
+            assert!(value_paths[item_count - 1].parent().unwrap().is_dir());
+            assert!(!value_paths[item_count - 1].try_exists().unwrap());
             assert_eq!(current.restoration().binding_names().count(), 1);
             if let Some(expected) = constant_frontier {
                 assert_eq!(
@@ -8869,11 +8880,10 @@ mod module_product_tests {
                             &current,
                             Arc::new(tidepool_extract_cmd::WorldCellRecipe {
                                 source: cell.clone(),
-                                template: include_str!(
-                                    "../tests/fixtures/world-native/CellTemplate.hs"
-                                )
-                                .into(),
-                                turn_templates: Vec::new(),
+                                environment: tidepool_extract_cmd::WorldCellEnvironment::Custom(
+                                    include_str!("../tests/fixtures/world-native/CellTemplate.hs")
+                                        .into(),
+                                ),
                             }),
                             None,
                         )?;
@@ -10204,11 +10214,17 @@ mod module_product_tests {
         let proof = first.products().original_compile_input.as_ref().unwrap();
         assert!(proof.replay_eligible_identity().is_none());
         let original = first.products().original_execution_evidence().unwrap();
-        let template = ["module Protected where\nimport QuotedOriginal\n".to_owned()];
+        let template = crate::declaration_join::ExactModuleIdentity {
+            unit: original.target().unit.clone(),
+            module: "QuotedOriginal".into(),
+        };
         assert!(
-            crate::declaration_context::CapturedTemplateImports::capture(&original, &template)
-                .unwrap()
-                .is_some(),
+            crate::declaration_context::CapturedTemplateImports::capture_fixture(
+                &original,
+                [template]
+            )
+            .unwrap()
+            .is_some(),
             "the real sealed output issues original template custody"
         );
         let compiled_executions = std::fs::read_to_string(&counter).unwrap();
@@ -10282,7 +10298,7 @@ mod module_product_tests {
             original.context().semantic_sha256()
         );
         assert!(
-            crate::declaration_context::CapturedTemplateImports::capture(&original, &[])
+            crate::declaration_context::CapturedTemplateImports::capture_fixture(&original, [])
                 .unwrap()
                 .is_none(),
             "no selected template roots require no original completion"

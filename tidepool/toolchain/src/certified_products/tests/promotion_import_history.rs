@@ -139,8 +139,7 @@ fn retained_core_promotion_rekeys_nonempty_source_import_history() {
                     Arc::new(tidepool_extract_cmd::WorldCellRecipe {
                         source: if phase == 0 { "import SourceOriginalSupport ()" }
                             else { "import qualified SourceOriginalSupport\nlet answer = SourceOriginalSupport.second" }.into(),
-                        template: include_str!("../../../tests/fixtures/world-native/CellTemplate.hs").into(),
-                        turn_templates: Vec::new(),
+                        environment: tidepool_extract_cmd::WorldCellEnvironment::Custom(include_str!("../../../tests/fixtures/world-native/CellTemplate.hs").into()),
                     }), None,
                 )?;
                 assert_eq!(plan.items().len(), if phase == 0 { 1 } else { 2 });

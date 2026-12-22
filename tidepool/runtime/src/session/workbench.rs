@@ -782,6 +782,23 @@ pub fn resident_workbench_templates(
     ]
 }
 
+/// Supply the installed imports and session dialect. The World compiler owns
+/// the fixed-row root and chooses its checker after parsing the actual items.
+#[must_use]
+pub fn resident_world_cell_environment(preamble: &str, imports: &str) -> String {
+    cell_check_header(&insert_preamble_imports(preamble, imports))
+}
+
+fn cell_check_header(preamble: &str) -> String {
+    insert_preamble_imports(preamble, "{{CELL_IMPORTS}}")
+        .replace("import {{CELL_IMPORTS}}", "{{CELL_IMPORTS}}")
+        .replacen(
+            "\nmodule ",
+            "\n{-# LANGUAGE NamedDefaults #-}\n{{CELL_PRAGMAS}}\nmodule ",
+            1,
+        )
+}
+
 /// Runtime-authored module template for GHC's whole-cell preflight. The
 /// compiler worker only fills the declaration/body placeholders after its own
 /// lexer and parser classify the submitted source.
@@ -809,13 +826,7 @@ pub fn resident_cell_check_template(preamble: &str, effect_stack: &str, imports:
         &preamble,
         "qualified Data.Type.Equality as TidepoolWorkbenchEquality",
     );
-    let preamble = insert_preamble_imports(&preamble, "{{CELL_IMPORTS}}")
-        .replace("import {{CELL_IMPORTS}}", "{{CELL_IMPORTS}}")
-        .replacen(
-            "\nmodule ",
-            "\n{-# LANGUAGE NamedDefaults #-}\n{{CELL_PRAGMAS}}\nmodule ",
-            1,
-        );
+    let preamble = cell_check_header(&preamble);
     format!(
         "{preamble}\n\
          __tidepoolInEffectRow :: Eff {effect_stack} value -> Eff {effect_stack} value\n\
@@ -1026,6 +1037,14 @@ mod tests {
         let template = resident_cell_check_template("module CellCheck where\n", "ActorEffects", "");
         assert_eq!(template.matches("{{CELL_DECLS}}").count(), 1);
         assert_eq!(template.matches("{{CELL_BODY}}").count(), 1);
+        let environment = resident_world_cell_environment(
+            "{-# LANGUAGE DataKinds #-}\nmodule CellCheck where\n",
+            "qualified Prelude as P",
+        );
+        assert_eq!(
+            environment,
+            "{-# LANGUAGE DataKinds #-}\n{-# LANGUAGE NamedDefaults #-}\n{{CELL_PRAGMAS}}\nmodule CellCheck where\nimport qualified Prelude as P\n{{CELL_IMPORTS}}\n"
+        );
     }
 
     /// The cell's own pragmas are ADDITIVE. `{{CELL_PRAGMAS}}` is filled only

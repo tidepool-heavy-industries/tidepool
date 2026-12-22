@@ -1,11 +1,12 @@
 {-# LANGUAGE ScopedTypeVariables #-}
+{-# LANGUAGE TemplateHaskell #-}
 
 module Tidepool.TypedSegment
   ( TypedSegmentPlan, typedSegmentPlan, typedSegmentPlanRoot
-  , GeneratedSegmentOperations
+  , GeneratedSegmentOperations, typedSegmentUsesWorldEnvironment, validateSegmentChecker
   , typedSegmentPlanItems, typedSegmentReservationDigest, typedSegmentPlanDigest
   , TypedItemPlan(..), TypedItemPlacement(..), plannedItemGeneration, TypedItemBody(..)
-  , TypedSegment, typedSegmentOriginalRoot, typedSegmentItems, typedSegmentRoots
+  , TypedSegment, typedSegmentOwner, typedSegmentItems, typedSegmentRoots
   , PendingTypedSegment, pendingSegmentItems, pendingSegmentSupportRoots
   , TypedItem, typedItemPlan, typedItemRoot, typedItemInputs
   , typedItemActionType, typedItemCaptures, typedItemPredecessor, typedItemObservation
@@ -14,37 +15,49 @@ module Tidepool.TypedSegment
   , typedCaptureOrigin, typedCaptureFixity
   , TypedObservation, ObservationLift(..), typedObservationIdentifier
   , typedObservationLift, typedObservationValueType
-  , TypedSegmentFailure(..), captureTypedSegment, closeTypedSegment, installTypedSegmentRoots
+  , TypedSegmentFailure(..), captureTypedSegment, captureTypedExpression, closeTypedSegment, installTypedSegmentRoots
   ) where
 
 import Data.Maybe (isJust, isNothing)
 import Tidepool.TypedSegment.Types
+import Tidepool.ExactScope
+  ( ShippedSources, CanonicalInterfaceAdmission, resolveShippedHomeModuleWithEvidence
+  , ShippedHomeModuleOrigin(..), CanonicalAdmissionKind(..) )
+import qualified Data.ByteString as BS
+import GHC.Utils.Fingerprint (fingerprintByteString)
+import Language.Haskell.TH.Syntax (addDependentFile, lift, loc_filename, location, runIO)
+import System.FilePath (takeDirectory, (</>))
+import Tidepool.CheckedCell (CheckedSegmentExpression, checkedSegmentPlan, checkedSegmentEnvironment,
+  checkedSegmentType, checkedSegmentBody, checkedSegmentFixities, checkedSegmentEvidence)
 import Tidepool.FinalizedModule.Internal (emptyForeignStubs)
 import Control.Exception (throwIO, catch)
 import Tidepool.DiagJson (Diag(..), DiagSeverity(..), SourceRejection(..), spanOf)
 import Control.Monad (foldM, forM, forM_, unless, when)
 import Control.Monad.IO.Class (liftIO)
 import Data.Data (Data, Typeable, cast, gmapQ)
-import Data.List (nub, partition)
+import Data.List (nub)
 import GHC (GhcTc, GhcRn, HsExpr(..), HsBind, HsBindLR(..), Pat(..), FixitySig(..), unLoc)
 import GHC.Hs (HsLocalBinds, HsLocalBindsLR(..), LHsExpr, LPat, ABExport(..), AbsBinds(..), XXExprGhcTc(..), MatchGroup(..), Match(..), GRHSs(..), GRHS(..))
 import GHC.Hs.Utils (collectHsBindBinders, collectHsBindsBinders, collectPatBinders, CollectFlag(..))
-import GHC.Tc.Types.Evidence (HsWrapper(..), EvBind(..))
+import GHC.Tc.Types.Evidence (HsWrapper(..), EvBind(..), TcEvBinds(..))
 import GHC.HsToCore.Expr (dsLExpr, dsLocalBinds)
 import GHC.HsToCore.Binds (dsTcEvBinds_s, dsEvBinds)
 import GHC.HsToCore.Match (matchSinglePatVar)
-import GHC.HsToCore.Monad (initDs, newSysLocalDs)
+import GHC.HsToCore.Monad (DsM, initDs, newSysLocalDs)
+import GHC.Driver.Config.Diagnostic (initDiagOpts, initPrintConfig)
+import GHC.Driver.Errors (printOrThrowDiagnostics)
+import GHC.Driver.Errors.Types (hoistDsMessage)
 import GHC.HsToCore.Utils (cantFailMatchResult, extractMatchResult)
 import GHC.Driver.Config.Core.Lint (initLintConfig)
 import GHC.Core.Lint (lintExpr)
-import GHC.Data.Bag (bagToList)
+import GHC.Data.Bag (bagToList, emptyBag)
 import GHC.Driver.Ppr (showSDoc)
 import GHC.Driver.Session (xopt)
 import GHC.LanguageExtensions.Type qualified as LangExt
 import GHC.Core.Make (mkCoreLets, mkCoreTup, mkCoreConApps)
 import GHC.Core.FVs (bindFreeVars, exprFreeVars, varTypeTyCoVars)
 import GHC.Core.Subst (mkEmptySubst, extendSubst, substExpr)
-import GHC.Types.Var.Env (mkInScopeSet, emptyVarEnv, extendVarEnv, lookupVarEnv)
+import GHC.Types.Var.Env (VarEnv, mkInScopeSet, emptyVarEnv, extendVarEnv, lookupVarEnv)
 import GHC.Types.Var.Set (unionVarSet, emptyVarSet, extendVarSet, elemVarSet)
 import GHC.Core.Utils (exprType)
 import GHC.Iface.Env (allocateGlobalBinder)
@@ -69,7 +82,7 @@ import GHC.Types.Name.Set (mkNameSet, elemNameSet, isEmptyNameSet)
 import GHC.Types.DefaultEnv (defaultList, cd_class, cd_types)
 import GHC.Data.FastString (fsLit)
 import GHC.Driver.Env (HscEnv, hsc_HPT, hsc_dflags, hsc_NC)
-import GHC.Driver.Env.Types (hsc_unit_env)
+import GHC.Driver.Env.Types (hsc_unit_env, hsc_logger)
 import GHC.Tc.Types (TcGblEnv, tcg_mod, tcg_type_env, tcg_binds, tcg_rn_decls, tcg_ev_binds)
 import GHC.Tc.Utils.TcType (tcSplitSigmaTy)
 import GHC.Types.Avail (AvailInfo(..), availNames)
@@ -87,7 +100,7 @@ import GHC.Unit.Finder (FindResult(..), findImportedModule)
 import GHC.Unit.Home.ModInfo (lookupHpt, hm_iface, hm_details)
 import GHC.Unit.Module (mkModuleName)
 import GHC.Unit.Module.ModDetails (md_types)
-import GHC.Unit.Module.ModIface (mi_module, mi_exports)
+import GHC.Unit.Module.ModIface (mi_module, mi_exports, mi_src_hash)
 import GHC.Unit.Module.ModGuts (ModGuts(..))
 import Tidepool.Session (SessionModule(..), SessionModuleKind(..), Generation(..), sessionModuleString)
 import GHC.Unit.Info (PackageName(..))
@@ -117,6 +130,53 @@ data SegmentOperations = SegmentOperations
   , segmentSettleValueVariable :: TyVar
   , segmentResumeId :: Id
   }
+
+-- Bind dispatch to the shipped source captured by this worker. Matching the
+-- exported spelling alone would let an earlier HOME root supply its own
+-- instance selection, including a different IO policy.
+checkerSource :: BS.ByteString
+checkerSource = BS.pack $(do
+  here <- loc_filename <$> location
+  let source = takeDirectory here </> ".." </> ".." </> "lib/Tidepool/Internal/CellExpression.hs"
+  addDependentFile source
+  lift . BS.unpack =<< runIO (BS.readFile source))
+
+validateSegmentChecker :: ShippedSources -> Map.Map (String,String) CanonicalInterfaceAdmission
+  -> TypedSegmentPlan -> HscEnv -> IO ()
+validateSegmentChecker sources admitted plan env = case typedSegmentChecker plan of
+  ShippedChecker{} -> do
+    resolved <- resolveShippedHomeModuleWithEvidence sources env admitted checkerModuleName checkerSource
+    actual <- case resolved of
+      Right (owner, ShippedPhysicalSource) -> pure owner
+      Right (owner, ShippedCapturedSource) -> pure owner
+      Right (owner, ShippedCanonicalSource CanonicalSourceOrigin _) -> pure owner
+      _ -> throwIO UnprovedSegmentOperations
+    home <- maybe (throwIO UnprovedSegmentOperations) pure
+      (lookupHpt (hsc_HPT env) (mkModuleName checkerModuleName))
+    let iface = hm_iface home
+    unless (mi_module iface == actual && mi_src_hash iface == fingerprintByteString checkerSource)
+      (throwIO UnprovedSegmentOperations)
+  _ -> pure ()
+
+resolveSegmentChecker :: SegmentChecker -> HscEnv -> TcGblEnv -> IO Id
+resolveSegmentChecker checker environment checked = case checker of
+  LocalChecker -> select (tcg_mod checked) (typeEnvIds (tcg_type_env checked))
+  WorldBindings -> throwIO UnprovedSegmentOperations
+  ShippedChecker{} -> do
+    home <- maybe (throwIO UnprovedSegmentOperations) pure
+      (lookupHpt (hsc_HPT environment) (mkModuleName checkerModuleName))
+    let iface = hm_iface home
+        exports = concatMap availNames (mi_exports iface)
+    select (mi_module iface) [identifier | identifier <- typeEnvIds (md_types (hm_details home))
+      , idName identifier `elem` exports]
+  where
+    select owner ids = unique UnprovedSegmentOperations UnprovedSegmentOperations
+      [identifier | identifier <- ids
+        , occurrence identifier == "__tidepoolCellExpression"
+        , nameModule_maybe (idName identifier) == Just owner
+        , Just cls <- [isClassOpId_maybe identifier]
+        , nameModule_maybe (className cls) == Just owner
+        , occNameString (nameOccName (className cls)) == "TidepoolCellExpression"]
 
 resolveSegmentOperations :: HscEnv -> IO SegmentOperations
 resolveSegmentOperations environment = do
@@ -221,31 +281,14 @@ settleCore operations row action = case splitTyConApp_maybe (exprType action) of
       | variable == segmentSettleValueVariable operations = payload
       | otherwise = row
 
--- GHC has checked the complete fixed-unit root once. All types below come
--- from that successful environment; only genuine local lets carry sigma types.
+-- The module path proves its top-level wrapper before handing the same
+-- zonked chain and evidence to the item lowerer as the expression path.
 captureTypedSegment :: TypedSegmentPlan -> HscEnv -> TcGblEnv -> IO PendingTypedSegment
 captureTypedSegment plan environment checked = do
-  operations <- resolveSegmentOperations environment
   original <- unique MissingCaptureRoot AmbiguousCaptureRoot
     [identifier | identifier <- typeEnvIds (tcg_type_env checked)
       , occurrence identifier == typedSegmentPlanRoot plan
       , nameModule_maybe (idName identifier) == Just (tcg_mod checked)]
-  checker <- if any isObservation (typedSegmentPlanItems plan)
-    then Just <$> unique UnprovedSegmentOperations UnprovedSegmentOperations
-      [identifier | identifier <- typeEnvIds (tcg_type_env checked)
-        , occurrence identifier == "__tidepoolCellExpression"
-        , nameModule_maybe (idName identifier) == Just (tcg_mod checked)
-        , Just owner <- [isClassOpId_maybe identifier]
-        , nameModule_maybe (className owner) == Just (tcg_mod checked)
-        , occNameString (nameOccName (className owner)) == "TidepoolCellExpression"]
-    else pure Nothing
-  let (variables, predicates, bodyType) = tcSplitSigmaTy (idType original)
-  row <- case splitTyConApp_maybe bodyType of
-    Just (constructor, [row, payload])
-      | constructor == segmentEffConstructor operations, eqType payload unitTy
-      , null variables, null predicates -> pure row
-    _ -> throwIO UnprovedFixedUnitRoot
-  checkClosedType (-1) row
   abstraction <- unique UnprovedRootAbstraction UnprovedRootAbstraction
     [bindings | binding <- tcg_binds checked, XHsBindsLR bindings <- [unLoc binding]
       , [exported] <- [abs_exports bindings], abe_poly exported == original
@@ -253,28 +296,64 @@ captureTypedSegment plan environment checked = do
   unless (null (abs_tvs abstraction) && null (abs_ev_vars abstraction)) $
     throwIO UnprovedRootAbstraction
   body <- rootBody abstraction
-  retained <- retainChain operations checker Nothing (typedSegmentPlanItems plan) (unLoc body)
   renamed <- maybe (throwIO MissingRenamedCaptures) pure (tcg_rn_decls checked)
+  captureCheckedBody environment checked plan (Just original) (idType original) body
+    (abs_ev_binds abstraction) (collect renamed)
+
+captureTypedExpression :: HscEnv -> CheckedSegmentExpression -> IO PendingTypedSegment
+captureTypedExpression environment expression =
+  captureCheckedBody environment (checkedSegmentEnvironment expression) (checkedSegmentPlan expression)
+    Nothing (checkedSegmentType expression) (checkedSegmentBody expression)
+    [EvBinds (checkedSegmentEvidence expression)] (checkedSegmentFixities expression)
+
+captureCheckedBody :: HscEnv -> TcGblEnv -> TypedSegmentPlan -> Maybe Id -> Type
+  -> LHsExpr GhcTc -> [TcEvBinds] -> [FixitySig GhcRn] -> IO PendingTypedSegment
+captureCheckedBody environment checked plan original checkedType body localEvidence renamedFixities = do
+  operations <- resolveSegmentOperations environment
+  checker <- if any isObservation (typedSegmentPlanItems plan)
+    then Just <$> resolveSegmentChecker (typedSegmentChecker plan) environment checked
+    else pure Nothing
+  let (variables, predicates, bodyType) = tcSplitSigmaTy checkedType
+  row <- case splitTyConApp_maybe bodyType of
+    Just (constructor, [row, payload])
+      | constructor == segmentEffConstructor operations, eqType payload unitTy
+      , null variables, null predicates -> pure row
+    _ -> throwIO UnprovedFixedUnitRoot
+  checkClosedType (-1) row
+  retained <- retainChain operations checker Nothing (typedSegmentPlanItems plan) (unLoc body)
   exports <- identityExports checked
   timing <- readTimingEnabled
   let fixities = Map.fromList
-        [(unLoc name, fixity) | FixitySig _ names fixity <- (collect renamed :: [FixitySig GhcRn])
+        [(unLoc name, fixity) | FixitySig _ names fixity <- renamedFixities
           , name <- names]
       tops = collectHsBindsBinders CollNoDictBinders (tcg_binds checked)
-      known = tops ++ typeEnvIds (tcg_type_env checked) ++ map eb_lhs (bagToList (tcg_ev_binds checked))
-  items <- forM (zip retained (scanl (++) [] (map retainedCaptures retained))) $ \(item, previous) -> do
+      -- Direct expression constraints were solved after the support module.
+      -- Its module evidence cannot be in scope inside the checked expression.
+      moduleEvidence = maybe emptyBag (const (tcg_ev_binds checked)) original
+      known = tops ++ typeEnvIds (tcg_type_env checked) ++ map eb_lhs (bagToList moduleEvidence)
+  -- Desugar solver bindings once in lexical order. Every item sees GHC's
+  -- evidence scope but keeps only its own transitive dictionary dependencies.
+  (diagnostics, lowered) <- hoistDsMessage $ initDs environment checked $
+    dsEvBinds moduleEvidence $ \topEvidence ->
+      dsTcEvBinds_s localEvidence $ \evidence -> do
+        actions <- traverse (lowerItem operations row environment) retained
+        pure (topEvidence ++ evidence, actions)
+  -- A module binding will also be desugared by GHC's module frontend.
+  -- Only a free expression owns its warnings here.
+  let flags = hsc_dflags environment
+  when (isNothing original || isNothing lowered) $
+    printOrThrowDiagnostics (hsc_logger environment) (initPrintConfig flags) (initDiagOpts flags) diagnostics
+  (bindings, actions) <- maybe (throwIO (ItemDesugaringFailed (-1))) pure lowered
+  evidenceGraph <- indexBindings bindings
+  let previousCaptures = scanl (++) [] (map retainedCaptures retained)
+  items <- forM (zip3 retained previousCaptures actions) $ \(item, previous, (action,captures,observation)) -> do
     let itemPlan = retainedPlan item
         ordinal = plannedItemOrdinal itemPlan
-    (action, captures, observation) <- lowerItem operations row item environment checked
-    let free = nonDetEltsUniqSet (exprFreeVars action)
-        inputs = [identifier | identifier <- previous, identifier `elem` free]
+        free = exprFreeVars action
+        inputs = [identifier | identifier <- previous, identifier `elementOfUniqSet` free]
     settled <- settleCore operations row action
-    (_, lowered) <- initDs environment checked $
-      dsEvBinds (tcg_ev_binds checked) $ \topEvidence ->
-        dsTcEvBinds_s (abs_ev_binds abstraction) $ \evidence ->
-          pure (keepRequiredEvidence (topEvidence ++ evidence) (mkLams inputs settled))
-    rawCore <- maybe (throwIO (ItemDesugaringFailed ordinal)) pure lowered
-    let core = applyIdentityExports exports rawCore
+    let rawCore = keepRequiredEvidence evidenceGraph (mkLams inputs settled)
+        core = applyIdentityExports exports rawCore
     when timing $ forM_ [identifier | identifier <- nonDetEltsUniqSet (exprFreeVars rawCore)
         , isId identifier, isLocalId identifier] $ \identifier -> do
       let actual = case lookup identifier exports of Just exported -> exported; Nothing -> identifier
@@ -318,7 +397,7 @@ captureTypedSegment plan environment checked = do
   auxiliary <- if any (isJust . typedItemRoot) items
     then auxiliaryRoots operations environment checked
     else pure []
-  pure (PendingTypedSegment (TypedSegment original items auxiliary) tops)
+  pure (PendingTypedSegment (TypedSegment (tcg_mod checked) items auxiliary) tops original)
   where
     isObservation item = case plannedItemBody item of ObservationItem{} -> True; _ -> False
 
@@ -340,32 +419,44 @@ identityExports checked = do
   pure pairs
 
 applyIdentityExports :: [(Id,Id)] -> CoreExpr -> CoreExpr
-applyIdentityExports exports core = substExpr substitution core
+applyIdentityExports exports core
+  | null used = core
+  | otherwise = substExpr substitution core
   where
+    free = exprFreeVars core
     used = [(local, global) | (local, global) <- exports
-      , local `elementOfUniqSet` exprFreeVars core]
-    scope = mkInScopeSet (foldl' unionVarSet (exprFreeVars core)
+      , local `elementOfUniqSet` free]
+    scope = mkInScopeSet (foldl' unionVarSet free
       [exprFreeVars (Var global) | (_,global) <- used])
     substitution = foldl' (\current (local,global) -> extendSubst current local (Var global))
       (mkEmptySubst scope) used
 
--- Only GHC evidence groups enter this closure; authored local bindings remain
--- in the item body. Keep every demanded dictionary/coercion dependency and
--- complete recursive group, in its original lexical order.
-keepRequiredEvidence :: [CoreBind] -> CoreExpr -> CoreExpr
-keepRequiredEvidence bindings body = mkCoreLets (requiredBindings bindings body) body
+-- Solver evidence and module support both retain demanded binding groups
+-- in their original order. Index each scope once for all of its item roots.
+type BindingGraph = VarEnv (Id, Int, CoreBind)
 
-requiredBindings :: [CoreBind] -> CoreExpr -> [CoreBind]
-requiredBindings bindings body = filter (demanded required) bindings
+indexBindings :: [CoreBind] -> IO BindingGraph
+indexBindings bindings = foldM addDefinition emptyVarEnv
+  [(identifier,index,binding) | (index,binding) <- zip [0..] bindings
+    , identifier <- bindersOf binding]
   where
-    groups = [(binding, foldl' unionVarSet (bindFreeVars binding)
-      (map varTypeTyCoVars (bindersOf binding))) | binding <- bindings]
-    required = close (exprFreeVars body) groups
-    demanded names binding = any (`elementOfUniqSet` names) (bindersOf binding)
-    close names remaining = case partition (demanded names . fst) remaining of
-      ([], _) -> names
-      (selected, pending) -> close
-        (foldl' unionVarSet names (map snd selected)) pending
+    addDefinition graph entry@(identifier,_,_) = case lookupVarEnv graph identifier of
+      Just _ -> throwIO (OpenItemCore (-1) [occurrence identifier])
+      Nothing -> pure (extendVarEnv graph identifier entry)
+
+demandedGroups :: BindingGraph -> Map.Map Int CoreBind -> CoreExpr -> Map.Map Int CoreBind
+demandedGroups graph selected body = close selected (nonDetEltsUniqSet (exprFreeVars body))
+  where
+    close found [] = found
+    close found (reference : rest) = case lookupVarEnv graph reference of
+      Nothing -> close found rest
+      Just (_,index,_) | Map.member index found -> close found rest
+      Just (_,index,binding) -> close (Map.insert index binding found)
+        (nonDetEltsUniqSet (foldl' unionVarSet (bindFreeVars binding)
+          (map varTypeTyCoVars (bindersOf binding))) ++ rest)
+
+keepRequiredEvidence :: BindingGraph -> CoreExpr -> CoreExpr
+keepRequiredEvidence graph body = mkCoreLets (Map.elems (demandedGroups graph Map.empty body)) body
 
 -- These generic entries preserve the existing resume/apply runtime ABI. Their
 -- telescope is the actual shipped operation telescope, independent of any item.
@@ -455,7 +546,7 @@ installTypedSegmentRoots :: HscEnv -> PendingTypedSegment -> ModGuts -> IO (Type
 installTypedSegmentRoots environment pending guts = do
   let segment = pendingSegmentValue pending
   timing <- readTimingEnabled
-  unless (nameModule_maybe (idName (typedSegmentOriginalRoot segment)) == Just (mg_module guts)) $
+  unless (typedSegmentOwner segment == mg_module guts) $
     throwIO UnprovedRootAbstraction
   let synthetic constructor = nameModule_maybe (tyConName constructor) == Just (mg_module guts)
         && occNameString (nameOccName (tyConName constructor)) `elem` ["TidepoolCellExpression", "TidepoolCellPure"]
@@ -492,16 +583,14 @@ installTypedSegmentRoots environment pending guts = do
     when (any (mentionsPrivate . idType) (typedItemRoot item)
       || any (mentionsPrivate . typedCaptureType) (typedItemCaptures item)) $
         throwIO (UnprovedItemPayload (plannedItemOrdinal (typedItemPlan item)))
-  graph <- foldM addDefinition emptyVarEnv
-    [(identifier,index,binding) | (index,binding) <- zip [0 :: Int ..] bindings
-      , identifier <- bindersOf binding]
+  graph <- indexBindings bindings
   forM_ metadataIds $ \identifier -> case lookupVarEnv graph identifier of
     Just (actual,_,_) | eqType (idType actual) (idType identifier) -> pure ()
     _ -> throwIO (OpenItemCore (-1) [occurrence identifier])
   let reverseReferences = foldl' addReverse emptyVarEnv
         [(identifier,rhs) | binding <- bindings, (identifier,rhs) <- bindingPairs binding]
-      originalDependents = findDependents reverseReferences emptyVarSet
-        [typedSegmentOriginalRoot segment]
+      originalDependents = fmap (\root ->
+        (root, findDependents reverseReferences emptyVarSet [root])) (pendingSegmentOriginalRoot pending)
       moduleTops = foldl' extendVarSet emptyVarSet (pendingSegmentTopIdentifiers pending)
       checkReferences ordinal core = forM_ (nonDetEltsUniqSet (exprFreeVars core)) $ \reference ->
         case lookupVarEnv graph reference of
@@ -509,13 +598,6 @@ installTypedSegmentRoots environment pending guts = do
             throwIO (OpenItemCore ordinal [occurrence reference])
           Just (identifier,_,_) -> unless (eqType (idType identifier) (idType reference)) $
             throwIO (OpenItemCore ordinal [occurrence reference])
-      demandedGroups selected [] = selected
-      demandedGroups selected (reference : rest) = case lookupVarEnv graph reference of
-        Nothing -> demandedGroups selected rest
-        Just (_,index,_) | Map.member index selected -> demandedGroups selected rest
-        Just (_,index,binding) -> demandedGroups (Map.insert index binding selected)
-          (nonDetEltsUniqSet (foldl' unionVarSet (bindFreeVars binding)
-            (map varTypeTyCoVars (bindersOf binding))) ++ rest)
   support <- foldM (\selected binding -> do
     let ordinal = case [plannedItemOrdinal (typedItemPlan item)
           | item <- typedSegmentItems segment, Just root <- [typedItemRoot item], root `elem` bindersOf binding] of
@@ -525,14 +607,15 @@ installTypedSegmentRoots environment pending guts = do
     foldM (\current core -> do
       checkReferences ordinal core
       checkItemCore environment ordinal identifiers core
-      when (any (`elemVarSet` originalDependents) (nonDetEltsUniqSet (exprFreeVars core))) $
-        throwIO (OpenItemCore ordinal [occurrence (typedSegmentOriginalRoot segment)])
+      forM_ originalDependents $ \(root, dependents) ->
+        when (any (`elemVarSet` dependents) (nonDetEltsUniqSet (exprFreeVars core))) $
+          throwIO (OpenItemCore ordinal [occurrence root])
       when timing $ forM_ [reference | reference <- nonDetEltsUniqSet (exprFreeVars core)
           , reference `elemVarSet` moduleTops] $ \reference ->
         hPutStrLn stderr $ "tidepool-typed-module-closure ordinal=" ++ show ordinal
           ++ " name=" ++ jsonString (showSDoc (hsc_dflags environment) (ppr (idName reference)))
           ++ " unique=" ++ show (varUnique reference) ++ " bound=True type_eq=True"
-      pure (demandedGroups current (nonDetEltsUniqSet (exprFreeVars core))))
+      pure (demandedGroups graph current core))
       selected (bindingExpressions binding)) Map.empty roots
   -- The graph includes the issued roots too. Keep only the original prefix
   -- here so a reference to another entry never emits or checks it twice.
@@ -561,9 +644,6 @@ installTypedSegmentRoots environment pending guts = do
     (fromIntegral (length bindings - length (mg_binds executable)))
   pure (segment, executable)
   where
-    addDefinition graph (identifier,index,binding) = case lookupVarEnv graph identifier of
-      Just _ -> throwIO (OpenItemCore (-1) [occurrence identifier])
-      Nothing -> pure (extendVarEnv graph identifier (identifier,index,binding))
     addReverse graph (identifier,rhs) = foldl' (\current reference ->
       extendVarEnv current reference (identifier : maybe [] id (lookupVarEnv current reference)))
       graph (nonDetEltsUniqSet (exprFreeVars rhs))
@@ -779,12 +859,12 @@ checkerProbe method probe body = case stripTyped (unLoc body) of
     , HsVar _ value <- stripTyped (unLoc argument), unLoc value == probe -> True
   _ -> False
 
-lowerItem :: SegmentOperations -> Type -> RetainedItem -> HscEnv -> TcGblEnv
-  -> IO (CoreExpr, [Id], Maybe TypedObservation)
-lowerItem operations row item environment checked = do
+lowerItem :: SegmentOperations -> Type -> HscEnv -> RetainedItem
+  -> DsM (CoreExpr, [Id], Maybe TypedObservation)
+lowerItem operations row environment item = do
   let ordinal = plannedItemOrdinal (retainedPlan item)
       captures = retainedCaptures item
-  (_, lowered) <- initDs environment checked $ case retainedBody item of
+  case retainedBody item of
     RetainedLet locals -> do
       action <- dsLocalBinds locals (pureCore operations row (mkCoreTup (map Var captures)))
       pure (action, captures, Nothing)
@@ -814,7 +894,6 @@ lowerItem operations row item environment checked = do
             EffectfulObservation -> bindCore operations row resultType unitTy
               value (Lam observed (pureCore operations row unit))
       pure (discarded, [], Just (TypedObservation probe liftKind resultType))
-  maybe (throwIO (ItemDesugaringFailed ordinal)) pure lowered
 
 replaceFailurePayload :: SegmentOperations -> Type -> Type -> Int -> CoreExpr -> IO CoreExpr
 replaceFailurePayload operations row payload ordinal expression = case collectArgs expression of

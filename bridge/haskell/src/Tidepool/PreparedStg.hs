@@ -12,6 +12,7 @@ module Tidepool.PreparedStg
   , prepareModule, PreparedModuleTask, acquirePreparedModule, runPreparedModuleTask
   , PreparedSiteEnvironment, resolvePreparedSiteEnvironment, preparedSiteDependenciesMatch, preparedSiteDependenciesEquivalent
   , acquirePreparedModuleWithSiteEnvironment, prepareModuleWithSiteEnvironment
+  , PrivateDriver, tidyPrivateDriver, privateDriverGuts, privateDriverInstanceOwners, acquirePrivateDriver
   , RecoveredModuleInput(..)
   , RecoveredModuleFailure(..)
   , prepareRecoveredModule
@@ -53,6 +54,7 @@ import System.Environment (lookupEnv)
 import GHC.Core.Lint (displayLintResults)
 import GHC.Core (CoreBind, Bind(..), bindersOfBinds)
 import GHC.Core.FVs (exprSomeFreeVars)
+import GHC.Core.InstEnv (instEnvElts)
 import GHC.Core.Lint.Interactive (interactiveInScope)
 import GHC.Core.Opt.Pipeline.Types (CoreToDo(CorePrep))
 import GHC.Core.Opt.Arity (etaExpand)
@@ -70,6 +72,7 @@ import GHC.Driver.Config.CoreToStg (initCoreToStgOpts)
 import GHC.Driver.Config.CoreToStg.Prep
   (initCorePrepConfig, initCorePrepPgmConfig)
 import GHC.Driver.Config.Stg.Pipeline (initStgPipelineOpts)
+import GHC.Driver.Main (hscTidy)
 import GHC.Driver.Env (HscEnv(..), hsc_home_unit, hsc_HPT)
 import GHC.Unit.Home.ModInfo (eltsHpt)
 import GHC.Unit.Home (isHomeUnit)
@@ -92,9 +95,10 @@ import GHC.Unit.Module.Location
   ( ModLocation, pattern ModLocation
   , ml_hs_file, ml_hi_file, ml_dyn_hi_file, ml_obj_file, ml_dyn_obj_file, ml_hie_file )
 import GHC.Unit.Module.ModIface (ModIface)
-import GHC.Unit.Module.ModDetails (md_types)
-import GHC.Unit.Module.ModGuts (CgGuts(..))
-import GHC.Types.TypeEnv (typeEnvTyCons, typeEnvIds)
+import GHC.Unit.Module.Deps (dep_orphs, dep_finsts)
+import GHC.Unit.Module.ModDetails (md_types, md_insts, md_fam_insts, md_rules)
+import GHC.Unit.Module.ModGuts (CgGuts(..), ModGuts(..))
+import GHC.Types.TypeEnv (typeEnvTyCons, typeEnvIds, typeEnvElts)
 import GHC.Utils.Outputable (ppr, showSDocUnsafe, text)
 import Tidepool.EffectSchema (YieldSite)
 import Tidepool.ArtifactBytes (ArtifactBytes, artifactDigestBytes)
@@ -274,6 +278,45 @@ acquirePreparedModuleWithSiteEnvironment environment env location siblings final
   acquireTypedBindingsWithSiteEnvironment (Just (hm_iface (finalizedHomeModInfo finalized)))
     (Just environment) CompleteSourceModule env (cg_module guts) location
     (cg_tycons guts) siblings (cg_binds guts)
+
+-- A private expression cannot be imported. Keep GHC's tidied binding identities
+-- and the same ordered instance closure mkPartialIface would copy from mg_deps.
+-- There is no defining interface for the identity resolver, so no local type
+-- or instance may escape. The aggregate instance environments include imports.
+data PrivateDriver = PrivateDriver !CgGuts ![Module] ![Module]
+
+privateDriverGuts :: PrivateDriver -> CgGuts
+privateDriverGuts (PrivateDriver guts _ _) = guts
+
+privateDriverInstanceOwners :: PrivateDriver -> ([Module], [Module])
+privateDriverInstanceOwners (PrivateDriver _ orphans families) = (orphans, families)
+
+tidyPrivateDriver :: Module -> HscEnv -> ModGuts -> IO PrivateDriver
+tidyPrivateDriver owner env simplified = do
+  let deps = mg_deps simplified
+      orphans = dep_orphs deps
+      families = dep_finsts deps
+      valueOnly AnId{} = True
+      valueOnly _ = False
+      refuse = fail "private expression introduced module-level declarations"
+  unless (mg_module simplified == owner && null (mg_tcs simplified)
+      && null (mg_patsyns simplified) && null (mg_insts simplified)
+      && null (mg_fam_insts simplified) && null (mg_rules simplified)
+      && owner `notElem` orphans && owner `notElem` families) refuse
+  (guts, details) <- hscTidy env simplified
+  -- Simplification attaches local rules to their binders. Tidy recovers
+  -- the rules that would actually be visible in the interface.
+  unless (cg_module guts == owner && null (cg_tycons guts)
+      && all valueOnly (typeEnvElts (md_types details))
+      && null (instEnvElts (md_insts details)) && null (md_fam_insts details)
+      && null (md_rules details)) refuse
+  pure (PrivateDriver guts orphans families)
+
+acquirePrivateDriver :: PreparedSiteEnvironment -> HscEnv -> ModLocation
+  -> Map String Id -> PrivateDriver -> IO PreparedModuleTask
+acquirePrivateDriver environment env location siblings (PrivateDriver guts _ _) =
+  acquireTypedBindingsWithSiteEnvironment Nothing (Just environment) CompleteSourceModule
+    env (cg_module guts) location [] siblings (cg_binds guts)
 
 -- | Exact optimized bindings retain their defining module and interface
 -- context. No fabricated ModSummary or cross-module Core grouping is needed:

@@ -11710,12 +11710,10 @@ fn private_input_consumers_preserve_role_issuer_over_historical_canonical_custod
 fn retained_template_capture_uses_selected_canonical_with_historical_custody() {
     let fixture = compiled_publication_fixture();
     let actual_owner = fixture.original.descriptor.owner.clone();
-    let captured = CapturedTemplateImports::capture(
-        &fixture.execution,
-        &[format!("import {}\n", actual_owner.module)],
-    )
-    .unwrap()
-    .expect("the actual output admits its selected template source");
+    let captured =
+        CapturedTemplateImports::capture_fixture(&fixture.execution, [actual_owner.clone()])
+            .unwrap()
+            .expect("the actual output admits its selected template source");
     let actual_canonical =
         fixture.source.compiler_input_projection().snapshot_roles()[&actual_owner].interface();
     assert_eq!(
@@ -14746,12 +14744,9 @@ fn retained_template_capture_preserves_normalized_input_modes_with_broader_proof
     let owner = entry.descriptor.owner.clone();
     let producer = CanonicalProducerIdentity::from_producer_bytes(&fixture.producer).sha256();
     let source = &fixture.source;
-    let captured = CapturedTemplateImports::capture(
-        &fixture.execution,
-        &[format!("import {}\n", owner.module)],
-    )
-    .unwrap()
-    .expect("the actual output admits its selected template source");
+    let captured = CapturedTemplateImports::capture_fixture(&fixture.execution, [owner.clone()])
+        .unwrap()
+        .expect("the actual output admits its selected template source");
     captured
         .evidence
         .validate(producer, source.artifact_view())

@@ -306,6 +306,7 @@ impl SemanticSession {
 #[derive(Clone, Copy)]
 enum SemanticChecks {
     None,
+    Resident,
     Shape(super::SegmentWorkShape),
     NativeEntries,
     ItemOrder { future_item: usize },
@@ -377,14 +378,18 @@ fn execute_semantic_cell(
     )?);
     let result = (|| {
         let mut specification = (*fixture_cell_recipe(recipe, source, imports)).clone();
-        if let Some(preamble) = preamble {
-            specification.template =
-                resident_cell_check_template(preamble, &recipe.row, &imports.template_text());
-            specification.turn_templates =
-                resident_workbench_templates(preamble, &recipe.row, &imports.template_text())
-                    .into_iter()
-                    .map(|template| (template.kind.wire_name().to_owned(), template.source))
-                    .collect();
+        if matches!(checks, SemanticChecks::Resident) {
+            specification.environment = tidepool_extract_cmd::WorldCellEnvironment::Resident {
+                preamble: crate::session::resident_world_cell_environment(
+                    preamble.unwrap_or(&recipe.preamble),
+                    &imports.template_text(),
+                ),
+                effect_row: recipe.row.clone(),
+            };
+        } else if let Some(preamble) = preamble {
+            specification.environment = tidepool_extract_cmd::WorldCellEnvironment::Custom(
+                resident_cell_check_template(preamble, &recipe.row, &imports.template_text()),
+            );
         }
         let admission =
             plan_fixture_specification_for(resident, Arc::new(specification), execution.clone())
@@ -3052,7 +3057,8 @@ fn warm_target_selects_previously_unselected_original_native_groups() {
             item.native()
                 .unwrap()
                 .typed_entry()
-                .native_requirement_root(),
+                .native_requirement_root()
+                .expect("HOME fixture"),
             NativeRequirementRoot::Group {
                 artifact: entry.binding.artifact(),
                 original_ordinal: entry.original_ordinal,
@@ -3353,6 +3359,85 @@ fn zero_capture_bang_let_preserves_forcing_and_prior_effects() {
             .machine_incarnation,
         Some(incarnation)
     );
+}
+
+#[test]
+fn private_world_entry_binds_and_authenticates_each_live_slot_before_effects() {
+    use tidepool_toolchain::linked_native::{LinkedNativeTargetImport, RetainedSlotOwner};
+    let mut session = SemanticSession::new();
+    let mut previous: Option<RetainedSlotOwner> = None;
+    for (source, expected) in [
+        ("actorSeed <- pure (41 :: Int)", Vec::new()),
+        ("_ <- segmentRecord (actorSeed + 1)", vec!["actorSeed"]),
+        (
+            "other <- pure (actorSeed + 2); _ <- segmentRecord other",
+            vec!["actorSeed", "other"],
+        ),
+    ] {
+        session
+            .execute_observed(
+                "private_bind",
+                source,
+                CellDeclarationExpectation::Total(0),
+                SemanticChecks::Resident,
+                &SourceImports::new(),
+                None,
+                |program| {
+                    let mut slots = Vec::new();
+                    for item in program.items() {
+                        let native = item.native().expect("executable World item");
+                        assert!(native.typed_entry().native_requirement_root().is_none());
+                        let products = item.native_products().unwrap();
+                        let evidence = products.original_execution_evidence().unwrap();
+                        evidence
+                            .completed()
+                            .expect("preview needs complete original custody");
+                        assert!(!evidence
+                            .context()
+                            .artifact_view()
+                            .descriptors()
+                            .iter()
+                            .any(|row| &row.owner == evidence.target()));
+                        let target = products.linked_native_target().unwrap();
+                        assert!(target.entry_occurrence().is_none());
+                        for (index, import) in target.imports().iter().enumerate() {
+                            let LinkedNativeTargetImport::RetainedCapture(capture) = import else {
+                                continue;
+                            };
+                            let owner = capture.entry_owner().unwrap();
+                            let leaf = capture.requirement();
+                            assert_eq!(owner.global_index() as usize, index);
+                            assert!(owner.owner().home().is_none());
+                            assert!(target
+                                .verify_slot_owner(
+                                    owner.owner(),
+                                    owner.global_index(),
+                                    owner.binding(),
+                                    leaf
+                                )
+                                .is_ok());
+                            if let Some(foreign) = previous.replace(owner.owner().clone()) {
+                                assert!(target
+                                    .verify_slot_owner(
+                                        &foreign,
+                                        owner.global_index(),
+                                        owner.binding(),
+                                        leaf
+                                    )
+                                    .is_err());
+                            }
+                            assert!(target
+                                .verify_slot_owner(owner.owner(), u32::MAX, owner.binding(), leaf)
+                                .is_err());
+                            slots.push(leaf.identity().occurrence.as_str());
+                        }
+                    }
+                    assert_eq!(slots, expected);
+                },
+            )
+            .unwrap();
+    }
+    assert_eq!(session.observed(), [42, 43]);
 }
 
 #[test]

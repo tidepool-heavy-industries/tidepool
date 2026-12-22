@@ -224,6 +224,21 @@ impl RootSourceImportRoles {
         Ok(Arc::new(owner))
     }
 
+    /// Use occurrence membership here. Authored and inherited visibility
+    /// can overlap a protected import of the very same HOME owner.
+    pub(super) fn template_roots(&self) -> BTreeSet<ExactModuleIdentity> {
+        self.rows
+            .iter()
+            .filter(|row| {
+                row.mask & 8 != 0
+                    && !row.boot
+                    && row.qualifier == "none"
+                    && !row.module.starts_with("Tidepool.Session.")
+            })
+            .map(|row| identity(&row.unit, &row.module))
+            .collect()
+    }
+
     fn role(&self, source: &ExactModuleIdentity, imported: &ExactModuleIdentity) -> RootImportRole {
         if source != &self.root {
             return RootImportRole::AuthoredCurrent;
@@ -823,7 +838,7 @@ mod selection_tests {
             interface_sha256: interface.interface_sha256(),
         };
         assert!(validate_source_selected_originals(vec![claim()], &evidence, context()).is_ok());
-        for mask in [3, 5, 7] {
+        for mask in [3, 5, 7, 13, 15] {
             let overlapping = RootSourceImportRoles::issue(
                 &role_evidence,
                 &role_path,
@@ -836,6 +851,7 @@ mod selection_tests {
                 &operation,
             )
             .unwrap();
+            assert_eq!(overlapping.template_roots().contains(&owner), mask & 8 != 0);
             assert!(validate_source_selected_originals(
                 vec![claim()],
                 &evidence,
@@ -845,6 +861,22 @@ mod selection_tests {
                 }
             )
             .is_ok());
+        }
+        for mask in [2, 4, 6, 12, 14] {
+            let roles = RootSourceImportRoles::issue(
+                &role_evidence,
+                &role_path,
+                &role_edges,
+                vec![RawSourceImportRole {
+                    mask,
+                    ..role_row.clone()
+                }],
+                |_| false,
+                &operation,
+            )
+            .unwrap();
+            assert_eq!(roles.template_roots().contains(&owner), mask & 8 != 0);
+            assert!(!roles.admits_lexical_edge(roles.compilation_root(), &owner));
         }
         // Canonical qualification follows actual compiler consumption even when
         // the same exact edge grants no lexical source visibility.

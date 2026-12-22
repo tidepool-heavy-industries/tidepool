@@ -8,12 +8,21 @@ enum OriginalInstanceCensus {
     MissingOwners(Arc<[ExactModuleIdentity]>),
 }
 
+/// An execution-only root observes its exact imported interfaces without
+/// becoming one. Only this output's site provenance may lend it to preview.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct PrivateExecutionRoot {
+    pub(super) receipt: Arc<crate::compiler_world::PrivateWorldEntry>,
+    pub(super) imports: Vec<ExactModuleIdentity>,
+}
+
 /// One actual output's execution custody and instance census. Native custody is
 /// finalized before this owner is issued; context transformations cannot alter it.
 #[derive(Debug)]
 pub struct OriginalExecutionEvidence {
     context: Arc<ExactDeclarationContext>,
     target: ExactModuleIdentity,
+    private: Option<PrivateExecutionRoot>,
     census: OriginalInstanceCensus,
     identity: OnceLock<[u8; 32]>,
 }
@@ -103,6 +112,37 @@ impl OriginalExecutionEvidence {
     pub fn target(&self) -> &ExactModuleIdentity {
         &self.target
     }
+    pub(crate) fn preview_root(&self) -> Value {
+        let Some(root) = &self.private else {
+            return module_value(&self.target);
+        };
+        let modules = |owners: &[ExactModuleIdentity]| {
+            Value::Array(owners.iter().map(module_value).collect())
+        };
+        Value::Array(vec![
+            text("TPCWPRIVATE1"),
+            module_value(&self.target),
+            Value::Bytes(root.receipt.source.to_vec()),
+            modules(&root.imports),
+            modules(&root.receipt.orphans),
+            modules(&root.receipt.families),
+        ])
+    }
+    pub(crate) fn preview_graph(
+        &self,
+        context: &ExactDeclarationContext,
+    ) -> Result<BTreeMap<ExactModuleIdentity, TemplateInterfaceNode>, CompileError> {
+        let Some(root) = &self.private else {
+            return context.preview_interface_graph_for_target(&self.target);
+        };
+        let graph = context.preview_interface_graph()?;
+        if graph.contains_key(&self.target)
+            || root.imports.iter().any(|owner| !graph.contains_key(owner))
+        {
+            return Err(failure("private preview root changed its sealed imports"));
+        }
+        Ok(graph)
+    }
     pub fn missing_owners(&self) -> &[ExactModuleIdentity] {
         match &self.census {
             OriginalInstanceCensus::Complete => &[],
@@ -133,7 +173,13 @@ impl OriginalExecutionEvidence {
             let facts = Value::Array(vec![
                 text("TPEXACTEXECUTION1"),
                 Value::Bytes(self.context.authenticated_observation_identity().to_vec()),
-                module_value(&self.target),
+                match &self.private {
+                    None => module_value(&self.target),
+                    Some(root) => Value::Array(vec![
+                        self.preview_root(),
+                        Value::Bytes(root.receipt.target.to_vec()),
+                    ]),
+                },
                 census,
             ]);
             let mut bytes = Vec::new();
@@ -145,6 +191,7 @@ impl OriginalExecutionEvidence {
     pub fn same_recorded_facts(&self, other: &Self) -> bool {
         std::ptr::eq(self, other)
             || (self.target == other.target
+                && self.private == other.private
                 && self.census == other.census
                 && self.context.same_recorded_facts(&other.context))
     }
@@ -152,6 +199,7 @@ impl OriginalExecutionEvidence {
     pub fn same_authenticated_execution(&self, other: &Self) -> bool {
         std::ptr::eq(self, other)
             || (self.target == other.target
+                && self.private == other.private
                 && self.census == other.census
                 && self.context.same_authenticated_context(&other.context))
     }
@@ -209,15 +257,14 @@ impl<'a> CompletedOriginalExecution<'a> {
     pub(crate) fn original_preview_interface_graph(
         &self,
     ) -> Result<BTreeMap<ExactModuleIdentity, TemplateInterfaceNode>, CompileError> {
-        self.context()
-            .preview_interface_graph_for_target(self.target())
+        self.evidence.preview_graph(self.context())
     }
     pub(crate) fn original_display_projection(
         &self,
         input: &super::SelectedTypeInterfaces,
     ) -> Result<ExactDeclarationContext, CompileError> {
         self.context()
-            .display_projection_for_target(input, self.target())
+            .display_projection_for_target(input, self.evidence)
     }
 }
 
@@ -226,6 +273,7 @@ impl<'a> CompletedOriginalExecution<'a> {
 pub(super) struct OriginalExecutionDraft {
     pub(super) context: ExactDeclarationContext,
     target: ExactModuleIdentity,
+    pub(super) private: Option<PrivateExecutionRoot>,
     census: OriginalInstanceCensus,
 }
 impl OriginalExecutionDraft {
@@ -243,6 +291,7 @@ impl OriginalExecutionDraft {
         Self {
             context,
             target,
+            private: None,
             census,
         }
     }
@@ -279,6 +328,7 @@ impl OriginalExecutionDraft {
         Ok(Arc::new(OriginalExecutionEvidence {
             context,
             target: self.target,
+            private: self.private,
             census: self.census,
             identity: OnceLock::new(),
         }))

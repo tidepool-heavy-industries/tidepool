@@ -56,15 +56,14 @@ use tidepool_repr::DataConTable;
 use tidepool_runtime::session::registry::{CheckoutError, SessionRegistry};
 use tidepool_runtime::session::HostCarrier;
 use tidepool_runtime::session::{
-    hide_preamble_exports, insert_preamble_imports, render_turn_compile_rejection,
-    resident_cell_check_template, resident_workbench_templates, BoundBinder, CellCheck,
-    CompiledTurn, HostBindingAuthority, HostBindingType, HostPayload, OutputSink, ParsedBlock,
-    RequestReceiverEntry, ResidentContinuationEvent, ResidentError, ResidentHole, ResidentOutcome,
-    ResidentResumeError, ResidentSession, RootCustody, SourceImports, TurnClassification, TurnKind,
-    TurnResult,
+    hide_preamble_exports, insert_preamble_imports, render_turn_compile_rejection, BoundBinder,
+    CellCheck, CompiledTurn, HostBindingAuthority, HostBindingType, HostPayload, OutputSink,
+    ParsedBlock, RequestReceiverEntry, ResidentContinuationEvent, ResidentError, ResidentHole,
+    ResidentOutcome, ResidentResumeError, ResidentSession, RootCustody, SourceImports,
+    TurnClassification, TurnKind, TurnResult,
 };
 #[cfg(test)]
-use tidepool_runtime::session::{run_turn, TurnRequest};
+use tidepool_runtime::session::{resident_workbench_templates, run_turn, TurnRequest};
 use tidepool_runtime::{classify_compile, spawn_blocking_in_span, CompileError, FailureClass};
 use tracing::Instrument;
 
@@ -11888,22 +11887,14 @@ where
             "CellCheck",
         )?;
         let imports = source.template_imports(&context).template_text();
-        let templates = resident_workbench_templates(&preamble, effects, &imports);
         Ok(Arc::new(tidepool_extract_cmd::WorldCellRecipe {
             source: cell_source,
-            template: resident_cell_check_template(&preamble, effects, &imports),
-            turn_templates: templates
-                .into_iter()
-                .map(|template| {
-                    let kind = match template.kind {
-                        tidepool_runtime::session::TemplateSelector::Decl => "decl",
-                        tidepool_runtime::session::TemplateSelector::Bind => "bind",
-                        tidepool_runtime::session::TemplateSelector::BindDiscard => "binddiscard",
-                        tidepool_runtime::session::TemplateSelector::Expr => "expr",
-                    };
-                    (kind.to_owned(), template.source)
-                })
-                .collect(),
+            environment: tidepool_extract_cmd::WorldCellEnvironment::Resident {
+                preamble: tidepool_runtime::session::resident_world_cell_environment(
+                    &preamble, &imports,
+                ),
+                effect_row: effects.to_owned(),
+            },
         }))
     }
 
@@ -36605,12 +36596,7 @@ let execution = Arc::new(execution);
         )
         .unwrap();
         let imports = receiver_source.workbench_imports.template_text();
-        let template = resident_cell_check_template(
-            &preamble,
-            private_context.haskell_effects_alias.expression(),
-            &imports,
-        );
-        let templates = resident_workbench_templates(
+        let template = tidepool_runtime::session::resident_cell_check_template(
             &preamble,
             private_context.haskell_effects_alias.expression(),
             &imports,
@@ -36620,19 +36606,7 @@ let execution = Arc::new(execution);
         );
         let specification = Arc::new(tidepool_extract_cmd::WorldCellRecipe {
             source: receiver_text,
-            template,
-            turn_templates: templates
-                .iter()
-                .map(|template| {
-                    let kind = match template.kind {
-                        tidepool_runtime::session::TemplateSelector::Decl => "decl",
-                        tidepool_runtime::session::TemplateSelector::Bind => "bind",
-                        tidepool_runtime::session::TemplateSelector::BindDiscard => "binddiscard",
-                        tidepool_runtime::session::TemplateSelector::Expr => "expr",
-                    };
-                    (kind.to_owned(), template.source.clone())
-                })
-                .collect(),
+            environment: tidepool_extract_cmd::WorldCellEnvironment::Custom(template),
         });
         let plan_work = crate::capabilities::CompilerOwnerScope::current()
             .unwrap()

@@ -241,7 +241,9 @@ pub(super) fn select_target_entry(
     entry: &crate::checked_cell::CheckedTypedEntry,
     incoming: &mut BTreeMap<ArtifactId, Arc<ArtifactEntry>>,
 ) -> Result<TargetGroupSelection, CompileError> {
-    let key = entry.native_group_key();
+    let key = entry
+        .native_group_key()
+        .ok_or_else(|| failure("private entry requested HOME selection"))?;
     let payload = physical
         .observed_payload(&key.artifact)
         .ok_or_else(|| failure("typed target entry lacks its physical product"))?;

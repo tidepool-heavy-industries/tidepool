@@ -45,7 +45,9 @@ sameImportSourcePolicy left right =
 
 -- Only actual issuer modules import this representation. Public renderers
 -- accept opaque values; they cannot label arbitrary text as prior/protected.
-data ImportOrigin = AuthoredCurrent | InheritedLexical | ProtectedCompiler
+-- Only occurrences in the protected checker may seed retained template
+-- custody. Compiler-inserted imports have the same diagnostic privileges.
+data ImportOrigin = AuthoredCurrent | InheritedLexical | ProtectedCompiler | ProtectedTemplate
   deriving (Eq, Ord, Show)
 
 -- Positions count decoded characters. The protected checking module name

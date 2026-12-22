@@ -6435,6 +6435,43 @@ pub(crate) enum WorldCellStageIdentity {
 }
 
 impl WorldCellStageIdentity {
+    /// The requested environment fixes the execution contract. Agreement
+    /// among returned items alone would permit an entire stage to downgrade.
+    fn admit_entry_ownership<'a>(
+        &self,
+        environment: &tidepool_extract_cmd::WorldCellEnvironment,
+        outputs: impl Iterator<Item = &'a WorldItemOutputEvidence>,
+    ) -> Result<bool, CompileError> {
+        let private = matches!(self, Self::Executable { .. })
+            && matches!(
+                environment,
+                tidepool_extract_cmd::WorldCellEnvironment::Resident { .. }
+            );
+        let mut instances: Option<&PrivateWorldEntry> = None;
+        for proof in outputs {
+            if proof.private() != private {
+                return Err(world_response_error(
+                    CompilerResponseRejection::ProvenanceMismatch,
+                ));
+            }
+            if let Some(WorldEntryOwner::Private(row)) =
+                proof.executable().map(WorldExecutableItemProof::owner)
+            {
+                if instances.replace(row).is_some_and(|prev| {
+                    prev.source != row.source
+                        || prev.orphans != row.orphans
+                        || prev.families != row.families
+                }) {
+                    return Err(world_response_error(
+                        CompilerResponseRejection::ProvenanceMismatch,
+                    ));
+                }
+            }
+        }
+
+        Ok(private)
+    }
+
     pub(crate) fn decode(value: &ciborium::value::Value) -> Result<Self, CompileError> {
         let ciborium::value::Value::Array(fields) = value else {
             return Err(world_response_error(CompilerResponseRejection::Malformed));
@@ -6518,11 +6555,19 @@ impl WorldStageFileRef {
 }
 #[derive(Clone, Debug)]
 pub(crate) struct WorldStageOutputs {
+    generated: PathBuf,
+    generated_range: std::ops::Range<usize>,
     source_receipt: WorldStageFileRef,
     module_manifest: WorldStageFileRef,
     certified_products: WorldStageFileRef,
 }
 impl WorldStageOutputs {
+    pub(crate) fn generated(&self) -> &Path {
+        &self.generated
+    }
+    pub(crate) fn checked_source<'a>(&self, source: &'a str) -> Option<&'a str> {
+        source.get(self.generated_range.clone())
+    }
     pub(crate) fn source_receipt(&self) -> &WorldStageFileRef {
         &self.source_receipt
     }
@@ -6534,6 +6579,7 @@ impl WorldStageOutputs {
 /// exact ordered reservation. Named outputs remain in that physical owner.
 #[derive(Clone, Debug)]
 pub(crate) struct CheckedWorldCellStage {
+    private: bool,
     index: usize,
     identity: WorldCellStageIdentity,
     ordinals: Vec<usize>,
@@ -6547,6 +6593,9 @@ pub(crate) struct CheckedWorldCellStage {
     demanded_session_bindings: Vec<tidepool_repr::SessionVarId>,
 }
 impl CheckedWorldCellStage {
+    pub(crate) fn private(&self) -> bool {
+        self.private
+    }
     pub(crate) fn index(&self) -> usize {
         self.index
     }
@@ -6758,10 +6807,82 @@ impl DecodedWorldCellStage {
     }
 }
 
+/// A private executable is issued by the checked stage itself. It exports no
+/// driver-owned definitions; its prepared target owns every external slot.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct PrivateWorldEntry {
+    pub(crate) source: [u8; 32],
+    pub(crate) target: [u8; 32],
+    pub(crate) orphans: Vec<crate::declaration_join::ExactModuleIdentity>,
+    pub(crate) families: Vec<crate::declaration_join::ExactModuleIdentity>,
+}
+
+#[derive(Debug)]
+pub(crate) enum WorldEntryOwner {
+    Original(u32),
+    Private(Arc<PrivateWorldEntry>),
+}
+
+impl WorldEntryOwner {
+    fn decode(
+        tag: &str,
+        field: &ciborium::value::Value,
+        symbol: &tidepool_repr::execution_schema::SymbolIdentity,
+        prepared: &[u8; 32],
+    ) -> Result<Self, CompileError> {
+        use crate::declaration_join::ExactModuleIdentity;
+        if tag == "TPCWITEM3" {
+            return Ok(Self::Original(
+                u32::try_from(answer_u64(field)?).map_err(world_response_decode_error)?,
+            ));
+        }
+        let mismatch = || world_response_error(CompilerResponseRejection::ProvenanceMismatch);
+        let fields = answer_array(field, 4)?;
+        if tag != "TPCWPRIVATE1" || answer_hash(&fields[1])? != *prepared {
+            return Err(mismatch());
+        }
+        let modules = |rows: &ciborium::value::Value| {
+            let mut seen = BTreeSet::new();
+            let rows = rows.as_array().ok_or_else(mismatch)?;
+            // The same edge budget bounds the paired activation preview recipe.
+            if rows.len() > 65536 {
+                return Err(mismatch());
+            }
+            rows.iter()
+                .map(|row| {
+                    crate::host_work::checkpoint()?;
+                    let parts = answer_array(row, 2)?;
+                    let unit = answer_text(&parts[0])?;
+                    let module = answer_text(&parts[1])?;
+                    if unit.is_empty()
+                        || module.is_empty()
+                        || unit.contains('\0')
+                        || module.contains('\0')
+                        || (unit == symbol.unit && module == symbol.module)
+                        || !seen.insert((unit, module))
+                    {
+                        return Err(mismatch());
+                    }
+                    Ok(ExactModuleIdentity {
+                        unit: unit.into(),
+                        module: module.into(),
+                    })
+                })
+                .collect::<Result<Vec<_>, _>>()
+        };
+        Ok(Self::Private(Arc::new(PrivateWorldEntry {
+            source: answer_hash(&fields[0])?,
+            target: *prepared,
+            orphans: modules(&fields[2])?,
+            families: modules(&fields[3])?,
+        })))
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct WorldExecutableItemProof {
     entry: String,
-    native_ordinal: u32,
+    owner: WorldEntryOwner,
     segment_digest: String,
     symbol: tidepool_repr::execution_schema::SymbolIdentity,
     binders: Vec<crate::checked_cell::WorldItemBinder>,
@@ -6772,8 +6893,8 @@ impl WorldExecutableItemProof {
     pub(crate) fn entry(&self) -> &str {
         &self.entry
     }
-    pub(crate) fn native_ordinal(&self) -> u32 {
-        self.native_ordinal
+    pub(crate) fn owner(&self) -> &WorldEntryOwner {
+        &self.owner
     }
     pub(crate) fn segment_digest(&self) -> &str {
         &self.segment_digest
@@ -6809,6 +6930,7 @@ impl WorldOriginalItemProof {
 pub(crate) enum WorldItemProofKind {
     Executable(WorldExecutableItemProof),
     PureDiscard {
+        private: bool,
         segment_digest: String,
         entry: String,
         warnings: Vec<String>,
@@ -6832,6 +6954,15 @@ struct WorldItemOutputEvidence {
     kind: WorldItemProofKind,
 }
 impl WorldItemOutputEvidence {
+    fn private(&self) -> bool {
+        match &self.kind {
+            WorldItemProofKind::Executable(proof) => {
+                matches!(proof.owner, WorldEntryOwner::Private(_))
+            }
+            WorldItemProofKind::PureDiscard { private, .. } => *private,
+            _ => false,
+        }
+    }
     fn executable(&self) -> Option<&WorldExecutableItemProof> {
         match &self.kind {
             WorldItemProofKind::Executable(proof) => Some(proof),
@@ -7436,7 +7567,7 @@ impl CheckedWorldCellProgram {
     }
 
     fn admit(
-        output: WorldCellOutputAdmission,
+        mut output: WorldCellOutputAdmission,
         original: WorldSourceSelection,
         target: WorldSourceSelection,
         origin: &tidepool_extract_cmd::CompilerTransactionOrigin,
@@ -7483,6 +7614,67 @@ impl CheckedWorldCellProgram {
             &output.item_proofs,
             &output.validation.inventory,
         )?;
+        // Each stage consumes one consecutive UTF-8 range of the checked
+        // whole-cell observation. Private stages have no filesystem authority.
+        let mut offset = 0;
+        let mismatch = || world_response_error(CompilerResponseRejection::ProvenanceMismatch);
+        for stage in &output.stages {
+            crate::host_work::checkpoint()?;
+            let source = stage.outputs.generated();
+            if stage.outputs.generated_range.start != offset {
+                return Err(mismatch());
+            }
+            let body = stage
+                .outputs
+                .checked_source(&checked_source)
+                .ok_or_else(mismatch)?;
+            offset = stage.outputs.generated_range.end;
+            let digest = *output.common_files.get(source).ok_or_else(mismatch)?;
+            match output.captured_files.get(source) {
+                Some(file)
+                    if file.sha256() == &digest && file.bytes().as_ref() == body.as_bytes() => {}
+                None if stage.private() => {
+                    let operation = &output.validation.inventory;
+                    operation
+                        .reserve::<(PathBuf, WorldOutputFile)>(1)
+                        .and_then(|()| {
+                            operation.charge(
+                                source.as_os_str().len()
+                                    + output.directory.path().as_os_str().len()
+                                    + 1,
+                            )
+                        })
+                        .and_then(|()| operation.charge(body.len()))
+                        .map_err(|e| CompileError::CompilerEvidence(Box::new(e.into())))?;
+                    crate::host_work::record_host_work(
+                        crate::host_work::HostWorkCounter::SemanticDigestInputByte,
+                        body.len() as u64,
+                    );
+                    if world_digest(body.as_bytes()) != digest {
+                        return Err(mismatch());
+                    }
+                    let bytes: Arc<[u8]> = Arc::from(body.as_bytes());
+                    output
+                        .validation
+                        .record_captured_bytes(&output.directory.path().join(source), &bytes)
+                        .map_err(|error| source_failure(error.to_string()))?;
+                    output.captured_files.insert(
+                        source.to_owned(),
+                        WorldOutputFile {
+                            bytes,
+                            sha256: digest,
+                            dependency_base: Default::default(),
+                            package_relation: Default::default(),
+                            offered_package: None,
+                        },
+                    );
+                }
+                _ => return Err(mismatch()),
+            }
+        }
+        if offset != checked_source.len() {
+            return Err(mismatch());
+        }
         let mut items = Vec::with_capacity(output.item_proofs.len());
         for (ordinal, ((proof, slot), checked)) in output
             .item_proofs
@@ -7576,12 +7768,17 @@ fn world_cell_output_certificate(
         let Some(item) = item.executable() else {
             frame(&item.proof.stage.identity.identity_bytes());
             if let WorldItemProofKind::PureDiscard {
+                private,
                 segment_digest,
                 entry,
                 warnings,
             } = item.kind()
             {
-                frame(b"TPCWDISCARD1");
+                frame(if *private {
+                    b"TPCWDISCARD2"
+                } else {
+                    b"TPCWDISCARD1"
+                });
                 frame(segment_digest.as_bytes());
                 frame(entry.as_bytes());
                 frame(&(warnings.len() as u64).to_le_bytes());
@@ -7602,7 +7799,21 @@ fn world_cell_output_certificate(
             continue;
         };
         frame(item.entry.as_bytes());
-        frame(&item.native_ordinal.to_le_bytes());
+        match &item.owner {
+            WorldEntryOwner::Original(ordinal) => frame(&ordinal.to_le_bytes()),
+            WorldEntryOwner::Private(proof) => {
+                frame(b"TPCWPRIVATE1");
+                frame(&proof.source);
+                frame(&proof.target);
+                for owners in [&proof.orphans, &proof.families] {
+                    frame(&(owners.len() as u64).to_le_bytes());
+                    for owner in owners {
+                        frame(owner.unit.as_bytes());
+                        frame(owner.module.as_bytes());
+                    }
+                }
+            }
+        }
         frame(item.segment_digest.as_bytes());
         for part in [
             item.symbol.unit.as_str(),
@@ -8648,12 +8859,14 @@ fn link_world_input_references(
 }
 
 fn admit_world_stage_inputs(
+    private: bool,
     decoded: DecodedWorldCellStage,
     linked: LinkedWorldStageInputs,
     dependencies: Arc<SealedStageDependencies>,
     module_products: Arc<tidepool_repr::execution_schema::WorldModuleProducts>,
 ) -> Arc<CheckedWorldCellStage> {
     Arc::new(CheckedWorldCellStage {
+        private,
         index: decoded.index,
         identity: decoded.identity,
         ordinals: decoded.ordinals,
@@ -8769,7 +8982,7 @@ fn admit_world_preparation_response(
     let plan = reservation.plan();
     let base = plan.world().logical_id();
     let plan_digest = world_digest(plan.receipt());
-    if answer_text(&fields[0])? != "TPCWPREP11"
+    if answer_text(&fields[0])? != "TPCWPREP12"
         || answer_hash(&fields[1])? != *base
         || answer_hash(&fields[2])? != plan_digest
         || answer_hash(&fields[3])? != *reservation.admission_digest()
@@ -8885,7 +9098,7 @@ fn admit_world_preparation_response(
                 | crate::checked_cell::CheckedPlannedCellSlot::Declaration { .. }
         );
         let discard = matches!(&item, ciborium::value::Value::Array(fields)
-            if matches!(fields.first(), Some(ciborium::value::Value::Text(tag)) if tag == "TPCWDISCARD1"));
+            if matches!(fields.first(), Some(ciborium::value::Value::Text(tag)) if tag == "TPCWDISCARD1" || tag == "TPCWDISCARD2"));
         let observed = answer_array(
             &item,
             if original {
@@ -8949,8 +9162,7 @@ fn admit_world_preparation_response(
             })?;
             let segment = &segments[segment_index];
             let typed_item = &segment.items()[item_index];
-            if (!discard && answer_text(&observed[0])? != "TPCWITEM3")
-                || answer_text(&observed[6])? != segment.digest()
+            if answer_text(&observed[6])? != segment.digest()
                 || answer_text(&observed[8])? != typed_item.entry()
             {
                 return Err(world_response_error(
@@ -8978,6 +9190,7 @@ fn admit_world_preparation_response(
                     return Err(world_response_error(CompilerResponseRejection::Malformed));
                 };
                 WorldItemProofKind::PureDiscard {
+                    private: answer_text(&observed[0])? == "TPCWDISCARD2",
                     segment_digest: segment.digest().to_owned(),
                     entry: typed_item.entry().to_owned(),
                     warnings: warnings
@@ -8992,14 +9205,10 @@ fn admit_world_preparation_response(
                     .map_err(|error| CompileError::CompilerEvidence(Box::new(error.into())))?;
                 let symbol = world_output_symbol(&observed[9])?;
                 validate_world_native_entry_observation(&symbol, typed_item)?;
-                // Native original-group membership is authenticated per item by
-                // CheckedTypedEntry against its exact selected original product.
                 validation
                     .inventory
                     .charge_value_copies(&observed[10], 1)
                     .map_err(|error| CompileError::CompilerEvidence(Box::new(error.into())))?;
-                let native_ordinal = u32::try_from(answer_u64(&observed[10])?)
-                    .map_err(world_response_decode_error)?;
                 // Field 11 is the two-list `[binders, signatures]`. Binder order and
                 // identity must match the reservation, and each signature must name
                 // this typed item's entry and ordered capture.
@@ -9024,17 +9233,20 @@ fn admit_world_preparation_response(
                 let manifest = world_output_manifest(&observed[12], &validation.inventory, None)?;
                 // One item owns exactly one prepared physical program output. The
                 // writer emits `writePreparedArtifacts child [output]` per item.
-                if manifest
-                    .keys()
-                    .filter(|path| {
-                        path.to_str()
-                            .is_some_and(|path| path.ends_with(".prepared.cbor"))
-                    })
-                    .count()
-                    != 1
-                {
+                let mut prepared = manifest.iter().filter_map(|(path, digest)| {
+                    path.to_str()
+                        .is_some_and(|path| path.ends_with(".prepared.cbor"))
+                        .then_some(digest)
+                });
+                let (Some(digest), None) = (prepared.next(), prepared.next()) else {
                     return Err(world_response_error(CompilerResponseRejection::Malformed));
-                }
+                };
+                let owner = WorldEntryOwner::decode(
+                    answer_text(&observed[0])?,
+                    &observed[10],
+                    &symbol,
+                    digest,
+                )?;
                 for (path, digest) in &manifest {
                     validation
                         .inventory
@@ -9051,7 +9263,7 @@ fn admit_world_preparation_response(
                 }
                 WorldItemProofKind::Executable(WorldExecutableItemProof {
                     entry: typed_item.entry().to_owned(),
-                    native_ordinal,
+                    owner,
                     segment_digest: segment.digest().to_owned(),
                     symbol,
                     binders,
@@ -9097,6 +9309,30 @@ fn admit_world_preparation_response(
         })
         .collect::<Result<Vec<_>, _>>()?;
     for (path, digest) in &common_files {
+        // The checked observation supplies a private stage's generated body.
+        // Never accept an offer or open a like-named scratch file for it.
+        if path.extension().is_some_and(|ext| ext == "hs") {
+            let start = path
+                .parent()
+                .and_then(Path::to_str)
+                .and_then(world_stage_ordinal)
+                .ok_or_else(|| world_response_error(CompilerResponseRejection::Malformed))?;
+            let stage = decoded_stages
+                .binary_search_by_key(&start, |stage| stage.ordinals[0])
+                .ok()
+                .and_then(|index| decoded_stages.get(index))
+                .ok_or_else(|| {
+                    world_response_error(CompilerResponseRejection::ProvenanceMismatch)
+                })?;
+            if stage.outputs.generated() != path || omitted.contains_key(path.as_path()) {
+                return Err(world_response_error(
+                    CompilerResponseRejection::ProvenanceMismatch,
+                ));
+            }
+            if output_evidence[start].private() {
+                continue;
+            }
+        }
         validation
             .inventory
             .charge(path.as_os_str().len())
@@ -9130,6 +9366,13 @@ fn admit_world_preparation_response(
         .into_iter()
         .zip(linked_inputs)
         .map(|(mut stage, linked)| {
+            let private = stage.identity.admit_entry_ownership(
+                &plan.recipe().environment,
+                stage
+                    .ordinals
+                    .iter()
+                    .map(|ordinal| output_evidence[*ordinal].as_ref()),
+            )?;
             let dependencies = native_demands.seal_stage_dependencies(
                 stage.ordinals[0],
                 std::mem::take(&mut stage.dependency_terminals),
@@ -9174,6 +9417,7 @@ fn admit_world_preparation_response(
                 "World stage module product handoff resolved"
             );
             Ok(admit_world_stage_inputs(
+                private,
                 stage,
                 linked,
                 dependencies,
@@ -9283,6 +9527,7 @@ fn decode_world_stages(
     let mut stages = Vec::with_capacity(rows.len());
     let mut next = 0usize;
     let mut next_segment = 0usize;
+    let mut source_offset = 0usize;
     for row in rows {
         let fields = answer_array(row, 6)?;
         let identity = WorldCellStageIdentity::decode(&fields[0])?;
@@ -9353,7 +9598,7 @@ fn decode_world_stages(
                 }
             }
         }
-        let bundle = answer_array(&fields[2], 4)?;
+        let bundle = answer_array(&fields[2], 5)?;
         let namespace = PathBuf::from(format!("stage-{next}"));
         let decode_ref = |value: &ciborium::value::Value,
                           expected: &str|
@@ -9378,7 +9623,28 @@ fn decode_world_stages(
             }
             Ok(reference)
         };
+        let body = answer_array(&bundle[4], 2)?;
+        let generated = PathBuf::from(answer_text(&body[0])?);
+        world_output_relative(&generated)?;
+        let generated_len = usize::try_from(answer_u64(&body[1])?)
+            .map_err(|_| world_response_error(CompilerResponseRejection::Malformed))?;
+        if generated.parent() != Some(namespace.as_path())
+            || generated.extension().is_none_or(|ext| ext != "hs")
+            || generated_len == 0
+            || !manifest.contains_key(&generated)
+        {
+            return Err(world_response_error(
+                CompilerResponseRejection::ProvenanceMismatch,
+            ));
+        }
+        let end = source_offset
+            .checked_add(generated_len)
+            .ok_or_else(|| world_response_error(CompilerResponseRejection::Malformed))?;
+        let generated_range = source_offset..end;
+        source_offset = end;
         let outputs = WorldStageOutputs {
+            generated,
+            generated_range,
             source_receipt: logical_ref(&bundle[0], "world-source.cbor")?,
             module_manifest: logical_ref(&bundle[1], "module-product-manifest.cbor")?,
             certified_products: logical_ref(&bundle[2], "certified-products.cbor")?,
@@ -9911,6 +10177,88 @@ pub fn restore_world(
 
 #[cfg(test)]
 mod answer_tests {
+    #[test]
+    fn private_entry_seal_refuses_legacy_ordinal_foreign_target_and_self_instances() {
+        use ciborium::value::Value;
+        let entry = tidepool_repr::execution_schema::SymbolIdentity {
+            unit: "main".into(),
+            module: "Driver".into(),
+            namespace: "value".into(),
+            occurrence: "entry".into(),
+            record_parent: None,
+        };
+        let row = |module: &str| {
+            Value::Array(vec![Value::Text("main".into()), Value::Text(module.into())])
+        };
+        let private = |imports| {
+            Value::Array(vec![
+                Value::Bytes(vec![3; 32]),
+                Value::Bytes(vec![4; 32]),
+                Value::Array(imports),
+                Value::Array(vec![]),
+            ])
+        };
+        let issued = private(vec![row("Imported")]);
+        let ordinal = Value::Integer(2.into());
+        let decode =
+            |tag, field: &Value, digest| WorldEntryOwner::decode(tag, field, &entry, &[digest; 32]);
+        assert!(matches!(
+            decode("TPCWITEM3", &ordinal, 4),
+            Ok(WorldEntryOwner::Original(2))
+        ));
+        assert!(matches!(
+            decode("TPCWPRIVATE1", &issued, 4),
+            Ok(WorldEntryOwner::Private(_))
+        ));
+        assert!(decode("TPCWITEM3", &issued, 4).is_err());
+        assert!(decode("TPCWPRIVATE1", &ordinal, 4).is_err());
+        assert!(decode("TPCWPRIVATE1", &issued, 5).is_err());
+        assert!(decode("TPCWPRIVATE1", &private(vec![row("Driver")]), 4).is_err());
+        assert!(decode("TPCWPRIVATE1", &private(vec![row("A"), row("A")]), 4).is_err());
+    }
+    #[test]
+    fn private_entry_mode_refuses_whole_stage_fallback_and_mixed_discards() {
+        use tidepool_extract_cmd::WorldCellEnvironment;
+        let resident = WorldCellEnvironment::Resident {
+            preamble: String::new(),
+            effect_row: String::new(),
+        };
+        let custom = WorldCellEnvironment::Custom(String::new());
+        let stage = WorldCellStageIdentity::Executable {
+            typed_digest: "11".repeat(32),
+        };
+        let discard = |private| WorldItemOutputEvidence {
+            index: 0,
+            ordinal: 0,
+            placement: crate::checked_cell::CheckedPlannedCellSlot::Expression,
+            stage_index: 0,
+            kind: WorldItemProofKind::PureDiscard {
+                private,
+                segment_digest: "11".repeat(32),
+                entry: "discard".into(),
+                warnings: vec![],
+            },
+        };
+        let private = discard(true);
+        let original = discard(false);
+        assert!(stage
+            .admit_entry_ownership(&resident, [&private].into_iter())
+            .unwrap());
+        assert!(!stage
+            .admit_entry_ownership(&custom, [&original].into_iter())
+            .unwrap());
+        for (env, outputs) in [
+            (&resident, vec![&original]),
+            (&resident, vec![&private, &original]),
+            (&custom, vec![&private]),
+        ] {
+            assert_response_rejection(
+                stage.admit_entry_ownership(env, outputs.into_iter()),
+                CompilerResponseRejection::ProvenanceMismatch,
+            );
+        }
+    }
+
     use super::*;
     fn assert_response_rejection<T>(
         result: Result<T, CompileError>,
@@ -10118,7 +10466,7 @@ mod answer_tests {
         assert!(stages.len() >= 2, "requires a genuine multi-stage producer");
         let last = stages.len() - 1;
         let bundle_ref = |stage: usize, role: usize| {
-            answer_array(&answer_array(&stages[stage], 6).unwrap()[2], 4).unwrap()[role].clone()
+            answer_array(&answer_array(&stages[stage], 6).unwrap()[2], 5).unwrap()[role].clone()
         };
         let assert_refused = |mutated: Value, expected: Rejection| {
             // All correlation, reservation, manifest and item fields are the
@@ -10129,7 +10477,7 @@ mod answer_tests {
             assert_response_rejection(replay(&encoded), expected);
         };
         for stage in [0, last] {
-            for role in 0..4 {
+            for role in 0..5 {
                 let mut missing = packet.clone();
                 let Value::Array(fields) = &mut missing else {
                     unreachable!()
@@ -10238,7 +10586,7 @@ mod answer_tests {
         let read = |path: &Path| std::fs::read(program.directory().path().join(path)).unwrap();
         let preparation = answer_cbor(&read(Path::new("cell-prepared.cbor"))).unwrap();
         let fields = preparation.as_array().unwrap();
-        assert_eq!(fields[0].as_text(), Some("TPCWPREP11"));
+        assert_eq!(fields[0].as_text(), Some("TPCWPREP12"));
         let stages = fields[8].as_array().unwrap();
         assert_eq!(stages.len(), program.stages().len());
         stages
@@ -10247,7 +10595,21 @@ mod answer_tests {
             .map(|(stage, admitted)| {
                 let outputs = stage.as_array().unwrap()[2].as_array().unwrap();
                 let namespace = PathBuf::from(format!("stage-{}", admitted.ordinals()[0]));
-                assert_eq!(outputs.len(), 4);
+                assert_eq!(outputs.len(), 5);
+                let source = admitted.outputs().generated();
+                let recorded = &program.captured_files()[source];
+                assert_eq!(
+                    recorded.bytes().len(),
+                    admitted.outputs().generated_range.len()
+                );
+                assert_eq!(
+                    world_digest(recorded.bytes()),
+                    program.common_files()[source]
+                );
+                assert_eq!(
+                    program.directory().path().join(source).exists(),
+                    !admitted.private()
+                );
                 let members = |role: usize, name: &str, magic: &str| {
                     let relative = namespace.join(name);
                     let reference = outputs[role].as_array().unwrap();
@@ -10497,6 +10859,7 @@ mod answer_tests {
                 assert_eq!(products.products(), original.module_products().products());
                 assert_eq!(products.received_rows(), products.products().len());
                 admit_world_stage_inputs(
+                    original.private(),
                     stage,
                     linked,
                     Arc::clone(original.dependencies()),
@@ -10924,6 +11287,8 @@ mod answer_tests {
             },
             ordinals: vec![ordinal],
             outputs: WorldStageOutputs {
+                generated: PathBuf::from("generated.hs"),
+                generated_range: 0..1,
                 source_receipt: file("source"),
                 module_manifest: file("manifest"),
                 certified_products: file("certified"),
@@ -10957,7 +11322,7 @@ mod answer_tests {
                 stage_index: 0,
                 kind: WorldItemProofKind::Executable(WorldExecutableItemProof {
                     entry: "entry".into(),
-                    native_ordinal: 4,
+                    owner: WorldEntryOwner::Original(4),
                     segment_digest: "11".repeat(32),
                     symbol: symbol.clone(),
                     binders: binders.clone(),
@@ -11375,7 +11740,7 @@ mod answer_tests {
         let mut manifest = BTreeMap::new();
         let stage =
             |ordinal: u64, kind: &str, module: &str, manifest: &mut BTreeMap<PathBuf, [u8; 32]>| {
-                let refs = [
+                let mut refs: Vec<_> = [
                     "world-source.cbor",
                     "module-product-manifest.cbor",
                     "certified-products.cbor",
@@ -11393,6 +11758,9 @@ mod answer_tests {
                     ])
                 })
                 .collect();
+                let source = format!("stage-{ordinal}/{module}.hs");
+                manifest.insert(PathBuf::from(&source), [ordinal as u8 + 1; 32]);
+                refs.push(world_array(vec![world_text(&source), world_integer(23)]));
                 world_array(vec![
                     world_array(vec![
                         world_text(kind),
@@ -11420,6 +11788,19 @@ mod answer_tests {
                 &InventoryOperation::new(Default::default()),
             )
         };
+        let decoded = decode(rows.clone(), &manifest).unwrap();
+        let source = format!("{}λ{}", "x".repeat(22), "y".repeat(22));
+        assert!(decoded[0].outputs.checked_source(&source).is_none());
+        assert!(decoded[1].outputs.checked_source(&source).is_none());
+        let source = format!("{}λ{}", "x".repeat(21), "y".repeat(23));
+        assert_eq!(
+            decoded[0].outputs.checked_source(&source),
+            Some(&source[..23])
+        );
+        assert_eq!(
+            decoded[1].outputs.checked_source(&source),
+            Some(&source[23..])
+        );
         for namespace in ["stage-999", "stage-00"] {
             let mut outside = manifest.clone();
             let digest = [42; 32];
@@ -12142,7 +12523,7 @@ mod answer_tests {
         ]))
         .unwrap();
         let mut header = vec![Value::Null; 12];
-        header[0] = world_text("TPCWSOURCE7");
+        header[0] = world_text("TPCWSOURCE8");
         header[5] = world_array(vec![world_text("stage-0/Target.hs"), digest(b"generated")]);
         header[6] = world_array(vec![
             world_text("stage-0/dependencies.cbor"),

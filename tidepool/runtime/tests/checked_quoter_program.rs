@@ -8,11 +8,11 @@ use super::compiler_test_support::OwnedEnvironment;
 
 use tidepool_repr::SessionId;
 use tidepool_runtime::session::turn::{
-    finish_cell_program_admitted, prepare_cell_program_admitted, TemplateSelector,
+    finish_cell_program_admitted, prepare_cell_program_admitted,
 };
 use tidepool_runtime::session::{
-    resident_cell_check_template, resident_workbench_templates, ModuleEnv, ResidentSession,
-    SessionLib, SessionRunContext, SourceImports,
+    resident_cell_check_template, ModuleEnv, ResidentSession, SessionLib, SessionRunContext,
+    SourceImports,
 };
 use tidepool_testing::effect_surface::TestEffectSurface;
 use tidepool_toolchain::CompileError;
@@ -79,22 +79,9 @@ fn fresh_checked_program_retains_reexported_quoter_across_slots_cold_and_warm(
         let imports =
             SourceImports::from_specs(["qualified CheckedQuoterFacade as Q"]).template_text();
         let template = resident_cell_check_template(effects.preamble(), effects.row(), &imports);
-        let templates = resident_workbench_templates(effects.preamble(), effects.row(), &imports);
         let specification = Arc::new(tidepool_extract_cmd::WorldCellRecipe {
             source: source.to_string(),
-            template,
-            turn_templates: templates
-                .iter()
-                .map(|template| {
-                    let selector = match template.kind {
-                        TemplateSelector::Decl => "decl",
-                        TemplateSelector::Bind => "bind",
-                        TemplateSelector::BindDiscard => "binddiscard",
-                        TemplateSelector::Expr => "expr",
-                    };
-                    (selector.into(), template.source.clone())
-                })
-                .collect(),
+            environment: tidepool_extract_cmd::WorldCellEnvironment::Custom(template),
         });
         let admission = super::compiler_test_support::plan_checked_cell(
             &mut session,

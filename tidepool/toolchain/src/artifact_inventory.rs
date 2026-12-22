@@ -568,10 +568,16 @@ struct IssuedTargetSlots {
 
 /// Exact target occurrences are selected from completed physical proofs.
 #[derive(Debug)]
+enum SelectedEntryOwner {
+    Original(NativeGroupBinding),
+    Private(BTreeMap<u32, ArtifactBinding>),
+}
+
+#[derive(Debug)]
 pub(crate) struct TargetNativeInputs {
     physical_inputs: Arc<crate::declaration_context::OriginalCompilerInputs>,
     admitted: AdmittedTargetArtifacts,
-    entry: Option<(crate::checked_cell::CheckedTypedEntry, NativeGroupBinding)>,
+    entry: Option<(crate::checked_cell::CheckedTypedEntry, SelectedEntryOwner)>,
     slots: IssuedTargetSlots,
 }
 
@@ -675,7 +681,7 @@ impl TargetNativeInputs {
                 _ => return Err(failure("target ordered slot owner mismatch")),
             }
         }
-        if let Some((entry, binding)) = &self.entry {
+        if let Some((entry, SelectedEntryOwner::Original(binding))) = &self.entry {
             let row = groups
                 .get(*binding)
                 .ok_or_else(|| failure("typed entry lacks its exact certified occurrence"))?;
@@ -717,7 +723,10 @@ impl TargetNativeInputs {
         let view = self.artifacts();
         let state = view.lease.inventory.0.lock().expect("inventory lock");
         let owned = &view.read_projection(&state).nodes;
-        let entry_binding = self.entry.as_ref().map(|(_, binding)| *binding);
+        let entry_binding = self.entry.as_ref().and_then(|(_, owner)| match owner {
+            SelectedEntryOwner::Original(binding) => Some(*binding),
+            SelectedEntryOwner::Private(_) => None,
+        });
         let mut source_traversal = NativeSourceTraversal {
             issued: NativeSourceReceiptView::Operation(&self.admitted.selection.sources),
             selected: NativeSourceReceipts::default(),
@@ -999,16 +1008,45 @@ impl ResolvedNativeTarget<'_> {
         }
         Ok(())
     }
+    pub(crate) fn private_slots(&self) -> Option<&BTreeMap<u32, ArtifactBinding>> {
+        match &self.owner.entry {
+            Some((_, SelectedEntryOwner::Private(slots))) => Some(slots),
+            _ => None,
+        }
+    }
     pub(crate) fn requirements_for_entry(&self) -> Result<NativeRequirements, CompileError> {
-        let binding = self
-            .entry_binding
-            .ok_or_else(|| failure("ordinary target has no typed entry"))?;
         let view = self.owner.artifacts();
         let state = view.lease.inventory.0.lock().expect("inventory lock");
         let owned = &view.read_projection(&state).nodes;
-        Ok(view
-            .native_requirements_for_exact_groups_locked(&state, owned, vec![binding])?
-            .0)
+        let Some(slots) = self.private_slots() else {
+            let binding = self
+                .entry_binding
+                .ok_or_else(|| failure("ordinary target has no typed entry"))?;
+            return Ok(view
+                .native_requirements_for_exact_groups_locked(&state, owned, vec![binding])?
+                .0);
+        };
+        let roots = self.owner.admitted.selection.roots.to_vec();
+        let mut required = view
+            .native_requirements_for_exact_groups_locked(&state, owned, roots)?
+            .0;
+        for (&index, binding) in slots {
+            let Some(crate::certified_products::SelectedNativeTargetImport::RetainedCapture {
+                identity,
+                generation,
+            }) = self.owner.slots.links.get(index as usize)
+            else {
+                return Err(failure("private entry lost a retained slot"));
+            };
+            required.bindings.push(NativeBindingRequirement {
+                identity: identity.clone(),
+                generation: *generation,
+                artifact_id: binding.artifact,
+            });
+        }
+        required.bindings.sort_unstable();
+        required.bindings.dedup();
+        Ok(required)
     }
 }
 
@@ -4458,6 +4496,25 @@ impl ArtifactInventory {
         }
         let entry = typed_entry
             .map(|entry| -> Result<_, CompileError> {
+                if let Some(slots) = entry.private_slots() {
+                    operation
+                        .reserve::<(u32, ArtifactBinding)>(slots.len())
+                        .map_err(|error| CompileError::CompilerEvidence(Box::new(error.into())))?;
+                    let mut bindings = BTreeMap::new();
+                    for (&index, &id) in slots {
+                        if !matches!(
+                            links.get(index as usize),
+                            Some(SelectedNativeTargetImport::RetainedCapture { .. })
+                        ) {
+                            return Err(failure("private entry global lacks its retained receipt"));
+                        }
+                        let binding = namespace.get(&id).copied().ok_or_else(|| {
+                            failure("private entry lacks its selected value interface")
+                        })?;
+                        bindings.insert(index, binding);
+                    }
+                    return Ok((entry, SelectedEntryOwner::Private(bindings)));
+                }
                 let selected = native_availability::select_target_entry(
                     &mut state,
                     physical,
@@ -4473,7 +4530,7 @@ impl ArtifactInventory {
                     }
                 }
                 offers.push(selected.offer);
-                Ok((entry, binding))
+                Ok((entry, SelectedEntryOwner::Original(binding)))
             })
             .transpose()?;
         let exact_roots = roots

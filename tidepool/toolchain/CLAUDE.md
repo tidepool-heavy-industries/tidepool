@@ -76,7 +76,8 @@ receipts and inspection. A boot lookup uses the ordinary winner's companion.
 A directory at a candidate or a file above it prevents a closed-domain miss.
 The wire carries an empty candidate array. Validate the complete search against
 the capture once per immutable proof and check each receiving stage's claims.
-The generated target remains a separate, named stage output.
+The generated source belongs to the stage and is sealed separately from
+captured home modules.
 
 Completed compiler output uses `CompletedSourceEvidence` to retain validated
 consumed bytes, import owners and negative resolution witnesses even when
@@ -168,9 +169,18 @@ are narrowed to the item's ordinal prefix. Runtime demand comes from the actual
 target imports and stage witnesses. Do not pass it as another compiler-interface
 selector: importing a value interface does not select its executable value.
 
-For a bare expression, require the issued item proof to agree with the
-checked expression lift and normalized segment. Only `TPCWDISCARD1` permits
-a pure observation to advance the ordered prefix without a native entry.
+Use the requested World environment to check every item in an executable
+stage. Resident execution requires `TPCWPRIVATE1`. The checked entry belongs
+to the actual prepared target. The stage certifies its support modules and
+keeps the generated driver out of HOME custody. Check private retained slots
+against the target's exact global index and selected interface, then require
+the live checked row before execution. Preview borrows the same execution's
+source seal, direct imports and instance witnesses. Custom templates keep
+the `TPCWITEM3` Original group contract. Reject mixed or substituted receipts.
+
+A pure observation can advance the ordered prefix without a native entry
+only when its receipt (`TPCWDISCARD2` for resident, `TPCWDISCARD1` for
+custom) agrees with the checked expression lift and normalized segment.
 Its stage still admits the captured compiler inputs. An empty binding list
 alone carries no such proof.
 
@@ -181,10 +191,13 @@ Whole-program and value publication keep their existing atomic owners. A fresh a
 physical artifacts afresh; an existing shared owner needs no repeated immutable
 byte observation or proof memo.
 
-Private materialization issues each immutable row and graph file once behind an
-`Arc`. Detached physical custody clones those fact handles, which retain their
-actual directory and immutable byte payloads without retaining a compilation,
-file descriptor, or sibling metadata. Physical compiler requests pack those
+Fresh checked TYPE rows carry immutable payloads and use paths as aliases.
+Keep each value leaf private to its issuer. Within a cell, share dependencies
+only for the same qualified binding and issued facts. Preserve existing
+materialized rows when borrowed. Declaration joins, durable packets, graphs
+and recovery still require actual files. Detached custody retains selected rows,
+directories and payloads without retaining a compilation, file descriptor,
+or sibling metadata. Physical compiler requests pack those
 payloads into request-owned arenas and move the arenas and descriptor directories
 into the existing transaction before submission. Confirmed END releases transport;
 uncertain settlement retains it. Cold rematerialization changes physical descriptor

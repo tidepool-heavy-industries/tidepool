@@ -8,10 +8,10 @@ import InspectionRunnerTest (inspectionRunnerChecks)
 import LoggingTest (runLoggingTests)
 import WorkerDiagnosticsTest (runWorkerDiagnosticsTests)
 import QuasiQuoteOccurrencesTest (quasiQuoteOccurrenceChecks)
-import DemandScopeTest (demandScopeChecks)
+import DemandScopeTest (demandScopeChecks, segmentExpressionChecks, residentSegmentSyntaxChecks)
 import TypedSegmentCases
   ( typedSegmentNativePreparation, typedSegmentRecordMetadataProperty
-  , typedSegmentRewriteSemantics
+  , typedSegmentRewriteSemantics, typedSegmentExpressionLowering
   )
 import TypedSessionCases (typedSessionHydrationPublicationChecks, typedSessionPrefixProperties)
 import UnreachableCompileTimeTest (unreachableCompileTimeCompilation)
@@ -61,6 +61,9 @@ tests = testGroup "cell-splitter"
   , testCase "sigmaValueInterfaceCompilation" sigmaValueInterfaceCompilation
   , testCase "constructorEvidenceClassification" constructorEvidenceClassification
   , testCase "demandScopeChecks" demandScopeChecks
+  , testCase "segmentExpressionChecks" segmentExpressionChecks
+  , testCase "residentSegmentSyntaxChecks" residentSegmentSyntaxChecks
+  , testCase "typedSegmentExpressionLowering" typedSegmentExpressionLowering
   , testCase "typedSegmentNativePreparation" typedSegmentNativePreparation
   , testCase "typedSegmentRecordMetadataProperty" typedSegmentRecordMetadataProperty
   , testCase "typedSegmentRewriteSemantics" typedSegmentRewriteSemantics

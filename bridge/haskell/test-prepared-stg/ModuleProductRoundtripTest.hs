@@ -6,6 +6,7 @@ module ModuleProductRoundtripTest
 
 import Tidepool.GhcPipeline (pprNativeInputBasis)
 import Tidepool.PreparedStg.Internal (PreparedModule(..))
+import Control.Exception (try)
 import Control.Monad ((>=>), forM_, unless)
 import Control.Monad.IO.Class (liftIO)
 import Crypto.Hash.SHA256 qualified as SHA256
@@ -51,7 +52,7 @@ import Tidepool.ExecutionProjection
   , projectOriginalHomeModuleProducts, projectSelectedOriginalHomeGroups, preparedModuleProductOutcomes
   , prepareHomeIndex, preparedModuleReachFacts, preparedRootIdentity, projectedGroupWire
   , indexedHomeNames, preparedTopIdentityBindings, preparedSeedUniques
-  , projectCachedOriginalWithTops, assembleOriginalHomeIndex
+  , projectCachedOriginalWithTops, assembleOriginalHomeIndex, extendPrivateHomeIndex
   , beginSupportSelection, extendSupportSelection, finishSupportSelection
   , indexedOriginalRaw, settleOriginalHomeModuleProducts
   , prepareHomeSelection, prepareTargetHomeSelection, homeRecoveryBasis
@@ -544,6 +545,45 @@ verifyOriginalProductCatalogue work = do
   accepted <- either (fail . show) pure (packageDemand Set.empty [safe])
   unless (expectedGroup `Set.member` Inventory.originalExternalHomeGroups accepted) $
     fail "target's imported global did not select the admitted safe group"
+
+  -- A private target and its helper close locally. The one reference to
+  -- the support module must still reach the exact same recursive closure.
+  (_,supportContext) <- (withCompilerExecutor (const (pure ())) serialCompilerExecutionGrant >=> finishCompletion) $ \executor ->
+    Products.prepareOriginalProductsWithCollector (pprNativeInputBasis result) collector executor
+      env Nothing (pprProductInterfaces result) context Set.empty [moduleA]
+  supportOnly <- Products.admitCurrentOriginalProducts originalInterfaces directory result supportContext
+  supportInventory <- maybe (fail "missing support inventory") pure (Products.preparedCurrentOriginalInventory supportOnly)
+  let driver = contextFor "ModuleProductCatalogB" "consumeViaHelper"
+      privateRoots = Inventory.PrivateExecutableOutputRoots (projectionEntry driver) [projectionEntry sibling] []
+      issued = Products.currentNativeInventory supportInventory
+  case Inventory.targetProjectionScope native privateRoots of
+    Left (Inventory.NativeInventoryBinderConflict _) -> pure ()
+    _ -> fail "private driver was also admitted as a native owner"
+  extendedIndex <- either (fail . show) pure (extendPrivateHomeIndex moduleB (Products.currentOriginalHomeIndex supportInventory))
+  case extendPrivateHomeIndex moduleB extendedIndex of
+    Left (Inventory.NativeInventoryBackingFailure _) -> pure ()
+    _ -> fail "private index admitted the driver twice"
+  privateScope <- either (fail . show) pure (Inventory.targetProjectionScope issued privateRoots)
+  missingScope <- either (fail . show) pure (Inventory.targetProjectionScope issued
+    (Inventory.PrivateExecutableOutputRoots (projectionEntry driver) [projectionEntry absent] []))
+  missing <- try (prepareTargetHomeSelection False missingScope driver extendedIndex)
+  case missing of
+    Left (Inventory.TargetRootWithoutCurrentGroup identity) | identity == projectionEntry absent -> pure ()
+    _ -> fail "private scope silently lost a required entry"
+  privateSelection <- prepareTargetHomeSelection False privateScope driver extendedIndex
+  let (_,_,initialReach,_) = homeRecoveryBasis privateSelection
+      reached = admitReachFacts (nonDetEltsUniqSet (indexedPreparedSeedUniques driver extendedIndex)) [] initialReach
+  cache <- newPreparedBodyCache
+  private <- projectPreparedPackageProjection cache env [] "consumeViaHelper" privateSelection [] [] reached Nothing
+    >>= either (fail . show) pure
+  let privateSeeds = packageProjectionDemandSeeds private
+  privateDemand <- either (fail . show) pure
+    (Inventory.requiredAdmittedOriginalPackageDemand issued Set.empty privateSeeds)
+  unless (null [identity | Inventory.CurrentOriginalDefinition identity <- privateSeeds]
+      && [Schema.globalIdentity global | global <- packageProjectionGlobals private
+           , Schema.symbolModule (Schema.globalIdentity global) == "ModuleProductCatalogA"] == [safe]
+      && Inventory.originalExternalHomeGroups privateDemand == Inventory.originalExternalHomeGroups accepted) $
+    fail "private helper escaped the target or failed to import its support closure"
 
   -- The entry is a local demand even though it never appears in the global
   -- table. Retaining safeValue changes only its direct seed. The current

@@ -1,7 +1,7 @@
 module Tidepool.StageNativeInventory
   ( StageNativeInputBasis, HomeModuleProjectionScope
   , StageNativeInventory, AdmittedHomeGroup, TargetProjectionScope, TargetNativeSelection, TargetOutputRoots(..)
-  , requiredOutputRoots, targetProjectionScope, targetLocalBinders, targetOriginalBindings, inventoryOriginalBinders, inventoryOriginalBindings
+  , requiredOutputRoots, privateTargetEntries, targetProjectionScope, targetLocalBinders, targetOriginalBindings, inventoryOriginalBinders, inventoryOriginalBindings
   , admittedDirectPackageIdentities, requiredAdmittedOriginalPackageDemand
   , OriginalDemandSeed(..), OriginalExternalDemand, emptyOriginalExternalDemand
   , originalExternalHomeGroups, originalExternalHomeImports, originalExternalPackageGlobals, originalExternalPriorHomeGroups
@@ -116,6 +116,8 @@ inventoryOriginalBinders = Map.keysSet . inventorySelectedBindings
 
 requiredOutputRoots :: TargetOutputRoots -> [SymbolIdentity]
 requiredOutputRoots (ExecutableOutputRoots entry additional _) = entry : additional
+requiredOutputRoots (PrivateExecutableOutputRoots entry additional _) = entry : additional
+requiredOutputRoots PrivateCheckedOnlyOutputRoots = []
 requiredOutputRoots (DeclarationOutputRoots exports) = exports
 requiredOutputRoots CheckedOnlyOutputRoots = []
 
@@ -123,12 +125,18 @@ requiredOutputRoots CheckedOnlyOutputRoots = []
 -- root retains its complete emitted group; borrowed groups cannot become local.
 targetProjectionScope :: StageNativeInventory -> TargetOutputRoots
   -> Either NativeInventoryError TargetProjectionScope
+targetProjectionScope inventory roots@(PrivateExecutableOutputRoots entry _ auxiliaries)
+  | any ((/= owner entry) . owner) (requiredOutputRoots roots ++ auxiliaries)
+    || owner entry `Set.member` inventoryNativeModules inventory =
+      Left (NativeInventoryBinderConflict entry)
+  | otherwise = Right (TargetProjectionScope inventory roots Set.empty)
+  where
+    owner identity = ModuleOwnerKey (symbolUnit identity) (symbolModule identity)
 targetProjectionScope inventory roots = do
   required <- traverse requireCurrent (requiredOutputRoots roots)
   let optional = case roots of
         ExecutableOutputRoots _ _ auxiliaries -> mapMaybe currentGroup auxiliaries
-        DeclarationOutputRoots _ -> []
-        CheckedOnlyOutputRoots -> []
+        _ -> []
   pure (TargetProjectionScope inventory roots (Set.fromList (required ++ optional)))
   where
     currentGroup identity = do
@@ -139,6 +147,13 @@ targetProjectionScope inventory roots = do
         _ -> Nothing
     requireCurrent identity = maybe (Left (TargetRootWithoutCurrentGroup identity)) Right
       (currentGroup identity)
+
+-- Private entries must be supplied by the prepared driver itself. No native
+-- group, even an emitted one, can stand in for one of these roots.
+privateTargetEntries :: TargetProjectionScope -> Maybe [SymbolIdentity]
+privateTargetEntries (TargetProjectionScope _ roots@PrivateExecutableOutputRoots{} _) =
+  Just (requiredOutputRoots roots)
+privateTargetEntries _ = Nothing
 
 -- Scope construction validated every local key against this same inventory.
 -- Include recursive peers even when only one member was named as a root.

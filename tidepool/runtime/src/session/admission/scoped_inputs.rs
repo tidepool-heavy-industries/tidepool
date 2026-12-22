@@ -405,8 +405,7 @@ impl ScopedResolvedInputs {
             _ => return Err(PreparedRuntimeError::certified_target_owners()),
         };
         if !witness
-            .owner()
-            .matches_retained_checked_value(witness.global_index(), witness.binding(), row)
+            .matches_retained_checked_value(row)
             .map_err(|error| PreparedRuntimeError::NativeSourceEvidence(Box::new(error)))?
         {
             return Err(PreparedRuntimeError::certified_target_owners());
@@ -505,7 +504,7 @@ impl ScopedResolvedInputs {
             .provenance()
             .map_err(|_| PreparedRuntimeError::MissingRetainedSource { id: value.id })?;
         let slot = target
-            .verify_retained_slot(
+            .verify_slot_owner(
                 requirement.owner(),
                 requirement.global_index(),
                 requirement.binding(),

@@ -520,6 +520,9 @@ Compare these observations on the same driver, worker and source domain.
   on the receiving request. `world.cell.committed_qualification_homes`
   counts installed HOME allocations offered locally before declaration
   hydration. Only actual overlap selects them.
+* `world.cell.checked_expressions` counts successful direct expression checks.
+  One multi-statement segment has one check, even when it produces several
+  executable entries. Count declarations and support frontends separately.
 * `world.cell.direct_driver_modules` counts the checked support roster
   underneath a fresh driver that bypassed Make. Compare actual target
   frontends, demand resolutions, rebindings and post-load work.
@@ -586,7 +589,7 @@ when acquisitions share code. Compare `NativeApplySupportPrepared` and
 A physical `world_cell_plan` should have no World acquisition in its
 admission. Compare the sum of acquisition time across both admissions
 and the actual worker identities. A switch can move work into preparation.
-Compare `worker_encoded_bytes` on corresponding request modes. The v34
+Compare `worker_encoded_bytes` on corresponding request modes. The v35
 worker pipe carries binary fields, while older runs counted hex text.
 
 `world.cell.driver_groups_removed` counts groups removed before simplification.

@@ -3991,16 +3991,18 @@ fn decode_receipt_value_in(
     }
     ensure_dictionary_consumed(&dictionary, &coordinates)?;
     let modules = if let Some(mut rows) = support {
-        let [delta] = modules.as_slice() else {
-            return Err(CertificationError::Receipt("World support delta count"));
-        };
-        if delta.origin != ProductOrigin::Fresh
-            || delta.module_version.is_some()
-            || rows
-                .iter()
-                .any(|row| row.unit == delta.unit && row.module == delta.module)
-        {
-            return Err(CertificationError::Receipt("World support delta owner"));
+        // A private stage may have no inline driver. The World issuer checks
+        // this shape against the authenticated stage kind before certification.
+        match modules.as_slice() {
+            [] => {}
+            [delta]
+                if delta.origin == ProductOrigin::Fresh
+                    && delta.module_version.is_none()
+                    && !rows
+                        .iter()
+                        .any(|row| row.unit == delta.unit && row.module == delta.module) => {}
+            [_] => return Err(CertificationError::Receipt("World support delta owner")),
+            _ => return Err(CertificationError::Receipt("World support delta count")),
         }
         rows.extend(modules);
         rows
@@ -15115,6 +15117,18 @@ fn certify_products_with_support(
             failure: Box::new(failure),
         })?;
     let final_evidence = &final_evidence.view();
+    if let Some(stage) = exact.filter(|stage| stage.source().private_world_stage()) {
+        let owner = stage.source().generated_source_owner();
+        if receipt
+            .modules
+            .iter()
+            .any(|row| row.unit == owner.unit && row.module == owner.module)
+        {
+            return Err(CertificationError::Mismatch(
+                "private World driver exported as HOME",
+            ));
+        }
+    }
     if let Some(admission) = authored {
         let owner = admission.owner();
         let rows = final_evidence
@@ -15292,7 +15306,11 @@ fn certify_products_with_support(
             let mut digest = sha2::Sha256::new();
             digest.update(b"Tidepool World support v1\0");
             digest.update(seal);
-            if count == 0 || count >= receipt.modules.len() {
+            if count == 0
+                || count > receipt.modules.len()
+                || (count == receipt.modules.len()
+                    && !exact.is_some_and(|admission| admission.source().private_world_stage()))
+            {
                 return Err(CertificationError::Mismatch("World support roster"));
             }
             for row in &receipt.modules[..count] {

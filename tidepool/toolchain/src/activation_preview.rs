@@ -78,8 +78,7 @@ impl OriginalDisplayContext {
         >,
         CompileError,
     > {
-        self.declarations
-            .preview_interface_graph_for_target(self.execution.target())
+        self.execution.preview_graph(&self.declarations)
     }
     pub fn matches_prototype(&self, prototype: &ExactHostBindingPrototype) -> bool {
         prototype.producer() == self.declarations.toolchain_identity_sha256()
@@ -180,10 +179,7 @@ impl ActivationPreviewOffer {
             encode_signature(witness.signature()),
             Value::Bytes(witness.original_bytes().to_vec()),
             original_interfaces,
-            {
-                let target = self.display_context.execution_evidence().target();
-                array([text(&target.unit), text(&target.module)])
-            },
+            self.display_context.execution_evidence().preview_root(),
         ]))
     }
 

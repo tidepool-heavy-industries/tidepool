@@ -7,7 +7,7 @@ module Tidepool.ExtractRequest
   ( CompileWorkload(..)
   , ExactInputsRequest(..), ExactInputsAcquisition(..), validExactInputsRequest
   , WorldQueryRequest(..), WorldQueryQuestion(..), WorldPublicQuestion(..), WorldObservationQuery(..), publicQuestionInspection, publicQuestionIsType
-  , WorldCellRecipe(..), WorldCellOperandRequest(..), WorldCellSyntax(..), WorldCellPlanRequest(..), WorldCellPrepareRequest(..), PlannedCellSlot(..)
+  , WorldCellRecipe(..), encodeWorldEnvironment, WorldCellOperandRequest(..), WorldCellSyntax(..), WorldCellPlanRequest(..), WorldCellPrepareRequest(..), PlannedCellSlot(..)
   , EnsureExactInputsOutcome(..), ExactInputsRejection(..), WorldResidency(..), WorldNonRetentionReason(..), WorldAcquisitionMiss(..), encodeEnsureExactInputsOutcomeWithin
   , RequestField(..)
   , InspectionRequest(..)
@@ -133,7 +133,11 @@ data WorldObservationQuery
 data WorldCellRecipe = WorldCellRecipe
   { worldCellSource :: String
   , worldCellTemplate :: String
-  , worldCellTurnTemplates :: [(String,String)]
+  }
+  | ResidentWorldCell
+  { worldCellSource :: String
+  , residentPreamble :: String
+  , residentEffectRow :: String
   } deriving (Eq, Show)
 
 -- Correlated input data; only the owning row receiver can admit its contents.
@@ -173,11 +177,10 @@ data WorldCellPrepareRequest = WorldCellPrepareRequest
   } deriving (Eq, Show)
 
 validWorldCellRecipe :: WorldCellRecipe -> Bool
-validWorldCellRecipe recipe = all (utf8Within (2 * 1024 * 1024))
-    (worldCellSource recipe : worldCellTemplate recipe : map snd templates)
-  && length templates <= 256
-  && all (\(kind,_) -> validReference kind && utf8Within 65536 kind) templates
-  where templates = worldCellTurnTemplates recipe
+validWorldCellRecipe recipe = utf8Within limit (worldCellSource recipe) && case recipe of
+  WorldCellRecipe _ template -> utf8Within limit template
+  ResidentWorldCell _ header row -> not (null row) && utf8Within limit (header ++ row)
+  where limit = 2 * 1024 * 1024
 
 validWorldCellPath :: FilePath -> Bool
 validWorldCellPath path = validReference path && utf8Within 65536 path
@@ -925,7 +928,7 @@ workerRequestFlag = "--worker-request-v" ++ show workerRequestVersion
 
 -- The launcher flag and byte framing describe the same grammar version.
 workerRequestVersion :: Int
-workerRequestVersion = 34
+workerRequestVersion = 36
 
 -- The daemon bounds the cwd and all argv payload bytes before reading their frames.
 maxWorkerArgvBytes :: Int
@@ -1135,9 +1138,12 @@ encodeWorldCellSyntax (WorldCellSyntax imports declaration) =
     <> maybe (BS.singleton 0) ((BS.singleton 1 <>) . textFrame) declaration
 
 encodeWorldCellRecipe :: WorldCellRecipe -> BS.ByteString
-encodeWorldCellRecipe recipe = textFrame (worldCellSource recipe) <> textFrame (worldCellTemplate recipe)
-  <> putU32 (length (worldCellTurnTemplates recipe))
-  <> foldMap (\(kind,source) -> textFrame kind <> textFrame source) (worldCellTurnTemplates recipe)
+encodeWorldCellRecipe recipe = textFrame (worldCellSource recipe) <> encodeWorldEnvironment recipe
+
+encodeWorldEnvironment :: WorldCellRecipe -> BS.ByteString
+encodeWorldEnvironment (WorldCellRecipe _ template) = BS.cons 0 (textFrame template)
+encodeWorldEnvironment (ResidentWorldCell _ header row) = BS.cons 1 (textFrame header <> textFrame row)
+
 
 encodeWorldCellSlot :: (Word64,PlannedCellSlot) -> BS.ByteString
 encodeWorldCellSlot (ordinal,slot) = putU64 ordinal <> case slot of
@@ -1396,12 +1402,15 @@ pCellList limit minimumBytes item bytes = do
 pWorldCellRecipe :: Parser WorldCellRecipe
 pWorldCellRecipe bytes = do
   (source,a) <- pCellText (2 * 1024 * 1024) bytes
-  (template,b) <- pCellText (2 * 1024 * 1024) a
-  (templates,c) <- pCellList 256 8 (\input -> do
-    (kind,next) <- pCellText 65536 input
-    (body,rest) <- pCellText (2 * 1024 * 1024) next
-    Right ((kind,body),rest)) b
-  Right (WorldCellRecipe source template templates,c)
+  (tag,b) <- pWord8 a
+  let limit = 2 * 1024 * 1024
+  (header,c) <- pCellText limit b
+  case tag of
+    0 -> Right (WorldCellRecipe source header,c)
+    1 -> do
+      (row,d) <- pCellText (limit - BS.length (TE.encodeUtf8 (T.pack header))) c
+      Right (ResidentWorldCell source header row,d)
+    _ -> Left "worker request: unknown World cell environment"
 
 pOfferEntry :: Parser (BS.ByteString,Word64)
 pOfferEntry bytes = do

@@ -1006,6 +1006,16 @@ impl CellProgramItem {
             .as_ref()
             .map(|value| value.turn.as_ref())
     }
+    /// Borrow this item's private stage directly from its checked cell.
+    pub fn private_turn_source(&self) -> Option<&str> {
+        self.native_observations.as_ref()?;
+        let world = &self.checked.cell.world;
+        let stage = world.item_proofs().get(self.checked.index)?.stage();
+        if !stage.private() {
+            return None;
+        }
+        stage.outputs().checked_source(world.checked_source())
+    }
     pub fn native_products(&self) -> Option<&Arc<crate::artifacts::SealedTurnProducts>> {
         self.native_observations
             .as_ref()
@@ -2135,23 +2145,43 @@ impl CheckedValueInputs {
         let mut captured = Vec::with_capacity(inputs.len());
         for value in inputs.into_values() {
             let artifact = value.input();
-            let selected_transport = match value {
+            let (selected_transport, alias) = match value {
                 CapturedValueInterface::Certified { original, .. } => {
                     let transport = original.row.checked_value_transport();
-                    Some(serde_json::json!({
+                    let descriptor = serde_json::json!({
                         "storage": "immutable-payload", "length": transport.len(),
                         "sha256_bytes": transport.sha256(),
-                    }))
+                    });
+                    (
+                        Some(descriptor),
+                        original
+                            .row
+                            .checked_value_path_is_alias()
+                            .then_some(transport),
+                    )
                 }
                 #[cfg(test)]
-                CapturedValueInterface::Raw(_) => None,
+                CapturedValueInterface::Raw(_) => (None, None),
             };
             let relative = artifact.owner.relative_hi_path();
             let expected = destination.join("expected").join(&relative);
             std::fs::create_dir_all(expected.parent().expect("generated interface parent"))?;
             std::fs::write(expected, &artifact.bytes)?;
-            let (observed_digest, observation_error) = match read(&artifact.path, 32 * 1024 * 1024)
-            {
+            // An owned alias need not have a file. Preserve evidence of any
+            // unexpected file, dangling link, or inaccessible storage.
+            let (observed_source, observation) = match alias {
+                Some(transport) if matches!(std::fs::symlink_metadata(&artifact.path), Err(error) if error.kind() == std::io::ErrorKind::NotFound) => {
+                    (
+                        "immutable-payload",
+                        Ok(std::borrow::Cow::Borrowed(transport.bytes())),
+                    )
+                }
+                _ => (
+                    "alias_file",
+                    read(&artifact.path, 32 * 1024 * 1024).map(std::borrow::Cow::Owned),
+                ),
+            };
+            let (observed_digest, observation_error) = match observation {
                 Ok(bytes) => {
                     let observed = destination.join("observed").join(&relative);
                     std::fs::create_dir_all(
@@ -2168,7 +2198,7 @@ impl CheckedValueInputs {
                 "relative_path": relative,
                 "expected_sha256": artifact.digest,
                 "selected_transport": selected_transport,
-                "observed_source": "alias_file",
+                "observed_source": observed_source,
                 "observed_sha256": observed_digest,
                 "observation_error": observation_error,
             }));
@@ -2193,13 +2223,14 @@ impl CheckedValueInputs {
         context: &Arc<crate::declaration_context::ExactDeclarationContext>,
         original_execution: &Arc<crate::declaration_context::OriginalExecutionEvidence>,
         support: &crate::declaration_context::PreparedValueSourceSupport,
+        template_roots: &crate::declaration_context::WorldTemplateRoots,
         produced: &ProducedValueTypeInterfaces,
+        capture: &mut crate::declaration_context::CheckedValueCapture,
     ) -> Result<Arc<CheckedValueArtifact>, CompileError> {
         crate::host_work::record_host_work(crate::host_work::HostWorkCounter::ValueCapture, 1);
-        let templates = cell.template_sources();
         let template_imports = crate::declaration_context::CapturedTemplateImports::capture(
             original_execution,
-            &templates,
+            template_roots,
         )?;
         let mut timing = crate::timing::InvocationTiming::start_scoped(
             "products.value_capture",
@@ -2219,9 +2250,10 @@ impl CheckedValueInputs {
         // Promote into the completed issuer before its existing physical
         // projection chooses the value's independently retained support.
         let (row, type_interfaces) =
-            crate::declaration_context::RetainedArtifactMaterialization::capture_checked_value(
+            crate::declaration_context::RetainedArtifactMaterialization::capture_value_in_program(
                 context.compiler_source_support(),
                 crate::declaration_context::CheckedValueRowSource::Produced(&output.row),
+                capture,
             )?;
         timing.advance("retain_output_surface");
         let crate::declaration_context::RetainedValueSourceSurface {
@@ -2422,17 +2454,6 @@ pub(crate) struct PlannedCheckedDeclaration {
 }
 
 impl ExactCheckedCell {
-    fn template_sources(&self) -> Vec<String> {
-        let recipe = self.world.reservation().plan().recipe();
-        std::iter::once(recipe.template.clone())
-            .chain(
-                recipe
-                    .turn_templates
-                    .iter()
-                    .map(|(_, source)| source.clone()),
-            )
-            .collect()
-    }
     fn checked_item_observation(&self, index: usize) -> Option<&CheckedItem> {
         self.world
             .item(index)
@@ -2979,15 +3000,23 @@ impl SelectedNativeSites {
     }
 }
 
-/// Read-only identity of a native entry sealed against its canonical original.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum CheckedEntryOwner {
+    Original(crate::artifact_inventory::NativeGroupKey),
+    Private {
+        receipt: Arc<crate::compiler_world::PrivateWorldEntry>,
+        slots: BTreeMap<u32, crate::artifact_inventory::ArtifactId>,
+    },
+}
+
+/// One checked plan's entry in its actual prepared target.
 #[derive(Clone, Debug)]
 pub struct CheckedTypedEntry {
     target: Arc<tidepool_repr::execution_schema::PreparedProgram>,
     plan_digest: String,
     origin: tidepool_repr::execution_schema::SymbolIdentity,
     entry: tidepool_repr::execution_schema::SymbolIdentity,
-    original_ordinal: u32,
-    artifact: crate::artifact_inventory::ArtifactId,
+    owner: CheckedEntryOwner,
 }
 
 impl PartialEq for CheckedTypedEntry {
@@ -2996,8 +3025,7 @@ impl PartialEq for CheckedTypedEntry {
             && self.plan_digest == other.plan_digest
             && self.origin == other.origin
             && self.entry == other.entry
-            && self.original_ordinal == other.original_ordinal
-            && self.artifact == other.artifact
+            && self.owner == other.owner
     }
 }
 impl Eq for CheckedTypedEntry {}
@@ -3011,10 +3039,13 @@ impl CheckedTypedEntry {
     pub(crate) fn issue_world_item(
         program: &crate::compiler_world::CheckedWorldCellProgram,
         ordinal: usize,
-        target: &Arc<tidepool_repr::execution_schema::PreparedProgram>,
+        prepared: &crate::prepared_artifact::BoundPackageProgram,
         owner: &crate::declaration_join::ExactModuleIdentity,
         products: &[crate::recovery_artifacts::CertifiedRecoveryProduct],
+        produced: &ProducedValueTypeInterfaces,
     ) -> Result<Self, CompileError> {
+        use crate::compiler_world::WorldEntryOwner;
+        let target = prepared.prepared();
         let item = program.item(ordinal).ok_or_else(typed_entry_failure)?;
         let executable = item.executable().ok_or_else(typed_entry_failure)?;
         let plan = program
@@ -3030,22 +3061,113 @@ impl CheckedTypedEntry {
         if planned.generation() != item.generation() || planned.entry() != executable.entry() {
             return Err(typed_entry_failure());
         }
-        Self::from_original_entry(
-            plan.digest().to_owned(),
-            tidepool_repr::execution_schema::SymbolIdentity {
-                unit: owner.unit.clone(),
-                module: owner.module.clone(),
-                namespace: "value".into(),
-                occurrence: plan.root().to_owned(),
-                record_parent: None,
+        let origin = tidepool_repr::execution_schema::SymbolIdentity {
+            unit: owner.unit.clone(),
+            module: owner.module.clone(),
+            namespace: "value".into(),
+            occurrence: plan.root().to_owned(),
+            record_parent: None,
+        };
+        let entry = executable.symbol().clone();
+        let private = match executable.owner() {
+            WorldEntryOwner::Original(index) => {
+                return Self::from_original_entry(
+                    plan.digest().to_owned(),
+                    origin,
+                    entry,
+                    *index,
+                    target,
+                    owner,
+                    products,
+                    *program.producer_sha256(),
+                )
+            }
+            WorldEntryOwner::Private(proof) if &proof.target == prepared.sha256() => proof,
+            WorldEntryOwner::Private(_) => return Err(typed_entry_failure()),
+        };
+        Self::check_target(&origin, &entry, owner, target)?;
+        if products.iter().any(|product| {
+            product.owner().unit == owner.unit && product.owner().module == owner.module
+        }) {
+            return Err(typed_entry_failure());
+        }
+        // Every driver-local binding must be executable in the target. A
+        // retained slot is sealed to the actual selected row or prior output;
+        // generation alone never authorizes an import.
+        let inputs = item.selected_runtime_inputs();
+        let earlier = produced.for_segment(0..ordinal)?;
+        let mut slots = BTreeMap::new();
+        for (index, global) in target.globals().iter().enumerate() {
+            crate::host_work::checkpoint()?;
+            let symbol = &global.identity;
+            if symbol.module == owner.module && symbol.unit == owner.unit {
+                return Err(typed_entry_failure());
+            }
+            let Some(generation) = global.required_generation else {
+                continue;
+            };
+            let selected = inputs
+                .inputs()
+                .iter()
+                .find(|input| input.symbol() == symbol && input.generation() == generation);
+            let id = if let Some(row) = selected.and_then(|input| input.checked_row()) {
+                row.certified_interface().artifact_id()
+            } else {
+                let output = earlier.output(tidepool_repr::SessionModule::val(
+                    tidepool_repr::Generation(generation),
+                ))?;
+                if (selected.is_none() && output.ordinal < inputs.stage_first_ordinal())
+                    || !program.item(output.ordinal).is_some_and(|prior| {
+                        prior.binders().iter().any(|binder| {
+                            binder.module() == symbol.module
+                                && binder.name() == symbol.occurrence
+                                && symbol.namespace == "value"
+                                && symbol.record_parent.is_none()
+                        })
+                    })
+                {
+                    return Err(typed_entry_failure());
+                }
+                output.interface.artifact_id()
+            };
+            slots.insert(u32::try_from(index).map_err(|_| typed_entry_failure())?, id);
+        }
+        Ok(Self {
+            target: Arc::clone(target),
+            plan_digest: plan.digest().to_owned(),
+            origin,
+            entry,
+            owner: CheckedEntryOwner::Private {
+                receipt: Arc::clone(private),
+                slots,
             },
-            executable.symbol().clone(),
-            executable.native_ordinal(),
-            target,
-            owner,
-            products,
-            *program.producer_sha256(),
-        )
+        })
+    }
+
+    fn check_target(
+        origin: &tidepool_repr::execution_schema::SymbolIdentity,
+        entry: &tidepool_repr::execution_schema::SymbolIdentity,
+        owner: &crate::declaration_join::ExactModuleIdentity,
+        target: &tidepool_repr::execution_schema::PreparedProgram,
+    ) -> Result<(), CompileError> {
+        use tidepool_repr::execution_schema::Group;
+        let target_entry = target
+            .bindings()
+            .iter()
+            .flat_map(|group| match group {
+                Group::NonRecursive(binding) => std::slice::from_ref(binding),
+                Group::Recursive(bindings) => bindings.as_slice(),
+            })
+            .find(|binding| binding.binding.id == target.entry());
+        if origin.unit != owner.unit
+            || origin.module != owner.module
+            || entry.unit != origin.unit
+            || entry.module != origin.module
+            || target_entry.is_none_or(|binding| &binding.identity != entry)
+        {
+            return Err(typed_entry_failure());
+        }
+        Ok(())
     }
 
     // Native membership is independent of the physical receipt format. The
@@ -3062,15 +3184,7 @@ impl CheckedTypedEntry {
         products: &[crate::recovery_artifacts::CertifiedRecoveryProduct],
         producer: [u8; 32],
     ) -> Result<Self, CompileError> {
-        use tidepool_repr::execution_schema::Group;
-        let target_entry = target
-            .bindings()
-            .iter()
-            .flat_map(|group| match group {
-                Group::NonRecursive(binding) => std::slice::from_ref(binding),
-                Group::Recursive(bindings) => bindings.as_slice(),
-            })
-            .find(|binding| binding.binding.id == target.entry());
+        Self::check_target(&origin, &entry, owner, target)?;
         let originals = products
             .iter()
             .filter(|product| {
@@ -3081,13 +3195,7 @@ impl CheckedTypedEntry {
                 )
             })
             .collect::<Vec<_>>();
-        if origin.unit != owner.unit
-            || origin.module != owner.module
-            || entry.unit != origin.unit
-            || entry.module != origin.module
-            || target_entry.is_none_or(|binding| binding.identity != entry)
-            || originals.len() != 1
-        {
+        if originals.len() != 1 {
             return Err(typed_entry_failure());
         }
         Ok(Self {
@@ -3095,11 +3203,13 @@ impl CheckedTypedEntry {
             plan_digest,
             origin,
             entry,
-            original_ordinal,
-            artifact: crate::artifact_inventory::ArtifactEntry::original_artifact_id(
-                producer,
-                originals[0],
-            ),
+            owner: CheckedEntryOwner::Original(crate::artifact_inventory::NativeGroupKey {
+                original_ordinal,
+                artifact: crate::artifact_inventory::ArtifactEntry::original_artifact_id(
+                    producer,
+                    originals[0],
+                ),
+            }),
         })
     }
 
@@ -3119,20 +3229,35 @@ impl CheckedTypedEntry {
     pub fn entry(&self) -> &tidepool_repr::execution_schema::SymbolIdentity {
         &self.entry
     }
-    pub fn original_ordinal(&self) -> u32 {
-        self.original_ordinal
-    }
-    pub(crate) fn native_group_key(&self) -> crate::artifact_inventory::NativeGroupKey {
-        crate::artifact_inventory::NativeGroupKey {
-            artifact: self.artifact,
-            original_ordinal: self.original_ordinal,
+    pub(crate) fn private_receipt(&self) -> Option<&Arc<crate::compiler_world::PrivateWorldEntry>> {
+        match &self.owner {
+            CheckedEntryOwner::Original(_) => None,
+            CheckedEntryOwner::Private { receipt, .. } => Some(receipt),
         }
     }
-    pub fn native_requirement_root(&self) -> crate::artifact_inventory::NativeRequirementRoot {
-        crate::artifact_inventory::NativeRequirementRoot::Group {
-            artifact: self.artifact,
-            original_ordinal: self.original_ordinal,
+    pub(crate) fn private_slots(
+        &self,
+    ) -> Option<&BTreeMap<u32, crate::artifact_inventory::ArtifactId>> {
+        match &self.owner {
+            CheckedEntryOwner::Original(_) => None,
+            CheckedEntryOwner::Private { slots, .. } => Some(slots),
         }
+    }
+    pub(crate) fn native_group_key(&self) -> Option<crate::artifact_inventory::NativeGroupKey> {
+        match self.owner {
+            CheckedEntryOwner::Original(key) => Some(key),
+            CheckedEntryOwner::Private { .. } => None,
+        }
+    }
+    pub fn native_requirement_root(
+        &self,
+    ) -> Option<crate::artifact_inventory::NativeRequirementRoot> {
+        self.native_group_key().map(
+            |key| crate::artifact_inventory::NativeRequirementRoot::Group {
+                artifact: key.artifact,
+                original_ordinal: key.original_ordinal,
+            },
+        )
     }
 }
 
@@ -3158,9 +3283,18 @@ impl ExactCompiledItem {
             .position(|stage| stage.ordinals().contains(&self.item.index()))
             .ok_or_else(|| failure("checked item lacks its issuing World stage"))?;
         let owns_group = |stage: &crate::declaration_context::WorldStageNativeProducts| {
-            stage.owns_group(witness.demander(), witness.group())
+            witness
+                .home_group()
+                .is_some_and(|(binding, group)| stage.owns_group(binding, group))
         };
         let source_matches = match witness.origin() {
+            CellStageSlotOrigin::Current if witness.home_group().is_none() => {
+                self.typed_entry
+                    .entry
+                    .private_slots()
+                    .and_then(|slots| slots.get(&witness.global_index()))
+                    == Some(&witness.binding().artifact)
+            }
             CellStageSlotOrigin::Current => self
                 .item
                 .cell
@@ -3927,6 +4061,7 @@ impl CheckedItemOffer {
         artifact_context: &Arc<crate::declaration_context::ExactDeclarationContext>,
         support: Option<&crate::declaration_context::PreparedValueSourceSupport>,
         produced: &ProducedValueTypeInterfaces,
+        capture: &mut crate::declaration_context::CheckedValueCapture,
     ) -> Result<Arc<ExactCompiledItem>, CompileError> {
         let mut timing = crate::timing::InvocationTiming::start_scoped(
             "products.checked_item.seal",
@@ -3947,6 +4082,7 @@ impl CheckedItemOffer {
             authenticated_sites,
             typed_entry,
             source_originals,
+            template_roots,
             has_interface,
             ..
         } = output;
@@ -3958,7 +4094,9 @@ impl CheckedItemOffer {
                 artifact_context,
                 &original_execution,
                 support.ok_or_else(|| failure("value output has no source support"))?,
+                &template_roots,
                 produced,
+                capture,
             )?)
         } else {
             None
@@ -3998,6 +4136,7 @@ pub(crate) struct PreparedCheckedItemOutput {
     authenticated_sites: [u8; 32],
     typed_entry: SealedTypedEntry,
     source_originals: Vec<Arc<crate::artifacts::PublishedSourceOriginalSelection>>,
+    template_roots: Arc<crate::declaration_context::WorldTemplateRoots>,
     has_interface: bool,
 }
 
@@ -4016,6 +4155,7 @@ impl PreparedCheckedItemOutput {
         placement: CheckedPlannedCellSlot,
         output: &crate::artifacts::ProgramNativeOutput,
         program: &crate::compiler_world::CheckedWorldCellProgram,
+        template_roots: Arc<crate::declaration_context::WorldTemplateRoots>,
     ) -> Result<Self, CompileError> {
         let mut timing = crate::timing::InvocationTiming::start_scoped(
             "products.checked_item.capture",
@@ -4024,7 +4164,6 @@ impl PreparedCheckedItemOutput {
         let sealed = output.sealed_products()?;
         let original_execution = Arc::clone(sealed.original_execution()?);
         let program_entry = sealed.typed_entry();
-        let source = output.source();
         let target = output.target();
         if !std::ptr::eq(item.cell.world.as_ref(), program) {
             return Err(failure("World item differs from its captured output owner"));
@@ -4062,15 +4201,28 @@ impl PreparedCheckedItemOutput {
         let turn = row(&turn, 2)?;
         timing.advance("binder_and_site_observations");
         let expected_binders = item.binders().to_vec();
-        let (bound_binders, authenticated_sites) = match (item.kind(), string(&turn[0])?) {
-            (CheckedItemKind::Bind | CheckedItemKind::Expression, "Bind") => {
+        let stage = program
+            .item_proofs()
+            .get(item_index)
+            .ok_or_else(typed_entry_failure)?
+            .stage();
+        let fields = match (string(&turn[0])?, stage.private()) {
+            ("PrivateBind", true) => row(&turn[1], 4)?,
+            ("Bind", false) => {
                 let fields = row(&turn[1], 5)?;
-                if fields[0] != Value::Array(expected_binders.iter().map(text).collect())
-                    || string(&fields[4])? != source
+                if Some(string(&fields[4])?)
+                    != stage.outputs().checked_source(program.checked_source())
                 {
-                    return Err(failure(
-                        "compiled bind has another authored verdict or wrapper",
-                    ));
+                    return Err(failure("compiled bind has another wrapper"));
+                }
+                fields
+            }
+            _ => return Err(failure("compiled turn differs from its stage owner")),
+        };
+        let (bound_binders, authenticated_sites) = match item.kind() {
+            CheckedItemKind::Bind | CheckedItemKind::Expression => {
+                if fields[0] != Value::Array(expected_binders.iter().map(text).collect()) {
+                    return Err(failure("compiled bind has another authored verdict"));
                 }
                 let authenticated_sites = crate::artifacts::yield_sites_metadata_digest(
                     &crate::turn_observations::decode_turn_yield_sites(&fields[3])?,
@@ -4145,6 +4297,7 @@ impl PreparedCheckedItemOutput {
             authenticated_sites,
             typed_entry,
             source_originals,
+            template_roots,
             has_interface: !expected_binders.is_empty(),
         };
         timing.finish(true);
@@ -4482,12 +4635,16 @@ pub(crate) fn admit_world_cell(
                 if executables.len() != stage.ordinals().len() {
                     return Err(failure("World executable stage lacks sealed items"));
                 }
+                let template_roots = source.template_roots();
                 for (expected, item) in stage.ordinals().iter().zip(executables) {
                     let (ordinal, output, context) = item.into_parts();
                     if *expected != ordinal || ordinal != items.len() {
                         return Err(failure("World executable is not the next reserved item"));
                     }
-                    items.push(crate::artifacts::ProgramItemAdmission { context, output });
+                    items.push(crate::artifacts::ProgramItemAdmission {
+                        context,
+                        output: output.map(|output| (output, Arc::clone(&template_roots))),
+                    });
                 }
             }
         }
@@ -5266,7 +5423,7 @@ mod tests {
         let authored_only = authored_admission.artifacts();
         assert_eq!(
             authored_only.selected_native_groups(),
-            BTreeSet::from([entry.native_group_key()]),
+            BTreeSet::from([entry.native_group_key().unwrap()]),
         );
         assert!(
             AuthenticatedTargetImports::issue(&target, &[], &validation.inventory).is_err(),
@@ -5289,7 +5446,7 @@ mod tests {
         assert_eq!(
             complete.selected_native_groups(),
             BTreeSet::from([
-                entry.native_group_key(),
+                entry.native_group_key().unwrap(),
                 NativeGroupKey {
                     artifact: entries[1].descriptor.id,
                     original_ordinal: 8
@@ -5730,6 +5887,20 @@ mod tests {
         assert_eq!(inputs.work().initial_bytes_written_and_hashed, 0);
         let authority = inputs.import_authority();
         let expected = value.bytes_owned().clone();
+        assert!(value.row.checked_value_path_is_alias());
+        assert!(!path.try_exists().unwrap());
+        let clean = tempfile::tempdir().unwrap();
+        inputs.retain_diagnostics(clean.path()).unwrap();
+        let manifest: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(clean.path().join("checked-value-inputs/inputs.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(manifest[0]["observed_source"], "immutable-payload");
+        assert_eq!(
+            manifest[0]["observed_sha256"],
+            manifest[0]["expected_sha256"]
+        );
+        assert!(manifest[0]["observation_error"].is_null());
         std::fs::write(&path, b"changed diagnostic alias").unwrap();
         authority.validate().unwrap();
         assert!(value
@@ -5751,8 +5922,8 @@ mod tests {
         );
         drop(sibling);
         assert!(
-            !sibling_path.exists(),
-            "an unrelated value has independent physical backing"
+            !sibling_path.parent().unwrap().try_exists().unwrap(),
+            "an unrelated value has an independent alias namespace"
         );
         drop(value);
         assert!(row.upgrade().is_some());
@@ -6148,12 +6319,12 @@ mod tests {
         drop(base);
         assert!(!old_path.exists());
         assert!(old_rows.iter().all(|row| row.upgrade().is_none()));
-        assert!(current
-            .as_ref()
+        assert!(current.as_ref().unwrap().artifacts.iter().all(|row| !row
+            .interface
+            .path
+            .try_exists()
             .unwrap()
-            .artifacts
-            .iter()
-            .all(|row| row.interface.path.exists()));
+            && row.interface.path.parent().unwrap().is_dir()));
         assert_eq!(values.len(), 16);
         assert_eq!(escaped.len(), 16);
     }
@@ -6279,7 +6450,9 @@ mod tests {
             .map(|(product, _)| product)
             .unwrap();
         assert_eq!(produced.1.promotion_count(), 1);
-        assert!(value.checked_value_interface().path.exists());
+        assert!(value.checked_value_path_is_alias());
+        assert!(!value.checked_value_interface().path.try_exists().unwrap());
+        assert!(!value.checked_value_transport().bytes().is_empty());
     }
 
     #[test]

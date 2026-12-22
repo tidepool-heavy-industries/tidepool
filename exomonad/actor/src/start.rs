@@ -1277,7 +1277,7 @@ mod tests {
             Err(crate::ActorCompileViewError::WrongSession { .. })
         ));
         use std::sync::Arc;
-        use tidepool_runtime::session::{turn, TemplateSelector};
+        use tidepool_runtime::session::turn;
         let source_owner = grandchild.mint_notebook_scope_with_lease(None).unwrap();
         let public_scope = source_owner.scope();
         descendant.placement.lexical_scope = public_scope;
@@ -1565,31 +1565,16 @@ mod tests {
             .compile_view(grandchild.compile_view_for_execution(&execution).unwrap())
             .unwrap();
         let imports = view.turn_imports();
-        let templates = tidepool_runtime::session::resident_workbench_templates(
-            effects.preamble(),
-            "'[]",
-            &imports,
-        );
         let recipe = |text: &str| {
             Arc::new(tidepool_extract_cmd::WorldCellRecipe {
                 source: text.to_owned(),
-                template: tidepool_runtime::session::resident_cell_check_template(
-                    effects.preamble(),
-                    "'[]",
-                    &imports,
+                environment: tidepool_extract_cmd::WorldCellEnvironment::Custom(
+                    tidepool_runtime::session::resident_cell_check_template(
+                        effects.preamble(),
+                        "'[]",
+                        &imports,
+                    ),
                 ),
-                turn_templates: templates
-                    .iter()
-                    .map(|template| {
-                        let kind = match template.kind {
-                            TemplateSelector::Decl => "decl",
-                            TemplateSelector::Bind => "bind",
-                            TemplateSelector::BindDiscard => "binddiscard",
-                            TemplateSelector::Expr => "expr",
-                        };
-                        (kind.to_owned(), template.source.clone())
-                    })
-                    .collect(),
             })
         };
         let withheld = begin(&mut grandchild);

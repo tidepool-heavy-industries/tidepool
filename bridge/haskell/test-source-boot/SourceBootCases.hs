@@ -13,7 +13,7 @@ import Tidepool.CompilerRequest
   , PreparedArtifactOutput(..), paProgram, paPackageTarget )
 import Tidepool.ExtractRequest ( AdmittedWorkerRequest, admitWorkerRequest, WorkerRequest,RequestField(..), workerArgv, workerRequestFromArgv)
 
-import Tidepool.ExactScope (newExactInputOwner, commitWorldInputRetention, optionalInputByteLimit, exactInputRetentionLimits, reuseSupportEncoding, moduleRowRetention, freshOutputSealFacts)
+import Tidepool.ExactScope (newExactInputOwner, commitWorldInputRetention, optionalInputByteLimit, exactInputRetentionLimits, reuseSupportEncoding, moduleRowRetention, freshOutputSealFacts, previewOriginalTarget)
 import Tidepool.ArtifactBytes (captureArtifactBytes, artifactSha256, artifactBytes)
 import Tidepool.RequestInputs (captureRequestInputTokens, transferRequestInputBodies)
 import Tidepool.PreparedStg.Internal (PreparedModule(..), PreparedCoverage(..))
@@ -110,7 +110,7 @@ import Language.Haskell.Syntax.ImpExp (IsBootInterface(..))
 import GHC.Types.SourceText (sl_fs)
 import GHC.Builtin.Names (gHC_PRIM)
 import GHC.Tc.Types (tcg_imports, tcg_type_env, tcg_mod)
-import GHC.Unit.Module.Deps (imp_mods, dep_orphs, Usage(..))
+import GHC.Unit.Module.Deps (imp_mods, dep_orphs, dep_finsts, Usage(..))
 import GHC.Unit.Module.Graph (ModuleGraph, ModuleGraphNode(..), mgModSummaries', mkModuleGraph)
 import GHC.Types.SourceFile (HscSource(..))
 import Control.Monad.IO.Class (liftIO)
@@ -223,7 +223,7 @@ import Tidepool.ExactHydration
   , captureProtectedTemplateImports, renderProtectedTemplateImports
   , generatedScaffoldRecipeWithProtectedImports
   , generatedScaffoldRecipeWithImportRendering
-  , generatedActivationPreviewRecipe, generatedCheckingTemplateRecipe
+  , ActivationPreviewTarget(..), generatedActivationPreviewRecipe, generatedCheckingTemplateRecipe
   , generatedCheckingTemplateRecipeWithImportRendering )
 import Tidepool.TypedSegment.Source
   ( prepareModuleDemand, annotateModuleDemand, moduleInputOccurrences, newSegmentDemandScope
@@ -1388,15 +1388,17 @@ activationPreviewOriginalOrphanScope = withTiming $ withScratch $ \work -> do
   let owners = filter (/= "GeneratedScaffoldOrphanCapture") (preparedNames original)
   scopePath <- writeGenuineExecutionScope owners owners work captured
   admitted <- readExactScope scopePath >>= either fail pure
-  let byOwner = Map.fromList [((exactUnit interface,exactModule interface),interface)
-        | (interface,_,_) <- scopeInterfaces admitted]
-  graph <- forM (scopeLexical admitted) $ \(owner,imports) -> do
-    interface <- maybe (fail "original orphan control graph lacks its interface") pure
-      (Map.lookup owner byOwner)
-    pure (CheckedTemplateInterface (fst owner) (snd owner) (exactSha256 interface) imports)
-  unless (all (`Map.member` byOwner) [originalTarget,sibling]
-      && all (`elem` map fst (scopeLexical admitted))
-        [sibling,("main","ExecutionClass")])
+  let graphFor selection = do
+        let byOwner = Map.fromList [((exactUnit interface,exactModule interface),interface)
+              | (interface,_,_) <- scopeInterfaces selection]
+        forM (scopeLexical selection) $ \(owner,imports) -> do
+          interface <- maybe (fail "original orphan control graph lacks its interface") pure
+            (Map.lookup owner byOwner)
+          pure (CheckedTemplateInterface (fst owner) (snd owner) (exactSha256 interface) imports)
+  graph <- graphFor admitted
+  consumed <- maybe (fail "original orphan control lacks its consumed imports") pure
+    (lookup originalTarget (scopeLexical admitted))
+  unless (all (`elem` map fst (scopeLexical admitted)) [sibling,("main","ExecutionClass")])
     (fail "original orphan control did not retain its genuine graph-present sibling")
   let environment = prHscEnv (pprPipelineResult original)
   root <- case lookupHpt (hsc_HPT environment) (mkModuleName (snd originalTarget)) of
@@ -1409,7 +1411,7 @@ activationPreviewOriginalOrphanScope = withTiming $ withScratch $ \work -> do
   protected <- readFile "test-source-boot/fixtures/GeneratedScaffoldOrphanExpr.hs"
   writeFile target protected
   let scope = emptySessionScope {ssRoot=work,ssExactScope=Just scopePath}
-      recipe owner source = generatedActivationPreviewRecipe parserFlags graph owner source source target "Expr"
+      recipe owner source = generatedActivationPreviewRecipe parserFlags graph (InterfacePreviewTarget owner) source source target "Expr"
         >>= either fail pure
       requireMissing label action = do
         refused <- sourceFailureDiagnostics action
@@ -1437,9 +1439,9 @@ activationPreviewOriginalOrphanScope = withTiming $ withScratch $ \work -> do
     let ordinarySource = T.unpack (T.replace "fromInteger (c (0 :: Int))" "(0 :: Int)" (T.pack protected))
     unless (ordinarySource /= protected) (fail "ordinary import control retained its orphan instance demand")
     writeFile target ordinarySource
-    captured <- compile (PreparedProducts Nothing) Set.empty GeneralCompile (Just scope) target [] Nothing
-    requireExactProviderImport "Expr" "ExecutionClass" captured
-    unless (maybe False (isNothing . compilationSourceSelection) (preparedExactCompilation captured)) $
+    ordinaryResult <- compile (PreparedProducts Nothing) Set.empty GeneralCompile (Just scope) target [] Nothing
+    requireExactProviderImport "Expr" "ExecutionClass" ordinaryResult
+    unless (maybe False (isNothing . compilationSourceSelection) (preparedExactCompilation ordinaryResult)) $
       fail "ordinary class import acquired a current-source selection"
     authoredPurpose <- authoredCurrentImportPurpose NativeImportTemplate target "Expr" "import ExecutionClass (C(..))"
     requireOriginalSourceRejection "authored import after scoped preview"
@@ -1455,7 +1457,52 @@ activationPreviewOriginalOrphanScope = withTiming $ withScratch $ \work -> do
     recovered <- compile (PreparedProducts Nothing) Set.empty purpose (Just scope) target [] Nothing
     unless (hasPreparedIntResultLiteral 42 recovered)
       (fail "preview orphan visibility did not recover after refusal")
-  putStrLn "activation preview orphan scope: original dictionary, graph-present sibling refusal, target-owned orphan, authored SOURCE refusal, ordinary template isolation, recovery"
+    let privateOwners = filter (/= snd originalTarget) owners
+    privatePath <- writeGenuineExecutionScope privateOwners privateOwners work captured
+    privateScope <- readExactScope privatePath >>= either fail pure
+    when (any (\(iface,_,_) -> exactModule iface == snd originalTarget) (scopeInterfaces privateScope))
+      (fail "private preview control retained its generated interface")
+    privateGraph <- graphFor privateScope
+    source <- SHA.hash <$> BS.readFile (work </> "ExecutionSealedQuoter.hs")
+    let families = [(unitString (moduleUnit owner),moduleNameString (moduleName owner))
+          | owner <- dep_finsts (mi_deps root)]
+        privateTarget = PrivatePreviewTarget originalTarget source consumed originalOrphans families
+        privateSession = Just (scope { ssExactScope = Just privatePath })
+        privateRecipe original body = generatedActivationPreviewRecipe parserFlags privateGraph original
+          body body target "Expr" >>= either fail pure
+    selectedPrivate <- privateRecipe privateTarget protected
+    acceptedPrivate <- compile (PreparedProducts Nothing) Set.empty
+      (GeneratedScaffoldCompile selectedPrivate GeneralCompile) privateSession target [] Nothing
+    unless (hasPreparedIntResultLiteral 42 acceptedPrivate)
+      (fail "private preview lost its original orphan dictionary")
+    writeFile target other
+    siblingPrivate <- privateRecipe privateTarget other
+    requireMissing "private preview graph-present sibling orphan" $
+      compile CheckedEnvironment Set.empty (GeneratedScaffoldCompile siblingPrivate GeneralCompile)
+        privateSession target [] Nothing
+    let rejectPrivate session proof reason = do
+          forged <- privateRecipe proof other
+          refused <- try (void (compile CheckedEnvironment Set.empty
+            (GeneratedScaffoldCompile forged GeneralCompile) session target [] Nothing))
+            :: IO (Either SomeException ())
+          case refused of
+            Left failure | reason `isInfixOf` show failure -> pure ()
+            Left failure -> fail ("private preview refused for another reason: " ++ show failure)
+            Right _ -> fail "private preview admitted an unrelated witness"
+    rejectPrivate (Just scope) privateTarget "private target conflicts with a captured or current module"
+    rejectPrivate privateSession (PrivatePreviewTarget originalTarget source consumed (sibling:originalOrphans) families)
+      "HOME witness lacks a consumed interface"
+    rejectPrivate privateSession (PrivatePreviewTarget originalTarget source consumed originalOrphans
+      (("main","ExecutionHiddenOrphan"):families)) "HOME witness lacks a consumed interface"
+    rejectPrivate privateSession (PrivatePreviewTarget originalTarget source consumed
+      (("missing-test-unit","NotInstalled"):originalOrphans) families)
+      "package witness is unavailable"
+    writeFile target protected
+    recoveredPrivate <- compile (PreparedProducts Nothing) Set.empty
+      (GeneratedScaffoldCompile selectedPrivate GeneralCompile) privateSession target [] Nothing
+    unless (hasPreparedIntResultLiteral 42 recoveredPrivate)
+      (fail "private preview failed to recover after witness refusal")
+  putStrLn "activation preview orphan scope: interface and private dictionaries, sibling and conflicting owner refusals, target-owned orphan, authored SOURCE refusal, ordinary template isolation, recovery"
 
 ownedBindings :: Module -> String -> PreparedPipelineResult -> [(Core.CoreBndr,Core.CoreExpr)]
 ownedBindings owner occurrence prepared =
@@ -6108,6 +6155,38 @@ hostActivationPurposeTest destination = withScratch $ \work -> do
   writeFile sourcePath originalSource
   originalBytes <- sealedBytes inputType
   actualBytes <- sealedBytes actualInput
+  signatureTerm <- either (fail . show) (pure . snd) (deserialiseFromBytes decodeTerm
+    (BSL.fromStrict (toStrictByteString (encodeCheckedSignature initialSignature))))
+  let sourceDigest = SHA.hash (BSC.pack originalSource)
+      privateOwner = TList [text "main",text "HostActivationInput"]
+      missing = TList [text "main",text "MissingHome"]
+      package = TList [text "base",text "Prelude"]
+      private = [text "TPCWPRIVATE1",privateOwner,TBytes sourceDigest,empty,empty,empty]
+      renderer target = [text "host-activation-renderer1",sha,TInt 128,sha,signatureTerm
+        ,TBytes originalBytes,empty,target,empty]
+      admit target = decode (renderer (TList target))
+  accepted <- admit private >>= either fail pure
+  unless (case scopePurpose accepted of
+      ExactActivationPreviewPurpose preview [] -> previewOriginalTarget preview ==
+        PrivatePreviewTarget ("main","HostActivationInput") sourceDigest [] [] []
+      _ -> False) (fail "private preview lost its source or target identity")
+  changed <- admit (replace 2 (TBytes (SHA.hash "changed executable")) private) >>= either fail pure
+  unless (scopeRequestSha256 changed /= scopeRequestSha256 accepted)
+    (fail "private preview source did not participate in its request seal")
+  stale <- revalidateExactScope (crHscEnv checked) accepted
+  unless (case stale of Left reason -> "exact scope request changed" `isInfixOf` reason; Right _ -> False)
+    (fail "private preview source change survived publication revalidation")
+  forM_ [ [text "main",text "HostActivationInput"], init private
+        , replace 0 (text "TPCWPRIVATE0") private,replace 1 package private
+        , replace 1 (TList [text "main",text "Invalid\0Name"]) private
+        , replace 2 (TBytes (BS.take 31 sourceDigest)) private
+        , replace 3 (TList [missing]) private,replace 3 (TList [package]) private
+        , replace 4 (TList [missing]) private,replace 5 (TList [missing]) private
+        , replace 4 (TList [privateOwner]) private,replace 5 (TList [package,package]) private
+        ] $ \invalid -> do
+    refused <- admit invalid
+    unless (case refused of Left _ -> True; Right _ -> False)
+      (fail "private preview admitted a malformed or unowned dependency")
   forward <- sealedBytes (mkVisFunTyMany intTy boolTy)
   backward <- sealedBytes (mkVisFunTyMany boolTy intTy)
   supply <- mkSplitUniqSupply 'w'

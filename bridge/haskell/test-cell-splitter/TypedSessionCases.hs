@@ -1,6 +1,7 @@
 module TypedSessionCases
   ( typedSessionHydrationPublicationChecks, typedSessionPrefixProperties ) where
 
+import Control.Concurrent.MVar (readMVar)
 import Control.Exception
   ( AsyncException(ThreadKilled), Exception, IOException, SomeException, bracket, onException, throwIO, try )
 import Control.Monad (forM, forM_, unless, void)
@@ -14,7 +15,9 @@ import qualified Data.Text as T
 import GHC (getSessionDynFlags, runGhc)
 import GHC.Core.TyCo.Compare (eqType)
 import GHC.Core.Type (liftedTypeKind, mkInfForAllTy, mkInfForAllTys, mkTyVarTy, mkVisFunTyMany)
-import GHC.Driver.Env (HscEnv, hsc_HPT, hsc_home_unit)
+import qualified GHC.Data.Strict as Strict
+import GHC.Driver.Env (HscEnv, hsc_HPT, hsc_home_unit, hsc_NC)
+import GHC.Types.Name.Cache (nsNames, lookupOrigNameCache)
 import GHC.Types.Fixity (Fixity(..), FixityDirection(..))
 import GHC.Types.Id (Id, idName, idType)
 import GHC.Types.Name (mkInternalName, nameModule_maybe, nameOccName)
@@ -27,7 +30,9 @@ import GHC.Unit.Finder (FindResult(..), findImportedModule)
 import GHC.Unit.Home.ModInfo (lookupHpt, hm_iface)
 import GHC.Unit.Home (homeUnitAsUnit)
 import GHC.Unit.Module (moduleName, moduleNameString, moduleUnit)
-import GHC.Unit.Module.ModIface (mi_fixities, mi_extra_decls)
+import GHC.Unit.Module.ModIface
+  ( IfaceBinHandle(..), mi_hi_bytes, mi_extra_decls, mi_fixities, mi_fix, mi_final_exts, mi_hash_fn )
+import GHC.Utils.Fingerprint (fingerprint0)
 import GHC.Unit.Types (unitString)
 import Numeric (showHex)
 import System.Directory
@@ -44,7 +49,7 @@ import qualified Test.QuickCheck as QC
 import Tidepool.Binders
   ( BoundBinder(..), ValueTier(..), CellSplitError(..)
   , analyzeCellWithFlags, analyzeOrderedCellWithFlags
-  , prepareTypedSegmentSource, preparedTypedSegmentPlan
+  , SegmentTemplate(..), prepareTypedSegmentSource, preparedTypedSegmentPlan
   , preparedTypedSegmentSource )
 import Tidepool.ExtractUtil (getLibdir)
 import Tidepool.DependencyEvidence (DependencyEvidence(..))
@@ -182,7 +187,7 @@ acquirePrefixFixture = do
           expectedCaptures = [(0, ["first"]), (1, []), (2, []), (3, ["delayed"]), (4, []), (5, ["later"])]
           reservations = [(ordinal, ValuePlacement (fromIntegral (ordinal + 1))) | ordinal <- [0 .. 5]]
       sourcePlan <- analyzeOrderedCellWithFlags flags template body >>= either (fail . show) pure
-      source <- either fail pure (prepareTypedSegmentSource template sourcePlan (replicate 64 'd') reservations)
+      source <- either fail pure (prepareTypedSegmentSource (BodyTemplate template) sourcePlan (replicate 64 'd') reservations)
       writeFile target (preparedTypedSegmentSource source)
       purpose <- typedSegmentFixturePurpose flags source target "TypedSessionDelayedCapture"
       prepared <- withResidentPipelineSelectedRequests includes $ \runRequest -> do
@@ -264,7 +269,7 @@ typedSessionHydrationPublicationChecks = bracket temporary removeDirectoryRecurs
     Left (CellUnsupportedLocalFixity _) -> pure ()
     _ -> fail "Session component control changed the resident local-fixity boundary"
   sourcePlan <- analyzeCellWithFlags flags template body >>= either (fail . show) pure
-  source <- either fail pure (prepareTypedSegmentSource template sourcePlan (replicate 64 'a')
+  source <- either fail pure (prepareTypedSegmentSource (BodyTemplate template) sourcePlan (replicate 64 'a')
     [(0, ValuePlacement 701), (1, ValuePlacement 702)])
   let plan = preparedTypedSegmentPlan source
   writeFile target (preparedTypedSegmentSource source)
@@ -288,6 +293,7 @@ typedSessionHydrationPublicationChecks = bracket temporary removeDirectoryRecurs
           readIORef observed >>= maybe (fail "typed preparation callback did not execute") pure
 
     (packageSource, sources, initial, admitted, typed, prepared) <- acquire (root </> "positive-stage") (const (pure ()))
+    assertAbsent (root </> "positive-stage") owners
     verifyOutputProjection root prepared
     verifySigmaTransport initial (root </> "sigma-transport")
     forM_ owners (assertNoSessionFinder initial)
@@ -298,7 +304,13 @@ typedSessionHydrationPublicationChecks = bracket temporary removeDirectoryRecurs
     let faultRoot = root </> "second-hydration-fault"
     copySnapshots faultRoot owners (typedSegmentSessionInterfaces prepared)
     (firstHydrated, firstIds, _) <- injectSessionIfaceWithBindings faultRoot firstOwner initial
-    unless (length firstIds == 1) (fail "first hydration prerequisite is empty")
+    unless (map idName firstIds == map (idName . snd) (take 1 (typedSegmentSessionGlobals prepared)))
+      (fail "cold decoder recovered another Name in the issuing NameCache")
+    cold <- maybe (fail "decoder did not install the session home") pure
+      (lookupHpt (hsc_HPT firstHydrated) (renderSessionModule firstOwner))
+    case mi_hi_bytes (hm_iface cold) of
+      FullIfaceBinHandle (Strict.Just _) -> pure ()
+      _ -> fail "decoder control did not preserve GHC's binary backing"
     BS.writeFile (sessionHiPath faultRoot secondOwner) (BS.pack [0, 1, 2])
     refused <- try (void (injectSessionIfaceWithBindings faultRoot secondOwner firstHydrated))
       :: IO (Either IOException ())
@@ -511,6 +523,7 @@ verifyBatch owners typed prepared = do
     (fail "Session positive has an incomplete or empty capture inventory")
   unless (map typedCaptureFixity captures == [Just (Fixity 4 InfixR), Nothing])
     (fail "compiler-issued captures lost the actual local fixity")
+  names <- readMVar (nsNames (hsc_NC (typedSegmentSessionEnvironment prepared)))
   forM_ (zip (zip3 owners captures pairs) (typedSegmentSessionInterfaces prepared)) $ \((owner, capture, (original, global)), snapshot) -> do
     unless (original == typedCaptureIdentifier capture && occurrence original == occurrence global
       && eqType (idType original) (idType global))
@@ -519,6 +532,16 @@ verifyBatch owners typed prepared = do
       (lookupHpt (hsc_HPT (typedSegmentSessionEnvironment prepared)) (renderSessionModule owner))
     unless (nameModule_maybe (idName global) == Just (fst (capturedSessionInterface snapshot)))
       (fail "hydrated global belongs to a different module")
+    let occ = nameOccName (idName global)
+    unless (lookupOrigNameCache names (fst (capturedSessionInterface snapshot)) occ == Just (idName global))
+      (fail "typed session global was not the issuing NameCache's canonical Name")
+    unless (mi_hash_fn (mi_final_exts (hm_iface hmi)) occ == Just (occ,fingerprint0))
+      (fail "typed session global lost its declaration fingerprint lookup")
+    -- readIface retains the binary payload in the decoded ModIface. The
+    -- issuing HPT must instead hold the freshly constructed thin interface.
+    case mi_hi_bytes (hm_iface hmi) of
+      FullIfaceBinHandle Strict.Nothing -> pure ()
+      _ -> fail "fresh session publication decoded its own interface"
     case mi_extra_decls (hm_iface hmi) of
       Nothing -> pure ()
       _ -> fail "thin value interface acquired original executable Core"
@@ -532,7 +555,9 @@ assertFixities :: HscEnv -> [SessionModule] -> IO ()
 assertFixities env owners = forM_ (zip owners [[(mkVarOcc "minus", Fixity 4 InfixR)], []]) $ \(owner, expected) -> do
   hmi <- maybe (fail "fixity owner is missing from the hydrated HPT") pure
     (lookupHpt (hsc_HPT env) (renderSessionModule owner))
-  unless (mi_fixities (hm_iface hmi) == expected) (fail "hydrated interface changed its actual fixities")
+  let iface = hm_iface hmi
+  unless (mi_fixities iface == expected && all (\(occ,fixity) -> mi_fix iface occ == fixity) expected)
+    (fail "hydrated interface changed its actual fixities")
 
 assertNoSessionFinder :: HscEnv -> SessionModule -> IO ()
 assertNoSessionFinder env owner = do

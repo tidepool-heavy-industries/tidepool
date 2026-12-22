@@ -326,12 +326,19 @@ pub(crate) type NativeTargetSources = BTreeMap<NativeGroupBinding, TargetHomeSou
 pub struct CellStageSlotWitness<'a> {
     target: &'a LinkedNativeTarget,
     origin: CellStageSlotOrigin,
-    owner: &'a AcquiredNativeCode,
-    demander: NativeGroupBinding,
-    group: &'a Arc<PendingCertifiedGroup>,
+    source: CellStageSlotSource<'a>,
     global_index: u32,
     binding: ArtifactBinding,
     leaf: &'a NativeRetainedRequirement,
+}
+#[derive(Clone, Copy, Debug)]
+enum CellStageSlotSource<'a> {
+    Home(
+        &'a AcquiredNativeCode,
+        NativeGroupBinding,
+        &'a Arc<PendingCertifiedGroup>,
+    ),
+    Private(&'a PrivateSlotOwner),
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum CellStageSlotOrigin {
@@ -345,14 +352,36 @@ impl<'a> CellStageSlotWitness<'a> {
     pub(crate) fn origin(&self) -> CellStageSlotOrigin {
         self.origin
     }
-    pub fn owner(&self) -> &'a AcquiredNativeCode {
-        self.owner
+    #[cfg(test)]
+    pub(crate) fn owner(&self) -> Option<&'a AcquiredNativeCode> {
+        match self.source {
+            CellStageSlotSource::Home(owner, ..) => Some(owner),
+            CellStageSlotSource::Private(_) => None,
+        }
     }
-    pub fn demander(&self) -> NativeGroupBinding {
-        self.demander
+    pub fn demander(&self) -> Option<NativeGroupBinding> {
+        self.home_group().map(|(binding, _)| binding)
     }
-    pub fn group(&self) -> &'a Arc<PendingCertifiedGroup> {
-        self.group
+    pub(crate) fn home_group(
+        &self,
+    ) -> Option<(NativeGroupBinding, &'a Arc<PendingCertifiedGroup>)> {
+        match self.source {
+            CellStageSlotSource::Home(_, binding, group) => Some((binding, group)),
+            CellStageSlotSource::Private(_) => None,
+        }
+    }
+    pub fn matches_retained_checked_value(
+        &self,
+        row: &crate::checked_cell::CheckedValueArtifact,
+    ) -> Result<bool, CompileError> {
+        match self.source {
+            CellStageSlotSource::Home(owner, ..) => {
+                owner.matches_retained_checked_value(self.global_index, self.binding, row)
+            }
+            CellStageSlotSource::Private(slot) => {
+                Ok(slot.0.as_ref() == row.type_product().leaf_entry().as_ref())
+            }
+        }
     }
     pub fn global_index(&self) -> u32 {
         self.global_index
@@ -1170,15 +1199,38 @@ pub enum LinkedNativeTargetImport {
     },
     RetainedCapture(LinkedEntryRetainedCapture),
 }
+/// A private slot belongs only to the target that issued it. It cannot
+/// become a HOME acquisition or be selected by a later stage.
+#[derive(Debug)]
+pub struct PrivateSlotOwner(pub(crate) Arc<crate::artifact_inventory::ArtifactEntry>);
+#[derive(Clone, Debug)]
+pub enum RetainedSlotOwner {
+    Home(AcquiredNativeCode),
+    Private(Arc<PrivateSlotOwner>),
+}
+impl From<AcquiredNativeCode> for RetainedSlotOwner {
+    fn from(value: AcquiredNativeCode) -> Self {
+        Self::Home(value)
+    }
+}
+impl RetainedSlotOwner {
+    pub fn home(&self) -> Option<&AcquiredNativeCode> {
+        match self {
+            Self::Home(home) => Some(home),
+            Self::Private(_) => None,
+        }
+    }
+}
+
 /// Direct target captures retain their actual typed-entry slot association.
 #[derive(Clone, Debug)]
 pub struct LinkedEntryRetainedOwner {
-    pub(crate) owner: AcquiredNativeCode,
+    pub(crate) owner: RetainedSlotOwner,
     pub(crate) global_index: u32,
     pub(crate) binding: ArtifactBinding,
 }
 impl LinkedEntryRetainedOwner {
-    pub fn owner(&self) -> &AcquiredNativeCode {
+    pub fn owner(&self) -> &RetainedSlotOwner {
         &self.owner
     }
     pub fn global_index(&self) -> u32 {
@@ -1251,6 +1303,52 @@ impl LinkedNativeTarget {
             .get(occurrence)
             .map(|code| code.reborrow(&self.sources))
     }
+    pub fn verify_slot_owner<'a>(
+        &'a self,
+        owner: &'a RetainedSlotOwner,
+        global_index: u32,
+        binding: ArtifactBinding,
+        leaf: &'a NativeRetainedRequirement,
+    ) -> Result<VerifiedRetainedSlotDemander<'a>, CompileError> {
+        match owner {
+            RetainedSlotOwner::Home(acquired) => {
+                self.verify_retained_slot(acquired, global_index, binding, leaf)
+            }
+            RetainedSlotOwner::Private(issuer) => {
+                let Some(LinkedNativeTargetImport::RetainedCapture(capture)) =
+                    self.imports.get(global_index as usize)
+                else {
+                    return Err(refusal("private retained slot is outside its target"));
+                };
+                let Some(LinkedEntryRetainedOwner {
+                    owner: RetainedSlotOwner::Private(actual),
+                    global_index: index,
+                    binding: expected,
+                }) = capture.entry_owner()
+                else {
+                    return Err(refusal("retained slot lacks its private entry"));
+                };
+                if capture.requirement() != leaf
+                    || !Arc::ptr_eq(issuer, actual)
+                    || *index != global_index
+                    || *expected != binding
+                {
+                    return Err(refusal("private retained slot belongs to another entry"));
+                }
+                Ok(VerifiedRetainedSlotDemander::CurrentStage(
+                    CellStageSlotWitness {
+                        target: self,
+                        origin: CellStageSlotOrigin::Current,
+                        source: CellStageSlotSource::Private(issuer),
+                        global_index,
+                        binding,
+                        leaf,
+                    },
+                ))
+            }
+        }
+    }
+
     pub fn verify_retained_slot<'a>(
         &'a self,
         owner: &'a AcquiredNativeCode,
@@ -1299,9 +1397,7 @@ impl LinkedNativeTarget {
             Ok(CellStageSlotWitness {
                 target: self,
                 origin,
-                owner,
-                demander,
-                group,
+                source: CellStageSlotSource::Home(owner, demander, group),
                 global_index,
                 binding,
                 leaf,

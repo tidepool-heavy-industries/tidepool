@@ -13378,7 +13378,11 @@ mod authored_publication_tests {
                         requirement,
                     )?;
                     {
-                        let occurrence = requirement.owner().occurrence();
+                        let occurrence = requirement
+                            .owner()
+                            .home()
+                            .expect("HOME fixture")
+                            .occurrence();
                         assert!(retained_owners.contains(&occurrence));
                         if !resolved.contains(&occurrence) {
                             resolved.push(occurrence);

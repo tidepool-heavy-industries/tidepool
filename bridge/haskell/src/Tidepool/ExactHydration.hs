@@ -47,8 +47,9 @@ module Tidepool.ExactHydration
   , generatedScaffoldRecipeWithProtectedImports, generatedCheckingTemplateRecipeWithProtectedImports
   , generatedTypedSegmentRecipeWithProtectedImports
   , generatedCheckingTemplateRecipeWithImportRendering, generatedTypedSegmentRecipeWithImportRendering
+  , generatedResidentSegmentRecipe, capturedResidentBody
   , generatedScaffoldRecipeWithImportRendering
-  , generatedActivationPreviewRecipe
+  , ActivationPreviewTarget(..), validateActivationPreviewTarget, generatedActivationPreviewRecipe
   , CapturedGeneratedScaffoldSource, captureGeneratedScaffoldSource
   , capturedGeneratedScaffoldBytes, capturedGeneratedScaffoldText, capturedGeneratedScaffoldPath
   , capturedSourceImportOrigins
@@ -152,7 +153,7 @@ import Tidepool.FinalizedModule.Internal (serializeOriginalInterface)
 import qualified GHC.Data.Maybe as MErr
 import GHC.Utils.Outputable (text, ppr, showSDocOneLine, defaultSDocContext)
 import Numeric (showHex)
-import System.Directory (canonicalizePath)
+import System.Directory (canonicalizePath, makeAbsolute)
 import GHC.Fingerprint.Type (Fingerprint)
 import System.IO (fixIO)
 import System.Mem.StableName (StableName, makeStableName, hashStableName)
@@ -718,17 +719,31 @@ newtype TemplateImportShape = TemplateImportShape ImportDescriptor
 instance Show TemplateImportShape where
   show _ = "TemplateImportShape"
 
-data GeneratedScaffoldInstanceScope = ImportedTemplateInstances | OriginalPreviewInstances CheckedTemplateInterface
+-- A private executable contributes no declarations of its own. The compiler
+-- retained the source identity, consumed HOME imports and instance witnesses
+-- in place of a generated interface. Witnesses confer no lexical imports.
+data ActivationPreviewTarget
+  = InterfacePreviewTarget (String,String)
+  | PrivatePreviewTarget (String,String) BS.ByteString [(String,String)] [(String,String)] [(String,String)]
+  deriving (Eq,Show)
+
+data GeneratedScaffoldInstanceScope = ImportedTemplateInstances | OriginalPreviewInstances ActivationPreviewTarget
   deriving (Eq)
 
 data GeneratedScaffoldPurpose
   = NativeTurnTemplate
   | CheckingCellTemplate
-  | TypedSegmentTemplate GeneratedSegmentOperations
+  | TypedSegmentTemplate GeneratedSegmentOperations SegmentStorage
   deriving (Eq, Show)
 
+data SegmentStorage = FileSegment | ResidentSegment deriving (Eq, Show)
+
+scaffoldPath :: GeneratedScaffoldPurpose -> FilePath -> IO FilePath
+scaffoldPath (TypedSegmentTemplate _ ResidentSegment) = makeAbsolute
+scaffoldPath _ = canonicalizePath
+
 generatedScaffoldQualifier :: GeneratedScaffoldPurpose -> ModuleName
-generatedScaffoldQualifier (TypedSegmentTemplate operations) = generatedSegmentQualifier operations
+generatedScaffoldQualifier (TypedSegmentTemplate operations _) = generatedSegmentQualifier operations
 generatedScaffoldQualifier _ = mkModuleName "TidepoolResume"
 
 isTypedSegmentPurpose :: GeneratedScaffoldPurpose -> Bool
@@ -830,7 +845,7 @@ generatedTypedSegmentRecipeWithProtectedImports :: GeneratedSegmentOperations ->
   -> RenderedProtectedTemplateImports -> String -> String -> FilePath -> String
   -> IO (Either String GeneratedScaffoldRecipe)
 generatedTypedSegmentRecipeWithProtectedImports operations =
-  generatedScaffoldRecipeWithProtectedImportsFor (TypedSegmentTemplate operations)
+  generatedScaffoldRecipeWithProtectedImportsFor (TypedSegmentTemplate operations FileSegment)
 
 
 generatedScaffoldRecipeFor :: GeneratedScaffoldPurpose -> DynFlags -> CheckedTemplateImports -> String -> String -> FilePath -> String
@@ -866,7 +881,12 @@ generatedCheckingTemplateRecipeWithImportRendering = generatedScaffoldRecipeWith
 generatedTypedSegmentRecipeWithImportRendering :: GeneratedSegmentOperations -> DynFlags -> CheckedTemplateImports
   -> RenderedProtectedTemplateImports -> String -> ImportRendering -> FilePath -> String
   -> IO (Either String GeneratedScaffoldRecipe)
-generatedTypedSegmentRecipeWithImportRendering operations = generatedScaffoldRecipeWithRenderingFor (TypedSegmentTemplate operations)
+generatedTypedSegmentRecipeWithImportRendering operations = generatedScaffoldRecipeWithRenderingFor (TypedSegmentTemplate operations FileSegment)
+
+generatedResidentSegmentRecipe :: GeneratedSegmentOperations -> DynFlags -> CheckedTemplateImports
+  -> RenderedProtectedTemplateImports -> String -> ImportRendering -> FilePath -> String
+  -> IO (Either String GeneratedScaffoldRecipe)
+generatedResidentSegmentRecipe operations = generatedScaffoldRecipeWithRenderingFor (TypedSegmentTemplate operations ResidentSegment)
 
 generatedScaffoldRecipeWithRenderingFor :: GeneratedScaffoldPurpose -> DynFlags -> CheckedTemplateImports
   -> RenderedProtectedTemplateImports -> String -> ImportRendering -> FilePath -> String
@@ -880,7 +900,7 @@ generatedScaffoldRecipeWithOriginsFor :: GeneratedScaffoldPurpose -> DynFlags ->
   -> IO (Either String GeneratedScaffoldRecipe)
 generatedScaffoldRecipeWithOriginsFor purpose _flags
     (CheckedTemplateImports roots interfaces) mapped protectedTemplate rendered origins path name = do
-  canonical <- canonicalizePath path
+  canonical <- scaffoldPath purpose path
   let compilerImport = "import qualified \"tidepool-resume\" Tidepool.Internal.Resume as "
         ++ moduleNameString (generatedScaffoldQualifier purpose)
       bytes = TextEncoding.encodeUtf8 (Text.pack rendered)
@@ -896,7 +916,7 @@ generatedScaffoldRecipeWithOriginsFor purpose _flags
           (seekTemplate (\_ row column -> compare row line <> compare column offset) cursor)
         let width = length source
         unless (take width remaining == source) (Left invalid)
-        pure (next,(first,first+width,ProtectedCompiler))
+        pure (next,(first,first+width,ProtectedTemplate))
       renderedLength = length rendered
   pure $ do
     unless (mappedSource == protectedTemplate)
@@ -927,17 +947,39 @@ generatedScaffoldRecipeWithOriginsFor purpose _flags
     unless (Map.size graph == length interfaces) (Left "duplicate checked template interface")
     closure <- reachable Map.empty [key interface | (interface,_,_) <- selected]
     case (purpose,compilerImportLines) of
-      (TypedSegmentTemplate _,[line]) -> Right (GeneratedScaffoldRecipe canonical name bytes line selected closure ImportedTemplateInstances purpose census)
+      (TypedSegmentTemplate _ _,[line]) -> Right (GeneratedScaffoldRecipe canonical name bytes line selected closure ImportedTemplateInstances purpose census)
       (NativeTurnTemplate,[line]) -> Right (GeneratedScaffoldRecipe canonical name bytes line selected closure ImportedTemplateInstances purpose census)
       (CheckingCellTemplate,[]) -> Right (GeneratedScaffoldRecipe canonical name bytes 0 selected closure ImportedTemplateInstances purpose census)
       _ -> Left "generated scaffold support import differs from its template role"
 
+validateActivationPreviewTarget :: [CheckedTemplateInterface] -> ActivationPreviewTarget -> Either String ()
+validateActivationPreviewTarget interfaces target = case target of
+  InterfacePreviewTarget original -> unless (Set.member original owners)
+    (Left "activation preview lacks its sealed original target")
+  PrivatePreviewTarget original source imports orphans families -> do
+    unless (fst original == "main" && Set.notMember original owners)
+      (Left "activation preview private target conflicts with its original graph")
+    unless (BS.length source == 32)
+      (Left "activation preview private target has an invalid source digest")
+    unless (all (`Set.member` owners) imports && all ((== "main") . fst) imports)
+      (Left "activation preview private import leaves its original graph")
+    when (original `elem` orphans || original `elem` families)
+      (Left "activation preview private target contributes its own instances")
+    let valid text = not (null text) && '\0' `notElem` text
+    unless (all (\(unit,name) -> valid unit && valid name) (original : imports ++ orphans ++ families))
+      (Left "invalid activation preview private owner")
+    forM_ [imports,orphans,families] $ \values ->
+      unless (Set.size (Set.fromList values) == length values)
+        (Left "duplicate activation preview private dependency")
+  where
+    owners = Set.fromList [(templateInterfaceUnit input,templateInterfaceModule input) | input <- interfaces]
+
 -- Only the activation admission supplies this complete original instance
 -- graph. Its synthetic edges affect GHC's instance traversal without exposing
 -- any original lexical name or permitting an authored source import.
-generatedActivationPreviewRecipe :: DynFlags -> [CheckedTemplateInterface] -> (String,String) -> String -> String -> FilePath -> String
+generatedActivationPreviewRecipe :: DynFlags -> [CheckedTemplateInterface] -> ActivationPreviewTarget -> String -> String -> FilePath -> String
   -> IO (Either String GeneratedScaffoldRecipe)
-generatedActivationPreviewRecipe flags interfaces originalOwner protectedTemplate rendered path name = do
+generatedActivationPreviewRecipe flags interfaces originalTarget protectedTemplate rendered path name = do
   let roots = [(templateInterfaceUnit interface,templateInterfaceModule interface) | interface <- interfaces]
       imports = CheckedTemplateImports roots interfaces
   recipe <- generatedScaffoldRecipe flags imports protectedTemplate rendered path name
@@ -948,23 +990,25 @@ generatedActivationPreviewRecipe flags interfaces originalOwner protectedTemplat
           | interface <- interfaces]
     unless (all (all (`Set.member` owners) . templateInterfaceImports) interfaces)
       (Left "activation preview edge leaves its original instance graph")
-    originalTarget <- case [interface | interface <- interfaces
-        , (templateInterfaceUnit interface,templateInterfaceModule interface) == originalOwner] of
-      [interface] -> Right interface
-      _ -> Left "activation preview lacks its sealed original target"
+    validateActivationPreviewTarget interfaces originalTarget
     pure (GeneratedScaffoldRecipe canonical target bytes line selected interfaces (OriginalPreviewInstances originalTarget) role census)
 
-data CapturedGeneratedScaffoldSource = CapturedGeneratedScaffoldSource FilePath BS.ByteString
+data CapturedGeneratedScaffoldSource = CapturedGeneratedScaffoldSource FilePath GeneratedSourceBody
   [(Int,Int,ImportOrigin)]
 
-capturedGeneratedScaffoldBytes :: CapturedGeneratedScaffoldSource -> BS.ByteString
-capturedGeneratedScaffoldBytes (CapturedGeneratedScaffoldSource _ bytes _) = bytes
+data GeneratedSourceBody = CheckedFile !BS.ByteString | ResidentBody !ArtifactBytes
 
--- Recipes encode their rendered source as UTF-8; capture issues this owner
--- only after the file matches those exact bytes. Text consumers retain that
--- guarantee without decoding an unrelated raw-byte projection.
+capturedResidentBody :: CapturedGeneratedScaffoldSource -> Maybe ArtifactBytes
+capturedResidentBody (CapturedGeneratedScaffoldSource _ (ResidentBody body) _) = Just body
+capturedResidentBody _ = Nothing
+
+capturedGeneratedScaffoldBytes :: CapturedGeneratedScaffoldSource -> BS.ByteString
+capturedGeneratedScaffoldBytes (CapturedGeneratedScaffoldSource _ (CheckedFile bytes) _) = bytes
+capturedGeneratedScaffoldBytes (CapturedGeneratedScaffoldSource _ (ResidentBody body) _) = artifactBytes body
+
+-- Both backings carry exactly the UTF-8 bytes issued by the recipe.
 capturedGeneratedScaffoldText :: CapturedGeneratedScaffoldSource -> Text.Text
-capturedGeneratedScaffoldText (CapturedGeneratedScaffoldSource _ bytes _) = TextEncoding.decodeUtf8 bytes
+capturedGeneratedScaffoldText = TextEncoding.decodeUtf8 . capturedGeneratedScaffoldBytes
 
 capturedGeneratedScaffoldPath :: CapturedGeneratedScaffoldSource -> FilePath
 capturedGeneratedScaffoldPath (CapturedGeneratedScaffoldSource path _ _) = path
@@ -1033,11 +1077,14 @@ capturedSourceImportOrigins (CapturedGeneratedScaffoldSource _ _ census) parsed 
   pure (map fst checked)
 
 captureGeneratedScaffoldSource :: GeneratedScaffoldRecipe -> FilePath -> IO (Either String CapturedGeneratedScaffoldSource)
-captureGeneratedScaffoldSource (GeneratedScaffoldRecipe path _ expected _ _ _ _ _ census) requested = do
-  canonical <- canonicalizePath requested
-  actual <- BS.readFile canonical
-  pure $ if canonical == path && actual == expected
-    then Right (CapturedGeneratedScaffoldSource path expected census)
+captureGeneratedScaffoldSource (GeneratedScaffoldRecipe path _ expected _ _ _ _ purpose census) requested = do
+  canonical <- scaffoldPath purpose requested
+  body <- case purpose of
+    TypedSegmentTemplate _ ResidentSegment -> pure (ResidentBody (captureArtifactBytes expected))
+    _ -> CheckedFile <$> BS.readFile canonical
+  let source = CapturedGeneratedScaffoldSource path body census
+  pure $ if canonical == path && capturedGeneratedScaffoldBytes source == expected
+    then Right source
     else Left "generated scaffold target differs from its protected recipe"
 
 -- Interface-only template edges never enter the native/source replay inventory.
@@ -1047,7 +1094,8 @@ data GeneratedScaffoldImportAuthority = GeneratedScaffoldImportAuthority
   [(Module,Fingerprint,[(String,String)])]
   [OriginalPreviewOrphans]
 
-data OriginalPreviewOrphans = OriginalPreviewOrphans Module Fingerprint [Module]
+data OriginalPreviewOrphans = OriginalPreviewOrphans Module Fingerprint [Module] PreviewFamilyScope
+data PreviewFamilyScope = ImportedFamilies | PrivateFamilies [Module]
 
 noGeneratedScaffoldImports :: GeneratedScaffoldImportAuthority
 noGeneratedScaffoldImports = GeneratedScaffoldImportAuthority [] [] [] []
@@ -1071,22 +1119,26 @@ readGeneratedScaffoldImportAuthority :: CapturedInterfaceInputs -> GeneratedScaf
   -> IO (Either String GeneratedScaffoldImportAuthority)
 readGeneratedScaffoldImportAuthority (CapturedInterfaceInputs captured)
     recipe@(GeneratedScaffoldRecipe path target expected _ templateInterfaces templateGraph instanceScope purpose census)
-    (CapturedGeneratedImports (CapturedGeneratedScaffoldSource capturedPath capturedBytes capturedCensus) _ syntax classified)
+    (CapturedGeneratedImports sourceBody@(CapturedGeneratedScaffoldSource capturedPath _ capturedCensus) _ syntax classified)
     driver sourceGraph env = do
   let parsed = driverParsedModule driver
   checked <- captureGeneratedScaffoldSource recipe path
-  (source,fingerprint) <- sourceEvidenceWithFingerprint path
+  (sourceSha,fingerprint) <- case capturedResidentBody sourceBody of
+    Just body -> pure (artifactSha256 body,fingerprintByteString (artifactBytes body))
+    Nothing -> do
+      (source,hash) <- sourceEvidenceWithFingerprint path
+      pure (dependencySourceSha256 source,hash)
   targetPaths <- forM [summary | ModuleNode _ summary <- mgModSummaries' sourceGraph
       , moduleNameString (moduleName (ms_mod summary)) == target] $ \summary ->
-    traverse canonicalizePath (ml_hs_file (ms_location summary))
+    traverse (scaffoldPath purpose) (ml_hs_file (ms_location summary))
   supportInterface <- if purpose == CheckingCellTemplate
     then pure (Right Nothing)
     else fmap Just <$> resolveResumeInterface env
   pure $ do
     _ <- checked
-    unless (capturedPath == path && capturedBytes == expected && capturedCensus == census)
+    unless (capturedPath == path && capturedGeneratedScaffoldBytes sourceBody == expected && capturedCensus == census)
       (Left "generated scaffold imports belong to another captured source")
-    unless (dependencySourceSha256 source == hexBytes (SHA256.hash expected))
+    unless (sourceSha == hexBytes (SHA256.hash expected))
       (Left "generated scaffold source changed during admission")
     -- This is DATA consistency, not request/attempt identity. The private
     -- pipeline transition supplies the driver matched to this whole capture.
@@ -1104,7 +1156,7 @@ readGeneratedScaffoldImportAuthority (CapturedInterfaceInputs captured)
         && length declarations == length occurrences)
       (Left "generated scaffold driver lost its captured import occurrences")
     let protected = [(occurrence,unLoc located) | (occurrence,located) <- zip occurrences declarations
-          , Map.lookup (importOccurrenceId occurrence) origins == Just ProtectedCompiler]
+          , Map.lookup (importOccurrenceId occurrence) origins == Just ProtectedTemplate]
         -- The span is borrowed from this occurrence's actual driver AST. It
         -- never chooses a role or links raw and preprocessed source buffers.
         consumed summary predicate declaration = case
@@ -1184,21 +1236,42 @@ readGeneratedScaffoldImportAuthority (CapturedInterfaceInputs captured)
     let templateEdges = reverse reversedTemplateEdges
     orphanScopes <- case instanceScope of
       ImportedTemplateInstances -> pure []
-      OriginalPreviewInstances originalTarget -> do
-        let owner = (templateInterfaceUnit originalTarget,templateInterfaceModule originalTarget)
+      OriginalPreviewInstances (InterfacePreviewTarget owner) -> do
         (verified,_) <- maybe (Left "activation preview original target interface is not retained") Right
           (Map.lookup owner captured)
-        let (artifact,iface) = verifiedExactInterface verified
-        unless (exactSha256 artifact == templateInterfaceSha256 originalTarget
-            && (unitString (moduleUnit (mi_module iface)),moduleNameString (moduleName (mi_module iface))) == owner)
-          (Left "activation preview original target interface seal changed")
+        let (_,iface) = verifiedExactInterface verified
+        unless ((unitString (moduleUnit (mi_module iface)),moduleNameString (moduleName (mi_module iface))) == owner)
+          (Left "activation preview original target interface owner changed")
         let orphans = Set.toAscList (Set.fromList
               ([mi_module iface | mi_orphan (mi_final_exts iface)] ++ dep_orphs (mi_deps iface)))
         forM_ (filter (isHomeUnit (hsc_home_unit env) . moduleUnit) orphans) $ \orphan ->
           unless ((unitString (moduleUnit orphan),moduleNameString (moduleName orphan))
               `Map.member` captured)
             (Left "activation preview original orphan interface is not retained")
-        pure [OriginalPreviewOrphans (ms_mod summary) fingerprint orphans]
+        pure [OriginalPreviewOrphans (ms_mod summary) fingerprint orphans ImportedFamilies]
+      OriginalPreviewInstances (PrivatePreviewTarget owner _ imports orphans families) -> do
+        let asModule (unit,name) = mkModule (stringToUnit unit) (mkModuleName name)
+        when (Map.member owner captured || any (\case
+            ModuleNode _ loaded -> ms_mod loaded == asModule owner
+            _ -> False) (mgModSummaries' sourceGraph))
+          (Left "activation preview private target conflicts with a captured or current module")
+        -- A Join can name a hidden defining module in its sealed dependencies.
+        -- Such a witness must still resolve in the exact captures. Do not make
+        -- it a lexical root or accept an unrelated captured sibling.
+        imported <- forM imports $ \key -> do
+          (verified,_) <- maybe (Left "activation preview private import is not retained") Right
+            (Map.lookup key captured)
+          pure (snd (verifiedExactInterface verified))
+        let witnessed dependencies defines = Set.fromList (concat
+              [ [mi_module iface | defines iface] ++ dependencies (mi_deps iface) | iface <- imported ])
+            requireHome allowed keys = forM_ keys $ \key ->
+              when (fst key == "main") $
+                unless (Map.member key captured && Set.member (asModule key) allowed)
+                  (Left "activation preview private HOME witness lacks a consumed interface")
+        requireHome (witnessed dep_orphs (mi_orphan . mi_final_exts)) orphans
+        requireHome (witnessed dep_finsts (not . null . mi_fam_insts)) families
+        pure [OriginalPreviewOrphans (ms_mod summary) fingerprint (map asModule orphans)
+          (PrivateFamilies (map asModule families))]
     let instanceEdges = case instanceScope of
           ImportedTemplateInstances -> []
           OriginalPreviewInstances _ -> [(ms_mod summary,fingerprint,
@@ -2619,7 +2692,7 @@ withOriginalPreviewOrphans scopes original = env
   where
     env = withoutPreviewOrphanPlugin original
     plugins = hsc_plugins env
-    scopedPlugin (OriginalPreviewOrphans target fingerprint orphans) = StaticPlugin
+    scopedPlugin (OriginalPreviewOrphans target fingerprint orphans familyScope) = StaticPlugin
       { spPlugin = PluginWithArgs
           { paPlugin = defaultPlugin
               { renamedResultAction = \_ environment declarations ->
@@ -2630,17 +2703,36 @@ withOriginalPreviewOrphans scopes original = env
                         _ -> False) (mgModSummaries' (hsc_mod_graph current)))
                       (liftIO (fail "activation preview orphan callback target fingerprint changed"))
                     let imports = tcg_imports environment
-                        restored = environment { tcg_imports = imports { imp_orphs = Set.toAscList
-                          (Set.fromList (orphans ++ imp_orphs imports)) } }
+                    families <- case familyScope of
+                      ImportedFamilies -> pure (imp_finsts imports)
+                      PrivateFamilies owners -> do
+                        -- The generated executable has no interface to load
+                        -- its package dependencies. Resolve them through this
+                        -- compiler's pinned package environment.
+                        liftIO $ forM_ (Set.toList (Set.fromList (orphans ++ owners))) $ \owner ->
+                          unless (isHomeUnit (hsc_home_unit current) (moduleUnit owner)) $ do
+                            loaded <- initIfaceLoad current
+                              (loadInterface (text "activation preview instance witness") owner ImportBySystem)
+                            case loaded of
+                              MErr.Succeeded iface | mi_module iface == owner -> pure ()
+                              _ -> fail "activation preview package witness is unavailable"
+                        pure (Set.toAscList (Set.fromList (owners ++ imp_finsts imports)))
+                    let restored = environment { tcg_imports = imports
+                          { imp_orphs = Set.toAscList (Set.fromList (orphans ++ imp_orphs imports))
+                          , imp_finsts = families } }
                     pure (restored,declarations)
               , pluginRecompile = \_ -> pure (MaybeRecompile
-                  (fingerprintString ("original-preview-orphans-v1:"
-                    ++ show (fingerprint,map moduleKey (target:orphans)))))
+                  (fingerprintString ("original-preview-orphans-v2:"
+                    ++ show (fingerprint,map moduleKey (target:orphans),familyKeys))))
               }
           , paArguments = [previewOrphanPluginMarker]
           }
       , spInitialised = True
       }
+      where
+        familyKeys = case familyScope of
+          ImportedFamilies -> Nothing
+          PrivateFamilies owners -> Just (map moduleKey owners)
     moduleKey owner = (unitString (moduleUnit owner),moduleNameString (moduleName owner))
 
 -- A lexical interface contributes its chosen instance/family environment to
@@ -2665,7 +2757,7 @@ projectExactLexicalGraph sourceGraph lexical (CheckedValueImportAuthority checke
   | any (\(target,fingerprint,_) -> length [() | ModuleNode _ summary <- mgModSummaries' sourceGraph
       , ms_mod summary == target && ms_hs_hash summary == fingerprint] /= 1) instanceEdges =
       (Left "activation preview instance target differs from its protected recipe")
-  | any (\(OriginalPreviewOrphans target fingerprint _) ->
+  | any (\(OriginalPreviewOrphans target fingerprint _ _) ->
       not (any (\(owner,seal,_) -> owner == target && seal == fingerprint) instanceEdges)) orphanScopes =
       (Left "activation preview orphan scope differs from its protected instance target")
   | any (\node -> case node of

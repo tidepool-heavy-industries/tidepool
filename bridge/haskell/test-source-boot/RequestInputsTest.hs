@@ -108,7 +108,7 @@ import GHC.Unit.Types (stringToUnit, unitString, GenWithIsBoot(..))
 import Language.Haskell.Syntax.ImpExp (IsBootInterface(..))
 import Tidepool.Binders (analyzeCellWithFlags, cellPlanPrologue, prologueImports, analyzeOrderedCellWithFlags, BoundBinder(..)
   , CellSourcePlan(..), CellAnalysisItem(..), TurnKind(..), StmtBinders(..), cellInferenceSegments
-  , prepareTypedSegmentSource, preparedTypedSegmentPlan, preparedTypedSegmentSource, preparedTypedSegmentOperations
+  , SegmentTemplate(..), prepareTypedSegmentSource, preparedTypedSegmentPlan, preparedTypedSegmentSource, preparedTypedSegmentOperations
   , preparedTypedSegmentTemplate, preparedTypedSegmentLineOffset, preparedTypedSegmentImports)
 import qualified Tidepool.WorldSources as WorldSources
 import Tidepool.DependencyEvidence
@@ -770,7 +770,7 @@ worldDependencyEvidenceHistory = withScratch $ \scratch -> do
   cleared <- moduleRowRetention owner
   unless (cleared == (0,0,0)) (fail "World backing did not displace dependency encoding")
   void (warm False offer changed)
-  Just checked <- WorldSources.verifyStageSources sources (source generated) (dependencySources moved)
+  Just checked <- WorldSources.verifyStageSources sources WorldSources.FileStage (source generated) (dependencySources moved)
   BS.writeFile selected "changed"
   unchanged <- WorldSources.recheckGeneratedSource checked
   BS.writeFile generated "changed"
@@ -3584,7 +3584,7 @@ worldCarriedImportFixture fixtureCase = withTiming $ withScratch $ \work ->
                 (ExactInputsRequest (worldInputsIdentity facts) (CompleteExactInputs packetPath)) >>= requireReady
               -- Parser planning correlates the operand seal without granting
               -- its module to a compiler consumer, even on a warm World.
-              let expressionRecipe = WorldCellRecipe "(1 :: Int)" operandTemplate []
+              let expressionRecipe = WorldCellRecipe "(1 :: Int)" operandTemplate
               expressionArgs <- decodeWorldArgs [WorldCellPlan (fixtureWorldPlan facts expressionRecipe (operandRequestIdentity <$> operand) (rootB </> (label ++ "-expression.cbor")))]
               _ <- (withBoundCompilerRequest (const (pure ())) compiler (admitFixtureRequest expressionArgs) >=> finishCompletion)
                 runBoundWorldCellPlan
@@ -3666,7 +3666,7 @@ worldCarriedImportFixture fixtureCase = withTiming $ withScratch $ \work ->
                 reference <- scopedEnsureWorld compiler (ExactInputsRequest (worldInputsIdentity selectedFacts)
                   (CompleteExactInputs selectedPath)) >>= requireReady
                 let directory = sourceRoot </> (label ++ "-" ++ alias)
-                    recipe = WorldCellRecipe (imports ++ "operandPrefix = (1 :: Int)\n" ++ alias ++ " `seq` operandPrefix") aliasTemplate []
+                    recipe = WorldCellRecipe (imports ++ "operandPrefix = (1 :: Int)\n" ++ alias ++ " `seq` operandPrefix") aliasTemplate
                 createDirectory directory
                 planArgs <- decodeWorldArgs [WorldCellPlan (fixtureWorldPlan selectedFacts recipe (Just (operandRequestIdentity selectedOperand)) (directory </> "plan.cbor"))]
                 plan <- (withBoundCompilerRequest (const (pure ())) compiler (admitFixtureRequest planArgs) >=> finishCompletion) runBoundWorldCellPlan
@@ -3792,7 +3792,7 @@ worldCarriedImportFixture fixtureCase = withTiming $ withScratch $ \work ->
                 (ExactInputsRequest (worldInputsIdentity memoFacts) (CompleteExactInputs memoPath)) >>= requireReady
               let source = unlines ["import CarriedFreshSource", "{-# INLINE retainedMemo #-}"
                     ,"retainedMemo value = freshCall value","let memoAnswer = freshResult (retainedMemo 7)"]
-                  recipe = WorldCellRecipe source template []
+                  recipe = WorldCellRecipe source template
                   directory = memoRoot </> "stages"
               createDirectory directory
               planArgs <- decodeWorldArgs [WorldCellPlan (fixtureWorldPlan memoFacts recipe Nothing (directory </> "plan.cbor"))]
@@ -4393,7 +4393,7 @@ worldCarriedImportFixture fixtureCase = withTiming $ withScratch $ \work ->
     compileDeclaration = compileDeclarationWith (const (pure ()))
     compileDeclarationWith inspect compiler facts reference root template operand label generation source = do
       let directory = root </> label
-          recipe = WorldCellRecipe source template []
+          recipe = WorldCellRecipe source template
       createDirectory directory
       planArgs <- decodeWorldArgs [WorldCellPlan (fixtureWorldPlan facts recipe (operandRequestIdentity <$> operand) (directory </> "plan.cbor"))]
       plan <- (withBoundCompilerRequest (const (pure ())) compiler (admitFixtureRequest planArgs) >=> finishCompletion) runBoundWorldCellPlan
@@ -4669,7 +4669,7 @@ worldCanonicalOriginalReuse = withTiming $ withScratch $ \work ->
           _ <- scopedEnsureWorld compiler (ExactInputsRequest waiting (CompleteExactInputs path))
             >>= requireReady
           root <- rawWorldHex waiting
-          let recipe = WorldCellRecipe "let pending = True" "" []
+          let recipe = WorldCellRecipe "let pending = True" ""
               planRequest = WorldCellPlanRequest root (WorldCellSyntax [] Nothing) recipe Nothing (path ++ ".plan")
           args <- decodeWorldArgs [WorldCellPlan planRequest]
           _ <- (withBoundCompilerRequest (const (pure ())) compiler (admitFixtureRequest args) >=> finishCompletion) runBoundWorldCellPlan
@@ -4970,7 +4970,7 @@ worldCanonicalOriginalReuse = withTiming $ withScratch $ \work ->
             ,"__tidepool_cell_check = do { {{CELL_BODY}} ; pure () }"]
           source = unlines ["import qualified SourceCoordinateDependent"
             ,"coordinateProbe = SourceCoordinateDependent.probe"]
-          recipe = WorldCellRecipe source template []
+          recipe = WorldCellRecipe source template
           identity = worldInputsIdentity facts
       createDirectory directory
       planArgs <- decodeWorldArgs [WorldCellPlan
@@ -5127,7 +5127,7 @@ worldCanonicalOriginalReuse = withTiming $ withScratch $ \work ->
             ,"__tidepoolInEffectRow = id","{{CELL_DECLS}}"
             ,"__tidepool_cell_check :: Eff '[] ()"
             ,"__tidepool_cell_check = do { {{CELL_BODY}} ; pure () }"]
-          recipe = WorldCellRecipe source template []
+          recipe = WorldCellRecipe source template
           planRequest = WorldCellPlanRequest root (WorldCellSyntax [] Nothing) recipe Nothing (directory </> "plan.cbor")
       createDirectory directory
       planArgs <- decodeWorldArgs [WorldCellPlan planRequest]
@@ -5340,7 +5340,7 @@ worldTransportRelease = withCapturedWorldContext $ \handles work producer profil
         ,"__tidepoolInEffectRow = id","{{CELL_DECLS}}"
         ,"__tidepool_cell_check :: Eff '[] ()"
         ,"__tidepool_cell_check = do { {{CELL_BODY}} ; pure () }"]
-      recipe = WorldCellRecipe "answer :: CanonicalSource.Answer\nanswer = 42" template []
+      recipe = WorldCellRecipe "answer :: CanonicalSource.Answer\nanswer = 42" template
   withRootedCompilerEnvironment directory $ withQuietStdout $
     withFixtureEnvironment "TIDEPOOL_RETAINED_ORIGINAL_INPUT_BYTES" "134217728" $
       withResidentCompilerScopes [] $ \scopes -> do
@@ -5395,7 +5395,7 @@ worldCellPlanReacquisition = withCapturedWorldContext $ \handles work producer p
         ,"__tidepoolInEffectRow = id","{{CELL_DECLS}}"
         ,"__tidepool_cell_check :: Eff '[] ()"
         ,"__tidepool_cell_check = do { {{CELL_BODY}} ; pure () }"]
-      recipe = WorldCellRecipe "answer :: Int\nanswer = 1" template []
+      recipe = WorldCellRecipe "answer :: Int\nanswer = 1" template
       acquire compiler = do
         result <- scopedEnsureWorld compiler (ExactInputsRequest identity (CompleteExactInputs packet))
         case result of
@@ -5468,7 +5468,7 @@ worldCellPlanReacquisition = withCapturedWorldContext $ \handles work producer p
 assertLogicalWorldCellPlanReceipt :: BS.ByteString -> IO ()
 assertLogicalWorldCellPlanReceipt bytes =
   case deserialiseFromBytes decodeTerm (BL.fromStrict bytes) of
-    Right (remaining,TList [TString "TPCELLPLAN9",_,_,_,_,_,_,_,_])
+    Right (remaining,TList [TString "TPCELLPLAN10",_,_,_,_,_,_,_])
       | BL.null remaining -> pure ()
     _ -> fail "World parser receipt did not retain exactly its logical fields"
 
@@ -5490,7 +5490,7 @@ checkOfferedWorldItem compiler question = do
   certificate <- BS.readFile (stage </> "certified-products.cbor")
   initial <- readCodecTerm (worldCellPrepareOutput question)
   held <- case initial of
-    TList [TString "TPCWPREP11",_,_,_,_,_,TList common,_,_] -> do
+    TList [TString "TPCWPREP12",_,_,_,_,_,TList common,_,_] -> do
       let payload path = any (\suffix -> T.isSuffixOf suffix path)
             [".finalized.hi",".finalized.core",".finalized.certificate.cbor"
             ,".finalized.value.hi",".packages.cbor",".dependencies.cbor",".selected.cbor"]
@@ -5530,7 +5530,7 @@ checkOfferedWorldItem compiler question = do
     (fail "World row offer changed the item, semantic manifest or unoffered module bytes")
   receipt <- readCodecTerm (worldCellPrepareOutput question)
   case receipt of
-    TList [TString "TPCWPREP11",_,_,_,TList [TString "prepared",TList [TList [TInt 0,TInt generation,TBytes itemSha]]],_,TList common,_,_]
+    TList [TString "TPCWPREP12",_,_,_,TList [TString "prepared",TList [TList [TInt 0,TInt generation,TBytes itemSha]]],_,TList common,_,_]
       | [(0,PlannedBind expected)] <- worldCellPrepareSlots question
       , toInteger generation == toInteger expected, itemSha == SHA.hash item -> do
           let actual = [(path,sha,size) | TList [TString path,TBytes sha,TInt size] <- common]
@@ -5700,7 +5700,7 @@ unusedPackageEvidence = withCapturedWorldContext $ \handles work producer profil
         ,"__tidepoolInEffectRow = id", "{{CELL_DECLS}}"
         ,"__tidepool_cell_check :: Eff Effects ()"
         ,"__tidepool_cell_check = do { {{CELL_BODY}} ; pure () }"]
-      recipe = WorldCellRecipe "answer <- Evidence.request 17" template []
+      recipe = WorldCellRecipe "answer <- Evidence.request 17" template
       output = work </> "evidence"
   (packet,_) <- writeWorldCellAdmissionPacketWithSources handles work producer profile parcel
     (("Evidence.hs",support):generated)
@@ -5758,7 +5758,7 @@ worldPackageRelationOffers = withCapturedWorldContext $ \handles work producer p
         ,"__tidepool_cell_check = do { {{CELL_BODY}} ; pure () }"]
       output = work </> "package-relation"
       stage = output </> "stage-0"
-      recipe = WorldCellRecipe "let answer = APackage.backwards [1,2]" template []
+      recipe = WorldCellRecipe "let answer = APackage.backwards [1,2]" template
   (packet,_) <- writeWorldCellAdmissionPacketWithSources handles work producer profile parcel
     (("APackage.hs",support):generated)
   facts <- newExactInputOwner >>= \owner -> readWorldInputsWithOwner owner packet
@@ -5849,14 +5849,14 @@ worldPackageRelationOffers = withCapturedWorldContext $ \handles work producer p
       -- occurrence roots and a separate relation under the same contract.
       -- Replay previous package offers with the correct digests and
       -- incorrect lengths. Every common interface must be written again.
-      TList [TString "TPCWPREP11",_,_,_,_,_,TList offeredFiles,_,_] <- readCodecTerm (worldCellPrepareOutput question)
+      TList [TString "TPCWPREP12",_,_,_,_,_,TList offeredFiles,_,_] <- readCodecTerm (worldCellPrepareOutput question)
       let wrongSizes = Map.fromList [(sha,fromIntegral size + 1)
             | TList [TString path,TBytes sha,TInt size] <- offeredFiles
             , "stage-0/package-interfaces/" `T.isPrefixOf` path]
           inlineDirectory = work </> "inline-package"
           inlineStage = inlineDirectory </> "stage-0"
           inlineTemplate = unlines (filter (/= "import qualified APackage") (lines template))
-          inlineRecipe = WorldCellRecipe "let answer = (reverse :: [Int] -> [Int])" inlineTemplate []
+          inlineRecipe = WorldCellRecipe "let answer = (reverse :: [Int] -> [Int])" inlineTemplate
       createDirectory inlineDirectory
       inlinePlanArgs <- decodeWorldArgs [WorldCellPlan
         (fixtureWorldPlan facts inlineRecipe Nothing (inlineDirectory </> "plan.cbor"))]
@@ -5871,7 +5871,7 @@ worldPackageRelationOffers = withCapturedWorldContext $ \handles work producer p
         >=> finishCompletion) $ \request -> do
           completed <- prepareWorldCell request >>= either (fail . show) pure
           mapM_ (commitPreparedWorldDependencies request) completed
-      TList [TString "TPCWPREP11",_,_,_,_,_,TList inlineFiles,_,_] <- readCodecTerm (inlineDirectory </> "prepared.cbor")
+      TList [TString "TPCWPREP12",_,_,_,_,_,TList inlineFiles,_,_] <- readCodecTerm (inlineDirectory </> "prepared.cbor")
       let repeated = [(path,sha,rest) | TList (TString path:TBytes sha:rest) <- inlineFiles, Map.member sha wrongSizes]
       when (null repeated) (fail "inline stage lacked a repeated interface for the wrong-size offer")
       forM_ repeated $ \(path,sha,rest) -> do
@@ -5907,6 +5907,13 @@ worldSelectedHomeSupport = withCapturedWorldContext $ \handles work producer pro
         ,"{-# NOINLINE laterOnly #-}", "laterOnly :: Bool -> Bool -> Bool", "laterOnly x y = if x then y else x"
         ,"{-# NOINLINE supportEntry #-}", "supportEntry :: Bool -> Bool"
         ,"supportEntry x = supportLeaf (supportLeaf x)"]
+      -- Selection imports these instances transitively. Preview must keep
+      -- both owners even when the driver never receives a HOME interface.
+      evidence = BS8.unlines
+        ["{-# LANGUAGE FlexibleInstances, TypeFamilies #-}","{-# OPTIONS_GHC -Wno-orphans #-}"
+        ,"module SelectionEvidence where","import Prelude"
+        ,"instance Eq (Bool -> Bool) where f == g = f False == g False && f True == g True"
+        ,"type family SelectionFamily a","type instance SelectionFamily Bool = Bool"]
       template extra package = unlines
         ["{-# LANGUAGE DataKinds, FlexibleContexts #-}","{-# OPTIONS_GHC -Wincomplete-patterns #-}","{{CELL_PRAGMAS}}"
         ,"module CellCheck where","import Prelude","import Control.Monad.Freer (Eff)"
@@ -5917,7 +5924,7 @@ worldSelectedHomeSupport = withCapturedWorldContext $ \handles work producer pro
         ,"__tidepool_cell_check :: Eff '[] ()"
         ,"__tidepool_cell_check = do { {{CELL_BODY}} ; pure () }"]
   (packet,_) <- writeWorldCellAdmissionPacketWithSources handles work producer profile parcel
-    (("Selection.hs",support):("SelectionEvidence.hs","module SelectionEvidence where\n")
+    (("Selection.hs",support):("SelectionEvidence.hs",evidence)
       :("SelectionExtra.hs","module SelectionExtra where\n"):generated)
   facts <- newExactInputOwner >>= \owner -> readWorldInputsWithOwner owner packet
   let identity = worldInputsIdentity facts
@@ -5932,7 +5939,7 @@ worldSelectedHomeSupport = withCapturedWorldContext $ \handles work producer pro
               other -> fail ("selection fixture could not acquire its World: " ++ show other)
             let issue package index label statements stageCount executableOffset = do
                   let output = work </> label
-                      recipe = WorldCellRecipe (unlines (map fst statements)) (template (extra index) package) []
+                      recipe = WorldCellRecipe (unlines (map fst statements)) (template (extra index) package)
                       planRequest = fixtureWorldPlan facts recipe Nothing (output </> "plan.cbor")
                   createDirectory output
                   planArgs <- decodeWorldArgs [WorldCellPlan planRequest]
@@ -6127,6 +6134,7 @@ worldSelectedHomeSupport = withCapturedWorldContext $ \handles work producer pro
   check ["supportEntry","supportLeaf","independent"] paired
   let (_,_,promoted) = demanded
   check ["laterOnly"] promoted
+  privateWorldDrivers facts directory packet [body | (_,_,body) <- reached]
   where
     readGroup (TBytes bytes) = case deserialiseFromBytes decodeTerm (BL.fromStrict bytes) of
       Right (rest,TList (TString "TPGRP":TInt 2:TInt ordinal:TList binders:_))
@@ -6134,6 +6142,109 @@ worldSelectedHomeSupport = withCapturedWorldContext $ \handles work producer pro
             [name | TList [TString "main",TString "Selection",TString "value",TString name,_] <- binders],bytes)
       _ -> fail "invalid projected group in World selection fixture"
     readGroup _ = fail "World selection fixture expected a sealed group payload"
+
+-- The resident driver is executable code only. Change a binding on the same
+-- compiler while preserving Selection's independently checked support rows.
+privateWorldDrivers :: WorldInputFacts -> FilePath -> FilePath -> [BS.ByteString] -> IO ()
+privateWorldDrivers facts directory packet expected =
+  withRootedCompilerEnvironment directory $ withQuietStdout $
+    withResidentCompilerScopes [] $ \scopes -> scopes (pure ()) $ \compiler -> do
+      let identity = worldInputsIdentity facts
+      ExactInputsReady _ reference _ <- scopedEnsureWorld compiler
+        (ExactInputsRequest identity (CompleteExactInputs packet))
+      let header = unlines
+            ["{-# LANGUAGE DataKinds, NamedDefaults, FlexibleContexts #-}", "{{CELL_PRAGMAS}}"
+            ,"module CellCheck where", "import Prelude", "import Control.Monad.Freer (Eff)"
+            ,"import qualified Selection", "{{CELL_IMPORTS}}"]
+          prepare label statements slots = do
+            let output = directory </> label
+                stage = output </> "stage-0"
+                recipe = ResidentWorldCell (unlines statements) header "'[]"
+            createDirectory output
+            planArgs <- decodeWorldArgs [WorldCellPlan
+              (fixtureWorldPlan facts recipe Nothing (output </> "plan.cbor"))]
+            plan <- (withBoundCompilerRequest (const (pure ())) compiler (admitFixtureRequest planArgs)
+              >=> finishCompletion) runBoundWorldCellPlan
+            let question = WorldCellPrepareRequest identity reference recipe Nothing plan
+                  (BS.replicate 32 9) 17 (zip [0..] slots)
+                  output (output </> "prepared.cbor") [] []
+            args <- decodeWorldArgs [WorldCellPrepare question]
+            let driver = "world.cell.private_drivers"
+            (preparation,counts,_) <- captureDiagnosticsWithCounters [(driver,1)] $
+              (withBoundCompilerRequest (const (pure ())) compiler (admitFixtureRequest args)
+                >=> finishCompletion) $ \request -> do
+                  [completed] <- prepareWorldCell request >>= either (fail . show) pure
+                  commitPreparedWorldDependencies request completed
+                  pure (preparedCompilationPhasePreparationWork completed)
+            unless (capturedDiagnosticCounterValues counts driver == Just [1]) $
+              fail ("expected one interface-free driver for " ++ label)
+            TList [TString "TPCWSOURCE8",_,_,_,_,TList [TString path,TBytes source],_,_,_,_,_,_] <-
+              readCodecTerm (stage </> "world-source.cbor")
+            TList [TString "TPCWPREP12",_,_,_,_,TBytes observations,_,_,_] <-
+              readCodecTerm (worldCellPrepareOutput question)
+            TList [TString "TPCELLOBSERVATIONS",TInt 3,TList [_,_,TString checkedText,_,_]] <-
+              worldFixtureTerm observations
+            let body = TE.encodeUtf8 checkedText
+            written <- doesFileExist (output </> T.unpack path)
+            unless (not written && SHA.hash body == source) (fail "private stage wrote or changed its checked source")
+            TList [TString "TPCERT",TInt version,TList
+              (TString "segment-originals-manifest":_:TList []:_:_:
+                TList [TString "tidepool-ghc-finalized-module-v2",_,TList finalized,_]:_)] <-
+              readCodecTerm (stage </> "certified-products.cbor")
+            let owners = [name | TList (TString "main":TString name:_) <- finalized]
+                seals = [sha | TList (_:_:TString sha:_) <- finalized]
+            unless (elem "Selection" owners && notElem (T.pack (digest body)) seals) $
+              fail ("private driver changed the finalized support: " ++ show owners)
+            products <- readUnofferedWorldProducts stage
+            pure (output,preparation,version,owners,products,source)
+          issue label value generation = do
+            (output,preparation,version,owners,products,source) <- prepare label
+              ["let answer = Selection.supportEntry " ++ show value
+              ,"(pure answer :: Eff '[] Bool)","answer"]
+              [PlannedBind generation,PlannedExpression,PlannedExpression]
+            unless (version == 16
+                && [groups | (SelectedWorldGroups,_,TList [TString "main",TString "Selection",_,TList groups]) <- products]
+                     == [map TBytes expected] && length products == 1) $
+              fail ("private driver escaped into finalized or native support: " ++ show owners)
+            [binding,_] <- forM [0,1] $ \ordinal -> do
+              let child = output </> ("item-" ++ show ordinal)
+              TList [TString "TPCWPRIVATE1",_,_,_,TInt i,slot,_,_,_,TList [_,TString owner,_,_,_]
+                ,TList [TBytes checked,TBytes program,TList orphans,TList families],_,TList files] <-
+                  readCodecTerm (child </> "world-item.cbor")
+              let evidence = TList [TString "main",TString "SelectionEvidence"]
+              unless (evidence `elem` orphans && evidence `elem` families) $
+                fail "private entry lost transitive orphan or family-instance owners"
+              issuedFiles <- forM files $ \entry -> do
+                TList [TString name,TBytes digestBytes] <- pure entry
+                bytes <- BS.readFile (child </> T.unpack name)
+                unless (SHA.hash bytes == digestBytes) (fail "private item file differs from its receipt")
+                pure (name,digestBytes)
+              let names = map fst issuedFiles
+              [digestBytes] <- pure [sha | (name,sha) <- issuedFiles, T.isSuffixOf ".prepared.cbor" name]
+              unless (i == ordinal && checked == source && digestBytes == program
+                  && notElem owner owners && slot == (if i == 0 then TInt (fromIntegral generation) else TNull)
+                  && all (\name -> elem name names == (i == 0))
+                    ["value.hi","value.hi.packages","value.hi.requirements"]) $
+                fail "private entry lost its source, program or value evidence"
+              pure program
+            TList [TString "TPCWDISCARD2",_,_,_,TInt 2,TNull,_,_,_,_] <-
+              readCodecTerm (output </> "item-2" </> "world-item.cbor")
+            pure (preparation,products,source,binding)
+      (_,cold,source,program) <- issue "private-first" True 42
+      (preparation,warm,nextSource,nextProgram) <- issue "private-next" False 43
+      unless (preparation == PhasePreparationWork 0 0 1 0 0) $
+        fail ("warm private driver repeated support preparation: " ++ show preparation)
+      unless (cold == warm && source /= nextSource && program /= nextProgram) $
+        fail "private driver changed shared support or reused a stale source or program"
+      (output,_,version,_,products,_) <- prepare "private-check-only"
+        ["Selection.supportEntry True"] [PlannedExpression]
+      unless (version == 14 && null products) $
+        fail "checked-only private driver issued native products"
+      let checked = output </> "item-0"
+      ["world-item.cbor"] <- listDirectory checked
+      TList [TString "TPCWDISCARD2",_,_,_,TInt 0,TNull,_,_,_,_] <-
+        readCodecTerm (checked </> "world-item.cbor")
+      pure ()
 
 assertPureDiscardReceipt :: FilePath -> Int -> IO ()
 assertPureDiscardReceipt child ordinal = do
@@ -6192,12 +6303,37 @@ worldCellAdmissionParse = withCapturedWorldContext $ \handles work producer prof
                 -- executable stage. Package imports alone issue no source proof.
                 offerTemplate = T.unpack (T.replace "{{CELL_IMPORTS}}"
                   "import qualified WorldObservationNames\n{{CELL_IMPORTS}}" (T.pack template))
-                recipe = WorldCellRecipe "let answer = WorldObservationNames.observation1" offerTemplate []
+                recipe = WorldCellRecipe "let answer = WorldObservationNames.observation1" offerTemplate
                 planOut = work </> "cell-plan.cbor"
                 planRequest = fixtureWorldPlan facts recipe Nothing planOut
             planArgs <- decodeWorldArgs [WorldCellPlan planRequest]
             planBytes <- (withBoundCompilerRequest (const (pure ())) compiler (admitFixtureRequest planArgs) >=> finishCompletion) $ \request ->
               runBoundWorldCellPlan request
+            let privateRecipe = ResidentWorldCell "let privateValue = (1 :: Int) -- λ" (unlines
+                  ["{-# LANGUAGE DataKinds, NamedDefaults #-}", "{{CELL_PRAGMAS}}"
+                  ,"module CellCheck where","import Prelude","import Control.Monad.Freer (Eff)"
+                  ,"{{CELL_IMPORTS}}"]) "'[]"
+                privateDirectory = work </> "resident-expression"
+            privateArgs <- decodeWorldArgs [WorldCellPlan planRequest {worldCellPlanRecipe=privateRecipe}]
+            privatePlan <- (withBoundCompilerRequest (const (pure ())) compiler (admitFixtureRequest privateArgs) >=> finishCompletion)
+              runBoundWorldCellPlan
+            let privatePrepare = WorldCellPrepareRequest identity reference privateRecipe Nothing privatePlan
+                  (BS.replicate 32 11) 17 [(0,PlannedBind 1)] privateDirectory (work </> "resident-expression.cbor") [] []
+            privatePrepareArgs <- decodeWorldArgs [WorldCellPrepare privatePrepare]
+            (withBoundCompilerRequest (const (pure ())) compiler (admitFixtureRequest privatePrepareArgs) >=> finishCompletion) $ \request -> do
+              admitted <- boundWorldCellPreparation request >>= either (fail . show) pure
+              stage <- scopedPrepareWorldCellStage compiler admitted >>= maybe
+                (fail "resident expression lost its stage") pure
+              let path = heldWorldCellStagePath stage
+              exists <- doesFileExist path
+              when exists (fail "private expression wrote a generated source file")
+              -- An obstructed scratch coordinate cannot contribute to the program.
+              createDirectoryIfMissing True path
+              completed <- prepareWorldCell request >>= either (fail . show) pure
+              unless (length completed == 1) (fail "private expression lost its completed stage")
+              TList [TString "PrivateBind",TList [_,_,_,_]] <-
+                readCodecTerm (privateDirectory </> "item-0" </> "turn.cbor")
+              mapM_ (commitPreparedWorldDependencies request) completed
             -- Expression planning needs no reserved value names or generations.
             -- Unused imports do not require a separate compiler name query.
             let nameRecipe = recipe {worldCellTemplate=template,worldCellSource=unlines
@@ -6308,7 +6444,7 @@ worldCellAdmissionParse = withCapturedWorldContext $ \handles work producer prof
                     when exists (fail "expression emitted a value interface artifact")
               manifest <- BS.readFile (work </> "rendered-expression-names.cbor")
               case deserialiseFromBytes decodeTerm (BL.fromStrict manifest) of
-                Right (remaining,TList [TString "TPCWPREP11",_,_,_
+                Right (remaining,TList [TString "TPCWPREP12",_,_,_
                   ,TList [TString "prepared",TList rows],_,_,_,_])
                   | BL.null remaining,length rows == 3
                   , and [case row of TList [TInt actual,TNull,TBytes _] -> actual == ordinal
@@ -6405,11 +6541,13 @@ worldCellAdmissionParse = withCapturedWorldContext $ \handles work producer prof
                             (fail "fresh World receipt supplied a derived backing version as an asserted version")
                     _ -> fail "World native certificate lost its actual base/source-domain recipe provenance"
                   itemSha <- case deserialiseFromBytes decodeTerm (BL.fromStrict output) of
-                    Right (remaining,TList [TString "TPCWPREP11",_,_,_
+                    Right (remaining,TList [TString "TPCWPREP12",_,_,_
                       ,TList [TString "prepared",TList [TList [TInt 0,TInt 1,TBytes sha]]]
                       ,_,TList common,TList [_]
                       ,TList [TList [identity@(TList [TString "exec",TString _]),TList [TInt 0]
-                        ,TList refs,TList [],TList [],TList []]]]) | BL.null remaining -> do
+                        ,TList [r0,r1,r2,r3,TList [TString _,TInt sourceLen]],TList [],TList [],TList []]]]) | BL.null remaining -> do
+                          let refs = [r0,r1,r2,r3]
+                          unless (sourceLen == BS.length issuedBytes) (fail "wrong World stage source length")
                           unless (map (\entry -> case entry of
                               TList [TString name,TBytes _] -> T.unpack name
                               _ -> "") refs == map ("stage-0/" ++)
@@ -6425,7 +6563,7 @@ worldCellAdmissionParse = withCapturedWorldContext $ \handles work producer prof
                             _ -> fail "World stage omitted its file reference"
                           source <- BS.readFile (directory </> "stage-0" </> "world-source.cbor")
                           case deserialiseFromBytes decodeTerm (BL.fromStrict source) of
-                            Right (tailBytes,TList [TString "TPCWSOURCE7",_,_,_,actualIdentity,_,_,_,_,_,TBytes domain,_])
+                            Right (tailBytes,TList [TString "TPCWSOURCE8",_,_,_,actualIdentity,_,_,_,_,_,TBytes domain,_])
                               | BL.null tailBytes,actualIdentity == identity
                               , domain == worldSourceDomainSha256 (worldInputsSources facts) -> pure ()
                             _ -> fail "World stage source receipt changed its issued identity"
@@ -6578,7 +6716,7 @@ worldCellAdmissionParse = withCapturedWorldContext $ \handles work producer prof
                             _ -> fail "unreached predecessor effect metadata leaked into the final target"
                         bytes <- BS.readFile (worldCellPrepareOutput ownPrepare)
                         case deserialiseFromBytes decodeTerm (BL.fromStrict bytes) of
-                          Right (remaining,TList [TString "TPCWPREP11",_,_,_
+                          Right (remaining,TList [TString "TPCWPREP12",_,_,_
                             ,TList [TString "prepared",TList completed],_,_,TList typed,TList stages])
                               | BL.null remaining -> do
                                 let stageKind entry = case entry of
@@ -7872,7 +8010,7 @@ compilerTimingRoundtrip = withTiming $ withScratch $ \work -> do
           ,"let afterDiscard = telemetryValue + telemetryOther"]
     let flags = hsc_dflags (prHscEnv (pprPipelineResult plain))
     ordered <- analyzeOrderedCellWithFlags flags template body >>= either (fail . show) pure
-    source <- either fail pure (prepareTypedSegmentSource template ordered (digest (BS8.pack body))
+    source <- either fail pure (prepareTypedSegmentSource (BodyTemplate template) ordered (digest (BS8.pack body))
       [(0,ValuePlacement 1),(1,ValuePlacement 2),(2,ValuePlacement 3)])
     completedBatch <- newIORef Nothing
     let path = work </> "TelemetryTyped.hs"

@@ -10,7 +10,7 @@
 -- resolved at codegen via the @ExternalEnv@ override keyed on the binder's
 -- @stableVarId@; see Resolve.isSessionValVar + emit/expr.rs).
 --
--- The boundary has three operations:
+-- Thin interface transport:
 --
 --   * 'mkThinSessionIface' — synthesize a THIN 'ModIface' for a session module
 --     @Tidepool.Session.Val.G<g>@ carrying the binder's type 'IfaceDecl' and fixity.
@@ -21,6 +21,9 @@
 --     would make pretty-printed syntax part of the type transport contract).
 --
 --   * 'writeSessionIface' — 'writeBinIface' it to the session @.hi@.
+--
+--   * 'issueSessionIfaceWithBindings' installs the issuing compiler's thin
+--     interface directly and captures the ordinary GHC bytes for later readers.
 --
 --   * 'injectSessionIface' — per turn, in the fresh batch @runGhc@ extract:
 --     'readIface' by RAW path (NOT 'findAndReadIface' — the finder is
@@ -64,7 +67,7 @@ module Tidepool.Session
   , mkThinSessionIfaceWithFixities
   , writeSessionIface
   , injectSessionIface
-  , injectSessionIfaceWithBindings, captureHydratedSessionInterface
+  , issueSessionIfaceWithBindings, injectSessionIfaceWithBindings, captureHydratedSessionInterface
   , injectSessionScope
   , CapturedSessionInterface, capturedSessionInterface, capturedSessionInterfaceEvidence, capturedSessionInterfaceBody, capturedSessionInterfaceEvidenceBodies, capturedSessionCompilerProduct, sameCapturedSessionInterfaceOwner
   , injectSessionScopeWithCaptures
@@ -91,6 +94,7 @@ import GHC.Types.Avail (AvailInfo(..))
 import GHC.Types.Name (Name, mkExternalName, nameModule_maybe)
 import GHC.Types.Name.Occurrence (OccName)
 import GHC.Types.Fixity (Fixity)
+import GHC.Types.Fixity.Env (mkIfaceFixCache)
 import GHC.Types.Id (Id, mkVanillaGlobal, idType)
 import GHC.Types.TyThing (TyThing(..))
 import GHC.Types.Unique (mkUniqueGrimily)
@@ -105,11 +109,13 @@ import GHC.Iface.Make (mkIfaceExports)
 import GHC.Iface.Binary
   ( writeBinIface, TraceBinIFace(..), CompressionIFace(..) )
 import GHC.Iface.Load (readIface)
+import GHC.Iface.Env (lookupNameCache)
 import GHC.Iface.Errors.Ppr (readInterfaceErrorDiagnostic)
 import GHC.IfaceToCore (typecheckIface)
 import GHC.Tc.Utils.Monad (initIfaceCheck)
 import GHC.Unit.Module.ModIface
-  ( ModIface, mi_module, emptyFullModIface, set_mi_decls, set_mi_exports, set_mi_fixities )
+  ( ModIface, mi_module, emptyFullModIface, set_mi_decls, set_mi_exports, set_mi_fixities
+  , mi_final_exts, set_mi_final_exts, mkIfaceHashCache, mi_fix_fn, mi_hash_fn )
 import GHC.Unit.Module.ModDetails (ModDetails(..))
 
 import GHC.Unit.Home (homeUnitAsUnit)
@@ -126,7 +132,7 @@ import qualified GHC.Data.Maybe as MErr
 import Control.Exception (bracket, evaluate)
 import System.Mem.StableName (makeStableName)
 import qualified Data.ByteString as BS
-import Control.Monad (foldM, unless)
+import Control.Monad (foldM, forM, unless)
 import Control.Concurrent.MVar (MVar)
 import Data.Unique (Unique, newUnique)
 import GHC.Types.Name.Cache (NameCache(..), OrigNameCache)
@@ -138,7 +144,7 @@ import qualified Data.Text as Text
 import Codec.CBOR.Encoding (encodeListLen, encodeString)
 import Codec.CBOR.Write (toStrictByteString)
 import System.Directory (createDirectoryIfMissing, getTemporaryDirectory, removeFile, doesFileExist)
-import System.IO (openBinaryTempFile, hClose, hIsClosed)
+import System.IO (Handle, openBinaryTempFile, hClose, hIsClosed)
 import System.FilePath (takeDirectory, (</>), (<.>))
 import Tidepool.ExecutionSchema (Generation(..))
 
@@ -252,11 +258,8 @@ isSessionScopeActive scope = not (null (ssValIfaces scope))
 -- nothing for GHC to inline, so a reference to a session binder survives to
 -- Core as a bare external @Var@.
 --
--- The binders are minted as external 'Name's IN the session module
--- (@mkExternalName … modl occ@) with the supplied 'Type'. The 'Unique' is a
--- deterministic per-(gen,index) seed — it is reallocated on read (interface
--- 'Name's are content-addressed by @(Module, OccName)@), so its only job is to
--- keep the binders distinct within this one iface.
+-- Allocate the same external Names that GHC's interface symbol table would
+-- resolve on read. An issuing compiler can then use this interface directly.
 mkThinSessionIface :: HscEnv -> SessionModule -> [(OccName, Type)] -> IO ModIface
 mkThinSessionIface hsc sm binders = mkThinSessionIfaceWithFixities hsc sm binders []
 
@@ -270,22 +273,23 @@ mkThinSessionIfaceWithFixities hsc sm binders fixities = do
   unless (length (map fst fixities) == length (nub (map fst fixities))
       && all (\(occurrence,_) -> length (filter ((== occurrence) . fst) binders) == 1) fixities)
     (fail "session fixity does not name one unique exported binder")
-  pure iface
-  where
-    modl = mkModule (homeUnitAsUnit (hsc_home_unit hsc)) (renderSessionModule sm)
-    mkBinder (i, (occ, ty)) =
-      let nm   = mkExternalName (mkUniqueGrimily (sessionUniqueSeed sm i)) modl occ noSrcSpan
-          -- Interface-local type variables are encoded by OccName. The
-          -- captured local sigma type has not passed through Core tidying.
-          bndr = mkVanillaGlobal nm (tidyTopType ty)
-      in (nm, AnId bndr)
-    tts     = map mkBinder (zip [(0 :: Int) ..] binders)
-    decls   = [ (fingerprint0, tyThingToIfaceDecl False tt) | (_, tt) <- tts ]
-    exports = mkIfaceExports [ Avail nm | (nm, _) <- tts ]
-    iface   = set_mi_fixities fixities
-            $ set_mi_exports exports
-            $ set_mi_decls   decls
-            $ emptyFullModIface modl
+  let modl = mkModule (homeUnitAsUnit (hsc_home_unit hsc)) (renderSessionModule sm)
+  named <- forM binders $ \(occ,ty) -> do
+    name <- lookupNameCache (hsc_NC hsc) modl occ
+    -- Interface-local type variables are encoded by OccName. The
+    -- captured local sigma type has not passed through Core tidying.
+    pure (name, AnId (mkVanillaGlobal name (tidyTopType ty)))
+  let decls = [(fingerprint0, tyThingToIfaceDecl False tt) | (_,tt) <- named]
+      exports = mkIfaceExports [Avail name | (name,_) <- named]
+      base = emptyFullModIface modl
+      -- GHC's setters only change the lists. The binary reader would also
+      -- build these lookup functions for fixity and usage fingerprint queries.
+      backend = (mi_final_exts base)
+        {mi_fix_fn = mkIfaceFixCache fixities, mi_hash_fn = mkIfaceHashCache decls}
+  pure $ set_mi_final_exts backend
+       $ set_mi_fixities fixities
+       $ set_mi_exports exports
+       $ set_mi_decls decls base
 
 -- | The external 'Name' a session value binder occupies: module
 -- @Tidepool.Session.Val.G<g>@, the given 'OccName'. Its 'Translate.stableVarId'
@@ -299,14 +303,6 @@ sessionBinderName hsc sm occ =
   mkExternalName (mkUniqueGrimily 0) modl occ noSrcSpan
   where modl = mkModule (homeUnitAsUnit (hsc_home_unit hsc)) (renderSessionModule sm)
 
--- | A deterministic, collision-free-within-an-iface 'Unique' seed for the
--- @i@-th binder of session module @sm@. Large base to stay clear of builtin
--- uniques during the (transient) write session.
-sessionUniqueSeed :: SessionModule -> Int -> Word64
-sessionUniqueSeed (SessionModule k (Generation g)) i =
-  0x5E550000 + kindBit * 0x100000 + g * 0x1000 + fromIntegral i
-  where kindBit = case k of ValMod -> 0; LibMod -> 1
-
 --------------------------------------------------------------------------------
 -- writeSessionIface — serialize the thin iface to the session .hi
 --------------------------------------------------------------------------------
@@ -317,10 +313,12 @@ sessionUniqueSeed (SessionModule k (Generation g)) i =
 -- populated @mi_extra_decls@.
 writeSessionIface :: HscEnv -> FilePath -> SessionModule -> ModIface -> IO ()
 writeSessionIface hsc root sm iface = do
-  let prof = targetProfile (hsc_dflags hsc)
-      path = sessionHiPath root sm
+  let path = sessionHiPath root sm
   createDirectoryIfMissing True (takeDirectory path)
-  writeBinIface prof QuietBinIFace NormalCompression path iface
+  writeSessionBytes hsc path iface
+
+writeSessionBytes :: HscEnv -> FilePath -> ModIface -> IO ()
+writeSessionBytes hsc = writeBinIface (targetProfile (hsc_dflags hsc)) QuietBinIFace NormalCompression
 
 --------------------------------------------------------------------------------
 -- injectSessionIface — read the thin .hi back into a fresh session's HPT
@@ -336,7 +334,7 @@ writeSessionIface hsc root sm iface = do
 injectSessionIface :: MonadIO m => FilePath -> SessionModule -> HscEnv -> m HscEnv
 injectSessionIface root sm hsc0 = fst <$> liftIO (injectSessionIfaceWithCapture root sm hsc0)
 
--- | The exact thin-interface bytes consumed by this injection. This snapshot
+-- | The exact thin-interface bytes issued or consumed by this installation. This snapshot
 -- proves a type dependency; it carries neither source nor executable Core.
 data CapturedSessionInterface = CapturedSessionInterface Module ArtifactBytes
   (Maybe (ArtifactBytes, ArtifactBytes, [(String,String)])) (Char,MVar OrigNameCache) HomeModInfo !Unique
@@ -364,6 +362,47 @@ injectSessionIfaceWithCapture root sm hsc0 = do
   (env, _, captured) <- injectSessionIfaceWithBindings root sm hsc0
   pure (env, captured)
 
+-- Only the issuing operation can pair a fresh HMI with its bytes. GHC's
+-- standard writer needs a path, but the issuer never has to decode that file.
+issueSessionIfaceWithBindings
+  :: FilePath -> SessionModule -> HscEnv -> [(OccName,Type)] -> [(OccName,Fixity)]
+  -> (ArtifactBytes -> IO (BS.ByteString,BS.ByteString))
+  -> IO (HscEnv,[Id],CapturedSessionInterface)
+issueSessionIfaceWithBindings staging sm env binders fixities evidence = do
+  iface <- mkThinSessionIfaceWithFixities env sm binders fixities
+  createDirectoryIfMissing True staging
+  body <- withSessionScratch staging $ \(path,handle) -> do
+    hClose handle
+    writeSessionBytes env path iface
+    readSessionPayload interfaceLimit path
+  (packages,requirements) <- evidence body
+  packageBody <- sessionPayload sidecarLimit packages
+  requirementBody <- sessionPayload sidecarLimit requirements
+  (hydrated,identifiers,owner) <- installSessionIface sm env iface
+  captured <- captureInjectedSessionInterface hydrated owner body
+    (Just (packageBody,requirementBody,sessionNominalOwners hydrated identifiers))
+  pure (hydrated,identifiers,captured)
+
+interfaceLimit, sidecarLimit :: Int
+interfaceLimit = 32 * 1024 * 1024
+sidecarLimit = 4 * 1024 * 1024
+
+readSessionPayload :: Int -> FilePath -> IO ArtifactBytes
+readSessionPayload limit path = readFileAtMost path (limit + 1) >>= sessionPayload limit
+
+sessionPayload :: Int -> BS.ByteString -> IO ArtifactBytes
+sessionPayload limit bytes = do
+  unless (not (BS.null bytes) && BS.length bytes <= limit)
+    (fail "selected session value payload exceeds bounds or is empty")
+  evaluate (captureArtifactBytes bytes)
+
+withSessionScratch :: FilePath -> ((FilePath,Handle) -> IO a) -> IO a
+withSessionScratch root = bracket (openBinaryTempFile root "tidepool-session-iface.hi")
+  (\(path,handle) -> do
+    closed <- hIsClosed handle
+    unless closed (hClose handle)
+    removeFile path)
+
 -- Return the global identifiers reconstructed from these same captured bytes.
 -- A caller substituting retained captures must use these identifiers, rather
 -- than constructing a Core global from the module and occurrence spelling.
@@ -373,25 +412,18 @@ injectSessionIfaceWithBindings :: FilePath -> SessionModule -> HscEnv
   -> IO (HscEnv, [Id], CapturedSessionInterface)
 injectSessionIfaceWithBindings root sm hsc0 = do
   let path = sessionHiPath root sm
-  bytes <- readSelected (32 * 1024 * 1024) path
-  let body = captureArtifactBytes bytes
+  body <- readSessionPayload interfaceLimit path
   (hydrated,identifiers,owner) <- injectSessionBody sm hsc0 body
   packageExists <- doesFileExist (path ++ ".packages")
   requirementsExist <- doesFileExist (path ++ ".requirements")
   evidence <- if not packageExists && not requirementsExist then pure Nothing else do
     unless (packageExists && requirementsExist)
       (fail "selected session interface has incomplete value evidence")
-    packages <- readSelected (4 * 1024 * 1024) (path ++ ".packages")
-    requirements <- readSelected (4 * 1024 * 1024) (path ++ ".requirements")
-    pure (Just (captureArtifactBytes packages,captureArtifactBytes requirements,sessionNominalOwners hydrated identifiers))
+    packages <- readSessionPayload sidecarLimit (path ++ ".packages")
+    requirements <- readSessionPayload sidecarLimit (path ++ ".requirements")
+    pure (Just (packages,requirements,sessionNominalOwners hydrated identifiers))
   captured <- captureInjectedSessionInterface hydrated owner body evidence
   pure (hydrated,identifiers,captured)
-  where
-    readSelected limit path = do
-      bytes <- readFileAtMost path (limit + 1)
-      unless (not (BS.null bytes) && BS.length bytes <= limit)
-        (fail "selected session value payload exceeds bounds or is empty")
-      pure bytes
 
 -- The hydration owner has already tied the complete interface closure. This
 -- transition captures that installed allocation; it never decodes or typechecks.
@@ -447,28 +479,25 @@ injectSessionBody sm hsc0 body = do
   let modNm = renderSessionModule sm
       theMod = mkModule (homeUnitAsUnit (hsc_home_unit hsc0)) modNm
       bytes = artifactBytes body
-  unless (not (BS.null bytes) && BS.length bytes <= 32 * 1024 * 1024)
-    (fail "selected session value payload exceeds bounds or is empty")
   timing <- readTimingEnabled
   emitCount timing ("session_iface_decode_reads." ++ sessionModuleString sm) 1
   temporary <- getTemporaryDirectory
-  readRes <- bracket (openBinaryTempFile temporary "tidepool-session-iface.hi")
-    (\(capturedPath, handle) -> do
-      closed <- hIsClosed handle
-      unless closed (hClose handle)
-      removeFile capturedPath)
-    (\(capturedPath, handle) -> do
-      BS.hPut handle bytes
-      hClose handle
-      readIface (hsc_dflags hsc0) (hsc_NC hsc0) theMod capturedPath)
+  readRes <- withSessionScratch temporary $ \(capturedPath,handle) -> do
+    BS.hPut handle bytes
+    hClose handle
+    readIface (hsc_dflags hsc0) (hsc_NC hsc0) theMod capturedPath
   case readRes of
     MErr.Failed err -> ioError (userError ("injectSessionIface: readIface failed for "
       ++ sessionModuleString sm ++ ": " ++ showSDocUnsafe (readInterfaceErrorDiagnostic err)))
-    MErr.Succeeded iface -> do
-      unless (mi_module iface == theMod) (fail "injectSessionIface: captured interface has another owner")
-      details <- initIfaceCheck (text "tidepool session inject") hsc0 (typecheckIface iface)
-      let hmi = HomeModInfo iface details emptyHomeModInfoLinkable
-      pure (hscUpdateHPT (addHomeModInfoToHpt hmi) hsc0,typeEnvIds (md_types details),theMod)
+    MErr.Succeeded iface -> installSessionIface sm hsc0 iface
+
+installSessionIface :: SessionModule -> HscEnv -> ModIface -> IO (HscEnv,[Id],Module)
+installSessionIface sm env iface = do
+  let owner = mkModule (homeUnitAsUnit (hsc_home_unit env)) (renderSessionModule sm)
+  unless (mi_module iface == owner) (fail "injectSessionIface: captured interface has another owner")
+  details <- initIfaceCheck (text "tidepool session inject") env (typecheckIface iface)
+  let hmi = HomeModInfo iface details emptyHomeModInfoLinkable
+  pure (hscUpdateHPT (addHomeModInfoToHpt hmi) env,typeEnvIds (md_types details),owner)
 
 -- | Inject every live @Val.G<g>@ iface named by a 'SessionScope'. No-op (returns
 -- the env unchanged) for an inert scope, so the normal eval path is unaffected.

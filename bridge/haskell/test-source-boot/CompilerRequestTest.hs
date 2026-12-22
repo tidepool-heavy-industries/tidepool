@@ -220,7 +220,7 @@ originalUseClosureChecks = do
 
 worldRequestSlotBoundaries :: IO ()
 worldRequestSlotBoundaries = do
-  let recipe = WorldCellRecipe "(this must not parse" "module CellCheck where" []
+  let recipe = WorldCellRecipe "(this must not parse" "module CellCheck where"
       cellPrepare = WorldCellPrepareRequest (replicate 64 'a') (replicate 64 '1' ++ ".7")
         recipe Nothing "untrusted-receipt" (BS.replicate 32 1) 17
         [] "/unavailable/cell-operation" "/unavailable/cell-prepared.cbor" [] []
@@ -273,7 +273,7 @@ worldRequestBoundaries = do
       pure (void (scopedEnsureWorld scope resident),void (runBoundWorldQuery request))
   requirePhase CompilerTransactionReleased lateEnsure
   try lateQuery >>= requireCancellation
-  let recipe = WorldCellRecipe "(this must not parse" "module CellCheck where" []
+  let recipe = WorldCellRecipe "(this must not parse" "module CellCheck where"
       cellPlan = WorldCellPlanRequest (BS.replicate 32 170) (WorldCellSyntax [] Nothing) recipe Nothing "/unavailable/cell-plan.cbor"
       cellPrepare = WorldCellPrepareRequest root foreignReference recipe Nothing "untrusted-receipt" (BS.replicate 32 1) 17
         [] "/unavailable/cell-operation" "/unavailable/cell-prepared.cbor" [] []

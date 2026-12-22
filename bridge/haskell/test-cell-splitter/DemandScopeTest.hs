@@ -1,15 +1,23 @@
-module DemandScopeTest (demandScopeChecks) where
+module DemandScopeTest (demandScopeChecks, segmentExpressionChecks, residentSegmentSyntaxChecks) where
 
-import Control.Exception (bracket, evaluate)
+import Control.Exception (bracket, evaluate, try)
 import Control.Monad (forM_, unless, foldM)
 import Control.Monad.IO.Class (liftIO)
-import Data.List (sort)
+import Data.List (isInfixOf, sort)
 import qualified Data.Map.Strict as Map
 import qualified Data.ByteString as BS
 import qualified Data.Text as Text
 import qualified Data.Text.Encoding as TextEncoding
 import GHC
+import GHC.Builtin.Types (maybeTyCon, unitTy)
+import GHC.Core.Type (mkTyConApp)
+import GHC.Core.TyCo.Compare (eqType)
+import GHC.Data.Bag (isEmptyBag)
 import GHC.Driver.Backend (noBackend)
+import GHC.Driver.Env (hscSetFlags)
+import GHC.Driver.Session (PackageDBFlag(..), PkgDbRef(..))
+import GHC.Tc.Types (tcg_type_env)
+import GHC.Types.TypeEnv (typeEnvIds)
 import GHC.Types.Name (nameOccName)
 import GHC.Types.Name.Occurrence (occNameString)
 import GHC.Utils.Outputable (ppr, showSDocUnsafe)
@@ -18,20 +26,22 @@ import System.Directory
 import System.FilePath ((</>))
 import System.IO (hClose, openTempFile)
 import System.Mem.StableName (makeStableName)
-import Tidepool.DiagJson (Diag(dFile))
-import Tidepool.Binders (sourceModuleFlags)
-import Tidepool.CheckedCell (applyNativeAnnotations, resolveNativeAnnotations)
+import Tidepool.DiagJson (Diag(dFile,dSeverity), DiagSeverity(DiagError), diagsFromMessages, diagsFromSourceError)
+import Tidepool.Binders (sourceModuleFlags, analyzeOrderedCellWithFlags, prepareWorldTypedSegmentSource,
+  PreparedTypedSegmentSource(..), SegmentTemplate(..), cellPlanItems)
+import Tidepool.GhcPipeline (CompilePurpose(..))
+import TypedSegmentCases (typedSegmentFixturePurpose)
+import Tidepool.CheckedCell (applyNativeAnnotations, resolveNativeAnnotations,
+  mapNativeModule, unannotatedModule, typecheckSegmentExpressionWithDiagnostics,
+  checkedSegmentType, checkedSegmentEvidence)
 import Tidepool.ExactHydration
 import Tidepool.ExtractUtil (getLibdir)
-import Tidepool.ImportSyntax (capturedParsedSource)
+import Tidepool.ImportSyntax (capturedParsedSource, captureImportSyntax, matchDriverImports, beginImportRefinement)
 import Tidepool.TypedSegment.Source
 import Tidepool.TypedSegment.Types
 
--- These exercise the production demand owner with ordinary data as bindings.
--- World/checked-value authority is exercised separately by the real service
--- consumer; lexical scope tests must not fabricate that authority.
-demandScopeChecks :: IO ()
-demandScopeChecks = do
+withDemandScope :: (FilePath -> Ghc ()) -> IO ()
+withDemandScope action = do
   libdir <- getLibdir
   temporary <- getTemporaryDirectory
   let acquire = do
@@ -40,8 +50,176 @@ demandScopeChecks = do
         removeFile path
         createDirectory path
         pure path
-  bracket acquire removeDirectoryRecursive $ \directory ->
-    runGhc (Just libdir) $ do
+  bracket acquire removeDirectoryRecursive (runGhc (Just libdir) . action)
+
+-- Keep the compiler scope small while exercising the production statement
+-- rewrite, including generated qualifier uses and authored source locations.
+segmentExpressionChecks :: IO ()
+segmentExpressionChecks = withDemandScope $ \directory -> do
+  flags <- getSessionDynFlags
+  _ <- setSessionDynFlags flags {backend=noBackend,ghcLink=NoLink}
+  plan <- either (liftIO . fail . show) pure (typedSegmentPlan (replicate 64 '0') "root"
+    [TypedItemPlan 0 "entry" (ValuePlacement 1) (ActionItem "step" "probe" "marker" [])])
+  let namedDefault = "default Applicative (Maybe)"
+      check = checkIn "Maybe ()" namedDefault
+      checkIn signature defaults name rhs = do
+        let path = directory </> name ++ ".hs"
+            operations = GeneratedSegmentOperations (mkModuleName name)
+        liftIO $ writeFile path (unlines
+          ["{-# LANGUAGE NamedDefaults #-} {-# OPTIONS_GHC -Werror=unused-imports #-}"
+          ,"module " ++ name ++ " where"
+          ,"import qualified Data.List as List"
+          ,defaults
+          ,"support = [True]"
+          ,"segmentBind :: Maybe a -> (a -> Maybe b) -> Maybe b"
+          ,"segmentBind = (>>=)"
+          ,"segmentPure = Just"
+          ,"segmentFail _ = Nothing"
+          ,"root :: " ++ signature
+          ,"root = do {"
+          ,"{-# LINE 41 \"<cell>\" #-}"
+          ,"_ <- " ++ rhs ++ "; pure () }"])
+        target <- guessTarget path Nothing Nothing
+        setTargets [target]
+        graph <- depanalSourceModules []
+        summary <- case mgModSummaries graph of
+          [selected] -> pure selected
+          _ -> liftIO (fail "unexpected segment dependency graph")
+        parsed <- parseModule summary
+        current <- getSession
+        liftIO $ do
+          syntax <- either (fail . show) pure (captureImportSyntax (pm_parsed_source parsed))
+          driver <- either (fail . show) pure (matchDriverImports syntax parsed)
+          native <- mapNativeModule (rewriteParsedSegmentRoot operations plan (ms_hspp_opts summary))
+            (unannotatedModule (beginImportRefinement driver))
+          try (typecheckSegmentExpressionWithDiagnostics current plan native)
+  -- The inner pure has no result context. It needs the named default from
+  -- the checked support scope, while the outer pure uses the segment type.
+  let expression = "pure (pure (List.length support + 1))"
+  good <- check "GoodSegment" expression
+  liftIO $ case good of
+    Right ((scope, checked), warnings)
+      | null (diagsFromMessages warnings)
+      , let names = map (occNameString . nameOccName . getName) (typeEnvIds (tcg_type_env scope))
+      , elem "support" names && notElem "root" names
+      , eqType (checkedSegmentType checked) (mkTyConApp maybeTyCon [unitTy])
+      , not (isEmptyBag (checkedSegmentEvidence checked)) -> pure ()
+    Right (_, warnings) -> fail ("lost segment scope or evidence: " ++ show (diagsFromMessages warnings))
+    Left failure -> fail (show (diagsFromSourceError failure))
+  unused <- check "UnusedImport" "pure support"
+  liftIO $ case unused of
+    Right (_, warnings) | [warning] <- diagsFromMessages warnings, dSeverity warning == DiagError
+      , Just (_,3,_,_,_) <- dFile warning -> pure ()
+    Left failure -> fail (show (diagsFromSourceError failure))
+    _ -> fail "unused segment import lost its fatal warning"
+  forM_ [("[()]",namedDefault,"WrongExpected"), ("Maybe ()","","MissingDefault")] $ \(signature,defaults,name) -> do
+    result <- checkIn signature defaults name expression
+    liftIO $ case result of
+      Left failure | not (null (diagsFromSourceError failure)) -> pure ()
+      _ -> fail (name ++ " accepted a segment with inconsistent type information")
+  forM_ [("BadType","pure (List.length support :: Bool)"), ("MissingName","pure missing"),
+         ("SelfReference","pure root")] $ \(name,rhs) -> do
+    result <- check name rhs
+    liftIO $ case result of
+      Left failure | any (\diagnostic -> case dFile diagnostic of
+            Just ("<cell>",41,_,_,_) -> True
+            _ -> False) (diagsFromSourceError failure) -> pure ()
+      Left failure -> fail ("wrong segment location: " ++ show (diagsFromSourceError failure))
+      Right _ -> fail "invalid expression passed segment checking"
+
+-- The driver can only parse the support declarations. Demand, alias shadowing
+-- and the actual checker therefore have to use the separately parsed cell.
+residentSegmentSyntaxChecks :: IO ()
+residentSegmentSyntaxChecks = withDemandScope $ \directory -> do
+  defaults <- getSessionDynFlags
+  _ <- setSessionDynFlags defaults {backend=noBackend, ghcLink=NoLink, importPaths=[directory],
+    packageDBFlags=[PackageDB GlobalPkgDb, ClearPackageDBs]}
+  flags <- getSessionDynFlags
+  let template = unlines
+        [ "{-# LANGUAGE GHC2024, RecursiveDo, QuasiQuotes #-}", "{-# OPTIONS_GHC -Werror=tabs #-}"
+        , "{{CELL_PRAGMAS}}", "module CellCheck where", "import Control.Monad.Freer (Eff)"
+        , "{{CELL_IMPORTS}}", "instance MonadFail (Eff effects) where fail = error" ]
+      build body = do
+        source <- analyzeOrderedCellWithFlags flags template body >>= either (fail . show) pure
+        let slots = [(index,ValuePlacement (fromIntegral (index+1)))
+                    | (index,_) <- zip [0..] (cellPlanItems source)]
+        (owner, prepared) <- either fail pure
+          (prepareWorldTypedSegmentSource [body] (ResidentHeader template) source (replicate 64 'e') slots)
+        let rendered = preparedTypedSegmentSource prepared
+            plan = preparedTypedSegmentPlan prepared
+            path = directory </> owner ++ ".hs"
+        unless (not (any (flip isInfixOf rendered) ["<-", "π", typedSegmentPlanRoot plan]))
+          (fail "resident support module retained the root or executable syntax")
+        writeFile path rendered
+        GeneratedScaffoldCompile recipe _ <- typedSegmentFixturePurpose flags prepared path owner
+        captured <- captureGeneratedScaffoldSource recipe path >>= either fail pure
+        effective <- sourceModuleFlags flags rendered >>= either (fail . show) pure
+        imports <- either fail pure (parseCapturedGeneratedImports effective captured)
+        demand <- prepareResidentSegmentDemand plan "'[]" source imports
+        pure (path,owner,prepared,segmentModuleDemand <$> demand)
+      parse body = do
+        (path,owner,prepared,attempt) <- liftIO (build body)
+        demand <- either (liftIO . fail . show) pure attempt
+        target <- guessTarget path Nothing Nothing
+        setTargets [target]
+        _ <- depanalSourceModules []
+        summary <- getModSummary (mkModuleName owner)
+        parsed <- parseModule summary
+        env <- hscSetFlags (ms_hspp_opts summary) <$> getSession
+        liftIO $ do
+          let plan = preparedTypedSegmentPlan prepared
+          driver <- either (fail . show) pure (matchDriverImports
+            (capturedGeneratedImportSyntax (moduleDemandCapturedImports demand)) parsed)
+          native <- installResidentBody demand (unannotatedModule (beginImportRefinement driver))
+          let rewrite = mapNativeModule (rewriteParsedSegmentRoot (preparedTypedSegmentOperations prepared)
+                plan (ms_hspp_opts summary)) native
+          pure (env,demand,rewrite,plan)
+      lead = "π <- pure (2 :: Int); _ <- pure "
+  (environment,demand,lower,plan) <- parse (unlines
+    [ "", lead ++ "π", "let answer = π + 1", "    other = answer + 2", "_ <- pure other" ])
+  liftIO $ do
+    scope <- newSegmentDemandScope environment (Map.fromList [("pure",1::Int),("π",2),("answer",3),("other",4)])
+    names <- moduleInputOccurrences environment scope demand
+    unless (names == Right [("pure",1)]) (fail ("wrong resident demand " ++ show names))
+    _ <- lower >>= typecheckSegmentExpressionWithDiagnostics environment plan
+    pure ()
+  (badEnv,_,badLower,badPlan) <- parse ("\n\n" ++ lead ++ "missing\n")
+  liftIO $ do
+    failure <- try (badLower >>= typecheckSegmentExpressionWithDiagnostics badEnv badPlan)
+    let expected = Just ("<cell>",3,length lead + 1,3,length lead + 8)
+    case failure of
+      Left reason | any ((== expected) . dFile) (diagsFromSourceError reason) -> pure ()
+      Left reason -> fail (show (diagsFromSourceError reason))
+      Right _ -> fail "resident checker ignored an authored name"
+    (_,_,_,tabs) <- build "\n_ <-\tpure ()\n"
+    tabDemand <- either (fail . show) pure tabs
+    case diagsFromMessages (residentBodyWarnings tabDemand) of
+      [warning] | Just ("<cell>",2,5,_,_) <- dFile warning, dSeverity warning == DiagError -> pure ()
+      warnings -> fail ("resident statement lost its parser warning " ++ show warnings)
+    (_,_,_,quote) <- build "_ <- pure [other|invalid|]\n"
+    case quote of
+      Left ModuleDemandQuasiQuoteRejected{} -> pure ()
+      _ -> fail "resident quote passed the demand syntax gate"
+    (_,_,_,allowed) <- build "_ <- pure [bash|literal|]\n"
+    case allowed of
+      Right quoted | moduleDemandHasBashQuotes quoted -> pure ()
+      _ -> fail "resident statement lost its Bash occurrence"
+  (_,_,recursive,_) <- parse "rec { value <- pure (2::Int) }\n"
+  liftIO $ try recursive >>= \result -> case result of
+    Left (UnprovedItemSequence 0) -> pure ()
+    _ -> fail "resident syntax changed recursive binding support"
+  forM_ ["; _ <- pure ()", "_ <- pure (); -- trailing comment"
+        ,"; {- leading ; -} _ <- do { pure \"π;\"; pure () }; -- trailing ;"] $ \body -> do
+    (env,_,rewrite,segment) <- parse body
+    liftIO $ do
+      _ <- rewrite >>= typecheckSegmentExpressionWithDiagnostics env segment
+      pure ()
+
+-- These exercise the production demand owner with ordinary data as bindings.
+-- World/checked-value authority is exercised separately by the real service
+-- consumer; lexical scope tests must not fabricate that authority.
+demandScopeChecks :: IO ()
+demandScopeChecks = withDemandScope $ \directory -> do
       initial <- getSessionDynFlags
       liftIO (capturedSourceTextChecks directory initial)
       forM_ controls $ \(name,root,aliases,expected) -> do

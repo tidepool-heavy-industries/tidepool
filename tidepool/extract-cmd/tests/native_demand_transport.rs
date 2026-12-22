@@ -1030,8 +1030,9 @@ fn world_prepare_command(root: &Path) -> ExtractCmd {
             realization: WorldRealizationRef::parse(&format!("{}.1", "b".repeat(64))).unwrap(),
             recipe: Arc::new(WorldCellRecipe {
                 source: "pure 1".into(),
-                template: "{{CELL_BODY}}".into(),
-                turn_templates: Vec::new(),
+                environment: tidepool_extract_cmd::WorldCellEnvironment::Custom(
+                    "{{CELL_BODY}}".into(),
+                ),
             }),
             operand: None,
             plan: Arc::from(&b"transport-plan"[..]),

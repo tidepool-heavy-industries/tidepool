@@ -395,8 +395,9 @@ mod tests {
                         &world,
                         Arc::new(tidepool_extract_cmd::WorldCellRecipe {
                             source: text.into(),
-                            template: crate::artifacts::test_support::bind_cell_template(),
-                            turn_templates: Vec::new(),
+                            environment: tidepool_extract_cmd::WorldCellEnvironment::Custom(
+                                crate::artifacts::test_support::bind_cell_template(),
+                            ),
                         }),
                         None,
                     )?;

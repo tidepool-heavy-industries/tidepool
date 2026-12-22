@@ -165,6 +165,8 @@ data TargetOutputRoots
       , executableAdditionalEntries :: ![SymbolIdentity]
       , executableOptionalAuxiliaries :: ![SymbolIdentity]
       }
+  | PrivateExecutableOutputRoots !SymbolIdentity ![SymbolIdentity] ![SymbolIdentity]
+  | PrivateCheckedOnlyOutputRoots
   | DeclarationOutputRoots ![SymbolIdentity]
   | CheckedOnlyOutputRoots
   deriving (Eq, Show)

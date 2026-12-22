@@ -918,10 +918,27 @@ pub fn ambiguous_type_advice(message: &str, submitted: &str) -> Option<String> {
 
 /// Generated types and dispatch that authored code cannot name directly.
 fn is_wrapper_type_artifact(message: &str) -> bool {
-    message.contains("ZonkAny")
-        || (message.contains("Overlapping instances for TidepoolCellExpression ")
-            && message.contains("The choice depends on the instantiation of")
-            && names_quoted(message, "__tidepoolCellExpression"))
+    if message.contains("ZonkAny") {
+        return true;
+    }
+    if !message.contains("The choice depends on the instantiation of") {
+        return false;
+    }
+    match message
+        .split_once("Overlapping instances for ")
+        .and_then(|(_, rest)| rest.split_whitespace().next())
+    {
+        Some("TidepoolCellExpression") => names_quoted(message, "__tidepoolCellExpression"),
+        // The World renderer reserves TidepoolExpression and freshens it
+        // with Xs when the submitted imports already occupy the qualifier.
+        Some("Tidepool.Internal.CellExpression.TidepoolCellExpression") => {
+            quoted_name_after(message, "arising from a use of")
+                .and_then(|name| name.strip_prefix("TidepoolExpression"))
+                .and_then(|rest| rest.strip_suffix(".__tidepoolCellExpression"))
+                .is_some_and(|suffix| suffix.bytes().all(|byte| byte == b'X'))
+        }
+        _ => false,
+    }
 }
 
 /// Recognize GHC's `Ambiguous occurrence` diagnostic when the competing
@@ -3433,9 +3450,7 @@ fn decode_cell_program_turn(
     item: &tidepool_toolchain::checked_cell::CellProgramItem,
     admission: &Arc<super::RuntimeCheckedItemAdmission>,
 ) -> Result<TurnResult, CompileError> {
-    let missing =
-        || CompileError::ExtractFailed("complete cell lacks its sealed output observations".into());
-    let turn = decode_turn_out(item.native_turn_bytes().ok_or_else(missing)?)?;
+    let turn = decode_checked_turn_out(item)?;
     let mut compiled = CompiledTurn::from_checked_item(item, admission)?;
     match turn {
         DecodedTurnOut::Bind {
@@ -3523,7 +3538,7 @@ fn audit_compiler_issued_item_receipts(
                         .unwrap();
                     let selected = selected_context.compiler_roles().keys().collect::<Vec<_>>();
                     let table = item.native().unwrap().table();
-                    let sites = match decode_turn_out(item.native_turn_bytes().unwrap()).unwrap() {
+                    let sites = match decode_checked_turn_out(item).unwrap() {
                         DecodedTurnOut::Bind { asks, .. } | DecodedTurnOut::Expr { asks, .. } => {
                             asks
                         }
@@ -4305,15 +4320,36 @@ fn decode_checked_binder_pin(value: &CborValue) -> Result<CheckedBinderPin, Comp
     })
 }
 
+fn decode_checked_turn_out(
+    item: &tidepool_toolchain::checked_cell::CellProgramItem,
+) -> Result<DecodedTurnOut, CompileError> {
+    let bytes = item.native_turn_bytes().ok_or_else(|| {
+        CompileError::ExtractFailed("complete cell lacks its sealed output observations".into())
+    })?;
+    decode_turn_with_source(bytes, item.private_turn_source())
+}
+
+fn decode_turn_out(bytes: &[u8]) -> Result<DecodedTurnOut, CompileError> {
+    decode_turn_with_source(bytes, None)
+}
+
 /// Decode the bare (no `TPLR` header — that belongs to the tree wire format
 /// only) `TurnOut` CBOR value: a tagged 2-element list `[tag, payload]`. A
 /// shape mismatch (wrong tag, wrong arity, wrong type) is a clean
 /// [`CompileError::ExtractFailed`] naming what was expected, never a panic.
-fn decode_turn_out(bytes: &[u8]) -> Result<DecodedTurnOut, CompileError> {
+fn decode_turn_with_source(
+    bytes: &[u8],
+    private_source: Option<&str>,
+) -> Result<DecodedTurnOut, CompileError> {
     let value: CborValue = ciborium::de::from_reader(bytes)
         .map_err(|e| CompileError::ExtractFailed(format!("TurnOut CBOR: malformed: {e}")))?;
     let root = cbor_expect_array_len(&value, 2, "TurnOut")?;
     let tag = cbor_expect_text(&root[0], "TurnOut tag")?;
+    if (tag == "PrivateBind") != private_source.is_some() {
+        return Err(CompileError::ExtractFailed(
+            "TurnOut CBOR: private stage ownership mismatch".into(),
+        ));
+    }
     match tag {
         "Decl" => {
             let payload = cbor_expect_array_len(&root[1], 3, "Decl payload")?;
@@ -4325,13 +4361,21 @@ fn decode_turn_out(bytes: &[u8]) -> Result<DecodedTurnOut, CompileError> {
                 source: decode_declaration_source(&payload[2])?,
             })
         }
-        "Bind" => {
-            let payload = cbor_expect_array_len(&root[1], 5, "Bind payload")?;
+        "Bind" | "PrivateBind" => {
+            let payload = cbor_expect_array_len(
+                &root[1],
+                if private_source.is_some() { 4 } else { 5 },
+                "Bind payload",
+            )?;
             let binders = decode_string_array(&payload[0], "Bind binders")?;
             let variant = cbor_as_usize(&payload[1], "Bind variant")?;
             let bound = decode_bound_binders(&payload[2])?;
             let asks = decode_asks(&payload[3])?;
-            let wrapped_source = cbor_expect_text(&payload[4], "Bind wrappedSource")?.to_string();
+            let wrapped_source = match private_source {
+                Some(source) => source,
+                None => cbor_expect_text(&payload[4], "Bind wrappedSource")?,
+            }
+            .to_owned();
             Ok(DecodedTurnOut::Bind {
                 binders,
                 variant,
@@ -4604,6 +4648,12 @@ mod ambiguity_advice_tests {
     const HIGHER_KINDED_RENDER: &str = "<cell>:3:5: error: [GHC-43085]\n    \u{2022} Overlapping instances for Render (f0 Double)\n        arising from a use of \u{2018}render\u{2019}\n      Matching instance:\n        instance [overlappable] Show a => Render a -- Defined in \u{2018}Tidepool.Render\u{2019}\n      (The choice depends on the instantiation of \u{2018}f0\u{2019}\n       To pick the first instance above, use IncoherentInstances\n       when compiling the other instance declarations)";
     const BARE_ERROR_CELL: &str = "<cell>:1:1: error: [GHC-43085]\n    \u{2022} Overlapping instances for TidepoolCellExpression value0\n        arising from a use of \u{2018}__tidepoolCellExpression\u{2019}\n      Matching instances:\n        instance [overlappable] TidepoolCellPure value => TidepoolCellExpression value\n        instance [overlapping] (effects ~ ActorEffects) => TidepoolCellExpression (Eff effects value)\n      (The choice depends on the instantiation of \u{2018}value0\u{2019}\n       To pick the first instance above, use IncoherentInstances\n       when compiling the other instance declarations)";
 
+    // Same diagnostic form asserted against GHC in typedSegmentNativePreparation.
+    const WORLD_BARE_ERROR_CELL: &str =
+        "Overlapping instances for Tidepool.Internal.CellExpression.TidepoolCellExpression\n\
+        '[] value0\n  arising from a use of `TidepoolExpressionX.__tidepoolCellExpression'\n\
+        (The choice depends on the instantiation of `value0')";
+
     fn cell_error(message: &str) -> CompileError {
         CompileError::Diagnostics(vec![crate::diag::ExtractDiag {
             span: None,
@@ -4740,7 +4790,14 @@ mod ambiguity_advice_tests {
 
     #[test]
     fn generated_type_artifacts_ask_for_a_concrete_type() {
-        for message in [ZONK_ANY, BARE_ERROR_CELL] {
+        let ordinary_world =
+            WORLD_BARE_ERROR_CELL.replace("TidepoolExpressionX", "TidepoolExpression");
+        for message in [
+            ZONK_ANY,
+            BARE_ERROR_CELL,
+            WORLD_BARE_ERROR_CELL,
+            &ordinary_world,
+        ] {
             assert_eq!(
                 ambiguous_type_advice(message, "firstReview = \\(a,_,_) -> a").as_deref(),
                 Some(AMBIGUOUS_TYPE_ADVICE),
@@ -4758,7 +4815,19 @@ mod ambiguity_advice_tests {
     fn authored_instance_choices_keep_the_compiler_explanation() {
         let rigid_render = HIGHER_KINDED_RENDER.replace("Render (f0 Double)", "Render a");
         let other_class = rigid_render.replace("Render", "Pretty");
-        for message in [HIGHER_KINDED_RENDER, &rigid_render, &other_class] {
+        let other_owner = WORLD_BARE_ERROR_CELL.replace("Tidepool.Internal.CellExpression", "My");
+        let other_alias =
+            WORLD_BARE_ERROR_CELL.replace("TidepoolExpressionX.", "TidepoolExpressionFoo.");
+        let other_method =
+            WORLD_BARE_ERROR_CELL.replace("__tidepoolCellExpression", "__tidepoolCellExpression2");
+        for message in [
+            HIGHER_KINDED_RENDER,
+            &rigid_render,
+            &other_class,
+            &other_owner,
+            &other_alias,
+            &other_method,
+        ] {
             assert_eq!(
                 ambiguous_type_advice(message, "brief :: Show a => a -> Text"),
                 None
@@ -4783,7 +4852,7 @@ mod ambiguity_advice_tests {
     fn wrapper_advice_cannot_replace_other_diagnostics_in_either_frontend() {
         let authored = HIGHER_KINDED_RENDER.replace("Render (f0 Double)", "Render a");
         let other = "Variable not in scope: missingAuthoredName";
-        for wrapper in [ZONK_ANY, BARE_ERROR_CELL] {
+        for wrapper in [ZONK_ANY, BARE_ERROR_CELL, WORLD_BARE_ERROR_CELL] {
             for messages in [
                 [authored.as_str(), other, wrapper],
                 [wrapper, authored.as_str(), other],
@@ -7516,11 +7585,7 @@ prepare_cell_program_admitted(owner, admission, report)
         let alternate_recipe = alternate.admission.world_reservation().plan().recipe();
         let legitimate_recipe = legitimate.admission.world_reservation().plan().recipe();
         assert_eq!(alternate_recipe.source, legitimate_recipe.source);
-        assert_eq!(alternate_recipe.template, legitimate_recipe.template);
-        assert_eq!(
-            alternate_recipe.turn_templates,
-            legitimate_recipe.turn_templates
-        );
+        assert_eq!(alternate_recipe.environment, legitimate_recipe.environment);
         assert_ne!(
             alternate.admission.reserved_generations(),
             legitimate.admission.reserved_generations()
@@ -9146,6 +9211,34 @@ prepare_cell_program_admitted(owner, admission, report)
                 "legacy spelling-only roots carry no type version"
             );
         }
+    }
+
+    #[test]
+    fn private_turn_requires_checked_source_and_forbids_a_second_body() {
+        let private = |extra: Option<CborValue>| {
+            let mut fields = vec![
+                CborValue::Array(vec![]),
+                CborValue::Integer(0.into()),
+                CborValue::Array(vec![]),
+                CborValue::Array(vec![]),
+            ];
+            fields.extend(extra);
+            build_cbor(&CborValue::Array(vec![
+                CborValue::Text("PrivateBind".into()),
+                CborValue::Array(fields),
+            ]))
+        };
+        let bytes = private(None);
+        assert!(decode_turn_out(&bytes).is_err());
+        let source = "issued λ";
+        let DecodedTurnOut::Bind { wrapped_source, .. } =
+            decode_turn_with_source(&bytes, Some(source)).unwrap()
+        else {
+            panic!("expected checked bind")
+        };
+        assert_eq!(wrapped_source, source);
+        let duplicate = private(Some(CborValue::Text(source.into())));
+        assert!(decode_turn_with_source(&duplicate, Some(source)).is_err());
     }
 
     #[test]

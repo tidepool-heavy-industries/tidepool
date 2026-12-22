@@ -885,7 +885,7 @@ mod tests {
             &entry.products().original_execution_evidence().unwrap()
         ));
         assert!(
-            crate::declaration_context::CapturedTemplateImports::capture(&original, &[])
+            crate::declaration_context::CapturedTemplateImports::capture_fixture(&original, [])
                 .unwrap()
                 .is_none()
         );

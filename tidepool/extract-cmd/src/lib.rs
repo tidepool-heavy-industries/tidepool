@@ -69,9 +69,9 @@ pub use request::{
     CompileWorkload, EnsureExactInputsOutcome, ExactInputsAcquisition, ExactInputsRejection,
     ExactInputsRequest, ExtractRequest, InspectionNamespace, InspectionScope, PlannedCellSlot,
     ProtocolError, StructuredInspection, SymbolIdentity, WorldAcquisitionMiss,
-    WorldCellOperandRequest, WorldCellPlanRequest, WorldCellPrepareRequest, WorldCellRecipe,
-    WorldNonRetentionReason, WorldQueryQuestion, WorldQueryRequest, WorldRealizationRef,
-    WorldResidency,
+    WorldCellEnvironment, WorldCellOperandRequest, WorldCellPlanRequest, WorldCellPrepareRequest,
+    WorldCellRecipe, WorldNonRetentionReason, WorldQueryQuestion, WorldQueryRequest,
+    WorldRealizationRef, WorldResidency,
 };
 pub use service::{
     read_owned_compiler_service_report, request_owned_compiler_service_stop,
@@ -1148,8 +1148,7 @@ mod tests {
             declaration_module: None,
             recipe: std::sync::Arc::new(WorldCellRecipe {
                 source: "pure ()".into(),
-                template: "template".into(),
-                turn_templates: vec![],
+                environment: WorldCellEnvironment::Custom("template".into()),
             }),
             operand: None,
             output: "plan.cbor".into(),

@@ -75,6 +75,13 @@ export_file(
 )
 
 export_file(
+    name = "haskell_cell_expression_source",
+    src = "lib/Tidepool/Internal/CellExpression.hs",
+    mode = "reference",
+    visibility = ["PUBLIC"],
+)
+
+export_file(
     name = "haskell_bash_quote_source",
     src = "lib/Tidepool/QQ/Bash.hs",
     mode = "reference",

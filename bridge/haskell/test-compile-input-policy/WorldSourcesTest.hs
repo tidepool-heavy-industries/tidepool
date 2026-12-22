@@ -21,7 +21,7 @@ worldSourcesTests = testGroup "immutable World sources"
   [ testCase "conflicting files and overlapping roots refuse at admission" admission
   , testCase "ordered lookup binds boot to the ordinary winner" search
   , testCase "implicit resolutions distinguish obstruction and absence" verify
-  , testCase "only generated sources recheck physical bytes" generated
+  , testCase "generated sources bind the issued file or resident bytes" generated
   ]
 
 domain :: BS.ByteString
@@ -111,9 +111,9 @@ generated = do
     let target = DependencySource path hash
         rows = [captured,target]
         refuse claim inputs = do
-          verified <- verifyStageSources sources claim inputs
+          verified <- verifyStageSources sources FileStage claim inputs
           when (isJust verified) (fail "invalid World stage sources were accepted")
-    Just checked <- verifyStageSources sources target rows
+    Just checked <- verifyStageSources sources FileStage target rows
     unchanged <- recheckGeneratedSource checked
     unless unchanged (fail "unchanged generated source was refused")
     refuse target [captured]
@@ -128,3 +128,11 @@ generated = do
     accepted <- recheckGeneratedSource checked
     when accepted (fail "changed target survived World publication")
     refuse target rows
+    let resident = ResidentStage (captureArtifactBytes (sourceBytes file))
+    Just immutable <- verifyStageSources sources resident target rows
+    retained <- recheckGeneratedSource immutable
+    unless retained (fail "an unrelated file changed a resident source")
+    wrong <- verifyStageSources sources (ResidentStage (captureArtifactBytes "changed")) target rows
+    when (isJust wrong) (fail "resident source accepted a different body")
+    duplicate <- verifyStageSources sources resident target (target:rows)
+    when (isJust duplicate) (fail "resident source accepted a second owner")

@@ -2,6 +2,7 @@
 -- Authored nested do expressions remain opaque to this rewrite.
 module Tidepool.TypedSegment.Source
   ( rewriteParsedSegmentRoot, typedSegmentInputOccurrences
+  , prepareResidentSegmentDemand, installResidentBody, residentBodyWarnings
   , ParsedSegmentDemand, prepareSegmentDemand, segmentDemandMatchesSource
   , ParsedModuleDemand, prepareModuleDemand, moduleDemandMatchesSource, moduleDemandCapturedImports
   , projectRefinedDemandImports
@@ -21,7 +22,7 @@ import qualified Data.Set as Set
 import GHC (ParsedSource, ParsedModule(..), ModSummary(..), ModLocation(..), ms_mod_name)
 import GHC.Data.Strict qualified as Strict
 import GHC.Driver.Session (DynFlags, GeneralFlag(Opt_HelpfulErrors,Opt_DeferOutOfScopeVariables), gopt_set, gopt_unset, xopt)
-import GHC.Driver.Errors.Types (GhcMessage(GhcTcRnMessage))
+import GHC.Driver.Errors.Types (GhcMessage(GhcTcRnMessage,GhcPsMessage))
 import Tidepool.DiagJson (diagsFromMessages)
 import GHC.Driver.Env (HscEnv, hsc_NC, hscUpdateFlags)
 import GHC.Iface.Env (allocateGlobalBinder)
@@ -33,7 +34,13 @@ import GHC.Tc.Types (TcGblEnv(..))
 import GHC.Tc.Utils.Monad (initTcInteractive, getGblEnv, setGblEnv, failM)
 import GHC.Types.Name (Name, mkInternalName)
 import GHC.Types.Unique.Supply (uniqFromTag)
-import GHC.Data.FastString (FastString)
+import GHC.Data.FastString (FastString, mkFastString)
+import GHC.Data.StringBuffer (stringToStringBuffer)
+import GHC.Driver.Config.Parser (initParserOpts)
+import qualified GHC.Parser as Parser
+import GHC.Parser.Lexer (P, unP, ParseResult(..), initParserState, getPsMessages)
+import GHC.Types.Error (Messages, unionMessages, emptyMessages, errorsFound)
+import GHC.Types.SourceError (throwErrors)
 import GHC.Types.Name.Set (unionNameSets)
 import GHC.Parser.Header (mkPrelImports)
 import GHC.Driver.Ppr (showPpr)
@@ -44,7 +51,7 @@ import GHC.Types.Name.Reader
   ( RdrName(Exact), isUnqual, mkRdrQual, mkRdrUnqual, rdrNameOcc
   , GlobalRdrEnv, mkGlobalRdrEnv, mkLocalVanillaGRE, Parent(NoParent)
   , plusGlobalRdrEnv, shadowNames, extendGlobalRdrEnv )
-import GHC.Types.SrcLoc (GenLocated (L), Located, getLoc, unLoc, noSrcSpan, getBufSpan, bufSpanStart, bufSpanEnd, bufPos)
+import GHC.Types.SrcLoc (mkRealSrcLoc, GenLocated (L), Located, getLoc, unLoc, noSrcSpan, getBufSpan, bufSpanStart, bufSpanEnd, bufPos)
 import GHC.Unit.Types (interactiveUnit, mkModule)
 import GHC.Types.PkgQual (RawPkgQual)
 import GHC.Utils.Outputable (ppr, text, (<+>))
@@ -59,7 +66,8 @@ import Tidepool.ImportSyntax.Internal
   ( DriverImportSyntax, driverParsedModule, RefinedImportSyntax, refinedParsedModule
   , refinedCapturedSyntax, capturedImportOccurrences, importOccurrenceId, importOccurrenceDescriptor
   , sameImportSourcePolicy )
-import Tidepool.CheckedCell (ResolvedNativeSlots, applyNativeAnnotations)
+import Tidepool.CheckedCell (ResolvedNativeSlots, applyNativeAnnotations, mapNativeModule, nativeParsedModule)
+import Tidepool.Binders (CellSourcePlan(..), CellAnalysisItem(..), CellSourceSpan(..), cellStatementSource)
 import Tidepool.CheckedPrefixImports (parsedDeclarationOccurrences)
 import Tidepool.QuasiQuoteOccurrences (quasiQuoteOccurrences)
 import Tidepool.BashQuote
@@ -72,15 +80,72 @@ import Tidepool.ImportSyntax.Internal (mapImportPreservingSource)
 -- demand renamer can load any imported interface. The source may subsequently
 -- receive native type annotations, while the captured imports remain exact.
 data ParsedModuleDemand = ParsedModuleDemand
-  CapturedGeneratedImports ParsedSource BashSites
+  CapturedGeneratedImports ParsedSource BashSites (Maybe ResidentBody)
+
+-- These two declarations are an in-memory carrier for the demand renamer,
+-- native slots and alias rewriting. The expression checker takes them out
+-- before typechecking the support module. Both passes start with the very
+-- same statement syntax, including the original locations of user patterns.
+data ResidentBody = ResidentBody [LHsDecl GhcPs] (Messages GhcMessage)
+
+appendBody :: Maybe ResidentBody -> ParsedSource -> ParsedSource
+appendBody Nothing parsed = parsed
+appendBody (Just (ResidentBody declarations _)) (L location syntax) =
+  L location (syntax {hsmodDecls=hsmodDecls syntax ++ declarations})
+
+residentBodyWarnings :: ParsedModuleDemand -> Messages GhcMessage
+residentBodyWarnings (ParsedModuleDemand _ _ _ Nothing) = emptyMessages
+residentBodyWarnings (ParsedModuleDemand _ _ _ (Just (ResidentBody _ warnings))) = warnings
+
+installResidentBody :: ParsedModuleDemand -> NativeParsedModule -> IO NativeParsedModule
+installResidentBody (ParsedModuleDemand _ _ _ Nothing) parsed = pure parsed
+installResidentBody (ParsedModuleDemand captured _ _ body) parsed = do
+  let summary = pm_mod_summary (nativeParsedModule parsed)
+      bytes = capturedGeneratedScaffoldBytes (capturedGeneratedImportSource captured)
+  unless (ms_hs_hash summary == fingerprintByteString bytes
+      && sameImportSourcePolicy (capturedGeneratedImportFlags captured) (ms_hspp_opts summary))
+    (throwIO ModuleDemandImportSourceMismatch)
+  mapNativeModule (pure . appendBody body) parsed
+
+prepareResidentSegmentDemand :: TypedSegmentPlan -> String -> CellSourcePlan
+  -> CapturedGeneratedImports -> IO (Either TypedSegmentFailure ParsedSegmentDemand)
+prepareResidentSegmentDemand plan row source captured
+  | not (typedSegmentUsesWorldEnvironment plan) = pure (Left UnprovedSegmentOperations)
+  | length items /= length (typedSegmentPlanItems plan) = pure (Left UnprovedRootAbstraction)
+  | otherwise = do
+      (expected, typeWarnings) <- parseAt Parser.parseType "<effect row>" 1 ("Eff " ++ row ++ " ()")
+      -- Complete lines retain their indentation and explicit-semicolon
+      -- fragments already carry the padding up to their authored column.
+      parts <- forM items $ \item -> parseAt Parser.parseStatement "<cell>"
+        (cellStartLine (cellAnalysisSpan item)) (cellStatementSource item)
+      let name = unqualifiedName (typedSegmentPlanRoot plan)
+          signature = TypeSig noAnn [noLocA name] (hsTypeToHsSigWcType expected)
+          terminal = noLocA (mkBodyStmt (mkHsApp (unqualifiedVariable "pure") unitExpression))
+          rhs = nlHsDo (DoExpr Nothing) (map fst parts ++ [terminal])
+          binding = unLoc (mkHsVarBind noSrcSpan name rhs)
+          body = ResidentBody [noLocA (SigD noExtField signature), noLocA (ValD noExtField binding)]
+            (foldl unionMessages typeWarnings (map snd parts))
+      pure (prepareDemand captured (Just body) >>= checkSegmentRoot plan)
+  where
+    items = cellPlanItems source
+    options = initParserOpts (capturedGeneratedImportFlags captured)
+    parseAt :: P a -> String -> Int -> String -> IO (a, Messages GhcMessage)
+    parseAt parser file line input = case unP parser (initParserState options
+        (stringToStringBuffer input) (mkRealSrcLoc (mkFastString file) line 1)) of
+      PFailed state -> throwErrors (GhcPsMessage <$> snd (getPsMessages state))
+      POk state parsed -> do
+        let (warnings, errors) = getPsMessages state
+        if errorsFound errors
+          then throwErrors (GhcPsMessage <$> errors)
+          else pure (parsed, GhcPsMessage <$> warnings)
 
 moduleDemandCapturedImports :: ParsedModuleDemand -> CapturedGeneratedImports
-moduleDemandCapturedImports (ParsedModuleDemand captured _ _) = captured
+moduleDemandCapturedImports (ParsedModuleDemand captured _ _ _) = captured
 
 -- Source qualification always consumes the immutable captured requests.
 -- Later lexical refinement cannot create source or package import authority.
 moduleImportRequests :: ParsedModuleDemand -> [(ModuleName, RawPkgQual, IsBootInterface)]
-moduleImportRequests (ParsedModuleDemand captured _ _) =
+moduleImportRequests (ParsedModuleDemand captured _ _ _) =
   [(unLoc (ideclName declaration), ideclPkgQual declaration, ideclSource declaration)
   | L _ declaration <- hsmodImports (unLoc (capturedParsedSource (capturedGeneratedImportSyntax captured)))]
 
@@ -92,7 +157,7 @@ segmentModuleDemand :: ParsedSegmentDemand -> ParsedModuleDemand
 segmentModuleDemand (ParsedSegmentDemand parsed) = parsed
 
 moduleDemandMatchesSource :: ParsedModuleDemand -> FilePath -> BS.ByteString -> Bool
-moduleDemandMatchesSource (ParsedModuleDemand captured _ _) path bytes =
+moduleDemandMatchesSource (ParsedModuleDemand captured _ _ _) path bytes =
   capturedGeneratedScaffoldPath source == path && capturedGeneratedScaffoldBytes source == bytes
   where source = capturedGeneratedImportSource captured
 
@@ -102,7 +167,7 @@ moduleDemandMatchesSource (ParsedModuleDemand captured _ _) path bytes =
 projectRefinedDemandImports
   :: CapturedGeneratedImports -> DriverImportSyntax -> RefinedImportSyntax
   -> ParsedModuleDemand -> IO ParsedModuleDemand
-projectRefinedDemandImports matched driver refined demand@(ParsedModuleDemand captured parsed sites) = do
+projectRefinedDemandImports matched driver refined demand@(ParsedModuleDemand captured parsed sites body) = do
   let source = capturedGeneratedImportSource matched
       admitted = pm_mod_summary (driverParsedModule driver)
       projected = refinedParsedModule refined
@@ -128,7 +193,7 @@ projectRefinedDemandImports matched driver refined demand@(ParsedModuleDemand ca
       && census (refinedCapturedSyntax refined) == census (capturedGeneratedImportSyntax matched)) reject
   let L location syntax = parsed
   pure (ParsedModuleDemand captured (L location syntax
-    {hsmodImports=hsmodImports (unLoc (pm_parsed_source projected))}) sites)
+    {hsmodImports=hsmodImports (unLoc (pm_parsed_source projected))}) sites body)
 
 -- Physical rendered-source boundaries are independent of user LINE pragmas.
 -- These closed modes constrain an operand to its generated expression/type
@@ -140,7 +205,7 @@ data ObservationOperand
 
 validateObservationContribution :: Int -> ObservationOperand -> [String] -> ParsedModuleDemand
   -> Either String ()
-validateObservationContribution prefix mode probes (ParsedModuleDemand _ parsed _) = do
+validateObservationContribution prefix mode probes (ParsedModuleDemand _ parsed _ _) = do
   suffix <- fmap concat $ mapM classify (hsmodDecls (unLoc parsed))
   let expected = map (False,) probes ++ case mode of
         ObservationNoOperand -> []
@@ -196,13 +261,13 @@ validateObservationContribution prefix mode probes (ParsedModuleDemand _ parsed 
 -- Native type substitution preserves the source issuer and no-execution candidate proof.
 -- The same resolved annotation product must also feed final module checking.
 annotateModuleDemand :: ResolvedNativeSlots -> ParsedModuleDemand -> IO ParsedModuleDemand
-annotateModuleDemand annotations (ParsedModuleDemand captured parsed sites) = do
+annotateModuleDemand annotations (ParsedModuleDemand captured parsed sites body) = do
   (annotated, _) <- applyNativeAnnotations annotations parsed
   -- Only declaration types participate in demand. Retain the captured header
   -- and imports by construction, independently of the annotation traversal.
   let L location original = parsed
       declarations = hsmodDecls (unLoc annotated)
-  pure (ParsedModuleDemand captured (L location original {hsmodDecls = declarations}) sites)
+  pure (ParsedModuleDemand captured (L location original {hsmodDecls = declarations}) sites body)
 
 segmentDemandMatchesSource :: ParsedSegmentDemand -> FilePath -> BS.ByteString -> Bool
 segmentDemandMatchesSource = moduleDemandMatchesSource . segmentModuleDemand
@@ -229,19 +294,24 @@ checkedQuoteSites = everythingBut (liftA2 (++))
     splice _ = (Nothing,True)
 
 prepareModuleDemand :: CapturedGeneratedImports -> Either TypedSegmentFailure ParsedModuleDemand
-prepareModuleDemand captured = case checkedQuoteSites parsed of
-  Just sites -> Right (ParsedModuleDemand captured parsed sites)
+prepareModuleDemand captured = prepareDemand captured Nothing
+
+prepareDemand :: CapturedGeneratedImports -> Maybe ResidentBody -> Either TypedSegmentFailure ParsedModuleDemand
+prepareDemand captured body = case checkedQuoteSites parsed of
+  Just sites -> Right (ParsedModuleDemand captured parsed sites body)
   Nothing -> Left (ModuleDemandQuasiQuoteRejected path (map (showPpr flags) quotes))
   where
     flags = capturedGeneratedImportFlags captured
-    parsed = capturedParsedSource (capturedGeneratedImportSyntax captured)
+    parsed = appendBody body (capturedParsedSource (capturedGeneratedImportSyntax captured))
     path = capturedGeneratedScaffoldPath (capturedGeneratedImportSource captured)
     quotes = quasiQuoteOccurrences flags parsed
 
 prepareSegmentDemand :: TypedSegmentPlan -> CapturedGeneratedImports
   -> Either TypedSegmentFailure ParsedSegmentDemand
-prepareSegmentDemand plan captured = do
-  parsedModule@(ParsedModuleDemand _ parsed _) <- prepareModuleDemand captured
+prepareSegmentDemand plan captured = checkSegmentRoot plan =<< prepareModuleDemand captured
+
+checkSegmentRoot :: TypedSegmentPlan -> ParsedModuleDemand -> Either TypedSegmentFailure ParsedSegmentDemand
+checkSegmentRoot plan parsedModule@(ParsedModuleDemand _ parsed _ _) =
   if roots parsed == [()]
     then Right (ParsedSegmentDemand parsedModule)
     else Left UnprovedRootAbstraction
@@ -319,12 +389,12 @@ moduleInputOccurrences environment scope demand = do
   moduleInputOccurrencesWithBash PhysicalSources environment Map.empty captured scope demand
 
 moduleDemandHasBashQuotes :: ParsedModuleDemand -> Bool
-moduleDemandHasBashQuotes (ParsedModuleDemand _ _ sites) = not (null sites)
+moduleDemandHasBashQuotes (ParsedModuleDemand _ _ sites _) = not (null sites)
 
 moduleInputOccurrencesWithBash :: ShippedSources -> HscEnv -> Map.Map (String,String) CanonicalInterfaceAdmission
   -> CapturedInterfaceInputs -> SegmentDemandScope binding -> ParsedModuleDemand
   -> IO (Either TypedSegmentFailure [(String,binding)])
-moduleInputOccurrencesWithBash sources environment admitted capturedInterfaces scope (ParsedModuleDemand captured parsed sites) = do
+moduleInputOccurrencesWithBash sources environment admitted capturedInterfaces scope (ParsedModuleDemand captured parsed sites _) = do
   authority <- if null sites then pure Nothing else do
     issued <- resolveBashQuoteAuthority sources environment admitted capturedInterfaces
     pure (Just (issued,sites))
@@ -417,7 +487,7 @@ renameDemandProbe environment (SegmentDemandScope aliases bindings) flags author
 
 lowerModuleBashQuotes :: ShippedSources -> Map.Map (String,String) CanonicalInterfaceAdmission
   -> CapturedInterfaceInputs -> HscEnv -> ParsedModuleDemand -> NativeParsedModule -> IO NativeParsedModule
-lowerModuleBashQuotes sources admitted capturedInterfaces environment (ParsedModuleDemand captured _ sites)
+lowerModuleBashQuotes sources admitted capturedInterfaces environment (ParsedModuleDemand captured _ sites _)
     native@(NativeParsedModule refined uses)
   | null sites = pure native
   | otherwise = do
@@ -528,7 +598,7 @@ rewriteStatements operations flags plan statements = case reverse statements of
     lowerItems [] final = Right final
     lowerItems ((item, statement) : rest) final = do
       continuation <- lowerItems rest final
-      lowerItem operations flags item statement continuation
+      lowerItem operations (typedSegmentChecker plan) flags item statement continuation
 
 consecutiveOrdinals :: [Int] -> Bool
 consecutiveOrdinals [] = True
@@ -538,12 +608,13 @@ consecutiveOrdinals (first : second : rest) =
 
 lowerItem
   :: GeneratedSegmentOperations
+  -> SegmentChecker
   -> DynFlags
   -> TypedItemPlan
   -> ExprLStmt GhcPs
   -> LHsExpr GhcPs
   -> Either TypedSegmentFailure (LHsExpr GhcPs)
-lowerItem operations flags item (L _ statement) continuation =
+lowerItem operations checker flags item (L _ statement) continuation =
   case plannedItemBody item of
     ActionItem step probe marker expectedBinders -> case statement of
       BindStmt _ pattern rhs
@@ -558,11 +629,14 @@ lowerItem operations flags item (L _ statement) continuation =
             Right (noLocA (HsLet noAnn local' continuation))
       _ -> Left (UnprovedItemSequence (plannedItemOrdinal item))
     ObservationItem probe -> case statement of
-      BodyStmt _ rhs _ _ ->
-        let checkerCall = mkHsApp (lazyLambda probe
-              (mkHsApp (unqualifiedVariable "__tidepoolCellExpression") (variable probe))) (mkLHsPar rhs)
-            unitContinuation = lazyLambda (probe ++ "_unit") continuation
-        in Right (segmentBind operations checkerCall unitContinuation)
+      BodyStmt _ rhs _ _ -> do
+          method <- case checker of
+            LocalChecker -> Right (unqualifiedVariable "__tidepoolCellExpression")
+            ShippedChecker alias -> Right (nlHsVar (mkRdrQual alias (mkVarOcc "__tidepoolCellExpression")))
+            WorldBindings -> Left UnprovedSegmentOperations
+          let checkerCall = mkHsApp (lazyLambda probe (mkHsApp method (variable probe))) (mkLHsPar rhs)
+              unitContinuation = lazyLambda (probe ++ "_unit") continuation
+          Right (segmentBind operations checkerCall unitContinuation)
       _ -> Left (UnprovedItemSequence (plannedItemOrdinal item))
 
 binderNames :: LPat GhcPs -> [String]

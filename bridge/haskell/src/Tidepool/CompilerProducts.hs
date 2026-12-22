@@ -31,7 +31,7 @@ module Tidepool.CompilerProducts
   ) where
 
 import Tidepool.StageNativeInventory
-  ( StageNativeInputBasis, TargetOutputRoots, requiredOutputRoots, NativeInventoryError(..), basisOriginalBindings, basisOriginalBinders, basisWorldOriginalReferences
+  ( StageNativeInputBasis, TargetOutputRoots(..), requiredOutputRoots, NativeInventoryError(..), basisOriginalBindings, basisOriginalBinders, basisWorldOriginalReferences
   , basisRecoverableCanonicalSource, homeModuleProjectionScope )
 import qualified Tidepool.StageNativeInventory.Internal as NativeInventory
 import Tidepool.RequestCompletion (finishCompletion)
@@ -48,7 +48,7 @@ import Control.Concurrent.MVar (MVar)
 import GHC.Types.Name.Cache (NameCache(nsNames,nsUniqChar), OrigNameCache)
 import Control.Monad ((>=>), foldM, forM, forM_, unless, when)
 import Data.Bits (shiftR)
-import Data.List (foldl')
+import Data.List (foldl', partition)
 import Data.ByteString qualified as BS
 import Data.IORef (newIORef, readIORef, writeIORef, modifyIORef', atomicModifyIORef')
 import Data.Map.Strict qualified as Map
@@ -109,7 +109,7 @@ import Tidepool.ExecutionProjection
   , rawOriginalProductDemands, SupportSelection, beginSupportSelection, extendSupportSelection, finishSupportSelection
   , rawProjectionObservation, observeRawOriginalGroupWork
   , settleOriginalHomeModuleProducts, settleOriginalHomeModuleProductsWithoutOwners
-  , RawModuleProducts, preparedRootIdentity
+  , RawModuleProducts, preparedRootIdentity, preparedTargetReferences, extendPrivateHomeIndex
   , PreparedHomeIndex, prepareHomeIndex, indexedHomeNames, indexedHomeModules
   , indexedOriginalModule, indexedOriginalRaw, indexedOriginalSymbols, assembleOriginalHomeIndex, forceHomeNames
   , PreparedPackageTarget
@@ -147,7 +147,7 @@ import Tidepool.GhcPipeline
   , preparedCandidateOriginal, preparedCandidateProof, preparedCandidateRoots
   , revalidatePreparedCandidateInputs )
 import Tidepool.GhcPipeline (WorldCellInputs, worldCellSingleExecutableStage, worldCellTypeInterfaces, worldCellDependencyBasis
-  , worldCellSourceSnapshot, worldCellSources, worldCellSourceSelection
+  , worldCellSourceSnapshot, worldCellResidentSource, worldCellSources, worldCellSourceSelection
   , WorldCellInputReference, worldCellInputReferenceBinding, selectWorldCellExecutionInputReferences)
 import Tidepool.ModuleCandidates (ModuleCandidate(..), CandidateGroup(..), CandidateGlobal(..), candidateExecutionSources)
 import qualified Tidepool.NativeOriginalCensus as Native
@@ -609,6 +609,7 @@ data PreparedProductContext = PreparedProductContext
   , preparedNativeInputBasis :: !StageNativeInputBasis
   , preparedRetainedOriginals :: Map.Map Module AdmittedFinalizedOriginal
   , preparedProductIndex :: PreparedHomeIndex
+  , preparedPrivateDriver :: Maybe PreparedModule
   , preparedRawProducts :: Maybe [RawModuleProducts]
   , preparedRowCache :: Maybe OriginalProjectionCollector
   , preparedExternalBinders :: Set.Set SymbolIdentity
@@ -767,7 +768,8 @@ admitCurrentOriginalProducts originalInterfaces outDir prepared productContext =
           freshOwners = freshSourceOwners (preparedFreshDependencies prepared)
           selectedContext = productContext
       finalized <- timeDetailPhase timing "module_products" "capture_finalization" $
-        capturePreparedFinalization (preparedStageInputs selectedContext) originalInterfaces outDir prepared freshOwners
+        capturePreparedFinalization (preparedStageInputs selectedContext)
+          (pmModule <$> preparedPrivateDriver selectedContext) originalInterfaces outDir prepared freshOwners
       let withheld = Set.fromList
             [owner | prepared' <- indexedHomeModules (preparedProductIndex selectedContext)
               , let owner = pmModule prepared'
@@ -804,6 +806,14 @@ admitCurrentOriginalProducts originalInterfaces outDir prepared productContext =
       let homeIndex = preparedProductIndex admittedContext
       nativeInventory <- sealAdmittedNativeInventory prepared admittedContext finalized
         homeIndex products >>= either throwIO pure
+      executableIndex <- case preparedPrivateDriver admittedContext of
+        Nothing -> pure homeIndex
+        Just driver -> do
+          unless (isJust (preparedStageInputs admittedContext)
+              && pmModule driver == tcg_mod (prTargetTcGblEnv (pprPipelineResult prepared))
+              && Map.notMember (pmModule driver) (preparedRetainedOriginals admittedContext)) $
+            throwIO WorldCellCorrupt
+          either throwIO pure (extendPrivateHomeIndex driver homeIndex)
       publishRowDonors
       let inventory = CurrentOriginalInventory
             { currentOriginalAvailability = availability
@@ -814,7 +824,7 @@ admitCurrentOriginalProducts originalInterfaces outDir prepared productContext =
             , currentOriginalExternalNames = Map.filter (`Set.member` preparedExternalBinders productContext)
                 externalNames
             , currentNativeInventory = nativeInventory
-            , admittedHomeIndex = homeIndex
+            , admittedHomeIndex = executableIndex
             }
       pure admittedContext {preparedCurrentOriginalInventory = Just inventory}
 
@@ -1021,11 +1031,14 @@ sealAdmittedNativeInventory prepared context finalized homeIndex products = do
       Execution.PackageOwner unit name seal -> NativeInventory.ExternalPackageInput . NativeInventory.CertifiedPackageEvidence
         . NativeInventory.CertifiedPackageOwner (Execution.ModuleOwnerKey unit name) <$> shape (Execution.parseSha256Hex seal)
 
-capturePreparedFinalization :: Maybe WorldStageInputs -> OriginalInterfaceArtifacts -> FilePath
+capturePreparedFinalization :: Maybe WorldStageInputs -> Maybe Module -> OriginalInterfaceArtifacts -> FilePath
   -> PreparedPipelineResult -> Set.Set (String,String) -> IO FinalizedModuleArtifacts
-capturePreparedFinalization inputs originals directory prepared freshOwners = do
+capturePreparedFinalization inputs private originals directory prepared freshOwners = do
   let environment = prHscEnv (pprPipelineResult prepared)
-      allFinalized = pprFinalizedModules prepared
+      allFinalized = case private of
+        Nothing -> pprFinalizedModules prepared
+        Just owner -> Map.filter ((/=owner) . mi_module . hm_iface . finalizedHomeModInfo)
+          (pprFinalizedModules prepared)
       evidence = preparedFreshDependencies prepared
       fresh = Map.filter (\original ->
         let owner = mi_module (hm_iface (finalizedHomeModInfo original))
@@ -1145,7 +1158,7 @@ data PendingSupport = PendingSupport
 -- only immutable raw leaves through the existing projection cache. This driver
 -- lives for one compiler result; completed body/raw nodes live in its universe.
 data OriginalProductWorklist = OriginalProductWorklist
-  { worklistStart :: Maybe TargetOutputRoots -> [PreparedModule] -> IO ()
+  { worklistStart :: Maybe (Set.Set SymbolIdentity) -> [PreparedModule] -> IO ()
   , worklistObserve :: PreparedModule -> IO ()
   , worklistComplete :: PreparedModule -> IO ()
   , worklistFinish :: IO ([PreparedModule],PreparedProductContext)
@@ -1202,10 +1215,31 @@ prepareOriginalProductsUsingCollectorWithReuse roots basis collector stable exec
   siblings <- case sourceInputs of
     Nothing -> pure (Map.unions (map pmSitedSiblings initial))
     Just inputs -> withPreparedWorldStageInputs inputs $ \prepared _ _ -> pure (pprFrozenSiblings prepared)
+  -- A private driver contributes executable code, never HOME products. Seed
+  -- support acquisition from the actual external edges of every requested
+  -- entry, including references reached through unexported local helpers.
+  let private demand = do
+        inputs <- maybe (throwIO WorldCellCorrupt) pure sourceInputs
+        owner <- withPreparedWorldStageInputs inputs $ \prepared _ _ ->
+          pure (tcg_mod (prTargetTcGblEnv (pprPipelineResult prepared)))
+        _ <- either throwIO pure (homeModuleProjectionScope basis owner)
+        case partition ((==owner) . pmModule) initial of
+          ([driver],rest) | Map.notMember owner acquired ->
+            pure (Just driver,rest,Just (demand driver))
+          _ -> throwIO WorldCellCorrupt
+  (driver,originals,demands) <- case roots of
+    Just (PrivateExecutableOutputRoots entry additional auxiliaries)
+      | entry == projectionEntry context ->
+          private $ \prepared -> Set.fromList (map preparedRootIdentity (preparedTargetReferences
+            context {projectionAuxiliaryRoots = additional ++ auxiliaries} [prepared]))
+      | otherwise -> throwIO WorldCellCorrupt
+    Just PrivateCheckedOnlyOutputRoots -> private (const Set.empty)
+    _ -> pure (Nothing,initial,Set.fromList . requiredOutputRoots <$> roots)
   worklist <- newOriginalProductWorklist basis completedRaw cache executor reuse env exact interfaces context external
-    (Set.fromList (map pmModule initial)) siblings sourceInputs acquired
-  worklistStart worklist roots initial
-  worklistFinish worklist
+    (Set.fromList (map pmModule originals)) siblings sourceInputs acquired
+  worklistStart worklist demands originals
+  (modules,products) <- worklistFinish worklist
+  pure (modules,products {preparedPrivateDriver = driver})
 
 newOriginalProductWorklist :: StageNativeInputBasis -> OriginalProjectionCollector -> PreparedBodyCache -> CompilerExecutor
   -> Maybe ReuseContext -> HscEnv -> Maybe ExactScope -> Map.Map ModuleName ModIface -> ProjectionContext
@@ -1331,8 +1365,7 @@ newOriginalProductWorklist pipelineBasis completedRaw cache executor reuse env e
       start roots initial = do
         -- Even a declaration with no runtime exports needs its checking
         -- module until a source can be issued with empty native coverage.
-        forM_ roots $ \selection ->
-          ensure (symbolOwner (projectionEntry context)) (Set.fromList (requiredOutputRoots selection))
+        forM_ roots (ensure (symbolOwner (projectionEntry context)))
         _ <- runCompilerTasks executor (lower interfaces) (\_ -> completed) initial
         pure ()
       symbolOwner identity = mkModule (stringToUnit (T.unpack (symbolUnit identity)))
@@ -1473,7 +1506,7 @@ newOriginalProductWorklist pipelineBasis completedRaw cache executor reuse env e
         reported <- atomicModifyIORef' reportedRef (\previous -> (True,previous))
         unless reported $ forM_ reuse $ \identity ->
           forM_ [OriginalRecovery,PreparedBody,RawProjection] (emitReuseComplete timing identity)
-        pure (modules,PreparedProductContext products basis admitted homeIndex (Just raw) (Just completedRaw) external Nothing Nothing emptyPreparedPackageOutputs)
+        pure (modules,PreparedProductContext products basis admitted homeIndex Nothing (Just raw) (Just completedRaw) external Nothing Nothing emptyPreparedPackageOutputs)
       samePhysical left right = do
         first <- evaluate left >>= makeStableName
         second <- evaluate right >>= makeStableName
@@ -1610,7 +1643,7 @@ writeCertifiedProductsKeeping
   -> [(String, WireProgram)] -> IO CertifiedOriginalProducts
 writeCertifiedProductsKeeping includes originalInterfaces outDir prepared productContext targets =
   writeCertifiedProductsKeepingWithOriginals includes originalInterfaces outDir prepared
-    (fmap (\products -> PreparedProductContext products (pprNativeInputBasis prepared) Map.empty (prepareHomeIndex (pprModules prepared)) Nothing Nothing Set.empty Nothing Nothing emptyPreparedPackageOutputs) productContext) targets
+    (fmap (\products -> PreparedProductContext products (pprNativeInputBasis prepared) Map.empty (prepareHomeIndex (pprModules prepared)) Nothing Nothing Nothing Set.empty Nothing Nothing emptyPreparedPackageOutputs) productContext) targets
 
 writeCertifiedProductsKeepingWithOriginals
   :: [FilePath] -> OriginalInterfaceArtifacts -> FilePath -> PreparedPipelineResult -> Maybe PreparedProductContext
@@ -1712,13 +1745,14 @@ stagedDeclarationInputReferences prepared (StagedOriginalProducts originals _ _ 
       (certifiedTargetContext originals)
     certifiedBinderInputClosure context roots
 
--- The generated target remains a physical output. Every other source and
+-- The generated target has an independent issuer. Every other source and
 -- lookup belongs to the same ordered capture that issued this stage.
 validateWorldDependencies :: WorldCellInputs -> DependencyEvidence -> IO WorldSources.VerifiedStageSources
 validateWorldDependencies world evidence = do
   let sources = worldCellSources world
       (target,sha) = worldCellSourceSnapshot world
-  checked <- WorldSources.verifyStageSources sources (DependencySource target (digestHex sha))
+      storage = maybe WorldSources.FileStage WorldSources.ResidentStage (worldCellResidentSource world)
+  checked <- WorldSources.verifyStageSources sources storage (DependencySource target (digestHex sha))
     (dependencySources evidence) >>= maybe (throwIO WorldCellUnavailable) pure
   either (const (throwIO WorldCellUnavailable)) pure $ do
     WorldSources.verifyResolutions sources (dependencyResolutions evidence)
@@ -1769,7 +1803,7 @@ writeCertifiedProducts delivery includes originalInterfaces outDir prepared prod
     capturedFinalization <- case issued >>= preparedCurrentOriginalInventory of
       Just inventory -> pure (currentOriginalFinalized inventory)
       Nothing -> timeDetailPhase timing "module_products" "capture_finalization" $
-        capturePreparedFinalization Nothing originalInterfaces outDir prepared
+        capturePreparedFinalization Nothing Nothing originalInterfaces outDir prepared
           (freshSourceOwners dependencies)
     (finalized,finalizedOutputs) <- materializeFinalizedModuleArtifactsWithOutputs fileOffer outDir capturedFinalization
     let retained = maybe Map.empty preparedRetainedOriginals issued
@@ -1872,7 +1906,9 @@ writeCertifiedProducts delivery includes originalInterfaces outDir prepared prod
             Just (StagedOriginalProducts previous _ _ _ _) -> certifiedTargetContext previous
       identity <- traverse worldStageProductIdentity (preparedStageInputs =<< issued)
       let target = tcg_mod (prTargetTcGblEnv (pprPipelineResult prepared))
-          targetKey = (T.pack (unitString (moduleUnit target)),T.pack (moduleNameString (moduleName target)))
+          targetKey = case issued >>= preparedPrivateDriver of
+            Just _ -> Nothing
+            Nothing -> Just (T.pack (unitString (moduleUnit target)),T.pack (moduleNameString (moduleName target)))
           issuer = fmap (\world -> (rowOwner,targetKey,fst (worldProductIdentityDigests world),supportVersions)) identity
           supportVersions producer seal members =
             let bodies = Map.fromList [((u,n),(iface,encoding,originalPackageSidecar product))

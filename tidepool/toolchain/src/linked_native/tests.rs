@@ -48,14 +48,17 @@ pub(crate) fn assert_actual_target_authentication(
             assert!(target.entry_occurrence().is_none());
             continue;
         };
-        assert_eq!(Some(entry.owner().occurrence()), target.entry_occurrence());
+        assert_eq!(
+            entry.owner().home().map(AcquiredNativeCode::occurrence),
+            target.entry_occurrence()
+        );
         assert_eq!(
             capture.requirement().type_artifact(),
             Some(&entry.binding().artifact.0),
             "direct target captures retain the complete leaf issued by their actual entry slot"
         );
         target
-            .verify_retained_slot(
+            .verify_slot_owner(
                 entry.owner(),
                 entry.global_index(),
                 entry.binding(),
@@ -100,9 +103,9 @@ pub(crate) fn assert_actual_target_authentication(
                         target.sources[&demander],
                         TargetHomeSource::CurrentStage(_)
                     ));
-                    assert_eq!(witness.demander(), demander);
+                    assert_eq!(witness.demander(), Some(demander));
                     (
-                        witness.owner(),
+                        witness.owner().unwrap(),
                         witness.global_index(),
                         witness.binding(),
                         witness.leaf(),
@@ -113,9 +116,9 @@ pub(crate) fn assert_actual_target_authentication(
                         target.sources[&demander],
                         TargetHomeSource::PriorProgramStage(_)
                     ));
-                    assert_eq!(witness.demander(), demander);
+                    assert_eq!(witness.demander(), Some(demander));
                     (
-                        witness.owner(),
+                        witness.owner().unwrap(),
                         witness.global_index(),
                         witness.binding(),
                         witness.leaf(),

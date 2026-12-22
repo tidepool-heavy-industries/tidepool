@@ -11,7 +11,9 @@ module Tidepool.CheckedCell
   , encodeCheckedTypeWitness, renderCheckedTypeWitness
   , validateOriginalInputTypeWitness, validateCheckedTypeWitnessBytes
   , NativeParsedModule, nativeParsedModule, nativeImportSyntax, nativeTypeUses, unannotatedModule, mapNativeModule, typecheckNativeModule
-  , typecheckNativeModuleWithDiagnostics
+  , typecheckNativeModuleWithDiagnostics, typecheckSegmentExpressionWithDiagnostics
+  , CheckedSegmentExpression, checkedSegmentEnvironment, checkedSegmentPlan
+  , checkedSegmentBody, checkedSegmentType, checkedSegmentEvidence, checkedSegmentFixities
   , ResolvedNativeSlots, resolveNativeAnnotations, applyNativeAnnotations, annotateNativeModule
   , rewriteHostInputType, rewriteRequestTypes
   ) where
@@ -29,11 +31,13 @@ import Tidepool.ExactHydration (OriginalInterfaceArtifacts, originalInterfaceSha
   , exactHomeInstancesFor, withExactHomeInstances)
 import Data.Maybe (catMaybes)
 import Numeric (showHex)
-import Control.Monad (forM, forM_, unless, replicateM)
+import Control.Exception (throwIO)
+import Control.Monad (forM, forM_, unless, replicateM, when)
+import Control.Monad.IO.Class (liftIO)
 import Data.IORef
-import Data.List (sortOn)
+import Data.List (partition, sortOn)
 import qualified Data.Text as T
-import Data.Generics (Data, cast, gmapM, mkM)
+import Data.Generics (Data, cast, everything, gmapM, mkM, mkQ)
 import GHC
 import GHC.Core.TyCo.FVs (tyCoVarsOfType)
 import GHC.Core.TyCo.Tidy (tidyTopType)
@@ -46,17 +50,31 @@ import GHC.Utils.Binary (openBinMem, withBinBuffer, unsafeUnpackBinBuffer)
 import Tidepool.TypePolicy (stabilizeEffectRows, NominalHead(..))
 import Tidepool.CanonicalTypeShape (captureClosedTypeShape, canonicalShapeExpressionBytes, canonicalShapeOwners)
 import Tidepool.CheckedCell.Internal (NativeParsedModule(..))
+import Tidepool.TypedSegment.Types (TypedSegmentPlan, typedSegmentPlanRoot,
+  TypedSegmentFailure(UnprovedRootAbstraction, UnprovedFixedUnitRoot))
 import Tidepool.ImportSyntax (RefinedImportSyntax, refinedParsedModule)
 import Tidepool.ImportSyntax.Internal (mapImportPreservingSource)
-import GHC.Driver.Env (lookupType, hsc_home_unit, hsc_NC, hscSetFlags)
+import GHC.Driver.Env (lookupType, hsc_home_unit, hsc_NC, hscSetFlags, hscUpdateFlags)
 import GHC.Driver.Main (hscTypecheckRenameWithDiagnostics)
-import GHC.Driver.Errors.Types (GhcMessage)
-import GHC.Types.Error (Messages)
-import GHC.Tc.Types (TcGblEnv)
+import GHC.Driver.Session (WarningFlag(Opt_WarnUnusedImports, Opt_WarnUnusedTopBinds), wopt, wopt_unset)
+import GHC.Driver.Errors.Types (GhcMessage(GhcTcRnMessage))
+import GHC.Types.Error (Messages, partitionMessages, unionMessages)
+import GHC.Types.SourceError (throwErrors)
+import GHC.Types.Basic (TypeOrKind(TypeLevel))
+import GHC.Tc.Types (TcGblEnv, tcg_top_loc, tcg_sigs, tcg_ksigs)
+import GHC.Data.Bag (Bag)
+import GHC.Tc.Errors.Types (HsDocContext(ExprWithTySigCtx))
+import GHC.Tc.Gen.Expr (tcCheckMonoExpr)
+import GHC.Tc.Gen.HsType (tcHsSigType)
+import GHC.Tc.Solver (captureTopConstraints, simplifyTop)
+import GHC.Tc.Types.Evidence (EvBind, TcEvBinds(EvBinds), HsWrapper(WpLet))
+import GHC.Tc.Types.Origin (UserTypeCtxt(ExprSigCtxt), ReportRedundantConstraints(NoRRC))
+import GHC.Tc.Utils.TcType (tcSplitSigmaTy)
+import GHC.Tc.Zonk.Type (zonkTopLExpr, zonkTcTypeToType)
 import GHC.Tc.Module (RenamedStuff)
 import GHC.Iface.Env (lookupOrig)
 import GHC.Iface.Load (importDecl)
-import GHC.Tc.Utils.Monad (initIfaceLoad, initIfaceLcl)
+import GHC.Tc.Utils.Monad (TcM, initIfaceLoad, initIfaceLcl, initTcWithGbl, failIfErrsM)
 import qualified GHC.Data.Maybe as MErr
 import GHC.Types.Name (nameModule_maybe, nameOccName, wiredInNameTyThing_maybe)
 import GHC.Types.Name.Occurrence
@@ -64,11 +82,25 @@ import GHC.Types.Name.Occurrence
 import GHC.Types.Name.Reader (rdrNameOcc)
 import GHC.Types.Name.Set (NameSet, emptyNameSet, isEmptyNameSet, unionNameSets, usesOnly)
 import GHC.Rename.Module (addTcgDUs)
+import GHC.Rename.Expr (rnLExpr)
+import GHC.Rename.HsType (rnHsSigType)
+import GHC.Rename.Names (reportUnusedNames)
 import GHC.Types.Unique.Set (nonDetEltsUniqSet)
 import GHC.Unit.Types (unitString)
 import GHC.Unit.Home (isHomeUnit, mkHomeModule)
 import GHC.Utils.Outputable hiding ((<>), text)
 import qualified GHC.Utils.Outputable as Outputable
+
+-- The segment, its evidence and its support scope are issued together by a
+-- single typecheck. The value is consumed within this frontend attempt.
+data CheckedSegmentExpression = CheckedSegmentExpression
+  { checkedSegmentEnvironment :: TcGblEnv
+  , checkedSegmentPlan :: TypedSegmentPlan
+  , checkedSegmentBody :: LHsExpr GhcTc
+  , checkedSegmentType :: Type
+  , checkedSegmentEvidence :: Bag EvBind
+  , checkedSegmentFixities :: [FixitySig GhcRn]
+  }
 
 data ExpressionLiftPlan = ExpressionEffectful | ExpressionPure
   deriving (Eq, Show)
@@ -274,16 +306,97 @@ typecheckNativeModule annotated = do
 typecheckNativeModuleWithDiagnostics
   :: HscEnv -> NativeParsedModule
   -> IO ((TcGblEnv, RenamedStuff), Messages GhcMessage)
-typecheckNativeModuleWithDiagnostics env annotated = do
+typecheckNativeModuleWithDiagnostics env annotated =
+  typecheckNativeModuleIn (nativeTypecheckScope env annotated) annotated
+
+nativeTypecheckScope :: HscEnv -> NativeParsedModule -> HscEnv
+nativeTypecheckScope env annotated =
+  exactHomeInstancesFor summary (hscSetFlags (ms_hspp_opts summary) env)
+  where summary = pm_mod_summary (nativeParsedModule annotated)
+
+typecheckNativeModuleIn :: HscEnv -> NativeParsedModule
+  -> IO ((TcGblEnv, RenamedStuff), Messages GhcMessage)
+typecheckNativeModuleIn local annotated = do
   let parsed = nativeParsedModule annotated
       summary = pm_mod_summary parsed
-      local = exactHomeInstancesFor summary (hscSetFlags (ms_hspp_opts summary) env)
       source = HsParsedModule
         { hpm_module = pm_parsed_source parsed
         , hpm_src_files = pm_extra_src_files parsed
         }
   ((environment, renamed), diagnostics) <- hscTypecheckRenameWithDiagnostics local summary source
   pure ((addNativeTypeUses annotated environment, renamed), diagnostics)
+
+-- Only the imports, defaults and genuine helper declarations go through
+-- module checking. The segment is one expression with a closed expected
+-- type. In particular no top-level binding for it enters the type environment.
+typecheckSegmentExpressionWithDiagnostics :: HscEnv -> TypedSegmentPlan -> NativeParsedModule
+  -> IO ((TcGblEnv, CheckedSegmentExpression), Messages GhcMessage)
+typecheckSegmentExpressionWithDiagnostics env plan annotated = do
+  (support, signature, expression) <- detachSegmentExpression plan annotated
+  let local = nativeTypecheckScope env support
+      summary = pm_mod_summary (nativeParsedModule support)
+      flags = ms_hspp_opts summary
+      deferred = [Opt_WarnUnusedImports, Opt_WarnUnusedTopBinds]
+      -- The expression can be the only use of an import or private helper.
+      supportEnv = hscUpdateFlags (\options -> foldl' wopt_unset options deferred) local
+  ((scope, _), supportMessages) <- typecheckNativeModuleIn supportEnv support
+  (messages, result) <- initTcWithGbl local scope (tcg_top_loc scope) $ do
+    (sig, signatureUses) <- rnHsSigType ExprWithTySigCtx TypeLevel signature
+    (renamed, expressionUses) <- rnLExpr expression
+    failIfErrsM
+    ((expected, checked), constraints) <- captureTopConstraints $ do
+      expected <- tcHsSigType (ExprSigCtxt NoRRC) sig
+      failIfErrsM
+      let (variables, predicates, _) = tcSplitSigmaTy expected
+      unless (null variables && null predicates) (liftIO (throwIO UnprovedFixedUnitRoot))
+      checked <- tcCheckMonoExpr renamed expected
+      pure (expected, checked)
+    evidence <- simplifyTop constraints
+    failIfErrsM
+    ty <- zonkTcTypeToType expected
+    (body, solved) <- zonkSegmentExpression checked evidence
+    let uses = unionNameSets [signatureUses, expressionUses]
+        completed = addTcgDUs scope (usesOnly uses)
+        fixities = everything (++) (mkQ [] (\fixity -> [fixity :: FixitySig GhcRn])) renamed
+    -- Signature warnings were already reported for the support declarations.
+    when (any (\warning -> wopt warning flags) deferred) $
+      reportUnusedNames (completed {tcg_sigs=emptyNameSet, tcg_ksigs=emptyNameSet}) (ms_hsc_src summary)
+    pure (CheckedSegmentExpression completed plan body ty solved fixities)
+  let (warnings, errors) = partitionMessages (GhcTcRnMessage <$> messages)
+  case result of
+    Nothing -> throwErrors errors
+    Just checked -> pure ((checkedSegmentEnvironment checked, checked),
+      unionMessages supportMessages warnings)
+
+-- GHC's expression zonker needs the dictionary binders in scope while
+-- traversing their uses. Separate our explicit wrapper only after that pass.
+zonkSegmentExpression :: LHsExpr GhcTc -> Bag EvBind -> TcM (LHsExpr GhcTc, Bag EvBind)
+zonkSegmentExpression (L loc body) evidence = do
+  zonked <- zonkTopLExpr (L loc (XExpr (WrapExpr (WpLet (EvBinds evidence)) body)))
+  case zonked of
+    L loc' (XExpr (WrapExpr (WpLet (EvBinds solved)) checked)) -> pure (L loc' checked, solved)
+    _ -> liftIO (throwIO UnprovedRootAbstraction)
+
+detachSegmentExpression :: TypedSegmentPlan -> NativeParsedModule
+  -> IO (NativeParsedModule, LHsSigType GhcPs, LHsExpr GhcPs)
+detachSegmentExpression plan annotated = do
+  let isRoot name = rdrNameOcc (unLoc name) == mkVarOcc (typedSegmentPlanRoot plan)
+      rootSignature (L _ (SigD _ (TypeSig _ names _))) = any isRoot names
+      rootSignature _ = False
+      rootBinding (L _ (ValD _ FunBind{fun_id = name})) = isRoot name
+      rootBinding _ = False
+      syntax = unLoc (pm_parsed_source (nativeParsedModule annotated))
+      (signatures, rest) = partition rootSignature (hsmodDecls syntax)
+      (bindings, declarations) = partition rootBinding rest
+  case (signatures, bindings) of
+    ([L _ (SigD _ (TypeSig _ [_] (HsWC _ signature)))],
+     [L _ (ValD _ FunBind{fun_matches=matches})])
+      | [L _ match] <- unLoc (mg_alts matches)
+      , [] <- unLoc (m_pats match)
+      , GRHSs _ [L _ (GRHS _ [] expression)] (EmptyLocalBinds _) <- m_grhss match -> do
+          support <- mapNativeModule (\(L loc source) -> pure (L loc (source {hsmodDecls=declarations}))) annotated
+          pure (support, signature, expression)
+    _ -> throwIO UnprovedRootAbstraction
 
 addNativeTypeUses :: NativeParsedModule -> TcGblEnv -> TcGblEnv
 addNativeTypeUses annotated environment

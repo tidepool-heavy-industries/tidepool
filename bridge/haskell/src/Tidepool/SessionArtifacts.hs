@@ -70,7 +70,7 @@ import Tidepool.Session
   ( Generation(..), SessionModule(..), SessionModuleKind(..)
   , mkThinSessionIfaceWithFixities, parseSessionModule, sessionBinderName
   , scaffoldTargetName, scaffoldOutputBase
-  , sessionModuleString, writeSessionIface, injectSessionIfaceWithBindings
+  , sessionModuleString, writeSessionIface, issueSessionIfaceWithBindings
   , CapturedSessionInterface, capturedSessionInterface, capturedSessionInterfaceEvidence )
 import Tidepool.Session (sessionHiPath)
 import Tidepool.ExactHydration
@@ -84,8 +84,7 @@ import Tidepool.CheckedCell (resolveCheckedSignature
 import Tidepool.DeclarationJoin (HostBindingInterfaceInput(..), BindingInterfacePurpose(..))
 import Tidepool.PackageWitness (PackageImportEvidence(..), CompilerProvidedImport(..), encodePackageImports
   , PackageRootSource, observationPackageSource, packageImportRootUsing)
-import qualified Crypto.Hash.SHA256 as SHA256
-import Numeric (showHex)
+import Tidepool.ArtifactBytes (ArtifactBytes, captureArtifactBytes, artifactSha256)
 import Tidepool.TypePolicy (rootTyConOfType, stabilizeEffectRows)
 import Tidepool.TypedSegment.Types
   ( PendingTypedSegment, pendingSegmentItems, typedItemPlan, typedItemCaptures
@@ -236,10 +235,8 @@ prepareTypedSegmentSessionBindings packageSource sources initial admitted segmen
         ValuePlacement generation -> pure (SessionModule ValMod (Generation generation))
         ExpressionPlacement -> throwIO (UnprovedCaptureBinding (plannedItemOrdinal (typedItemPlan item)))
   modules <- mapM itemModule [item | item <- items, not (null (typedItemCaptures item))]
-  let outputs = concatMap (sessionBindingPaths stagingRoot) modules
   unless (length modules == length (nub modules))
     (fail "typed segment repeats a session generation")
-  forM_ outputs refuseExisting
   authorities <- resolveHostBindingAuthorities sources (map persisted captures) initial admitted
   forM_ items $ \item -> forM_ (typedItemCaptures item) $ \capture -> do
     owner <- itemModule item
@@ -248,28 +245,21 @@ prepareTypedSegmentSessionBindings packageSource sources initial admitted segmen
         ++ occNameString (nameOccName (idName (typedCaptureIdentifier capture))))
       authorities (persisted capture)
   let representation capture = hostBindingRepresentationForType authorities (persisted capture)
-  (do
-    forM_ items $ \item -> unless (null (typedItemCaptures item)) $ do
-      owner <- itemModule item
-      let selected = typedItemCaptures item
-          occurrence = nameOccName . idName . typedCaptureIdentifier
-          fixities = [(occurrence capture, fixity) | capture <- selected
-            , Just fixity <- [typedCaptureFixity capture]]
-      iface <- mkThinSessionIfaceWithFixities initial owner
-        [(occurrence capture, persisted capture) | capture <- selected] fixities
-      writeSessionIface initial stagingRoot owner iface
-      writeSessionBindingEvidence packageSource initial stagingRoot owner (map persisted selected)
-    (env, reversed) <- foldM (hydrateItem persisted representation itemModule) (initial, []) items
-    pure (PreparedTypedSegmentBindings env (reverse reversed)
-      [value | capture <- captures, Just value <- [representation capture]]))
-    `onException` removeExisting outputs
+  (env, reversed) <- foldM (hydrateItem persisted representation itemModule) (initial, []) items
+  pure (PreparedTypedSegmentBindings env (reverse reversed)
+    [value | capture <- captures, Just value <- [representation capture]])
   where
     hydrateItem persisted representation itemModule (env, completed) item = do
       let selected = typedItemCaptures item
           ordinal = plannedItemOrdinal (typedItemPlan item)
       if null selected then pure (env, UncapturedTypedItem ordinal : completed) else do
         owner <- itemModule item
-        (hydrated, globals, captured) <- injectSessionIfaceWithBindings stagingRoot owner env
+        let occurrence = nameOccName . idName . typedCaptureIdentifier
+            fixities = [(occurrence capture, fixity) | capture <- selected
+              , Just fixity <- [typedCaptureFixity capture]]
+            binders = [(occurrence capture, persisted capture) | capture <- selected]
+        (hydrated, globals, captured) <- issueSessionIfaceWithBindings stagingRoot owner env binders fixities
+          (sessionBindingEvidence packageSource initial owner (map snd binders))
         let expectedOwner = fst (capturedSessionInterface captured)
             occurrences = map (nameOccName . idName) globals
         unless (length globals == length selected && length occurrences == length (nub occurrences)
@@ -284,9 +274,9 @@ prepareTypedSegmentSessionBindings packageSource sources initial admitted segmen
             && eqType (idType global) (idType original))
             (fail "typed capture differs from its hydrated session type")
           pure (original, global)
-        binders <- maybe (fail "captured typed item has no hydrated binders") pure
+        capturedBinders <- maybe (fail "captured typed item has no hydrated binders") pure
           (NE.nonEmpty (zipWith (captureBinder owner representation) selected (map snd pairs)))
-        pure (hydrated, CapturedTypedItem ordinal owner binders pairs captured : completed)
+        pure (hydrated, CapturedTypedItem ordinal owner capturedBinders pairs captured : completed)
 
     captureBinder owner representation capture global = CapturedBoundBinder
         (occNameString (nameOccName (idName global))) (stableVarId (idName global))
@@ -295,7 +285,7 @@ prepareTypedSegmentSessionBindings packageSource sources initial admitted segmen
         (renderType (typedCaptureType capture)) (idType global)
         (hostBindingRepresentationAuthority <$> representation capture)
 
--- Publish only the immutable bytes that supplied the substituted global Ids.
+-- Publish only the immutable bytes issued alongside the substituted global Ids.
 -- Exclusive links refuse an existing generation, including a racing publisher;
 -- the masked link/record pair makes cancellation rollback own exactly its files.
 -- Keep publication under the caller's final request completion. A receipt
@@ -326,10 +316,6 @@ withTypedSegmentSessionPublication root (PreparedTypedSegmentBindings _ items _)
             createLink temporary path
             modifyIORef' created (path :))
   (forM_ files publish >> complete) `onException` (readIORef created >>= removeExisting)
-
-sessionBindingPaths :: FilePath -> SessionModule -> [FilePath]
-sessionBindingPaths root owner = let path = sessionHiPath root owner
-  in [path, path ++ ".packages", path ++ ".requirements"]
 
 refuseExisting :: FilePath -> IO ()
 refuseExisting path = do
@@ -429,7 +415,12 @@ writeNativeSessionBindings hsc generation root bindings fixities = do
       binders = [binder | (binder, _, _) <- built]
   iface <- mkThinSessionIfaceWithFixities hsc sessionModule [(occ, ty) | (_, occ, ty) <- built] fixities
   writeSessionIface hsc root sessionModule iface
-  writeSessionBindingEvidence observationPackageSource hsc root sessionModule [persisted | (_, _, persisted, _) <- bindings]
+  let path = sessionHiPath root sessionModule
+  body <- captureArtifactBytes <$> BS.readFile path
+  (packages,requirements) <- sessionBindingEvidence observationPackageSource hsc sessionModule
+    [persisted | (_, _, persisted, _) <- bindings] body
+  BS.writeFile (path ++ ".packages") packages
+  BS.writeFile (path ++ ".requirements") requirements
   forM_ binders $ \(BoundBinder name varId moduleName tier displayType rootHead hostAuthority) ->
     hPutStrLn stderr $ "  Wrote session iface: " ++ moduleName ++ " (" ++ name
       ++ " :: " ++ displayType ++ ", " ++ show tier ++ ", root " ++ show rootHead
@@ -438,10 +429,10 @@ writeNativeSessionBindings hsc generation root bindings fixities = do
 
 -- The same interface writer seals package and nominal type requirements for
 -- both legacy single-item binding and the typed segment batch.
-writeSessionBindingEvidence :: PackageRootSource -> HscEnv -> FilePath -> SessionModule -> [Type] -> IO ()
-writeSessionBindingEvidence packageSource hsc root sessionModule persistedTypes = do
-  let path = sessionHiPath root sessionModule
-      owners = nub [owner | ty <- persistedTypes
+sessionBindingEvidence :: PackageRootSource -> HscEnv -> SessionModule -> [Type] -> ArtifactBytes
+  -> IO (BS.ByteString,BS.ByteString)
+sessionBindingEvidence packageSource hsc sessionModule persistedTypes body = do
+  let owners = nub [owner | ty <- persistedTypes
         , constructor <- nonDetEltsUniqSet (tyConsOfType ty)
         , Just owner <- [nameModule_maybe (tyConName constructor)]]
       home = homeUnitAsUnit (hsc_home_unit hsc)
@@ -449,15 +440,12 @@ writeSessionBindingEvidence packageSource hsc root sessionModule persistedTypes 
         | owner <- owners, moduleUnit owner == home]
   roots <- forM [owner | owner <- owners, moduleUnit owner /= home, owner /= gHC_PRIM] $ \owner ->
     packageImportRootUsing packageSource hsc owner >>= either fail pure
-  bytes <- BS.readFile path
-  let digest = concatMap (\byte -> let rendered = showHex byte "" in
-        replicate (2 - length rendered) '0' ++ rendered) (BS.unpack (SHA256.hash bytes))
-      artifact = ExactIfaceArtifact (unitString home) (sessionModuleString sessionModule) path digest requirements
+  let artifact = ExactIfaceArtifact (unitString home) (sessionModuleString sessionModule) "" (artifactSha256 body) requirements
       text = encodeString . T.pack
-  BS.writeFile (path ++ ".packages") (encodePackageImports artifact (PackageImportEvidence roots [CompilerPrimitive | gHC_PRIM `elem` owners]))
-  BS.writeFile (path ++ ".requirements") (toStrictByteString
-    (encodeListLen (fromIntegral (length requirements))
-      <> foldMap (\(unit,owner) -> encodeListLen 2 <> text unit <> text owner) requirements))
+      packages = encodePackageImports artifact (PackageImportEvidence roots [CompilerPrimitive | gHC_PRIM `elem` owners])
+      nominal = toStrictByteString (encodeListLen (fromIntegral (length requirements))
+        <> foldMap (\(unit,owner) -> encodeListLen 2 <> text unit <> text owner) requirements)
+  pure (packages,nominal)
 
 -- Resolve the compiler wrapper's returned variables before looking up fixities.
 -- Renamed Names distinguish nested and shadowed declarations with the same

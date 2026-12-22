@@ -1,6 +1,6 @@
 {-# LANGUAGE DataKinds #-}
 
-module ModuleProductCatalogB (consumeSafe, consumeDependentProgress, independentValue) where
+module ModuleProductCatalogB (consumeViaHelper, consumeSafe, consumeDependentProgress, independentValue) where
 
 import Control.Monad.Freer (Eff)
 import Tidepool.Agent.Reply.Internal (ReplyError, Replies)
@@ -17,3 +17,7 @@ consumeDependentProgress = dependentProgress
 {-# NOINLINE independentValue #-}
 independentValue :: Int
 independentValue = 17
+
+{-# NOINLINE consumeViaHelper #-}
+consumeViaHelper :: Int
+consumeViaHelper = consumeSafe + 2

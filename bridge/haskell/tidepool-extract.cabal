@@ -9,6 +9,7 @@ extra-source-files:
   lib/Tidepool/Aeson/Scientific.hs
   lib/Tidepool/Aeson/Value.hs
   lib/Tidepool/Command/Types.hs
+  lib/Tidepool/Internal/CellExpression.hs
   lib/Tidepool/QQ/Bash.hs
   lib/Tidepool/Data/Text.hs
   lib/Tidepool/Data/Time.hs

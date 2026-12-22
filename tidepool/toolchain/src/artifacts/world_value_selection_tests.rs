@@ -214,8 +214,7 @@ fn prepare_checked_value_type_pair(
                             "../../tests/fixtures/world-native/WorldTypeCaptured.hs"
                         )
                         .into(),
-                        template,
-                        turn_templates: Vec::new(),
+                        environment: tidepool_extract_cmd::WorldCellEnvironment::Custom(template),
                     }),
                     Some(operand),
                 )?;
@@ -516,8 +515,9 @@ fn real_world_value_selection_preserves_physical_owner_and_item_prefix() {
             visible.world(),
             Arc::new(tidepool_extract_cmd::WorldCellRecipe {
                 source: "borrowedCapture :: Int\nborrowedCapture = supplied\n".into(),
-                template: include_str!("../../tests/fixtures/world-native/CellTemplate.hs").into(),
-                turn_templates: Vec::new(),
+                environment: tidepool_extract_cmd::WorldCellEnvironment::Custom(
+                    include_str!("../../tests/fixtures/world-native/CellTemplate.hs").into(),
+                ),
             }),
             None,
         )?;
@@ -785,6 +785,77 @@ fn real_world_value_selection_preserves_physical_owner_and_item_prefix() {
 }
 
 #[test]
+#[ignore = "requires the declared rooted compiler service"]
+fn same_cell_nominal_values_share_only_their_issued_type_dependencies() {
+    let (prepared, admission) = settle(|| {
+        let (endpoint, world, source) = open_world_with_primary_and_module(
+            None,
+            include_bytes!("../../tests/fixtures/world-native/WorldTypeNominal.hs"),
+            None,
+        )?;
+        let template = include_str!("../../tests/fixtures/world-native/CellTemplate.hs").replace(
+            "{{CELL_IMPORTS}}",
+            "import qualified Module as Nominal\n{{CELL_IMPORTS}}",
+        );
+        let checked = prepare_checked_with_template(
+            &endpoint,
+            &world,
+            &source,
+            "let firstToken = Nominal.token\nlet secondToken = Nominal.token".into(),
+            None,
+            &[(51, "firstToken"), (52, "secondToken")],
+            template,
+        )?;
+        assert_eq!(checked.stages().len(), 1);
+        prepare_world_cell_program(checked)
+    });
+    let program = prepared.seal(&admission).unwrap();
+    let values = program
+        .items()
+        .iter()
+        .map(|item| {
+            item.native()
+                .unwrap()
+                .value_interface_certificate()
+                .unwrap()
+        })
+        .collect::<Vec<_>>();
+    let [first, second] = values.as_slice() else {
+        panic!("two independent value outputs")
+    };
+    let first_leaf = first.type_product().test_leaf_row_owner();
+    let second_leaf = second.type_product().test_leaf_row_owner();
+    assert!(!std::sync::Weak::ptr_eq(&first_leaf, &second_leaf));
+    let dependencies = first.type_product().dependencies();
+    assert!(!dependencies.is_empty());
+    assert_eq!(
+        dependencies.len(),
+        second.type_product().dependencies().len()
+    );
+    for (binding, row) in dependencies {
+        let sibling = &second.type_product().dependencies()[binding];
+        assert!(row.entry().same_issued_facts(sibling.entry()));
+        assert!(std::sync::Weak::ptr_eq(
+            &row.test_row_owner(),
+            &sibling.test_row_owner()
+        ));
+        for part in row.parts().unwrap() {
+            assert!(!part.path.try_exists().unwrap());
+        }
+    }
+    let shared = dependencies.values().next().unwrap().test_row_owner();
+    let survivor = second.clone();
+    drop(values);
+    drop(program);
+    assert!(first_leaf.upgrade().is_none());
+    assert!(shared.upgrade().is_some());
+    assert!(second_leaf.upgrade().is_some());
+    drop(survivor);
+    assert!(shared.upgrade().is_none());
+    assert!(second_leaf.upgrade().is_none());
+}
+
+#[test]
 #[ignore = "requires the declared rooted compiler service; toolchain_world_produced_value_prefix_test owns it"]
 fn real_world_produced_value_prefix_preserves_closed_indexes_without_an_operand() {
     let ((prepared, foreign_operation), admission) = settle(|| {
@@ -990,11 +1061,12 @@ fn assert_private_future_dependency(
         let entry = crate::checked_cell::CheckedTypedEntry::issue_world_item(
             checked,
             index,
-            artifact.prepared_shared(),
+            &artifact.bind_package_program(),
             &segment.source().generated_source_owner(),
             &certified.data().recovery_products,
+            &physical,
         )?;
-        let entry_key = entry.native_group_key();
+        let entry_key = entry.native_group_key().unwrap();
         let values = segment
             .originals
             .selected_value_entries(&certified.data().value_interfaces)
@@ -1170,9 +1242,10 @@ fn assert_private_future_dependency(
             let later_entry = crate::checked_cell::CheckedTypedEntry::issue_world_item(
                 checked,
                 2,
-                later_artifact.prepared_shared(),
+                &later_artifact.bind_package_program(),
                 &segment.source().generated_source_owner(),
                 &certified.data().recovery_products,
+                &physical,
             )?;
             let before_refusal = inventory.metrics().issued_scope_nodes;
             let refusal = inventory.select_native_target(
@@ -1515,7 +1588,7 @@ fn real_cached_home_world_item_admits_its_package_roots() {
         let template = include_str!("../../tests/fixtures/world-native/PackageCellTemplate.hs")
             .replace(
                 "{{CELL_IMPORTS}}",
-                "import qualified CachedPackageWorldHome as Cached\n{{CELL_IMPORTS}}",
+                "import qualified\n  CachedPackageWorldHome as Cached\n{{CELL_IMPORTS}}",
             );
         let checked = prepare_checked_with_template(
             endpoint,
@@ -1590,8 +1663,7 @@ fn real_cached_home_world_item_admits_its_package_roots() {
             .is_empty());
         let prepared =
             PreparedValueSourceSupport::new(context.clone(), item.source_lexical()).unwrap();
-        let templates = ["import qualified CachedPackageWorldHome as Cached".to_owned()];
-        let capture = CapturedTemplateImports::capture(&original, &templates)
+        let capture = CapturedTemplateImports::capture_fixture(&original, [owner.clone()])
             .unwrap()
             .unwrap();
         let work = HostWorkObservation::new();
@@ -1720,8 +1792,7 @@ mod active_only {
                     &world,
                     Arc::new(tidepool_extract_cmd::WorldCellRecipe {
                         source: "let answer = 42".into(),
-                        template: include_str!("../../tests/fixtures/world-native/CellTemplate.hs").into(),
-                        turn_templates: Vec::new(),
+                        environment: tidepool_extract_cmd::WorldCellEnvironment::Custom(include_str!("../../tests/fixtures/world-native/CellTemplate.hs").into()),
                     }),
                     None,
                 )
@@ -2251,8 +2322,7 @@ fn fresh_support_slices_link_distinct_exports_across_world_successors() {
                 &world,
                 Arc::new(tidepool_extract_cmd::WorldCellRecipe {
                     source: format!("{prefix}\n{bindings}"),
-                    template,
-                    turn_templates: Vec::new(),
+                    environment: tidepool_extract_cmd::WorldCellEnvironment::Custom(template),
                 }),
                 None,
             )?;
@@ -2353,8 +2423,7 @@ fn prior_source_home_links_bind_first_packagefree_and_packageful_targets() {
                     "../../tests/fixtures/world-native/PriorSourceFirstDemands.hs"
                 )
                 .into(),
-                template,
-                turn_templates: Vec::new(),
+                environment: tidepool_extract_cmd::WorldCellEnvironment::Custom(template),
             }),
             None,
         )?;
@@ -2654,8 +2723,7 @@ fn same_stage_home_package_history_is_coherent_for_later_demand() {
                 &world,
                 Arc::new(tidepool_extract_cmd::WorldCellRecipe {
                     source: lines.join("\n"),
-                    template,
-                    turn_templates: Vec::new(),
+                    environment: tidepool_extract_cmd::WorldCellEnvironment::Custom(template),
                 }),
                 None,
             )?;
@@ -3048,8 +3116,7 @@ fn prepare_checked_with_template(
         world,
         Arc::new(tidepool_extract_cmd::WorldCellRecipe {
             source: body,
-            template,
-            turn_templates: Vec::new(),
+            environment: tidepool_extract_cmd::WorldCellEnvironment::Custom(template),
         }),
         operand,
     )?;

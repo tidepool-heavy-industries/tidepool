@@ -13,8 +13,8 @@ impl OutputSink for FixtureOutput {
 }
 
 use crate::session::{
-    resident_cell_check_template, resident_workbench_templates, turn, PrivateExecutionAdmission,
-    RuntimeLexicalScopeLease, RuntimeOriginalSource, SourceImports, WorldInspectionError,
+    resident_cell_check_template, turn, PrivateExecutionAdmission, RuntimeLexicalScopeLease,
+    RuntimeOriginalSource, SourceImports, WorldInspectionError,
 };
 
 /// Independent of installer occupancy and permit issuance. A typed capture
@@ -291,8 +291,9 @@ pub(in crate::session) fn world_recipe(
 ) -> Arc<tidepool_extract_cmd::WorldCellRecipe> {
     Arc::new(tidepool_extract_cmd::WorldCellRecipe {
         source: specification.cell_source().to_owned(),
-        template: specification.template_source().to_owned(),
-        turn_templates: specification.turn_templates().to_vec(),
+        environment: tidepool_extract_cmd::WorldCellEnvironment::Custom(
+            specification.template_source().to_owned(),
+        ),
     })
 }
 
@@ -524,26 +525,11 @@ pub(in crate::session) fn fixture_cell_recipe(
     source: &str,
     imports: &SourceImports,
 ) -> Arc<tidepool_extract_cmd::WorldCellRecipe> {
-    use crate::session::TemplateSelector;
     let template =
         resident_cell_check_template(&recipe.preamble, &recipe.row, &imports.template_text());
-    let templates =
-        resident_workbench_templates(&recipe.preamble, &recipe.row, &imports.template_text());
     Arc::new(tidepool_extract_cmd::WorldCellRecipe {
         source: source.to_owned(),
-        template,
-        turn_templates: templates
-            .into_iter()
-            .map(|template| {
-                let kind = match template.kind {
-                    TemplateSelector::Decl => "decl",
-                    TemplateSelector::Bind => "bind",
-                    TemplateSelector::BindDiscard => "binddiscard",
-                    TemplateSelector::Expr => "expr",
-                };
-                (kind.to_owned(), template.source)
-            })
-            .collect(),
+        environment: tidepool_extract_cmd::WorldCellEnvironment::Custom(template),
     })
 }
 

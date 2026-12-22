@@ -1,6 +1,7 @@
 module Tidepool.CborEncode
   ( encodeMetadata
   , encodeTurnOut
+  , encodePrivateBind
   , encodeAsks
   , encodeCellOut
   , encodeBoundBinder
@@ -113,13 +114,8 @@ encodeTurnOut turnOut = toStrictByteString $ case turnOut of
     <> (encodeListLen 3 <> encodeTextList bs <> encodeExportItems items
         <> encodeDeclarationSource source)
   TBind bs var bbs aks wrapped ->
-    encodeListLen 2 <> encodeString "Bind"
-    <> (encodeListLen 5
-        <> encodeTextList bs
-        <> encodeInt var
-        <> encodeBoundBinders bbs
-        <> encodeAsks aks
-        <> encodeString wrapped)
+    encodeListLen 2 <> encodeString "Bind" <> encodeListLen 5
+    <> bindFields bs var bbs aks <> encodeString wrapped
   TExpr var aks wrapped ->
     encodeListLen 2 <> encodeString "Expr"
     <> (encodeListLen 3
@@ -127,7 +123,17 @@ encodeTurnOut turnOut = toStrictByteString $ case turnOut of
         <> encodeAsks aks
         <> encodeString wrapped)
 
--- | Matched whole-cell observations, version 2. The payload contains items,
+-- The checked stage already owns the exact source for every private item.
+encodePrivateBind :: [Text] -> [BoundBinder] -> [YieldSite] -> ByteString
+encodePrivateBind bs bbs aks = toStrictByteString $
+  encodeListLen 2 <> encodeString "PrivateBind" <> encodeListLen 4
+  <> bindFields bs 0 bbs aks
+
+bindFields :: [Text] -> Int -> [BoundBinder] -> [YieldSite] -> Encoding
+bindFields bs var bbs aks =
+  encodeTextList bs <> encodeInt var <> encodeBoundBinders bbs <> encodeAsks aks
+
+-- | Matched whole-cell observations, version 3. The payload contains items,
 -- diagnostic pins, checked source, the authored prologue and expression plans.
 -- Exact native signatures live in the separately authenticated checked receipt.
 encodeCellOut

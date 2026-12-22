@@ -31,7 +31,7 @@ module Tidepool.ExecutionProjection
   , inheritOriginalProjectionOwner, inheritReboundOriginalProjections, evictOriginalProjectionMatching, projectCachedOriginalHomeModuleProducts
   , lookupCachedOriginalHomeModuleProducts, lookupCachedOriginalWithTops, projectCachedOriginalWithTops
   , IndexedOriginal, indexedOriginalModule, indexedOriginalRaw, indexedOriginalSymbols
-  , assembleOriginalHomeIndex, forceHomeNames
+  , assembleOriginalHomeIndex, extendPrivateHomeIndex, forceHomeNames
   , rawOriginalProductOwner, rawOriginalProductBinders, rawOriginalProductDemands
   , SupportSelection, beginSupportSelection, extendSupportSelection, finishSupportSelection
   , rawProjectionObservation, observeRawOriginalGroupWork
@@ -69,7 +69,7 @@ module Tidepool.ExecutionProjection
   , TextUnitAuthority(..)
   ) where
 
-import Control.Exception (evaluate)
+import Control.Exception (evaluate, throwIO)
 import Data.Unique qualified as Issuance
 import Control.Concurrent.MVar (MVar, newMVar, readMVar, modifyMVar, modifyMVar_)
 import Control.Monad (foldM, forM, forM_, unless, when, zipWithM)
@@ -95,7 +95,7 @@ import Tidepool.ExactScope (ExactInputOwner, WorldOriginalReference, lookupModul
 import Tidepool.StageNativeInventory
   ( StageNativeInputBasis, HomeModuleProjectionScope, NativeInventoryError(..), basisOriginalBindings
   , homeModuleProjectionScope, homeProjectionKeepsGroup
-  , TargetProjectionScope, targetLocalBinders, targetOriginalBindings
+  , TargetProjectionScope, privateTargetEntries, targetLocalBinders, targetOriginalBindings
   , OriginalDemandSeed(..), OriginalExternalDemand, originalExternalHomeGroups, originalExternalHomeImports
   , originalExternalPriorHomeGroups, originalExternalHistoricalHomeImports )
 import Tidepool.OriginalProductRoots (PriorHomeGroup)
@@ -1693,15 +1693,15 @@ attachPreparedPackageDemand (PreparedPackageProjection candidate _ _ attach) dem
 -- whose executable view is empty. Only active groups supply recovery facts.
 data PreparedHomeSelection = PreparedHomeSelection
   ProjectionContext PreparedHomeIndex (Set SymbolIdentity) [(PreparedModule, UniqSet Unique)]
-  [(PreparedModule, (Map Word64 [ReferenceFact], [(Id, [Unique])]))]
+  [(PreparedModule, (Map Word64 [ReferenceFact], [(Id, [Unique])]))] !(Maybe Module)
 
 homeSelectionContext :: PreparedHomeSelection -> ProjectionContext
-homeSelectionContext (PreparedHomeSelection context _ _ _ _) = context
+homeSelectionContext (PreparedHomeSelection context _ _ _ _ _) = context
 
 homeSelectionWith :: ProjectionContext -> PreparedHomeIndex
   -> (PreparedModule -> UniqSet Unique -> PreparedModule) -> PreparedHomeSelection
 homeSelectionWith context index select = PreparedHomeSelection context index
-  (originalImportSymbols context) views facts
+  (originalImportSymbols context) views facts Nothing
   where
     views = [(select prepared definitions,definitions)
       | (prepared,definitions) <- homeModuleDefinitions index]
@@ -1729,27 +1729,47 @@ prepareTargetHomeSelection timing scope basis index = do
         | otherwise = filterPreparedBindings (isLocal . fst) prepared
       isLocal binding = any ((`elementOfUniqSet` selected) . varUnique) (topBinders binding)
         && keepPreparedTop context binding
-      narrowed@(PreparedHomeSelection _ _ imported _ facts) = homeSelectionWith context index select
+      narrowed@(PreparedHomeSelection _ _ imported _ facts _) = homeSelectionWith context index select
       uncovered identity = identity `Set.notMember` local && identity `Set.notMember` imported
         && Map.notMember identity (projectionRetainedGenerations context)
       fallback = any (\aux -> uncovered aux && any (Map.member aux) (homeSeedIndexes index))
           (projectionAuxiliaryRoots context)
         || or [uncovered identity | (_,(_,edges)) <- facts, (_,uses) <- edges, unique <- uses
               , Just identity <- [lookupUFM_Directly (homeTopIdentities index) unique]]
-      chosen = if fallback then prepareHomeSelection context index else narrowed
+  (chosen,expanded) <- case privateTargetEntries scope of
+    Nothing -> pure (if fallback then prepareHomeSelection context index else narrowed, fallback)
+    Just entries -> do
+      let entry = projectionEntry context
+          owner = symbolOwner entry
+      driver <- case filter ((==owner) . pmModule) (indexedHomeModules index) of
+        [prepared] | take 1 entries == [entry] -> pure prepared
+        _ -> throwIO (TargetRootWithoutCurrentGroup entry)
+      let localNames = preparedTopIdentityBindings [driver]
+          localSymbols = Set.fromList (Map.elems localNames)
+      forM_ entries $ \root -> unless (Set.member root localSymbols) $
+        throwIO (TargetRootWithoutCurrentGroup root)
+      forM_ (Map.toList localNames) $ \(name,identity) ->
+        when (symbolOwner identity /= owner || Map.member name (projectionCurrentOriginals context)
+            || Map.member identity (projectionRetainedGenerations context)) $
+          throwIO (NativeInventoryBinderConflict identity)
+      let driverOnly prepared _
+            | pmModule prepared == owner = prepared
+            | otherwise = emptyPreparedBindingView prepared
+          PreparedHomeSelection _ _ originals views active _ = homeSelectionWith context index driverOnly
+      pure (PreparedHomeSelection context index originals views active (Just owner), False)
   when timing $ do
-    let PreparedHomeSelection _ _ _ _ active = chosen
+    let PreparedHomeSelection _ _ _ _ active _ = chosen
     emitCount timing "prepared_recover_home_groups" (fromIntegral (sum
       [length (pmBindings prepared) | (prepared,_) <- active]))
     emitCount timing "prepared_recover_home_owners" (fromIntegral (length active))
-    emitCount timing "prepared_recover_home_scope_fallback" (if fallback then 1 else 0)
+    emitCount timing "prepared_recover_home_scope_fallback" (if expanded then 1 else 0)
   pure chosen
 
 -- The immutable HOME graph has no reached roots yet. Targets and replacement
 -- rounds start from these same facts, never from a sibling's visited groups.
 homeRecoveryBasis :: PreparedHomeSelection
   -> (ProjectionContext, PreparedHomeIndex, PreparedReachability, PreparedReferenceWorklist)
-homeRecoveryBasis (PreparedHomeSelection context index _ views facts) =
+homeRecoveryBasis (PreparedHomeSelection context index _ views facts _) =
   (context, index, initialReach, initialReferences)
   where
     definitions = foldl' unionUniqSets emptyUniqSet (map snd views)
@@ -1841,7 +1861,7 @@ projectPreparedPackageProjection :: PreparedBodyCache -> HscEnv -> [HostBindingR
   -> [PreparedComponents] -> [PreparedComponents] -> PreparedReachability -> Maybe StaticPackageGraph
   -> IO (Either ProjectionError PreparedPackageProjection)
 projectPreparedPackageProjection cache env hostBindings targetName
-    (PreparedHomeSelection basis index originalIdentities views _) extraHome components reach offered = runExceptT $ do
+    (PreparedHomeSelection basis index originalIdentities views _ private) extraHome components reach offered = runExceptT $ do
   let context = basis {projectionEntry = (projectionEntry basis) {symbolOccurrence = targetName}}
       recoveredHome = concatMap preparedComponentModules extraHome
       home = indexedHomeModules index ++ recoveredHome
@@ -1888,9 +1908,17 @@ projectPreparedPackageProjection cache env hostBindings targetName
     liftEither (finishProjection context modules identities selectedHome)
   candidate <- liftEither $ projectPreparedCandidateWithImports (WholeProgramScope originalIdentities imported) hostBindings
     checkedContext selected checkedIdentities
-  let localHomeBindings = Set.fromList
-        [identity | identity <- candidateBindingIdentities candidate, isHomeUnit (symbolOwner identity)]
-      attach (target, constructors) demand originalImports ticket =
+  -- Only definitions duplicated in issued HOME products seed their native
+  -- groups. A private target closes its own tops and imports support directly.
+  localHomeBindings <- case private of
+    Nothing -> pure (Set.fromList
+      [identity | identity <- candidateBindingIdentities candidate, isHomeUnit (symbolOwner identity)])
+    Just owner -> do
+      unless (null extraHome && all ((==owner) . symbolOwner) (candidateBindingIdentities candidate)
+          && all ((/=owner) . symbolOwner . globalIdentity) (candidateGlobals candidate)) $
+        throwError (InvalidPreparedRepresentation "private target did not close precisely over its driver")
+      pure Set.empty
+  let attach (target, constructors) demand originalImports ticket =
         let targetImports = [globalIdentity global | global <- programGlobals target, isPackageImport global]
             program = omitAbsentArguments targetImports imported target
             bytes = encodeWireProgram program
@@ -2502,6 +2530,27 @@ assembleOriginalHomeIndex rows
     definitions = [(prepared,us) | IndexedOriginal prepared _ _ (ModuleTops _ _ us _) <- rows]
     identities = foldl' plusUFM emptyVarEnv [ids | ModuleTops ids _ _ _ <- indexes]
     seeds = [table | ModuleTops _ _ _ table <- indexes]
+
+-- Extend only the executable view. The issued native inventory and all of
+-- its cached support indexes stay independent of the private driver's tops.
+extendPrivateHomeIndex :: PreparedModule -> PreparedHomeIndex
+  -> Either NativeInventoryError PreparedHomeIndex
+extendPrivateHomeIndex driver index
+  | Set.member (pmModule driver) (homeDefiningOwners index)
+    || not (Map.disjoint (indexedHomeNames index) (indexedHomeNames local))
+    || not (Map.disjoint (indexedHomeNames index) (homeStableSpellings local))
+    || not (Map.disjoint (indexedHomeNames local) (homeStableSpellings index)) =
+      Left (NativeInventoryBackingFailure "private driver overlaps an admitted HOME owner or binder")
+  | otherwise = Right (PreparedHomeIndex
+      (homeModulesInOrder local ++ homeModulesInOrder index)
+      (homeModuleDefinitions local ++ homeModuleDefinitions index)
+      (plusUFM (homeTopIdentities index) (homeTopIdentities local))
+      (Map.union (indexedHomeNames local) (indexedHomeNames index))
+      (homeSeedIndexes local ++ homeSeedIndexes index)
+      (Map.union (homeStableSpellings local) (homeStableSpellings index))
+      (Set.insert (pmModule driver) (homeDefiningOwners index)))
+  where
+    local = prepareHomeIndex [driver]
 
 indexedHomeModules :: PreparedHomeIndex -> [PreparedModule]
 indexedHomeModules = homeModulesInOrder

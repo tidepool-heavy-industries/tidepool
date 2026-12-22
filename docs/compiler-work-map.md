@@ -48,8 +48,8 @@ boundaries, not disjoint timing phases.
 missing configuration refuses. [CanonicalProducerIdentity](../tidepool/toolchain/src/artifact_inventory.rs)
 is SHA-256 of stable producer bytes, distinct from endpoint identity. The current
 matched readers accept TPCERT versions 13, 14, 16 and 17 and TPHOMEOWNERS versions 6
-and 7. Live World preparation uses TPCWSOURCE7 and TPCWPREP11 over
-[worker request v34](../tidepool/extract-cmd/src/request.rs). The ordered stage
+and 7. Live World preparation uses TPCWSOURCE8 and TPCWPREP12 over
+[worker request v35](../tidepool/extract-cmd/src/request.rs). The ordered stage
 manifest identifies every selected module singleton. The request pins which
 bodies the host can supply. The compiler writes the remaining bodies into a
 separately authenticated pack. A second offer pins finalized outputs, package
@@ -72,11 +72,11 @@ A successful parse confers no source or execution authority.
 Bound requests carry two length-prefixed frames, the working directory and
 the versioned binary request. The daemon applies the current execution grant
 and late product placement before writing those frames to the worker. Direct
-command-line arguments still use hex. The v34 launcher marker fences the v3
+command-line arguments still use hex. The v35 launcher marker fences the v3
 resident loop, and the socket and bound stdio protocols require matched peers.
 
 Each live stage names its captured source domain by a 32-byte seal in
-TPCWSOURCE7. TPCWDEPS2 identifies the same domain, an immutable base and
+TPCWSOURCE8. TPCWDEPS2 identifies the same domain, an immutable base and
 the two rows and insertion positions for the generated source and module.
 A stage selecting source Originals keeps the current owner, certificate,
 interface and source claims in its receipt. TPCWSELECT2 identifies their
@@ -96,7 +96,11 @@ proof requires the same file pin, role and captured domain. The host charges
 its logical search work and checks current claims, source choices, graph
 and roles on every request.
 
-Publication and completion recheck the generated target on disk. The
+Publication and completion verify the target against its issued source.
+For resident expressions, the checked observation supplies the stage's
+UTF-8 byte range. The host verifies the range against the manifest and
+source receipt without opening a corresponding file. Other targets use
+their physical source. The
 captured namespace owns support bytes and negative lookups for the life of
 the World. Exact requests outside a World keep physical candidate lists
 and filesystem checks.
@@ -112,9 +116,8 @@ use external response files for compiler options.
 With the same ordered qualified imports, an unshadowed driver can also
 reuse the support graph's dependency rows and HOME digests. This requires
 the appropriate unfolding policy and source selection. GHC still checks
-the actual target and its imports. The worker observes the generated file
-and inserts its two rows into the retained order. Publication checks the
-generated file again. The host keeps a checked index with the pinned base
+the actual target and its imports. The worker inserts the two observed target rows
+into the retained order and verifies the source again at publication. The host keeps a checked index with the pinned base
 and borrows its rows through the generated insertions. Ordinary recovery
 keeps a complete filesystem document.
 
@@ -149,6 +152,12 @@ worker, producer, profile and captured source domain. The first local miss
 takes a stage-local snapshot of eligible donors. Each exact version selects
 its own compatible donor. A newer incomplete plan cannot hide one. Raw
 projections come from the selected donor and still need site checks.
+
+A resident expression is a leaf outside Make. After checking it in the
+selected environment, GHC tidies its Core once. Its private driver hands
+the roots to CorePrep and carries the imported orphan and family-instance
+owners into each entry. It issues no driver interface. Declarations and
+custom templates keep their ordinary module interfaces.
 
 After checking a generated segment, the compiler keeps the transitive
 helper groups of all typed roots in their original order. It removes private
@@ -314,7 +323,7 @@ checks both copies of the product table. Deploy the matched World reader
 and writer together. TPCERT17 requires the stage owner to resolve the
 relation and is excluded from the standalone reader.
 
-TPCWPREP11 allows all table offers together to deliver the stage's
+TPCWPREP12 allows all table offers together to deliver the stage's
 product envelopes. The host offers each table only when all its issued
 product and interface pins fit in one retention generation. The checked
 program commits to the sorted canonical envelope digests in either transfer
@@ -330,8 +339,22 @@ package custody. Each turn still issues its own compiler roles, executable
 selection and installation permissions. Durable records carry the existing
 self-contained products and need no live support file to reopen.
 
-A checked pure expression has an ordered item and a stage, but no native
-target. Its `TPCWDISCARD1` proof must agree with the checked lift and segment.
+The resident compiler checks all statements of one executable segment as
+a single expression against the selected effect row. The scoped GHC check
+returns the zonked expression and its evidence together. Individual items
+share that evidence during lowering. Binding-only segments skip the expression
+checker import. Bare expressions use the protected row-polymorphic checker.
+
+A `TPCWPRIVATE1` entry owns its reachable local groups in the prepared program.
+The receipt binds the source and program digests and the orphan and family
+instance witnesses used by activation preview. External slots retain the
+selected support and value owners. A published value still has its own thin
+interface. Fresh consumers use its issuing name cache and checked in-memory
+interface, and a cold consumer decodes the ordinary binary representation.
+
+A checked pure expression has an ordered item and a stage with no native
+target. Its `TPCWDISCARD2` proof must agree with the checked lift and segment.
+Custom templates retain the paired `TPCWITEM3` and `TPCWDISCARD1` formats.
 An effectful expression or wildcard bind still executes and can suspend.
 The continuation carries the decision to discard the result through resume.
 Neither path needs to present an unused value. A binding or declaration

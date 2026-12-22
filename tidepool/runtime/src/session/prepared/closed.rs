@@ -14,13 +14,13 @@ use tidepool_toolchain::artifact_inventory::NativeGroupBinding;
 use tidepool_toolchain::checked_cell::ExactCheckedItem;
 use tidepool_toolchain::linked_native::{
     AcquiredNativeCode, AcquiredNativeImport, LinkedNativeTarget, LinkedNativeTargetImport,
-    NativeCodeGrant, NativeOccurrenceId,
+    NativeCodeGrant, NativeOccurrenceId, RetainedSlotOwner,
 };
 use tidepool_toolchain::timing::{record_host_work, HostWorkCounter, InvocationTiming};
 
 pub(in crate::session) struct RetainedNativeRequirement {
     leaf: NativeRetainedRequirement,
-    owner: AcquiredNativeCode,
+    owner: RetainedSlotOwner,
     global_index: u32,
     binding: tidepool_toolchain::artifact_inventory::ArtifactBinding,
     rep: RuntimeRep,
@@ -34,7 +34,7 @@ impl RetainedNativeRequirement {
         declaration: &tidepool_repr::execution_schema::GlobalDecl,
         signatures: &[Signature],
         leaf: NativeRetainedRequirement,
-        owner: AcquiredNativeCode,
+        owner: impl Into<RetainedSlotOwner>,
         global_index: u32,
         binding: tidepool_toolchain::artifact_inventory::ArtifactBinding,
     ) -> Result<Self, PreparedRuntimeError> {
@@ -45,7 +45,7 @@ impl RetainedNativeRequirement {
         }
         Ok(Self {
             leaf,
-            owner,
+            owner: owner.into(),
             global_index,
             binding,
             rep: declaration.rep,
@@ -900,7 +900,9 @@ impl NativeInstantiationPlan {
                         &requirement,
                         &mut retained,
                     )?;
-                    if Some(entry_owner.owner().occurrence()) == self.linked.entry_occurrence() {
+                    if entry_owner.owner().home().is_some_and(|owner| {
+                        Some(owner.occurrence()) == self.linked.entry_occurrence()
+                    }) {
                         covered_entry_slots.insert(
                             entry_owner.global_index(),
                             (entry_owner.binding(), capture.requirement().clone()),
@@ -1088,7 +1090,7 @@ impl NativeInstantiationPlan {
 }
 
 impl RetainedNativeRequirement {
-    pub(in crate::session) fn owner(&self) -> &AcquiredNativeCode {
+    pub(in crate::session) fn owner(&self) -> &RetainedSlotOwner {
         &self.owner
     }
     pub(in crate::session) fn global_index(&self) -> u32 {

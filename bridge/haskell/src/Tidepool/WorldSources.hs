@@ -7,7 +7,7 @@ module Tidepool.WorldSources
   , sourceDigest, sourceSha256, sourceEvidence
   , Lookup(..), lookupSource, lookupPath, lookupModule
   , VerificationFailure(..), verifySources, verifyResolutions
-  , VerifiedStageSources, verifyStageSources, recheckGeneratedSource
+  , StageSource(..), VerifiedStageSources, verifyStageSources, recheckGeneratedSource
   ) where
 
 import Control.Monad (forM_, unless)
@@ -180,26 +180,36 @@ verifyResolutions sources = mapM_ $ \row -> do
       Absent -> pure Nothing
   unless (selected == winner) (Left (ChangedResolution name selected winner))
 
--- A stage has exactly one physical target. Captured rows are immutable,
--- so only this independently issued claim needs to survive until publication.
-newtype VerifiedStageSources = VerifiedStageSources DependencySource
+-- The generated input occurs exactly once outside the captured roots.
+-- A private stage owns the bytes handed to GHC. Other issuers still bind a
+-- physical source through publication.
+data StageSource = FileStage | ResidentStage !ArtifactBytes
+data VerifiedStageSources = VerifiedFile !DependencySource | VerifiedResident
 
-verifyStageSources :: WorldSources -> DependencySource -> [DependencySource] -> IO (Maybe VerifiedStageSources)
-verifyStageSources sources generated rows
-  | isAbsolute target, canonical target, Outside <- lookupPath sources target = check False rows
+verifyStageSources :: WorldSources -> StageSource -> DependencySource -> [DependencySource]
+  -> IO (Maybe VerifiedStageSources)
+verifyStageSources sources storage generated rows
+  | isAbsolute target, canonical target, Outside <- lookupPath sources target = check Nothing rows
   | otherwise = pure Nothing
   where
     target = dependencySourcePath generated
-    check seen [] = pure (if seen then Just (VerifiedStageSources generated) else Nothing)
+    check seen [] = pure seen
     check seen (row:rest)
-      | dependencySourcePath row == target =
-          if seen || row /= generated then pure Nothing else do
-            actual <- Dependency.sourceEvidence target
-            if actual == generated then check True rest else pure Nothing
+      | dependencySourcePath row == target = case seen of
+          Just _ -> pure Nothing
+          Nothing | row /= generated -> pure Nothing
+          Nothing -> case storage of
+            ResidentStage body
+              | artifactSha256 body == dependencySourceSha256 row -> check (Just VerifiedResident) rest
+              | otherwise -> pure Nothing
+            FileStage -> do
+              actual <- Dependency.sourceEvidence target
+              if actual == generated then check (Just (VerifiedFile generated)) rest else pure Nothing
       | otherwise = case verifySources sources [row] of
           Left _ -> pure Nothing
           Right () -> check seen rest
 
 recheckGeneratedSource :: VerifiedStageSources -> IO Bool
-recheckGeneratedSource (VerifiedStageSources generated) =
+recheckGeneratedSource VerifiedResident = pure True
+recheckGeneratedSource (VerifiedFile generated) =
   (== generated) <$> Dependency.sourceEvidence (dependencySourcePath generated)

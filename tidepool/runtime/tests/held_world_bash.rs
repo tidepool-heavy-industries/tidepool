@@ -5,11 +5,11 @@ use super::compiler_test_support::OwnedEnvironment;
 use tidepool_repr::SessionId;
 use tidepool_runtime::session::turn::{
     consume_cell_program_item, finish_cell_program_admitted, finish_world_cell_plan_admitted,
-    prepare_cell_program_admitted, prepare_world_cell_plan_admitted, TemplateSelector, TurnResult,
+    prepare_cell_program_admitted, prepare_world_cell_plan_admitted, TurnResult,
 };
 use tidepool_runtime::session::{
-    resident_cell_check_template, resident_workbench_templates, ModuleEnv, ResidentOutcome,
-    ResidentSession, RuntimeLexicalScopeLease, SessionLib, SessionRunContext, SourceImports,
+    resident_cell_check_template, ModuleEnv, ResidentOutcome, ResidentSession,
+    RuntimeLexicalScopeLease, SessionLib, SessionRunContext, SourceImports,
 };
 use tidepool_testing::effect_surface::TestEffectSurface;
 use tidepool_toolchain::checked_cell::CheckedItemKind;
@@ -114,22 +114,9 @@ fn bash_controls(shadow_provider: bool) {
                        execute: bool|
      -> Result<Vec<CheckedItemKind>, String> {
         let template = resident_cell_check_template(effects.preamble(), effects.row(), &imports);
-        let templates = resident_workbench_templates(effects.preamble(), effects.row(), &imports);
         let recipe = Arc::new(tidepool_extract_cmd::WorldCellRecipe {
             source: text.into(),
-            template,
-            turn_templates: templates
-                .iter()
-                .map(|template| {
-                    let kind = match template.kind {
-                        TemplateSelector::Decl => "decl",
-                        TemplateSelector::Bind => "bind",
-                        TemplateSelector::BindDiscard => "binddiscard",
-                        TemplateSelector::Expr => "expr",
-                    };
-                    (kind.into(), template.source.clone())
-                })
-                .collect(),
+            environment: tidepool_extract_cmd::WorldCellEnvironment::Custom(template),
         });
         let (snapshot, operand) = action(&mut session, &source, |session, _| {
             session.prepare_private_execution(execution.clone(), None)

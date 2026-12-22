@@ -3,8 +3,8 @@ use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-pub(crate) const WORKER_REQUEST_FLAG: &str = "--worker-request-v34";
-const MAGIC: &[u8; 8] = b"TPREQ034";
+pub(crate) const WORKER_REQUEST_FLAG: &str = "--worker-request-v36";
+const MAGIC: &[u8; 8] = b"TPREQ036";
 
 /// A probe flag deliberately outside the versioned request grammar above: it
 /// asks a worker binary to print the request flag it was built against and
@@ -302,30 +302,68 @@ impl WorldQueryRequest {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WorldCellRecipe {
     pub source: String,
-    pub template: String,
-    pub turn_templates: Vec<(String, String)>,
+    pub environment: WorldCellEnvironment,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WorldCellEnvironment {
+    Resident {
+        preamble: String,
+        effect_row: String,
+    },
+    Custom(String),
+}
+
+impl WorldCellEnvironment {
+    fn encoded_len(&self) -> usize {
+        match self {
+            Self::Resident {
+                preamble,
+                effect_row,
+            } => 9 + preamble.len() + effect_row.len(),
+            Self::Custom(template) => 5 + template.len(),
+        }
+    }
+
+    fn encode(&self, out: &mut Vec<u8>) {
+        match self {
+            Self::Custom(template) => {
+                out.push(0);
+                push_frame(out, OsStr::new(template));
+            }
+            Self::Resident {
+                preamble,
+                effect_row,
+            } => {
+                out.push(1);
+                push_frame(out, OsStr::new(preamble));
+                push_frame(out, OsStr::new(effect_row));
+            }
+        }
+    }
+
+    /// Plan identity covers exactly the tagged environment sent to the worker.
+    pub fn encoded(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(self.encoded_len());
+        self.encode(&mut out);
+        out
+    }
 }
 
 impl WorldCellRecipe {
     fn encoded_len(&self) -> usize {
-        4 + self.source.len()
-            + 4
-            + self.template.len()
-            + 4
-            + self
-                .turn_templates
-                .iter()
-                .map(|(kind, body)| 8 + kind.len() + body.len())
-                .sum::<usize>()
+        4 + self.source.len() + self.environment.encoded_len()
     }
 
     fn valid(&self) -> bool {
         self.source.len() <= 2 << 20
-            && self.template.len() <= 2 << 20
-            && self.turn_templates.len() <= 256
-            && self.turn_templates.iter().all(|(kind, source)| {
-                valid_reference(kind) && kind.len() <= 65536 && source.len() <= 2 << 20
-            })
+            && match &self.environment {
+                WorldCellEnvironment::Custom(template) => template.len() <= 2 << 20,
+                WorldCellEnvironment::Resident {
+                    preamble,
+                    effect_row,
+                } => !effect_row.is_empty() && preamble.len() + effect_row.len() <= 2 << 20,
+            }
     }
 }
 
@@ -1973,19 +2011,21 @@ impl<'a> Decoder<'a> {
 
     fn world_cell_recipe(&mut self) -> Result<WorldCellRecipe, ProtocolError> {
         let source = self.cell_string(2 << 20)?;
-        let template = self.cell_string(2 << 20)?;
-        let count = self.count(8)?;
-        if count > 256 {
-            return Err(ProtocolError::InvalidWorldCell);
-        }
-        let mut turn_templates = Vec::with_capacity(count);
-        for _ in 0..count {
-            turn_templates.push((self.cell_string(65536)?, self.cell_string(2 << 20)?));
-        }
+        let environment = match self.byte()? {
+            0 => WorldCellEnvironment::Custom(self.cell_string(2 << 20)?),
+            1 => {
+                let preamble = self.cell_string(2 << 20)?;
+                let effect_row = self.cell_string((2 << 20) - preamble.len())?;
+                WorldCellEnvironment::Resident {
+                    preamble,
+                    effect_row,
+                }
+            }
+            tag => return Err(ProtocolError::UnknownCellEnvironment(tag)),
+        };
         Ok(WorldCellRecipe {
             source,
-            template,
-            turn_templates,
+            environment,
         })
     }
 
@@ -2057,6 +2097,7 @@ pub enum ProtocolError {
     NonHexData,
     RetiredFieldTag(u8),
     UnknownFieldTag(u8),
+    UnknownCellEnvironment(u8),
     UnknownInspectionScope(u8),
     InvalidExactInputs,
     InvalidWorldQuery,
@@ -2095,6 +2136,7 @@ impl std::fmt::Display for ProtocolError {
             Self::OddHexLength => f.write_str("worker request payload has odd length"),
             Self::NonHexData => f.write_str("worker request payload contains non-hexadecimal data"),
             Self::RetiredFieldTag(tag) => write!(f, "retired field tag {tag}"),
+            Self::UnknownCellEnvironment(tag) => write!(f, "unknown cell environment {tag}"),
             Self::UnknownFieldTag(tag) => write!(f, "unknown field tag {tag}"),
             Self::UnknownInspectionScope(tag) => {
                 write!(f, "unknown structured inspection scope tag {tag}")
@@ -2370,12 +2412,7 @@ fn encode_field(out: &mut Vec<u8>, field: &Field) {
 
 fn encode_world_cell_recipe(out: &mut Vec<u8>, recipe: &WorldCellRecipe) {
     push_frame(out, OsStr::new(&recipe.source));
-    push_frame(out, OsStr::new(&recipe.template));
-    push_u32(out, recipe.turn_templates.len());
-    for (kind, source) in &recipe.turn_templates {
-        push_frame(out, OsStr::new(kind));
-        push_frame(out, OsStr::new(source));
-    }
+    recipe.environment.encode(out);
 }
 
 fn encode_symbol_identity(out: &mut Vec<u8>, identity: &SymbolIdentity) {
@@ -3025,6 +3062,8 @@ mod tests {
             "--worker-request-v28",
             "--worker-request-v32",
             "--worker-request-v33",
+            "--worker-request-v34",
+            "--worker-request-v35",
         ] {
             assert_eq!(
                 ExtractRequest::decode_worker_argv(&[flag.into(), payload.clone()]).unwrap_err(),
@@ -3061,6 +3100,8 @@ mod tests {
             b"TPREQ031",
             b"TPREQ032",
             b"TPREQ033",
+            b"TPREQ034",
+            b"TPREQ035",
             b"TPREQ028",
             b"TPREQ022",
             b"TPREQ023",
@@ -3417,7 +3458,7 @@ mod tests {
         };
         let mut request = ExtractRequest::default();
         request.world_query(query.clone());
-        let bytes = unhex("5450524551303334000100000001000000010000003a400000006161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616142000000313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131312e37000109000000446174612e4c69737401030000006d617001000000000000000c000000646973706c61792d6f6e6c790a000000616e737765722e62696e").unwrap();
+        let bytes = unhex("5450524551303336000100000001000000010000003a400000006161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616142000000313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131312e37000109000000446174612e4c69737401030000006d617001000000000000000c000000646973706c61792d6f6e6c790a000000616e737765722e62696e").unwrap();
         assert_eq!(request.encode(), bytes);
         let WorldQueryQuestion::PublicInfo(public) = &query.question else {
             panic!("public fixture")
@@ -3507,8 +3548,7 @@ mod tests {
     fn world_cell_wire_is_exclusive_bounded_and_matches_haskell() {
         let recipe = Arc::new(WorldCellRecipe {
             source: "x <- pure 1".into(),
-            template: "{{CELL_IMPORTS}}\n{{CELL_BODY}}".into(),
-            turn_templates: vec![("bind".into(), "module Bind where".into())],
+            environment: WorldCellEnvironment::Custom("{{CELL_IMPORTS}}\n{{CELL_BODY}}".into()),
         });
         let plan = WorldCellPlanRequest {
             world: [0xaa; 32],
@@ -3537,8 +3577,8 @@ mod tests {
         };
         assert!(Arc::ptr_eq(&plan.recipe, &prepare.recipe));
         assert!(Arc::ptr_eq(&plan.recipe, &plan.clone().recipe));
-        let plan_bytes = unhex("54505245513033340001000000010000000100000040aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa020000000b000000696d706f7274205a20282917000000696d706f7274207175616c69666965642041206173205101040000004c6962370b00000078203c2d207075726520311e0000007b7b43454c4c5f494d504f5254537d7d0a7b7b43454c4c5f424f44597d7d010000000400000062696e64110000006d6f64756c652042696e642077686572650009000000706c616e2e63626f72").unwrap();
-        let prepare_bytes = unhex("5450524551303334000100000001000000010000003c400000006161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616142000000313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131312e370b00000078203c2d207075726520311e0000007b7b43454c4c5f494d504f5254537d7d0a7b7b43454c4c5f424f44597d7d010000000400000062696e64110000006d6f64756c652042696e64207768657265000c000000706c616e2d7265636569707462626262626262626262626262626262626262626262626262626262626262621300000000000000020000000000000000000000020700000000000000010000000000000003090000006f7065726174696f6e0d00000070726570617265642e63626f72020000002a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a01000100000000007f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f01100000000000000100000087878787878787878787878787878787878787878787878787878787878787875106000000000000").unwrap();
+        let plan_bytes = unhex("54505245513033360001000000010000000100000040aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa020000000b000000696d706f7274205a20282917000000696d706f7274207175616c69666965642041206173205101040000004c6962370b00000078203c2d20707572652031001e0000007b7b43454c4c5f494d504f5254537d7d0a7b7b43454c4c5f424f44597d7d0009000000706c616e2e63626f72").unwrap();
+        let prepare_bytes = unhex("5450524551303336000100000001000000010000003c400000006161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616142000000313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131312e370b00000078203c2d20707572652031001e0000007b7b43454c4c5f494d504f5254537d7d0a7b7b43454c4c5f424f44597d7d000c000000706c616e2d7265636569707462626262626262626262626262626262626262626262626262626262626262621300000000000000020000000000000000000000020700000000000000010000000000000003090000006f7065726174696f6e0d00000070726570617265642e63626f72020000002a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a01000100000000007f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f01100000000000000100000087878787878787878787878787878787878787878787878787878787878787875106000000000000").unwrap();
         let mut plan_request = ExtractRequest::default();
         plan_request.world_cell_plan(plan.clone()).unwrap();
         let mut prepare_request = ExtractRequest::default();
@@ -3577,6 +3617,39 @@ mod tests {
                 }
             }
         }
+        let mut resident = plan.clone();
+        Arc::make_mut(&mut resident.recipe).environment = WorldCellEnvironment::Resident {
+            preamble: "-- λ".into(),
+            effect_row: "'[]".into(),
+        };
+        let mut request = ExtractRequest::default();
+        request.world_cell_plan(resident.clone()).unwrap();
+        let mut bytes = request.encode();
+        let [Field::WorldCellPlan(actual)] = &ExtractRequest::decode(&bytes).unwrap().fields[..]
+        else {
+            panic!("resident plan");
+        };
+        assert_eq!(actual, &resident);
+        let environment = b"\x01\x05\0\0\0-- \xce\xbb\x03\0\0\0'[]";
+        let start = bytes
+            .windows(environment.len())
+            .position(|frame| frame == environment)
+            .unwrap();
+        bytes[start] = 2;
+        assert_eq!(
+            ExtractRequest::decode(&bytes).unwrap_err(),
+            ProtocolError::UnknownCellEnvironment(2)
+        );
+        Arc::make_mut(&mut resident.recipe).environment = WorldCellEnvironment::Resident {
+            preamble: String::new(),
+            effect_row: String::new(),
+        };
+        assert_eq!(
+            ExtractRequest::default()
+                .world_cell_plan(resident)
+                .unwrap_err(),
+            ProtocolError::InvalidWorldCell
+        );
         // Planning carries only semantic identity; preparation additionally carries physical integrity.
         let operand = WorldCellOperandRequest {
             descriptor: "operand.cbor".into(),
@@ -3625,7 +3698,8 @@ mod tests {
         Arc::make_mut(&mut value.recipe).source = "λ".repeat((1 << 20) + 1);
         bad_recipes.push(value);
         let mut value = plan.clone();
-        Arc::make_mut(&mut value.recipe).turn_templates[0].0.clear();
+        Arc::make_mut(&mut value.recipe).environment =
+            WorldCellEnvironment::Custom("λ".repeat((1 << 20) + 1));
         bad_recipes.push(value);
         let mut value = plan.clone();
         value.output = "x".repeat(65537).into();
@@ -3749,27 +3823,13 @@ mod tests {
         let mut request = ExtractRequest::default();
         request.world_cell_prepare(empty).unwrap();
         assert!(ExtractRequest::decode(&request.encode()).is_ok()); // Semantic empty-plan proof is owned by the compiler.
-
-        let mut ordered = plan;
-        Arc::make_mut(&mut ordered.recipe).turn_templates = vec![
-            ("expr".into(), "effectful expression template".into()),
-            ("expr".into(), "pure expression template".into()),
-        ];
-        let mut request = ExtractRequest::default();
-        request.world_cell_plan(ordered.clone()).unwrap();
-        let decoded = ExtractRequest::decode(&request.encode()).unwrap();
-        let [Field::WorldCellPlan(actual)] = decoded.fields.as_slice() else {
-            panic!("expected exactly one decoded World cell plan");
-        };
-        assert_eq!(actual, &ordered);
     }
 
     #[test]
     fn world_prepare_bounds_generation_free_slots_and_source_before_copying() {
         let recipe = WorldCellRecipe {
             source: "pure ()".into(),
-            template: "{{CELL_BODY}}".into(),
-            turn_templates: vec![],
+            environment: WorldCellEnvironment::Custom("{{CELL_BODY}}".into()),
         };
         let world = "a".repeat(64);
         let realization = WorldRealizationRef::parse(WORLD_REALIZATION).unwrap();
@@ -3833,18 +3893,16 @@ mod tests {
 
     #[test]
     fn world_cell_builders_bound_hex_expansion_before_appending_source() {
-        // Four existing 2MiB fields already exceed the SAME daemon ceiling
-        // after typed framing and hex. No 256-field/512MiB fixture is needed.
+        // Valid source, checker and lexical imports can exceed the combined transport budget.
         let body = "x".repeat(2 << 20);
         let recipe = Arc::new(WorldCellRecipe {
             source: body.clone(),
-            template: body.clone(),
-            turn_templates: vec![("one".into(), body.clone()), ("two".into(), body)],
+            environment: WorldCellEnvironment::Custom(body.clone()),
         });
         let mut request = ExtractRequest::default();
         let refused = match request.world_cell_plan(WorldCellPlanRequest {
             world: [0xaa; 32],
-            import_lines: Arc::default(),
+            import_lines: Arc::from([body.clone(), body]),
             declaration_module: None,
             recipe,
             operand: None,
@@ -3865,8 +3923,7 @@ mod tests {
             realization: WorldRealizationRef::parse(WORLD_REALIZATION).unwrap(),
             recipe: Arc::new(WorldCellRecipe {
                 source: String::new(),
-                template: String::new(),
-                turn_templates: vec![],
+                environment: WorldCellEnvironment::Custom(String::new()),
             }),
             operand: None,
             plan: vec![0; 8 << 20].into(),
@@ -3902,7 +3959,7 @@ mod tests {
         };
         let request = make(resident.clone());
         // Independent fixed bytes also checked by the maintained Haskell codec case.
-        let bytes = unhex("5450524551303334000100000001000000010000003940000000616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161610042000000313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131312e37").unwrap();
+        let bytes = unhex("5450524551303336000100000001000000010000003940000000616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161610042000000313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131312e37").unwrap();
         assert_eq!(request.encode(), bytes);
         assert_eq!(
             ExtractRequest::decode(&bytes).unwrap().mode(),

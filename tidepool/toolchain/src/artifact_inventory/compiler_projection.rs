@@ -1697,7 +1697,8 @@ pub(crate) fn link_native_target(
         .transpose()?;
     let target_imports = target_drafts
         .into_iter()
-        .map(|draft| match draft {
+        .enumerate()
+        .map(|(index, draft)| match draft {
             DraftTarget::Home(binding, value) => closure
                 .home(binding)
                 .map(|code| LinkedNativeTargetImport::Code {
@@ -1750,7 +1751,32 @@ pub(crate) fn link_native_target(
                         (
                             requirement,
                             Some(crate::linked_native::LinkedEntryRetainedOwner {
-                                owner: owner.clone(),
+                                owner: owner.clone().into(),
+                                global_index,
+                                binding,
+                            }),
+                        )
+                    }
+                    None if sources.private_slots().is_some() => {
+                        let global_index = u32::try_from(index)
+                            .map_err(|_| failure("private entry retained slot index overflows"))?;
+                        let binding = sources
+                            .private_slots()
+                            .and_then(|slots| slots.get(&global_index))
+                            .copied()
+                            .ok_or_else(|| {
+                                failure("private entry lacks its actual retained slot")
+                            })?;
+                        (
+                            NativeRetainedRequirement::new(
+                                identity,
+                                generation,
+                                Some(binding.artifact.0),
+                            ),
+                            Some(crate::linked_native::LinkedEntryRetainedOwner {
+                                owner: crate::linked_native::RetainedSlotOwner::Private(Arc::new(
+                                    crate::linked_native::PrivateSlotOwner(Arc::clone(sources.acquired_artifacts().observed_payload(&binding.artifact).ok_or_else(||failure("private retained slot lost its checked interface"))?)),
+                                )),
                                 global_index,
                                 binding,
                             }),
@@ -9796,9 +9822,24 @@ mod tests {
             view.upgrade().is_none(),
             "the complete physical product cannot retain its issuing view/cache"
         );
-        assert!(paths.iter().all(|path| path.exists()));
+        assert!(paths
+            .iter()
+            .all(|path| !path.try_exists().unwrap() && path.parent().unwrap().is_dir()));
+        for part in product.leaf_parts().unwrap().into_iter().chain(
+            product
+                .dependencies()
+                .values()
+                .flat_map(|row| row.parts().unwrap()),
+        ) {
+            assert_eq!(
+                part.sha256,
+                crate::checked_cell::hash(part.transport.bytes())
+            );
+        }
         drop(product);
-        assert!(paths.iter().all(|path| !path.exists()));
+        assert!(paths
+            .iter()
+            .all(|path| !path.parent().unwrap().try_exists().unwrap()));
     }
 
     #[test]

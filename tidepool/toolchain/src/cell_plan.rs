@@ -636,46 +636,34 @@ fn admit_world_parser_receipt(
     receipt: &[u8],
 ) -> Result<WorldParserFacts, CompileError> {
     let value = decode(&receipt)?;
-    let fields = crate::checked_cell::row(&value, 9)?;
+    let fields = crate::checked_cell::row(&value, 8)?;
     let hash = |value: &Value| -> Result<[u8; 32], CompileError> {
         match value {
             Value::Bytes(bytes) => bytes.as_slice().try_into().map_err(failure),
             _ => Err(failure("world parser hash")),
         }
     };
-    if text(&fields[0])? != "TPCELLPLAN9"
+    if text(&fields[0])? != "TPCELLPLAN10"
         || hash(&fields[1])? != *expected_world
         || hash(&fields[2])? != producer
         || hash(&fields[3])? != <[u8; 32]>::from(Sha256::digest(recipe.source.as_bytes()))
-        || hash(&fields[4])? != <[u8; 32]>::from(Sha256::digest(recipe.template.as_bytes()))
+        || hash(&fields[4])? != <[u8; 32]>::from(Sha256::digest(recipe.environment.encoded()))
     {
         return Err(failure(
             "world parser source, template, world or producer differs",
         ));
     }
-    match (operand_sha256, &fields[8]) {
+    match (operand_sha256, &fields[7]) {
         (None, Value::Null) => {}
         (Some(expected), value) if hash(value)? == expected => {}
         _ => return Err(failure("world parser operand identity differs")),
     }
-    let templates = list(&fields[5], 256)?;
-    if templates.len() != recipe.turn_templates.len() {
-        return Err(failure("world parser template count"));
-    }
-    for (value, (kind, source)) in templates.iter().zip(&recipe.turn_templates) {
-        let row = crate::checked_cell::row(value, 2)?;
-        if text(&row[0])? != kind
-            || hash(&row[1])? != <[u8; 32]>::from(Sha256::digest(source.as_bytes()))
-        {
-            return Err(failure("world parser template differs"));
-        }
-    }
-    let Value::Bytes(observations) = &fields[6] else {
+    let Value::Bytes(observations) = &fields[5] else {
         return Err(failure("world parser observations"));
     };
-    let items = admit_parser_items(observations, &fields[7])?;
+    let items = admit_parser_items(observations, &fields[6])?;
     let mut digest = Sha256::new();
-    digest.update(b"TidepoolWorldCellPlan1\0");
+    digest.update(b"TidepoolWorldCellPlan2\0");
     digest.update(&receipt);
     Ok(WorldParserFacts {
         items,
@@ -1119,8 +1107,9 @@ mod tests {
         let (specification, _, legacy) = fixture();
         let recipe = tidepool_extract_cmd::WorldCellRecipe {
             source: specification.cell_source().to_owned(),
-            template: specification.template_source().to_owned(),
-            turn_templates: specification.turn_templates().to_vec(),
+            environment: tidepool_extract_cmd::WorldCellEnvironment::Custom(
+                specification.template_source().to_owned(),
+            ),
         };
         let producer =
             crate::artifact_inventory::CanonicalProducerIdentity::from_producer_bytes(&[1; 32])
@@ -1129,20 +1118,11 @@ mod tests {
         let hash = |bytes: &[u8]| Value::Bytes(Sha256::digest(bytes).to_vec());
         let fields = legacy.as_array().unwrap();
         let receipt = Value::Array(vec![
-            Value::Text("TPCELLPLAN9".into()),
+            Value::Text("TPCELLPLAN10".into()),
             Value::Bytes(world.to_vec()),
             Value::Bytes(producer.to_vec()),
             hash(recipe.source.as_bytes()),
-            hash(recipe.template.as_bytes()),
-            Value::Array(
-                recipe
-                    .turn_templates
-                    .iter()
-                    .map(|(kind, source)| {
-                        Value::Array(vec![Value::Text(kind.clone()), hash(source.as_bytes())])
-                    })
-                    .collect(),
-            ),
+            hash(&recipe.environment.encoded()),
             fields[6].clone(),
             fields[7].clone(),
             Value::Null,
@@ -1154,7 +1134,7 @@ mod tests {
     fn world_parser_receipt_binds_the_exact_optional_operand_descriptor() {
         let (recipe, world, producer, mut receipt) = world_plan_fixture();
         let expected = [37; 32];
-        receipt.as_array_mut().unwrap()[8] = Value::Bytes(expected.to_vec());
+        receipt.as_array_mut().unwrap()[7] = Value::Bytes(expected.to_vec());
         let bytes = encoded(&receipt);
         assert!(
             admit_world_parser_receipt(&world, &recipe, producer, Some(expected), &bytes).is_ok()
@@ -1163,7 +1143,7 @@ mod tests {
         assert!(
             admit_world_parser_receipt(&world, &recipe, producer, Some([38; 32]), &bytes).is_err()
         );
-        receipt.as_array_mut().unwrap()[8] = Value::Null;
+        receipt.as_array_mut().unwrap()[7] = Value::Null;
         assert!(admit_world_parser_receipt(
             &world,
             &recipe,
@@ -1174,11 +1154,34 @@ mod tests {
         .is_err());
         let mut legacy = receipt.clone();
         let fields = legacy.as_array_mut().unwrap();
-        fields[0] = Value::Text("TPCELLPLAN7".into());
-        fields.push(Value::Text(format!("{}.1", "00".repeat(32))));
+        fields[0] = Value::Text("TPCELLPLAN9".into());
+        fields.insert(5, Value::Array(Vec::new()));
         assert!(
             admit_world_parser_receipt(&world, &recipe, producer, None, &encoded(&legacy)).is_err()
         );
+    }
+
+    #[test]
+    fn resident_plan_binds_the_effect_row_and_environment_kind() {
+        use tidepool_extract_cmd::WorldCellEnvironment;
+        let (mut recipe, world, producer, mut receipt) = world_plan_fixture();
+        let resident = |preamble: &str, row: &str| WorldCellEnvironment::Resident {
+            preamble: preamble.into(),
+            effect_row: row.into(),
+        };
+        recipe.environment = resident("a", "bc");
+        receipt.as_array_mut().unwrap()[4] =
+            Value::Bytes(Sha256::digest(recipe.environment.encoded()).to_vec());
+        let seal = encoded(&receipt);
+        assert!(admit_world_parser_receipt(&world, &recipe, producer, None, &seal).is_ok());
+        for mismatch in [
+            resident("ab", "c"),
+            resident("a", "bd"),
+            WorldCellEnvironment::Custom("abc".into()),
+        ] {
+            recipe.environment = mismatch;
+            assert!(admit_world_parser_receipt(&world, &recipe, producer, None, &seal).is_err());
+        }
     }
 
     #[test]
@@ -1275,7 +1278,7 @@ mod tests {
             admit_world_parser_receipt(&[8; 32], &recipe, producer, None, &encoded(&receipt))
                 .is_err()
         );
-        for index in 0..8 {
+        for index in 0..7 {
             let mut changed = receipt.clone();
             changed.as_array_mut().unwrap()[index] = Value::Null;
             assert!(admit_world_parser_receipt(

@@ -902,7 +902,7 @@ encodeCertifiedProducts env sourceRecipe interfaces finalized cached exact fresh
 -- group coordinates and retained type seals, never newly emitted module rows.
 -- Only the World issuer can identify the actual target and assign stable
 -- module versions to a dependency-closed subset of its completed output.
-type SupportIssuer = (Maybe ExactInputOwner, (T.Text,T.Text), BS.ByteString,
+type SupportIssuer = (Maybe ExactInputOwner, Maybe (T.Text,T.Text), BS.ByteString,
   BS.ByteString -> BS.ByteString -> [((T.Text,T.Text),T.Text)] -> Map.Map (T.Text,T.Text) T.Text)
 
 encodeCertifiedOriginalProductsWithPrior
@@ -1257,15 +1257,21 @@ encodeCertifiedOriginalProductsWithCapture packageSource issuer offered outputRo
                 SourceOwner unit name Nothing _ -> Set.member (unit,name) owners
                 PackageOwner{} -> True
                 _ -> False
-              -- The target remains last in manifest order. A graph with a
-              -- retained capture or an edge back to the target stays inline.
-              split = case (issuer,kind,reverse products) of
-                (Just (cache,target,producer,versions),SegmentOriginalFacts,lastProduct:rest)
-                  | key lastProduct == target, not (null rest), all freshOnly products
-                  , null targets, let owners = Set.fromList (map key rest)
-                  , all (all (closed owners)) [ws | (p,_,ws) <- moduleRows, key p /= target] ->
-                      Just (cache,producer,versions,reverse rest,[lastProduct])
-                _ -> Nothing
+              -- An emitted target remains last in manifest order. A private
+              -- executable has no HOME row, so every product can be support.
+              -- Retained captures or edges escaping the support keep it inline.
+              split = do
+                (cache,target,producer,versions) <- issuer
+                (support,delta) <- case (target,reverse products) of
+                  (Nothing,_) -> Just (products,[])
+                  (Just owner,lastProduct:rest) | key lastProduct == owner -> Just (reverse rest,[lastProduct])
+                  _ -> Nothing
+                let owners = Set.fromList (map key support)
+                case kind of
+                  SegmentOriginalFacts | not (null support), all freshOnly products, null targets
+                    , all (all (closed owners)) [ws | (p,_,ws) <- moduleRows, Just (key p) /= target] ->
+                      Just (cache,producer,versions,support,delta)
+                  _ -> Nothing
               moduleRowsWithMetadata =
                 [(key product, [(productGroupOrdinal group,references,metadata)])
                 | (product,group,references) <- moduleRows, Right metadata <- [productGroupSites group]]

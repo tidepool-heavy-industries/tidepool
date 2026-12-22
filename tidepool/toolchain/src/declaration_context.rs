@@ -8446,6 +8446,9 @@ impl CheckedValueTypeProduct {
     pub(crate) fn checked_value_interface(&self) -> &ExactIfaceArtifact {
         self.leaf.row.checked_value_interface()
     }
+    pub(crate) fn checked_value_path_is_alias(&self) -> bool {
+        matches!(self.leaf.row.value_custody, ValueRowCustody::Alias(_))
+    }
     pub(crate) fn checked_value_transport(&self) -> &crate::owned_input_arena::OwnedInputPayload {
         self.leaf.row.checked_value_transport()
     }
@@ -8479,6 +8482,35 @@ impl CheckedValueRowIssuer {
 pub(crate) enum CheckedValueRowSource<'a> {
     Fresh(&'a CertifiedValueInterface),
     Produced(&'a CheckedValueRowIssuer),
+}
+
+/// Only fully issued dependencies can cross between sibling outputs. The
+/// directory reserves an alias namespace and owns no files or sibling leaves.
+#[derive(Default)]
+pub(crate) struct CheckedValueCapture {
+    dependencies: BTreeMap<ArtifactBinding, CheckedValueDependencyRow>,
+    aliases: Option<Arc<tempfile::TempDir>>,
+}
+
+impl CheckedValueCapture {
+    fn location(&mut self, is_leaf: bool) -> Result<ValueRowLocation, CompileError> {
+        let reserve = || {
+            tempfile::Builder::new()
+                .prefix("tidepool-type-aliases-")
+                .tempdir()
+                .map(Arc::new)
+        };
+        // Value aliases may be independently observed by diagnostics. Never let
+        // another value prolong a sibling's private alias (or a poisoned file).
+        if is_leaf {
+            return Ok(ValueRowLocation::Alias(reserve()?));
+        }
+        let directory = match &self.aliases {
+            Some(directory) => directory,
+            None => self.aliases.insert(reserve()?),
+        };
+        Ok(ValueRowLocation::Alias(directory.clone()))
+    }
 }
 
 #[cfg(test)]
@@ -8609,7 +8641,7 @@ impl RetainedArtifactMaterialization {
             owner.rows.get(&entry.descriptor.id)
         }) {
             if require_value_issuer
-                && !matches!(&row.value_custody, ValueRowCustody::Private(issued) if issued.same_issued_facts(entry))
+                && !matches!(&row.value_custody, ValueRowCustody::Private(issued) | ValueRowCustody::Alias(issued) if issued.same_issued_facts(entry))
             {
                 continue;
             }
@@ -8672,6 +8704,14 @@ impl RetainedArtifactMaterialization {
         support: &crate::artifact_inventory::CompilerSourceSupport,
         source: CheckedValueRowSource<'_>,
     ) -> Result<(Arc<CheckedValueTypeProduct>, Arc<SelectedTypeInterfaces>), CompileError> {
+        Self::capture_value_in_program(support, source, &mut CheckedValueCapture::default())
+    }
+
+    pub(crate) fn capture_value_in_program(
+        support: &crate::artifact_inventory::CompilerSourceSupport,
+        source: CheckedValueRowSource<'_>,
+        capture: &mut CheckedValueCapture,
+    ) -> Result<(Arc<CheckedValueTypeProduct>, Arc<SelectedTypeInterfaces>), CompileError> {
         let (value, issuer) = match source {
             CheckedValueRowSource::Fresh(value) => (value, None),
             CheckedValueRowSource::Produced(issuer) => (issuer.certificate.as_ref(), Some(issuer)),
@@ -8708,16 +8748,26 @@ impl RetainedArtifactMaterialization {
                 let mut fresh_leaf = false;
                 for (binding, entry) in expected.entries() {
                     crate::host_work::checkpoint()?;
-                    let borrowed =
-                        Self::borrow_type_row(&candidates, entry, *binding == leaf_binding)?;
+                    let is_leaf = *binding == leaf_binding;
+                    let borrowed = Self::borrow_type_row(&candidates, entry, is_leaf)?;
+                    if borrowed.is_none() && !is_leaf {
+                        if let Some(row) = capture
+                            .dependencies
+                            .get(binding)
+                            .filter(|row| row.entry.same_issued_facts(entry))
+                        {
+                            dependencies.insert(*binding, row.clone());
+                            continue;
+                        }
+                    }
                     let row = match borrowed {
                         Some(row) => row,
                         None => {
-                            fresh_leaf |= *binding == leaf_binding;
+                            fresh_leaf |= is_leaf;
                             Arc::new(RetainedArtifactRow::issue_type(
                                 entry.clone(),
                                 &mut validation,
-                                ValueRowLocation::Private,
+                                capture.location(is_leaf)?,
                             )?)
                         }
                     };
@@ -8725,7 +8775,7 @@ impl RetainedArtifactMaterialization {
                         entry: entry.clone(),
                         row,
                     };
-                    if *binding == leaf_binding {
+                    if is_leaf {
                         leaf = Some(row);
                     } else {
                         dependencies.insert(*binding, row);
@@ -8758,6 +8808,9 @@ impl RetainedArtifactMaterialization {
                 Ok(product)
             },
         )?;
+        for (binding, row) in product.dependencies() {
+            capture.dependencies.insert(*binding, row.clone());
+        }
         Ok((product, interfaces))
     }
 
@@ -9328,15 +9381,17 @@ impl std::fmt::Debug for RetainedArtifactRow {
 enum ValueRowCustody {
     Generic,
     Private(Arc<ArtifactEntry>),
+    Alias(Arc<ArtifactEntry>),
     #[cfg(test)]
     Packet,
 }
 
 // Durable fixture packets transfer their whole directory to the caller. A row
-// does not extend that external packet lifetime, so only Private custody may be
-// borrowed into independently retained checked values.
+// does not extend that external packet lifetime. Only process-owned rows
+// can be borrowed into independently retained checked values.
 enum ValueRowLocation {
     Private,
+    Alias(Arc<tempfile::TempDir>),
     #[cfg(test)]
     Packet(PathBuf),
 }
@@ -9442,29 +9497,75 @@ impl RetainedArtifactRow {
         let owner = entry.descriptor.owner.clone();
         let (directory, value_custody) = match location {
             ValueRowLocation::Private => (
-                tempfile::Builder::new()
-                    .prefix("tidepool-checked-value-")
-                    .tempdir()?,
+                Arc::new(
+                    tempfile::Builder::new()
+                        .prefix("tidepool-checked-value-")
+                        .tempdir()?,
+                ),
                 ValueRowCustody::Private(entry.clone()),
             ),
+            ValueRowLocation::Alias(directory) => {
+                (directory, ValueRowCustody::Alias(entry.clone()))
+            }
             #[cfg(test)]
             ValueRowLocation::Packet(root) => {
                 let mut directory = tempfile::Builder::new()
                     .prefix("tidepool-checked-value-")
                     .tempdir_in(root)?;
                 directory.disable_cleanup(true);
-                (directory, ValueRowCustody::Packet)
+                (Arc::new(directory), ValueRowCustody::Packet)
             }
         };
-        let directory = Arc::new(directory);
-        let files = recovery_artifacts::materialize_selected_interface(
-            directory.path(),
-            &owner,
-            entry.clone(),
-            entry.descriptor.producer_sha256,
-            validation,
-        )
-        .map_err(materialization_failure)?;
+        let (path, interface_evidence) = if matches!(value_custody, ValueRowCustody::Alias(_)) {
+            // The same immutable parts supply the World and the retained
+            // request arena. Paths distinguish aliases, never acquire bytes.
+            let base = directory.path().join(hex(&entry.descriptor.id.0));
+            let evidence = match &entry.payload {
+                ArtifactPayload::Canonical(interface) => {
+                    validate_canonical_entry(&entry, interface)?;
+                    interface
+                        .validate_package_interfaces(validation)
+                        .map_err(materialization_failure)?;
+                    canonical_scope_evidence(
+                        interface,
+                        &base.with_extension("certificate"),
+                        interface
+                            .core_descriptor()
+                            .map(|core| (base.with_extension("core"), core.sha256)),
+                    )?
+                }
+                ArtifactPayload::Interface(interface, role) => {
+                    if &entry.descriptor != interface.descriptor(*role) {
+                        return Err(failure("joined TYPE row differs from its issuer"));
+                    }
+                    recovery_artifacts::validate_package_imports_with_validation(
+                        interface.package_imports_bytes(),
+                        interface.unit(),
+                        interface.module(),
+                        &entry.descriptor.interface_sha256,
+                        &base.with_extension("hi.packages"),
+                        validation,
+                    )
+                    .map_err(materialization_failure)?;
+                    joined_scope_evidence(*role)
+                }
+                _ => return Err(failure("TYPE row requires an acquired type interface")),
+            };
+            (base.with_extension("hi"), evidence)
+        } else {
+            let files = recovery_artifacts::materialize_selected_interface(
+                directory.path(),
+                &owner,
+                entry.clone(),
+                entry.descriptor.producer_sha256,
+                validation,
+            )
+            .map_err(materialization_failure)?;
+            (
+                directory.path().join(files.interface_path),
+                scope_interface_evidence(&entry, directory.path(), validation)?,
+            )
+        };
         let owned_inputs = original_inputs::entry_payloads_owned(&entry)?
             .into_iter()
             .collect();
@@ -9474,15 +9575,15 @@ impl RetainedArtifactRow {
             interface: ExactIfaceArtifact {
                 unit: owner.unit.clone(),
                 module: owner.module.clone(),
-                path: directory.path().join(files.interface_path),
-                sha256: hex(&files.skinny_iface_sha256),
+                path,
+                sha256: hex(&entry.descriptor.interface_sha256),
                 requirements: entry
                     .requirements
                     .iter()
                     .map(|owner| (owner.unit.clone(), owner.module.clone()))
                     .collect(),
             },
-            interface_evidence: scope_interface_evidence(&entry, directory.path(), validation)?,
+            interface_evidence,
             _directory: directory,
             payload: RetainedArtifactPayload::InterfaceOnly,
             canonical_custody: match &entry.payload {
@@ -10299,33 +10400,20 @@ pub(crate) struct TemplateInterfaceNode {
     pub(crate) imports: Vec<ExactModuleIdentity>,
 }
 
-/// Only direct imports selected by an original checked template can become
-/// roots of a later protected template. Supporting graph nodes retain types
-/// and instances without acquiring an independent import capability.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) struct SelectedTemplateImports {
+/// Direct checker imports issued by the stage that produced the value.
+/// Only source-original interfaces in that output can supply retained custody.
+#[derive(Debug)]
+pub(crate) struct WorldTemplateRoots {
+    target: ExactModuleIdentity,
     roots: BTreeSet<ExactModuleIdentity>,
-    graph: BTreeMap<ExactModuleIdentity, TemplateInterfaceNode>,
 }
 
-impl SelectedTemplateImports {
-    pub(crate) fn authorization_value(&self) -> Value {
-        Value::Array(vec![
-            Value::Array(self.roots.iter().map(module_value).collect()),
-            Value::Array(
-                self.graph
-                    .iter()
-                    .map(|(owner, node)| {
-                        Value::Array(vec![
-                            text(&owner.unit),
-                            text(&owner.module),
-                            text(hex(&node.interface_sha256)),
-                            Value::Array(node.imports.iter().map(module_value).collect()),
-                        ])
-                    })
-                    .collect(),
-            ),
-        ])
+impl WorldStageSourceAdmission {
+    pub(crate) fn template_roots(&self) -> Arc<WorldTemplateRoots> {
+        Arc::new(WorldTemplateRoots {
+            target: self.source.generated_source_owner(),
+            roots: self.source.claims.roles.template_roots(),
+        })
     }
 }
 
@@ -10350,105 +10438,58 @@ pub(crate) struct CapturedTemplateImports<'a> {
     original: &'a crate::artifact_inventory::CompilerSourceSupport,
 }
 
-fn template_selects_owner(templates: &[String], owner: &ExactModuleIdentity) -> bool {
-    templates.iter().any(|template| {
-        template
-            .lines()
-            .any(|line| template_import_line(line, owner))
-    })
-}
-
-fn template_import_line(line: &str, owner: &ExactModuleIdentity) -> bool {
-    let Some(rest) = line.trim_start().strip_prefix("import") else {
-        return false;
-    };
-    if !rest.chars().next().is_some_and(char::is_whitespace) {
-        return false;
-    }
-    let mut rest = rest.trim_start();
-    let qualified = if let Some(qualified) = rest.strip_prefix("qualified") {
-        if !qualified.chars().next().is_some_and(char::is_whitespace) {
-            return false;
-        }
-        rest = qualified.trim_start();
-        true
-    } else {
-        false
-    };
-    let Some(after_module) = rest.strip_prefix(&owner.module) else {
-        return false;
-    };
-    if after_module.is_empty() {
-        return true;
-    }
-    if !after_module.chars().next().is_some_and(char::is_whitespace) {
-        return false;
-    }
-    let mut tail = after_module.trim_start();
-    if qualified {
-        if let Some(alias) = tail.strip_prefix("as ") {
-            let alias_end = alias
-                .char_indices()
-                .find(|(_, character)| character.is_whitespace())
-                .map_or(alias.len(), |(index, _)| index);
-            let name = &alias[..alias_end];
-            if name.is_empty()
-                || !name
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.')
-            {
-                return false;
-            }
-            tail = alias[alias_end..].trim_start();
-        }
-    }
-    tail.is_empty()
-        || tail.starts_with('(')
-        || tail.strip_prefix("hiding").is_some_and(|items| {
-            items.chars().next().is_some_and(char::is_whitespace)
-                && items.trim_start().starts_with('(')
-        })
-}
-
 impl<'a> CapturedTemplateImports<'a> {
+    #[cfg(test)]
+    pub(crate) fn capture_fixture(
+        execution: &'a Arc<OriginalExecutionEvidence>,
+        roots: impl IntoIterator<Item = ExactModuleIdentity>,
+    ) -> Result<Option<Self>, CompileError> {
+        Self::capture(
+            execution,
+            &WorldTemplateRoots {
+                target: execution.target().clone(),
+                roots: roots.into_iter().collect(),
+            },
+        )
+    }
+
     #[tracing::instrument(
         target = "exomonad_harness::timing", name = "exact.template_imports.capture",
-        level = "debug", skip_all, fields(inclusive = true, template_count = templates.len())
+        level = "debug", skip_all, fields(inclusive = true, template_root_count = observed.roots.len())
     )]
     pub(crate) fn capture(
         execution: &'a Arc<OriginalExecutionEvidence>,
-        templates: &[String],
+        observed: &WorldTemplateRoots,
     ) -> Result<Option<Self>, CompileError> {
+        if execution.target() != &observed.target {
+            return Err(failure(
+                "protected imports belong to another compiled stage",
+            ));
+        }
+        if observed.roots.is_empty() {
+            return Ok(None);
+        }
         let original = execution.context();
         let mut timing = crate::timing::InvocationTiming::start_scoped(
             "exact.template_imports.capture",
-            "canonical_interfaces",
+            "select_template_roots",
         );
         let interfaces = original.compiler_source_support().selected_interfaces()?;
-        let canonical = interfaces
-            .values()
-            .filter_map(|entry| match &entry.payload {
-                ArtifactPayload::Canonical(interface)
-                    if matches!(
-                        interface.origin(),
-                        crate::certified_products::CanonicalOrigin::SourceOriginal { .. }
-                    ) =>
-                {
-                    Some((entry.descriptor.owner.clone(), entry.clone()))
-                }
-                _ => None,
+        let canonical = |owner: &ExactModuleIdentity| {
+            interfaces.get(owner).filter(|entry| match &entry.payload {
+                ArtifactPayload::Canonical(interface) => matches!(
+                    interface.origin(),
+                    crate::certified_products::CanonicalOrigin::SourceOriginal { .. }
+                ),
+                _ => false,
             })
-            .collect::<BTreeMap<_, _>>();
-        timing.advance("select_template_roots");
-        let roots = original
-            .lexical_graph()
+        };
+        let lexical = &original.owner.facts.lexical;
+        let roots = observed
+            .roots
             .iter()
-            .filter(|node| {
-                canonical.contains_key(&node.owner)
-                    && !node.owner.module.starts_with("Tidepool.Session.")
-                    && template_selects_owner(templates, &node.owner)
-            })
-            .map(|node| node.owner.clone())
+            .filter(|owner| lexical.get(owner).is_some() && canonical(owner).is_some())
+            .cloned()
             .collect::<BTreeSet<_>>();
         if roots.is_empty() {
             timing.finish(true);
@@ -10469,11 +10510,6 @@ impl<'a> CapturedTemplateImports<'a> {
             return Err(incomplete.into());
         }
         timing.advance("template_graph");
-        let lexical = original
-            .lexical_graph()
-            .iter()
-            .map(|node| (&node.owner, node))
-            .collect::<BTreeMap<_, _>>();
         let mut graph = BTreeMap::new();
         let mut pending = roots.iter().cloned().collect::<Vec<_>>();
         while let Some(owner) = pending.pop() {
@@ -10483,8 +10519,7 @@ impl<'a> CapturedTemplateImports<'a> {
             let lexical = lexical
                 .get(&owner)
                 .ok_or_else(|| failure("checked template lexical closure is incomplete"))?;
-            let entry = canonical
-                .get(&owner)
+            let entry = canonical(&owner)
                 .ok_or_else(|| failure("original template graph lacks canonical source custody"))?;
             pending.extend(lexical.imports.iter().cloned());
             graph.insert(
@@ -10595,42 +10630,11 @@ impl TemplateImportEvidence {
 /// original native/interface owner. It never grants authored lexical visibility.
 #[derive(Clone)]
 struct GeneratedScaffoldImportAuthority {
-    role: GeneratedScaffoldRole,
+    certificate: Arc<CertifiedAuthoredDeclaration>,
     protected_templates: Arc<[String]>,
 }
 
-#[derive(Clone)]
-enum GeneratedScaffoldRole {
-    PlannedDeclaration(Arc<CertifiedAuthoredDeclaration>),
-    InitialTemplateInterfaces {
-        producer: [u8; 32],
-        roots: BTreeSet<ExactModuleIdentity>,
-        graph: Arc<BTreeMap<ExactModuleIdentity, TemplateInterfaceNode>>,
-    },
-}
-
 impl GeneratedScaffoldImportAuthority {
-    /// Match the virtual graph installed by the compiler from this protected
-    /// recipe. This is implementation/instance evidence, not authored imports.
-    fn original_instance_graph(&self) -> Vec<ExactLexicalNode> {
-        match &self.role {
-            GeneratedScaffoldRole::PlannedDeclaration(certificate) => {
-                let owner = certificate.product().owner();
-                vec![ExactLexicalNode {
-                    owner: identity(&owner.unit, &owner.module),
-                    imports: Vec::new(),
-                }]
-            }
-            GeneratedScaffoldRole::InitialTemplateInterfaces { graph, .. } => graph
-                .iter()
-                .map(|(owner, node)| ExactLexicalNode {
-                    owner: owner.clone(),
-                    imports: node.imports.clone(),
-                })
-                .collect(),
-        }
-    }
-
     fn permits(
         &self,
         context: &ExactDeclarationContext,
@@ -10642,49 +10646,7 @@ impl GeneratedScaffoldImportAuthority {
         qualifier: &str,
         boot: bool,
     ) -> bool {
-        let certificate = match &self.role {
-            GeneratedScaffoldRole::PlannedDeclaration(certificate) => certificate,
-            GeneratedScaffoldRole::InitialTemplateInterfaces {
-                producer,
-                roots,
-                graph,
-            } => {
-                if target != module_source
-                    || boot
-                    || qualifier != "none"
-                    || *producer != context.owner.facts.producer
-                {
-                    return false;
-                }
-                let key = identity(unit, module);
-                if !roots.contains(&key) {
-                    return false;
-                }
-                let Some(node) = graph.get(&key) else {
-                    return false;
-                };
-                let occurrences = |text: &str| {
-                    let mut counts = BTreeMap::new();
-                    for line in text.lines().filter(|line| template_import_line(line, &key)) {
-                        *counts.entry(line.to_owned()).or_insert(0usize) += 1;
-                    }
-                    counts
-                };
-                let rendered = occurrences(source);
-                // GHC owns per-occurrence AST/span admission. This receipt
-                // guard requires the whole protected owner census unchanged;
-                // extra authored imports need their ordinary source proof.
-                return !rendered.is_empty()
-                    && self
-                        .protected_templates
-                        .iter()
-                        .any(|template| occurrences(template) == rendered)
-                    && context.artifact_view().entries().iter().any(|entry| {
-                        entry.descriptor.owner == key
-                            && entry.descriptor.interface_sha256 == node.interface_sha256
-                    });
-            }
-        };
+        let certificate = &self.certificate;
         let owner = certificate.product().owner();
         if target != module_source
             || boot
@@ -11959,6 +11921,9 @@ impl ExactSourceAdmission {
         self.claims.compilation_root().clone()
     }
 
+    pub(crate) fn private_world_stage(&self) -> bool {
+        matches!(&self.compilation_binding,SourceCompilationBinding::World(binding) if binding.stage.private())
+    }
     pub(crate) fn consumed_home_adjacency(
         &self,
     ) -> &BTreeMap<ExactModuleIdentity, Vec<ExactModuleIdentity>> {
@@ -12139,8 +12104,11 @@ impl<'a> ExactProductAdmission<'a> {
         let support =
             issue_fixture_compiler_support(projection, artifacts.clone(), &mut offer_validation)?;
         Ok(Arc::new(
-            self.prepare_execution_context(&OriginalCompilerInputs::from_issued_support(&support))?
-                .context,
+            self.prepare_execution_context(
+                &OriginalCompilerInputs::from_issued_support(&support),
+                None,
+            )?
+            .context,
         ))
     }
 
@@ -12208,7 +12176,17 @@ impl<'a> ExactProductAdmission<'a> {
             "prepare_execution_context",
         );
         let result = (|| {
-            let draft = self.prepare_execution_context(issued.output().compiler_inputs())?;
+            let private = issued
+                .target()
+                .entry()
+                .and_then(|entry| entry.private_receipt());
+            if self.source.private_world_stage() != private.is_some() {
+                return Err(failure(
+                    "World entry and original source disagree about driver ownership",
+                ));
+            }
+            let draft =
+                self.prepare_execution_context(issued.output().compiler_inputs(), private)?;
             timing.advance("finalize_native_target");
             draft.finalize_native_target(issued)
         })();
@@ -12219,6 +12197,7 @@ impl<'a> ExactProductAdmission<'a> {
     fn prepare_execution_context(
         &self,
         inputs: &OriginalCompilerInputs,
+        private: Option<&Arc<crate::compiler_world::PrivateWorldEntry>>,
     ) -> Result<OriginalExecutionDraft, CompileError> {
         let mut timing = crate::timing::InvocationTiming::start_scoped(
             "exact.original_execution.prepare",
@@ -12234,6 +12213,25 @@ impl<'a> ExactProductAdmission<'a> {
             let artifacts = support.artifacts();
             let projection = support.projection();
             let imports = self.source.consumed_home_adjacency();
+            let target = self.source.generated_source_owner();
+            let private = private
+                .map(|receipt| {
+                    if &receipt.source != self.source.witness().source_sha256()
+                        || target.unit != "main"
+                    {
+                        return Err(failure(
+                            "private entry source differs from the actual generated stage",
+                        ));
+                    }
+                    let roots = imports.get(&target).ok_or_else(|| {
+                        failure("private target lacks its consumed source adjacency")
+                    })?;
+                    Ok(execution_evidence::PrivateExecutionRoot {
+                        receipt: Arc::clone(receipt),
+                        imports: roots.clone(),
+                    })
+                })
+                .transpose()?;
             let inherited = self.context().as_ref();
             let consumed = imports
                 .keys()
@@ -12310,31 +12308,18 @@ impl<'a> ExactProductAdmission<'a> {
                 }
             }
             for (index, authority) in self.facts.scaffold_imports.iter().enumerate() {
-                let graph = authority
-                    .original_instance_graph()
-                    .into_iter()
-                    .map(|node| (node.owner.clone(), node))
-                    .collect::<BTreeMap<_, _>>();
-                let mut pending = self
-                    .source
-                    .scaffold_roots
-                    .get(&index)
-                    .into_iter()
-                    .flatten()
-                    .cloned()
-                    .collect::<Vec<_>>();
-                let mut seen = BTreeSet::new();
-                while let Some(owner) = pending.pop() {
-                    if !seen.insert(owner.clone()) || imports.contains_key(&owner) {
-                        continue;
+                let target = authority.certificate.product().owner();
+                for owner in self.source.scaffold_roots.get(&index).into_iter().flatten() {
+                    if owner.unit != target.unit || owner.module != target.module {
+                        return Err(failure("protected declaration has another instance owner"));
                     }
-                    let node = graph.get(&owner).ok_or_else(|| {
-                        failure("protected scaffold instance graph is incomplete")
-                    })?;
-                    pending.extend(node.imports.iter().cloned());
-                    // A real consumed source row owns its actual adjacency; native
-                    // protected scaffold leaves apply only to source-less owners.
-                    scaffold.push(node.clone());
+                    // A real consumed source row owns its actual adjacency.
+                    if !imports.contains_key(owner) {
+                        scaffold.push(ExactLexicalNode {
+                            owner: owner.clone(),
+                            imports: Vec::new(),
+                        });
+                    }
                 }
             }
             self.facts.checked_values.validate()?;
@@ -12399,8 +12384,9 @@ impl<'a> ExactProductAdmission<'a> {
                 support,
                 source_scope,
                 lexical,
-                self.source.generated_source_owner(),
+                target,
                 &required.into_iter().collect::<Vec<_>>(),
+                private,
             )
         })();
         timing.finish(result.is_ok());
@@ -12801,61 +12787,6 @@ impl ExactCompilationPlan {
     ) -> Self {
         self.checked_value_imports = authority;
         self
-    }
-    pub(crate) fn with_initial_template_interfaces(
-        mut self,
-        initial: Arc<ExactDeclarationContext>,
-        templates: &[String],
-    ) -> Result<Self, CompileError> {
-        let selected = initial.selected_template_imports(templates)?;
-        if selected.roots.is_empty() {
-            return Ok(self);
-        }
-        if initial.owner.facts.producer != self.producer_sha256 {
-            return Err(failure("checked template interface producer differs"));
-        }
-        let entries = self.context().artifact_view().entries();
-        for (owner, node) in &selected.graph {
-            if !entries.iter().any(|entry| {
-                entry.descriptor.owner == *owner
-                    && entry.descriptor.interface_sha256 == node.interface_sha256
-            }) || self
-                .context()
-                .lexical_graph()
-                .iter()
-                .any(|current| current.owner == *owner && current.imports != node.imports)
-            {
-                return Err(failure(
-                    "checked template interface differs from its initial selection",
-                ));
-            }
-            if initial
-                .owner
-                .facts
-                .template_imports
-                .as_ref()
-                .and_then(|retained| retained.graph.get(owner))
-                .is_some_and(|retained| {
-                    !entries
-                        .iter()
-                        .any(|entry| entry.descriptor.id == retained.canonical)
-                })
-            {
-                return Err(failure(
-                    "checked template canonical original differs from its retained selection",
-                ));
-            }
-        }
-        self.generated_scaffold_imports
-            .push(GeneratedScaffoldImportAuthority {
-                role: GeneratedScaffoldRole::InitialTemplateInterfaces {
-                    producer: initial.owner.facts.producer,
-                    roots: selected.roots,
-                    graph: Arc::new(selected.graph),
-                },
-                protected_templates: templates.to_vec().into(),
-            });
-        Ok(self)
     }
 }
 
@@ -14119,9 +14050,6 @@ impl WorldProgramSegment {
     pub(crate) fn source(&self) -> &ExactSourceAdmission {
         &self.source
     }
-    pub(crate) fn source_text(&self) -> &str {
-        &self.source_text
-    }
     pub(crate) fn artifacts(&self) -> &ArtifactView {
         self.inputs.support.artifacts()
     }
@@ -15250,8 +15178,12 @@ pub(crate) fn assert_world_foreign_output_refusal(
         assert_eq!(foreign.record_parent, actual.record_parent);
     }
     assert_eq!(
-        foreign_entry.original_ordinal(),
-        actual_entry.original_ordinal()
+        foreign_entry
+            .native_group_key()
+            .map(|key| key.original_ordinal),
+        actual_entry
+            .native_group_key()
+            .map(|key| key.original_ordinal)
     );
     assert!(
         !foreign.belongs_to_world_item(program, 0),
@@ -16283,7 +16215,8 @@ pub(crate) fn decode_world_source_receipt<'a>(
     let (dependencies_relative, _, evidence_bytes) = resolve(&header[6])?;
     let (packages_relative, _, package_imports) = resolve(&header[7])?;
     let namespace = PathBuf::from(format!("stage-{}", binding.stage.ordinals()[0]));
-    if dependencies_relative != namespace.join("dependencies.cbor")
+    if source_relative != binding.stage.outputs().generated()
+        || dependencies_relative != namespace.join("dependencies.cbor")
         || packages_relative != namespace.join("module-package-imports.cbor")
         || source_relative == dependencies_relative
         || source_relative == packages_relative
@@ -16342,7 +16275,7 @@ pub(crate) fn world_source_header<'a>(
     domain: &[u8; 32],
 ) -> Result<&'a [Value], CompileError> {
     let header = row(value, 12)?;
-    if string(&header[0])? != "TPCWSOURCE7" || world_source_digest(&header[10])? != *domain {
+    if string(&header[0])? != "TPCWSOURCE8" || world_source_digest(&header[10])? != *domain {
         return Err(failure(
             "unsupported world source receipt version or domain",
         ));
@@ -16568,6 +16501,14 @@ fn decode_compilation_source_payload(
     } else {
         Some(decode_selection(&source_selection[1])?)
     };
+    let import_roles = decode_source_import_roles(import_roles, operation)?;
+    if matches!(evidence, crate::cache::DecodedDependencies::Ordinary(_))
+        && import_roles.iter().any(|row| row.mask & 8 != 0)
+    {
+        return Err(failure(
+            "finite source receipt contains World checker roles",
+        ));
+    }
     Ok(DecodedExactCompilationReceipt {
         source_path,
         source_sha256,
@@ -16577,7 +16518,7 @@ fn decode_compilation_source_payload(
         edges,
         claims,
         selection_evidence,
-        import_roles: decode_source_import_roles(import_roles, operation)?,
+        import_roles,
     })
 }
 
@@ -16600,7 +16541,9 @@ fn decode_source_import_roles(
             Value::Integer(value) => u8::try_from(*value).map_err(failure)?,
             _ => return Err(failure("source import role mask is not an integer")),
         };
-        if !(1..=7).contains(&mask) || module.is_empty() || unit.is_empty() {
+        // A protected template occurrence (8) always carries compiler
+        // protection (4), independently of authored and inherited visibility.
+        if !matches!(mask, 1..=7 | 12..=15) || module.is_empty() || unit.is_empty() {
             return Err(failure("source import role row has an invalid field"));
         }
         operation
@@ -16738,6 +16681,31 @@ fn boolean(value: &Value) -> Result<bool, CompileError> {
     }
 }
 
+fn validate_canonical_entry(
+    entry: &ArtifactEntry,
+    interface: &crate::certified_products::CertifiedModuleInterface,
+) -> Result<(), CompileError> {
+    if entry.descriptor.kind != entry.payload.artifact_kind()
+        || interface.unit() != entry.descriptor.owner.unit
+        || interface.module() != entry.descriptor.owner.module
+        || interface.producer_sha256() != entry.descriptor.producer_sha256
+        || interface.interface_sha256() != entry.descriptor.interface_sha256
+        || interface.package_imports_sha256() != entry.descriptor.package_imports_sha256
+    {
+        return Err(failure(
+            "module evidence differs from its selected artifact",
+        ));
+    }
+    Ok(())
+}
+
+fn joined_scope_evidence(role: JoinedInterfaceRole) -> Value {
+    Value::Array(vec![text(match role {
+        JoinedInterfaceRole::LexicalJoin => "join",
+        JoinedInterfaceRole::ValueInterface => "value",
+    })])
+}
+
 fn scope_interface_evidence(
     entry: &ArtifactEntry,
     root: &Path,
@@ -16752,24 +16720,9 @@ fn scope_interface_evidence(
         }
         ArtifactPayload::Canonical(interface) => interface,
         ArtifactPayload::Original(product) => product.module_interface(),
-        ArtifactPayload::Interface(_, role) => {
-            let tag = match role {
-                JoinedInterfaceRole::LexicalJoin => "join",
-                JoinedInterfaceRole::ValueInterface => "value",
-            };
-            return Ok(Value::Array(vec![text(tag)]));
-        }
+        ArtifactPayload::Interface(_, role) => return Ok(joined_scope_evidence(*role)),
     };
-    if interface.unit() != entry.descriptor.owner.unit
-        || interface.module() != entry.descriptor.owner.module
-        || interface.producer_sha256() != entry.descriptor.producer_sha256
-        || interface.interface_sha256() != entry.descriptor.interface_sha256
-        || interface.package_imports_sha256() != entry.descriptor.package_imports_sha256
-    {
-        return Err(failure(
-            "module evidence differs from its selected artifact",
-        ));
-    }
+    validate_canonical_entry(entry, interface)?;
     let reference = recovery_artifacts::materialize_module_interface(
         root,
         interface,
@@ -16777,6 +16730,20 @@ fn scope_interface_evidence(
         MaterializationMode::Scratch,
     )
     .map_err(materialization_failure)?;
+    canonical_scope_evidence(
+        interface,
+        &root.join(reference.certificate_path),
+        reference
+            .core
+            .map(|core| (root.join(core.path), core.sha256)),
+    )
+}
+
+fn canonical_scope_evidence(
+    interface: &crate::certified_products::CertifiedModuleInterface,
+    certificate_path: &Path,
+    core: Option<(PathBuf, [u8; 32])>,
+) -> Result<Value, CompileError> {
     Ok(Value::Array(vec![
         text(match interface.origin() {
             crate::certified_products::CanonicalOrigin::SourceOriginal { .. } => "module",
@@ -16784,18 +16751,13 @@ fn scope_interface_evidence(
                 "native-declaration"
             }
         }),
-        path_value(&root.join(reference.certificate_path))?,
-        text(hex(&reference.certificate_sha256)),
-        reference
-            .core
-            .as_ref()
-            .map(|core| path_value(&root.join(&core.path)))
+        path_value(certificate_path)?,
+        text(hex(&interface.certificate_sha256())),
+        core.as_ref()
+            .map(|(path, _)| path_value(path))
             .transpose()?
             .unwrap_or(Value::Null),
-        reference
-            .core
-            .as_ref()
-            .map_or(Value::Null, |core| text(hex(&core.sha256))),
+        core.map_or(Value::Null, |(_, seal)| text(hex(&seal))),
     ]))
 }
 
@@ -17453,6 +17415,7 @@ impl ExactDeclarationContext {
             lexical,
             target,
             required_instance_owners,
+            None,
         )
     }
 
@@ -17497,6 +17460,7 @@ impl ExactDeclarationContext {
             lexical,
             target,
             required_instance_owners,
+            None,
         )?
         .context)
     }
@@ -17505,10 +17469,21 @@ impl ExactDeclarationContext {
         producer: [u8; 32],
         support: crate::artifact_inventory::CompilerSourceSupport,
         source_scope: SourceLexicalScope,
-        lexical: Vec<ExactLexicalNode>,
+        mut lexical: Vec<ExactLexicalNode>,
         target: ExactModuleIdentity,
         required_instance_owners: &[ExactModuleIdentity],
+        private: Option<execution_evidence::PrivateExecutionRoot>,
     ) -> Result<OriginalExecutionDraft, CompileError> {
+        if let Some(root) = &private {
+            if lexical.iter().any(|node| node.imports.contains(&target))
+                || !lexical
+                    .iter()
+                    .any(|node| node.owner == target && node.imports == root.imports)
+            {
+                return Err(failure("private execution root is not a terminal source"));
+            }
+            lexical.retain(|node| node.owner != target);
+        }
         let mut context = Self::empty();
         context = context.admit_producer(producer)?;
         for descriptor in support.artifacts().descriptors() {
@@ -17547,12 +17522,19 @@ impl ExactDeclarationContext {
                 ArtifactPayload::Canonical(_) | ArtifactPayload::Original(_)
             )
         });
+        if private.is_some() && interfaces.contains(&target) {
+            return Err(failure(
+                "private execution root conflicts with compiler custody",
+            ));
+        }
         let missing = required_instance_owners
             .iter()
             .chain(std::iter::once(&target))
+            .filter(|owner| private.is_none() || *owner != &target)
+            .chain(private.iter().flat_map(|root| root.imports.iter()))
             .filter(|owner| !interfaces.contains(*owner) || !selected.contains(owner))
             .cloned()
-            .chain((!canonical_target).then_some(target.clone()))
+            .chain((private.is_none() && !canonical_target).then_some(target.clone()))
             .chain(context.owner.facts.lexical.iter().flat_map(|node| {
                 std::iter::once(&node.owner)
                     .chain(node.imports.iter())
@@ -17578,11 +17560,9 @@ impl ExactDeclarationContext {
             let updated = context.owner.facts.lexical.replace(lexical)?;
             context = context.rebuild(|facts| facts.lexical = updated);
         }
-        Ok(OriginalExecutionDraft::new(
-            context.finish()?,
-            target,
-            missing,
-        ))
+        let mut draft = OriginalExecutionDraft::new(context.finish()?, target, missing);
+        draft.private = private;
+        Ok(draft)
     }
 
     /// Select original type evidence through the issuing compiler roles. Names
@@ -17619,64 +17599,23 @@ impl ExactDeclarationContext {
         self.finish()
     }
 
-    /// Project only interfaces selected by the original checked template. The
-    /// immutable context owns their seals; template text selects imports, never
-    /// manufactures interface or native authority.
-    #[cfg(test)]
-    fn template_interface_graph(
-        &self,
-        templates: &[String],
-    ) -> Result<BTreeMap<ExactModuleIdentity, TemplateInterfaceNode>, CompileError> {
-        Ok(self.selected_template_imports(templates)?.graph)
-    }
-
-    pub(crate) fn selected_template_imports(
-        &self,
-        templates: &[String],
-    ) -> Result<SelectedTemplateImports, CompileError> {
-        let mut roots = self
-            .lexical_graph()
-            .iter()
-            .filter(|node| template_selects_owner(templates, &node.owner))
-            .map(|node| node.owner.clone())
-            .collect::<BTreeSet<_>>();
-        let mut graph = self.interface_graph_for_roots(roots.iter().cloned().collect())?;
-        if let Some(retained) = &self.owner.facts.template_imports {
-            retained.validate(self.owner.facts.producer, self.artifact_view())?;
-            let selected = retained
-                .roots
-                .iter()
-                .filter(|owner| template_selects_owner(templates, owner))
-                .cloned()
-                .collect::<BTreeSet<_>>();
-            let mut pending = selected.iter().cloned().collect::<Vec<_>>();
-            let mut seen = BTreeSet::new();
-            while let Some(owner) = pending.pop() {
-                if !seen.insert(owner.clone()) {
-                    continue;
-                }
-                let node = &retained.graph[&owner].interface;
-                if graph
-                    .insert(owner.clone(), node.clone())
-                    .is_some_and(|old| old != *node)
-                {
-                    return Err(failure(
-                        "template and lexical closures select different interfaces",
-                    ));
-                }
-                pending.extend(node.imports.iter().cloned());
-            }
-            roots.extend(selected);
-        }
-        Ok(SelectedTemplateImports { roots, graph })
-    }
-
     /// A pure preview observes every instance visible to the original request,
     /// including orphan instances unrelated to the input's nominal type owner.
     /// This compiler-issued context grants graph edges, never authored imports.
     pub(crate) fn preview_interface_graph_for_target(
         &self,
         target: &ExactModuleIdentity,
+    ) -> Result<BTreeMap<ExactModuleIdentity, TemplateInterfaceNode>, CompileError> {
+        let graph = self.preview_interface_graph()?;
+        if !graph.contains_key(target) {
+            return Err(failure(
+                "activation preview original target is outside its sealed graph",
+            ));
+        }
+        Ok(graph)
+    }
+    fn preview_interface_graph(
+        &self,
     ) -> Result<BTreeMap<ExactModuleIdentity, TemplateInterfaceNode>, CompileError> {
         if self
             .lexical_graph()
@@ -17694,11 +17633,6 @@ impl ExactDeclarationContext {
                 .map(|node| node.owner.clone())
                 .collect(),
         )?;
-        if !graph.contains_key(target) {
-            return Err(failure(
-                "activation preview original target is outside its sealed graph",
-            ));
-        }
         Ok(graph)
     }
 
@@ -17710,9 +17644,9 @@ impl ExactDeclarationContext {
     fn display_projection_for_target(
         &self,
         input: &SelectedTypeInterfaces,
-        target: &ExactModuleIdentity,
+        original: &OriginalExecutionEvidence,
     ) -> Result<Self, CompileError> {
-        let graph = self.preview_interface_graph_for_target(target)?;
+        let graph = original.preview_graph(self)?;
         let mut context = self.clone().extend_type_interfaces(input)?;
         let input_ids = input.support.artifacts().artifact_ids();
         let excluded_value_roots =
@@ -17744,7 +17678,7 @@ impl ExactDeclarationContext {
             .without_value_roots(&excluded_value_roots)?;
         context = context.rebuild(|facts| facts.compiler_support = updated);
         let context = context.finish()?;
-        if context.preview_interface_graph_for_target(target)? != graph {
+        if original.preview_graph(&context)? != graph {
             return Err(failure(
                 "display projection changed original instance evidence",
             ));
@@ -20065,7 +19999,7 @@ impl PreparedNativeCompilerTransport {
             .native
             .iter()
             .map(|(role, templates)| GeneratedScaffoldImportAuthority {
-                role: GeneratedScaffoldRole::PlannedDeclaration(Arc::clone(role)),
+                certificate: Arc::clone(role),
                 protected_templates: Arc::clone(templates),
             })
             .collect();
@@ -24314,6 +24248,7 @@ mod tests {
                         lexical.clone(),
                         target.clone(),
                         &dependencies,
+                        None,
                     )
                 })
                 .unwrap();
@@ -24344,6 +24279,7 @@ mod tests {
                         lexical,
                         target.clone(),
                         &dependencies,
+                        None,
                     )
                     .is_err(),
                     "source scope must not be pruned to conceal missing authority"
@@ -25407,9 +25343,14 @@ mod tests {
         let context = execution.context();
         let before = context.semantic_sha256();
         let graph = context.artifact_view().capture_graph_selection();
-        let captured = CapturedTemplateImports::capture(
+        let unrelated = WorldTemplateRoots {
+            target: identity("foreign", &execution.target().module),
+            roots: BTreeSet::from([fixture.root.descriptor.owner.clone()]),
+        };
+        assert!(CapturedTemplateImports::capture(&execution, &unrelated).is_err());
+        let captured = CapturedTemplateImports::capture_fixture(
             &execution,
-            &[format!("import {}\n", fixture.root.descriptor.owner.module)],
+            [fixture.root.descriptor.owner.clone()],
         )
         .unwrap()
         .expect("an actual imported source root is selected");
@@ -30224,6 +30165,20 @@ mod tests {
                     )
                     .unwrap();
                     assert_eq!(product.dependencies.len(), 2);
+                    if !warm {
+                        for dependency in product.dependencies.values() {
+                            let parts = dependency.parts().unwrap();
+                            assert!(!parts.is_empty());
+                            for part in parts {
+                                assert!(part.path.is_absolute());
+                                assert!(
+                                    !part.path.try_exists().unwrap(),
+                                    "a fresh checked TYPE dependency must not mirror its arena bytes on disk"
+                                );
+                                assert_eq!(part.sha256, sha256(part.transport.bytes()));
+                            }
+                        }
+                    }
                     if let Some(prepared) = &prepared {
                         for (binding, dependency) in &product.dependencies {
                             assert!(
@@ -30295,7 +30250,9 @@ mod tests {
                     "consumer retains one actually issued physical row for {owner:?}, warm={warm}"
                 );
             }
-            assert!(paths.iter().all(|path| path.is_file()));
+            assert!(paths
+                .iter()
+                .all(|path| !path.try_exists().unwrap() && path.parent().unwrap().is_dir()));
             let directory = tempfile::tempdir().unwrap();
             let mut request_resources = tidepool_extract_cmd::CompilerInputResources::default();
             let request = consumer
@@ -30311,7 +30268,9 @@ mod tests {
             drop(request);
             drop(consumer);
             assert!(rows.values().flatten().all(|row| row.upgrade().is_none()));
-            assert!(paths.iter().all(|path| !path.exists()));
+            assert!(paths
+                .iter()
+                .all(|path| !path.parent().unwrap().try_exists().unwrap()));
         }
     }
 
@@ -34358,7 +34317,7 @@ mod tests {
                 Value::Integer(mask.into()),
             ])
         };
-        for mask in 1..=7 {
+        for mask in (1..=7).chain(12..=15) {
             assert_eq!(
                 decode_source_import_roles(&Value::Array(vec![role("A", mask)]), &operation)
                     .unwrap()[0]
@@ -34371,6 +34330,8 @@ mod tests {
             Value::Array(vec![Value::Null]),
             Value::Array(vec![role("A", 0)]),
             Value::Array(vec![role("A", 8)]),
+            Value::Array(vec![role("A", 11)]),
+            Value::Array(vec![role("A", 16)]),
             Value::Array(vec![role("A", 1), role("A", 4)]),
             Value::Array(vec![role("B", 1), role("A", 1)]),
         ] {
@@ -34402,6 +34363,14 @@ mod tests {
             .unwrap();
         let receipt = support_receipt(directory.path(), &request);
         let original = read_receipt(&receipt);
+        let mut world_only = original.clone();
+        world_only.as_array_mut().unwrap()[10]
+            .as_array_mut()
+            .unwrap()[0]
+            .as_array_mut()
+            .unwrap()[4] = Value::Integer(12.into());
+        write_receipt(&receipt, &world_only);
+        assert!(request.validate_receipt(&receipt, None, &empty).is_err());
         for mask in [1, 2, 4, 5, 6] {
             let mut value = original.clone();
             value.as_array_mut().unwrap()[10].as_array_mut().unwrap()[0]
@@ -34627,9 +34596,9 @@ mod tests {
     }
 
     #[test]
-    fn world_source_v7_binds_the_captured_domain_and_refuses_legacy_aliases() {
+    fn world_source_v8_binds_the_captured_domain_and_refuses_legacy_aliases() {
         let mut header = vec![Value::Null; 12];
-        header[0] = text("TPCWSOURCE7");
+        header[0] = text("TPCWSOURCE8");
         let domain = [9; 32];
         header[10] = Value::Bytes(domain.to_vec());
         assert!(world_source_header(&Value::Array(header.clone()), &domain).is_ok());
@@ -34643,9 +34612,9 @@ mod tests {
             altered[10] = bad;
             assert!(world_source_header(&Value::Array(altered), &domain).is_err());
         }
-        header[0] = text("TPCWSOURCE6");
-        assert!(world_source_header(&Value::Array(header.clone()), &domain).is_err());
         header[0] = text("TPCWSOURCE7");
+        assert!(world_source_header(&Value::Array(header.clone()), &domain).is_err());
+        header[0] = text("TPCWSOURCE8");
         header.pop();
         assert!(world_source_header(&Value::Array(header), &domain).is_err());
     }
@@ -36802,7 +36771,7 @@ let selection = crate::certified_products::CertifiedSourceSelection::from_compil
         );
         let work = crate::host_work::HostWorkObservation::new();
         let original = work
-            .scope(|| product_admission.prepare_execution_context(&issued))
+            .scope(|| product_admission.prepare_execution_context(&issued, None))
             .unwrap()
             .context
             .clone();
@@ -40316,11 +40285,6 @@ let selection = crate::certified_products::CertifiedSourceSelection::from_compil
                 .finish()
                 .unwrap(),
         );
-        let source = "{-# LANGUAGE PackageImports #-}\nmodule Consumer where\nimport qualified \"tidepool-resume\" Tidepool.Internal.Resume as TidepoolResume\n";
-        assert!(!template_selects_owner(
-            &[source.to_owned()],
-            &identity("main", "Tidepool.Internal.Resume")
-        ));
         let mut request_resources = tidepool_extract_cmd::CompilerInputResources::default();
         let request = ExactCompileContext::new(public.clone())
             .prepare_compilation(&directory.path().join("scope"), producer)
@@ -40364,6 +40328,7 @@ let selection = crate::certified_products::CertifiedSourceSelection::from_compil
         );
         assert_eq!(row[9], text("private-native"));
         assert!(public.artifact_view().selected_native_groups().is_empty());
+        let source = "{-# LANGUAGE PackageImports #-}\nmodule Consumer where\nimport qualified \"tidepool-resume\" Tidepool.Internal.Resume as TidepoolResume\n";
         // A forged home resolution of the package import has no request-local
         // permission, even when matching home products remain in custody.
         let receipt = import_receipt_source_owner(
@@ -41274,9 +41239,8 @@ let selection = crate::certified_products::CertifiedSourceSelection::from_compil
     #[test]
     fn checked_template_graph_retains_lexical_dependencies_without_artifact_promotion() {
         let (initial, _) = metadata_fixture();
-        let template = "module Expr where\nimport Joined hiding (joinedValue)\n";
         let graph = initial
-            .template_interface_graph(&[template.to_owned()])
+            .interface_graph_for_roots(vec![identity("fixture", "Joined")])
             .unwrap();
         assert_eq!(graph.len(), 2);
         assert_eq!(
@@ -41288,66 +41252,10 @@ let selection = crate::certified_products::CertifiedSourceSelection::from_compil
             !graph.contains_key(&identity("fixture", "Beta")),
             "artifact requirements cannot grant lexical instances"
         );
-        assert!(
-            !template_selects_owner(&[template.to_owned()], &identity("fixture", "JoinedExtra")),
-            "an import does not select a longer module name"
-        );
-        assert!(
-            !template_selects_owner(
-                &["import JoinedExtra hiding (x)".to_owned()],
-                &identity("fixture", "Joined")
-            ),
-            "a longer imported module name does not select a prefix owner"
-        );
-        assert!(
-            template_selects_owner(
-                &["import qualified Joined as J hiding (x)".to_owned()],
-                &identity("fixture", "Joined")
-            ),
-            "qualified imports with aliases and modifiers retain their exact owner"
-        );
-        let mut current = initial.as_ref().clone();
-        {
-            let updated = crate::exact_context::ExactLexicalSnapshot::default();
-            current = current.rebuild(|facts| facts.lexical = updated);
-        }
-        let authority = GeneratedScaffoldImportAuthority {
-            role: GeneratedScaffoldRole::InitialTemplateInterfaces {
-                producer: initial.owner.facts.producer,
-                roots: BTreeSet::from([identity("fixture", "Joined")]),
-                graph: Arc::new(graph.clone()),
-            },
-            protected_templates: Arc::from([template.to_owned()]),
-        };
-        assert_eq!(
-            authority
-                .original_instance_graph()
-                .iter()
-                .map(|node| node.owner.clone())
-                .collect::<BTreeSet<_>>(),
-            graph.keys().cloned().collect(),
-            "protected instance scope retains the graph issued at template admission"
-        );
-        let target = Path::new("/owned/Expr.hs");
-        assert!(authority
-            .permits(&current, template, target, target, "fixture", "Joined", "none", false));
-        assert!(
-            !authority.permits(
-                &current,
-                &format!("{template}import Alpha\n"),
-                target,
-                target,
-                "fixture",
-                "Alpha",
-                "none",
-                false
-            ),
-            "retained lexical dependencies are not independent target imports"
-        );
     }
 
     #[test]
-    fn checked_template_interfaces_preserve_seals_without_native_or_lexical_authority() {
+    fn preview_interface_graph_requires_exact_original_target_and_closure() {
         let offer_operation = std::sync::Arc::new(
             tidepool_repr::execution_schema::InventoryOperation::new(Default::default()),
         );
@@ -41421,8 +41329,6 @@ let selection = crate::certified_products::CertifiedSourceSelection::from_compil
                 ))
             };
         let initial = make_context(b"first interface", true, &mut offer_validation);
-        let current = make_context(b"first interface", false, &mut offer_validation);
-        let changed = make_context(b"changed interface", false, &mut offer_validation);
         // Read-only graph observation accepts selected lexical anchors. It does
         // not issue output completion or an activation display owner.
         let joined_graph = initial
@@ -41471,10 +41377,6 @@ let selection = crate::certified_products::CertifiedSourceSelection::from_compil
             .preview_interface_graph_for_target(&identity("main", "OriginalTarget"))
             .unwrap();
         assert_eq!(original_graph.len(), 2);
-        assert!(original
-            .template_interface_graph(&["module Input where\n".to_owned()])
-            .unwrap()
-            .is_empty());
         let mut malformed = original.clone();
         edit_lexical(&mut malformed, |nodes| {
             nodes[0].imports.push(identity("main", "MissingOriginal"))
@@ -41487,156 +41389,6 @@ let selection = crate::certified_products::CertifiedSourceSelection::from_compil
         assert!(foreign
             .preview_interface_graph_for_target(&identity("main", "OriginalTarget"))
             .is_err());
-        let source = "module Expr where\nimport CapturedInterface\n";
-        let authority = GeneratedScaffoldImportAuthority {
-            role: GeneratedScaffoldRole::InitialTemplateInterfaces {
-                producer: initial.owner.facts.producer,
-                roots: BTreeSet::from([identity("main", "CapturedInterface")]),
-                graph: Arc::new(
-                    initial
-                        .template_interface_graph(&[source.to_owned()])
-                        .unwrap(),
-                ),
-            },
-            protected_templates: Arc::from([source.to_owned()]),
-        };
-        let target = Path::new("/owned/Expr.hs");
-        let permits = |context: &ExactDeclarationContext, source: &str, module_source: &Path| {
-            authority.permits(
-                context,
-                source,
-                target,
-                module_source,
-                "main",
-                "CapturedInterface",
-                "none",
-                false,
-            )
-        };
-        assert!(permits(&current, source, target));
-        assert!(current.recovery_products().is_empty());
-        assert!(current.lexical_graph().is_empty());
-        assert!(!permits(&changed, source, target));
-        assert!(!permits(&current, source, Path::new("/owned/Authored.hs")));
-        assert!(!permits(
-            &current,
-            "module Expr where\nimport qualified CapturedInterface as Hidden\n",
-            target
-        ));
-        assert!(!permits(
-            &current,
-            &format!("{source}import CapturedInterface\n"),
-            target
-        ));
-        let repeated_source = "module Expr where\n\
-            import CapturedInterface hiding (hidden)\n\
-            import qualified CapturedInterface as Captured\n\
-            import qualified CapturedInterface as Captured\n";
-        let repeated = GeneratedScaffoldImportAuthority {
-            protected_templates: Arc::from([repeated_source.to_owned()]),
-            ..authority.clone()
-        };
-        let repeated_permits = |source: &str| {
-            repeated.permits(
-                &current,
-                source,
-                target,
-                target,
-                "main",
-                "CapturedInterface",
-                "none",
-                false,
-            )
-        };
-        assert!(
-            repeated_permits(repeated_source),
-            "each protected alias and repeated occurrence retains its authority"
-        );
-        assert!(
-            !repeated_permits(&repeated_source.replacen(
-                "import qualified CapturedInterface as Captured\n",
-                "",
-                1,
-            )),
-            "a missing protected occurrence cannot be hidden by owner equality"
-        );
-        assert!(
-            !repeated_permits(&repeated_source.replacen("as Captured", "as Changed", 1,)),
-            "a changed protected alias needs new source authority"
-        );
-        assert!(
-            !repeated_permits(&format!(
-                "{repeated_source}import qualified CapturedInterface as Captured\n"
-            )),
-            "an extra authored occurrence needs ordinary source proof"
-        );
-        assert!(
-            !repeated_permits(&repeated_source.replace("hiding (hidden)", "(hidden)",)),
-            "changing hiding to an explicit import cannot preserve the protected grant"
-        );
-        let no_initial_selection = GeneratedScaffoldImportAuthority {
-            role: GeneratedScaffoldRole::InitialTemplateInterfaces {
-                producer: current.owner.facts.producer,
-                roots: BTreeSet::new(),
-                graph: Arc::new(
-                    current
-                        .template_interface_graph(&[source.to_owned()])
-                        .unwrap(),
-                ),
-            },
-            protected_templates: Arc::from([source.to_owned()]),
-        };
-        assert!(!no_initial_selection.permits(
-            &current,
-            source,
-            target,
-            target,
-            "main",
-            "CapturedInterface",
-            "none",
-            false
-        ));
-        let no_protected_import = GeneratedScaffoldImportAuthority {
-            role: GeneratedScaffoldRole::InitialTemplateInterfaces {
-                producer: initial.owner.facts.producer,
-                roots: BTreeSet::new(),
-                graph: Arc::new(
-                    initial
-                        .template_interface_graph(&["module Expr where\n".to_owned()])
-                        .unwrap(),
-                ),
-            },
-            protected_templates: Arc::from(["module Expr where\n".to_owned()]),
-        };
-        assert!(!no_protected_import.permits(
-            &current,
-            source,
-            target,
-            target,
-            "main",
-            "CapturedInterface",
-            "none",
-            false
-        ));
-        assert_eq!(initial.lexical_graph().len(), 1);
-        let directory = tempfile::tempdir().unwrap();
-        let empty = Arc::new(ExactDeclarationContext::new(&[], &[], vec![]).unwrap());
-        let request = empty
-            .prepare_compilation_authorizing(directory.path(), b"new compiler producer", |_| {
-                Ok(Value::Null)
-            })
-            .unwrap();
-        let unchanged = request
-            .clone()
-            .with_initial_template_interfaces(empty, &[source.to_owned()])
-            .unwrap();
-        assert!(unchanged.generated_scaffold_imports.is_empty());
-        let wrong_producer =
-            request.with_initial_template_interfaces(initial, &[source.to_owned()]);
-        assert!(
-            matches!(wrong_producer, Err(CompileError::ExtractFailed(reason))
-            if reason == "exact declaration context: checked template interface producer differs")
-        );
     }
 
     fn execution_scope_fixture(
