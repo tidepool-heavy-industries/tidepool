@@ -597,7 +597,7 @@ pub(crate) struct DaemonTransaction {
 }
 
 #[derive(Clone, Debug)]
-struct DaemonTerminal {
+pub(crate) struct DaemonTerminal {
     epoch: [u8; 32],
     admission_id: AdmissionId,
     worker_slot: u32,
@@ -676,7 +676,7 @@ impl DaemonFailure {
     fn error(&self) -> DaemonError {
         match self {
             Self::NotStarted(proof) => DaemonError::NotStarted(*proof),
-            Self::Retired(terminal) => DaemonError::RequestRetired(terminal.failure.clone()),
+            Self::Retired(terminal) => DaemonError::WorkerFailed(Box::new(terminal.clone())),
         }
     }
 }
@@ -1084,7 +1084,7 @@ pub(crate) enum DaemonError {
     /// The daemon acknowledged acceptance before the enclosed response error.
     AfterAcceptance(Box<DaemonError>),
     CompletionUnconfirmed(crate::CompilerCompletionFailure),
-    RequestRetired(crate::endpoint::CompilerIoCause),
+    WorkerFailed(Box<DaemonTerminal>),
     NotStarted(DaemonUnstartedAdmission),
     Protocol(String),
     ResponseTooLarge {
@@ -1147,11 +1147,18 @@ impl std::fmt::Display for DaemonError {
             DaemonError::NotStarted(proof) => write!(
                 f, "daemon admission {} ended before worker BEGIN", proof.admission_id
             ),
-            DaemonError::RequestRetired(cause) => write!(
-                f,
-                "compiler request retired after failure: {}",
-                cause.message
-            ),
+            DaemonError::WorkerFailed(terminal) => {
+                write!(
+                    f, "compiler request on worker {} failed: {}",
+                    terminal.worker_slot, terminal.failure.message
+                )?;
+                if let crate::CompilerWorkerRetirement::WaitUnconfirmed(cause) =
+                    &terminal.retirement.worker
+                {
+                    write!(f, ", worker wait unconfirmed: {}", cause.message)?;
+                }
+                Ok(())
+            }
             DaemonError::CancelledBeforeSubmission => write!(f, "compiler daemon admission cancelled before submission"),
             DaemonError::Cancelled => write!(f, "compiler daemon admission was cancelled"),
             DaemonError::AfterAcceptance(error) => {
@@ -10715,6 +10722,23 @@ tidepool-reuse-error: witness failed\n";
     }
 
     #[test]
+    fn one_shot_failure_preserves_unconfirmed_worker_wait() {
+        let mut terminal = retirement_fixture(1, 0);
+        terminal.retirement.worker = crate::CompilerWorkerRetirement::WaitUnconfirmed(
+            crate::CompilerIoCause::from(&io::Error::from_raw_os_error(libc::ECHILD)),
+        );
+        let mut wire = b"TPDF0001".to_vec();
+        write_retirement(&mut wire, &terminal).unwrap();
+        let error = decode_daemon_output(&mut &wire[..], &[0; 32], AdmissionId::FIRST).unwrap_err();
+        assert!(error.to_string().contains("unconfirmed"), "{error}");
+        let DaemonError::WorkerFailed(observed) = error else {
+            panic!("missing one-shot worker evidence")
+        };
+        assert_eq!(observed.retirement.worker, terminal.retirement.worker);
+        assert_eq!(observed.failure, terminal.failure);
+    }
+
+    #[test]
     fn transaction_retirement_checks_exact_identity_and_response_boundary() {
         for case in 0..6 {
             let (client, mut server) = UnixStream::pair().unwrap();
@@ -12378,10 +12402,16 @@ tidepool-reuse-error: witness failed\n";
         request_stop(&worker.socket).unwrap();
         assert_eq!(worker.server.join().unwrap().unwrap(), 0);
         assert_eq!(next.stdout, b"1");
-        assert!(
-            matches!(outcome, Err(DaemonError::AfterAcceptance(ref failure)) if matches!(**failure, DaemonError::RequestRetired(_))),
-            "missing one-shot retirement: {outcome:?}"
-        );
+        let Err(DaemonError::AfterAcceptance(failure)) = outcome else {
+            panic!("missing accepted failure: {outcome:?}")
+        };
+        let DaemonError::WorkerFailed(observed) = *failure else {
+            panic!("missing one-shot retirement: {failure:?}")
+        };
+        assert!(matches!(
+            observed.retirement.worker,
+            crate::CompilerWorkerRetirement::Reaped(_)
+        ));
     }
 
     #[test]
