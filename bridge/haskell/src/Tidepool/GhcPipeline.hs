@@ -7123,8 +7123,10 @@ runCompileCycle selection cycleState retained incarnation timing requestIdentity
     typedSessionEnvironmentRef <- liftIO (newIORef Nothing)
     handlerDiagnostics <- liftIO captureDiagnosticScope
     loadFailureOwner <- liftIO (LoadFailureOwner <$> newIORef Nothing)
-    pushLogHookM (privateLogHook handlerDiagnostics)
-    pushLogHookM (diagnosticCollectorHook SourceErrors path warnRef errorRef)
+    -- One cycle owns both capture and routing. A nested GHC action that
+    -- restores the previous hook must not leave a private sink installed.
+    pushLogHookM (diagnosticCollectorHook SourceErrors path warnRef errorRef
+      . privateLogHook handlerDiagnostics)
     -- Downsweep may select the interpreter for splice dependencies and enable
     -- IgnoreInterfacePragmas. Canonical summaries restore the interface policy
     -- before any shared package interface is demanded. Package unfoldings and
