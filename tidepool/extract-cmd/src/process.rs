@@ -599,7 +599,9 @@ mod tests {
                     arm_for_parent(parent).unwrap_err().kind(),
                     io::ErrorKind::Interrupted
                 );
-                std::fs::write(work.join("result"), b"refused").unwrap();
+                // The observer cannot join this reparented child. Publish
+                // the completion marker only after all its bytes are visible.
+                tidepool_atomic_write::write_best_effort(&work.join("result"), b"refused").unwrap();
                 return;
             }
             #[allow(
