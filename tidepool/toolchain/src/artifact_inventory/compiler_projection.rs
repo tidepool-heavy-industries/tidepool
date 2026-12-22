@@ -818,16 +818,27 @@ impl AcquiredNativeClosures {
         Ok(())
     }
 
+    #[cfg(test)]
     fn one(owner: Arc<crate::linked_native::AcquiredNativeClosure>) -> Result<Self, CompileError> {
-        // A successfully issued empty target has no historical CODE grants.
-        // Its prepared body stays with the target rather than the compiler prefix.
-        if owner.acquired().len() == 0 {
-            return Ok(Self::default());
+        Self::default().append_owner(owner)
+    }
+
+    fn append_owner(
+        &self,
+        owner: Arc<crate::linked_native::AcquiredNativeClosure>,
+    ) -> Result<Self, CompileError> {
+        // Empty targets grant no history. A known closure is already indexed.
+        if owner.acquired().len() == 0 || self.contains_owner(&owner) {
+            return Ok(self.clone());
         }
-        let mut components = crate::exact_context::NativeComponentRecords::new();
-        let mut packages = imbl::OrdMap::new();
-        let mut homes = imbl::OrdMap::new();
-        for acquired in owner.acquired() {
+        let mut retained = self.clone();
+        let Self {
+            components,
+            packages,
+            homes,
+            ..
+        } = &mut retained;
+        for acquired in owner.completion_delta(|binding| self.homes.get(binding)) {
             crate::host_work::checkpoint()?;
             if let crate::linked_native::NativeCodeGrant::Package { product, .. } = acquired.grant()
             {
@@ -862,18 +873,10 @@ impl AcquiredNativeClosures {
                 );
             }
         }
-        let identity = *owner.identity();
-        let recorded = imbl::OrdMap::unit(
-            identity,
-            crate::exact_context::ImmutableNativeAcquiredClosureRecordRef::from_closure(&owner),
-        );
-        Ok(Self {
-            owners: imbl::OrdMap::unit(identity, vec![owner].into()),
-            components,
-            recorded,
-            homes,
-            packages,
-        })
+        let record =
+            crate::exact_context::ImmutableNativeAcquiredClosureRecordRef::from_closure(&owner);
+        retained.retain_owners(*owner.identity(), &record, &[owner])?;
+        Ok(retained)
     }
 
     fn same_package_payload(
@@ -933,6 +936,38 @@ impl AcquiredNativeClosures {
         self.owners.is_empty()
     }
 
+    fn retain_owners(
+        &mut self,
+        key: [u8; 32],
+        record: &crate::exact_context::ImmutableNativeAcquiredClosureRecordRef,
+        owners: &[Arc<crate::linked_native::AcquiredNativeClosure>],
+    ) -> Result<(), CompileError> {
+        let identity = &key;
+        crate::host_work::checkpoint()?;
+        if let Some(prior) = self.recorded.get(identity) {
+            if prior != record {
+                return Err(failure("acquired closure record commitment collision"));
+            }
+        } else {
+            self.recorded.insert(*identity, record.clone());
+        }
+        let mut additions = Vec::new();
+        for owner in owners.iter() {
+            if !self.contains_owner(owner) {
+                additions.push(Arc::clone(owner));
+            }
+        }
+        if !additions.is_empty() {
+            let mut held = self
+                .owners
+                .get(identity)
+                .map_or_else(Vec::new, |held| held.to_vec());
+            held.extend(additions);
+            self.owners.insert(*identity, held.into());
+        }
+        Ok(())
+    }
+
     pub(crate) fn append(&self, incoming: &Self) -> Result<Self, CompileError> {
         if self.same_held_owners(incoming) {
             if !incoming.is_empty() {
@@ -942,30 +977,7 @@ impl AcquiredNativeClosures {
         }
         let mut retained = self.clone();
         for (identity, owners) in &incoming.owners {
-            crate::host_work::checkpoint()?;
-            if let Some(prior) = retained.recorded.get(identity) {
-                if prior != &incoming.recorded[identity] {
-                    return Err(failure("acquired closure record commitment collision"));
-                }
-            } else {
-                retained
-                    .recorded
-                    .insert(*identity, incoming.recorded[identity].clone());
-            }
-            let mut additions = Vec::new();
-            for owner in owners.iter() {
-                if !retained.contains_owner(owner) {
-                    additions.push(Arc::clone(owner));
-                }
-            }
-            if !additions.is_empty() {
-                let mut held = retained
-                    .owners
-                    .get(identity)
-                    .map_or_else(Vec::new, |held| held.to_vec());
-                held.extend(additions);
-                retained.owners.insert(*identity, held.into());
-            }
+            retained.retain_owners(*identity, &incoming.recorded[identity], owners)?;
         }
         for (identity, record) in &incoming.components {
             crate::host_work::checkpoint()?;
@@ -2050,8 +2062,16 @@ impl SupportDraft {
         incoming: &AcquiredNativeClosures,
     ) -> Result<(), CompileError> {
         let completions = self.native_closures.append(incoming)?;
+        self.retain_completions(completions, incoming.iter())
+    }
+
+    fn retain_completions<'a>(
+        &mut self,
+        completions: AcquiredNativeClosures,
+        incoming: impl IntoIterator<Item = &'a Arc<crate::linked_native::AcquiredNativeClosure>>,
+    ) -> Result<(), CompileError> {
         let mut artifacts = super::OrderedCustodyAssembly::begin(&self.artifacts)?;
-        for completion in incoming.iter() {
+        for completion in incoming {
             if self.native_closures.contains_owner(completion) {
                 continue;
             }
@@ -5970,7 +5990,7 @@ impl CompilerSourceSupport {
         let mut restored = AcquiredNativeClosures::default();
         for closure in issued {
             crate::host_work::checkpoint()?;
-            restored = restored.append(&AcquiredNativeClosures::one(closure)?)?;
+            restored = restored.append_owner(closure)?;
         }
         // Restoration authenticated every grant against the held snapshot.
         // Attaching those owners must preserve its exact custody seeds, including
@@ -6024,9 +6044,10 @@ impl CompilerSourceSupport {
             return Ok(self.clone());
         }
         let mut draft = self.reopen();
-        draft.append_acquired_closures(&AcquiredNativeClosures::one(Arc::clone(
-            target.closure(),
-        ))?)?;
+        let completions = draft
+            .native_closures
+            .append_owner(Arc::clone(target.closure()))?;
+        draft.retain_completions(completions, [target.closure()])?;
         draft.close()
     }
 

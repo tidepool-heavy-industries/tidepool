@@ -611,6 +611,31 @@ fn assert_package_slices(target: &LinkedNativeTarget, current: [u8; 32]) {
             "distinct owners with equal bytes"
         );
     }
+    let held = owner
+        .acquired()
+        .filter_map(|grant| match grant.occurrence() {
+            NativeOccurrenceId::Home(binding) => Some((binding, grant)),
+            _ => None,
+        })
+        .collect::<BTreeMap<_, _>>();
+    let separate = other
+        .acquired()
+        .filter_map(|grant| match grant.occurrence() {
+            NativeOccurrenceId::Home(binding) => Some((binding, grant)),
+            _ => None,
+        })
+        .collect::<BTreeMap<_, _>>();
+    assert_eq!(
+        issued.completion_delta(|id| held.get(id)).count() as u64 + skipped,
+        owner.acquired().len() as u64
+    );
+    assert!(
+        issued
+            .completion_delta(|id| separate.get(id))
+            .map(|row| row.occurrence())
+            .eq(owner.acquired().map(|row| row.occurrence())),
+        "recovered equal records cannot stand in for exact held custody"
+    );
     assert!(skipped > 0);
     for counter in [
         C::NativeOccurrenceNodeVisit,

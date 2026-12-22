@@ -927,6 +927,53 @@ impl AcquiredNativeClosure {
                 sources: None,
             })
     }
+    /// Keep canonical grant order. A held HOME may already own a whole
+    /// package stage, but cannot cover additional target-only grants.
+    pub(crate) fn completion_delta<'a>(
+        self: &'a Arc<Self>,
+        held: impl Fn(&NativeGroupBinding) -> Option<&'a AcquiredNativeCode> + 'a,
+    ) -> impl Iterator<Item = AcquiredNativeCode> + 'a {
+        let homes = self.occurrences.local.keys().map_while(|id| match id {
+            NativeOccurrenceId::Home(binding) => Some(binding),
+            _ => None,
+        });
+        let selected = homes.clone().copied().map(NativeOccurrenceId::Home);
+        let fresh = self
+            .recorded
+            .package_receipts
+            .iter()
+            .filter(move |receipt| {
+                let stage = &receipt.stage_id;
+                let Some(slice) = self.occurrences.packages.0.get(stage) else {
+                    return true;
+                };
+                slice.members.len() != receipt.occurrences.len()
+                    || !homes.clone().filter_map(&held).any(|grant| {
+                        grant
+                            .owner
+                            .occurrences
+                            .packages
+                            .0
+                            .get(stage)
+                            .is_some_and(|prior| Arc::ptr_eq(prior, slice))
+                    })
+            });
+        selected
+            .chain(fresh.flat_map(|receipt| {
+                receipt
+                    .occurrences
+                    .iter()
+                    .map(move |row| NativeOccurrenceId::Package {
+                        stage_id: receipt.stage_id,
+                        occurrence: row.occurrence,
+                    })
+            }))
+            .map(|occurrence| AcquiredNativeCode {
+                owner: Arc::clone(self),
+                occurrence,
+                sources: None,
+            })
+    }
     pub fn home(self: &Arc<Self>, binding: NativeGroupBinding) -> Option<AcquiredNativeCode> {
         self.get(NativeOccurrenceId::Home(binding))
     }
