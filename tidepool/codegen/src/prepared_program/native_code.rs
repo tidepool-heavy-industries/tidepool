@@ -79,7 +79,8 @@ impl PreparedNativeCode {
                 children.entry(code.id()).or_insert_with(|| child.clone());
             }
         }
-        let _ = self.children.set(children.into_values().collect());
+        self.children
+            .get_or_init(|| children.into_values().collect());
     }
 
     pub fn code(&self) -> &NativeCodeRef {
