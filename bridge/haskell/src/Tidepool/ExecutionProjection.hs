@@ -12,7 +12,8 @@ module Tidepool.ExecutionProjection
   , PreparedHomeSelection, prepareHomeSelection, prepareTargetHomeSelection, homeSelectionContext, homeRecoveryBasis
   , PreparedPackageTarget, PreparedPackageProjection, projectPreparedPackageProjection
   , packageProjectionGlobals, packageProjectionDemandSeeds, attachPreparedPackageDemand
-  , packageTargetName, packageTargetProgram, packageTargetConstructors, packageTargetGroups
+  , PackageTargetId, packageTargetId, packageTargetName, packageTargetProgram
+  , packageTargetProgramBytes, packageTargetProgramDigest, packageTargetConstructors, packageTargetGroups
   , packageTargetImports, packageTargetHomeImports, packageTargetCurrentHomeGroups, packageTargetPriorHomeImports, packageTargetHistoricalHomeImports, packageTargetOriginalImports, packageTargetLocalHomeBindings
   , ProjectedPackageGroup, projectPreparedPackageGroups
   , projectedPackageModule, projectedPackageDefiningVersion, projectedPackageInterfaceSha256, projectedPackageInterfaceBody, projectedPackageEncoding
@@ -66,6 +67,7 @@ module Tidepool.ExecutionProjection
   ) where
 
 import Control.Exception (evaluate)
+import Data.Unique qualified as Issuance
 import Control.Concurrent.MVar (MVar, newMVar, readMVar, modifyMVar, modifyMVar_)
 import Control.Monad (foldM, forM, forM_, unless, when)
 import Control.Monad.Except (ExceptT, liftEither, runExceptT, throwError)
@@ -153,7 +155,7 @@ import System.Environment (lookupEnv)
 import Tidepool.Timing (readTimingEnabled, timeModuleDetailPhase, emitModuleCounts, emitCount
   , ProjectionObservation, newProjectionObservation, ReuseContext, OriginalGroupWork(..), emitOriginalGroupWork)
 import Tidepool.ExecutionEncode
-  (ModuleProductEncoding, ModuleProductGroups(..), prepareModuleProductEncodingFromGroups, retainModuleProductDonor, reuseModuleProductDonor, ProjectedGroupEncoding, prepareProjectedGroupEncoding, projectedGroupEncodingInput, projectedGroupEncodingBytes, encodeTypeIdentity)
+  (encodeWireProgram, ModuleProductEncoding, ModuleProductGroups(..), prepareModuleProductEncodingFromGroups, retainModuleProductDonor, reuseModuleProductDonor, ProjectedGroupEncoding, prepareProjectedGroupEncoding, projectedGroupEncodingInput, projectedGroupEncodingBytes, encodeTypeIdentity)
 import Tidepool.ExecutionSchema
 import Tidepool.ExecutionSchema qualified as Schema
 import Tidepool.PreparedFacts
@@ -1570,23 +1572,66 @@ projectPreparedPackageGroupsWithIdentities cache context components reach identi
       liftIO (retainPreparedUnitProjections cache unit additions)
       pure [(Map.member ordinal inherited,group) | (ordinal,group) <- groups]
 
--- Target code and imported package definitions are one final projection.
--- Only exports from these exact products may replace known local package tops.
+-- The attachment identity is local to the worker. Independent projections
+-- can have the same name and program bytes but different dependency selections.
+newtype PackageTargetId = PackageTargetId Issuance.Unique deriving (Eq,Ord)
+
+-- Keep the final program, its encoding and the digest behind read-only
+-- accessors. Ordinary outputs only demand the bytes.
 data PreparedPackageTarget = PreparedPackageTarget
-  { packageTargetName :: Text
-  , packageTargetProgram :: WireProgram
-  , packageTargetConstructors :: [IssuedConstructor]
-  , packageTargetGroups :: [ProjectedPackageGroup]
-  , packageTargetImports :: [SymbolIdentity]
-  , packageTargetHomeImports :: [(Text, Text, Word, [SymbolIdentity])]
+  { attachedId :: !PackageTargetId
+  , attachedName :: !Text
+  , attachedProgram :: !WireProgram
+  , attachedBytes :: BS.ByteString
+  , attachedDigest :: BS.ByteString
+  , attachedConstructors :: [IssuedConstructor]
+  , attachedGroups :: [ProjectedPackageGroup]
+  , attachedImports :: [SymbolIdentity]
+  , attachedHomeImports :: [(Text, Text, Word, [SymbolIdentity])]
   , targetCurrentHomeGroups :: Set (String, String, Word)
-  , packageTargetPriorHomeImports :: Map PriorHomeGroup [SymbolIdentity]
+  , attachedPriorHomeImports :: Map PriorHomeGroup [SymbolIdentity]
   , targetHistoricalHomeImports :: Map NativeGroupKey [SymbolIdentity]
   -- These are this target's reached uses, including uses with no package leaves.
   -- The stage-wide acquisition is not an executable root for every target.
-  , packageTargetOriginalImports :: Map (WorldOriginalReference, SymbolIdentity) [SymbolIdentity]
-  , packageTargetLocalHomeBindings :: Set SymbolIdentity
+  , attachedOriginalImports :: Map (WorldOriginalReference, SymbolIdentity) [SymbolIdentity]
+  , attachedLocalHomeBindings :: Set SymbolIdentity
   }
+
+packageTargetId :: PreparedPackageTarget -> PackageTargetId
+packageTargetId = attachedId
+
+packageTargetName :: PreparedPackageTarget -> Text
+packageTargetName = attachedName
+
+packageTargetProgram :: PreparedPackageTarget -> WireProgram
+packageTargetProgram = attachedProgram
+
+packageTargetProgramBytes :: PreparedPackageTarget -> BS.ByteString
+packageTargetProgramBytes = attachedBytes
+
+packageTargetProgramDigest :: PreparedPackageTarget -> BS.ByteString
+packageTargetProgramDigest = attachedDigest
+
+packageTargetConstructors :: PreparedPackageTarget -> [IssuedConstructor]
+packageTargetConstructors = attachedConstructors
+
+packageTargetGroups :: PreparedPackageTarget -> [ProjectedPackageGroup]
+packageTargetGroups = attachedGroups
+
+packageTargetImports :: PreparedPackageTarget -> [SymbolIdentity]
+packageTargetImports = attachedImports
+
+packageTargetHomeImports :: PreparedPackageTarget -> [(Text, Text, Word, [SymbolIdentity])]
+packageTargetHomeImports = attachedHomeImports
+
+packageTargetPriorHomeImports :: PreparedPackageTarget -> Map PriorHomeGroup [SymbolIdentity]
+packageTargetPriorHomeImports = attachedPriorHomeImports
+
+packageTargetOriginalImports :: PreparedPackageTarget -> Map (WorldOriginalReference, SymbolIdentity) [SymbolIdentity]
+packageTargetOriginalImports = attachedOriginalImports
+
+packageTargetLocalHomeBindings :: PreparedPackageTarget -> Set SymbolIdentity
+packageTargetLocalHomeBindings = attachedLocalHomeBindings
 
 packageTargetCurrentHomeGroups :: PreparedPackageTarget -> Set (String, String, Word)
 packageTargetCurrentHomeGroups = targetCurrentHomeGroups
@@ -1600,7 +1645,7 @@ data PreparedPackageProjection = PreparedPackageProjection
   PreparedCandidate (Set SymbolIdentity)
   ((WireProgram, [IssuedConstructor]) -> OriginalExternalDemand
     -> Map (WorldOriginalReference, SymbolIdentity) [SymbolIdentity]
-    -> Either ProjectionError PreparedPackageTarget)
+    -> PackageTargetId -> PreparedPackageTarget)
 
 packageProjectionGlobals :: PreparedPackageProjection -> [GlobalDecl]
 packageProjectionGlobals (PreparedPackageProjection candidate _ _) = candidateGlobals candidate
@@ -1613,10 +1658,13 @@ packageProjectionDemandSeeds (PreparedPackageProjection candidate localHome _) =
 
 attachPreparedPackageDemand :: PreparedPackageProjection -> OriginalExternalDemand
   -> Map (WorldOriginalReference, SymbolIdentity) [SymbolIdentity]
-  -> Either ProjectionError PreparedPackageTarget
-attachPreparedPackageDemand (PreparedPackageProjection candidate _ attach) demand originals = do
-  finalized <- finalizePreparedCandidate candidate
-  attach finalized demand originals
+  -> IO (Either ProjectionError PreparedPackageTarget)
+attachPreparedPackageDemand (PreparedPackageProjection candidate _ attach) demand originals =
+  case finalizePreparedCandidate candidate of
+    Left failure -> pure (Left failure)
+    Right finalized -> do
+      ticket <- PackageTargetId <$> Issuance.newUnique
+      pure (Right (attach finalized demand originals ticket))
 
 -- Preserve all defining uniques and module metadata, including for owners
 -- whose executable view is empty. Only active groups supply recovery facts.
@@ -1737,12 +1785,13 @@ projectPreparedPackageProjection cache env hostBindings targetName
     checkedContext selected checkedIdentities
   let localHomeBindings = Set.fromList
         [identity | identity <- candidateBindingIdentities candidate, isHomeUnit (symbolOwner identity)]
-      attach (program, constructors) demand originalImports =
+      attach (program, constructors) demand originalImports ticket =
         let targetImports = [globalIdentity global | global <- programGlobals program, isPackageImport global]
-        in pure (PreparedPackageTarget targetName program constructors products targetImports
+            bytes = encodeWireProgram program
+        in PreparedPackageTarget ticket targetName program bytes (SHA256.hash bytes) constructors products targetImports
           (originalExternalHomeImports demand) (originalExternalHomeGroups demand)
           (originalExternalPriorHomeGroups demand) (originalExternalHistoricalHomeImports demand)
-          originalImports localHomeBindings)
+          originalImports localHomeBindings
   pure (PreparedPackageProjection candidate localHomeBindings attach)
 
 -- The exact compiler Names travel with their stable full-owner identities.

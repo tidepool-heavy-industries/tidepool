@@ -16,7 +16,7 @@ module Tidepool.CompilerProducts
   , StagedOriginalProducts, stagedOriginalEntryOrdinal, stagedFinalizedArtifacts, stagedOriginalOutputFiles, stagedRowPackReference
   , validateStagedNativeInputs, StagedProductFailure(..), stagedOriginalBinders, withStagedOriginalBindings, stagedOriginalReference, validateStagedPriorHomeGroups, withWorldStageInputs, newPreparedOriginalInterfaceArtifactsWithPrior
   , retainTypeInterfaceCaptures, retainedTypeInterfaceBody
-  , writeCertifiedSegmentProducts, writeCertifiedSegmentItemProducts, writeCertifiedSegmentItemProductsWithInputs
+  , writeCertifiedSegmentProducts, writeCertifiedSegmentItemProductsWithInputs
   , DeclarationPublicationRoots, issueDeclarationPublicationRoots, declarationPublicationBinders
   , stagedDeclarationInputReferences
   , publishStagedOriginalProducts
@@ -77,7 +77,7 @@ import Tidepool.ArtifactBytes (ArtifactBytes, FileOffer, deliverArtifact, writte
 import qualified Crypto.Hash.SHA256 as SHA256
 import Tidepool.CertifiedProducts
   ( CertifiedProductKind(..), TargetCertificationContext, PackageDelivery(..), targetPackageDelivery, certifiedStageNativeStore, nativeGlobalWitness, historicalNativeRecords, candidateNativeGlobalWitness, validatePriorNativeInputs, encodeCertifiedOriginalProductsWithPrior, certifiedContextBinders, certifiedBinderInputClosure, certifiedOriginalReference, validatePriorHomeGroups
-  , selectItemPackage, encodeCertifiedItemProductsWithInputs, readyNativeProductSourceSha256
+  , encodeCertifiedItemProductsWithInputs, readyNativeProductSourceSha256
   , bindPackageTargets, packageTargetOwners, issuePackageLinkIndex, historicalHomeGroups
   , PackageLinkIndex, emptyPackageLinkIndex, packageLinkIndexRelation )
 import Tidepool.OriginalProductRoots
@@ -1645,28 +1645,14 @@ writeSegmentOutputs offered files includes originals directory prepared rawConte
         (StageInputAdditions additions canonical (currentOriginalGroupMetadata inventory))
   pure (staged,selection)
 
-writeCertifiedSegmentItemProducts
-  :: PreparedPipelineResult -> StagedOriginalProducts -> FilePath -> PreparedPackageTarget -> IO FilePath
-writeCertifiedSegmentItemProducts prepared (StagedOriginalProducts originals _ _ _ _) directory target = do
-  context <- maybe (fail "item output lacks its segment original certification") pure
-    (certifiedTargetContext originals)
-  selection <- either fail pure (selectItemPackage context target)
-  certified <- encodeCertifiedItemProductsWithInputs
-    (prHscEnv (pprPipelineResult prepared)) context selection
-  (certifiedBytes,_) <- either fail pure certified
-  let name = "certified-products.cbor"
-  BS.writeFile (directory </> name) certifiedBytes
-  pure name
-
 writeCertifiedSegmentItemProductsWithInputs
   :: PreparedPipelineResult -> StagedOriginalProducts -> FilePath -> PreparedPackageTarget
   -> IO (FilePath,Set.Set (SymbolIdentity,Word64))
 writeCertifiedSegmentItemProductsWithInputs prepared (StagedOriginalProducts originals _ _ _ _) directory target = do
   context <- maybe (fail "item output lacks its segment original certification") pure
     (certifiedTargetContext originals)
-  selection <- either fail pure (selectItemPackage context target)
   (bytes,inputs) <- encodeCertifiedItemProductsWithInputs
-    (prHscEnv (pprPipelineResult prepared)) context selection >>= either fail pure
+    (prHscEnv (pprPipelineResult prepared)) context target >>= either fail pure
   let name = "certified-products.cbor"
   BS.writeFile (directory </> name) bytes
   pure (name,inputs)

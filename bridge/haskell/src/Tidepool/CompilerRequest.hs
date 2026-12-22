@@ -83,7 +83,7 @@ import Tidepool.ExecutionProjection
   , preparedRootIdentity, PreparedPackageTarget, prepareHomeIndex, prepareHomeSelection, prepareTargetHomeSelection
   , homeSelectionContext, projectPreparedPackageProjection
   , packageProjectionGlobals, packageProjectionDemandSeeds, attachPreparedPackageDemand
-  , packageTargetProgram, packageTargetConstructors, packageTargetGroups, projectedPackageModule, projectedPackageInterfaceSha256, projectedPackageEncoding
+  , packageTargetProgram, packageTargetProgramBytes, packageTargetConstructors, packageTargetGroups, projectedPackageModule, projectedPackageInterfaceSha256, projectedPackageEncoding
   , projectedPackageConstructors, projectedPackageYieldSites
   , packageTargetCurrentHomeGroups, packageTargetPriorHomeImports )
 import Tidepool.HostBindingAuthority (HostBindingRepresentation, hostBindingRepresentationJsonAuthority)
@@ -996,7 +996,7 @@ prepareArtifactsWithProjectionIntent prior project originalInterfaces outDir com
                 (program,constructors) <- project (finalizePreparedCandidate candidateFinal)
                 pure (PortableFinal program constructors roots)
               NativeProjection projection -> do
-                paired <- project (attachPreparedPackageDemand projection demand originalImports)
+                paired <- attachPreparedPackageDemand projection demand originalImports >>= project
                 let groups = packageTargetGroups paired
                     moduleOf identity = mkModule (stringToUnit (T.unpack (symbolUnit identity)))
                       (mkModuleName (T.unpack (symbolModule identity)))
@@ -1077,7 +1077,8 @@ prepareArtifactsWithProjectionIntent prior project originalInterfaces outDir com
       when (any (`Set.notMember` defined) roots) $
         ioError (userError ("required original-group package root has no executable definition: "
           ++ show (filter (`Set.notMember` defined) roots)))
-      bytes <- measureCompilerTimingPhase projectionTiming OutputEncoding $ timePhase timing "prepared_encode" $ evaluate (encodeWireProgram program)
+      bytes <- measureCompilerTimingPhase projectionTiming OutputEncoding $ timePhase timing "prepared_encode" $
+        evaluate (maybe (encodeWireProgram program) packageTargetProgramBytes packageTarget)
       let admitted = Set.fromList (map siteId (programSites program))
           yieldSites =
             [ site

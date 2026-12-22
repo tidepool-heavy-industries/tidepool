@@ -6,7 +6,7 @@ import Tidepool.RequestCompletion
   ( finishCompletion, captureCompletion, completionResult, completionFailures
   , BodyOutcome(..), CleanupStage(..), cleanupStage, cleanupException, withCompletionRelease )
 
-import Control.Exception (AsyncException(ThreadKilled), Exception, SomeException, SomeAsyncException, IOException, fromException, throw, throwIO, try)
+import Control.Exception (AsyncException(ThreadKilled), Exception, SomeException, SomeAsyncException, IOException, bracket_, fromException, throw, throwIO, try)
 import Control.Concurrent (forkFinally, killThread, newEmptyMVar, putMVar, readMVar)
 import Data.IORef (newIORef, readIORef, writeIORef, modifyIORef')
 import Data.List (isInfixOf, sort)
@@ -23,7 +23,7 @@ import System.IO (stderr, hClose, hFlush, hSetBinaryMode)
 import Control.Monad ((>=>), forM, forM_, unless, void, when)
 import Codec.CBOR.Read (deserialiseFromBytes)
 import Codec.CBOR.Write (toStrictByteString)
-import Codec.CBOR.Term (Term(..), decodeTerm)
+import Codec.CBOR.Term (Term(..), decodeTerm, encodeTerm)
 import qualified Data.ByteString.Lazy as BL
 import Control.Monad.IO.Class (liftIO)
 import qualified Data.Map.Strict as Map
@@ -42,7 +42,7 @@ import GHC.Unit.Module (moduleName, moduleNameString)
 import SourceBootFixtureSupport (hasIntResultLiteral, withScratch, captureDiagnostics
   , withTiming, captureDiagnosticsWithCounters, capturedDiagnosticCounterValues
   , withRootedCompilerEnvironment, withQuietStdout)
-import System.Directory (copyFile, createDirectory, doesDirectoryExist, doesFileExist, getPermissions, setPermissions, listDirectory, removeFile, Permissions(..))
+import System.Directory (copyFile, createDirectory, doesDirectoryExist, doesFileExist, getPermissions, setPermissions, listDirectory, removeFile, renameFile, Permissions(..))
 import System.FilePath ((</>), isAbsolute, takeFileName, takeDirectory)
 import Test.QuickCheck
 import Tidepool.CompilerProducts
@@ -1149,6 +1149,14 @@ nativePackageOutputChecks = forM_ cases $ \(name,sourceLines,names,wantsCode) ->
                 [identity | group <- programBindings (paProgram artifact)
                   , TopBinding identity _ <- case group of NonRecursive top -> [top]; Recursive tops -> tops]))
               (fail "native target retained the package reverse implementation")
+            -- A second projection may have byte-identical programs and names.
+            -- It was never validated by the first projection's segment.
+            repeated <- if wantsCode then do
+              again <- prepareArtifactsWithIntent interfaces names [] Map.empty []
+              case again of
+                NativeOutputs others _ | map paBytes others == map paBytes artifacts -> pure others
+                _ -> fail "repeated package projection changed its programs"
+              else pure []
             void (writePreparedArtifacts work artifacts)
             void (writePreparedRequestProducts interfaces (Just products) artifacts)
             hasCode <- doesDirectoryExist (work </> "package-products")
@@ -1168,7 +1176,7 @@ nativePackageOutputChecks = forM_ cases $ \(name,sourceLines,names,wantsCode) ->
               Right (rest,TList [TString "TPCERT",TInt 14,TList
                 [TString "ordinary",_,_,TList rows,_,_,_,_,_,links]]) | BL.null rest -> pure (rows,links)
               _ -> fail "native writer emitted a malformed package witness table"
-            ordinaryStageId <- case packageLinks of
+            (ordinaryStageId,ordinaryRoots) <- case packageLinks of
               TList [TInt 5,TBytes stageId,TList occurrences,TList roots,TList _,TList originalUses,TList products] -> do
                 byTarget <- forM roots $ \root -> case root of
                   TList [TString target,TList ids] -> pure (target,ids)
@@ -1186,12 +1194,12 @@ nativePackageOutputChecks = forM_ cases $ \(name,sourceLines,names,wantsCode) ->
                     && sum (map Set.size occurrenceSets) == Set.size (Set.unions occurrenceSets)
                     && all (validOccurrence (length occurrences)) packageRoots)
                   (fail "native writer emitted crossed or out-of-range package links")
-                pure stageId
+                pure (stageId,Map.fromList byTarget)
               _ -> fail "native writer emitted a malformed package-link manifest"
             when wantsCode $ case artifacts of
-              artifact:_ -> do
+              _:_ -> do
                 let segmentDirectory = work </> "segment"
-                    itemDirectory = segmentDirectory </> "item-0"
+                    crossedDirectory = segmentDirectory </> "crossed"
                 createDirectory segmentDirectory
                 -- Exercise the lower product stage with its independently owned
                 -- compiler result; request handles never expose their raw inputs.
@@ -1226,22 +1234,56 @@ nativePackageOutputChecks = forM_ cases $ \(name,sourceLines,names,wantsCode) ->
                       unless (references == Set.fromList [0 .. length witnesses - 1])
                         (fail "stage validation added witnesses outside emitted HOME groups")
                   _ -> fail "stage validation changed the original-only certificate shape"
-                packageTarget <- maybe (fail "native artifact lost its paired package projection") pure
-                  (paPackageTarget artifact)
-                createDirectory itemDirectory
-                writeCertifiedSegmentItemProductsWithInputs prepared staged itemDirectory packageTarget
-                  >>= \(_,inputs) -> unless (Set.null inputs)
-                    (fail "source-only item acquired retained value inputs")
-                itemCertificate <- BS.readFile (itemDirectory </> "certified-products.cbor")
-                case deserialiseFromBytes decodeTerm (BL.fromStrict itemCertificate) of
-                  Right (rest,TList [TString "TPCERT",TInt 14,TList
-                    [TString "segment-item",_,_,TList
-                      [TInt 3,TBytes stageId,TBytes programSha,TString target,TList _,TList _,TList []]]])
-                    | BL.null rest
-                    , stageId == ordinaryStageId
-                    , programSha == SHA256.hash (paBytes artifact)
-                    , target == "__result" -> pure ()
-                  other -> fail ("segment-item package selection is not stage- or program-bound: " ++ show other)
+                createDirectory crossedDirectory
+                forM_ repeated $ \other -> do
+                  foreignTarget <- maybe (fail "repeated native projection lost its package target") pure
+                    (paPackageTarget other)
+                  noOutputChanges crossedDirectory $ do
+                    crossed <- try (void (writeCertifiedSegmentItemProductsWithInputs
+                      prepared staged crossedDirectory foreignTarget)) :: IO (Either IOException ())
+                    case crossed of
+                      Left failure | "projection was not validated" `isInfixOf` show failure -> pure ()
+                      Left failure -> throwIO failure
+                      Right () -> fail "segment accepted an independently projected program with the same bytes"
+                forM_ (zip artifacts packageTargets) $ \(artifact,packageTarget) -> do
+                  let itemDirectory = segmentDirectory </> paTarget artifact
+                      writeItem = writeCertifiedSegmentItemProductsWithInputs prepared staged itemDirectory packageTarget
+                  createDirectory itemDirectory
+                  let reused = "certified_item_reused_global_witnesses"
+                  ((_,inputs),counts,_) <- withTiming (captureDiagnosticsWithCounters [(reused,1)] writeItem)
+                  unless (capturedDiagnosticCounterValues counts reused ==
+                      Just [fromIntegral (length (programGlobals (paProgram artifact)))])
+                    (fail "item did not consume its staged global witnesses")
+                  unless (Set.null inputs) (fail "source-only item acquired retained value inputs")
+                  itemCertificate <- BS.readFile (itemDirectory </> "certified-products.cbor")
+                  case deserialiseFromBytes decodeTerm (BL.fromStrict itemCertificate) of
+                    Right (rest,TList [TString "TPCERT",TInt 14,TList
+                      [TString "segment-item",TList globals,_,TList
+                        [TInt 3,TBytes stageId,TBytes programSha,TString target,TList roots,TList _,TList []]]])
+                      | BL.null rest
+                      , stageId == ordinaryStageId
+                      , programSha == SHA256.hash (paBytes artifact)
+                      , target == Text.pack (paTarget artifact)
+                      , Map.lookup target ordinaryRoots == Just roots -> do
+                        let actual = [toStrictByteString (encodeTerm identity) | TList (identity:_) <- globals]
+                            expected = [toStrictByteString (encodeReceiptIdentity (Wire.globalIdentity global))
+                              | global <- programGlobals (paProgram artifact)]
+                        unless (actual == expected && length actual == length globals)
+                          (fail "item global witnesses differ from ordered executable globals")
+                        -- A validated program still needs custody of every unheld package file.
+                        case [seal | TList [_,_,_,_,TList [TString "package",_,_,TString seal,_]] <- globals] of
+                          seal:_ -> do
+                            let path = segmentDirectory </> "package-interfaces" </> Text.unpack seal ++ ".hi"
+                                withdrawn = path ++ ".withdrawn"
+                            bracket_ (renameFile path withdrawn) (renameFile withdrawn path) $
+                              noOutputChanges itemDirectory $ do
+                                missing <- try (void writeItem) :: IO (Either IOException ())
+                                case missing of
+                                  Left failure | "interface unavailable" `isInfixOf` show failure -> pure ()
+                                  Left failure -> throwIO failure
+                                  Right () -> fail "item accepted a withdrawn package interface"
+                          [] -> fail "native package fixture lost all global package witnesses"
+                    other -> fail ("segment-item package selection is not stage- or program-bound: " ++ show other)
               [] -> fail "native package fixture has no item target"
             witnesses <- forM packageRows $ \row -> case row of
               TList [TString unit,TString name,TString path,TString seal] -> do

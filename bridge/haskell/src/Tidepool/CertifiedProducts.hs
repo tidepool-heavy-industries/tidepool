@@ -7,7 +7,7 @@ module Tidepool.CertifiedProducts
   , encodeCertifiedProducts
   , CertifiedProductKind(..), TargetCertificationContext, PackageDelivery(..), targetPackageDelivery
   , encodeCertifiedOriginalProductsWithPrior
-  , ItemPackageSelection, selectItemPackage, encodeCertifiedItemProductsWithInputs
+  , encodeCertifiedItemProductsWithInputs
   , bindPackageTargets, packageTargetOwners, issuePackageLinkIndex, historicalHomeGroups
   , validatePriorNativeInputs, certifiedStageNativeStore, nativeGlobalWitness, historicalNativeRecords, candidateNativeGlobalWitness, certifiedContextBinders, certifiedBinderInputClosure, certifiedOriginalReference, validatePriorHomeGroups
   , resolvePackageGlobal, resolvePackageGlobals, captureSelectedPackageWitnesses, homeInterfaceUsageOwners, readyNativeProductSourceSha256
@@ -40,7 +40,7 @@ import GHC.Driver.Env (HscEnv, hsc_all_home_unit_ids)
 import GHC.Unit.Module (Module, ModuleName, mkModule, mkModuleName, moduleUnit, moduleName)
 import GHC.Unit.Module.ModIface (ModIface, mi_decls, mi_module)
 import GHC.Unit.Module.Location (ml_hi_file)
-import GHC.Unit.Types (stringToUnit, toUnitId)
+import GHC.Unit.Types (UnitId, stringToUnit, toUnitId)
 import GHC.Iface.Syntax (IfaceDecl(..), ifaceDeclImplicitBndrs)
 import GHC.Iface.Load (importDecl)
 import GHC.Tc.Utils.Monad (initIfaceLoad)
@@ -70,9 +70,10 @@ import Tidepool.ExecutionSchema
   , ResultContract(..), RuntimeRep(..), Signature(..), SignatureId(..)
   , SymbolIdentity(..), WireProgram(..), WitnessOwnerFor(..), CertifiedGroupFor(..), GlobalWitnessFor, NativeInputRow(..), evaluationGuarantee, isGuaranteedEvaluated, projectedNativeInputRows, NativeRowError(..), Generation(..) )
 import qualified Tidepool.ExecutionSchema as NativeKey
-import Tidepool.ExecutionEncode (encodeWireProgram, moduleProductInput)
+import Tidepool.ExecutionEncode (moduleProductInput)
 import Tidepool.ExecutionProjection
-  ( PreparedPackageTarget, packageTargetName, packageTargetProgram, packageTargetImports
+  ( PackageTargetId, packageTargetId, PreparedPackageTarget, packageTargetName
+  , packageTargetProgram, packageTargetProgramDigest, packageTargetImports
   , packageTargetOriginalImports, packageTargetPriorHomeImports, packageTargetHistoricalHomeImports, packageTargetLocalHomeBindings )
 import Tidepool.ExactScope
   ( ExactInputOwner, reuseSupportEncoding, ExactScope, scopeAvailableNativeGroupObservations, scopeHistoricalNativeGroups, scopeHistoricalSourceRequirements, originalCarrier, scopeNativeOriginalResolution, scopeProducts, scopeInterfaces, ExactProduct(..), ExactOriginalGroup(..), scopeValueInterfaces
@@ -247,14 +248,14 @@ validatePackageTargetRoots expected produced =
 
 data TargetCertificationContext = TargetCertificationContext
   { targetNativeStore :: !CertifiedStageNativeStore
+  , targetHomeUnitIds :: !(Set.Set UnitId)
   , targetHomeModules :: Set.Set (T.Text,T.Text)
   , targetModulePackages :: Map.Map (T.Text,T.Text) (FilePath,T.Text)
   , targetHeldPackagePaths :: !(Set.Set FilePath)
   , targetBinderAvailability :: Set.Set SymbolIdentity
   , targetInterfaceSeals :: Map.Map (T.Text,T.Text) T.Text
-  , targetPackageLinkIndex :: PackageLinkIndex
+  , targetItems :: !(Map.Map PackageTargetId CertifiedItem)
   , targetPackageSource :: !PackageRootSource
-  , targetPackageStageId :: !BS.ByteString
   , targetPackageDelivery :: !PackageDelivery
   }
 
@@ -566,53 +567,66 @@ certifiedGroupWitnesses context coordinate = do
     _ -> Right ()
   pure witnesses
 
--- A checked item's exact program and selected roots, bound to the immutable
--- stage certificate that owns the occurrence table. The item does not copy that
--- table; consumers authenticate this reference before selecting its closure.
-data ItemPackageSelection = ItemPackageSelection
-  { itemSelectionProgram :: WireProgram
+-- Only final validation issues an item. Keep its ordered global witnesses
+-- and selected links, without carrying the program or the stage's entire
+-- occurrence index into the completed compiler context.
+data CertifiedItem = CertifiedItem
+  { itemProgramSha256 :: !BS.ByteString
+  , itemGlobals :: ![GlobalWitness]
+  , itemGlobalPackages :: ![PackageWitness]
   , itemSelectionStageSha256 :: !BS.ByteString
   , itemSelectionTarget :: !T.Text
-  , itemSelectionTargetRoots :: [Word32]
-  , itemSelectionHomeRoots :: Map.Map HomePackageCoordinate [Word32]
-  , itemSelectionLocalHomeBindings :: Set.Set SymbolIdentity
-  , itemSelectionOriginalRoots :: Map.Map (T.Text,WorldOriginalReference,SymbolIdentity) [(SymbolIdentity,Word32)]
+  , itemSelectionTargetRoots :: ![Word32]
+  , itemSelectionHomeRoots :: !(Map.Map HomePackageCoordinate [Word32])
+  , itemSelectionOriginalRoots :: !(Map.Map (T.Text,WorldOriginalReference,SymbolIdentity) [(SymbolIdentity,Word32)])
   }
 
-selectItemPackage :: TargetCertificationContext -> PreparedPackageTarget
-  -> Either String ItemPackageSelection
-selectItemPackage context target = do
-  let index = targetPackageLinkIndex context
-      name = packageTargetName target
+-- The final program is the independent check on the discovery roots.
+-- Validation-only package observations belong to this item exclusively.
+validateFinalTarget :: TargetCertificationContext -> PackageLinkIndex -> BS.ByteString
+  -> PreparedPackageTarget -> [GlobalWitness] -> [PackageWitness]
+  -> Either String (PackageTargetId,CertifiedItem)
+validateFinalTarget context index stageId target witnesses observed = do
+  let name = packageTargetName target
       owners = Map.findWithDefault Map.empty name (packageLinkIndexTargetOwners index)
-      expected = packageTargetImports target
-  selectedRoots <- forM expected $ \identity ->
-    maybe (Left ("item target package import lacks occurrence: " ++ show identity))
-      Right
-      (Map.lookup identity owners)
-  let originalRoots = Map.filterWithKey (\(targetName,_,_) _ -> targetName == name)
+      imports = [identity | NativeInputRow identity _ _ _ PackageOwner{} <- witnesses]
+      originalRoots = Map.filterWithKey (\(targetName,_,_) _ -> targetName == name)
         (packageLinkIndexOriginalRoots index)
-      originalIdentities = Map.fromList
+      declared = Map.fromList
         [ ((reference,binder),map fst roots)
         | ((_,reference,binder),roots) <- Map.toAscList originalRoots ]
-  unless (originalIdentities == packageTargetOriginalImports target)
-    (Left "item Original use package roots differ from its issued target")
+  validatePriorHomeGroups context (historicalHomeGroups target)
+  validateTargetOriginalUses name context (packageTargetLocalHomeBindings target)
+    witnesses (Map.keysSet (packageTargetOriginalImports target))
+  unless (declared == packageTargetOriginalImports target)
+    (Left "Original use package roots differ from final target")
   unless (Map.findWithDefault Map.empty name (packageLinkIndexPriorHomeGroups index)
       == packageTargetPriorHomeImports target)
     (Left "item prior HOME package roots differ from its issued target")
-  pure ItemPackageSelection
-    { itemSelectionProgram = packageTargetProgram target
-    , itemSelectionStageSha256 = targetPackageStageId context
+  unless (imports == packageTargetImports target)
+    (Left "final target package imports differ from the attached projection")
+  roots <- forM imports $ \identity ->
+    maybe (Left "validation target package import lacks its occurrence") Right (Map.lookup identity owners)
+  validatePackageTargetRoots
+    (Map.singleton name (Map.findWithDefault [] name (packageLinkIndexTargetRoots index)))
+    (Map.singleton name roots)
+  packages <- forM observed $ \row@(unit,modul,_,seal) ->
+    case Map.lookup (unit,modul) (targetModulePackages context) of
+      Just (path,expected)
+        | seal == expected -> Right (unit,modul,path,seal)
+        | otherwise -> Left "item replaces an original package selection"
+      Nothing -> Right row
+  pure (packageTargetId target, CertifiedItem
+    { itemProgramSha256 = packageTargetProgramDigest target
+    , itemGlobals = witnesses
+    , itemGlobalPackages = packages
+    , itemSelectionStageSha256 = stageId
     , itemSelectionTarget = name
-    , itemSelectionTargetRoots = selectedRoots
-    , itemSelectionHomeRoots = Map.fromList
-        [ ((homeTarget,coordinate), roots)
-        | ((homeTarget,coordinate), roots) <-
-            Map.toAscList (packageLinkIndexHomeRoots index)
-        , homeTarget == name ]
-    , itemSelectionLocalHomeBindings = packageTargetLocalHomeBindings target
+    , itemSelectionTargetRoots = roots
+    , itemSelectionHomeRoots = Map.filterWithKey (\(owner,_) _ -> owner == name)
+        (packageLinkIndexHomeRoots index)
     , itemSelectionOriginalRoots = originalRoots
-    }
+    })
 
 certifiedContextBinders :: TargetCertificationContext -> Set.Set SymbolIdentity
 certifiedContextBinders = targetBinderAvailability
@@ -1118,26 +1132,29 @@ encodeCertifiedOriginalProductsWithCapture packageSource issuer offered outputRo
               (candidateGlobalEvaluated global)
               (fromIntegral <$> candidateGlobalGeneration global)
         pure (product, group, globals)
-      targetRows <- forM targets $ \(target, program) -> do
-        globals <- forM (programGlobals program) $ \global ->
-          encodeGlobalWitness env resolvePackage packageRef originalReferences ownerMap homeModules
-            (globalIdentity global) (globalRep global)
-            (globalEntrySignature global >>= \(SignatureId index) ->
-              at (programSignatures program) (fromIntegral index))
-            (globalRequiredEvaluated global) (globalRequiredGeneration global)
-        pure (target, sequence globals)
-      -- Validation-only segment targets must not add observations to the wire
-      -- package table or interned witness rows.
-      validationPackageRef <- newIORef []
-      validationRows <- forM validationTargets $ \target -> do
-        let program = packageTargetProgram target
-        globals <- forM (programGlobals program) $ \global ->
-          encodeGlobalWitness env resolvePackage validationPackageRef originalReferences ownerMap homeModules
-            (globalIdentity global) (globalRep global)
-            (globalEntrySignature global >>= \(SignatureId index) ->
-              at (programSignatures program) (fromIntegral index))
-            (globalRequiredEvaluated global) (globalRequiredGeneration global)
-        pure (target, sequence globals)
+      let programWitnesses observations program = fmap sequence $
+            forM (programGlobals program) $ \global ->
+              encodeGlobalWitness env resolvePackage observations originalReferences ownerMap homeModules
+                (globalIdentity global) (globalRep global)
+                (globalEntrySignature global >>= \(SignatureId index) ->
+                  at (programSignatures program) (fromIntegral index))
+                (globalRequiredEvaluated global) (globalRequiredGeneration global)
+      targetRows <- forM targets $ \(target,program) -> do
+        globals <- programWitnesses packageRef program
+        pure (target,globals)
+      -- Ordinary targets are checked against the serialized programs below.
+      -- Segment validation must not intern target rows or their observations
+      -- into the stage's original-only witness table.
+      let ordinaryRows = Map.fromList [(T.pack name,rows) | (name,rows) <- targetRows]
+      validationRows <- forM validationTargets $ \target -> case kind of
+        OrdinaryProductFacts ->
+          pure (target,Map.findWithDefault (Left "missing ordinary target witnesses")
+            (packageTargetName target) ordinaryRows,[])
+        SegmentOriginalFacts -> do
+          observations <- newIORef []
+          globals <- programWitnesses observations (packageTargetProgram target)
+          selected <- readIORef observations
+          pure (target,globals,selected)
       certifyLocalPackageExports env resolvePackage packageRef (map snd targets)
       observedPackages <- readIORef packageRef
       -- Canonical sidecars also own direct TYPE-only and reexport-facade
@@ -1198,7 +1215,7 @@ encodeCertifiedOriginalProductsWithCapture packageSource issuer offered outputRo
             ++ [reason | Left reason <- retainedPackages]
             ++ [errorText | (_, _, Left errorText) <- modules]
             ++ [errorText | (_, Left errorText) <- targetRows]
-            ++ [errorText | (_, Left errorText) <- validationRows]
+            ++ [errorText | (_, Left errorText, _) <- validationRows]
             ++ ["package interface changed during certification" | not packagesValid]
             ++ ["package owner selected more than one interface" |
                 any ((/= 1) . Set.size) (Map.elems packages)]
@@ -1340,13 +1357,13 @@ encodeCertifiedOriginalProductsWithCapture packageSource issuer offered outputRo
               makeContext completeGroups sourceSeals = TargetCertificationContext
                 (CertifiedStageNativeStore ownerMap completeGroups originalReferences sourceSeals
                   (Set.union nativeOwners (maybe Set.empty targetNativeOwners prior)))
-                homeModules
+                (hsc_all_home_unit_ids env) homeModules
                 (Map.union currentPackages priorPackages)
                 (Set.union (maybe Set.empty targetHeldPackagePaths prior)
                   (Set.fromList [path | (path,delivery) <- packageInterfaceWrites, deliveredByHost delivery]))
                 (Set.unions [Map.keysSet originalReferences,Set.fromList (map fst binders),maybe Set.empty targetBinderAvailability prior])
                 (Map.union borrowedSeals (Map.union (Map.map Set.findMin interfaceSeals) previousSeals))
-                packageLinks packageSource packageStageId deliveryMode
+                Map.empty packageSource deliveryMode
           pure $ do
             sourceSeals <- renderNativeSourceSealResult $ admittedNativeSourceSeals exact cached
               >>= mergeNativeSourceSeals (maybe Map.empty targetNativeSourceSeals prior)
@@ -1426,25 +1443,12 @@ encodeCertifiedOriginalProductsWithCapture packageSource issuer offered outputRo
                           | target <- validationTargets]
                     unless (length targets == Map.size actualPrograms && actualPrograms == retainedPrograms)
                       (Left "serialized ordinary targets differ from retained final targets")
-                forM_ validationRows $ \(target,result) -> do
+                checked <- forM validationRows $ \(target,result,observed) -> do
                   witnesses <- result
-                  validatePriorHomeGroups context (historicalHomeGroups target)
-                  validateTargetOriginalUses (packageTargetName target) context (packageTargetLocalHomeBindings target)
-                    witnesses (Map.keysSet (packageTargetOriginalImports target))
-                  let name = packageTargetName target
-                      declared = Map.fromList
-                        [((reference,binder),map fst roots)
-                        | ((targetName,reference,binder),roots) <- Map.toAscList (packageLinkIndexOriginalRoots packageLinks)
-                        , targetName == name]
-                  unless (declared == packageTargetOriginalImports target)
-                    (Left "Original use package roots differ from final target")
-                  roots <- forM [identity | NativeInputRow identity _ _ _ (PackageOwner _ _ _) <- witnesses] $ \identity ->
-                    maybe (Left "validation target package import lacks its occurrence") Right
-                      (Map.lookup identity (Map.findWithDefault Map.empty name (packageLinkIndexTargetOwners packageLinks)))
-                  validatePackageTargetRoots
-                    (Map.singleton name (Map.findWithDefault [] name (packageLinkIndexTargetRoots packageLinks)))
-                    (Map.singleton name roots)
-                Right context) :: Either String result
+                  validateFinalTarget context packageLinks packageStageId target witnesses observed
+                Right (case kind of
+                  OrdinaryProductFacts -> context
+                  SegmentOriginalFacts -> context {targetItems=Map.fromList checked})) :: Either String result
             forM_ (Map.elems (packageLinkIndexPriorHomeGroups packageLinks)) $ \groups ->
               if Map.null groups then Right () else case prior of
                 Nothing -> Left "prior HOME package root lacks its immediate predecessor"
@@ -1466,16 +1470,22 @@ encodeCertifiedOriginalProductsWithCapture packageSource issuer offered outputRo
               else Right ()
             Right (certificateBytes,versions,context,writes ++ relationWrites ++ packageInterfaceWrites)
 
--- Selection consumes the same witnesses that issue the item certificate.
--- Compiler-only names outside this executable closure create no value demand.
-encodeCertifiedItemProductsWithInputs :: HscEnv -> TargetCertificationContext -> ItemPackageSelection
+-- Only the exact final attachment validated by this stage can select an
+-- item. Local HOME binders seed the Original-use check, whereas retained
+-- value inputs start exclusively at the executable's global witnesses.
+encodeCertifiedItemProductsWithInputs :: HscEnv -> TargetCertificationContext -> PreparedPackageTarget
   -> IO (Either String (BS.ByteString,Set.Set (SymbolIdentity,Word64)))
-encodeCertifiedItemProductsWithInputs env context selection = do
-  certified <- certifyItemProducts env context selection
-  pure $ do
-    (bytes,witnesses) <- certified
-    inputs <- retainedInputClosure context witnesses
-    pure (bytes,inputs)
+encodeCertifiedItemProductsWithInputs env context target =
+  case Map.lookup (packageTargetId target) (targetItems context) of
+    Nothing -> pure (Left "item projection was not validated by this stage")
+    Just _ | targetHomeUnitIds context /= hsc_all_home_unit_ids env ->
+      pure (Left "item HOME unit scope differs from stage validation")
+    Just item -> do
+      encoded <- certifyItemProducts env context (packageTargetProgram target) item
+      pure $ do
+        bytes <- encoded
+        inputs <- retainedInputClosure context (itemGlobals item)
+        pure (bytes,inputs)
 
 retainedInputClosure :: TargetCertificationContext -> [GlobalWitness]
   -> Either String (Set.Set (SymbolIdentity,Word64))
@@ -1505,23 +1515,25 @@ retainedInputClosureUsing lookupGroup = visit Set.empty Set.empty
         if coordinate `Set.member` seen then visit seen inputs pending
         else visit (Set.insert coordinate seen) inputs (certifiedGroupGlobals group ++ pending)
 
-certifyItemProducts :: HscEnv -> TargetCertificationContext -> ItemPackageSelection
-  -> IO (Either String (BS.ByteString,[GlobalWitness]))
-certifyItemProducts env context selection = do
-  let program = itemSelectionProgram selection
-  packageRef <- newIORef []
+certifyItemProducts :: HscEnv -> TargetCertificationContext -> WireProgram -> CertifiedItem
+  -> IO (Either String BS.ByteString)
+certifyItemProducts env context program selection = do
+  let observed = itemGlobalPackages selection
+  -- An unrepresented global still has its original Finder route. Captured
+  -- owners use the stage's byte custody below, including host-held files.
+  routes <- forM [PackageImportRoot (T.unpack unit) (T.unpack name) path (T.unpack seal)
+      | (unit,name,path,seal) <- observed, Map.notMember (unit,name) (targetModulePackages context)] $
+    validatePackageImportRootUsing (targetPackageSource context) env
+  packageRef <- newIORef observed
   timing <- readTimingEnabled
+  when timing $ do
+    emitCount timing "certified_item_reused_global_witnesses" (fromIntegral (length (itemGlobals selection)))
+    emitCount timing "certified_item_reused_original_uses" (fromIntegral (Map.size (itemSelectionOriginalRoots selection)))
   (resolveWitness,_) <- newPackageWitnessResolver (targetPackageSource context) timing env
   let resolvePackage identity = case Map.lookup (symbolUnit identity,symbolModule identity) (targetModulePackages context) of
         Just (path,seal) -> pure (Right (PackageImportRoot
           (T.unpack (symbolUnit identity)) (T.unpack (symbolModule identity)) path (T.unpack seal)))
         Nothing -> resolveWitness identity
-  globals <- forM (programGlobals program) $ \global ->
-    encodeGlobalWitness env resolvePackage packageRef (targetOriginalReferences context) (targetBinderOwners context)
-      (targetHomeModules context) (globalIdentity global) (globalRep global)
-      (globalEntrySignature global >>= \(SignatureId index) ->
-        at (programSignatures program) (fromIntegral index))
-      (globalRequiredEvaluated global) (globalRequiredGeneration global)
   certifyLocalPackageExports env resolvePackage packageRef [program]
   packages <- Map.fromListWith Set.union . map
     (\(unit,name,path,seal) -> ((unit,name),Set.singleton (path,seal))) <$> readIORef packageRef
@@ -1541,22 +1553,21 @@ certifyItemProducts env context selection = do
             Nothing -> Right (Just (owner,path,seal))
       _ -> pure (Left "item package owner selected more than one interface")
   pure $ do
-    witnesses <- sequence globals
+    sequence_ routes
     additions <- catMaybes <$> sequence validated
-    validateTargetOriginalUses (itemSelectionTarget selection) context (itemSelectionLocalHomeBindings selection) witnesses
-      (Set.fromList [(reference,binder) | (_,reference,binder) <- Map.keys (itemSelectionOriginalRoots selection)])
+    let witnesses = itemGlobals selection
     let bytes = toStrictByteString $ array [encodeString "TPCERT",encodeWord 14,
           array [encodeString "segment-item",list encodeFullWitness witnesses,
             list (\((unit,name),path,seal) -> array [encodeString unit,encodeString name,
               encodeString (T.pack path),encodeString seal]) additions,
             encodeItemPackageSelection selection]]
-    Right (bytes,witnesses)
+    Right bytes
 
-encodeItemPackageSelection :: ItemPackageSelection -> Encoding
+encodeItemPackageSelection :: CertifiedItem -> Encoding
 encodeItemPackageSelection selection = array
   [ encodeWord 3
   , encodeBytes (itemSelectionStageSha256 selection)
-  , encodeBytes (SHA256.hash (encodeWireProgram (itemSelectionProgram selection)))
+  , encodeBytes (itemProgramSha256 selection)
   , encodeString (itemSelectionTarget selection)
   , list encodeLink (itemSelectionTargetRoots selection)
   , list encodeHomePackageRoot (Map.toAscList (itemSelectionHomeRoots selection))

@@ -1594,7 +1594,14 @@ scenario = do
         Left (MissingPreparedEntry requested) | requested == missing -> pure ()
         _ -> fail "shared package projection reused its initial entry for a different target"
       projection <- projectTarget (symbolOccurrence entry) >>= either (fail . show) pure
-      paired <- either (fail . show) pure (attachPreparedPackageDemand projection emptyOriginalExternalDemand Map.empty)
+      let attach candidate = attachPreparedPackageDemand candidate emptyOriginalExternalDemand Map.empty
+            >>= either (fail . show) pure
+      paired <- attach projection
+      repeated <- attach projection
+      assert (Projection.packageTargetId paired /= Projection.packageTargetId repeated
+          && Projection.packageTargetProgramBytes paired == Projection.packageTargetProgramBytes repeated
+          && Projection.packageTargetProgramDigest paired == Projection.packageTargetProgramDigest repeated)
+        "independent target attachments lost distinct issuance or changed program content"
       assert (null (Projection.packageTargetHomeImports paired))
         "fresh embedded HOME bodies require no external HOME coordinate"
       let exports = Set.fromList [identity | product <- packageTargetGroups paired
@@ -1623,8 +1630,7 @@ scenario = do
               (closureComponentSelections closure))) baseReach
       selected <- projectPreparedPackageProjection bodyCache hsc []
         (symbolOccurrence entry) imports [] (closureComponentSelections closure) importedReach
-      projected <- either (fail . show) pure
-        (selected >>= \candidate -> attachPreparedPackageDemand candidate emptyOriginalExternalDemand Map.empty)
+      projected <- either (fail . show) attach selected
       let importedProgram = packageTargetProgram projected
           globals = map globalIdentity (programGlobals importedProgram)
           selectedHome = [symbol | symbol <- Map.elems homeImports, symbolOccurrence symbol == "homeValue"]
