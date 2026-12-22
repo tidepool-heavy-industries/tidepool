@@ -385,7 +385,7 @@ impl DescriptorArena {
         &self,
         mut visit: impl FnMut(*mut u8, &ObjectDescriptor) -> Result<(), DescriptorTraceError>,
     ) -> Result<(), DescriptorTraceError> {
-        let base = self.words.as_ptr().cast::<u8>().cast_mut();
+        let base = UnsafeCell::raw_get(self.words.as_ptr()).cast::<u8>();
         let mut offset = 0;
         while offset < self.used {
             // SAFETY: `offset` stays inside the sealed prefix, whose object

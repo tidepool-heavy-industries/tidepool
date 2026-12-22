@@ -240,10 +240,9 @@ impl DescriptorSpace {
         })
     }
 
-    /// Start logging forwarding writes for an evacuation. `objects` bounds
-    /// the number of source objects the copy may forward (the destination
-    /// capacity divided by the smallest object plus the longest updated
-    /// chain); reserved here so no forwarding write allocates.
+    /// Discovery counts each reachable object once, including every updated
+    /// thunk, even when its target is static. Reserve one undo record per
+    /// object before forwarding can change the source.
     fn begin_forwarding_log(&mut self, objects: usize) -> Result<(), DescriptorTraceError> {
         let mut log = Vec::new();
         log.try_reserve_exact(objects)

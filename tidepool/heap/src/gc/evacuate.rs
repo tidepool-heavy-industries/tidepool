@@ -103,9 +103,9 @@ impl ParcelPayload {
         self.shape
     }
 
-    /// The parcel-owned published pointer: the length prefix, data after it.
-    pub fn published(&self) -> *mut u8 {
-        self.words.as_ptr().cast_mut().cast()
+    /// The sealed payload identity used to rebase wrappers on import.
+    pub fn published(&self) -> *const u8 {
+        self.words.as_ptr().cast()
     }
 
     /// The payload bytes after the length prefix, `logical_len` bytes for a
@@ -119,16 +119,17 @@ impl ParcelPayload {
         unsafe { std::slice::from_raw_parts(self.words.as_ptr().add(1).cast::<u8>(), bytes) }
     }
 
-    fn slots(&self) -> ExternalPointerSlots {
+    fn writable_slots(&mut self) -> ExternalPointerSlots {
         let count = match self.shape.kind {
             ExternalStorageKind::Bytes => 0,
             ExternalStorageKind::BoxedArray => self.shape.logical_len,
         };
-        // SAFETY: the boxed words after the prefix are `count` aligned slots
-        // owned by this payload for its whole life.
+        // SAFETY: the boxed words after the prefix hold `count` aligned
+        // slots. The copier finishes rewriting this payload before asking
+        // for another one, and moving the box never moves its storage.
         unsafe {
             ExternalPointerSlots::from_validated(
-                self.words.as_ptr().cast_mut().add(1).cast::<*mut u8>(),
+                self.words.as_mut_ptr().add(1).cast::<*mut u8>(),
                 count,
             )
         }
@@ -300,7 +301,7 @@ unsafe impl ExternalPayloadOwner for ExportPayloads<'_> {
         expected: ExternalStorageKind,
     ) -> Result<ExternalPointerSlots, ExternalStorageValidationError> {
         let index = self.copy_or_find(published, expected)?;
-        Ok(self.copies.borrow()[index].slots())
+        Ok(self.copies.borrow_mut()[index].writable_slots())
     }
 }
 
@@ -400,7 +401,7 @@ pub unsafe fn export_reachable(
                     check_transferable_object(object as usize, descriptor, state)?;
                     rewrite_payload_slot(object, descriptor, |published| {
                         let slot = *index.get(&published)?;
-                        copies.get(slot).map(ParcelPayload::published)
+                        copies.get(slot).map(|copy| copy.published().cast_mut())
                     })
                 },
             )?;
@@ -640,7 +641,7 @@ mod tests {
                 // SAFETY: all wrappers are sealed and use the fixed external extent.
                 let pointer = unsafe { descriptor.external_payload_slot(object, 16)?.read() };
                 *owners
-                    .get_mut(&pointer)
+                    .get_mut(&pointer.cast_const())
                     .expect("wrapper still points outside the parcel") += 1;
                 Ok(())
             })
