@@ -4150,7 +4150,16 @@ impl LaneChannels {
                     .collect::<Vec<_>>()
                     .join(","),
             )
-            .args(["+RTS", &format!("-N{}", self.capabilities), "-RTS"]);
+            // A single busy lane can consume its local 4 MiB while most
+            // capabilities are idle. Let it draw 1 MiB chunks from the
+            // same total nursery before triggering a process-wide GC.
+            .args([
+                "+RTS",
+                &format!("-N{}", self.capabilities),
+                "-A4m",
+                "-n1m",
+                "-RTS",
+            ]);
         fds.push(self.rearm.as_raw_fd());
         // SAFETY: sockets stay live until spawn returns. After fork only
         // clear close-on-exec in the child, using async-signal-safe fcntl.
@@ -11225,6 +11234,23 @@ tidepool-reuse-error: witness failed\n";
         ));
         request_stop(&socket).unwrap();
         assert_eq!(server.join().unwrap().unwrap(), 0);
+    }
+
+    #[test]
+    fn shared_compiler_can_use_the_whole_nursery_when_one_capability_is_busy() {
+        let directory = tempfile::tempdir().unwrap();
+        let (a, b) = UnixStream::pair().unwrap();
+        let lanes = LaneChannels {
+            rearm: UnixListener::bind(directory.path().join("rearm")).unwrap(),
+            child: vec![a, b],
+            capabilities: 4,
+        };
+        let mut command = std::process::Command::new("worker");
+        lanes.install(&mut command);
+        assert_eq!(
+            command.get_args().collect::<Vec<_>>(),
+            ["--worker-loop-v4", "+RTS", "-N4", "-A4m", "-n1m", "-RTS"]
+        );
     }
 
     #[test]
