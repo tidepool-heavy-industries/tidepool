@@ -168,6 +168,12 @@ are narrowed to the item's ordinal prefix. Runtime demand comes from the actual
 target imports and stage witnesses. Do not pass it as another compiler-interface
 selector: importing a value interface does not select its executable value.
 
+For a bare expression, require the issued item proof to agree with the
+checked expression lift and normalized segment. Only `TPCWDISCARD1` permits
+a pure observation to advance the ordered prefix without a native entry.
+Its stage still admits the captured compiler inputs. An empty binding list
+alone carries no such proof.
+
 Candidate publication starts once after every item of the segment seals and
 rechecks mutable source observations. Cancellation refuses program handoff and
 stops remaining writes; completed atomic candidate records remain suggestions.

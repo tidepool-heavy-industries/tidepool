@@ -240,8 +240,11 @@ the actual item/native-group witnesses and published declaration runtime roots.
 Those roots include all published instance dictionaries, class defaults and
 pattern implementations; an unpublished unused helper creates no runtime value
 obligation. Earlier captures retain their original scope, seal and stage
-witness. `TPCWPREP11` reports executable typed plans, closed executable/original
-item proofs and an ordered stage table. Each stage carries its exact compiler
+witness. `TPCWPREP11` reports typed plans, per-item proofs and an ordered
+stage table. The matched worker and host accept `TPCWDISCARD1` for a checked
+pure observation alongside `TPCWITEM3` and `TPCWORIGINAL1`. Older hosts refuse
+the new item shape. The enclosing manifest still binds each item by digest.
+Each stage carries its exact compiler
 input references separately from its selected runtime references and names its
 sealed source, ordered module manifest and certificate under
 `stage-<firstOrdinal>/`. A manifest row binds the unit, module, length and
@@ -650,12 +653,14 @@ Planned receipts seal the complete ordered segment plan and each entry's actual
 source owner and compiler-issued original group ordinal. Generalized lets retain
 their real GHC sigma types. Unresolved action-bound captures require a concrete
 same-cell use or annotation and are refused before execution. Bare expressions
-are classified and checked before lowering to unit: pure values stay unforced,
-and effectful expressions run once while discarding their unforced result.
+are classified by their checked occurrence type. Pure observations retain
+their ordered plan, source identity, checked input dependencies and warnings.
+They issue no executable root, turn or prepared item. A stage containing only
+these observations has no auxiliary roots. Effectful expressions run once
+while discarding their unforced result. An action without captures can still
+run effects or fail a pattern match and requires its executable entry.
 Expression slots have no value generation, capture, interface or runtime result
-binding. Their original entry, source, sites and ordered completion remain
-authenticated. Use explicit `display` to present a value; bare pure expressions
-do not display automatically.
+binding. Use explicit `display` to present a value.
 Explicit authored bindings remain public regardless of their spelling.
 Per-item product projection and certification remain separate serialization work;
 they do not run another authored frontend.
