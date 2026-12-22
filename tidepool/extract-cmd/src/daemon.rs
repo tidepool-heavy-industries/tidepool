@@ -42,6 +42,7 @@ use std::ffi::OsString;
 use std::fs;
 use std::io::{self, Read, Write};
 use std::net::Shutdown;
+use std::num::NonZeroU64;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
@@ -544,7 +545,26 @@ pub(crate) fn init_tracing(
 struct DaemonEpoch([u8; 32]);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct AdmissionId(u64);
+struct AdmissionId(NonZeroU64);
+
+impl AdmissionId {
+    const FIRST: Self = Self(NonZeroU64::MIN);
+
+    fn read(reader: &mut impl Read) -> Result<Self, DaemonError> {
+        let mut bytes = [0; 8];
+        reader.read_exact(&mut bytes).map_err(daemon_read_error)?;
+        NonZeroU64::new(u64::from_le_bytes(bytes))
+            .map(Self)
+            .ok_or_else(|| DaemonError::Protocol("zero compiler admission identity".into()))
+    }
+
+    fn get(self) -> u64 {
+        self.0.get()
+    }
+    fn successor(self) -> Option<Self> {
+        self.0.checked_add(1).map(Self)
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct RequestOrdinal(u64);
@@ -569,7 +589,7 @@ pub(crate) struct DaemonTransaction {
 #[derive(Clone, Debug)]
 struct DaemonTerminal {
     epoch: [u8; 32],
-    admission_id: u64,
+    admission_id: AdmissionId,
     worker_slot: u32,
     parsed_requests: u64,
     emitted_outputs: u64,
@@ -701,8 +721,7 @@ fn read_transaction_event_with_budget(
             let epoch = read_exact_or_crash(reader, 32)?
                 .try_into()
                 .expect("exact epoch size");
-            let admission_id =
-                u64::from_le_bytes(read_exact_or_crash(reader, 8)?.try_into().unwrap());
+            let admission_id = AdmissionId::read(reader)?;
             let worker_slot = read_u32(reader)?;
             let parsed_requests =
                 u64::from_le_bytes(read_exact_or_crash(reader, 8)?.try_into().unwrap());
@@ -779,7 +798,7 @@ fn write_retirement(
         .write_all(&terminal.epoch)
         .map_err(FrontendError::Io)?;
     writer
-        .write_all(&terminal.admission_id.to_le_bytes())
+        .write_all(&terminal.admission_id.get().to_le_bytes())
         .map_err(FrontendError::Io)?;
     writer
         .write_all(&terminal.worker_slot.to_le_bytes())
@@ -872,7 +891,7 @@ impl DaemonTransaction {
             if let TransactionEvent::Retired(terminal) = &event {
                 let submitted = self.next_request.0 - 1;
                 if terminal.epoch != self.epoch.0
-                    || terminal.admission_id != self.admission_id.0
+                    || terminal.admission_id != self.admission_id
                     || self
                         .worker_location
                         .as_ref()
@@ -906,7 +925,7 @@ impl DaemonTransaction {
         Self {
             stream,
             epoch: DaemonEpoch([0; 32]),
-            admission_id: AdmissionId(1),
+            admission_id: AdmissionId::FIRST,
             next_request: RequestOrdinal(1),
             received_outputs: 0,
             worker_location: None,
@@ -920,11 +939,7 @@ impl DaemonTransaction {
 }
 
 fn read_admission_id(stream: &mut impl Read) -> Result<AdmissionId, DaemonError> {
-    let bytes: [u8; 8] = read_exact_or_crash(stream, 8)
-        .map_err(|error| DaemonError::AfterAcceptance(Box::new(error)))?
-        .try_into()
-        .expect("fixed admission frame width");
-    Ok(AdmissionId(u64::from_le_bytes(bytes)))
+    AdmissionId::read(stream).map_err(|error| DaemonError::AfterAcceptance(Box::new(error)))
 }
 
 fn identify_request(
@@ -938,7 +953,7 @@ fn identify_request(
         target: "tidepool_extract_cmd::endpoint",
         execution_layer = "endpoint_submission",
         daemon_epoch = %hex(&epoch.0),
-        admission_id = admission.0,
+        admission_id = admission.get(),
         request_ordinal = ordinal.0,
         compile_request = %compile_request_correlation(cwd, request),
         transport = "daemon",
@@ -1144,43 +1159,27 @@ fn execute_once(
             "compiler phase finished"
         );
     }
-    match state {
-        ACCEPTED => {
-            let admission_id = read_admission_id(&mut stream)?;
-            identify_request(
-                DaemonEpoch(*epoch),
-                admission_id,
-                RequestOrdinal(1),
-                cwd,
-                request,
-            );
-            stream
-                .set_read_timeout(Some(IO_TIMEOUT))
-                .map_err(|error| DaemonError::AfterAcceptance(Box::new(DaemonError::Io(error))))?;
-            let response_started = Instant::now();
-            let response = decode_output(&mut stream)
-                .map_err(|error| DaemonError::AfterAcceptance(Box::new(error)));
-            tracing::info!(
-                phase = "compiler_response",
-                elapsed_ms =
-                    u64::try_from(response_started.elapsed().as_millis()).unwrap_or(u64::MAX),
-                success = response.is_ok(),
-                "compiler phase finished"
-            );
-            response
-        }
-        REJECTED => {
-            let message = String::from_utf8_lossy(&read_frame(&mut stream)?).into_owned();
-            Err(DaemonError::NotAccepted(message))
-        }
-        BUSY => Err(DaemonError::Busy),
-        CAPACITY_REFUSAL => Err(DaemonError::CapacityRefusal(CapacityRefusal::read(
-            &mut stream,
-        )?)),
-        other => Err(DaemonError::Protocol(format!(
-            "unknown acceptance marker {other}"
-        ))),
-    }
+    let admission_id = decode_admission(&mut stream, state)?;
+    identify_request(
+        DaemonEpoch(*epoch),
+        admission_id,
+        RequestOrdinal(1),
+        cwd,
+        request,
+    );
+    stream
+        .set_read_timeout(Some(IO_TIMEOUT))
+        .map_err(|error| DaemonError::AfterAcceptance(Box::new(DaemonError::Io(error))))?;
+    let response_started = Instant::now();
+    let response =
+        decode_output(&mut stream).map_err(|error| DaemonError::AfterAcceptance(Box::new(error)));
+    tracing::info!(
+        phase = "compiler_response",
+        elapsed_ms = u64::try_from(response_started.elapsed().as_millis()).unwrap_or(u64::MAX),
+        success = response.is_ok(),
+        "compiler phase finished"
+    );
+    response
 }
 
 fn wait_for_busy(
@@ -1325,44 +1324,55 @@ fn begin_transaction_once(
         deadline: Instant::now() + admission_timeout,
         cancellation: cancellation.cloned(),
     };
-    let state = read_exact_or_crash(&mut reader, 1).map_err(|error| {
-        if cancellation.is_some_and(crate::CompilerTransactionCancellation::is_cancelled) {
+    let admission_id = transaction_admission(&mut reader).map_err(|error| {
+        if !error.was_accepted()
+            && !error.is_not_accepted()
+            && cancellation.is_some_and(crate::CompilerTransactionCancellation::is_cancelled)
+        {
             DaemonError::Cancelled
         } else {
             error
         }
-    })?[0];
-    match state {
-        ACCEPTED => {
-            let admission_id = read_admission_id(&mut reader)?;
-            stream
-                .set_read_timeout(Some(IO_TIMEOUT))
-                .map_err(|error| DaemonError::AfterAcceptance(Box::new(DaemonError::Io(error))))?;
-            Ok(DaemonTransaction {
-                stream,
-                epoch: DaemonEpoch(*epoch),
-                admission_id,
-                next_request: RequestOrdinal(1),
-                received_outputs: 0,
-                worker_location: None,
-                terminal: None,
-                framing_known: true,
-                end_sent: false,
-                request_abandoned: false,
-                cancellation: cancellation.cloned(),
-            })
+    })?;
+    stream
+        .set_read_timeout(Some(IO_TIMEOUT))
+        .map_err(|error| DaemonError::AfterAcceptance(Box::new(DaemonError::Io(error))))?;
+    Ok(DaemonTransaction {
+        stream,
+        epoch: DaemonEpoch(*epoch),
+        admission_id,
+        next_request: RequestOrdinal(1),
+        received_outputs: 0,
+        worker_location: None,
+        terminal: None,
+        framing_known: true,
+        end_sent: false,
+        request_abandoned: false,
+        cancellation: cancellation.cloned(),
+    })
+}
+
+fn transaction_admission(reader: &mut TransactionReader<'_>) -> Result<AdmissionId, DaemonError> {
+    let mut marker = [0];
+    match reader.read_exact(&mut marker) {
+        Ok(()) => decode_admission(reader, marker[0]),
+        Err(timeout) if timeout.kind() == io::ErrorKind::TimedOut => {
+            // A queued header may outlive the client's admission deadline.
+            // Withdraw it, then allow one bounded close interval to learn
+            // whether a grant raced the timeout. EOF proves neither result.
+            reader.stream.shutdown(Shutdown::Write).ok();
+            reader.deadline = Instant::now() + crate::endpoint::DIRECT_CLOSE_TIMEOUT;
+            if reader.read_exact(&mut marker).is_err() {
+                return Err(DaemonError::Io(timeout));
+            }
+            if marker[0] == ACCEPTED {
+                return Err(DaemonError::AfterAcceptance(Box::new(DaemonError::Io(
+                    timeout,
+                ))));
+            }
+            decode_admission(reader, marker[0])
         }
-        REJECTED => {
-            let message = String::from_utf8_lossy(&read_frame(&mut stream)?).into_owned();
-            Err(DaemonError::NotAccepted(message))
-        }
-        BUSY => Err(DaemonError::Busy),
-        CAPACITY_REFUSAL => Err(DaemonError::CapacityRefusal(CapacityRefusal::read(
-            &mut stream,
-        )?)),
-        other => Err(DaemonError::Protocol(format!(
-            "unknown transaction acceptance marker {other}"
-        ))),
+        Err(error) => Err(daemon_read_error(error)),
     }
 }
 
@@ -1674,7 +1684,7 @@ pub(crate) fn end_transaction(
                 return Ok(DaemonClose::Clean(
                     crate::endpoint::DaemonEndAcknowledgement {
                         epoch: transaction.epoch.0,
-                        admission_id: transaction.admission_id.0,
+                        admission_id: transaction.admission_id.get(),
                     },
                 ));
             }
@@ -1690,7 +1700,7 @@ pub(crate) fn end_transaction(
     Ok(DaemonClose::Retired(
         crate::endpoint::DaemonCompilerRetirement {
             epoch: terminal.epoch,
-            admission_id: terminal.admission_id,
+            admission_id: terminal.admission_id.get(),
             worker_slot: terminal.worker_slot,
             worker: terminal.retirement.worker,
             termination: terminal.retirement.termination,
@@ -1699,18 +1709,29 @@ pub(crate) fn end_transaction(
     ))
 }
 
-fn explicit_refusal(stream: &mut UnixStream) -> Option<DaemonError> {
-    let marker = read_exact_or_crash(stream, 1).ok()?;
-    match marker[0] {
-        BUSY => Some(DaemonError::Busy),
-        CAPACITY_REFUSAL => CapacityRefusal::read(stream)
-            .ok()
-            .map(DaemonError::CapacityRefusal),
-        REJECTED => read_frame(stream)
-            .ok()
-            .map(|frame| DaemonError::NotAccepted(String::from_utf8_lossy(&frame).into_owned())),
-        _ => None,
+fn decode_admission(reader: &mut impl Read, marker: u8) -> Result<AdmissionId, DaemonError> {
+    match marker {
+        ACCEPTED => read_admission_id(reader),
+        REJECTED => {
+            let message = String::from_utf8_lossy(&read_frame(reader)?).into_owned();
+            Err(DaemonError::NotAccepted(message))
+        }
+        BUSY => Err(DaemonError::Busy),
+        CAPACITY_REFUSAL => Err(DaemonError::CapacityRefusal(CapacityRefusal::read(reader)?)),
+        other => Err(DaemonError::Protocol(format!(
+            "unknown acceptance marker {other}"
+        ))),
     }
+}
+
+fn explicit_refusal(stream: &mut UnixStream) -> Option<DaemonError> {
+    let marker = read_exact_or_crash(stream, 1).ok()?[0];
+    if marker == ACCEPTED {
+        return None;
+    }
+    decode_admission(stream, marker)
+        .err()
+        .filter(DaemonError::is_not_accepted)
 }
 
 pub(crate) fn preflight(socket_path: &Path) -> Result<DaemonBinding, DaemonError> {
@@ -1914,11 +1935,16 @@ fn append_request(
 }
 
 fn read_exact_or_crash<R: Read>(r: &mut R, n: usize) -> Result<Vec<u8>, DaemonError> {
-    let mut buf = vec![0u8; n];
-    match r.read_exact(&mut buf) {
-        Ok(()) => Ok(buf),
-        Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => Err(DaemonError::IncompleteResponse),
-        Err(e) => Err(DaemonError::Io(e)),
+    let mut buf = vec![0; n];
+    r.read_exact(&mut buf).map_err(daemon_read_error)?;
+    Ok(buf)
+}
+
+fn daemon_read_error(e: io::Error) -> DaemonError {
+    if e.kind() == io::ErrorKind::UnexpectedEof {
+        DaemonError::IncompleteResponse
+    } else {
+        DaemonError::Io(e)
     }
 }
 
@@ -2233,7 +2259,7 @@ fn service_transaction(
         daemon_epoch = %hex(epoch),
         worker_pid = worker.pid(),
         worker_slot, worker_lane=worker.lane(),
-        admission_id = admission_id.0,
+        admission_id = admission_id.get(),
         transaction_ordinal,
         compiler_workload,
         compiler_jobs = grant.jobs,
@@ -2254,7 +2280,7 @@ fn service_transaction(
             })
             .err();
         if transaction_failed.is_none() {
-            tracing::info!(run_id, daemon_epoch=%hex(epoch),worker_pid=worker.pid(),worker_slot,worker_lane=worker.lane(),admission_id=admission_id.0,"compiler transaction started");
+            tracing::info!(run_id, daemon_epoch=%hex(epoch),worker_pid=worker.pid(),worker_slot,worker_lane=worker.lane(),admission_id=admission_id.get(),"compiler transaction started");
         }
     }
     let mut one_shot_response = None;
@@ -2292,7 +2318,7 @@ fn service_transaction(
                     %compile_request,
                     execution_layer = "request_preparation",
                     daemon_epoch = %hex(epoch),
-                    admission_id = admission_id.0,
+                    admission_id = admission_id.get(),
                     request_ordinal = request_ordinal.0,
                     phase = "compiler_request_preparation",
                     stage = "ingress_and_correlation",
@@ -2310,9 +2336,9 @@ fn service_transaction(
                     run_id,
                     %compile_request,
                     execution_layer = "physical",
-                    physical_execution = %format!("{}:{}:{}", hex(epoch), admission_id.0, request_ordinal.0),
+                    physical_execution = %format!("{}:{}:{}", hex(epoch), admission_id.get(), request_ordinal.0),
                     request_mode = %request_mode,
-                    admission_id = admission_id.0,
+                    admission_id = admission_id.get(),
                     compiler_workload,
                     compiler_jobs = grant.jobs,
                     compiler_capabilities = grant.capabilities,
@@ -2458,7 +2484,7 @@ fn service_transaction(
         if transaction {
             let terminal = DaemonTerminal {
                 epoch: *epoch,
-                admission_id: admission_id.0,
+                admission_id,
                 worker_slot: worker_slot as u32,
                 parsed_requests: request_ordinal.0,
                 emitted_outputs,
@@ -2948,7 +2974,7 @@ impl Drop for ResourcePermit {
         if let Some((epoch, admission)) = self.identity {
             tracing::info!(
                 daemon_epoch = %hex(&epoch.0),
-                admission_id = admission.0,
+                admission_id = admission.get(),
                 worker_slot = self.slot / self.owner.lanes, worker_lane = self.slot % self.owner.lanes,
                 compiler_workload = match self.workload {
                     CompileWorkload::Foreground => "foreground",
@@ -3411,7 +3437,7 @@ struct JobDispatcher<'a> {
     resources: &'a Arc<ResourceAdmission>,
     ordinary_busy: Option<Arc<AtomicBool>>,
     epoch: DaemonEpoch,
-    last: AdmissionId,
+    next: Option<AdmissionId>,
 }
 
 impl JobDispatcher<'_> {
@@ -3481,17 +3507,16 @@ impl JobDispatcher<'_> {
         let workload = resource_permit.workload;
         let resources = &resource_permit.owner;
         let epoch = self.epoch;
-        let Some(next) = self.last.0.checked_add(1) else {
+        let Some(admission_id) = self.next else {
             write_rejected(&mut connection, "compiler admission identity exhausted").ok();
             return Admission::NoWorkers;
         };
-        let admission_id = AdmissionId(next);
-        self.last = admission_id;
+        self.next = admission_id.successor();
         // Queue ownership includes the issued identity: receiver drop can release
         // an accepted permit before a worker ever observes the pending job.
         resource_permit.identity = Some((epoch, admission_id));
         let (accepted_tx, accepted_rx) = std::sync::mpsc::sync_channel(1);
-        tracing::info!(daemon_epoch = %hex(&epoch.0), admission_id = admission_id.0,
+        tracing::info!(daemon_epoch = %hex(&epoch.0), admission_id = admission_id.get(),
         workload = ?workload, worker_slot = resource_permit.slot / resources.lanes, worker_lane = resource_permit.slot % resources.lanes,
         compiler_jobs = resource_permit.grant.jobs, compiler_capabilities = resource_permit.grant.capabilities,
         "compiler resources reserved");
@@ -3513,7 +3538,7 @@ impl JobDispatcher<'_> {
         }
         if connection
             .write_all(&[ACCEPTED])
-            .and_then(|()| connection.write_all(&admission_id.0.to_le_bytes()))
+            .and_then(|()| connection.write_all(&admission_id.get().to_le_bytes()))
             .and_then(|()| connection.flush())
             .is_ok()
         {
@@ -4017,7 +4042,7 @@ fn serve_workers(
             senders: &job_txs,
             resources: &resources,
             ordinary_busy,
-            last: AdmissionId(0),
+            next: Some(AdmissionId::FIRST),
             epoch: DaemonEpoch(*epoch),
         };
         let outcome: Result<(), FrontendError> = 'accept: loop {
@@ -4600,7 +4625,7 @@ impl WorkerTransport for Lane {
         // exact identity even after a lane has acquired a fresh stream.
         let mut frame = [0; 9];
         frame[0] = 2;
-        frame[1..].copy_from_slice(&admission.0.to_le_bytes());
+        frame[1..].copy_from_slice(&admission.get().to_le_bytes());
         self.begin_frame(&frame)
     }
 
@@ -6777,6 +6802,10 @@ mod response_properties;
 
 #[cfg(test)]
 mod tests {
+    fn test_admission(value: u64) -> AdmissionId {
+        AdmissionId(NonZeroU64::new(value).unwrap())
+    }
+
     use super::*;
     use crate::worker_test_inputs::{PRODUCER_SHAPE_LOG, WORKER_SERVER_SOURCE};
 
@@ -7516,14 +7545,14 @@ mod tests {
                     resources: &resources,
                     ordinary_busy: None,
                     epoch: DaemonEpoch([9; 32]),
-                    last: AdmissionId(11),
+                    next: Some(test_admission(12)),
                 };
                 let admission = dispatcher.admit_now(
                     CompileWorkload::Foreground,
                     Job::Transaction(connection, None),
                     capacity,
                 );
-                assert_eq!(dispatcher.last.0, 11);
+                assert_eq!(dispatcher.next, Some(test_admission(12)));
                 assert!(matches!(admission, Admission::Continue));
 
                 let mut bytes = Vec::new();
@@ -7642,7 +7671,7 @@ mod tests {
             resources: &resources,
             ordinary_busy: None,
             epoch: DaemonEpoch([9; 32]),
-            last: AdmissionId(0),
+            next: Some(AdmissionId::FIRST),
         };
         let result = dispatcher.admit_now(
             CompileWorkload::Foreground,
@@ -7692,7 +7721,7 @@ mod tests {
             resources: &resources,
             ordinary_busy: None,
             epoch: DaemonEpoch([9; 32]),
-            last: AdmissionId(7),
+            next: Some(test_admission(8)),
         };
         let admission = dispatcher.admit_now(
             CompileWorkload::Foreground,
@@ -7700,7 +7729,7 @@ mod tests {
             admission_capacity(4, WARM_WORKER_MB),
         );
         assert!(matches!(admission, Admission::NoWorkers));
-        assert_eq!(dispatcher.last.0, 7);
+        assert_eq!(dispatcher.next, Some(test_admission(8)));
     }
 
     #[test]
@@ -7904,7 +7933,7 @@ mod tests {
                 resources: &resources,
                 ordinary_busy: None,
                 epoch: DaemonEpoch([9; 32]),
-                last: AdmissionId(0),
+                next: Some(AdmissionId::FIRST),
             };
             assert!(matches!(
                 dispatcher.admit_now(workload, Job::Transaction(connection, None), capacity),
@@ -8402,7 +8431,7 @@ mod tests {
             "wait-error",
             &[0; 32],
             Duration::ZERO,
-            AdmissionId(1),
+            AdmissionId::FIRST,
             CompileWorkload::Foreground,
             ExecutionGrant {
                 jobs: 1,
@@ -8482,7 +8511,7 @@ mod tests {
         let queued_busy = std::sync::Arc::new(AtomicBool::new(true));
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
         tx.send(PendingJob {
-            admission_id: AdmissionId(99),
+            admission_id: test_admission(99),
             queued_at: Instant::now(),
             job: Job::Transaction(server, None),
             accepted: acceptance,
@@ -8648,7 +8677,7 @@ mod tests {
                 "products-rotation",
                 &[0; 32],
                 Duration::ZERO,
-                AdmissionId(1),
+                AdmissionId::FIRST,
                 CompileWorkload::Foreground,
                 ExecutionGrant {
                     jobs: 1,
@@ -8909,7 +8938,7 @@ mod tests {
                     .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
                     .any(|row| {
                         row["fields"]["phase"] == "compiler_capacity_release"
-                            && row["fields"]["admission_id"].as_u64() == Some(admission.0)
+                            && row["fields"]["admission_id"].as_u64() == Some(admission.get())
                             && row["fields"]["daemon_epoch"] == hex(epoch)
                     })
                 {
@@ -8918,7 +8947,7 @@ mod tests {
                 assert!(
                     Instant::now() < deadline,
                     "capacity release for admission {} absent: {observed}",
-                    admission.0
+                    admission.get()
                 );
                 std::thread::park_timeout(Duration::from_millis(5));
             }
@@ -8952,7 +8981,7 @@ mod tests {
                 resources: &resources,
                 ordinary_busy: None,
                 epoch: DaemonEpoch([9; 32]),
-                last: AdmissionId(16),
+                next: Some(test_admission(17)),
             };
             tracing::subscriber::with_default(subscriber, || {
                 assert!(matches!(
@@ -8963,7 +8992,7 @@ mod tests {
                     ),
                     Admission::Continue
                 ));
-                assert_eq!(dispatcher.last.0, 17);
+                assert_eq!(dispatcher.next, Some(test_admission(18)));
                 if let Some(peer) = peer.as_mut() {
                     let mut acknowledgement = [0; 9];
                     peer.read_exact(&mut acknowledgement).unwrap();
@@ -9019,7 +9048,7 @@ mod tests {
                 admission_capacity(8, 2 * WARM_WORKER_MB),
             )
             .unwrap();
-        permit.identity = Some((DaemonEpoch([9; 32]), AdmissionId(17)));
+        permit.identity = Some((DaemonEpoch([9; 32]), test_admission(17)));
         let trace = CapturedWriter::default();
         let subscriber = tracing_subscriber(
             CapturedWriter::default(),
@@ -9799,7 +9828,7 @@ tidepool-reuse-error: witness failed\n";
                 }
                 identify_request(
                     DaemonEpoch([3; 32]),
-                    AdmissionId(7),
+                    test_admission(7),
                     RequestOrdinal(2),
                     Path::new("/owned/source"),
                     &ExtractRequest::default(),
@@ -10348,7 +10377,7 @@ tidepool-reuse-error: witness failed\n";
     fn retirement_fixture(parsed: u64, emitted: u64) -> DaemonTerminal {
         DaemonTerminal {
             epoch: [0; 32],
-            admission_id: 1,
+            admission_id: AdmissionId::FIRST,
             worker_slot: 2,
             parsed_requests: parsed,
             emitted_outputs: emitted,
@@ -10415,7 +10444,7 @@ tidepool-reuse-error: witness failed\n";
             match case {
                 0 => {}
                 1 => terminal.epoch[0] = 1,
-                2 => terminal.admission_id = 2,
+                2 => terminal.admission_id = test_admission(2),
                 3 => terminal.parsed_requests = 1,
                 4 => terminal.emitted_outputs = 1,
                 5 => {
@@ -10724,7 +10753,7 @@ tidepool-reuse-error: witness failed\n";
                 for ordinal in 1..=request_count {
                     identify_request(
                         DaemonEpoch([9; 32]),
-                        AdmissionId(admission),
+                        test_admission(admission),
                         RequestOrdinal(ordinal),
                         dir.path(),
                         &request,
@@ -10744,7 +10773,7 @@ tidepool-reuse-error: witness failed\n";
                     "run-test",
                     &[9; 32],
                     Duration::from_millis(17),
-                    AdmissionId(admission),
+                    test_admission(admission),
                     CompileWorkload::Foreground,
                     grant,
                     Duration::from_secs(10),
@@ -10982,6 +11011,65 @@ tidepool-reuse-error: witness failed\n";
             server.join().unwrap();
             assert!(error.was_accepted(), "{error}");
             assert!(!error.permits_rebind());
+        }
+    }
+
+    #[test]
+    fn malformed_accepted_identity_never_becomes_a_transaction_or_a_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("daemon.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream.read_exact(&mut [0; 42]).unwrap();
+            stream.write_all(&[ACCEPTED]).unwrap();
+            stream.write_all(&0u64.to_le_bytes()).unwrap();
+        });
+        let result = begin_transaction(&path, &[7; 32]);
+        server.join().unwrap();
+        let Err(error) = result else {
+            panic!("zero cannot identify an admission");
+        };
+        assert!(error.was_accepted());
+        assert!(!error.is_not_accepted());
+        assert!(!error.permits_rebind());
+    }
+
+    #[test]
+    fn timed_out_waiter_needs_a_decision_before_reporting_capacity() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("daemon.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        for reply in [Some(BUSY), None, Some(ACCEPTED)] {
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    let (mut stream, _) = listener.accept().unwrap();
+                    stream
+                        .set_read_timeout(Some(Duration::from_secs(3)))
+                        .unwrap();
+                    stream.read_exact(&mut [0; 42]).unwrap();
+                    // A timed-out caller withdraws the same way as a
+                    // cancelled waiter, before the peer sends any decision.
+                    assert_eq!(stream.read(&mut [0]).unwrap(), 0);
+                    if let Some(marker) = reply {
+                        let _ = stream.write_all(&[marker]);
+                    }
+                });
+                let result = begin_transaction_once(
+                    &path,
+                    &[7; 32],
+                    CompileWorkload::Foreground,
+                    Duration::from_millis(50),
+                    None,
+                    None,
+                );
+                let Err(error) = result else {
+                    panic!("timed-out client cannot start new work");
+                };
+                assert!(!error.permits_rebind());
+                assert_eq!(error.is_not_accepted(), reply == Some(BUSY), "{error:?}");
+                assert_eq!(error.was_accepted(), reply == Some(ACCEPTED), "{error:?}");
+            });
         }
     }
 
@@ -11485,7 +11573,7 @@ tidepool-reuse-error: witness failed\n";
             resources: &resources,
             epoch,
             ordinary_busy: None,
-            last: AdmissionId(0),
+            next: Some(AdmissionId::FIRST),
         };
         queue.push(server, None);
         // An unreadable CPU controller reports zero even with idle lanes.
@@ -11494,13 +11582,13 @@ tidepool-reuse-error: witness failed\n";
         queue.dispatch(&mut dispatcher, admission_capacity(0, u64::MAX));
         assert_awaiting_grant(&client);
         assert!(!queue.ready(before));
-        assert_eq!(dispatcher.last.0, 0);
+        assert_eq!(dispatcher.next, Some(test_admission(1)));
         assert!(queue.ready(Instant::now() + BUSY_RETRY_DELAY));
         queue.dispatch(&mut dispatcher, admission_capacity(1, u64::MAX));
         let mut decision = [0];
         client.read_exact(&mut decision).unwrap();
         assert_eq!(decision, [ACCEPTED]);
-        assert_eq!(read_admission_id(&mut client).unwrap().0, 1);
+        assert_eq!(read_admission_id(&mut client).unwrap().get(), 1);
         assert!(receivers[0].try_recv().unwrap().accepted.try_recv().is_ok());
     }
 
@@ -11556,8 +11644,8 @@ tidepool-reuse-error: witness failed\n";
         first.read_exact(&mut state).unwrap();
         assert_eq!(state, [ACCEPTED]);
         assert_eq!(
-            read_admission_id(&mut first).unwrap().0,
-            sibling.admission_id.0 + 1
+            read_admission_id(&mut first).unwrap().get(),
+            sibling.admission_id.get() + 1
         );
         let mut late = queue_foreground(&worker);
         assert_awaiting_grant(&second);
@@ -11566,8 +11654,8 @@ tidepool-reuse-error: witness failed\n";
         second.read_exact(&mut state).unwrap();
         assert_eq!(state, [ACCEPTED]);
         assert_eq!(
-            read_admission_id(&mut second).unwrap().0,
-            sibling.admission_id.0 + 2
+            read_admission_id(&mut second).unwrap().get(),
+            sibling.admission_id.get() + 2
         );
         request_stop(&worker.socket).unwrap();
         late.read_exact(&mut state).unwrap();
@@ -11620,7 +11708,7 @@ tidepool-reuse-error: witness failed\n";
             execute_test_transaction_request(txn, directory, &["Admission.hs".into()]).unwrap();
         let text = String::from_utf8(output.stdout).unwrap();
         let (location, admission) = text.rsplit_once(':').unwrap();
-        assert_eq!(admission.parse::<u64>().unwrap(), txn.admission_id.0);
+        assert_eq!(admission.parse::<u64>().unwrap(), txn.admission_id.get());
         let (pid, lane) = location.split_once(':').unwrap();
         (pid.parse::<u32>().unwrap(), lane.parse::<u32>().unwrap())
     }
@@ -11963,7 +12051,7 @@ tidepool-reuse-error: witness failed\n";
             .find(|row| row["fields"]["phase"] == "compiler_queue")
             .unwrap();
         let fields = &dequeue["fields"];
-        assert_eq!(fields["admission_id"], first.admission_id.0);
+        assert_eq!(fields["admission_id"], first.admission_id.get());
         assert_eq!(fields["worker_lane"], lane);
         assert!(fields.get("transaction_ordinal").is_none());
     }
@@ -12236,7 +12324,7 @@ tidepool-reuse-error: witness failed\n";
         .unwrap();
         assert!(output.status.success());
         let mut next = begin_transaction(&worker.socket, &worker.binding.epoch).unwrap();
-        assert_eq!(next.admission_id, AdmissionId(2));
+        assert_eq!(next.admission_id, test_admission(2));
         assert!(matches!(
             end_transaction(&mut next),
             Ok(DaemonClose::Clean(_))
@@ -12641,7 +12729,7 @@ tidepool-reuse-error: witness failed\n";
                 .unwrap();
         assert_eq!(
             queued.admission_id,
-            AdmissionId(2),
+            test_admission(2),
             "second actual admission is known before cancellation"
         );
         assert_eq!(
@@ -13656,7 +13744,7 @@ fn main() {{
         let mut decision = [0];
         first.read_exact(&mut decision).unwrap();
         assert_eq!(decision, [ACCEPTED]);
-        assert_eq!(read_admission_id(&mut first).unwrap(), AdmissionId(1));
+        assert_eq!(read_admission_id(&mut first).unwrap(), AdmissionId::FIRST);
         let mut excess = UnixStream::connect(&socket).unwrap();
         excess.write_all(REQUEST).unwrap();
         excess.write_all(&binding.epoch).unwrap();
@@ -14090,7 +14178,7 @@ fn main() {{
                     .success()
             );
             let mut pending = begin_transaction(&socket, &binding.epoch).unwrap();
-            let oldest = pending.admission_id.0;
+            let oldest = pending.admission_id.get();
             // Accepted on slot 0, but no physical request can execute there
             // until the completed predecessor sends END after its host work.
             let pending_control = pending.stream.try_clone().unwrap();
@@ -14110,7 +14198,7 @@ fn main() {{
             let mut newer = Vec::new();
             for _ in 0..4 {
                 let mut transaction = begin_transaction(&socket, &binding.epoch).unwrap();
-                newer.push(transaction.admission_id.0);
+                newer.push(transaction.admission_id.get());
                 assert!(
                     execute_test_transaction_request(&mut transaction, dir.path(), &argv)
                         .unwrap()
