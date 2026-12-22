@@ -10665,7 +10665,9 @@ tidepool-reuse-error: witness failed\n";
         request_stop(&socket).unwrap();
         let result = server.join().unwrap();
         assert!(
-            matches!(result,Err(FrontendError::WorkerClose {status,..}) if status.code()==Some(17)),
+            matches!(result,Err(FrontendError::DaemonSettlement(ref errors)) if matches!(
+                errors.as_slice(), [FrontendError::WorkerClose {status,..}] if status.code()==Some(17)
+            )),
             "daemon must not advertise successful retirement after worker bracket failure"
         );
         assert!(!socket.exists());

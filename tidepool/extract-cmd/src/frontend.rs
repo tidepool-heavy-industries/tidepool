@@ -2098,7 +2098,7 @@ mod tests {
             persistent: true,
             run_id: None,
             log_path: None,
-            workers: None,
+            workers: Some(1),
             lanes: None,
             foreground_jobs: None,
             preparation_jobs: None,
@@ -2131,7 +2131,14 @@ mod tests {
         }
         std::fs::write(&stamp, b"changed").unwrap();
         assert!(crate::daemon::preflight(&socket).is_err());
-        assert_eq!(server.join().unwrap().unwrap(), 0);
+        // The replacement uses the same deliberately broken executable. Its
+        // nonzero exit must survive final slot settlement too.
+        assert!(matches!(
+            server.join().unwrap(),
+            Err(FrontendError::DaemonSettlement(errors)) if matches!(
+                errors.as_slice(), [FrontendError::WorkerClose { status, .. }] if !status.success()
+            )
+        ));
         assert!(!socket.exists());
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -2604,10 +2611,10 @@ fn main() {{
         for (profile, timing, log, expected) in [
             (None, None, None, "minimal|0|1|off"),
             (Some("minimal"), Some("1"), None, "minimal|0|1|off"),
-            (Some("full"), Some("0"), None, "full|1|1|trace"),
-            (None, Some("1"), None, "full|1|1|trace"),
+            (Some("full"), Some("0"), None, "full|1|1|debug"),
+            (None, Some("1"), None, "full|1|1|debug"),
             (Some("minimal"), None, Some("trace"), "minimal|0|1|trace"),
-            (Some("full"), None, Some("debug"), "full|1|1|debug"),
+            (Some("full"), None, Some("trace"), "full|1|1|trace"),
         ] {
             match profile {
                 Some(value) => std::env::set_var("TIDEPOOL_TEST_TRACE_PROFILE", value),

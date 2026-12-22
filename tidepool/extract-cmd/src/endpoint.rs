@@ -6583,7 +6583,7 @@ mod tests {
     }
 
     #[test]
-    fn scoped_daemon_cancel_and_unwind_after_response_preserve_body_without_cleanup_proof() {
+    fn scoped_daemon_cancel_and_unwind_preserve_body_and_observed_cleanup() {
         for unwind in [false, true] {
             let cancellation = CompilerTransactionCancellation::new();
             let mut fixture =
@@ -6621,29 +6621,36 @@ mod tests {
                 assert_eq!(action.unwrap().close, retained.borrow().clone().unwrap());
             }
             assert_eq!(body.into_inner(), Some(vec![1]));
-            let Some(CompilerTransactionClose::Unconfirmed(evidence)) = retained.into_inner()
-            else {
-                panic!("completed response and disconnected peer cannot prove daemon cleanup");
+            let evidence = match (unwind, retained.into_inner().unwrap()) {
+                (true, CompilerTransactionClose::Retired(evidence)) => {
+                    assert_eq!(evidence.reason, CompilerTransactionCloseReason::Abandoned);
+                    assert!(matches!(
+                        evidence.retirement,
+                        CompilerTransactionRetirement::DaemonEndAcknowledged(_)
+                    ));
+                    evidence
+                }
+                (false, CompilerTransactionClose::Unconfirmed(evidence)) => {
+                    assert_eq!(evidence.reason, CompilerTransactionCloseReason::Cancelled);
+                    assert_eq!(
+                        evidence.retirement,
+                        CompilerTransactionRetirement::DaemonUnobserved {
+                            disconnect: Some(Ok(())),
+                        }
+                    );
+                    evidence
+                }
+                (_, close) => panic!("wrong cleanup evidence for unwind={unwind}: {close:?}"),
             };
-            assert_eq!(
-                evidence.reason,
-                if unwind {
-                    CompilerTransactionCloseReason::Abandoned
-                } else {
-                    CompilerTransactionCloseReason::Cancelled
-                }
-            );
-            assert_eq!(
-                evidence.retirement,
-                CompilerTransactionRetirement::DaemonUnobserved {
-                    disconnect: Some(Ok(())),
-                }
-            );
             assert!(evidence.earlier.is_empty());
             fixture.settle();
             let counts = fixture.counts.lock().unwrap();
             assert_eq!(counts.requests, 1, "completed body is never replayed");
-            assert_eq!(counts.ends, 0, "no END acknowledgement was requested");
+            assert_eq!(
+                counts.ends,
+                usize::from(unwind),
+                "only cancellation closes the write half before END"
+            );
             assert_eq!(counts.active, 0, "peer releases its own independent permit");
         }
     }
