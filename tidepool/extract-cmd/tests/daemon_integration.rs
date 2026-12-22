@@ -1140,24 +1140,34 @@ fn check_d_relative_target_and_distinct_cwd(bin: &Path, dir: &Path, socket: &Pat
     check.include(&int);
     run(&absent, &check, Ok(()));
 
-    // CPP flags are a separate GHC path from module imports.
-    let source = write_fixture(
-        dir,
-        "UseHeader.hs",
-        concat!(
-            "{-# LANGUAGE CPP #-}\n{-# OPTIONS_GHC -Iheaders #-}\n",
-            "module UseHeader where\n#include <client.h>\n",
-            "result :: Int\nresult = CLIENT\n"
-        ),
-    );
+    // Native -I and raw -optP reach CPP through separate GHC paths. Each
+    // spelling must use the client's first header, even with a later match.
     for (base, value) in [(dir, "True"), (int.as_path(), "42")] {
         let headers = base.join("headers");
         fs::create_dir_all(&headers).unwrap();
         write_fixture(&headers, "client.h", &format!("#define CLIENT {value}\n"));
     }
-    let mut check = ExtractCmd::with_bin(ResolvedExtractBin::assume_resolved(bin));
-    check.input(source).check_source();
-    run(&int, &check, Ok(()));
+    let fallback = int.join("fallback");
+    fs::create_dir_all(&fallback).unwrap();
+    write_fixture(&fallback, "client.h", "#define CLIENT False\n");
+    for (module, flags) in [
+        ("NativeHeader", "-Iheaders -Ifallback"),
+        ("SplitHeader", "-optP-I -optPheaders -optP-Ifallback"),
+        ("JoinedHeader", "-optP-Iheaders -optP-I -optPfallback"),
+    ] {
+        let source = write_fixture(
+            dir,
+            &format!("{module}.hs"),
+            &format!(
+                "{{-# LANGUAGE CPP #-}}\n{{-# OPTIONS_GHC {flags} #-}}\n\
+                 module {module} where\n#include <client.h>\n\
+                 result :: Int\nresult = CLIENT\n"
+            ),
+        );
+        let mut check = ExtractCmd::with_bin(ResolvedExtractBin::assume_resolved(bin));
+        check.input(source).check_source();
+        run(&int, &check, Ok(()));
+    }
 }
 
 /// A warm daemon must key resolved module guts by the request's include roots,

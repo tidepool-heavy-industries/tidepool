@@ -153,6 +153,7 @@ import GHC.Unit.Types (unitString, unitIdString, stringToUnit, toUnitId, GenWith
 import GHC.Data.Graph.Directed (flattenSCCs)
 import GHC.Driver.Session
   ( updOptLevel, gopt_set, gopt_unset, xopt
+  , augmentByWorkingDirectory, getOpts
   , WarningFlag
       ( Opt_WarnMissingFields
       , Opt_WarnIncompletePatterns
@@ -164,6 +165,7 @@ import GHC.Driver.Session
   , packageFlagsChanged
   , PackageFlag(..), PackageArg(..), ModRenaming(..)
   , PackageDBFlag(..), PkgDbRef(..), ParMakeCount(..) )
+import GHC.Settings (toolSettings_opt_P)
 import GHC.Utils.TmpFs (TempDir(..), forkTmpFsFrom, cleanTempFiles)
 import GHC.Unit.Module.ModGuts (ModGuts(..), CgGuts(..))
 import GHC.Core (CoreBind, CoreExpr, Bind(..), Expr(..), Alt(..))
@@ -12663,6 +12665,27 @@ withCycleHooks action = reifyGhc $ \session -> bracket
     (getSession >>= \env -> setSession env {hsc_hooks=hooks, hsc_logger=logger}) session)
   (const (reflectGhc action session))
 
+-- GHC offsets native -I paths and raw -include operands itself. Raw -optP
+-- include directories otherwise reach CPP relative to the daemon. Adjust
+-- only the invocation copy, leaving retained flags and fingerprints alone.
+cppInvocation :: HscEnv -> HscEnv
+cppInvocation env
+  | Nothing <- workingDirectory flags = env
+  | otherwise = env {hsc_dflags = flags {toolSettings = invocation}}
+  where
+    flags = hsc_dflags env
+    -- GHC stores options in reverse. Pair operands in command-line order.
+    argv = getOpts flags (toolSettings_opt_P . toolSettings)
+    invocation = (toolSettings flags) {toolSettings_opt_P = reverse (offset argv)}
+    offset ("-include":file:rest) = "-include" : file : offset rest
+    offset ("-I":dir:rest) = "-I" : root dir : offset rest
+    offset (('-':'I':dir):rest) | not (null dir) && dir /= "-" =
+      ("-I" ++ root dir) : offset rest
+    offset (arg:rest) = arg : offset rest
+    offset [] = []
+    root dir | "=" `isPrefixOf` dir || "$SYSROOT" `isPrefixOf` dir = dir
+             | otherwise = augmentByWorkingDirectory flags dir
+
 -- GHC's summary walk reaches this phase hook for every actually demanded
 -- source. FileArgs parses the module's real LANGUAGE/OPTIONS before either
 -- preprocessing phase can run; a frontend-only check would be too late.
@@ -12703,7 +12726,8 @@ withSourcePreprocessing enabled path warnings action
             T_Cpp _ _ source | enabled -> throwIO (WorldModulePolicyFailure source WorldPreprocessing)
             T_HsPp _ _ source _ | enabled -> throwIO (WorldModulePolicyFailure source WorldPreprocessing)
             T_Unlit _ _ source -> observeOutput source (delegate phase)
-            T_Cpp _ _ source -> observeOutput source (delegate phase)
+            T_Cpp pipe sourceEnv source ->
+              observeOutput source (delegate (T_Cpp pipe (cppInvocation sourceEnv) source))
             T_HsPp _ _ _ source -> observeOutput source (delegate phase)
             T_FileArgs sourceEnv source -> do
               when enabled (requireWorldHeaderPolicy WorldBeforeFileArguments source admitted (hsc_dflags sourceEnv))
