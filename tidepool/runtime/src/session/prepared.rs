@@ -10681,24 +10681,9 @@ pub(super) mod tests {
             state
                 .attempt_public_manifest(staged_a, &decision_a)
                 .unwrap(),
-            crate::session::PublicationAttempt::RestageMetadata(_)
-        ));
-        let restaged_a = state
-            .snapshot_binding_publication(
-                actor_a.clone(),
-                public_a,
-                private_a,
-                vec![SessionVarId::from_extract(11)],
+            crate::session::PublicationAttempt::Settled(
+                super::super::PublicManifestCommit::Durable
             )
-            .unwrap()
-            .stage()
-            .unwrap();
-        assert!(matches!(
-            state
-                .attempt_public_manifest(restaged_a, &decision_a)
-                .map(crate::session::settled_manifest_attempt)
-                .unwrap(),
-            super::super::PublicManifestCommit::Durable
         ));
         state.retire_scope(private_a);
         state.retire_scope(private_b);
@@ -10725,6 +10710,13 @@ pub(super) mod tests {
         assert_eq!(a[0].winner.variable, 11);
         assert_eq!(b[0].name, "b");
         assert_eq!(b[0].winner.variable, 12);
+        let cold = crate::session::recovery::load_domain_graph(
+            Arc::new(crate::session::RunRecoveryStore::open(recovery.store.path()).unwrap()),
+            crate::session::RecoveryDomainId::Root,
+        )
+        .unwrap();
+        assert_eq!(cold.public_binding_tombstones(&actor_a).unwrap(), a);
+        assert_eq!(cold.public_binding_tombstones(&actor_b).unwrap(), b);
     }
     include!("prepared/package_original_caf_tests.rs");
 }

@@ -4470,7 +4470,7 @@ impl PersistentSession {
 
     fn attempt_public_manifest_open(
         &mut self,
-        mut ticket: StagedPublicManifest,
+        ticket: StagedPublicManifest,
         claim: impl FnOnce() -> Option<super::PublicationClaim>,
     ) -> Result<super::PublicationAttempt, SessionError> {
         if !ticket.owner_stamp.matches(self.admission_owner())
@@ -4564,11 +4564,17 @@ impl PersistentSession {
                 },
             ));
         }
-        if !lib.public_manifest_ticket_is_current(&ticket)? {
-            return Ok(super::PublicationAttempt::RestageMetadata(ticket.certified));
-        }
+        let StagedPublicManifest {
+            certified,
+            target,
+            declaration: publication,
+        } = ticket;
+        let ticket = certified.base();
+        let Some(ready) = lib.prepare_public_manifest_target(ticket, target)? else {
+            return Ok(super::PublicationAttempt::RestageMetadata(certified));
+        };
         let next_epoch = self.prepare_public_visibility_advance(ticket.public_scope)?;
-        let prepared = if let Some(declaration) = &ticket.declaration {
+        let prepared = if let Some(declaration) = &publication {
             self.bindings.prepare_authored_source_publication_in(
                 &self.scopes,
                 ticket.private_scope,
@@ -4600,8 +4606,7 @@ impl PersistentSession {
                 .map_err(SessionError::InvalidPublicBindingPromotion)?,
             super::PublicationIntent::HostBindings(_) => prepared,
         };
-        let declared_names = ticket
-            .declaration
+        let declared_names = publication
             .as_ref()
             .map(|declaration| declaration.declared_names.clone())
             .unwrap_or_default();
@@ -4654,8 +4659,7 @@ impl PersistentSession {
             {
                 return Err(SessionError::WorldCellPublicationBaseStale);
             }
-            let declaration = ticket
-                .declaration
+            let declaration = publication
                 .as_ref()
                 .map(|declaration| {
                     if !declaration
@@ -4727,7 +4731,7 @@ impl PersistentSession {
                     ),
                     key: CompileViewKey {
                         library: self.lib().compile_view_identity,
-                        tip: ticket.declaration.as_ref().map_or_else(
+                        tip: publication.as_ref().map_or_else(
                             || self.lib().scope_tip(ticket.public_scope),
                             |declaration| declaration.generation,
                         ),
@@ -4755,9 +4759,7 @@ impl PersistentSession {
                 detail: error.to_string(),
             })?;
         let public_scope = ticket.public_scope;
-        let declaration = ticket
-            .declaration
-            .take()
+        let declaration = publication
             .map(|declaration| {
                 self.lib_mut()
                     .prepare_resident_declaration(public_scope, declaration)
@@ -4823,7 +4825,7 @@ impl PersistentSession {
         let outcome = lib
             .as_mut()
             .expect("preflight library")
-            .publish_staged_public_manifest_unchecked(ticket, declaration, |lib| {
+            .publish_staged_public_manifest_unchecked(public_scope, ready, declaration, |lib| {
                 let bindings = reservation.commit();
                 Self::settle_native_domain_retirements(bindings, machine.as_mut());
                 public_visibility_epochs.insert(public_scope, next_epoch);
@@ -6927,7 +6929,10 @@ pub(super) mod checkpoint_scope_tests {
             "overlapping promotions must reuse the unchanged source map"
         );
         let staged = unchanged.stage().unwrap();
-        assert_eq!(staged.recovery_work().changed_entries, 0);
+        assert_eq!(
+            staged.recovery_work(),
+            crate::session::RecoveryPublicationWork::default()
+        );
 
         // A stale claim at the same coordinate, another machine's row and
         // absent keys must all be repaired from the current native leases.
@@ -7960,7 +7965,7 @@ pub(super) mod checkpoint_scope_tests {
     }
 
     #[test]
-    fn staged_sibling_publications_restage_without_erasing_the_other_actor() {
+    fn disjoint_binding_publications_commit_once_without_erasing_the_other_actor() {
         let dir = tempfile::tempdir().unwrap();
         let recovery = crate::session::recovery_test_fixture::RecoveryFixture::create(dir.path());
         let mut session = publication_session(&recovery, dir.path(), 72);
@@ -7976,11 +7981,12 @@ pub(super) mod checkpoint_scope_tests {
         session
             .bind_durable_public_scope(actor_b.clone(), public_b)
             .unwrap();
-        let staged_a = session
+        let base_a = session
             .snapshot_binding_publication(actor_a.clone(), public_a, private_a, vec![])
-            .unwrap()
-            .stage()
             .unwrap();
+        let cancelled = base_a.clone().stage().unwrap();
+        let refused = base_a.clone().stage().unwrap();
+        let staged_a = base_a.stage().unwrap();
         let staged_b = session
             .snapshot_binding_publication(actor_b.clone(), public_b, private_b, vec![])
             .unwrap()
@@ -8007,26 +8013,42 @@ pub(super) mod checkpoint_scope_tests {
                 .epoch,
             0
         );
+        let after_b = crate::session::recovery_test_fixture::domain_state(session.lib());
+        let cancellation = PublicationDecision::new();
+        cancellation.request_cancellation();
+        assert!(matches!(
+            session
+                .attempt_public_manifest(cancelled, &cancellation)
+                .unwrap(),
+            crate::session::PublicationAttempt::Settled(PublicManifestCommit::Cancelled)
+        ));
+        recovery
+            .store
+            .inject_fault(crate::session::recovery_store::StoreFault::BeforeCommit);
+        let failure = PublicationDecision::new();
+        assert!(matches!(
+            session.attempt_public_manifest(refused, &failure).unwrap(),
+            crate::session::PublicationAttempt::Settled(PublicManifestCommit::Refused { .. })
+        ));
+        assert_eq!(failure.phase(), super::super::PublicationPhase::Terminated);
+        assert_eq!(
+            crate::session::recovery_test_fixture::domain_state(session.lib()),
+            after_b
+        );
+        let graph = crate::session::recovery_test_fixture::graph(session.lib());
+        assert!(graph.surface(&actor_a).unwrap().is_none());
+        assert_eq!(graph.surface(&actor_b).unwrap().unwrap().epoch, 1);
         let a_decision = PublicationDecision::new();
         assert!(matches!(
             session
                 .attempt_public_manifest(staged_a, &a_decision)
                 .unwrap(),
-            crate::session::PublicationAttempt::RestageMetadata(_)
+            crate::session::PublicationAttempt::Settled(PublicManifestCommit::Durable)
         ));
-        assert_eq!(a_decision.phase(), super::super::PublicationPhase::Running);
-        let restaged_a = session
-            .snapshot_binding_publication(actor_a.clone(), public_a, private_a, vec![])
-            .unwrap()
-            .stage()
-            .unwrap();
-        assert!(matches!(
-            session
-                .attempt_public_manifest(restaged_a, &a_decision)
-                .map(crate::session::settled_manifest_attempt)
-                .unwrap(),
-            PublicManifestCommit::Durable
-        ));
+        assert_eq!(
+            a_decision.phase(),
+            super::super::PublicationPhase::Published
+        );
         assert_eq!(
             session
                 .public_visibility_snapshot_in(public_a)
@@ -8180,6 +8202,39 @@ pub(super) mod checkpoint_scope_tests {
     }
 
     #[test]
+    fn staged_binding_refuses_replaced_database_before_claim() {
+        let dir = tempfile::tempdir().unwrap();
+        let recovery = crate::session::recovery_test_fixture::RecoveryFixture::create(dir.path());
+        let mut session = publication_session(&recovery, dir.path(), 72);
+        let private = session.mint_detached_scope(ScopeId::ROOT).unwrap();
+        let owner = public_owner("root");
+        session
+            .bind_durable_public_scope(owner.clone(), ScopeId::ROOT)
+            .unwrap();
+        let staged = session
+            .snapshot_binding_publication(owner, ScopeId::ROOT, private, vec![])
+            .unwrap()
+            .stage()
+            .unwrap();
+        let path = recovery.store.path();
+        std::fs::rename(path, path.with_extension("original")).unwrap();
+        let _replacement = crate::session::RunRecoveryStore::create(path).unwrap();
+        let decision = PublicationDecision::new();
+        assert!(matches!(
+            session.attempt_public_manifest(staged, &decision),
+            Err(SessionError::RecoveryStore(error)) if error.kind == crate::session::StoreErrorKind::Integrity
+        ));
+        assert_eq!(decision.phase(), super::super::PublicationPhase::Running);
+        assert_eq!(
+            session
+                .public_visibility_snapshot_in(ScopeId::ROOT)
+                .unwrap()
+                .epoch,
+            0
+        );
+    }
+
+    #[test]
     fn staged_publication_refuses_retired_scope_and_foreign_session() {
         let dir = tempfile::tempdir().unwrap();
         let recovery = crate::session::recovery_test_fixture::RecoveryFixture::create(dir.path());
@@ -8262,11 +8317,12 @@ pub(super) mod checkpoint_scope_tests {
             .unwrap()
             .stage()
             .unwrap();
-        let super::super::StagedPublicationTarget::Durable { owner, .. } = &mut foreign.target
+        let super::super::PublicPublicationBaseline::Durable(base) =
+            &mut foreign.certified.base_mut().target
         else {
             unreachable!()
         };
-        *owner = actor_b;
+        base.owner = actor_b;
         assert!(matches!(
             session
                 .attempt_public_manifest(foreign, &PublicationDecision::new())

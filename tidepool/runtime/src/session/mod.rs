@@ -888,11 +888,13 @@ static_assertions::assert_not_impl_any!(CertifiedPublication: Clone, Copy);
 static_assertions::assert_not_impl_any!(StagedPublicManifest: Clone, Copy);
 
 enum StagedPublicationTarget {
-    Durable {
-        owner: RecoveryPublicOwner,
-        base_revision: StoreRevision,
-        staged: recovery::StagedCompilerContextPublication,
-    },
+    Bindings(recovery::StagedBindingSurface),
+    Declarations(recovery::StagedCompilerContextPublication),
+    Ephemeral,
+}
+
+enum ReadyPublicationTarget {
+    Durable(recovery::StagedCompilerContextPublication),
     Ephemeral,
 }
 
@@ -909,8 +911,8 @@ pub struct RecoveryPublicationWork {
     pub cid_validation_bytes: u64,
 }
 
-/// A fully written, fsynced manifest candidate. Only the owning session may
-/// compare its baseline and rename it while holding the machine checkout.
+/// Immutable blocks prepared outside checkout. Only the issuing session
+/// can compare their predecessors and commit the resulting transaction.
 pub struct StagedPublicManifest {
     certified: CertifiedPublication,
     target: StagedPublicationTarget,
@@ -933,7 +935,8 @@ impl StagedPublicManifest {
     /// Per-ticket durable work; ephemeral staging performs no recovery I/O.
     pub fn recovery_work(&self) -> RecoveryPublicationWork {
         match &self.target {
-            StagedPublicationTarget::Durable { staged, .. } => staged.work(),
+            StagedPublicationTarget::Bindings(staged) => staged.work(),
+            StagedPublicationTarget::Declarations(staged) => staged.work(),
             StagedPublicationTarget::Ephemeral => RecoveryPublicationWork::default(),
         }
     }
@@ -1025,7 +1028,7 @@ fn publication_disposition<T>(
 
 impl PublicManifestBase {
     /// Stage the exact binding and native source-instance winners captured by
-    /// the session owner. This writes bytes without borrowing the machine.
+    /// the session owner. This encodes bytes without borrowing the machine.
     pub fn stage(self) -> Result<StagedPublicManifest, SessionError> {
         CertifiedPublication::Bindings(self).stage()
     }
@@ -1036,13 +1039,21 @@ impl PublicManifestBase {
     ) -> Result<StagedPublicManifest, SessionError> {
         let target = match &self.target {
             PublicPublicationBaseline::Ephemeral => StagedPublicationTarget::Ephemeral,
+            PublicPublicationBaseline::Durable(DurableWriteBase { owner, graph, .. })
+                if context.is_none() =>
+            {
+                let staged = graph
+                    .stage_binding_surface(
+                        owner,
+                        self.session,
+                        &self.final_bindings,
+                        self.final_source_instances.clone(),
+                    )
+                    .map_err(|error| recovery::graph_error(&self.path, error))?;
+                StagedPublicationTarget::Bindings(staged)
+            }
             PublicPublicationBaseline::Durable(
-                write_base @ DurableWriteBase {
-                    owner,
-                    graph,
-                    store_revision,
-                    ..
-                },
+                write_base @ DurableWriteBase { owner, graph, .. },
             ) => {
                 let mut surface = graph
                     .surface(&owner)
@@ -1067,11 +1078,7 @@ impl PublicManifestBase {
                     .prepare_publication(write_base)
                     .and_then(|staged| staged.with_compiler_context(context))
                     .map_err(|error| recovery::graph_error(&self.path, error))?;
-                StagedPublicationTarget::Durable {
-                    owner: owner.clone(),
-                    base_revision: *store_revision,
-                    staged,
-                }
+                StagedPublicationTarget::Declarations(staged)
             }
         };
         Ok(StagedPublicManifest {
@@ -1580,40 +1587,55 @@ impl SessionLib {
         })
     }
 
-    fn public_manifest_ticket_is_current(
+    fn prepare_public_manifest_target(
         &self,
-        ticket: &StagedPublicManifest,
-    ) -> Result<bool, SessionError> {
-        let StagedPublicationTarget::Durable {
-            owner,
-            base_revision,
-            ..
-        } = &ticket.target
-        else {
-            return Ok(ticket.session == self.id
-                && !self
-                    .durable_public_scopes
-                    .values()
-                    .any(|scope| *scope == ticket.public_scope));
+        ticket: &PublicManifestBase,
+        staged: StagedPublicationTarget,
+    ) -> Result<Option<ReadyPublicationTarget>, SessionError> {
+        let PublicPublicationBaseline::Durable(base) = &ticket.target else {
+            if !matches!(staged, StagedPublicationTarget::Ephemeral) {
+                return Err(SessionError::WrongPublicManifestTicket);
+            }
+            return Ok(self
+                .publication_baseline_is_current(ticket)?
+                .then_some(ReadyPublicationTarget::Ephemeral));
         };
         let live = self
             .durable_graph
             .as_ref()
             .ok_or(SessionError::WrongPublicManifestTicket)?;
-        let PublicPublicationBaseline::Durable(base) = &ticket.certified.base().target else {
-            return Err(SessionError::WrongPublicManifestTicket);
-        };
-        if !recovery_hydration::same_manifest_owner(&live.owner, &Some(base.manifest_owner.clone()))
+        if base.domain != live.domain_id
+            || !recovery_hydration::same_manifest_owner(
+                &live.owner,
+                &Some(base.manifest_owner.clone()),
+            )
         {
             return Err(SessionError::WrongPublicManifestTicket);
         }
-        self.public_manifest_baseline_is_current(
+        // Compare storage with the installed graph before using it to carry
+        // any sibling publications forward. External contention still retries.
+        if !self.public_manifest_baseline_is_current(
             ticket.session,
             &ticket.path,
-            owner,
+            &base.owner,
             ticket.public_scope,
-            *base_revision,
-        )
+            live.store_revision,
+        )? {
+            return Ok(None);
+        }
+        let durable = match staged {
+            StagedPublicationTarget::Bindings(surface) => {
+                surface.on_current(&base.owner, &live.graph)
+            }
+            StagedPublicationTarget::Declarations(declaration) => (declaration.expected_revision()
+                == live.store_revision
+                && base.store_revision == live.store_revision)
+                .then_some(declaration),
+            StagedPublicationTarget::Ephemeral => {
+                return Err(SessionError::WrongPublicManifestTicket)
+            }
+        };
+        Ok(durable.map(ReadyPublicationTarget::Durable))
     }
 
     fn publication_baseline_is_current(
@@ -1690,17 +1712,19 @@ impl SessionLib {
             .as_ref()
             .ok_or(SessionError::WrongPublicManifestTicket)?
             .validate_owner()?;
-        state
-            .store
-            .ensure_ready()
-            .map_err(|error| SessionError::RecoveryStore(Box::new(error)))?;
+        // read_domain enters the same store owner and validates the physical
+        // database identity before reading the revision.
         let current = state
             .store
             .read_domain(state.domain_id)
             .map_err(|error| SessionError::RecoveryStore(Box::new(error)))?;
         Ok(state.store_revision == revision
+            && state.graph.store_revision() == revision
+            && state.graph.high_water() == state.allocation_ceiling
             && current.as_ref().is_some_and(|current| {
                 current.revision == revision
+                    && current.lineage == state.graph.lineage()
+                    && current.allocation_ceiling == state.allocation_ceiling
                     && Some(&current.snapshot_root) == state.graph.domain_root()
             }))
     }
@@ -1721,18 +1745,18 @@ impl SessionLib {
 
     fn publish_staged_public_manifest_unchecked(
         &mut self,
-        ticket: StagedPublicManifest,
+        scope: ScopeId,
+        target: ReadyPublicationTarget,
         declaration: Option<paired_publication::PreparedResidentDeclaration>,
         activate: impl FnOnce(&mut Self),
     ) -> PublicManifestCommit {
-        let scope = ticket.public_scope;
         let install = |this: &mut Self| {
             if let Some(declaration) = declaration {
                 this.commit_prepared_declaration(declaration);
             }
             activate(this);
         };
-        let StagedPublicationTarget::Durable { staged, .. } = ticket.target else {
+        let ReadyPublicationTarget::Durable(staged) = target else {
             install(self);
             return PublicManifestCommit::Ephemeral;
         };

@@ -452,9 +452,7 @@ fn fixed_sibling_intents_restage_after_observation_and_domain_changes_without_re
     };
     let staged_a = base_a.stage().unwrap();
 
-    // The sibling completes once after A has frozen and staged its exact
-    // result. Its observation invalidates caches, and its domain commit makes A's
-    // staged graph stale; neither event changes A's private semantic view.
+    // B observes its own completed value while A's immutable result is staged.
     execute_fixture_cell_for(
         &mut resident,
         &source_b,
@@ -468,6 +466,32 @@ fn fixed_sibling_intents_restage_after_observation_and_domain_changes_without_re
         .resolve_in(b.private_scope(), "observationB")
         .unwrap()
         .id;
+    // A real allocation refill must refresh A's metadata. Retain that exact
+    // refreshed owner edit across B's subsequent independent publication.
+    let compiler_requests = tidepool_extract_cmd::extract_spawn_count();
+    resident
+        .state
+        .lib_mut()
+        .reserve_declaration_generations_durable(65)
+        .unwrap();
+    let decision_a = PublicationDecision::new();
+    let crate::session::PublicationAttempt::RestageMetadata(certified) = resident
+        .state
+        .attempt_public_manifest(staged_a, &decision_a)
+        .unwrap()
+    else {
+        panic!("allocation refill must invalidate the staged metadata")
+    };
+    assert_eq!(decision_a.phase(), PublicationPhase::Running);
+    let crate::session::PublicationAttempt::RestageMetadata(certified) = resident
+        .state
+        .restage_publication_metadata(certified)
+        .unwrap()
+    else {
+        panic!("allocation refill preserves the completed binding")
+    };
+    let refreshed_a = certified.stage().unwrap();
+
     let intent_b = resident.freeze_private_execution(&b).unwrap();
     let ExecutionPublication::Bindings(base_b) = resident
         .state
@@ -491,31 +515,14 @@ fn fixed_sibling_intents_restage_after_observation_and_domain_changes_without_re
             .unwrap(),
         before_a
     );
-    let compiler_requests = tidepool_extract_cmd::extract_spawn_count();
-    let decision_a = PublicationDecision::new();
     assert!(matches!(
         resident
             .state
-            .attempt_public_manifest(staged_a, &decision_a)
+            .attempt_public_manifest(refreshed_a, &decision_a)
             .unwrap(),
-        crate::session::PublicationAttempt::RestageMetadata(_)
+        crate::session::PublicationAttempt::Settled(PublicManifestCommit::Durable)
     ));
-    assert_eq!(decision_a.phase(), PublicationPhase::Running);
-    let ExecutionPublication::Bindings(retry_a) = resident
-        .state
-        .restage_execution_publication(owner_a, intent_a.clone())
-        .unwrap()
-    else {
-        panic!("same binding-only intent");
-    };
-    assert!(matches!(
-        resident
-            .state
-            .attempt_public_manifest(retry_a.stage().unwrap(), &decision_a)
-            .map(crate::session::settled_manifest_attempt)
-            .unwrap(),
-        PublicManifestCommit::Durable
-    ));
+    assert_eq!(decision_a.phase(), PublicationPhase::Published);
     assert_eq!(
         resident
             .state

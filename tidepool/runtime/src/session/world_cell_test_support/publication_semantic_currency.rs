@@ -67,7 +67,7 @@ fn bootstrap_scope(
             .initialize_durable_public_scope(owner.clone(), source.scope())
             .unwrap();
     }
-    bootstrap_world_for(resident, recipe, &source);
+    bootstrap_public_world_for(resident, recipe, &source, owner);
     source
 }
 fn begin(
@@ -150,6 +150,17 @@ fn reservations_refill_and_unrelated_private_facts_preserve_certificate_through_
     .0;
     let intent_a = resident.freeze_private_execution(&a).unwrap();
     let intent_b = resident.freeze_private_execution(&b).unwrap();
+    for intent in [&intent_a, &intent_b] {
+        let admitted = intent.admitted_public();
+        assert!(admitted.machine_incarnation.is_some());
+        assert_eq!(
+            resident
+                .state
+                .public_visibility_snapshot_in(admitted.scope)
+                .as_ref(),
+            Some(admitted)
+        );
+    }
     let base_a = source_action_with_original(
         &mut resident,
         source_a.original_source().clone(),
@@ -561,9 +572,10 @@ proptest::proptest! {
         let mut metadata_retries = 0;
         let mut semantic_retries = 0;
         let mut last_generation = resident.state.lib().generation();
-        // Every history reaches both metadata refresh and semantic rebase before
-        // its generated suffix. Neither can silently settle an empty intent.
-        for (step, action) in [1, 2, 3].into_iter().chain(interference).enumerate() {
+        // Force both failure classes, then generate mixtures. End on a freshly
+        // staged A followed by a sibling B, so accepting A without a further
+        // refresh is observable even for an empty generated history.
+        for (step, action) in [1, 3].into_iter().chain(interference).chain([1, 2]).enumerate() {
             let revision = resident.state.lib().log.publication_revision();
             match action {
                 0 => { resident.state.lib_mut().reserve_join_generation_durable().unwrap(); }
@@ -594,15 +606,18 @@ proptest::proptest! {
             proptest::prop_assert!(resident.state.lib().generation() >= last_generation);
             last_generation = resident.state.lib().generation();
             let compiler_requests = tidepool_extract_cmd::extract_spawn_count();
-            // Retrying publication must preserve completed values and request no compiler work.
-            if action == 0 { continue; }
+            // Independent sibling edits can accumulate on the held ticket.
+            // Only a changed ceiling or our own winner forces a retry.
+            if action == 0 || action == 2 { continue; }
             ticket = Some(match resident.state.attempt_public_manifest(ticket.take().unwrap(), &decision).unwrap() {
                 PublicationAttempt::RestageMetadata(certified) => {
+                    proptest::prop_assert_eq!(action, 1);
                     metadata_retries += 1;
                     let PublicationAttempt::RestageMetadata(certified) = resident.state.restage_publication_metadata(certified).unwrap() else { panic!("no new interference during refresh") };
                     certified.stage().unwrap()
                 }
                 PublicationAttempt::Rebase(retained) => {
+                    proptest::prop_assert_eq!(action, 3);
                     semantic_retries += 1;
                     proptest::prop_assert!(Arc::ptr_eq(&retained, &intent_a));
                     let ExecutionPublication::Bindings(base) = resident.state.restage_execution_publication(owner_a.clone(), retained).unwrap() else { panic!("binding-only intent never reserves a join") };
@@ -614,38 +629,32 @@ proptest::proptest! {
             proptest::prop_assert_eq!(decision.phase(), PublicationPhase::Running);
             proptest::prop_assert_eq!(tidepool_extract_cmd::extract_spawn_count(), compiler_requests);
         }
-        // Fair drain handles the last refill even if no attempt was made during
-        // the interference phase. A refresh makes no compiler request or reservation.
-        for _ in 0..3 {
-            if decision.phase() == PublicationPhase::Published { break; }
-            let compiler_requests = tidepool_extract_cmd::extract_spawn_count();
-            match resident.state.attempt_public_manifest(ticket.take().unwrap(), &decision).unwrap() {
-                PublicationAttempt::Settled(PublicManifestCommit::Durable) => {}
-                PublicationAttempt::RestageMetadata(certified) => {
-                    let PublicationAttempt::RestageMetadata(certified) = resident.state.restage_publication_metadata(certified).unwrap() else { panic!("fair refresh") };
-                    ticket = Some(certified.stage().unwrap());
-                }
-                PublicationAttempt::Rebase(retained) => {
-                    semantic_retries += 1;
-                    proptest::prop_assert!(Arc::ptr_eq(&retained, &intent_a));
-                    let ExecutionPublication::Bindings(base) = resident.state.restage_execution_publication(owner_a.clone(), retained).unwrap() else { panic!("binding-only fair rebase") };
-                    ticket = Some(base.stage().unwrap());
-                }
-                _ => panic!("fair drain cannot terminate valid intent"),
-            }
-            proptest::prop_assert_eq!(tidepool_extract_cmd::extract_spawn_count(), compiler_requests);
-        }
+        let compiler_requests = tidepool_extract_cmd::extract_spawn_count();
+        proptest::prop_assert!(matches!(
+            resident.state.attempt_public_manifest(ticket.unwrap(), &decision).unwrap(),
+            PublicationAttempt::Settled(PublicManifestCommit::Durable)
+        ), "a disjoint sibling write must not force metadata restaging");
+        proptest::prop_assert_eq!(tidepool_extract_cmd::extract_spawn_count(), compiler_requests);
         proptest::prop_assert_eq!(decision.phase(), PublicationPhase::Published);
         proptest::prop_assert!(metadata_retries >= 1, "durable metadata interference must be observed");
         proptest::prop_assert!(semantic_retries >= 1, "public-winner interference must be observed");
         let expected_b = expected_b.unwrap();
+        let previous = resident.run_context();
         for (scope, name, id, value) in [
             (source_a.scope(), "winner", expected_a, value_a),
             (source_b.scope(), "sibling", expected_b, expected_b_value),
         ] {
             proptest::prop_assert_eq!(resident.state.resolve_in(scope, name).unwrap().id, id);
+            // Only this notebook's run context can take custody of the published value.
+            proptest::prop_assert!(matches!(
+                resident.retain_binding_custody_in(scope, name, id),
+                Err(ResidentError::Prepared(PreparedRuntimeError::SourceScopeAdmission))
+            ));
+            resident.set_run_context(SessionRunContext { lexical_scope: scope, ..previous }).unwrap();
             let custody = resident.retain_binding_custody_in(scope, name, id).unwrap().unwrap();
             proptest::prop_assert_eq!(resident.render_retained_preview(&custody, 64), Some(value.to_string()));
+            drop(custody);
+            resident.set_run_context(previous).unwrap();
         }
         let cold = recovery::load_domain_graph(Arc::new(RunRecoveryStore::open(recovery.as_ref().unwrap().store.path()).unwrap()), RecoveryDomainId::Root).unwrap();
         let observed = cold.public_surfaces().map(|surface| surface.owner.clone()).collect::<BTreeSet<_>>();

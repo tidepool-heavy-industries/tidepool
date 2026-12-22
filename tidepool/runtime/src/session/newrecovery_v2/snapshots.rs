@@ -300,14 +300,22 @@ pub(crate) enum ScopedCompilerContext {
 pub(crate) struct StoredCompilerContext {
     exact: Arc<ExactDeclarationContext>,
     materialized: Arc<DecodedContext>,
-    origin: ContextStoreOrigin,
+    origin: StoreOrigin,
 }
 
 #[derive(Clone)]
-struct ContextStoreOrigin {
+struct StoreOrigin {
     store: Arc<RunRecoveryStore>,
     domain: RecoveryDomainId,
     lineage: u64,
+}
+
+impl StoreOrigin {
+    fn matches(&self, graph: &RecoveryGraph) -> bool {
+        self.store.shares_owner(&graph.store)
+            && self.domain == graph.domain
+            && self.lineage == graph.lineage
+    }
 }
 
 impl ScopedCompilerContext {
@@ -328,7 +336,7 @@ impl ScopedCompilerContext {
 pub(crate) struct PreparedCompilerContext {
     exact: Arc<ExactDeclarationContext>,
     materialized: Arc<DecodedContext>,
-    origin: ContextStoreOrigin,
+    origin: StoreOrigin,
 }
 
 impl PreparedCompilerContext {
@@ -338,6 +346,57 @@ impl PreparedCompilerContext {
 
     pub(crate) fn exact(&self) -> &Arc<ExactDeclarationContext> {
         &self.exact
+    }
+}
+
+/// Only a binding publication has this footprint. The owner's predecessor
+/// includes its epoch even when new visibility has the same content root.
+/// No staged graph or domain blocks can overwrite intervening sibling edits.
+pub(crate) struct StagedBindingSurface {
+    origin: StoreOrigin,
+    revision: StoreRevision,
+    domain_root: DomainSnapshotRoot,
+    ceiling: Generation,
+    predecessor: Option<RecoveryPublicOwnerState>,
+    selected: SelectedSurface,
+    blocks: Vec<(Cid, Arc<[u8]>)>,
+    work: crate::session::RecoveryPublicationWork,
+}
+
+impl StagedBindingSurface {
+    pub(crate) fn work(&self) -> crate::session::RecoveryPublicationWork {
+        self.work
+    }
+
+    /// The SQL compare-and-swap still covers the complete current domain.
+    /// Select this owner on its current graph, preserving every other owner.
+    pub(crate) fn on_current(
+        self,
+        owner: &RecoveryPublicOwner,
+        current: &RecoveryGraph,
+    ) -> Option<StagedCompilerContextPublication> {
+        if owner != &self.selected.header.owner
+            || !self.origin.matches(current)
+            || self.revision.0 > current.revision.0
+            || current.domain_root() != Some(&self.domain_root)
+            || current.ceiling != self.ceiling
+            || current.public_owner_state(owner) != self.predecessor.as_ref()
+        {
+            return None;
+        }
+        let mut graph = current.edited();
+        graph.select_surface(self.selected);
+        Some(StagedCompilerContextPublication {
+            staged: StagedRecoveryManifest::new(
+                graph,
+                current.revision,
+                self.domain_root,
+                current.ceiling,
+                self.blocks,
+                self.work,
+            ),
+            context: None,
+        })
     }
 }
 
@@ -353,6 +412,7 @@ pub(crate) struct CompilerContextInstallation {
     context: Option<PreparedCompilerContext>,
 }
 
+static_assertions::assert_not_impl_any!(StagedBindingSurface: Clone, Copy);
 static_assertions::assert_not_impl_any!(PreparedCompilerContext: Clone, Copy);
 static_assertions::assert_not_impl_any!(StagedCompilerContextPublication: Clone, Copy);
 static_assertions::assert_not_impl_any!(CompilerContextInstallation: Clone, Copy);
@@ -460,23 +520,16 @@ impl Blockstore for RecoveryGraph {
     }
 }
 impl RecoveryGraph {
-    fn context_origin(&self) -> ContextStoreOrigin {
-        ContextStoreOrigin {
+    fn store_origin(&self) -> StoreOrigin {
+        StoreOrigin {
             store: self.store.clone(),
             domain: self.domain,
             lineage: self.lineage,
         }
     }
 
-    fn owns_context_receipt(
-        &self,
-        origin: &ContextStoreOrigin,
-        context: &Arc<DecodedContext>,
-    ) -> bool {
-        if !self.store.shares_owner(&origin.store)
-            || self.domain != origin.domain
-            || self.lineage != origin.lineage
-        {
+    fn owns_context_receipt(&self, origin: &StoreOrigin, context: &Arc<DecodedContext>) -> bool {
+        if !origin.matches(self) {
             return false;
         }
         let root = context.root();
@@ -554,7 +607,7 @@ impl RecoveryGraph {
                 PreparedCompilerContext {
                     exact: context.exact().clone(),
                     materialized,
-                    origin: self.context_origin(),
+                    origin: self.store_origin(),
                 },
             ))
         })();
@@ -790,7 +843,7 @@ impl RecoveryGraph {
                     StoredCompilerContext {
                         exact: Arc::new(exact),
                         materialized: Arc::clone(receipt),
-                        origin: self.context_origin(),
+                        origin: self.store_origin(),
                     },
                 )))
             })
@@ -848,9 +901,17 @@ impl RecoveryGraph {
         };
         Ok(SelectedSurface::new(surface, header.surface_root.clone()))
     }
+    /// Only installation may attach a committed root to an edited graph.
+    /// Reusing existing blocks can leave a real edit with no pending bytes.
+    fn edited(&self) -> Self {
+        Self {
+            root: None,
+            ..self.clone()
+        }
+    }
     pub(crate) fn candidate(&self) -> RecoveryGraphCandidate {
         RecoveryGraphCandidate {
-            graph: self.clone(),
+            graph: self.edited(),
         }
     }
     pub(crate) fn domain_root(&self) -> Option<&DomainSnapshotRoot> {
@@ -882,7 +943,7 @@ impl RecoveryGraph {
         successor: RecoveryPublicOwner,
         epoch: u64,
     ) -> Result<Self, RecoveryError> {
-        let mut graph = self.clone();
+        let mut graph = self.edited();
         self.store.ensure_ready()?;
         let previous = graph
             .surfaces
@@ -932,14 +993,149 @@ impl RecoveryGraph {
         self.work = Default::default();
     }
 
+    /// Derive the sole changed owner here. Callers cannot supply another
+    /// declaration, artifact, context, or a pending materialization baseline.
+    pub(crate) fn stage_binding_surface(
+        &self,
+        owner: &RecoveryPublicOwner,
+        session: SessionId,
+        bindings: &[(String, SessionVarId)],
+        sources: RecoverySourceInstances,
+    ) -> Result<StagedBindingSurface, RecoveryError> {
+        let domain_root = self
+            .domain_root()
+            .ok_or_else(|| error("binding publication requires a committed recovery graph"))?;
+        let predecessor = self.surfaces.get(owner);
+        let mut surface = predecessor
+            .map(|selected| (*selected.facts).clone())
+            .unwrap_or_else(|| RecoveryPublicSurface::empty(owner.clone()));
+        surface.epoch = surface
+            .epoch
+            .checked_add(1)
+            .ok_or_else(|| error("public owner epoch exhausted"))?;
+        surface.set_live_visibility(session, bindings, &[], sources);
+        // The body excludes the owner and epoch. Binding publication starts
+        // from these exact facts and can only edit the two visibility maps.
+        let (selected, packet) = if let Some(previous) = predecessor.filter(|previous| {
+            previous.facts.bindings.ptr_eq(&surface.bindings)
+                && previous
+                    .facts
+                    .source_instances
+                    .ptr_eq(&surface.source_instances)
+        }) {
+            self.validate_surface(&surface)?;
+            (
+                SelectedSurface::new(surface, previous.header.surface_root.clone()),
+                StagedBlocks::default(),
+            )
+        } else {
+            self.materialize_surface(surface)?
+        };
+        let mut work = crate::session::RecoveryPublicationWork::default();
+        work.record_packet(&packet);
+        Ok(StagedBindingSurface {
+            origin: self.store_origin(),
+            revision: self.revision,
+            domain_root: domain_root.clone(),
+            ceiling: self.ceiling,
+            predecessor: predecessor.map(|previous| previous.header.clone()),
+            selected,
+            work: work.with_blocks(packet.blocks()),
+            blocks: packet.into_blocks().collect(),
+        })
+    }
+
+    fn validate_surface(&self, surface: &RecoveryPublicSurface) -> Result<(), RecoveryError> {
+        validate_initial_facade_references(
+            surface.initial_facades.as_deref(),
+            surface.context_root.as_ref(),
+        )?;
+        if surface
+            .declaration_root
+            .is_some_and(|id| !self.nodes.contains_key(&id.0))
+        {
+            return Err(error(
+                "public declaration root is absent from the candidate",
+            ));
+        }
+        if let Some(root) = &surface.context_root {
+            self.context(root)?;
+        } else {
+            self.store.ensure_ready()?;
+        }
+        Ok(())
+    }
+
+    fn materialize_surface(
+        &self,
+        mut surface: RecoveryPublicSurface,
+    ) -> Result<(SelectedSurface, StagedBlocks), RecoveryError> {
+        self.validate_surface(&surface)?;
+        // The receiving graph owns the predecessor receipts and their block
+        // custody. A copied surface supplies facts, not another candidate's
+        // uncommitted materialization baseline.
+        let predecessor = self.resident_surface(&surface.owner);
+        let mut materializer = Materializer::new(self);
+        let bindings = materializer.materialize_map(
+            predecessor
+                .as_ref()
+                .and_then(|surface| surface.binding_receipt.as_ref()),
+            &surface.bindings,
+        )?;
+        let sources = materializer.materialize_map(
+            predecessor
+                .as_ref()
+                .and_then(|surface| surface.source_receipt.as_ref()),
+            &surface.source_instances,
+        )?;
+        let root = PublicSurfaceRoot::new(materializer.materialize_value(&SurfaceSnapshot {
+            version: SURFACE_SNAPSHOT_VERSION,
+            declaration_root: surface.declaration_root,
+            context_root: surface.context_root.clone(),
+            initial_facades: surface.initial_facades.clone(),
+            bindings: bindings.root().clone(),
+            source_instances: sources.root().clone(),
+        })?);
+        let packet = materializer.finish()?;
+        surface.binding_receipt = Some(bindings);
+        surface.source_receipt = Some(sources);
+        Ok((SelectedSurface::new(surface, root), packet))
+    }
+
+    fn select_surface(&mut self, selected: SelectedSurface) {
+        let next = selected.header.clone();
+        let previous = self.surfaces.insert(next.owner.clone(), selected);
+        self.public_changes.push(match previous {
+            Some(previous) => PreparedPublicOwnerChange::Replace {
+                expected_epoch: previous.header.epoch,
+                next,
+            },
+            None => PreparedPublicOwnerChange::Insert(next),
+        });
+    }
+
     fn stage_packet(&mut self, packet: StagedBlocks) {
-        let metrics = packet.metrics();
-        self.work.changed_entries += metrics.changed_entries;
-        self.work.offered_bytes += metrics.offered_bytes;
-        self.work.serialized_bytes += metrics.serialized_bytes;
-        self.work.cid_validation_bytes += metrics.cid_validation_bytes;
+        self.work.record_packet(&packet);
         for (cid, bytes) in packet.into_blocks() {
             self.pending.insert(cid, bytes);
+        }
+    }
+}
+
+impl crate::session::RecoveryPublicationWork {
+    fn record_packet(&mut self, packet: &StagedBlocks) {
+        let metrics = packet.metrics();
+        self.changed_entries += metrics.changed_entries;
+        self.offered_bytes += metrics.offered_bytes;
+        self.serialized_bytes += metrics.serialized_bytes;
+        self.cid_validation_bytes += metrics.cid_validation_bytes;
+    }
+
+    fn with_blocks(self, blocks: &[(Cid, Arc<[u8]>)]) -> Self {
+        Self {
+            staged_blocks: blocks.len() as u64,
+            staged_bytes: blocks.iter().map(|(_, bytes)| bytes.len() as u64).sum(),
+            ..self
         }
     }
 }
@@ -1056,68 +1252,11 @@ impl RecoveryGraphCandidate {
     }
     pub(crate) fn replace_surface(
         &mut self,
-        mut surface: RecoveryPublicSurface,
+        surface: RecoveryPublicSurface,
     ) -> Result<(), RecoveryError> {
-        validate_initial_facade_references(
-            surface.initial_facades.as_deref(),
-            surface.context_root.as_ref(),
-        )?;
-        if surface
-            .declaration_root
-            .is_some_and(|id| !self.graph.nodes.contains_key(&id.0))
-        {
-            return Err(error(
-                "public declaration root is absent from the candidate",
-            ));
-        }
-        if let Some(root) = &surface.context_root {
-            self.graph.context(root)?;
-        }
-        // The receiving graph owns the predecessor receipts and their block
-        // custody. A copied surface supplies facts, not another candidate's
-        // uncommitted materialization baseline.
-        let predecessor = self.graph.surface(&surface.owner)?;
-        let previous = self
-            .graph
-            .public_owner_state(&surface.owner)
-            .map(|owner| owner.epoch);
-        let mut materializer = Materializer::new(&self.graph);
-        let bindings = materializer.materialize_map(
-            predecessor
-                .as_ref()
-                .and_then(|surface| surface.binding_receipt.as_ref()),
-            &surface.bindings,
-        )?;
-        let sources = materializer.materialize_map(
-            predecessor
-                .as_ref()
-                .and_then(|surface| surface.source_receipt.as_ref()),
-            &surface.source_instances,
-        )?;
-        let root = PublicSurfaceRoot::new(materializer.materialize_value(&SurfaceSnapshot {
-            version: SURFACE_SNAPSHOT_VERSION,
-            declaration_root: surface.declaration_root,
-            context_root: surface.context_root.clone(),
-            initial_facades: surface.initial_facades.clone(),
-            bindings: bindings.root().clone(),
-            source_instances: sources.root().clone(),
-        })?);
-        let packet = materializer.finish()?;
-        surface.binding_receipt = Some(bindings);
-        surface.source_receipt = Some(sources);
+        let (selected, packet) = self.graph.materialize_surface(surface)?;
         self.graph.stage_packet(packet);
-        let selected = SelectedSurface::new(surface, root);
-        let next = selected.header.clone();
-        self.graph.public_changes.push(match previous {
-            Some(expected_epoch) => PreparedPublicOwnerChange::Replace {
-                expected_epoch,
-                next,
-            },
-            None => PreparedPublicOwnerChange::Insert(next),
-        });
-        self.graph
-            .surfaces
-            .insert(selected.header.owner.clone(), selected);
+        self.graph.select_surface(selected);
         Ok(())
     }
     pub(crate) fn seal(self) -> Result<RecoveryGraph, RecoveryError> {
@@ -1140,25 +1279,10 @@ impl RecoveryGraphCandidate {
         ceiling: Generation,
     ) -> Result<StagedRecoveryManifest, RecoveryError> {
         let (graph, root, blocks) = self.graph.materialize_domain()?;
-        let work = crate::session::RecoveryPublicationWork {
-            staged_blocks: blocks.len() as u64,
-            staged_bytes: blocks.iter().map(|(_, bytes)| bytes.len() as u64).sum(),
-            ..graph.work
-        };
-        let prepared = PreparedRecoveryWrite {
-            domain_id: graph.domain,
-            expected_revision: expected,
-            snapshot_root: root,
-            allocation_ceiling: ceiling,
-            blocks,
-            public_changes: graph.public_changes.clone(),
-            generation_change: None,
-        };
-        Ok(StagedRecoveryManifest {
-            graph,
-            prepared,
-            work,
-        })
+        let work = graph.work.with_blocks(&blocks);
+        Ok(StagedRecoveryManifest::new(
+            graph, expected, root, ceiling, blocks, work,
+        ))
     }
 }
 
@@ -1168,6 +1292,31 @@ pub(crate) struct StagedRecoveryManifest {
     pub(crate) work: crate::session::RecoveryPublicationWork,
 }
 impl StagedRecoveryManifest {
+    fn new(
+        mut graph: RecoveryGraph,
+        expected_revision: StoreRevision,
+        snapshot_root: DomainSnapshotRoot,
+        allocation_ceiling: Generation,
+        blocks: Vec<(Cid, Arc<[u8]>)>,
+        work: crate::session::RecoveryPublicationWork,
+    ) -> Self {
+        debug_assert!(graph.domain_root().is_none());
+        let prepared = PreparedRecoveryWrite {
+            domain_id: graph.domain,
+            expected_revision,
+            snapshot_root,
+            allocation_ceiling,
+            blocks,
+            public_changes: std::mem::take(&mut graph.public_changes),
+            generation_change: None,
+        };
+        Self {
+            graph,
+            prepared,
+            work,
+        }
+    }
+
     pub(crate) fn with_compiler_context(
         self,
         context: Option<PreparedCompilerContext>,
@@ -1725,6 +1874,143 @@ mod tests {
                 .workbench_imports,
             ["complete"]
         );
+    }
+
+    #[test]
+    fn binding_surface_selects_onto_current_graph_without_domain_blocks_or_stale_cas() {
+        let (_directory, base) = fixture();
+        let a = owner(1);
+        let b = owner(2);
+        let stage = || {
+            base.stage_binding_surface(
+                &a,
+                SessionId(7),
+                &[("value".into(), SessionVarId::from_extract(1))],
+                Default::default(),
+            )
+            .unwrap()
+        };
+        let pending = stage();
+        let ready = stage().on_current(&a, &base).unwrap();
+        let mut sibling = base.candidate();
+        let mut surface = RecoveryPublicSurface::empty(b.clone());
+        surface.epoch = 1;
+        sibling.replace_surface(surface).unwrap();
+        let live = publish(sibling, &base);
+        assert!(matches!(
+            ready.commit(),
+            StoreDisposition::Refused(crate::session::StoreRefusal::StaleRevision)
+        ));
+        let committed_b = live.surface(&b).unwrap().unwrap();
+        let work = pending.work();
+        assert!(work.staged_blocks > 0);
+        let merged = pending.on_current(&a, &live).unwrap();
+        let update = &merged.staged.prepared;
+        assert_eq!(merged.work(), work);
+        assert_eq!(update.expected_revision, live.store_revision());
+        assert_eq!(Some(&update.snapshot_root), base.domain_root());
+        assert_eq!(update.public_changes.len(), 1);
+        assert!(update.generation_change.is_none());
+        assert!(update
+            .blocks
+            .iter()
+            .all(|(cid, _)| cid != update.snapshot_root.cid()));
+        let StoreDisposition::Committed((published, receipt)) = merged.commit() else {
+            panic!("current sibling update must commit")
+        };
+        assert!(receipt.installed_blocking().unwrap().is_none());
+        assert!(Arc::ptr_eq(
+            &published.surface(&b).unwrap().unwrap(),
+            &committed_b
+        ));
+        assert!(live.surface(&a).unwrap().is_none());
+        assert_eq!(
+            published.surface(&a).unwrap().unwrap().bindings["value"].variable,
+            1
+        );
+        assert!(
+            stage().on_current(&a, &published).is_none(),
+            "cannot insert the owner twice"
+        );
+
+        // Identical content can be issued under a new epoch. That is a real
+        // same-owner change even if the staged facts did not change.
+        let replacement = || {
+            published
+                .stage_binding_surface(&a, SessionId(7), &[], Default::default())
+                .unwrap()
+        };
+        let unchanged = published
+            .stage_binding_surface(
+                &a,
+                SessionId(7),
+                &[("value".into(), SessionVarId::from_extract(1))],
+                published
+                    .surface(&a)
+                    .unwrap()
+                    .unwrap()
+                    .source_instances
+                    .clone(),
+            )
+            .unwrap();
+        assert_eq!(
+            unchanged.work(),
+            crate::session::RecoveryPublicationWork::default()
+        );
+        let epoch_only = unchanged.on_current(&a, &published).unwrap();
+        assert!(epoch_only.staged.prepared.blocks.is_empty());
+        assert!(epoch_only.graph().domain_root().is_none());
+        let before = base.store.work().unwrap();
+        let StoreDisposition::Committed((later, receipt)) = epoch_only.commit() else {
+            panic!("unchanged surface still advances its exact owner")
+        };
+        assert!(receipt.installed_blocking().unwrap().is_none());
+        let after = base.store.work().unwrap();
+        assert_eq!(after.transactions, before.transactions + 1);
+        assert_eq!(after.block_writes, before.block_writes);
+        assert_eq!(later.surface(&a).unwrap().unwrap().epoch, 2);
+        assert_eq!(published.surface(&a).unwrap().unwrap().epoch, 1);
+        assert_eq!(
+            later.public_surface_root(&a),
+            published.public_surface_root(&a)
+        );
+        assert!(replacement().on_current(&a, &later).is_none());
+    }
+
+    #[test]
+    fn binding_surface_refuses_foreign_uncommitted_and_changed_domain_graphs() {
+        let (_directory, base) = fixture();
+        let a = owner(1);
+        let stage = |graph: &RecoveryGraph| {
+            graph.stage_binding_surface(&a, SessionId(7), &[], Default::default())
+        };
+        let (_another, foreign) = fixture();
+        assert_eq!(foreign.domain_root(), base.domain_root());
+        assert!(stage(&base).unwrap().on_current(&a, &foreign).is_none());
+        assert!(stage(&base).unwrap().on_current(&owner(2), &base).is_none());
+
+        let mut changed = base.candidate();
+        let root = context(&mut changed);
+        changed.insert_node(node(1, None, root, "pending")).unwrap();
+        let pending = changed.seal().unwrap();
+        assert!(pending.domain_root().is_none());
+        assert!(stage(&pending).is_err());
+        assert!(stage(&base).unwrap().on_current(&a, &pending).is_none());
+        let committed = publish(pending.candidate(), &base);
+        assert_ne!(committed.domain_root(), base.domain_root());
+        assert!(stage(&base).unwrap().on_current(&a, &committed).is_none());
+
+        // Repeating the same edit on a held graph finds every encoded block
+        // in the store. Its node map still differs from the committed base.
+        let mut repeated = base.candidate();
+        let root = context(&mut repeated);
+        repeated
+            .insert_node(node(1, None, root, "pending"))
+            .unwrap();
+        let repeated = repeated.seal().unwrap();
+        assert!(repeated.pending.is_empty());
+        assert!(stage(&repeated).is_err());
+        assert!(stage(&base).unwrap().on_current(&a, &repeated).is_none());
     }
 
     #[test]

@@ -2,10 +2,14 @@
 use super::*;
 
 pub(in crate::session) fn assert_reused_projection(accepted: &AcceptedDeclarationPublication) {
-    assert!(matches!(
-        accepted.receipt,
-        PublicationEvidence::ReusedProjection { .. }
-    ));
+    assert!(
+        matches!(
+            accepted.receipt,
+            PublicationEvidence::ReusedProjection { .. }
+        ),
+        "unexpected declaration recompile: {:?}",
+        accepted.receipt.recompilation_reason()
+    );
 }
 
 pub(in crate::session) fn assert_preserved_certificate(

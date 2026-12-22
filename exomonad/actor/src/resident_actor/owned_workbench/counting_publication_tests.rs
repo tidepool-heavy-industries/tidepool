@@ -372,11 +372,11 @@ async fn counted_publication_history(preparation: crate::CompilerPreparationClie
 }
 
 #[tokio::test]
-async fn activation_metadata_retry_preserves_input_and_unrelated_public_owner() {
+async fn activation_commits_once_across_a_sibling_publication() {
     let mut compiler = crate::CompilerPreparationOwner::new();
     let cleanup = compiler.cleanup();
     let result = futures_util::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(
-        compiler.scope_with_client(activation_metadata_history),
+        compiler.scope_with_client(activation_sibling_history),
     ))
     .await;
     assert!(cleanup
@@ -388,7 +388,7 @@ async fn activation_metadata_retry_preserves_input_and_unrelated_public_owner() 
     }
 }
 
-async fn activation_metadata_history(preparation: crate::CompilerPreparationClient) {
+async fn activation_sibling_history(preparation: crate::CompilerPreparationClient) {
     let mut recovery = None;
     let (mut session, mut context, source, parked, _root) =
         crate::resident_workbench::request_tests::activation_session_fixture(|lib| {
@@ -408,7 +408,7 @@ async fn activation_metadata_history(preparation: crate::CompilerPreparationClie
     let input = inputs.remove(0);
     let mut owners = Vec::new();
     let mut durable_owners = Vec::new();
-    for name in ["activation-retry", "activation-unrelated"] {
+    for name in ["activation-winner", "activation-unrelated"] {
         let path = tidepool_repr::ActorPath::parse(&format!("root/{name}")).unwrap();
         let durable = RecoveryPublicOwner::new(&path, context.actor.incarnation.0).unwrap();
         let scope = session.mint_isolated_scope();
@@ -493,7 +493,7 @@ async fn activation_metadata_history(preparation: crate::CompilerPreparationClie
     );
     tokio::pin!(publishing);
     tokio::select! {
-        _ = &mut publishing => panic!("activation skipped staged retry barrier"),
+        _ = &mut publishing => panic!("activation skipped the pre-commit barrier"),
         _ = gate.reached.notified() => {}
     }
     let interfering_owner = RecoveryPublicOwner::new(
@@ -523,11 +523,11 @@ async fn activation_metadata_history(preparation: crate::CompilerPreparationClie
             .unwrap(),
         crate::resident_workbench::ActivationInputPublication::Published(_)
     ));
-    assert_eq!(gate.attempts.load(Ordering::SeqCst), 2);
+    assert_eq!(gate.attempts.load(Ordering::SeqCst), 1);
     assert_eq!(
         timing.compile_count(),
         0,
-        "activation metadata retries register no compiler work"
+        "a disjoint publication needs no compiler work"
     );
     assert_eq!(execution.decision.phase(), PublicationPhase::Published);
     assert_eq!(recovery.public_owner(&durable_owners[1]), before_unrelated);
@@ -543,7 +543,7 @@ async fn activation_metadata_history(preparation: crate::CompilerPreparationClie
     assert_eq!(
         checkout.machine().next_declaration_module(),
         next_identity,
-        "binding-only retry reserves no join"
+        "binding-only publication reserves no join"
     );
     assert_eq!(
         recovery.public_owner(&interfering_owner),
