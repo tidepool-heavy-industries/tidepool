@@ -7,6 +7,7 @@ main :: IO ()
 main = getArgs >>= \arguments -> case arguments of
   ["--compiler-cluster", scratch] -> compilerClusterChild scratch
   ["--shared-partial"] -> partialBootChild
+  ["--shared-begin"] -> sharedChild RearmBegin
   ["--shared"] -> sharedChild RearmLane
   ["--shared-source"] -> sharedChild RearmSource
   ["--shared-unsafe"] -> sharedChild FailRelease

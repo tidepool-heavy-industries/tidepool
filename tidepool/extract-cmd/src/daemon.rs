@@ -544,7 +544,7 @@ pub(crate) fn init_tracing(
 struct DaemonEpoch([u8; 32]);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct AdmissionId(u64);
+pub(crate) struct AdmissionId(u64);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct RequestOrdinal(u64);
@@ -2066,7 +2066,7 @@ impl ProcessPolicy<'_> {
         if let (
             TransactionGc::ForceMajor,
             WorkerRelease::Ended {
-                transaction_ordinal,
+                transaction_ordinal: Some(transaction_ordinal),
             },
         ) = (self.transaction_gc, release)
         {
@@ -2119,9 +2119,9 @@ impl ProcessPolicy<'_> {
 
 #[derive(Clone, Copy)]
 enum WorkerRelease {
-    // Issued only after the worker acknowledges END. Carry the same
-    // ordinal through settlement even for a transaction with no requests.
-    Ended { transaction_ordinal: u64 },
+    // Only a serial worker issues an ordinal for joining process-wide
+    // collection diagnostics to the acknowledged END.
+    Ended { transaction_ordinal: Option<u64> },
     LaneRetired,
     Reaped,
 }
@@ -2178,7 +2178,7 @@ fn service_transaction(
     mut connection: UnixStream,
     worker: &mut impl WorkerTransport,
     worker_slot: usize,
-    transaction_ordinal: u64,
+    transaction_ordinal: Option<u64>,
     config: &DaemonConfig,
     run_id: &str,
     epoch: &[u8; 32],
@@ -2214,7 +2214,7 @@ fn service_transaction(
     );
     let mut handoff = ClientHandoff::new(request_deadline);
     let mut transaction_failed = worker
-        .begin_transaction_while_connected(&connection, request_deadline)
+        .begin_transaction_while_connected(&connection, request_deadline, admission_id)
         .err();
     if transaction && transaction_failed.is_none() {
         transaction_failed = handoff
@@ -3636,7 +3636,7 @@ fn serve_workers(
                         connection,
                         &mut worker,
                         slot,
-                        transaction_ordinal,
+                        Some(transaction_ordinal),
                         config,
                         run_id,
                         epoch,
@@ -4117,7 +4117,7 @@ impl LaneChannels {
     fn confirm_boot(&self, control: &mut ChildStdout, deadline: Instant) -> io::Result<()> {
         let mut frame = [0; 16];
         crate::process::read_exact_until(control, &mut frame, deadline, || false)?;
-        if &frame[..8] != b"TPLANE04" {
+        if &frame[..8] != b"TPLANE05" {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "invalid shared compiler boot header",
@@ -4138,7 +4138,7 @@ impl LaneChannels {
         use std::os::unix::process::CommandExt;
         let mut fds: Vec<_> = self.child.iter().map(AsRawFd::as_raw_fd).collect();
         command
-            .arg("--worker-loop-v4")
+            .arg("--worker-loop-v5")
             .env(
                 "TIDEPOOL_WORKER_REARM_FD",
                 self.rearm.as_raw_fd().to_string(),
@@ -4185,7 +4185,6 @@ struct SharedProcess {
     aborted: Option<WorkerAbortRetirement>,
     served: u64,
     early_replacements: u64,
-    ordinals: Vec<u64>,
     failed: Option<FrontendError>,
     retained: Vec<RetainedAdmission>,
 }
@@ -4244,7 +4243,6 @@ impl SharedProcess {
             aborted: None,
             served: 0,
             early_replacements: 0,
-            ordinals: vec![0; resources.lanes],
             failed: None,
             retained: Vec::new(),
         })
@@ -4349,6 +4347,15 @@ struct Lane {
 }
 
 impl WorkerTransport for Lane {
+    fn begin_admission(&mut self, admission: AdmissionId) -> Result<(), FrontendError> {
+        // Cancellation can discard a BEGIN before GHC reads it. Send the
+        // exact identity even after a lane has acquired a fresh stream.
+        let mut frame = [0; 9];
+        frame[0] = 2;
+        frame[1..].copy_from_slice(&admission.0.to_le_bytes());
+        self.begin_frame(&frame)
+    }
+
     type Input = UnixStream;
     type Output = UnixStream;
     fn stdin(&mut self) -> Result<&mut UnixStream, FrontendError> {
@@ -4497,8 +4504,6 @@ fn serve_shared(
                         continue;
                     };
                     state.clients.insert(index, client);
-                    state.ordinals[index] += 1;
-                    let ordinal = state.ordinals[index];
                     let mut lane = Lane {
                         owner: Arc::new(LaneOwner {
                             process: Arc::clone(process),
@@ -4522,7 +4527,7 @@ fn serve_shared(
                         connection,
                         &mut lane,
                         slot,
-                        ordinal,
+                        None,
                         config,
                         run_id,
                         epoch,
@@ -4876,6 +4881,7 @@ impl<'de> Deserialize<'de> for CompilerLogFields {
 enum CompilerLogValue {
     Text(String),
     Integer(i64),
+    Unsigned(u64),
     Bool(bool),
     Null(()),
 }
@@ -5931,9 +5937,11 @@ pub(crate) trait WorkerTransport: Sized + Send {
     fn place(&mut self, cwd: &Path, request: &mut ExtractRequest) -> Vec<u8>;
     fn abort_transaction(&mut self) -> WorkerAbortRetirement;
 
-    fn begin_transaction(&mut self) -> Result<(), FrontendError> {
+    fn begin_admission(&mut self, admission: AdmissionId) -> Result<(), FrontendError>;
+
+    fn begin_frame(&mut self, frame: &[u8]) -> Result<(), FrontendError> {
         let stdin = self.stdin()?;
-        stdin.write_all(&[1]).map_err(FrontendError::Io)?;
+        stdin.write_all(frame).map_err(FrontendError::Io)?;
         stdin.flush().map_err(FrontendError::Io)?;
         let acknowledgement =
             read_exact_or_crash(self.stdout(), 1).map_err(daemon_frontend_error)?;
@@ -6162,12 +6170,13 @@ pub(crate) trait WorkerTransport: Sized + Send {
         &mut self,
         connection: &UnixStream,
         deadline: Duration,
+        admission: AdmissionId,
     ) -> Result<(), FrontendError> {
         self.operation_while_connected(
             connection,
             deadline,
             WorkerOperation::BeginTransaction,
-            Self::begin_transaction,
+            |worker| worker.begin_admission(admission),
         )
     }
 
@@ -6321,6 +6330,10 @@ pub(crate) trait WorkerTransport: Sized + Send {
 }
 
 impl WorkerTransport for Worker {
+    fn begin_admission(&mut self, _: AdmissionId) -> Result<(), FrontendError> {
+        self.begin_transaction()
+    }
+
     type Input = ChildStdin;
     type Output = ChildStdout;
     fn stdin(&mut self) -> Result<&mut Self::Input, FrontendError> {
@@ -6355,6 +6368,10 @@ impl WorkerTransport for Worker {
 }
 
 impl Worker {
+    pub(crate) fn begin_transaction(&mut self) -> Result<(), FrontendError> {
+        self.begin_frame(&[1])
+    }
+
     fn settle_serial(
         &mut self,
         policy: &ProcessPolicy<'_>,
@@ -8010,7 +8027,7 @@ mod tests {
             server,
             &mut worker,
             0,
-            1,
+            Some(1),
             &config,
             "wait-error",
             &[0; 32],
@@ -8258,7 +8275,7 @@ mod tests {
                 server,
                 worker,
                 0,
-                1,
+                Some(1),
                 &config,
                 "products-rotation",
                 &[0; 32],
@@ -9171,7 +9188,7 @@ tidepool-target phase=desugar module=Execute\n",
         tracing::subscriber::with_default(subscriber, || {
             let mut worker_stderr = b"tidepool-log {\"schema\":1,\"level\":\"error\",\"target\":\"t\",\"event\":\"e\",\"observed_ns\":1,\"fields\":{}}\n\
 tidepool-log {\"schema\":1,\"level\":\"warn\",\"target\":\"t\",\"event\":\"e\",\"observed_ns\":2,\"fields\":{}}\n\
-tidepool-log {\"schema\":1,\"level\":\"info\",\"target\":\"t\",\"event\":\"e\",\"observed_ns\":3,\"fields\":{}}\n\
+tidepool-log {\"schema\":1,\"level\":\"info\",\"target\":\"t\",\"event\":\"e\",\"observed_ns\":3,\"fields\":{\"admission_id\":18446744073709551615}}\n\
 tidepool-log {\"schema\":1,\"level\":\"debug\",\"target\":\"t\",\"event\":\"e\",\"observed_ns\":4,\"fields\":{}}\n\
 tidepool-log {\"schema\":1,\"level\":\"trace\",\"target\":\"t\",\"event\":\"e\",\"observed_ns\":5,\"fields\":{}}\n\
 tidepool-log {\"schema\":1,\"\\u006c\\u0065\\u0076\\u0065\\u006c\":\"error\",\"target\":\"t\",\"event\":\"e\",\"observed_ns\":6,\"fields\":{\"text\":\"line\\nvalue\",\"negative\":-1,\"ok\":true,\"none\":null}}\n\
@@ -10321,7 +10338,7 @@ tidepool-reuse-error: witness failed\n";
                     connection,
                     &mut worker,
                     0,
-                    transaction_ordinal,
+                    Some(transaction_ordinal),
                     &config,
                     "run-test",
                     &[9; 32],
@@ -11049,9 +11066,12 @@ tidepool-reuse-error: witness failed\n";
     }
 
     fn probe_shared_worker(directory: &Path, txn: &mut DaemonTransaction) -> (u32, u32) {
-        let output = execute_test_transaction_request(txn, directory, &["Expr.hs".into()]).unwrap();
+        let output =
+            execute_test_transaction_request(txn, directory, &["Admission.hs".into()]).unwrap();
         let text = String::from_utf8(output.stdout).unwrap();
-        let (pid, lane) = text.split_once(':').unwrap();
+        let (location, admission) = text.rsplit_once(':').unwrap();
+        assert_eq!(admission.parse::<u64>().unwrap(), txn.admission_id.0);
+        let (pid, lane) = location.split_once(':').unwrap();
         (pid.parse::<u32>().unwrap(), lane.parse::<u32>().unwrap())
     }
 
@@ -11245,7 +11265,7 @@ tidepool-reuse-error: witness failed\n";
         lanes.install(&mut command);
         assert_eq!(
             command.get_args().collect::<Vec<_>>(),
-            ["--worker-loop-v4", "+RTS", "-N4", "-A4m", "-n1m", "-RTS"]
+            ["--worker-loop-v5", "+RTS", "-N4", "-A4m", "-n1m", "-RTS"]
         );
     }
 
@@ -11258,11 +11278,11 @@ tidepool-reuse-error: witness failed\n";
         let resources = ResourceAdmission::with_lanes(1, 2, 8, WARM_WORKER_MB, 1, 4);
         let malformed = io::ErrorKind::InvalidData;
         for (frame, expected) in [
-            (b"TPLANE03\x02\0\0\0\x04\0\0\0".as_slice(), malformed),
-            (b"TPLANE04\x01\0\0\0\x04\0\0\0", malformed),
-            (b"TPLANE04\x02\0\0\0\x08\0\0\0", malformed),
+            (b"TPLANE04\x02\0\0\0\x04\0\0\0".as_slice(), malformed),
+            (b"TPLANE05\x01\0\0\0\x04\0\0\0", malformed),
+            (b"TPLANE05\x02\0\0\0\x08\0\0\0", malformed),
             (b"", io::ErrorKind::TimedOut),
-            (b"TPLANE04\x02", io::ErrorKind::UnexpectedEof),
+            (b"TPLANE05\x02", io::ErrorKind::UnexpectedEof),
         ] {
             fs::write(root.join("next-boot"), frame).unwrap();
             if expected == io::ErrorKind::UnexpectedEof {
@@ -11322,7 +11342,7 @@ tidepool-reuse-error: witness failed\n";
         assert!(pid > 0 && lane < 2);
         fs::write(
             directory.path().join("next-boot"),
-            b"TPLANE04\x01\0\0\0\x04\0\0\0",
+            b"TPLANE05\x01\0\0\0\x04\0\0\0",
         )
         .unwrap();
         assert!(matches!(
@@ -11334,6 +11354,15 @@ tidepool-reuse-error: witness failed\n";
         assert_eq!(records.matches("compiler daemon ready").count(), 1);
         assert_eq!(records.matches("compiler worker ready").count(), 1);
         assert!(!records.contains("replaced shared compiler worker"));
+        let dequeue = records
+            .lines()
+            .map(|s| serde_json::from_str::<serde_json::Value>(s).unwrap())
+            .find(|row| row["fields"]["phase"] == "compiler_queue")
+            .unwrap();
+        let fields = &dequeue["fields"];
+        assert_eq!(fields["admission_id"], first.admission_id.0);
+        assert_eq!(fields["worker_lane"], lane);
+        assert!(fields.get("transaction_ordinal").is_none());
     }
 
     #[test]
@@ -11341,7 +11370,7 @@ tidepool-reuse-error: witness failed\n";
         let directory = tempfile::tempdir().unwrap();
         let root = directory.path();
         fs::write(root.join("phase"), [19]).unwrap();
-        fs::write(root.join("next-boot"), b"TPLANE04\x01\0\0\0\x04\0\0\0").unwrap();
+        fs::write(root.join("next-boot"), b"TPLANE05\x01\0\0\0\x04\0\0\0").unwrap();
         let worker = PreparedWorker::for_test(compile_control_ack_worker(root)).unwrap();
         let socket = root.join("compiler.sock");
         let mut config = pool_config();

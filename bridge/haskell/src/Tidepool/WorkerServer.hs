@@ -46,7 +46,7 @@ import System.Posix.Types (ProcessID)
 import Tidepool.DiagJson (Diag(..), DiagSeverity(..), ReportOutcome(..), renderDiagsJson)
 import Tidepool.ExtractRequest (EnsureExactInputsOutcome(..), encodeEnsureExactInputsOutcomeWithin, maxWorkerArgvBytes)
 import Tidepool.ExtractUtil (boundedUtf8, trySynchronous)
-import Tidepool.Logging (Logger, withCompilerDiagnostics, LogLevel(LogDebug), LogValue(LogBool, LogInteger), readLogger, loggerEnabled, logEventTo)
+import Tidepool.Logging (Logger, withCompilerDiagnostics, LogLevel(LogDebug), LogValue(LogBool, LogInteger, LogWord), readLogger, loggerEnabled, logEventTo)
 import Tidepool.RequestCompletion
 import Tidepool.WorkerDiagnostics (CaptureAssessment(..), renderCompletion)
 import GHC.IO.Handle (hDuplicate, hDuplicateTo)
@@ -290,7 +290,7 @@ runWorkerLoop withTransaction = withOutputChannels $ \channels -> do
   runtime <- workerLog
   runLane runtime SerialLane stdin channels withTransaction
 
-data Lane = SerialLane | SharedLane Int (IORef Word64)
+data Lane = SerialLane | SharedLane Int
 
 -- Resolve process-wide diagnostics before starting any lanes. Replacement
 -- threads reuse the same settings and collect their own capability at emission.
@@ -301,15 +301,12 @@ workerLog = WorkerLog <$> readLogger "worker_response" <*> getProcessID
 
 runLane :: WorkerLog -> Lane -> Handle -> OutputChannels -> ((RequestHandler -> IO ()) -> IO ()) -> IO ()
 runLane (WorkerLog logger pid) lane input channels@(OutputChannels protocol diagnostics) withTransaction = do
-  gcDiagnostic <- case lane of
-    SerialLane -> (== Just "1") <$> lookupEnv "TIDEPOOL_TRANSACTION_GC_DIAGNOSTIC"
-    SharedLane _ _ -> pure False
   let laneFields = case lane of
         SerialLane -> []
-        SharedLane index _ -> [("worker_lane", LogInteger (fromIntegral index))]
+        SharedLane index -> [("worker_lane", LogInteger (fromIntegral index))]
   -- Captured diagnostics travel in the response itself. Keep progress on
   -- the retained handle so a blocked pipe cannot hide the last boundary.
-  let progress transaction request event bytes = when (loggerEnabled logger LogDebug) $ do
+  let progress owner request event bytes = when (loggerEnabled logger LogDebug) $ do
         bound <- isCurrentThreadBound
         (capability, _) <- myThreadId >>= threadCapability
         enabled <- getNumCapabilities
@@ -318,27 +315,40 @@ runLane (WorkerLog logger pid) lane input channels@(OutputChannels protocol diag
            , ("bound_thread", LogBool bound)
            , ("capability", LogInteger (fromIntegral capability))
            , ("enabled_capabilities", LogInteger (fromIntegral enabled))
-           , ("transaction_ordinal", LogInteger (fromIntegral transaction))
-           , ("request_ordinal", LogInteger (fromIntegral request))
+           , owner
+           , ("request_ordinal", LogWord request)
            ] ++ laneFields ++ [("frame_bytes", LogInteger (fromIntegral size)) | Just size <- [bytes]])
         void (trySynchronous (hFlush diagnostics))
-      go !nextOrdinal = do
+      begin expected action = do
         command <- BS.hGet input 1
-        if BS.null command then pure () else case BS.head command of
-          1 -> do
-            ordinal <- case lane of
-              SerialLane -> pure nextOrdinal
-              SharedLane _ counter -> atomicModifyIORef' counter (\n -> (n + 1,n))
-            ended <- newIORef False
-            withTransaction (serveTransaction (progress ordinal) ended)
-            orderlyEnd <- readIORef ended
-            when (gcDiagnostic && orderlyEnd)
-              (void (trySynchronous (observeTransactionGc diagnostics ordinal)))
-            BS.hPut protocol (BS.singleton 1)
-            hFlush protocol
-            go (ordinal + 1)
-          other -> throwIO (userError ("worker: unknown transaction command " ++ show other))
-  go (1 :: Word64)
+        unless (BS.null command) $ do
+          unless (BS.head command == expected) $
+            fail ("worker: unknown transaction command " ++ show (BS.head command))
+          action
+      run owner afterEnd = do
+        ended <- newIORef False
+        withTransaction (serveTransaction (progress owner) ended)
+        orderlyEnd <- readIORef ended
+        when orderlyEnd afterEnd
+        BS.hPut protocol (BS.singleton 1)
+        hFlush protocol
+  case lane of
+    SerialLane -> do
+      gcDiagnostic <- (== Just "1") <$> lookupEnv "TIDEPOOL_TRANSACTION_GC_DIAGNOSTIC"
+      let serial !ordinal = begin 1 $ do
+            run ("transaction_ordinal", LogWord ordinal) $
+              when gcDiagnostic (void (trySynchronous (observeTransactionGc diagnostics ordinal)))
+            serial (ordinal + 1)
+      serial 1
+    SharedLane _ -> do
+      -- Cancellation can retire a socket before its BEGIN is consumed.
+      -- The daemon-issued identity survives those gaps and sibling traffic.
+      let shared = begin 2 $ do
+            admission <- getU64LE <$> hGetExactly input 8
+            when (admission == 0) (fail "worker: invalid shared admission")
+            run ("admission_id", LogWord admission) (pure ())
+            shared
+      shared
   where
     serveTransaction progress ended handler = do
       BS.hPut protocol (BS.singleton 1)
@@ -368,7 +378,7 @@ runLane (WorkerLog logger pid) lane input channels@(OutputChannels protocol diag
           let action = handler (phaseSink channels) native (decodeText cwd) payload
           (completed, captured) <- case lane of
             SerialLane -> captureOutputWithin captureBudget channels action
-            SharedLane _ _ -> capturePrivate captureBudget action
+            SharedLane _ -> capturePrivate captureBudget action
           withNativeTerminal native
             (finishCompletion completed >> fail "worker: native exchange poisoned")
             (\budget -> do
@@ -860,7 +870,7 @@ runConcurrentWorkerLoop withTransaction = do
                   supervise lanes
       completed <- captureCompletion $ do
         lanes <- forM (zip [0..] fds) $ \(index,fd) -> do
-          lane <- SharedLane index <$> newIORef 1
+          let lane = SharedLane index
           active <- launch lane (fromIntegral fd) >>= newIORef
           modifyIORef' acquired (active :)
           pure (lane,active)
@@ -871,7 +881,7 @@ runConcurrentWorkerLoop withTransaction = do
             -- A package proof precedes descriptor acquisition. Confirm the
             -- installed streams and the actual RTS grant only after launch.
             capabilities <- getNumCapabilities
-            BS.hPut control ("TPLANE04" <> putU32LE (fromIntegral (length lanes))
+            BS.hPut control ("TPLANE05" <> putU32LE (fromIntegral (length lanes))
               <> putU32LE (fromIntegral capabilities))
             hFlush control
             supervise lanes

@@ -105,7 +105,7 @@ main = do
     then do
       hSetBinaryMode stdout True
       captureSupportedPackageProfile >>= BS.hPut stdout
-  else if rawWorkerRequest == ["--worker-loop-v4"]
+  else if rawWorkerRequest == ["--worker-loop-v5"]
     then runInUnboundThread $ do
       hSetBinaryMode stdin True
       hSetBinaryMode stdout True

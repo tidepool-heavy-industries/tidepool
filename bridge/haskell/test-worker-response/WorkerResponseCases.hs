@@ -1179,7 +1179,7 @@ withLaneSocket use = allocaArray 2 $ \fds -> do
     bracket (fdToHandle parent) hClose $ \stream ->
       use stream descriptor
 
-data SharedCase = RearmLane | RearmSource | FailRelease deriving Eq
+data SharedCase = RearmBegin | RearmLane | RearmSource | FailRelease deriving Eq
 
 sharedChild :: SharedCase -> IO ()
 sharedChild expected = do
@@ -1199,13 +1199,13 @@ sharedChild expected = do
                 void (readMVar done) `finally` void (readMVar done)
               else void (exchangeNativeDemand exchange 3 "demand")
           (putMVar entered () >> blocked) `finally` putMVar released ()
-        "sibling" -> takeMVar entered
+        "sibling" -> unless (expected == RearmBegin) (takeMVar entered)
         "release-failure" -> do
           takeMVar entered
           withCompletionRelease ExecutorStop (pure ()) (\() -> fail "unsafe lane release")
             (const (captureCompletion (pure ()))) >>= finishCompletion
         "rearmed" -> pure ()
-        "after" -> takeMVar released
+        "after" -> unless (expected == RearmBegin) (takeMVar released)
         _ -> fail "unexpected shared lane request"
       withCompilerExecutor sink serialCompilerExecutionGrant (\executor ->
         captureCompletion $ void $ runCompilerTasks executor compilerDiagnostic
@@ -1242,7 +1242,7 @@ withReplacement use = bracket open (closeFd . Fd) $ \listener ->
       use listener stream
   where open = throwErrnoIfMinus1 "worker socket" (unixSocket 1 1 0)
 
-withSharedWorker :: String -> CInt -> [CInt] -> (Handle -> Handle -> ProcessHandle -> IO ()) -> IO ()
+withSharedWorker :: String -> CInt -> [CInt] -> (Handle -> Handle -> Handle -> ProcessHandle -> IO ()) -> IO ()
 withSharedWorker role listener descriptors use = do
   executable <- lookupEnv "TIDEPOOL_TEST_WORKER_RESPONSE_CHILD" >>= maybe
     (fail "missing declared worker-response child executable") pure
@@ -1251,12 +1251,13 @@ withSharedWorker role listener descriptors use = do
       rearm = "TIDEPOOL_WORKER_REARM_FD"
       options = (proc executable [role])
         { env = Just ((key,intercalate "," (map show descriptors)) : (rearm,show listener)
-            : filter (\(k,_) -> k /= key && k /= rearm) inherited)
-        , std_in=CreatePipe, std_out=CreatePipe, std_err=Inherit, close_fds=False }
-  withCreateProcess options $ \input output _ child -> do
+            : ("TIDEPOOL_LOG","debug") : filter (\(k,_) -> k /= key && k /= rearm && k /= "TIDEPOOL_LOG") inherited)
+        , std_in=CreatePipe, std_out=CreatePipe, std_err=CreatePipe, close_fds=False }
+  withCreateProcess options $ \input output errors child -> do
     control <- maybe (fail "missing shared stdin") pure input
     confirmation <- maybe (fail "missing shared stdout") pure output
-    use control confirmation child
+    diagnostics <- maybe (fail "missing shared stderr") pure errors
+    use control confirmation diagnostics child
 
 partialBootChild :: IO ()
 partialBootChild = do
@@ -1270,7 +1271,7 @@ checkPartialLaneBoot :: IO ()
 checkPartialLaneBoot = withReplacement $ \listener _ ->
   withLaneSocket $ \_ first ->
     -- The second descriptor passes structural decoding but cannot be opened.
-    withSharedWorker "--shared-partial" listener [first, maxBound] $ \_ control child -> do
+    withSharedWorker "--shared-partial" listener [first, maxBound] $ \_ control _ child -> do
       result <- timeout 10000000 ((,) <$> BS.hGet control 1 <*> waitForProcess child)
       unless (result == Just (BS.empty, ExitSuccess))
         (fail ("partial lane setup acknowledged or failed cleanup " ++ show result))
@@ -1279,35 +1280,58 @@ checkSharedChannels :: SharedCase -> IO ()
 checkSharedChannels scenario = withReplacement $ \listener rearmed ->
   withLaneSocket $ \sibling first -> withLaneSocket $ \waiting second -> do
     let role = case scenario of
+          RearmBegin -> "--shared-begin"
           RearmLane -> "--shared"
           RearmSource -> "--shared-source"
           FailRelease -> "--shared-unsafe"
-        exchange channel tag = do
-          BS.hPut channel (BS.singleton tag)
+        exchange channel frameBytes = do
+          BS.hPut channel frameBytes
           hFlush channel
           exact channel 1 >>= \ack -> unless (ack == BS.singleton 1) (fail "missing shared ACK")
         response channel label = forRequest channel channel label $ \code out err ->
           unless (code == 0 && out == successReport &&
               err == BSC.pack (label ++ "\nexecutor " ++ label ++ "\n")) $
             fail ("unexpected shared response " ++ show (code,out,err))
-    withSharedWorker role listener [first, second] $ \control confirmation child -> do
+        begin channel admission = exchange channel (BS.singleton 2 <> put64 admission)
+        siblingId = 0x8000000102030405
+        freshId = maxBound :: Word64
+    withSharedWorker role listener [first, second] $ \control confirmation diagnostics child -> do
+      let next = do
+            row <- BSC.unpack <$> BSC.hGetLine diagnostics
+            if isInfixOf "\"target\":\"worker_response\"" row then pure row else next
+          checkOwner :: Int -> Word64 -> Int -> IO ()
+          checkOwner lane admission ordinal =
+            forM_ ["encode_started","encoded","put_returned","flush_returned"] $ \event -> do
+              row <- next
+              let expected = [ "\"admission_id\":" ++ show admission ++ ","
+                             , "\"request_ordinal\":" ++ show ordinal ++ ","
+                             , "\"worker_lane\":" ++ show lane
+                             , "\"event\":\"" ++ event ++ "\"" ]
+              unless (all (flip isInfixOf row) expected && not (isInfixOf "transaction_ordinal" row)) $
+                fail ("wrong shared response identity " ++ row)
       -- The child uses the single-capability RTS with two inherited sockets.
       boot <- timeout 10000000 (exact confirmation 16)
-      unless (boot == Just ("TPLANE04" <> put32 2 <> put32 1))
+      unless (boot == Just ("TPLANE05" <> put32 2 <> put32 1))
         (fail ("unexpected shared boot " ++ show boot))
       result <- timeout 10000000 $ do
-        exchange waiting 1
-        let header = "TPNDX001" <> BS.replicate 136 9
-        BS.hPut waiting (BS.singleton 6 <> header <> frame "." <> frame "waiting")
-        hFlush waiting
-        demand <- exact waiting 161
-        body <- readFrame waiting
-        let expected = if scenario == RearmSource then sourcePayload "demand" else "demand"
-        unless (demand == BS.singleton 4 <> header <> put64 3 <> put64 1 && body == expected)
-          (fail "first lane did not issue the blocking demand")
-        -- Leave the native callback unanswered. A sibling must finish while
-        -- it waits, and cancellation must join it without closing this peer.
-        exchange sibling 1
+        if scenario == RearmBegin then do
+          -- The first admission cannot complete. Cancel this socket before
+          -- the worker has enough of its BEGIN to enter a transaction.
+          BS.hPut waiting (BS.singleton 2 <> BS.take 3 (put64 41))
+          hFlush waiting
+        else do
+          begin waiting 41
+          let header = "TPNDX001" <> BS.replicate 136 9
+          BS.hPut waiting (BS.singleton 6 <> header <> frame "." <> frame "waiting")
+          hFlush waiting
+          demand <- exact waiting 161
+          body <- readFrame waiting
+          let expected = if scenario == RearmSource then sourcePayload "demand" else "demand"
+          unless (demand == BS.singleton 4 <> header <> put64 3 <> put64 1 && body == expected)
+            (fail "first lane did not issue the blocking demand")
+          -- Leave the native callback unanswered. A sibling must finish while
+          -- it waits, and cancellation must join it without closing this peer.
+        begin sibling siblingId
         if scenario == FailRelease then do
           BS.hPut sibling (BS.singleton 1 <> frame "." <> frame "release-failure")
           hFlush sibling
@@ -1316,15 +1340,18 @@ checkSharedChannels scenario = withReplacement $ \listener rearmed ->
           waitForProcess child >>= \status -> unless (status == ExitSuccess) (fail "shared release was not settled")
         else do
           response sibling "sibling"
+          checkOwner 0 siblingId 1
           let cancel = BS.reverse (put32 1)
           BS.hPut control cancel
           hFlush control
           exact confirmation 4 >>= \ack -> unless (ack == cancel) (fail "wrong cancellation acknowledgement")
           response sibling "after"
-          exchange rearmed 1
+          checkOwner 0 siblingId 2
+          begin rearmed freshId
           response rearmed "rearmed"
-          exchange rearmed 0
-          exchange sibling 0
+          checkOwner 1 freshId 1
+          exchange rearmed (BS.singleton 0)
+          exchange sibling (BS.singleton 0)
           hClose control
           waitForProcess child >>= \status -> unless (status == ExitSuccess) (fail "shared worker failed")
       maybe (fail "sibling blocked on unrelated compilation or cancellation") pure result

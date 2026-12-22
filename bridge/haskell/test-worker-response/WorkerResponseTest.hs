@@ -15,6 +15,7 @@ tests :: TestTree
 tests = testGroup "worker-response"
   [ testCase "response bounds async unwind and next request" (withScratch check)
   , testCase "shared lanes refuse partial startup before acknowledgement" checkPartialLaneBoot
+  , testCase "shared lanes preserve admission after cancelled partial BEGIN" (checkSharedChannels RearmBegin)
   , testCase "shared lanes isolate diagnostic streams and join cancellation" (checkSharedChannels RearmLane)
   , testCase "shared lanes unblock a draining SOURCE borrower on cancellation" (checkSharedChannels RearmSource)
   , testCase "shared lanes join blocked siblings on release failure" (checkSharedChannels FailRelease)

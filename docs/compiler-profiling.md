@@ -54,8 +54,12 @@ compiler work by request ID and its elapsed time by the actual wave clock.
 
 A daemon reservation may be released before any dequeue. Account for that
 release separately. A measured compiler request still requires its own
-dequeue and terminal outcome. With full tracing, join the dequeue's worker
-PID and transaction ordinal to the worker's request ordinal. Compare
+dequeue and terminal outcome. With full tracing, keep worker diagnostics
+within their daemon epoch. Match shared responses by `admission_id` and
+`request_ordinal`, and verify `worker_pid` and `worker_lane` against the
+dequeue. Serial responses instead carry `transaction_ordinal`. Resolve it
+with the worker PID against that process's dequeue before matching the
+request ordinal. Compare
 `worker_response` events for `encode_started`, `encoded`, `put_returned`
 and `flush_returned` with the daemon's waiting and first positive read
 events. A partial status header can account for that first read. A missing

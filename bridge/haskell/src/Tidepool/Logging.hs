@@ -9,7 +9,8 @@
 -- /Bounded events./ Every rendered value has bounded width: 'LogText' renders
 -- at most 4096 leading characters plus an ellipsis, field names at 128 plus an
 -- ellipsis, the target and event at 256 plus an ellipsis, and
--- 'LogInteger' carries an 'Int64'. At most the first 'maxFields' caller field
+-- 'LogInteger' and 'LogWord' carry signed and unsigned 64-bit numbers.
+-- At most the first 'maxFields' caller field
 -- entries are inspected and rendered. A duplicate or later entry sets the
 -- fixed-width @fields_truncated:true@ marker instead of requiring an unbounded
 -- scan or an arbitrarily wide omission count.
@@ -90,6 +91,7 @@ type LogField = (String, LogValue)
 data LogValue
   = LogText String
   | LogInteger Int64
+  | LogWord Word64
   | LogBool Bool
   | LogNull
   deriving (Eq, Show)
@@ -233,6 +235,7 @@ renderValue :: LogValue -> String
 renderValue value = case value of
   LogText text -> jsonString (boundedText 4096 text)
   LogInteger number -> show number
+  LogWord number -> show number
   LogBool True -> "true"
   LogBool False -> "false"
   LogNull -> "null"

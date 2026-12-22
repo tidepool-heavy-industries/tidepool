@@ -127,16 +127,22 @@ finite qualification and raw daemon commands default to one lane per
 process. Admission checks explicit widths before preparing the worker,
 binding a socket or acquiring package source.
 A multi-lane worker receives inherited Unix socket pairs in
-`TIDEPOOL_WORKER_FDS`, ordered by zero-based lane index. The v4 worker loop
+`TIDEPOOL_WORKER_FDS`, ordered by zero-based lane index. The v5 worker loop
 uses stdin and stdout for process control and a fixed RTS capability budget.
 The same budget bounds all concurrent grants in that process, in addition
 to the live host limit. A draining process keeps its memory charge and
 stops receiving grants until its replacement boots. The direct and
 single-lane worker loops use v3.
 
-A v4 worker confirms its installed lanes and actual RTS capability count
+A shared BEGIN sends tag 2 and the exact nonzero admission ID as a
+little-endian u64. The daemon issues this ID once. A socket can be retired
+before GHC observes its BEGIN, so lane counters cannot establish identity.
+Serial BEGIN still sends tag 1 and serial diagnostics use the transaction
+ordinal within that process.
+
+A v5 worker confirms its installed lanes and actual RTS capability count
 on its private control pipe. After any package boot proof it writes
-`TPLANE04` followed by those two little-endian u32 values. Initial and
+`TPLANE05` followed by those two little-endian u32 values. Initial and
 replacement launches require this frame from the matched worker. Both boot
 checks share one deadline per launch. The daemon announces readiness only
 after all workers have started and the package association has succeeded.

@@ -1009,7 +1009,7 @@ and charged until confirmed worker retirement.
 
 The Rust frontend owns CLI parsing, Unix sockets, daemon configuration, and
 process lifecycle. It starts the worker for one typed request, a serial
-`--worker-loop-v3`, or a concurrent `--worker-loop-v4`. Each loop request
+`--worker-loop-v3`, or a concurrent `--worker-loop-v5`. Each loop request
 carries a framed working directory and a framed binary request. Only the
 argv transport uses hexadecimal. `Tidepool.WorkerServer` owns framing and
 request diagnostics. `Tidepool.GhcPipeline` owns resident compiler state.
@@ -1055,23 +1055,26 @@ World stages freeze private continuation snapshots; successful whole-output
 publication promotes their additions through the existing World commit owner.
 END restores and releases attempt state; it is not a publication signal.
 A synchronous refusal discards partial additions while preserving previously
-completed versions. Each v4 lane carries one transaction at a time on its
-inherited duplex socket. Planning and input acquisition temporarily borrow
+completed versions. Each v5 lane carries one transaction at a time on its
+inherited duplex socket. BEGIN carries tag 2 followed by the daemon's nonzero
+little-endian u64 admission ID. Use that ID in response diagnostics for every
+request through END, including on a rearmed lane. Only serial workers issue
+transaction ordinals. Planning and input acquisition temporarily borrow
 shared access. The first compilation fixes access through compiler scope
 release. Ordinary cells share access. Declarations, inspection and general
 compiler operations take exclusive access. Avoid upgrades and dependencies
 on queued transactions.
 
 Both loops resolve transport paths during field projection against the supplied
-absolute working directory. Neither changes process CWD. V4 fixes RTS
+absolute working directory. Neither changes process CWD. V5 fixes RTS
 capabilities at startup. Route request diagnostics through
 `compilerDiagnostic` and propagate the issuing diagnostic scope to compiler
 worker threads. Interpret overlapping RTS and CPU deltas as process
 measurements.
 
-After installing every initial lane and the cancellation reader, v4 reports
+After installing every initial lane and the cancellation reader, v5 reports
 the number of installed lanes and the live RTS capability count to Rust.
-Write this one-time `TPLANE04` acknowledgement on the retained control handle
+Write this one-time `TPLANE05` acknowledgement on the retained control handle
 after any package boot record. Partial setup releases acquired lanes without
 announcing readiness.
 

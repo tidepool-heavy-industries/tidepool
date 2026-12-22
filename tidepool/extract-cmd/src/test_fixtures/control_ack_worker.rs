@@ -57,7 +57,7 @@ fn main() {
         println!("portable-direct-complete");
         return;
     }
-    if std::env::args().any(|arg| arg == "--worker-loop-v4") {
+    if std::env::args().any(|arg| arg == "--worker-loop-v5") {
         // Exercise post-cancellation RSS settlement with a real resident set.
         let live = (phase == 28).then(|| vec![1u8; 4 * 1024 * 1024]);
         serve_lanes(directory);
@@ -374,7 +374,11 @@ fn serve_lanes(directory: &std::path::Path) {
             std::thread::spawn(move || {
                 let mut command = [0];
                 while stream.read_exact(&mut command).is_ok() {
-                    assert_eq!(command, [1]);
+                    assert_eq!(command, [2]);
+                    let mut admission = [0; 8];
+                    stream.read_exact(&mut admission).unwrap();
+                    let admission = u64::from_le_bytes(admission);
+                    assert_ne!(admission, 0);
                     stream.write_all(&[1]).unwrap();
                     loop {
                         if stream.read_exact(&mut command).is_err() {
@@ -388,6 +392,8 @@ fn serve_lanes(directory: &std::path::Path) {
                         let body = frame(&mut stream);
                         let response = if body.windows(11).any(|w| w == b"Lifetime.hs") {
                             lifetime_probe(&requests, lane)
+                        } else if body.windows(12).any(|w| w == b"Admission.hs") {
+                            format!("{}:{}:{}", std::process::id(), lane, admission)
                         } else if body.windows(8).any(|w| w == b"Giant.hs") {
                             "Q".repeat(8 * 1024 * 1024)
                         } else {
@@ -438,7 +444,7 @@ fn serve_lanes(directory: &std::path::Path) {
     let hello = match std::fs::read(directory.join("next-boot")) {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            let mut bytes = b"TPLANE04".to_vec();
+            let mut bytes = b"TPLANE05".to_vec();
             bytes.extend((threads.len() as u32).to_le_bytes());
             bytes.extend(capabilities.to_le_bytes());
             bytes
