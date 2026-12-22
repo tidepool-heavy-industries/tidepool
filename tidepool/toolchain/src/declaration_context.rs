@@ -3522,6 +3522,11 @@ pub(crate) struct AdvertisedNativeOriginals(Arc<imbl::OrdMap<ExactModuleIdentity
 #[derive(Clone, Debug, Default)]
 struct NativeOwnerCandidates(Arc<imbl::OrdMap<ExactModuleIdentity, imbl::OrdSet<ArtifactId>>>);
 
+enum NativeOwnerPolicy {
+    RequireUnique,
+    RetainCanonical,
+}
+
 impl NativeOwnerCandidates {
     fn require_unique(
         &self,
@@ -3541,8 +3546,18 @@ impl NativeOwnerCandidates {
     }
 
     fn select_all(&self) -> Result<AdvertisedNativeOriginals, CompileError> {
+        self.select_with(|_, _| NativeOwnerPolicy::RequireUnique)
+    }
+
+    fn select_with(
+        &self,
+        policy: impl Fn(&ExactModuleIdentity, &imbl::OrdSet<ArtifactId>) -> NativeOwnerPolicy,
+    ) -> Result<AdvertisedNativeOriginals, CompileError> {
         let mut selected = imbl::OrdMap::new();
-        for owner in self.0.keys() {
+        for (owner, bodies) in self.0.iter() {
+            if let NativeOwnerPolicy::RetainCanonical = policy(owner, bodies) {
+                continue;
+            }
             if let Some(id) = self.require_unique(owner)? {
                 selected.insert(owner.clone(), id);
             }
@@ -5722,28 +5737,35 @@ impl NativeCompilerTransport {
         inputs: &ExactRequestInputs,
     ) -> Result<AdvertisedNativeOriginals, CompileError> {
         let compiler = inputs.compiler();
-        let candidates = &compiler.native_selection.candidates;
-        let rematerialize = candidates.0.values().any(|bodies| bodies.len() > 1);
-        let mut advertised = imbl::OrdMap::new();
-        for owner in candidates.0.keys() {
+        let native = &compiler.native_selection;
+        native.candidates.select_with(|owner, bodies| {
+            // A direct Original excludes preparation of other binders in this module.
+            // One complete offer can answer any fresh demand for its own owner.
+            if bodies.len() == 1
+                && bodies
+                    .iter()
+                    .any(|id| native.availability.0[id].mode == NativeTransportMode::Full)
+            {
+                return NativeOwnerPolicy::RequireUnique;
+            }
+            // Keep exact dependency groups on their historical edges. Only the
+            // captured canonical binding can authorize a fresh source body.
             let entry = &compiler.metadata.entries[owner];
             let role = inputs.context().compiler_roles().get(owner);
-            let can_prepare = rematerialize
-                && role.is_some_and(|role| role.original().is_none())
+            if role.is_some_and(|role| role.original().is_none())
+                && matches!(&entry.payload, ArtifactPayload::Canonical(interface)
+                    if interface.can_prepare_original_from_core())
                 && compiler.compiler_source_support().same_interface_binding(
                     inputs.context().compiler_source_support(),
                     owner,
                     entry.descriptor.id,
                 )
-                && matches!(&entry.payload, ArtifactPayload::Canonical(interface)
-                    if interface.can_prepare_original_from_core());
-            if !can_prepare {
-                if let Some(id) = candidates.require_unique(owner)? {
-                    advertised.insert(owner.clone(), id);
-                }
+            {
+                NativeOwnerPolicy::RetainCanonical
+            } else {
+                NativeOwnerPolicy::RequireUnique
             }
-        }
-        Ok(AdvertisedNativeOriginals(Arc::new(advertised)))
+        })
     }
 
     #[cfg(test)]

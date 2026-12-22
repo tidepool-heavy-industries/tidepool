@@ -329,11 +329,17 @@ fn source_import(
     }
 }
 
+enum ChildSelection {
+    InterfaceOnly,
+    Dependency(u32),
+    Original(u32),
+}
+
 fn partial_context(
     baseline: &CertifiedRecoveryProduct,
     required: &CertifiedRecoveryProduct,
     unused: &CertifiedRecoveryProduct,
-    required_group: Option<u32>,
+    selection: ChildSelection,
 ) -> Arc<ExactDeclarationContext> {
     let offer_operation = std::sync::Arc::new(
         tidepool_repr::execution_schema::InventoryOperation::new(Default::default()),
@@ -354,7 +360,7 @@ fn partial_context(
     };
     let baseline_entry = original(baseline);
     let required_entry = original(required);
-    let required_role = if required_group.is_some() {
+    let required_role = if matches!(selection, ChildSelection::Original(_)) {
         Arc::clone(&required_entry)
     } else {
         Arc::new(ArtifactEntry::canonical(
@@ -372,14 +378,14 @@ fn partial_context(
         artifact: baseline_entry.descriptor.id,
         original_ordinal: 7,
     }]);
-    if let Some(ordinal) = required_group {
+    if let ChildSelection::Dependency(ordinal) | ChildSelection::Original(ordinal) = selection {
         groups.insert(NativeGroupKey {
             artifact: required_entry.descriptor.id,
             original_ordinal: ordinal,
         });
     }
     let mut entries = vec![baseline_entry, required_entry, unused_role];
-    if required_group.is_none() {
+    if !matches!(selection, ChildSelection::Original(_)) {
         entries.push(required_role);
     }
     let view = inventory
@@ -5257,6 +5263,58 @@ impl ExactCompilationRequest {
     }
 }
 
+#[test]
+fn preview_distinguishes_a_single_partial_dependency_from_an_explicit_original() {
+    let child = product("PreviewChild", 31);
+    let parent = dependent_product(
+        "PreviewParent",
+        32,
+        vec![(7, vec![source_import(&child, 7)])],
+    );
+    let unused = product("PreviewUnused", 33);
+    let child_owner = identity(&child.owner().unit, &child.owner().module);
+    assert!(child.module_interface().can_prepare_original_from_core());
+    for pinned in [true, false] {
+        let selection = if pinned {
+            ChildSelection::Original(7)
+        } else {
+            ChildSelection::Dependency(7)
+        };
+        let context = partial_context(&parent, &child, &unused, selection);
+        let directory = tempfile::tempdir().unwrap();
+        let mut resources = tidepool_extract_cmd::CompilerInputResources::default();
+        let request = ExactCompileContext::new(context)
+            .prepare_activation_preview(directory.path(), PRODUCER, Value::Null, None)
+            .unwrap()
+            .materialize(&mut resources)
+            .unwrap();
+        let cold = &request.compiler_inputs().native_selection;
+        let id = cold
+            .candidates
+            .require_unique(&child_owner)
+            .unwrap()
+            .unwrap();
+        let row = &cold.availability.0[&id];
+        assert_eq!(row.mode, NativeTransportMode::IssuedGroups);
+        assert_eq!(row.issued_ordinals(), BTreeSet::from([7]));
+        assert_eq!(row.has_own_offer(), pinned);
+        let manifest = scope(&request);
+        let history = manifest[12].as_array().unwrap();
+        if pinned {
+            assert_eq!(wire_mode(&request, "PreviewChild"), issued_mode(&[7]));
+            assert!(history.is_empty());
+        } else {
+            assert!(!wire_groups(&request).contains_key("PreviewChild"));
+            let [historical] = history.as_slice() else {
+                panic!("expected the exact PreviewParent dependency");
+            };
+            let fields = historical.as_array().unwrap();
+            assert_eq!(fields[7], Value::Bytes(id.0.to_vec()));
+            assert_eq!(fields[6], Value::Array(vec![Value::Integer(7.into())]));
+        }
+    }
+}
+
 fn assert_preview_preserves_parent_source_dependency(select_alternative: bool) {
     use crate::certified_products::CertificationError;
 
@@ -5327,7 +5385,15 @@ fn assert_preview_preserves_parent_source_dependency(select_alternative: bool) {
             .retain_normalized_availability(alternative.native_availability())
             .unwrap()
     };
-    let both = fixed.merge(&alternative).unwrap();
+    let independent = product("UnrelatedPreviewBody", 33);
+    let unrelated = support(std::slice::from_ref(&independent))
+        .for_source_owners(&BTreeSet::new())
+        .unwrap();
+    let both = fixed
+        .merge(&alternative)
+        .unwrap()
+        .merge(&unrelated)
+        .unwrap();
     let context = ExactDeclarationContext::new(&[], &[], vec![])
         .unwrap()
         .extend_issued_compiler_support(&both)
@@ -5355,6 +5421,20 @@ fn assert_preview_preserves_parent_source_dependency(select_alternative: bool) {
     for id in historical_ids {
         assert!(cold.availability.0[&id].permits(9001));
     }
+    let unrelated_owner = identity(&independent.owner().unit, &independent.owner().module);
+    let unrelated_id = cold
+        .candidates
+        .require_unique(&unrelated_owner)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        cold.availability.0[&unrelated_id].mode,
+        NativeTransportMode::Full
+    );
+    assert_eq!(
+        wire_mode(&request, "UnrelatedPreviewBody"),
+        Value::Array(vec![text("full-carrier")])
+    );
     let manifest: Value =
         ciborium::de::from_reader(std::fs::File::open(&request.manifest).unwrap()).unwrap();
     let fields = manifest.as_array().unwrap();
@@ -6884,7 +6964,12 @@ fn candidate_availability_keeps_partial_same_owner_input_permissions() {
     };
     let baseline = get("BaselineNative");
     let unused = get("UnusedNative");
-    let context = partial_context(&baseline, &get("RequiredNative"), &unused, None);
+    let context = partial_context(
+        &baseline,
+        &get("RequiredNative"),
+        &unused,
+        ChildSelection::InterfaceOnly,
+    );
     let before = context.as_ref().clone();
     let producer = CanonicalProducerIdentity::from_producer_bytes(PRODUCER);
     let root = tempfile::tempdir().unwrap();
@@ -14633,7 +14718,7 @@ fn recovery_interface_projection_preserves_native_availability_modes() {
         .any(|offer| offer.is_full()));
     for context in [
         type_context(&[baseline.clone(), required.clone(), unused.clone()]),
-        partial_context(&baseline, &required, &unused, None),
+        partial_context(&baseline, &required, &unused, ChildSelection::InterfaceOnly),
         full,
     ] {
         let before = context.snapshot();
