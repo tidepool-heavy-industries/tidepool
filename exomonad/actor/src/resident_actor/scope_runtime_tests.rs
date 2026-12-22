@@ -131,7 +131,6 @@ struct ControlledBackend {
 }
 
 struct RequestGates {
-    activations: AtomicUsize,
     activated: tokio::sync::Semaphore,
     closed: tokio::sync::Semaphore,
 }
@@ -139,7 +138,6 @@ struct RequestGates {
 impl RequestGates {
     fn new() -> Self {
         Self {
-            activations: AtomicUsize::new(0),
             activated: tokio::sync::Semaphore::new(0),
             closed: tokio::sync::Semaphore::new(0),
         }
@@ -260,7 +258,7 @@ struct ScopeFixture {
     request_target: Option<LocalActorRef>,
     request_policy: Option<Arc<dyn crate::ResidentToolEndpoint>>,
     request_gates: Arc<RequestGates>,
-    expected_assignment: &'static str,
+    activations: Vec<crate::ResidentActivation>,
 }
 
 impl ScopeFixture {
@@ -373,7 +371,7 @@ impl ScopeFixture {
             request_target: None,
             request_policy: None,
             request_gates,
-            expected_assignment: "()",
+            activations: Vec::new(),
         }
     }
 
@@ -489,14 +487,7 @@ impl ScopeFixture {
                     activation.id.actor(),
                     self.request_target.as_ref().unwrap().identity()
                 );
-                assert_eq!(
-                    activation.message.split("\n\n").nth(2),
-                    Some(self.expected_assignment),
-                    "the receiver must see the rendered assignment: {activation:?}"
-                );
-                self.request_gates
-                    .activations
-                    .fetch_add(1, Ordering::SeqCst);
+                self.activations.push(activation);
                 self.request_gates.activated.add_permits(1);
             }
             LocalResidentDeployment::RequestCancellation { notification } => {
@@ -626,6 +617,23 @@ impl ScopeFixture {
             .count()
     }
 
+    fn assert_assignments(&self, expected: &[&str]) {
+        assert_eq!(
+            self.activations.len(),
+            expected.len(),
+            "{:?}",
+            self.activations
+        );
+        for (activation, assignment) in self.activations.iter().zip(expected) {
+            assert!(
+                activation
+                    .message
+                    .contains(&format!(":\n\n{assignment}\n\nReturn ")),
+                "missing rendered assignment {assignment:?} in {activation:?}"
+            );
+        }
+    }
+
     async fn wait_next_activation(&mut self) {
         tokio::time::timeout(Duration::from_secs(240), async {
             loop {
@@ -695,6 +703,7 @@ impl ScopeFixture {
     }
 
     async fn assert_scoped_request_cancelled_without_target_retirement(&self, owner: ActorRef) {
+        self.assert_assignments(&["()"]);
         let status = self.forest.environment.requests.status_for(owner);
         assert!(status.pending_responses.is_empty());
         let request = status
@@ -739,9 +748,6 @@ impl ScopeFixture {
     }
 
     async fn assert_target_reusable(&mut self, owner: &LocalActorRef) {
-        // The second renderer needs rawText, outside the first request's
-        // renderTree closure. The receiver must support both on one history.
-        self.expected_assignment = "after cancellation";
         assert_committed(
             self.execute(
                 owner,
@@ -752,6 +758,7 @@ impl ScopeFixture {
             .await,
         );
         self.wait_next_activation().await;
+        self.assert_assignments(&["()", "after cancellation"]);
         let requests = &self.forest.environment.requests;
         let target = self.request_target.as_ref().unwrap().identity();
         let active = requests.open_without_reply(target).unwrap();
@@ -1109,7 +1116,7 @@ async fn native_queued_cancellation_preserves_receiver_and_accepts_later_request
             .await,
     );
     fixture.wait_next_activation().await;
-    assert_eq!(fixture.request_gates.activations.load(Ordering::SeqCst), 1);
+    fixture.assert_assignments(&["()"]);
 
     // The active first request excludes receiver delivery of the second.
     // Cancelling it before the first proves the native unpresented branch.
@@ -1125,11 +1132,8 @@ async fn native_queued_cancellation_preserves_receiver_and_accepts_later_request
             .await,
     );
     assert_eq!(fixture.cancelled_targets_closed(parent.identity()), 2);
-    assert_eq!(
-        fixture.request_gates.activations.load(Ordering::SeqCst),
-        1,
-        "cancelled queued request must never activate"
-    );
+    // The cancelled queued request must never reach the receiver.
+    fixture.assert_assignments(&["()"]);
     let status = fixture
         .forest
         .environment
@@ -1164,6 +1168,5 @@ async fn native_queued_cancellation_preserves_receiver_and_accepts_later_request
         "native cancellation leaves the borrowed target live"
     );
     fixture.assert_target_reusable(&parent).await;
-    assert_eq!(fixture.request_gates.activations.load(Ordering::SeqCst), 2);
     fixture.finish().await;
 }
