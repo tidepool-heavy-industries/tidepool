@@ -23,7 +23,7 @@ use tidepool_codegen::machine::{CancelHandle, MachineDisposition};
 #[cfg(test)]
 use tidepool_codegen::prepared_program::SourceInstanceLease;
 use tidepool_codegen::prepared_program::{
-    ImageRegistry, NativeInstanceLease, Parcel, PreparedHandle, ProgramId, ResidencyCounts,
+    ImageRegistry, NativeInstanceLease, Parcel, ProgramId, ResidencyCounts,
 };
 use tidepool_codegen::scope::{ScopeId, ScopeTree};
 use tidepool_codegen::suspension::{ContinuationId, RealmId, ValueHandle};
@@ -1758,7 +1758,7 @@ impl PersistentSession {
         &mut self,
         parcel: Parcel,
         owner: RealmId,
-    ) -> Result<(ValueHandle, Vec<(SymbolIdentity, PreparedHandle)>), PreparedRuntimeError> {
+    ) -> Result<ValueHandle, PreparedRuntimeError> {
         let admitted_metadata = self.stage_install_metadata(
             None,
             parcel.constructors().iter().map(|row| &row.declaration),

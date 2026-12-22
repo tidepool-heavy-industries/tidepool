@@ -458,7 +458,6 @@ fn exact_import_uses_the_selected_installation_across_later_calls_and_retirement
     drop(machine);
 
     // The receiver has the same code and different installation addresses.
-    // Parcel imports are ordinary handles on arrival.
     let (mut receiver, _) = PreparedMachine::new(
         compile(testing::wire_program()),
         PreparedMachineOptions { nursery_bytes: 128 },
@@ -485,9 +484,6 @@ fn exact_import_uses_the_selected_installation_across_later_calls_and_retirement
     assert_eq!(RESOLVER_CALLS.get(), 2);
     assert_eq!(receiver.handle_current_pointer(answer), Some(addresses[0]));
     assert!(receiver.release(answer));
-    for (_, handle) in imported.imports {
-        assert!(receiver.release(handle));
-    }
     assert!(receiver.release(imported.value));
 }
 

@@ -171,7 +171,6 @@ pub struct Parcel {
 /// instances, so session metadata can admit those same image declarations.
 pub struct ImportedParcel {
     pub value: PreparedHandle,
-    pub imports: Vec<(SymbolIdentity, PreparedHandle)>,
     pub programs: Vec<(ProgramId, Arc<CompiledProgram>)>,
 }
 
@@ -446,23 +445,6 @@ impl PreparedMachine<'_> {
         outcome
     }
 
-    /// Distinct imported identities that importing this parcel would bind.
-    /// Already installed instances preserve their existing bindings and add
-    /// no identities. This read-only query uses the importer's exact instance
-    /// selection so a session can refuse occupied IDs before native mutations.
-    pub fn pending_parcel_import_identities(
-        &self,
-        parcel: &Parcel,
-    ) -> Result<Vec<SymbolIdentity>, ExecutionError> {
-        let (_, missing) = self.select_parcel_images(&parcel.images)?;
-        Ok(missing
-            .into_iter()
-            .flat_map(|entry| entry.imports.iter().map(|(identity, _)| identity.clone()))
-            .collect::<std::collections::BTreeSet<_>>()
-            .into_iter()
-            .collect())
-    }
-
     fn select_parcel_images<'p>(
         &self,
         images: &'p [ParcelImage],
@@ -480,17 +462,8 @@ impl PreparedMachine<'_> {
     /// new old-space arena, its payloads become ledger allocations, every
     /// image it names that this machine lacks is installed (bound to the
     /// copies of its import slots), and the returned handle roots the value
-    /// in `realm`. The import report carries every distinct identity (across
-    /// every newly installed image's `ParcelImports`, deduplicated) paired
-    /// with the handle rooting its copied value — the session layer records
-    /// these in the persistent binding store so a LATER compiled program on
-    /// this machine can resolve the same identity by name and generation,
-    /// exactly as it would on the machine the parcel came from. An identity
-    /// belonging to an image that was already installed here contributes
-    /// nothing (its value already had a live root before this import).
-    ///
-    /// [`Self::pending_parcel_import_identities`] exposes the exact identities
-    /// that require new session bindings before this method mutates the machine.
+    /// in the destination realm. An installed dependency is owned by its
+    /// native slot. Only the payload gets an independently transferable handle.
     pub fn import_parcel(
         &mut self,
         parcel: Parcel,
@@ -773,11 +746,6 @@ impl PreparedMachine<'_> {
                 outcome?
             };
 
-            // Kept, not released: the caller (session layer) roots these in the
-            // persistent binding store, so a later compiled program's import
-            // resolves against the SAME live value the images below install
-            // bound to. An index not named by any kept identity (a duplicate
-            // root two images both import) is released with the rest below.
             // Every root is retained before installation can allocate or collect.
             for (&pointer, rep) in relocated.iter().zip(&root_reps) {
                 let rep = rep.runtime_rep();
@@ -786,9 +754,6 @@ impl PreparedMachine<'_> {
                 let raw = self.handles.insert_handle(slot, realm, rep);
                 handles.push(PreparedHandle::new(raw, rep));
             }
-            let mut imported: Vec<(SymbolIdentity, PreparedHandle)> = Vec::new();
-            let mut kept = vec![false; handles.len()];
-            let mut binding_roots = std::collections::BTreeMap::<&SymbolIdentity, usize>::new();
             for image in &missing {
                 let mut bindings = ImportBindings::new();
                 for (identity, index) in &image.imports {
@@ -800,13 +765,6 @@ impl PreparedMachine<'_> {
                             "import_parcel: an image import names a root the parcel lacks",
                         ))?;
                     bindings.insert(identity.clone(), handle);
-                    if let std::collections::btree_map::Entry::Vacant(entry) =
-                        binding_roots.entry(identity)
-                    {
-                        entry.insert(index);
-                        imported.push((identity.clone(), handle));
-                        kept[index] = true;
-                    }
                 }
                 installed_ids.push(self.install_parcel_instance(
                     &image.image,
@@ -839,39 +797,15 @@ impl PreparedMachine<'_> {
             .into_iter()
             .map(SiteDependencies::from_graph)
             .collect::<Vec<_>>();
-            for (handle, sites) in handles.iter().zip(&mapped_sites) {
-                self.handles
-                    .extend_handle_sites(handle.raw(), sites.clone());
-            }
+            self.handles
+                .extend_handle_sites(handles[0].raw(), mapped_sites[0].clone());
             for (image, program) in missing.iter().zip(&installed_ids) {
                 self.retain_parcel_import_sites(*program, &image.imports, &mapped_sites)?;
             }
-            // Returned bindings conservatively retain custody for aliases of
-            // the same transferred physical value. Equal symbol names alone
-            // do not combine different payloads' evidence. These source parcel
-            // addresses are only operation-local alias keys, never dereferenced.
-            let root_keys = parcel
-                .roots()
-                .iter()
-                .zip(&root_reps)
-                .map(|(&word, &rep)| ParcelRoot { word, rep })
-                .collect::<Vec<_>>();
-            let mut binding_sites = HashMap::<ParcelRoot, SiteDependencies>::new();
-            for (key, sites) in root_keys.iter().zip(&mapped_sites) {
-                binding_sites.entry(*key).or_default().merge(sites);
+            for handle in handles.drain(1..) {
+                self.release(handle);
             }
-            for root in binding_roots.into_values() {
-                self.handles.extend_handle_sites(
-                    handles[root].raw(),
-                    binding_sites[&root_keys[root]].clone(),
-                );
-            }
-            for (index, handle) in handles.iter().copied().enumerate().skip(1) {
-                if !kept[index] {
-                    self.release(handle);
-                }
-            }
-            Ok((handles[0], imported, image_programs))
+            Ok((handles[0], image_programs))
         })();
         match result {
             Ok(imported) => {
@@ -882,16 +816,12 @@ impl PreparedMachine<'_> {
                 if let Some(admission) = &mut static_admission {
                     admission.committed();
                 }
-                let (value, imports, image_programs) = imported;
+                let (value, image_programs) = imported;
                 let programs = image_programs
                     .into_iter()
                     .zip(images.into_iter().map(|image| image.image))
                     .collect();
-                Ok(ImportedParcel {
-                    value,
-                    imports,
-                    programs,
-                })
+                Ok(ImportedParcel { value, programs })
             }
             Err(error) => {
                 for handle in handles {

@@ -505,16 +505,8 @@ fn package_literal_parcel_keeps_image_bytes_after_sender_drop() {
         }])
         .unwrap();
     receiver.pin(ids[0]).unwrap();
-    assert!(receiver
-        .pending_parcel_import_identities(&parcel)
-        .unwrap()
-        .is_empty());
-    let crate::prepared_program::ImportedParcel {
-        value: arrived,
-        imports,
-        ..
-    } = receiver.import_parcel(parcel, RealmId::ROOT).unwrap();
-    assert!(imports.is_empty());
+    let crate::prepared_program::ImportedParcel { value: arrived, .. } =
+        receiver.import_parcel(parcel, RealmId::ROOT).unwrap();
     let result = receiver
         .run_entry_retained(
             ids[0],

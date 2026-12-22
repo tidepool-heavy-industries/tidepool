@@ -5847,11 +5847,7 @@ mod tests {
             parcel.bytes() > 0,
             "a heap constructor is copied, not shared"
         );
-        let crate::prepared_program::ImportedParcel {
-            value: arrived,
-            imports: _imports,
-            ..
-        } = right
+        let crate::prepared_program::ImportedParcel { value: arrived, .. } = right
             .import_parcel(parcel, RealmId::ROOT)
             .expect("right imports the parcel");
         let after = right
@@ -5932,11 +5928,7 @@ mod tests {
         ));
         let parcel = left.export_parcel(handle).expect("export");
         assert_eq!(parcel.bytes(), 0, "a static value is shared, never copied");
-        let crate::prepared_program::ImportedParcel {
-            value: arrived,
-            imports: _imports,
-            ..
-        } = right
+        let crate::prepared_program::ImportedParcel { value: arrived, .. } = right
             .import_parcel(parcel, RealmId::ROOT)
             .expect("right imports a static reference");
         assert_eq!(right.handle_current_pointer(arrived), Some(source_address));
@@ -6029,9 +6021,6 @@ mod tests {
             .unwrap();
         assert_eq!(result.values, vec![PreparedResult::Scalar(7)]);
         assert!(destination.release(value));
-        for (_, handle) in imported.imports {
-            assert!(destination.release(handle));
-        }
         assert_eq!(destination.handle_count(), 0);
     }
 
@@ -6354,10 +6343,19 @@ mod tests {
             .unwrap();
         let imported = destination.import_parcel(parcel, RealmId::ROOT).unwrap();
         drop(source);
-        let [(imported_identity, cell)] = imported.imports.as_slice() else {
-            panic!("one unlifted cycle root")
+        assert_eq!(destination.handle_count(), 1);
+        let first = destination
+            .run_entry_retained(
+                caller,
+                ValueId(2),
+                &[PreparedInput::Managed(imported.value)],
+                call,
+                RealmId::ROOT,
+            )
+            .unwrap();
+        let [PreparedResult::Managed(cell)] = first.values.as_slice() else {
+            panic!("transferred closure returns one cell")
         };
-        assert_eq!(imported_identity, &identity);
         assert_eq!(cell.rep(), RuntimeRep::UnliftedRef);
         let read = destination
             .run_entry_retained(
@@ -6761,11 +6759,7 @@ mod tests {
             .import_parcel(parcel, RealmId::ROOT)
             .expect("receiver installs the closure with its UnliftedRef import");
         assert_eq!(imported.value.rep(), RuntimeRep::LiftedRef);
-        let [(imported_identity, imported_array)] = imported.imports.as_slice() else {
-            panic!("one imported byte-array binding");
-        };
-        assert_eq!(imported_identity, &identity);
-        assert_eq!(imported_array.rep(), RuntimeRep::UnliftedRef);
+        assert_eq!(destination.handle_count(), 1);
         drop(source);
         let returned = destination
             .run_entry_retained(
@@ -6791,7 +6785,6 @@ mod tests {
             .expect("exact UnliftedRef consumer reads the closure's result");
         assert_eq!(consumed.values, vec![PreparedResult::Scalar(7)]);
         assert!(destination.release(*array));
-        assert!(destination.release(*imported_array));
         assert!(destination.release(imported.value));
     }
 
@@ -6835,49 +6828,42 @@ mod tests {
             "C's one import slot travels as an extra root"
         );
 
-        let (mut right, base) = PreparedMachine::new(
+        let (mut right, _base) = PreparedMachine::new(
             CompiledProgram::compile(&base_program(958)).expect("base"),
             options,
         )
         .expect("right installs an unrelated base image");
         let before = right.residency().programs;
-        let pending = right.pending_parcel_import_identities(&parcel).unwrap();
-        assert_eq!(pending, vec![thunk_to_closure_identity()]);
-        assert!(left
-            .pending_parcel_import_identities(&parcel)
-            .unwrap()
-            .is_empty());
-        assert_eq!(right.residency().programs, before);
-        let crate::prepared_program::ImportedParcel {
-            value: arrived,
-            imports,
-            ..
-        } = right
+        assert_eq!(right.handle_count(), 0);
+        let original = left.image_with_imports(caller).unwrap().1;
+        let crate::prepared_program::ImportedParcel { value: arrived, .. } = right
             .import_parcel(parcel, RealmId::ROOT)
             .expect("right imports, installing both images");
         assert_eq!(
-            imports
-                .iter()
-                .map(|(identity, _)| identity.clone())
-                .collect::<Vec<_>>(),
-            pending
+            right.handle_count(),
+            1,
+            "dependency slots must not publish independent handles"
         );
+        let [Some(installed)] = right.match_instances([&original].into_iter()).unwrap()[..] else {
+            panic!("the exact caller crossed the boundary")
+        };
+        let (_, _, slots) = right.image_with_imports(installed).unwrap();
+        assert_eq!(slots[0].0, thunk_to_closure_identity());
         assert_eq!(right.residency().programs, before + 2);
         let repeated = left
             .export_parcel(entry)
             .expect("export the same instances again");
-        assert!(right
-            .pending_parcel_import_identities(&repeated)
-            .unwrap()
-            .is_empty());
         let crate::prepared_program::ImportedParcel {
             value: repeated_value,
-            imports: repeated_imports,
             ..
         } = right
             .import_parcel(repeated, RealmId::ROOT)
             .expect("already installed instances retain their bindings");
-        assert!(repeated_imports.is_empty());
+        assert_eq!(right.handle_count(), 2);
+        assert_eq!(
+            right.match_instances([&original].into_iter()).unwrap(),
+            [Some(installed)]
+        );
         assert_eq!(right.residency().programs, before + 2);
         assert!(right.release(repeated_value));
         // Call the imported entry through a caller that takes a closure.
@@ -6906,9 +6892,6 @@ mod tests {
         assert_eq!(identity, tidepool_repr::DataConId(1_301));
         assert_eq!(right.disposition(), MachineDisposition::Reusable);
         // The left machine never forced its CAF and still can.
-        let mut left_imports = ImportBindings::new();
-        left_imports.insert(thunk_to_closure_identity(), caf);
-        let _ = base;
         let left_called = left
             .run_entry_retained(caller, ValueId(0), &[], call, RealmId::ROOT)
             .expect("the left machine is untouched by the export");
@@ -7387,11 +7370,7 @@ mod tests {
             options,
         )
         .expect("right installs an unrelated base image, lacking both A and B");
-        let crate::prepared_program::ImportedParcel {
-            value: arrived,
-            imports: _imports,
-            ..
-        } = right
+        let crate::prepared_program::ImportedParcel { value: arrived, .. } = right
             .import_parcel(parcel, RealmId::ROOT)
             .expect("right imports, installing both A and B");
         let call_site =
@@ -7466,11 +7445,7 @@ mod tests {
             options,
         )
         .expect("right installs an unrelated base image, lacking A's");
-        let crate::prepared_program::ImportedParcel {
-            value: arrived,
-            imports: _imports,
-            ..
-        } = right
+        let crate::prepared_program::ImportedParcel { value: arrived, .. } = right
             .import_parcel(parcel, RealmId::ROOT)
             .expect("right imports, installing A's image it lacked");
         // The parcel is consumed by `import_parcel`; the source machine is
@@ -11077,9 +11052,6 @@ mod tests {
             PreparedMachine::new_shared(Arc::new(scalar_returning_function_program()), options)
                 .unwrap();
         let imported = receiver.import_parcel(parcel, RealmId::ROOT).unwrap();
-        for (_, handle) in imported.imports {
-            assert!(receiver.release(handle));
-        }
         let second_parcel = receiver.export_parcel(imported.value).unwrap();
         assert_eq!(second_parcel.images().len(), 3);
         assert!(second_parcel.images().iter().any(|image| {
@@ -12434,7 +12406,6 @@ mod tests {
             collect_before_observation: false,
         };
         for result in [
-            machine.pending_parcel_import_identities(&parcel).map(drop),
             machine.import_parcel(parcel, RealmId::ROOT).map(drop),
             machine.pin(program),
             machine.retain_top(program, ValueId(1)).map(drop),

@@ -1775,9 +1775,6 @@ mod tests {
         )
         .unwrap();
         let imported = receiver.import_parcel(parcel, RealmId::ROOT).unwrap();
-        for (_, handle) in imported.imports {
-            assert!(receiver.release(handle));
-        }
         receiver.collect_major(receiver.quiesce().unwrap()).unwrap();
         let repeated = receiver.export_parcel(imported.value).unwrap();
         assert_eq!(repeated.images().len(), 4);
@@ -1963,24 +1960,8 @@ mod tests {
                     .unwrap();
             }
             let imported = receiver.import_parcel(parcel, RealmId::ROOT).unwrap();
-            let own_identity = &chain_code.import_slots[0].identity;
-            let binding_handle = imported
-                .imports
-                .iter()
-                .find(|(identity, _)| identity == own_identity)
-                .expect("imported shared binding")
-                .1;
-            let binding_owners = receiver
-                .handles
-                .handle(binding_handle.raw())
-                .unwrap()
-                .sites
-                .to_set()
-                .iter()
-                .map(|site| site.owner())
-                .collect::<BTreeSet<_>>();
+            assert_eq!(receiver.handle_count(), 1);
             receiver.collect_major(receiver.quiesce().unwrap()).unwrap();
-            let binding_word = receiver.handle_current_pointer(binding_handle).unwrap() as u64;
             let mapped = receiver
                 .handles
                 .handle(imported.value.raw())
@@ -2020,14 +2001,10 @@ mod tests {
                 .map(destination_for)
                 .collect::<Vec<_>>();
             let mut own_words = BTreeSet::new();
-            let mut expected_binding_owners = BTreeSet::new();
             for (index, instance) in chain_instances.iter().enumerate() {
                 let program = &receiver.programs.retained[&destination_for(instance)];
                 let own_word = program.roots.read(own_slot).unwrap();
                 own_words.insert(own_word);
-                if own_word == binding_word {
-                    expected_binding_owners.insert(mapped_issuers[index]);
-                }
                 let slots = &program.sites;
                 assert_eq!(
                     slots[&own_slot]
@@ -2053,13 +2030,6 @@ mod tests {
                 payload_classes,
                 "payload aliases survive copying"
             );
-            assert_eq!(
-                binding_owners, expected_binding_owners,
-                "returned binding keeps physical aliases' custody, not all same-symbol occurrences"
-            );
-            for (_, handle) in imported.imports {
-                assert!(receiver.release(handle));
-            }
             receiver.collect_major(receiver.quiesce().unwrap()).unwrap();
             let (after, direct_tokens) = graph_stats(&receiver);
             assert_eq!(after.leaves, n, "parcel roots share one remapping memo");

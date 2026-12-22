@@ -29,7 +29,6 @@ use super::admission::{
 pub use super::prepared::{CheckedImageRequest, CheckedItemImages};
 use super::prepared::{
     NativeImageBundle, NativeImagePlan, ParkPolicy, PreparedRuntimeError, PreparedSettlement,
-    HOME_UNIT,
 };
 use super::turn::{TurnCode, TurnPurpose};
 use tidepool_codegen::suspension::{ContinuationId, RealmId, ValueHandle};
@@ -3877,25 +3876,6 @@ fn binding_ids_of(mode: &PreparedTurnMode<'_>) -> Vec<SessionVarId> {
     }
 }
 
-struct ParcelLibraryBinding {
-    id: SessionVarId,
-    module: SessionModule,
-}
-
-fn parcel_library_binding(identity: &SymbolIdentity) -> Option<ParcelLibraryBinding> {
-    if identity.unit != HOME_UNIT {
-        return None;
-    }
-    let module = SessionModule::from_module_name(&identity.module)?;
-    if module.kind != tidepool_repr::SessionModuleKind::Lib {
-        return None;
-    }
-    Some(ParcelLibraryBinding {
-        id: SessionVarId::from_extract(session_var_id(&identity.module, &identity.occurrence)),
-        module,
-    })
-}
-
 fn is_checked_turn(code: &TurnCode<'_>) -> bool {
     code.certification
         .as_ref()
@@ -7352,13 +7332,8 @@ where
         })
     }
 
-    /// Import the original native value and immutable compiler provenance
-    /// under this session's cleanup owner. Imported binding roots retain the
-    /// same provenance for later binding capture and cross-session export.
-    #[allow(
-        clippy::expect_used,
-        reason = "exact identities are preflighted and native import mints live handles under this exclusive checkout"
-    )]
+    /// Transfer one rooted value and its original compiler provenance.
+    /// Dependencies remain private to the imported native installations.
     pub fn import_parcel(
         &mut self,
         parcel: ResidentParcel,
@@ -7369,61 +7344,7 @@ where
             native: parcel,
             provenance,
         } = parcel;
-        let mut bindings: BTreeMap<SymbolIdentity, ParcelLibraryBinding> = self
-            .state
-            .prepared()
-            .ok_or_else(|| {
-                ResidentError::Run(RuntimeError::Jit(EffectError::Handler(
-                    "cannot import a parcel: the prepared machine is not installed".into(),
-                )))
-            })?
-            .pending_parcel_import_identities(&parcel)?
-            .into_iter()
-            .filter_map(|identity| {
-                parcel_library_binding(&identity).map(|binding| (identity, binding))
-            })
-            .collect();
-        self.state
-            .validate_new_binding_ids(bindings.values().map(|binding| binding.id))?;
-        let (handle, imports) = self.state.import_prepared_parcel(parcel, owner)?;
-        let engine = self
-            .state
-            .prepared_mut()
-            .expect("the preflighted engine remains installed");
-        // Exact imports were checked before native allocation. Adopt their
-        // binding handles to ROOT before the caller's realm can close.
-        // The native preflight and report enumerate the same missing instance
-        // imports, deduplicated by full identity. Consume those original plans;
-        // package imports stay rooted by their native installation.
-        let resolved: Vec<(SymbolIdentity, ParcelLibraryBinding, PreparedHandle)> = imports
-            .into_iter()
-            .filter_map(|(identity, imported)| {
-                let (identity, binding) = bindings.remove_entry(&identity)?;
-                assert!(
-                    engine.adopt(imported),
-                    "a just-imported binding handle is live"
-                );
-                Some((identity, binding, imported))
-            })
-            .collect();
-        for (identity, binding, imported) in resolved {
-            let ParcelLibraryBinding { id, module } = binding;
-            self.state.bind(BindingEntry {
-                name: BindingName(identity.occurrence.clone()),
-                id,
-                module,
-                value: BoundValue {
-                    handle: imported,
-                    identity,
-                },
-                type_display: None,
-                defining_expr: None,
-                scope: ScopeId::ROOT,
-            }).expect("all library identities preflighted before native import under exclusive checkout");
-            self.state
-                .record_binding_provenance(id.raw(), Arc::clone(&provenance));
-            self.advance_public_visibility(ScopeId::ROOT);
-        }
+        let handle = self.state.import_prepared_parcel(parcel, owner)?;
         Ok(RootCustody::new(
             handle,
             Arc::clone(&self.custody_cleanup),
@@ -15782,23 +15703,13 @@ mod authored_publication_tests {
         wire
     }
 
-    fn parcel_source_fixture() -> (
-        TestSession,
-        ResidentParcel,
-        PreparedHandle,
-        Vec<SymbolIdentity>,
-    ) {
-        parcel_source_fixture_in_unit(HOME_UNIT)
+    fn parcel_source_fixture() -> (TestSession, ResidentParcel, Vec<SymbolIdentity>) {
+        parcel_source_fixture_in_unit("main")
     }
 
     fn parcel_source_fixture_in_unit(
         unit: &str,
-    ) -> (
-        TestSession,
-        ResidentParcel,
-        PreparedHandle,
-        Vec<SymbolIdentity>,
-    ) {
+    ) -> (TestSession, ResidentParcel, Vec<SymbolIdentity>) {
         use tidepool_repr::execution_schema::{
             testing, Atom, ExprFrame, GlobalDecl, GlobalId, Group, HeapRhs, ResultContract,
             RuntimeRep, Signature, SignatureId, UpdatePolicy, ValueRef,
@@ -15809,7 +15720,7 @@ mod authored_publication_tests {
             name: &str,
             generation: u64,
             wire: tidepool_repr::execution_schema::WireProgram,
-        ) -> PreparedHandle {
+        ) {
             let Group::NonRecursive(top) = &wire.bindings[0] else {
                 unreachable!()
             };
@@ -15885,7 +15796,6 @@ mod authored_publication_tests {
                     .require_prepared()
                     .unwrap()
                     .unpin(installed.program));
-                handle
             })
         }
 
@@ -15936,15 +15846,15 @@ mod authored_publication_tests {
             captures: Vec::new(),
             body: 0,
         };
-        let handle = bind_fixture(&mut source, &source_lease, "payload", 483, wire);
+        bind_fixture(&mut source, &source_lease, "payload", 483, wire);
         let custody = source.retain_binding_custody("payload").unwrap().unwrap();
         let parcel = source.export_shared(&custody).unwrap();
-        (source, parcel, handle, identities)
+        (source, parcel, identities)
     }
 
     fn parcel_constructor_recipient(
         wire: tidepool_repr::execution_schema::WireProgram,
-    ) -> (TestSession, Arc<super::super::RuntimeLexicalScopeLease>) {
+    ) -> TestSession {
         let mut session = TestSession::unbootstrapped(frunk::HNil, EmptyOutput, 1024, None);
         let lease = session.mint_isolated_scope_with_lease().unwrap();
         let program = tidepool_repr::execution_schema::testing::prepare(wire).unwrap();
@@ -15952,12 +15862,15 @@ mod authored_publication_tests {
             session.state.install_prepared(program, None)
         })
         .unwrap();
-        (session, lease)
+        // Settle the setup scope before taking import and refusal baselines.
+        drop(lease);
+        session.settle_dropped_custody();
+        session
     }
 
     #[test]
     fn parcel_constructor_admission_tracks_heap_and_image_owners() {
-        let (mut source, code, _, _) = parcel_source_fixture();
+        let (mut source, code, _) = parcel_source_fixture();
         let lease = source.mint_isolated_scope_with_lease().unwrap();
         source_action(&mut source, &lease, |source, _| {
             let evaluated =
@@ -15981,14 +15894,11 @@ mod authored_publication_tests {
             .constructor_declarations()
             .any(|row| row == &image_field)));
 
-        let (mut receiver, lease) =
+        let mut receiver =
             parcel_constructor_recipient(tidepool_repr::execution_schema::testing::wire_program());
         for (declaration, parcel) in [(field, value), (image_field, code)] {
             assert!(receiver.data_con_table().get(declaration.host_id).is_none());
-            let _arrived = source_action(&mut receiver, &lease, |receiver, _| {
-                receiver.import_parcel(parcel, RealmId::ROOT)
-            })
-            .unwrap();
+            let _arrived = receiver.import_parcel(parcel, RealmId::ROOT).unwrap();
             let row = receiver.data_con_table().get(declaration.host_id).unwrap();
             assert_eq!(row.identity, declaration.identity);
             assert_eq!(row.tag, declaration.tag);
@@ -16002,7 +15912,7 @@ mod authored_publication_tests {
         use tidepool_repr::datacon_table::DataConCollision;
         use tidepool_repr::execution_schema::{Atom, ExprFrame, RuntimeRep, ScalarLiteral};
 
-        let (mut source, original, _, _) = parcel_source_fixture();
+        let (mut source, original, _) = parcel_source_fixture();
         let binding = source.retain_binding_custody("payload").unwrap().unwrap();
         let repeated = source.export_shared(&binding).unwrap();
         let field = prepared::tests::producer_wire().constructors.remove(0);
@@ -16023,7 +15933,7 @@ mod authored_publication_tests {
             } else {
                 row.identity.symbol.occurrence = "OtherField".into();
             }
-            let (mut receiver, lease) = parcel_constructor_recipient(wire);
+            let mut receiver = parcel_constructor_recipient(wire);
             let table = receiver.data_con_table().clone();
             let residency = receiver.residency();
             let roots = receiver.value_handle_count();
@@ -16031,10 +15941,7 @@ mod authored_publication_tests {
             assert!(table
                 .get(parcel_image_field_wire().constructors[0].host_id)
                 .is_none());
-            let refusal = source_action(&mut receiver, &lease, |receiver, _| {
-                receiver.import_parcel(parcel, RealmId::ROOT)
-            })
-            .unwrap_err();
+            let refusal = receiver.import_parcel(parcel, RealmId::ROOT).unwrap_err();
             if native_shape_conflict {
                 assert!(matches!(refusal,
                     ResidentError::Prepared(PreparedRuntimeError::Run(ExecutionError::DescriptorShape {
@@ -16056,245 +15963,138 @@ mod authored_publication_tests {
 
     #[test]
     fn parcel_foreign_unit_library_spelling_keeps_native_identity_without_home_publication() {
-        let (_source, parcel, _payload, identities) =
-            parcel_source_fixture_in_unit("parcel-package");
-        let mut destination = TestSession::unbootstrapped(frunk::HNil, EmptyOutput, 1024, None);
-        let destination_lease = destination.mint_isolated_scope_with_lease().unwrap();
-        let mut home = source_action(&mut destination, &destination_lease, |destination, _| {
-            crate::session::prepared::tests::rooted_publication_fixture(
-                &mut destination.state,
-                "first",
-                481,
-            )
-        });
-        home.module = SessionModule::lib(Generation(481));
-        home.value.identity = identities[0].clone();
-        home.value.identity.unit = HOME_UNIT.into();
-        home.id = SessionVarId::from_extract(session_var_id(
-            &home.value.identity.module,
-            &home.value.identity.occurrence,
-        ));
-        let home_id = home.id;
-        let home_identity = home.value.identity.clone();
-        let home_handle = home.value.handle;
-        source_action(&mut destination, &destination_lease, |destination, _| {
-            destination.state.bind(home)
-        })
-        .unwrap();
-        assert_eq!(
-            destination
-                .state
-                .prepared()
-                .unwrap()
-                .pending_parcel_import_identities(&parcel.native)
-                .unwrap(),
-            identities
-        );
-        let revision = destination.state.bindings().mutation_revision();
-        let modules = destination.state.live_val_modules();
+        transfer_without_publishing_names("parcel-package");
+    }
+
+    #[test]
+    fn parcel_home_imports_stay_private_across_conflicting_names_and_reexport() {
+        transfer_without_publishing_names("main");
+    }
+
+    fn transfer_without_publishing_names(unit: &str) {
+        fn collect(session: &mut TestSession) {
+            session.settle_dropped_custody();
+            let engine = session.state.require_prepared().unwrap();
+            assert_eq!(
+                engine.quiesce_and_collect_now().unwrap(),
+                prepared::MajorCollectionOutcome::Collected
+            );
+        }
+
+        let (mut source, parcel, identities) = parcel_source_fixture_in_unit(unit);
+        let held = source.retain_binding_custody("payload").unwrap().unwrap();
+        let repeated = source.export_custody(held).unwrap();
         let provenance = Arc::clone(&parcel.provenance);
-        // The package and home symbols have the same module/occurrence and
-        // therefore the same legacy VarId, but only the home unit owns a row.
-        let custody = source_action(&mut destination, &destination_lease, |destination, _| {
-            destination.import_parcel(parcel, RealmId(481))
-        })
-        .unwrap();
-        assert_eq!(destination.state.bindings().mutation_revision(), revision);
-        assert_eq!(destination.state.live_val_modules(), modules);
-        let home = destination.state.bindings().get(home_id).unwrap();
-        assert_eq!(home.value.identity, home_identity);
-        assert_eq!(home.value.handle, home_handle);
-        assert!(destination
-            .state
-            .bindings()
-            .get(SessionVarId::from_extract(session_var_id(
-                &identities[1].module,
-                &identities[1].occurrence,
-            )))
-            .is_none());
-        assert!(destination.state.binding_provenance_is_empty());
-        let reexported = destination.export_shared(&custody).unwrap();
-        let carried = reexported
+        let images: Vec<_> = parcel
             .native
             .images()
             .iter()
-            .flat_map(|image| image.imports.iter().map(|(identity, _)| identity.clone()))
-            .collect::<std::collections::BTreeSet<_>>();
-        assert_eq!(carried, identities.into_iter().collect());
-        assert!(Arc::ptr_eq(&reexported.provenance, &provenance));
-        drop(custody);
-        destination.settle_dropped_custody();
-    }
+            .map(|row| Arc::clone(&row.image))
+            .collect();
+        let assert_carried = |received: &ResidentParcel| {
+            assert!(Arc::ptr_eq(&received.provenance, &provenance));
+            let rows = received.native.images();
+            assert_eq!(rows.len(), images.len());
+            assert!(images
+                .iter()
+                .all(|image| rows.iter().any(|row| Arc::ptr_eq(image, &row.image))));
+            let carried = rows
+                .iter()
+                .flat_map(|row| row.imports.iter().map(|(identity, _)| identity))
+                .collect::<std::collections::BTreeSet<_>>();
+            assert_eq!(carried, identities.iter().collect());
+        };
+        drop(source);
 
-    #[test]
-    fn parcel_binding_conflict_refuses_before_native_import_and_partial_visibility() {
-        let (_source, parcel, _payload, identities) = parcel_source_fixture();
-        let mut destination = TestSession::unbootstrapped(frunk::HNil, EmptyOutput, 1024, None);
-        let destination_lease = destination.mint_isolated_scope_with_lease().unwrap();
-        let mut existing = source_action(&mut destination, &destination_lease, |destination, _| {
-            crate::session::prepared::tests::rooted_publication_fixture(
-                &mut destination.state,
-                "occupied",
-                484,
-            )
-        });
-        let id = parcel_library_binding(&identities[1]).unwrap().id;
-        existing.id = id;
-        let handle = existing.value.handle;
-        source_action(&mut destination, &destination_lease, |destination, _| {
-            destination.state.bind(existing)
-        })
-        .unwrap();
-        assert_eq!(
-            destination
-                .state
-                .prepared()
-                .unwrap()
-                .pending_parcel_import_identities(&parcel.native)
-                .unwrap(),
-            identities
-        );
-        let residency = destination.residency();
+        // An independent recipient already owns both names and generations.
+        let (mut destination, _, existing) = parcel_source_fixture();
+        collect(&mut destination);
+        let before = destination.residency().unwrap();
         let revision = destination.state.bindings().mutation_revision();
         let modules = destination.state.live_val_modules();
-        let imported = source_action(&mut destination, &destination_lease, |destination, _| {
-            destination.import_parcel(parcel, RealmId(481))
-        });
-        assert!(matches!(imported,
-            Err(ResidentError::Session(SessionError::InvalidBindingIdentity(error))) if error.id == id));
-        assert_eq!(destination.residency(), residency);
+        let id = |identity: &SymbolIdentity| {
+            SessionVarId::from_extract(session_var_id(&identity.module, &identity.occurrence))
+        };
+        let locals = existing
+            .iter()
+            .zip(&identities)
+            .map(|(home, foreign)| {
+                let key = id(home);
+                assert_eq!(key, id(foreign));
+                let binding = destination.state.bindings().get(key).unwrap();
+                let provenance = destination
+                    .state
+                    .binding_provenance(key.raw())
+                    .unwrap()
+                    .clone();
+                (key, binding.value.handle, provenance)
+            })
+            .collect::<Vec<_>>();
+
+        let retained = destination.import_parcel(parcel, RealmId::ROOT).unwrap();
+        assert!(Arc::ptr_eq(&retained.provenance, &provenance));
+        let installed = destination.residency().unwrap();
+        assert_eq!(installed.handles, before.handles + 1);
+        assert_eq!(installed.programs, before.programs + images.len());
+        let owner = RealmId::fresh();
+        let temporary = destination.import_parcel(repeated, owner).unwrap();
+        assert!(Arc::ptr_eq(&temporary.provenance, &provenance));
+        let twice = destination.residency().unwrap();
+        assert_eq!(twice.handles, before.handles + 2);
+        assert_eq!(twice.programs, installed.programs);
+        assert_eq!(destination.close_realm(owner), (0, 1));
+        assert!(matches!(
+            destination.export_shared(&temporary),
+            Err(ResidentError::Prepared(PreparedRuntimeError::Run(
+                tidepool_codegen::prepared_program::ExecutionError::UnknownPreparedHandle
+            )))
+        ));
+        drop(temporary);
+        collect(&mut destination);
+        let reexported = destination.export_shared(&retained).unwrap();
+        assert_carried(&reexported);
+        drop(retained);
+        collect(&mut destination);
+        assert_eq!(destination.residency().unwrap().handles, before.handles);
+        assert_eq!(destination.residency().unwrap().programs, before.programs);
         assert_eq!(destination.state.bindings().mutation_revision(), revision);
         assert_eq!(destination.state.live_val_modules(), modules);
-        assert!(destination
-            .state
-            .bindings()
-            .get(parcel_library_binding(&identities[0]).unwrap().id)
-            .is_none());
-        assert_eq!(
-            destination
-                .state
-                .prepared()
-                .unwrap()
-                .prepared_handle_of(handle.raw()),
-            Some(handle)
-        );
-    }
-
-    #[test]
-    fn parcel_imported_binding_handles_survive_caller_realm_and_repeat_import() {
-        let (mut source, parcel, _payload, identities) = parcel_source_fixture();
-        let mut destination = TestSession::unbootstrapped(frunk::HNil, EmptyOutput, 1024, None);
-        let destination_lease = destination.mint_isolated_scope_with_lease().unwrap();
-        let bootstrap = source_action(&mut destination, &destination_lease, |destination, _| {
-            crate::session::prepared::tests::rooted_publication_fixture(
-                &mut destination.state,
-                "bootstrap",
-                485,
-            )
-        });
-        source_action(&mut destination, &destination_lease, |destination, _| {
-            destination.state.bind(bootstrap)
-        })
-        .unwrap();
-        let owner = RealmId(481);
-        let provenance = Arc::clone(&parcel.provenance);
-        let custody = source_action(&mut destination, &destination_lease, |destination, _| {
-            destination.import_parcel(parcel, owner)
-        })
-        .unwrap();
-        let revision = destination.state.bindings().mutation_revision();
-        let source_custody = source.retain_binding_custody("payload").unwrap().unwrap();
-        let repeated = source.export_shared(&source_custody).unwrap();
-        assert!(destination
-            .state
-            .prepared()
-            .unwrap()
-            .pending_parcel_import_identities(&repeated.native)
-            .unwrap()
-            .is_empty());
-        let repeated_custody =
-            source_action(&mut destination, &destination_lease, |destination, _| {
-                destination.import_parcel(repeated, owner)
-            })
-            .unwrap();
-        assert_eq!(destination.state.bindings().mutation_revision(), revision);
-        destination.close_realm(owner);
-        for identity in &identities {
-            let entry = destination
-                .state
-                .bindings()
-                .get(parcel_library_binding(identity).unwrap().id)
-                .unwrap();
-            let handle = entry.value.handle;
-            let imported_id = entry.id;
-            let binding = destination
-                .retain_binding_custody_in(ScopeId::ROOT, &identity.occurrence, imported_id)
-                .unwrap()
-                .unwrap();
-            assert!(
-                Arc::ptr_eq(&binding.provenance, &provenance),
-                "imported binding capture retains the original carrier"
-            );
-            let exported = destination.export_shared(&binding).unwrap();
-            let mut third = TestSession::unbootstrapped(frunk::HNil, EmptyOutput, 1024, None);
-            let third_lease = third.mint_isolated_scope_with_lease().unwrap();
-            let bootstrap = source_action(&mut third, &third_lease, |third, _| {
-                crate::session::prepared::tests::rooted_publication_fixture(
-                    &mut third.state,
-                    "bootstrap",
-                    486,
-                )
-            });
-            source_action(&mut third, &third_lease, |third, _| {
-                third.state.bind(bootstrap)
-            })
-            .unwrap();
-            let arrived = source_action(&mut third, &third_lease, |third, _| {
-                third.import_parcel(exported, RealmId::ROOT)
-            })
-            .unwrap();
-            assert!(
-                Arc::ptr_eq(&arrived.provenance, &provenance),
-                "binding re-export to a third machine cannot replace its provenance"
-            );
-            drop(arrived);
-            third.settle_dropped_custody();
-            assert_eq!(
-                &destination
-                    .state
-                    .bindings()
-                    .get(imported_id)
-                    .unwrap()
-                    .value
-                    .identity,
-                identity
-            );
+        for ((key, handle, original), identity) in locals.iter().zip(&existing) {
+            let binding = destination.state.bindings().get(*key).unwrap();
+            assert_eq!(binding.value.handle, *handle);
+            assert_eq!(&binding.value.identity, identity);
             assert_eq!(
                 destination
                     .state
                     .prepared()
                     .unwrap()
                     .prepared_handle_of(handle.raw()),
-                Some(handle)
+                Some(*handle)
             );
-            // Trace the still-live copied closure after realm collection.
-            destination
-                .state
-                .prepared_mut()
-                .unwrap()
-                .export_parcel(handle.raw())
-                .unwrap();
+            assert!(Arc::ptr_eq(
+                destination.state.binding_provenance(key.raw()).unwrap(),
+                original
+            ));
         }
-        drop(custody);
-        drop(repeated_custody);
-        destination.settle_dropped_custody();
-        for identity in identities {
-            assert!(destination
-                .state
-                .bindings()
-                .get(parcel_library_binding(&identity).unwrap().id)
-                .is_some());
+        drop(destination);
+
+        let mut third =
+            parcel_constructor_recipient(tidepool_repr::execution_schema::testing::wire_program());
+        let before = third.residency().unwrap();
+        let revision = third.state.bindings().mutation_revision();
+        let arrived = third.import_parcel(reexported, RealmId::ROOT).unwrap();
+        assert_eq!(third.residency().unwrap().handles, before.handles + 1);
+        assert_eq!(third.state.bindings().mutation_revision(), revision);
+        assert!(third.state.binding_provenance_is_empty());
+        for identity in &identities {
+            assert!(third.state.bindings().get(id(identity)).is_none());
         }
+        collect(&mut third);
+        assert_carried(&third.export_shared(&arrived).unwrap());
+        drop(arrived);
+        collect(&mut third);
+        assert_eq!(third.residency().unwrap().handles, before.handles);
+        assert_eq!(third.residency().unwrap().programs, before.programs);
     }
 
     #[test]

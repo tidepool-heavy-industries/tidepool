@@ -118,7 +118,7 @@ pub(super) fn assert_typed_receive_json(
         let parcel = producer
             .export_parcel(answer.raw())
             .expect("export genuine typed value");
-        let (arrived, imports) = engine
+        let arrived = engine
             .import_parcel(parcel, RealmId::ROOT)
             .expect("import value and its native owner into the receiver realm");
         assert!(producer.release(answer));
@@ -129,7 +129,6 @@ pub(super) fn assert_typed_receive_json(
             .resume_with_handle(parked.id, arrived)
             .expect("resume with the receiver-owned live typed value");
         assert!(engine.discard_handle(arrived));
-        engine.release_all(imports.into_iter().map(|(_, handle)| handle));
         let PreparedSettlement::Done { value } = resumed.settlement else {
             panic!("typed reply must complete")
         };

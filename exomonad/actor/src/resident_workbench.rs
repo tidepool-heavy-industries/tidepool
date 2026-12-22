@@ -8463,8 +8463,8 @@ impl<H, O> ResidentActorRunner<H, O> {
     /// [`RootCustody`] for this session is held outside it anywhere in the
     /// process ([`ResidentSession::outstanding_custody`] — NOT
     /// `value_handle_count`, which also counts the session's own private
-    /// bindings, e.g. the crossed-entry identities `ResidentSession::import_parcel`
-    /// records, and so never reaches zero on its own); (b) no live actor in
+    /// bindings and native slot leases, so need not reach zero when all external
+    /// custody has been returned); (b) no live actor in
     /// the forest directory is still PLACED on this session — an inherited
     /// context fork shares its parent's session rather than getting a
     /// dedicated one of its own, so a dedicated session's owner retiring

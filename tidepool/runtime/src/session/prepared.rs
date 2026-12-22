@@ -2774,12 +2774,6 @@ pub struct PreparedEngine {
     registry: Option<Arc<ImageRegistry>>,
 }
 
-/// GHC's unit id for everything compiled from source in this session: the
-/// turn target, the session declaration environment and binding store, the workspace source layer,
-/// and the Tidepool library modules on the include path. All of it can
-/// differ from one turn to the next, so none of it is ever exported.
-pub(super) const HOME_UNIT: &str = "main";
-
 /// How many programs may install between major collections before one runs
 /// regardless of byte growth. Bounds the residency test's `programs` count:
 /// `programs <= live_bindings + 1 + MAJOR_COLLECTION_INSTALL_INTERVAL`.
@@ -4880,22 +4874,13 @@ impl PreparedEngine {
             .map_err(PreparedRuntimeError::Run)
     }
 
-    /// Import `parcel` under `realm`, rooting its value as a new old-space
-    /// arena on this engine's machine, and mint a bare cross-engine
-    /// [`ValueHandle`] over it (`PreparedMachine::import_parcel`), mirroring
-    /// [`Self::live_payload_handle_owned_by`]'s handle minting for a value
-    /// that did not come from a parked frame. The second element pairs each
-    /// distinct import identity the parcel's newly installed images name
-    /// with the (still-tagged) [`PreparedHandle`] rooting its copied value
-    /// — kept as a `PreparedHandle`, not a bare `ValueHandle`, because the
-    /// session layer (`ResidentSession::import_parcel`) roots it as a
-    /// [`tidepool_codegen::binding_table::BoundValue`], which carries a
-    /// `PreparedHandle` the same way any other persistent binding does.
+    /// Import a single value into the requested realm. The exact native
+    /// installations own their import slots and the evidence they carry.
     pub fn import_parcel(
         &mut self,
         parcel: Parcel,
         realm: RealmId,
-    ) -> Result<(ValueHandle, Vec<(SymbolIdentity, PreparedHandle)>), PreparedRuntimeError> {
+    ) -> Result<ValueHandle, PreparedRuntimeError> {
         // Native code and its typed delivery evidence cross as one owner.
         // All site conflicts are refused before the machine imports any roots.
         let facts = parcel
@@ -4922,16 +4907,7 @@ impl PreparedEngine {
                 self.installs_since_major += 1;
             }
         }
-        Ok((imported.value.raw(), imported.imports))
-    }
-
-    pub(crate) fn pending_parcel_import_identities(
-        &self,
-        parcel: &Parcel,
-    ) -> Result<Vec<SymbolIdentity>, PreparedRuntimeError> {
-        self.machine
-            .pending_parcel_import_identities(parcel)
-            .map_err(PreparedRuntimeError::Install)
+        Ok(imported.value.raw())
     }
 
     /// The persistent root slot behind a retained handle, by its bare
@@ -8381,7 +8357,7 @@ pub(super) mod tests {
         .expect("unrelated receiver");
         let before = receiver.residency().programs;
         let before_installs = receiver.installs_since_major();
-        let (first_root, imports) = receiver
+        let first_root = receiver
             .import_parcel(
                 first
                     .export_parcel(first_function.raw())
@@ -8389,7 +8365,6 @@ pub(super) mod tests {
                 RealmId::ROOT,
             )
             .expect("first typed import");
-        assert!(imports.is_empty());
         let first_owner = receiver
             .machine
             .owner_of_handle(
@@ -8398,7 +8373,7 @@ pub(super) mod tests {
                     .expect("first handle"),
             )
             .expect("first exact installed instance");
-        let (repeated_root, _) = receiver
+        let repeated_root = receiver
             .import_parcel(
                 first
                     .export_parcel(first_function.raw())
@@ -8412,7 +8387,7 @@ pub(super) mod tests {
             before_installs + 1,
             "repeated exact instances do not count as installations"
         );
-        let (second_root, _) = receiver
+        let second_root = receiver
             .import_parcel(
                 second
                     .export_parcel(second_function.raw())
@@ -8457,7 +8432,7 @@ pub(super) mod tests {
         let self_parcel = first
             .export_parcel(first_function.raw())
             .expect("already installed parcel");
-        let (self_root, _) = first
+        let self_root = first
             .import_parcel(self_parcel, RealmId::ROOT)
             .expect("existing instance report");
         assert_eq!(
