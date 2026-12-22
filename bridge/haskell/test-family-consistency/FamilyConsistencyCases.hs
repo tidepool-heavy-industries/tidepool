@@ -22,7 +22,7 @@ import System.Mem (performGC)
 import System.Process (readProcess)
 import Tidepool.DeclarationJoin
   ( JoinDecision(..), JoinRejection(..), validateRetainedFamilyInstances )
-import Tidepool.ExactHydration (freshExactState)
+import Tidepool.ExactHydration (freshExactContext)
 
 -- These producers are individually legal GHC modules. They share original
 -- Names in one NameCache, but never import each other's equations. Validation
@@ -39,7 +39,7 @@ runFamilyCases benchmarking = do
         , hiDir = Just root, objectDir = Just root }
       initial <- getSession
       forM ["Original", "Compatible", "Conflict", "InjectiveConflict", "Shared"] $ \name -> do
-        fresh <- liftIO (freshExactState initial)
+        fresh <- liftIO (freshExactContext initial)
         setSession fresh
         target <- guessTarget (root </> name ++ ".hs") Nothing Nothing
         setTargets [target]

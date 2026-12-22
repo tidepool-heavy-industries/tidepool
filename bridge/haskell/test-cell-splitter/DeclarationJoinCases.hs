@@ -76,7 +76,7 @@ declarationJoinScenario = bracket temporary removeDirectoryRecursive $ \root -> 
     runGhc (Just libdir) $ do
       configure root
       initial <- getSession
-      fresh <- liftIO (freshExactState initial)
+      fresh <- liftIO (freshExactContext initial)
       artifacts <- liftIO (mapM (artifact root) ["Common", "Old", "Public"])
       loaded <- liftIO (readExactIfaceArtifacts fresh artifacts >>= either fail pure)
       hydrated <- liftIO (hydrateExactScope fresh loaded)
@@ -278,7 +278,7 @@ recoveredConsumer root = do
   runGhc (Just libdir) $ do
     configure root
     initial <- getSession
-    fresh <- liftIO (freshExactState initial)
+    fresh <- liftIO (freshExactContext initial)
     artifacts <- liftIO (mapM (artifact root) ["Common", "Old", "Public", "Joined", "PartialJoined", "JoinedAgain"])
     loaded <- liftIO (readExactIfaceArtifacts fresh artifacts >>= either fail pure)
     hydrated <- liftIO (hydrateExactScope fresh loaded)
@@ -363,7 +363,7 @@ recoveredNextConsumer root = do
   runGhc (Just libdir) $ do
     configure root
     initial <- getSession
-    fresh <- liftIO (freshExactState initial)
+    fresh <- liftIO (freshExactContext initial)
     artifacts <- liftIO (mapM (artifact root) ["Common", "Old", "Public", "Joined", "Next"])
     loaded <- liftIO (readExactIfaceArtifacts fresh artifacts >>= either fail pure)
     hydrated <- liftIO (hydrateExactScope fresh loaded)
@@ -641,7 +641,7 @@ withDeclarationIndexOracle check = bracket temporary removeDirectoryRecursive $ 
   runGhc (Just libdir) $ do
     configure root
     initial <- getSession
-    fresh <- liftIO (freshExactState initial)
+    fresh <- liftIO (freshExactContext initial)
     artifacts <- liftIO (mapM (artifact root) owners)
     loaded <- liftIO (readExactIfaceArtifacts fresh artifacts >>= either fail pure)
     hydrated <- liftIO (hydrateExactScope fresh loaded)

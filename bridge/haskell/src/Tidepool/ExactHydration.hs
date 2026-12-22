@@ -10,7 +10,7 @@ module Tidepool.ExactHydration
   , originalSessionInterfaces, originalProducedSessionInterfaces, serializeOriginalInterface
   , ExactIfaceArtifact(..)
   , ExactInterfaceOperations, exactInterfaceOperations, runExactInterfaceOperation
-  , depanalSourceModules, freshExactState, freshExactContext, forkExactContext
+  , depanalSourceModules, freshExactContext, forkExactContext
   , PackageFinderFacts, packageInterfaceWays, newPackageFinderFacts, forkExactContextWithPackageFacts, retainClosedHomeContext, hydrateClosedSourceHomes
   , ExactContextForkFailure(..)
   , readExactIfaceArtifacts, readExactIfaceArtifactsWith
@@ -87,7 +87,6 @@ import GHC.Driver.Plugins
   ( Plugin(..), PluginWithArgs(..), Plugins(..), StaticPlugin(..), PluginRecompile(..), defaultPlugin )
 import GHC.Tc.Types (TcGblEnv(..), ImportAvails(..))
 import GHC.Tc.Utils.Monad (getTopEnv)
-import qualified GHC.Linker.Loader as Linker
 import GHC.Unit.Env (UnitEnv(..), HomeUnitEnv(..), ue_currentHomeUnitEnv)
 import GHC.Unit.External (ExternalUnitCache(..), initExternalUnitCache, ExternalPackageState(eps_PIT)
   , scopePackageFamilies, importedOrphanFamilies)
@@ -1291,15 +1290,9 @@ readCheckedValueImportAuthority env artifacts
       verified <- readVerifiedExactIfaceClosure env artifacts
       pure (verified >>= (`checkedValueImportAuthorityFromVerified` artifacts))
 
--- A legacy standalone reset also retires executable home symbols. Resident
--- context selection keeps interpreter transition under its single owner.
-freshExactState :: HscEnv -> IO HscEnv
-freshExactState env = do
-  forM_ (hsc_interp env) $ \interp -> Linker.unload interp env []
-  freshExactContext env
-
 -- | Allocate resolution cells independently of every retained context.
--- Name interning and the interpreter remain worker-owned.
+-- The worker owns interpreter transitions. Even unloading an empty set
+-- initializes GHC's loader and can start a new process on a retired capture.
 freshExactContext :: HscEnv -> IO HscEnv
 freshExactContext env = do
   timing <- readTimingEnabled

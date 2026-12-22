@@ -61,7 +61,7 @@ import Tidepool.ExecutionProjection
   , prepareProjection, projectSelected )
 import Tidepool.ExecutionSchema qualified as Schema
 import Tidepool.ExactHydration
-  ( ExactIfaceArtifact(..), freshExactState, readExactIfaceArtifacts, hydrateExactScope, newOriginalInterfaceArtifacts
+  ( ExactIfaceArtifact(..), freshExactContext, readExactIfaceArtifacts, hydrateExactScope, newOriginalInterfaceArtifacts
   , noCheckedValueImports, noGeneratedScaffoldImports, projectExactLexicalGraph, exactInterfaceSummary )
 import Tidepool.GhcPipeline
   ( prHscEnv, PipelineSelection(..), pprPipelineResult, pprModules, pprProductInterfaces, pprFinalizedModules
@@ -217,7 +217,7 @@ verifyModuleProductInterfaceRoundtrip work = do
     flags <- getSessionDynFlags
     _ <- setSessionDynFlags flags
       { importPaths = [work], backend = noBackend, ghcLink = NoLink }
-    fresh <- liftIO . freshExactState =<< getSession
+    fresh <- liftIO . freshExactContext =<< getSession
     let artifact = ExactIfaceArtifact
           (unitString (moduleUnit (pmModule moduleA)))
           "ModuleProductA" hi (concatMap (\byte ->

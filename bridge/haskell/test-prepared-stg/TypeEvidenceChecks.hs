@@ -6,6 +6,7 @@ import Control.Monad (unless, forM_)
 import Control.Monad.State.Strict (runStateT, lift)
 import Data.IntMap.Strict qualified as IntMap
 import Data.Map.Strict qualified as Map
+import Data.Maybe (isNothing)
 import Data.Set qualified as Set
 import Data.Text qualified as Text
 import GHC.Builtin.Types (boolTy, tupleTyCon)
@@ -25,7 +26,8 @@ import GHC.Unit.Home.ModInfo (HomeModInfo(..), lookupHpt)
 import GHC.Unit.Module (moduleName, moduleNameString)
 import GHC.Unit.Module.ModDetails (md_types)
 import GHC.Unit.Module.ModIface (mi_module)
-import GHC.Driver.Env (hsc_HPT)
+import GHC.Driver.Env (hsc_HPT, hsc_interp)
+import GHC.Linker.Loader (getLoaderState)
 import GHC.Stg.Syntax (GenStgTopBinding(..), GenStgBinding(..))
 import GHC.Stg.Syntax qualified as Stg
 import System.Directory (createDirectoryIfMissing)
@@ -33,7 +35,7 @@ import System.FilePath ((</>))
 import Tidepool.CompilerProducts (prepareCompilerProjectionContext)
 import Tidepool.ConstructorIdentity (captureIdentityResolver, resolveTypeIdentity)
 import Tidepool.EffectSchema (ysSite)
-import Tidepool.ExactHydration (freshExactState, hydrateOriginalInterfaces)
+import Tidepool.ExactHydration (freshExactContext, hydrateOriginalInterfaces)
 import Tidepool.ExecutionProjection
   ( ProjectionContext(..), ProjectionError(..), projectPreparedTarget, projectPreparedModuleGroupsSelected
   , projectPreparedModuleProducts, preparedModuleProductOutcomes, preparedModuleProductReplyWork
@@ -363,7 +365,13 @@ verifyHydratedSiteIdentities result wire = do
   let infos = map finalizedHomeModInfo (Map.elems (pprFinalizedModules result))
       environment = prHscEnv (pprPipelineResult result)
       types = reachableDeclarations (pmTypeGraph prepared) (psWireNode site : psInputNodes site)
-  isolated <- freshExactState environment
+      -- Finite captures have already retired their interpreter. Inspecting
+      -- their interfaces must not initialize a loader without a live owner.
+      requireRetiredLoader stage = forM_ (hsc_interp environment) $ \interp -> do
+        loader <- getLoaderState interp
+        assert (isNothing loader) ("retired compiler has an initialized loader " ++ stage)
+  requireRetiredLoader "before hydration"
+  isolated <- freshExactContext environment
   hydrated <- hydrateOriginalInterfaces isolated (map hm_iface infos)
   hydratedInfo <- maybe (fail "identity parity lacks its hydrated defining details") pure
     (lookupHpt (hsc_HPT hydrated) (moduleName (pmModule prepared)))
@@ -382,6 +390,7 @@ verifyHydratedSiteIdentities result wire = do
   -- freezing the selected package interfaces used to issue its identities.
   _ <- evaluate (length restoredTypes)
   hydratedResolver <- captureIdentityResolver hydrated Nothing
+  requireRetiredLoader "after hydration"
   source <- mapM (requireRight . resolveTypeIdentity (pmIdentityResolver prepared)) types
   restored <- mapM (requireRight . resolveTypeIdentity hydratedResolver) restoredTypes
   sourceSyntax <- requireRight (encodeTypeSyntaxIdentity (pmIdentityResolver prepared)
@@ -589,7 +598,7 @@ verifyOriginalScopes original alpha = do
   (closed, closedBuilder) <- requireRight (runStateT (Policy.internType intReply) completePoly)
   (schematic, schemeBuilder) <- capture intConstructor closedBuilder
   assert (closed /= schematic) "closed activation and constructor-scheme domains were conflated"
-  isolated <- freshExactState (prHscEnv (pprPipelineResult original))
+  isolated <- freshExactContext (prHscEnv (pprPipelineResult original))
   hydrated <- hydrateOriginalInterfaces isolated (map hm_iface (infos original))
   hydratedInfos <- mapM (\info -> maybe (fail "hydrated original interface missing") pure
     (lookupHpt (hsc_HPT hydrated) (moduleName (mi_module (hm_iface info))))) (infos original)

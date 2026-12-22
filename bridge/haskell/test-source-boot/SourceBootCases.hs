@@ -228,7 +228,7 @@ import Tidepool.DependencyEvidence
   , captureDependencySearchPath, dependencyCandidates, DependencyCandidate(LiteralCandidate), dependencyResolutionCandidates
   , selectedFreshHomeRequirements, encodeDependencyEvidence, validateDependencyEvidence )
 import Tidepool.ExactHydration
-  ( CheckedTemplateInterface(..), CheckedTemplateImports(..), newOriginalInterfaceArtifacts, newOriginalInterfaceArtifactsWithSessionCaptures, originalInterfaceBytes, originalInterfaceBody, ExactIfaceArtifact(..), freshExactState, noCheckedValueImports, CheckedValueImportAuthority, noGeneratedScaffoldImports, projectExactLexicalGraph, exactInterfaceSummary
+  ( CheckedTemplateInterface(..), CheckedTemplateImports(..), newOriginalInterfaceArtifacts, newOriginalInterfaceArtifactsWithSessionCaptures, originalInterfaceBytes, originalInterfaceBody, ExactIfaceArtifact(..), noCheckedValueImports, CheckedValueImportAuthority, noGeneratedScaffoldImports, projectExactLexicalGraph, exactInterfaceSummary
   , runExactInterfaceOperation, readCheckedValueImportAuthority, readExactIfaceArtifacts, hydrateExactScope, freshExactContext
   , readVerifiedExactIfaceClosure, readVerifiedExactIfaceClosureWithCheckedValues
   , selectVerifiedExactInterfaces, selectVerifiedValueInterfaces, checkedValueImportAuthorityFromVerified
@@ -874,7 +874,7 @@ checkedValueImports = withScratch $ \work -> do
   writeBinIface (targetProfile (hsc_dflags producer)) QuietBinIFace NormalCompression hi iface
   bytes <- BS.readFile hi
   let artifact = ExactIfaceArtifact "main" "Tidepool.Session.Val.G2" hi (digest bytes) []
-  fresh <- freshExactState producer
+  fresh <- freshExactContext producer
   verified <- readCheckedValueImportAuthority fresh [artifact] >>= either fail pure
   present <- either fail (pure . fst) (projectExactLexicalGraph sourceGraph [] verified noGeneratedScaffoldImports producer)
   absent <- either fail (pure . fst) (projectExactLexicalGraph sourceGraph [] verified noGeneratedScaffoldImports fresh)
@@ -9158,7 +9158,7 @@ verifyHydration work cold = do
       (candidateInterfaceSha256 candidate) (candidateInterfaceRequirements candidate), iface)
   libdir <- getLibdir
   runGhc (Just libdir) $ do
-    fresh <- liftIO (freshExactState producer)
+    fresh <- liftIO (freshExactContext producer)
     let current = fresh {hsc_mod_graph = graph}
     setSession current
     restored <- hydrateCandidateHomeProducts current graph interfaces ordinary boots
@@ -9896,7 +9896,7 @@ lazyHomePackageInstances = withScratch $ \work -> do
       consumerNodes = [ModuleNode [] summary | ModuleNode _ summary <- mgModSummaries' (hsc_mod_graph producer)
         , ms_mod_name summary == mkModuleName "LazyMemberConsumer"]
       consumerGraph = mkModuleGraph consumerNodes
-  fresh <- freshExactState producer
+  fresh <- freshExactContext producer
   packages <- newPackageFinderFacts fresh
   loaded <- readExactIfaceArtifacts fresh [artifact,dependencyArtifact] >>= either fail pure
   hydrated <- hydrateExactScope fresh loaded
