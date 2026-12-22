@@ -5906,6 +5906,16 @@ worldSelectedHomeSupport = withCapturedWorldContext $ \handles work producer pro
       _ -> fail "invalid projected group in World selection fixture"
     readGroup _ = fail "World selection fixture expected a sealed group payload"
 
+assertPureDiscardReceipt :: FilePath -> Int -> IO ()
+assertPureDiscardReceipt child ordinal = do
+  names <- listDirectory child
+  unless (names == ["world-item.cbor"]) (fail ("pure observation emitted extra products: " ++ show names))
+  bytes <- BS.readFile (child </> "world-item.cbor")
+  case deserialiseFromBytes decodeTerm (BL.fromStrict bytes) of
+    Right (remaining,TList [TString "TPCWDISCARD1",_,_,_,TInt index,TNull,TString _,TBytes _,TString _,TList _])
+      | BL.null remaining, index == ordinal -> pure ()
+    _ -> fail "pure observation lost its ordered checked-only receipt"
+
 worldCellAdmissionParse :: IO ()
 worldCellAdmissionParse = withCapturedWorldContext $ \handles work producer profile contextParcel _scopePath -> do
     let collisionModule = BS8.unlines ["module WorldObservationNames where"
@@ -6057,15 +6067,16 @@ worldCellAdmissionParse = withCapturedWorldContext $ \handles work producer prof
               unless (length completed == 1) (fail "three expressions lost their single typed producer stage")
               forM_ [0..2 :: Int] $ \ordinal -> do
                 let child = work </> "rendered-expression-names" </> "item-" ++ show ordinal
-                bytes <- BS.readFile (child </> "world-item.cbor")
-                case deserialiseFromBytes decodeTerm (BL.fromStrict bytes) of
-                  Right (remaining,TList fields@(TString "TPCWITEM3":_))
-                    | BL.null remaining,length fields == 13
-                    , fields !! 5 == TNull,fields !! 11 == TList [TList [],TList []] -> pure ()
-                  _ -> fail "expression item retained a generation, binder or captured signature"
-                forM_ ["value.hi","value.hi.packages","value.hi.requirements"] $ \name -> do
-                  exists <- doesFileExist (child </> name)
-                  when exists (fail "expression emitted a value interface artifact")
+                if ordinal /= 1 then assertPureDiscardReceipt child ordinal else do
+                  bytes <- BS.readFile (child </> "world-item.cbor")
+                  case deserialiseFromBytes decodeTerm (BL.fromStrict bytes) of
+                    Right (remaining,TList fields@(TString "TPCWITEM3":_))
+                      | BL.null remaining,length fields == 13
+                      , fields !! 5 == TNull,fields !! 11 == TList [TList [],TList []] -> pure ()
+                    _ -> fail "effectful expression lost its native item or retained a generation, binder or capture"
+                  forM_ ["value.hi","value.hi.packages","value.hi.requirements"] $ \name -> do
+                    exists <- doesFileExist (child </> name)
+                    when exists (fail "expression emitted a value interface artifact")
               manifest <- BS.readFile (work </> "rendered-expression-names.cbor")
               case deserialiseFromBytes decodeTerm (BL.fromStrict manifest) of
                 Right (remaining,TList [TString "TPCWPREP11",_,_,_
@@ -6373,6 +6384,7 @@ worldCellAdmissionParse = withCapturedWorldContext $ \handles work producer prof
                                     else null inputRefs)
                                   (fail "World execution inputs lost their actual native closure or original capture stage")
                                 when (label == "discard-input") $ do
+                                  assertPureDiscardReceipt (ownDirectory </> "item-2") 2
                                   let exactCheckedInput = case compilerReferencesAt 2 of
                                         [TList [TList [TInt 1,TInt 0,TInt 2],TString "discardedBaseStage"
                                           ,_,_,_,TInt 91,TBytes _]] -> True
