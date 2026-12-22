@@ -120,7 +120,12 @@ timeout settle through the endpoint's existing child termination/reap owner.
 
 A persistent daemon runs pinned GHC processes. Each has one boot identity,
 one memory footprint and a private ordered stream per transaction lane.
-`--lanes N` selects the number of lanes per process, defaulting to one.
+`--lanes N` selects the number of lanes per process. When omitted, the
+single-process resident owner (`--owned-daemon-serve`) selects up to four
+lanes within the observed CPU capacity. Explicit multi-process pools,
+finite qualification and raw daemon commands default to one lane per
+process. Admission checks explicit widths before preparing the worker,
+binding a socket or acquiring package source.
 A multi-lane worker receives inherited Unix socket pairs in
 `TIDEPOOL_WORKER_FDS`, ordered by zero-based lane index. The v4 worker loop
 uses stdin and stdout for process control and a fixed RTS capability budget.

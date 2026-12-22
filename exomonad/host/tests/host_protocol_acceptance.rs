@@ -760,7 +760,7 @@ async fn run_public_history(selected: History) {
 
 // Read the closed trace only after public stop confirms retirement. A configured
 // lane count is insufficient: join actual notebook compilations to that owner.
-// This serial history does not require the scheduler to use both lanes.
+// The history is serial, so its requests can all use one lane.
 fn retain_shared_compiler_evidence(workspace: &Workspace, run: &str, stopped: &Value) {
     use std::{collections::BTreeMap, fs, io::BufRead, path::Path};
 
@@ -798,13 +798,15 @@ fn retain_shared_compiler_evidence(workspace: &Workspace, run: &str, stopped: &V
                 assert_eq!(fields["producer"], service["producer"]);
                 let workers = fields["workers"].as_u64().unwrap();
                 let lanes = fields["lanes"].as_u64().unwrap();
-                assert_eq!((workers, lanes), (1, 2));
+                let cpus = fields["available_cpus"].as_u64().unwrap();
+                assert_eq!(workers, 1);
+                assert_eq!(lanes, cpus.clamp(1, 4));
                 assert!(boot.replace((workers, lanes)).is_none());
             }
             Some("compiler worker ready") => {
                 check_owner(fields);
                 assert_eq!(fields["worker_slot"], 0);
-                assert_eq!(fields["lanes"], 2);
+                assert_eq!(fields["lanes"], boot.expect("daemon precedes worker").1);
                 let pid = fields["worker_pid"].as_u64().unwrap();
                 assert!(pid > 0 && initial_worker.replace(pid).is_none());
             }
@@ -818,7 +820,8 @@ fn retain_shared_compiler_evidence(workspace: &Workspace, run: &str, stopped: &V
                 assert_eq!(span["execution_layer"], "physical");
                 let lane = span["worker_lane"].as_u64().unwrap();
                 let worker = span["worker_pid"].as_u64().unwrap();
-                assert!(worker > 0 && lane < 2);
+                assert_eq!(Some(worker), initial_worker);
+                assert!(lane < boot.expect("daemon precedes admissions").1);
                 let admission = span["admission_id"].as_u64().unwrap();
                 let ordinal = span["request_ordinal"].as_u64().unwrap();
                 let receipt = json!({

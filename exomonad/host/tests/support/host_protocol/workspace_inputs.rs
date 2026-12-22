@@ -171,16 +171,11 @@ impl Workspace {
         let secret = workspace.root.join("browser-secret");
         fs::write(&secret, "public-protocol-session-secret-32-bytes").unwrap();
         let q = |path: &Path| toml::Value::String(path.to_string_lossy().into_owned()).to_string();
-        // The public CLI owns its compiler. This test has no outer daemon.
-        let compiler = match fixture {
-            PersonaFixture::Commands => "[compiler]\nworkers = 1\nlanes = 2\nforeground_jobs = 2\n",
-            PersonaFixture::RetainedReply | PersonaFixture::MissingModule => "",
-        };
         let config = format!(
             r#"[defaults]
 model = {{ backend = "deepseek", model = "deepseek-flash" }}
 reasoning = {{ backend = "deepseek", effort = "high" }}
-{compiler}[haskell]
+[haskell]
 source_roots = [".", "workspace"]
 modules = ["AgentSpec", "Persona.FileTools", "Persona.Patch", "Persona.Memory", "Persona.Spec", "Persona.Orientation", "Persona.Context"]
 spec = "AgentSpec.agentSpec"

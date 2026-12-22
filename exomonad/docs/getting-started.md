@@ -97,9 +97,10 @@ pins. When the project already has a `flake.nix`, `exomonad new` leaves it alone
 and prints the input line to add and the lock command to run. Until the pin
 resolves, a session still starts, without `J`, and the agent is told so.
 
-The run's Compiler tmux window owns the resident compiler. To allow two
-concurrent transactions in one GHC process, set these values in
-`.exomonad/config.toml`.
+The run's Compiler tmux window owns one resident GHC process by default.
+It starts up to four transaction lanes, limited by the available CPUs.
+To select two lanes and a higher rotation ceiling, set these values in
+`.exomonad/config.toml` on a host with at least two available CPUs.
 
 ```toml
 [compiler]
@@ -115,16 +116,19 @@ Ordinary World expressions and bindings can compile concurrently. Operations
 that require exclusive access, including module declarations, wait for
 other active compilations in that process. Cancelling one transaction
 normally leaves the others running. A process failure interrupts unfinished
-work on every lane in that process.
+work on every lane in that process. The daemon starts a replacement
+for later requests. It never replays accepted work.
 
 `foreground_jobs` limits parallel work within a single foreground request.
 A shared process has a fixed number of GHC runtime capabilities. The daemon
 also limits the jobs it grants across all processes to available CPUs. A
 lane count above one requires at least that many available CPUs.
 
-All four settings must be positive. Defaults are one worker, one lane, a
-7168 MiB rotation ceiling and two foreground jobs. The example lets one
-worker reach 10 GiB. The enclosing systemd slice limits aggregate memory.
+All four settings must be positive. The rotation ceiling defaults to
+7168 MiB per process and foreground requests get up to two jobs. Set
+`lanes = 1` to serialize transactions. When you set `workers` above
+one, each process defaults to one lane. The enclosing systemd slice limits
+aggregate memory.
 Measure RSS and rotation on your workload when raising concurrency. The
 compiler trace records the daemon epoch, daemon and worker PIDs, worker slot
 and lane, queue wait, service time and worker RSS.
