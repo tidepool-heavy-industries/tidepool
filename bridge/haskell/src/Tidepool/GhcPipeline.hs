@@ -135,7 +135,6 @@ import Tidepool.TypedSegment (TypedSegmentPlan, GeneratedSegmentOperations, Type
 import Tidepool.TypedSegment.Source
   ( rewriteParsedSegmentRoot, moduleDemandHasBashQuotes, moduleInputOccurrencesWithBash, lowerModuleBashQuotes, moduleImportRequests, prepareSegmentDemand, prepareModuleDemand
   , ParsedModuleDemand, moduleDemandCapturedImports, segmentModuleDemand, moduleDemandMatchesSource, annotateModuleDemand, projectRefinedDemandImports, ObservationOperand(..), validateObservationContribution
-  , DemandImportCache, newDemandImportCache
   , SegmentDemandScope, newSegmentDemandScope, updateSegmentDemandScope, associateSegmentDemandName )
 import Tidepool.BashQuote
   ( BashQuoteProducerObservation, observeFreshBashQuoteInterface, observeAdmittedBashQuoteInterface
@@ -2429,7 +2428,6 @@ data WorldMaterialization = WorldMaterialization
   , worldBackingLease :: !WorldBackingLease
   , worldBackingHeaders :: !WG.WorldSourceHeaders
   , worldBackingPrimary :: !(Maybe WorldPrimaryDecoder)
-  , worldDemandImports :: !DemandImportCache
   }
 
 data WorldPreparedModules = WorldPreparedModules HomePackageTable (Map.Map Module WS.WorldSource)
@@ -3117,8 +3115,7 @@ materializeWorldSourcesWithRelease release parent sources hints publish = mask $
         [(label i,worldSourceFiles root) | (i,root) <- zip [0..] (worldSourceRoots sources)])
       lease <- WorldBackingLease <$> newIORef (WorldBackingLive 1)
       headers <- WG.newWorldSourceHeaders
-      demand <- newDemandImportCache
-      evaluate (WorldMaterialization directory products namespace hints lease headers Nothing demand)
+      evaluate (WorldMaterialization directory products namespace hints lease headers Nothing)
 
 worldGraph :: String -> WorldSourceHeaders -> WG.WorldSourceGraph
 worldGraph prefix inputs = WG.WorldSourceGraph
@@ -3876,7 +3873,7 @@ runHeldWorldSource :: IO () -> Maybe CompilerProducerIdentity -> CompilerUnivers
   -> HeldCompilerWorld -> CompilerExecutionGrant -> CompilerExecutor -> WorldSourceOperation result -> Ghc result
 runHeldWorldSource guard producer universe baseEnv timing attempt
     world@(HeldCompilerWorld facts _ (WorldMaterialization
-      {worldMaterializationSources=namespace,worldSourceHints=sourceHints,worldBackingHeaders=headers,worldDemandImports=demandImports}) preparedRef) grant executor operation = withHeldWorldInputFailures operation $ do
+      {worldMaterializationSources=namespace,worldSourceHints=sourceHints,worldBackingHeaders=headers}) preparedRef) grant executor operation = withHeldWorldInputFailures operation $ do
   setupObservation <- beginResourceTiming timing
   let (purpose,path,operationDirectory,offset,retained) = case operation of
         WorldCellSource question _ _ stage _ selected ->
@@ -4154,8 +4151,6 @@ runHeldWorldSource guard producer universe baseEnv timing attempt
                   , wmpPurpose=purpose,wmpDeclarationImports=declarationImports
                   , wmpParsedDemand=parsedDemand,wmpAcquired=acquiredRef,wmpResolved=resolvedRef,wmpNative=nativeRef
                   , wmpTiming=enabled,wmpPolicy=policy
-                  , wmpDemandImports=if not disabled && isJust (typedPurposePlan purpose)
-                      then Just demandImports else Nothing
                   }
               }
         }
@@ -4846,23 +4841,20 @@ resolveWorldTargetAliases acquired selected phase = do
     reject reason = emitWorldAcquisitionRejection "world value phase binding" "<target input projection>" reason
       >> throwIO WorldCellCorrupt
 
-data WorldSourceDemand = WorldCellInputDemand (Maybe DemandImportCache) | WorldObservationInputDemand
+data WorldSourceDemand = WorldCellInputDemand | WorldObservationInputDemand
 
 acquireWorldCellInputs :: WS.WorldSources -> WorldInputReader -> WorldInputFacts -> IORef HydratedInterfaceClosure -> FilePath -> Int -> Set.Set (String,String)
   -> PhaseHomeAuthority -> Map.Map (String,String) CanonicalInterfaceAdmission -> CapturedInterfaceInputs -> SegmentDemandScope WorldDemandBinding -> ParsedModuleDemand -> WorldSourceDemand
   -> IO (PhaseHomeAuthority,AcquiredWorldTargetInputs)
 acquireWorldCellInputs namespace owner facts accumulated path consumer sourceOwners authority admitted capturedInterfaces scope parsedDemand mode = do
   let environment = phaEnvironment authority
-      cache = case mode of
-        WorldCellInputDemand imports -> imports
-        WorldObservationInputDemand -> Nothing
-  demand <- moduleInputOccurrencesWithBash cache (CapturedSources namespace) environment admitted capturedInterfaces scope parsedDemand
+  demand <- moduleInputOccurrencesWithBash (CapturedSources namespace) environment admitted capturedInterfaces scope parsedDemand
   demanded <- either (\failure -> case failure of
     InputDemandRenameRejected diagnostics -> throwIO (SourceDiagnostics diagnostics)
     _ -> do
       emitWorldAcquisitionRejection "world cell demand" path (show failure)
       case mode of
-        WorldCellInputDemand _ -> throwIO WorldCellUnsupported
+        WorldCellInputDemand -> throwIO WorldCellUnsupported
         WorldObservationInputDemand -> throwIO (SourceRejection (show failure))) pure demand
   let reject :: String -> IO value
       reject reason = emitWorldAcquisitionRejection "world value import" path reason >> throwIO WorldCellCorrupt
@@ -5526,7 +5518,6 @@ data WorldPhasePlan result = WorldPhasePlan
   , wmpAcquired :: IORef (Maybe AcquiredWorldTargetInputs)
   , wmpResolved :: IORef (Maybe WorldCellResolvedInputs)
   , wmpNative :: IORef (Maybe ResolvedNativeSlots)
-  , wmpDemandImports :: Maybe DemandImportCache
   , wmpTiming :: Bool
   , wmpPolicy :: RetainedContext
   }
@@ -5864,7 +5855,7 @@ resolveWorldModuleInputs plan authority support admitted = do
       (quoteAdmissions,quoteCaptures) <- quoteInputs admitted
       (selectedAuthority,acquired) <- acquireWorldCellInputs (wmpNamespace plan) (wmpInputOwner plan) facts accumulated path
         offset sourceOwners authority quoteAdmissions quoteCaptures demandScope refinedDemand (case operation of
-          WorldCellSource {} -> WorldCellInputDemand (wmpDemandImports plan)
+          WorldCellSource {} -> WorldCellInputDemand
           WorldObservationSource {} -> WorldObservationInputDemand)
       pure (selectedAuthority,acquired)
   let selected = awtiHydratedInterfaces acquired

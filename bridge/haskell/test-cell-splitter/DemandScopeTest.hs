@@ -18,10 +18,10 @@ import System.Directory
 import System.FilePath ((</>))
 import System.IO (hClose, openTempFile)
 import System.Mem.StableName (makeStableName)
+import Tidepool.DiagJson (Diag(dFile))
 import Tidepool.Binders (sourceModuleFlags)
 import Tidepool.CheckedCell (applyNativeAnnotations, resolveNativeAnnotations)
 import Tidepool.ExactHydration
-import Tidepool.ExactScope (ShippedSources(..))
 import Tidepool.ExtractUtil (getLibdir)
 import Tidepool.ImportSyntax (capturedParsedSource)
 import Tidepool.TypedSegment.Source
@@ -139,11 +139,7 @@ demandScopeChecks = do
                   && not (moduleDemandMatchesSource parsed (sealedPath ++ ".other") sealedBytes)
                   && not (moduleDemandMatchesSource parsed sealedPath (sealedBytes <> BS.singleton 0)))
                 (fail (name ++ ": quote proof lost its exact source identity"))
-              cache <- newDemandImportCache
-              empty <- either (fail . show) pure (capturedInterfaceInputs [])
-              let probe current = moduleInputOccurrencesWithBash (Just cache) PhysicalSources
-                    environment Map.empty empty current parsed
-              demanded <- probe scope
+              demanded <- moduleInputOccurrences environment scope parsed
               -- The qualified terminal replaces an actual lexical reference.
               -- Renaming the lowered root cannot reproduce the demand manifest.
               if name == "DemandShadow" then do
@@ -201,7 +197,7 @@ demandScopeChecks = do
                 let nextBindings = Map.mapMaybe id (Map.union (Map.fromList changes)
                       (Map.map Just previousBindings))
                 rebuilt <- newSegmentDemandScope environment nextBindings >>= addOperand
-                incrementalDemand <- probe updated
+                incrementalDemand <- moduleInputOccurrences environment updated parsed
                 rebuiltDemand <- moduleInputOccurrences environment rebuilt parsed
                 unless (incrementalDemand == rebuiltDemand)
                   (fail (name ++ ": alias delta differs from a fresh GHC scope"))
@@ -222,8 +218,6 @@ demandScopeChecks = do
       _ <- setSessionDynFlags flags
       environment <- getSession
       liftIO $ do
-        cache <- newDemandImportCache
-        empty <- either (fail . show) pure (capturedInterfaceInputs [])
         scope <- newSegmentDemandScope environment (Map.empty :: Map.Map String Int)
         let check name padding use = do
               let path = directory </> name ++ ".hs"
@@ -236,16 +230,15 @@ demandScopeChecks = do
               captured <- captureGeneratedScaffoldSource recipe path >>= either fail pure
               imports <- either fail pure (parseCapturedGeneratedImports flags captured)
               parsed <- either (fail . show) pure (prepareModuleDemand imports)
-              offered <- moduleInputOccurrencesWithBash (Just cache) PhysicalSources
-                environment Map.empty empty scope parsed
-              cold <- moduleInputOccurrences environment scope parsed
-              unless (offered == cold) (fail ("moved import diagnostics differ: " ++ show (offered,cold)))
-              pure offered
+              moduleInputOccurrences environment scope parsed
         first <- check "Prior" "" "()"
         changed <- check "Current" "-- moved\n-- again" "drop"
         case (first,changed) of
-          (Right [],Left (InputDemandRenameRejected diagnostics)) | not (null diagnostics) -> pure ()
-          _ -> fail ("diagnostic control failed: " ++ show (first,changed))
+          (Right [],Left (InputDemandRenameRejected diagnostics))
+            | any (\diag -> case dFile diag of
+                Just (file,line,_,_,_) -> file == directory </> "Current.hs" && line == 6
+                Nothing -> False) diagnostics -> pure ()
+          _ -> fail ("expected an ambiguity at the current use site: " ++ show (first,changed))
       observationContributionChecks directory initial
       liftIO (putStrLn ("demand scope: " ++ show (length controls) ++ " controls passed"))
 
