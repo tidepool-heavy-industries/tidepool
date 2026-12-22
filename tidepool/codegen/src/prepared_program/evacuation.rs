@@ -406,7 +406,7 @@ impl PreparedMachine<'_> {
                 unsafe { NurseryView::walk(&prepared.space, state.active_start, used) }
                     .map_err(ExecutionError::Evacuation)?;
             let mut arena_externals = 0;
-            for arena in &self.old_space.prepared_arenas {
+            for arena in self.old_space.prepared_arenas.iter() {
                 arena
                     .walk_sealed(|_, descriptor| {
                         arena_externals += usize::from(descriptor.external_kind().is_some());
@@ -652,13 +652,8 @@ impl PreparedMachine<'_> {
                     receiver
                         .old_space
                         .prepared_arenas
-                        .try_reserve(1)
-                        .map_err(|_| {
-                            runtime_error(
-                                &receiver.machine,
-                                crate::host_fns::RuntimeError::HeapOverflow,
-                            )
-                        })?;
+                        .reserve_destination()
+                        .map_err(|cause| runtime_error(&receiver.machine, cause))?;
                     // SAFETY: quiescent, exclusively borrowed machine; the parcel
                     // already points at this ledger's payloads.
                     let (relocated, _) = unsafe {

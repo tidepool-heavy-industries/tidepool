@@ -47,10 +47,72 @@ fn post_copy_failure(cause: DescriptorTraceError) -> RuntimeError {
     })
 }
 
+/// Only a newly appended destination can still be sealed by a copier.
+/// Frozen arenas can have forwarding headers, but their extents never change.
+#[derive(Default)]
+pub(crate) struct PreparedArenas {
+    arenas: Vec<DescriptorArena>,
+    /// Sum of sealed extents excluding the tail, which is read directly.
+    frozen_bytes: usize,
+}
+
+impl std::ops::Deref for PreparedArenas {
+    type Target = [DescriptorArena];
+
+    fn deref(&self) -> &Self::Target {
+        &self.arenas
+    }
+}
+
+impl PreparedArenas {
+    pub(super) fn bytes_used(&self) -> usize {
+        self.frozen_bytes + self.last().map_or(0, DescriptorArena::bytes_used)
+    }
+
+    pub(crate) fn reserve_destination(&mut self) -> Result<(), RuntimeError> {
+        self.arenas
+            .try_reserve(1)
+            .map_err(|_| RuntimeError::HeapOverflow)
+    }
+
+    pub(crate) fn push(&mut self, arena: DescriptorArena) {
+        let frozen_bytes = self.bytes_used();
+        self.arenas.push(arena);
+        self.frozen_bytes = frozen_bytes;
+    }
+
+    fn begin_copy(
+        &mut self,
+        destination: DescriptorArena,
+    ) -> (FrozenArenas<'_>, &mut DescriptorArena) {
+        self.push(destination);
+        let (tail, sources) = self
+            .arenas
+            .split_last_mut()
+            .expect("destination just appended");
+        let frozen = FrozenArenas {
+            arenas: sources,
+            bytes: self.frozen_bytes,
+        };
+        (frozen, tail)
+    }
+
+    pub(crate) fn pop(&mut self) -> Option<DescriptorArena> {
+        let arena = self.arenas.pop()?;
+        self.frozen_bytes -= self.last().map_or(0, DescriptorArena::bytes_used);
+        Some(arena)
+    }
+
+    fn finish_compaction(&mut self) {
+        self.arenas.drain(..self.arenas.len() - 1);
+        self.frozen_bytes = 0;
+    }
+}
+
 struct Previous<'a>(&'a [DescriptorArena]);
 
-// SAFETY: promotion exclusively borrows the owning OldSpace while this view is
-// used; it excludes the unfinished destination. Arenas never move their bytes.
+// SAFETY: this slice borrows only stable arenas. During promotion it
+// excludes the unfinished destination. Arenas never move their bytes.
 unsafe impl DescriptorOldSpace for Previous<'_> {
     fn admit(&self, encoded: usize) -> Result<Option<usize>, DescriptorTraceError> {
         for arena in self.0 {
@@ -67,27 +129,25 @@ unsafe impl DescriptorOldSpace for Previous<'_> {
 // borrow this owner while no promotion mutates the arena vector.
 unsafe impl DescriptorOldSpace for super::OldSpace {
     fn admit(&self, encoded: usize) -> Result<Option<usize>, DescriptorTraceError> {
-        for arena in &self.prepared_arenas {
-            if let Some(reference) = arena.admit(encoded)? {
-                return Ok(Some(reference));
-            }
-        }
-        Ok(None)
+        Previous(&self.prepared_arenas).admit(encoded)
     }
 }
 
-/// The arenas one compaction is evacuating. Source membership, unlike
-/// [`Previous`]'s stable-target admission, reports an object this copy has
-/// already forwarded as its own.
-struct RetiringArenas<'a>(&'a [DescriptorArena]);
+/// Arenas preceding a copy destination, including only their sealed bytes.
+/// Compaction treats these as sources and recognizes forwarded objects.
+/// Promotion uses [`Previous`] for stable-target admission instead.
+struct FrozenArenas<'a> {
+    arenas: &'a [DescriptorArena],
+    bytes: usize,
+}
 
-impl RetiringArenas<'_> {
+impl FrozenArenas<'_> {
     /// Whether `encoded` names storage inside the retiring arenas at all.
     /// Used to select which nursery fields are compaction roots; exactness is
     /// proven by the copier's own admission, not here.
     fn references_source(&self, encoded: usize) -> bool {
         let address = untag(encoded);
-        self.0
+        self.arenas
             .iter()
             .any(|arena| arena.allocation_range().contains(&address))
     }
@@ -98,7 +158,7 @@ impl RetiringArenas<'_> {
         machine: &'a MachineState,
     ) -> Result<RetiringPayloads<'a>, DescriptorTraceError> {
         let mut payloads = RetiringPayloads::new(machine);
-        for arena in self.0 {
+        for arena in self.arenas {
             arena.walk_sealed(|object, descriptor| {
                 if let Some(kind) = descriptor.external_kind() {
                     // SAFETY: walk_sealed proves the extent of this exact
@@ -119,12 +179,12 @@ impl RetiringArenas<'_> {
     }
 }
 
-// SAFETY: compaction exclusively borrows the owning OldSpace while this view
-// is used; it excludes the unfinished destination. Arenas never move their
-// bytes, and their sealed starts/extents were proven by `DescriptorArena::seal`.
-unsafe impl DescriptorSourceSpace for RetiringArenas<'_> {
+// SAFETY: the copier exclusively borrows the owning OldSpace. The frozen
+// slice excludes the destination, and its sealed starts and extents remain
+// valid at fixed addresses until the copy finishes.
+unsafe impl DescriptorSourceSpace for FrozenArenas<'_> {
     fn locate_start(&self, address: usize) -> Result<Option<usize>, DescriptorTraceError> {
-        for arena in self.0 {
+        for arena in self.arenas {
             if let Some(available) = arena.locate_start(address)? {
                 return Ok(Some(available));
             }
@@ -133,7 +193,7 @@ unsafe impl DescriptorSourceSpace for RetiringArenas<'_> {
     }
 
     fn covers_slot(&self, address: usize) -> bool {
-        self.0.iter().any(|arena| {
+        self.arenas.iter().any(|arena| {
             let range = arena.allocation_range();
             let end = address.saturating_add(std::mem::size_of::<*mut u8>());
             address < range.end && range.start < end
@@ -141,14 +201,14 @@ unsafe impl DescriptorSourceSpace for RetiringArenas<'_> {
     }
 
     fn overlaps_range(&self, start: usize, end: usize) -> bool {
-        self.0.iter().any(|arena| {
+        self.arenas.iter().any(|arena| {
             let range = arena.allocation_range();
             start < range.end && range.start < end
         })
     }
 
     fn source_bytes(&self) -> usize {
-        self.0.iter().map(DescriptorArena::bytes_used).sum()
+        self.bytes
     }
 }
 
@@ -232,7 +292,7 @@ impl super::OldSpace {
         }
         if before_bytes == 0 {
             // Empty arenas hold no object any slot could name.
-            for arena in self.prepared_arenas.drain(..) {
+            while let Some(arena) = self.prepared_arenas.pop() {
                 let range = arena.allocation_range();
                 machine.retire_old_space_arena(range.start as *const u8, range.end as *const u8);
             }
@@ -249,9 +309,11 @@ impl super::OldSpace {
         // Always restore the owning GcState, including terminal failure: a
         // partially forwarded source still holds live pointers.
         let outcome: Result<PreparedCompactionStats, RuntimeError> = (|| {
-            let mut payloads = RetiringArenas(&self.prepared_arenas)
-                .payloads(machine)
-                .map_err(preparation_error)?;
+            let source = FrozenArenas {
+                arenas: &self.prepared_arenas,
+                bytes: before_bytes,
+            };
+            let mut payloads = source.payloads(machine).map_err(preparation_error)?;
             let (snapshot, classes) = payloads.roots().into_classified_slots();
             let used = (vmctx.alloc_ptr as usize)
                 .checked_sub(state.active_start as usize)
@@ -268,7 +330,6 @@ impl super::OldSpace {
                 .try_reserve(snapshot.len())
                 .map_err(|_| RuntimeError::HeapOverflow)?;
             let nursery = {
-                let source = RetiringArenas(&self.prepared_arenas);
                 roots.extend(
                     snapshot
                         .iter()
@@ -298,22 +359,18 @@ impl super::OldSpace {
             };
             let arena = DescriptorArena::reserve(before_bytes, descriptors.iter().cloned())
                 .map_err(preparation_error)?;
-            self.prepared_arenas
-                .try_reserve(1)
-                .map_err(|_| RuntimeError::HeapOverflow)?;
+            self.prepared_arenas.reserve_destination()?;
             // Ownership/range publication precede mutation; a failed
             // destination remains owned but is never observed.
             let range = arena.allocation_range();
             machine.register_old_space_arena(range.start as *const u8, range.end as *const u8);
             machine.arm_write_barrier();
-            self.prepared_arenas.push(arena);
-            let last = self.prepared_arenas.len() - 1;
-            let (retiring, destination) = self.prepared_arenas.split_at_mut(last);
+            let (retiring, destination) = self.prepared_arenas.begin_copy(arena);
             let copied = compact_descriptor_arenas(
                 &roots,
-                &RetiringArenas(retiring),
+                &retiring,
                 payloads.wrapper_count(),
-                &mut destination[0],
+                destination,
                 &mut prepared.space,
                 Some(&nursery),
                 machine,
@@ -332,18 +389,18 @@ impl super::OldSpace {
                 machine.retire_old_space_arena(start, end);
             }
             machine.bump_gc_generation();
+            self.prepared_arenas.finish_compaction();
             if copied.bytes_copied == 0 {
                 // Nothing is live in old space: keep no empty arena either.
-                let range = self.prepared_arenas[last].allocation_range();
+                let empty = self.prepared_arenas.pop().expect("compaction destination");
+                let range = empty.allocation_range();
                 machine.retire_old_space_arena(range.start as *const u8, range.end as *const u8);
-                self.prepared_arenas.clear();
                 return Ok(PreparedCompactionStats {
                     before_bytes,
                     after_bytes: 0,
                     reclaimed_bytes: before_bytes,
                 });
             }
-            self.prepared_arenas.drain(..last);
             // Re-register the old-to-young edges at their copied addresses.
             // External owners kept by the copy already provide their slots.
             self.prepared_arenas[0]
@@ -491,17 +548,13 @@ impl super::OldSpace {
             }
             let arena = DescriptorArena::reserve(used, descriptors.iter().cloned())
                 .map_err(preparation_error)?;
-            self.prepared_arenas
-                .try_reserve(1)
-                .map_err(|_| RuntimeError::HeapOverflow)?;
+            self.prepared_arenas.reserve_destination()?;
             // Ownership/range publication precede mutation; a failed destination
             // remains owned but is never observed by a terminal invocation.
             let range = arena.allocation_range();
             machine.register_old_space_arena(range.start as *const u8, range.end as *const u8);
             machine.arm_write_barrier();
-            self.prepared_arenas.push(arena);
-            let last = self.prepared_arenas.len() - 1;
-            let (previous, destination) = self.prepared_arenas.split_at_mut(last);
+            let (previous, destination) = self.prepared_arenas.begin_copy(arena);
             let spare = std::slice::from_raw_parts_mut(
                 prepared.spare.as_mut_ptr().cast::<u8>(),
                 prepared.spare.len() * 8,
@@ -512,9 +565,9 @@ impl super::OldSpace {
                 state.active_start,
                 used,
                 spare,
-                &mut destination[0],
+                destination,
                 &mut prepared.space,
-                Some(&Previous(previous)),
+                Some(&Previous(previous.arenas)),
                 machine,
             )
             .map_err(|error| match error {
@@ -559,7 +612,7 @@ unsafe fn scan_nursery_edges(
     external: &dyn ExternalPayloadOwner,
     start: *mut u8,
     used: usize,
-    source: &RetiringArenas<'_>,
+    source: &FrozenArenas<'_>,
     payloads: &mut RetiringPayloads<'_>,
     roots: &mut Vec<*mut *mut u8>,
 ) -> Result<NurseryObjects, RuntimeError> {
@@ -641,6 +694,58 @@ mod tests {
     use tidepool_repr::execution_schema::{
         Architecture, Endianness, StorageLayout, TargetDescriptor,
     };
+
+    #[test]
+    fn sealed_bytes_follow_copy_destinations_and_rollback() {
+        let target = tidepool_repr::execution_schema::testing::target();
+        let layout = StorageLayout::for_reps(&target, &[]).unwrap();
+        let leaf = Arc::new(ObjectDescriptor::constructor(1, layout, None).unwrap());
+        let extent = leaf.allocation_extent() as usize;
+        let reserve = || DescriptorArena::reserve(extent * 4, [leaf.clone()]).unwrap();
+        let seal = |arena: &mut DescriptorArena, count| {
+            for object in arena.destination().chunks_exact_mut(extent).take(count) {
+                // SAFETY: one complete, otherwise empty leaf per chunk.
+                unsafe { leaf.initialize_header(object.as_mut_ptr()) };
+            }
+            arena.seal(extent * count).unwrap();
+        };
+        let check = |arenas: &PreparedArenas, count| {
+            let sealed = arenas
+                .iter()
+                .map(DescriptorArena::bytes_used)
+                .sum::<usize>();
+            assert_eq!(sealed, count * extent);
+            assert_eq!(arenas.bytes_used(), sealed);
+        };
+        let mut arenas = PreparedArenas::default();
+        check(&arenas, 0);
+        for n in [1, 2] {
+            let (_, tail) = arenas.begin_copy(reserve());
+            seal(tail, n);
+        }
+        check(&arenas, 3);
+
+        // Imports arrive pre-sealed. Refusal restores the previous tail.
+        let mut parcel = reserve();
+        seal(&mut parcel, 4);
+        arenas.push(parcel);
+        check(&arenas, 7);
+        arenas.pop().unwrap();
+        check(&arenas, 3);
+
+        // A failed copy can leave an owned, unsealed destination.
+        let (_, tail) = arenas.begin_copy(reserve());
+        assert!(tail.seal(5 * extent).is_err());
+        check(&arenas, 3);
+        let (retiring, tail) = arenas.begin_copy(reserve());
+        seal(tail, 2);
+        assert_eq!(retiring.source_bytes(), 3 * extent);
+        check(&arenas, 5);
+        arenas.finish_compaction();
+        check(&arenas, 2);
+        arenas.pop().unwrap();
+        check(&arenas, 0);
+    }
 
     fn compact_shared_payload(nursery_alias: bool) {
         let target = TargetDescriptor {

@@ -154,8 +154,8 @@ impl Drop for OwnedRootCell {
 
 /// Prepared descriptor arenas owned by one invocation.
 pub struct OldSpace {
-    /// Descriptor arenas retained by invocation-local promotion.
-    pub(crate) prepared_arenas: Vec<tidepool_heap::descriptor_region::DescriptorArena>,
+    /// Descriptor arenas retained by promotion and parcel import.
+    pub(crate) prepared_arenas: prepared::PreparedArenas,
 }
 
 // SAFETY: the owner moves only while quiescent; its raw pointers are accessed
@@ -171,16 +171,13 @@ impl Default for OldSpace {
 impl OldSpace {
     pub fn new() -> Self {
         Self {
-            prepared_arenas: Vec::new(),
+            prepared_arenas: prepared::PreparedArenas::default(),
         }
     }
 
     /// Bytes retained in prepared descriptor arenas.
     pub fn prepared_bytes_used(&self) -> usize {
-        self.prepared_arenas
-            .iter()
-            .map(tidepool_heap::descriptor_region::DescriptorArena::bytes_used)
-            .sum()
+        self.prepared_arenas.bytes_used()
     }
 }
 
