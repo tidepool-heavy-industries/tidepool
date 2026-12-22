@@ -15012,6 +15012,20 @@ mod authored_publication_tests {
             .action
     }
 
+    fn prepare_startup_fixture(
+        session: &mut TestSession,
+        source: &Arc<super::super::RuntimeLexicalScopeLease>,
+        fail: bool,
+    ) -> PreparedStartupEntry {
+        source_action(session, source, |session, _| {
+            session.prepare_startup_entry_installed(
+                startup_code(fail),
+                StartupCompileIdentity::Fixture,
+            )
+        })
+        .unwrap()
+    }
+
     #[test]
     fn startup_requires_compiler_seal_before_native_install() {
         let code = startup_code(false);
@@ -15033,9 +15047,8 @@ mod authored_publication_tests {
     #[test]
     fn startup_prepare_defers_authored_failure_until_consumption() {
         let (_root, mut session) = startup_session();
-        let entry = session
-            .prepare_startup_entry_installed(startup_code(true), StartupCompileIdentity::Fixture)
-            .unwrap();
+        let source = session.mint_isolated_scope_with_lease().unwrap();
+        let entry = prepare_startup_fixture(&mut session, &source, true);
         assert!(
             session.parked.is_empty(),
             "preparation does not run an authored entry"
@@ -15052,9 +15065,8 @@ mod authored_publication_tests {
     #[test]
     fn startup_accepts_public_epoch_activation_but_rejects_native_mutation() {
         let (_root, mut session) = startup_session();
-        let entry = session
-            .prepare_startup_entry_installed(startup_code(false), StartupCompileIdentity::Fixture)
-            .unwrap();
+        let source = session.mint_isolated_scope_with_lease().unwrap();
+        let entry = prepare_startup_fixture(&mut session, &source, false);
         session.state.advance_public_visibility(ScopeId::ROOT);
         session
             .state
@@ -15071,15 +15083,17 @@ mod authored_publication_tests {
             ),
             Ok(ResidentOutcome::Completed { .. })
         ));
-        let entry = session
-            .prepare_startup_entry_installed(startup_code(false), StartupCompileIdentity::Fixture)
-            .unwrap();
-        let binding = crate::session::prepared::tests::rooted_publication_fixture(
-            &mut session.state,
-            "new",
-            401,
-        );
-        session.state.bind(binding).unwrap();
+        // The transfer invalidated the old owner's source lease.
+        let source = session.mint_isolated_scope_with_lease().unwrap();
+        let entry = prepare_startup_fixture(&mut session, &source, false);
+        source_action(&mut session, &source, |session, _| {
+            let binding = crate::session::prepared::tests::rooted_publication_fixture(
+                &mut session.state,
+                "new",
+                401,
+            );
+            session.state.bind(binding).unwrap();
+        });
         assert!(matches!(
             tidepool_testing::with_settlement(
                 |settlement| session.run_startup_entry(entry, settlement)
@@ -15247,14 +15261,13 @@ mod authored_publication_tests {
     #[test]
     fn startup_rejects_changed_original_source_inventory() {
         let (_root, mut session) = startup_session();
+        let source = session.mint_isolated_scope_with_lease().unwrap();
         let (producer, keys, _placement) =
             crate::session::prepared::tests::install_source_publication_fixture(
                 &mut session.state,
                 ScopeId::ROOT,
             );
-        let entry = session
-            .prepare_startup_entry_installed(startup_code(false), StartupCompileIdentity::Fixture)
-            .unwrap();
+        let entry = prepare_startup_fixture(&mut session, &source, false);
         assert!(session
             .state
             .retire_failed_turn_source_instances(ScopeId::ROOT, &keys));
@@ -15270,10 +15283,9 @@ mod authored_publication_tests {
     #[test]
     fn startup_rejects_foreign_machine_scope_and_realm() {
         let (_root, mut session) = startup_session();
+        let source = session.mint_isolated_scope_with_lease().unwrap();
         let (_foreign_root, mut foreign) = startup_session();
-        let entry = session
-            .prepare_startup_entry_installed(startup_code(false), StartupCompileIdentity::Fixture)
-            .unwrap();
+        let entry = prepare_startup_fixture(&mut session, &source, false);
         assert!(matches!(
             tidepool_testing::with_settlement(
                 |settlement| foreign.run_startup_entry(entry, settlement)
@@ -15281,9 +15293,7 @@ mod authored_publication_tests {
             Err(ResidentError::ForeignCustody)
         ));
         session.settle_dropped_custody();
-        let entry = session
-            .prepare_startup_entry_installed(startup_code(false), StartupCompileIdentity::Fixture)
-            .unwrap();
+        let entry = prepare_startup_fixture(&mut session, &source, false);
         session
             .set_run_context(SessionRunContext {
                 resource_scope: RealmId::fresh(),
@@ -15298,9 +15308,7 @@ mod authored_publication_tests {
         ));
         session.set_run_context(SessionRunContext::ROOT).unwrap();
         session.settle_dropped_custody();
-        let entry = session
-            .prepare_startup_entry_installed(startup_code(false), StartupCompileIdentity::Fixture)
-            .unwrap();
+        let entry = prepare_startup_fixture(&mut session, &source, false);
         let scope = session.mint_isolated_scope();
         session
             .set_run_context(SessionRunContext {
