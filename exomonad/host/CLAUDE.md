@@ -54,7 +54,11 @@ keeps the final stop result failed while independent eligible owners settle.
 Optional resource-observation publication failure joins that aggregate after
 authenticated compiler selection; it never prevents independent cleanup.
 Missing receipts, failed publication and lost compiler owners never become
-success through process absence.
+success through process absence. Host restart may issue a fresh owner after
+the exact selected service reports confirmed resource retirement, even when
+execution failed. Canonical stop records that failure as `compiler_service`
+and independently records `compiler_retirement` before releasing the compiler
+controller and run slice. The prior owner keeps its original failure report.
 
 Startup observation carries the supervisor-selected root and its terminal result
 independently of browser attachment. The graph and exact retirement event feed

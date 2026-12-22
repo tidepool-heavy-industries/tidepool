@@ -274,7 +274,7 @@ impl HostCommandError {
     }
 }
 
-/// The first unconfirmed step in the existing ordered run shutdown.
+/// A shutdown observation. A service failure can coexist with confirmed retirement.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RunCleanupStage {
@@ -283,6 +283,7 @@ pub enum RunCleanupStage {
     HostRelease,
     HostCleanup,
     CompilerRetirement,
+    CompilerService,
     TmuxRemoval,
     RunSliceRetirement,
 }
@@ -295,6 +296,7 @@ impl std::fmt::Display for RunCleanupStage {
             Self::HostRelease => "physical host release",
             Self::HostCleanup => "host cleanup receipt",
             Self::CompilerRetirement => "compiler retirement",
+            Self::CompilerService => "compiler service outcome",
             Self::TmuxRemoval => "tmux removal",
             Self::RunSliceRetirement => "run slice retirement",
         })
@@ -367,6 +369,32 @@ impl RunCleanupLedger {
             }
         }
     }
+    /// Only an unresolved retirement keeps the controller and run slice
+    /// live. A failed service still fails the operation after physical cleanup.
+    fn record_compiler(
+        &mut self,
+        result: Result<tidepool_extract_cmd::CompilerServiceRetirement, Box<dyn std::error::Error>>,
+    ) -> bool {
+        use tidepool_extract_cmd::CompilerServiceRetirement;
+        let retirement = match result {
+            Ok(retirement) => retirement,
+            Err(error) => return self.record(RunCleanupStage::CompilerRetirement, Err(error)),
+        };
+        self.record(RunCleanupStage::CompilerRetirement, Ok(()));
+        let failure = match retirement {
+            CompilerServiceRetirement::Successful => return true,
+            CompilerServiceRetirement::ActionFailed => "compiler owner action failed",
+            CompilerServiceRetirement::DaemonFailed => "compiler daemon failed",
+        };
+        self.record(
+            RunCleanupStage::CompilerService,
+            Err(runtime_error(format!(
+                "{failure} before retirement, see owned-service.json"
+            ))),
+        );
+        true
+    }
+
     fn finish(self, compiler_owner: &Path) -> Result<Option<PathBuf>, RunCleanupFailure> {
         let mut failures = self.failures.into_iter();
         match failures.next() {
@@ -2389,8 +2417,7 @@ async fn stop_run_resources(
         Err(error) => Err(error.into()),
     };
     observations.record(RunCleanupStage::HostCleanup, host_cleanup);
-    let compiler_retired =
-        observations.record(RunCleanupStage::CompilerRetirement, compiler.stop().await);
+    let compiler_retired = observations.record_compiler(compiler.stop().await);
     // The compiler's tmux controller and run slice both carry its process
     // lifetime. Neither is independent cleanup while retirement is unconfirmed.
     if compiler_retired {
@@ -7583,6 +7610,119 @@ mod tests {
                 .map(String::as_str),
             Some("/tmp/run/compiler.sock")
         );
+    }
+
+    #[tokio::test]
+    async fn compiler_owner_can_follow_fully_settled_worker_replacement_failure() {
+        use std::os::unix::fs::PermissionsExt;
+        use tidepool_extract_cmd as compiler;
+        use tidepool_toolchain::toolchain::CompilerDeploymentConfiguration;
+
+        let root = tempfile::tempdir_in("/tmp").unwrap();
+        let run = root.path();
+        let socket = run.join("compiler.sock");
+        let frontend = std::env::var_os("TIDEPOOL_EXTRACT").unwrap();
+        let worker = run.join("worker");
+        std::fs::copy(
+            std::env::var_os("TIDEPOOL_EXTRACT_WORKER").unwrap(),
+            &worker,
+        )
+        .unwrap();
+        let deployment = CompilerDeploymentConfiguration::from_env().unwrap();
+        let source = run.join("OwnerRecovery.hs");
+        let mut prior = None;
+        for (first, value) in [(true, 41), (false, 42)] {
+            let service = compiler_service::CompilerService::issue(run).unwrap();
+            std::fs::set_permissions(&worker, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let mut command = compiler::compiler_process_command(&frontend);
+            for key in compiler::fresh_compiler_owner_environment_keys() {
+                command.env_remove(key);
+            }
+            command.env("TIDEPOOL_EXTRACT_WORKER", &worker).args(
+                compiler::owned_daemon_serve_arguments(
+                    service.owner(),
+                    &socket,
+                    &run.join(format!("{value}.log")),
+                    "owner-recovery",
+                    1,
+                    Some(if first {
+                        1
+                    } else {
+                        compiler::SESSION_WORKER_RSS_CEILING_MB
+                    }),
+                    compiler::CompilerJobAllowances {
+                        lanes: std::num::NonZeroU32::new(2),
+                        ..Default::default()
+                    },
+                ),
+            );
+            let mut child = tokio::process::Command::from(command)
+                .kill_on_drop(true)
+                .spawn()
+                .unwrap();
+            service.wait_ready(&deployment).await.unwrap();
+            let live = compiler::read_owned_compiler_service_report(service.owner()).unwrap();
+            assert!(service.can_reuse(&deployment).unwrap());
+            if let Some(previous) = &prior {
+                assert!(!live.same_service_as(previous));
+            }
+            if first {
+                // The one-MiB RSS ceiling forces rotation after END. Only the
+                // replacement exec of this private worker inode will fail.
+                std::fs::set_permissions(&worker, std::fs::Permissions::from_mode(0o600)).unwrap();
+            }
+            std::fs::write(
+                &source,
+                format!("module OwnerRecovery where\nimport Tidepool.Prelude\nresult :: Int\nresult = {value}\n"),
+            ).unwrap();
+            let products = run.join(format!("products-{value}"));
+            let output = tokio::process::Command::new(&frontend)
+                .arg("--connect")
+                .arg(&socket)
+                .arg(&source)
+                .arg("--output-dir")
+                .arg(&products)
+                .args(["--target", "result", "--include"])
+                .arg(std::env::var_os("TIDEPOOL_PRELUDE_DIR").unwrap())
+                .kill_on_drop(true)
+                .output()
+                .await
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(products.join("result.prepared.cbor").is_file());
+            if !first {
+                assert_eq!(
+                    service.stop().await.unwrap(),
+                    compiler::CompilerServiceRetirement::Successful
+                );
+            }
+            let status = tokio::time::timeout(Duration::from_secs(45), child.wait())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(status.success(), !first);
+            let terminal = compiler::read_owned_compiler_service_report(service.owner()).unwrap();
+            assert!(live.same_service_as(&terminal));
+            assert!(terminal.is_finished());
+            assert_eq!(terminal.is_retired_successfully(), !first);
+            assert!(!socket.try_exists().unwrap());
+            if first {
+                let mut cleanup = RunCleanupLedger::default();
+                assert!(cleanup.record_compiler(service.stop().await));
+                let failure = cleanup.finish(service.owner()).unwrap_err();
+                assert_eq!(failure.stage, RunCleanupStage::CompilerService);
+                assert_eq!(
+                    failure.confirmed_stages,
+                    [RunCleanupStage::CompilerRetirement]
+                );
+            }
+            assert!(!service.can_reuse(&deployment).unwrap(), "{terminal:?}");
+            prior = Some(terminal);
+        }
     }
 
     #[tokio::test]

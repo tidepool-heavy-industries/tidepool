@@ -6,7 +6,9 @@ use std::path::{Path, PathBuf};
 
 use super::runtime_error;
 use serde::{Deserialize, Serialize};
-use tidepool_extract_cmd::{CompilerIdentity, OwnedCompilerServiceReport};
+use tidepool_extract_cmd::{
+    CompilerIdentity, CompilerServiceRetirement, OwnedCompilerServiceReport,
+};
 use tidepool_toolchain::toolchain::CompilerDeploymentConfiguration;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -153,7 +155,7 @@ impl CompilerService {
             Ok(_) => {
                 let prior = Self::read(run_root)?;
                 let report = prior.report()?;
-                if !report.is_retired_successfully() {
+                if report.retirement().is_none() {
                     return Err(prior.refusal("predecessor compiler retirement is unconfirmed"));
                 }
             }
@@ -189,11 +191,7 @@ impl CompilerService {
     fn report(&self) -> Result<OwnedCompilerServiceReport> {
         let report = tidepool_extract_cmd::read_owned_compiler_service_report(&self.owner)
             .map_err(|error| self.refusal(error))?;
-        if report
-            .socket_path
-            .as_deref()
-            .is_some_and(|socket| socket != self.socket)
-        {
+        if report.socket_path.as_deref() != Some(self.socket.as_path()) {
             return Err(self.refusal("compiler report selects a different socket"));
         }
         Ok(report)
@@ -204,12 +202,12 @@ impl CompilerService {
         report: &OwnedCompilerServiceReport,
         deployment: &CompilerDeploymentConfiguration,
     ) -> Result<CompilerIdentity> {
+        if report.socket_path.as_deref() != Some(self.socket.as_path()) || !report.is_ready() {
+            return Err(self.refusal("compiler owner has no matching ready endpoint"));
+        }
         let actual = tidepool_extract_cmd::preflight_compiler_daemon(&self.socket)
             .map_err(|error| self.refusal(error))?;
-        if report.socket_path.as_deref() != Some(self.socket.as_path())
-            || !report.is_ready()
-            || !report.matches_endpoint(&actual)
-        {
+        if !report.matches_endpoint(&actual) {
             return Err(self.refusal("compiler endpoint differs from its owning service report"));
         }
         deployment.admit_service_preflight(&actual)?;
@@ -219,7 +217,7 @@ impl CompilerService {
     /// False means a positively settled predecessor, never a failed observation.
     pub(super) fn can_reuse(&self, deployment: &CompilerDeploymentConfiguration) -> Result<bool> {
         let report = self.report()?;
-        if report.is_retired_successfully() {
+        if report.retirement().is_some() {
             return Ok(false);
         }
         self.admit(&report, deployment)?;
@@ -291,14 +289,14 @@ impl CompilerService {
         })
     }
 
-    pub(super) async fn stop(&self) -> Result<()> {
+    pub(super) async fn stop(&self) -> Result<CompilerServiceRetirement> {
         let selected = self.report()?;
-        if selected.is_retired_successfully() {
-            return Ok(());
+        if let Some(retirement) = selected.retirement() {
+            return Ok(retirement);
         }
-        if selected.is_finished() {
+        if !selected.is_ready() {
             return Err(self.refusal(format!(
-                "compiler owner retained an unsettled terminal: {selected:?}"
+                "compiler owner has neither readiness nor confirmed retirement: {selected:?}"
             )));
         }
         let actual = tidepool_extract_cmd::preflight_compiler_daemon(&self.socket)
@@ -317,8 +315,8 @@ impl CompilerService {
             if !selected.same_service_as(&report) {
                 return Err(self.refusal("compiler service identity changed while stopping"));
             }
-            if report.is_retired_successfully() {
-                return Ok(());
+            if let Some(retirement) = report.retirement() {
+                return Ok(retirement);
             }
             if report.is_finished() || tokio::time::Instant::now() >= deadline {
                 return Err(self.refusal(format!("compiler retirement was not confirmed; STOP request: {stop:?}; report: {report:?}")));
