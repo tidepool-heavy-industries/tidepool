@@ -11406,14 +11406,13 @@ where
                 }
             }
         }
-        let mut provenance = (*entry.provenance).clone();
+        let mut provenance = Arc::clone(&entry.provenance);
         if let Some(additional) = additional_provenance {
-            provenance
+            Arc::make_mut(&mut provenance)
                 .merge(additional)
                 .map_err(ResidentError::from)
                 .map_err(ResidentResumeError::Rejected)?;
         }
-        let provenance = Arc::new(provenance);
         // The machine is authoritative on whether the frame was actually
         // consumed: `resume_continuation` NF-forces a data-kinded answer BEFORE
         // removing the frame (A5), and on a retryable rejection leaves it

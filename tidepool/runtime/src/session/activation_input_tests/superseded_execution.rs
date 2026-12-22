@@ -1178,7 +1178,12 @@ fn selected_return_survives_same_item_reparking_without_authorizing_tail() {
         .capture_checked_return_owner(&resident.state)
         .unwrap();
     let proof = retire_return(&resident, owner);
+    let original = resident.parked_program_provenance(&hole).unwrap();
     let second = suspended(resident.resume_classified(hole, (), &mut |_| {}).unwrap());
+    assert!(Arc::ptr_eq(
+        &original,
+        &resident.parked_program_provenance(&second).unwrap()
+    ));
     assert!(
         matches!(resident.resume_classified(second, (), &mut |_| {}).unwrap(), ResidentOutcome::SupersededReturn { bindings, result: None, .. } if bindings.is_empty())
     );
