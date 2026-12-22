@@ -74,15 +74,12 @@ fn declaration_hidden_custody_survives_guard_retirement_and_publication_without_
     let projected = table
         .prepared_declaration_projection(&tree, Some(&origin), &changes)
         .unwrap();
-    let witness = projected.scope_witness().clone();
     assert!(projected
         .visible_changes()
         .all(|(_, entry)| entry.is_none()));
     assert_eq!(table.scope_witness(&tree, private), Some(before));
     assert_eq!(table.lease_count(input), 1);
-    let snapshot = table
-        .prepared_scope_snapshot_in(&tree, private, Some(&origin), Some(&changes))
-        .unwrap();
+    let (witness, snapshot) = projected.into_scope_facts().unwrap();
     let ready = table
         .reserve_declaration(&tree, Some(origin), changes)
         .unwrap();
@@ -251,13 +248,10 @@ fn declaration_custody_accepts_exact_ancestor_frozen_and_promoted_support() {
                 &[id],
             )
             .unwrap();
-        let predicted = table
+        let (predicted, snapshot) = table
             .prepared_declaration_projection(&tree, Some(&origin), &changes)
             .unwrap()
-            .scope_witness()
-            .clone();
-        let snapshot = table
-            .prepared_scope_snapshot_in(&tree, scope, Some(&origin), Some(&changes))
+            .into_scope_facts()
             .unwrap();
         let ready = table
             .reserve_declaration(&tree, Some(origin), changes)
@@ -654,15 +648,16 @@ fn declaration_frozen_support_forks_exact_ids_and_excludes_unaccepted_owners() {
     let publication = table
         .prepare_authored_source_publication_in(&tree, source, public, &[], &[], &[owner.clone()])
         .unwrap();
-    let predicted = table
+    let (predicted_witness, predicted) = table
         .prepared_promotion_projection(&tree, &publication)
         .unwrap()
-        .scope_snapshot()
+        .into_scope_facts()
         .unwrap();
     table
         .reserve_promotion(&tree, publication)
         .unwrap()
         .commit();
+    assert_eq!(table.scope_witness(&tree, public), Some(predicted_witness));
     assert_eq!(table.scope_snapshot(&tree, public).unwrap(), predicted);
     check_domains(&table, &tree, public, &owner);
     assert_eq!(table.lease_count(unrelated), 1);
@@ -818,7 +813,6 @@ fn prepared_declaration_projection_matches_committed_observation_and_name_histor
                         .prepared_declaration_projection(&tree, origin.as_ref(), &changes)
                         .unwrap();
                     assert_eq!(projection.target_scope(), target);
-                    let predicted = projection.scope_witness().clone();
                     let selections = projection
                         .visible_changes()
                         .map(|(name, entry)| {
@@ -829,6 +823,7 @@ fn prepared_declaration_projection_matches_committed_observation_and_name_histor
                         selections.keys().cloned().collect::<BTreeSet<_>>(),
                         removals.iter().cloned().collect()
                     );
+                    let (predicted, projected_snapshot) = projection.into_scope_facts().unwrap();
                     assert_eq!(table.scope_snapshot(&tree, target).unwrap(), before);
                     assert_eq!(table.scope_witness(&tree, target).unwrap(), before_witness);
                     assert_eq!(table.mutation_revision(), before_revision);
@@ -837,6 +832,7 @@ fn prepared_declaration_projection_matches_committed_observation_and_name_histor
                         ready.commit();
                     });
                     assert_eq!(table.scope_witness(&tree, target), Some(predicted));
+                    assert_eq!(table.scope_snapshot(&tree, target), Ok(projected_snapshot));
                     for (name, selected) in selections {
                         assert_eq!(
                             table
@@ -1185,13 +1181,12 @@ proptest! {
             let before = table.scope_witness(&tree, target).unwrap();
             let token = table.prepare_exact_binding_promotion_in(source, target, &ids).unwrap();
             let token = table.prepare_binding_publication_removals(token, &removals).unwrap();
-            let predicted = table.prepared_promotion_scope_witness(&tree, &token).unwrap();
             let projection = table.prepared_promotion_projection(&tree, &token).unwrap();
-            let predicted_snapshot = projection.scope_snapshot().unwrap();
             prop_assert_eq!(projection.target_scope(), target);
             let projected_changes = projection.visible_changes()
                 .map(|(name, entry)| (name.0.clone(), entry.map(|entry| entry.id)))
                 .collect::<BTreeMap<_, _>>();
+            let (predicted, predicted_snapshot) = projection.into_scope_facts().unwrap();
             let expected_touched = ids.iter().map(|id| table.get(*id).unwrap().name.0.clone())
                 .chain(removals.iter().cloned()).collect::<BTreeSet<_>>();
             prop_assert_eq!(projected_changes.keys().cloned().collect::<BTreeSet<_>>(), expected_touched);
@@ -1270,7 +1265,7 @@ fn prepared_promotion_witness_refuses_exhaustion_before_mutation() {
         let before = table.scope_witness(&tree, target);
         let before_visible = visible(&table, &tree, target);
         assert!(matches!(
-            table.prepared_promotion_scope_witness(&tree, &token),
+            table.prepared_promotion_projection(&tree, &token),
             Err(BindingPromotionError::MutationWitnessExhausted { revision: observed, advances })
                 if observed == revision && advances == 2
         ));
@@ -1288,8 +1283,10 @@ fn prepared_promotion_witness_refuses_exhaustion_before_mutation() {
     let token = table
         .prepare_exact_binding_promotion_in(source, target, &[id])
         .unwrap();
-    let predicted = table
-        .prepared_promotion_scope_witness(&tree, &token)
+    let (predicted, _) = table
+        .prepared_promotion_projection(&tree, &token)
+        .unwrap()
+        .into_scope_facts()
         .unwrap();
     let ready = table.reserve_promotion(&tree, token).unwrap();
     without_allocations(|| {

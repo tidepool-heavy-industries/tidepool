@@ -210,6 +210,7 @@ pub struct PreparedPromotionProjection<'a> {
     table: &'a BindingTable,
     tree: &'a ScopeTree,
     prepared: &'a PreparedBindingPromotion,
+    witness: BindingScopeWitness,
 }
 
 impl<'a> PreparedPromotionProjection<'a> {
@@ -239,15 +240,20 @@ impl<'a> PreparedPromotionProjection<'a> {
 
     /// Exact post-commit scope facts for this prepared promotion. Newly added
     /// custody is frozen; only the target's own mutable observations are followed.
-    pub fn scope_snapshot(&self) -> Result<BindingScopeSnapshot, BindingPromotionError> {
-        let mut snapshot = self.table.scope_snapshot(self.tree, self.target_scope())?;
-        snapshot
-            .dependencies
-            .extend(self.prepared.custody.added.iter().copied());
-        snapshot.dependencies.sort_by_key(|id| id.raw());
-        snapshot.dependencies.dedup();
-        snapshot.selection = self.prepared.selection.clone();
-        Ok(snapshot)
+    pub fn into_scope_facts(
+        self,
+    ) -> Result<(BindingScopeWitness, BindingScopeSnapshot), BindingPromotionError> {
+        let scope = self.target_scope();
+        self.table
+            .validate_source_domain_selection_in(self.tree, scope)?;
+        let snapshot = self.table.build_scope_snapshot(
+            self.tree,
+            scope,
+            &[],
+            Some(&self.prepared.custody),
+            self.prepared.selection.clone(),
+        );
+        Ok((self.witness, snapshot))
     }
 }
 
@@ -281,7 +287,7 @@ pub struct PreparedDeclarationProjection<'a> {
     table: &'a BindingTable,
     tree: &'a ScopeTree,
     changes: &'a PreparedDeclarationBindingChanges,
-    _origin: Option<&'a PreparedSourceOwnerOrigin>,
+    origin: Option<&'a PreparedSourceOwnerOrigin>,
     witness: BindingScopeWitness,
 }
 
@@ -290,8 +296,23 @@ impl<'a> PreparedDeclarationProjection<'a> {
         self.changes.names.scope
     }
 
-    pub fn scope_witness(&self) -> &BindingScopeWitness {
+    #[cfg(test)]
+    fn scope_witness(&self) -> &BindingScopeWitness {
         &self.witness
+    }
+
+    /// Freeze the exact source selection and observation graph only when
+    /// the caller needs a complete post-commit scope.
+    pub fn into_scope_facts(
+        self,
+    ) -> Result<(BindingScopeWitness, BindingScopeSnapshot), BindingPromotionError> {
+        let snapshot = self.table.prepared_scope_snapshot_in(
+            self.tree,
+            self.target_scope(),
+            self.origin,
+            Some(self.changes),
+        )?;
+        Ok((self.witness, snapshot))
     }
 
     pub fn visible_changes(
@@ -1711,7 +1732,7 @@ impl BindingTable {
             table: self,
             tree,
             changes,
-            _origin: origin,
+            origin,
             witness,
         })
     }
@@ -1759,22 +1780,6 @@ impl BindingTable {
         tree: &'a ScopeTree,
         prepared: &'a PreparedBindingPromotion,
     ) -> Result<PreparedPromotionProjection<'a>, BindingPromotionError> {
-        self.prepared_promotion_scope_witness(tree, prepared)?;
-        Ok(PreparedPromotionProjection {
-            table: self,
-            tree,
-            prepared,
-        })
-    }
-
-    /// The exact witness after this already-prepared promotion commits. The
-    /// caller retains the same exclusive checkout through publication; this
-    /// performs no binding or dependency enumeration and does not mutate state.
-    pub fn prepared_promotion_scope_witness(
-        &self,
-        tree: &ScopeTree,
-        prepared: &PreparedBindingPromotion,
-    ) -> Result<BindingScopeWitness, BindingPromotionError> {
         let scope = prepared.plan.target;
         let revision = self.promotion_revision(prepared)?;
         if !tree.is_live(prepared.plan.source) {
@@ -1789,7 +1794,12 @@ impl BindingTable {
             .find(|(owner, _)| *owner == scope)
             .ok_or(BindingPromotionError::UnverifiableSourceSelection)?;
         *target_revision = revision;
-        Ok(witness)
+        Ok(PreparedPromotionProjection {
+            table: self,
+            tree,
+            prepared,
+            witness,
+        })
     }
 
     /// Recompute the relevant observation closure and retain exact source
@@ -1805,7 +1815,7 @@ impl BindingTable {
 
     /// Semantic view used to prepare the durable prefix without publishing the
     /// staged declaration's names, observations, or source origin.
-    pub fn prepared_scope_snapshot_in(
+    fn prepared_scope_snapshot_in(
         &self,
         tree: &ScopeTree,
         scope: ScopeId,
@@ -1822,19 +1832,25 @@ impl BindingTable {
                 .cloned()
                 .unwrap_or_else(|| SourceSelectionView::for_scope(scope))
         });
-        Ok(self.build_scope_snapshot(tree, scope, changes, selection))
+        Ok(self.build_scope_snapshot(
+            tree,
+            scope,
+            changes
+                .map(|p| p.observations.as_slice())
+                .unwrap_or_default(),
+            changes.and_then(|p| p.custody.as_ref()),
+            selection,
+        ))
     }
 
     fn build_scope_snapshot(
         &self,
         tree: &ScopeTree,
         scope: ScopeId,
-        changes: Option<&PreparedDeclarationBindingChanges>,
+        excluded: &[SessionVarId],
+        custody: Option<&PreparedBindingCustody>,
         selection: SourceSelectionView,
     ) -> BindingScopeSnapshot {
-        let excluded = changes
-            .map(|p| p.observations.as_slice())
-            .unwrap_or_default();
         let owners = if self.tips.contains_key(&scope) {
             vec![scope]
         } else {
@@ -1862,8 +1878,7 @@ impl BindingTable {
                     .copied(),
             )
             .chain(
-                changes
-                    .and_then(|changes| changes.custody.as_ref())
+                custody
                     .into_iter()
                     .flat_map(|custody| custody.added.iter().copied()),
             )
@@ -1921,7 +1936,7 @@ impl BindingTable {
         let id = self.bind_in(scope, entry)?;
         Ok((
             id,
-            Arc::new(self.build_scope_snapshot(tree, scope, None, selection)),
+            Arc::new(self.build_scope_snapshot(tree, scope, &[], None, selection)),
         ))
     }
 
@@ -1966,7 +1981,7 @@ impl BindingTable {
         let retired = self.retire_owner(id);
         Ok((
             retired,
-            Arc::new(self.build_scope_snapshot(tree, scope, None, selection)),
+            Arc::new(self.build_scope_snapshot(tree, scope, &[], None, selection)),
         ))
     }
 

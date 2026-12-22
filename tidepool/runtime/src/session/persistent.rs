@@ -2302,20 +2302,31 @@ impl PersistentSession {
             tidepool_toolchain::timing::HostWorkCounter::WorldKeyFactRead,
             1,
         );
-        if !self.scopes.is_live(scope) || self.compiler_input_revision == 0 {
-            return None;
-        }
-        let lib = self.lib.as_ref()?;
-        Some(CompileViewKey {
-            library: lib.compile_view_identity,
-            tip: lib.scope_tip(scope),
-            bindings: self.bindings.scope_witness(&self.scopes, scope)?,
-            compiler_inputs: self.compiler_input_revision,
-            public_epoch: self
-                .public_visibility_epochs
+        self.compile_view_key(
+            self.lib.as_ref()?.scope_tip(scope),
+            self.bindings.scope_witness(&self.scopes, scope)?,
+            self.public_visibility_epochs
                 .get(&scope)
                 .copied()
                 .unwrap_or(0),
+        )
+    }
+
+    fn compile_view_key(
+        &self,
+        tip: Generation,
+        bindings: BindingScopeWitness,
+        public_epoch: u64,
+    ) -> Option<CompileViewKey> {
+        if self.compiler_input_revision == 0 {
+            return None;
+        }
+        Some(CompileViewKey {
+            library: self.lib.as_ref()?.compile_view_identity,
+            tip,
+            bindings,
+            compiler_inputs: self.compiler_input_revision,
+            public_epoch,
         })
     }
 
@@ -2655,12 +2666,6 @@ impl PersistentSession {
                     .bindings
                     .prepared_declaration_projection(&session.scopes, origin, changes)
                     .map_err(SessionError::InvalidPublicBindingPromotion)?;
-                let mut key = session
-                    .compile_view_key_in(scope)
-                    .ok_or(SessionError::DeadScope(scope))?;
-                key.tip = staged.generation;
-                key.bindings = projected.scope_witness().clone();
-                key.public_epoch = next_epoch;
                 let delta = projected
                     .visible_changes()
                     .map(|(name, entry)| {
@@ -2704,14 +2709,13 @@ impl PersistentSession {
                         (Err(_), None) => {}
                     }
                 }
-                // This existing owner validates the prospective source selection
-                // and removed observation edges at the actual join boundary.
-                visibility.source_selection = Arc::new(
-                    session
-                        .bindings
-                        .prepared_scope_snapshot_in(&session.scopes, scope, origin, Some(changes))
-                        .map_err(SessionError::InvalidPublicBindingPromotion)?,
-                );
+                let (bindings, snapshot) = projected
+                    .into_scope_facts()
+                    .map_err(SessionError::InvalidPublicBindingPromotion)?;
+                let key = session
+                    .compile_view_key(staged.generation, bindings, next_epoch)
+                    .ok_or(SessionError::DeadScope(scope))?;
+                visibility.source_selection = Arc::new(snapshot);
                 prepare(key, visibility, delta)
             },
         )
@@ -4628,11 +4632,10 @@ impl PersistentSession {
         };
         let declared_names = publication
             .as_ref()
-            .map(|declaration| declaration.declared_names.clone())
-            .unwrap_or_default();
+            .map_or(&[][..], |declaration| declaration.declared_names.as_slice());
         let prepared = self
             .bindings
-            .prepare_binding_publication_removals(prepared, &declared_names)
+            .prepare_binding_publication_removals(prepared, declared_names)
             .map_err(SessionError::InvalidPublicBindingPromotion)?;
         // One projection witnesses both runtime binding retirement and the
         // compiler World's visible-name delta. It is taken after removals and
@@ -4654,14 +4657,9 @@ impl PersistentSession {
                 ));
             }
         }
-        let visible_changes = projection
-            .visible_changes()
-            .map(|(name, entry)| (name.0.clone(), entry.map(|entry| (entry.id, entry.scope.0))))
-            .collect::<Vec<_>>();
         if projection.target_scope() != ticket.public_scope {
             return Err(SessionError::WorldCellPublicationBaseStale);
         }
-        drop(projection);
         let promoted_world = if let Some(intent) = &world_execution {
             let world = intent.world();
             let public = self
@@ -4682,13 +4680,6 @@ impl PersistentSession {
             let declaration = publication
                 .as_ref()
                 .map(|declaration| {
-                    if !declaration
-                        .joined
-                        .evidence
-                        .matches_generation(declaration.generation)
-                    {
-                        return Err(SessionError::StaleStagedDeclaration);
-                    }
                     let mut imports = self.lib().workbench_imports_in(ticket.public_scope);
                     imports.extend(&declaration.joined.turn.workbench_imports);
                     public
@@ -4700,65 +4691,50 @@ impl PersistentSession {
                         .map_err(SessionError::from)
                 })
                 .transpose()?;
+            use tidepool_toolchain::compiler_world::CompletedPrivateCompilerProgress;
             let successor = match &world.progress {
-                tidepool_toolchain::compiler_world::CompletedPrivateCompilerProgress::Unchanged => {
-                    if declaration.is_some() {
-                        return Err(SessionError::WorldCellPublicationIncomplete);
-                    }
-                    public.world.clone()
+                CompletedPrivateCompilerProgress::Unchanged
+                | CompletedPrivateCompilerProgress::HostChanged(_)
+                    if declaration.is_some() =>
+                {
+                    return Err(SessionError::WorldCellPublicationIncomplete);
                 }
-                tidepool_toolchain::compiler_world::CompletedPrivateCompilerProgress::Checked(_)
-                | tidepool_toolchain::compiler_world::CompletedPrivateCompilerProgress::TerminalPrefix(_) => {
+                CompletedPrivateCompilerProgress::Unchanged => public.world.clone(),
+                CompletedPrivateCompilerProgress::Checked(_)
+                | CompletedPrivateCompilerProgress::TerminalPrefix(_)
+                | CompletedPrivateCompilerProgress::HostChanged(_) => {
                     public.world.promote_private_bindings(
                         &world.association.world,
                         &world.private.world,
                         ticket.public_scope.0,
                         &world.progress,
                         declaration,
-                        visible_changes
-                            .iter()
-                            .map(|(name, entry)| (name.as_str(), *entry)),
-                    )?
-                }
-                tidepool_toolchain::compiler_world::CompletedPrivateCompilerProgress::HostChanged(_) => {
-                    if declaration.is_some() {
-                        return Err(SessionError::WorldCellPublicationIncomplete);
-                    }
-                    public.world.promote_private_bindings(
-                        &world.association.world,
-                        &world.private.world,
-                        ticket.public_scope.0,
-                        &world.progress,
-                        None,
-                        visible_changes
-                            .iter()
-                            .map(|(name, entry)| (name.as_str(), *entry)),
+                        projection.visible_changes().map(|(name, entry)| {
+                            (
+                                name.0.as_str(),
+                                entry.map(|entry| (entry.id, entry.scope.0)),
+                            )
+                        }),
                     )?
                 }
             };
-            let bindings = self
-                .bindings
-                .prepared_promotion_scope_witness(self.scope_tree(), &prepared)
+            let (bindings, binding_snapshot) = projection
+                .into_scope_facts()
                 .map_err(SessionError::InvalidPublicBindingPromotion)?;
             Some(Arc::new(super::inspection::InspectionWorldAssociation {
                 base: super::inspection::InspectionWorldBase {
                     scope: ticket.public_scope,
-                    binding_snapshot: Arc::new(
-                        self.bindings
-                            .prepared_promotion_projection(self.scope_tree(), &prepared)
-                            .and_then(|projection| projection.scope_snapshot())
-                            .map_err(SessionError::InvalidPublicBindingPromotion)?,
-                    ),
-                    key: CompileViewKey {
-                        library: self.lib().compile_view_identity,
-                        tip: publication.as_ref().map_or_else(
-                            || self.lib().scope_tip(ticket.public_scope),
-                            |declaration| declaration.generation,
-                        ),
-                        bindings,
-                        compiler_inputs: self.compiler_input_revision,
-                        public_epoch: next_epoch,
-                    },
+                    binding_snapshot: Arc::new(binding_snapshot),
+                    key: self
+                        .compile_view_key(
+                            publication.as_ref().map_or_else(
+                                || self.lib().scope_tip(ticket.public_scope),
+                                |declaration| declaration.generation,
+                            ),
+                            bindings,
+                            next_epoch,
+                        )
+                        .ok_or(SessionError::DeadScope(ticket.public_scope))?,
                     owner: self.admission_owner().clone(),
                     epoch: self.admission_owner().epoch(),
                     source: world.source.clone(),
