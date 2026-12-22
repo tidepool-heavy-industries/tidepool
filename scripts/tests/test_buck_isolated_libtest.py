@@ -1143,6 +1143,32 @@ class IsolatedLibtestTests(unittest.TestCase):
         self.assertEqual(record['compiler_allowances'], {'requested_foreground_jobs': 2,
             'requested_preparation_jobs': 16, 'worker_processes': 2})
 
+    def test_shared_compiler_lanes_forward_to_owner_independently_of_workers(self):
+        root = Path(self.tmp.name) / 'shared-compiler'
+        record = {}
+        options = self.parse_arguments([str(self.binary), '--compiler-lanes', '4'])
+        self.assertIsNone(options.compiler_workers)
+
+        def run(args, timeout, environment=None):
+            self.assertEqual(args[3:6], ['--lanes', '4', '--'])
+            (root / 'compiler').mkdir()
+            write_owned_service_report(root / 'compiler')
+            return completed_process(args, 0, 'test result: ok. 1 passed; 0 failed; 0 ignored;\n', '')
+
+        with patch.dict(os.environ, {'TIDEPOOL_EXTRACT': str(self.binary)}), \
+             patch.object(runner, 'execute', side_effect=run):
+            passed, _, _ = self.run_case(str(self.binary), 'suite::works', False, 10, record,
+                artifact_root=root, compiler='owned-rooted', compiler_lanes=options.compiler_lanes)
+        self.assertTrue(passed)
+        self.assertEqual(record['compiler_allowances']['worker_processes'], 1)
+        self.assertEqual(record['compiler_allowances']['requested_lanes_per_worker'], 4)
+        with self.assertRaises(ValueError):
+            self.run_case(str(self.binary), 'suite::works', False, 10, compiler_lanes=2)
+        with self.assertRaises(ValueError):
+            self.run_case(str(self.binary), 'suite::works', False, 10, compiler='owned-rooted',
+                          compiler_lanes=2, artifact_root=root, trace_profile='full',
+                          retain_artifacts=True, transaction_gc_diagnostic=True)
+
     def test_cold_worker_family_requires_distinct_owned_processes_for_physical_jobs(self):
         for label, worker_pids, daemon_pid, passed in (
             ('cold', [91, 92], 73, True),
@@ -1191,7 +1217,7 @@ class IsolatedLibtestTests(unittest.TestCase):
             self.parse_arguments([str(self.binary), '--compiler-workers', '0'])
 
     def test_compiler_allowance_parser_validates_values_independent_of_case_requirement(self):
-        for flag in ('--foreground-jobs', '--preparation-jobs'):
+        for flag in ('--foreground-jobs', '--preparation-jobs', '--compiler-lanes'):
             for value in ('0', '-1', 'invalid', str(1 << 32), str(1 << 64)):
                 with self.subTest(flag=flag, value=value), contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
                     self.parse_arguments([str(self.binary), flag, value])

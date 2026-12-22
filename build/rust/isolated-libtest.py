@@ -612,6 +612,8 @@ def parse_args(argv, *, require_binary=True):
     for flag in ('foreground-jobs', 'preparation-jobs'):
         parser.add_argument('--' + flag, type=int,
                             help='positive per-request compiler allowance; owned-resident only')
+    parser.add_argument('--compiler-lanes', type=int,
+                        help='concurrent transactions per resident compiler worker process')
     parser.add_argument('--compiler-workers', type=int,
                         help='resident compiler worker processes; owned-resident only (default: 1)')
     parser.add_argument('--retained-workspace', type=Path, action=SingleSelection,
@@ -631,7 +633,9 @@ def parse_args(argv, *, require_binary=True):
         parser.error('--transaction-gc-diagnostic requires --retain-artifacts')
     if options.compiler_workers is not None and options.compiler_workers <= 0:
         parser.error('--compiler-workers must be positive')
-    for flag in ('foreground_jobs', 'preparation_jobs'):
+    if options.transaction_gc_diagnostic and (options.compiler_lanes or 1) > 1:
+        parser.error('--transaction-gc-diagnostic requires one transaction at a time per process')
+    for flag in ('foreground_jobs', 'preparation_jobs', 'compiler_lanes'):
         value = getattr(options, flag)
         if value is not None:
             if value <= 0 or value > (1 << 32) - 1:
@@ -714,7 +718,7 @@ def select_tests(all_names, ignored_names, options, assignment, family_name):
 
 
 def validate_family_resources(family, declared_resources, *,
-                              foreground_jobs=None, preparation_jobs=None, compiler_workers=None):
+                              foreground_jobs=None, preparation_jobs=None, compiler_workers=None, compiler_lanes=None):
     requirement = execution_contract.family_requirement(family)
     required = set(requirement['resource_env'])
     declared = set(declared_resources)
@@ -723,8 +727,8 @@ def validate_family_resources(family, declared_resources, *,
                          + ', unexpected ' + repr(sorted(declared - required)))
     if requirement['compiler'] in ('rooted', 'owned-rooted'):
         validate_rooted_compiler_resources(requirement['resource_env'])
-    if (foreground_jobs is not None or preparation_jobs is not None or compiler_workers is not None
-            ) and requirement['compiler'] != 'owned-rooted':
+    topology = (foreground_jobs, preparation_jobs, compiler_workers, compiler_lanes)
+    if any(value is not None for value in topology) and requirement['compiler'] != 'owned-rooted':
         raise ValueError('compiler allowances and workers require owned-rooted execution')
     return requirement
 
@@ -1637,7 +1641,7 @@ def run_one(binary, name, ignored, timeout, record=None, execution_requirement=N
             artifact_root=None, declared_resources=(),
             retain_artifacts=False, foreground_jobs=None, preparation_jobs=None,
             trace_profile=None, compiler_workers=None, compiler_diagnostics='capture',
-            declared_environment=(), transaction_gc_diagnostic=False):
+            declared_environment=(), transaction_gc_diagnostic=False, compiler_lanes=None):
     requirement = execution_contract.validate_requirement(execution_requirement)
     if transaction_gc_diagnostic:
         validate_transaction_gc(requirement, trace_profile, retain_artifacts and artifact_root is not None)
@@ -1665,6 +1669,12 @@ def run_one(binary, name, ignored, timeout, record=None, execution_requirement=N
         'requested_preparation_jobs': preparation_jobs,
         'worker_processes': (compiler_workers or 1) if compiler_mode == 'owned-resident' else None,
     }
+    if compiler_lanes is not None:
+        if compiler_mode != 'owned-resident' or type(compiler_lanes) is not int or not 0 < compiler_lanes < 1 << 32:
+            raise ValueError('compiler lanes require owned-resident and a positive u32 count')
+        if transaction_gc_diagnostic and compiler_lanes > 1:
+            raise ValueError('transaction GC requires one transaction at a time per process')
+        record['compiler_allowances']['requested_lanes_per_worker'] = compiler_lanes
     if (foreground_jobs is not None or preparation_jobs is not None) and compiler_mode != 'owned-resident':
         raise ValueError('compiler job allowances require owned-resident mode')
     for value in (foreground_jobs, preparation_jobs):
@@ -1718,6 +1728,8 @@ def run_one(binary, name, ignored, timeout, record=None, execution_requirement=N
             options.extend(['--rotate-after', rotation])
         if compiler_workers is not None:
             options.extend(['--workers', str(compiler_workers)])
+        if compiler_lanes is not None:
+            options.extend(['--lanes', str(compiler_lanes)])
         for flag, value in (('--foreground-jobs', foreground_jobs), ('--preparation-jobs', preparation_jobs)):
             if value is not None:
                 options.extend([flag, str(value)])
@@ -2138,7 +2150,7 @@ def main(argv=None):
             family = execution_contract.resolve_family(contract, options.execution_family, public_execution=True)
             requirement = validate_family_resources(family, options.resource_env,
                 foreground_jobs=options.foreground_jobs, preparation_jobs=options.preparation_jobs,
-                compiler_workers=options.compiler_workers)
+                compiler_workers=options.compiler_workers, compiler_lanes=options.compiler_lanes)
             options.trace_profile = family_trace_profile(requirement, options.trace_profile)
             if options.transaction_gc_diagnostic:
                 validate_transaction_gc(requirement, options.trace_profile, options.retain_artifacts)
@@ -2216,6 +2228,7 @@ def main(argv=None):
                     options.trace_profile, options.compiler_workers,
                     options.compiler_diagnostics,
                     transaction_gc_diagnostic=options.transaction_gc_diagnostic,
+                    compiler_lanes=options.compiler_lanes,
                     declared_environment=execution_contract.declared_environment_names(contract),
                 )
             except RunnerInterrupted:

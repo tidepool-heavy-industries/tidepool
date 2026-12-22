@@ -247,7 +247,7 @@ def validate_libtest_arguments(arguments, family, alias=None):
         raise ValueError("execution contract, family, bindings and declared aliases belong to the target")
     runner.validate_family_resources(family, family["resource_env"],
         foreground_jobs=options.foreground_jobs, preparation_jobs=options.preparation_jobs,
-        compiler_workers=options.compiler_workers)
+        compiler_workers=options.compiler_workers, compiler_lanes=options.compiler_lanes)
     if options.transaction_gc_diagnostic:
         runner.validate_transaction_gc(family, options.trace_profile, options.retain_artifacts)
     runner.retained_workspace_binding(family, options.retained_workspace)
