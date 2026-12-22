@@ -18,6 +18,7 @@ module Tidepool.PackageWitness
   , packageImportRootWithin, validatePackageImportRootWithin
   , packageInputClosure
   , captureSupportedPackageProfileWith, supportedPackageProfileIdentity
+  , PackageProfileWrapper, decodePackageProfileWrapper, wrappedProfileIdentity
   , requireObservationPackageEnvironment
   , CompilerPackageBoot, ServicePackageAssociation, readCompilerPackageBoot
   , compilerPackageBootLibdir, servicePackageWorkerInstance, servicePackageProfile
@@ -901,6 +902,14 @@ servicePackageWorkerInstance (ServicePackageAssociation worker _ _ _ _ _) = work
 servicePackageProfile :: ServicePackageAssociation -> BS.ByteString
 servicePackageProfile (ServicePackageAssociation _ _ _ profile _ _) = profile
 
+-- The service identity covers the selected compiler facts. The outer
+-- wrapper also names the immutable closure and the lookup routes.
+data PackageProfileWrapper = PackageProfileWrapper
+  !BS.ByteString ![FilePath] !SupportedPackageFacts !(Map.Map (T.Text,T.Text) ())
+
+wrappedProfileIdentity :: PackageProfileWrapper -> String
+wrappedProfileIdentity (PackageProfileWrapper expected _ _ _) = supportedPackageProfileIdentity expected
+
 data SupportedPackageFacts = SupportedPackageFacts FilePath FilePath [FilePath] (Map.Map String [FilePath])
 
 readCompilerPackageBoot :: IO CompilerPackageBoot
@@ -925,9 +934,9 @@ readCompilerPackageBoot = do
       unless (BS.length bytes <= maxSupportedPackageProfileBytes)
         (fail "compiler service profile exceeds 16 MiB control-input budget")
       unless (SHA.hash bytes == expectedSha) (fail "compiler service profile digest differs")
-      (expected,objects,SupportedPackageFacts expectedLibdir globalDB paths _,leaves) <-
+      wrapped@(PackageProfileWrapper expected objects (SupportedPackageFacts expectedLibdir globalDB paths _) leaves) <-
         either fail pure (decodePackageProfileWrapper bytes)
-      unless (supportedPackageProfileIdentity expected == profile)
+      unless (wrappedProfileIdentity wrapped == profile)
         (fail "compiler service profile identity differs")
       forM_ objects $ \object -> do
         canonical <- canonicalAbsolute object
@@ -1082,8 +1091,7 @@ profileEnd = do
 -- The deployment qualifier checks the complete alias route, including each
 -- leaf. Retain the literal import directory from the matching unit. Replacing
 -- it with the canonical target would qualify a different Finder selection.
-decodePackageProfileWrapper :: BS.ByteString
-  -> Either String (BS.ByteString,[FilePath],SupportedPackageFacts,Map.Map (T.Text,T.Text) ())
+decodePackageProfileWrapper :: BS.ByteString -> Either String PackageProfileWrapper
 decodePackageProfileWrapper = evalStateT $ do
   magic <- profileTake 8
   unless (magic == "TPSPF002") (profileReject "unsupported compiler service profile wrapper")
@@ -1102,7 +1110,7 @@ decodePackageProfileWrapper = evalStateT $ do
     pure ((T.pack unit,T.pack (paths !! fromInteger index </> suffix)),())
   let table = Map.fromList leaves
   unless (Map.size table == length rows) (profileReject "duplicate selected package route")
-  pure (expected,objects,facts,table)
+  pure (PackageProfileWrapper expected objects facts table)
 
 decodeSupportedPackageFacts :: BS.ByteString -> Either String SupportedPackageFacts
 decodeSupportedPackageFacts = evalStateT $ do

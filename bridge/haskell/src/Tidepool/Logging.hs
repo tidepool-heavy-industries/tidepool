@@ -44,7 +44,7 @@ module Tidepool.Logging
   , newLogger
   , loggerEnabled
   , logEvent
-  , compilerDiagnostic, privateLogHook, DiagnosticScope, captureDiagnosticScope, inDiagnosticScope, withCompilerDiagnostics
+  , compilerDiagnostic, diagnosticSink, privateLogHook, DiagnosticScope, captureDiagnosticScope, inDiagnosticScope, withCompilerDiagnostics
   , logEventTo
   , logTrace
   , maxRenderedLogBytes
@@ -187,10 +187,13 @@ writeDiagnosticLine :: Handle -> DiagnosticSink
 writeDiagnosticLine handle line =
   BS.hPut handle (Encoding.encodeUtf8 (Text.snoc (Text.pack line) '\n'))
 
+diagnosticSink :: DiagnosticScope -> DiagnosticSink
+diagnosticSink (DiagnosticScope sink) = maybe (writeDiagnosticLine stderr) id sink
+
 compilerDiagnostic :: DiagnosticSink
 compilerDiagnostic line = do
-  write <- currentSink
-  maybe (writeDiagnosticLine stderr) id write line
+  scope <- captureDiagnosticScope
+  diagnosticSink scope line
 
 -- | Emit through the request diagnostic channel. The level check precedes the
 -- clock read, rendering and exception boundary, so disabled trace sites are

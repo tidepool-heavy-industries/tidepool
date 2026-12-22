@@ -4,7 +4,7 @@
 
 module RequestInputsTest (unusedArgumentBoundaries, unusedPackageEvidence, worldOperandIdentityVectors, worldProductIdentityVectors, canonicalLoadFailureTransport, candidateNativeCensusTransport, diagnosticCounterCapture, ownedArenaRangeReads, artifactByteOwnership, sourceEvidenceEquality, worldDependencyEvidenceHistory, requestInputHistories, requestInputBoundaries, retainedCompilationPublication, fixtureIssuerCountingHistories, ownedScopeInputReuse, capturedCanonicalPromotionRefusesReadableMissingInputs, compilerTimingControl, validationTimingControl, compilerTimingRoundtrip, compilerTaskAttemptHistories, freshOutputSealSetLaws, worldRowBudgetChecks, compilerServiceBootBoundaries, worldTransportRelease, concurrentWorldCells, worldCellPlanReacquisition, worldCellAdmissionParse, worldSelectedHomeSupport, worldPackageRelationOffers, worldCanonicalOriginalReuse, worldCarriedImportTypes, worldCarriedLiteralBash, worldBashMixedInputs, worldImportProvenanceLaws, worldResidencyBoundaries, worldRecoveryCustody, worldRejectionDiagnosticBoundaries, worldValueTypeHistories, worldCapturedValueTypeHistories, worldHistoricalValueTypeSelections, bufferedImportSyntaxBoundaries, bufferedImportRefinementLineage) where
 
-import Tidepool.Logging (withCompilerDiagnostics)
+import Tidepool.Logging (withCompilerDiagnostics, captureDiagnosticScope, diagnosticSink)
 import Tidepool.GhcPipeline (withConcurrentCompilerScopes, WorldCellStageIdentity(..), encodeWorldCellStageIdentity, worldProductContextDigest, PhasePreparationWork(..), pprNativeInputBasis, pprAcceptedCandidates, scopedParserFlags)
 import Tidepool.RequestCompletion (finishCompletion, captureCompletion, completionResult, completionFailures, completionAsync, BodyOutcome(..), CleanupStage(CompilerScopeRestore), cleanupStage, cleanupException)
 import Tidepool.WorkerServer (runWorkerLoop, WorkerResponse(..), requireNativeDemandOwner)
@@ -37,7 +37,7 @@ import System.Directory (canonicalizePath, copyFile, createDirectory, createDire
 import System.Posix.Files (createSymbolicLink)
 import System.FilePath ((</>), takeDirectory, makeRelative, takeExtension, dropExtension, pathSeparator)
 import System.IO.Error (isDoesNotExistError)
-import System.IO (hClose, hFlush, hGetLine, hPutStrLn, openTempFile, Handle, stderr, stdin, stdout, utf8, BufferMode(NoBuffering), hGetEncoding, hGetBuffering, hSetEncoding, hSetBuffering, hSetBinaryMode)
+import System.IO (hClose, hFlush, hGetLine, hPutStrLn, openTempFile, Handle, stderr, stdin, stdout)
 import GHC.IO.Handle (hDuplicate, hDuplicateTo)
 import Foreign.C.String (CString, withCString)
 import Foreign.C.Types (CInt(..), CUInt(..))
@@ -47,8 +47,6 @@ import System.Posix.Process (getProcessID)
 import System.Process (readProcessWithExitCode, CreateProcess(..), StdStream(CreatePipe), callProcess, proc, waitForProcess, withCreateProcess)
 import System.Exit (ExitCode(ExitSuccess))
 import GHC.Conc (ThreadStatus(..), threadStatus)
-import GHC.IO.Buffer (Buffer(..), CharBuffer, readCharBuf)
-import GHC.IO.Encoding.Types (BufferCodec(BufferCodec), TextEncoding(TextEncoding))
 import System.Timeout (timeout)
 import Test.QuickCheck
 import Test.QuickCheck.Random (mkQCGen)
@@ -3023,58 +3021,14 @@ cancelCompilerRequestFromWorker requestOwner = do
   throwTo requestOwner ThreadKilled
 
 withDiagnosticWriteFault :: String -> IORef Bool -> IO () -> IO a -> IO a
-withDiagnosticWriteFault marker fired fault action = mask $ \restore -> do
-  oldEncoding <- hGetEncoding stderr
-  oldBuffering <- hGetBuffering stderr
-  armed <- newIORef True
-  suffix <- newIORef ""
-  let wrapped (TextEncoding name makeDecoder makeEncoder) =
-        TextEncoding name makeDecoder $ do
-          BufferCodec encode recover close getState setState <- makeEncoder
-          let inspect input output = do
-                result@(_, consumed, _) <- encode input output
-                active <- readIORef armed
-                when active $ do
-                  -- UTF-8 resets a fully consumed character buffer to 0/0.
-                  let end = if bufL consumed == 0 && bufR consumed == 0
-                        then bufR input else bufL consumed
-                  chars <- consumedChars input end
-                  previous <- readIORef suffix
-                  let observed = previous ++ chars
-                  if marker `isInfixOf` observed
-                    then do
-                      writeIORef armed False
-                      writeIORef fired True
-                      fault
-                    else writeIORef suffix (drop (max 0 (length observed - length marker + 1)) observed)
-                pure result
-          pure (BufferCodec inspect recover close getState setState)
-      restoreSettings = do
-        writeIORef armed False
-        hFlush stderr `finally` (do
-          case oldEncoding of
-            Just encoding -> hSetEncoding stderr encoding
-            Nothing -> hSetBinaryMode stderr True
-          hSetBuffering stderr oldBuffering)
-      install = do
-        hFlush stderr
-        hSetBuffering stderr NoBuffering
-        hSetEncoding stderr (wrapped (maybe utf8 id oldEncoding))
-  install `onException` restoreSettings
-  restore action `finally` restoreSettings
-
-consumedChars :: CharBuffer -> Int -> IO String
-consumedChars buffer end
-  | end < bufL buffer || end > bufR buffer =
-      fail "UTF-8 adapter observed an invalid consumed input range"
-  | otherwise = go (bufL buffer)
-  where
-    go index
-      | index == end = pure []
-      | index > end = fail "UTF-8 adapter stepped beyond consumed characters"
-      | otherwise = do
-          (character,next) <- readCharBuf (bufRaw buffer) index
-          (character :) <$> go next
+withDiagnosticWriteFault marker fired fault action = do
+  previous <- captureDiagnosticScope
+  let intercept line = do
+        when (marker `isInfixOf` line) $ do
+          first <- atomicModifyIORef' fired (\seen -> (True,not seen))
+          when first fault
+        diagnosticSink previous line
+  withCompilerDiagnostics intercept action
 
 -- One genuine preparation exercises the admitted-operation boundary. The
 -- held recipe is parsed once per plan or receiving admission; private helper
@@ -3096,7 +3050,7 @@ withCapturedWorldContext use = withTiming $ withScratch $ \work ->
     scope <- readExactScope scopePath >>= either fail pure
     let producerHex = scopeProducerSha256 scope
     producer <- rawWorldHex producerHex
-    profile <- rawWorldHex rootedProfileIdentity
+    profile <- rootedProfileIdentity >>= rawWorldHex
     use handles work producer profile contextParcel scopePath
 
 -- Real native input supplies the interface and nominal Original association.
@@ -3352,7 +3306,7 @@ worldCarriedImportFixture fixtureCase = withTiming $ withScratch $ \work ->
       pure (scope,context,Just (prHscEnv (pprPipelineResult original),fixture))
     scope <- readExactScope scopePath >>= either fail pure
     producer <- rawWorldHex (scopeProducerSha256 scope)
-    profile <- rawWorldHex rootedProfileIdentity
+    profile <- rootedProfileIdentity >>= rawWorldHex
     carried <- lexical [carriedLine] parcel
     (packetPath,_) <- if literalBash
       then do
@@ -4487,7 +4441,7 @@ worldCanonicalOriginalReuse = withTiming $ withScratch $ \work ->
     unless (Map.keysSet expected == Set.fromList names)
       (fail "root-A fixture did not issue both canonical native products")
     producer <- rawWorldHex (scopeProducerSha256 scope)
-    profile <- rawWorldHex rootedProfileIdentity
+    profile <- rootedProfileIdentity >>= rawWorldHex
     let bridgeSource = BS8.unlines
           ["{-# LANGUAGE TypeFamilies #-}","module FreshCanonicalBridge where"
           ,"import qualified CanonicalPartialConsumer", "import qualified CanonicalPartial"

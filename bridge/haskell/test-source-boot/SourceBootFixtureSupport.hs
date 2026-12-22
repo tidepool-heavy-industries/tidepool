@@ -57,6 +57,7 @@ import Tidepool.GhcPipeline
   , CompilerTransactionFailure(..), preparedFreshDependencies )
 import Tidepool.DiagJson (InputRejection(..))
 import Tidepool.ExecutionSource (ExecutionSourceFailure(..), ExecutionSourceValidationStage(..))
+import Tidepool.PackageWitness (decodePackageProfileWrapper, wrappedProfileIdentity)
 import Tidepool.PreparedStg (pmModule)
 
 capturePreparedFixture :: FilePath -> PreparedPipelineResult -> IO CapturedCompilerFixture
@@ -410,8 +411,11 @@ preparedNames :: PreparedPipelineResult -> [String]
 preparedNames = map (moduleNameString . moduleName . pmModule) . pprModules
 
 
-rootedProfileIdentity :: String
-rootedProfileIdentity = "15663ac19c31058a9203f6404f72cad491923a1f34209bc68cff3bbbf3111880"
+rootedProfileIdentity :: IO String
+rootedProfileIdentity = getEnv "TIDEPOOL_TEST_PACKAGE_PROFILE" >>= BS.readFile >>= fixtureProfileIdentity
+
+fixtureProfileIdentity :: BS.ByteString -> IO String
+fixtureProfileIdentity = either fail (pure . wrappedProfileIdentity) . decodePackageProfileWrapper
 
 withRootedCompilerEnvironment :: FilePath -> IO a -> IO a
 withRootedCompilerEnvironment worldDirectory action = bracket
@@ -424,7 +428,9 @@ withRootedCompilerEnvironment worldDirectory action = bracket
     -- will authenticate. Scratch copies are not a rooted service profile.
     declaration <- getEnv "TIDEPOOL_TEST_PACKAGE_PROFILE"
     nixStore <- getEnv "TIDEPOOL_TEST_NIX_STORE"
-    rootedProfileSha256 <- digest <$> BS.readFile declaration
+    bytes <- BS.readFile declaration
+    identity <- fixtureProfileIdentity bytes
+    let rootedProfileSha256 = digest bytes
     installed <- readProcess (takeDirectory nixStore </> "nix-store") ["--add-fixed","sha256",declaration] ""
     rootedProfilePath <- case lines installed of
       [path] -> pure path
@@ -433,7 +439,7 @@ withRootedCompilerEnvironment worldDirectory action = bracket
     setEnv "TIDEPOOL_COMPILER_PACKAGE_PROFILE_SHA256" rootedProfileSha256
     setEnv "TIDEPOOL_COMPILER_SERVICE_EPOCH" (replicate 64 '0')
     setEnv "TIDEPOOL_COMPILER_PACKAGE_SOURCE_ID" (replicate 64 '0')
-    setEnv "TIDEPOOL_COMPILER_PACKAGE_PROFILE_ID" rootedProfileIdentity
+    setEnv "TIDEPOOL_COMPILER_PACKAGE_PROFILE_ID" identity
     setEnv "TIDEPOOL_COMPILER_WORKER_INSTANCE" (replicate 64 '0')
     setEnv "TIDEPOOL_COMPILER_WORLD_DIRECTORY" worldDirectory
     action
