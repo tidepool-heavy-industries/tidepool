@@ -122,7 +122,7 @@ const DEFAULT_MEMORY_BUDGET_MB: u64 = DEFAULT_WORKER_COUNT as u64 * WARM_WORKER_
 struct AdmittedPool {
     workers: usize,
     rss_ceiling_mb: u64,
-    available_mb: Option<u64>,
+    capacity: crate::resources::ResourceCapacity,
     resources: std::sync::Arc<ResourceAdmission>,
 }
 
@@ -158,7 +158,7 @@ impl AdmittedPool {
         Ok(Self {
             workers,
             rss_ceiling_mb: config.rss_ceiling_mb.unwrap_or(budget_mb / workers as u64),
-            available_mb: capacity.available_mb,
+            capacity,
             resources: ResourceAdmission::with_lanes(
                 workers,
                 lanes,
@@ -2621,7 +2621,7 @@ fn serve_inner(
     let AdmittedPool {
         workers: worker_count,
         rss_ceiling_mb,
-        available_mb,
+        capacity,
         resources,
     } = pool;
     let budget_mb = resources.memory_budget_mb;
@@ -2679,7 +2679,8 @@ fn serve_inner(
         daemon_pid = std::process::id(),
         daemon_epoch = %hex(&epoch),
         socket = %config.socket.display(),
-        available_mb = available_mb.unwrap_or(0),
+        available_mb = capacity.available_mb.unwrap_or(0),
+        available_cpus = capacity.cpus,
         headroom_mb = crate::resources::HOST_HEADROOM_MB,
         budget_mb,
         workers = worker_count,

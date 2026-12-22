@@ -643,7 +643,12 @@ enum OwnedAction<'a> {
         program: &'a OsStr,
         child_args: &'a [OsString],
     },
-    Serve(DaemonConfig),
+    Serve {
+        socket: PathBuf,
+        log: PathBuf,
+        run_id: String,
+        rss_ceiling_mb: Option<u64>,
+    },
 }
 
 fn parse_owned_invocation(args: &[OsString]) -> Result<OwnedInvocation<'_>, FrontendError> {
@@ -695,34 +700,58 @@ fn parse_owned_invocation(args: &[OsString]) -> Result<OwnedInvocation<'_>, Fron
 }
 
 fn owned_daemon_serve(args: &[OsString]) -> Result<u8, FrontendError> {
-    let (root, options) = args.split_first().ok_or_else(|| {
+    owned_daemon(parse_resident_invocation(
+        args,
+        crate::resources::capacity().cpus,
+    )?)
+}
+
+fn parse_resident_invocation(
+    args: &[OsString],
+    cpus: usize,
+) -> Result<OwnedInvocation<'_>, FrontendError> {
+    let usage = || {
         FrontendError::Usage(
-            "--owned-daemon-serve ROOT --socket SOCKET --log-path LOG --run-id ID [OPTIONS]".into(),
-        )
-    })?;
-    let mut config = parse_daemon(options)?;
-    std::os::unix::net::SocketAddr::from_pathname(&config.socket).map_err(FrontendError::Io)?;
-    if !config.socket.is_absolute()
-        || !config
-            .log_path
-            .as_ref()
-            .is_some_and(|path| path.is_absolute())
-        || config.run_id.is_none()
-        || config.rotate_after.is_some()
-        || config.request_deadline_secs.is_some()
-        || config.watch_stamp.is_some()
-    {
-        return Err(FrontendError::Usage(
-            "owned service requires absolute socket and log paths and an explicit run ID".into(),
-        ));
-    }
-    config.persistent = true;
-    owned_daemon(OwnedInvocation {
-        root,
+        "--owned-daemon-serve ROOT --socket SOCKET --log-path LOG --run-id ID [OPTIONS] requires absolute socket and log paths and an explicit run ID".into(),
+    )
+    };
+    let (root, options) = args.split_first().ok_or_else(usage)?;
+    let DaemonConfig {
+        socket,
+        log_path: Some(log),
+        run_id: Some(run_id),
+        workers,
+        mut allowances,
+        rss_ceiling_mb,
         rotate_after: None,
-        workers: config.workers.unwrap_or(1),
-        allowances: config.allowances,
-        action: OwnedAction::Serve(config),
+        request_deadline_secs: None,
+        watch_stamp: None,
+        persistent: _,
+    } = parse_daemon(options)?
+    else {
+        return Err(usage());
+    };
+    std::os::unix::net::SocketAddr::from_pathname(&socket).map_err(FrontendError::Io)?;
+    if !socket.is_absolute() || !log.is_absolute() || run_id.is_empty() {
+        return Err(usage());
+    }
+    let workers = workers.unwrap_or(1);
+    // Four shared transactions balanced throughput and collection cost on
+    // eight-actor histories. Explicit multi-process pools size their own lanes.
+    if workers == 1 && allowances.lanes.is_none() {
+        allowances.lanes = std::num::NonZeroU32::new(cpus.clamp(1, 4) as u32);
+    }
+    Ok(OwnedInvocation {
+        root,
+        workers,
+        allowances,
+        rotate_after: None,
+        action: OwnedAction::Serve {
+            socket,
+            log,
+            run_id,
+            rss_ceiling_mb,
+        },
     })
 }
 
@@ -825,11 +854,16 @@ fn owned_daemon(invocation: OwnedInvocation<'_>) -> Result<u8, FrontendError> {
         let cache = root.join("cache");
         std::fs::create_dir(&cache).map_err(FrontendError::Io)?;
         let (socket, log, run_id, rss) = match &owned_action {
-            OwnedAction::Serve(config) => (
-                config.socket.clone(),
-                config.log_path.clone().unwrap(),
-                config.run_id.as_deref().unwrap(),
-                config.rss_ceiling_mb,
+            OwnedAction::Serve {
+                socket,
+                log,
+                run_id,
+                rss_ceiling_mb,
+            } => (
+                socket.clone(),
+                log.clone(),
+                run_id.as_str(),
+                *rss_ceiling_mb,
             ),
             OwnedAction::Workload { .. } => {
                 owner.socket_directory =
@@ -963,7 +997,7 @@ fn owned_daemon(invocation: OwnedInvocation<'_>) -> Result<u8, FrontendError> {
                 program,
                 child_args,
             } => (*program, *child_args),
-            OwnedAction::Serve(_) => loop {
+            OwnedAction::Serve { .. } => loop {
                 owner.poll();
                 if owner.carrier_broken {
                     return Err(FrontendError::Daemon(
@@ -1964,6 +1998,63 @@ mod tests {
             "an unobserved service epoch cannot select an external STOP target"
         );
     }
+    #[test]
+    fn resident_defaults_share_one_process_within_observed_capacity() {
+        for (cpus, workers, requested, expected) in [
+            (0, 1, None, 1),
+            (1, 1, None, 1),
+            (2, 1, None, 2),
+            (3, 1, None, 3),
+            (64, 1, None, 4),
+            (64, 2, None, 1),
+            (64, 1, Some(1), 1),
+            (64, 2, Some(8), 8),
+            // Explicit widths survive to the daemon's admission check.
+            (1, 1, Some(6), 6),
+        ] {
+            let args = crate::owned_daemon_serve_arguments(
+                Path::new("/tmp/owner"),
+                Path::new("/tmp/owner.sock"),
+                Path::new("/tmp/owner.log"),
+                "resident",
+                workers,
+                Some(8192),
+                crate::CompilerJobAllowances {
+                    lanes: requested.and_then(std::num::NonZeroU32::new),
+                    ..Default::default()
+                },
+            );
+            let invocation = parse_resident_invocation(&args[1..], cpus).unwrap();
+            let OwnedAction::Serve {
+                socket,
+                log,
+                run_id,
+                rss_ceiling_mb,
+            } = invocation.action
+            else {
+                panic!("expected service")
+            };
+            let daemon = crate::persistent_daemon_arguments(
+                &socket,
+                &log,
+                &run_id,
+                invocation.workers,
+                rss_ceiling_mb,
+                invocation.allowances,
+            );
+            let config = parse_daemon(&daemon[1..]).unwrap();
+            assert_eq!(config.workers, Some(workers));
+            assert_eq!(config.rss_ceiling_mb, Some(8192));
+            assert_eq!(
+                config.allowances.lane_count(),
+                expected,
+                "cpus {cpus} workers {workers} requested {requested:?}"
+            );
+            assert_eq!(config.allowances.foreground_limit(), 2);
+            assert_eq!(config.allowances.preparation_limit(), 4);
+        }
+    }
+
     #[test]
     fn owned_persistent_socket_refuses_oversize_before_issuing_owner() {
         let directory = tempfile::tempdir().unwrap();

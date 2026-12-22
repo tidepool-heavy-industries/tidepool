@@ -35,7 +35,7 @@ fn spawn_persistent_owner(directory: &Path, name: &str, socket: &Path) -> Persis
             name,
             1,
             Some(1024),
-            tidepool_extract_cmd::CompilerJobAllowances::default(),
+            fixture_allowances(),
         ))
         .stdout(std::process::Stdio::null())
         .stderr(fs::File::create(directory.join(format!("{name}.stderr"))).unwrap());
@@ -153,6 +153,14 @@ fn persistent_owner_daemon_loss_retains_unconfirmed_retirement() {
         serde_json::from_slice(&fs::read(root.join("owned-service.json")).unwrap()).unwrap();
     assert_eq!(raw["complete"], false);
     assert!(root.join("cache").exists());
+}
+
+// The build-products fixture speaks the serial v3 protocol on stdin.
+fn fixture_allowances() -> tidepool_extract_cmd::CompilerJobAllowances {
+    tidepool_extract_cmd::CompilerJobAllowances {
+        lanes: std::num::NonZeroU32::new(1),
+        ..Default::default()
+    }
 }
 
 fn worker_fixture() -> std::path::PathBuf {
@@ -519,7 +527,7 @@ fn configured_startup_controls(modes: &[&str], persistent: bool) {
                 mode,
                 1,
                 Some(1024),
-                tidepool_extract_cmd::CompilerJobAllowances::default(),
+                fixture_allowances(),
             ));
         } else {
             command
