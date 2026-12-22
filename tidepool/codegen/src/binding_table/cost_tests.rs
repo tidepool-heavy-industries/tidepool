@@ -313,12 +313,12 @@ impl Scenario {
         id
     }
 
-    fn new(n: usize, baseline: usize, image: &DemandedImage, binder: &SourceBinder) -> Self {
+    fn empty() -> Self {
         let mut tree = ScopeTree::new();
         let parent = tree.mint_isolated();
         let unrelated = tree.mint_isolated();
         let child = tree.mint_isolated();
-        let mut scenario = Self {
+        Self {
             table: BindingTable::new(),
             tree,
             machine: PreparedMachine::empty(PreparedMachineOptions {
@@ -332,7 +332,12 @@ impl Scenario {
             shadow: SessionVarId::from_extract(0),
             local_ids: Vec::new(),
             next_id: 1,
-        };
+        }
+    }
+
+    fn new(n: usize, baseline: usize, image: &DemandedImage, binder: &SourceBinder) -> Self {
+        let mut scenario = Self::empty();
+        let (parent, unrelated, child) = (scenario.parent, scenario.unrelated, scenario.child);
         for index in 0..n {
             let id = scenario.bind(parent, format!("value_{index:03}"));
             if index == 0 {
@@ -450,11 +455,56 @@ impl Scenario {
     }
 
     fn checked_source_keys(&self, scope: ScopeId) -> SourceLeaseKeys {
+        if self.tree.is_live(scope) {
+            self.table.scope_snapshot(&self.tree, scope).unwrap();
+        }
         let observed = self.table.source_instance_keys_in(&self.tree, scope);
-        let mut expected: Vec<_> = self.table.source_instance_keys_in_slow(&self.tree, scope).into_iter().collect();
+        let mut expected: Vec<_> = self
+            .table
+            .source_instance_keys_in_slow(&self.tree, scope)
+            .cloned()
+            .collect();
         expected.sort();
+        expected.dedup();
         assert_eq!(&*observed, expected);
         observed
+    }
+
+    fn with_source_custody(count: usize, image: &DemandedImage, binder: &SourceBinder) -> Self {
+        let mut scenario = Self::empty();
+        let public = scenario.parent;
+        for index in 0..4 {
+            scenario.bind(public, format!("value_{index}"));
+        }
+        // Install independent copies of the same native export in distinct
+        // domains. Publication transfers custody without selecting any copy.
+        for token in scenario.install_sources(count, image, binder) {
+            let owner = scenario.tree.mint_isolated();
+            let key = scenario
+                .table
+                .register_source_instance_in(&scenario.tree, owner, token)
+                .unwrap();
+            let publish = scenario
+                .table
+                .prepare_exact_publication_in(&scenario.tree, owner, public, &[], &[key])
+                .unwrap();
+            scenario.table.commit_exact_binding_promotion(publish);
+            scenario.tree.retire(owner);
+            assert!(scenario
+                .table
+                .drain_scope_with_sources(owner)
+                .source_instances
+                .is_empty());
+        }
+        assert_eq!(scenario.machine.handle_count(), count);
+        assert!(scenario
+            .table
+            .selected_source_instances_in(&scenario.tree, public)
+            .is_empty());
+        scenario
+            .table
+            .seed_detached_scope(&scenario.tree, public, scenario.child);
+        scenario
     }
 }
 
@@ -731,7 +781,7 @@ fn growing_prefix_captures_measure_physical_lease_work_and_independent_readers()
 #[test]
 fn native_retraction_does_not_extend_last_owner_through_new_captures() {
     let (image, binder) = source_image();
-    let mut scenario = Scenario::new(1, 0, &image, &binder);
+    let mut scenario = Scenario::with_source_custody(1, &image, &binder);
     let token = scenario.install_sources(1, &image, &binder).pop().unwrap();
     let key = scenario
         .table
@@ -744,7 +794,10 @@ fn native_retraction_does_not_extend_last_owner_through_new_captures() {
     let held = scenario.checked_source_keys(older);
     let projection = Arc::downgrade(&held.0);
     assert!(held.contains(&key));
-    assert!(Arc::ptr_eq(&held.0, &scenario.checked_source_keys(scenario.child).0));
+    assert!(Arc::ptr_eq(
+        &held.0,
+        &scenario.checked_source_keys(scenario.child).0
+    ));
     assert!(scenario
         .table
         .retire_source_instances_in(scenario.child, &[key.clone()])
@@ -769,7 +822,10 @@ fn native_retraction_does_not_extend_last_owner_through_new_captures() {
     assert_eq!(scenario.machine.handle_count(), 1);
     assert!(held.contains(&key), "an observation does not own its lease");
     drop(held);
-    assert!(projection.upgrade().is_none(), "no newer frame pins the prior observation");
+    assert!(
+        projection.upgrade().is_none(),
+        "no newer frame pins the prior observation"
+    );
     for scope in [scenario.parent, scenario.child, scenario.unrelated, newer] {
         scenario.tree.retire(scope);
         let drained = scenario.table.drain_scope_with_sources(scope);
@@ -788,20 +844,23 @@ fn source_publication_preflight_reuses_frozen_membership() {
     // Hold the display workload's four visible bindings fixed as physical
     // source custody grows to the observed 1,606 instances.
     for count in [1_606, 4] {
-        let mut scenario = Scenario::new(4, 0, &image, &binder);
+        let mut scenario = Scenario::with_source_custody(count, &image, &binder);
         let public = scenario.parent;
-        if count > 4 {
-            for lease in scenario.install_sources(count - 4, &image, &binder) {
-                scenario.table.register_source_instance_in(&scenario.tree, public, lease).unwrap();
-            }
-        }
-        let source = scenario.tree.mint_isolated();
-        scenario.table.seed_detached_scope(&scenario.tree, public, source);
-        assert_eq!(scenario.table.iter_current_in(&scenario.tree, source).len(), 4);
+        let source = scenario.child;
+        assert_eq!(
+            scenario.table.iter_current_in(&scenario.tree, source).len(),
+            4
+        );
         let keys = scenario.checked_source_keys(public);
+        scenario
+            .table
+            .scope_snapshot(&scenario.tree, source)
+            .unwrap();
         assert_eq!(keys.len(), count);
         let (_, cost) = measure(|| {
-            let captured = scenario.table.source_instance_keys_in(&scenario.tree, source);
+            let captured = scenario
+                .table
+                .source_instance_keys_in(&scenario.tree, source);
             assert!(Arc::ptr_eq(&keys.0, &captured.0));
             scenario
                 .table
@@ -813,7 +872,8 @@ fn source_publication_preflight_reuses_frozen_membership() {
             0,
             "unchanged native custody expanded {count} keys: {cost:?}"
         );
-        for scope in [public, source, scenario.child, scenario.unrelated] {
+        for scope in [public, source, scenario.unrelated] {
+            scenario.tree.retire(scope);
             let drained = scenario.table.drain_scope_with_sources(scope);
             scenario.release_sources(drained.source_instances);
         }
@@ -824,33 +884,75 @@ fn source_publication_preflight_reuses_frozen_membership() {
 #[test]
 fn overlapping_source_captures_diverge_on_addition_and_refuse_foreign_keys() {
     let (image, binder) = source_image();
-    let mut scenario = Scenario::new(4, 0, &image, &binder);
+    let mut scenario = Scenario::with_source_custody(4, &image, &binder);
     let public = scenario.parent;
     let left = scenario.child;
     let right = scenario.tree.mint_isolated();
     let common = scenario.checked_source_keys(public);
-    scenario.table.seed_detached_scope(&scenario.tree, public, right);
-    for (scope, lease) in [left, right].into_iter().zip(scenario.install_sources(2, &image, &binder)) {
-        assert!(Arc::ptr_eq(&common.0, &scenario.checked_source_keys(scope).0));
-        scenario.table.register_source_instance_in(&scenario.tree, scope, lease).unwrap();
+    scenario
+        .table
+        .seed_detached_scope(&scenario.tree, public, right);
+    for (scope, lease) in [left, right]
+        .into_iter()
+        .zip(scenario.install_sources(2, &image, &binder))
+    {
+        assert!(Arc::ptr_eq(
+            &common.0,
+            &scenario.checked_source_keys(scope).0
+        ));
+        scenario
+            .table
+            .register_source_instance_in(&scenario.tree, scope, lease)
+            .unwrap();
         let extended = scenario.checked_source_keys(scope);
         assert_eq!(extended.len(), common.len() + 1);
         assert!(common.iter().all(|key| extended.contains(key)));
     }
-    assert!(Arc::ptr_eq(&common.0, &scenario.checked_source_keys(public).0));
+    assert!(Arc::ptr_eq(
+        &common.0,
+        &scenario.checked_source_keys(public).0
+    ));
     let a = scenario.checked_source_keys(left);
     let b = scenario.checked_source_keys(right);
     assert_ne!(a, b);
+    // A local frame alone is insufficient for an unseeded descendant.
+    let dynamic = scenario.tree.mint_child(public).unwrap();
+    let own = scenario.install_sources(1, &image, &binder).pop().unwrap();
+    let local = scenario
+        .table
+        .register_source_instance_in(&scenario.tree, dynamic, own)
+        .unwrap();
+    let before = scenario.checked_source_keys(dynamic);
+    assert_eq!(before.len(), common.len() + 1);
+    assert!(before.contains(&local));
     assert_eq!(
-        scenario.table.validate_exact_publication_in(&scenario.tree, left, public, &[], &b),
+        scenario
+            .table
+            .validate_exact_publication_in(&scenario.tree, left, public, &[], &b),
         Err(BindingPromotionError::MissingOrForeignSourceInstance)
     );
-    let install = scenario.table.prepare_exact_publication_in(&scenario.tree, left, public, &[], &a).unwrap();
-    assert!(Arc::ptr_eq(&common.0, &scenario.checked_source_keys(public).0));
+    let install = scenario
+        .table
+        .prepare_exact_publication_in(&scenario.tree, left, public, &[], &a)
+        .unwrap();
+    assert!(Arc::ptr_eq(
+        &common.0,
+        &scenario.checked_source_keys(public).0
+    ));
+    let prior_projection = Arc::downgrade(&common.0);
+    drop(common);
     scenario.table.commit_exact_binding_promotion(install);
+    assert!(
+        prior_projection.upgrade().is_none(),
+        "frozen lease tips need no prior ordered observation"
+    );
     assert_eq!(scenario.checked_source_keys(public), a);
     assert!(Arc::ptr_eq(&b.0, &scenario.checked_source_keys(right).0));
-    for scope in [left, right, public, scenario.unrelated] {
+    let after = scenario.checked_source_keys(dynamic);
+    assert_eq!(after.len(), a.len() + 1);
+    assert!(after.contains(&local));
+    assert!(a.iter().all(|key| after.contains(key)));
+    for scope in [left, right, dynamic, public, scenario.unrelated] {
         scenario.tree.retire(scope);
         let drained = scenario.table.drain_scope_with_sources(scope);
         scenario.release_sources(drained.source_instances);
@@ -864,7 +966,9 @@ fn prepared_source_promotion_installs_native_custody_without_allocation() {
     let mut scenario = Scenario::new(3, 0, &image, &binder);
     let source = scenario.parent;
     let target = scenario.unrelated;
-    let keys = scenario.table.source_instance_keys_in(&scenario.tree, source);
+    let keys = scenario
+        .table
+        .source_instance_keys_in(&scenario.tree, source);
     let before = scenario
         .table
         .scope_snapshot(&scenario.tree, target)

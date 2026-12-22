@@ -754,7 +754,9 @@ struct BindingTip {
     /// inherited declaration code. Leasing them keeps observations alive if
     /// their original owner later stops naming them.
     retained: HashTrieSetSync<SessionVarId>,
-    source_instances: SourceMembership,
+    // Historical custody needs only the persistent set. Ordered observations
+    // belong to current membership and outstanding publication readers.
+    source_instances: HashTrieSetSync<SourceLeaseKey>,
     leases: Arc<BindingLeaseChunk>,
 }
 
@@ -781,17 +783,30 @@ struct SourceMembership {
 }
 
 impl SourceMembership {
-    fn ordered(&self) -> SourceLeaseKeys {
-        self.ordered.get_or_init(|| {
-            let mut keys: Vec<_> = self.keys.iter().cloned().collect();
-            keys.sort_unstable();
-            SourceLeaseKeys(keys.into())
-        }).clone()
+    fn from_keys(keys: HashTrieSetSync<SourceLeaseKey>) -> Self {
+        Self {
+            keys,
+            ordered: Arc::default(),
+        }
     }
 
-    fn insert_mut(&mut self, key: SourceLeaseKey) {
-        self.keys.insert_mut(key);
+    fn ordered(&self) -> SourceLeaseKeys {
+        self.ordered
+            .get_or_init(|| {
+                let mut keys: Vec<_> = self.keys.iter().cloned().collect();
+                keys.sort_unstable();
+                SourceLeaseKeys(keys.into())
+            })
+            .clone()
+    }
+
+    fn insert_new(&mut self, key: &SourceLeaseKey) -> bool {
+        if self.keys.contains(key) {
+            return false;
+        }
+        self.keys.insert_mut(key.clone());
         Arc::make_mut(&mut self.ordered).take();
+        true
     }
 
     fn remove_mut(&mut self, key: &SourceLeaseKey) -> bool {
@@ -1916,7 +1931,7 @@ impl BindingTable {
             CapturableMembership {
                 retained: tip.map(|tip| tip.retained.clone()).unwrap_or_default(),
                 source_instances: tip
-                    .map(|tip| tip.source_instances.clone())
+                    .map(|tip| SourceMembership::from_keys(tip.source_instances.clone()))
                     .unwrap_or_default(),
                 dependency_ids: HashSet::new(),
                 dependency_revision: self.dependency_revision,
@@ -1949,8 +1964,7 @@ impl BindingTable {
     ) {
         let projected = self.membership_mut(scope);
         for key in keys {
-            if !projected.source_instances.contains(&key) {
-                projected.source_instances.insert_mut(key.clone());
+            if projected.source_instances.insert_new(&key) {
                 projected.added_sources.insert(key);
             }
         }
@@ -2863,11 +2877,7 @@ impl BindingTable {
 
     /// Exact custody in canonical order for publication and checked prefixes.
     /// Holding these coordinates grants no selection or physical lease.
-    pub fn source_instance_keys_in(
-        &self,
-        tree: &ScopeTree,
-        scope: ScopeId,
-    ) -> SourceLeaseKeys {
+    pub fn source_instance_keys_in(&self, tree: &ScopeTree, scope: ScopeId) -> SourceLeaseKeys {
         self.source_membership_in(tree, scope).ordered()
     }
 
@@ -2881,52 +2891,44 @@ impl BindingTable {
         }
         // Unseeded descendants can observe mutable ancestors, so a local
         // projection alone cannot describe their current frame.
-        SourceMembership {
-            keys: self.source_instance_keys_in_slow(tree, scope).into_iter().collect(),
-            ..SourceMembership::default()
-        }
+        SourceMembership::from_keys(
+            self.source_instance_keys_in_slow(tree, scope)
+                .cloned()
+                .collect(),
+        )
     }
 
     fn source_instance_keys_in_slow(
         &self,
         tree: &ScopeTree,
         scope: ScopeId,
-    ) -> HashSet<SourceLeaseKey> {
-        if !tree.is_live(scope) {
-            return HashSet::new();
-        }
-        let mut keys = self
-            .tips
-            .get(&scope)
-            .map(|tip| tip.source_instances.iter().cloned().collect::<HashSet<_>>())
-            .unwrap_or_default();
-        let owners = if self.tips.contains_key(&scope) {
+    ) -> impl Iterator<Item = &SourceLeaseKey> {
+        let tip = self.tips.get(&scope).filter(|_| tree.is_live(scope));
+        let owners = if tip.is_some() {
             vec![scope]
         } else {
             tree.lookup_chain(scope)
         };
-        keys.extend(
-            owners
-                .iter()
-                .flat_map(|owner| {
+        tip.into_iter()
+            .flat_map(|tip| tip.source_instances.iter())
+            .chain(owners.into_iter().flat_map(move |owner| {
+                let owned =
                     self.source_owned
-                        .get(owner)
+                        .get(&owner)
                         .into_iter()
-                        .flat_map(HashSet::iter)
-                })
-                .filter(|key| {
-                    self.source_instances
-                        .get(*key)
-                        .is_some_and(|lease| !lease.owner_retired)
-                })
-                .cloned(),
-        );
-        for owner in owners {
-            if let Some(promoted) = self.promoted_source_instances.get(&owner) {
-                keys.extend(promoted.iter().cloned());
-            }
-        }
-        keys
+                        .flatten()
+                        .filter(move |key| {
+                            self.source_instances
+                                .get(*key)
+                                .is_some_and(|lease| !lease.owner_retired)
+                        });
+                let promoted = self
+                    .promoted_source_instances
+                    .get(&owner)
+                    .into_iter()
+                    .flatten();
+                owned.chain(promoted)
+            }))
     }
 
     fn acquire_source_shares(&mut self, keys: &HashSet<SourceLeaseKey>) {
@@ -3171,15 +3173,19 @@ impl BindingTable {
         let selection = Self::selection_for_promotion(&prepared.plan, &selection)?;
         let source_custody = self.source_membership_in(tree, source);
         let target_custody = self.source_membership_in(tree, target);
-        let public_selected = target_view
-            .domains
-            .values()
-            .flat_map(|record| record.selected.iter())
-            .collect::<std::collections::HashSet<_>>();
+        // Only selections that arrived independently in public can sit
+        // outside the private scope's physical custody.
+        let public_selected = std::cell::LazyCell::new(|| {
+            target_view
+                .domains
+                .values()
+                .flat_map(|record| record.selected.iter())
+                .collect::<HashSet<_>>()
+        });
         let mut entries = Vec::new();
         for (domain, record) in selection.domains.iter() {
             for key in record.selected.iter() {
-                if !public_selected.contains(key) && !source_custody.contains(key) {
+                if !source_custody.contains(key) && !public_selected.contains(key) {
                     return Err(BindingPromotionError::MissingOrForeignSourceInstance);
                 }
                 if !target_custody.contains(key) && !prepared.plan.source_instances.contains(key) {
@@ -3285,7 +3291,7 @@ impl BindingTable {
             .unwrap_or_default();
         let mut sources = existing
             .map(|m| m.source_instances.clone())
-            .or_else(|| tip.map(|t| t.source_instances.clone()))
+            .or_else(|| tip.map(|t| SourceMembership::from_keys(t.source_instances.clone())))
             .unwrap_or_default();
         let mut added_bindings = Vec::new();
         let mut added_source_membership = Vec::new();
@@ -3296,8 +3302,7 @@ impl BindingTable {
             }
         }
         for (key, _) in &added_sources {
-            if !sources.contains(key) {
-                sources.insert_mut(key.clone());
+            if sources.insert_new(key) {
                 added_source_membership.push(key.clone());
             }
         }
@@ -4209,7 +4214,7 @@ impl BindingTable {
                 id,
                 visible,
                 retained,
-                source_instances,
+                source_instances: source_instances.keys.clone(),
                 leases,
             },
         );
@@ -4217,7 +4222,7 @@ impl BindingTable {
         // pre-seed owner case without widening its new frozen inheritance.
         let mut child_membership = CapturableMembership {
             retained: self.tips[&child].retained.clone(),
-            source_instances: self.tips[&child].source_instances.clone(),
+            source_instances,
             dependency_ids: HashSet::new(),
             dependency_revision: self.dependency_revision,
             dependencies_dirty: self.observation_owners.contains_key(&child),
@@ -4232,7 +4237,7 @@ impl BindingTable {
                 child_membership.retained.insert_mut(*id);
             }
             for key in previous.source_instances.iter() {
-                child_membership.source_instances.insert_mut(key.clone());
+                child_membership.source_instances.insert_new(key);
             }
         }
         self.capturable_membership.insert(child, child_membership);
@@ -4330,7 +4335,7 @@ impl BindingTable {
             id,
             visible: projection.clone(),
             retained: membership.retained,
-            source_instances: membership.source_instances,
+            source_instances: membership.source_instances.keys,
             leases: Arc::clone(&capture.chunk),
         };
         self.tips.reserve(1);
@@ -4404,7 +4409,7 @@ impl BindingTable {
             .unwrap_or_default();
         let source_instances = projected
             .map(|p| p.source_instances.clone())
-            .or_else(|| tip.map(|t| t.source_instances.clone()))
+            .or_else(|| tip.map(|t| SourceMembership::from_keys(t.source_instances.clone())))
             .unwrap_or_default();
         let mut added_bindings = projected
             .map(|p| p.added_bindings.clone())
@@ -4529,7 +4534,7 @@ impl BindingTable {
             (
                 Arc::clone(&tip.leases),
                 tip.retained.clone(),
-                tip.source_instances.keys.clone(),
+                tip.source_instances.clone(),
                 None,
             )
         });

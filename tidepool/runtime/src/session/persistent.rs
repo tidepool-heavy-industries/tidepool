@@ -6995,7 +6995,10 @@ pub(super) mod checkpoint_scope_tests {
                 PublicManifestCommit::Durable
             ));
             let current = session.public_visibility_snapshot_in(scope).unwrap();
-            assert!(std::ptr::eq(&*frozen.source_instances, &*current.source_instances));
+            assert!(std::ptr::eq(
+                &*frozen.source_instances,
+                &*current.source_instances
+            ));
         }
         assert_eq!(
             session
@@ -7020,7 +7023,10 @@ pub(super) mod checkpoint_scope_tests {
         let unchanged = session
             .snapshot_publication(owner.clone(), public, a, vec![], overlapping)
             .unwrap();
-        assert_eq!(unchanged.source_keys, unchanged.semantic.expected_private.source_instances);
+        assert_eq!(
+            unchanged.source_keys,
+            unchanged.semantic.expected_private.source_instances
+        );
         let before = session.public_visibility_snapshot_in(public).unwrap();
         assert!(std::ptr::eq(
             &*before.source_instances,
