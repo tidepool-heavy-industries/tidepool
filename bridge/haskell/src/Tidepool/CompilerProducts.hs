@@ -93,7 +93,6 @@ import Tidepool.ExactScope
   ( WorldOriginalReference, WorldInputFacts, worldInputsProducer, worldInputsProfile, ExactScope , scopeProducerSha256, scopeSemanticSha256, scopeProducts, scopeRecipeOriginals, scopeExecutionOwners, scopeInterfaces, ExactScopeOriginal(..), ExactProduct(..), ExactOriginalGroup(..), scopeValueInterfaces
   , ExactScopeValidationReason(..), revalidateExactScopesAtWithOutputs
   , originalCarrier, scopeHistoricalSourceRequirements, scopeAvailableNativeGroupObservations
-  , SourceSelectedOriginals(selectedOriginalEvidence)
   , acquireWorldPackageRelation, chargeHeldProducts, FreshOutputSeals, freshOutputSealsFromWrites, freshOutputSealFacts, appendFreshOutputSeals, reuseWorldDependencyEncoding, writeWorldSourceSelection
   , ShippedSources, scopeInterfaceToken, canonicalProofInterfaceBody, canonicalProofOriginalBody, CanonicalInterfaceProof, CanonicalInterfaceAdmission(..), captureRecompiledMetadata, originalGroupFromProjected, ExactInterfaceEvidence(..), sameCanonicalCertificate)
 import Tidepool.ExecutionEncode
@@ -1751,12 +1750,8 @@ validateWorldDependencies world evidence = do
       storage = maybe WorldSources.FileStage WorldSources.ResidentStage (worldCellResidentSource world)
   checked <- WorldSources.verifyStageSources sources storage (DependencySource target (digestHex sha))
     (dependencySources evidence) >>= maybe (throwIO WorldCellUnavailable) pure
-  either (const (throwIO WorldCellUnavailable)) pure $ do
-    WorldSources.verifyResolutions sources (dependencyResolutions evidence)
-    forM_ (worldCellSourceSelection world) $ \selection -> do
-      let selected = selectedOriginalEvidence selection
-      WorldSources.verifySources sources (dependencySources selected)
-      WorldSources.verifyResolutions sources (dependencyResolutions selected)
+  either (const (throwIO WorldCellUnavailable)) pure
+    (WorldSources.verifyResolutions sources (dependencyResolutions evidence))
   pure checked
 
 publishStagedOriginalProducts :: PreparedPipelineResult -> StagedOriginalProducts -> IO CertifiedOriginalProducts

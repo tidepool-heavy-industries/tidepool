@@ -3725,6 +3725,10 @@ worldCarriedImportFixture fixtureCase = withTiming $ withScratch $ \work ->
                                 , (sourceUnit,source) `Set.notMember` selectedOwners
                                 , (qualifier,name,boot,unit) <- edges
                                 , (unit,name) `Set.member` selectedOwners]
+                              captured = worldCellSources current
+                          unless (WorldSources.verifySources captured (dependencySources evidence) == Right ()
+                              && WorldSources.verifyResolutions captured (dependencyResolutions evidence) == Right ())
+                            (fail "selected sources or resolutions do not belong to the completed World stage")
                           forM_ incoming $ \(qualifier,name,boot,unit) -> do
                             source <- case [dependencyModuleSource node | node <- dependencyModules evidence
                                 , dependencyModuleUnit node == unit,dependencyModuleName node == name
@@ -7330,7 +7334,7 @@ worldCellAdmissionParse = withCapturedWorldContext $ \handles work producer prof
                   (fail "World child timing control has incomplete diagnostics")
                 let phases = [("world_stage_setup","before_compile_cycle",True)]
                       ++ [("world_completion",phase,completed)
-                        | phase <- ["dependency_staging","source_revalidation","dependency_basis_freeze"]]
+                        | phase <- ["dependency_staging","dependency_basis_freeze"]]
                 forM_ phases $ \(parent,phase,finished) -> do
                   let marker = "tidepool-timing-detail parent=" ++ parent ++ " phase=" ++ phase ++ " "
                       rows = filter (marker `isPrefixOf`) (lines log)

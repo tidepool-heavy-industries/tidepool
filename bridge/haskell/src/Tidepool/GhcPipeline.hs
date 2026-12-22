@@ -2145,7 +2145,13 @@ restoreWorldImportBasisForPhase views observation previous checkedValues basis a
   bound <- bindHydratedInterfacePhase selected ready
   pure (settled,bound)
 
-data WorldSourceSelection = WorldSourceSelection (Maybe SourceSelectedOriginals)
+-- Ordered physical aliases and their selected Original evidence belong to
+-- one immutable capture. This basis conveys neither a lease nor permission to
+-- use paths as ambient filesystem coordinates. Fresh driver inputs have their
+-- own verification at product issuance.
+data WorldSourceBasis = WorldSourceBasis !WS.WorldSources !(Maybe SourceSelectedOriginals)
+
+data WorldSourceSelection = WorldSourceSelection !WorldSourceBasis
   [((String,String,Bool),[(DependencyQualifier,String,Bool,String)])] WorldImportBasis
   (Map.Map (String,String) CanonicalInterfaceAdmission) (Maybe CanonicalOriginalInputs)
 
@@ -4283,9 +4289,6 @@ runHeldWorldSource guard producer universe baseEnv timing attempt
         (selected,sourceImports) <- liftIO (readIORef importsRef >>= maybe (do
           traceStageIO "dependency-imports-missing" []
           throwIO WorldCellCorrupt) pure)
-        let WorldSourceSelection sourceSelection _ _ _ _ = selected
-        timeDetailPhase timing "world_completion" "source_revalidation" $ forM_ sourceSelection $ \value -> do
-          liftIO (verifyWorldSelection namespace value)
         pure (pending,recovery,selected,sourceImports)
   endResourceTiming setupObservation "world_stage_setup" "before_compile_cycle"
   case operation of
@@ -4300,7 +4303,7 @@ runHeldWorldSource guard producer universe baseEnv timing attempt
                 measureCompilerTimingPhase completionTiming phase (reflectGhc action active)
           final <- getSession
           resolved <- liftIO requireResolved
-          (pending,recovery,WorldSourceSelection sourceSelection imports completedImports _ _,sourceImports) <- measureCompletion CompletionEvidence completeDependencies
+          (pending,recovery,WorldSourceSelection sourceBasis imports completedImports _ _,sourceImports) <- measureCompletion CompletionEvidence completeDependencies
           traceStage "dependencies-completed" []
           selectedInterfaces <- liftIO (readIORef accumulated)
           selectedPhase <- liftIO $ measureCompilerTimingPhase completionTiming CompletionAdmission
@@ -4335,7 +4338,7 @@ runHeldWorldSource guard producer universe baseEnv timing attempt
                 , worldCellRetainedGenerations=worldResolvedGenerations resolved
                 , worldCellCompilerInputReferences=worldResolvedReferences resolved
                 , worldCellImportCompletion=sourceImports,worldCellExactImports=imports
-                , worldCellSourceSelection=sourceSelection,worldCellSources=namespace
+                , worldCellSourceBasis=sourceBasis
                 , worldCellHydratedInterfaces=selectedInterfaces,worldCellSelectedInterfaces=selectedPhase
                 , worldCellSelectedTypeInterfaces=selectedTypes,worldCellDependencyBasis=frozenDependencies }
               pending original) Nothing)) session
@@ -6882,7 +6885,7 @@ finalizedOwnerTraces freshGraph sourceCaptureGraph observations dependencies wor
     sourceCaptureCounts = fmap fst sourceCaptureFacts
 
     selectedKeys = Set.fromList
-      [ owner | WorldSourceSelection selected _ _ _ _ <- maybe [] pure worldSources
+      [ owner | WorldSourceSelection (WorldSourceBasis _ selected) _ _ _ _ <- maybe [] pure worldSources
       , selection <- maybe [] pure selected
       , (owner, _, _, _) <- selectedOriginalRows selection ]
 
@@ -7760,7 +7763,7 @@ runCompileCycle selection cycleState retained incarnation timing requestIdentity
             captureSourceDependencies basis (uses ++ inherited)
     let (freshGraph, exactImports) = case worldSources of
           Nothing -> sourceEvidenceGraph selectedExact modGraphRaw
-          Just (WorldSourceSelection selected imports _ _ _) ->
+          Just (WorldSourceSelection (WorldSourceBasis _ selected) imports _ _ _) ->
             let owners = Set.fromList [key | value <- maybe [] pure selected,(key,_,_,_) <- selectedOriginalRows value]
                 -- Strip the same exact imports this completion recorded,
                 -- including source-less carried interfaces. Their absence
@@ -9767,7 +9770,7 @@ runCompileCycle selection cycleState retained incarnation timing requestIdentity
             dependencies <- liftIO $ measureCompilerTimingPhase workTiming CompletionEvidence $ do
               let facts = [(ms_mod_name summary,fact) | (summary,fact) <- summaryFacts]
               case (driverLayout,directDriver,worldSources) of
-                (Just _,Just _,Just (WorldSourceSelection Nothing _ _ _ _))
+                (Just _,Just _,Just (WorldSourceSelection (WorldSourceBasis _ Nothing) _ _ _ _))
                   | maybe False plainWorldSources completedWorldSources -> do
                     let SourceGraphObservation _ observed mutable = sourceObservation
                         complete = dependencyComplete True True (map fst summaryFacts)
@@ -10971,15 +10974,20 @@ data WorldCellInputs = WorldCellInputs
   , worldCellCompilerInputReferences :: [WorldCellInputReference]
   , worldCellImportCompletion :: CompletedWorldImportAdmission
   , worldCellExactImports :: [((String,String,Bool),[(DependencyQualifier,String,Bool,String)])]
-  , worldCellSourceSelection :: Maybe SourceSelectedOriginals
-  -- Ordered physical aliases from this completion's held source backing.
-  -- They retain no lease and grant no source identity or filesystem authority.
-  , worldCellSources :: WS.WorldSources
+  , worldCellSourceBasis :: !WorldSourceBasis
   , worldCellHydratedInterfaces :: HydratedInterfaceClosure
   , worldCellSelectedInterfaces :: HydratedExactInterfaces
   , worldCellSelectedTypeInterfaces :: HydratedInterfaceClosure
   , worldCellDependencyBasis :: Maybe FrozenDependencyBasis
   }
+
+worldCellSources :: WorldCellInputs -> WS.WorldSources
+worldCellSources inputs = case worldCellSourceBasis inputs of
+  WorldSourceBasis sources _ -> sources
+
+worldCellSourceSelection :: WorldCellInputs -> Maybe SourceSelectedOriginals
+worldCellSourceSelection inputs = case worldCellSourceBasis inputs of
+  WorldSourceBasis _ selected -> selected
 
 worldCellTypeInterfaces :: WorldCellInputs -> [(ExactIfaceArtifact,ArtifactBytes)]
 worldCellTypeInterfaces = hydratedInterfaceProducts . worldCellSelectedTypeInterfaces
@@ -12957,12 +12965,12 @@ matchedWorldQualification (SourceValidationInputs (WorldSourceValidation _ _) ca
   pure (batch {validatedOriginalEvidence=issued {dependencyResolutions=dependencyResolutions observed}},sources)
 matchedWorldQualification _ _ _ = Nothing
 
-verifyWorldSelection :: WS.WorldSources -> SourceSelectedOriginals -> IO ()
-verifyWorldSelection sources (SourceSelectedOriginals _ evidence) =
+verifyWorldSelection :: WS.WorldSources -> SourceSelectedOriginals -> IO WorldSourceBasis
+verifyWorldSelection sources selected@(SourceSelectedOriginals _ evidence) =
   case WS.verifySources sources (dependencySources evidence) >>
        WS.verifyResolutions sources (dependencyResolutions evidence) of
     Left _ -> throwIO WorldCellUnavailable
-    Right () -> pure ()
+    Right () -> pure (WorldSourceBasis sources (Just selected))
 
 captureHeldWorldSourceSelection :: WorldSourceHeaders -> Bool -> WorldInputFacts -> IORef HydratedInterfaceClosure
   -> WorldImportBasis -> WorldPrefixLexicalOwners -> ParsedModule -> SourceGraphObservation
@@ -12992,7 +13000,8 @@ captureHeldWorldSourceSelection headers reuse facts accumulated imported (WorldP
       ("selected primary owners lack admitted source associations (first 16): " ++ show (take 16 unsupported))
     throwIO WorldCellUnsupported
   carriedOwners <- liftIO (mergeWorldLexicalOwners [importedOwners,prefixOwners])
-  if Set.null demanded then pure (WorldSourceSelection Nothing (snd (sourceEvidenceGraphFor carriedOwners carriedOwners graph)) imported Map.empty Nothing) else do
+  if Set.null demanded then pure (WorldSourceSelection (WorldSourceBasis (worldNamespace headers) Nothing)
+      (snd (sourceEvidenceGraphFor carriedOwners carriedOwners graph)) imported Map.empty Nothing) else do
     let typeEntries = worldImportTypeInputs imported
         proofs = Map.mapMaybeWithKey (\key candidate -> case candidate of
           PhysicalWorldImportCandidate _ _ proof (QualifiedWorldSource _) _ | key `Set.member` demanded -> Just proof
@@ -13076,14 +13085,14 @@ captureHeldWorldSourceSelection headers reuse facts accumulated imported (WorldP
           (Map.restrictKeys proofs selectedKeys)
     let closure = validatedOriginalInputs validation
         selection = SourceSelectedOriginals claims evidence
-    liftIO (verifyWorldSelection (worldNamespace headers) selection)
+    sourceBasis <- liftIO (verifyWorldSelection (worldNamespace headers) selection)
     when (isJust observedSources) $ liftIO $ do
       timing <- readTimingEnabled
       emitCount timing "world.cell.reused_source_qualifications" (toInteger (Set.size demanded))
     liftIO (accumulateHydratedInterfaces accumulated (hydratedExactInputs closure))
     canonical <- liftIO $ captureCanonicalOriginalInputs (hexBytes (worldInputsProducer facts)) closure
       [(proof,worldTypeEntryPackages entry) | (_,proof,entry) <- selectedPhysical]
-    pure (WorldSourceSelection (Just selection) imports
+    pure (WorldSourceSelection sourceBasis imports
       imported selectedProofs (Just canonical))
 
 -- The logical module path and its canonical byte observation are paired at
