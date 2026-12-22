@@ -44,7 +44,81 @@ cannot enter this SOURCE capture, and an unused predecessor binder issues no
 inherited query. Final execution reachability selects the stage's terminals
 again; available capture evidence is not executable demand.
 
-## Planning, projection and installed code
+## Direct resident expressions
+
+A resident cell supplies one source, a header and its effect row. GHC checks
+the statements together and passes private entry points to STG without
+publishing a driver interface. Cranelift executes the result and Rust retains
+the values. The header still supplies imports and defaults.
+Declaration modules and custom templates retain their own compilation paths.
+
+The production measurements below compare `6d97a9731f` and `3b849d0bb4`.
+They precede the separate isolated-notebook and facade fixes. The clock runs
+from cell submission to the next scripted model request carrying the display,
+excluding inference. Each warm run uses 10 warmups and 50 distinct measured
+displays. The comparison checks source digests in order, with minimal tracing
+and compiler diagnostics off. Runs were separate and host load can vary.
+
+| Warm display | Previous | Direct |
+|---|---:|---:|
+| Median / p95 elapsed (ms) | 674 / 921 | 499 / 707 |
+| Mean elapsed (ms) | 711 | 547 |
+| Mean GHC preparation (ms) | 437 | 336 |
+| Mean preparation allocation (decimal MB) | 378 | 327 |
+| Mean compile cycle allocation within preparation (MB) | 174 | 143 |
+| Median plan input (bytes) | 32,936 | 3,881 |
+| Worker request bytes across all 50 turns | 5,612,430 | 2,686,230 |
+
+49 of 50 matched displays finished sooner. Of the 164 ms mean reduction,
+113 ms came from shorter compiler service (475 to 362 ms). Time outside
+compiler service fell from 236 to 185 ms. In particular, the interval from
+worker release to actor output fell from 155 to 117 ms. That interval
+includes execution and publication and has no finer attribution here.
+
+A separate pair using the earlier direct build `d45c3e4af0` measured
+676 ms and 496 ms medians. A diagnostic smoke
+test on that build reduced the display's `turn.cbor` from about 12.6 KB to
+18 bytes. That file describes the turn and excludes code and dependencies.
+Preparation still allocates hundreds of MB, and the worker still occupies
+roughly 3 GiB at completion. Allocation is cumulative work, distinct from RSS.
+
+The scripted Persona history used 13 private drivers. No fresh value
+interface decode reads appeared in the trace, down from 51 in the earlier
+`09712de118` history. The issuing worker uses its in-memory interfaces and
+keeps the serialized ones for other readers. The repeated source display
+took 917 ms and the repeated context read took 1,358 ms with full tracing.
+The forced worker handoff completed with a typed reply and confirmed cleanup
+in 1.25 s, versus 1.27 s on `2221942294`. These are single observations.
+
+### Eight actors sharing two workers
+
+| Ten waves of eight displays | Previous | Direct |
+|---|---:|---:|
+| Total wave time (s) | 35.24 | 34.63 |
+| Endpoint median / p95 (ms) | 2,142 / 3,589 | 2,093 / 3,853 |
+| Mean preparation allocation (MB) | 537 | 492 |
+| Mean GHC preparation (ms) | 634 | 589 |
+| Mean time checking inputs per display (ms) | 23 | 76 |
+| Mean physical service per display (ms) | 685 | 687 |
+| Continuations moving workers out of 72 | 9 | 19 |
+| Input checks / total time (s) | 93 / 1.84 | 103 / 6.04 |
+
+Every observed move involved two input checks. One check after a move for
+actor 3 in wave 5 took 2.86 s (zero-based indices, request
+`50a0298b3e08c150`). It accounts for 68% of the extra check time.
+The trace has no GC breakdown for that request. The higher move count and
+the long check make this run inconclusive for throughput. Worker service
+can overlap across actors, so subtracting the pause from wave time would
+give an unreliable estimate.
+
+The [retained measurements](/srv/swarm/evidence/inanna/expr-dec22/) include
+`V/M4s-vs-ED2-warm-direct`, `V/M4q-vs-ED1-warm-direct` and
+`V/M4-vs-ED2-eight-direct` with input identities, timings and counters.
+The [check records](/srv/swarm/evidence/inanna/expr-direct/parent/) include
+`eight.py` for the placement breakdown, the switched-worker control and
+`checks-final.json` for component revisions and test commands.
+
+## Planning, projection and installed code before direct expressions
 
 The hosted display clock starts when the scripted actor submits the cell and
 ends when the next model request carries its output. It excludes inference.
@@ -229,7 +303,7 @@ the receiver's name cache. This installs global names without recompiling
 the expression. Removing the round trip must preserve name identity,
 binding evidence and exact agreement with cold recovery.
 
-### What remains
+### What the earlier driver still had to do
 
 A discard still needs an executable entry and exact dependencies. Demand
 analysis resolves names to select inputs. The generated driver then
