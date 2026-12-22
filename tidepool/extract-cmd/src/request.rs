@@ -2725,14 +2725,28 @@ mod tests {
 
     #[test]
     fn a_zero_inspection_budget_is_rejected_not_treated_as_unbounded() {
-        let mut request = ExtractRequest::default().encode()[..17].to_vec();
-        request.extend_from_slice(&1u32.to_le_bytes());
-        request.push(61);
-        request.extend_from_slice(&0u32.to_le_bytes());
-        assert_eq!(
-            ExtractRequest::decode(&request).unwrap_err(),
-            ProtocolError::InvalidInspectionBudget
-        );
+        // Frame each inspection independently of the encoder. Browse includes
+        // an expansion byte between the text frame and the budget.
+        for (tag, expanded) in [(62, Some(0)), (62, Some(1)), (63, None)] {
+            let mut request = MAGIC.to_vec();
+            request.push(0); // foreground
+            request.extend_from_slice(&1u32.to_le_bytes()); // jobs
+            request.extend_from_slice(&1u32.to_le_bytes()); // capabilities
+            request.extend_from_slice(&1u32.to_le_bytes()); // field count
+            request.push(tag);
+            request.extend_from_slice(&1u32.to_le_bytes());
+            request.push(b'M');
+            request.extend(expanded);
+            let budget = request.len();
+            request.extend_from_slice(&1u32.to_le_bytes());
+            let valid = ExtractRequest::decode(&request).unwrap();
+            assert_eq!(valid.mode(), RequestMode::Inspection);
+            request[budget..].copy_from_slice(&0u32.to_le_bytes());
+            assert_eq!(
+                ExtractRequest::decode(&request).unwrap_err(),
+                ProtocolError::InvalidInspectionBudget
+            );
+        }
     }
 
     #[test]
@@ -3121,8 +3135,6 @@ mod tests {
             "Expr.hs".into(),
             "--output-dir".into(),
             "/tmp/out".into(),
-            "--targets".into(),
-            "a,b".into(),
             "--include".into(),
             "/tmp/include".into(),
             "--turn".into(),
@@ -3148,7 +3160,8 @@ mod tests {
         ];
         let request = ExtractRequest::from_cli(&args).unwrap();
         let decoded = ExtractRequest::decode(&request.encode()).unwrap();
-        assert_eq!(decoded.cli_argv(), request.cli_argv());
+        assert_eq!(decoded.mode(), RequestMode::Turn);
+        assert_eq!(decoded.cli_argv(), args);
     }
 
     #[test]
@@ -3374,11 +3387,11 @@ mod tests {
         for target in [vec!["--target", "entry"], vec!["--targets", "first,second"]] {
             let mut source = vec!["input.hs"];
             source.extend_from_slice(&target);
-            let source = ExtractRequest::from_cli(
-                &source.into_iter().map(OsString::from).collect::<Vec<_>>(),
-            )
-            .unwrap();
-            assert_eq!(source.mode(), RequestMode::Source);
+            let args = source.into_iter().map(OsString::from).collect::<Vec<_>>();
+            let source = ExtractRequest::from_cli(&args).unwrap();
+            let decoded = ExtractRequest::decode(&source.encode()).unwrap();
+            assert_eq!(decoded.mode(), RequestMode::Source);
+            assert_eq!(decoded.cli_argv(), args);
             assert!(!source.target_names().is_empty());
             for mode in [RequestMode::Turn, RequestMode::ActivationPreview] {
                 let mut command = crate::ExtractCmd::with_bin(
