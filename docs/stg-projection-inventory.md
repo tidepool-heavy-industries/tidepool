@@ -129,46 +129,27 @@ nested expression ownership iteratively and reports the owning binding and
 arena node for unsupported expressions. `run_entry` also rejects managed
 host arguments.
 
-An admitted global is an executable import: `plan.rs` assigns it a slot in
-the importing program's own fixed-address root block, immediately after the
-program's own top slots; `ValueRef::Global` lowers to a load of that slot,
-whose address the generated code embeds, and
-`PreparedMachine::install_program` takes an `ImportBindings` map of one
-retained `PreparedHandle` per declared identity. Identity, signature and
-generation agreement are `link_program`'s contract; install re-verifies only
-the live handle's runtime shape (representation, and weak-head-normal-form
-settledness when the declaration requires an evaluated value, where a
-function or PAP counts as evaluated exactly as a constructor does) before
-publishing the slot from the handle's current pointer and registering the
-slot as its own persistent root. A rejected import leaves the candidate's
-root block, the machine's roots and every installed program untouched. The import is read by
-identity, not copied: the slot resolves to the producing program's own
-object on the shared heap.
+An admitted global occupies a slot after the importing program's own tops.
+Generated code uses the current installation's environment to find its
+fixed-address root block. A managed import names an object on the shared
+heap. `link_program` checks the identity, signature and generation.
+`PreparedMachine::install_program` checks each retained handle's representation
+and required evaluatedness. An authenticated literal import instead names
+pinned bytes and is excluded from the collector's managed roots.
 
-Constructor descriptors are interned per machine (`DescriptorInterner`,
-one descriptor per constructor identity; a conflicting later declaration
-is `CompileError::DescriptorShape`): a program compiled through
-`PreparedMachine::compile_for_install` shares every earlier program's
-constructor descriptors, so its `Case` (including `seq`) and
-evaluated-constructor enter recognise cells another program built.
-Calling a function or forcing a thunk that another installed program
-produced resolves through machine-wide tables,
-`MachineState::prepared_callables`/`prepared_enters`, filled at
-`PreparedMachine::install` from every installed program's function and
-thunk descriptors (`tidepool/codegen/src/prepared_program/machine.rs`).
-Generated code reaches this as the terminal fallback of its own
-per-program fast chain: `apply.rs::emit_dispatchers` falls through to the
-host fn `prepared_resolve_call(vmctx, header, demand)`, and
-`entry.rs::emit_prepared_enter` to `prepared_resolve_enter(vmctx,
-header)` (`prepared_program.rs`). Demand metadata is boxed and owned by the
-calling compiled program. Lookup compares full logical signatures, including
-`Void` positions and the result contract; no hash establishes ABI equality.
-Application of a foreign function -- whether the callee is the
-import reference itself (`ValueRef::Global`, Haskell's ordinary
-`producerFn x`) or a local value that happens to hold one (a managed
-argument, a case-bound name) -- and forcing a foreign thunk all work this
-way. A dispatcher whose demanded shape matches none of the compiling
-program's own callables is legal and consists of the fallback alone.
+`ProgramPlan` assigns descriptor slots once per compiled image. Each
+`InstanceImage` supplies the corresponding header words in that order.
+Constructor and external descriptors are shared across machines.
+`DescriptorInterner` rejects conflicting declarations. Functions, thunks
+and partial applications have instance-specific descriptors so that each
+resolves to its own installation's imports, even when code is shared.
+`MachineState::register_prepared_entries` binds these headers to the
+installed code and environment. An exact function import may call the
+selected environment directly. Dynamic cross-program calls and thunk
+entry use `prepared_resolve_call` and `prepared_resolve_enter`. The caller
+owns its demand metadata. Lookup compares full logical signatures,
+including `Void` positions and the result contract. A dispatcher with no
+matching local callable can consist of the fallback alone.
 Each owner predeclares exact remaining signatures and partial prefixes for
 its function/PAP layouts, including scalar and multiple-result PAP completion.
 The owner applies and flattens PAP fields under its own rooting discipline.
@@ -181,11 +162,15 @@ never applies excess arguments. Focused coverage lives in
 `prepared_program/foreign_apply_tests.rs`, alongside the imported-thunk and
 signature-mismatch regressions in `prepared_program/machine.rs`.
 
-A top-level constructor whose field is an import is a heap top
-(`image.rs::heap_top_partition`), initialised from the published import
-slot (`run.rs::write_atoms`); `install` publishes import slots before
-initialising heap tops and before the install-time collection, with
-rollback on every later failure arm. Default-only algebraic `Case` skips
+`image.rs::heap_top_partition` puts thunks, objects with managed imports
+and all tops pointing to them in the nursery. Reserving space may move
+existing objects. After that last possible collection, `run.rs::install_tops`
+binds every candidate address, links cross-image slots and current handles,
+then initializes the objects from those slots. This order supports cycles.
+A failed install discards the candidates and preserves existing objects at
+their current addresses.
+
+Default-only algebraic `Case` skips
 descriptor matching (`emit.rs::emit_algebraic_dispatch`), so a
 `seq`-shaped case works on an import even in a standalone-compiled
 program.
@@ -342,13 +327,14 @@ still rejected by observation, which does not materialize addresses. No
 placeholder value is fabricated. Legacy
 Core CBOR and the reference evaluator are not fallback inputs to this path.
 
-## Static image ownership
+## Top-level image ownership
 
-`prepared_program::image` owns compile-time immutable top construction. It
-reserves every top object, initializes headers and payloads, records managed
-relocations, and publishes a fallible `StaticImage` only after all validation
-passes. `run_entry` instantiates that image per invocation and builds the
-private prepared-top table; compiled code retains no invocation pointer.
+`prepared_program::image` walks the same checked descriptor fields for
+static and nursery objects. A scalar or pinned literal address has its
+final bytes at compilation. A managed reference becomes a relocation in
+the static image or a root slot in the nursery layout. The compiled program
+owns the layouts and pinned allocations. Each instance owns a static
+region. Each installation has its own root block.
 
 The machine/collector owns nursery and static-region admission. Static exact
 starts and descriptor/tag evidence are checked, static fields are not scanned
