@@ -7088,7 +7088,7 @@ runCompileCycle selection cycleState retained incarnation timing requestIdentity
             writeIORef typedSessionInterfacesRef interfaces
             writeIORef typedSessionEnvironmentRef (Just hydrated)
             modifyIORef' (tcg_keep tcg) (`extendNameSetList`
-              (map (idName . typedItemRoot) (pendingSegmentItems closed)
+              (mapMaybe (fmap idName . typedItemRoot) (pendingSegmentItems closed)
                 ++ map idName (pendingSegmentSupportRoots closed)))
             pure (hydrated, Just closed)
           _ -> pure (env, Nothing)

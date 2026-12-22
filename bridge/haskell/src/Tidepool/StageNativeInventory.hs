@@ -117,6 +117,7 @@ inventoryOriginalBinders = Map.keysSet . inventorySelectedBindings
 requiredOutputRoots :: TargetOutputRoots -> [SymbolIdentity]
 requiredOutputRoots (ExecutableOutputRoots entry additional _) = entry : additional
 requiredOutputRoots (DeclarationOutputRoots exports) = exports
+requiredOutputRoots CheckedOnlyOutputRoots = []
 
 -- Optional generated auxiliaries need not exist in every module. Every present
 -- root retains its complete emitted group; borrowed groups cannot become local.
@@ -127,6 +128,7 @@ targetProjectionScope inventory roots = do
   let optional = case roots of
         ExecutableOutputRoots _ _ auxiliaries -> mapMaybe currentGroup auxiliaries
         DeclarationOutputRoots _ -> []
+        CheckedOnlyOutputRoots -> []
   pure (TargetProjectionScope inventory roots (Set.fromList (required ++ optional)))
   where
     currentGroup identity = do

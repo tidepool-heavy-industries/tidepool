@@ -17,6 +17,7 @@ module Tidepool.TypedSegment
   , TypedSegmentFailure(..), captureTypedSegment, closeTypedSegment, installTypedSegmentRoots
   ) where
 
+import Data.Maybe (isJust)
 import Tidepool.TypedSegment.Types
 import Control.Exception (throwIO, catch)
 import Tidepool.DiagJson (Diag(..), DiagSeverity(..), SourceRejection(..), spanOf)
@@ -298,14 +299,21 @@ captureTypedSegment plan environment checked = do
     checkItemCore environment ordinal known core
     when (any ((== plannedItemEntry itemPlan) . occurrence) known) $
       throwIO (ExistingItemRoot ordinal)
-    -- Interface sharing re-interns external Names through this cache. Issue
-    -- the same canonical Name for the live Core and its paired ModDetails.
-    rootName <- allocateGlobalBinder (hsc_NC environment) (tcg_mod checked)
-      (mkVarOcc (plannedItemEntry itemPlan)) noSrcSpan
-    let root = mkExportedVanillaId rootName (exprType core)
-    pure (TypedItem itemPlan root [TypedItemInput identifier identifier | identifier <- inputs]
-      (exprType action) descriptors (retainedPredecessor item) observation core)
-  auxiliary <- auxiliaryRoots operations environment checked
+    executable <- case typedObservationLift <$> observation of
+      Just PureObservation -> do
+        unless (null inputs && null captures && plannedItemPlacement itemPlan == ExpressionPlacement)
+          (throwIO (UnprovedItemPayload ordinal))
+        pure Nothing
+      _ -> do
+        -- The live Core and its paired ModDetails share one canonical Name.
+        rootName <- allocateGlobalBinder (hsc_NC environment) (tcg_mod checked)
+          (mkVarOcc (plannedItemEntry itemPlan)) noSrcSpan
+        pure (Just (mkExportedVanillaId rootName (exprType core),core))
+    pure (TypedItem itemPlan executable [TypedItemInput identifier identifier | identifier <- inputs]
+      (exprType action) descriptors (retainedPredecessor item) observation)
+  auxiliary <- if any (isJust . typedItemRoot) items
+    then auxiliaryRoots operations environment checked
+    else pure []
   pure (PendingTypedSegment (TypedSegment original items auxiliary) tops)
   where
     isObservation item = case plannedItemBody item of ObservationItem{} -> True; _ -> False
@@ -419,10 +427,12 @@ closeTypedSegment environment globals pending = do
       target <- unique UnprovedSegmentGlobals UnprovedSegmentGlobals
         [global | (source, global) <- globals, source == typedInputCapture input]
       pure (typedInputParameter input, Var target)
-    core <- applyInputs (plannedItemOrdinal (typedItemPlan item)) (typedItemCore item) arguments
-    checkItemCore environment (plannedItemOrdinal (typedItemPlan item))
-      (pendingSegmentTopIdentifiers pending) core
-    pure item { typedItemRoot = setIdType (typedItemRoot item) (exprType core), typedItemCore = core }
+    executable <- forM (typedItemExecutable item) $ \(root,body) -> do
+      core <- applyInputs (plannedItemOrdinal (typedItemPlan item)) body arguments
+      checkItemCore environment (plannedItemOrdinal (typedItemPlan item))
+        (pendingSegmentTopIdentifiers pending) core
+      pure (setIdType root (exprType core),core)
+    pure item {typedItemExecutable = executable}
   pure pending { pendingSegmentValue = segment { typedSegmentItems = items } }
   where
     applyInputs _ expression [] = pure expression
@@ -475,7 +485,7 @@ installTypedSegmentRoots environment pending guts = do
       bindings = map unexport (mg_binds guts) ++ roots
       identifiers = concatMap bindersOf bindings
   forM_ (typedSegmentItems segment) $ \item ->
-    when (mentionsPrivate (idType (typedItemRoot item))
+    when (any (mentionsPrivate . idType) (typedItemRoot item)
       || any (mentionsPrivate . typedCaptureType) (typedItemCaptures item)) $
         throwIO (UnprovedItemPayload (plannedItemOrdinal (typedItemPlan item)))
   graph <- foldM addDefinition emptyVarEnv
@@ -507,7 +517,7 @@ installTypedSegmentRoots environment pending guts = do
   -- owns unused inference scaffolding; mg_exports names only the issued roots.
   support <- foldM (\selected binding -> do
     let ordinal = case [plannedItemOrdinal (typedItemPlan item)
-          | item <- typedSegmentItems segment, typedItemRoot item `elem` bindersOf binding] of
+          | item <- typedSegmentItems segment, Just root <- [typedItemRoot item], root `elem` bindersOf binding] of
           [itemOrdinal] -> itemOrdinal
           _ -> -1
     checkBindingType ordinal binding

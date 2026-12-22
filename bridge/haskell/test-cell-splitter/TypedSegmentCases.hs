@@ -8,7 +8,7 @@ import Control.Concurrent.MVar (readMVar)
 import Control.Monad (forM, forM_, unless, void, when)
 import Control.Monad.IO.Class (liftIO)
 import Data.List (intercalate, isPrefixOf, isInfixOf)
-import Data.Maybe (isJust)
+import Data.Maybe (isJust, mapMaybe)
 import qualified Data.Text as Text
 import qualified Data.Set as Set
 import qualified Data.Map.Strict as Map
@@ -241,10 +241,13 @@ typedSegmentNativePreparation = bracket temporary removeDirectoryRecursive $ \ro
                 (fail (name ++ ": expression retained a capture or generation"))
               TypedSegment.ValuePlacement _ -> pure ()
           let issued = bindersOfBinds (TypedSegment.typedSegmentRoots segment)
-          owner <- case Set.toList (Set.fromList [owner
-              | identifier <- issued, Just owner <- [nameModule_maybe (varName identifier)]]) of
-            [owner] -> pure owner
-            _ -> fail (name ++ ": issued item/ABI roots do not have one actual module owner")
+          owner <- maybe (fail (name ++ ": checked root lacks an owner")) pure
+            (nameModule_maybe (varName (TypedSegment.typedSegmentOriginalRoot segment)))
+          when (name == "bare-bottom" && not (null issued))
+            (fail "a bare pure observation retained executable or ABI roots")
+          when (name `elem` ["wildcard-action", "bang-wildcard-action", "refutable-failure"]
+              && null (mapMaybe TypedSegment.typedItemRoot (TypedSegment.typedSegmentItems segment)))
+            (fail (name ++ ": ignored result dropped an action or pattern match"))
           unless (all ((== Just owner) . nameModule_maybe . varName) issued)
             (fail (name ++ ": an issued item/ABI root lacks its actual module owner"))
           target <- case [modul | modul <- pprModules (preparedSegmentProducts products), pmModule modul == owner] of
@@ -598,7 +601,7 @@ renderNameWithUnique name = renderPublishedNameIdentity name
 
 assertTypedSegmentItemRootsRegistered :: HscEnv -> TypedSegment.PendingTypedSegment -> IO ()
 assertTypedSegmentItemRootsRegistered environment pending = do
-  let roots = map TypedSegment.typedItemRoot (TypedSegment.pendingSegmentItems pending)
+  let roots = mapMaybe TypedSegment.typedItemRoot (TypedSegment.pendingSegmentItems pending)
   names <- readMVar (nsNames (hsc_NC environment))
   forM_ roots $ \root -> do
     let name = varName root

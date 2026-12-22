@@ -116,18 +116,22 @@ pendingSegmentItems = typedSegmentItems . pendingSegmentValue
 pendingSegmentSupportRoots :: PendingTypedSegment -> [Id]
 pendingSegmentSupportRoots pending =
   [identifier | identifier <- pendingSegmentTopIdentifiers pending
-    , any (elementOfUniqSet identifier . exprFreeVars . typedItemCore) (pendingSegmentItems pending)]
+    , any (elementOfUniqSet identifier . exprFreeVars . snd)
+        (mapMaybe typedItemExecutable (pendingSegmentItems pending))]
 
 data TypedItem = TypedItem
   { typedItemPlan :: TypedItemPlan
-  , typedItemRoot :: Id
+  -- A pure observation keeps its checked type and ordered position alone.
+  , typedItemExecutable :: Maybe (Id, CoreExpr)
   , typedItemInputs :: [TypedItemInput]
   , typedItemActionType :: Type
   , typedItemCaptures :: [TypedCapture]
   , typedItemPredecessor :: Maybe Id
   , typedItemObservation :: Maybe TypedObservation
-  , typedItemCore :: CoreExpr
   }
+
+typedItemRoot :: TypedItem -> Maybe Id
+typedItemRoot = fmap fst . typedItemExecutable
 
 data TypedItemInput = TypedItemInput
   { typedInputParameter :: Id
@@ -158,7 +162,7 @@ data TypedObservation = TypedObservation
 
 typedSegmentRoots :: TypedSegment -> [CoreBind]
 typedSegmentRoots segment =
-  [NonRec (typedItemRoot item) (typedItemCore item) | item <- typedSegmentItems segment]
+  [NonRec root core | (root,core) <- mapMaybe typedItemExecutable (typedSegmentItems segment)]
   ++ typedSegmentAuxiliaryRoots segment
 
 data TypedSegmentFailure

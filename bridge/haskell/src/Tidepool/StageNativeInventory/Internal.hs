@@ -166,6 +166,7 @@ data TargetOutputRoots
       , executableOptionalAuxiliaries :: ![SymbolIdentity]
       }
   | DeclarationOutputRoots ![SymbolIdentity]
+  | CheckedOnlyOutputRoots
   deriving (Eq, Show)
 
 data TargetProjectionScope = TargetProjectionScope
