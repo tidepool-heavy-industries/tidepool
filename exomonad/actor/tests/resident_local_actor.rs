@@ -616,6 +616,12 @@ impl exomonad_actor::RetainedSourceLayer for NotebookSourceSnapshot {
     }
 }
 
+enum NotebookEffects {
+    Commands,
+    CommandsAndWatches,
+    CommandsWatchesAndSleep,
+}
+
 struct NotebookSourceOwner {
     issuer: exomonad_actor::SourceLayerIssuer,
     snapshot: std::sync::Arc<NotebookSourceSnapshot>,
@@ -626,17 +632,61 @@ struct NotebookSourceOwner {
 impl NotebookSourceOwner {
     fn capture(
         include: &[std::path::PathBuf],
+        preamble: &str,
+        effects: NotebookEffects,
         observation: std::sync::Arc<reload_uncertainty::SourceObservation>,
-    ) -> std::sync::Arc<Self> {
+    ) -> (std::sync::Arc<Self>, String) {
         use std::io::Read;
         use tidepool_toolchain::compiler_world::{
             CapturedCompilerSourceRoot, CapturedCompilerSources,
         };
+        // The policy entry and the private cell driver import the same named
+        // row. Only the captured support module owns the type declaration.
+        let (row, watch_imports) = match effects {
+            NotebookEffects::Commands => ("'[AgentSession, ActorLocal Maybe, Commands]", false),
+            NotebookEffects::CommandsAndWatches => (
+                "'[AgentSession, ActorLocal Maybe, Commands, Watch.Watches]",
+                true,
+            ),
+            NotebookEffects::CommandsWatchesAndSleep => (
+                "'[AgentSession, ActorLocal Maybe, Commands, Watch.Watches, Sleep]",
+                true,
+            ),
+        };
+        let preamble = insert_preamble_imports(
+            preamble,
+            "Tidepool.Agent.Contract\nNotebookEffects (ActorEffects)",
+        );
+        let (preamble, watch) = if watch_imports {
+            (
+                insert_preamble_imports(
+                    &preamble,
+                    "qualified Tidepool.Agent.Watch as Watch\nTidepool.Agent.Watch (Watches)",
+                ),
+                "import qualified Tidepool.Agent.Watch as Watch\n",
+            )
+        } else {
+            (preamble, "")
+        };
+        let support = tempfile::tempdir().expect("notebook support module");
+        std::fs::write(
+            support.path().join("NotebookEffects.hs"),
+            format!(
+                "{{-# LANGUAGE DataKinds #-}}\nmodule NotebookEffects (ActorEffects) where\n\
+                     import Tidepool.Effects\n{watch}type ActorEffects = {row}\n"
+            ),
+        )
+        .unwrap();
         let root = std::sync::Arc::new(tempfile::tempdir().expect("retained notebook source root"));
         let mut paths = Vec::new();
         let mut roots = Vec::new();
         let mut remaining = CapturedCompilerSources::capture_byte_allowance().unwrap();
-        for (ordinal, input) in include.iter().enumerate() {
+        for (ordinal, input) in include
+            .iter()
+            .map(std::path::PathBuf::as_path)
+            .chain([support.path()])
+            .enumerate()
+        {
             remaining = remaining
                 .checked_sub(4)
                 .expect("source root framing fits capture allowance");
@@ -714,12 +764,15 @@ impl NotebookSourceOwner {
         });
         let issuer = exomonad_actor::SourceLayerIssuer::default();
         let source = issuer.issue(snapshot.clone());
-        std::sync::Arc::new(Self {
-            issuer,
-            snapshot,
-            source,
-            observation,
-        })
+        (
+            std::sync::Arc::new(Self {
+                issuer,
+                snapshot,
+                source,
+                observation,
+            }),
+            preamble,
+        )
     }
 }
 
@@ -870,7 +923,12 @@ impl ConcurrentResident {
         let effects = tidepool_mcp::ensure_effects_module(&declarations).expect("actor effects");
         let mut include = effects.include_paths().to_vec();
         include.push(eval_harness::prelude_path());
-        let layers = NotebookSourceOwner::capture(&include, observation.unwrap_or_default());
+        let (layers, preamble) = NotebookSourceOwner::capture(
+            &include,
+            &tidepool_mcp::build_preamble(&declarations, false),
+            NotebookEffects::CommandsAndWatches,
+            observation.unwrap_or_default(),
+        );
         assert!(
             exomonad_actor::ActorSourceLayers::validate_source_authority(
                 layers.as_ref(),
@@ -880,16 +938,6 @@ impl ConcurrentResident {
             "an empty capsule cannot authorize the captured notebook inputs"
         );
         let include = layers.snapshot.paths.clone();
-        let preamble = insert_preamble_imports(
-            &tidepool_mcp::build_preamble(&declarations, false),
-            "Tidepool.Agent.Contract",
-        );
-        let preamble =
-            insert_preamble_imports(&preamble, "qualified Tidepool.Agent.Watch as Watch");
-        let preamble = insert_preamble_imports(&preamble, "Tidepool.Agent.Watch (Watches)");
-        let preamble = format!(
-            "{preamble}\ntype ActorEffects = '[AgentSession, ActorLocal Maybe, Commands, Watch.Watches]\n"
-        );
         let session = support::process_unique_session(bucket);
         let root = tempfile::tempdir().expect("concurrent actor session root");
         let lib = SessionLib::open(session, root.path(), ModuleEnv::standalone_default())
@@ -1466,31 +1514,30 @@ async fn resident_await_watch_case(case: WatchCase) {
     let effects = tidepool_mcp::ensure_effects_module(&declarations).expect("actor effects");
     let mut include = effects.include_paths().to_vec();
     include.push(eval_harness::prelude_path());
-    let source_layers = primary.then(|| NotebookSourceOwner::capture(&include, Default::default()));
-    if let Some(layers) = &source_layers {
-        include = layers.snapshot.paths.clone();
-    }
     let preamble = tidepool_mcp::build_preamble(&declarations, false);
-    let preamble = if direct_binding_cell {
-        let preamble = insert_preamble_imports(&preamble, "Tidepool.Agent.Contract");
-        format!("{preamble}type ActorEffects = '[AgentSession, ActorLocal Maybe, Commands]\n")
-    } else {
-        let preamble = insert_preamble_imports(&preamble, "Tidepool.Agent.Contract");
-        let preamble =
-            insert_preamble_imports(&preamble, "qualified Tidepool.Agent.Watch as Watch");
-        let preamble = insert_preamble_imports(&preamble, "Tidepool.Agent.Watch (Watches)");
-        let dispatcher_effects = if primary {
-            "'[AgentSession, ActorLocal Maybe, Commands, Watch.Watches, Sleep]"
+    let (source_layers, preamble) = if primary {
+        let row = if direct_binding_cell {
+            NotebookEffects::Commands
         } else {
-            "'[AgentTools, Actor, Commands, Watch.Watches, Sleep]"
+            NotebookEffects::CommandsWatchesAndSleep
         };
-        format!(
+        let (layers, preamble) =
+            NotebookSourceOwner::capture(&include, &preamble, row, Default::default());
+        include = layers.snapshot.paths.clone();
+        (Some(layers), preamble)
+    } else {
+        // The structured dispatcher is compiled as a complete policy module.
+        let preamble = insert_preamble_imports(
+            &preamble,
+            "Tidepool.Agent.Contract\nqualified Tidepool.Agent.Watch as Watch\nTidepool.Agent.Watch (Watches)",
+        );
+        (None, format!(
             "{preamble}\
-             type ActorEffects = {dispatcher_effects}\n\
+             type ActorEffects = '[AgentTools, Actor, Commands, Watch.Watches, Sleep]\n\
              data WaitInput = WaitInput {{ delay :: Int }} deriving (Generic, FromJSON, JsonSchema)\n\
              data WaitOutput = WaitOutput {{ settled :: Bool }} deriving (Generic, ToJSON, JsonSchema)\n\
              data ResidentTools mode = ResidentTools {{ waitForCommand :: mode :- Call WaitInput WaitOutput }} deriving (Generic)\n"
-        )
+        ))
     };
     let preamble = if matches!(case, WatchCase::PrimaryCommandRenderCancellation) {
         insert_preamble_imports(&preamble, "qualified Tidepool.Command.Types as NativeJob")
