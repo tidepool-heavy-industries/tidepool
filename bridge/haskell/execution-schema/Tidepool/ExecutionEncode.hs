@@ -129,12 +129,19 @@ framedGroups (SelectedModuleGroups groups) = (SelectedModuleFrame,NE.toList grou
 -- | The singleton frame and its digest are lazy until a consumer asks for
 -- bytes or an identity. The semantic input remains independently inspectable.
 data ModuleProductEncoding = ModuleProductEncoding
-  { moduleProductInput :: (Text, Text, ByteString, [ProjectedGroup])
-  , moduleProductBytes :: ByteString
-  , moduleProductDigest :: ByteString
-  , moduleProductSize :: Integer
-  , moduleProductFrame :: !ModuleProductFrame
-  }
+  (Text, Text, ByteString, [ProjectedGroup]) ByteString ByteString Integer !ModuleProductFrame
+
+-- A record selector would let clients change an issued size or byte string
+-- independently of the original selection, even with a private constructor.
+moduleProductInput :: ModuleProductEncoding -> (Text, Text, ByteString, [ProjectedGroup])
+moduleProductInput (ModuleProductEncoding input _ _ _ _) = input
+
+moduleProductBytes, moduleProductDigest :: ModuleProductEncoding -> ByteString
+moduleProductBytes (ModuleProductEncoding _ bytes _ _ _) = bytes
+moduleProductDigest (ModuleProductEncoding _ _ digest _ _) = digest
+
+moduleProductSize :: ModuleProductEncoding -> Integer
+moduleProductSize (ModuleProductEncoding _ _ _ size _) = size
 
 -- Encoded payload and semantic group are issued together by this encoder.
 -- Retained raw projection can share these leaves without callers pairing an
@@ -246,8 +253,8 @@ encodeModuleProductInventory [product'] = moduleProductBytes product'
 encodeModuleProductInventory modules = BS.concat
   (toStrictByteString (moduleProductPrefix CompleteModuleFrame (length modules)) : map row modules)
   where
-    row product' = case moduleProductFrame product' of
-      CompleteModuleFrame -> BS.drop (singletonPrefixLength CompleteModuleFrame) (moduleProductBytes product')
+    row (ModuleProductEncoding _ bytes _ _ frame) = case frame of
+      CompleteModuleFrame -> BS.drop (singletonPrefixLength CompleteModuleFrame) bytes
       SelectedModuleFrame -> error "selected World HOME products require singleton delivery"
 
 moduleProductPrefix :: ModuleProductFrame -> Int -> Encoding
