@@ -27,6 +27,7 @@ struct TestEnvironment {
     dir: std::path::PathBuf,
     socket: Option<std::ffi::OsString>,
     timing: Option<std::ffi::OsString>,
+    trace_profile: Option<std::ffi::OsString>,
     memo_trace: Option<std::ffi::OsString>,
 }
 
@@ -39,6 +40,10 @@ impl Drop for TestEnvironment {
         match self.timing.take() {
             Some(value) => std::env::set_var("TIDEPOOL_TIMING", value),
             None => std::env::remove_var("TIDEPOOL_TIMING"),
+        }
+        match self.trace_profile.take() {
+            Some(value) => std::env::set_var("TIDEPOOL_TEST_TRACE_PROFILE", value),
+            None => std::env::remove_var("TIDEPOOL_TEST_TRACE_PROFILE"),
         }
         match self.memo_trace.take() {
             Some(value) => std::env::set_var("TIDEPOOL_MEMO_TRACE", value),
@@ -75,9 +80,13 @@ fn direct_transaction_executes_multiple_compiler_requests() {
         dir: dir.clone(),
         socket: std::env::var_os("TIDEPOOL_EXTRACT_DAEMON_SOCKET"),
         timing: std::env::var_os("TIDEPOOL_TIMING"),
+        trace_profile: std::env::var_os("TIDEPOOL_TEST_TRACE_PROFILE"),
         memo_trace: std::env::var_os("TIDEPOOL_MEMO_TRACE"),
     };
     std::env::remove_var("TIDEPOOL_EXTRACT_DAEMON_SOCKET");
+    // The reuse assertions consume full per-module observations. The runner
+    // can select a minimal profile even with low-level timing enabled.
+    std::env::set_var("TIDEPOOL_TEST_TRACE_PROFILE", "full");
     std::env::set_var("TIDEPOOL_TIMING", "1");
     let diagnostics = clean_action(retained_scope(|| {
         let mut diagnostics = Vec::new();
@@ -94,6 +103,7 @@ fn direct_transaction_executes_multiple_compiler_requests() {
                 .input(&source)
                 .output_dir(dir.join(format!("out-{index}")))
                 .target("result")
+                .portable_output()
                 .include(&dir);
             let endpoint = command.bind().unwrap();
             let run = endpoint.execute(&command).unwrap();
@@ -193,6 +203,7 @@ fn direct_transaction_executes_multiple_compiler_requests() {
             .input(&source)
             .output_dir(dir.join("failed"))
             .target("result")
+            .portable_output()
             .include(&dir);
         let run = command.bind().unwrap().execute(&command).unwrap();
         assert!(!run.success(), "invalid source must be rejected");
@@ -209,6 +220,7 @@ fn direct_transaction_executes_multiple_compiler_requests() {
             .input(&source)
             .output_dir(dir.join("after-failure"))
             .target("result")
+            .portable_output()
             .include(&dir);
         let run = command.bind().unwrap().execute(&command).unwrap();
         assert!(
@@ -246,6 +258,7 @@ fn memo_trace_flag_adds_diagnostics_without_changing_compiled_output() {
         dir: dir.clone(),
         socket: std::env::var_os("TIDEPOOL_EXTRACT_DAEMON_SOCKET"),
         timing: std::env::var_os("TIDEPOOL_TIMING"),
+        trace_profile: std::env::var_os("TIDEPOOL_TEST_TRACE_PROFILE"),
         memo_trace: std::env::var_os("TIDEPOOL_MEMO_TRACE"),
     };
     std::env::remove_var("TIDEPOOL_EXTRACT_DAEMON_SOCKET");
@@ -257,6 +270,7 @@ fn memo_trace_flag_adds_diagnostics_without_changing_compiled_output() {
             .input(&source)
             .output_dir(dir.join(output_dir))
             .target("result")
+            .portable_output()
             .include(&dir);
         let endpoint = command.bind().unwrap();
         let run = endpoint.execute(&command).unwrap();
@@ -340,6 +354,7 @@ fn genuine_frontend_close_fixture(obstruct: bool) {
                 .input(&source)
                 .output_dir(scratch.join("artifacts"))
                 .target("result")
+                .portable_output()
                 .include(&scratch)
                 .build_products_dir(&logical);
             let run = command.bind().unwrap().execute(&command).unwrap();

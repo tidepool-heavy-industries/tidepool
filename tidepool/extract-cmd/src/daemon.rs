@@ -11628,27 +11628,22 @@ fn main() {{
     let mut stdout = std::io::stdout();
     let mut one = [0u8; 1];
 
-    // Exactly one of the two worker processes spawned at daemon boot wins
-    // this race and hangs; the other behaves normally. Which client request
-    // lands on which slot is not controlled by this fixture — the test only
-    // asserts the *pattern* (one fast success, one deadline-killed failure).
-    // Atomic: `create_new` fails if the file already exists, so exactly one
-    // of the two racing processes observes `hang == true`, even if both
-    // reach this line at nearly the same instant.
+    // Replacements, including idle ones, must acknowledge a clean shutdown.
+    if stdin.read(&mut one).unwrap() == 0 {{ return; }}
+    assert_eq!(one, [1]);
+    stdout.write_all(&[1]).unwrap();
+    stdout.flush().unwrap();
+    stdin.read_exact(&mut one).unwrap();
+    assert_eq!(one, [1]);
+    let mut payload = vec![0u8; {payload_len}];
+    stdin.read_exact(&mut payload).unwrap();
+
+    // Choose the first actual request, independent of worker boot order.
     let hang = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(sentinel)
         .is_ok();
-
-    stdin.read_exact(&mut one).unwrap(); // begin_transaction
-    stdout.write_all(&[1]).unwrap();
-    stdout.flush().unwrap();
-
-    stdin.read_exact(&mut one).unwrap(); // request prefix
-    let mut payload = vec![0u8; {payload_len}];
-    stdin.read_exact(&mut payload).unwrap();
-
     if hang {{
         std::thread::sleep(std::time::Duration::from_secs(3600));
         return;
@@ -11751,7 +11746,7 @@ fn main() {{
         let slow_error = slow_result.unwrap_err();
         assert!(slow_error.was_accepted(), "{slow_error}");
         assert!(
-            slow_elapsed < Duration::from_secs(8),
+            (Duration::from_secs(1)..Duration::from_secs(8)).contains(&slow_elapsed),
             "the deadline did not bound the hung request: {slow_elapsed:?}"
         );
 

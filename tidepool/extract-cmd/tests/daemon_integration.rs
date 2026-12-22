@@ -386,6 +386,57 @@ fn cmd_for(bin: &Path, dir: &Path, out_dir: &str, target_file: &str, lib: &Path)
 }
 
 #[test]
+fn warm_binary_endpoint_matches_direct_portable_products_across_source_refusal() {
+    let (bin, _) = daemon_toolchain();
+    let scratch = tempfile::tempdir().unwrap();
+    let dir = scratch.path();
+    let socket = unique_socket_path("binary");
+    let _daemon = spawn_daemon(&bin, &socket, &["--workers", "1"]);
+    let identity = preflight_compiler_daemon(&socket).unwrap();
+    let mut first = None;
+    for (index, body) in ["41", "True", "42"].into_iter().enumerate() {
+        let source = write_fixture(
+            dir,
+            "Portable.hs",
+            &format!("module Portable where\nresult :: Int\nresult = {body}\n"),
+        );
+        let command = |output: &Path| {
+            let mut cmd = ExtractCmd::with_bin(ResolvedExtractBin::assume_resolved(&bin));
+            cmd.input(&source)
+                .output_dir(output)
+                .target("result")
+                .portable_output();
+            cmd
+        };
+        let resident = dir.join(format!("resident {index}"));
+        let direct = dir.join(format!("direct {index}"));
+        let actual = run_via_pinned_daemon(&command(&resident), &socket, &identity);
+        let expected = run_direct(&command(&direct));
+        assert_eq!(actual.status, expected.status);
+        assert_eq!(actual.stdout, expected.stdout);
+        let report: serde_json::Value = serde_json::from_slice(&actual.stdout).unwrap();
+        assert_eq!(actual.status.success(), index != 1, "{report}");
+        let product = "result.prepared.cbor";
+        if index == 1 {
+            assert_eq!(report["outcome"], "source-failure");
+            assert!(!resident.join(product).exists() && !direct.join(product).exists());
+        } else {
+            assert_eq!(report["outcome"], "success");
+            let bytes = fs::read(resident.join(product)).unwrap();
+            assert_eq!(bytes, fs::read(direct.join(product)).unwrap());
+            assert_eq!(
+                fs::read(resident.join("meta.cbor")).unwrap(),
+                fs::read(direct.join("meta.cbor")).unwrap()
+            );
+            if let Some(original) = &first {
+                assert_ne!(&bytes, original);
+            }
+            first = Some(bytes);
+        }
+    }
+}
+
+#[test]
 fn daemon_integration() {
     let (bin, lib) = daemon_toolchain();
 
