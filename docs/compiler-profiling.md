@@ -565,6 +565,22 @@ instance stopped descent. `NativePackageSourceSelection` counts package
 acquisitions assigned fresh source custody. These counts have different units
 when acquisitions share code. Compare `NativeApplySupportPrepared` and
 `NativeApplySupportPinned` on cold and repeated turns.
+
+A physical `world_cell_plan` should have no World acquisition in its
+admission. Compare the sum of acquisition time across both admissions
+and the actual worker identities. A switch can move work into preparation.
+Compare `worker_encoded_bytes` on corresponding request modes. The v34
+worker pipe carries binary fields, while older runs counted hex text.
+
+`world.cell.driver_groups_removed` counts groups removed before simplification.
+`package_projection.held_groups` counts groups attached together after a
+validated expansion. Compare it with the per-group `package_projection.reused_groups`.
+`certified_package_capture_read_bytes` and `certified_package_capture_reused_bytes`
+separate fresh interface reads from the work skipped by exact file offers.
+`NativeClosureWholeOwnerReuse` counts whole inherited package subsets.
+`NativeClosureInheritedInteriorVisit` counts visits that still reach inside.
+Canonical record encoding and the logical budget can still cover all rows.
+
 On a detailed run, `world_support_groups_reused`
 counts groups that avoided encoding. In operation timings, compare
 `WorldProjectedGroupReuse` (singleton projection) with

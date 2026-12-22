@@ -62,6 +62,19 @@ supply a subsequent offer. Ordinary archives retain their self-contained
 TPMOD1 inventory. [World row resolution](../tidepool/repr/src/execution_schema/world_modules.rs)
 owns transfer validation and accounting.
 
+Planning takes the logical World digest, ordered lexical imports and optional
+declaration module directly from the submitting World. The rooted parser
+can issue a plan without acquiring that World's physical realization.
+Preparation acquires the exact inputs, derives the syntax again, checks the
+plan against the recipe and operand, and validates the reserved slots.
+A successful parse confers no source or execution authority.
+
+Bound requests carry two length-prefixed frames, the working directory and
+the versioned binary request. The daemon applies the current execution grant
+and late product placement before writing those frames to the worker. Direct
+command-line arguments still use hex. The v34 launcher marker fences the v3
+resident loop, and the socket and bound stdio protocols require matched peers.
+
 Each live stage names its captured source domain by a 32-byte seal in
 TPCWSOURCE7. TPCWDEPS2 identifies the same domain, an immutable base and
 the two rows and insertion positions for the generated source and module.
@@ -137,6 +150,14 @@ takes a stage-local snapshot of eligible donors. Each exact version selects
 its own compatible donor. A newer incomplete plan cannot hide one. Raw
 projections come from the selected donor and still need site checks.
 
+After checking a generated segment, the compiler keeps the transitive
+helper groups of all typed roots in their original order. It removes private
+checker declarations and dictionaries together when neither the remaining
+Core nor observation metadata depends on them. Extra type, instance, rule
+or foreign roots retain ordinary module processing. Named captures still
+issue their own value interfaces. A discard can have no value interface and
+still require the driver's authenticated native entry and its dependencies.
+
 For package recovery the checkpoint can carry one completed package-only
 extension. The first projection establishes current demand. Matching roots,
 types, reachability, retained generations and live body authorities let
@@ -181,16 +202,38 @@ It keeps the full defining identities and module context. Admitted nonlocal
 groups are imports. If an auxiliary root or local edge needs a HOME binder
 outside that partition, ordinary recovery supplies the diagnostic or body.
 
+A validated package expansion can also carry the selected group's projection
+graph. The receiving target checks the package boundary, live components,
+producer envelope and possible HOME, Original and retained-name conflicts.
+It projects its own entry and attaches the issued package graph as a unit.
+When the receiver offers an interface it holds, a matching observation of the
+installed file, digest and size can establish custody without reading it again.
+A changed length takes the physical route. An offer cannot replace the source
+observation.
+
 An executable item selects the final projection validated by its own
 stage. Its certificate can carry that projection's executable digest,
 ordered global witnesses and Original uses directly. Another projection
 with identical bytes cannot supply the proof. The item still checks physical
 package custody and derives its own retained inputs.
 
+At an exact, saturated package call, the selected function body can prove
+a lifted parameter unused. The entry projection substitutes a lifted rubbish
+argument for a closed lazy local and removes the thunk only when no other
+reference survives. The signature, import slots, site metadata and selected
+package owners remain part of the program contract.
+
 When Rust selects the reachable native closure, it carries the actual
 occurrences and their ordered import slots. An inherited edge within a single
 issued closure already has both endpoints checked. A crossing to another
 owner requires a new check. Recovery validates the recorded rows independently.
+
+Package occurrences below support HOME groups can travel as a closed
+subset of an earlier receipt. Adoption requires the same issued owner and
+the same set of incoming roots. A partial selection, competing allocations
+or a current receipt keeps the ordinary per-occurrence checks. The held
+indexes can skip an entire receipt only if an actual HOME owner already
+retains that exact subset and it covers every row of the receipt.
 
 The Rust installer follows physical dependencies of a checked execution
 entry. Acquired components outside that closure still participate in

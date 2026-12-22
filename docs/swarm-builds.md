@@ -374,15 +374,20 @@ bytes, RSS before and after collection, collection time and worker rotations.
 Keep these runs separate from latency baselines. Context and forced-GC rows
 use the `-diagnostic` suffix on the performance log prefix.
 
-The full cases write `operation-timings.jsonl` in the case artifact directory.
+Full cases and `production_engine_store_display_attribution_smoke_minimal`
+write `operation-timings.jsonl` in the case artifact directory.
 Each row binds the measured display's complete operation and actor execution to
 the World output's exact physical request, four workbench wall-clock boundaries,
 one preparation summary, one post-END seal, the checkout or native turn that
 owns native execution, and aggregated image registry decisions. Nested phases
 are inclusive. Thread CPU covers the observed thread. Registry buckets distinguish
 decisions observed between the same execution’s bootstrap start and completion
-from decisions observed before or after it. Their durations include waiting. The minimal cases retain the request identities, compiler
-lifecycle evidence and measured displays with host timing collection disabled.
+from decisions observed before or after it. Their durations include waiting.
+`compiler_admissions` pairs preflight and transaction admission in whole
+milliseconds with the first request of each admission. `resident_checkouts`
+records the other checkout intervals in nanoseconds. The native summary
+already includes the bootstrap checkout. The 50-turn and eight-actor
+minimal cases keep host timing collection disabled.
 
 The runtime `durable_measurements` family requires an explicit existing absolute
 parent through `--retained-workspace /absolute/evidence/parent`. The frontend
