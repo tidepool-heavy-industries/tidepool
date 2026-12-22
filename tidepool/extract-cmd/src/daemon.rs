@@ -109,142 +109,68 @@ const DEFAULT_ROTATE_AFTER: u64 = 1024;
 /// three-3.2-GiB-slot failure this module's sizing exists to prevent, not
 /// routine turnover.
 const EARLY_REPLACEMENT_SERVED_THRESHOLD: u64 = 8;
-/// Number of concurrent GHC worker slots a `--persistent` daemon runs by
-/// default (`--workers`). Each slot is a full `Worker`: its own transaction
-/// pinning, request deadline, peer-disconnect kill, and served/RSS rotation.
-/// A single accept thread hands each accepted connection to a free slot
-/// (`serve_workers`'s bounded channel — never an unbounded per-connection
-/// thread); with N slots, up to N compiler-backed test processes stop queuing
-/// behind one compiler worker. Native runners declare process concurrency.
-///
-/// Ordinary (non-`--persistent`) daemon mode ignores `--workers` and always
-/// runs one worker: it retires the whole endpoint (not just a slot) the
-/// first time any request's rotation bound is reached, which only makes
-/// sense for the single short-lived worker that mode was designed around
-/// (see `tidepool/extract-cmd/CLAUDE.md`).
+/// A persistent raw daemon can host three independent warm workers within
+/// the 21 GiB pool budget. The resident service selects one shared process.
 const DEFAULT_WORKER_COUNT: usize = 3;
-/// Maximum admitted foreground jobs per compiler request unless the daemon
-/// owner selects a measured alternative.
+/// Maximum admitted foreground jobs per compiler request unless overridden.
 pub(super) const DEFAULT_FOREGROUND_JOBS: usize = 2;
-/// Measured RSS of one warm GHC worker: 6.1-6.5 GiB observed, rounded up to
-/// one named constant so the worker-count derivation below and its doc
-/// comments share the same figure. A per-worker RSS ceiling below this
-/// rotates a worker on almost every request — a cold worker never gets the
-/// chance to become warm — and discards the module memo the ceiling exists
-/// to protect (the production incident this sizing rule fixes: a 21 GiB
-/// budget divided by a fixed `DEFAULT_WORKER_COUNT` of 3, on a box where only
-/// ~20 GiB was actually available, produced three ~3.2 GiB slots and a
-/// worker replaced on almost every request).
+/// A warm compiler has reached 6.1–6.5 GiB RSS. Each full process needs
+/// this much headroom regardless of how many lanes share it.
 const WARM_WORKER_MB: u64 = crate::SESSION_WORKER_RSS_CEILING_MB;
-/// Total resident-worker RSS budget a `--persistent` daemon sizes its worker
-/// pool from. The worker *count* is derived from this budget, not fixed:
-/// `worker_sizing_from_budget` picks as many `WARM_WORKER_MB` slots as the
-/// budget supports, up to `DEFAULT_WORKER_COUNT`, so the ceiling each slot
-/// gets (`budget / worker_count`) never drops below the figure a worker
-/// needs to actually stay warm. `--workers` and `--rss-ceiling-mb` keep their
-/// old meanings and, when given explicitly, override the derived figures.
-///
-/// This is a CEILING on the default, not a fixed figure: `budget_from_available`
-/// derives the actual default from memory available at daemon start, so two
-/// compiler daemons that size themselves independently (this repo's own
-/// persistent test daemon and an unrelated caller's, such as one Exomonad
-/// run's daemon) do not both assume the whole machine budget is theirs to
-/// claim. See that function's doc comment.
-///
-/// The figure itself comes from measurement on a 31 GiB box that runs
-/// nothing else: at the default `DEFAULT_WORKER_COUNT` (3) this is
-/// `WARM_WORKER_MB` (7 GiB) per worker, leaving roughly 10 GiB for the
-/// concurrent native build issuing those `ghc-heavy` requests
-/// alongside the pool. A shared box sizes its worker count down on its own
-/// (see `worker_sizing_from_budget`); passing `--workers 2` remains available
-/// for a caller that wants to pin it.
-const DEFAULT_MEMORY_BUDGET_MB: u64 = 21 * 1024;
-/// Memory reserved out of what's available at daemon start, never claimed by
-/// the default worker budget — for the concurrent native build (or
-/// whatever else the caller is doing) and for `/proc/meminfo`'s own
-/// estimation slop. Matches the roughly 10 GiB the historical fixed budget
-/// already left over on its reference 31 GiB box.
-const DEFAULT_MEMORY_HEADROOM_MB: u64 = 10 * 1024;
-/// Floor for the host sizing estimate. Actual observed capacity remains an
-/// independent upper bound; startup rejects a pool that cannot retain even
-/// one warm worker, rather than treating this estimate as available memory.
-const MINIMUM_MEMORY_BUDGET_MB: u64 = 2 * 1024;
-/// Default total RSS budget for this daemon's worker pool: the smaller of
-/// the historical fixed ceiling (`DEFAULT_MEMORY_BUDGET_MB`) and what's
-/// actually available right now, minus a headroom reserve
-/// (`DEFAULT_MEMORY_BUDGET_MB`'s doc comment explains the collision this
-/// avoids). A quiet box with ample free memory still gets the historical
-/// figure; a box where another compiler daemon (this repo's persistent test
-/// daemon, or a prior run's daemon that never exited) already holds RSS sees
-/// less of it counted as available and sizes down instead of assuming the
-/// whole machine is free.
-///
-/// Startup and admission additionally constrain this estimate using the
-/// resource observer's enclosing cgroup limits and live headroom. Observation
-/// adds no cross-process budget registry alongside command-resource admission.
-fn budget_from_available(available_mb: Option<u64>) -> u64 {
-    match available_mb {
-        Some(available) => DEFAULT_MEMORY_BUDGET_MB
-            .min(available.saturating_sub(DEFAULT_MEMORY_HEADROOM_MB))
-            .max(MINIMUM_MEMORY_BUDGET_MB),
-        None => DEFAULT_MEMORY_BUDGET_MB,
-    }
-}
+const DEFAULT_MEMORY_BUDGET_MB: u64 = DEFAULT_WORKER_COUNT as u64 * WARM_WORKER_MB;
 
-/// Result of sizing a `--persistent` daemon's worker pool from its memory
-/// budget: how many workers to run, the per-worker RSS ceiling each gets,
-/// and whether that ceiling can actually hold a worker warm.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct WorkerSizing {
+struct AdmittedPool {
     workers: usize,
     rss_ceiling_mb: u64,
-    /// `false` when even a single worker's ceiling falls below the measured
-    /// warm footprint. Startup validates that footprint before worker spawn.
-    can_stay_warm: bool,
+    available_mb: Option<u64>,
+    resources: std::sync::Arc<ResourceAdmission>,
 }
 
-/// Derives worker count and per-worker RSS ceiling from a total memory
-/// budget instead of dividing the budget by a fixed worker count: as many
-/// `WARM_WORKER_MB` slots as the budget supports, capped at
-/// `DEFAULT_WORKER_COUNT`, and never fewer than one. This is what keeps a
-/// smaller budget (a box already running other work) from producing several
-/// slots too small to hold a warm worker, the failure this function exists
-/// to prevent — see `DEFAULT_MEMORY_BUDGET_MB` and `WARM_WORKER_MB`'s doc
-/// comments.
-fn worker_sizing_from_budget(budget_mb: u64) -> WorkerSizing {
-    let workers = (budget_mb / WARM_WORKER_MB).clamp(1, DEFAULT_WORKER_COUNT as u64) as usize;
-    let rss_ceiling_mb = budget_mb / workers as u64;
-    WorkerSizing {
-        workers,
-        rss_ceiling_mb,
-        can_stay_warm: rss_ceiling_mb >= WARM_WORKER_MB,
+impl AdmittedPool {
+    fn admit(
+        config: &DaemonConfig,
+        capacity: crate::resources::ResourceCapacity,
+    ) -> Result<Self, FrontendError> {
+        let lanes = config.allowances.lane_count();
+        if lanes > 1 {
+            if !config.persistent || lanes > capacity.cpus {
+                return Err(FrontendError::Usage(format!(
+                    "compiler lanes {lanes} require persistent mode and one available CPU per lane (available {})", capacity.cpus
+                )));
+            }
+            if std::env::var("TIDEPOOL_TRANSACTION_GC_DIAGNOSTIC").as_deref() == Ok("1") {
+                return Err(FrontendError::Usage(
+                    "transaction GC diagnostics require one lane per process".into(),
+                ));
+            }
+        }
+        let budget_mb = capacity.memory_mb.min(DEFAULT_MEMORY_BUDGET_MB);
+        let workers = if config.persistent {
+            config
+                .workers
+                .unwrap_or((budget_mb / WARM_WORKER_MB) as usize)
+                .max(1)
+        } else {
+            // Rotation retires the entire short-lived endpoint.
+            1
+        };
+        validate_worker_footprint(workers, budget_mb)?;
+        Ok(Self {
+            workers,
+            rss_ceiling_mb: config.rss_ceiling_mb.unwrap_or(budget_mb / workers as u64),
+            available_mb: capacity.available_mb,
+            resources: ResourceAdmission::with_lanes(
+                workers,
+                lanes,
+                capacity.cpus,
+                budget_mb,
+                config.allowances.foreground_limit(),
+                config.allowances.preparation_limit(),
+            ),
+        })
     }
 }
 
-/// Memory actually available for new allocations right now, from
-/// `/proc/meminfo`'s `MemAvailable` — the kernel's own headroom-aware
-/// estimate (reclaimable caches counted back in), the same field
-/// `exomonad-node`'s `command_resources` admission check reads. `None` when
-/// `/proc/meminfo` is unreadable or malformed (non-Linux, a sandboxed
-/// environment without `/proc`): callers fall back to the historical fixed
-/// budget.
-#[cfg(target_os = "linux")]
-fn available_memory_mb() -> Option<u64> {
-    let text = fs::read_to_string("/proc/meminfo").ok()?;
-    let kib = text.lines().find_map(|line| {
-        line.strip_prefix("MemAvailable:")?
-            .split_whitespace()
-            .next()?
-            .parse::<u64>()
-            .ok()
-    })?;
-    Some(kib / 1024)
-}
-
-#[cfg(not(target_os = "linux"))]
-fn available_memory_mb() -> Option<u64> {
-    None
-}
 /// Absolute wall-clock bound on a single compiler request served by the
 /// pinned GHC worker (begin_transaction/request/end_transaction are cheap;
 /// this bounds the request itself). The daemon's accept loop is
@@ -2609,20 +2535,10 @@ impl ServiceSocket {
     }
 }
 
-pub(crate) fn serve(config: &DaemonConfig, prepared: PreparedWorker) -> Result<u8, FrontendError> {
-    serve_lifecycle(config, || Ok(prepared), None)
-}
-pub(crate) fn serve_owned(
+pub(crate) fn serve(
     config: &DaemonConfig,
-    owner: std::sync::Arc<crate::frontend::OwnedServiceStartup>,
-    prepare: impl FnOnce() -> Result<PreparedWorker, FrontendError>,
-) -> Result<u8, FrontendError> {
-    serve_lifecycle(config, prepare, Some(owner))
-}
-fn serve_lifecycle(
-    config: &DaemonConfig,
-    prepare: impl FnOnce() -> Result<PreparedWorker, FrontendError>,
     owner: Option<std::sync::Arc<crate::frontend::OwnedServiceStartup>>,
+    prepare: impl FnOnce() -> Result<PreparedWorker, FrontendError>,
 ) -> Result<u8, FrontendError> {
     let epoch = boot_epoch()?;
     let mut socket = ServiceSocket::NotAttempted;
@@ -2635,9 +2551,11 @@ fn serve_lifecycle(
                 .send(crate::service::ServiceMessage::Boot { epoch })
                 .map_err(FrontendError::Io)?;
         }
+        let pool = AdmittedPool::admit(config, crate::resources::capacity())?;
         let prepared = preparation.acquire(prepare)?;
         serve_inner(
             config,
+            pool,
             prepared,
             epoch,
             owner.as_ref(),
@@ -2682,6 +2600,7 @@ fn serve_lifecycle(
 }
 fn serve_inner(
     config: &DaemonConfig,
+    pool: AdmittedPool,
     mut prepared: PreparedWorker,
     epoch: [u8; 32],
     owner: Option<&std::sync::Arc<crate::frontend::OwnedServiceStartup>>,
@@ -2699,36 +2618,13 @@ fn serve_inner(
         .transpose()
         .map_err(FrontendError::Io)?;
     let rotate_after = config.rotate_after.unwrap_or(DEFAULT_ROTATE_AFTER);
-    let available_mb = available_memory_mb();
-    let capacity = crate::resources::capacity();
-    let budget_mb = budget_from_available(available_mb).min(capacity.memory_mb);
-    let sizing = worker_sizing_from_budget(budget_mb);
-    // Ordinary (non-`--persistent`) daemon mode always runs a single worker
-    // and ignores `--workers` — see `DEFAULT_WORKER_COUNT`'s doc comment for
-    // why a worker pool only makes sense for a long-lived persistent
-    // endpoint.
-    let worker_count = if config.persistent {
-        config.workers.unwrap_or(sizing.workers).max(1)
-    } else {
-        1
-    };
-    validate_worker_footprint(worker_count, budget_mb)?;
-    // `--rss-ceiling-mb` keeps its historical per-worker meaning; only its
-    // *default* changes, from a fixed figure divided by worker count to the
-    // ceiling `worker_sizing_from_budget` derives alongside that count (see
-    // `WARM_WORKER_MB`'s doc comment for why the count, not just the
-    // ceiling, is derived from the budget).
-    let rss_ceiling_mb = config.rss_ceiling_mb.unwrap_or_else(|| {
-        if worker_count == sizing.workers {
-            sizing.rss_ceiling_mb
-        } else {
-            // An explicit `--workers` (or non-persistent's forced count of
-            // 1) no longer matches the derived count; recompute the ceiling
-            // for the count actually in use.
-            budget_mb / worker_count as u64
-        }
-    });
-    let can_stay_warm = rss_ceiling_mb >= WARM_WORKER_MB;
+    let AdmittedPool {
+        workers: worker_count,
+        rss_ceiling_mb,
+        available_mb,
+        resources,
+    } = pool;
+    let budget_mb = resources.memory_budget_mb;
     let request_deadline = config
         .request_deadline_secs
         .map(|seconds| Duration::from_secs(seconds.get()))
@@ -2784,10 +2680,10 @@ fn serve_inner(
         daemon_epoch = %hex(&epoch),
         socket = %config.socket.display(),
         available_mb = available_mb.unwrap_or(0),
-        headroom_mb = DEFAULT_MEMORY_HEADROOM_MB,
+        headroom_mb = crate::resources::HOST_HEADROOM_MB,
         budget_mb,
         workers = worker_count,
-        lanes = config.allowances.lane_count(),
+        lanes = resources.lanes,
         rss_ceiling_mb,
         warm_worker_mb = WARM_WORKER_MB,
         detailed_log = %config
@@ -2797,7 +2693,7 @@ fn serve_inner(
             .display(),
         "compiler daemon ready"
     );
-    if config.persistent && !can_stay_warm {
+    if config.persistent && rss_ceiling_mb < WARM_WORKER_MB {
         tracing::warn!(
             run_id,
             budget_mb,
@@ -2822,8 +2718,7 @@ fn serve_inner(
         &boot_stamp,
         &epoch,
         &producer,
-        worker_count,
-        budget_mb,
+        resources,
         rotate_after,
         rss_ceiling_mb,
         request_deadline,
@@ -3614,8 +3509,7 @@ fn serve_workers(
     boot_stamp: &Option<Option<Vec<u8>>>,
     epoch: &[u8; 32],
     producer: &[u8; 32],
-    worker_count: usize,
-    budget_mb: u64,
+    resources: std::sync::Arc<ResourceAdmission>,
     rotate_after: u64,
     rss_ceiling_mb: u64,
     request_deadline: Duration,
@@ -3627,29 +3521,13 @@ fn serve_workers(
     // The accept owner routes to the existing pool's bounded slot queues.
     // Preparation never consumes the lowest live slot. Resource permits
     // allow at most one pending foreground job across all slot queues.
-    let lanes = config.allowances.lane_count();
-    if lanes > 1 && std::env::var("TIDEPOOL_TRANSACTION_GC_DIAGNOSTIC").as_deref() == Ok("1") {
-        return Err(FrontendError::Usage(
-            "transaction GC diagnostics require one lane per process".into(),
-        ));
-    }
-    let cpus = crate::resources::capacity().cpus.max(1);
-    if lanes == 0 || lanes > cpus || (lanes > 1 && !config.persistent) {
-        return Err(FrontendError::Usage(format!("compiler lanes {lanes} require persistent mode and one available CPU per lane (available {cpus})")));
-    }
+    let lanes = resources.lanes;
+    let worker_count = retirement.len();
     let (job_txs, job_rxs): (Vec<_>, Vec<_>) = (0..worker_count * lanes)
         .map(|_| std::sync::mpsc::sync_channel::<PendingJob>(1))
         .unzip();
     let ordinary_busy = (!config.persistent).then(|| std::sync::Arc::new(AtomicBool::new(false)));
     let retire = AtomicBool::new(false);
-    let resources = ResourceAdmission::with_lanes(
-        worker_count,
-        lanes,
-        cpus,
-        budget_mb,
-        config.allowances.foreground_limit(),
-        config.allowances.preparation_limit(),
-    );
     std::thread::scope(|scope| -> Result<u8, FrontendError> {
         let (ready_tx, ready_rx) = std::sync::mpsc::channel();
         let mut slots = Vec::with_capacity(worker_count);
@@ -6922,7 +6800,11 @@ mod tests {
     }
 
     fn admission_capacity(cpus: usize, memory_mb: u64) -> crate::resources::ResourceCapacity {
-        crate::resources::ResourceCapacity { cpus, memory_mb }
+        crate::resources::ResourceCapacity {
+            cpus,
+            memory_mb,
+            available_mb: None,
+        }
     }
 
     #[test]
@@ -8464,122 +8346,68 @@ mod tests {
         );
     }
 
-    /// A quiet box with ample free memory still gets the historical fixed
-    /// budget — this must not regress the common (no competing daemon) case.
-    #[test]
-    fn budget_from_available_uses_the_fixed_ceiling_when_memory_is_plentiful() {
-        assert_eq!(
-            budget_from_available(Some(
-                DEFAULT_MEMORY_BUDGET_MB + DEFAULT_MEMORY_HEADROOM_MB + 4 * 1024
-            )),
-            DEFAULT_MEMORY_BUDGET_MB
-        );
+    fn pool_config() -> DaemonConfig {
+        DaemonConfig {
+            socket: test_socket("pool-sizing"),
+            rotate_after: None,
+            rss_ceiling_mb: None,
+            request_deadline_secs: None,
+            watch_stamp: None,
+            persistent: true,
+            run_id: None,
+            log_path: None,
+            workers: None,
+            allowances: Default::default(),
+        }
     }
 
-    /// The scenario this change exists for: a competing compiler daemon
-    /// (this repo's persistent test daemon, or a stray prior run) already
-    /// holds enough RSS that only a fraction of the historical budget is
-    /// actually available. The default must size down to what's left minus
-    /// headroom, not claim the fixed figure regardless.
     #[test]
-    fn budget_from_available_sizes_down_next_to_a_competing_daemon() {
-        // 31 GiB box, ~16.5 GiB already held by a warm test daemon: about
-        // 14.5 GiB available.
-        let available = 14 * 1024 + 512;
-        assert_eq!(
-            budget_from_available(Some(available)),
-            available - DEFAULT_MEMORY_HEADROOM_MB
-        );
-        assert!(budget_from_available(Some(available)) < DEFAULT_MEMORY_BUDGET_MB);
+    fn startup_pool_sizing_uses_effective_capacity_and_caps_default_processes() {
+        for (available, workers, ceiling) in [
+            (50 * 1024, 3, WARM_WORKER_MB),
+            (2 * WARM_WORKER_MB, 2, WARM_WORKER_MB),
+            (2 * WARM_WORKER_MB - 1, 1, 2 * WARM_WORKER_MB - 1),
+            (9 * 1024 + 800, 1, 9 * 1024 + 800),
+            (WARM_WORKER_MB, 1, WARM_WORKER_MB),
+        ] {
+            let mut capacity = admission_capacity(8, available);
+            // Even if host RAM is plentiful, the enclosing limit wins.
+            capacity.available_mb = Some(120 * 1024);
+            let pool = AdmittedPool::admit(&pool_config(), capacity).unwrap();
+            assert_eq!(pool.workers, workers);
+            assert_eq!(pool.rss_ceiling_mb, ceiling);
+            assert_eq!(pool.resources.memory_budget_mb, available.min(21 * 1024));
+        }
     }
 
-    /// Never sizes to (near) zero even when memory is almost gone — the
-    /// daemon still starts and serves requests, just with a worker that
-    /// rotates often.
     #[test]
-    fn budget_from_available_floors_at_the_minimum_when_memory_is_scarce() {
-        assert_eq!(budget_from_available(Some(0)), MINIMUM_MEMORY_BUDGET_MB);
-        assert_eq!(
-            budget_from_available(Some(DEFAULT_MEMORY_HEADROOM_MB)),
-            MINIMUM_MEMORY_BUDGET_MB
-        );
+    fn startup_pool_refuses_insufficient_memory_instead_of_rotating_at_boot() {
+        for memory_mb in [0, 2 * 1024, WARM_WORKER_MB - 1] {
+            assert!(AdmittedPool::admit(&pool_config(), admission_capacity(8, memory_mb)).is_err());
+        }
+        let mut config = pool_config();
+        config.workers = Some(3);
+        let small = admission_capacity(8, 9 * 1024);
+        assert!(AdmittedPool::admit(&config, small).is_err());
+        config.persistent = false;
+        let pool = AdmittedPool::admit(&config, small).unwrap();
+        assert_eq!(pool.workers, 1);
+        assert_eq!(pool.rss_ceiling_mb, 9 * 1024);
     }
 
-    /// `/proc/meminfo` unreadable (non-Linux, a sandbox) falls back to the
-    /// historical fixed figure rather than failing the daemon.
     #[test]
-    fn budget_from_available_falls_back_to_the_fixed_ceiling_when_unknown() {
-        assert_eq!(budget_from_available(None), DEFAULT_MEMORY_BUDGET_MB);
-    }
-
-    /// Plentiful memory: the full 3-worker pool at the warm-worker ceiling —
-    /// the common case this module exists to keep working.
-    #[test]
-    fn worker_sizing_uses_three_workers_at_the_warm_ceiling_when_memory_is_plentiful() {
-        let sizing = worker_sizing_from_budget(DEFAULT_MEMORY_BUDGET_MB);
-        assert_eq!(sizing.workers, 3);
-        assert_eq!(sizing.rss_ceiling_mb, WARM_WORKER_MB);
-        assert!(sizing.can_stay_warm);
-    }
-
-    /// The exact incident this change fixes: a budget that supports fewer
-    /// than `DEFAULT_WORKER_COUNT` warm workers must size the *count* down,
-    /// not shrink every slot below `WARM_WORKER_MB`. A 9.8 GiB budget fits
-    /// only one 7 GiB worker (two would leave under 5 GiB each).
-    #[test]
-    fn worker_sizing_drops_to_one_worker_when_the_budget_cannot_fit_two() {
-        let budget_mb = 9 * 1024 + 800;
-        let sizing = worker_sizing_from_budget(budget_mb);
-        assert_eq!(sizing.workers, 1);
-        assert_eq!(sizing.rss_ceiling_mb, budget_mb);
-        assert!(sizing.can_stay_warm);
-    }
-
-    /// A tiny budget: even one worker cannot reach `WARM_WORKER_MB`, so
-    /// sizing still floors at one worker (the existing floor behaviour) but
-    /// flags that a worker cannot stay warm at this ceiling.
-    #[test]
-    fn worker_sizing_flags_cannot_stay_warm_on_a_tiny_budget() {
-        let sizing = worker_sizing_from_budget(MINIMUM_MEMORY_BUDGET_MB);
-        assert_eq!(sizing.workers, 1);
-        assert_eq!(sizing.rss_ceiling_mb, MINIMUM_MEMORY_BUDGET_MB);
-        assert!(!sizing.can_stay_warm);
-    }
-
-    /// Unknown available memory (`/proc/meminfo` unreadable) falls back to
-    /// the historical fixed budget, which still derives the same 3-worker,
-    /// 7 GiB-ceiling sizing as before this change.
-    #[test]
-    fn worker_sizing_from_unknown_available_memory_matches_the_fixed_default() {
-        let sizing = worker_sizing_from_budget(budget_from_available(None));
-        assert_eq!(sizing.workers, DEFAULT_WORKER_COUNT);
-        assert_eq!(sizing.rss_ceiling_mb, WARM_WORKER_MB);
-        assert!(sizing.can_stay_warm);
-    }
-
-    /// An explicit `--workers` that outruns what the budget can hold warm
-    /// must not be silently overridden — `serve` still honors it — but the
-    /// resulting ceiling is what `can_stay_warm` (and `serve`'s startup WARN)
-    /// checks against.
-    #[test]
-    fn explicit_workers_on_a_small_budget_yields_a_ceiling_below_warm() {
-        let budget_mb = 9 * 1024;
-        let explicit_workers = 3u64;
-        let rss_ceiling_mb = budget_mb / explicit_workers;
-        assert!(
-            rss_ceiling_mb < WARM_WORKER_MB,
-            "an explicit --workers 3 on a 9 GiB budget must fall below the warm-worker ceiling, \
-             which is exactly the case `serve` warns on"
-        );
-    }
-
-    /// `/proc/meminfo` parsing itself, against a real MemAvailable line —
-    /// exercised only where `/proc` exists.
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn available_memory_mb_reads_a_positive_value_from_proc_meminfo() {
-        let available = available_memory_mb().expect("this test runs on Linux, /proc exists");
-        assert!(available > 0);
+    fn startup_charges_one_warm_process_for_four_lanes() {
+        let mut config = pool_config();
+        config.workers = Some(1);
+        config.rss_ceiling_mb = Some(1234);
+        config.allowances.lanes = std::num::NonZeroU32::new(4);
+        let pool = AdmittedPool::admit(&config, admission_capacity(8, WARM_WORKER_MB)).unwrap();
+        assert_eq!(pool.workers, 1);
+        assert_eq!(pool.rss_ceiling_mb, 1234);
+        assert_eq!(pool.resources.lanes, 4);
+        assert_eq!(pool.resources.process_capabilities, 8);
+        assert_eq!(pool.resources.usage.lock().unwrap().slots.len(), 4);
+        assert!(AdmittedPool::admit(&config, admission_capacity(3, WARM_WORKER_MB)).is_err());
     }
 
     #[derive(Clone, Default)]
@@ -11066,7 +10894,7 @@ tidepool-reuse-error: witness failed\n";
         };
         let dispatch = tracing::dispatcher::get_default(Clone::clone);
         let server = std::thread::spawn(move || {
-            tracing::dispatcher::with_default(&dispatch, || serve(&config, prepared))
+            tracing::dispatcher::with_default(&dispatch, || serve(&config, None, || Ok(prepared)))
         });
         let deadline = Instant::now() + Duration::from_secs(10);
         let binding = loop {
@@ -11545,7 +11373,7 @@ tidepool-reuse-error: witness failed\n";
         };
         let (done_tx, done_rx) = std::sync::mpsc::channel();
         let server = std::thread::spawn(move || {
-            let result = serve(&config, prepared);
+            let result = serve(&config, None, || Ok(prepared));
             done_tx.send(()).unwrap();
             result
         });
@@ -11726,7 +11554,7 @@ tidepool-reuse-error: witness failed\n";
             log_path: None,
             workers: Some(1),
         };
-        let server = std::thread::spawn(move || serve(&config, prepared));
+        let server = std::thread::spawn(move || serve(&config, None, || Ok(prepared)));
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
             if preflight(&socket).is_ok() {
@@ -11773,7 +11601,7 @@ tidepool-reuse-error: witness failed\n";
         };
         let (settled_tx, settled_rx) = std::sync::mpsc::channel();
         let server = std::thread::spawn(move || {
-            let result = serve(&config, prepared);
+            let result = serve(&config, None, || Ok(prepared));
             settled_tx.send(()).unwrap();
             result
         });
@@ -11920,7 +11748,7 @@ tidepool-reuse-error: witness failed\n";
             };
             let (settled_tx, settled_rx) = std::sync::mpsc::channel();
             let server = std::thread::spawn(move || {
-                let result = serve(&config, prepared);
+                let result = serve(&config, None, || Ok(prepared));
                 settled_tx.send(()).unwrap();
                 result
             });
@@ -12078,7 +11906,7 @@ tidepool-reuse-error: witness failed\n";
             };
             let (settled_tx, settled_rx) = std::sync::mpsc::channel();
             let server = std::thread::spawn(move || {
-                let result = crate::daemon::serve(&config, prepared);
+                let result = crate::daemon::serve(&config, None, || Ok(prepared));
                 settled_tx.send(()).unwrap();
                 result
             });
@@ -12322,7 +12150,8 @@ fn main() {{
             // first invocation and answer on its second.
             workers: Some(1),
         };
-        let server = std::thread::spawn(move || crate::daemon::serve(&config, prepared));
+        let server =
+            std::thread::spawn(move || crate::daemon::serve(&config, None, || Ok(prepared)));
         let ready_deadline = Instant::now() + Duration::from_secs(10);
         let binding = loop {
             if let Ok(binding) = preflight(&socket) {
@@ -12477,7 +12306,7 @@ fn main() {{
             log_path: None,
             workers: Some(1),
         };
-        let server = std::thread::spawn(move || serve(&config, prepared));
+        let server = std::thread::spawn(move || serve(&config, None, || Ok(prepared)));
         let ready_deadline = Instant::now() + Duration::from_secs(10);
         let binding = loop {
             if let Ok(binding) = preflight(&socket) {
@@ -12639,7 +12468,8 @@ fn main() {{
             // relies on there being exactly one worker to serve them.
             workers: Some(1),
         };
-        let server = std::thread::spawn(move || crate::daemon::serve(&config, prepared));
+        let server =
+            std::thread::spawn(move || crate::daemon::serve(&config, None, || Ok(prepared)));
         let ready_deadline = Instant::now() + Duration::from_secs(10);
         let binding = loop {
             if let Ok(binding) = preflight(&socket) {
@@ -12808,7 +12638,7 @@ fn main() {{
             log_path: None,
             workers: Some(2),
         };
-        let server = std::thread::spawn(move || serve(&config, prepared));
+        let server = std::thread::spawn(move || serve(&config, None, || Ok(prepared)));
         let deadline = Instant::now() + Duration::from_secs(10);
         let binding = loop {
             if let Ok(binding) = preflight(&socket) {
@@ -12867,7 +12697,7 @@ fn main() {{
             log_path: None,
             workers: Some(1),
         };
-        let server = std::thread::spawn(move || serve(&config, prepared));
+        let server = std::thread::spawn(move || serve(&config, None, || Ok(prepared)));
         let deadline = Instant::now() + Duration::from_secs(10);
         let binding = loop {
             if let Ok(binding) = preflight(&socket) {
@@ -12931,7 +12761,7 @@ fn main() {{
             log_path: None,
             workers: Some(1),
         };
-        let server = std::thread::spawn(move || serve(&config, prepared));
+        let server = std::thread::spawn(move || serve(&config, None, || Ok(prepared)));
         let deadline = Instant::now() + Duration::from_secs(10);
         let binding = loop {
             if let Ok(binding) = preflight(&socket) {
@@ -13034,7 +12864,9 @@ fn main() {{
                 tracing_subscriber::EnvFilter::new("info"),
             );
             let server = std::thread::spawn(move || {
-                tracing::subscriber::with_default(subscriber, || serve(&config, prepared))
+                tracing::subscriber::with_default(subscriber, || {
+                    serve(&config, None, || Ok(prepared))
+                })
             });
             let _server = OwnedServer {
                 socket: socket.clone(),
@@ -13243,7 +13075,9 @@ fn main() {{
                 tracing_subscriber::EnvFilter::new("info"),
             );
             let server = std::thread::spawn(move || {
-                tracing::subscriber::with_default(subscriber, || serve(&config, prepared))
+                tracing::subscriber::with_default(subscriber, || {
+                    serve(&config, None, || Ok(prepared))
+                })
             });
             struct OwnedServer {
                 socket: std::path::PathBuf,
@@ -13427,7 +13261,8 @@ fn main() {{
             log_path: None,
             workers: Some(2),
         };
-        let server = std::thread::spawn(move || crate::daemon::serve(&config, prepared));
+        let server =
+            std::thread::spawn(move || crate::daemon::serve(&config, None, || Ok(prepared)));
         let ready_deadline = Instant::now() + Duration::from_secs(10);
         let binding = loop {
             if let Ok(binding) = preflight(&socket) {
@@ -13548,7 +13383,8 @@ fn main() {
             log_path: None,
             workers: Some(2),
         };
-        let server = std::thread::spawn(move || crate::daemon::serve(&config, prepared));
+        let server =
+            std::thread::spawn(move || crate::daemon::serve(&config, None, || Ok(prepared)));
         let ready_deadline = Instant::now() + Duration::from_secs(10);
         let binding = loop {
             if let Ok(binding) = preflight(&socket) {
@@ -13616,7 +13452,8 @@ fn main() {
             log_path: None,
             workers: Some(2),
         };
-        let server = std::thread::spawn(move || crate::daemon::serve(&config, prepared));
+        let server =
+            std::thread::spawn(move || crate::daemon::serve(&config, None, || Ok(prepared)));
         let ready_deadline = Instant::now() + Duration::from_secs(10);
         let binding = loop {
             if let Ok(binding) = preflight(&socket) {
@@ -13765,7 +13602,8 @@ fn main() {{
             log_path: None,
             workers: Some(2),
         };
-        let server = std::thread::spawn(move || crate::daemon::serve(&config, prepared));
+        let server =
+            std::thread::spawn(move || crate::daemon::serve(&config, None, || Ok(prepared)));
         let ready_deadline = Instant::now() + Duration::from_secs(10);
         let binding = loop {
             if let Ok(binding) = preflight(&socket) {

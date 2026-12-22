@@ -66,13 +66,13 @@ pub fn run(args: Vec<OsString>) -> Result<u8, FrontendError> {
         let result = if std::env::var_os("TIDEPOOL_OWNED_COMPILER_SERVICE").is_some() {
             let owner =
                 std::sync::Arc::new(read_owned_service_startup().map_err(FrontendError::Io)?);
-            daemon::serve_owned(&config, owner.clone(), || {
+            daemon::serve(&config, Some(owner.clone()), || {
                 _trace_guard = Some(daemon::init_tracing(&config)?);
                 PreparedWorker::prepare_until(owner.deadline)
             })
         } else {
             _trace_guard = Some(daemon::init_tracing(&config)?);
-            prepare_worker().and_then(|worker| daemon::serve(&config, worker))
+            daemon::serve(&config, None, prepare_worker)
         };
         match &result {
             Ok(_) => tracing::info!(
@@ -1837,6 +1837,41 @@ mod tests {
         }
     }
     #[test]
+    fn invalid_lane_width_is_refused_before_preparation_or_socket_acquisition() {
+        let root = tempfile::tempdir().unwrap();
+        for flags in [
+            &["--lanes", "2"][..],
+            &["--persistent", "--lanes", "4294967295"][..],
+        ] {
+            let (read, write) = std::os::unix::net::UnixStream::pair().unwrap();
+            let startup = std::sync::Arc::new(OwnedServiceStartup {
+                directory: root.path().to_owned(),
+                control: std::sync::Mutex::new(write),
+                operation: [1; 32],
+                deadline: std::time::Instant::now() + std::time::Duration::from_secs(5),
+            });
+            let socket = root.path().join("daemon/socket");
+            let mut args = vec!["--socket".into(), socket.clone().into_os_string()];
+            args.extend(flags.iter().map(OsString::from));
+            let result = daemon::serve(&parse_daemon(&args).unwrap(), Some(startup), || {
+                panic!("preparation started before lane admission");
+            });
+            assert!(matches!(result, Err(FrontendError::Usage(_))));
+            assert!(!socket.parent().unwrap().exists());
+            let mut pump = crate::service::ServicePump::new(
+                read,
+                [1; 32],
+                std::process::id(),
+                root.path().to_owned(),
+            )
+            .unwrap();
+            pump.poll().unwrap();
+            let terminal = pump.terminal().unwrap();
+            assert!(terminal.workers_retired && terminal.socket_retired);
+        }
+    }
+
+    #[test]
     fn daemon_preparation_failure_cannot_infer_retirement_from_empty_slots() {
         let root = tempfile::tempdir().unwrap();
         let (read, write) = std::os::unix::net::UnixStream::pair().unwrap();
@@ -1851,7 +1886,7 @@ mod tests {
             root.path().join("compiler.sock").into_os_string(),
         ])
         .unwrap();
-        let result = daemon::serve_owned(&config, startup, || {
+        let result = daemon::serve(&config, Some(startup), || {
             Err(FrontendError::Io(io::Error::other(
                 "metadata child reap unconfirmed",
             )))
@@ -2016,7 +2051,8 @@ mod tests {
             workers: None,
             allowances: crate::CompilerJobAllowances::default(),
         };
-        let server = std::thread::spawn(move || crate::daemon::serve(&config, prepared));
+        let server =
+            std::thread::spawn(move || crate::daemon::serve(&config, None, || Ok(prepared)));
         let deadline = Instant::now() + Duration::from_secs(10);
         let binding = loop {
             if let Ok(binding) = crate::daemon::preflight(&socket) {
@@ -2090,7 +2126,8 @@ mod tests {
             workers: Some(1),
             allowances: crate::CompilerJobAllowances::default(),
         };
-        let server = std::thread::spawn(move || crate::daemon::serve(&config, prepared));
+        let server =
+            std::thread::spawn(move || crate::daemon::serve(&config, None, || Ok(prepared)));
         let deadline = Instant::now() + Duration::from_secs(10);
         let binding = loop {
             if let Ok(binding) = crate::daemon::preflight(&socket) {

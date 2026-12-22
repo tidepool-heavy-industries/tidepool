@@ -4,26 +4,36 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 const MB: u64 = 1024 * 1024;
-const HOST_HEADROOM_MB: u64 = 10 * 1024;
+pub(crate) const HOST_HEADROOM_MB: u64 = 10 * 1024;
 const CGROUP_HEADROOM_MB: u64 = 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ResourceCapacity {
     pub cpus: usize,
+    /// Host observation before cgroup limits and headroom, for startup diagnostics.
+    pub available_mb: Option<u64>,
     /// Additional memory available after existing resident processes and headroom.
     pub memory_mb: u64,
+}
+
+fn host_memory_budget(available_mb: Option<u64>) -> u64 {
+    // The 2 GiB fallback covers light transactions but cannot start a warm worker.
+    available_mb.map_or(2 * 1024, |mb| mb.saturating_sub(HOST_HEADROOM_MB))
 }
 
 pub(crate) fn capacity() -> ResourceCapacity {
     let cpus = std::thread::available_parallelism()
         .map(usize::from)
         .unwrap_or(1);
-    let memory_mb = fs::read_to_string("/proc/meminfo")
+    let available_mb = fs::read_to_string("/proc/meminfo")
         .ok()
-        .and_then(|text| mem_available_mb(&text))
-        .map(|mb| mb.saturating_sub(HOST_HEADROOM_MB))
-        .unwrap_or(2 * 1024);
-    let mut result = ResourceCapacity { cpus, memory_mb };
+        .and_then(|text| mem_available_mb(&text));
+    let memory_mb = host_memory_budget(available_mb);
+    let mut result = ResourceCapacity {
+        cpus,
+        available_mb,
+        memory_mb,
+    };
     if let Some((mount, current)) = cgroup_directory() {
         for directory in current
             .ancestors()
@@ -149,11 +159,12 @@ fn unescape_mount(text: &str) -> String {
 
 fn mem_available_mb(text: &str) -> Option<u64> {
     text.lines().find_map(|line| {
-        let values: Vec<_> = line.split_whitespace().collect();
-        if values.first()? != &"MemAvailable:" || values.get(2)? != &"kB" {
+        let mut values = line.split_whitespace();
+        if values.next()? != "MemAvailable:" {
             return None;
         }
-        Some(values.get(1)?.parse::<u64>().ok()? / 1024)
+        let kib = values.next()?.parse::<u64>().ok()?;
+        (values.next()? == "kB").then_some(kib / 1024)
     })
 }
 
@@ -202,6 +213,30 @@ fn cpuset_count(text: &str) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn host_capacity_reserves_headroom_once_and_handles_missing_observations() {
+        assert_eq!(host_memory_budget(Some(14 * 1024 + 512)), 4 * 1024 + 512);
+        assert_eq!(host_memory_budget(Some(0)), 0);
+        assert_eq!(host_memory_budget(Some(HOST_HEADROOM_MB)), 0);
+        assert_eq!(host_memory_budget(None), 2 * 1024);
+        for text in [
+            "",
+            "MemAvailable:4096 kB",
+            "MemAvailable: 1 GiB",
+            "MemAvailable: lots kB",
+        ] {
+            assert_eq!(mem_available_mb(text), None);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn observed_host_capacity_uses_the_linux_memory_report() {
+        let observed = capacity();
+        assert!(observed.available_mb.unwrap() > 0);
+        assert!(observed.memory_mb <= host_memory_budget(observed.available_mb));
+    }
+
     #[test]
     fn cgroup_mount_roots_and_namespace_membership_select_actual_ancestors() {
         let host_mount = "31 25 0:27 / /sys/fs/cgroup rw - cgroup2 cgroup rw\n";
