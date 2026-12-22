@@ -1535,7 +1535,12 @@ fn transaction_admission(
             cancellation.and_then(crate::CompilerTransactionCancellation::retirement_deadline)
         {
             admission.withdraw(AdmissionWithdrawal::Cancelled, deadline);
-        } else if let Err(error) = admission.reader.stream.set_read_timeout(Some(IO_TIMEOUT)) {
+        } else if let Err(error) = admission
+            .reader
+            .stream
+            .set_read_timeout(Some(IO_TIMEOUT))
+            .and_then(|()| admission.reader.stream.set_write_timeout(Some(IO_TIMEOUT)))
+        {
             admission.withdraw(
                 AdmissionWithdrawal::Failed(error),
                 Instant::now() + crate::endpoint::DIRECT_CLOSE_TIMEOUT,
@@ -1736,10 +1741,8 @@ fn execute_transaction_request_inner(
                 transaction.cancellation.clone(),
             )
             .map_err(DaemonError::Io)?;
-        transaction
-            .stream
-            .set_write_timeout(Some(control.remaining().map_err(DaemonError::Io)?))
-            .map_err(DaemonError::Io)?;
+        // The nonblocking writer owns the exchange deadline. Socket
+        // timeouts would survive the reply and affect the next request.
         let mut writer = control
             .writer(&mut transaction.stream)
             .map_err(DaemonError::Io)?;
@@ -1835,6 +1838,16 @@ pub(crate) fn read_direct_native_output<R: Read + AsRawFd>(
     }
 }
 
+fn write_transaction_end(stream: &mut UnixStream, deadline: Instant) -> io::Result<()> {
+    let control = native_demand::NativeDemandControl::for_handoff(
+        deadline.saturating_duration_since(Instant::now()),
+        None,
+    )?;
+    let mut writer = control.writer(stream)?;
+    writer.write_all(&[TRANSACTION_END])?;
+    writer.flush()
+}
+
 pub(crate) fn end_transaction(
     transaction: &mut DaemonTransaction,
 ) -> Result<DaemonClose, DaemonError> {
@@ -1846,6 +1859,9 @@ pub(crate) fn end_transaction(
     if let Some(terminal) = transaction.terminal.take() {
         return Ok(terminal.into());
     }
+    // Sending END consumes the same close window as its acknowledgement.
+    // A requested major collection can extend only the acknowledgement.
+    let started = Instant::now();
     if !transaction.end_sent && !transaction.request_abandoned {
         if transaction
             .cancellation
@@ -1857,11 +1873,11 @@ pub(crate) fn end_transaction(
                 .shutdown(Shutdown::Write)
                 .map_err(DaemonError::Io)?;
         } else {
-            match transaction.stream.write_all(&[TRANSACTION_END]) {
-                Ok(()) => {
-                    transaction.end_sent = true;
-                    transaction.stream.flush().map_err(DaemonError::Io)?;
-                }
+            match write_transaction_end(
+                &mut transaction.stream,
+                started + crate::endpoint::DIRECT_CLOSE_TIMEOUT,
+            ) {
+                Ok(()) => transaction.end_sent = true,
                 // A fault may have delivered retirement before we attempted
                 // END. Without an END write, only retirement is admissible.
                 Err(error) if error.kind() == io::ErrorKind::BrokenPipe => {
@@ -1872,7 +1888,7 @@ pub(crate) fn end_transaction(
         }
     }
     let window = TransactionGc::configured().end_window(transaction.end_sent);
-    match transaction.read_event(Instant::now() + window)? {
+    match transaction.read_event(started + window)? {
         TransactionEvent::Failed(failure) => Ok(failure.into()),
         TransactionEvent::EndAcknowledged if transaction.end_sent => Ok(DaemonClose::Clean(
             crate::endpoint::DaemonEndAcknowledgement {
@@ -11095,6 +11111,186 @@ tidepool-reuse-error: witness failed\n";
         assert_eq!(TransactionGc::Normal.end_window(false), ordinary);
         assert_eq!(TransactionGc::ForceMajor.end_window(false), ordinary);
         assert!(TransactionGc::ForceMajor.end_window(true) > ordinary);
+    }
+
+    #[test]
+    fn stalled_transaction_end_uses_its_close_deadline() {
+        let (mut stream, _peer) = UnixStream::pair().unwrap();
+        // Bound a regression to a blocking write even if the reader never
+        // drains the socket. The close deadline must win independently.
+        let ordinary = Some(Duration::from_secs(1));
+        stream.set_write_timeout(ordinary).unwrap();
+        stream.set_nonblocking(true).unwrap();
+        loop {
+            match stream.write(&[0; 4096]) {
+                Ok(count) => assert_ne!(count, 0),
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
+                Err(error) => panic!("failed to saturate client socket: {error}"),
+            }
+        }
+        stream.set_nonblocking(false).unwrap();
+        let deadline = Instant::now() + Duration::from_millis(30);
+        let error = write_transaction_end(&mut stream, deadline).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert_eq!(stream.write_timeout().unwrap(), ordinary);
+    }
+
+    struct FixedNativeReply(Vec<u8>);
+    impl crate::NativeDemandResolver for FixedNativeReply {
+        fn resolve_native_demand(
+            &mut self,
+            demand: &crate::NativeDemand,
+            control: &crate::NativeDemandControl,
+        ) -> io::Result<crate::NativeReply> {
+            control.checkpoint()?;
+            assert_eq!(demand.payload, b"need");
+            Ok(crate::NativeReply::Resolved(std::mem::take(&mut self.0)))
+        }
+    }
+
+    fn test_native_exchange() -> Exchange {
+        Exchange::new(crate::NativeDemandOwner {
+            admission: [1; 32],
+            world: [2; 32],
+            inputs: [3; 32],
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn nonreading_daemon_cannot_extend_the_native_reply_deadline() {
+        let (stream, mut peer) = UnixStream::pair().unwrap();
+        let ordinary = Some(Duration::from_secs(2));
+        stream.set_write_timeout(ordinary).unwrap();
+        peer.set_read_timeout(ordinary).unwrap();
+        let mut txn = DaemonTransaction::for_test(stream);
+        let mut reply = FixedNativeReply(vec![42; 1024 * 1024]);
+        let mut exchange = test_native_exchange();
+        exchange.limit_deadline(Duration::from_millis(100)).unwrap();
+        write_worker_started(&mut peer, &[0; 32], 2, &[1; 32]).unwrap();
+        native_demand::write_demand(&mut peer, &exchange, 0, 1, b"need").unwrap();
+        let error = execute_native_transaction_request(
+            &mut txn,
+            Path::new("/tmp"),
+            &test_request(&["Expr.hs".into()]),
+            &mut exchange,
+            &mut reply,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(error, DaemonError::AfterAcceptance(ref cause)
+            if matches!(**cause, DaemonError::Io(ref io) if io.kind() == io::ErrorKind::TimedOut)),
+            "{error:?}"
+        );
+        assert_eq!(txn.stream.write_timeout().unwrap(), ordinary);
+        assert!(txn.request_abandoned);
+        // Prove expiry interrupted the reply itself, after its first byte.
+        assert_eq!(
+            read_exact_or_crash(&mut peer, 1).unwrap(),
+            [native_demand::REQUEST]
+        );
+        assert_eq!(Exchange::read(&mut peer).unwrap(), exchange);
+        read_request(&mut peer).unwrap();
+        assert_eq!(
+            read_exact_or_crash(&mut peer, 1).unwrap(),
+            [native_demand::REPLY]
+        );
+        let mut partial = Vec::new();
+        peer.read_to_end(&mut partial).unwrap();
+        assert!(partial.len() < 1024 * 1024);
+        write_retirement(&mut peer, &retirement_fixture(1, 0)).unwrap();
+        assert!(matches!(
+            end_transaction(&mut txn),
+            Ok(DaemonClose::Retired(_))
+        ));
+        assert!(!txn.end_sent);
+    }
+
+    #[test]
+    fn transaction_writes_do_not_inherit_admission_or_native_reply_deadlines() {
+        let root = tempfile::tempdir().unwrap();
+        let socket = root.path().join("timeouts.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut header = [0; TRANSACTION.len() + 32 + 2];
+            stream.read_exact(&mut header).unwrap();
+            assert_eq!(&header[..TRANSACTION.len()], TRANSACTION);
+            stream.write_all(&[ACCEPTED]).unwrap();
+            stream.write_all(&1u64.to_le_bytes()).unwrap();
+            write_worker_started(&mut stream, &[3; 32], 0, &[1; 32]).unwrap();
+            for tag in [native_demand::REQUEST, TRANSACTION_REQUEST] {
+                assert_eq!(read_exact_or_crash(&mut stream, 1).unwrap(), [tag]);
+                if tag == native_demand::REQUEST {
+                    let mut exchange = Exchange::read(&mut stream).unwrap();
+                    read_request(&mut stream).unwrap();
+                    exchange.limit_deadline(Duration::from_secs(2)).unwrap();
+                    native_demand::write_demand(&mut stream, &exchange, 0, 1, b"need").unwrap();
+                    let reply = native_demand::read_reply(
+                        &mut stream,
+                        &exchange,
+                        0,
+                        1,
+                        &mut native_demand::ExchangeBudget::new(),
+                    )
+                    .unwrap();
+                    assert!(
+                        matches!(reply, crate::NativeReply::Resolved(bytes) if bytes == b"found")
+                    );
+                } else {
+                    read_request(&mut stream).unwrap();
+                }
+                stream.write_all(&[TRANSACTION_OUTPUT]).unwrap();
+                write_response(
+                    &mut stream,
+                    &crate::ReceivedCompilerDiagnostic {
+                        code: 0,
+                        stdout: vec![tag],
+                        stderr: Vec::new(),
+                    },
+                )
+                .unwrap();
+            }
+            assert_eq!(
+                read_exact_or_crash(&mut stream, 1).unwrap(),
+                [TRANSACTION_END]
+            );
+            stream.write_all(&[TRANSACTION_END_ACK]).unwrap();
+        });
+        let mut txn = begin_transaction_once(
+            &socket,
+            &[3; 32],
+            CompileWorkload::Foreground,
+            Duration::from_secs(4),
+            None,
+            None,
+        )
+        .unwrap();
+        let admitted = txn.stream.write_timeout().unwrap();
+        let mut exchange = test_native_exchange();
+        let request = test_request(&["Expr.hs".into()]);
+        let native = execute_native_transaction_request(
+            &mut txn,
+            root.path(),
+            &request,
+            &mut exchange,
+            &mut FixedNativeReply(b"found".to_vec()),
+        )
+        .unwrap();
+        let answered = txn.stream.write_timeout().unwrap();
+        let plain = execute_transaction_request(&mut txn, root.path(), &request).unwrap();
+        let ordinary = txn.stream.write_timeout().unwrap();
+        assert!(matches!(
+            end_transaction(&mut txn),
+            Ok(DaemonClose::Clean(_))
+        ));
+        server.join().unwrap();
+        assert_eq!(native.stdout, [native_demand::REQUEST]);
+        assert_eq!(plain.stdout, [TRANSACTION_REQUEST]);
+        assert_eq!([admitted, answered, ordinary], [Some(IO_TIMEOUT); 3]);
     }
 
     #[test]
