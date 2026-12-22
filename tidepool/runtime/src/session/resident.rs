@@ -27,7 +27,10 @@ use super::admission::{
     CheckedCaptureTicket, CheckedItemBorrow, CheckedTurnCompletion, RunningCheckedTicket,
 };
 pub use super::prepared::{CheckedImageRequest, CheckedItemImages};
-use super::prepared::{ParkPolicy, PreparedRuntimeError, PreparedSettlement, HOME_UNIT};
+use super::prepared::{
+    NativeImageBundle, NativeImagePlan, ParkPolicy, PreparedRuntimeError, PreparedSettlement,
+    HOME_UNIT,
+};
 use super::turn::{TurnCode, TurnPurpose};
 use tidepool_codegen::suspension::{ContinuationId, RealmId, ValueHandle};
 use tidepool_effect::dispatch::{
@@ -2321,7 +2324,7 @@ pub struct CompiledActivationRenderer {
 
 #[derive(Debug)]
 pub(super) enum ActivationRendererNative {
-    Renderable(super::prepared::NativeImageBundle),
+    Renderable(NativeImageBundle),
     Opaque,
 }
 
@@ -3786,11 +3789,11 @@ pub enum CheckedStep<Images = CheckedImageRequest> {
 enum PreparedExecutionPurpose<'a> {
     Authored {
         ticket: Option<RunningCheckedTicket>,
-        images: Option<&'a super::prepared::NativeImageBundle>,
+        images: Option<&'a NativeImageBundle>,
     },
     HostActivationPreview {
         lease: Arc<super::RuntimeLexicalScopeLease>,
-        images: &'a super::prepared::NativeImageBundle,
+        images: &'a NativeImageBundle,
     },
 }
 
@@ -3802,9 +3805,7 @@ enum TurnInstallationAdmission<'a> {
 
 enum TurnImageAcquisition<'a> {
     Compile,
-    Ready {
-        bundle: &'a super::prepared::NativeImageBundle,
-    },
+    Ready { bundle: &'a NativeImageBundle },
 }
 
 /// Refuse generic installation of activation-preview code.
@@ -8797,7 +8798,7 @@ where
         binder: &BoundBinder,
         gen: Generation,
         code: TurnCode<'_>,
-        prepared: Option<(HostBindingInstall<'_>, &super::prepared::NativeImageBundle)>,
+        prepared: Option<(HostBindingInstall<'_>, &NativeImageBundle)>,
         build: impl FnOnce(
             &mut super::prepared::PreparedEngine,
             RealmId,
@@ -9385,7 +9386,7 @@ where
         scope: ScopeId,
         code: TurnCode<'a>,
         authority: TurnInstallationAdmission<'_>,
-        images: Option<&super::prepared::NativeImageBundle>,
+        images: Option<&NativeImageBundle>,
     ) -> Result<AdmittedTurnCode<'a>, ResidentError> {
         match &authority {
             TurnInstallationAdmission::Compilation => {
@@ -9425,69 +9426,46 @@ where
                 .map_err(SessionError::SourceAdmission)?;
         }
         let resolved = if let Some(certification) = code.certification() {
-            if matches!(
-                certification.purpose(),
-                super::turn::TurnPurpose::Ordinary { original: None }
-            ) {
-                return Err(PreparedRuntimeError::certified_target_owners().into());
-            }
             let plan = match images {
-                Some(images) => images.native_plan(&code)?,
-                None => Arc::new(
-                    super::prepared::NativeInstantiationPlan::prepare_for_engine(
-                        &code,
-                        &self.state.certified_image_registry(),
-                        self.state.prepared(),
-                    )?,
-                ),
+                Some(images) => images.native_plan(&code)?.clone(),
+                None => {
+                    match certification.purpose() {
+                        TurnPurpose::Execution { .. } => {}
+                        TurnPurpose::Ordinary { original } => {
+                            if !original.as_ref().is_some_and(|original| {
+                                original.matches_bundle(
+                                    code.prepared(),
+                                    &certification.groups,
+                                    &certification.target_owners,
+                                    &certification.package_interfaces,
+                                    code.table(),
+                                    code.sites(),
+                                )
+                            }) {
+                                return Err(PreparedRuntimeError::certified_target_owners().into());
+                            }
+                        }
+                        TurnPurpose::ActivationPreview(_) | TurnPurpose::HostPrototype(_) => {
+                            return Err(PreparedRuntimeError::MissingPreparedNativeImage.into());
+                        }
+                    }
+                    NativeImagePlan::new(
+                        super::prepared::NativeInstantiationPlan::prepare_for_engine(
+                            &code,
+                            &self.state.certified_image_registry(),
+                            self.state.prepared(),
+                        )?,
+                    )?
+                }
             };
-            match certification.purpose() {
-                super::turn::TurnPurpose::Execution { .. } => NativeTurnAdmission::Native(
+            match plan {
+                NativeImagePlan::Checked(plan) => NativeTurnAdmission::Native(
                     self.state.resolve_native_turn_in(scope, &code, plan)?,
                 ),
-                super::turn::TurnPurpose::Ordinary {
-                    original: Some(original),
-                } => {
-                    if !original.matches_bundle(
-                        code.prepared(),
-                        &certification.groups,
-                        &certification.target_owners,
-                        &certification.package_interfaces,
-                        code.table(),
-                        code.sites(),
-                    ) {
-                        return Err(PreparedRuntimeError::certified_target_owners().into());
-                    }
-                    let plan = Arc::new(super::prepared::ClosedInstantiationPlan::restrict(plan)?);
-                    let transaction = self
-                        .state
-                        .source_transaction
-                        .as_ref()
-                        .ok_or(super::SourceAdmissionError::MissingTransaction)
-                        .map_err(SessionError::SourceAdmission)?;
-                    let origin = CapturedSourceOrigin::capture(transaction)
-                        .map_err(SessionError::SourceAdmission)?;
-                    NativeTurnAdmission::Closed { plan, origin }
-                }
-                super::turn::TurnPurpose::ActivationPreview(_)
-                | super::turn::TurnPurpose::HostPrototype(_) => {
-                    if plan.has_request_sites() {
-                        return Err(PreparedRuntimeError::certified_target_owners().into());
-                    }
-                    let plan = Arc::new(super::prepared::ClosedInstantiationPlan::restrict(plan)?);
-                    let transaction = self
-                        .state
-                        .source_transaction
-                        .as_ref()
-                        .ok_or(super::SourceAdmissionError::MissingTransaction)
-                        .map_err(SessionError::SourceAdmission)?;
-                    let origin = CapturedSourceOrigin::capture(transaction)
-                        .map_err(SessionError::SourceAdmission)?;
-                    NativeTurnAdmission::Closed { plan, origin }
-                }
-                super::turn::TurnPurpose::Ordinary { original: None } => {
-                    unreachable!("unsealed ordinary refused before preparation")
-                }
+                NativeImagePlan::Closed(plan) => NativeTurnAdmission::Closed {
+                    plan,
+                    origin: self.captured_source_origin()?,
+                },
             }
         } else {
             if images.is_some() {
@@ -9842,7 +9820,7 @@ where
         &mut self,
         code: TurnCode<'_>,
         mode: PreparedTurnMode<'_>,
-        images: Option<&super::prepared::NativeImageBundle>,
+        images: Option<&NativeImageBundle>,
         settlement: &mut dyn FnMut(crate::CompilerTransactionClose),
     ) -> Result<ResidentOutcome, ResidentError> {
         self.observe_native_phase("before_resolve");
@@ -10028,11 +10006,14 @@ where
             .admit_source_work_in(scope)
             .map_err(SessionError::from)?;
         if let TurnImageAcquisition::Ready { bundle } = images {
-            let held = bundle.native_plan(&code)?;
-            let shares_plan = match &resolved {
-                NativeTurnAdmission::Native(resolved) => resolved.shares_plan(&held),
-                NativeTurnAdmission::Closed { plan, .. } => Arc::ptr_eq(plan.native(), &held),
-                NativeTurnAdmission::Portable => false,
+            let shares_plan = match (&resolved, bundle.native_plan(&code)?) {
+                (NativeTurnAdmission::Native(resolved), NativeImagePlan::Checked(held)) => {
+                    resolved.shares_plan(held)
+                }
+                (NativeTurnAdmission::Closed { plan, .. }, NativeImagePlan::Closed(held)) => {
+                    Arc::ptr_eq(plan, held)
+                }
+                _ => false,
             };
             if !shares_plan {
                 return Err(PreparedRuntimeError::MissingPreparedNativeImage.into());
@@ -10094,11 +10075,11 @@ where
         self.state
             .admit_source_work_in(scope)
             .map_err(SessionError::SourceAdmission)?;
-        let origin = self.startup_origin()?;
+        let origin = self.captured_source_origin()?;
         self.install_prepared_startup_in(scope, entry, origin)
     }
 
-    fn startup_origin(&self) -> Result<CapturedSourceOrigin, ResidentError> {
+    fn captured_source_origin(&self) -> Result<CapturedSourceOrigin, ResidentError> {
         let transaction =
             self.state
                 .source_transaction
@@ -10133,7 +10114,7 @@ where
         source_entry: &super::PreparedSourceEntry,
     ) -> Result<PreparedSourceStartupEntry, ResidentError> {
         self.settle_dropped_custody();
-        let origin = self.startup_origin()?;
+        let origin = self.captured_source_origin()?;
         let installation_scope = self.state.mint_isolated_scope_with_lease()?;
         let entry = self.install_prepared_startup_in(
             installation_scope.scope(),

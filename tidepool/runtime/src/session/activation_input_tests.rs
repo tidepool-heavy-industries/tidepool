@@ -5214,6 +5214,44 @@ fn activation_preview_executes_original_ordinary_home_custom_display_after_reade
         assert!(Arc::ptr_eq(first, next));
     }
     drop(repeated);
+    // Preview provenance and execution need separate live admissions, but
+    // both must consume the same immutable closed installation recipe.
+    let admitted_plan = |resident: &mut TestSession| {
+        source_action(resident, |resident, _| {
+            let admission = resident
+                .admit_turn_code_with_images_in(
+                    resident.run_context.lexical_scope,
+                    compiled.renderer.compiled.code(),
+                    TurnInstallationAdmission::ActivationPreviewFresh(compiled.admission()),
+                    Some(bundle),
+                )
+                .unwrap();
+            let NativeTurnAdmission::Closed { plan, .. } = admission.resolved else {
+                panic!("a pure renderer requires a closed plan")
+            };
+            plan
+        })
+    };
+    assert!(
+        Arc::ptr_eq(&admitted_plan(&mut resident), &admitted_plan(&mut resident)),
+        "source admission rebuilt the renderer's closed plan"
+    );
+    let missing = source_action(&mut resident, |resident, _| {
+        resident.admit_turn_code_in(
+            resident.run_context.lexical_scope,
+            compiled.renderer.compiled.code(),
+            TurnInstallationAdmission::ActivationPreviewFresh(compiled.admission()),
+        )
+    });
+    assert!(
+        matches!(
+            missing,
+            Err(ResidentError::Prepared(
+                PreparedRuntimeError::MissingPreparedNativeImage
+            ))
+        ),
+        "a missing renderer plan must not fall back to compilation in checkout"
+    );
     // The same sealed renderer code still cannot enter through the generic
     // source installer: only its opaque original-A/target-B admission may
     // install a preview.

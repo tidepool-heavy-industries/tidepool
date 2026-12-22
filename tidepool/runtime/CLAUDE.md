@@ -30,8 +30,10 @@ checkout only as each executable item is reached. Prepared images carry no
 live installation authority. Reacquire the machine to check the exact item,
 linked target, predecessor, live slots and helper pin, then install and run.
 Host payloads use the same preparation path. The original checked carrier
-requires its executable step. A reused interface requires the retained
-prototype's closed plan. Capturing TYPE evidence alone needs no images.
+requires its executable step. Reused interfaces and activation previews
+require an already validated pure, closed plan. Each source admission
+reuses that exact plan and checks its own live source. Capturing TYPE
+evidence alone needs no images.
 The actor's `native_images_ms` measures the wait for preparation independently
 of GHC requests and checkout time.
 

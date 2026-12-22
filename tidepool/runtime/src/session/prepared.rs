@@ -947,29 +947,60 @@ impl CheckedImageRequest {
             "prepare",
         );
         let plan =
-            NativeInstantiationPlan::prepare_linked(&self.linked, &self.registry, self.preparation);
+            NativeInstantiationPlan::prepare_linked(&self.linked, &self.registry, self.preparation)
+                .and_then(NativeImageBundle::from_plan);
         timing.finish(plan.is_ok());
-        Ok(CheckedItemImages(NativeImageBundle {
-            plan: Arc::new(plan?),
-        }))
+        plan.map(CheckedItemImages)
     }
 }
 
-/// Strong custody of native code and its literal storage, with no installed state.
-pub(crate) struct NativeImageBundle {
-    plan: Arc<NativeInstantiationPlan>,
+/// A ready bundle holds either a checked plan requiring live slot resolution
+/// or a pure, closed plan already validated for a preview or host prototype.
+pub(super) struct NativeImageBundle(NativeImagePlan);
+
+#[derive(Clone)]
+pub(super) enum NativeImagePlan {
+    Checked(Arc<NativeInstantiationPlan>),
+    Closed(Arc<ClosedInstantiationPlan>),
 }
 
 impl std::fmt::Debug for NativeImageBundle {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("NativeImageBundle")
-            .field("images", &self.plan.images().count())
-            .field("target", &self.plan.target_image().image_instance_id())
+            .field("images", &self.plan().images().count())
+            .field("target", &self.plan().target_image().image_instance_id())
             .finish()
     }
 }
 
+impl NativeImagePlan {
+    pub(super) fn new(plan: NativeInstantiationPlan) -> Result<Self, PreparedRuntimeError> {
+        let plan = Arc::new(plan);
+        if plan.is_checked() {
+            Ok(Self::Checked(plan))
+        } else {
+            Ok(Self::Closed(Arc::new(ClosedInstantiationPlan::restrict(
+                plan,
+            )?)))
+        }
+    }
+}
+
 impl NativeImageBundle {
+    fn from_plan(plan: NativeInstantiationPlan) -> Result<Self, PreparedRuntimeError> {
+        if !plan.is_checked() && plan.has_request_sites() {
+            return Err(PreparedRuntimeError::certified_target_owners());
+        }
+        Ok(Self(NativeImagePlan::new(plan)?))
+    }
+
+    fn plan(&self) -> &Arc<NativeInstantiationPlan> {
+        match &self.0 {
+            NativeImagePlan::Checked(plan) => plan,
+            NativeImagePlan::Closed(plan) => plan.native(),
+        }
+    }
+
     pub(crate) fn prepare_activation_renderer(
         compiled: &super::turn::CompiledTurn,
         registry: &Arc<ImageRegistry>,
@@ -990,38 +1021,45 @@ impl NativeImageBundle {
         proof
             .validate_yield_sites(&compiled.asks)
             .map_err(|_| PreparedRuntimeError::certified_target_owners())?;
-        let plan = Arc::new(NativeInstantiationPlan::prepare_code(
+        Self::from_plan(NativeInstantiationPlan::prepare_code(
             &compiled.code(),
             registry,
-        )?);
-        Ok(Self { plan })
+        )?)
     }
 
-    pub(in crate::session) fn native_plan(
+    pub(super) fn native_plan(
         &self,
         code: &super::turn::TurnCode<'_>,
-    ) -> Result<Arc<NativeInstantiationPlan>, PreparedRuntimeError> {
-        let checked = code
-            .certification()
-            .and_then(|cert| cert.checked_execution())
-            .is_some();
-        if self.plan.is_checked() != checked || !self.plan.matches_code(code) {
+    ) -> Result<&NativeImagePlan, PreparedRuntimeError> {
+        use super::turn::TurnPurpose;
+        let purpose = code.certification().map(|cert| cert.purpose());
+        if !matches!(
+            (&self.0, purpose),
+            (
+                NativeImagePlan::Checked(_),
+                Some(TurnPurpose::Execution { .. })
+            ) | (
+                NativeImagePlan::Closed(_),
+                Some(TurnPurpose::ActivationPreview(_) | TurnPurpose::HostPrototype(_))
+            )
+        ) || !self.plan().matches_code(code)
+        {
             return Err(PreparedRuntimeError::MissingPreparedNativeImage);
         }
-        Ok(Arc::clone(&self.plan))
+        Ok(&self.0)
     }
 
     #[cfg(test)]
     pub(super) fn image_owners(&self) -> impl Iterator<Item = &Arc<CompiledProgram>> {
-        self.plan.images()
+        self.plan().images()
     }
 
     pub(super) fn image_instances(&self) -> impl Iterator<Item = u64> + '_ {
-        self.plan.images().map(|image| image.image_instance_id())
+        self.plan().images().map(|image| image.image_instance_id())
     }
 
     pub(super) fn target_image_instance(&self) -> Option<u64> {
-        Some(self.plan.target_image().image_instance_id())
+        Some(self.plan().target_image().image_instance_id())
     }
 }
 
