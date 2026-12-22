@@ -1,7 +1,7 @@
 //! Actual two-worker reservation proof; the foreground request is compiler-only.
 use super::*;
 use serde_json::{json, Value};
-use tidepool_extract_cmd::{CompileWorkload, CompilerEndpoint};
+use tidepool_extract_cmd::{CompileWorkload, CompilerJobAllowances};
 
 fn rows(path: &Path) -> Vec<Value> {
     fs::read_to_string(path)
@@ -33,18 +33,13 @@ fn await_row(path: &Path, predicate: impl Fn(&Value) -> bool) -> Option<Value> {
     }
 }
 
-fn bind(cmd: &ExtractCmd, socket: &Path, identity: &CompilerIdentity) -> CompilerEndpoint {
-    let (key, value) = env_socket(socket);
-    std::env::set_var(key, value);
-    let endpoint = cmd.bind();
-    std::env::remove_var(key);
-    let endpoint = endpoint.expect("bind the test-owned compiler daemon");
-    assert_eq!(
-        endpoint.identity(),
-        identity,
-        "direct fallback is forbidden"
-    );
-    endpoint
+fn cmd_for(bin: &Path, dir: &Path, out_dir: &str, target_file: &str, lib: &Path) -> ExtractCmd {
+    let mut cmd = ExtractCmd::with_bin(ResolvedExtractBin::assume_resolved(bin));
+    cmd.input(dir.join(target_file))
+        .output_dir(dir.join(out_dir))
+        .target("result")
+        .include(lib);
+    cmd
 }
 
 #[cfg(test)]
@@ -115,85 +110,79 @@ fn run_fairness(preparation_jobs: u32) {
         "module Foreground where\nresult :: Int\nresult = 42\n",
     )
     .unwrap();
-    let socket = unique_socket_path("native-fairness");
-    let log = root.join("compiler.log");
-    let trace = log.with_extension("jsonl");
-    let preparation_jobs_text = preparation_jobs.to_string();
-    let mut daemon = spawn_daemon(
+    let config = OwnedCompilerConfig {
+        workers: 2,
+        allowances: CompilerJobAllowances {
+            lanes: Some(std::num::NonZeroU32::MIN),
+            foreground: std::num::NonZeroU32::new(2),
+            preparation: std::num::NonZeroU32::new(preparation_jobs),
+        },
+        rss_ceiling_mb: 10240,
+        run_id: "native-fairness",
+        log_file: "compiler.log",
+    };
+    let trace = root.join(config.log_file).with_extension("jsonl");
+    let (observation, memory, measured_elapsed_ns) = with_owned_compiler(
         &bin,
-        &socket,
-        &[
-            "--persistent",
-            "--workers",
-            "2",
-            "--foreground-jobs",
-            "2",
-            "--preparation-jobs",
-            &preparation_jobs_text,
-            "--rss-ceiling-mb",
-            "10240",
-            "--request-deadline-secs",
-            "300",
-            "--run-id",
-            "native-fairness",
-            "--log-path",
-            log.to_str().unwrap(),
-        ],
+        &root,
+        "native-fairness",
+        config,
+        |socket, identity| {
+            let warm = cmd_for(&bin, &root, "foreground-warm", "Foreground.hs", &lib);
+            let warm_result = bind_pinned_daemon(&warm, socket, identity)
+                .execute(&warm)
+                .unwrap();
+            assert!(
+                warm_result.success(),
+                "foreground warmup: {:?}",
+                warm_result.output
+            );
+            let foreground = cmd_for(&bin, &root, "foreground-repeat", "Foreground.hs", &lib);
+            let mut preparation_one = cmd_for(&bin, &graph, "prep-one", "FairnessGraph.hs", &lib);
+            preparation_one
+                .include(&graph)
+                .workload(CompileWorkload::Preparation);
+            let mut preparation_two = cmd_for(&bin, &graph, "prep-two", "FairnessGraph.hs", &lib);
+            preparation_two
+                .include(&graph)
+                .workload(CompileWorkload::Preparation);
+            // Bind before starting threads: process environment is never mutated concurrently.
+            let prep_one_endpoint = bind_pinned_daemon(&preparation_one, socket, identity);
+            let prep_two_endpoint = bind_pinned_daemon(&preparation_two, socket, identity);
+            let foreground_endpoint = bind_pinned_daemon(&foreground, socket, identity);
+            let memory_pids: Vec<_> = rows(&trace)
+                .into_iter()
+                .filter(|row| message(row, "compiler worker ready"))
+                .map(|row| row["fields"]["worker_pid"].as_u64().unwrap())
+                .collect();
+            assert_eq!(memory_pids.len(), 2);
+            let sampling = std::sync::atomic::AtomicBool::new(true);
+            let measured_started = Instant::now();
+            let (observation, memory) = std::thread::scope(|scope| {
+                let sampler = scope.spawn(|| sample_memory(&memory_pids, &sampling));
+                let one = scope.spawn(|| prep_one_endpoint.execute(&preparation_one));
+                let started = await_row(&trace, |r| {
+                    message(r, "compiler request started")
+                        && r["span"]["compiler_workload"] == "preparation"
+                });
+                let two = scope.spawn(|| prep_two_endpoint.execute(&preparation_two));
+                let waiting = await_row(&trace, |r| {
+                    message(r, "compiler request waiting for capacity")
+                        && r["fields"]["compiler_workload"] == "preparation"
+                });
+                let foreground_result = foreground_endpoint.execute(&foreground);
+                let one = one.join().expect("preparation one thread");
+                let two = two.join().expect("preparation two thread");
+                sampling.store(false, std::sync::atomic::Ordering::Release);
+                (
+                    (started, waiting, foreground_result, one, two),
+                    sampler.join().unwrap(),
+                )
+            });
+            let measured_elapsed_ns = measured_started.elapsed().as_nanos();
+            (observation, memory, measured_elapsed_ns)
+        },
     );
-    // Retain startup diagnostics on successful runs as well as failures.
-    daemon.ready = false;
-    let identity = preflight_compiler_daemon(&socket).unwrap();
-    let warm = cmd_for(&bin, &root, "foreground-warm", "Foreground.hs", &lib);
-    let warm_result = bind(&warm, &socket, &identity).execute(&warm).unwrap();
-    assert!(
-        warm_result.success(),
-        "foreground warmup: {:?}",
-        warm_result.output
-    );
-    let foreground = cmd_for(&bin, &root, "foreground-repeat", "Foreground.hs", &lib);
-    let mut preparation_one = cmd_for(&bin, &graph, "prep-one", "FairnessGraph.hs", &lib);
-    preparation_one
-        .include(&graph)
-        .workload(CompileWorkload::Preparation);
-    let mut preparation_two = cmd_for(&bin, &graph, "prep-two", "FairnessGraph.hs", &lib);
-    preparation_two
-        .include(&graph)
-        .workload(CompileWorkload::Preparation);
-    // Bind before starting threads: process environment is never mutated concurrently.
-    let prep_one_endpoint = bind(&preparation_one, &socket, &identity);
-    let prep_two_endpoint = bind(&preparation_two, &socket, &identity);
-    let foreground_endpoint = bind(&foreground, &socket, &identity);
-    let memory_pids: Vec<_> = rows(&trace)
-        .into_iter()
-        .filter(|row| message(row, "compiler worker ready"))
-        .map(|row| row["fields"]["worker_pid"].as_u64().unwrap())
-        .collect();
-    assert_eq!(memory_pids.len(), 2);
-    let sampling = std::sync::atomic::AtomicBool::new(true);
-    let measured_started = Instant::now();
-    let (observation, memory) = std::thread::scope(|scope| {
-        let sampler = scope.spawn(|| sample_memory(&memory_pids, &sampling));
-        let one = scope.spawn(|| prep_one_endpoint.execute(&preparation_one));
-        let started = await_row(&trace, |r| {
-            message(r, "compiler request started")
-                && r["span"]["compiler_workload"] == "preparation"
-        });
-        let two = scope.spawn(|| prep_two_endpoint.execute(&preparation_two));
-        let waiting = await_row(&trace, |r| {
-            message(r, "compiler request waiting for capacity")
-                && r["fields"]["compiler_workload"] == "preparation"
-        });
-        let foreground_result = foreground_endpoint.execute(&foreground);
-        let one = one.join().expect("preparation one thread");
-        let two = two.join().expect("preparation two thread");
-        sampling.store(false, std::sync::atomic::Ordering::Release);
-        (
-            (started, waiting, foreground_result, one, two),
-            sampler.join().unwrap(),
-        )
-    });
-    let measured_elapsed_ns = measured_started.elapsed().as_nanos();
-    daemon.stop(&bin);
     let all: Vec<Value> = fs::read_to_string(&trace)
         .expect("settled compiler trace")
         .lines()

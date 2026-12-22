@@ -381,11 +381,11 @@ fn run_via_env_socket(cmd: &ExtractCmd, socket: &Path) -> std::process::Output {
 }
 
 /// Require the observed resident endpoint; direct fallback cannot prove recovery.
-fn run_via_pinned_daemon(
+fn bind_pinned_daemon(
     cmd: &ExtractCmd,
     socket: &Path,
     expected: &CompilerIdentity,
-) -> std::process::Output {
+) -> tidepool_extract_cmd::CompilerEndpoint {
     let (key, value) = env_socket(socket);
     std::env::set_var(key, value);
     let endpoint = cmd.bind();
@@ -397,6 +397,14 @@ fn run_via_pinned_daemon(
         "request rebound away from daemon"
     );
     endpoint
+}
+
+fn run_via_pinned_daemon(
+    cmd: &ExtractCmd,
+    socket: &Path,
+    expected: &CompilerIdentity,
+) -> std::process::Output {
+    bind_pinned_daemon(cmd, socket, expected)
         .execute(cmd)
         .expect("pinned resident execution failed")
         .output
@@ -408,15 +416,6 @@ fn run_direct(cmd: &ExtractCmd) -> std::process::Output {
         .execute(cmd)
         .expect("direct execution failed")
         .output
-}
-
-fn cmd_for(bin: &Path, dir: &Path, out_dir: &str, target_file: &str, lib: &Path) -> ExtractCmd {
-    let mut cmd = ExtractCmd::with_bin(ResolvedExtractBin::assume_resolved(bin));
-    cmd.input(dir.join(target_file))
-        .output_dir(dir.join(out_dir))
-        .target("result")
-        .include(lib);
-    cmd
 }
 
 fn portable_fixture(bin: &Path, dir: &Path, out: &str, file: &str, lib: &Path) -> ExtractCmd {
@@ -1447,6 +1446,26 @@ fn producer_identity_survives_independent_daemon_boots() {
     drop(daemon_b);
 }
 
+struct OwnedCompilerConfig {
+    workers: usize,
+    allowances: tidepool_extract_cmd::CompilerJobAllowances,
+    rss_ceiling_mb: u64,
+    run_id: &'static str,
+    log_file: &'static str,
+}
+
+impl Default for OwnedCompilerConfig {
+    fn default() -> Self {
+        Self {
+            workers: 1,
+            allowances: Default::default(),
+            rss_ceiling_mb: tidepool_extract_cmd::SESSION_WORKER_RSS_CEILING_MB,
+            run_id: "rooted-persistent-control",
+            log_file: "persistent-compiler.log",
+        }
+    }
+}
+
 #[allow(
     clippy::disallowed_methods,
     reason = "bounded real rooted persistent service acceptance"
@@ -1455,6 +1474,7 @@ fn with_owned_compiler<T>(
     bin: &Path,
     root: &Path,
     name: &str,
+    config: OwnedCompilerConfig,
     action: impl FnOnce(&Path, &CompilerIdentity) -> T,
 ) -> T {
     let owner = root.join("persistent-compiler");
@@ -1464,11 +1484,11 @@ fn with_owned_compiler<T>(
         .args(tidepool_extract_cmd::owned_daemon_serve_arguments(
             &owner,
             &socket,
-            &root.join("persistent-compiler.log"),
-            "rooted-persistent-control",
-            1,
-            Some(tidepool_extract_cmd::SESSION_WORKER_RSS_CEILING_MB),
-            Default::default(),
+            &root.join(config.log_file),
+            config.run_id,
+            config.workers,
+            Some(config.rss_ceiling_mb),
+            config.allowances,
         ))
         .env_remove(tidepool_extract_cmd::DAEMON_SOCKET_ENV)
         .env_remove(tidepool_extract_cmd::REQUIRED_DAEMON_ENDPOINT_ENV)
@@ -1529,9 +1549,13 @@ fn with_owned_compiler<T>(
 
 fn run_cold_native(bin: &Path, cmd: &ExtractCmd) -> std::process::Output {
     let root = tempfile::tempdir().unwrap();
-    with_owned_compiler(bin, root.path(), "native-cold", |socket, identity| {
-        run_via_pinned_daemon(cmd, socket, identity)
-    })
+    with_owned_compiler(
+        bin,
+        root.path(),
+        "native-cold",
+        Default::default(),
+        |socket, identity| run_via_pinned_daemon(cmd, socket, identity),
+    )
 }
 
 #[allow(
@@ -1539,35 +1563,41 @@ fn run_cold_native(bin: &Path, cmd: &ExtractCmd) -> std::process::Output {
     reason = "declared compiler service acceptance"
 )]
 fn owned_persistent_rooted_service(bin: &Path, lib: &Path, root: &Path) {
-    with_owned_compiler(bin, root, "owned-persistent", |socket, _| {
-        let source = root.join("PersistentControl.hs");
-        fs::write(
+    with_owned_compiler(
+        bin,
+        root,
+        "owned-persistent",
+        Default::default(),
+        |socket, _| {
+            let source = root.join("PersistentControl.hs");
+            fs::write(
             &source,
             "module PersistentControl where\nimport Tidepool.Prelude\nresult :: Int\nresult = 42\n",
         )
         .unwrap();
-        let output = Command::new(bin)
-            .arg("--connect")
-            .arg(socket)
-            .arg(&source)
-            .arg("--output-dir")
-            .arg(root.join("persistent-result"))
-            .args(["--target", "result", "--include"])
-            .arg(lib)
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        assert!(root
-            .join("persistent-result/result.prepared.cbor")
-            .is_file());
-        assert!(root
-            .join("persistent-result/module-products.cbor")
-            .is_file());
-    });
+            let output = Command::new(bin)
+                .arg("--connect")
+                .arg(socket)
+                .arg(&source)
+                .arg("--output-dir")
+                .arg(root.join("persistent-result"))
+                .args(["--target", "result", "--include"])
+                .arg(lib)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(root
+                .join("persistent-result/result.prepared.cbor")
+                .is_file());
+            assert!(root
+                .join("persistent-result/module-products.cbor")
+                .is_file());
+        },
+    );
 }
 
 /// Transport control through the actual frontend/endpoint. The substitute
@@ -1839,10 +1869,18 @@ mod rooted_controls {
         let (bin, lib) = daemon_toolchain();
         let scratch = tempfile::tempdir().unwrap();
         let dir = scratch.path();
-        with_owned_compiler(&bin, dir, "native-warm", |socket, endpoint| {
-            check_c_isolation_across_session_roots(&bin, dir, &lib, socket, endpoint);
-            check_g_shim_dependent_module_warm_second_request(&bin, dir, &lib, socket, endpoint);
-        });
+        with_owned_compiler(
+            &bin,
+            dir,
+            "native-warm",
+            Default::default(),
+            |socket, endpoint| {
+                check_c_isolation_across_session_roots(&bin, dir, &lib, socket, endpoint);
+                check_g_shim_dependent_module_warm_second_request(
+                    &bin, dir, &lib, socket, endpoint,
+                );
+            },
+        );
     }
 
     const RETAINED_HISTORY: [&[(&str, u64)]; 8] = [
