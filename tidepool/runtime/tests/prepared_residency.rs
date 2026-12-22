@@ -755,12 +755,8 @@ fn custody_resume_classifies_rejected_frame_and_consumed_failure() {
     assert!(notebook.session.parked_holes().is_empty());
 }
 
-/// Parcel 5b: a value crosses two independent [`ResidentSession`]s (their
-/// own machines, sharing one [`tidepool_runtime::session::ImageRegistry`])
-/// through [`ResidentSession::export_custody`]/[`ResidentSession::import_parcel`].
-/// Both sessions install the same immutable compiler output in distinct
-/// machines. A heap-allocated value is copied on export; a static top retains
-/// its exact source installation instance in the parcel.
+/// Independent machines share code while a transferred static top retains
+/// its exact source installation.
 #[test]
 fn parcel_crosses_two_resident_sessions_sharing_one_image_registry() {
     use std::sync::Arc;
@@ -769,21 +765,16 @@ fn parcel_crosses_two_resident_sessions_sharing_one_image_registry() {
     let mut left = Notebook::new();
     let mut right = Notebook::new();
 
-    // Bootstrap independent machines from one immutable compiler output.
-    let warm = left.prepare_expression("pure (0 :: Int)");
-    left.expression(&warm);
-    right.expression(&warm);
-
+    // The warmup already selects exact native support images for each machine.
     let registry = Arc::new(ImageRegistry::new());
     left.session.set_image_registry(Arc::clone(&registry));
     right.session.set_image_registry(Arc::clone(&registry));
 
-    // A bound value's own top is a static CAF (every `bind()`-produced
-    // `Val.G<gen>` top is), so export carries its exact static region by
-    // address (`Parcel::bytes() == 0`). The registry hit shares compiled
-    // code, while each install owns a distinct static region. Import must
-    // admit the source instance carried by the parcel even when the sibling
-    // already installed that same compiled code.
+    let warm = left.prepare_expression("pure (0 :: Int)");
+    left.expression(&warm);
+    right.expression(&warm);
+
+    // Install the same immutable compiler output under each machine's source owner.
     let TurnResult::Bind {
         bound, compiled, ..
     } = left.compile("held <- pure (999999 :: Int)")
