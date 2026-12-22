@@ -1138,3 +1138,111 @@ fn promotion_install_reservation_refuses_changed_custody() {
     assert_eq!(scenario.machine.handle_count(), 0);
     assert!(scenario.table.is_empty());
 }
+
+/// Materialization has already validated every export and anchor. A joined
+/// visibility check needs only the unchanged lexical witness. Changing that
+/// same scope must still expose two installations of a single export.
+#[test]
+fn selection_validation_follows_the_issuing_scope_revision() {
+    let (image, binder) = source_image();
+    let mut scenario = Scenario::new(1, 0, &image, &binder);
+    let scope = scenario.parent;
+    let tree = &scenario.tree;
+    let table = &scenario.table;
+    let expected = table.native_domain_selection_in(tree, scope).unwrap();
+    assert!(!expected.roots().is_empty());
+    let (_, validated) = measure(|| {
+        table
+            .validate_source_domain_selection_in(tree, scope)
+            .unwrap();
+    });
+    validated.assert_nonallocating();
+    let first = table.scope_snapshot(tree, scope).unwrap();
+    scenario.bind(scenario.unrelated, "elsewhere".into());
+    assert_eq!(
+        scenario
+            .table
+            .scope_snapshot(&scenario.tree, scope)
+            .unwrap(),
+        first
+    );
+    let conflicting = scenario.install_sources(1, &image, &binder).pop().unwrap();
+    let key = scenario
+        .table
+        .register_source_instance_in(&scenario.tree, scope, conflicting)
+        .unwrap();
+    for _ in 0..2 {
+        assert_eq!(
+            scenario.table.scope_snapshot(&scenario.tree, scope),
+            Err(BindingPromotionError::ConflictingSourceOrigin),
+        );
+    }
+    let freed = scenario
+        .table
+        .retire_source_instances_in(scope, &[key])
+        .unwrap();
+    scenario.release_sources(freed);
+    assert_eq!(
+        scenario
+            .table
+            .scope_snapshot(&scenario.tree, scope)
+            .unwrap(),
+        first
+    );
+    // Retirement of a scope invalidates its witness immediately, even before
+    // the binding table has drained the physical records.
+    assert_eq!(scenario.tree.retire(scope), vec![scope]);
+    assert_eq!(
+        scenario.table.scope_snapshot(&scenario.tree, scope),
+        Err(BindingPromotionError::UnverifiableSourceSelection),
+    );
+    for scope in [scenario.parent, scenario.child, scenario.unrelated] {
+        let drained = scenario.table.drain_scope_with_sources(scope);
+        scenario.release_sources(drained.source_instances);
+    }
+    assert_eq!(scenario.machine.handle_count(), 0);
+}
+
+#[test]
+fn selection_proof_never_authorizes_a_missing_physical_instance() {
+    let (image, binder) = source_image();
+    let mut scenario = Scenario::new(1, 0, &image, &binder);
+    let table = &mut scenario.table;
+    let tree = &scenario.tree;
+    let child = scenario.child;
+    let keys = table.source_instance_keys_in(tree, child);
+    assert_eq!(keys.len(), 1);
+    let captured = table.scope_snapshot(tree, child).unwrap();
+    assert!(table
+        .retire_source_instances_in(scenario.parent, &keys)
+        .unwrap()
+        .is_empty());
+    assert_eq!(table.scope_snapshot(tree, child).unwrap(), captured);
+    let witness = table.scope_witness(tree, child);
+
+    // Inject loss at the physical removal boundary while keeping the
+    // lexical frame unchanged. A lexical proof alone would miss this.
+    let lease = table.remove_source(&keys[0]).unwrap();
+    assert_eq!(table.scope_witness(tree, child), witness);
+    assert_eq!(
+        table.scope_snapshot(tree, child),
+        Err(BindingPromotionError::MissingOrForeignSourceInstance)
+    );
+    assert!(table
+        .source_instances
+        .insert(keys[0].clone(), lease)
+        .is_none());
+    assert_eq!(table.scope_snapshot(tree, child).unwrap(), captured);
+
+    table.revision = 0;
+    assert_eq!(
+        table.scope_snapshot(tree, child),
+        Err(BindingPromotionError::UnverifiableSourceSelection)
+    );
+    for scope in [child, scenario.parent, scenario.unrelated] {
+        let drained = scenario.table.drain_scope_with_sources(scope);
+        scenario.release_sources(drained.source_instances);
+    }
+    assert_eq!(scenario.machine.handle_count(), 0);
+    assert!(scenario.table.is_empty());
+}

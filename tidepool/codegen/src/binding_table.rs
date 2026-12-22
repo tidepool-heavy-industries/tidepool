@@ -47,6 +47,7 @@
 //! their owning machine resolves them when a program imports or evaluates a value.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 
 use rpds::{HashTrieMapSync, HashTrieSetSync};
@@ -69,6 +70,13 @@ pub struct BindingScopeWitness {
     inherited: Option<BindingTipId>,
     frames: Vec<(ScopeId, u64)>,
     dependency_revision: Option<u64>,
+}
+
+/// Selection and custody are local to a root or captured frame. Replacing
+/// its revision discards validation. No snapshot or lease is retained.
+struct ScopeRevision {
+    number: u64,
+    checked_after_removal: AtomicU64,
 }
 
 impl BindingScopeWitness {
@@ -958,7 +966,8 @@ pub struct BindingTable {
     owned: HashMap<ScopeId, HashSet<SessionVarId>>,
     modules: HashMap<SessionModule, usize>,
     revision: u64,
-    scope_revisions: HashMap<ScopeId, u64>,
+    scope_revisions: HashMap<ScopeId, ScopeRevision>,
+    last_source_removal: u64,
     /// Immutable, flattened inherited view captured when a scope is minted.
     tips: HashMap<ScopeId, BindingTip>,
     capture_history: HashMap<ScopeId, CaptureLeaseHistory>,
@@ -1434,6 +1443,7 @@ impl Default for BindingTable {
             modules: HashMap::new(),
             revision: 1,
             scope_revisions: HashMap::new(),
+            last_source_removal: 1,
             tips: HashMap::new(),
             capture_history: HashMap::new(),
             hidden: HashMap::new(),
@@ -1654,7 +1664,9 @@ impl BindingTable {
                 .map(|owner| {
                     (
                         owner,
-                        self.scope_revisions.get(&owner).copied().unwrap_or(0),
+                        self.scope_revisions
+                            .get(&owner)
+                            .map_or(0, |slot| slot.number),
                     )
                 })
                 .collect(),
@@ -1901,10 +1913,14 @@ impl BindingTable {
         }
         self.revision = self.revision_after(advances).unwrap_or(0);
         if self.has_revision_scope(scope) {
+            let revision = ScopeRevision {
+                number: self.revision,
+                checked_after_removal: AtomicU64::new(0),
+            };
             if let Some(slot) = self.scope_revisions.get_mut(&scope) {
-                *slot = self.revision;
+                *slot = revision;
             } else {
-                self.scope_revisions.insert(scope, self.revision);
+                self.scope_revisions.insert(scope, revision);
             }
         } else {
             self.scope_revisions.remove(&scope);
@@ -2024,7 +2040,7 @@ impl BindingTable {
                 added_sources: HashSet::new(),
             };
         }
-        if !self.tips.contains_key(&scope) && tree.parent_of(scope).is_some() {
+        if !self.has_local_membership(tree, scope) {
             // Unseeded legacy scopes observe mutable ancestors. Their full
             // current closure remains the existing conservative fallback.
             return CaptureMembership {
@@ -2172,6 +2188,7 @@ impl BindingTable {
             }
         }
         self.changed(lease.owner);
+        self.last_source_removal = self.revision;
         Some(lease)
     }
 
@@ -2666,7 +2683,7 @@ impl BindingTable {
         if !tree.is_live(scope) {
             return HashTrieSetSync::new_sync();
         }
-        let owners = if self.tips.contains_key(&scope) || tree.parent_of(scope).is_none() {
+        let owners = if self.has_local_membership(tree, scope) {
             vec![scope]
         } else {
             tree.lookup_chain(scope)
@@ -2689,18 +2706,49 @@ impl BindingTable {
         self.source_instances.get(key).map(|record| &record.token)
     }
 
+    // Dynamic descendants still see changes to mutable ancestors.
+    fn has_local_membership(&self, tree: &ScopeTree, scope: ScopeId) -> bool {
+        self.tips.contains_key(&scope) || tree.parent_of(scope).is_none()
+    }
+
+    fn selection_revision(
+        &self,
+        tree: &ScopeTree,
+        scope: ScopeId,
+    ) -> Result<Option<&ScopeRevision>, BindingPromotionError> {
+        if !tree.is_live(scope) || self.mutation_revision().is_none() {
+            return Err(BindingPromotionError::UnverifiableSourceSelection);
+        }
+        Ok(if self.has_local_membership(tree, scope) {
+            self.scope_revisions.get(&scope)
+        } else {
+            None
+        })
+    }
+
+    fn record_selection_check(&self, revision: Option<&ScopeRevision>) {
+        if let Some(revision) = revision {
+            // Concurrent readers see the same immutable table. A missing
+            // observation can only cause another check. Mutators require &mut.
+            revision
+                .checked_after_removal
+                .store(self.last_source_removal, Ordering::Relaxed);
+        }
+    }
+
     pub fn native_domain_selection_in(
         &self,
         tree: &ScopeTree,
         scope: ScopeId,
     ) -> Result<crate::prepared_program::NativeDomainSelection, BindingPromotionError> {
-        if self.scope_witness(tree, scope).is_none() {
-            return Err(BindingPromotionError::UnverifiableSourceSelection);
-        }
-        let empty = SourceSelectionView::for_scope(scope);
-        let view = self.source_selection.get(&scope).unwrap_or(&empty);
-        let entries = self.source_domain_entries_in(tree, scope, view)?;
-        crate::prepared_program::NativeDomainSelection::new(
+        let revision = self.selection_revision(tree, scope)?;
+        let view = self
+            .source_selection
+            .get(&scope)
+            .cloned()
+            .unwrap_or_else(|| SourceSelectionView::for_scope(scope));
+        let entries = self.source_domain_entries_in(tree, scope, &view)?;
+        let selection = crate::prepared_program::NativeDomainSelection::new(
             view.current,
             view.domains
                 .iter()
@@ -2717,7 +2765,9 @@ impl BindingTable {
                 .collect(),
             entries,
         )
-        .map_err(|_| BindingPromotionError::ConflictingSourceOrigin)
+        .map_err(|_| BindingPromotionError::ConflictingSourceOrigin)?;
+        self.record_selection_check(revision);
+        Ok(selection)
     }
 
     /// Freeze exact original-owner origins and their retained mutable choices.
@@ -2763,11 +2813,16 @@ impl BindingTable {
         tree: &ScopeTree,
         scope: ScopeId,
     ) -> Result<(), BindingPromotionError> {
-        if self.scope_witness(tree, scope).is_none() {
-            return Err(BindingPromotionError::UnverifiableSourceSelection);
+        let revision = self.selection_revision(tree, scope)?;
+        if revision.is_some_and(|slot| {
+            slot.checked_after_removal.load(Ordering::Relaxed) == self.last_source_removal
+        }) {
+            return Ok(());
         }
-        let empty = SourceSelectionView::for_scope(scope);
-        let view = self.source_selection.get(&scope).unwrap_or(&empty);
+        let Some(view) = self.source_selection.get(&scope) else {
+            // An implicit empty domain has no authored or physical edges.
+            return Ok(());
+        };
         let entries = self.source_domain_entries_in(tree, scope, view)?;
         crate::prepared_program::NativeDomainSelection::validate(
             view.current,
@@ -2778,11 +2833,12 @@ impl BindingTable {
                 .map(|origin| origin.domain),
             entries,
         )
-        .map(|_| ())
         .map_err(|error| {
             tracing::warn!(target: "tidepool_codegen::source_selection", reason = "scope_native_selection_invalid", ?scope, current = ?view.current, ?error, "source selection refused");
             BindingPromotionError::ConflictingSourceOrigin
-        })
+        })?;
+        self.record_selection_check(revision);
+        Ok(())
     }
 
     fn source_domain_entries_in<'a>(
@@ -2867,9 +2923,7 @@ impl BindingTable {
     }
 
     fn source_membership_in(&self, tree: &ScopeTree, scope: ScopeId) -> SourceMembership {
-        if tree.is_live(scope)
-            && (self.tips.contains_key(&scope) || tree.parent_of(scope).is_none())
-        {
+        if tree.is_live(scope) && self.has_local_membership(tree, scope) {
             if let Some(projected) = self.capturable_membership.get(&scope) {
                 return projected.source_instances.clone();
             }
@@ -4863,9 +4917,7 @@ impl BindingTable {
     }
 
     fn scope_dependency_ids(&self, tree: &ScopeTree, scope: ScopeId) -> HashSet<SessionVarId> {
-        if tree.is_live(scope)
-            && (self.tips.contains_key(&scope) || tree.parent_of(scope).is_none())
-        {
+        if tree.is_live(scope) && self.has_local_membership(tree, scope) {
             if let Some(projected) = self.capturable_membership.get(&scope) {
                 if self.membership_dependencies_current(scope, projected) {
                     return projected.retained.iter().copied().collect();
