@@ -274,6 +274,42 @@ struct ExternalStorage {
     activity: ExternalActivity,
 }
 
+/// Exact physical bytes in the current ledger. Each allocation belongs to
+/// one generation regardless of wrapper count, logical shrink or revocation.
+/// Unlike lifetime totals, these sums are bounded by the address space.
+#[derive(Default)]
+struct ExternalBytes {
+    young: Cell<usize>,
+    retained: Cell<usize>,
+}
+
+impl ExternalBytes {
+    fn counter(&self, generation: ExternalGeneration) -> &Cell<usize> {
+        match generation {
+            ExternalGeneration::Young => &self.young,
+            ExternalGeneration::Retained => &self.retained,
+        }
+    }
+
+    fn add(&self, record: &ExternalStorage) {
+        let bytes = self.counter(record.generation);
+        bytes.set(bytes.get() + record.layout.size());
+    }
+
+    fn remove(&self, record: &ExternalStorage) {
+        let bytes = self.counter(record.generation);
+        bytes.set(bytes.get() - record.layout.size());
+    }
+
+    fn move_to(&self, record: &mut ExternalStorage, generation: ExternalGeneration) {
+        if record.generation != generation {
+            self.remove(record);
+            record.generation = generation;
+            self.add(record);
+        }
+    }
+}
+
 /// Validated pointer-bearing slots in one tracked external payload.
 pub(crate) struct ExternalPayloadView {
     pub(crate) logical_len: usize,
@@ -356,12 +392,11 @@ impl<'a> RetiringPayloads<'a> {
                     debug_assert!(released, "validated compaction owner disappeared");
                 }
                 RemainingWrapper::Nursery => {
+                    let mut storage = self.machine.external_storage.borrow_mut();
+                    let record = storage.get_mut(&address).expect("validated nursery alias");
                     self.machine
-                        .external_storage
-                        .borrow_mut()
-                        .get_mut(&address)
-                        .expect("validated nursery alias")
-                        .generation = ExternalGeneration::Young;
+                        .external_bytes
+                        .move_to(record, ExternalGeneration::Young);
                     self.machine.external_changed();
                 }
             }
@@ -575,6 +610,7 @@ pub struct MachineState {
     /// published in a Lit's value word; `base` may differ for byte arrays,
     /// whose ABI pointer follows a hidden allocation-size word.
     external_storage: RefCell<HashMap<*mut u8, ExternalStorage>>,
+    external_bytes: ExternalBytes,
     /// None permanently invalidates sweep planning after revision exhaustion;
     /// an old plan must never become current again through integer wraparound.
     external_revision: Cell<Option<u64>>,
@@ -695,6 +731,7 @@ impl MachineState {
             active_intrinsic_catalog: Cell::new(std::ptr::null()),
             active_intrinsic_registry: Cell::new(std::ptr::null()),
             external_storage: RefCell::new(HashMap::new()),
+            external_bytes: ExternalBytes::default(),
             external_revision: Cell::new(Some(0)),
             external_allocated_bytes: Cell::new(0),
             external_allocated_objects: Cell::new(0),
@@ -3064,10 +3101,11 @@ impl MachineState {
             Self::structural_external_record(&storage, address as *mut u8, kind)?;
         }
         for &(address, _) in selected {
-            storage
+            let record = storage
                 .get_mut(&(address as *mut u8))
-                .expect("every selected payload was validated under this borrow")
-                .generation = ExternalGeneration::Retained;
+                .expect("every selected payload was validated under this borrow");
+            self.external_bytes
+                .move_to(record, ExternalGeneration::Retained);
         }
         if !selected.is_empty() {
             self.external_changed();
@@ -3191,22 +3229,20 @@ impl MachineState {
         kind: ExternalStorageKind,
         logical_len: usize,
     ) {
-        let old = self.external_storage.borrow_mut().insert(
-            published,
-            ExternalStorage {
-                base,
-                layout,
-                published_offset,
-                kind,
-                logical_len,
-                generation: ExternalGeneration::Young,
-                activity: ExternalActivity::Active,
-            },
-        );
-        debug_assert!(
-            old.is_none(),
-            "external allocation pointer registered twice"
-        );
+        let mut storage = self.external_storage.borrow_mut();
+        let std::collections::hash_map::Entry::Vacant(slot) = storage.entry(published) else {
+            panic!("external allocation pointer registered twice");
+        };
+        let record = slot.insert(ExternalStorage {
+            base,
+            layout,
+            published_offset,
+            kind,
+            logical_len,
+            generation: ExternalGeneration::Young,
+            activity: ExternalActivity::Active,
+        });
+        self.external_bytes.add(record);
         self.external_allocated_bytes.set(
             self.external_allocated_bytes
                 .get()
@@ -3572,6 +3608,7 @@ impl MachineState {
         let Some(record) = self.external_storage.borrow_mut().remove(&ptr) else {
             return false;
         };
+        self.external_bytes.remove(&record);
         let start = record.base as *const u8;
         // SAFETY: `layout` is the exact allocation layout registered with
         // `base`, so this address computation stays within/one-past it.
@@ -3597,13 +3634,18 @@ impl MachineState {
         }
     }
 
+    /// Backing bytes that minor collection cannot reclaim, including
+    /// allocations reachable only through an uncollected old wrapper.
+    pub(crate) fn retained_external_bytes(&self) -> usize {
+        self.external_bytes.retained.get()
+    }
+
     pub fn external_storage_stats(&self) -> ExternalStorageStats {
-        let live = self.external_storage.borrow();
         ExternalStorageStats {
             allocated_bytes: self.external_allocated_bytes.get(),
             allocated_objects: self.external_allocated_objects.get(),
-            live_bytes: live.values().map(|record| record.layout.size()).sum(),
-            live_objects: live.len(),
+            live_bytes: self.external_bytes.young.get() + self.retained_external_bytes(),
+            live_objects: self.external_storage.borrow().len(),
             freed_bytes: self.external_freed_bytes.get(),
             freed_objects: self.external_freed_objects.get(),
         }
@@ -4256,6 +4298,7 @@ mod tests {
             Err(ExternalStorageValidationError::SpanOverflow { .. })
         ));
         assert_eq!(ms.external_storage_stats(), before);
+        assert_eq!(ms.retained_external_bytes(), 0);
     }
 
     #[test]
@@ -4424,6 +4467,76 @@ mod tests {
     }
 
     #[test]
+    fn retained_external_bytes_follow_physical_owners_through_collection() {
+        use ExternalStorageKind::{BoxedArray, Bytes};
+        let ms = MachineState::new();
+        let check = |expected_retained: usize| {
+            let ledger = ms.external_storage.borrow();
+            let retained: usize = ledger
+                .values()
+                .filter(|record| record.generation == ExternalGeneration::Retained)
+                .map(|record| record.layout.size())
+                .sum();
+            let live: usize = ledger.values().map(|record| record.layout.size()).sum();
+            assert_eq!(retained, expected_retained);
+            assert_eq!(ms.retained_external_bytes(), retained);
+            assert_eq!(ms.external_storage_stats().live_bytes, live);
+        };
+
+        let bytes = ms.allocate_external_bytes(37, 64).unwrap();
+        let boxed = ms.allocate_external_storage(BoxedArray, 3).unwrap();
+        let byte_cost = 64 + 37;
+        let boxed_cost = 8 + 3 * std::mem::size_of::<*mut u8>();
+        let byte_payload = (bytes as usize, Bytes);
+        let boxed_payload = (boxed as usize, BoxedArray);
+        check(0);
+
+        // Multiple wrappers can point at one allocation, both within
+        // a single promotion and across a later promotion of an alias.
+        ms.retain_external_payloads(&[byte_payload, boxed_payload, byte_payload])
+            .unwrap();
+        ms.retain_external_payloads(&[boxed_payload]).unwrap();
+        check(byte_cost + boxed_cost);
+        ms.shrink_external_payload(bytes, Bytes, 2).unwrap();
+        let replacement = ms.resize_external_bytes(bytes, 100).unwrap();
+        check(byte_cost + boxed_cost);
+
+        // The original byte allocation still has a nursery alias. The
+        // copied boxed wrapper takes precedence over its nursery alias.
+        let mut retiring = RetiringPayloads::new(&ms);
+        retiring.source(bytes, Bytes).unwrap();
+        retiring.source(boxed, BoxedArray).unwrap();
+        retiring.source(boxed, BoxedArray).unwrap();
+        retiring.nursery_alias(bytes);
+        retiring.nursery_alias(boxed);
+        retiring.commit(&[boxed_payload]);
+        check(boxed_cost);
+        let minor = ms
+            .plan_external_minor_sweep(&HashSet::from([replacement]))
+            .unwrap();
+        let swept = ms.commit_external_sweep(minor).unwrap();
+        assert_eq!(swept.freed_bytes, byte_cost);
+        check(boxed_cost);
+
+        // A staged parcel can be refused after promotion. Removing its
+        // payload must restore the previous pressure exactly once.
+        ms.retain_external_payloads(&[(replacement as usize, Bytes)])
+            .unwrap();
+        check(boxed_cost + 64 + 100);
+        assert!(ms.release_external_storage(replacement));
+        assert!(!ms.release_external_storage(replacement));
+        check(boxed_cost);
+
+        let mut retiring = RetiringPayloads::new(&ms);
+        retiring.source(boxed, BoxedArray).unwrap();
+        retiring.commit(&[]);
+        check(0);
+        let stats = ms.external_storage_stats();
+        assert_eq!(stats.live_objects, 0);
+        assert_eq!(stats.freed_bytes, stats.allocated_bytes);
+    }
+
+    #[test]
     fn retained_arrays_supply_current_slots_from_their_storage_owner() {
         let ms = MachineState::new();
         let mut field = std::ptr::null_mut::<u8>();
@@ -4504,6 +4617,7 @@ mod tests {
             Err(ExternalStorageValidationError::KindMismatch { .. })
         ));
         assert_eq!(ms.remembered_slots_count(), 0);
+        assert_eq!(ms.retained_external_bytes(), 0);
         assert_eq!(ms.external_revision.get(), before);
         assert!(ms
             .plan_external_minor_sweep(&HashSet::new())
