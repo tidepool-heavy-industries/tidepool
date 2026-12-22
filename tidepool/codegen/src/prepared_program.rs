@@ -342,6 +342,11 @@ unsafe extern "C" fn prepared_blackhole(vmctx: *mut crate::context::VMContext) -
     machine.prepared_call_status() as i32
 }
 
+#[cfg(test)]
+thread_local! {
+    static RESOLVER_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Non-mutating application probe. `demand` points to a boxed signature
 /// owned by the calling CompiledProgram, which outlives its native frames.
 /// Neither a hit nor a miss changes the machine's failure state.
@@ -352,6 +357,8 @@ unsafe extern "C" fn prepared_resolve_call(
     logical_cursor: u64,
     plan_out: *mut u64,
 ) -> u64 {
+    #[cfg(test)]
+    RESOLVER_CALLS.set(RESOLVER_CALLS.get() + 1);
     let machine = unsafe { crate::machine_state::machine_state(vmctx) };
     let masked = (header as usize) & !7;
     let Some(resolution) =
@@ -472,8 +479,8 @@ pub struct CompiledProgram {
     /// Admitted imports' slots -- see [`plan::ImportSlot`]. Indexed by
     /// `GlobalId`, occupying the block range right after `top_slots`.
     pub(crate) import_slots: Vec<plan::ImportSlot>,
-    /// Block length (one word per top and import slot). Each installation
-    /// allocates its own block; only reference slots are collector roots.
+    /// Top and import words followed by unmanaged exact call pairs.
+    /// Only reference slots are collector roots.
     pub(crate) root_words: usize,
     /// This program's constructor declarations with the descriptors they
     /// compiled against, so an installing machine can absorb them into its
@@ -501,8 +508,8 @@ pub struct CompiledProgram {
     /// resolution table, which `apply::emit_dispatchers`' fallback queries
     /// through `prepared_resolve_call`.
     pub(crate) callables: Vec<resolve::CallableExport>,
-    /// Pins every demand address embedded in the generated resolver calls.
-    _dispatchers: apply::Dispatchers,
+    /// Pins embedded demand addresses and records exact import slots.
+    dispatchers: apply::Dispatchers,
     /// Exact per-thunk entry state machines, keyed by descriptor header.
     pub(crate) thunk_entries: Vec<(usize, FuncId)>,
     /// Set exactly once, by whichever install (on whichever machine, and
@@ -520,6 +527,8 @@ pub(crate) struct TopExport {
     pub rep: RuntimeRep,
     pub entry_signature: Option<Signature>,
     pub evaluated: bool,
+    /// Original Tail entry. Dynamic offers use a separate slot-buffer ABI.
+    exact_entry: Option<FuncId>,
 }
 
 // SAFETY: every field above is written only inside `compile_with`, which
@@ -1656,6 +1665,12 @@ impl CompiledProgram {
                             rep: contract.rep,
                             entry_signature: contract.entry_signature.cloned(),
                             evaluated: contract.evaluated,
+                            exact_entry: plan.functions.get(&contract.value).and_then(|function| {
+                                functions
+                                    .get(&contract.value)?
+                                    .get(&function.signature.results)
+                                    .copied()
+                            }),
                         },
                     )
                 })
@@ -1663,7 +1678,7 @@ impl CompiledProgram {
             certified_source: None,
             source_literal_producer: None,
             import_slots: plan.import_slots,
-            root_words: plan.root_words,
+            root_words: plan.root_words + 2 * dispatchers.exact_imports.len(),
             interned_constructors: plan.interned_constructors,
             byte_tops,
             bytes: plan.bytes,
@@ -1671,7 +1686,7 @@ impl CompiledProgram {
             heap_top_specs: plan.heap_top_specs,
             force_adapter,
             callables,
-            _dispatchers: dispatchers,
+            dispatchers,
             thunk_entries,
             codegen_charged: std::sync::atomic::AtomicBool::new(false),
         })

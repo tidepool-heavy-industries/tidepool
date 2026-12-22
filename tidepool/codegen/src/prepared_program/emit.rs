@@ -1505,16 +1505,11 @@ fn emit_exact_call(
     owner: ValueId,
     node: usize,
 ) -> Result<Option<Vec<Value>>, CompileError> {
-    // Every callee shape admission accepted (`plan::callee`, the one
-    // classification both stages consume) lowers the same way: the callee
-    // atom is loaded as a lifted reference (`atom_value` resolves a
-    // `ValueRef::Global` through the import's top-table slot) and applied
-    // through the demanded signature's dispatcher, whose terminal fallback
-    // resolves a foreign callee machine-wide. Only a non-reference atom is
-    // rejected here, and admission already refused it.
-    if plan.callee(callee).is_none() {
-        return Err(unsupported(owner, node));
-    }
+    // Always load the managed closure from its current root. Installation
+    // can bind code and an environment, never a copy of a movable reference.
+    let shape = plan
+        .callee(callee)
+        .ok_or_else(|| unsupported(owner, node))?;
     let environment = atom_value(
         builder,
         vmctx,
@@ -1606,6 +1601,24 @@ fn emit_exact_call(
     let callee_ref = pipeline
         .module
         .declare_func_in_func(callee_ref, builder.func);
+    if let Some(global) = shape.exact_import(&signature) {
+        // Arbitrary handles and transferred parcels may lack an installed
+        // owner proof. A vacant pair selects the caller's dispatcher,
+        // preserving thunk entry, mismatch reporting and cancellation.
+        let slot = dispatchers.exact_slot(global, plan.root_words);
+        let code = root_slot_value(builder, slot, RuntimeRep::Address);
+        let installation = root_slot_value(builder, slot + 1, RuntimeRep::Address);
+        let bound = builder
+            .ins()
+            .icmp_imm(ir::condcodes::IntCC::NotEqual, code, 0);
+        let fallback = builder.ins().func_addr(types::I64, callee_ref);
+        let target = builder.ins().select(bound, code, fallback);
+        call_arguments[1] = builder.ins().select(bound, installation, call_arguments[1]);
+        let native = builder.func.dfg.ext_funcs[callee_ref].signature;
+        let call = builder.ins().call_indirect(native, target, &call_arguments);
+        let returned = builder.inst_results(call).to_vec();
+        return super::emit_call_results(builder, pipeline, vmctx, &returned, &signature.results);
+    }
     super::emit_direct_call(
         builder,
         pipeline,

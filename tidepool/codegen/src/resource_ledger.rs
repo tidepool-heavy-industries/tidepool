@@ -216,7 +216,7 @@ pub(crate) struct HandleEntry {
 /// when its value updates to an object owned by another program.
 enum HandleCustody {
     Value,
-    NativeInstance(ProgramId),
+    NativeInstance(ProgramId, ValueId),
 }
 
 /// The one machine-local owner for opaque rooted-value identities.
@@ -490,14 +490,26 @@ impl ResourceLedger {
 
     /// Attach defining-instance custody only when publishing a machine-issued
     /// native lease. Ordinary value retention does not inherit this custody.
-    pub(crate) fn retain_native_instance(&mut self, handle: ValueHandle, program: ProgramId) {
+    pub(crate) fn retain_native_instance(
+        &mut self,
+        handle: ValueHandle,
+        program: ProgramId,
+        binding: ValueId,
+    ) {
         let entry = self
             .handles
             .handles
             .get_mut(&handle.0)
             .expect("owned native root");
         debug_assert!(matches!(entry.custody, HandleCustody::Value));
-        entry.custody = HandleCustody::NativeInstance(program);
+        entry.custody = HandleCustody::NativeInstance(program, binding);
+    }
+
+    pub(crate) fn native_export(&self, handle: ValueHandle) -> Option<(ProgramId, ValueId)> {
+        match self.handle(handle)?.custody {
+            HandleCustody::Value => None,
+            HandleCustody::NativeInstance(program, binding) => Some((program, binding)),
+        }
     }
 
     pub(crate) fn native_instance_programs(&self) -> impl Iterator<Item = ProgramId> + '_ {
@@ -506,7 +518,7 @@ impl ResourceLedger {
             .values()
             .filter_map(|entry| match entry.custody {
                 HandleCustody::Value => None,
-                HandleCustody::NativeInstance(program) => Some(program),
+                HandleCustody::NativeInstance(program, _) => Some(program),
             })
     }
 

@@ -274,8 +274,11 @@ impl PreparedMachine<'_> {
     ) -> Result<NativeInstanceAttachment, ExecutionError> {
         self.validate_world_native_witness(witness, permit)?;
         let handle = self.retain_top(witness.instance.program(), permit.request.binding)?;
-        self.handles
-            .retain_native_instance(handle.raw, witness.instance.program());
+        self.handles.retain_native_instance(
+            handle.raw,
+            witness.instance.program(),
+            permit.request.binding,
+        );
         let lease = permit.request.clone().into_lease(witness.instance, handle);
         Ok(NativeInstanceAttachment::from_world_native_slot(
             lease,

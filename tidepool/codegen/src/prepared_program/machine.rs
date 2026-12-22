@@ -1099,6 +1099,16 @@ impl<'code> PreparedMachine<'code> {
         Ok(())
     }
 
+    fn native_export(&self, handle: PreparedHandle) -> Option<ExactExport<'_>> {
+        let (program, binding) = self.handles.native_export(handle.raw)?;
+        let source = self.programs.get(&program)?;
+        Some(ExactExport {
+            image: source.program.get(),
+            environment: &source.environment,
+            binding,
+        })
+    }
+
     fn install(
         &mut self,
         program: ProgramCustody<'code>,
@@ -1327,6 +1337,9 @@ impl<'code> PreparedMachine<'code> {
             }
         }
 
+        bind_exact_imports(compiled, block, |_, slot| {
+            self.native_export(*imports.get(&slot.identity)?)
+        })?;
         let statics = Arc::clone(&instance.statics);
         let heap_tops: HashSet<_> = instance.heap_top_specs.iter().map(|spec| spec.id).collect();
         for (&id, &slot) in &compiled.top_slots {
@@ -1900,8 +1913,15 @@ impl<'code> PreparedMachine<'code> {
                             }
                         },
                     );
-                    let block = installed.roots.snapshot();
-                    work.extend(installed.reference_slots().map(|slot| block[slot] as usize));
+                    // Only managed words participate. An exact call's code and
+                    // environment have the lifetime of the traced import.
+                    for slot in installed.reference_slots() {
+                        let word = installed
+                            .roots
+                            .read(slot)
+                            .map_err(|cause| runtime_error(&self.machine, cause))?;
+                        work.push(word as usize);
+                    }
                 }
                 continue;
             }
@@ -3316,6 +3336,43 @@ fn collect_on(
         .map_err(|_| runtime_error(machine, crate::host_fns::bad_pointer()))?;
     if status != CallStatus::Success || machine.prepared_call_status() != CallStatus::Success {
         return Err(runtime_error_for_status(machine, status));
+    }
+    Ok(())
+}
+
+struct ExactExport<'a> {
+    image: &'a CompiledProgram,
+    environment: &'a InstallationEnvironment,
+    binding: ValueId,
+}
+
+/// Bind only an immutable function from the actual installed export. The
+/// managed import slot remains a traced root, so its callable descriptor or
+/// static region keeps that exact program and environment alive. No pointer
+/// leaves the transaction or is shared with the image or a transferred parcel.
+fn bind_exact_imports<'a>(
+    image: &CompiledProgram,
+    roots: &RootWords,
+    mut selected: impl FnMut(usize, &super::plan::ImportSlot) -> Option<ExactExport<'a>>,
+) -> Result<(), ExecutionError> {
+    for (&global, &offset) in &image.dispatchers.exact_imports {
+        let index = global.0 as usize;
+        let slot = &image.import_slots[index];
+        let Some(owner) = selected(index, slot) else {
+            continue;
+        };
+        let export = &owner.image.top_exports[&owner.binding];
+        if export.identity != slot.identity
+            || export.entry_signature != slot.entry_signature
+            || !export.evaluated
+        {
+            continue;
+        }
+        if let Some(entry) = export.exact_entry {
+            let code = owner.image.pipeline.get_function_ptr(entry);
+            roots.write(offset, code as u64)?;
+            roots.write(offset + 1, std::ptr::from_ref(owner.environment) as u64)?;
+        }
     }
     Ok(())
 }

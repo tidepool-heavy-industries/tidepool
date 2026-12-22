@@ -145,7 +145,7 @@ fn pap_undersaturation_allocates() {
     let partial = wire.signatures[2].clone();
     let lift = wire.signatures[0].clone();
     let program = compile(wire);
-    assert!(program._dispatchers.find(&partial).is_none());
+    assert!(program.dispatchers.find(&partial).is_none());
     let mut lift_adapters = program.callables.iter().filter(|offer| {
         offer.signature == lift
             && matches!(
@@ -244,7 +244,7 @@ fn pap_exact_application_calls() {
     let partial = wire.signatures[2].clone();
     let program = compile(wire);
     // The same signature now has both a direct site and a dynamic PAP call.
-    assert!(program._dispatchers.find(&partial).is_some());
+    assert!(program.dispatchers.find(&partial).is_some());
     let result = program
         .run_entry(
             ValueId(0),

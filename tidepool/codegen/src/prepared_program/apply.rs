@@ -3,8 +3,8 @@
 //! its supplied prefix, never another PAP. Their pinned descriptor determines
 //! both the prefix signature and exact tracing layout.
 //!
-//! Generate a Tail-ABI worker only when an emitted call actually needs dynamic
-//! resolution. A worker enters the callee once, resolves
+//! Generate a Tail-ABI worker for dynamic applications and for fallback
+//! from unbound exact imports. A worker enters the callee once, resolves
 //! its immutable owner record, and crosses through the shared slot-buffer ABI.
 //! Owner-specific adapters implement the canonical application classification;
 //! no worker contains a compatible-callee comparison chain. Exact calls use the
@@ -27,18 +27,26 @@ use tidepool_heap::execution_descriptor::{
     DescriptorLogicalField, EntryMetadata, ObjectDescriptor, ObjectKind,
 };
 use tidepool_repr::execution_schema::{
-    RuntimeRep, Signature, StorageLayout, TargetDescriptor, ValueId,
+    GlobalId, RuntimeRep, Signature, StorageLayout, TargetDescriptor, ValueId,
 };
 
-/// Calls that lower directly never create a worker. Resolver calls embed the
+/// Local direct calls never create a worker. Resolver calls embed the
 /// address of their signature, so keep each key pinned through finalization
 /// and the entire lifetime of the executable image.
 #[derive(Default)]
 pub(super) struct Dispatchers {
     entries: BTreeMap<Box<Signature>, FuncId>,
+    /// Only emitted saturated applications need these installation words.
+    /// All calls to the same monomorphic global share the same pair.
+    pub(super) exact_imports: BTreeMap<GlobalId, usize>,
 }
 
 impl Dispatchers {
+    pub(super) fn exact_slot(&mut self, global: GlobalId, first: usize) -> usize {
+        let next = first + 2 * self.exact_imports.len();
+        *self.exact_imports.entry(global).or_insert(next)
+    }
+
     pub(super) fn find(&self, signature: &Signature) -> Option<FuncId> {
         self.entries.get(signature).copied()
     }
@@ -859,12 +867,14 @@ pub(super) fn emit_dispatchers(
     if std::env::var("TIDEPOOL_CODEGEN_DETAIL").as_deref() == Ok("1") {
         tracing::info!(target: "tidepool_codegen::prepared_compile",
             dispatchers = dispatchers.entries.len(), pinned_demands = dispatchers.entries.len(),
+            exact_import_slots = dispatchers.exact_imports.len(),
             offers = exports.len(),
             blocks = pipeline.blocks_emitted() - blocks_before, code_bytes,
             "dispatcher output");
     }
     tracing::debug!(target: "tidepool::prepared_apply",
         dispatchers = dispatchers.entries.len(), pinned_demands = dispatchers.entries.len(), code_bytes,
+        exact_import_slots = dispatchers.exact_imports.len(),
         offers = exports.len(),
         elapsed_ms = started.elapsed().as_millis() as u64,
         "compiled application dispatchers");

@@ -34,8 +34,13 @@ changing descriptor admission.
 defining-module counts, blocks, emitted bytes, and native compilation time to
 the `tidepool_codegen::prepared_compile` trace. Category and definition rows
 carry distinct `metric_scope` fields and are emitted only for successful
-compiles. It also reports emitted dynamic dispatchers and callable offers.
-Direct calls and inlined partial applications do not demand dispatchers.
+compiles. It also reports emitted dynamic dispatchers, callable offers and
+`exact_import_slots`. Each distinct eligible global gets two unmanaged
+installation words for its Tail entry and defining environment. A checked
+batch source or machine-issued native lease can bind the pair. The managed
+closure stays in its traced import slot. Ordinary handles and parcel imports
+use the emitted dispatcher. Slot counts measure compiled opportunities.
+Measure actual resolver calls separately from generated dispatcher counts.
 
 `TIDEPOOL_MEMORY_DETAIL=1` reports cumulative lifetime permanent-literal
 storage and the physical-storage delta admitted by each installation. It also

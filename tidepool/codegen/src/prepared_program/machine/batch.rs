@@ -210,44 +210,43 @@ impl NativeExportRequest {
             .get(&value)
             .ok_or(ExecutionError::MissingEntry(value))?;
         let key = code.code().id();
-        let evidence = match code.code().body() {
-            NativeCodeBody::Home(body) => {
-                if !body
-                    .exported_values()
-                    .any(|(identity, selected)| selected == value && identity == &export.identity)
-                {
-                    return Err(ExecutionError::BatchSourceContract(Box::new(
-                        export.identity.clone(),
-                    )));
+        let evidence =
+            match code.code().body() {
+                NativeCodeBody::Home(body) => {
+                    if !body.exported_values().any(|(identity, selected)| {
+                        selected == value && identity == &export.identity
+                    }) {
+                        return Err(ExecutionError::BatchSourceContract(Box::new(
+                            export.identity.clone(),
+                        )));
+                    }
+                    LeaseRequestEvidence::Home {
+                        key,
+                        original_ordinal: body.original_ordinal(),
+                        owner: body.owner().clone(),
+                        binder: SourceBinder {
+                            version: body.owner().module_version.clone(),
+                            binder: export.identity.clone(),
+                        },
+                    }
                 }
-                LeaseRequestEvidence::Home {
-                    key,
-                    original_ordinal: body.original_ordinal(),
-                    owner: body.owner().clone(),
-                    binder: SourceBinder {
-                        version: body.owner().module_version.clone(),
-                        binder: export.identity.clone(),
-                    },
+                NativeCodeBody::Package(body) => {
+                    if !body.exported_values().any(|(identity, selected)| {
+                        selected == value && identity == &export.identity
+                    }) {
+                        return Err(ExecutionError::BatchSourceContract(Box::new(
+                            export.identity.clone(),
+                        )));
+                    }
+                    let image = code.package_image().ok_or(ExecutionError::Invariant(
+                        "prepared package code lacks its package image",
+                    ))?;
+                    LeaseRequestEvidence::Package {
+                        key,
+                        image: Arc::clone(image),
+                    }
                 }
-            }
-            NativeCodeBody::Package(body) => {
-                if !body
-                    .exported_values()
-                    .any(|(identity, selected)| selected == value && identity == &export.identity)
-                {
-                    return Err(ExecutionError::BatchSourceContract(Box::new(
-                        export.identity.clone(),
-                    )));
-                }
-                let image = code.package_image().ok_or(ExecutionError::Invariant(
-                    "prepared package code lacks its package image",
-                ))?;
-                LeaseRequestEvidence::Package {
-                    key,
-                    image: Arc::clone(image),
-                }
-            }
-        };
+            };
         Ok(Self {
             image: Arc::clone(code.image()),
             code,
@@ -519,7 +518,7 @@ impl PreparedMachine<'_> {
         self.handle_is_evaluated(anchor.handle())?;
         let handle = self.retain_top(anchor.instance().program(), value)?;
         self.handles
-            .retain_native_instance(handle.raw, anchor.instance().program());
+            .retain_native_instance(handle.raw, anchor.instance().program(), value);
         Ok(SourceInstanceLease::new(
             anchor.instance(),
             anchor.binding(),
@@ -1041,8 +1040,11 @@ impl PreparedMachine<'_> {
             .zip(handles)
             .map(|(request, handle)| {
                 let domain = request.export.domain;
-                self.handles
-                    .retain_native_instance(handle.raw, ids[request.group]);
+                self.handles.retain_native_instance(
+                    handle.raw,
+                    ids[request.group],
+                    request.export.binding,
+                );
                 let lease = request
                     .export
                     .into_lease(GroupInstanceId::from(ids[request.group]), handle);
@@ -1245,6 +1247,22 @@ impl PreparedMachine<'_> {
             }
         }
         for (index, candidate) in candidates.iter().enumerate() {
+            bind_exact_imports(
+                &candidate.image,
+                &candidate.roots,
+                |global, _| match &candidate.imports[global] {
+                    BatchImport::Source { group, binding } => {
+                        let source = &candidates[*group];
+                        Some(ExactExport {
+                            image: &source.image,
+                            environment: &source.environment,
+                            binding: *binding,
+                        })
+                    }
+                    BatchImport::Existing { handle, .. } => self.native_export(*handle),
+                    BatchImport::WorldNativeLiteral { .. } => None,
+                },
+            )?;
             let object_start = unsafe { base.add(offsets[index]) };
             initialize_heap_tops(
                 object_start,

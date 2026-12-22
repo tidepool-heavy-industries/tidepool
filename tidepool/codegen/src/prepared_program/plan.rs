@@ -6,9 +6,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use tidepool_heap::execution_descriptor::{EntryMetadata, ObjectDescriptor, ObjectKind};
 use tidepool_repr::execution_schema::{
-    AlternativePattern, Atom, CaseKind, ConstructorDecl, DefinitionsView, ExprFrame, Group,
-    HeapBinding, HeapRhs, ResultContract, RuntimeRep, ScalarLiteral, Signature, StorageLayout,
-    SymbolIdentity, TypeIdentity, ValueId, ValueRef,
+    AlternativePattern, Atom, CaseKind, ConstructorDecl, DefinitionsView, ExprFrame, GlobalId,
+    Group, HeapBinding, HeapRhs, ResultContract, RuntimeRep, ScalarLiteral, Signature,
+    StorageLayout, SymbolIdentity, TypeIdentity, ValueId, ValueRef,
 };
 
 pub(super) struct FunctionPlan<'a> {
@@ -63,12 +63,8 @@ pub(crate) struct ImportSlot {
     pub literal_source: Option<super::package_literals::SourceLiteralOwner>,
 }
 
-/// What a `Call` site can know about its callee at compile time. Computed
-/// ONCE per call site ([`callee`]) and consumed by both admission
-/// ([`super::admission`]) and emission (`emit::emit_exact_call`), so the
-/// two can never disagree about which calls this program accepts. Every
-/// call is lowered through the demanded signature's dispatcher; the
-/// classification only decides what can be refuted statically.
+/// Admission and emission share the same call classification. A saturated
+/// import can carry this evidence into installation.
 #[derive(Clone, Copy, Debug)]
 pub(super) enum Callee<'a> {
     /// A function or thunk this program itself declares: its signature is
@@ -79,7 +75,11 @@ pub(super) enum Callee<'a> {
     /// already proven equal to the exporter's real signature by
     /// `link_program`; `None` when the projection had no entry information
     /// for it, which leaves the decision to the runtime resolver.
-    Import { entry: Option<&'a Signature> },
+    Import {
+        global: GlobalId,
+        entry: Option<&'a Signature>,
+        required_evaluated: bool,
+    },
     /// A parameter, case binder or let-bound value whose descriptor is only
     /// known at run time. Under cross-program dispatch it may be ANY
     /// installed program's callable, so nothing about this program's own
@@ -88,6 +88,24 @@ pub(super) enum Callee<'a> {
 }
 
 impl<'a> Callee<'a> {
+    /// A single slot can serve every exact site of one monomorphic import.
+    /// Include logical Void arguments and require a concrete result contract.
+    pub(super) fn exact_import(self, demand: &Signature) -> Option<GlobalId> {
+        match self {
+            Self::Import {
+                global,
+                entry: Some(entry),
+                required_evaluated: true,
+            } if !demand.arguments.is_empty()
+                && matches!(demand.results, ResultContract::Returns(_))
+                && demand == entry =>
+            {
+                Some(global)
+            }
+            _ => None,
+        }
+    }
+
     /// Whether a call of `demand` on this callee is admitted. `Known` and a
     /// signature-carrying `Import` are refuted exactly when
     /// [`super::apply::classify`] cannot split the application; `Dynamic`
@@ -106,8 +124,9 @@ impl<'a> Callee<'a> {
             Callee::Known { signature }
             | Callee::Import {
                 entry: Some(signature),
+                ..
             } => super::apply::classify(signature, 0, demand).is_some(),
-            Callee::Import { entry: None } | Callee::Dynamic => {
+            Callee::Import { entry: None, .. } | Callee::Dynamic => {
                 crate::entry_abi::EntryAbi::lower_internal(
                     profile,
                     demand,
@@ -138,7 +157,11 @@ pub(super) fn callee<'a>(
             let entry = declaration
                 .entry_signature
                 .and_then(|id| program.signatures().get(id.0 as usize));
-            Some(Callee::Import { entry })
+            Some(Callee::Import {
+                global: *id,
+                entry,
+                required_evaluated: declaration.required_evaluated,
+            })
         }
         Atom::Scalar(_) | Atom::Void | Atom::Rubbish(_) => None,
     }

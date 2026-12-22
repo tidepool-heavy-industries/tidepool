@@ -98,24 +98,7 @@ fn owner(results: ResultContract) -> WireProgram {
         arguments: vec![RuntimeRep::LiftedRef, RuntimeRep::Void, RuntimeRep::Int(64)],
         results: results.clone(),
     }];
-    wire.constructors.push(ConstructorDecl {
-        identity: tidepool_repr::execution_schema::testing::constructor_identity(
-            testing::identity("ForeignApply", "Token"),
-            testing::identity("ForeignApply", "Token"),
-        ),
-        host_id: DataConId(997),
-        result_rep: RuntimeRep::LiftedRef,
-        tag: 1,
-        family_size: 1,
-        field_reps: vec![],
-        strict_fields: vec![],
-        layout: CheckedLayout {
-            fields: vec![],
-            alignment: 1,
-            payload_size: 0,
-            root_mask: vec![],
-        },
-    });
+    wire.constructors.push(token_decl("Token", 997));
     wire.expressions.nodes = match &results {
         ResultContract::CallerResult => {
             panic!("concrete foreign fixture requires an instantiated result")
@@ -179,8 +162,29 @@ fn owner(results: ResultContract) -> WireProgram {
     wire
 }
 
-fn compile_source_owner(wire: WireProgram, host_entries: HostEntries) -> CompiledProgram {
-    let code = CertifiedGroupCode::admit(
+fn token_decl(name: &str, id: u64) -> ConstructorDecl {
+    ConstructorDecl {
+        identity: testing::constructor_identity(
+            testing::identity("ForeignApply", name),
+            testing::identity("ForeignApply", name),
+        ),
+        host_id: DataConId(id),
+        result_rep: RuntimeRep::LiftedRef,
+        tag: 1,
+        family_size: 1,
+        field_reps: vec![],
+        strict_fields: vec![],
+        layout: CheckedLayout {
+            fields: vec![],
+            alignment: 1,
+            payload_size: 0,
+            root_mask: vec![],
+        },
+    }
+}
+
+fn source_owner(wire: WireProgram) -> CertifiedGroupCode {
+    CertifiedGroupCode::admit(
         CachedHomeOwner {
             unit: "fixture".into(),
             module: "ForeignApply".into(),
@@ -190,13 +194,301 @@ fn compile_source_owner(wire: WireProgram, host_entries: HostEntries) -> Compile
         },
         testing::projected_group(wire, 0).unwrap(),
     )
-    .unwrap();
+    .unwrap()
+}
+
+fn compile_source_owner(wire: WireProgram, host_entries: HostEntries) -> CompiledProgram {
     CompiledProgram::compile_group_code_with_literals(
-        &code,
+        &source_owner(wire),
         &package_literals::GroupPackageLiterals::default(),
         host_entries,
     )
     .unwrap()
+}
+
+fn exact_import_caller(entry: &Signature, required_evaluated: bool) -> Arc<CompiledProgram> {
+    let mut wire = testing::wire_program();
+    wire.signatures = vec![entry.clone()];
+    wire.globals.push(GlobalDecl {
+        identity: testing::identity("ForeignApply", "f0"),
+        rep: RuntimeRep::LiftedRef,
+        entry_signature: Some(SignatureId(0)),
+        required_evaluated,
+        required_generation: None,
+    });
+    // Pass a fresh nursery value to the allocating producer.
+    wire.constructors.push(token_decl("Argument", 998));
+    wire.expressions.nodes = vec![
+        ExprFrame::Call {
+            callee: Atom::Ref(ValueRef::Global(GlobalId(0))),
+            signature: SignatureId(0),
+            arguments: vec![local(110), Atom::Void, local(102)],
+        },
+        ExprFrame::Let {
+            bindings: Group::NonRecursive(HeapBinding {
+                id: ValueId(110),
+                rhs: HeapRhs::Constructor {
+                    constructor: ConstructorId(0),
+                    fields: vec![],
+                },
+            }),
+            body: 0,
+        },
+    ];
+    wire.bindings = vec![top(2, 0, vec![ValueId(100), ValueId(101), ValueId(102)], 1)];
+    wire.entry = ValueId(2);
+    Arc::new(
+        CompiledProgram::compile_prepared_definitions(&testing::prepare(wire).unwrap()).unwrap(),
+    )
+}
+
+#[test]
+fn saturated_import_dispatch_preserves_roots_and_dynamic_fallback() {
+    let body = owner(ResultContract::Returns(vec![
+        RuntimeRep::Int(64),
+        RuntimeRep::LiftedRef,
+    ]));
+    let signature = body.signatures[0].clone();
+    let producer = Arc::new(compile_source_owner(body, HostEntries::DefinitionsOnly));
+    let mut machine =
+        PreparedMachine::empty(PreparedMachineOptions { nursery_bytes: 128 }).unwrap();
+    for evaluated in [true, false] {
+        let caller = exact_import_caller(&signature, evaluated);
+        let dispatcher = caller.dispatchers.find(&signature).is_some();
+        assert_eq!(caller.root_block_words(), if evaluated { 4 } else { 2 });
+        let ids = machine
+            .install_shared_batch(vec![
+                BatchProgram {
+                    image: Arc::clone(&producer),
+                    imports: vec![],
+                },
+                BatchProgram {
+                    image: caller,
+                    imports: vec![BatchImport::Source {
+                        group: 0,
+                        binding: ValueId(0),
+                    }],
+                },
+            ])
+            .unwrap();
+        let token = machine.retain_top(ids[0], ValueId(1)).unwrap();
+        // Cancel at the callee's entry following the caller's entry. Both
+        // generated functions must retain polling after specialization.
+        if evaluated {
+            machine.fail_prepared_at(
+                crate::prepared_control::PreparedSafepoint::FunctionEntry,
+                2,
+                crate::host_fns::RuntimeError::Cancelled,
+            );
+            let cancelled = machine.run_entry_retained(
+                ids[1],
+                ValueId(2),
+                &[PreparedInput::Managed(token), PreparedInput::Scalar(42)],
+                options(),
+                RealmId::ROOT,
+            );
+            assert!(matches!(
+                cancelled,
+                Err(ExecutionError::Runtime(
+                    crate::machine_state::MachineFailure {
+                        cause: crate::host_fns::RuntimeError::Cancelled,
+                        disposition: crate::machine_state::MachineDisposition::Reusable,
+                    }
+                ))
+            ));
+            assert_eq!(machine.handle_count(), 1);
+        }
+        RESOLVER_CALLS.set(0);
+        for n in 0..16 {
+            let result = machine
+                .run_entry_retained(
+                    ids[1],
+                    ValueId(2),
+                    &[PreparedInput::Managed(token), PreparedInput::Scalar(n)],
+                    options(),
+                    RealmId::ROOT,
+                )
+                .unwrap();
+            assert!(result.collections > 0);
+            let [PreparedResult::Scalar(value), PreparedResult::Managed(handle)] =
+                result.values.as_slice()
+            else {
+                panic!("foreign result shape");
+            };
+            assert_eq!(*value, n);
+            assert!(matches!(
+                machine.inspect_outer(*handle, RealmId::ROOT).unwrap(),
+                PreparedOuter::Constructor {
+                    identity: DataConId(998),
+                    ..
+                }
+            ));
+            assert!(machine.release(*handle));
+        }
+        assert!(machine.release(token));
+        eprintln!(
+            "evaluated={evaluated} dispatcher={dispatcher} resolver_calls={} invocations=16",
+            RESOLVER_CALLS.get()
+        );
+        assert!(dispatcher);
+        assert_eq!(RESOLVER_CALLS.get(), if evaluated { 0 } else { 16 });
+    }
+}
+
+#[test]
+fn exact_import_uses_the_selected_installation_across_later_calls_and_retirement() {
+    let mut body = owner(ResultContract::Returns(vec![RuntimeRep::LiftedRef]));
+    // Return the defining installation's own static top. Equal code has
+    // distinct addresses, and the caller has no such top.
+    body.bindings.swap(0, 1);
+    body.expressions.nodes[0] = ExprFrame::Return(vec![local(1)]);
+    let signature = body.signatures[0].clone();
+    let producer = native_code_tests::prepare_closed(
+        tidepool_repr::native_code::NativeCodeBody::Home(source_owner(body)),
+        &ImageRegistry::new(),
+    );
+    let caller = exact_import_caller(&signature, true);
+    let mut machine =
+        PreparedMachine::empty(PreparedMachineOptions { nursery_bytes: 128 }).unwrap();
+    let receipt = machine
+        .install_shared_batch_with_leases(
+            (0..2)
+                .map(|_| BatchProgram {
+                    image: Arc::clone(producer.image()),
+                    imports: vec![],
+                })
+                .collect(),
+            (0..2)
+                .map(|index| {
+                    BatchLeaseRequest::new(
+                        index,
+                        producer
+                            .request(SourceInstanceDomain::single(), ValueId(0))
+                            .unwrap(),
+                    )
+                })
+                .collect(),
+        )
+        .unwrap();
+    let [left, right] = receipt.leases.as_slice() else {
+        panic!("two independent leases")
+    };
+    let ordinary = machine.retain_top(receipt.programs[0], ValueId(0)).unwrap();
+    let mut imports = ImportBindings::new();
+    imports.insert(testing::identity("ForeignApply", "f0"), left.handle());
+    let a = machine
+        .install_shared(Arc::clone(&caller), imports)
+        .unwrap();
+    let later = machine
+        .install_shared_batch(
+            [right.handle(), ordinary]
+                .into_iter()
+                .map(|handle| BatchProgram {
+                    image: Arc::clone(&caller),
+                    imports: vec![BatchImport::Existing {
+                        handle,
+                        entry_signature: Some(signature.clone()),
+                    }],
+                })
+                .collect(),
+        )
+        .unwrap();
+    let (b, fallback) = (later[0], later[1]);
+    for id in [a, b, fallback] {
+        machine.pin(id).unwrap();
+    }
+    for handle in [left.handle(), right.handle(), ordinary] {
+        assert!(machine.release(handle));
+    }
+    assert!(machine
+        .collect_major(machine.quiesce().unwrap())
+        .unwrap()
+        .programs
+        .is_empty());
+    let addresses = receipt
+        .programs
+        .iter()
+        .map(|&id| {
+            let token = machine.retain_top(id, ValueId(1)).unwrap();
+            let pointer = machine.handle_current_pointer(token).unwrap();
+            assert!(machine.release(token));
+            pointer
+        })
+        .collect::<Vec<_>>();
+    assert_ne!(addresses[0], addresses[1]);
+    let call = |machine: &mut PreparedMachine<'_>, id, instance, resolutions| {
+        let input = machine.retain_top(id, ValueId(2)).unwrap();
+        RESOLVER_CALLS.set(0);
+        let answer = managed(
+            machine
+                .run_entry_retained(
+                    id,
+                    ValueId(2),
+                    &[PreparedInput::Managed(input), PreparedInput::Scalar(42)],
+                    options(),
+                    RealmId::ROOT,
+                )
+                .unwrap(),
+        );
+        assert_eq!(
+            machine.handle_current_pointer(answer),
+            Some(addresses[instance])
+        );
+        assert_eq!(RESOLVER_CALLS.get(), resolutions);
+        assert!(machine.release(answer));
+        assert!(machine.release(input));
+    };
+    call(&mut machine, a, 0, 0);
+    call(&mut machine, b, 1, 0);
+    // Same callable, same image, arbitrary retained value instead of a
+    // machine-issued native lease. It must use descriptor resolution.
+    call(&mut machine, fallback, 0, 1);
+    let entry = machine.retain_top(a, ValueId(2)).unwrap();
+    let parcel = machine.export_parcel(entry).unwrap();
+    assert!(machine.release(entry));
+    assert!(machine.unpin(a));
+    assert!(machine.unpin(fallback));
+    let retired = machine.collect_major(machine.quiesce().unwrap()).unwrap();
+    assert!(retired.programs.contains(&receipt.programs[0]));
+    assert!(!retired.programs.contains(&receipt.programs[1]));
+    call(&mut machine, b, 1, 0);
+    assert!(machine.unpin(b));
+    let retired = machine.collect_major(machine.quiesce().unwrap()).unwrap();
+    assert!(retired.programs.contains(&receipt.programs[1]));
+    drop(machine);
+
+    // The receiver has the same code and different installation addresses.
+    // Parcel imports are ordinary handles on arrival.
+    let (mut receiver, _) = PreparedMachine::new(
+        compile(testing::wire_program()),
+        PreparedMachineOptions { nursery_bytes: 128 },
+    )
+    .unwrap();
+    let imported = receiver.import_parcel(parcel, RealmId::ROOT).unwrap();
+    let invoke = install_caller(&mut receiver, signature);
+    RESOLVER_CALLS.set(0);
+    let answer = managed(
+        receiver
+            .run_entry_retained(
+                invoke,
+                ValueId(0),
+                &[
+                    PreparedInput::Managed(imported.value),
+                    PreparedInput::Managed(imported.value),
+                    PreparedInput::Scalar(42),
+                ],
+                options(),
+                RealmId::ROOT,
+            )
+            .unwrap(),
+    );
+    assert_eq!(RESOLVER_CALLS.get(), 2);
+    assert_eq!(receiver.handle_current_pointer(answer), Some(addresses[0]));
+    assert!(receiver.release(answer));
+    for (_, handle) in imported.imports {
+        assert!(receiver.release(handle));
+    }
+    assert!(receiver.release(imported.value));
 }
 
 #[test]
