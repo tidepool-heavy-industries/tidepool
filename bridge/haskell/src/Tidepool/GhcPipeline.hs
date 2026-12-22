@@ -8078,7 +8078,12 @@ runCompileCycle selection cycleState retained incarnation timing requestIdentity
         [ms | ms <- pepSummaries plan, ms_mod ms == targetOwner] of
       [summary] | ms_hsc_src summary == HsSrcFile
         , closedWorldCellPurpose (pvPurpose completedVariant)
-        , Just key <- plannedLeaf, Just key == leafNode modGraphRaw
+        -- Canonical interface selection can already have deferred the
+        -- driver with its dependencies. Prove leaf ownership in the source
+        -- graph and exclusion in the graph actually sent to Make.
+        , Just key <- leafNode modGraphRaw
+        , not (any (\node -> mkNodeKey node == key || key `elem` nodeDependencies False node)
+            (mgModSummaries' loadGraph))
         , Map.notMember targetName acceptedCandidates, isNothing (canonicalOriginalFor summary) ->
             pure (Just summary)
       _ -> liftIO (throwIO WorldCellCorrupt)
