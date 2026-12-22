@@ -381,7 +381,11 @@ history in the provider input. The binding controls demand all declarations
 in the warmup. These single observations are diagnostic.
 
 Add `--transaction-gc-diagnostic` to a retained single-lane full run to force a major
-collection before each orderly compiler END. The runner checks the worker
+collection before each orderly compiler END. In this mode the client gives
+the END receipt the bounded compiler I/O window because a forced collection
+of a populated actor heap can exceed the normal five-second close budget.
+Cancellation and interrupted transactions keep their normal deadlines.
+The runner checks the worker
 and daemon observations by process and transaction ordinal. Compare live
 bytes, RSS before and after collection, collection time and worker rotations.
 Keep these runs separate from latency baselines. Context and forced-GC rows

@@ -138,7 +138,7 @@ impl AdmittedPool {
                     "compiler lanes {lanes} require persistent mode and one available CPU per lane (available {})", capacity.cpus
                 )));
             }
-            if std::env::var("TIDEPOOL_TRANSACTION_GC_DIAGNOSTIC").as_deref() == Ok("1") {
+            if TransactionGc::configured() == TransactionGc::ForceMajor {
                 return Err(FrontendError::Usage(
                     "transaction GC diagnostics require one lane per process".into(),
                 ));
@@ -588,6 +588,32 @@ enum TransactionEvent {
 pub(crate) enum DaemonClose {
     Clean(crate::endpoint::DaemonEndAcknowledgement),
     Retired(crate::endpoint::DaemonCompilerRetirement),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TransactionGc {
+    Normal,
+    ForceMajor,
+}
+
+impl TransactionGc {
+    fn configured() -> Self {
+        if std::env::var("TIDEPOOL_TRANSACTION_GC_DIAGNOSTIC").as_deref() == Ok("1") {
+            Self::ForceMajor
+        } else {
+            Self::Normal
+        }
+    }
+
+    fn end_window(self, end_sent: bool) -> Duration {
+        match (self, end_sent) {
+            // A forced collection can exceed five seconds on the eight-actor
+            // heap. It's a requested worker operation before the END receipt.
+            // TransactionReader still enforces the cancellation deadline.
+            (Self::ForceMajor, true) => IO_TIMEOUT,
+            _ => crate::endpoint::DIRECT_CLOSE_TIMEOUT,
+        }
+    }
 }
 
 struct TransactionReader<'a> {
@@ -1629,7 +1655,8 @@ pub(crate) fn end_transaction(
         }
     }
     if transaction.terminal.is_none() {
-        match transaction.read_event(Instant::now() + crate::endpoint::DIRECT_CLOSE_TIMEOUT)? {
+        let window = TransactionGc::configured().end_window(transaction.end_sent);
+        match transaction.read_event(Instant::now() + window)? {
             TransactionEvent::Retired(terminal) => transaction.terminal = Some(terminal),
             TransactionEvent::EndAcknowledged if transaction.end_sent => {
                 return Ok(DaemonClose::Clean(
@@ -2028,7 +2055,7 @@ impl ProcessPolicy<'_> {
         let rss = worker_rss_mb(pid).map_err(|error| {
             tracing::warn!(run_id=self.run_id, pid, %error, "unknown settled worker RSS, draining");
         }).ok();
-        if std::env::var("TIDEPOOL_TRANSACTION_GC_DIAGNOSTIC").as_deref() == Ok("1") {
+        if TransactionGc::configured() == TransactionGc::ForceMajor {
             tracing::info!(
                 run_id = self.run_id,
                 worker_pid = pid,
@@ -10085,6 +10112,15 @@ tidepool-reuse-error: witness failed\n";
         assert!(end_transaction(&mut transaction).is_err());
         assert!(!transaction.framing_known);
         assert!(!transaction.end_sent);
+    }
+
+    #[test]
+    fn only_orderly_end_budgets_an_explicit_major_collection() {
+        let ordinary = crate::endpoint::DIRECT_CLOSE_TIMEOUT;
+        assert_eq!(TransactionGc::Normal.end_window(true), ordinary);
+        assert_eq!(TransactionGc::Normal.end_window(false), ordinary);
+        assert_eq!(TransactionGc::ForceMajor.end_window(false), ordinary);
+        assert!(TransactionGc::ForceMajor.end_window(true) > ordinary);
     }
 
     #[test]
