@@ -1032,6 +1032,7 @@ impl PersistentSession {
         )
             -> Result<super::admission::AuthorizedRetainedValue, PreparedRuntimeError>,
     ) -> Result<super::prepared::NativeInstantiation, PreparedRuntimeError> {
+        let registry = self.certified_image_registry();
         let Self {
             bindings,
             scopes,
@@ -1040,6 +1041,7 @@ impl PersistentSession {
         } = self;
         Self::settle_native_domain_retirements(bindings, machine.as_mut());
         plan.instantiate(
+            &registry,
             expected_execution,
             selection,
             |request, selected| {

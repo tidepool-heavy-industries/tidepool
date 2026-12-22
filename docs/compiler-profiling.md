@@ -558,9 +558,12 @@ and `NativeClosureReuseEdge` count inherited members and edges checked by
 their common issuer. Construction counters now exclude the demand walk.
 Report both counts. Older construction totals included three passes over
 selected members and excluded the earlier root selection.
-`NativeProofOnlyImageSkipped` counts acquired entries outside physical
-execution demand. Compare `NativeApplySupportPrepared` and
-`NativeApplySupportPinned` on cold and repeated turns.
+`NativeDependencyImageRequest` counts distinct dependency image requests per
+plan and installation, including registry hits and required byte producers.
+`NativeSlotAnchorHit` counts acquisition and domain pairs where an installed
+instance stopped descent. These counts have different units when acquisitions
+share code. Compare `NativeApplySupportPrepared` and `NativeApplySupportPinned`
+on cold and repeated turns.
 On a detailed run, `world_support_groups_reused`
 counts groups that avoided encoding. In operation timings, compare
 `WorldProjectedGroupReuse` (singleton projection) with

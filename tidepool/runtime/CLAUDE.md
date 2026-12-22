@@ -92,9 +92,12 @@ Closed ordinary native code pairs a checked restriction of that same plan with
 its actual installing source transaction and existing lexical scope. An open or
 unsealed ordinary output cannot borrow checked source authority. Checked execution
 requires its actual runtime prefix and selected physical source membership;
-historical HOME rows keep their recorded provenance. Existing native instance
-anchors retain their original ProgramFacts. Explicit prepared-source startup owns
-its separate fresh-domain semantics.
+historical HOME rows keep their recorded provenance. Checked targets prepare
+direct imports and required byte producers. The scope's native slot permits
+select further dependency images only below fresh groups. Live instances retain
+their original ProgramFacts. Constructor admission and retained HOME obligations
+still cover the complete selected evidence, including descendants behind live
+instances. Explicit prepared-source startup owns its separate fresh-domain semantics.
 
 Compiled turns retain immutable provenance selections and context identities.
 Compiler stages can contain several runtime items. Stage input selection owns

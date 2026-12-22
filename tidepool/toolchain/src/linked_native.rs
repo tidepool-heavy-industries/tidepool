@@ -27,7 +27,7 @@ use std::sync::Arc;
 use tidepool_repr::{
     execution_schema::{CertifiedGroupCode, InventoryOperation, PreparedProgram, ValueId},
     native_code::{
-        NativeCodeBody, NativeCodeId, NativeCodeImport, NativeCodeLocation, NativeCodeRef,
+        NativeCodeBody, NativeCodeImport, NativeCodeLocation, NativeCodeRef,
         NativeRetainedRequirement,
     },
 };
@@ -902,26 +902,33 @@ impl LinkedNativeTarget {
     pub fn entry_occurrence(&self) -> Option<NativeOccurrenceId> {
         self.entry_occurrence
     }
-    /// Immutable images that can be installed from physical target slots.
-    /// A checked entry can prove a capture without supplying executable code.
-    /// Equal code has equal linked children, but never transfers their grants.
-    pub fn execution_dependencies(&self) -> BTreeSet<NativeCodeId> {
-        let mut pending = self
-            .imports()
+    /// Every acquired declaration participates in dispatch admission, even
+    /// when the group only proves a capture or is already installed.
+    pub fn dependency_constructors(
+        &self,
+    ) -> impl Iterator<Item = &tidepool_repr::execution_schema::ConstructorDecl> {
+        self.closure
+            .occurrences
+            .values()
+            .flat_map(|node| node.code().body().definitions().constructors())
+    }
+
+    /// Retained obligations also apply below a live parent. Select by actual
+    /// acquisition slot so equal code cannot discharge a sibling's obligation.
+    pub fn retained_demanders(&self) -> impl Iterator<Item = AcquiredNativeCode> + '_ {
+        self.closure
+            .occurrences
             .iter()
-            .filter_map(|slot| match slot {
-                LinkedNativeTargetImport::Code { acquired, .. } => Some(acquired.occurrence()),
-                LinkedNativeTargetImport::RetainedCapture(_) => None,
+            .filter_map(|(occurrence, node)| {
+                node.slots()
+                    .iter()
+                    .any(|slot| matches!(slot, CheckedNativeSlot::Retained { .. }))
+                    .then(|| AcquiredNativeCode {
+                        owner: Arc::clone(&self.closure),
+                        occurrence: *occurrence,
+                        sources: Some(Arc::clone(&self.sources)),
+                    })
             })
-            .collect::<Vec<_>>();
-        let mut needed = BTreeSet::new();
-        while let Some(occurrence) = pending.pop() {
-            let node = &self.closure.occurrences[&occurrence];
-            if needed.insert(node.code().id()) {
-                pending.extend(node.children());
-            }
-        }
-        needed
     }
     pub fn get(&self, occurrence: NativeOccurrenceId) -> Option<AcquiredNativeCode> {
         self.closure

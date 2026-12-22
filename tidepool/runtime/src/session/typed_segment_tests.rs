@@ -923,6 +923,8 @@ fn effectful_expression_runs_once_and_discards_lazy_result() {
     use tidepool_toolchain::timing::{HostWorkCounter as C, HostWorkObservation};
 
     let mut session = SemanticSession::new();
+    let images = Arc::new(tidepool_codegen::prepared_program::ImageRegistry::new());
+    session.resident.set_image_registry(images.clone());
     let before = session.resident.binding_names_in(session.public);
     let generation = session.resident.val_gen();
     let first = HostWorkObservation::new();
@@ -940,7 +942,8 @@ fn effectful_expression_runs_once_and_discards_lazy_result() {
     assert_eq!(session.resident.binding_names_in(session.public), before);
     assert_eq!(session.resident.val_gen(), generation);
     let work = HostWorkObservation::new();
-    let mut skipped = 0;
+    let mut dependencies = 0;
+    let first_lookups = images.hits() + images.misses();
     work.scope(|| {
         session.execute_observed(
             "effectful_followup",
@@ -959,8 +962,8 @@ fn effectful_expression_runs_once_and_discards_lazy_result() {
                     .linked_native_target()
                     .unwrap();
                 let entry = target.get(target.entry_occurrence().unwrap()).unwrap();
-                // Independently walk the actual immutable code slots. The issuer
-                // projects the acquisition graph instead.
+                // Count the complete executable closure independently of live
+                // slot occupancy. The capture proof is outside that closure.
                 let mut pending = target
                     .imports()
                     .iter()
@@ -982,20 +985,25 @@ fn effectful_expression_runs_once_and_discards_lazy_result() {
                 }
                 assert!(!required.is_empty());
                 assert!(!required.contains(&entry.code().id()));
-                assert_eq!(target.execution_dependencies(), required);
-                let acquired = target
-                    .acquired()
-                    .map(|row| row.code().id())
-                    .collect::<BTreeSet<_>>();
-                skipped = acquired.difference(&required).count() as u64;
+                dependencies = required.len() as u64;
+                assert!(target.acquired().len() as u64 > dependencies);
             },
         )
     })
     .unwrap();
     let counts = work.snapshot();
-    assert_eq!(counts.get(C::NativeProofOnlyImageSkipped), skipped);
     assert_eq!(counts.get(C::NativeApplySupportPrepared), 0);
     assert_eq!(counts.get(C::NativeApplySupportPinned), 1);
+    let lookups = images.hits() + images.misses() - first_lookups;
+    let requested = counts.get(C::NativeDependencyImageRequest);
+    let anchors = counts.get(C::NativeSlotAnchorHit);
+    eprintln!("native image lookups first={first_lookups} followup={lookups} executable_dependencies={dependencies} requested={requested} anchors={anchors}");
+    assert_eq!(lookups, requested + 1, "only the target is additional");
+    assert!(anchors > 0);
+    assert!(
+        requested < dependencies,
+        "live source slots must cut at least one dependency lookup on the second target"
+    );
     assert_eq!(session.observed(), [1, 23]);
     assert_eq!(session.resident.val_gen(), generation);
 }

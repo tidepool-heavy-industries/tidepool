@@ -143,8 +143,10 @@ pub enum HostWorkCounter {
     NativeOccurrenceNodeVisit,
     NativeOccurrenceEdgeVisit,
     NativeOccurrenceDuplicateVisit,
-    /// Dependency images omitted from checked execution and apply helper preparation.
-    NativeProofOnlyImageSkipped,
+    /// Distinct dependency images requested from the registry for an installation.
+    NativeDependencyImageRequest,
+    /// Acquired groups whose live instance stopped installation descent.
+    NativeSlotAnchorHit,
     NativeApplySupportPrepared,
     NativeApplySupportPinned,
 
@@ -306,7 +308,8 @@ impl HostWorkCounter {
         Self::NativeOccurrenceNodeVisit,
         Self::NativeOccurrenceEdgeVisit,
         Self::NativeOccurrenceDuplicateVisit,
-        Self::NativeProofOnlyImageSkipped,
+        Self::NativeDependencyImageRequest,
+        Self::NativeSlotAnchorHit,
         Self::NativeApplySupportPrepared,
         Self::NativeApplySupportPinned,
         Self::FrontierVerificationInputByte,

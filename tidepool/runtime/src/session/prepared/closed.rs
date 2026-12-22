@@ -82,15 +82,18 @@ impl ClosedPackageDefinition<'_> {
 }
 
 /// Images borrow their bodies and ordered child choices from one linked owner.
-/// No local HOME/PACKAGE graph or acquisition index is reconstructed here.
+/// Closed plans retain all images. Checked plans initially prepare only the
+/// target's direct imports and immutable byte inputs. The scope's permit walk
+/// selects any further images required for this particular installation.
 pub(in crate::session) struct NativeInstantiationPlan {
     linked: Arc<LinkedNativeTarget>,
-    programs: BTreeMap<NativeCodeId, Arc<PreparedNativeCode>>,
-    // Keep constructor admission independent of executable reachability.
-    proof_only: Vec<NativeCodeRef>,
+    programs: Arc<DependencyImages>,
+    checked: bool,
     target: Arc<CompiledProgram>,
     apply_support: ApplySupport,
 }
+
+type DependencyImages = BTreeMap<NativeCodeId, Arc<PreparedNativeCode>>;
 
 enum ApplySupport {
     Absent,
@@ -139,7 +142,7 @@ impl ClosedInstantiationPlan {
     pub(in crate::session) fn restrict(
         native: Arc<NativeInstantiationPlan>,
     ) -> Result<Self, PreparedRuntimeError> {
-        if !native.proof_only.is_empty()
+        if native.checked
             || matches!(native.apply_support, ApplySupport::Pinned)
             || native
                 .linked
@@ -193,46 +196,17 @@ impl NativeInstantiationPlan {
         if !Arc::ptr_eq(linked.prepared(), code.prepared_owner()) {
             return Err(PreparedRuntimeError::certified_target_owners());
         }
-        // The issuer has already validated every acquired occurrence. The image
-        // projection may share equal code, without replacing those grant owners.
-        let codes = linked
-            .acquired()
-            .map(|acquired| {
-                let node = acquired.code().clone();
-                let definitions = node.body().definitions();
-                // Singleton byte producers must be available to their consumers
-                // before any literal slots are resolved.
-                let producer = definitions.globals().is_empty()
-                    && matches!(definitions.bindings(), [Group::NonRecursive(top)] if matches!(top.binding.rhs, HeapRhs::Bytes(_)));
-                ((!producer, node.id()), node)
-            })
-            .collect::<BTreeMap<_, _>>();
-        let needed = checked.then(|| linked.execution_dependencies());
-        let mut proof_only = Vec::new();
         let mut programs = BTreeMap::new();
-        for ((_, id), node) in codes {
-            if needed.as_ref().is_some_and(|set| !set.contains(&id)) {
-                proof_only.push(node);
-                continue;
-            }
-            let program = match registry
-                .prepare_without_literal_imports(&node)
-                .map_err(PreparedRuntimeError::Compile)?
-            {
-                Some(program) => program,
-                None => {
-                    let (owners, packages, sources) = Self::literal_inputs(
-                        node.body().definitions().globals(),
-                        node.imports(),
-                        &programs,
-                    )?;
-                    Arc::new(
-                        PreparedNativeCode::prepare(node, &owners, &packages, &sources, registry)
-                            .map_err(PreparedRuntimeError::Compile)?,
-                    )
+        if checked {
+            for slot in linked.imports() {
+                if let LinkedNativeTargetImport::Code { acquired, .. } = slot {
+                    Self::prepare_dependency(acquired.code(), registry, &mut programs)?;
                 }
-            };
-            programs.insert(id, program);
+            }
+        } else {
+            for acquired in linked.acquired() {
+                Self::prepare_dependency(acquired.code(), registry, &mut programs)?;
+            }
         }
         let (owners, packages, sources) = Self::literal_inputs(
             linked.prepared().globals(),
@@ -247,24 +221,69 @@ impl NativeInstantiationPlan {
             registry,
         )
         .map_err(PreparedRuntimeError::Compile)?;
-        record_host_work(
-            HostWorkCounter::NativeProofOnlyImageSkipped,
-            proof_only.len() as u64,
-        );
         let pinned = checked && engine.is_some_and(|e| e.apply_host.is_some());
         let apply_support = Self::prepare_apply_support(linked, &programs, registry, pinned)?;
         Ok(Self {
             linked: Arc::clone(linked),
-            programs,
-            proof_only,
+            programs: Arc::new(programs),
+            checked,
             target,
             apply_support,
         })
     }
 
+    fn prepare_dependency(
+        code: &NativeCodeRef,
+        registry: &ImageRegistry,
+        programs: &mut DependencyImages,
+    ) -> Result<(), PreparedRuntimeError> {
+        if programs.contains_key(&code.id()) {
+            return Ok(());
+        }
+        record_host_work(HostWorkCounter::NativeDependencyImageRequest, 1);
+        let program = match registry
+            .prepare_without_literal_imports(code)
+            .map_err(PreparedRuntimeError::Compile)?
+        {
+            Some(program) => program,
+            None => {
+                let globals = code.body().definitions().globals();
+                // A literal is part of its consumer's immutable image. Only a
+                // closed byte producer may precede the physical slot walk.
+                for (global, import) in globals.iter().zip(code.imports()) {
+                    if global.rep != RuntimeRep::Address {
+                        continue;
+                    }
+                    if let NativeCodeImport::Code { code: producer, .. } = import {
+                        let definitions = producer.body().definitions();
+                        if definitions.globals().is_empty()
+                            && matches!(definitions.bindings(), [Group::NonRecursive(top)] if matches!(top.binding.rhs, HeapRhs::Bytes(_)))
+                        {
+                            Self::prepare_dependency(&producer, registry, programs)?;
+                        }
+                    }
+                }
+                let (owners, packages, sources) =
+                    Self::literal_inputs(globals, code.imports(), programs)?;
+                Arc::new(
+                    PreparedNativeCode::prepare(
+                        code.clone(),
+                        &owners,
+                        &packages,
+                        &sources,
+                        registry,
+                    )
+                    .map_err(PreparedRuntimeError::Compile)?,
+                )
+            }
+        };
+        programs.insert(code.id(), program);
+        Ok(())
+    }
+
     fn prepare_apply_support(
         linked: &LinkedNativeTarget,
-        programs: &BTreeMap<NativeCodeId, Arc<PreparedNativeCode>>,
+        programs: &DependencyImages,
         registry: &ImageRegistry,
         pinned: bool,
     ) -> Result<ApplySupport, PreparedRuntimeError> {
@@ -388,7 +407,7 @@ impl NativeInstantiationPlan {
     fn literal_inputs(
         globals: &[tidepool_repr::execution_schema::GlobalDecl],
         imports: impl ExactSizeIterator<Item = NativeCodeImport>,
-        literals: &BTreeMap<NativeCodeId, Arc<PreparedNativeCode>>,
+        literals: &DependencyImages,
     ) -> Result<
         (
             Vec<Option<LiteralOwner>>,
@@ -550,6 +569,7 @@ fn same_import_destinations(left: &[ScopedNativeSlot], right: &[ScopedNativeSlot
 /// not retain this observation or its existing physical instance leases.
 pub(in crate::session) struct NativeInstantiation {
     plan: Arc<NativeInstantiationPlan>,
+    programs: Arc<DependencyImages>,
     anchors: BTreeMap<NativeOccurrence, NativeInstanceLease>,
     native_anchors: BTreeMap<NativeOccurrence, WorldNativeInstanceWitness>,
     native_permits: BTreeMap<(NativeOccurrence, ValueId), WorldNativeSlotPermit>,
@@ -638,11 +658,7 @@ impl NativeInstantiation {
             acquired,
             code,
             owner,
-            self.plan.programs[&code]
-                .code()
-                .body()
-                .definitions()
-                .sites(),
+            self.programs[&code].code().body().definitions().sites(),
         )
     }
 }
@@ -770,14 +786,7 @@ impl NativeInstantiationPlan {
     pub(in crate::session) fn dependency_constructors(
         &self,
     ) -> impl Iterator<Item = &tidepool_repr::execution_schema::ConstructorDecl> {
-        self.programs
-            .values()
-            .flat_map(|program| program.image().constructor_declarations())
-            .chain(
-                self.proof_only
-                    .iter()
-                    .flat_map(|code| code.body().definitions().constructors()),
-            )
+        self.linked.dependency_constructors()
     }
     fn scoped_slots(
         expected_execution: Option<(&ExactCheckedItem, [u8; 32])>,
@@ -845,6 +854,7 @@ impl NativeInstantiationPlan {
     }
     pub(in crate::session) fn instantiate(
         self: &Arc<Self>,
+        registry: &ImageRegistry,
         expected_execution: Option<(&ExactCheckedItem, [u8; 32])>,
         selection: NativeDomainSelection,
         mut native_slot: impl FnMut(
@@ -911,6 +921,7 @@ impl NativeInstantiationPlan {
             })
             .collect::<Vec<_>>();
         let mut visited = BTreeSet::new();
+        let mut programs = Arc::clone(&self.programs);
         let mut anchors = BTreeMap::new();
         let mut native_anchors = BTreeMap::new();
         let mut native_permits = BTreeMap::new();
@@ -919,10 +930,12 @@ impl NativeInstantiationPlan {
             if !visited.insert((acquired.occurrence(), occurrence.domain)) {
                 continue;
             }
-            let program = self
-                .programs
+            if self.checked && !programs.contains_key(&occurrence.program) {
+                Self::prepare_dependency(acquired.code(), registry, Arc::make_mut(&mut programs))?;
+            }
+            let program = programs
                 .get(&occurrence.program)
-                .ok_or_else(|| PreparedRuntimeError::certified_target_owners())?;
+                .ok_or_else(PreparedRuntimeError::certified_target_owners)?;
             let binding = program.code().id();
             let anchor = selection
                 .roots()
@@ -953,6 +966,7 @@ impl NativeInstantiationPlan {
                 anchors.insert(occurrence, anchor.clone());
             }
             if anchored {
+                record_host_work(HostWorkCounter::NativeSlotAnchorHit, 1);
                 continue;
             }
             let imports = Self::scoped_slots(
@@ -1021,7 +1035,7 @@ impl NativeInstantiationPlan {
         let mut retained_obligations = Vec::new();
         for acquired in self
             .linked
-            .acquired()
+            .retained_demanders()
             .filter(|acquired| !bound.contains(&acquired.occurrence()))
         {
             retained_obligations.extend(Self::authorize_retained_imports(
@@ -1046,7 +1060,7 @@ impl NativeInstantiationPlan {
             if native_permits.contains_key(&(occurrence, value)) {
                 continue;
             }
-            let program = &self.programs[&occurrence.program];
+            let program = &programs[&occurrence.program];
             let request = program
                 .request(occurrence.domain, value)
                 .map_err(PreparedRuntimeError::Install)?;
@@ -1060,6 +1074,7 @@ impl NativeInstantiationPlan {
         }
         Ok(NativeInstantiation {
             plan: self.clone(),
+            programs,
             anchors,
             native_anchors,
             native_permits,
@@ -1217,7 +1232,7 @@ impl PreparedEngine {
         let program_sources = fresh
             .iter()
             .map(|occurrence| {
-                let program = &plan.programs[&occurrence.program];
+                let program = &instantiation.programs[&occurrence.program];
                 let mut merged = NativeSourceCustody::default();
                 for acquired in &instantiation.fresh[occurrence].acquisitions {
                     let source = match &sources.programs[acquired] {
@@ -1245,7 +1260,7 @@ impl PreparedEngine {
             let mut existing = BTreeMap::new();
             let mut requests = Vec::new();
             for (occurrence, value) in requested {
-                let program = &plan.programs[&occurrence.program];
+                let program = &instantiation.programs[&occurrence.program];
                 let contract = program
                     .image()
                     .export_contract(value)
@@ -1341,7 +1356,7 @@ impl PreparedEngine {
                 .iter()
                 .map(|occurrence| {
                     Ok(BatchProgram {
-                        image: Arc::clone(plan.programs[&occurrence.program].image()),
+                        image: Arc::clone(instantiation.programs[&occurrence.program].image()),
                         imports: imports(&instantiation.fresh[occurrence].imports)?,
                     })
                 })
@@ -1376,7 +1391,7 @@ impl PreparedEngine {
             let make_facts = |occurrence: Option<NativeOccurrence>| -> Result<ProgramFacts, PreparedRuntimeError> {
                 let (mut facts, imports) = match occurrence {
                     Some(occurrence) => {
-                        let program = &plan.programs[&occurrence.program];
+                        let program = &instantiation.programs[&occurrence.program];
                         let mut facts = ProgramFacts::from_image(program.image(), None);
                         facts.native_sources = program_sources[&occurrence].clone();
                         facts.code_owner = Some(NativeProgramCode::Dependency { code: Arc::clone(program) });
