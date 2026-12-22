@@ -2642,6 +2642,24 @@ impl crate::checked_cell::CellProgram {
                 "successor predecessor is not this item's checked prefix",
             ));
         }
+        let position = Some(WorldCellPosition {
+            original_base: *program.logical().logical_id(),
+            certificate: *program.certificate_sha256(),
+            next_item: ordinal + 1,
+            total_items: program.items().len(),
+        });
+        if item.requirement() == crate::checked_cell::CheckedItemRequirement::PureDiscard {
+            if issued.native().is_some()
+                || !observed.binders().is_empty()
+                || bindings.into_iter().next().is_some()
+            {
+                return Err(source_failure(
+                    "a checked pure discard cannot carry executable output or bindings",
+                ));
+            }
+            let world = predecessor.project_bindings(predecessor.binding_scope(), [], position)?;
+            return Ok(CheckedWorldSuccessor { world });
+        }
         let native = issued.native().ok_or_else(|| {
             source_failure("declaration successor requires its checked lexical product")
         })?;
@@ -2685,12 +2703,7 @@ impl crate::checked_cell::CellProgram {
                 .entries
                 .into_iter()
                 .map(|(name, fact)| (name, Some(fact))),
-            Some(WorldCellPosition {
-                original_base: *program.logical().logical_id(),
-                certificate: *program.certificate_sha256(),
-                next_item: ordinal + 1,
-                total_items: program.items().len(),
-            }),
+            position,
             advance.map(WorldPrimaryAdvance::NativeCompletion),
         )?;
         Ok(CheckedWorldSuccessor { world })
