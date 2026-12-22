@@ -114,7 +114,7 @@ fn static_constructor_program() -> CompiledProgram {
     compile_wire(wire)
 }
 
-fn boxed_array_program() -> CompiledProgram {
+pub(super) fn boxed_array_program() -> CompiledProgram {
     let mut wire = testing::wire_program();
     wire.signatures[0].results = ResultContract::Returns(vec![RuntimeRep::UnliftedRef]);
     wire.signatures.push(Signature {

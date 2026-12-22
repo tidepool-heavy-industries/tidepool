@@ -724,7 +724,7 @@ pub type ImportBindings = BTreeMap<SymbolIdentity, PreparedHandle>;
 enum InstallImports<'a> {
     Handles(&'a ImportBindings),
     Parcel {
-        words: &'a RootWords,
+        words: &'a [usize],
         reps: &'a [super::evacuation::ParcelRootRep],
         indices: std::ops::Range<usize>,
     },
@@ -1069,50 +1069,6 @@ impl<'code> PreparedMachine<'code> {
         Ok(selected)
     }
 
-    /// An install can collect while a later instance's roots have yet to
-    /// enter its own block. Keep them in one traced buffer for that interval.
-    pub(super) fn install_parcel_images(
-        &mut self,
-        missing: &[&super::ParcelImage],
-        dependencies: &[usize],
-        reps: &[super::evacuation::ParcelRootRep],
-        installed: &mut Vec<ProgramId>,
-    ) -> Result<(), ExecutionError> {
-        if missing.is_empty() {
-            return Ok(());
-        }
-        let machine = Rc::clone(&self.machine);
-        let words = RootWords::new(dependencies.len())?;
-        let _registered = TemporaryRoots {
-            machine: &machine,
-            mark: machine.rust_roots_mark(),
-        };
-        for (index, &word) in dependencies.iter().enumerate() {
-            words.write(index, word as u64)?;
-            let slot = words.slot_address(index).ok_or(ExecutionError::Invariant(
-                "import_parcel: missing relocated word",
-            ))?;
-            machine.register_rust_root(slot);
-        }
-        for image in missing {
-            if reps.len() != dependencies.len() || reps.get(image.imports.clone()).is_none() {
-                return Err(ExecutionError::Invariant(
-                    "import_parcel: an image import names a root the parcel lacks",
-                ));
-            }
-            installed.push(self.install(
-                ProgramCustody::Shared(Arc::clone(&image.image)),
-                Arc::clone(&image.instance),
-                InstallImports::Parcel {
-                    words: &words,
-                    reps,
-                    indices: image.imports.clone(),
-                },
-            )?);
-        }
-        Ok(())
-    }
-
     /// The program whose objects carry `header`, if any program owns it
     /// (interned constructors are shared and ownerless).
     pub(super) fn owner_of_header(&self, header: usize) -> Option<ProgramId> {
@@ -1145,20 +1101,6 @@ impl<'code> PreparedMachine<'code> {
             visit(root, installed.sites.get(&slot.slot));
         }
         Ok((image, Arc::clone(&installed.instance)))
-    }
-
-    pub(super) fn retain_parcel_import_sites(
-        &mut self,
-        program: ProgramId,
-        sites: &[SiteDependencies],
-    ) -> Result<(), ExecutionError> {
-        let installed = self.programs.attached_mut(program)?;
-        for (slot, dependencies) in installed.program.get().managed_imports().zip(sites) {
-            if !dependencies.is_empty() {
-                installed.sites.insert(slot.slot, dependencies.clone());
-            }
-        }
-        Ok(())
     }
 
     fn native_export(&self, handle: PreparedHandle) -> Option<ExactExport<'_>> {
@@ -1276,47 +1218,12 @@ impl<'code> PreparedMachine<'code> {
         Ok(id)
     }
 
-    fn install_staged(
-        &mut self,
+    fn bind_instance_imports(
+        &self,
         compiled: &CompiledProgram,
-        instance: &InstanceImage,
         mut imports: InstallImports<'_>,
         block: &RootWords,
-        candidate_alloc_start: &mut Option<*mut u8>,
-    ) -> Result<(Arc<StaticRegion>, BTreeMap<usize, SiteDependencies>), ExecutionError> {
-        if tracing::enabled!(target: "tidepool_codegen::constructor_custody", tracing::Level::TRACE)
-        {
-            for (declaration, descriptor) in &compiled.interned_constructors {
-                if declaration.identity.symbol.occurrence == "RunRequest"
-                    || declaration.identity.family.symbol.occurrence == "AgentProtocol"
-                    || declaration.host_id == tidepool_repr::DataConId(18347625841861181856)
-                {
-                    let existing = self.interner.by_host(declaration.host_id);
-                    tracing::trace!(
-                        target: "tidepool_codegen::constructor_custody",
-                        machine = self as *const Self as usize,
-                        source = ?compiled.certified_source,
-                        declaration = ?declaration,
-                        descriptor = Arc::as_ptr(descriptor) as usize,
-                        strong = Arc::strong_count(descriptor),
-                        existing = ?existing.map(|(known, value)| (
-                            known, Arc::as_ptr(value) as usize, Arc::strong_count(value))),
-                        "constructor custody"
-                    );
-                }
-            }
-        }
-        // A constructor identity this machine already shares must be
-        // declared identically, with the same descriptor, by the incoming
-        // program; otherwise nothing is absorbed and nothing else happens.
-        // Validate only: the machine's interner is extended at the very end,
-        // after every fallible step, so a refused install leaves it as is.
-        self.interner
-            .check_absorb(compiled.constructor_declarations())?;
-
-        // Fill the private block before any collection. Check every handle
-        // and representation before asking for an observation heap, which
-        // doesn't exist yet on the first install.
+    ) -> Result<BTreeMap<usize, SiteDependencies>, ExecutionError> {
         let mut sites = BTreeMap::new();
         let mut evaluated_checks: Vec<(usize, &super::plan::ImportSlot)> = Vec::new();
         for slot in &compiled.import_slots {
@@ -1358,10 +1265,7 @@ impl<'code> PreparedMachine<'code> {
                         "import_parcel: missing managed import",
                     ))?;
                     require_rep(reps[index].runtime_rep())?;
-                    words
-                        .read(index)
-                        .map_err(|cause| runtime_error(&self.machine, cause))?
-                        as usize
+                    words[index]
                 }
             };
             if pointer == 0 {
@@ -1402,6 +1306,51 @@ impl<'code> PreparedMachine<'code> {
                 }
             }
         }
+        Ok(sites)
+    }
+
+    fn install_staged(
+        &mut self,
+        compiled: &CompiledProgram,
+        instance: &InstanceImage,
+        imports: InstallImports<'_>,
+        block: &RootWords,
+        candidate_alloc_start: &mut Option<*mut u8>,
+    ) -> Result<(Arc<StaticRegion>, BTreeMap<usize, SiteDependencies>), ExecutionError> {
+        if tracing::enabled!(target: "tidepool_codegen::constructor_custody", tracing::Level::TRACE)
+        {
+            for (declaration, descriptor) in &compiled.interned_constructors {
+                if declaration.identity.symbol.occurrence == "RunRequest"
+                    || declaration.identity.family.symbol.occurrence == "AgentProtocol"
+                    || declaration.host_id == tidepool_repr::DataConId(18347625841861181856)
+                {
+                    let existing = self.interner.by_host(declaration.host_id);
+                    tracing::trace!(
+                        target: "tidepool_codegen::constructor_custody",
+                        machine = self as *const Self as usize,
+                        source = ?compiled.certified_source,
+                        declaration = ?declaration,
+                        descriptor = Arc::as_ptr(descriptor) as usize,
+                        strong = Arc::strong_count(descriptor),
+                        existing = ?existing.map(|(known, value)| (
+                            known, Arc::as_ptr(value) as usize, Arc::strong_count(value))),
+                        "constructor custody"
+                    );
+                }
+            }
+        }
+        // A constructor identity this machine already shares must be
+        // declared identically, with the same descriptor, by the incoming
+        // program; otherwise nothing is absorbed and nothing else happens.
+        // Validate only: the machine's interner is extended at the very end,
+        // after every fallible step, so a refused install leaves it as is.
+        self.interner
+            .check_absorb(compiled.constructor_declarations())?;
+
+        // Fill the private block before any collection. Check every handle
+        // and representation before asking for an observation heap, which
+        // doesn't exist yet on the first install.
+        let sites = self.bind_instance_imports(compiled, imports, block)?;
         let statics = Arc::clone(&instance.statics);
         let heap_tops: HashSet<_> = instance.heap_top_specs.iter().map(|spec| spec.id).collect();
         for (&id, &slot) in &compiled.top_slots {
@@ -2061,51 +2010,6 @@ impl<'code> PreparedMachine<'code> {
             .remove(&installed.statics.address_range().start);
         // 6-8. The block, the receipt entry and the code go with `installed`.
         block.len()
-    }
-
-    /// Retire failed parcel installations through the ordinary collector.
-    /// Their heap tops may have allocated nursery objects, so dropping code
-    /// and descriptors directly would leave those objects with dead headers.
-    /// Existing programs are pinned for this one collection to preserve the
-    /// receiving machine's pre-import residency, including its unpinned code.
-    pub(super) fn retire_failed_parcel_installs(
-        &mut self,
-        imported: &[ProgramId],
-    ) -> Result<(), ExecutionError> {
-        // Rollback has no external receipt. Preserve even previously detached
-        // metadata until a collection whose retirements the caller can drain.
-        let temporary_pins: Vec<_> = self
-            .programs
-            .retained
-            .keys()
-            .copied()
-            .filter(|id| !imported.contains(id) && !self.pins.contains(id))
-            .collect();
-        self.pins.extend(temporary_pins.iter().copied());
-        let result = (|| {
-            let receipt = self.collect_major(self.quiesce()?)?;
-            if imported.iter().all(|id| receipt.programs.contains(id)) {
-                Ok(())
-            } else {
-                Err(ExecutionError::Invariant(
-                    "failed parcel installation remained live after retiring its roots",
-                ))
-            }
-        })();
-        for id in temporary_pins {
-            self.pins.remove(&id);
-        }
-        if let Err(error) = &result {
-            tracing::error!(
-                ?error,
-                "parcel rollback could not prove complete native retirement"
-            );
-            // Failed rollback cannot leave native images runnable without
-            // their caller's admission metadata. The existing integrity
-            // latch fences all subsequent entry, inspection and import.
-            return Err(runtime_error(&self.machine, crate::host_fns::bad_pointer()));
-        }
-        result
     }
 
     #[must_use]
@@ -6924,7 +6828,124 @@ mod tests {
         assert!(right.release(arrived));
     }
 
-    fn rejected_parcel_restores_receiver(fail_after_first_install: bool, copied_heap: bool) {
+    #[test]
+    fn cancelled_parcel_install_preserves_the_receiving_machine() {
+        let options = PreparedMachineOptions {
+            nursery_bytes: RunOptions::default().nursery_bytes,
+        };
+        let (mut source, producer) =
+            PreparedMachine::new(managed_roundtrip_program(), options).unwrap();
+        let function = source.retain_top(producer, ValueId(1)).unwrap();
+        let parcel = source.export_parcel(function).unwrap();
+        assert_eq!(parcel.images().len(), 1);
+        let (mut receiver, base) = PreparedMachine::new(
+            CompiledProgram::compile(&base_program(7_959)).unwrap(),
+            options,
+        )
+        .unwrap();
+        let before = receiver.residency();
+        receiver.set_invocation_cancel(Some(Arc::new(std::sync::atomic::AtomicBool::new(true))));
+        let result = receiver.import_parcel(parcel, RealmId::ROOT);
+        receiver.set_invocation_cancel(None);
+        assert_eq!(receiver.disposition(), MachineDisposition::Reusable);
+        assert!(
+            matches!(result, Err(ExecutionError::Runtime(failure)) if failure.cause == RuntimeError::Cancelled)
+        );
+        assert_eq!(receiver.residency(), before);
+        receiver
+            .run_entry(
+                base,
+                ValueId(0),
+                &[],
+                PreparedCallOptions {
+                    observation_budget: RunOptions::default().observation_budget,
+                    collect_before_observation: false,
+                },
+                RealmId::ROOT,
+            )
+            .expect("existing entry remains callable");
+        receiver
+            .import_parcel(source.export_parcel(function).unwrap(), RealmId::ROOT)
+            .expect("a later import succeeds with the original parcel image");
+    }
+
+    #[test]
+    fn refused_parcel_discards_copied_arrays_and_their_remembered_slots() {
+        let options = PreparedMachineOptions {
+            nursery_bytes: RunOptions::default().nursery_bytes,
+        };
+        let (mut source, producer) = PreparedMachine::new(
+            super::super::retention_tests::boxed_array_program(),
+            options,
+        )
+        .unwrap();
+        let batch = source
+            .run_entry_retained(
+                producer,
+                ValueId(0),
+                &[],
+                PreparedCallOptions {
+                    observation_budget: 0,
+                    collect_before_observation: false,
+                },
+                RealmId::ROOT,
+            )
+            .unwrap();
+        let [PreparedResult::Managed(root)] = batch.values.as_slice() else {
+            panic!("fixture must return a boxed array");
+        };
+        let parcel = source.export_parcel(*root).unwrap();
+        assert!(!parcel.images().is_empty());
+        let (mut receiver, base) = PreparedMachine::new(
+            CompiledProgram::compile(&base_program(7_959)).unwrap(),
+            options,
+        )
+        .unwrap();
+        let before = receiver.residency();
+        let ledger = receiver.machine.external_storage_stats();
+        let remembered = receiver.machine.remembered_slots_count();
+        let arenas = receiver.machine.old_space_arena_ranges();
+        receiver.fail_catalog_after_stage = true;
+        let refused = receiver.import_parcel(parcel, RealmId::ROOT);
+        receiver.fail_catalog_after_stage = false;
+        assert!(
+            matches!(
+                refused,
+                Err(ExecutionError::Invariant("injected static catalog failure"))
+            ),
+            "unexpected result: {:?}",
+            refused.err()
+        );
+        let after = receiver.machine.external_storage_stats();
+        assert_eq!(
+            after.allocated_objects,
+            ledger.allocated_objects + 1,
+            "reach post-copy failure"
+        );
+        assert_eq!(
+            (
+                after.live_objects,
+                after.live_bytes,
+                receiver.machine.remembered_slots_count()
+            ),
+            (ledger.live_objects, ledger.live_bytes, remembered)
+        );
+        assert_eq!(receiver.machine.old_space_arena_ranges(), arenas);
+        assert_eq!(receiver.residency(), before);
+        receiver.pin(base).unwrap();
+        receiver.collect_major(receiver.quiesce().unwrap()).unwrap();
+        let retried = receiver
+            .import_parcel(source.export_parcel(*root).unwrap(), RealmId::ROOT)
+            .unwrap();
+        assert_eq!(
+            receiver.machine.external_storage_stats().live_objects,
+            ledger.live_objects + 1
+        );
+        assert_eq!(receiver.machine.remembered_slots_count(), remembered + 1);
+        assert!(receiver.release(retried.value));
+    }
+
+    fn rejected_parcel_restores_receiver(refuse_staged: bool, copied_heap: bool) {
         let options = PreparedMachineOptions {
             nursery_bytes: RunOptions::default().nursery_bytes,
         };
@@ -6971,8 +6992,9 @@ mod tests {
             .collect::<Vec<_>>();
         assert_eq!(parcel.bytes() > 0, copied_heap);
         assert_eq!(parcel.images().len(), 2);
-        let failing_image = usize::from(fail_after_first_install);
-        parcel.images_mut()[failing_image].imports.end = usize::MAX;
+        if !refuse_staged {
+            parcel.images_mut()[0].imports.end = usize::MAX;
+        }
 
         let (mut receiver, base) = PreparedMachine::new(
             CompiledProgram::compile(&base_program(7_959)).expect("base"),
@@ -6984,12 +7006,16 @@ mod tests {
             assert!(receiver.interner.by_host(*identity).is_none());
         }
         let cells_before = receiver.machine.root_cell_allocation_counts();
-        assert!(matches!(
-            receiver.import_parcel(parcel, RealmId::ROOT),
-            Err(ExecutionError::Invariant(
-                "import_parcel: an image import names a root the parcel lacks"
-            ))
-        ));
+        receiver.fail_catalog_after_stage = refuse_staged;
+        let refused = receiver.import_parcel(parcel, RealmId::ROOT);
+        receiver.fail_catalog_after_stage = false;
+        assert!(matches!(refused, Err(ExecutionError::Invariant(reason))
+        if reason == if refuse_staged {
+            "injected static catalog failure"
+        } else {
+            "import_parcel: an image import names a root the parcel lacks"
+        }));
+
         assert_eq!(
             receiver.residency(),
             before,
@@ -7005,10 +7031,13 @@ mod tests {
         assert_eq!(receiver.machine.rust_roots_len(), 0);
         assert_eq!(
             cells_after,
-            (cells_before.0, cells_before.1 + 1),
-            "rollback released the only result cell"
+            (cells_before.0, cells_before.1 + u64::from(refuse_staged)),
+            "only a staged copy allocates a result cell; refusal releases it"
         );
-        assert!(!receiver.unpin(base), "rollback releases its temporary pin");
+        assert!(
+            !receiver.unpin(base),
+            "rollback must not pin unrelated programs"
+        );
         receiver
             .pin(base)
             .expect("keep baseline through collection");
@@ -7036,7 +7065,7 @@ mod tests {
     }
 
     #[test]
-    fn a_rejected_static_parcel_after_first_install_rolls_back_all_dependencies() {
+    fn a_rejected_static_parcel_after_staging_rolls_back_all_dependencies() {
         rejected_parcel_restores_receiver(true, false);
     }
 
@@ -7046,45 +7075,58 @@ mod tests {
     }
 
     #[test]
-    fn a_rejected_copied_parcel_after_first_install_rolls_back_all_dependencies() {
+    fn a_rejected_copied_parcel_after_staging_rolls_back_all_dependencies() {
         rejected_parcel_restores_receiver(true, true);
     }
 
     #[test]
-    fn failed_parcel_retirement_fences_the_receiver() {
+    fn refused_parcel_preserves_an_existing_native_root_and_allows_retry() {
+        let options = PreparedMachineOptions {
+            nursery_bytes: RunOptions::default().nursery_bytes,
+        };
+        let (mut source, producer) =
+            PreparedMachine::new(managed_roundtrip_program(), options).expect("source");
+        let root = source
+            .retain_top(producer, ValueId(0))
+            .expect("transferable root");
         let (mut receiver, program) = PreparedMachine::new(
             CompiledProgram::compile(&base_program(7_959)).expect("native image"),
-            PreparedMachineOptions {
-                nursery_bytes: RunOptions::default().nursery_bytes,
-            },
+            options,
         )
         .expect("receiver");
-        let _retained = receiver
+        let retained = receiver
             .retain_top(program, ValueId(0))
             .expect("actual native root");
-        assert!(matches!(receiver.retire_failed_parcel_installs(&[program]),
-            Err(ExecutionError::Runtime(failure))
-                if failure.disposition == MachineDisposition::Unavailable));
-        assert_eq!(
-            receiver.residency().programs,
-            1,
-            "uncertain cleanup retains the native image until machine teardown"
-        );
-        assert_eq!(
-            receiver.handle_count(),
-            1,
-            "the residual root retains its custody"
-        );
-        assert!(
-            matches!(receiver.run_entry(
-            program, ValueId(0), &[], PreparedCallOptions {
-                observation_budget: RunOptions::default().observation_budget,
-                collect_before_observation: false,
-            }, RealmId::ROOT,
-        ), Err(ExecutionError::Runtime(failure))
-            if failure.disposition == MachineDisposition::Unavailable),
-            "a failed retirement proof fences subsequent native entry"
-        );
+        let before = receiver.residency();
+        receiver.fail_catalog_after_stage = true;
+        let rejected = receiver.import_parcel(source.export_parcel(root).unwrap(), RealmId::ROOT);
+        receiver.fail_catalog_after_stage = false;
+        assert!(matches!(
+            rejected,
+            Err(ExecutionError::Invariant("injected static catalog failure"))
+        ));
+        assert_eq!(receiver.residency(), before);
+        assert_eq!(receiver.handle_count(), 1);
+        let receipt = receiver.collect_major(receiver.quiesce().unwrap()).unwrap();
+        assert!(receipt.programs.is_empty());
+        receiver
+            .run_entry(
+                program,
+                ValueId(0),
+                &[],
+                PreparedCallOptions {
+                    observation_budget: RunOptions::default().observation_budget,
+                    collect_before_observation: false,
+                },
+                RealmId::ROOT,
+            )
+            .expect("pre-existing entry remains callable");
+        let imported = receiver
+            .import_parcel(source.export_parcel(root).unwrap(), RealmId::ROOT)
+            .unwrap();
+        assert_eq!(imported.programs.len(), 1);
+        assert!(receiver.release(imported.value));
+        assert!(receiver.release(retained));
     }
 
     fn p7_case_producer_identity() -> SymbolIdentity {

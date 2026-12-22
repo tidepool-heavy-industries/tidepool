@@ -3002,13 +3002,11 @@ impl MachineState {
         remembered
             .try_reserve(slots.len())
             .map_err(|_| ExternalStorageValidationError::BookkeepingAllocation)?;
-        for (&published, record) in storage.iter_mut() {
-            if selected
-                .iter()
-                .any(|&(address, _)| address == published as usize)
-            {
-                record.generation = ExternalGeneration::Retained;
-            }
+        for &(address, _) in selected {
+            storage
+                .get_mut(&(address as *mut u8))
+                .expect("every selected payload was validated under this borrow")
+                .generation = ExternalGeneration::Retained;
         }
         // Same sink as `register_remembered_slot` (inlined to reuse the
         // reserved borrow), so the test kill switch covers this recorder too.

@@ -23,9 +23,7 @@ use super::run::runtime_error;
 use super::{CompiledProgram, ExecutionError};
 use crate::resource_ledger::{SiteDependencies, SiteDependency};
 use crate::suspension::RealmId;
-use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
-use std::rc::Rc;
 use std::sync::Arc;
 use tidepool_heap::descriptor_region::DescriptorArena;
 use tidepool_heap::execution_descriptor::{DescriptorTraceError, ObjectDescriptor};
@@ -34,49 +32,49 @@ use tidepool_heap::gc::evacuate::{export_reachable, MachineSpaces, NurseryView};
 use tidepool_repr::execution_schema::{ConstructorDecl, RuntimeRep};
 use tidepool_repr::shared_union::{SharedUnion, SharedUnionVisitor};
 
-/// Admit static roots carried by a parcel until their owning
-/// instances install. A failed import must not leave ownerless regions in the
-/// receiving machine's exact-address catalog.
-struct PendingStaticRegions {
-    catalog: Rc<RefCell<tidepool_heap::static_region::StaticRegionCatalog>>,
-    pending: Vec<Arc<tidepool_heap::static_region::StaticRegion>>,
+/// Rollback owns only this copy. The image transaction undoes nursery and
+/// collector registrations before releasing this guard. No collection or
+/// callback can move these objects between the copy and publication.
+struct PendingParcel<'a, 'code> {
+    receiver: &'a mut PreparedMachine<'code>,
+    descriptor_start: usize,
+    payload_map: HashMap<usize, *mut u8>,
+    added_arena: bool,
+    committed: bool,
 }
 
-impl PendingStaticRegions {
-    fn new(
-        catalog: Rc<RefCell<tidepool_heap::static_region::StaticRegionCatalog>>,
-        images: &[&ParcelImage],
-    ) -> Result<Self, ExecutionError> {
-        let mut admission = Self {
-            catalog,
-            pending: Vec::new(),
-        };
-        for image in images {
-            let region = &image.instance.statics;
-            if admission
-                .catalog
-                .borrow_mut()
-                .insert(Arc::clone(region))
-                .map_err(ExecutionError::Evacuation)?
-            {
-                admission.pending.push(Arc::clone(region));
-            }
-        }
-        Ok(admission)
-    }
-
-    fn committed(&mut self) {
-        self.pending.clear();
-    }
-}
-
-impl Drop for PendingStaticRegions {
+impl Drop for PendingParcel<'_, '_> {
     fn drop(&mut self) {
-        let mut catalog = self.catalog.borrow_mut();
-        for region in &self.pending {
-            catalog.remove(region);
+        if self.committed {
+            return;
+        }
+        let receiver = &mut *self.receiver;
+        if self.added_arena {
+            let arena = receiver
+                .old_space
+                .prepared_arenas
+                .pop()
+                .expect("exclusive staged arena");
+            let range = arena.allocation_range();
+            receiver
+                .machine
+                .retire_old_space_arena(range.start as *const u8, range.end as *const u8);
+        }
+        for &payload in self.payload_map.values() {
+            let released = receiver.machine.release_external_storage(payload);
+            debug_assert!(released);
+        }
+        for layout in receiver.descriptors.drain(self.descriptor_start..) {
+            receiver
+                .descriptor_registry
+                .remove(&layout.initial_header_word());
         }
     }
+}
+
+struct ParcelSelection<'a> {
+    programs: Vec<ProgramId>,
+    missing: Vec<(ProgramId, &'a ParcelImage)>,
 }
 
 /// Logical evidence for a managed parcel root. Descriptor shape cannot tell
@@ -442,14 +440,22 @@ impl PreparedMachine<'_> {
     fn select_parcel_images<'p>(
         &self,
         images: &'p [ParcelImage],
-    ) -> Result<(Vec<Option<ProgramId>>, Vec<&'p ParcelImage>), ExecutionError> {
+    ) -> Result<ParcelSelection<'p>, ExecutionError> {
         let selected = self.match_instances(images.iter().map(|image| &image.instance))?;
-        let missing = images
+        let mut ids = self.pending_programs(selected.iter().filter(|id| id.is_none()).count())?;
+        let mut missing = Vec::with_capacity(ids.len());
+        let programs = images
             .iter()
-            .zip(&selected)
-            .filter_map(|(image, program)| program.is_none().then_some(image))
+            .zip(selected)
+            .map(|(image, id)| {
+                id.unwrap_or_else(|| {
+                    let id = ids.next().expect("one ID for every missing image");
+                    missing.push((id, image));
+                    id
+                })
+            })
             .collect();
-        Ok((selected, missing))
+        Ok(ParcelSelection { programs, missing })
     }
 
     /// Import a parcel exported by another machine: its objects become one
@@ -484,39 +490,46 @@ impl PreparedMachine<'_> {
                 "import_parcel: root dependency count differs",
             ));
         }
-        let mut checked_sites = Ok(());
-        SharedUnion::visit_leaves_many(sites.iter(), |leaf| {
-            if checked_sites.is_ok() {
-                checked_sites = leaf.iter().try_for_each(|dependency| {
-                    let image = images
-                        .get(dependency.image)
-                        .ok_or(ExecutionError::Invariant(
-                            "import_parcel: declaring site image is absent",
-                        ))?;
-                    if image
+        let [rep, import_reps @ ..] = root_reps.as_slice() else {
+            return Err(ExecutionError::Invariant("import_parcel: missing payload"));
+        };
+        let ParcelSelection {
+            programs: image_programs,
+            missing,
+        } = self.select_parcel_images(&images)?;
+        // The reservation fixes every instance ID. Validate and translate each
+        // shared dependency just once, before touching the receiving machine.
+        let mapped_sites = SharedUnion::try_map_roots(sites.iter(), |leaf| {
+            leaf.iter()
+                .map(|dependency| {
+                    let program =
+                        image_programs
+                            .get(dependency.image)
+                            .ok_or(ExecutionError::Invariant(
+                                "import_parcel: declaring site image is absent",
+                            ))?;
+                    images[dependency.image]
                         .image
                         .definition_facts()
                         .sites
                         .get(dependency.site.row())
-                        .is_none()
-                    {
-                        return Err(ExecutionError::Invariant(
+                        .ok_or(ExecutionError::Invariant(
                             "import_parcel: declaring site row is absent",
-                        ));
-                    }
-                    Ok(())
-                });
-            }
-        });
-        checked_sites?;
-        let (selected, missing) = self.select_parcel_images(&images)?;
+                        ))?;
+                    Ok(dependency.site.remap(*program))
+                })
+                .collect::<Result<std::collections::BTreeSet<_>, ExecutionError>>()
+        })?
+        .into_iter()
+        .map(SiteDependencies::from_graph)
+        .collect::<Vec<_>>();
         // Check the complete admission, including ownerless constructors and
         // conflicts between different incoming images, before any registration.
         self.interner.check_absorb(
             constructors.iter().map(|entry| &entry.declaration).chain(
                 missing
                     .iter()
-                    .flat_map(|entry| entry.image.constructor_declarations()),
+                    .flat_map(|(_, entry)| entry.image.constructor_declarations()),
             ),
         )?;
         let new_constructors: Vec<&ParcelConstructor> = constructors
@@ -527,325 +540,191 @@ impl PreparedMachine<'_> {
                     .contains_key(&entry.descriptor.initial_header_word())
             })
             .collect();
-        // Every header the parcel carries must be known here, carried as a
-        // constructor, or brought by an image the parcel names.
-        for header in parcel.headers().map_err(ExecutionError::Evacuation)? {
-            let known = self.descriptor_registry.contains_key(&header)
-                || self
-                    .descriptors
-                    .iter()
-                    .any(|descriptor| descriptor.initial_header_word() == header)
-                || new_constructors
-                    .iter()
-                    .any(|entry| entry.descriptor.initial_header_word() == header)
-                || missing.iter().any(|entry| {
-                    entry
-                        .instance
-                        .descriptors
-                        .iter()
-                        .any(|descriptor| descriptor.initial_header_word() == header)
-                });
-            if !known {
-                return Err(ExecutionError::Evacuation(
-                    DescriptorTraceError::UnknownDescriptor { address: header },
-                ));
-            }
-        }
+        let headers = parcel.headers().map_err(ExecutionError::Evacuation)?;
         self.handles.try_reserve_handles(1).map_err(|_| {
             runtime_error(&self.machine, crate::host_fns::RuntimeError::HeapOverflow)
         })?;
-        let mut installed_ids = Vec::with_capacity(missing.len());
-        let mut provisional_headers = Vec::new();
-        let mut gc_provisional_headers = Vec::new();
-        let mut static_admission = None;
-        let previous_interner = self.interner.clone();
-        let result = (|| {
-            // Carried constructors join this machine's registry exactly as an
-            // install's interned constructors do. Their provisional registrations
-            // stay available through failure collection and commit with the import.
-            self.descriptors.reserve(new_constructors.len());
-            for entry in &new_constructors {
-                let header = entry.descriptor.initial_header_word();
-                provisional_headers.push(header);
-                self.descriptors.push(Arc::clone(&entry.descriptor));
-                self.descriptor_registry.insert(
-                    header,
-                    super::DescriptorMetadata {
-                        descriptor: Arc::clone(&entry.descriptor),
-                        meaning: super::DescriptorMeaning::Constructor(
-                            super::ConstructorObservation {
-                                identity: entry.declaration.host_id,
-                                fields: entry.declaration.field_reps.clone(),
-                            },
-                        ),
-                    },
-                );
-                self.machine
-                    .register_prepared_constructors([(header, entry.declaration.host_id)]);
-            }
-            let carried: Vec<Arc<ObjectDescriptor>> = new_constructors
-                .iter()
-                .map(|entry| Arc::clone(&entry.descriptor))
-                .collect();
-            drop(new_constructors);
+        let mut pending = PendingParcel {
+            descriptor_start: self.descriptors.len(),
+            receiver: self,
+            payload_map: HashMap::with_capacity(parcel.payloads().len()),
+            added_arena: false,
+            committed: false,
+        };
+        let PendingParcel {
+            receiver,
+            payload_map,
+            added_arena,
+            ..
+        } = &mut pending;
+        let payload = receiver.install_parcel_images(
+            &missing,
+            import_reps,
+            &mapped_sites[1..],
+            |receiver| {
+                receiver.descriptors.reserve(new_constructors.len());
+                for entry in &new_constructors {
+                    let header = entry.descriptor.initial_header_word();
+                    receiver.descriptors.push(Arc::clone(&entry.descriptor));
+                    receiver.descriptor_registry.insert(
+                        header,
+                        super::DescriptorMetadata {
+                            descriptor: Arc::clone(&entry.descriptor),
+                            meaning: super::DescriptorMeaning::Constructor(
+                                super::ConstructorObservation {
+                                    identity: entry.declaration.host_id,
+                                    fields: entry.declaration.field_reps.clone(),
+                                },
+                            ),
+                        },
+                    );
+                }
 
-            // A static root needs no heap copy, but an imported instance can
-            // verify one of its imports before the instance owning that root is
-            // installed. Admit only the exact immutable regions named by this
-            // parcel for that interval; installation takes over their ownership.
-            let catalog = self
-                .machine
-                .prepared_static_catalog()
-                .map_err(|cause| runtime_error(&self.machine, cause))?;
-            static_admission = Some(PendingStaticRegions::new(catalog, &missing)?);
-
-            // Copy and rollback collection both need every image layout
-            // before any instance installs. Dispatch is still unavailable
-            // until the instance's native installation succeeds.
-            for entry in &missing {
-                for (&header, metadata) in &entry.instance.descriptor_registry {
-                    if self.descriptor_registry.contains_key(&header) {
-                        continue;
-                    }
-                    provisional_headers.push(header);
-                    self.descriptors.push(Arc::clone(&metadata.descriptor));
-                    self.descriptor_registry.insert(header, metadata.clone());
-                    if let super::DescriptorMeaning::Constructor(observation) = &metadata.meaning {
-                        self.machine
-                            .register_prepared_constructors([(header, observation.identity)]);
+                // Observation of evaluated imports needs the pending layouts.
+                // Native dispatch and constructor identities stay unpublished.
+                for (_, entry) in &missing {
+                    for (&header, metadata) in &entry.instance.descriptor_registry {
+                        if let std::collections::btree_map::Entry::Vacant(slot) =
+                            receiver.descriptor_registry.entry(header)
+                        {
+                            receiver.descriptors.push(Arc::clone(&metadata.descriptor));
+                            slot.insert(metadata.clone());
+                        }
                     }
                 }
-            }
+                // The arena only owns descriptors that occur in this copy.
+                let layouts = headers
+                    .into_iter()
+                    .map(|header| {
+                        receiver
+                            .descriptor_registry
+                            .get(&header)
+                            .map(|metadata| Arc::clone(&metadata.descriptor))
+                            .ok_or(ExecutionError::Evacuation(
+                                DescriptorTraceError::UnknownDescriptor { address: header },
+                            ))
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
 
-            // Copy and installation admit descriptor-space keys independently
-            // of the native registry. Remember only previously absent keys;
-            // failed image retirement leaves shared constructor keys admitted.
-            let state = self
-                .machine
-                .take_gc_state()
-                .ok_or_else(|| runtime_error(&self.machine, crate::host_fns::bad_pointer()))?;
-            let keys = state.prepared.as_ref().map(|prepared| {
-                carried
-                    .iter()
-                    .chain(
-                        missing
-                            .iter()
-                            .flat_map(|entry| entry.instance.descriptors.iter()),
-                    )
-                    .map(|descriptor| descriptor.initial_header_word())
-                    .filter(|header| prepared.space.live_descriptor(*header).is_none())
-                    .collect::<Vec<_>>()
-            });
-            self.machine.put_gc_state(state);
-            gc_provisional_headers =
-                keys.ok_or_else(|| runtime_error(&self.machine, crate::host_fns::bad_pointer()))?;
-
-            // Payloads first: the copier expands them through this machine's
-            // ledger, so the parcel must already point at ledger allocations.
-            let mut payload_map = HashMap::new();
-            for payload in parcel.payloads() {
-                let shape = payload.shape();
-                let published = match shape.kind {
-                    ExternalStorageKind::Bytes => self
-                        .machine
-                        .allocate_external_bytes(shape.logical_len, shape.align),
-                    ExternalStorageKind::BoxedArray => self
-                        .machine
-                        .allocate_external_storage(shape.kind, shape.logical_len),
-                }
-                .map_err(|error| {
-                    ExecutionError::Evacuation(DescriptorTraceError::ExternalPayload(error))
-                })?;
-                let data = payload.data();
-                // SAFETY: the ledger allocated `logical_len` bytes (or slots)
-                // after the length prefix at `published`.
-                unsafe {
-                    std::ptr::copy_nonoverlapping(data.as_ptr(), published.add(8), data.len())
-                };
-                payload_map.insert(payload.published() as usize, published);
-            }
-            // SAFETY: the parcel is sealed and owned; no copy is in progress.
-            unsafe { parcel.rewrite_payloads(&payload_map) }.map_err(ExecutionError::Evacuation)?;
-
-            let relocated: Vec<usize> = if parcel.bytes() == 0 {
-                // Static or otherwise stable roots: nothing to copy, but the
-                // images that own them must still be installed below.
-                parcel.roots().to_vec()
-            } else {
-                let mut state = self
-                    .machine
-                    .take_gc_state()
-                    .ok_or_else(|| runtime_error(&self.machine, crate::host_fns::bad_pointer()))?;
-                let outcome: Result<Vec<usize>, ExecutionError> = (|| {
-                    let prepared = state.prepared.as_mut().ok_or_else(|| {
-                        runtime_error(&self.machine, crate::host_fns::bad_pointer())
+                // Payloads first: the copier expands them through this machine's
+                // ledger, so the parcel must already point at ledger allocations.
+                for payload in parcel.payloads() {
+                    let shape = payload.shape();
+                    let published = match shape.kind {
+                        ExternalStorageKind::Bytes => receiver
+                            .machine
+                            .allocate_external_bytes(shape.logical_len, shape.align),
+                        ExternalStorageKind::BoxedArray => receiver
+                            .machine
+                            .allocate_external_storage(shape.kind, shape.logical_len),
+                    }
+                    .map_err(|error| {
+                        ExecutionError::Evacuation(DescriptorTraceError::ExternalPayload(error))
                     })?;
-                    // The copier must recognise every header and static region
-                    // the parcel names before the images that own them are
-                    // installed (installing needs the copied import values, so
-                    // the copy comes first). Descriptors and static regions are
-                    // shared, immutable `Arc`s; knowing them early is harmless.
-                    let mut arena_descriptors = self.descriptors.clone();
+                    let data = payload.data();
+                    // SAFETY: the ledger allocated `logical_len` bytes (or slots)
+                    // after the length prefix at `published`.
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(data.as_ptr(), published.add(8), data.len())
+                    };
+                    payload_map.insert(payload.published() as usize, published);
+                }
+                // SAFETY: the parcel is sealed and owned; no copy is in progress.
+                unsafe { parcel.rewrite_payloads(payload_map) }
+                    .map_err(ExecutionError::Evacuation)?;
+
+                let mut state = receiver.machine.take_gc_state().ok_or_else(|| {
+                    runtime_error(&receiver.machine, crate::host_fns::bad_pointer())
+                })?;
+                let outcome = (|| {
+                    let prepared = state.prepared.as_mut().ok_or_else(|| {
+                        runtime_error(&receiver.machine, crate::host_fns::bad_pointer())
+                    })?;
+                    // Image layouts and static regions entered the collector as a
+                    // single reservation. Add only ownerless constructors here.
                     prepared
                         .space
-                        .extend_descriptors(carried.iter().cloned())
+                        .extend_descriptors(
+                            new_constructors
+                                .iter()
+                                .map(|entry| Arc::clone(&entry.descriptor)),
+                        )
                         .map_err(ExecutionError::Evacuation)?;
-                    for entry in &missing {
-                        prepared
-                            .space
-                            .extend_descriptors(entry.instance.descriptors.iter().cloned())
-                            .map_err(ExecutionError::Evacuation)?;
-                        prepared
-                            .space
-                            .extend_static_region(Arc::clone(&entry.instance.statics))
-                            .map_err(ExecutionError::Evacuation)?;
-                        arena_descriptors.extend(entry.instance.descriptors.iter().cloned());
+                    if parcel.bytes() == 0 {
+                        return Ok(parcel.roots().to_vec());
                     }
-                    let mut arena = DescriptorArena::reserve(parcel.bytes(), arena_descriptors)
+                    let mut arena = DescriptorArena::reserve(parcel.bytes(), layouts)
                         .map_err(ExecutionError::Evacuation)?;
-                    self.old_space.prepared_arenas.try_reserve(1).map_err(|_| {
-                        runtime_error(&self.machine, crate::host_fns::RuntimeError::HeapOverflow)
-                    })?;
-                    let range = arena.allocation_range();
-                    self.machine
-                        .register_old_space_arena(range.start as *const u8, range.end as *const u8);
-                    self.machine.arm_write_barrier();
+                    receiver
+                        .old_space
+                        .prepared_arenas
+                        .try_reserve(1)
+                        .map_err(|_| {
+                            runtime_error(
+                                &receiver.machine,
+                                crate::host_fns::RuntimeError::HeapOverflow,
+                            )
+                        })?;
                     // SAFETY: quiescent, exclusively borrowed machine; the parcel
                     // already points at this ledger's payloads.
-                    let copied = unsafe {
-                        parcel.import_into(&mut arena, &mut prepared.space, None, &*self.machine)
-                    };
-                    let (relocated, _) = match copied {
-                        Ok(copied) => copied,
-                        Err(error) => {
-                            self.machine.retire_old_space_arena(
-                                range.start as *const u8,
-                                range.end as *const u8,
-                            );
-                            return Err(ExecutionError::Evacuation(error));
-                        }
-                    };
+                    let (relocated, _) = unsafe {
+                        parcel.import_into(
+                            &mut arena,
+                            &mut prepared.space,
+                            None,
+                            &*receiver.machine,
+                        )
+                    }
+                    .map_err(ExecutionError::Evacuation)?;
                     let visited: Vec<_> = prepared.space.visited_external_payloads().collect();
-                    self.old_space.prepared_arenas.push(arena);
-                    self.machine
+                    receiver
+                        .machine
                         .retain_external_payloads(&visited)
                         .map_err(|error| {
                             ExecutionError::Evacuation(DescriptorTraceError::ExternalPayload(error))
                         })?;
+                    let range = arena.allocation_range();
+                    receiver
+                        .machine
+                        .register_old_space_arena(range.start as *const u8, range.end as *const u8);
+                    receiver.old_space.prepared_arenas.push(arena);
+                    *added_arena = true;
                     Ok(relocated)
                 })();
-                self.machine.put_gc_state(state);
-                outcome?
-            };
+                receiver.machine.put_gc_state(state);
+                outcome
+            },
+        )?;
 
-            let ([value, dependencies @ ..], [rep, import_reps @ ..]) =
-                (relocated.as_slice(), root_reps.as_slice())
-            else {
-                return Err(ExecutionError::Invariant("import_parcel: missing payload"));
-            };
-            let payload = crate::old_space::OwnedRootCell::new(&self.machine, *value as *mut u8)
-                .map_err(|cause| runtime_error(&self.machine, cause))?;
-            self.install_parcel_images(&missing, dependencies, import_reps, &mut installed_ids)?;
-            // Only the successful exact instance map can remap issued owners.
-            // Existing instances retain their current local import custody.
-            let mut installed = installed_ids.iter().copied();
-            let image_programs = selected
-                .into_iter()
-                .map(|id| {
-                    id.or_else(|| installed.next())
-                        .ok_or(ExecutionError::Invariant("missing parcel install result"))
-                })
-                .collect::<Result<Vec<_>, _>>()?;
-            let mapped_sites = SharedUnion::try_map_roots(sites.iter(), |leaf| {
-                leaf.iter()
-                    .map(|dependency| {
-                        let program = image_programs.get(dependency.image).ok_or(
-                            ExecutionError::Invariant(
-                                "import_parcel: declaring site image is absent",
-                            ),
-                        )?;
-                        Ok(dependency.site.remap(*program))
-                    })
-                    .collect::<Result<std::collections::BTreeSet<_>, ExecutionError>>()
-            })?
-            .into_iter()
-            .map(SiteDependencies::from_graph)
-            .collect::<Vec<_>>();
-            for (image, program) in missing.iter().zip(&installed_ids) {
-                self.retain_parcel_import_sites(
-                    *program,
-                    &mapped_sites[1..][image.imports.clone()],
-                )?;
-            }
-            let rep = rep.runtime_rep();
-            let raw = self.handles.insert_handle(payload, realm, rep);
-            self.handles
-                .extend_handle_sites(raw, mapped_sites[0].clone());
-            Ok((PreparedHandle::new(raw, rep), image_programs))
-        })();
-        match result {
-            Ok(imported) => {
-                for entry in &constructors {
-                    self.interner
-                        .commit_declaration(&entry.declaration, &entry.descriptor);
-                }
-                if let Some(admission) = &mut static_admission {
-                    admission.committed();
-                }
-                let (value, image_programs) = imported;
-                let programs = image_programs
-                    .into_iter()
-                    .zip(images.into_iter().map(|image| image.image))
-                    .collect();
-                Ok(ImportedParcel { value, programs })
-            }
-            Err(error) => {
-                if let Err(cleanup) = self.retire_failed_parcel_installs(&installed_ids) {
-                    tracing::error!(
-                        ?error,
-                        ?cleanup,
-                        "parcel import failed with incomplete rollback"
-                    );
-                    // Uncertain cleanup fences the machine. Retain admitted
-                    // regions until teardown so residual code cannot dangle.
-                    if let Some(admission) = &mut static_admission {
-                        admission.committed();
-                    }
-                    return Err(cleanup);
-                }
-                // Collection proved no copied object still names these
-                // provisional layouts. The copy's registrations need cleanup
-                // even when the first image never installed.
-                let Some(mut state) = self.machine.take_gc_state() else {
-                    if let Some(admission) = &mut static_admission {
-                        admission.committed();
-                    }
-                    return Err(runtime_error(&self.machine, crate::host_fns::bad_pointer()));
-                };
-                let cleaned = if let Some(prepared) = state.prepared.as_mut() {
-                    prepared.space.retire_owner(&gc_provisional_headers, None);
-                    true
-                } else {
-                    false
-                };
-                self.machine.put_gc_state(state);
-                if !cleaned {
-                    if let Some(admission) = &mut static_admission {
-                        admission.committed();
-                    }
-                    return Err(runtime_error(&self.machine, crate::host_fns::bad_pointer()));
-                }
-                self.machine
-                    .retire_prepared_constructors(&provisional_headers);
-                self.descriptors.retain(|descriptor| {
-                    !provisional_headers.contains(&descriptor.initial_header_word())
-                });
-                for header in provisional_headers {
-                    self.descriptor_registry.remove(&header);
-                }
-                self.interner = previous_interner;
-                Err(error)
-            }
+        if *added_arena {
+            receiver.machine.arm_write_barrier();
         }
+        receiver
+            .machine
+            .register_prepared_constructors(new_constructors.iter().map(|entry| {
+                (
+                    entry.descriptor.initial_header_word(),
+                    entry.declaration.host_id,
+                )
+            }));
+        for entry in &constructors {
+            receiver
+                .interner
+                .commit_declaration(&entry.declaration, &entry.descriptor);
+        }
+        let rep = rep.runtime_rep();
+        let raw = receiver.handles.insert_handle(payload, realm, rep);
+        receiver
+            .handles
+            .extend_handle_sites(raw, mapped_sites[0].clone());
+        pending.committed = true;
+        let programs = image_programs
+            .into_iter()
+            .zip(images.into_iter().map(|image| image.image))
+            .collect();
+        Ok(ImportedParcel {
+            value: PreparedHandle::new(raw, rep),
+            programs,
+        })
     }
 }
