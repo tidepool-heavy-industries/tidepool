@@ -41,12 +41,15 @@ impl OriginalDisplayContext {
         prototype: &ExactHostBindingPrototype,
         original: CompletedOriginalExecution<'_>,
     ) -> Result<Arc<Self>, CompileError> {
-        validate_original_display_context(prototype, &original)?;
-        let projection = original.original_display_projection(prototype.type_interfaces())?;
+        if prototype.producer() != original.context().toolchain_identity_sha256() {
+            return Err(failure(
+                "activation preview has another original compiler producer",
+            ));
+        }
         let witness = prototype
             .original_input_type()
-            .expect("validated live input")
-            .clone();
+            .ok_or_else(|| failure("activation preview requires original live input authority"))?;
+        let projection = original.original_display_projection(prototype.type_interfaces())?;
         let mut identity = blake3::Hasher::new();
         identity.update(b"TPEXACTDISPLAYEXECUTION1\0");
         identity.update(&original.evidence().identity());
@@ -59,7 +62,7 @@ impl OriginalDisplayContext {
             identity: *identity.finalize().as_bytes(),
             projection,
             execution: original.evidence().clone(),
-            witness,
+            witness: witness.clone(),
             input_interfaces: prototype.type_interfaces().clone(),
         }))
     }
@@ -149,7 +152,6 @@ impl ActivationPreviewOffer {
                 != 1
             || spec.template_source.contains("{{TURN_STMT}}")
             || spec.template_source.contains("{{BINDERS}}")
-            || self.prototype.original_input_type().is_none()
             || spec.original_context_digest != self.display_context.identity()
             || !self.display_context.matches_prototype(&self.prototype)
         {
@@ -162,10 +164,7 @@ impl ActivationPreviewOffer {
 
     pub(crate) fn authorization(&self) -> Result<Value, CompileError> {
         self.validate()?;
-        let witness = self
-            .prototype
-            .original_input_type()
-            .expect("validated input");
+        let witness = &self.display_context.witness;
         Ok(array([
             text(crate::artifacts::CheckedPurpose::ActivationPreview.wire_tag()),
             text(hex(&self.specification.original_context_digest)),
@@ -188,17 +187,14 @@ impl ActivationPreviewOffer {
         self.validate()?;
         let receipt = decode(&read(&path, 4 << 20)?)?;
         let fields = row(&receipt, 6)?;
-        let witness = self
-            .prototype
-            .original_input_type()
-            .expect("validated input");
+        let witness = &self.display_context.witness;
         if string(&fields[0])? != "TPEXACTACTIVATIONRENDERERUNAVAILABLE1"
             || string(&fields[1])? != "1"
             || string(&fields[2])? != request
             || string(&fields[3])? != hex(&self.specification.original_context_digest)
             || string(&fields[4])? != hash(self.specification.template_source.as_bytes())
             || fields[5] != Value::Bytes(witness.original_bytes().to_vec())
-            || root.join("turn.cbor").exists()
+            || root.join("turn.cbor").try_exists()?
         {
             return Err(failure(
                 "unavailable activation preview differs from its original offer",
@@ -233,10 +229,7 @@ impl ActivationPreviewOffer {
             ));
         };
         let witness = CanonicalInputTypeWitness::from_bytes(bytes)?;
-        let original = self
-            .prototype
-            .original_input_type()
-            .expect("validated live input");
+        let original = &self.display_context.witness;
         if &witness != original
             || witness.original_bytes() != original.original_bytes()
             || witness.signature().names() != original.signature().names()
@@ -274,31 +267,6 @@ impl ActivationPreviewOffer {
             }),
         })
     }
-}
-
-/// The original compiler proof retains the complete admitted interface
-/// environment. Native execution is demanded later by the selected preview;
-/// a nominal input type does not require its owner's native code by itself.
-pub(crate) fn validate_original_display_context(
-    prototype: &ExactHostBindingPrototype,
-    original: &CompletedOriginalExecution<'_>,
-) -> Result<(), CompileError> {
-    let context = original.context();
-    if prototype.producer() != context.toolchain_identity_sha256() {
-        return Err(failure(
-            "activation preview has another original compiler producer",
-        ));
-    }
-    let _ = context
-        .as_ref()
-        .clone()
-        .extend_type_interfaces(prototype.type_interfaces())?;
-    if prototype.original_input_type().is_none() {
-        return Err(failure(
-            "activation preview requires original live input authority",
-        ));
-    }
-    Ok(())
 }
 
 /// Reuse authored implementations from the original context without issuing
