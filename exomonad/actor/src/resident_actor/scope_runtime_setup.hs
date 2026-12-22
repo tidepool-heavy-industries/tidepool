@@ -24,20 +24,21 @@ let targetSpec :: AgentSpec ScopeTargetTools '[Replies]
                 pure ()
           }
       }
+let scopeModel = Selection.openAI "scope-catalog" "scope-child" (Selection.OpenAIOptions Selection.OpenAILow)
 scopeTarget <- do
   spawned <- Spawn.spawnSubagent
     (Spawn.FreshCtx "Cooperative borrowed request target") Spawn.SameDir
-    ((Spawn.defaultSpawnOptions targetSpec)
+    ((Spawn.defaultSpawnOptions scopeModel targetSpec)
       { Spawn.spawnLabel = Just "scope-request-target" })
   case spawned of
     Left failure -> Effects.error ("request target admission refused: " <> tshow failure)
     Right target -> pure target
 let spawnScoped
-      :: forall effects. Member Core.AgentLaunch effects
+      :: forall effects. (Member Core.AgentLaunch effects, Member (Core.SpawnAgent Selection.OpenAI) effects)
       => Scope.Scope -> Text -> Eff effects (Either Spawn.SpawnError AgentRef.AgentRef)
     spawnScoped scope label = Spawn.spawnSubagent
       (Spawn.FreshCtx "Idle resource scope fixture") Spawn.SameDir
-      ((Spawn.defaultSpawnOptions scopeSpec)
+      ((Spawn.defaultSpawnOptions scopeModel scopeSpec)
         { Spawn.spawnLifetime = Core.InScope scope, Spawn.spawnLabel = Just label })
 let waitCommandRunning
       :: forall effects. (Member Core.Commands effects, Member Core.Sleep effects)
@@ -51,7 +52,8 @@ let waitCommandRunning
         _ -> Effects.error "command did not reach its controlled execution"
 let admitScoped
       :: forall effects.
-         ( Member Core.AgentLaunch effects, Member Replies effects
+         ( Member Core.AgentLaunch effects, Member (Core.SpawnAgent Selection.OpenAI) effects
+         , Member Replies effects
          , Member Core.Commands effects, Member Core.Sleep effects )
       => Scope.Scope -> Text -> Eff effects (AgentRef.AgentRef, Reply.Request Int, Cmd.Job)
     admitScoped scope label = do

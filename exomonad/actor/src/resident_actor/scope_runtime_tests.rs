@@ -239,8 +239,13 @@ impl CommandBackend for ControlledBackend {
     }
 }
 
+const SCOPE_SPAWN: crate::ModelPermission = crate::ModelPermission {
+    operation: crate::ModelOperation::SpawnAgent,
+    family: crate::ModelFamily::OpenAI,
+};
+
 struct ScopeFixture {
-    _root: tempfile::TempDir,
+    _root: Arc<tempfile::TempDir>,
     _repository: exomonad_worktree::testing::TestRepo,
     workspace: Arc<ScopeWorkspace>,
     parent_binding: Option<ActiveBinding>,
@@ -264,6 +269,7 @@ impl ScopeFixture {
             tidepool_mcp::console_decl(),
             tidepool_mcp::agent_tools_decl(),
             tidepool_mcp::agent_launch_decl(),
+            tidepool_mcp::spawn_agent_decl().for_model_permission(SCOPE_SPAWN),
             tidepool_mcp::agent_control_decl(),
             tidepool_mcp::agent_inspection_decl(),
             tidepool_mcp::agent_session_decl(),
@@ -286,6 +292,7 @@ impl ScopeFixture {
             "qualified Tidepool.Scope as Scope",
             "qualified Tidepool.Command as Cmd",
             "qualified Tidepool.Actors.Spawn as Spawn",
+            "qualified Tidepool.Model.Selection as Selection",
             "qualified Tidepool.Actors.Internal.Agent as Agents",
             "Tidepool.Agent.Reply (Replies)",
             "qualified Tidepool.Agent.Reply as Reply",
@@ -294,7 +301,7 @@ impl ScopeFixture {
         ] {
             preamble = insert_preamble_imports(&preamble, import);
         }
-        let root = tempfile::tempdir().expect("session root");
+        let root = Arc::new(tempfile::tempdir().expect("session root"));
         let repository = exomonad_worktree::testing::TestRepo::init_in(root.path())
             .expect("real workspace repository");
         repository
@@ -333,8 +340,10 @@ impl ScopeFixture {
             tidepool_runtime::DEFAULT_NURSERY_SIZE,
             Some(lib),
         );
-        let (forest, deployments) = ResidentForest::new(
-            ActorWorkbenchSource::new(preamble, include),
+        let source = ActorWorkbenchSource::new(preamble, include);
+        let (_, layers) = test_forest::captured_boot_source(&source, root.clone());
+        let (mut forest, deployments) = ResidentForest::new(
+            source,
             session,
             machine,
             Some(workspace.clone()),
@@ -342,6 +351,7 @@ impl ScopeFixture {
         )
         .await
         .expect("actual run-control owner");
+        forest.set_source_layers(layers);
         let request_gates = Arc::new(RequestGates::new());
         // Pair the first command with the borrowed request: activation precedes
         // execution, and native acknowledgement precedes terminal cleanup.
@@ -366,21 +376,42 @@ impl ScopeFixture {
     }
 
     async fn parent(&mut self) -> LocalActorRef {
+        let child_model = crate::AdmittedModelIdentity::new(
+            "scope-catalog".into(),
+            "scope-child".into(),
+            "scope-provider".into(),
+            crate::Model::OpenAIModel(crate::OpenAIModel::Gpt61Sol),
+        )
+        .unwrap();
+        let grant = crate::ModelGrant::new(
+            SCOPE_SPAWN,
+            child_model,
+            vec![crate::Reasoning::OpenAIReasoning(
+                crate::OpenAIReasoning::OpenAILow,
+            )],
+        )
+        .unwrap();
         let parent = self
             .forest
             .new_workbench(
                 "scope-runtime-parent".into(),
-                crate::ActorCapabilities::default().with_effect_keys(vec![
-                    crate::ActorEffectKey::Console,
-                    crate::ActorEffectKey::Actor,
-                    crate::ActorEffectKey::AgentLaunch,
-                    crate::ActorEffectKey::AgentControl,
-                    crate::ActorEffectKey::AgentInspection,
-                    crate::ActorEffectKey::ResourceScopes,
-                    crate::ActorEffectKey::Replies,
-                    crate::ActorEffectKey::Commands,
-                    crate::ActorEffectKey::Sleep,
-                ]),
+                crate::ActorCapabilities::admit(
+                    vec![
+                        crate::ActorEffectKey::Console,
+                        crate::ActorEffectKey::Actor,
+                        crate::ActorEffectKey::AgentLaunch,
+                        crate::ActorEffectKey::SpawnAgentOpenAI,
+                        crate::ActorEffectKey::AgentControl,
+                        crate::ActorEffectKey::AgentInspection,
+                        crate::ActorEffectKey::ResourceScopes,
+                        crate::ActorEffectKey::Replies,
+                        crate::ActorEffectKey::Commands,
+                        crate::ActorEffectKey::Sleep,
+                    ],
+                    crate::ModelPermissions::new(vec![grant]).unwrap(),
+                    None,
+                )
+                .unwrap(),
             )
             .await
             .expect("resident scope parent");
