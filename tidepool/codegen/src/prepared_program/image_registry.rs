@@ -17,8 +17,8 @@
 //! even when hashes collide. The registry owns no image: installed machines,
 //! parcels, and active compiles hold strong references. Access removes a dead
 //! key immediately; an amortized sweep reclaims dead keys in other buckets.
-//! An in-flight entry holds only the election and wakeup state for callers
-//! compiling after machine checkout release.
+//! Removing a pending entry delivers the winner directly to callers that
+//! joined the same compile. Only those callers retain the handoff image.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -109,7 +109,13 @@ impl ImageKey {
 
 enum Entry {
     Ready(ReadyImage),
-    Compiling(Arc<Flight>),
+    Compiling(Pending),
+}
+
+enum Admission<'a> {
+    Ready(Arc<CompiledProgram>, u64),
+    Wait(Arc<Joined>, u64),
+    Compile(CompileLease<'a>, Disposition),
 }
 
 struct ReadyImage {
@@ -117,12 +123,22 @@ struct ReadyImage {
     entry: u64,
 }
 
+/// The election identity survives a concurrent nonblocking insert. Its
+/// producer may still be running after all followers have gone away.
 struct Flight {
     entry: u64,
     compile: u64,
-    finished: Mutex<bool>,
+}
+
+struct Pending {
+    flight: Arc<Flight>,
+    joined: Option<Arc<Joined>>,
+}
+
+#[derive(Default)]
+struct Joined {
+    outcome: Mutex<Option<FlightOutcome>>,
     changed: Condvar,
-    outcome: AtomicU64,
 }
 
 static NEXT_REGISTRY: AtomicU64 = AtomicU64::new(1);
@@ -275,30 +291,43 @@ impl std::fmt::Display for DiagnosticDigest<'_> {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum FlightOutcome {
-    Published = 1,
-    Failed = 2,
-    Abandoned = 3,
-    Superseded = 4,
+    Ready(Arc<CompiledProgram>),
+    Failed,
+    Abandoned,
 }
 
-impl Flight {
-    fn wait(&self) -> u64 {
-        let mut finished = self.finished.lock().unwrap_or_else(PoisonError::into_inner);
-        while !*finished {
-            finished = self
-                .changed
-                .wait(finished)
-                .unwrap_or_else(PoisonError::into_inner);
-        }
-        self.outcome.load(Ordering::Relaxed)
+impl Pending {
+    fn join(&mut self) -> Arc<Joined> {
+        Arc::clone(self.joined.get_or_insert_with(Default::default))
     }
 
-    fn finish(&self, outcome: FlightOutcome) {
-        self.outcome.store(outcome as u64, Ordering::Relaxed);
-        *self.finished.lock().unwrap_or_else(PoisonError::into_inner) = true;
-        self.changed.notify_all();
+    /// Only the caller that removes the pending entry can settle its
+    /// followers, even if a displaced compiler finishes later.
+    fn finish(self, outcome: impl FnOnce() -> FlightOutcome) {
+        if let Some(joined) = self.joined {
+            *joined
+                .outcome
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = Some(outcome());
+            joined.changed.notify_all();
+        }
+    }
+}
+
+impl Joined {
+    fn wait(&self) -> FlightOutcome {
+        let mut state = self.outcome.lock().unwrap_or_else(PoisonError::into_inner);
+        loop {
+            if let Some(outcome) = state.as_ref() {
+                return outcome.clone();
+            }
+            state = self
+                .changed
+                .wait(state)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
     }
 }
 
@@ -306,12 +335,17 @@ impl Flight {
 /// error or panic clears the candidate and wakes followers to retry.
 struct CompileLease<'a> {
     registry: &'a ImageRegistry,
-    key: ImageKey,
+    key: &'a ImageKey,
     flight: Arc<Flight>,
-    published: bool,
-    failed: bool,
+    status: LeaseStatus,
     started: Instant,
     start_ns: Option<u64>,
+}
+
+enum LeaseStatus {
+    Compiling,
+    Failed,
+    Settled,
 }
 
 impl CompileLease<'_> {
@@ -321,35 +355,36 @@ impl CompileLease<'_> {
             .entries
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        let (selected, entry, publish) = match entries.images.get(&self.key) {
-            Some(Entry::Ready(existing)) => (
-                existing.image.upgrade().unwrap_or(image),
-                existing.entry,
-                true,
-            ),
-            Some(Entry::Compiling(current)) if Arc::ptr_eq(current, &self.flight) => {
-                (image, current.entry, true)
+        let (existing, publish) = match entries.images.get(self.key) {
+            Some(Entry::Ready(ready)) => {
+                let existing = ready.image.upgrade();
+                let vacancy = existing.is_none().then_some(ready.entry);
+                (existing, vacancy)
             }
-            Some(Entry::Compiling(_)) => (image, self.flight.entry, false),
-            None => (image, self.flight.entry, true),
+            Some(Entry::Compiling(current)) => (
+                None,
+                Arc::ptr_eq(&current.flight, &self.flight).then_some(self.flight.entry),
+            ),
+            None => (None, Some(self.flight.entry)),
         };
-        if publish {
-            entries.images.insert(
-                self.key.clone(),
-                Entry::Ready(ReadyImage {
-                    image: Arc::downgrade(&selected),
-                    entry,
-                }),
-            );
-        }
+        let pending = publish.and_then(|entry| entries.publish(self.key, &image, entry));
         entries.tick();
-        self.published = true;
         drop(entries);
+        if let Some(pending) = pending {
+            pending.finish(|| FlightOutcome::Ready(Arc::clone(&image)));
+        }
+        self.status = LeaseStatus::Settled;
+        // CompiledProgram::drop emits diagnostics. Release a losing image
+        // only after unlocking the registry and waking any followers.
+        let selected = existing.unwrap_or(image);
         self.record(
-            if publish { "published" } else { "superseded" },
+            if publish.is_some() {
+                "published"
+            } else {
+                "superseded"
+            },
             Some(selected.image_instance_id()),
         );
-        self.flight.finish(FlightOutcome::Published);
         selected
     }
 
@@ -366,30 +401,48 @@ impl CompileLease<'_> {
 
 impl Drop for CompileLease<'_> {
     fn drop(&mut self) {
-        if self.published {
-            return;
-        }
+        let (outcome, label) = match self.status {
+            LeaseStatus::Settled => return,
+            LeaseStatus::Compiling => (FlightOutcome::Abandoned, "abandoned"),
+            LeaseStatus::Failed => (FlightOutcome::Failed, "failed"),
+        };
         let mut entries = self
             .registry
             .entries
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        if matches!(entries.images.get(&self.key), Some(Entry::Compiling(current)) if Arc::ptr_eq(current, &self.flight))
-        {
-            entries.images.remove(&self.key);
-        }
+        let retired = match entries.images.get(self.key) {
+            Some(Entry::Compiling(current)) if Arc::ptr_eq(&current.flight, &self.flight) => {
+                entries.images.remove(self.key)
+            }
+            _ => None,
+        };
         entries.tick();
         drop(entries);
-        self.flight.finish(if self.failed {
-            FlightOutcome::Failed
-        } else {
-            FlightOutcome::Abandoned
-        });
-        self.record(if self.failed { "failed" } else { "abandoned" }, None);
+        if let Some(Entry::Compiling(pending)) = retired {
+            pending.finish(|| outcome);
+        }
+        self.record(label, None);
     }
 }
 
 impl Entries {
+    fn publish(
+        &mut self,
+        key: &ImageKey,
+        image: &Arc<CompiledProgram>,
+        entry: u64,
+    ) -> Option<Pending> {
+        let ready = Entry::Ready(ReadyImage {
+            image: Arc::downgrade(image),
+            entry,
+        });
+        match self.images.insert(key.clone(), ready) {
+            Some(Entry::Compiling(pending)) => Some(pending),
+            _ => None,
+        }
+    }
+
     /// Freeze the next interval at the survivor count after each sweep so new
     /// keys cannot postpone collection. At most one key is added per tick,
     /// keeping full scans amortized constant work per indexed operation.
@@ -498,20 +551,18 @@ impl ImageRegistry {
                 observation.disposition = if found.is_some() {
                     Disposition::LiveHit
                 } else {
+                    entries.images.remove(&key);
                     Disposition::Expired
                 };
                 found
             }
-            Some(Entry::Compiling(flight)) => {
-                observation.entry = Some(flight.entry);
+            Some(Entry::Compiling(pending)) => {
+                observation.entry = Some(pending.flight.entry);
                 observation.disposition = Disposition::InFlight;
                 None
             }
             None => None,
         };
-        if matches!(entries.images.get(&key), Some(Entry::Ready(_))) && found.is_none() {
-            entries.images.remove(&key);
-        }
         entries.tick();
         if let Some(image) = &found {
             self.hits.fetch_add(1, Ordering::Relaxed);
@@ -533,34 +584,28 @@ impl ImageRegistry {
         let key = ImageKey::Program(key.prepared().clone());
         let mut observation = Observation::new(self, "insert", &key);
         let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some((existing, entry)) = match entries.images.get(&key) {
-            Some(Entry::Ready(image)) => image.image.upgrade().map(|live| (live, image.entry)),
-            _ => None,
-        } {
-            entries.tick();
-            observation.entry = Some(entry);
-            observation.image = Some(existing.image_instance_id());
-            observation.disposition = Disposition::LiveHit;
-            observation.outcome = "ready";
-            drop(entries);
-            return existing;
-        }
         let entry = match entries.images.get(&key) {
-            Some(Entry::Ready(image)) => image.entry,
-            Some(Entry::Compiling(flight)) => flight.entry,
+            Some(Entry::Ready(ready)) => {
+                let entry = ready.entry;
+                if let Some(existing) = ready.image.upgrade() {
+                    entries.tick();
+                    drop(entries);
+                    observation.entry = Some(entry);
+                    observation.image = Some(existing.image_instance_id());
+                    observation.disposition = Disposition::LiveHit;
+                    observation.outcome = "ready";
+                    return existing;
+                }
+                entry
+            }
+            Some(Entry::Compiling(pending)) => pending.flight.entry,
             None => self.next_entry.fetch_add(1, Ordering::Relaxed),
         };
-        let displaced = entries.images.insert(
-            key.clone(),
-            Entry::Ready(ReadyImage {
-                image: Arc::downgrade(&image),
-                entry,
-            }),
-        );
+        let pending = entries.publish(&key, &image, entry);
         entries.tick();
         drop(entries);
-        if let Some(Entry::Compiling(flight)) = displaced {
-            flight.finish(FlightOutcome::Superseded);
+        if let Some(pending) = pending {
+            pending.finish(|| FlightOutcome::Ready(Arc::clone(&image)));
         }
         observation.entry = Some(entry);
         observation.image = Some(image.image_instance_id());
@@ -645,93 +690,85 @@ impl ImageRegistry {
         self.get_or_compile_key(key, compile)
     }
 
+    fn admit<'a>(&'a self, key: &'a ImageKey) -> Admission<'a> {
+        let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+        let (entry, disposition) = match entries.images.get_mut(key) {
+            Some(Entry::Ready(ready)) => {
+                let entry = ready.entry;
+                if let Some(image) = ready.image.upgrade() {
+                    entries.tick();
+                    return Admission::Ready(image, entry);
+                }
+                (entry, Disposition::ElectedExpired)
+            }
+            Some(Entry::Compiling(pending)) => {
+                let wait = Admission::Wait(pending.join(), pending.flight.entry);
+                entries.tick();
+                return wait;
+            }
+            None => (
+                self.next_entry.fetch_add(1, Ordering::Relaxed),
+                Disposition::ElectedNew,
+            ),
+        };
+        let flight = Arc::new(Flight {
+            entry,
+            compile: self.next_compile.fetch_add(1, Ordering::Relaxed),
+        });
+        entries.images.insert(
+            key.clone(),
+            Entry::Compiling(Pending {
+                flight: Arc::clone(&flight),
+                joined: None,
+            }),
+        );
+        entries.tick();
+        drop(entries);
+        let lease = CompileLease {
+            registry: self,
+            key,
+            flight,
+            status: LeaseStatus::Compiling,
+            started: Instant::now(),
+            start_ns: monotonic_ns(),
+        };
+        Admission::Compile(lease, disposition)
+    }
+
     fn get_or_compile_key<E>(
         &self,
         key: ImageKey,
         compile: impl FnOnce() -> Result<Arc<CompiledProgram>, E>,
     ) -> Result<Arc<CompiledProgram>, E> {
-        enum Admission {
-            Ready(Arc<CompiledProgram>, u64),
-            Wait(Arc<Flight>),
-            Compile(Arc<Flight>, bool),
-        }
         let mut observation = Observation::new(self, "get_or_compile", &key);
-        let mut compile = Some(compile);
         loop {
-            let admission = {
-                let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
-                let expired = matches!(entries.images.get(&key), Some(Entry::Ready(image)) if image.image.strong_count() == 0);
-                let admission = match entries.images.get(&key) {
-                    Some(Entry::Ready(image)) => image
-                        .image
-                        .upgrade()
-                        .map(|live| Admission::Ready(live, image.entry)),
-                    Some(Entry::Compiling(flight)) => Some(Admission::Wait(Arc::clone(flight))),
-                    None => None,
-                };
-                let admission = admission.unwrap_or_else(|| {
-                    let flight = Arc::new(Flight {
-                        entry: match entries.images.get(&key) {
-                            Some(Entry::Ready(image)) => image.entry,
-                            _ => self.next_entry.fetch_add(1, Ordering::Relaxed),
-                        },
-                        compile: self.next_compile.fetch_add(1, Ordering::Relaxed),
-                        finished: Mutex::new(false),
-                        changed: Condvar::new(),
-                        outcome: AtomicU64::new(0),
-                    });
-                    entries
-                        .images
-                        .insert(key.clone(), Entry::Compiling(Arc::clone(&flight)));
-                    Admission::Compile(flight, expired)
-                });
-                entries.tick();
-                admission
-            };
-            match admission {
-                Admission::Ready(image, entry) => {
-                    self.hits.fetch_add(1, Ordering::Relaxed);
-                    observation.entry = Some(entry);
-                    observation.image = Some(image.image_instance_id());
-                    observation.disposition = Disposition::LiveHit;
-                    observation.outcome = "ready";
-                    return Ok(image);
-                }
-                Admission::Wait(flight) => {
+            let (image, entry) = match self.admit(&key) {
+                Admission::Ready(image, entry) => (image, entry),
+                Admission::Wait(joined, entry) => {
                     let wait = Instant::now();
                     observation.waits += 1;
-                    match flight.wait() {
-                        value if value == FlightOutcome::Failed as u64 => {
-                            observation.failed_flights += 1
-                        }
-                        value if value == FlightOutcome::Abandoned as u64 => {
-                            observation.abandoned_flights += 1
-                        }
-                        _ => {}
-                    }
+                    let outcome = joined.wait();
                     observation.wait_ns += wait.elapsed().as_nanos() as u64;
+                    match outcome {
+                        FlightOutcome::Ready(image) => (image, entry),
+                        FlightOutcome::Failed => {
+                            observation.failed_flights += 1;
+                            continue;
+                        }
+                        FlightOutcome::Abandoned => {
+                            observation.abandoned_flights += 1;
+                            continue;
+                        }
+                    }
                 }
-                Admission::Compile(flight, expired) => {
+                Admission::Compile(mut lease, disposition) => {
                     self.misses.fetch_add(1, Ordering::Relaxed);
-                    observation.entry = Some(flight.entry);
-                    observation.disposition = if expired {
-                        Disposition::ElectedExpired
-                    } else {
-                        Disposition::ElectedNew
-                    };
-                    let mut lease = CompileLease {
-                        registry: self,
-                        key: key.clone(),
-                        flight,
-                        published: false,
-                        failed: false,
-                        started: Instant::now(),
-                        start_ns: monotonic_ns(),
-                    };
+                    observation.entry = Some(lease.flight.entry);
+                    observation.disposition = disposition;
                     let span = tracing::info_span!(target: "tidepool_codegen::image_registry", "native_image_producer",
                         image_registry = self.identity, image_entry = lease.flight.entry, image_compile = lease.flight.compile);
                     let _entered = span.enter();
-                    match compile.take().expect("one compile closure per admission")() {
+                    match compile() {
                         Ok(image) => {
                             let selected = lease.publish(image);
                             observation.image = Some(selected.image_instance_id());
@@ -739,13 +776,19 @@ impl ImageRegistry {
                             return Ok(selected);
                         }
                         Err(error) => {
-                            lease.failed = true;
+                            lease.status = LeaseStatus::Failed;
                             observation.outcome = "failed";
                             return Err(error);
                         }
                     }
                 }
-            }
+            };
+            self.hits.fetch_add(1, Ordering::Relaxed);
+            observation.entry = Some(entry);
+            observation.image = Some(image.image_instance_id());
+            observation.disposition = Disposition::LiveHit;
+            observation.outcome = "ready";
+            return Ok(image);
         }
     }
 
@@ -842,8 +885,9 @@ mod tests {
         let next = acquire(&registry);
         assert!(Arc::ptr_eq(next.image(), &image));
         drop(next);
+        let unrelated = program();
         for _ in 0..4 {
-            let _ = registry.lookup(&program());
+            assert!(registry.lookup(&unrelated).is_none());
         }
         assert!(registry.entries.lock().unwrap().dependencies.is_empty());
 
@@ -1516,13 +1560,13 @@ mod tests {
                 )
                 .unwrap();
             table
-                .reserve_declaration(&tree, Some(origin), changes)
+                .reserve_declaration(tree, Some(origin), changes)
                 .unwrap()
                 .commit();
             let prepared = table
                 .prepare_authored_source_publication_in(tree, source, target, &[], &[], &[owner])
                 .unwrap();
-            table.reserve_promotion(&tree, prepared).unwrap().commit();
+            table.reserve_promotion(tree, prepared).unwrap().commit();
         }
 
         let registry = ImageRegistry::new();
@@ -2496,7 +2540,7 @@ mod tests {
         loop {
             let admitted = {
                 let entries = registry.entries.lock().unwrap();
-                matches!(entries.images.get(&ImageKey::Program(key.prepared().clone())), Some(Entry::Compiling(flight)) if Arc::strong_count(flight) >= 3)
+                matches!(entries.images.get(&ImageKey::Program(key.prepared().clone())), Some(Entry::Compiling(pending)) if pending.joined.is_some())
             };
             if admitted {
                 return;
@@ -2998,6 +3042,176 @@ mod tests {
             coverage.borrow()
         );
         result.unwrap();
+    }
+
+    // Hold the same admission a follower has while descheduled between
+    // registry lookup and waiting. The compiler owns no copy on return.
+    fn join_pending(registry: &ImageRegistry, key: &LinkedProgram) -> Arc<Joined> {
+        let Admission::Wait(joined, _) = registry.admit(&ImageKey::Program(key.prepared().clone()))
+        else {
+            panic!("request did not join the elected compiler")
+        };
+        joined
+    }
+
+    fn consume_joined(joined: Arc<Joined>, winner: &Weak<CompiledProgram>) {
+        let FlightOutcome::Ready(image) = joined.wait() else {
+            panic!("waiter lost a published image");
+        };
+        assert!(Weak::ptr_eq(&Arc::downgrade(&image), winner));
+        drop(joined);
+        let (mut machine, id) = PreparedMachine::new_shared(
+            image,
+            PreparedMachineOptions {
+                nursery_bytes: RunOptions::default().nursery_bytes,
+            },
+        )
+        .expect("the delayed follower can still install the image");
+        let result = machine
+            .run_entry(
+                id,
+                tidepool_repr::execution_schema::ValueId(0),
+                &[],
+                super::super::PreparedCallOptions {
+                    observation_budget: 16,
+                    collect_before_observation: true,
+                },
+                crate::suspension::RealmId::ROOT,
+            )
+            .expect("execute the joined image");
+        assert!(matches!(
+            result.values.as_slice(),
+            [tidepool_bridge::HaskellValue::Lit(
+                tidepool_repr::Literal::LitInt(42)
+            )]
+        ));
+        assert!(winner.upgrade().is_some());
+        drop(machine);
+        assert!(
+            winner.upgrade().is_none(),
+            "registry retained a retired winner"
+        );
+    }
+
+    #[test]
+    fn joined_request_keeps_publication_through_a_delayed_handoff() {
+        let registry = ImageRegistry::new();
+        let key = program();
+        let mut joined = None;
+        let image = registry
+            .get_or_compile(&key, || {
+                joined = Some(join_pending(&registry, &key));
+                Ok::<_, ()>(compiled())
+            })
+            .unwrap();
+        let winner = Arc::downgrade(&image);
+        drop(image);
+        consume_joined(joined.unwrap(), &winner);
+        assert!(registry.lookup(&key).is_none());
+    }
+
+    #[test]
+    fn an_inserted_winner_survives_the_old_producers_failure_for_joiners() {
+        let registry = ImageRegistry::new();
+        let key = program();
+        let mut joined = None;
+        let mut winner = Weak::new();
+        let result = registry.get_or_compile(&key, || {
+            joined = Some(join_pending(&registry, &key));
+            let inserted = registry.insert(key.clone(), compiled());
+            winner = Arc::downgrade(&inserted);
+            Err::<Arc<CompiledProgram>, _>("producer failed after concurrent insert")
+        });
+        assert!(result.is_err());
+        consume_joined(joined.unwrap(), &winner);
+        assert!(registry.lookup(&key).is_none());
+    }
+
+    #[test]
+    fn superseded_producer_cannot_pin_the_winner_or_retire_its_successor() {
+        let registry = ImageRegistry::new();
+        let key = program();
+        let identity = ImageKey::Program(key.prepared().clone());
+        let mut successor = None;
+        let late = registry
+            .get_or_compile(&key, || {
+                let joined = join_pending(&registry, &key);
+                let inserted = registry.insert(key.clone(), compiled());
+                let winner = Arc::downgrade(&inserted);
+                drop(inserted);
+                // The last joined machine retires while this compiler is still active.
+                consume_joined(joined, &winner);
+                let Admission::Compile(lease, _) = registry.admit(&identity) else {
+                    panic!("displaced producer kept the winner alive");
+                };
+                successor = Some(lease);
+                Ok::<_, ()>(compiled())
+            })
+            .unwrap();
+        assert!(
+            registry.lookup(&key).is_none(),
+            "late result displaced a newer compile"
+        );
+        let waiting = join_pending(&registry, &key);
+        drop(successor);
+        assert!(matches!(waiting.wait(), FlightOutcome::Abandoned));
+        drop(late);
+    }
+
+    #[test]
+    fn settlement_is_delivered_before_tracing() {
+        use tracing_subscriber::layer::SubscriberExt;
+        struct PanicOnSettlement;
+        impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for PanicOnSettlement {
+            fn on_event(
+                &self,
+                event: &tracing::Event<'_>,
+                _: tracing_subscriber::layer::Context<'_, S>,
+            ) {
+                if event.metadata().target() == "tidepool_codegen::image_registry"
+                    && event.metadata().fields().field("image_compile").is_some()
+                {
+                    std::panic::panic_any(PanicOnSettlement);
+                }
+            }
+        }
+
+        let registry = Arc::new(ImageRegistry::new());
+        let key = program();
+        let mut follower = None;
+        let mut winner = Weak::new();
+        let (send, receive) = mpsc::channel();
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let subscriber = tracing_subscriber::registry().with(PanicOnSettlement);
+            tracing::subscriber::with_default(subscriber, || {
+                registry.get_or_compile(&key, || {
+                    let waiting = Arc::clone(&registry);
+                    let other = key.clone();
+                    follower = Some(std::thread::spawn(move || {
+                        let image = waiting.get_or_compile(&other, || {
+                            Err::<Arc<CompiledProgram>, _>("follower recompiled")
+                        });
+                        send.send(image).unwrap();
+                    }));
+                    wait_for_follower(&registry, &key);
+                    let image = compiled();
+                    winner = Arc::downgrade(&image);
+                    Ok::<_, ()>(image)
+                })
+            })
+        }));
+        assert!(
+            result.is_err_and(|panic| panic.is::<PanicOnSettlement>()),
+            "the subscriber did not interrupt publication"
+        );
+        let image = receive
+            .recv_timeout(Duration::from_secs(2))
+            .expect("subscriber stranded the follower")
+            .unwrap();
+        follower.unwrap().join().unwrap();
+        assert!(Weak::ptr_eq(&Arc::downgrade(&image), &winner));
+        drop(image);
+        assert!(winner.upgrade().is_none());
     }
 
     #[test]
