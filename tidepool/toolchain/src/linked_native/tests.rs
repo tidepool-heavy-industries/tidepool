@@ -451,8 +451,20 @@ pub(crate) fn assert_borrowed_cohort_witnesses(
         }) {
             continue;
         }
+        if witnessed == 0 {
+            assert_held_selection(&held, &original);
+        }
         for node in original {
             let borrowed = &incoming.closure().occurrences[&node.occurrence()];
+            let original = &prior.closure().occurrences[&node.occurrence()];
+            assert!(
+                Arc::ptr_eq(&original.node, &borrowed.node),
+                "held component preserves exact issued nodes"
+            );
+            assert!(
+                Arc::ptr_eq(&original.selectors, &borrowed.selectors),
+                "held component preserves ordered selector owners"
+            );
             assert!(
                 borrowed.same_linkage(&node),
                 "borrowing preserves code and ordered exact slots"
@@ -484,6 +496,101 @@ pub(crate) fn assert_borrowed_cohort_witnesses(
         witnessed += 1;
     }
     witnessed
+}
+
+/// Compare a projected cohort with a cold check of its independently
+/// expanded exact rows. The enclosing compiler fixture supplies the grants.
+fn assert_held_selection(root: &AcquiredNativeCode, expected: &[NativeAcquiredOccurrence]) {
+    use crate::host_work::{HostWorkCounter as C, HostWorkObservation};
+
+    let owner = root.closure();
+    let begin = || {
+        crate::artifact_inventory::OrderedCustodyAssembly::begin(
+            &owner.artifacts().inventory().empty_view(),
+        )
+        .unwrap()
+    };
+    let mut candidates = BTreeMap::new();
+    let mut traversal = AcquiredOccurrenceTraversal::default();
+    for acquired in owner.acquired() {
+        traversal
+            .visit(&acquired, |row| {
+                candidates.insert(row.node().occurrence(), row);
+                Ok(())
+            })
+            .unwrap();
+    }
+    let project = |rows: &BTreeMap<_, NativeClosureCandidate>, roots| {
+        AcquiredNativeClosure::from_selection(
+            roots,
+            rows,
+            begin(),
+            &InventoryOperation::new(Default::default()),
+        )
+        .map(|(closure, _)| closure)
+    };
+    assert_eq!(project(&candidates, vec![]).unwrap().acquired().len(), 0);
+    let cold = AcquiredNativeClosure::from_occurrences(
+        expected.to_vec(),
+        begin(),
+        &InventoryOperation::new(Default::default()),
+    )
+    .unwrap();
+    let observation = HostWorkObservation::new();
+    let warm = observation
+        .scope(|| project(&candidates, vec![root.occurrence()]))
+        .unwrap();
+    assert_eq!(warm.record_bytes(), cold.record_bytes());
+    assert_eq!(warm.identity(), cold.identity());
+    let counts = observation.snapshot();
+    let edges: usize = expected.iter().map(|node| node.children().count()).sum();
+    assert!(edges > 0);
+    assert_eq!(
+        counts.get(C::NativeClosureDemandNodeVisit),
+        expected.len() as u64
+    );
+    assert_eq!(counts.get(C::NativeClosureReuseNode), expected.len() as u64);
+    assert_eq!(counts.get(C::NativeClosureReuseEdge), edges as u64);
+    assert_eq!(counts.get(C::NativeClosureConstructionEdgeVisit), 0);
+    assert_eq!(
+        counts.get(C::NativeClosureConstructionNodeVisit),
+        expected.len() as u64
+    );
+    eprintln!(
+        "held acquisition nodes={} internal_edges={} rechecked_edges={}",
+        expected.len(),
+        edges,
+        counts.get(C::NativeClosureConstructionEdgeVisit)
+    );
+
+    let (parent, child) = expected
+        .iter()
+        .find_map(|row| {
+            row.home_grant()?;
+            row.children()
+                .find(|id| matches!(id, NativeOccurrenceId::Package { .. }))
+                .map(|child| (row, child))
+        })
+        .expect("a package-bearing HOME import");
+    let prior = candidates.remove(&child).unwrap();
+    assert!(project(&candidates, vec![parent.occurrence()]).is_err());
+    let current = prior.node().clone();
+    candidates.insert(child, NativeClosureCandidate::current(current.clone()));
+    let boundary = HostWorkObservation::new();
+    let split = boundary
+        .scope(|| project(&candidates, vec![root.occurrence()]))
+        .unwrap();
+    assert_eq!(split.record_bytes(), warm.record_bytes());
+    assert!(
+        boundary
+            .snapshot()
+            .get(C::NativeClosureConstructionEdgeVisit)
+            > 0
+    );
+    let changed = current.with_test_package_code(parent.code().clone());
+    candidates.insert(child, NativeClosureCandidate::current(changed));
+    assert!(matches!(project(&candidates, vec![parent.occurrence()]),
+        Err(CompileError::ExtractFailed(detail)) if detail == "native acquisition: acquired child changed its linked code"));
 }
 
 fn flat_selected_occurrences(root: &AcquiredNativeCode) -> Vec<NativeAcquiredOccurrence> {
@@ -549,7 +656,7 @@ pub(crate) fn assert_actual_multi_root_traversal(target: &LinkedNativeTarget) {
                 for root in &roots {
                     traversal
                         .visit(root, |node| {
-                            visited.push(node.occurrence());
+                            visited.push(node.node().occurrence());
                             Ok(())
                         })
                         .unwrap();
@@ -627,7 +734,7 @@ pub(crate) fn assert_actual_multi_root_traversal(target: &LinkedNativeTarget) {
             for root in owner.acquired() {
                 traversal
                     .visit(&root, |node| {
-                        visited.push(node.occurrence());
+                        visited.push(node.node().occurrence());
                         Ok(())
                     })
                     .unwrap();

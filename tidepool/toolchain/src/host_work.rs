@@ -115,7 +115,13 @@ pub enum HostWorkCounter {
     OrderedCustodyTopologyVisit,
     OrderedCustodyTopologyReuse,
     OrderedCustodyFinish,
-    /// Node/slot visits summed across closure construction passes.
+    /// Exact reach, including inherited children and repeated incoming edges.
+    NativeClosureDemandNodeVisit,
+    NativeClosureDemandEdgeVisit,
+    /// Previously issued nodes and internal child edges retained on this demand.
+    NativeClosureReuseNode,
+    NativeClosureReuseEdge,
+    /// Construction passes and edge validation or selector issuance.
     NativeClosureConstructionNodeVisit,
     NativeClosureConstructionEdgeVisit,
     /// Exact target demand and the transitive closure retained after linking.
@@ -276,6 +282,10 @@ impl HostWorkCounter {
         Self::OrderedCustodyTopologyVisit,
         Self::OrderedCustodyTopologyReuse,
         Self::OrderedCustodyFinish,
+        Self::NativeClosureDemandNodeVisit,
+        Self::NativeClosureDemandEdgeVisit,
+        Self::NativeClosureReuseNode,
+        Self::NativeClosureReuseEdge,
         Self::NativeClosureConstructionNodeVisit,
         Self::NativeClosureConstructionEdgeVisit,
         Self::NativeTargetSelectedHomeGroup,

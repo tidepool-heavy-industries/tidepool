@@ -397,9 +397,54 @@ pub enum VerifiedRetainedSlotDemander<'a> {
     HistoricalInput(HistoricalSlotWitness<'a>),
 }
 
+/// A selected occurrence and its exact ordered selectors survive projection
+/// together. This member owns no ancestor closure or target source map.
+#[derive(Debug)]
+struct ClosureMember {
+    node: Arc<NativeAcquiredOccurrence>,
+    selectors: Arc<[NativeGrantSelector]>,
+}
+impl std::ops::Deref for ClosureMember {
+    type Target = NativeAcquiredOccurrence;
+
+    fn deref(&self) -> &Self::Target {
+        &self.node
+    }
+}
+impl AsRef<NativeAcquiredOccurrence> for ClosureMember {
+    fn as_ref(&self) -> &NativeAcquiredOccurrence {
+        &self.node
+    }
+}
+
+/// Only traversal of an issued owner supplies an inherited member. Keep the
+/// owner alive until the incoming graph has checked its boundary edges.
+pub(crate) struct NativeClosureCandidate {
+    node: Arc<NativeAcquiredOccurrence>,
+    inherited: Option<(Arc<AcquiredNativeClosure>, Arc<[NativeGrantSelector]>)>,
+}
+
+impl NativeClosureCandidate {
+    pub(crate) fn current(node: NativeAcquiredOccurrence) -> Self {
+        Self {
+            node: Arc::new(node),
+            inherited: None,
+        }
+    }
+
+    pub(crate) fn node(&self) -> &NativeAcquiredOccurrence {
+        &self.node
+    }
+}
+
+enum ClosureDemand {
+    Recorded,
+    Target(Vec<NativeOccurrenceId>),
+}
+
 #[derive(Debug)]
 pub struct AcquiredNativeClosure {
-    occurrences: BTreeMap<NativeOccurrenceId, Arc<NativeAcquiredOccurrence>>,
+    occurrences: BTreeMap<NativeOccurrenceId, ClosureMember>,
     artifacts: ArtifactView,
     recorded: Arc<NativeAcquiredClosureFacts>,
     record_bytes: Arc<[u8]>,
@@ -408,86 +453,187 @@ pub struct AcquiredNativeClosure {
 impl AcquiredNativeClosure {
     pub(crate) fn from_occurrences(
         occurrences: Vec<NativeAcquiredOccurrence>,
-        mut artifacts: crate::artifact_inventory::OrderedCustodyAssembly,
+        artifacts: crate::artifact_inventory::OrderedCustodyAssembly,
         operation: &InventoryOperation,
     ) -> Result<Arc<Self>, CompileError> {
-        use crate::host_work::{HostWorkBatch, HostWorkCounter::*};
-        let mut work = HostWorkBatch::new([
-            NativeClosureConstructionNodeVisit,
-            NativeClosureConstructionEdgeVisit,
-        ]);
         operation
             .reserve::<NativeAcquiredOccurrence>(occurrences.len())
             .map_err(|error| CompileError::CompilerEvidence(Box::new(error.into())))?;
-        let mut nodes = BTreeMap::new();
-        let mut receipts = BTreeMap::<[u8; 32], BTreeMap<u32, NativePackageOccurrenceFacts>>::new();
+        let mut rows = BTreeMap::new();
         for node in occurrences {
-            work.add(NativeClosureConstructionNodeVisit, 1);
             crate::host_work::checkpoint()?;
-            if let Some(grant) = node.home_grant() {
-                artifacts = artifacts.push(grant.artifacts())?;
-            }
-            if let Some(grant) = node.package_grant() {
-                let row = grant.row();
-                if let Some(previous) = receipts
-                    .entry(*grant.stage_id())
-                    .or_default()
-                    .insert(grant.index(), row.clone())
-                {
-                    if previous != *row {
-                        return Err(refusal("package occurrence receipt collision"));
-                    }
-                }
-            }
-            if nodes.insert(node.occurrence(), Arc::new(node)).is_some() {
+            if rows
+                .insert(node.occurrence(), NativeClosureCandidate::current(node))
+                .is_some()
+            {
                 return Err(refusal("duplicate exact acquired occurrence"));
             }
         }
-        let artifacts = artifacts.finish()?;
-        // Local occurrence constructors close their grant/body/slot correlation.
-        // Joining intact occurrences still checks that every exact selected
-        // child is present with the same immutable linked code.
-        for node in nodes.values() {
-            work.add(NativeClosureConstructionNodeVisit, 1);
-            for (edge, slot) in node.code().imports().zip(node.slots()) {
-                work.add(NativeClosureConstructionEdgeVisit, 1);
-                crate::host_work::checkpoint()?;
+        // Recovery authenticates every recorded row as current input.
+        Self::assemble(ClosureDemand::Recorded, &rows, artifacts, operation)
+            .map(|(closure, _)| closure)
+    }
+
+    /// Traverse only target roots and the selected HOME groups. Current
+    /// manifest rows corroborating a held head alone confer no demand.
+    pub(crate) fn from_selection(
+        roots: Vec<NativeOccurrenceId>,
+        candidates: &BTreeMap<NativeOccurrenceId, impl std::borrow::Borrow<NativeClosureCandidate>>,
+        artifacts: crate::artifact_inventory::OrderedCustodyAssembly,
+        operation: &InventoryOperation,
+    ) -> Result<(Arc<Self>, u64), CompileError> {
+        Self::assemble(
+            ClosureDemand::Target(roots),
+            candidates,
+            artifacts,
+            operation,
+        )
+    }
+
+    fn assemble(
+        demand: ClosureDemand,
+        candidates: &BTreeMap<NativeOccurrenceId, impl std::borrow::Borrow<NativeClosureCandidate>>,
+        mut artifacts: crate::artifact_inventory::OrderedCustodyAssembly,
+        operation: &InventoryOperation,
+    ) -> Result<(Arc<Self>, u64), CompileError> {
+        use crate::host_work::{HostWorkBatch, HostWorkCounter::*};
+        let mut work = HostWorkBatch::new([
+            NativeClosureDemandNodeVisit,
+            NativeClosureDemandEdgeVisit,
+            NativeClosureConstructionNodeVisit,
+            NativeClosureConstructionEdgeVisit,
+            NativeClosureReuseNode,
+            NativeClosureReuseEdge,
+        ]);
+        let candidate = |id: &NativeOccurrenceId| {
+            candidates
+                .get(id)
+                .map(std::borrow::Borrow::<NativeClosureCandidate>::borrow)
+                .filter(|row| row.node.occurrence() == *id)
+                .ok_or_else(|| refusal("acquired child occurrence is absent"))
+        };
+        let mut nodes = BTreeMap::new();
+        // Restore checks every row once. Target demand follows edges and
+        // reserves space only for selected rows, including held members.
+        let follow = matches!(demand, ClosureDemand::Target(_));
+        let mut pending = match demand {
+            ClosureDemand::Recorded => candidates
+                .values()
+                .rev()
+                .map(std::borrow::Borrow::<NativeClosureCandidate>::borrow)
+                .collect::<Vec<_>>(),
+            ClosureDemand::Target(roots) => {
+                roots.iter().map(candidate).collect::<Result<Vec<_>, _>>()?
+            }
+        };
+        while let Some(row) = pending.pop() {
+            crate::host_work::checkpoint()?;
+            let node = row.node();
+            let std::collections::btree_map::Entry::Vacant(entry) = nodes.entry(node.occurrence())
+            else {
+                continue;
+            };
+            if follow {
                 operation
-                    .charge(1)
+                    .reserve::<NativeAcquiredOccurrence>(1)
                     .map_err(|error| CompileError::CompilerEvidence(Box::new(error.into())))?;
-                if let (
-                    NativeCodeImport::Code { code, .. },
-                    CheckedNativeSlot::Code { occurrence, .. },
-                ) = (edge, slot)
-                {
-                    let child = nodes
-                        .get(occurrence)
-                        .ok_or_else(|| refusal("acquired child occurrence is absent"))?;
-                    if child.code() != &code {
-                        return Err(refusal("acquired child changed its linked code"));
+            }
+            work.add(NativeClosureDemandNodeVisit, 1);
+            let slots = node.slots().len();
+            operation
+                .charge(slots)
+                .map_err(|error| CompileError::CompilerEvidence(Box::new(error.into())))?;
+            work.add(NativeClosureDemandEdgeVisit, slots as u64);
+            if let Some((issuer, _)) = &row.inherited {
+                work.add(NativeClosureReuseNode, 1);
+                for id in node.children() {
+                    crate::host_work::checkpoint()?;
+                    let child = candidate(&id)?;
+                    if child
+                        .inherited
+                        .as_ref()
+                        .is_some_and(|(other, _)| Arc::ptr_eq(issuer, other))
+                    {
+                        // Both endpoints are the actual members of this immutable
+                        // closure. Its issuance already checked this ordered edge.
+                        work.add(NativeClosureReuseEdge, 1);
+                    } else {
+                        work.add(NativeClosureConstructionEdgeVisit, 1);
+                        if child.node.code() != issuer.occurrences[&id].code() {
+                            return Err(refusal("acquired child changed its linked code"));
+                        }
+                    }
+                    pending.push(child);
+                }
+            } else {
+                for (edge, slot) in node.code().imports().zip(node.slots()) {
+                    work.add(NativeClosureConstructionEdgeVisit, 1);
+                    crate::host_work::checkpoint()?;
+                    if let (
+                        NativeCodeImport::Code { code, .. },
+                        CheckedNativeSlot::Code { occurrence, .. },
+                    ) = (edge, slot)
+                    {
+                        let child = candidate(occurrence)?;
+                        if child.node.code() != &code {
+                            return Err(refusal("acquired child changed its linked code"));
+                        }
+                        if follow {
+                            pending.push(child);
+                        }
                     }
                 }
             }
+            operation
+                .reserve::<NativeGrantSelector>(node.slots().len())
+                .map_err(|error| CompileError::CompilerEvidence(Box::new(error.into())))?;
+            let selectors = match &row.inherited {
+                Some((_, issued)) => Arc::clone(issued),
+                None => {
+                    work.add(
+                        NativeClosureConstructionEdgeVisit,
+                        node.slots().len() as u64,
+                    );
+                    node.selectors()
+                }
+            };
+            entry.insert(ClosureMember {
+                node: Arc::clone(&row.node),
+                selectors,
+            });
         }
         operation
             .reserve::<NativeOccurrenceFacts>(nodes.len())
             .map_err(|error| CompileError::CompilerEvidence(Box::new(error.into())))?;
-        let mut occurrence_facts = Vec::new();
-        for node in nodes.values() {
+        let mut receipts = BTreeMap::<[u8; 32], BTreeMap<u32, NativePackageOccurrenceFacts>>::new();
+        let mut occurrence_facts = Vec::with_capacity(nodes.len());
+        let mut linked_home = 0;
+        for (&id, node) in &nodes {
             work.add(NativeClosureConstructionNodeVisit, 1);
-            operation
-                .reserve::<NativeGrantSelector>(node.slots().len())
-                .map_err(|error| CompileError::CompilerEvidence(Box::new(error.into())))?;
-            work.add(
-                NativeClosureConstructionEdgeVisit,
-                node.slots().len() as u64,
-            );
+            crate::host_work::checkpoint()?;
+            if let Some(grant) = node.home_grant() {
+                linked_home += 1;
+                artifacts = artifacts.push(grant.artifacts())?;
+            }
+            if let Some(grant) = node.package_grant() {
+                let fact = grant.row();
+                if let Some(previous) = receipts
+                    .entry(*grant.stage_id())
+                    .or_default()
+                    .insert(grant.index(), fact.clone())
+                {
+                    if previous != *fact {
+                        return Err(refusal("package occurrence receipt collision"));
+                    }
+                }
+            }
             occurrence_facts.push(NativeOccurrenceFacts {
-                occurrence: node.occurrence(),
+                occurrence: id,
                 code: node.code().location(),
-                imports: node.selectors(),
+                imports: Arc::clone(&node.selectors),
             });
         }
+        let artifacts = artifacts.finish()?;
         let recorded = Arc::new(NativeAcquiredClosureFacts {
             version: 1,
             occurrences: occurrence_facts,
@@ -505,13 +651,16 @@ impl AcquiredNativeClosure {
         let mut hash = Sha256::new();
         hash.update(b"Tidepool acquired native closure v1\0");
         hash.update(&bytes);
-        Ok(Arc::new(Self {
-            occurrences: nodes,
-            artifacts,
-            recorded,
-            record_bytes: bytes.into(),
-            identity: hash.finalize().into(),
-        }))
+        Ok((
+            Arc::new(Self {
+                occurrences: nodes,
+                artifacts,
+                recorded,
+                record_bytes: bytes.into(),
+                identity: hash.finalize().into(),
+            }),
+            linked_home,
+        ))
     }
     pub fn identity(&self) -> &[u8; 32] {
         &self.identity
@@ -667,7 +816,7 @@ impl AcquiredOccurrenceTraversal {
     pub(crate) fn visit(
         &mut self,
         root: &AcquiredNativeCode,
-        mut observe: impl FnMut(&NativeAcquiredOccurrence) -> Result<(), CompileError>,
+        mut observe: impl FnMut(NativeClosureCandidate) -> Result<(), CompileError>,
     ) -> Result<(), CompileError> {
         use crate::host_work::{checkpoint, record_host_work, HostWorkCounter as C};
         checkpoint()?;
@@ -693,7 +842,10 @@ impl AcquiredOccurrenceTraversal {
                 record_host_work(C::NativeOccurrenceEdgeVisit, 1);
                 pending.push(child);
             }
-            observe(node)?;
+            observe(NativeClosureCandidate {
+                node: Arc::clone(&node.node),
+                inherited: Some((Arc::clone(&root.owner), Arc::clone(&node.selectors))),
+            })?;
         }
         Ok(())
     }

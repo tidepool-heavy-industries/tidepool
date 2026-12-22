@@ -86,6 +86,14 @@ pub(crate) enum NativeAcquiredOccurrence {
     Package(PackageOccurrence),
 }
 impl NativeAcquiredOccurrence {
+    #[cfg(test)]
+    pub(super) fn with_test_package_code(mut self, code: NativeCodeRef) -> Self {
+        let Self::Package(package) = &mut self else {
+            panic!("package occurrence expected")
+        };
+        package.code = code;
+        self
+    }
     pub(crate) fn occurrence(&self) -> NativeOccurrenceId {
         match self {
             Self::Home(node) => NativeOccurrenceId::Home(node.grant.binding()),

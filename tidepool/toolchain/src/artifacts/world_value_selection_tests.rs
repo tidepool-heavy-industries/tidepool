@@ -2668,6 +2668,22 @@ fn same_stage_home_package_history_is_coherent_for_later_demand() {
             work.get(C::NativeCodeReusePackageOccurrence) > 0,
             "the corroborating package graph must reuse closed code"
         );
+        let demanded = work.get(C::NativeClosureDemandNodeVisit);
+        let edges = work.get(C::NativeClosureDemandEdgeVisit);
+        let borrowed = work.get(C::NativeClosureReuseNode);
+        let internal = work.get(C::NativeClosureReuseEdge);
+        let constructed = work.get(C::NativeClosureConstructionNodeVisit);
+        let checked = work.get(C::NativeClosureConstructionEdgeVisit);
+        assert_eq!(
+            constructed, demanded,
+            "one record pass over the selected occurrences"
+        );
+        assert!(borrowed > 0 && internal > 0);
+        assert!(
+            checked < 2 * edges,
+            "inherited slots must avoid redundant checks and selector allocation"
+        );
+        eprintln!("native closure reverse={reverse} demanded={demanded} slots={edges} held={borrowed} internal={internal} record_visits={constructed} checked_or_issued={checked}");
         let targets = [0, 1, 3].map(|index| {
             program.items()[index]
                 .native_products()
