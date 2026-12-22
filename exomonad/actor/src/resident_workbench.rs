@@ -11886,7 +11886,9 @@ where
             ),
             "CellCheck",
         )?;
-        let imports = source.template_imports(&context).template_text();
+        let imports = context
+            .world_cell_imports(&source.workbench_imports)?
+            .template_text();
         Ok(Arc::new(tidepool_extract_cmd::WorldCellRecipe {
             source: cell_source,
             environment: tidepool_extract_cmd::WorldCellEnvironment::Resident {

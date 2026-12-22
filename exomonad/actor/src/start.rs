@@ -1047,16 +1047,18 @@ mod tests {
         capture_facade_unknown_end_control(
             &mut session,
             &parent_context,
-            &local_provenance,
-            effects.include_paths(),
-            true,
-        );
-        capture_facade_unknown_end_control(
-            &mut session,
-            &parent_context,
             &tidepool_runtime::session::ProgramProvenance::default(),
             effects.include_paths(),
             false,
+        );
+        // An unconfirmed compiler close retains the source lease. Only
+        // inject it after the last operation on this notebook.
+        capture_facade_unknown_end_control(
+            &mut session,
+            &parent_context,
+            &local_provenance,
+            effects.include_paths(),
+            true,
         );
         drop(session);
         drop(parent_source);
@@ -1115,13 +1117,29 @@ mod tests {
             name: original.occurrence.clone(),
         };
         let inherited = nominal_provenance(vec![inherited_head.clone(), inherited_head.clone()]);
-        capture_facade_unknown_end_control(
-            &mut session,
-            &context,
-            &inherited,
-            effects.include_paths(),
-            true,
-        );
+        // The inherited facade needs no local declarations. Exercise its
+        // unconfirmed close on an independent notebook so that neither
+        // the failed settlement nor its scope can affect later controls.
+        {
+            let target = session.mint_notebook_scope_with_lease(None).unwrap();
+            let run = session.run_context();
+            let mut probe = context.clone();
+            probe.placement.lexical_scope = target.scope();
+            session
+                .set_run_context(SessionRunContext {
+                    lexical_scope: target.scope(),
+                    ..run
+                })
+                .unwrap();
+            capture_facade_unknown_end_control(
+                &mut session,
+                &probe,
+                &inherited,
+                effects.include_paths(),
+                true,
+            );
+            session.set_run_context(run).unwrap();
+        }
         let all_inherited = nominal_provenance(
             facade
                 .projection()
@@ -1184,6 +1202,10 @@ mod tests {
                 None,
                 |_| {},
                 |session, settlement| {
+                    session.adopt_initial_notebook_facades(
+                        scope,
+                        context.source_imports.declaration_projections().unwrap(),
+                    )?;
                     session.define_scoped_in(scope, &["data Local = Local Int"], settlement)
                 },
             )
@@ -1461,6 +1483,7 @@ mod tests {
             ),
             tidepool_toolchain::CompileError,
         > {
+            let public = execution.public_scope();
             let settled = session
                 .with_source_compiler_transaction(
                     source.original_source().clone(),
@@ -1514,6 +1537,9 @@ mod tests {
                 .unwrap();
             assert!(settled.close().resources_retired());
             let admission = settled.into_outcome().action.unwrap();
+            // Admission reserves the machine identity on first use. Preparing
+            // either a rejected or a valid program cannot publish anything.
+            let before = session.public_visibility_snapshot_in(public).unwrap();
             let settled = source
                 .with_source_compiler_transaction(
                     tidepool_toolchain::artifacts::CompileWorkload::Foreground,
@@ -1523,7 +1549,7 @@ mod tests {
                     |owner, report| turn::prepare_cell_program_admitted(owner, admission, report),
                 )
                 .unwrap();
-            turn::finish_cell_program_admitted(settled).map_err(|failure| {
+            let result = turn::finish_cell_program_admitted(settled).map_err(|failure| {
                 assert!(failure
                     .compiler_close
                     .as_ref()
@@ -1532,7 +1558,12 @@ mod tests {
                     tidepool_runtime::session::CellCheckCause::Compiler(error) => error,
                     cause => panic!("fixture cell failed outside compilation: {cause:?}"),
                 }
-            })
+            });
+            assert_eq!(
+                session.public_visibility_snapshot_in(public).unwrap(),
+                before
+            );
+            result
         }
         let begin = |session: &mut FixtureSession| {
             let settled = session
@@ -1548,39 +1579,29 @@ mod tests {
             assert!(settled.close().resources_retired());
             Arc::new(settled.into_outcome().action.unwrap())
         };
-        let execution = begin(&mut grandchild);
-        let private_scope = execution.private_scope();
-        assert!(matches!(
-            descendant.compile_view(grandchild.compile_view_for_execution(&execution).unwrap()),
-            Err(crate::ActorCompileViewError::WrongLexicalScope { .. })
-        ));
-        grandchild
-            .set_run_context(SessionRunContext {
-                lexical_scope: private_scope,
-                ..SessionRunContext::ROOT
-            })
-            .unwrap();
-        descendant.placement.lexical_scope = private_scope;
-        let view = descendant
-            .compile_view(grandchild.compile_view_for_execution(&execution).unwrap())
-            .unwrap();
-        let imports = view.turn_imports();
+        let imports = descendant.world_cell_imports(&Default::default()).unwrap();
+        let mut overlap = descendant.clone();
+        overlap
+            .source_imports
+            .for_request(Some(selected.clone().into()));
+        assert_eq!(
+            overlap.world_cell_imports(&Default::default()).unwrap(),
+            imports
+        );
+        let imports = imports.template_text();
         let recipe = |text: &str| {
             Arc::new(tidepool_extract_cmd::WorldCellRecipe {
                 source: text.to_owned(),
-                environment: tidepool_extract_cmd::WorldCellEnvironment::Custom(
-                    tidepool_runtime::session::resident_cell_check_template(
+                environment: tidepool_extract_cmd::WorldCellEnvironment::Resident {
+                    preamble: tidepool_runtime::session::resident_world_cell_environment(
                         effects.preamble(),
-                        "'[]",
                         &imports,
                     ),
-                ),
+                    effect_row: "'[]".to_owned(),
+                },
             })
         };
         let withheld = begin(&mut grandchild);
-        let before_refusal = grandchild
-            .public_visibility_snapshot_in(public_scope)
-            .unwrap();
         let refusal = prepare_mixed_program(
             &mut grandchild,
             &source_owner,
@@ -1605,12 +1626,20 @@ mod tests {
             Ok(_) => panic!("unselected Withheld cannot acquire lexical permission"),
         }
         assert_eq!(grandchild.scope_binding_count(withheld.private_scope()), 0);
-        assert_eq!(
-            grandchild
-                .public_visibility_snapshot_in(public_scope)
-                .unwrap(),
-            before_refusal
-        );
+        drop(withheld);
+        let execution = begin(&mut grandchild);
+        let private_scope = execution.private_scope();
+        assert!(matches!(
+            descendant.compile_view(grandchild.compile_view_in(private_scope).unwrap()),
+            Err(crate::ActorCompileViewError::WrongLexicalScope { .. })
+        ));
+        grandchild
+            .set_run_context(SessionRunContext {
+                lexical_scope: private_scope,
+                ..SessionRunContext::ROOT
+            })
+            .unwrap();
+        descendant.placement.lexical_scope = private_scope;
         let (checked, program) = prepare_mixed_program(&mut grandchild, &source_owner, execution,
             recipe("mixedAnswer <- pure (case (Inherited 20, Local 22) of (Inherited x, Local y) -> x + y)")).unwrap();
         assert_eq!(checked.items.len(), 1);
@@ -1662,16 +1691,30 @@ mod tests {
         assert_eq!(result.to_json(), serde_json::json!(42));
         assert_eq!(item.prefix().snapshot().compiler_prefix().next_item(), 1);
 
+        // Give the same spelling a different original owner, then offer the
+        // inherited capture to that notebook. Its local owner must win lookup
+        // and fail the nominal identity check before any facade is issued.
+        let shadow_source = session.mint_notebook_scope_with_lease(None).unwrap();
+        let shadow_scope = shadow_source.scope();
+        let original_run = session.run_context();
+        session
+            .set_run_context(SessionRunContext {
+                lexical_scope: shadow_scope,
+                ..original_run
+            })
+            .unwrap();
+        let mut shadow_context = context.clone();
+        shadow_context.placement.lexical_scope = shadow_scope;
         let defined = session
             .with_source_compiler_transaction(
-                child_source.original_source().clone(),
+                shadow_source.original_source().clone(),
                 tidepool_toolchain::artifacts::CompileWorkload::Foreground,
                 tidepool_runtime::CompilerTransactionCancellation::new(),
                 None,
                 |_| {},
                 |session, settlement| {
                     session.define_scoped_in(
-                        scope,
+                        shadow_scope,
                         &["data Inherited = Inherited Bool"],
                         settlement,
                     )
@@ -1684,7 +1727,7 @@ mod tests {
             tidepool_testing::with_settlement(|settlement| super::materialize_entry_facades(
                 &session,
                 &inherited,
-                &context,
+                &shadow_context,
                 effects.include_paths(),
                 settlement
             )),
@@ -1692,15 +1735,17 @@ mod tests {
         ));
         let materialized = session
             .with_source_compiler_transaction(
-                child_source.original_source().clone(),
+                shadow_source.original_source().clone(),
                 tidepool_toolchain::artifacts::CompileWorkload::Foreground,
                 tidepool_runtime::CompilerTransactionCancellation::new(),
                 None,
                 |_| {},
                 |session, settlement| {
                     session.materialize_facade(
-                        &session.exact_exports_in(scope, &["Inherited"]).unwrap(),
-                        &session.compile_view_in(scope).unwrap(),
+                        &session
+                            .exact_exports_in(shadow_scope, &["Inherited"])
+                            .unwrap(),
+                        &session.compile_view_in(shadow_scope).unwrap(),
                         settlement,
                     )
                 },
@@ -1708,6 +1753,7 @@ mod tests {
             .unwrap();
         assert!(materialized.close().resources_retired());
         let shadow = materialized.into_outcome().action.unwrap();
+        session.set_run_context(original_run).unwrap();
         let mut ambiguous = descendant.clone();
         let ambiguity_source = grandchild.mint_notebook_scope_with_lease(None).unwrap();
         let ambiguity_scope = ambiguity_source.scope();

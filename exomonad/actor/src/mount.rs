@@ -1074,6 +1074,31 @@ impl ActorSessionContext {
         imports
     }
 
+    /// Installed facade projections already have a direct import in the
+    /// notebook. Preserve source-only facades, aliases and request additions.
+    pub(crate) fn world_cell_imports(
+        &self,
+        workbench: &SourceImports,
+    ) -> Result<SourceImports, ActorCompileViewError> {
+        let initial = self.source_imports.initial_facades()?;
+        let mut imports = self.selected_source_imports();
+        imports.extend(workbench);
+        if initial.is_empty() {
+            return Ok(imports);
+        }
+        let installed = initial
+            .iter()
+            .filter_map(MaterializedFacade::projection)
+            .map(|projection| projection.module_name())
+            .collect::<std::collections::BTreeSet<_>>();
+        Ok(SourceImports::from_specs(
+            imports
+                .specs()
+                .iter()
+                .filter(|spec| !installed.contains(spec.as_str())),
+        ))
+    }
+
     pub(crate) fn compile_view_with_inputs(
         &self,
         session: SessionCompileView,
