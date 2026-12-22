@@ -75,6 +75,7 @@ pub struct DescriptorSpace {
     descriptors: HashMap<usize, Arc<ObjectDescriptor>>,
     object_starts: Vec<u64>,
     root_slots: Vec<usize>,
+    selected_slots: Vec<usize>,
     updated_visited: Vec<u64>,
     updated_path: Vec<usize>,
     external_payloads: HashMap<usize, ExternalStorageKind>,
@@ -189,6 +190,7 @@ impl DescriptorSpace {
             descriptors: owners,
             object_starts: Vec::new(),
             root_slots: Vec::new(),
+            selected_slots: Vec::new(),
             updated_visited: Vec::new(),
             updated_path: Vec::new(),
             external_payloads: HashMap::new(),
@@ -203,10 +205,7 @@ impl DescriptorSpace {
     /// the number of source objects the copy may forward (the destination
     /// capacity divided by the smallest object plus the longest updated
     /// chain); reserved here so no forwarding write allocates.
-    pub(crate) fn begin_forwarding_log(
-        &mut self,
-        objects: usize,
-    ) -> Result<(), DescriptorTraceError> {
+    fn begin_forwarding_log(&mut self, objects: usize) -> Result<(), DescriptorTraceError> {
         let mut log = Vec::new();
         log.try_reserve_exact(objects)
             .map_err(|_| DescriptorTraceError::MetadataAllocation)?;
@@ -220,7 +219,7 @@ impl DescriptorSpace {
     ///
     /// # Safety
     /// Every logged object is still allocated at the logged address.
-    pub(crate) unsafe fn restore_forwarding_log(&mut self) {
+    unsafe fn restore_forwarding_log(&mut self) {
         let Some(log) = self.forwarding_log.take() else {
             return;
         };
@@ -371,18 +370,6 @@ impl DescriptorSpace {
         Ok(self)
     }
 
-    fn prepare_roots(&mut self, root_ptrs: &[*mut *mut u8]) -> Result<(), DescriptorTraceError> {
-        self.root_slots.clear();
-        self.root_slots
-            .try_reserve(root_ptrs.len())
-            .map_err(|_| DescriptorTraceError::MetadataAllocation)?;
-        self.root_slots
-            .extend(root_ptrs.iter().map(|&slot| slot as usize));
-        self.root_slots.sort_unstable();
-        self.root_slots.dedup();
-        Ok(())
-    }
-
     fn prepare_starts(&mut self, used: usize) -> Result<(), DescriptorTraceError> {
         let words = bitmap_words(used)?;
         if words > self.object_starts.len() {
@@ -459,10 +446,6 @@ impl DescriptorSpace {
         self.static_reference(encoded)
     }
 
-    fn root_slot_overlaps_static(&self, address: usize) -> bool {
-        self.static_catalog.borrow().overlaps_slot(address)
-    }
-
     /// Shared only with the prepared machine's non-moving observer. The
     /// `Rc<RefCell<_>>` preserves one catalog owner while collection mutates
     /// it exclusively and observation holds an immutable borrow at a
@@ -481,7 +464,7 @@ impl DescriptorSpace {
 /// readable-extent bound and the updated-chain visited set are the only
 /// places the two differ; the Cheney loop, the `Forwarded` header protocol
 /// and the exact-start destination admission are shared.
-pub(crate) enum CopySource<'a> {
+enum CopySource<'a> {
     Region { base: usize, end: usize },
     Arenas(&'a dyn DescriptorSourceSpace),
 }
@@ -579,58 +562,175 @@ fn bitmap_words(bytes: usize) -> Result<usize, DescriptorTraceError> {
         .ok_or(DescriptorTraceError::InvalidRange)
 }
 
-/// Authenticate the complete initialized source region and reserve the
-/// scratch needed by a subsequent descriptor copy.  This is deliberately a
-/// separate phase from [`copy_prevalidated_descriptor_graph`]: promotion runs
-/// it for every destination before the first source header is forwarded.
-///
-/// The source-start bitmap and all-root slot scratch remain valid after this
-/// function returns.  A later selective copy may replace the active root set
-/// without allocating, while retaining the authenticated source bitmap.
-pub(crate) unsafe fn prepare_descriptor_copy(
-    root_ptrs: &[*mut *mut u8],
-    from_start: *const u8,
-    from_used: usize,
-    tospace: &mut [u8],
-    descriptors: &mut DescriptorSpace,
-) -> Result<(), DescriptorTraceError> {
-    let from_base = from_start as usize;
-    let from_end = from_base
-        .checked_add(from_used)
-        .ok_or(DescriptorTraceError::InvalidRange)?;
-    let to_base = tospace.as_mut_ptr() as usize;
-    let to_end = to_base
+/// Both promotion destinations consume one authenticated nursery. Their
+/// slot addresses stay fixed while the pointed-to values move. The selected
+/// pass touches only its own slots, including when it finds an external
+/// payload. Sibling fixup then uses the entire original snapshot.
+#[derive(Clone, Copy)]
+enum Roots {
+    Complete,
+    Selected,
+}
+
+impl Roots {
+    fn slots(self, space: &DescriptorSpace) -> &[usize] {
+        match self {
+            Self::Complete => &space.root_slots,
+            Self::Selected => &space.selected_slots,
+        }
+    }
+}
+
+/// A copy holds the validated destination and an exclusive borrow of the
+/// authenticated source map and root slots until it consumes them.
+pub(super) struct PreparedCopy<'a> {
+    source: CopySource<'a>,
+    tospace: &'a mut [u8],
+    descriptors: &'a mut DescriptorSpace,
+}
+
+impl PreparedCopy<'_> {
+    /// # Safety
+    /// The caller must keep the raw source and every root slot live and
+    /// exclusively owned from preparation through this copy. When promotion
+    /// has already forwarded objects, admission must include its sealed arena.
+    pub(super) unsafe fn copy(
+        self,
+        admitted: Option<&dyn DescriptorOldSpace>,
+        external: Option<&dyn ExternalPayloadOwner>,
+    ) -> Result<CopyResult, DescriptorTraceError> {
+        copy_prevalidated_from_source(
+            Roots::Complete,
+            &self.source,
+            self.tospace,
+            self.descriptors,
+            admitted,
+            external,
+        )
+    }
+
+    pub(super) fn visited_external_payloads(
+        &self,
+    ) -> impl Iterator<Item = (usize, ExternalStorageKind)> + '_ {
+        self.descriptors.visited_external_payloads()
+    }
+}
+
+pub(super) struct PreparedPromotion<'a, 'd> {
+    siblings: PreparedCopy<'a>,
+    destination: &'d mut [u8],
+}
+
+impl<'a> PreparedPromotion<'a, '_> {
+    /// # Safety
+    /// Hold the same exclusive root set and source through this copy, arena
+    /// sealing and the returned sibling pass. No mutator may run between them.
+    pub(super) unsafe fn promote(
+        self,
+        previous: Option<&dyn DescriptorOldSpace>,
+        external: Option<&dyn ExternalPayloadOwner>,
+    ) -> Result<(CopyResult, PreparedCopy<'a>), DescriptorTraceError> {
+        let copy = self.siblings;
+        let promoted = copy_prevalidated_from_source(
+            Roots::Selected,
+            &copy.source,
+            self.destination,
+            copy.descriptors,
+            previous,
+            external,
+        )?;
+        Ok((promoted, copy))
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Extent {
+    Whole,
+    Reachable,
+}
+
+fn check_destination(
+    source: &CopySource<'_>,
+    tospace: &[u8],
+    extent: Extent,
+) -> Result<std::ops::Range<usize>, DescriptorTraceError> {
+    let start = tospace.as_ptr() as usize;
+    let end = start
         .checked_add(tospace.len())
         .ok_or(DescriptorTraceError::InvalidRange)?;
-    if !from_base.is_multiple_of(8)
-        || !to_base.is_multiple_of(8)
-        || !from_used.is_multiple_of(8)
-        || (from_base < to_end && to_base < from_end)
-    {
+    let bytes = source.bytes();
+    if !start.is_multiple_of(8) || source.overlaps_range(start, end) || !bytes.is_multiple_of(8) {
         return Err(DescriptorTraceError::InvalidRange);
     }
-    if tospace.len() < from_used {
+    if matches!(extent, Extent::Whole) && tospace.len() < bytes {
         return Err(DescriptorTraceError::InsufficientSpace {
-            required: from_used,
+            required: bytes,
             available: tospace.len(),
         });
     }
+    Ok(start..end)
+}
 
-    descriptors.prepare_roots(root_ptrs)?;
-    for index in 0..descriptors.root_slots.len() {
-        let address = descriptors.root_slots[index];
+fn check_slots(
+    descriptors: &DescriptorSpace,
+    source: &CopySource<'_>,
+    destinations: &[std::ops::Range<usize>],
+) -> Result<(), DescriptorTraceError> {
+    let catalog = descriptors.static_catalog.borrow();
+    for &address in &descriptors.root_slots {
         let end = address
             .checked_add(std::mem::size_of::<*mut u8>())
             .ok_or(DescriptorTraceError::InvalidRange)?;
+
         if address == 0
-            || (address < from_end && from_base < end)
-            || (address < to_end && to_base < end)
-            || descriptors.root_slot_overlaps_static(address)
+            || !address.is_multiple_of(std::mem::align_of::<*mut u8>())
+            || source.covers_slot(address)
+            || destinations
+                .iter()
+                .any(|dst| address < dst.end && dst.start < end)
+            || catalog.overlaps_slot(address)
         {
             return Err(DescriptorTraceError::InvalidRange);
         }
     }
+    Ok(())
+}
 
+fn region(
+    from_start: *const u8,
+    from_used: usize,
+) -> Result<CopySource<'static>, DescriptorTraceError> {
+    let base = from_start as usize;
+    let end = base
+        .checked_add(from_used)
+        .ok_or(DescriptorTraceError::InvalidRange)?;
+    if !base.is_multiple_of(8) || (base == 0 && from_used > 0) {
+        return Err(DescriptorTraceError::InvalidRange);
+    }
+    Ok(CopySource::Region { base, end })
+}
+
+fn prepare_slots(
+    slots: &mut Vec<usize>,
+    ptrs: &[*mut *mut u8],
+) -> Result<(), DescriptorTraceError> {
+    slots.clear();
+    slots
+        .try_reserve(ptrs.len())
+        .map_err(|_| DescriptorTraceError::MetadataAllocation)?;
+    slots.extend(ptrs.iter().map(|&slot| slot as usize));
+    slots.sort_unstable();
+    slots.dedup();
+    Ok(())
+}
+
+/// Authenticate every initialized object once before either copy is allowed
+/// to write a forwarding header. The bitmap survives both copy phases.
+unsafe fn prepare_nursery(
+    from_base: usize,
+    from_used: usize,
+    descriptors: &mut DescriptorSpace,
+) -> Result<(), DescriptorTraceError> {
     descriptors.prepare_starts(from_used)?;
     let mut offset = 0;
     let mut external_handles = 0usize;
@@ -681,257 +781,152 @@ pub(crate) unsafe fn prepare_descriptor_copy(
     Ok(())
 }
 
-/// Reserve the scratch a copy out of a [`DescriptorSourceSpace`] needs, and
-/// authenticate its root slots, before the first source header is forwarded.
-///
-/// The source's own sealed metadata already proves its object starts and
-/// extents (`DescriptorArena::seal`), so this reserves only what the copy
-/// itself consumes: the root-slot list, the updated-chain path, and one
-/// external-payload entry per external object the source may expose.
-/// `external_handles` is the source's own count of external objects.
-pub(crate) unsafe fn prepare_descriptor_copy_from_space(
+unsafe fn prepare_descriptor_copy<'a>(
     root_ptrs: &[*mut *mut u8],
-    source: &dyn DescriptorSourceSpace,
-    external_handles: usize,
-    tospace: &mut [u8],
-    descriptors: &mut DescriptorSpace,
-) -> Result<(), DescriptorTraceError> {
-    prepare_copy_from_space(
-        root_ptrs,
+    from_start: *const u8,
+    from_used: usize,
+    tospace: &'a mut [u8],
+    descriptors: &'a mut DescriptorSpace,
+) -> Result<PreparedCopy<'a>, DescriptorTraceError> {
+    let source = region(from_start, from_used)?;
+    let destination = check_destination(&source, tospace, Extent::Whole)?;
+    prepare_slots(&mut descriptors.root_slots, root_ptrs)?;
+    check_slots(descriptors, &source, &[destination])?;
+
+    prepare_nursery(from_start as usize, from_used, descriptors)?;
+    Ok(PreparedCopy {
         source,
-        external_handles,
         tospace,
         descriptors,
-        true,
-    )
+    })
 }
 
-/// [`prepare_descriptor_copy_from_space`] for a copy of one reachable
-/// subgraph rather than the whole source: the destination need not hold
-/// every source byte, and a subgraph that does not fit surfaces as
-/// `InsufficientSpace` from the copy itself.
-pub(crate) unsafe fn prepare_reachable_copy_from_space(
-    root_ptrs: &[*mut *mut u8],
-    source: &dyn DescriptorSourceSpace,
-    external_handles: usize,
-    tospace: &mut [u8],
-    descriptors: &mut DescriptorSpace,
-) -> Result<(), DescriptorTraceError> {
-    prepare_copy_from_space(
-        root_ptrs,
-        source,
-        external_handles,
-        tospace,
-        descriptors,
-        false,
-    )
-}
-
-unsafe fn prepare_copy_from_space(
-    root_ptrs: &[*mut *mut u8],
-    source: &dyn DescriptorSourceSpace,
-    external_handles: usize,
-    tospace: &mut [u8],
-    descriptors: &mut DescriptorSpace,
-    whole_source: bool,
-) -> Result<(), DescriptorTraceError> {
-    let source = CopySource::Arenas(source);
-    let source_bytes = source.bytes();
-    let to_base = tospace.as_mut_ptr() as usize;
-    let to_end = to_base
-        .checked_add(tospace.len())
-        .ok_or(DescriptorTraceError::InvalidRange)?;
-    if !to_base.is_multiple_of(8)
-        || !source_bytes.is_multiple_of(8)
-        || source.overlaps_range(to_base, to_end)
+pub(super) unsafe fn prepare_promotion<'a, 'd>(
+    selected: &[*mut *mut u8],
+    all_roots: &[*mut *mut u8],
+    from_start: *const u8,
+    from_used: usize,
+    destination: &'d mut [u8],
+    nursery_spare: &'a mut [u8],
+    descriptors: &'a mut DescriptorSpace,
+) -> Result<PreparedPromotion<'a, 'd>, DescriptorTraceError> {
+    let source = region(from_start, from_used)?;
+    let promoted = check_destination(&source, destination, Extent::Whole)?;
+    let spare = check_destination(&source, nursery_spare, Extent::Whole)?;
+    prepare_slots(&mut descriptors.root_slots, all_roots)?;
+    prepare_slots(&mut descriptors.selected_slots, selected)?;
+    if descriptors
+        .selected_slots
+        .iter()
+        .any(|addr| descriptors.root_slots.binary_search(addr).is_err())
     {
         return Err(DescriptorTraceError::InvalidRange);
     }
-    if whole_source && tospace.len() < source_bytes {
-        return Err(DescriptorTraceError::InsufficientSpace {
-            required: source_bytes,
-            available: tospace.len(),
-        });
-    }
+    check_slots(descriptors, &source, &[promoted, spare])?;
+    prepare_nursery(from_start as usize, from_used, descriptors)?;
+    Ok(PreparedPromotion {
+        destination,
+        siblings: PreparedCopy {
+            source,
+            tospace: nursery_spare,
+            descriptors,
+        },
+    })
+}
 
-    descriptors.prepare_roots(root_ptrs)?;
-    for index in 0..descriptors.root_slots.len() {
-        let address = descriptors.root_slots[index];
-        let end = address
-            .checked_add(std::mem::size_of::<*mut u8>())
-            .ok_or(DescriptorTraceError::InvalidRange)?;
-        // A root slot inside the retiring source would be freed under the
-        // rewritten root; a slot inside the destination has no owner yet.
-        if address == 0
-            || source.covers_slot(address)
-            || (address < to_end && to_base < end)
-            || descriptors.root_slot_overlaps_static(address)
-        {
-            return Err(DescriptorTraceError::InvalidRange);
-        }
-    }
-    descriptors.prepare_updated_path(source_bytes)?;
+/// Sealed arenas already own an exact start map. Only the path, roots
+/// and external payload scratch need preparation for this copy.
+fn prepare_arenas<'a>(
+    root_ptrs: &[*mut *mut u8],
+    source: &'a dyn DescriptorSourceSpace,
+    external_handles: usize,
+    tospace: &'a mut [u8],
+    descriptors: &'a mut DescriptorSpace,
+    extent: Extent,
+) -> Result<PreparedCopy<'a>, DescriptorTraceError> {
+    let source = CopySource::Arenas(source);
+    let destination = check_destination(&source, tospace, extent)?;
+    prepare_slots(&mut descriptors.root_slots, root_ptrs)?;
+    check_slots(descriptors, &source, &[destination])?;
+
+    descriptors.prepare_updated_path(source.bytes())?;
     descriptors.external_payloads.clear();
     descriptors
         .external_payloads
         .try_reserve(external_handles)
         .map_err(|_| DescriptorTraceError::MetadataAllocation)?;
-    Ok(())
-}
-
-/// Select a previously prepared root subset without reserving or allocating.
-unsafe fn select_prepared_roots(
-    root_ptrs: &[*mut *mut u8],
-    descriptors: &mut DescriptorSpace,
-) -> Result<(), DescriptorTraceError> {
-    if root_ptrs.len() > descriptors.root_slots.capacity() {
-        return Err(DescriptorTraceError::MetadataAllocation);
-    }
-    descriptors.root_slots.clear();
-    descriptors
-        .root_slots
-        .extend(root_ptrs.iter().map(|&slot| slot as usize));
-    descriptors.root_slots.sort_unstable();
-    descriptors.root_slots.dedup();
-    Ok(())
-}
-
-/// Copy a graph after [`prepare_descriptor_copy`] has authenticated the source
-/// generation.  `admitted` is consulted for already-forwarded source objects
-/// and for external old/static targets; ordinary Cheney collection passes
-/// `None`, preserving its rejection of preexisting forwarding headers.
-pub(crate) unsafe fn copy_prevalidated_descriptor_graph(
-    root_ptrs: &[*mut *mut u8],
-    from_start: *const u8,
-    from_used: usize,
-    tospace: &mut [u8],
-    descriptors: &mut DescriptorSpace,
-    admitted: Option<&dyn crate::descriptor_region::DescriptorOldSpace>,
-) -> Result<CopyResult, DescriptorTraceError> {
-    copy_prevalidated_descriptor_graph_with_external(
-        root_ptrs,
-        from_start,
-        from_used,
+    Ok(PreparedCopy {
+        source,
         tospace,
         descriptors,
-        admitted,
-        None,
+    })
+}
+
+pub(super) fn prepare_descriptor_copy_from_space<'a>(
+    root_ptrs: &[*mut *mut u8],
+    source: &'a dyn DescriptorSourceSpace,
+    external_handles: usize,
+    tospace: &'a mut [u8],
+    descriptors: &'a mut DescriptorSpace,
+) -> Result<PreparedCopy<'a>, DescriptorTraceError> {
+    prepare_arenas(
+        root_ptrs,
+        source,
+        external_handles,
+        tospace,
+        descriptors,
+        Extent::Whole,
     )
 }
 
-/// Copy a graph after source authentication, optionally expanding external
-/// payload edges through the invocation-owned payload owner. This is the same
-/// Cheney copier as the managed-only path; the owner only supplies additional
-/// bounded edge slots when an external descriptor is scanned.
-pub(crate) unsafe fn copy_prevalidated_descriptor_graph_with_external(
+/// Export only the reachable subgraph. The destination can be smaller than
+/// the source. Restore the live source on every result including a short copy.
+pub(super) unsafe fn copy_reachable_from_space(
     root_ptrs: &[*mut *mut u8],
-    from_start: *const u8,
-    from_used: usize,
+    source: &dyn DescriptorSourceSpace,
+    external_handles: usize,
     tospace: &mut [u8],
     descriptors: &mut DescriptorSpace,
-    admitted: Option<&dyn DescriptorOldSpace>,
-    external: Option<&dyn ExternalPayloadOwner>,
+    external: &dyn ExternalPayloadOwner,
 ) -> Result<CopyResult, DescriptorTraceError> {
-    let from_base = from_start as usize;
-    let from_end = from_base
-        .checked_add(from_used)
+    // Budget one log record for every possible copied object plus the
+    // longest updated chain that can forward without copying.
+    let objects = (tospace.len() / 16)
+        .checked_add(source.source_bytes() / 16)
+        .and_then(|n| n.checked_add(1))
         .ok_or(DescriptorTraceError::InvalidRange)?;
-    if !from_base.is_multiple_of(8) || !from_used.is_multiple_of(8) {
-        return Err(DescriptorTraceError::InvalidRange);
-    }
-    copy_prevalidated_from_source(
+    let copy = prepare_arenas(
         root_ptrs,
-        &CopySource::Region {
-            base: from_base,
-            end: from_end,
-        },
+        source,
+        external_handles,
         tospace,
         descriptors,
-        admitted,
-        external,
-        true,
-    )
-}
-
-/// Copy out of a source space (the retiring descriptor arenas) after
-/// [`prepare_descriptor_copy_from_space`] has reserved this copy's scratch.
-/// Membership and the updated-chain visited set come from the source itself;
-/// everything else is the shared Cheney loop.
-pub(crate) unsafe fn copy_prevalidated_descriptor_graph_from_space(
-    root_ptrs: &[*mut *mut u8],
-    source: &dyn DescriptorSourceSpace,
-    tospace: &mut [u8],
-    descriptors: &mut DescriptorSpace,
-    admitted: Option<&dyn DescriptorOldSpace>,
-    external: Option<&dyn ExternalPayloadOwner>,
-) -> Result<CopyResult, DescriptorTraceError> {
-    copy_prevalidated_from_source(
-        root_ptrs,
-        &CopySource::Arenas(source),
-        tospace,
-        descriptors,
-        admitted,
-        external,
-        true,
-    )
-}
-
-/// Copy the subgraph reachable from `root_ptrs` out of a source space into
-/// a destination that need not hold the whole source; prepared by
-/// [`prepare_reachable_copy_from_space`]. Used by `gc::evacuate`, which
-/// restores the source's forwarded headers afterwards.
-pub(crate) unsafe fn copy_reachable_from_space(
-    root_ptrs: &[*mut *mut u8],
-    source: &dyn DescriptorSourceSpace,
-    tospace: &mut [u8],
-    descriptors: &mut DescriptorSpace,
-    admitted: Option<&dyn DescriptorOldSpace>,
-    external: Option<&dyn ExternalPayloadOwner>,
-) -> Result<CopyResult, DescriptorTraceError> {
-    copy_prevalidated_from_source(
-        root_ptrs,
-        &CopySource::Arenas(source),
-        tospace,
-        descriptors,
-        admitted,
-        external,
-        false,
-    )
+        Extent::Reachable,
+    )?;
+    copy.descriptors.begin_forwarding_log(objects)?;
+    let outcome = copy.copy(None, Some(external));
+    descriptors.restore_forwarding_log();
+    outcome
 }
 
 unsafe fn copy_prevalidated_from_source(
-    root_ptrs: &[*mut *mut u8],
+    roots: Roots,
     source: &CopySource<'_>,
     tospace: &mut [u8],
     descriptors: &mut DescriptorSpace,
     admitted: Option<&dyn DescriptorOldSpace>,
     external: Option<&dyn ExternalPayloadOwner>,
-    whole_source: bool,
 ) -> Result<CopyResult, DescriptorTraceError> {
     descriptors.copy_failure = None;
     descriptors.copy_indirection = None;
-    let source_bytes = source.bytes();
     let to_base = tospace.as_mut_ptr() as usize;
-    let to_end = to_base
-        .checked_add(tospace.len())
-        .ok_or(DescriptorTraceError::InvalidRange)?;
-    if !to_base.is_multiple_of(8) || source.overlaps_range(to_base, to_end) {
-        return Err(DescriptorTraceError::InvalidRange);
-    }
-    if whole_source && tospace.len() < source_bytes {
-        return Err(DescriptorTraceError::InsufficientSpace {
-            required: source_bytes,
-            available: tospace.len(),
-        });
-    }
     // External payload expansion is copy-phase scratch. A promotion has two
     // independent copies, and growth recopies begin a fresh phase as well.
     descriptors.external_payloads.clear();
-    select_prepared_roots(root_ptrs, descriptors)?;
 
     let mut free = 0;
-    for index in 0..descriptors.root_slots.len() {
-        let address = descriptors.root_slots[index];
+    for index in 0..roots.slots(descriptors).len() {
+        let address = roots.slots(descriptors)[index];
         let slot = address as *mut *mut u8;
         let value = std::ptr::read(slot).cast::<u8>() as usize;
         descriptors.copy_indirection = None;
@@ -972,8 +967,8 @@ unsafe fn copy_prevalidated_from_source(
                 for slot in slots {
                     // A payload slot captured in the initial root snapshot was
                     // already evacuated above. Do not rewrite it a second time.
-                    if descriptors
-                        .root_slots
+                    if roots
+                        .slots(descriptors)
                         .binary_search(&(slot as usize))
                         .is_ok()
                     {
@@ -1078,8 +1073,8 @@ pub unsafe fn cheney_copy_descriptors(
     tospace: &mut [u8],
     descriptors: &mut DescriptorSpace,
 ) -> Result<CopyResult, DescriptorTraceError> {
-    prepare_descriptor_copy(root_ptrs, from_start, from_used, tospace, descriptors)?;
-    copy_prevalidated_descriptor_graph(root_ptrs, from_start, from_used, tospace, descriptors, None)
+    prepare_descriptor_copy(root_ptrs, from_start, from_used, tospace, descriptors)?
+        .copy(None, None)
 }
 
 /// Descriptor collection with an invocation-owned exact-start old-space
@@ -1099,15 +1094,8 @@ pub unsafe fn cheney_copy_descriptors_with_admission(
     descriptors: &mut DescriptorSpace,
     admitted: &dyn crate::descriptor_region::DescriptorOldSpace,
 ) -> Result<CopyResult, DescriptorTraceError> {
-    prepare_descriptor_copy(root_ptrs, from_start, from_used, tospace, descriptors)?;
-    copy_prevalidated_descriptor_graph(
-        root_ptrs,
-        from_start,
-        from_used,
-        tospace,
-        descriptors,
-        Some(admitted),
-    )
+    prepare_descriptor_copy(root_ptrs, from_start, from_used, tospace, descriptors)?
+        .copy(Some(admitted), None)
 }
 
 /// Copy with authenticated external payload edges. A shared payload expands
@@ -1127,16 +1115,8 @@ pub unsafe fn cheney_copy_descriptors_with_external(
     admitted: Option<&dyn crate::descriptor_region::DescriptorOldSpace>,
     external: &dyn ExternalPayloadOwner,
 ) -> Result<CopyResult, DescriptorTraceError> {
-    prepare_descriptor_copy(root_ptrs, from_start, from_used, tospace, descriptors)?;
-    copy_prevalidated_descriptor_graph_with_external(
-        root_ptrs,
-        from_start,
-        from_used,
-        tospace,
-        descriptors,
-        admitted,
-        Some(external),
-    )
+    prepare_descriptor_copy(root_ptrs, from_start, from_used, tospace, descriptors)?
+        .copy(admitted, Some(external))
 }
 
 #[allow(

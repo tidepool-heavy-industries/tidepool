@@ -8,8 +8,8 @@
 //! Arena compaction ([`compact_descriptor_arenas`]) is the same copy with its
 //! SOURCE generalized from one nursery range to a set of retiring arenas. It
 //! shares the Cheney loop, the `Forwarded` header protocol and this module's
-//! failure discipline: every fallible step precedes the first mutation, and a
-//! failure after copying began retires the invocation while retaining both
+//! failure discipline. Preparation refusals leave both spaces untouched.
+//! A failure after copying starts retires the invocation and retains both
 //! spaces.
 
 use super::raw::{self, CopyFailureOrigin, DescriptorSpace};
@@ -182,41 +182,28 @@ unsafe fn promote_and_fixup_inner(
     external: Option<&dyn ExternalPayloadOwner>,
 ) -> Result<PromotionResult, PromotionFailure> {
     use PromotionFailure::{Incomplete, Preparation};
-    if selected.iter().any(|slot| !all_roots.contains(slot)) {
-        return Err(Preparation(DescriptorTraceError::InvalidRange));
-    }
-    // Both preparations happen before forwarding. The complete snapshot sizes
-    // reusable root scratch for either copy. The second source validation still
-    // rejects Forwarded, so a caller cannot smuggle a fabricated relocation in.
-    raw::prepare_descriptor_copy(
+    let both = raw::prepare_promotion(
+        selected,
         all_roots,
         from_start,
         from_used,
         destination.destination(),
+        nursery_spare,
         descriptors,
     )
     .map_err(Preparation)?;
-    raw::prepare_descriptor_copy(all_roots, from_start, from_used, nursery_spare, descriptors)
-        .map_err(Preparation)?;
-
-    let promoted = raw::copy_prevalidated_descriptor_graph_with_external(
-        selected,
-        from_start,
-        from_used,
-        destination.destination(),
-        descriptors,
-        previous,
-        external,
-    )
-    .map_err(|cause| {
-        Incomplete(PromotionDiagnostic::copying(
-            PromotionPhase::SelectedGraph,
-            cause,
-            descriptors,
-        ))
-    })?;
+    let (promoted, siblings) = match both.promote(previous, external) {
+        Ok(result) => result,
+        Err(cause) => {
+            return Err(Incomplete(PromotionDiagnostic::copying(
+                PromotionPhase::SelectedGraph,
+                cause,
+                descriptors,
+            )))
+        }
+    };
     let mut promoted_external_payloads = Vec::new();
-    let payload_count = descriptors.visited_external_payloads().count();
+    let payload_count = siblings.visited_external_payloads().count();
     promoted_external_payloads
         .try_reserve(payload_count)
         .map_err(|_| {
@@ -224,7 +211,7 @@ unsafe fn promote_and_fixup_inner(
                 DescriptorTraceError::MetadataAllocation,
             ))
         })?;
-    promoted_external_payloads.extend(descriptors.visited_external_payloads());
+    promoted_external_payloads.extend(siblings.visited_external_payloads());
     destination
         .seal(promoted.bytes_copied)
         .map_err(|cause| Incomplete(PromotionDiagnostic::post_copy(cause)))?;
@@ -236,16 +223,7 @@ unsafe fn promote_and_fixup_inner(
     // promotion. Only this operation has written Forwarded states since then.
     // Updated compression may point at a different descriptor, including an
     // already admitted static/old target; exact-target admission is the proof.
-    let nursery = raw::copy_prevalidated_descriptor_graph_with_external(
-        all_roots,
-        from_start,
-        from_used,
-        nursery_spare,
-        descriptors,
-        Some(&admitted),
-        external,
-    )
-    .map_err(|cause| {
+    let nursery = siblings.copy(Some(&admitted), external).map_err(|cause| {
         Incomplete(PromotionDiagnostic::copying(
             PromotionPhase::SiblingFixup,
             cause,
@@ -296,22 +274,15 @@ pub unsafe fn compact_descriptor_arenas(
     external: &dyn ExternalPayloadOwner,
 ) -> Result<CompactionResult, PromotionFailure> {
     use PromotionFailure::{Incomplete, Preparation};
-    raw::prepare_descriptor_copy_from_space(
+    let copied = raw::prepare_descriptor_copy_from_space(
         roots,
         source,
         external_handles,
         destination.destination(),
         descriptors,
     )
-    .map_err(Preparation)?;
-    let copied = raw::copy_prevalidated_descriptor_graph_from_space(
-        roots,
-        source,
-        destination.destination(),
-        descriptors,
-        admitted,
-        Some(external),
-    )
+    .map_err(Preparation)?
+    .copy(admitted, Some(external))
     .map_err(|cause| {
         Incomplete(PromotionDiagnostic::copying(
             PromotionPhase::ArenaCompaction,
@@ -412,6 +383,19 @@ mod tests {
 
     #[test]
     fn selected_promotion_repairs_unpromoted_sibling_alias() {
+        check_shared_child(1, 1);
+    }
+
+    #[test]
+    fn repeated_promotion_selection_is_independent_of_root_scratch_capacity() {
+        // A caller can select the same physical slot through several aliases.
+        // Keep the complete snapshot small enough that its scratch cannot
+        // incidentally accommodate all those aliases.
+        check_shared_child(129, 1);
+        check_shared_child(3, 11);
+    }
+
+    fn check_shared_child(selections: usize, aliases: usize) {
         let descriptor = descriptor();
         let extent = descriptor.allocation_extent() as usize;
         let source_bytes = extent * 3;
@@ -434,7 +418,8 @@ mod tests {
             &mut selected_root as *mut *mut u8,
             &mut sibling_root as *mut *mut u8,
         ];
-        let selected = [all_roots[0]];
+        let selected = vec![all_roots[0]; selections];
+        let all_roots = all_roots.repeat(aliases);
         let result = unsafe {
             promote_and_fixup(
                 &selected,
@@ -470,6 +455,124 @@ mod tests {
             untag(destination.destination().as_ptr() as usize + extent)
         );
         let _ = c;
+    }
+
+    /// Exhaust all three-node functional graphs (including cycles, shared
+    /// children, and null leaves) and every subset of their root slots. Keep
+    /// the scratch across changing graphs to exercise both shrinking sets.
+    #[test]
+    fn promotion_and_fixup_partition_the_reachable_graph_by_physical_slot() {
+        let descriptor = descriptor();
+        let extent = descriptor.allocation_extent() as usize;
+        let bytes = 3 * extent;
+        let mut descriptors = DescriptorSpace::new([descriptor.clone()]).unwrap();
+        for graph in 0..64usize {
+            let edges = [0, 1, 2].map(|i| (graph >> (2 * i)) & 3);
+            for mask in 0..8usize {
+                let mut promoted = mask;
+                for _ in 0..3 {
+                    for (i, &to) in edges.iter().enumerate() {
+                        if promoted & (1 << i) != 0 && to < 3 {
+                            promoted |= 1 << to;
+                        }
+                    }
+                }
+                let mut source = vec![0u64; bytes / 8];
+                let mut spare = vec![0u64; bytes / 8];
+                let mut arena = DescriptorArena::reserve(bytes, [descriptor.clone()]).unwrap();
+                let base = source.as_mut_ptr().cast::<u8>();
+                let mut roots = [0, 1, 2].map(|i| unsafe {
+                    let child = if edges[i] == 3 {
+                        std::ptr::null_mut()
+                    } else {
+                        (base.add(edges[i] * extent) as usize | usize::from(descriptor.tag()))
+                            as *mut u8
+                    };
+                    write_node(base, i * extent, &descriptor, child)
+                });
+                let slots = roots.each_mut().map(std::ptr::from_mut);
+                let all = [slots[1], slots[0], slots[1], slots[2]];
+                let selection: Vec<_> = [2, 0, 1, 0, 2]
+                    .into_iter()
+                    .filter(|&i| mask & (1 << i) != 0)
+                    .map(|i| slots[i])
+                    .collect();
+                let result = unsafe {
+                    promote_and_fixup(
+                        &selection,
+                        &all,
+                        base,
+                        bytes,
+                        std::slice::from_raw_parts_mut(spare.as_mut_ptr().cast(), bytes),
+                        &mut arena,
+                        &mut descriptors,
+                        None,
+                    )
+                }
+                .unwrap();
+                assert_eq!(
+                    result.promoted_bytes,
+                    extent * promoted.count_ones() as usize
+                );
+                assert_eq!(result.nursery_bytes, bytes - result.promoted_bytes);
+                let mut seen = std::collections::HashSet::new();
+                for (i, &root) in roots.iter().enumerate() {
+                    let (start, len) = if promoted & (1 << i) != 0 {
+                        (arena.allocation_range().start, result.promoted_bytes)
+                    } else {
+                        (spare.as_ptr() as usize, result.nursery_bytes)
+                    };
+                    let raw = untag(root as usize);
+                    assert!(
+                        (start..start + len).contains(&raw) && (raw - start).is_multiple_of(extent)
+                    );
+                    assert!(seen.insert(raw));
+                    // Only read from an exact destination start in the checked prefix.
+                    let child = unsafe {
+                        ((raw + descriptor.trace_offsets()[0] as usize) as *const usize).read()
+                    };
+                    if edges[i] == 3 {
+                        assert_eq!(child, 0);
+                    } else {
+                        assert_eq!(untag(child), untag(roots[edges[i]] as usize));
+                        assert_eq!(tag_of(child), descriptor.tag());
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn short_fixup_destination_refuses_before_promotion() {
+        let descriptor = descriptor();
+        let extent = descriptor.allocation_extent() as usize;
+        let mut source = vec![0u64; extent / 8];
+        let mut spare = vec![0u64; extent / 8 - 1];
+        let mut arena = DescriptorArena::reserve(extent, [descriptor.clone()]).unwrap();
+        let mut descriptors = DescriptorSpace::new([descriptor.clone()]).unwrap();
+        let base = source.as_mut_ptr().cast::<u8>();
+        let mut root = unsafe { write_node(base, 0, &descriptor, std::ptr::null_mut()) };
+        let roots = [std::ptr::from_mut(&mut root)];
+        let initial = source.clone();
+        let rejection = unsafe {
+            promote_and_fixup(
+                &roots,
+                &roots,
+                base,
+                extent,
+                std::slice::from_raw_parts_mut(spare.as_mut_ptr().cast(), extent - 8),
+                &mut arena,
+                &mut descriptors,
+                None,
+            )
+        }
+        .unwrap_err();
+        assert!(matches!(rejection,PromotionFailure::Preparation(
+            DescriptorTraceError::InsufficientSpace{required,available}
+        ) if required==extent && available==extent-8));
+        assert_eq!(initial, source);
+        assert_eq!(root, base);
+        assert_eq!(arena.bytes_used(), 0);
     }
 
     #[test]

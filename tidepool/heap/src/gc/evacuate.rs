@@ -23,9 +23,7 @@ use crate::external_storage::{
     ExternalPayloadOwner, ExternalPointerSlots, ExternalStorageKind, ExternalStorageValidationError,
 };
 use crate::gc::raw::{
-    copy_prevalidated_descriptor_graph_from_space, copy_reachable_from_space,
-    prepare_descriptor_copy_from_space, prepare_reachable_copy_from_space, CopyResult,
-    DescriptorSpace,
+    copy_reachable_from_space, prepare_descriptor_copy_from_space, CopyResult, DescriptorSpace,
 };
 use crate::managed_reference::untag;
 use std::cell::RefCell;
@@ -301,21 +299,14 @@ impl Parcel {
         let mut slots: Vec<*mut u8> = self.roots.iter().map(|&root| root as *mut u8).collect();
         let root_ptrs: Vec<*mut *mut u8> =
             slots.iter_mut().map(|slot| slot as *mut *mut u8).collect();
-        prepare_descriptor_copy_from_space(
+        let copied = prepare_descriptor_copy_from_space(
             &root_ptrs,
             &self.arena,
             self.externals,
             destination.destination(),
             descriptors,
-        )?;
-        let copied = copy_prevalidated_descriptor_graph_from_space(
-            &root_ptrs,
-            &self.arena,
-            destination.destination(),
-            descriptors,
-            admitted,
-            Some(external),
-        )?;
+        )?
+        .copy(admitted, Some(external))?;
         destination.seal(copied.bytes_copied)?;
         Ok((
             slots.into_iter().map(|slot| slot as usize).collect(),
@@ -440,29 +431,14 @@ pub unsafe fn export_reachable(
     let mut arena = DescriptorArena::reserve(capacity, arena_descriptors.iter().cloned())?;
     let mut slots: Vec<*mut u8> = roots.iter().map(|&root| root as *mut u8).collect();
     let root_ptrs: Vec<*mut *mut u8> = slots.iter_mut().map(|slot| slot as *mut *mut u8).collect();
-    prepare_reachable_copy_from_space(
+    let outcome = copy_reachable_from_space(
         &root_ptrs,
         source,
         external_handles,
         arena.destination(),
         descriptors,
-    )?;
-    // Each forwarded object occupies at least 16 destination bytes, plus
-    // the thunks an updated chain forwards without copying.
-    let objects = (capacity / 16)
-        .checked_add(source.source_bytes() / 16)
-        .and_then(|objects| objects.checked_add(1))
-        .ok_or(DescriptorTraceError::InvalidRange)?;
-    descriptors.begin_forwarding_log(objects)?;
-    let outcome = copy_reachable_from_space(
-        &root_ptrs,
-        source,
-        arena.destination(),
-        descriptors,
-        None,
-        Some(&payloads),
+        &payloads,
     );
-    descriptors.restore_forwarding_log();
     match outcome {
         Ok(copied) => {
             arena.seal(copied.bytes_copied)?;
