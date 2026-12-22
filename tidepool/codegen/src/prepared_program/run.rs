@@ -138,6 +138,8 @@ pub enum ExecutionError {
     ForeignExternals,
     #[error("a parcel cannot retain borrowed native code")]
     BorrowedParcelCode,
+    #[error("a non-null address in a parcel value lacks transferable literal storage")]
+    NonTransferableAddress,
     #[error(transparent)]
     Unsupported(#[from] Unsupported),
     #[error("{cause}", cause = .0.cause)]

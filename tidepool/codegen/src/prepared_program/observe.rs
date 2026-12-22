@@ -477,8 +477,14 @@ impl<'a> ObservationHeap<'a> {
         encoded: usize,
         children: &mut Vec<usize>,
         literals: &mut super::static_bytes::LiteralAllocations,
-    ) -> Result<ParcelTraceStep, ObservationFailure> {
-        if let Some(region) = self.statics.admit(encoded, &self.static_metrics)? {
+    ) -> Result<ParcelTraceStep, super::ExecutionError> {
+        let integrity =
+            |error| super::ExecutionError::Observation(ObservationFailure::Integrity(error));
+        if let Some(region) = self
+            .statics
+            .admit(encoded, &self.static_metrics)
+            .map_err(integrity)?
+        {
             return Ok(ParcelTraceStep::Static {
                 region_start: region.address_range().start,
             });
@@ -497,19 +503,19 @@ impl<'a> ObservationHeap<'a> {
                 return Ok(ParcelTraceStep::Updated { target });
             }
             DescriptorState::Evaluating => {
-                return Err(DescriptorTraceError::EvaluatingInParcel {
+                return Err(integrity(DescriptorTraceError::EvaluatingInParcel {
                     address: object as usize,
-                }
-                .into())
+                }))
             }
-            DescriptorState::Forwarded => return Err(DescriptorTraceError::ForwardedObject.into()),
+            DescriptorState::Forwarded => {
+                return Err(integrity(DescriptorTraceError::ForwardedObject))
+            }
             DescriptorState::Live => {}
         }
         if descriptor.kind() == ObjectKind::Continuation {
-            return Err(DescriptorTraceError::ContinuationInParcel {
+            return Err(integrity(DescriptorTraceError::ContinuationInParcel {
                 address: object as usize,
-            }
-            .into());
+            }));
         }
         self.visit_managed_edges(descriptor, object, |child| children.push(child))?;
         // External wrappers carry their own relocated payload. Only live
@@ -522,9 +528,14 @@ impl<'a> ObservationHeap<'a> {
                 let offset = descriptor.payload_base() as usize + field.offset() as usize;
                 let word = read_object(object, descriptor, offset, field.size() as usize)?;
                 if word != 0 {
-                    if let Some(owner) = self.external_owner {
-                        owner.resolve_literal_bytes(|pool| pool.retain_address(word, literals));
-                    }
+                    // A byte-array address is a scalar in its sender. The
+                    // copier can relocate a managed wrapper, but this field
+                    // carries no reference to bind it to the relocated bytes.
+                    self.external_owner
+                        .and_then(|owner| {
+                            owner.resolve_literal_bytes(|pool| pool.retain_address(word, literals))
+                        })
+                        .ok_or(super::ExecutionError::NonTransferableAddress)?;
                 }
             }
         }

@@ -77,7 +77,20 @@ fn owner_constructor() -> ConstructorDecl {
     }
 }
 
-fn keep_alive_wire(garbage_allocations: usize) -> WireProgram {
+#[derive(Clone, Copy)]
+enum Callback {
+    Invoke { garbage_allocations: usize },
+    ExportNull,
+    ExportContents,
+}
+
+fn address_callback(action: Callback) -> WireProgram {
+    let (result, garbage_allocations) = match action {
+        Callback::Invoke {
+            garbage_allocations,
+        } => (RuntimeRep::Word(8), garbage_allocations),
+        Callback::ExportNull | Callback::ExportContents => (RuntimeRep::LiftedRef, 0),
+    };
     let reference = RuntimeRep::UnliftedRef;
     let int = RuntimeRep::Int(64);
     let word = RuntimeRep::Word(8);
@@ -86,7 +99,7 @@ fn keep_alive_wire(garbage_allocations: usize) -> WireProgram {
     wire.signatures = vec![
         Signature {
             arguments: vec![],
-            results: ResultContract::Returns(vec![word]),
+            results: ResultContract::Returns(vec![result]),
         },
         Signature {
             arguments: vec![int, RuntimeRep::Void],
@@ -158,19 +171,30 @@ fn keep_alive_wire(garbage_allocations: usize) -> WireProgram {
         vec![local(10), integer(0), word8(0x7b), Atom::Void],
     ));
     let contents = nodes.len();
-    nodes.push(operation(2, vec![local(10)]));
-    let keep_alive = nodes.len();
-    nodes.push(operation(5, vec![local(10), Atom::Void, local(21)]));
-    let return_marker = nodes.len();
-    nodes.push(ExprFrame::Return(vec![local(50)]));
-    let keep_alive_case = nodes.len();
-    nodes.push(multivalue_case(
-        keep_alive,
-        150,
-        vec![word],
-        vec![ValueId(50)],
-        return_marker,
-    ));
+    nodes.push(match action {
+        Callback::ExportNull => ExprFrame::Return(vec![Atom::Scalar(ScalarLiteral::NullAddress)]),
+        _ => operation(2, vec![local(10)]),
+    });
+    let use_callback = match action {
+        Callback::Invoke { .. } => {
+            let keep_alive = nodes.len();
+            nodes.push(operation(5, vec![local(10), Atom::Void, local(21)]));
+            let return_marker = nodes.len();
+            nodes.push(ExprFrame::Return(vec![local(50)]));
+            nodes.push(multivalue_case(
+                keep_alive,
+                150,
+                vec![word],
+                vec![ValueId(50)],
+                return_marker,
+            ));
+            nodes.len() - 1
+        }
+        Callback::ExportNull | Callback::ExportContents => {
+            nodes.push(ExprFrame::Return(vec![local(21)]));
+            nodes.len() - 1
+        }
+    };
     let callback = nodes.len();
     nodes.push(ExprFrame::Let {
         bindings: Group::NonRecursive(HeapBinding {
@@ -182,7 +206,7 @@ fn keep_alive_wire(garbage_allocations: usize) -> WireProgram {
                 body: callback_body,
             },
         }),
-        body: keep_alive_case,
+        body: use_callback,
     });
     let contents_case = nodes.len();
     nodes.push(multivalue_case(
@@ -396,7 +420,10 @@ fn touch_wire(garbage_allocations: usize) -> WireProgram {
 
 #[test]
 fn keep_alive_retains_external_bytes_during_callback_gc() {
-    let prepared = testing::prepare(keep_alive_wire(16)).expect("lifetime fixture validates");
+    let prepared = testing::prepare(address_callback(Callback::Invoke {
+        garbage_allocations: 16,
+    }))
+    .expect("lifetime fixture validates");
     let linked = link_program(prepared, &MachineImports::default()).expect("fixture links");
     let program = CompiledProgram::compile(&linked).expect("fixture compiles");
     let result = program
@@ -418,6 +445,61 @@ fn keep_alive_retains_external_bytes_during_callback_gc() {
             tidepool_repr::Literal::LitWord(0x7b)
         )]
     ));
+}
+
+#[test]
+fn parcels_allow_null_but_refuse_a_closure_over_machine_local_bytes() {
+    use super::{
+        ExecutionError, PreparedCallOptions, PreparedMachine, PreparedMachineOptions,
+        PreparedResult,
+    };
+    use crate::suspension::RealmId;
+    let options = PreparedMachineOptions { nursery_bytes: 512 };
+    // Generated closures have identical capture layouts. A null field
+    // has no owner, but mutableByteArrayContents# borrows sender storage.
+    let capture = |action| {
+        let prepared = testing::prepare(address_callback(action)).unwrap();
+        let linked = link_program(prepared, &MachineImports::default()).unwrap();
+        let (mut source, id) =
+            PreparedMachine::new(CompiledProgram::compile(&linked).unwrap(), options).unwrap();
+        let batch = source
+            .run_entry_retained(
+                id,
+                ValueId(0),
+                &[],
+                PreparedCallOptions {
+                    observation_budget: 0,
+                    collect_before_observation: false,
+                },
+                RealmId::ROOT,
+            )
+            .unwrap();
+        let [PreparedResult::Managed(value)] = batch.values.as_slice() else {
+            panic!("expected one closure")
+        };
+        (source, *value)
+    };
+    let (mut receiver, null) = capture(Callback::ExportNull);
+    let portable = receiver.export_parcel(null).unwrap();
+    assert_eq!(portable.images().len(), 1);
+    let (mut source, captured) = capture(Callback::ExportContents);
+    let before = source.residency();
+    assert_eq!(source.machine.external_storage_stats().live_objects, 1);
+    let result = source.export_parcel(captured);
+    assert!(
+        matches!(result, Err(ExecutionError::NonTransferableAddress)),
+        "unexpected result: {:?}",
+        result.err()
+    );
+    assert_eq!(source.residency(), before);
+    assert_eq!(
+        source.disposition(),
+        crate::machine_state::MachineDisposition::Reusable
+    );
+    assert!(source.release(captured));
+    drop(receiver);
+    let transferred = source.import_parcel(portable, RealmId::ROOT).unwrap().value;
+    assert!(source.release(transferred));
 }
 
 #[test]
