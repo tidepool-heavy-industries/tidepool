@@ -11,12 +11,8 @@ fn frame(r: &mut impl Read) -> Vec<u8> {
     r.read_exact(&mut b).unwrap();
     b
 }
-fn request(payload: &[u8]) -> Vec<u8> {
-    let text = std::str::from_utf8(payload).unwrap();
-    let bytes: Vec<_> = (0..text.len())
-        .step_by(2)
-        .map(|i| u8::from_str_radix(&text[i..i + 2], 16).unwrap())
-        .collect();
+fn request(bytes: &[u8]) -> Vec<u8> {
+    assert!(bytes.starts_with(b"TPREQ"));
     let mut r = &bytes[17..];
     let mut input = None;
     let mut root = None;
@@ -78,9 +74,12 @@ fn main() {
         return;
     }
     if args.get(1).map(String::as_str) == Some(request_flag) {
-        std::io::stdout()
-            .write_all(&request(args[2].as_bytes()))
-            .unwrap();
+        let text = &args[2];
+        let bytes: Vec<_> = (0..text.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&text[i..i + 2], 16).unwrap())
+            .collect();
+        std::io::stdout().write_all(&request(&bytes)).unwrap();
         return;
     }
     let mut stdin = std::io::stdin();
@@ -98,8 +97,6 @@ fn main() {
             assert_eq!(one, [1]);
             let cwd = String::from_utf8(frame(&mut stdin)).unwrap();
             std::env::set_current_dir(cwd).unwrap();
-            assert_eq!(u32(&mut stdin), 2);
-            let _flag = frame(&mut stdin);
             let out = request(&frame(&mut stdin));
             stdout.write_all(&0i32.to_le_bytes()).unwrap();
             stdout.write_all(&(out.len() as u32).to_le_bytes()).unwrap();

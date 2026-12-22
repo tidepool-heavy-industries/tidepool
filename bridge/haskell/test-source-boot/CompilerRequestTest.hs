@@ -1,6 +1,7 @@
 {-# LANGUAGE ScopedTypeVariables #-}
 module CompilerRequestTest (workerRequestAdmissionBeforeEffects, nativeReceiptIdentityChecks, nativePackageOutputChecks, packageTargetRootDriftRefusal, originalUseClosureChecks, nativeOutputProvenanceChecks, completedRequestHistories, completedRequestCancellation, completedRequestRelease, completedRequestOwnerBoundaries, recoveryOutputPublicationHistory, completedRequestScopeRelease, checkedRequestOwnerBoundaries, compilerScopeCleanupFailure, checkedPublicModuleHistories, worldAcquisitionDiagnostics, worldRequestSlotBoundaries, worldRequestBoundaries, worldMaterializationBoundaries) where
 
+import Data.Char (digitToInt)
 import Tidepool.GhcPipeline (pprNativeInputBasis)
 import Tidepool.RequestCompletion
   ( finishCompletion, captureCompletion, completionResult, completionFailures
@@ -1391,7 +1392,7 @@ workerRequestAdmissionBeforeEffects = withScratch $ \root -> do
       good = workerArgv [Input source, Classify, ClassifyOut verdicts]
   writeFile source "let observed = 41\n"
   let traced = ("TIDEPOOL_LOG","debug") : filter ((/= "TIDEPOOL_LOG") . fst) environment
-  bounded $ withCreateProcess ((command ["--worker-loop-v2", "+RTS", "-I0", "-RTS"])
+  bounded $ withCreateProcess ((command ["--worker-loop-v3", "+RTS", "-I0", "-RTS"])
       {std_in=CreatePipe,std_out=CreatePipe,std_err=CreatePipe,env=Just traced}) $ \input output diagnostics process -> do
     incoming <- maybe (fail "worker stdin missing") pure input
     outgoing <- maybe (fail "worker stdout missing") pure output
@@ -1417,9 +1418,13 @@ workerRequestAdmissionBeforeEffects = withScratch $ \root -> do
           hFlush incoming
           reply <- exact 1
           unless (reply == BS.singleton 1) (fail "worker admission lost BEGIN/END acknowledgement")
+        -- Send exactly the same malformed fields to both transports.
+        unhex [] = []
+        unhex (x:y:rest) = fromIntegral (16 * digitToInt x + digitToInt y) : unhex rest
+        unhex _ = error "odd-length worker fixture"
         request cwd arguments = do
-          BS.hPut incoming (BS.singleton 1 <> frame (BSC.pack cwd) <> word (length arguments)
-            <> foldMap (frame . BSC.pack) arguments)
+          [_,payload] <- pure arguments
+          BS.hPut incoming (BS.singleton 1 <> frame (BSC.pack cwd) <> frame (BS.pack (unhex payload)))
           hFlush incoming
           (,,) <$> readWord <*> readFrame <*> readFrame
     acknowledge 1

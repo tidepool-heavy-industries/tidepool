@@ -4934,7 +4934,7 @@ impl Worker {
             std::env::var("TIDEPOOL_TIMING").ok().as_deref(),
         )?;
         profile.apply_logging_environment(&mut command);
-        command.arg("--worker-loop-v2");
+        command.arg("--worker-loop-v3");
         if matches!(
             build_products_namespace.transport,
             BuildProductsTransport::Daemon
@@ -5076,7 +5076,18 @@ impl Worker {
         let diagnostics = self.build_products_namespace.place(cwd, request);
         let placement_ns = elapsed_ns(placement_started);
         let encoding_started = Instant::now();
-        let bytes = encode_request(cwd, &request.worker_argv());
+        // The private loop carries the granted request directly. Only the
+        // external argv transport needs an encoding without interior NULs.
+        let payload = request.encode();
+        let cwd = cwd.as_os_str().as_bytes();
+        if cwd.len().saturating_add(payload.len()) > MAX_REQUEST_FRAME_BYTES as usize {
+            return Err(FrontendError::Daemon(
+                "worker request exceeds frame limit".into(),
+            ));
+        }
+        let mut bytes = Vec::with_capacity(8 + cwd.len() + payload.len());
+        push_frame(&mut bytes, cwd);
+        push_frame(&mut bytes, &payload);
         tracing::info!(
             execution_layer = "request_preparation",
             phase = "compiler_request_preparation",
@@ -11472,8 +11483,8 @@ fn main() {
         output.flush().unwrap();
         input.read_exact(&mut command).unwrap();
         let cwd = std::path::PathBuf::from(String::from_utf8(read_frame(&mut input)).unwrap());
-        let argc = read_u32(&mut input);
-        for _ in 0..argc { let _ = read_frame(&mut input); }
+        let payload = read_frame(&mut input);
+        assert!(payload.starts_with(b"TPREQ"));
         let log = cwd.join("dispatch.log");
         let mut dispatches = std::fs::read_to_string(&log).unwrap_or_default();
         dispatches.push_str(&format!("{}\n", std::process::id()));

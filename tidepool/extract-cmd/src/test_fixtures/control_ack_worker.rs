@@ -100,11 +100,8 @@ fn main() {
                 assert_eq!(&context[..8], b"TPNDX001");
             }
             let _cwd = frame(&mut input);
-            let mut argc = [0; 4];
-            input.read_exact(&mut argc).unwrap();
-            for _ in 0..u32::from_le_bytes(argc) {
-                let _ = frame(&mut input);
-            }
+            let payload = frame(&mut input);
+            assert!(payload.starts_with(b"TPREQ"));
             if native {
                 native_exchange(directory, phase, &context, &mut input, &mut output);
                 continue;

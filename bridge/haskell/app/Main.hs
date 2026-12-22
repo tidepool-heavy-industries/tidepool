@@ -63,7 +63,7 @@ import Tidepool.ExtractRequest
   , sourceInput, TurnRequest, turnSourceRequest, turnOutput, turnVerdict, turnTemplates, turnOutputDirectory
   , ClassificationRequest, classificationSources, classificationOutput
   , InspectionPayload, inspectionOutput, CellRequest, cellSourceRequest, cellTemplate, cellOutput, cellTemplates, admittedRequestOperation, admitWorkerRequest
-  , workerRequestFromArgv, workerRequestFlag
+  , WorkerRequest, workerRequestFromArgv, workerRequestFromBytes, workerRequestFlag
   , WorldQueryRequest(..), WorldCellPlanRequest(..)
   )
 import Tidepool.Introspection
@@ -104,7 +104,7 @@ main = do
     then do
       hSetBinaryMode stdout True
       captureSupportedPackageProfile >>= BS.hPut stdout
-  else if rawWorkerRequest == ["--worker-loop-v2"]
+  else if rawWorkerRequest == ["--worker-loop-v3"]
     -- A request may disable a capability before writing its response.
     -- GHC can migrate an unbound thread immediately, while migration of a
     -- bound thread may wait for GC. The resident worker disables idle GC.
@@ -115,8 +115,8 @@ main = do
       withResidentCompilerScopes [] $ \runRequest ->
         WorkerServer.runWorkerLoop $ \serveTransaction ->
           runRequest (pure ()) $ \scope ->
-            serveTransaction (\sink native cwd argv ->
-              runWorkerInvocation sink native scope cwd argv)
+            serveTransaction (\sink native cwd payload ->
+              runWorkerInvocation sink native scope cwd payload)
     else do
       hSetEncoding stdout utf8
       -- Direct transport boots the same compiler owner once for all helpers.
@@ -152,12 +152,17 @@ decodeWorkerInvocation :: [String] -> Either InputRejection AdmittedWorkerReques
 decodeWorkerInvocation raw = do
   decoded <- either (Left . InvalidWorkerRequest) Right (workerRequestFromArgv raw)
   request <- maybe (Left (InvalidWorkerRequest "worker requires a versioned request")) Right decoded
+  admitInvocation request
+
+admitInvocation :: WorkerRequest -> Either InputRejection AdmittedWorkerRequest
+admitInvocation request =
   either (Left . InvalidWorkerRequest . show) Right (admitWorkerRequest request)
 
-runWorkerInvocation :: PhaseSink -> Maybe WorkerServer.NativeDemandExchange -> CompilerScope -> FilePath -> [String] -> IO (Completion WorkerServer.WorkerResponse)
-runWorkerInvocation sink native compilerScope cwd raw = case decodeWorkerInvocation raw of
+runWorkerInvocation :: PhaseSink -> Maybe WorkerServer.NativeDemandExchange -> CompilerScope -> FilePath -> BS.ByteString -> IO (Completion WorkerServer.WorkerResponse)
+runWorkerInvocation sink native compilerScope cwd payload = case decoded >>= admitInvocation of
   Left failure -> captureCompletion (throwIO failure)
   Right admitted -> setCurrentDirectory cwd >> runAdmittedInvocation sink native compilerScope admitted
+  where decoded = either (Left . InvalidWorkerRequest) Right (workerRequestFromBytes payload)
 
 runAdmittedInvocation :: PhaseSink -> Maybe WorkerServer.NativeDemandExchange -> CompilerScope -> AdmittedWorkerRequest -> IO (Completion WorkerServer.WorkerResponse)
 runAdmittedInvocation sink native compilerScope admitted = case admittedRequestOperation admitted of

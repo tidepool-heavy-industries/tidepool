@@ -15,7 +15,7 @@ import qualified Codec.CBOR.Decoding as D
 import Codec.CBOR.Read (deserialiseFromBytes)
 import qualified Data.ByteString.Lazy as BL
 import Data.IORef (IORef, newIORef, readIORef, writeIORef)
-import Control.Monad (replicateM, unless, when, void)
+import Control.Monad (unless, when, void)
 import Data.Bits ((.|.), shiftL, shiftR)
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Char8 as BSC
@@ -36,7 +36,7 @@ import System.IO
 import System.Mem (performMajorGC)
 import System.Posix.Process (getProcessID)
 import Tidepool.DiagJson (Diag(..), DiagSeverity(..), ReportOutcome(..), renderDiagsJson)
-import Tidepool.ExtractRequest (EnsureExactInputsOutcome(..), encodeEnsureExactInputsOutcomeWithin)
+import Tidepool.ExtractRequest (EnsureExactInputsOutcome(..), encodeEnsureExactInputsOutcomeWithin, maxWorkerArgvBytes)
 import Tidepool.ExtractUtil (boundedUtf8, trySynchronous)
 import Tidepool.Logging (LogLevel(LogDebug), LogValue(LogBool, LogInteger), readLogger, loggerEnabled, logEventTo)
 import Tidepool.RequestCompletion
@@ -47,7 +47,7 @@ data WorkerResponse
   = DiagnosticResponse [Diag]
   | ExactInputsResponse EnsureExactInputsOutcome
 
-type RequestHandler = PhaseSink -> Maybe NativeDemandExchange -> FilePath -> [String]
+type RequestHandler = PhaseSink -> Maybe NativeDemandExchange -> FilePath -> BS.ByteString
   -> IO (Completion WorkerResponse)
 
 -- The active handler owns these channels and state. Correlation bytes grant no
@@ -334,12 +334,11 @@ runWorkerLoop withTransaction = withOutputChannels $ \channels@(OutputChannels p
         other -> throwIO (userError ("worker: unknown request command " ++ show other))
       where
         serve native = do
-          cwd <- decodeText <$> hGetFrame stdin
-          argc <- getU32LE <$> hGetExactly stdin 4
-          argv <- replicateM (fromIntegral argc) (decodeText <$> hGetFrame stdin)
+          cwd <- hGetFrame stdin maxWorkerArgvBytes
+          payload <- hGetFrame stdin (maxWorkerArgvBytes - BS.length cwd)
           let captureBudget = maybe (pure maxResponsePayloadBytes) nativeCaptureBudget native
           (completed, captured) <- captureOutputWithin captureBudget channels
-            (handler (phaseSink channels) native cwd argv)
+            (handler (phaseSink channels) native (decodeText cwd) payload)
           withNativeTerminal native
             (finishCompletion completed >> fail "worker: native exchange poisoned")
             (\budget -> do
@@ -446,9 +445,10 @@ phaseSink (OutputChannels _ diagnostics) phase = do
   BSC.hPutStrLn diagnostics (BSC.pack ("tidepool-request-phase-v1 " ++ show phase))
   hFlush diagnostics
 
-hGetFrame :: Handle -> IO BS.ByteString
-hGetFrame handle = do
+hGetFrame :: Handle -> Int -> IO BS.ByteString
+hGetFrame handle remaining = do
   len <- getU32LE <$> hGetExactly handle 4
+  when (len > fromIntegral remaining) (fail "worker: request exceeds frame limit")
   hGetExactly handle (fromIntegral len)
 
 hGetExactly :: Handle -> Int -> IO BS.ByteString

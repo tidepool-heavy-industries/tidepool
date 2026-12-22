@@ -62,9 +62,9 @@ workerChild oneFreeFd scratch = do
           else transaction (handler stale) `catch` catchThreadKilled
     else runWorkerLoop (\transaction -> transaction (handler stale) `catch` catchThreadKilled)
   where
-    handler stale _ native _ args = captureCompletion $ do
-      case args of
-        ["source-concurrent"] -> do
+    handler stale _ native _ payload = captureCompletion $ do
+      case payload of
+        "source-concurrent" -> do
           exchange <- maybe (fail "missing SOURCE exchange") pure native
           borrowed <- borrowSourceDemand exchange 3
           writeIORef stale (Just borrowed)
@@ -77,7 +77,7 @@ workerChild oneFreeFd scratch = do
               (fail "concurrent SOURCE reply changed"))
           actual <- exchangeSourceDependencies borrowed (sourceDependencyQuery [])
           unless (null actual) (fail "empty actual SOURCE query acquired rows")
-        ["source-stale"] -> do
+        "source-stale" -> do
           old <- readIORef stale >>= maybe (fail "missing retained SOURCE borrow") pure
           childResult (exchangeSourceDemand old (sourcePayload "stale")) >>= expectFailure "NativeDemandClosed"
           exchange <- maybe (fail "missing next SOURCE exchange") pure native
@@ -86,7 +86,7 @@ workerChild oneFreeFd scratch = do
           childResult (exchangeSourceDemand borrowed (sourcePayload "old-stage")) >>= expectFailure "NativeDemandClosed"
           _ <- exchangeSourceDemand newer (sourcePayload "current")
           pure ()
-        ["source-kind"] -> do
+        "source-kind" -> do
           exchange <- maybe (fail "missing SOURCE kind exchange") pure native
           _ <- exchangeNativeDependencies exchange 0 (nativeDependencyQuery [])
           -- Echo the real native encoder back as a body, then try it through
@@ -96,13 +96,13 @@ workerChild oneFreeFd scratch = do
           borrowed <- borrowSourceDemand exchange 0
           childResult (exchangeSourceDemand borrowed bytes) >>= expectFailure "SOURCE borrow requires"
           pure ()
-        ["source-semantic"] -> do
+        "source-semantic" -> do
           exchange <- maybe (fail "missing semantic SOURCE exchange") pure native
           borrowed <- borrowSourceDemand exchange 0
           childResult (exchangeSourceDependencies borrowed (sourceDependencyQuery [])) >>= expectFailure "NativeReplyCorrupt"
           actual <- exchangeSourceDependencies borrowed (sourceDependencyQuery [])
           unless (null actual) (fail "corrupt semantic reply acquired rows")
-        ["source-refusal"] -> do
+        "source-refusal" -> do
           exchange <- maybe (fail "missing refusing SOURCE exchange") pure native
           old <- borrowSourceDemand exchange 2
           borrowed <- borrowSourceDemand exchange 3
@@ -143,20 +143,20 @@ workerChild oneFreeFd scratch = do
             >>= expectFailure "NativeDemandRejected OriginalUnavailable \"first-diagnostic\""
           _ <- exchangeNativeDependencies exchange 5 (nativeDependencyQuery [])
           fail "refusal unexpectedly resolved"
-        ["refusal-malformed"] -> do
+        "refusal-malformed" -> do
           exchange <- maybe (fail "missing malformed refusal exchange") pure native
           borrowed <- borrowSourceDemand exchange 0
           forM_ [1 :: Int,2] $ \_ ->
             childResult (exchangeSourceDependencies borrowed (sourceDependencyQuery [])) >>= expectFailure "NativeReplyCorrupt"
           fail "malformed refusal retained"
-        [mode] | mode `elem` ["refusal-error","refusal-returned-error","refusal-warning","refusal-swallowed","refusal-render-failure"] -> do
+        mode | mode `elem` ["refusal-error","refusal-returned-error","refusal-warning","refusal-swallowed","refusal-render-failure"] -> do
           exchange <- maybe (fail "missing terminal refusal exchange") pure native
           _ <- exchangeNativeDemand exchange 0 "terminal-refusal"
           when (mode == "refusal-error") (throwIO (SourceRejection "typed-source-rejection"))
           when (mode == "refusal-render-failure") (BS.hPut stdout (BS.replicate limit 111))
-        ["diagnostic-error"] -> pure ()
-        ["diagnostic-warning"] -> pure ()
-        ["source-cancel"] -> do
+        "diagnostic-error" -> pure ()
+        "diagnostic-warning" -> pure ()
+        "source-cancel" -> do
           exchange <- maybe (fail "missing cancellation SOURCE exchange") pure native
           borrowed <- borrowSourceDemand exchange 0
           (active,activeDone) <- startChild (exchangeSourceDemand borrowed (sourcePayload "blocked-read"))
@@ -174,12 +174,12 @@ workerChild oneFreeFd scratch = do
           takeMVar activeDone >>= expectFailure "thread killed"
           childResult (exchangeSourceDemand borrowed (sourcePayload "after-cancel")) >>= expectFailure "NativeDemandClosed"
           removeFile (scratch ++ "/cancel-source")
-        ["source-partial"] -> do
+        "source-partial" -> do
           exchange <- maybe (fail "missing partial SOURCE exchange") pure native
           borrowed <- borrowSourceDemand exchange 0
           childResult (exchangeSourceDemand borrowed (sourcePayload "partial")) >>= expectFailure "truncated frame"
           childResult (exchangeSourceDemand borrowed (sourcePayload "after-partial")) >>= expectFailure "NativeDemandClosed"
-        ["native-exchange"] -> do
+        "native-exchange" -> do
           exchange <- maybe (fail "exchange-capable request lost its active channel") pure native
           requireNativeDemandOwner exchange (BS.replicate 32 2) (BS.replicate 32 3) (BS.replicate 32 4)
           first <- exchangeNativeDemand exchange 3 "first-root"
@@ -188,30 +188,30 @@ workerChild oneFreeFd scratch = do
           second <- exchangeNativeDemand exchange 4 "second-root"
           unless (case second of NativeResolved bytes -> bytes == "second-product"; _ -> False)
             (fail "second native exchange returned another product")
-        ["native-budget"] -> do
+        "native-budget" -> do
           exchange <- maybe (fail "native budget lost its active channel") pure native
           _ <- exchangeNativeDemand exchange 0 "small"
           pure ()
-        ["native-capture-budget"] -> do
+        "native-capture-budget" -> do
           exchange <- maybe (fail "capture budget lost its active channel") pure native
           _ <- exchangeNativeDemand exchange 0 "small"
           BS.hPut stderr oversizedStderr
-        ["native-refusal"] -> do
+        "native-refusal" -> do
           exchange <- maybe (fail "native refusal lost its active channel") pure native
           reply <- exchangeNativeDemand exchange 0 "refused-root"
           case reply of
             NativeRefused bytes | bytes == "actual-semantic-refusal" -> fail "actual native semantic refusal"
             _ -> fail "native semantic refusal became successful resolution"
-        ["source-free"] -> BSC.hPutStr stdout "captured-control-debug"
-        ["source-free-rejected"] -> pure ()
-        ["source-free-capture-overflow"] -> BS.hPut stderr oversizedStderr
-        ["capture-primary-overflow"] -> do
+        "source-free" -> BSC.hPutStr stdout "captured-control-debug"
+        "source-free-rejected" -> pure ()
+        "source-free-capture-overflow" -> BS.hPut stderr oversizedStderr
+        "capture-primary-overflow" -> do
           BS.hPut stderr oversizedStderr
           throwIO (SourceRejection "distinctive-primary-capture-failure")
-        ["capture-overlap"] -> do
+        "capture-overlap" -> do
           BS.hPut stdout (BS.replicate (limit + 1) 111)
           BS.hPut stderr ("single-overlap-marker" <> BS.pack [255,254])
-        ["capture-changing"] -> do
+        "capture-changing" -> do
           names <- listDirectory scratch
           path <- case [scratch ++ "/" ++ name | name <- names, "tidepool-worker-stderr" `isPrefixOf` name] of
             [value] -> pure value
@@ -220,35 +220,35 @@ workerChild oneFreeFd scratch = do
           -- A proc file reports length zero while yielding bytes. This enters
           -- the real growth-sentinel refusal without racing an append thread.
           createSymbolicLink "/proc/self/comm" path
-        ["source-free-unbounded-reference"] -> pure ()
-        ["source-free-capture-failure"] -> removeCaptureFiles scratch
-        ["source-free-rejected-capture-failure"] -> removeCaptureFiles scratch
-        ["stdout-overflow"] -> BS.hPut stdout (BS.replicate (limit + 1) 111)
-        ["exact-aggregate"] -> do
+        "source-free-unbounded-reference" -> pure ()
+        "source-free-capture-failure" -> removeCaptureFiles scratch
+        "source-free-rejected-capture-failure" -> removeCaptureFiles scratch
+        "stdout-overflow" -> BS.hPut stdout (BS.replicate (limit + 1) 111)
+        "exact-aggregate" -> do
           BS.hPut stdout (BS.replicate (limit `div` 2) 111)
           BS.hPut stderr (BS.replicate (limit - limit `div` 2 - BS.length successReport) 101)
-        ["aggregate-overflow"] -> do
+        "aggregate-overflow" -> do
           BS.hPut stdout (BS.replicate (limit `div` 2) 111)
           BS.hPut stderr (BS.replicate (limit - limit `div` 2 - BS.length successReport + 1) 101)
-        ["throw"] -> do
+        "throw" -> do
           BSC.hPutStr stdout "before-async-exception"
           BSC.hPutStr stderr "before-async-exception"
           throwIO ThreadKilled
-        ["next-request"] -> BSC.hPutStr stdout "complete-next-request"
+        "next-request" -> BSC.hPutStr stdout "complete-next-request"
         _ -> fail "unexpected capture fixture request"
-      pure $ case args of
-        ["diagnostic-error"] -> DiagnosticResponse [Diag Nothing DiagError "typed-diagnostic-error"]
-        ["diagnostic-warning"] -> DiagnosticResponse [Diag Nothing DiagWarning "typed-diagnostic-warning"]
-        ["refusal-returned-error"] -> DiagnosticResponse [Diag Nothing DiagError "typed-diagnostic-error"]
-        ["refusal-warning"] -> DiagnosticResponse [Diag Nothing DiagWarning "typed-diagnostic-warning"]
-        ["source-free"] -> ExactInputsResponse (ExactInputsNeedsAcquisition (replicate 64 'a') WorldNotResidentOnThisWorker)
-        ["source-free-rejected"] -> ExactInputsResponse (ExactInputsRejected AcquisitionRejected)
-        ["source-free-capture-overflow"] -> ExactInputsResponse (ExactInputsReady (replicate 64 'a') (replicate 64 '1' ++ ".7") WorldRetainedAtAdmission)
-        ["native-capture-budget"] -> ExactInputsResponse (ExactInputsReady (replicate 64 'a') (replicate 64 '1' ++ ".7") WorldRetainedAtAdmission)
-        ["capture-changing"] -> ExactInputsResponse (ExactInputsReady (replicate 64 'a') (replicate 64 '1' ++ ".7") WorldRetainedAtAdmission)
-        ["source-free-unbounded-reference"] -> ExactInputsResponse (ExactInputsReady (replicate 64 'a') (repeat 'x') WorldRetainedAtAdmission)
-        ["source-free-capture-failure"] -> ExactInputsResponse (ExactInputsReady (replicate 64 'a') (replicate 64 '1' ++ ".7") WorldRetainedAtAdmission)
-        ["source-free-rejected-capture-failure"] -> ExactInputsResponse (ExactInputsRejected AcquisitionRejected)
+      pure $ case payload of
+        "diagnostic-error" -> DiagnosticResponse [Diag Nothing DiagError "typed-diagnostic-error"]
+        "diagnostic-warning" -> DiagnosticResponse [Diag Nothing DiagWarning "typed-diagnostic-warning"]
+        "refusal-returned-error" -> DiagnosticResponse [Diag Nothing DiagError "typed-diagnostic-error"]
+        "refusal-warning" -> DiagnosticResponse [Diag Nothing DiagWarning "typed-diagnostic-warning"]
+        "source-free" -> ExactInputsResponse (ExactInputsNeedsAcquisition (replicate 64 'a') WorldNotResidentOnThisWorker)
+        "source-free-rejected" -> ExactInputsResponse (ExactInputsRejected AcquisitionRejected)
+        "source-free-capture-overflow" -> ExactInputsResponse (ExactInputsReady (replicate 64 'a') (replicate 64 '1' ++ ".7") WorldRetainedAtAdmission)
+        "native-capture-budget" -> ExactInputsResponse (ExactInputsReady (replicate 64 'a') (replicate 64 '1' ++ ".7") WorldRetainedAtAdmission)
+        "capture-changing" -> ExactInputsResponse (ExactInputsReady (replicate 64 'a') (replicate 64 '1' ++ ".7") WorldRetainedAtAdmission)
+        "source-free-unbounded-reference" -> ExactInputsResponse (ExactInputsReady (replicate 64 'a') (repeat 'x') WorldRetainedAtAdmission)
+        "source-free-capture-failure" -> ExactInputsResponse (ExactInputsReady (replicate 64 'a') (replicate 64 '1' ++ ".7") WorldRetainedAtAdmission)
+        "source-free-rejected-capture-failure" -> ExactInputsResponse (ExactInputsRejected AcquisitionRejected)
         _ -> DiagnosticResponse []
 
 awaitFile :: FilePath -> IO ()
@@ -336,7 +336,7 @@ checkResponseProgress scratch = do
         ack 1
         -- The aggregate exceeds the capacity of the pipe. Require both
         -- early observations before reading even the response header.
-        BS.hPut input (BS.singleton 1 <> frame "." <> put32 1 <> frame "exact-aggregate")
+        BS.hPut input (BS.singleton 1 <> frame "." <> frame "exact-aggregate")
         hFlush input
         expect first "encode_started" []
         expect first "encoded" [limit + 12]
@@ -471,7 +471,7 @@ check scratch = do
       let header = "TPNDX001" <> BS.replicate 32 1 <> BS.replicate 32 2
             <> BS.replicate 32 3 <> BS.replicate 32 4 <> put64 999999999999999999
           beginNative label = do
-            BS.hPut input (BS.singleton 6 <> header <> frame "." <> put32 1 <> frame label)
+            BS.hPut input (BS.singleton 6 <> header <> frame "." <> frame label)
             hFlush input
           answer stage sequenceNumber wanted outcome reply = do
             observed <- exact output 161
@@ -510,7 +510,7 @@ check scratch = do
       hFlush input
       ackNext <- exact output 1
       unless (ackNext == BS.singleton 1) (fail "missing next transaction acknowledgement")
-      BS.hPut input (BS.singleton 1 <> frame "." <> put32 1 <> frame "throw")
+      BS.hPut input (BS.singleton 1 <> frame "." <> frame "throw")
       hFlush input
       ackAborted <- timeout 10000000 (exact output 1)
       unless (ackAborted == Just (BS.singleton 1))
@@ -630,7 +630,7 @@ checkNativeExchangeFailures scratch = do
               <> BS.replicate 32 3 <> BS.replicate 32 4 <> put64 999999999999999999
             label = "native-exchange"
             stage = 3
-        BS.hPut input (BS.singleton 6 <> header <> frame "." <> put32 1 <> frame label)
+        BS.hPut input (BS.singleton 6 <> header <> frame "." <> frame label)
         hFlush input
         observed <- exact output 161
         unless (observed == BS.singleton 4 <> header <> put64 stage <> put64 1)
@@ -807,7 +807,7 @@ dependencyPacket tag origin = BS.singleton 0x83 <> cborText tag <> BS.pack [from
 
 beginSource :: Handle -> BS.ByteString -> IO ()
 beginSource input label = do
-  BS.hPut input (BS.singleton 6 <> sourceHeader <> frame "." <> put32 1 <> frame label)
+  BS.hPut input (BS.singleton 6 <> sourceHeader <> frame "." <> frame label)
   hFlush input
 
 readDemand :: Handle -> IO (Word64,Word64,BS.ByteString)
@@ -969,7 +969,7 @@ withOneFreeFd action = do
 
 forRequest :: Handle -> Handle -> String -> (Word32 -> BS.ByteString -> BS.ByteString -> IO ()) -> IO ()
 forRequest input output label assertion = do
-  BS.hPut input (BS.singleton 1 <> frame "." <> put32 1 <> frame (BSC.pack label))
+  BS.hPut input (BS.singleton 1 <> frame "." <> frame (BSC.pack label))
   hFlush input
   received <- timeout 10000000 (readResponse output assertion)
   maybe (fail "worker response timed out") pure received
@@ -1017,8 +1017,8 @@ compilerClusterChild scratch = do
   originalCapabilities <- getNumCapabilities
   withResidentCompilerScopes [scratch] $ \runScope ->
     runWorkerLoop $ \transaction -> runScope (pure ()) $ \scope ->
-      transaction $ \sink _ _ arguments -> do
-        mode <- case arguments of [value] -> pure value; _ -> fail "invalid cluster control"
+      transaction $ \sink _ _ payload -> do
+        let mode = BSC.unpack payload
         let primaryFailure = mode `elem` ["source-refusal", "read-primary", "remove-primary"]
         writeFile source (if primaryFailure
           then "module CompletionControl where\nresult :: Int\nresult = True\n"
@@ -1101,7 +1101,7 @@ checkCompilerClusterCleanup scratch = mapM_ one
 
 checkCompilerClusterCancellation :: FilePath -> IO ()
 checkCompilerClusterCancellation scratch = withCompilerCluster scratch $ \input output child -> do
-  BS.hPut input (BS.singleton 1 <> frame "." <> put32 1 <> frame "cancel")
+  BS.hPut input (BS.singleton 1 <> frame "." <> frame "cancel")
   hFlush input
   ended <- timeout 10000000 (BS.hGet output 1)
   unless (ended == Just BS.empty) (fail "cancellation became a report or END acknowledgement")

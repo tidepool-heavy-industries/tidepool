@@ -22,11 +22,7 @@ fn main() {
     input.read_exact(&mut command).unwrap();
     assert_eq!(command, [1]);
     frame(&mut input);
-    let mut count = [0; 4];
-    input.read_exact(&mut count).unwrap();
-    for _ in 0..u32::from_le_bytes(count) {
-        frame(&mut input);
-    }
+    frame(&mut input);
     std::fs::write(
         std::env::var_os("TIDEPOOL_TEST_WORKER_PID").unwrap(),
         std::process::id().to_string(),

@@ -35,7 +35,7 @@ module Tidepool.ExtractRequest
   , RequestSourceRole(..), admittedSourceFiles, traverseAdmittedSources
   , admitWorkerRequest, admittedRequestOptions, admittedRequestOperation, requestOperation
   , validateRequestShape
-  , workerRequestFromArgv
+  , workerRequestFromArgv, workerRequestFromBytes, maxWorkerArgvBytes
   , workerArgv
   , workerRequestFlag
   ) where
@@ -938,14 +938,18 @@ workerRequestFromArgv [flag] | flag == workerRequestFlag = Left (workerRequestFl
 workerRequestFromArgv [flag, payload]
   | flag == workerRequestFlag && not (null (drop (maxWorkerArgvBytes - length flag) payload)) =
       Left "worker request: payload exceeds request frame limit"
-  | flag == workerRequestFlag = do
-      (workload, jobs, capabilities, fields) <- decodeHex payload >>= decodeRequest
-      validateExactInputsFields fields
-      validateCertificationFields fields
-      pure (Just ((requestFromFields fields)
-        { requestWorkload = workload, requestCompilerJobs = jobs
-        , requestCompilerCapabilities = capabilities }))
+  | flag == workerRequestFlag = Just <$> (decodeHex payload >>= workerRequestFromBytes)
 workerRequestFromArgv _ = Left "worker requires exactly one versioned request"
+
+-- Both transports enter here before field projection loses multiplicity.
+workerRequestFromBytes :: BS.ByteString -> Either String WorkerRequest
+workerRequestFromBytes bytes = do
+  (workload, jobs, capabilities, fields) <- decodeRequest bytes
+  validateExactInputsFields fields
+  validateCertificationFields fields
+  pure ((requestFromFields fields)
+    { requestWorkload = workload, requestCompilerJobs = jobs
+    , requestCompilerCapabilities = capabilities })
 
 -- Inspect the original fields: projection into WorkerRequest must not hide
 -- duplicate operations or source/output authority beside a source-free exchange.

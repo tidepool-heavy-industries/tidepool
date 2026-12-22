@@ -143,7 +143,7 @@ just test-native //bridge/haskell:source_boot_product_reuse_test --list-tests
 
 The executable is an internal compiler worker, not a user-facing CLI. It accepts
 only the versioned request protocol emitted by `tidepool-extract-cmd`, or
-`--worker-loop-v2` behind the resident daemon. Native Rust/Haskell test targets
+`--worker-loop-v3` behind the resident daemon. Native Rust/Haskell test targets
 carry matched frontend, worker, deployment, GHC and source resources. The
 production worker uses its production toolchain; host Tasty compilation uses
 `toolchains//:haskell_tests`. The Cabal package owns production components and
@@ -966,7 +966,9 @@ and charged until confirmed worker retirement.
 
 The Rust frontend owns CLI parsing, Unix sockets, daemon configuration, and
 process lifecycle. It either starts this worker for one typed request or keeps
-one worker alive with `--worker-loop-v2`. `Tidepool.WorkerServer` owns only the
+one worker alive with `--worker-loop-v3`. Each loop request carries a framed
+working directory and a framed binary request. Only the argv transport uses
+hexadecimal. `Tidepool.WorkerServer` owns only the
 framed stdin/stdout loop; `Tidepool.GhcPipeline` owns the resident compiler
 state. `Main` decodes a typed request and dispatches compiler operations; it is
 not a second CLI or workflow engine. Completed compiler products belong to the
