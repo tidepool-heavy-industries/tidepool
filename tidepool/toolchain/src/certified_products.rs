@@ -2188,11 +2188,7 @@ impl CertifiedSegmentOriginals {
         BTreeMap<(String, String), PackageInterfaceWitness>,
         BoundPackageSelection,
     )> {
-        if !Arc::ptr_eq(self.operation(), &validation.inventory) {
-            return Err(CertificationError::Mismatch(
-                "segment inventory accounting owner",
-            ));
-        }
+        self.check_item_inputs(produced, validation)?;
         check_item_package_selection(
             &self.receipt.package_links,
             &item.selection,
@@ -2211,15 +2207,6 @@ impl CertifiedSegmentOriginals {
         // The closed segment authenticated every current/prior HOME membership
         // and its ordered slots once. Exact equality with that immutable stage
         // manifest above binds this item without reconstructing a membership map.
-        match (&self.products.source_selection().produced_types, produced) {
-            (None, None) => {}
-            (Some(segment), Some(item)) if item.is_item_of(segment) => {}
-            _ => {
-                return Err(CertificationError::Mismatch(
-                    "item produced type selection differs from its physical segment",
-                ));
-            }
-        }
         for (owner, witness) in &item.packages {
             let imported = item.globals.iter().any(|global| match &global.owner {
                 ReceiptImportOwner::Package {
@@ -2295,19 +2282,58 @@ impl CertifiedSegmentOriginals {
         Ok((products, item.globals, additions, package_selection))
     }
 
-    /// Advance one checked item in the physical compiler prefix. Both
-    /// executable and pure observations consume their original ordinal.
-    pub(crate) fn select_item_inputs(
+    fn check_item_inputs(
         &self,
-        cursor: &mut crate::artifact_inventory::BoundArtifactSelection,
         produced: Option<&crate::checked_cell::ProducedValueTypeInterfaces>,
-        validation: &mut PackageInterfaceValidation,
-    ) -> CertResult<CapturedProducts> {
+        validation: &PackageInterfaceValidation,
+    ) -> CertResult<()> {
         if !Arc::ptr_eq(self.operation(), &validation.inventory) {
             return Err(CertificationError::Mismatch(
                 "segment inventory accounting owner",
             ));
         }
+        match (&self.products.source_selection().produced_types, produced) {
+            (None, None) => {}
+            (Some(segment), Some(item)) if item.is_item_of(segment) => {}
+            _ => {
+                return Err(CertificationError::Mismatch(
+                    "item produced type selection differs from its physical segment",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// A pure observation advances its ordinal without issuing native target
+    /// authority. Only the narrowed compiler inputs can reach the continuation.
+    pub(crate) fn select_pure_discard(
+        &self,
+        cursor: &mut crate::artifact_inventory::BoundArtifactSelection,
+        item: &crate::compiler_world::CheckedWorldCellItem,
+        produced: &crate::checked_cell::ProducedValueTypeInterfaces,
+        validation: &mut PackageInterfaceValidation,
+    ) -> CertResult<crate::declaration_context::IssuedOriginalOutput> {
+        if !matches!(
+            item.kind(),
+            crate::compiler_world::WorldItemProofKind::PureDiscard { .. }
+        ) || produced.required().next().is_some()
+        {
+            return Err(CertificationError::Mismatch(
+                "invalid pure discard selection",
+            ));
+        }
+        self.check_item_inputs(Some(produced), validation)?;
+        let products = self.select_item_inputs(cursor, Some(produced), validation)?;
+        crate::declaration_context::IssuedOriginalOutput::from_segment_item(&products)
+            .map_err(|error| CertificationError::OriginalClosure(Box::new(error)))
+    }
+
+    fn select_item_inputs(
+        &self,
+        cursor: &mut crate::artifact_inventory::BoundArtifactSelection,
+        produced: Option<&crate::checked_cell::ProducedValueTypeInterfaces>,
+        validation: &mut PackageInterfaceValidation,
+    ) -> CertResult<CapturedProducts> {
         // This segment already authenticated every captured input interface.
         // An item can need an input's type without retaining its runtime value.
         // Only this request's produced interfaces need ordinal narrowing here;

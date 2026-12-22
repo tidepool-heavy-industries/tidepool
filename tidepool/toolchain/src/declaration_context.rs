@@ -14458,30 +14458,19 @@ impl PendingWorldExecutableStage {
         validation: &mut PackageInterfaceValidation,
     ) -> Result<(), CompileError> {
         let ordinal = self.next_ordinal(program)?;
-        if !matches!(
-            program.item(ordinal).map(|item| item.kind()),
-            Some(crate::compiler_world::WorldItemProofKind::PureDiscard { .. })
-        ) {
-            return Err(WorldProgramCursorFailure::WrongItemOutput {
-                stage: self.segment.stage.index(),
-                item: ordinal,
-            }
-            .into());
-        }
+        let item = program
+            .item(ordinal)
+            .ok_or_else(|| failure("World discard lacks its reserved item"))?;
         let produced = produced.for_item(ordinal)?;
-        if produced.required().next().is_some() {
-            return Err(failure("pure observation has a produced value interface"));
-        }
-        let products = self
+        let output = self
             .segment
             .originals
-            .select_item_inputs(cursor, Some(&produced), validation)
+            .select_pure_discard(cursor, item, &produced, validation)
             .map_err(compiler_evidence_failure)?;
         // Even a stage with no executable items must admit its actual compiler
         // inputs before a later stage can borrow them. Subsequent discards
         // retain the current continuation, including any preceding native item.
         if self.items.is_empty() {
-            let output = IssuedOriginalOutput::from_segment_item(&products)?;
             self.segment
                 .admit_program_support(program, &output, &produced)?;
             self.segment.continuation.private_input = Some(Arc::clone(&output.inputs));
