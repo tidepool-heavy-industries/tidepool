@@ -182,6 +182,7 @@ pub(super) struct ProgramPlan<'a> {
     /// Stable native environment offsets for every descriptor this code emits.
     pub descriptor_slots: BTreeMap<usize, usize>,
     pub descriptors: Vec<Arc<ObjectDescriptor>>,
+    pub instance_descriptor_slots: std::ops::RangeFrom<usize>,
     /// Each constructor family's descriptors in declaration order, for
     /// algebraic case dispatch.
     pub constructor_families: BTreeMap<TypeIdentity, Vec<Arc<ObjectDescriptor>>>,
@@ -473,20 +474,18 @@ impl<'a> ProgramPlan<'a> {
                 .map(|(&id, function)| (id, function.signature)),
         )?;
         let externals = interner.externals(target)?;
-        // Native code and the heap layout address the same dense environment.
-        // Every installation substitutes its own descriptors in this order.
-        let descriptors = constructors
-            .iter()
-            .chain([
-                &externals.boxed_array,
-                &externals.mut_var,
-                &externals.bytes_array,
-            ])
-            .chain(functions.values().map(|function| &function.descriptor))
+        // The shared prefix has process-wide identity. Only descriptors
+        // in the suffix need fresh identities for each installed instance.
+        let shared = constructors.iter().chain(externals.descriptors());
+        let per_instance = functions
+            .values()
+            .map(|function| &function.descriptor)
             .chain(thunks.values().map(|thunk| &thunk.descriptor))
-            .chain(pap_layouts.values().map(|pap| &pap.descriptor))
-            .cloned()
-            .collect::<Vec<_>>();
+            .chain(pap_layouts.values().map(|pap| &pap.descriptor));
+        let mut descriptors = Vec::with_capacity(shared.size_hint().0 + per_instance.size_hint().0);
+        descriptors.extend(shared.cloned());
+        let instance_descriptor_slots = descriptors.len()..;
+        descriptors.extend(per_instance.cloned());
         let descriptor_slots: BTreeMap<usize, usize> = descriptors
             .iter()
             .enumerate()
@@ -506,6 +505,7 @@ impl<'a> ProgramPlan<'a> {
             json_layout,
             descriptor_slots,
             descriptors,
+            instance_descriptor_slots,
             constructor_families,
             boxed_array: Arc::clone(&externals.boxed_array),
             bytes_array: Arc::clone(&externals.bytes_array),

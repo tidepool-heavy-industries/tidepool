@@ -197,7 +197,6 @@ struct InstalledProgram<'code> {
     /// Collector-updated words for this machine's tops and imports.
     roots: RootWords,
     environment: Box<InstallationEnvironment>,
-    owned_headers: Vec<usize>,
     /// Authenticated dependencies of the exact installed import slots. Entry
     /// results conservatively retain these and their admitted argument tokens.
     sites: BTreeMap<usize, SiteDependencies>,
@@ -299,12 +298,8 @@ pub struct PreparedMachine<'code> {
     /// Union of every installed program's descriptor registry (constructor
     /// identity/field-representation metadata for non-forcing observation).
     pub(super) descriptor_registry: BTreeMap<usize, DescriptorMetadata>,
-    /// Every installed program's owned descriptor headers, inverted for
-    /// [`Self::mark_live_programs`]: which program a live object's header
-    /// belongs to. [`Self::install`] inserts a program's
-    /// `InstalledProgram::owned_headers`; [`Self::retire`] removes them.
-    /// Interned/shared headers are never inserted (no single owner), same as
-    /// `owned_headers` itself.
+    /// Inverse of `InstanceImage::owned_headers` for marking live programs.
+    /// Shared descriptors have no unique owner and never enter this index.
     header_owners: HashMap<usize, ProgramId>,
     /// Lifetime totals of the Cranelift work this machine's installs caused:
     /// functions `define_function` accepted, and the machine-code bytes they
@@ -1188,6 +1183,21 @@ impl<'code> PreparedMachine<'code> {
     }
 
     /// All fallible staging and static-catalog acquisition has completed.
+    /// Parcel linking needs descriptor evidence before dispatch publication.
+    /// A later commit can see those exact entries again, as well as shared
+    /// constructors and external layouts from previous installations.
+    pub(super) fn extend_instance_descriptors(&mut self, instance: &InstanceImage) {
+        debug_assert_eq!(self.descriptors.len(), self.descriptor_registry.len());
+        for (&header, metadata) in &instance.descriptor_registry {
+            if let std::collections::btree_map::Entry::Vacant(slot) =
+                self.descriptor_registry.entry(header)
+            {
+                self.descriptors.push(Arc::clone(&metadata.descriptor));
+                slot.insert(metadata.clone());
+            }
+        }
+    }
+
     /// Raw dispatch pointers join the machine only while their candidate
     /// code, environment and descriptor owner are certain to survive.
     fn commit_install_metadata(
@@ -1196,40 +1206,12 @@ impl<'code> PreparedMachine<'code> {
         instance: &InstanceImage,
         environment: &InstallationEnvironment,
     ) {
-        // Interned constructor layouts are shared by every program that
-        // declares them and are never retired, so union by header identity:
-        // a plain extend would grow this list by each install's shared
-        // layouts forever, and promotion and compaction walk all of it.
-        // `descriptor_registry` is keyed by exactly the headers of
-        // `descriptors` (every program registers each descriptor it lists,
-        // and retirement removes the same owned set from both), so it is the
-        // membership index; consult it before this program's rows join it.
-        debug_assert_eq!(self.descriptors.len(), self.descriptor_registry.len());
-        let registry = &self.descriptor_registry;
-        self.descriptors.extend(
-            instance
-                .descriptors
-                .iter()
-                .filter(|descriptor| !registry.contains_key(&descriptor.initial_header_word()))
-                .cloned(),
-        );
-        self.descriptor_registry.extend(
-            instance
-                .descriptor_registry
-                .iter()
-                .map(|(&k, v)| (k, v.clone())),
-        );
-
+        self.extend_instance_descriptors(instance);
         self.machine.register_prepared_constructors(
-            instance
-                .descriptor_registry
+            compiled
+                .interned_constructors
                 .iter()
-                .filter_map(|(&header, metadata)| match &metadata.meaning {
-                    super::DescriptorMeaning::Constructor(observation) => {
-                        Some((header, observation.identity))
-                    }
-                    _ => None,
-                }),
+                .map(|(decl, descriptor)| (descriptor.initial_header_word(), decl.host_id)),
         );
         // Last step: register this program's cross-program call/enter
         // resolution entries. Nothing after this point can fail, so no
@@ -1443,7 +1425,13 @@ impl<'code> PreparedMachine<'code> {
         // batch. Deferred programs still own every header they need.
         let retired_headers: HashSet<_> = releasing
             .iter()
-            .flat_map(|id| self.programs.retained[id].owned_headers.iter().copied())
+            .flat_map(|id| {
+                self.programs.retained[id]
+                    .instance
+                    .owned_headers()
+                    .iter()
+                    .copied()
+            })
             .collect();
         if !retired_headers.is_empty() {
             self.descriptors
@@ -1646,19 +1634,15 @@ impl<'code> PreparedMachine<'code> {
         self.pins.remove(&id);
         let compiled = installed.program.get();
         let block = &installed.roots;
-        // 2. Call and enter rows.
-        self.machine
-            .retire_prepared_entries(&installed.owned_headers);
-        // 3. Descriptor rows and the descriptor space: only what this program
-        //    owned; interned constructors stay shared.
-        for header in &installed.owned_headers {
+        // 2-3. Dispatch and descriptor rows belong to the same suffix.
+        let owned_headers = installed.instance.owned_headers();
+        self.machine.retire_prepared_entries(owned_headers);
+        for header in owned_headers {
             self.descriptor_registry.remove(header);
             self.header_owners.remove(header);
         }
         self.machine
-            .retire_prepared_constructors(&installed.owned_headers);
-        self.machine
-            .retire_prepared_descriptors(&installed.owned_headers, &installed.instance.statics);
+            .retire_prepared_descriptors(owned_headers, &installed.instance.statics);
         // 4. Stack maps, by identity.
         self.machine
             .remove_stack_map_registry(&compiled.pipeline.stack_maps);
@@ -3457,7 +3441,7 @@ mod tests {
         CompiledProgram::compile(&linked).expect("language failure fixture compiles")
     }
 
-    fn managed_roundtrip_program() -> CompiledProgram {
+    fn managed_roundtrip_wire() -> tidepool_repr::execution_schema::WireProgram {
         let mut wire = testing::wire_program();
         wire.signatures[0].results = ResultContract::Returns(vec![RuntimeRep::LiftedRef]);
         wire.signatures.push(Signature {
@@ -3531,7 +3515,11 @@ mod tests {
                 },
             }),
         ];
-        let prepared = testing::prepare(wire).expect("roundtrip fixture");
+        wire
+    }
+
+    fn managed_roundtrip_program() -> CompiledProgram {
+        let prepared = testing::prepare(managed_roundtrip_wire()).expect("roundtrip fixture");
         let linked =
             tidepool_repr::execution_schema::link_program(prepared, &MachineImports::default())
                 .expect("roundtrip links");
@@ -3807,6 +3795,79 @@ mod tests {
             &MachineImports::default(),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn descriptor_slots_keep_shared_headers_and_retire_only_the_selected_instance() {
+        use tidepool_heap::execution_descriptor::ObjectKind;
+
+        let mut wire = managed_roundtrip_wire();
+        // Add an unused second parameter so the fixture also emits a PAP.
+        wire.signatures[1].arguments.push(RuntimeRep::LiftedRef);
+        let Group::NonRecursive(consumer) = &mut wire.bindings[1] else {
+            unreachable!()
+        };
+        let HeapRhs::Function { parameters, .. } = &mut consumer.binding.rhs else {
+            unreachable!()
+        };
+        parameters.push(ValueId(98));
+        let linked =
+            link_program(testing::prepare(wire).unwrap(), &MachineImports::default()).unwrap();
+        let image = Arc::new(first(&linked));
+        let shared = image
+            .interned_constructors
+            .iter()
+            .map(|(_, descriptor)| descriptor.initial_header_word())
+            .chain(image.externals.headers())
+            .collect::<Vec<_>>();
+        assert_eq!(shared.len(), 4);
+
+        let (mut machine, first) = PreparedMachine::new_shared(
+            Arc::clone(&image),
+            PreparedMachineOptions { nursery_bytes: 512 },
+        )
+        .unwrap();
+        let second = machine
+            .install_shared(Arc::clone(&image), ImportBindings::new())
+            .unwrap();
+        let [retiring, live] = [first, second].map(|id| {
+            let instance = &machine.programs.retained[&id].instance;
+            let (prefix, suffix) = instance.descriptor_words.split_at(shared.len());
+            assert_eq!(prefix, shared);
+            assert!(prefix
+                .iter()
+                .all(|header| !machine.header_owners.contains_key(header)));
+            assert!(std::ptr::eq(instance.owned_headers(), suffix));
+            let mut kinds = Vec::new();
+            for (&header, template) in suffix.iter().zip(&image.descriptors[shared.len()..]) {
+                let descriptor = &instance.descriptor_registry[&header].descriptor;
+                assert_ne!(header, template.initial_header_word());
+                assert_eq!(descriptor.kind(), template.kind());
+                assert_eq!(machine.header_owners.get(&header), Some(&id));
+                kinds.push(descriptor.kind());
+            }
+            assert_eq!(suffix.len(), 3);
+            for kind in [ObjectKind::Function, ObjectKind::Thunk, ObjectKind::Pap] {
+                assert!(kinds.contains(&kind));
+            }
+            suffix.to_vec()
+        });
+        machine.pin(second).unwrap();
+        let receipt = machine.collect_major(machine.quiesce().unwrap()).unwrap();
+        assert_eq!(receipt.programs, [first]);
+        for header in retiring {
+            assert!(!machine.descriptor_registry.contains_key(&header));
+            assert!(!machine.header_owners.contains_key(&header));
+        }
+        for header in live {
+            assert_eq!(machine.header_owners.get(&header), Some(&second));
+        }
+        assert!(machine.unpin(second));
+        machine.collect_major(machine.quiesce().unwrap()).unwrap();
+        assert!(machine.header_owners.is_empty());
+        for header in shared {
+            assert!(machine.descriptor_registry.contains_key(&header));
+        }
     }
 
     #[test]

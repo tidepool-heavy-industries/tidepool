@@ -583,14 +583,7 @@ impl PreparedMachine<'_> {
                 // Observation of evaluated imports needs the pending layouts.
                 // Native dispatch and constructor identities stay unpublished.
                 for (_, entry) in &missing {
-                    for (&header, metadata) in &entry.instance.descriptor_registry {
-                        if let std::collections::btree_map::Entry::Vacant(slot) =
-                            receiver.descriptor_registry.entry(header)
-                        {
-                            receiver.descriptors.push(Arc::clone(&metadata.descriptor));
-                            slot.insert(metadata.clone());
-                        }
-                    }
+                    receiver.extend_instance_descriptors(&entry.instance);
                 }
                 // The arena only owns descriptors that occur in this copy.
                 let layouts = headers

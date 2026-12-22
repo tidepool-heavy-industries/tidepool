@@ -460,6 +460,7 @@ pub struct CompiledProgram {
     pub(crate) pipeline: CodegenPipeline,
     pub(crate) entries: BTreeMap<ValueId, CompiledEntry>,
     pub(crate) descriptors: Vec<Arc<ObjectDescriptor>>,
+    instance_descriptor_slots: std::ops::RangeFrom<usize>,
     /// Owns the immutable role binding embedded by this image's JSON intrinsics.
     _json_layout: Option<Box<json::BoundJsonLayout>>,
     pub(crate) descriptor_registry: BTreeMap<usize, DescriptorMetadata>,
@@ -1521,27 +1522,15 @@ impl CompiledProgram {
         pipeline.finalize()?;
         phases.finalize = clock.lap();
         let mut descriptor_registry = BTreeMap::new();
-        descriptor_registry.insert(
-            plan.mut_var.initial_header_word(),
-            DescriptorMetadata {
-                descriptor: Arc::clone(&plan.mut_var),
-                meaning: DescriptorMeaning::External,
-            },
-        );
-        descriptor_registry.insert(
-            plan.boxed_array.initial_header_word(),
-            DescriptorMetadata {
-                descriptor: Arc::clone(&plan.boxed_array),
-                meaning: DescriptorMeaning::External,
-            },
-        );
-        descriptor_registry.insert(
-            plan.bytes_array.initial_header_word(),
-            DescriptorMetadata {
-                descriptor: Arc::clone(&plan.bytes_array),
-                meaning: DescriptorMeaning::External,
-            },
-        );
+        for descriptor in plan.externals.descriptors() {
+            descriptor_registry.insert(
+                descriptor.initial_header_word(),
+                DescriptorMetadata {
+                    descriptor: Arc::clone(descriptor),
+                    meaning: DescriptorMeaning::External,
+                },
+            );
+        }
         for (declaration, descriptor) in plan.program.constructors().iter().zip(&plan.constructors)
         {
             descriptor_registry.insert(
@@ -1629,6 +1618,7 @@ impl CompiledProgram {
             pipeline,
             entries,
             descriptors: plan.descriptors,
+            instance_descriptor_slots: plan.instance_descriptor_slots,
             _json_layout: plan.json_layout,
             descriptor_registry,
             statics,

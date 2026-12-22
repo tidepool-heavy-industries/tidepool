@@ -1,6 +1,6 @@
 //! Identity and immutable descriptor/static ownership of one code installation.
 
-use super::{CompiledProgram, DescriptorMeaning, DescriptorMetadata, ExecutionError};
+use super::{CompiledProgram, DescriptorMetadata, ExecutionError};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use tidepool_heap::execution_descriptor::ObjectDescriptor;
@@ -14,6 +14,7 @@ pub(crate) struct InstanceImage {
     pub(crate) statics: Arc<StaticRegion>,
     pub(crate) descriptor_words: Box<[usize]>,
     headers: BTreeMap<usize, usize>,
+    instance_descriptor_slots: std::ops::RangeFrom<usize>,
 }
 
 /// Native slot numbers are assigned in this vector's order by ProgramPlan.
@@ -30,20 +31,15 @@ impl InstanceImage {
         let mut headers = BTreeMap::new();
         let mut descriptor_registry = BTreeMap::new();
         let mut descriptors = Vec::with_capacity(code.descriptors.len());
-        for template in &code.descriptors {
+        for (slot, template) in code.descriptors.iter().enumerate() {
             let header = template.initial_header_word();
             let meaning = &code.descriptor_registry[&header].meaning;
-            // Constructor and external headers are canonical across machines.
-            // A callable or PAP identifies its particular installed environment.
-            let descriptor = match meaning {
-                DescriptorMeaning::Constructor(_) | DescriptorMeaning::External => {
-                    Arc::clone(template)
-                }
-                DescriptorMeaning::Callable { .. } | DescriptorMeaning::Pap => {
-                    let replacement = Arc::new((**template).clone());
-                    replacements.insert(header, Arc::clone(&replacement));
-                    replacement
-                }
+            let descriptor = if code.instance_descriptor_slots.contains(&slot) {
+                let replacement = Arc::new((**template).clone());
+                replacements.insert(header, Arc::clone(&replacement));
+                replacement
+            } else {
+                Arc::clone(template)
             };
             let installed = descriptor.initial_header_word();
             headers.insert(header, installed);
@@ -59,11 +55,18 @@ impl InstanceImage {
         let statics = Arc::new(code.statics.instantiate_with_descriptors(&replacements)?);
         Ok(Arc::new(Self {
             descriptor_words: descriptor_words(&descriptors),
+            instance_descriptor_slots: code.instance_descriptor_slots.clone(),
             descriptors,
             descriptor_registry,
             statics,
             headers,
         }))
+    }
+
+    /// These are exactly the dispatch and descriptor rows to retire when
+    /// the installation leaves a machine. The shared prefix has no owner.
+    pub(super) fn owned_headers(&self) -> &[usize] {
+        &self.descriptor_words[self.instance_descriptor_slots.clone()]
     }
 
     pub(crate) fn header(&self, template: usize) -> usize {

@@ -188,8 +188,12 @@ impl ExternalDescriptors {
             && Arc::ptr_eq(&self.bytes_array, &other.bytes_array)
     }
 
-    /// Header words of the three descriptors.
-    pub(crate) fn headers(&self) -> [usize; 3] {
+    pub(super) fn descriptors(&self) -> [&Arc<ObjectDescriptor>; 3] {
+        [&self.boxed_array, &self.mut_var, &self.bytes_array]
+    }
+
+    #[cfg(test)]
+    pub(super) fn headers(&self) -> [usize; 3] {
         [
             self.boxed_array.initial_header_word(),
             self.mut_var.initial_header_word(),

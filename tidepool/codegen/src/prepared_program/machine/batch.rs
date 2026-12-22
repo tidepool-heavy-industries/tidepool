@@ -1132,23 +1132,13 @@ impl<'code> PreparedMachine<'code> {
             let id = candidate.id;
             debug_assert_eq!(id.0, self.next_program);
             self.next_program += 1;
-            let shared: HashSet<_> = candidate
-                .program
-                .get()
-                .interned_constructors
-                .iter()
-                .map(|(_, descriptor)| descriptor.initial_header_word())
-                .chain(candidate.program.get().externals.headers())
-                .collect();
-            let owned_headers: Vec<_> = candidate
-                .instance
-                .descriptors
-                .iter()
-                .map(|descriptor| descriptor.initial_header_word())
-                .filter(|header| !shared.contains(header))
-                .collect();
-            self.header_owners
-                .extend(owned_headers.iter().map(|&header| (header, id)));
+            self.header_owners.extend(
+                candidate
+                    .instance
+                    .owned_headers()
+                    .iter()
+                    .map(|&header| (header, id)),
+            );
             if !candidate.instance.statics.is_empty() {
                 self.region_owners
                     .insert(candidate.instance.statics.address_range().start, id);
@@ -1166,7 +1156,6 @@ impl<'code> PreparedMachine<'code> {
                     instance: candidate.instance,
                     roots: candidate.roots,
                     environment: candidate.environment,
-                    owned_headers,
                     sites: candidate.sites,
                 },
             );

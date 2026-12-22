@@ -1932,14 +1932,6 @@ impl MachineState {
         }
     }
 
-    /// Forget constructor headers a retired program owned.
-    pub(crate) fn retire_prepared_constructors(&self, headers: &[usize]) {
-        let mut known = self.prepared_constructors.borrow_mut();
-        for header in headers {
-            known.remove(header);
-        }
-    }
-
     /// Classify a prepared case miss by its scrutinee's header word.
     pub(crate) fn prepared_constructor_at(
         &self,
@@ -1961,7 +1953,7 @@ impl MachineState {
 
     /// Program retirement: drop the call and enter rows one program owned,
     /// before its pipeline is freed. An enterable header is owned by exactly
-    /// one program (its descriptors are minted per compile), so a retired
+    /// one program (its descriptors are minted per instance), so a retired
     /// owner's rows have no other pointer to switch to; a header a live object
     /// still carried would have kept the program live.
     pub(crate) fn retire_prepared_entries(&self, headers: &[usize]) {
