@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use tidepool_codegen::prepared_program::{NativeInstanceLease, SourceInstanceDomain};
 use tidepool_repr::execution_schema::{Group, HeapRhs, UpdatePolicy, ValueId};
 use tidepool_repr::native_code::{NativeCodeBody, NativeCodeId, NativeCodeImport};
+use tidepool_toolchain::checked_cell::CheckedExpressionLift;
 use tidepool_toolchain::linked_native::{LinkedNativeTarget, LinkedNativeTargetImport};
 
 type CafKey = (NativeCodeId, ValueId);
@@ -457,11 +458,12 @@ fn finite_source_original_feeds_public_world_cells_after_prior_cutoff() {
         primary_roles_before_second,
         "checked visible value TYPE inputs remain local to the stage; publication does not promote primary compiler roles",
     );
-    let callable = public_package_function(
+    let (_, callable) = public_package_binding(
         &mut resident,
         &recipe,
         "packageFunction",
-        "\\n -> P.fst packageSecond + n",
+        "let packageFunction = \\n -> P.fst packageSecond + n",
+        None,
     );
     let callable_selection = public_package_cell(
         &mut resident,
@@ -481,19 +483,41 @@ fn finite_source_original_feeds_public_world_cells_after_prior_cutoff() {
     );
     let public_second = observed_package_cafs(&mut resident, public_b, "public_second");
     assert!(assert_unchanged_public_caf(&public_second, forced_key, first_caf).evaluated);
-    let (_, before_expression) = selected_package_roots(&resident, public_b);
-    public_package_expression(&mut resident, &recipe);
+    let (domain, before_expression) = selected_package_roots(&resident, public_b);
+    let discarded = public_package_expression_cell(
+        &mut resident,
+        &recipe,
+        "if PackageProbe.packageLater 37 == 23 then (42 :: Int) else 0",
+        &[CheckedExpressionLift::Pure],
+    );
+    assert!(discarded.is_empty());
+    let (after_domain, after_discard) = selected_package_roots(&resident, public_b);
+    assert_eq!(domain, after_domain);
+    assert_eq!(before_expression.len(), after_discard.len());
+    for (key, lease) in &before_expression {
+        assert_eq!(lease.instance(), after_discard[key].instance());
+    }
+    // Force the same dependency to choose the action. Its result is discarded.
+    let demanded = public_package_expression_cell(
+        &mut resident,
+        &recipe,
+        "if PackageProbe.packageLater 37 == 23 then (42 :: Int) else 0\nif PackageProbe.packageLater 37 == 23 then pure (P.fst packageSecond + 1) else error \"wrong package value\"",
+        &[CheckedExpressionLift::Pure, CheckedExpressionLift::Effectful],
+    );
     let (late_domain, late_roots) = selected_package_roots(&resident, public_b);
+    assert_eq!(domain, late_domain);
     let newly_selected = late_roots
         .keys()
         .filter(|key| !before_expression.contains_key(*key))
         .copied()
         .collect::<Vec<_>>();
-    assert!(!newly_selected.is_empty(),
-        "the zero-name expression must genuinely select new package bindings: before={before_expression:?}, after={late_roots:?}");
+    assert!(
+        !newly_selected.is_empty(),
+        "effect must select a new package binding"
+    );
+    assert!(newly_selected.iter().all(|key| demanded.contains(key)));
     let after_expression = observed_package_cafs(&mut resident, public_b, "after_expression");
     assert!(assert_unchanged_public_caf(&after_expression, forced_key, first_caf).evaluated);
-    public_package_expression_pair(&mut resident, &recipe);
 
     // The finite run has already sealed its acquired immutable products. Remove
     // its actual disposable compiler output, independently of the session root.
@@ -544,7 +568,7 @@ fn finite_source_original_feeds_public_world_cells_after_prior_cutoff() {
 
     // This ordinary closure binding retains an earlier B value and its exact
     // package dependency. Request capture/mount is a separate companion gate.
-    public_package_binding(
+    let (_, callback) = public_package_binding(
         &mut resident,
         &recipe,
         "packageCallback",
@@ -619,13 +643,27 @@ fn finite_source_original_feeds_public_world_cells_after_prior_cutoff() {
         "the source admission gate precedes native image preparation"
     );
     resident.set_run_context(resident.public_context()).unwrap();
-    public_package_cell(
+    assert_eq!(
+        resident
+            .state
+            .require_prepared()
+            .unwrap()
+            .quiesce_and_collect_now()
+            .unwrap(),
+        crate::session::prepared::MajorCollectionOutcome::Collected
+    );
+    let after_gc = public_package_cell(
         &mut resident,
         &recipe,
         "packageAfterCutoff",
         "packageCallback 2 + if PackageProbe.packageLater 37 == 23 then 0 else 1000",
         44,
     );
+    assert!(after_gc.imports().iter().any(|import| matches!(
+        import,
+        LinkedNativeTargetImport::RetainedCapture(requirement)
+            if requirement.requirement().identity() == &callback
+    )));
     let callback_selection = public_package_cell(
         &mut resident,
         &recipe,
@@ -679,7 +717,7 @@ fn public_package_cell(
     expected: i64,
 ) -> Arc<LinkedNativeTarget> {
     let source = format!("{name} <- pure (({expression}), T.pack (P.show ({expression})))");
-    public_package_binding(resident, recipe, name, &source, Some(expected))
+    public_package_binding(resident, recipe, name, &source, Some(expected)).0
 }
 
 fn public_package_binding(
@@ -688,8 +726,12 @@ fn public_package_binding(
     name: &str,
     source: &str,
     expected: Option<i64>,
-) -> Arc<LinkedNativeTarget> {
+) -> (
+    Arc<LinkedNativeTarget>,
+    tidepool_repr::execution_schema::SymbolIdentity,
+) {
     let public = resident.public_context();
+    let before_generation = resident.val_gen();
     let execution = begin_fixture_execution(resident);
     let private = execution.private_scope();
     resident
@@ -731,92 +773,36 @@ fn public_package_binding(
             serde_json::json!([expected, expected.to_string()])
         );
     }
-    publish_checked_fixture(resident, &execution, 1);
-    resident.set_run_context(public).unwrap();
-    drop(compiled);
-    drop(reservation);
-    drop(execution);
-    resident.retire_scope(private);
-    selection
-}
-
-fn public_package_function(
-    resident: &mut TestSession,
-    recipe: &InputRecipe,
-    name: &str,
-    expression: &str,
-) -> tidepool_repr::execution_schema::SymbolIdentity {
-    let public = resident.public_context();
-    let execution = begin_fixture_execution(resident);
-    let private = execution.private_scope();
-    resident
-        .set_run_context(SessionRunContext {
-            lexical_scope: private,
-            ..public
-        })
-        .unwrap();
-    let source = format!("{name} <- pure ({expression})");
-    let (bound, compiled, reservation) =
-        compile_checked_binding(resident, recipe, &source, execution.clone());
-    let [binder] = bound.as_slice() else {
-        panic!("one real callable binding");
-    };
-    let completed = source_action(resident, |resident, settlement| {
-        resident.run_bind_with_sites(
-            name,
-            compiled.code(),
-            binder,
-            reservation.value_generation().unwrap(),
-            settlement,
-        )
-    })
-    .unwrap();
-    assert!(
-        matches!(completed, ResidentOutcome::Completed { .. }),
-        "the actual callable must complete before publication"
-    );
-    let identity = resident
+    let id = tidepool_repr::SessionVarId::from_extract(binder.var_id);
+    assert!(resident
         .state
-        .bindings()
-        .get(tidepool_repr::SessionVarId::from_extract(binder.var_id))
-        .expect("native completion owns its actual BindingEntry")
-        .value
-        .identity
-        .clone();
+        .resolve_in(public.lexical_scope, name)
+        .is_none());
+    let installed = resident.state.resolve_in(private, name).unwrap();
+    assert_eq!(installed.id, id);
+    let identity = installed.value.identity.clone();
+    assert_eq!(resident.val_gen().0, before_generation.0 + 1);
     publish_checked_fixture(resident, &execution, 1);
     resident.set_run_context(public).unwrap();
     drop(compiled);
     drop(reservation);
     drop(execution);
     resident.retire_scope(private);
-    identity
-}
-
-fn public_package_expression(resident: &mut TestSession, recipe: &InputRecipe) {
-    public_package_expression_cell(
-        resident,
-        recipe,
-        "if PackageProbe.packageLater 37 == 23 then (42 :: Int) else 0",
-        &[tidepool_toolchain::checked_cell::CheckedExpressionLift::Pure],
-    );
-}
-
-fn public_package_expression_pair(resident: &mut TestSession, recipe: &InputRecipe) {
-    use tidepool_toolchain::checked_cell::CheckedExpressionLift;
-
-    public_package_expression_cell(
-        resident, recipe,
-        "if PackageProbe.packageLater 37 == 23 then (42 :: Int) else 0\npure (P.fst packageSecond + 1)",
-        &[CheckedExpressionLift::Pure, CheckedExpressionLift::Effectful],
-    );
+    let winner = resident
+        .state
+        .resolve_in(public.lexical_scope, name)
+        .unwrap();
+    assert_eq!(winner.id, id);
+    assert_eq!(winner.value.identity, identity);
+    (selection, identity)
 }
 
 fn public_package_expression_cell(
     resident: &mut TestSession,
     recipe: &InputRecipe,
     source: &str,
-    expected_lifts: &[tidepool_toolchain::checked_cell::CheckedExpressionLift],
-) {
+    expected_lifts: &[CheckedExpressionLift],
+) -> BTreeSet<NativeCodeId> {
     let public = resident.public_context();
     let before_bindings = resident
         .public_visibility_snapshot_in(public.lexical_scope)
@@ -836,9 +822,10 @@ fn public_package_expression_cell(
             ..public
         })
         .unwrap();
+    let before_generation = resident.val_gen();
     let cell = check_fixture_cell(resident, recipe, source, execution.clone(), 0);
     assert_eq!(cell.checked.items.len(), expected_lifts.len());
-    let before_generation = resident.val_gen();
+    let mut demanded = BTreeSet::new();
     for (index, expected_lift) in expected_lifts.iter().enumerate() {
         assert_eq!(cell.prefix.snapshot().compiler_prefix().next_item(), index);
         let item = cell.checked.checked_item(index).unwrap();
@@ -849,7 +836,8 @@ fn public_package_expression_cell(
         assert!(item.binders().is_empty());
         assert_eq!(item.expression_lift().unwrap(), Some(*expected_lift));
         match expected_lift {
-            tidepool_toolchain::checked_cell::CheckedExpressionLift::Pure => {
+            CheckedExpressionLift::Pure => {
+                let roots = resident.state.persistent_roots_count();
                 source_action(resident, |resident, _| {
                     let reservation = resident
                         .admit_checked_item(cell.prefix.clone(), item)
@@ -858,12 +846,21 @@ fn public_package_expression_cell(
                     resident.adopt_checked_pure_discard(reservation)
                 })
                 .unwrap();
+                assert_eq!(resident.state.persistent_roots_count(), roots);
             }
-            tidepool_toolchain::checked_cell::CheckedExpressionLift::Effectful => {
+            CheckedExpressionLift::Effectful => {
                 let (bound, compiled, reservation) = cell.compile_binding(resident, index);
                 assert!(Arc::ptr_eq(reservation.prefix(), &cell.prefix));
                 assert!(bound.is_empty());
                 assert!(reservation.generation().is_none());
+                let target = compiled
+                    .certification
+                    .as_ref()
+                    .unwrap()
+                    .linked_target
+                    .as_ref()
+                    .unwrap();
+                demanded.extend(target.execution_dependencies());
                 let completed = source_action(resident, |resident, settlement| {
                     resident.run_discarding_result(compiled.code(), settlement)
                 })
@@ -887,16 +884,10 @@ fn public_package_expression_cell(
             "private expression completion must not change the public bindings",
         );
     }
-    publish_checked_fixture(resident, &execution, expected_lifts.len());
+    publish_checked_fixture(resident, &execution, 0);
     let published = resident
         .public_visibility_snapshot_in(public.lexical_scope)
         .unwrap();
-    for previous in &before_bindings {
-        assert!(
-            published.bindings.contains(previous),
-            "earlier public binding identity changed"
-        );
-    }
     assert_eq!(published.bindings, before_bindings);
     assert_eq!(resident.val_gen(), before_generation);
     assert_eq!(
@@ -913,6 +904,7 @@ fn public_package_expression_cell(
     drop(cell);
     drop(execution);
     resident.retire_scope(private);
+    demanded
 }
 
 fn prepare_package_source(
