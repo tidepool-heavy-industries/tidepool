@@ -171,15 +171,19 @@ impl CompilerIdentity {
         }
     }
 
-    pub(crate) fn daemon(producer: [u8; 32], consumed_worker: [u8; 32], epoch: [u8; 32]) -> Self {
+    pub(crate) fn daemon_endpoint(producer: &[u8; 32], epoch: &[u8; 32]) -> [u8; 32] {
         let mut hasher = blake3::Hasher::new();
         frame(&mut hasher, b"tidepool-daemon-endpoint-v1");
-        frame(&mut hasher, &producer);
-        frame(&mut hasher, &epoch);
+        frame(&mut hasher, producer);
+        frame(&mut hasher, epoch);
+        *hasher.finalize().as_bytes()
+    }
+
+    pub(crate) fn daemon(producer: [u8; 32], consumed_worker: [u8; 32], epoch: [u8; 32]) -> Self {
         Self {
             producer,
             consumed_worker,
-            endpoint: *hasher.finalize().as_bytes(),
+            endpoint: Self::daemon_endpoint(&producer, &epoch),
             package_source: None,
         }
     }

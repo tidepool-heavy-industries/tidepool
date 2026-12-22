@@ -88,7 +88,7 @@ fn persistent_owner_serves_until_exact_stop_and_fences_a_reused_socket() {
         let mut owner = spawn_persistent_owner(dir.path(), name, &socket);
         let live = wait_persistent_report(&root, true);
         assert!(!live.is_finished());
-        assert!(!live.is_retired_successfully());
+        assert!(live.retirement().is_none());
         let endpoint = tidepool_extract_cmd::preflight_compiler_daemon(&socket).unwrap();
         assert!(live.matches_endpoint(&endpoint));
         if let Some(prior) = &prior {
@@ -147,7 +147,10 @@ fn persistent_owner_daemon_loss_retains_unconfirmed_retirement() {
     );
     let retired = wait_persistent_report(&root, false);
     assert!(live.same_service_as(&retired));
-    assert!(!retired.is_retired_successfully());
+    assert!(
+        retired.retirement().is_none(),
+        "reaping the daemon alone is insufficient"
+    );
     assert!(!owner.0.wait().unwrap().success());
     let raw: serde_json::Value =
         serde_json::from_slice(&fs::read(root.join("owned-service.json")).unwrap()).unwrap();
@@ -379,9 +382,10 @@ fn owned_daemon_publishes_exact_measurement_identity_and_refuses_inherited_coord
     assert_eq!(interrupted_lifecycle["complete"], false);
     assert!(interrupted_root.join("cache").exists());
     assert!(
-        !tidepool_extract_cmd::read_owned_compiler_service_report(&interrupted_root)
+        tidepool_extract_cmd::read_owned_compiler_service_report(&interrupted_root)
             .unwrap()
-            .retirement_confirmed()
+            .retirement()
+            .is_none()
     );
     let diagnostic = String::from_utf8_lossy(&interrupted.stderr);
     assert!(diagnostic.contains("owned compiler action"), "{diagnostic}");
@@ -562,8 +566,8 @@ fn configured_startup_controls(modes: &[&str], persistent: bool) {
         let observation = tidepool_extract_cmd::read_owned_compiler_service_report(&owner).unwrap();
         assert!(observation.is_finished());
         assert!(
-            !observation.is_retired_successfully(),
-            "completed refusal is not a successful service"
+            observation.retirement().is_none(),
+            "a refused startup never published a live endpoint"
         );
         assert_eq!(report["schema"], 2);
         assert_eq!(report["action"]["status"], "failed");

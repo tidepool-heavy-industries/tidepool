@@ -323,6 +323,11 @@ report. It refuses inherited compiler ownership coordinates. Test this handoff
 through the actual frontend as well as its projections; shell-owner evidence
 does not qualify the native owner. Artifact retention, diagnostic completeness,
 workload success and acknowledged cleanup remain independent observations.
+A failed service can release its exact workers, socket and source. Only the
+live owner can issue the release proof. Readers may observe a retired
+published endpoint when its producer and epoch match, even if the daemon or
+workload failed. An unconfirmed wait, a terminal before readiness, or an
+incomplete settlement cannot establish such a predecessor.
 
 Every process edge in the extractor chain uses the crate's parent-death
 contract. Killing a caller, frontend, or daemon must reap its frontend or GHC

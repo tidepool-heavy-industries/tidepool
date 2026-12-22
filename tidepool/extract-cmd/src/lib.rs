@@ -77,7 +77,7 @@ pub use request::{
 };
 pub use service::{
     read_owned_compiler_service_report, request_owned_compiler_service_stop,
-    OwnedCompilerServiceReport,
+    CompilerServiceRetirement, OwnedCompilerServiceReport,
 };
 
 /// Verify that `socket` is served by a compatible resident compiler daemon.

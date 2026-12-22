@@ -332,6 +332,13 @@ impl Observation {
             ..Self::state(status)
         }
     }
+    fn process_success(&self) -> Option<bool> {
+        let code = self.exit_code?;
+        let success = self.success?;
+        // The writer represents a signal with exit code one.
+        (success == (code == 0) && self.signal.is_none_or(|_| code == 1)).then_some(success)
+    }
+
     pub fn exited(status: ObservationStatus, value: std::process::ExitStatus) -> Self {
         use std::os::unix::process::ExitStatusExt;
         Self {
@@ -405,6 +412,15 @@ impl OwnedServiceReport {
     }
 }
 
+/// Outcome of a fully retired service. No variant issues process or source
+/// release authority. A failed daemon can also have a failed workload.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CompilerServiceRetirement {
+    Successful,
+    ActionFailed,
+    DaemonFailed,
+}
+
 /// Validated observations from one frontend owner. Reading or cloning this
 /// report confers no source-release or process-retirement authority.
 #[derive(Clone, Debug)]
@@ -426,15 +442,27 @@ impl OwnedCompilerServiceReport {
             _ => false,
         }
     }
+    fn identifies_endpoint(&self) -> bool {
+        let r = &self.report;
+        let parse = |text: &Option<String>| blake3::Hash::from_hex(text.as_deref()?).ok();
+        let (Some(producer), Some(epoch), Some(endpoint)) = (
+            parse(&r.producer),
+            parse(&r.daemon_epoch),
+            parse(&r.endpoint),
+        ) else {
+            return false;
+        };
+        crate::CompilerIdentity::daemon_endpoint(producer.as_bytes(), epoch.as_bytes())
+            == *endpoint.as_bytes()
+    }
+
     pub fn is_ready(&self) -> bool {
         let r = &self.report;
         r.action.status == ObservationStatus::Running
             && r.daemon_reap.status == ObservationStatus::Pending
             && r.service_terminal.is_none()
-            && r.daemon_epoch.is_some()
+            && self.identifies_endpoint()
             && r.daemon_pid.is_some()
-            && r.endpoint.is_some()
-            && r.producer.is_some()
             && r.socket_path.is_some()
             && r.publication_failures.is_empty()
             && r.settlement_failures.is_empty()
@@ -478,45 +506,54 @@ impl OwnedCompilerServiceReport {
             && a.socket_path == b.socket_path
     }
 
-    /// Observe retirement independently of workload success and intentional
-    /// diagnostic retention. This never issues the private retirement capability
-    /// or authorizes a successor.
-    pub fn retirement_confirmed(&self) -> bool {
+    /// The validated complete report proves matching worker and socket
+    /// retirement, daemon reap, source settlement and final publication.
+    /// A service must also have published its endpoint before it can be a
+    /// retired predecessor. Completion alone can describe a refused startup.
+    pub fn retirement(&self) -> Option<CompilerServiceRetirement> {
         let r = &self.report;
-        let successful_exit = |o: &Observation, status| {
-            o.status == status
-                && o.exit_code == Some(0)
-                && o.success == Some(true)
-                && o.signal.is_none()
-                && o.failure.is_none()
-        };
-        r.complete
-            && self.is_finished()
-            && r.endpoint.is_some()
-            && r.socket_path.is_some()
-            && successful_exit(&r.daemon_reap, ObservationStatus::Reaped)
-            && r.service_terminal
-                .as_ref()
-                .is_some_and(|t| t.workers_retired && t.socket_retired && t.failures.is_empty())
-            && matches!(
+        if !r.complete
+            || !self.identifies_endpoint()
+            || r.socket_path.is_none()
+            || r.daemon_reap.failure.is_some()
+            || !matches!(
                 r.artifact_retention.status,
                 ObservationStatus::Removed | ObservationStatus::Retained
             )
-            && r.artifact_retention.failure.is_none()
-            && r.source_settlement.failure.is_none()
-            && self.acquisition_succeeded()
+            || r.artifact_retention.failure.is_some()
+            || r.source_settlement.failure.is_some()
+            || !self.acquisition_succeeded()
+        {
+            return None;
+        }
+        let daemon_succeeded = r.daemon_reap.process_success()?;
+        let action_succeeded = match r.action.status {
+            ObservationStatus::Exited => r.action.process_success()? && r.action.failure.is_none(),
+            ObservationStatus::Failed if r.action.failure.is_some() => false,
+            _ => return None,
+        };
+        Some(
+            if !daemon_succeeded || !r.service_terminal.as_ref()?.failures.is_empty() {
+                CompilerServiceRetirement::DaemonFailed
+            } else if !action_succeeded {
+                CompilerServiceRetirement::ActionFailed
+            } else {
+                CompilerServiceRetirement::Successful
+            },
+        )
     }
 
-    /// Successful action and positively observed retirement are independent of
-    /// schema-2 `complete`, which also permits a fully settled failed startup.
+    /// A workload check requires a successful daemon, even when the
+    /// workload itself failed and the owner retained its diagnostics.
+    pub fn retirement_confirmed(&self) -> bool {
+        matches!(
+            self.retirement(),
+            Some(CompilerServiceRetirement::Successful | CompilerServiceRetirement::ActionFailed)
+        )
+    }
+
     pub fn is_retired_successfully(&self) -> bool {
-        let action = &self.report.action;
-        self.retirement_confirmed()
-            && action.status == ObservationStatus::Exited
-            && action.exit_code == Some(0)
-            && action.success == Some(true)
-            && action.signal.is_none()
-            && action.failure.is_none()
+        self.retirement() == Some(CompilerServiceRetirement::Successful)
     }
 }
 
@@ -757,19 +794,15 @@ pub(crate) fn instant_deadline(absolute: u64) -> io::Result<Instant> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn successful_retirement_requires_success_beyond_complete() {
-        use std::os::unix::fs::PermissionsExt;
+    fn completed_service_report(owner: &Path) -> OwnedServiceReport {
         use ObservationStatus::*;
-        let owner = tempfile::tempdir().unwrap();
-        std::fs::set_permissions(owner.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
-        let mut r = OwnedServiceReport::new(owner.path().to_owned(), [1; 32], false);
+        let mut r = OwnedServiceReport::new(owner.to_owned(), [1; 32], false);
         let identity = crate::CompilerIdentity::daemon([3; 32], [4; 32], [2; 32]);
         r.daemon_epoch = Some(crate::endpoint::hex(&[2; 32]));
         r.daemon_pid = Some(1234);
         r.endpoint = Some(identity.to_hex());
         r.producer = Some(identity.producer_hex());
-        r.socket_path = Some(owner.path().join("compiler.sock"));
+        r.socket_path = Some(owner.join("compiler.sock"));
         r.action = Observation {
             exit_code: Some(0),
             success: Some(true),
@@ -788,6 +821,78 @@ mod tests {
         });
         r.artifact_retention = Observation::state(Removed);
         r.complete = true;
+        r
+    }
+
+    #[test]
+    fn failed_service_retirement_requires_confirmed_resources_and_a_matching_endpoint() {
+        use std::os::unix::fs::PermissionsExt;
+        use ObservationStatus::*;
+        let owner = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(owner.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mut report = completed_service_report(owner.path());
+        report.action = Observation::failed(Failed, "service lost");
+        report.daemon_reap.exit_code = Some(1);
+        report.daemon_reap.success = Some(false);
+        report.artifact_retention = Observation::state(Retained);
+        report
+            .service_terminal
+            .as_mut()
+            .unwrap()
+            .failures
+            .push("worker scratch refused".into());
+        let observe = |report: &mut OwnedServiceReport| {
+            report.publish().unwrap();
+            read_owned_compiler_service_report(owner.path())
+                .unwrap()
+                .retirement()
+        };
+        assert_eq!(
+            observe(&mut report),
+            Some(CompilerServiceRetirement::DaemonFailed)
+        );
+
+        let variations: &[fn(&mut OwnedServiceReport)] = &[
+            |r| r.producer = None,
+            |r| r.endpoint = None,
+            |r| r.socket_path = None,
+            |r| r.producer = Some(crate::endpoint::hex(&[7; 32])),
+            |r| {
+                r.endpoint =
+                    Some(crate::CompilerIdentity::daemon([3; 32], [4; 32], [7; 32]).to_hex())
+            },
+            |r| r.daemon_reap.success = None,
+            |r| r.daemon_reap.exit_code = Some(0),
+            |r| r.daemon_reap.failure = Some("unknown reap".into()),
+            |r| r.action.failure = None,
+            |r| r.artifact_retention.failure = Some("unknown retention".into()),
+            |r| r.source_settlement.failure = Some("unknown source settlement".into()),
+            |r| r.complete = false,
+        ];
+        for change in variations {
+            let mut broken = report.clone();
+            change(&mut broken);
+            assert_eq!(observe(&mut broken), None, "{broken:?}");
+        }
+        for (workers, socket) in [(false, true), (true, false)] {
+            let mut broken = report.clone();
+            let terminal = broken.service_terminal.as_mut().unwrap();
+            terminal.workers_retired = workers;
+            terminal.socket_retired = socket;
+            broken.publish().unwrap();
+            assert!(read_owned_compiler_service_report(owner.path()).is_err());
+            broken.complete = false;
+            assert_eq!(observe(&mut broken), None);
+        }
+    }
+
+    #[test]
+    fn successful_retirement_requires_success_beyond_complete() {
+        use std::os::unix::fs::PermissionsExt;
+        use ObservationStatus::*;
+        let owner = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(owner.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mut r = completed_service_report(owner.path());
         r.publish().unwrap();
         let accepted = read_owned_compiler_service_report(owner.path()).unwrap();
         assert!(accepted.is_retired_successfully());
@@ -820,6 +925,14 @@ mod tests {
                 "complete remains independent: {failure}"
             );
             assert!(failed.is_finished());
+            assert_eq!(
+                failed.retirement(),
+                Some(if failure == "action" {
+                    CompilerServiceRetirement::ActionFailed
+                } else {
+                    CompilerServiceRetirement::DaemonFailed
+                })
+            );
             assert!(!failed.is_retired_successfully(), "{failure}");
             assert_eq!(
                 failed.retirement_confirmed(),
