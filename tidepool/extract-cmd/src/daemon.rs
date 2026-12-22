@@ -13255,10 +13255,7 @@ tidepool-reuse-error: witness failed\n";
                 if cause.raw_os_error == Some(libc::ECHILD)));
         assert_eq!(retained.admissions.len(), 1);
         let permit = &retained.admissions[0];
-        assert_eq!(
-            permit.identity,
-            Some((DaemonEpoch(binding.epoch), next_id))
-        );
+        assert_eq!(permit.identity, Some((DaemonEpoch(binding.epoch), next_id)));
         let usage = permit.owner.usage.lock().unwrap();
         let slot = first_location.slot() as usize;
         assert_eq!(permit.slot / permit.owner.lanes, slot);
@@ -13671,10 +13668,7 @@ tidepool-reuse-error: witness failed\n";
         let mut waiting = queue_foreground(&worker);
         request_stop(&worker.socket).unwrap();
         let refusal = read_exact_or_crash(&mut waiting, 1).unwrap();
-        assert!(matches!(
-            end_transaction(active),
-            Ok(DaemonClose::Clean(_))
-        ));
+        assert!(matches!(end_transaction(active), Ok(DaemonClose::Clean(_))));
         let result = worker.server.join().unwrap();
         let launched = fs::read_to_string(worker.directory.path().join("worker-pids")).unwrap();
         assert_eq!(
@@ -13714,10 +13708,7 @@ tidepool-reuse-error: witness failed\n";
         .unwrap();
         assert_eq!(reply.stdout, b"1");
         request_stop(&worker.socket).unwrap();
-        assert!(matches!(
-            end_transaction(active),
-            Ok(DaemonClose::Clean(_))
-        ));
+        assert!(matches!(end_transaction(active), Ok(DaemonClose::Clean(_))));
         assert_eq!(worker.server.join().unwrap().unwrap(), 0);
     }
 
@@ -14189,10 +14180,7 @@ tidepool-reuse-error: witness failed\n";
             matches!(result, Err(DaemonError::CancelledBeforeSubmission)),
             "{result:?}"
         );
-        assert!(matches!(
-            end_transaction(active),
-            Ok(DaemonClose::Clean(_))
-        ));
+        assert!(matches!(end_transaction(active), Ok(DaemonClose::Clean(_))));
 
         let mut next = begin_transaction(&worker.socket, &worker.binding.epoch).unwrap();
         assert_eq!(
@@ -14202,10 +14190,7 @@ tidepool-reuse-error: witness failed\n";
         );
         assert_eq!(request(&mut next), b"2", "no replay or worker reset");
         assert_eq!(next.worker_location(), active_location.as_ref());
-        assert!(matches!(
-            end_transaction(next),
-            Ok(DaemonClose::Clean(_))
-        ));
+        assert!(matches!(end_transaction(next), Ok(DaemonClose::Clean(_))));
         request_stop(&worker.socket).unwrap();
         assert_eq!(worker.server.join().unwrap().unwrap(), 0);
     }
@@ -15175,10 +15160,7 @@ fn main() {{
             };
             let finish = |txn: DaemonTransaction| {
                 let id = txn.admission_id;
-                assert!(matches!(
-                    end_transaction(txn),
-                    Ok(DaemonClose::Clean(_))
-                ));
+                assert!(matches!(end_transaction(txn), Ok(DaemonClose::Clean(_))));
                 trace.await_release(&worker.binding.epoch, id);
             };
             let mut first = begin(None);
@@ -15260,10 +15242,7 @@ fn main() {{
             }
             // The host keeps its completed body and lease. Every live
             // waiter must progress on the other process before host END.
-            assert!(matches!(
-                end_transaction(spill),
-                Ok(DaemonClose::Clean(_))
-            ));
+            assert!(matches!(end_transaction(spill), Ok(DaemonClose::Clean(_))));
             let serve = |client, id| {
                 let mut txn = transaction_admission(
                     client,
@@ -15281,23 +15260,14 @@ fn main() {{
             if !cancel_first {
                 let active = serve(oldest, expected);
                 assert_awaiting_grant(&newer);
-                assert!(matches!(
-                    end_transaction(active),
-                    Ok(DaemonClose::Clean(_))
-                ));
+                assert!(matches!(end_transaction(active), Ok(DaemonClose::Clean(_))));
                 expected += 1;
             }
             let active = serve(newer, expected);
-            assert!(matches!(
-                end_transaction(active),
-                Ok(DaemonClose::Clean(_))
-            ));
+            assert!(matches!(end_transaction(active), Ok(DaemonClose::Clean(_))));
             assert_eq!(host_reply.stdout, b"1");
             assert_eq!(request(&mut host).stdout, b"2");
-            assert!(matches!(
-                end_transaction(host),
-                Ok(DaemonClose::Clean(_))
-            ));
+            assert!(matches!(end_transaction(host), Ok(DaemonClose::Clean(_))));
             assert_eq!(
                 preflight(&worker.socket).unwrap().epoch,
                 worker.binding.epoch

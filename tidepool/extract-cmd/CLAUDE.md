@@ -156,15 +156,20 @@ admission IDs. Preparation preserves one foreground lane and its CPU budget
 as processes drain. An eligible idle lane on the hinted process wins, then
 any eligible idle lane.
 
-Under saturation a shared pool retains up to 64 decoded foreground
+Serial and shared pools retain up to 64 decoded foreground
 transaction headers in arrival order. Each waits with just its socket and
 affinity hint. A release or worker transition wakes the accept owner, which
 rechecks deployment and capacity before assigning a grant. A host CPU limit
 can change independently and gets a bounded recheck. Peer cancellation,
 PREFLIGHT and STOP remain observable during the wait. STOP or withdrawal
 rejects unaccepted waiters before draining accepted work. Overflow, one-shot
-requests and preparation use bounded BUSY retries. Serial workers permit one
-accepted foreground job behind another foreground job.
+requests and preparation use bounded BUSY retries. Only an idle lane can
+accept a transaction. Waiting owns neither a worker reservation nor a CPU grant.
+
+Closing consumes the transaction. Only a ready stream can send END. A
+timeout before the next event leaves framing intact for draining retirement
+evidence. After a partial frame the client can only disconnect. A disconnect
+by itself never establishes that the daemon released the worker.
 
 A location denotes a process incarnation, and `worker_lane` identifies the
 ordered stream within it. Active and already accepted transactions never
