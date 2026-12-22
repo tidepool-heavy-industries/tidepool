@@ -148,18 +148,27 @@ checks share one deadline per launch. The daemon announces readiness only
 after all workers have started and the package association has succeeded.
 A failed boot follows the existing process retirement and scratch cleanup path.
 
-One accept owner checks epoch and deployment fences, then routes through
-bounded lane queues. Foreground reserves the first lane on an available
-process that is free of preparation work. Recompute that choice as processes
-drain. An eligible idle lane on a hinted process wins, then any eligible idle
-lane. Under saturation shared workers refuse admission temporarily. Serial
-workers permit one pending foreground job behind another foreground job.
+One accept owner checks epoch and deployment, then issues grants and
+admission IDs. Preparation preserves one foreground lane and its CPU budget
+as processes drain. An eligible idle lane on the hinted process wins, then
+any eligible idle lane.
+
+Under saturation a shared pool retains up to 64 decoded foreground
+transaction headers in arrival order. Each waits with just its socket and
+affinity hint. A release or worker transition wakes the accept owner, which
+rechecks deployment and capacity before assigning a grant. A host CPU limit
+can change independently and gets a bounded recheck. Peer cancellation,
+PREFLIGHT and STOP remain observable during the wait. STOP or withdrawal
+rejects unaccepted waiters before draining accepted work. Overflow, one-shot
+requests and preparation use bounded BUSY retries. Serial workers permit one
+accepted foreground job behind another foreground job.
+
 A location denotes a process incarnation, and `worker_lane` identifies the
 ordered stream within it. Active and already accepted transactions never
 reroute. An issued CPU grant survives transaction cleanup and any owned
 process rotation. `compiler_capacity_release` records the exact admission
 after release, including failed delivery and cancellation. STOP and deployment
-changes drain accepted work before rejecting the backlog.
+changes drain accepted work before closing the listener backlog.
 
 Once a shared lane enters END, client cancellation gives the worker a
 bounded chance to finish cleanup. The worker's acknowledgement proves

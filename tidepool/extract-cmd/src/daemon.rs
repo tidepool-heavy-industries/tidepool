@@ -37,7 +37,7 @@
 //! or any other response failure is indeterminate and must never be replayed.
 
 use std::cell::Cell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::ffi::OsString;
 use std::fs;
 use std::io::{self, Read, Write};
@@ -2784,6 +2784,9 @@ enum SlotOccupancy {
 /// existing worker pool owns its release, including failed acceptance and panic.
 #[derive(Default)]
 struct ResourceUsage {
+    // Only the accept thread waits. Register a failed reservation under
+    // the usage lock so a concurrent release cannot be missed.
+    wake: Option<Arc<UnixStream>>,
     cpus: usize,
     preparation_cpus: usize,
     slots: Vec<SlotOccupancy>,
@@ -2824,6 +2827,13 @@ struct Footprint {
 }
 
 impl ResourceUsage {
+    fn notify_capacity(&mut self) {
+        if let Some(wake) = self.wake.take() {
+            // Nonblocking. A full socket already holds a wakeup.
+            let _ = wake.as_ref().write_all(&[1]);
+        }
+    }
+
     #[cfg(test)]
     fn grant_count(&self, workload: Option<CompileWorkload>) -> usize {
         self.slots
@@ -2867,8 +2877,17 @@ impl ResourceUsage {
     }
 }
 
+#[derive(Clone, Copy)]
+enum CapacityWait {
+    // Every change to occupancy or process availability signals a waiter.
+    Pool,
+    // Host quota can change without any worker event. One accept owner
+    // rechecks it on the same interval as a single BUSY client.
+    HostUntil(Instant),
+}
+
 enum AdmissionBlock {
-    Busy,
+    Busy(CapacityWait),
     Refuse(CapacityRefusal),
     NoWorkers,
 }
@@ -2912,6 +2931,7 @@ impl Drop for ResourcePermit {
             usage.processes[process].preparation_cpus -= cpus;
             usage.preparation_cpus -= cpus;
         }
+        usage.notify_capacity();
         drop(usage);
         if let Some((epoch, admission)) = self.identity {
             tracing::info!(
@@ -3015,7 +3035,7 @@ impl ResourceAdmission {
             return Err(AdmissionBlock::Refuse(CapacityRefusal::MemoryUnavailable));
         }
         if memory.charged_mb > self.memory_budget_mb {
-            return Err(AdmissionBlock::Busy);
+            return Err(AdmissionBlock::Busy(CapacityWait::Pool));
         }
         Ok(())
     }
@@ -3058,6 +3078,7 @@ impl ResourceAdmission {
         process.instance = Some(instance);
         process.rss_mb = rss_mb;
         process.state = ProcessState::Available;
+        usage.notify_capacity();
     }
 
     fn retire_process(&self, slot: usize, state: ProcessState) {
@@ -3071,6 +3092,7 @@ impl ResourceAdmission {
             if !process.alive() && !usage.processes.iter().any(ProcessUsage::alive) {
                 self.retire.store(true, Ordering::Release);
             }
+            usage.notify_capacity();
         }
     }
 
@@ -3103,6 +3125,8 @@ impl ResourceAdmission {
         if rotate || oversized {
             usage.processes[slot].state = ProcessState::Draining;
         }
+        // The settling lane still holds its grant. Its release wakes the
+        // queue after publishing the final availability and memory charge.
         rotate || (oversized && quiescent)
     }
 
@@ -3112,10 +3136,24 @@ impl ResourceAdmission {
         capacity: crate::resources::ResourceCapacity,
         hint: Option<&crate::CompilerWorkerLocation>,
     ) -> Result<ResourcePermit, AdmissionBlock> {
+        self.reserve_or_wait(workload, capacity, hint, None)
+    }
+
+    fn reserve_or_wait(
+        self: &Arc<Self>,
+        workload: CompileWorkload,
+        capacity: crate::resources::ResourceCapacity,
+        hint: Option<&crate::CompilerWorkerLocation>,
+        wake: Option<&Arc<UnixStream>>,
+    ) -> Result<ResourcePermit, AdmissionBlock> {
         let mut usage = self.usage.lock().unwrap_or_else(|p| p.into_inner());
-        self.check_capacity(&usage, workload, capacity)?;
-        self.assign(&mut usage, workload, capacity, hint)
-            .ok_or(AdmissionBlock::Busy)
+        let result = self
+            .check_capacity(&usage, workload, capacity)
+            .and_then(|()| self.assign(&mut usage, workload, capacity, hint));
+        if let Some(wake) = wake {
+            usage.wake = matches!(result, Err(AdmissionBlock::Busy(_))).then(|| Arc::clone(wake));
+        }
+        result
     }
 
     fn assign(
@@ -3124,15 +3162,17 @@ impl ResourceAdmission {
         workload: CompileWorkload,
         capacity: crate::resources::ResourceCapacity,
         hint: Option<&crate::CompilerWorkerLocation>,
-    ) -> Option<ResourcePermit> {
+    ) -> Result<ResourcePermit, AdmissionBlock> {
         let workers = usage.slots.len();
         // A drain can move the foreground reservation. Keep one available
         // stream for it, skipping lanes already occupied by preparation.
         // Occupancy itself bounds the queue, even across slot retirement.
-        let reserved_slot = (0..workers).find(|&slot| {
-            usage.processes[slot / self.lanes].state == ProcessState::Available
-                && usage.slots[slot] != SlotOccupancy::Held(CompileWorkload::Preparation)
-        })?;
+        let reserved_slot = (0..workers)
+            .find(|&slot| {
+                usage.processes[slot / self.lanes].state == ProcessState::Available
+                    && usage.slots[slot] != SlotOccupancy::Held(CompileWorkload::Preparation)
+            })
+            .ok_or(AdmissionBlock::Busy(CapacityWait::Pool))?;
         let foreground_cpus = capacity.cpus.min(self.foreground_jobs);
         let process_available = |slot: usize| {
             let process = &usage.processes[slot / self.lanes];
@@ -3181,11 +3221,12 @@ impl ResourceAdmission {
             && !usage.slots.contains(&SlotOccupancy::ForegroundWithPending)
         {
             (
-                choose(SlotOccupancy::Held(CompileWorkload::Foreground))?,
+                choose(SlotOccupancy::Held(CompileWorkload::Foreground))
+                    .ok_or(AdmissionBlock::Busy(CapacityWait::Pool))?,
                 SlotOccupancy::ForegroundWithPending,
             )
         } else {
-            return None;
+            return Err(AdmissionBlock::Busy(CapacityWait::Pool));
         };
         let mut available = capacity
             .cpus
@@ -3207,7 +3248,9 @@ impl ResourceAdmission {
             CompileWorkload::Preparation => self.preparation_jobs,
         });
         if cpus == 0 {
-            return None;
+            return Err(AdmissionBlock::Busy(CapacityWait::HostUntil(
+                Instant::now() + BUSY_RETRY_DELAY,
+            )));
         }
         let grant = ExecutionGrant {
             jobs: cpus as u32,
@@ -3221,7 +3264,7 @@ impl ResourceAdmission {
             usage.processes[process].preparation_cpus += cpus;
             usage.preparation_cpus += cpus;
         }
-        Some(ResourcePermit {
+        Ok(ResourcePermit {
             owner: std::sync::Arc::clone(self),
             workload,
             grant,
@@ -3349,140 +3392,276 @@ enum Admission {
     NoWorkers,
 }
 
-#[allow(clippy::too_many_arguments)]
-fn admit_job(
-    senders: &[std::sync::mpsc::SyncSender<PendingJob>],
-    ordinary_busy: Option<&std::sync::Arc<AtomicBool>>,
-    resources: &std::sync::Arc<ResourceAdmission>,
-    workload: CompileWorkload,
-    job: Job,
-    connection: &mut UnixStream,
-    next_admission_id: &mut AdmissionId,
+// Only the accept thread can issue an admission. Both immediate and
+// queued grants publish their identity before the lane may begin work.
+struct JobDispatcher<'a> {
+    senders: &'a [std::sync::mpsc::SyncSender<PendingJob>],
+    resources: &'a Arc<ResourceAdmission>,
+    ordinary_busy: Option<Arc<AtomicBool>>,
     epoch: DaemonEpoch,
-) -> Admission {
-    admit_job_observed(
-        senders,
-        ordinary_busy,
-        resources,
-        workload,
-        job,
-        connection,
-        next_admission_id,
-        crate::resources::capacity(),
-        epoch,
-    )
+    last: AdmissionId,
 }
 
-#[allow(clippy::too_many_arguments)]
-fn admit_job_observed(
-    senders: &[std::sync::mpsc::SyncSender<PendingJob>],
-    ordinary_busy: Option<&std::sync::Arc<AtomicBool>>,
-    resources: &std::sync::Arc<ResourceAdmission>,
-    workload: CompileWorkload,
-    job: Job,
-    connection: &mut UnixStream,
-    next_admission_id: &mut AdmissionId,
-    capacity: crate::resources::ResourceCapacity,
-    epoch: DaemonEpoch,
-) -> Admission {
-    let permit = if let Some(busy) = ordinary_busy {
-        if busy
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .is_err()
-        {
-            write_busy(connection).ok();
-            return Admission::Continue;
-        }
-        Some(AdmissionPermit(std::sync::Arc::clone(busy)))
-    } else {
-        None
-    };
-    let hint = match &job {
-        Job::Transaction(_, hint) => hint.as_ref().filter(|hint| hint.epoch() == &epoch.0),
-        Job::Request(..) => None,
-    };
-    let mut resource_permit = match resources.reserve(workload, capacity, hint) {
-        Ok(permit) => permit,
-        Err(AdmissionBlock::Refuse(reason)) => {
-            connection
-                .write_all(&[CAPACITY_REFUSAL, reason.wire_tag()])
-                .ok();
-            return Admission::Continue;
-        }
-        Err(AdmissionBlock::NoWorkers) => {
-            write_rejected(connection, "compiler daemon stopping").ok();
-            return Admission::NoWorkers;
-        }
-        Err(AdmissionBlock::Busy) => {
-            if let Job::Request(_, cwd, prepared) = &job {
-                tracing::debug!(
-                    compile_request = %compile_request_correlation(cwd, &prepared.request),
-                    compiler_workload = match workload {
-                        CompileWorkload::Foreground => "foreground",
-                        CompileWorkload::Preparation => "preparation",
-                    },
-                    "compiler request waiting for capacity"
-                );
+impl JobDispatcher<'_> {
+    fn admit_now(
+        &mut self,
+        workload: CompileWorkload,
+        job: Job,
+        capacity: crate::resources::ResourceCapacity,
+    ) -> Admission {
+        let mut connection = job.client();
+        let permit = if let Some(busy) = self.ordinary_busy.as_ref() {
+            if busy
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_err()
+            {
+                write_busy(&mut connection).ok();
+                return Admission::Continue;
             }
-            write_busy(connection).ok();
+            Some(AdmissionPermit(std::sync::Arc::clone(busy)))
+        } else {
+            None
+        };
+        let hint = match &job {
+            Job::Transaction(_, hint) => hint.as_ref().filter(|hint| hint.epoch() == &self.epoch.0),
+            Job::Request(..) => None,
+        };
+        let resource_permit = match self.resources.reserve(workload, capacity, hint) {
+            Ok(permit) => permit,
+            Err(AdmissionBlock::Refuse(reason)) => {
+                connection
+                    .write_all(&[CAPACITY_REFUSAL, reason.wire_tag()])
+                    .ok();
+                return Admission::Continue;
+            }
+            Err(AdmissionBlock::NoWorkers) => {
+                write_rejected(&mut connection, "compiler daemon stopping").ok();
+                return Admission::NoWorkers;
+            }
+            Err(AdmissionBlock::Busy(_)) => {
+                if let Job::Request(_, cwd, prepared) = &job {
+                    tracing::debug!(
+                        compile_request = %compile_request_correlation(cwd, &prepared.request),
+                        compiler_workload = match workload {
+                            CompileWorkload::Foreground => "foreground",
+                            CompileWorkload::Preparation => "preparation",
+                        },
+                        "compiler request waiting for capacity"
+                    );
+                }
+                write_busy(&mut connection).ok();
+                return Admission::Continue;
+            }
+        };
+        self.deliver(job, permit, resource_permit)
+    }
+
+    fn deliver(
+        &mut self,
+        job: Job,
+        permit: Option<AdmissionPermit>,
+        mut resource_permit: ResourcePermit,
+    ) -> Admission {
+        let Ok(mut connection) = job.client().try_clone() else {
+            write_busy(&mut job.client()).ok();
             return Admission::Continue;
-        }
-    };
-    let Some(next) = next_admission_id.0.checked_add(1) else {
-        write_rejected(connection, "compiler admission identity exhausted").ok();
-        return Admission::NoWorkers;
-    };
-    let admission_id = AdmissionId(next);
-    *next_admission_id = admission_id;
-    // Queue ownership includes the issued identity: receiver drop can release
-    // an accepted permit before a worker ever observes the pending job.
-    resource_permit.identity = Some((epoch, admission_id));
-    let (accepted_tx, accepted_rx) = std::sync::mpsc::sync_channel(1);
-    tracing::info!(daemon_epoch = %hex(&epoch.0), admission_id = admission_id.0,
+        };
+        let workload = resource_permit.workload;
+        let resources = &resource_permit.owner;
+        let epoch = self.epoch;
+        let Some(next) = self.last.0.checked_add(1) else {
+            write_rejected(&mut connection, "compiler admission identity exhausted").ok();
+            return Admission::NoWorkers;
+        };
+        let admission_id = AdmissionId(next);
+        self.last = admission_id;
+        // Queue ownership includes the issued identity: receiver drop can release
+        // an accepted permit before a worker ever observes the pending job.
+        resource_permit.identity = Some((epoch, admission_id));
+        let (accepted_tx, accepted_rx) = std::sync::mpsc::sync_channel(1);
+        tracing::info!(daemon_epoch = %hex(&epoch.0), admission_id = admission_id.0,
         workload = ?workload, worker_slot = resource_permit.slot / resources.lanes, worker_lane = resource_permit.slot % resources.lanes,
         compiler_jobs = resource_permit.grant.jobs, compiler_capabilities = resource_permit.grant.capabilities,
         "compiler resources reserved");
-    match senders[resource_permit.slot].try_send(PendingJob {
-        admission_id,
-        queued_at: Instant::now(),
-        job,
-        accepted: accepted_rx,
-        permit,
-        resource_permit,
-    }) {
-        Ok(()) => {}
-        // A slot can disappear between reservation and delivery. Nothing
-        // was accepted. Only the pool owner can decide the endpoint is lost.
-        Err(_) => {
-            write_busy(connection).ok();
-            return Admission::Continue;
+        match self.senders[resource_permit.slot].try_send(PendingJob {
+            admission_id,
+            queued_at: Instant::now(),
+            job,
+            accepted: accepted_rx,
+            permit,
+            resource_permit,
+        }) {
+            Ok(()) => {}
+            // A slot can disappear between reservation and delivery. Nothing
+            // was accepted. Only the pool owner can decide the endpoint is lost.
+            Err(_) => {
+                write_busy(&mut connection).ok();
+                return Admission::Continue;
+            }
         }
+        if connection
+            .write_all(&[ACCEPTED])
+            .and_then(|()| connection.write_all(&admission_id.0.to_le_bytes()))
+            .and_then(|()| connection.flush())
+            .is_ok()
+        {
+            accepted_tx.send(()).ok();
+        }
+        Admission::Continue
     }
-    if connection
-        .write_all(&[ACCEPTED])
-        .and_then(|()| connection.write_all(&admission_id.0.to_le_bytes()))
-        .and_then(|()| connection.flush())
-        .is_ok()
-    {
-        accepted_tx.send(()).ok();
-    }
-    Admission::Continue
+}
+// Bound open pre-admission sockets to eight simultaneous eight-actor
+// cohorts. Overflow uses the existing unsubmitted BUSY response. Only
+// transaction headers can wait here, never payload-bearing requests.
+const MAX_WAITING_TRANSACTIONS: usize = 64;
+
+struct WaitingTransaction {
+    connection: UnixStream,
+    hint: Option<crate::CompilerWorkerLocation>,
+    since: Instant,
 }
 
-/// Wake on a queued connection. Worker retirement only sets an atomic flag,
-/// so the accept owner also needs a bounded wake when no client connects.
+struct ForegroundQueue {
+    pending: VecDeque<WaitingTransaction>,
+    reader: UnixStream,
+    wake: Arc<UnixStream>,
+    blocked: Option<CapacityWait>,
+}
+
+impl ForegroundQueue {
+    fn new() -> io::Result<Self> {
+        let (reader, writer) = UnixStream::pair()?;
+        writer.set_nonblocking(true)?;
+        reader.set_nonblocking(true)?;
+        Ok(Self {
+            pending: VecDeque::new(),
+            reader,
+            wake: Arc::new(writer),
+            blocked: None,
+        })
+    }
+
+    fn push(&mut self, mut connection: UnixStream, hint: Option<crate::CompilerWorkerLocation>) {
+        if self.pending.len() == MAX_WAITING_TRANSACTIONS {
+            tracing::debug!(
+                waiting = self.pending.len(),
+                limit = MAX_WAITING_TRANSACTIONS,
+                "compiler foreground queue full"
+            );
+            write_busy(&mut connection).ok();
+            return;
+        }
+        self.pending.push_back(WaitingTransaction {
+            connection,
+            hint,
+            since: Instant::now(),
+        });
+    }
+
+    fn ready(&self, now: Instant) -> bool {
+        !self.pending.is_empty()
+            && match self.blocked {
+                None => true,
+                Some(CapacityWait::Pool) => false,
+                Some(CapacityWait::HostUntil(at)) => now >= at,
+            }
+    }
+
+    fn dispatch(
+        &mut self,
+        dispatcher: &mut JobDispatcher<'_>,
+        capacity: crate::resources::ResourceCapacity,
+    ) -> Admission {
+        self.blocked = None;
+        let Some(mut waiter) = self.pending.pop_front() else {
+            return Admission::Continue;
+        };
+        let grant = dispatcher.resources.reserve_or_wait(
+            CompileWorkload::Foreground,
+            capacity,
+            waiter.hint.as_ref(),
+            Some(&self.wake),
+        );
+        let permit = match grant {
+            Ok(permit) => permit,
+            Err(AdmissionBlock::Busy(wait)) => {
+                self.pending.push_front(waiter);
+                self.blocked = Some(wait);
+                return Admission::Continue;
+            }
+            Err(AdmissionBlock::NoWorkers) => {
+                self.pending.push_front(waiter);
+                return Admission::NoWorkers;
+            }
+            Err(AdmissionBlock::Refuse(reason)) => {
+                waiter
+                    .connection
+                    .write_all(&[CAPACITY_REFUSAL, reason.wire_tag()])
+                    .ok();
+                return Admission::Continue;
+            }
+        };
+        let mut connection = waiter.connection;
+        // Cancellation before acceptance has no retirement to await.
+        if peer_disconnected(&connection) {
+            write_busy(&mut connection).ok();
+            return Admission::Continue;
+        }
+        tracing::debug!(
+            phase = "compiler_foreground_wait",
+            elapsed_ns = elapsed_ns(waiter.since),
+            waiting = self.pending.len(),
+            "foreground capacity available"
+        );
+        dispatcher.deliver(Job::Transaction(connection, waiter.hint), None, permit)
+    }
+
+    fn reject_all(&mut self) {
+        for mut waiter in self.pending.drain(..) {
+            write_rejected(&mut waiter.connection, "compiler daemon stopping").ok();
+        }
+    }
+}
+
+#[cfg(test)]
 fn accept_ready(
     listener: &UnixListener,
     retire: &AtomicBool,
     retirement_check_ms: u16,
 ) -> io::Result<Option<UnixStream>> {
-    let mut descriptor = libc::pollfd {
+    accept_or_wake(listener, retire, retirement_check_ms, None)
+}
+
+/// Wait in one place for new clients, available grants and cancellations.
+/// Retirement without a client still needs a bounded wake.
+fn accept_or_wake(
+    listener: &UnixListener,
+    retire: &AtomicBool,
+    retirement_check_ms: u16,
+    queue: Option<&mut ForegroundQueue>,
+) -> io::Result<Option<UnixStream>> {
+    let mut descriptors = [libc::pollfd {
         fd: listener.as_raw_fd(),
         events: libc::POLLIN,
         revents: 0,
+    }; MAX_WAITING_TRANSACTIONS + 2];
+    let mut count = 1;
+    if let Some(queue) = queue.as_ref() {
+        descriptors[1].fd = queue.reader.as_raw_fd();
+        for (target, waiter) in descriptors[2..].iter_mut().zip(&queue.pending) {
+            *target = hangup_descriptor(&waiter.connection);
+        }
+        count += 1 + queue.pending.len();
+    }
+    // SAFETY: the listener and queue retain every fd throughout poll.
+    // Queue insertion bounds the initialized prefix to the array size.
+    let ready = unsafe {
+        libc::poll(
+            descriptors.as_mut_ptr(),
+            count as libc::nfds_t,
+            retirement_check_ms.into(),
+        )
     };
-    // SAFETY: the listener retains the fd and poll borrows one initialized descriptor.
-    let ready = unsafe { libc::poll(&mut descriptor, 1, retirement_check_ms.into()) };
     if ready < 0 {
         let error = io::Error::last_os_error();
         return match error.kind() {
@@ -3491,6 +3670,32 @@ fn accept_ready(
         };
     }
     if ready == 0 || retire.load(Ordering::Acquire) {
+        return Ok(None);
+    }
+    if let Some(queue) = queue {
+        if descriptors[1].revents != 0 {
+            // One notification consumes the sole registered waiter.
+            queue.reader.read_exact(&mut [0])?;
+            queue.blocked = None;
+        }
+        let mut clients = descriptors[2..count].iter();
+        queue.pending.retain_mut(|waiter| {
+            if clients.next().expect("one descriptor per waiter").revents == 0 {
+                return true;
+            }
+            write_busy(&mut waiter.connection).ok();
+            false
+        });
+        if queue.pending.is_empty() {
+            queue.blocked = None;
+        } else if queue.ready(Instant::now()) {
+            // Give older transactions first use of capacity that became
+            // available alongside a new connection.
+            return Ok(None);
+        }
+    }
+    let descriptor = &descriptors[0];
+    if descriptor.revents == 0 {
         return Ok(None);
     }
     if descriptor.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
@@ -3514,9 +3719,9 @@ fn accept_ready(
 
 /// One accept thread handles fences and PREFLIGHT/STOP for both ordinary and
 /// persistent modes. It reserves capacity with a nonblocking send, then
-/// acknowledges acceptance before the worker may start. Only serial
-/// persistent workers can queue a single extra foreground job. Excess callers
-/// get a known-unsubmitted rejection, leaving the control path responsive.
+/// acknowledges acceptance before the worker may start. Shared workers
+/// keep a bounded FIFO of foreground headers before reservation. Serial
+/// persistent workers can accept one pending job with its grant.
 ///
 /// A persistent slot replaces a rotated worker in place. An ordinary slot
 /// signals retirement to the accept thread when its worker reaches a bound.
@@ -3567,10 +3772,12 @@ fn serve_workers(
     let boot_deadline = owner.map_or_else(|| Instant::now() + IO_TIMEOUT, |owner| owner.deadline);
     let consumed_worker = prepared.consumed_worker_identity();
     listener.set_nonblocking(true).map_err(FrontendError::Io)?;
-    // The accept owner routes to the existing pool's bounded slot queues.
-    // Preparation never consumes the lowest live slot. Resource permits
-    // allow at most one pending foreground job across all slot queues.
+    // Preparation preserves one live foreground lane.
     let lanes = resources.lanes;
+    let mut foreground = (config.persistent && lanes > 1)
+        .then(ForegroundQueue::new)
+        .transpose()
+        .map_err(FrontendError::Io)?;
     let (job_txs, job_rxs): (Vec<_>, Vec<_>) = (0..worker_count * lanes)
         .map(|_| std::sync::mpsc::sync_channel::<PendingJob>(1))
         .unzip();
@@ -3794,12 +4001,34 @@ fn serve_workers(
                 .display(),
             "compiler daemon ready"
         );
-        let mut next_admission_id = AdmissionId(0);
+        let mut dispatcher = JobDispatcher {
+            senders: &job_txs,
+            resources: &resources,
+            ordinary_busy,
+            last: AdmissionId(0),
+            epoch: DaemonEpoch(*epoch),
+        };
         let outcome: Result<(), FrontendError> = 'accept: loop {
             if retire.load(Ordering::Acquire) {
                 break 'accept Ok(());
             }
-            let mut connection = match accept_ready(listener, retire, 10) {
+            if let Some(queue) = foreground.as_mut().filter(|q| q.ready(Instant::now())) {
+                // A deployment can change between decoding a header and
+                // the first available grant. Fence the actual admission.
+                match stamp_changed(config, boot_stamp) {
+                    Ok(false) => {}
+                    Ok(true) => break 'accept Ok(()),
+                    Err(error) => break 'accept Err(error),
+                }
+                if matches!(
+                    queue.dispatch(&mut dispatcher, crate::resources::capacity()),
+                    Admission::NoWorkers
+                ) {
+                    break 'accept Ok(());
+                }
+                continue;
+            }
+            let mut connection = match accept_or_wake(listener, retire, 10, foreground.as_mut()) {
                 Ok(Some(connection)) => connection,
                 Ok(None) => continue,
                 Err(error) => break 'accept Err(FrontendError::Io(error)),
@@ -3940,17 +4169,17 @@ fn serve_workers(
                         continue;
                     }
                 };
-                let worker_connection = connection.try_clone().map_err(FrontendError::Io)?;
+                if workload == CompileWorkload::Foreground {
+                    if let Some(queue) = foreground.as_mut() {
+                        queue.push(connection, hint);
+                        continue;
+                    }
+                }
                 if matches!(
-                    admit_job(
-                        &job_txs,
-                        ordinary_busy.as_ref(),
-                        &resources,
+                    dispatcher.admit_now(
                         workload,
-                        Job::Transaction(worker_connection, hint),
-                        &mut connection,
-                        &mut next_admission_id,
-                        DaemonEpoch(*epoch),
+                        Job::Transaction(connection, hint),
+                        crate::resources::capacity()
                     ),
                     Admission::NoWorkers
                 ) {
@@ -4020,17 +4249,19 @@ fn serve_workers(
                     break 'accept Err(error);
                 }
             }
-            let worker_connection = connection.try_clone().map_err(FrontendError::Io)?;
+            // Payload-bearing requests cannot bypass an older foreground
+            // transaction, and their complete frames are never retained.
+            if prepared_request.request.workload() == CompileWorkload::Foreground
+                && foreground.as_ref().is_some_and(|q| !q.pending.is_empty())
+            {
+                write_busy(&mut connection).ok();
+                continue;
+            }
             if matches!(
-                admit_job(
-                    &job_txs,
-                    ordinary_busy.as_ref(),
-                    &resources,
+                dispatcher.admit_now(
                     prepared_request.request.workload(),
-                    Job::Request(worker_connection, cwd, prepared_request),
-                    &mut connection,
-                    &mut next_admission_id,
-                    DaemonEpoch(*epoch),
+                    Job::Request(connection, cwd, prepared_request),
+                    crate::resources::capacity()
                 ),
                 Admission::NoWorkers
             ) {
@@ -4038,6 +4269,9 @@ fn serve_workers(
             }
         };
 
+        if let Some(queue) = foreground.as_mut() {
+            queue.reject_all();
+        }
         // Accepted jobs finish before the listener backlog is drained.
         drop(job_txs);
         collect_slot_retirement(outcome, slots.into_iter().map(|slot| slot.join()))
@@ -5525,37 +5759,29 @@ fn worker_rss_mb(pid: u32) -> io::Result<u64> {
         / 1024)
 }
 
+// Read-half closure must remain observable behind queued request bytes.
+#[cfg(target_os = "linux")]
+const READ_CLOSED: libc::c_short = libc::POLLRDHUP;
+#[cfg(not(target_os = "linux"))]
+const READ_CLOSED: libc::c_short = 0;
+
+fn hangup_descriptor(stream: &UnixStream) -> libc::pollfd {
+    libc::pollfd {
+        fd: stream.as_raw_fd(),
+        events: READ_CLOSED,
+        revents: 0,
+    }
+}
+
 #[cfg(target_os = "linux")]
 fn peer_disconnected(stream: &UnixStream) -> bool {
-    const POLLERR: std::os::raw::c_short = 0x8;
-    const POLLHUP: std::os::raw::c_short = 0x10;
-    const POLLRDHUP: std::os::raw::c_short = 0x2000;
-    #[repr(C)]
-    struct PollFd {
-        fd: std::os::raw::c_int,
-        events: std::os::raw::c_short,
-        revents: std::os::raw::c_short,
-    }
-    unsafe extern "C" {
-        fn poll(
-            fds: *mut PollFd,
-            count: std::os::raw::c_ulong,
-            timeout: std::os::raw::c_int,
-        ) -> std::os::raw::c_int;
-    }
-    let mut descriptor = PollFd {
-        fd: stream.as_raw_fd(),
-        events: POLLRDHUP,
-        revents: 0,
-    };
-    // SAFETY: the descriptor points to one initialized pollfd and the stream
-    // retains ownership of its live descriptor throughout this nonblocking call.
-    // Read-half closure must remain observable behind queued request bytes.
-    let ready = unsafe { poll(&mut descriptor, 1, 0) };
+    let mut descriptor = hangup_descriptor(stream);
+    // SAFETY: the stream owns the descriptor throughout this call.
+    let ready = unsafe { libc::poll(&mut descriptor, 1, 0) };
     if ready < 0 {
         io::Error::last_os_error().kind() != io::ErrorKind::Interrupted
     } else {
-        descriptor.revents & (POLLRDHUP | POLLHUP | POLLERR) != 0
+        descriptor.revents != 0
     }
 }
 
@@ -6953,7 +7179,7 @@ mod tests {
         assert_eq!((first.slot, first.grant.jobs), (0, 2));
         resources.retire_process(1, ProcessState::Draining);
         drop((background, first));
-        assert!(matches!(prepare(), Err(AdmissionBlock::Busy)));
+        assert!(matches!(prepare(), Err(AdmissionBlock::Busy(_))));
 
         resources.retire_process(1, ProcessState::Released);
         assert!(matches!(
@@ -7268,25 +7494,26 @@ mod tests {
                 resources.publish_process(slot, [slot as u8; 32], WARM_WORKER_MB);
             }
             let observe = |capacity| {
-                let (mut connection, mut client) = UnixStream::pair().unwrap();
-                let mut next = AdmissionId(11);
+                let (connection, mut client) = UnixStream::pair().unwrap();
+
                 let (senders, _receivers): (Vec<_>, Vec<_>) = (0..3 * lanes)
                     .map(|_| std::sync::mpsc::sync_channel(1))
                     .unzip();
-                let admission = admit_job_observed(
-                    &senders,
-                    None,
-                    &resources,
+                let mut dispatcher = JobDispatcher {
+                    senders: &senders,
+                    resources: &resources,
+                    ordinary_busy: None,
+                    epoch: DaemonEpoch([9; 32]),
+                    last: AdmissionId(11),
+                };
+                let admission = dispatcher.admit_now(
                     CompileWorkload::Foreground,
-                    Job::Transaction(connection.try_clone().unwrap(), None),
-                    &mut connection,
-                    &mut next,
+                    Job::Transaction(connection, None),
                     capacity,
-                    DaemonEpoch([9; 32]),
                 );
-                assert_eq!(next.0, 11);
+                assert_eq!(dispatcher.last.0, 11);
                 assert!(matches!(admission, Admission::Continue));
-                drop(connection);
+
                 let mut bytes = Vec::new();
                 client.read_to_end(&mut bytes).unwrap();
                 bytes
@@ -7336,7 +7563,7 @@ mod tests {
         resources.retire_process(0, ProcessState::Draining);
         assert!(matches!(
             resources.reserve(CompileWorkload::Preparation, capacity, None),
-            Err(AdmissionBlock::Busy)
+            Err(AdmissionBlock::Busy(_))
         ));
         assert_eq!(
             resources
@@ -7349,7 +7576,7 @@ mod tests {
         resources.retire_process(1, ProcessState::Draining);
         assert!(matches!(
             resources.reserve(CompileWorkload::Preparation, capacity, None),
-            Err(AdmissionBlock::Busy)
+            Err(AdmissionBlock::Busy(_))
         ));
         resources.publish_process(0, [1; 32], 0);
         assert_eq!(
@@ -7397,22 +7624,23 @@ mod tests {
         let (first, departing) = std::sync::mpsc::sync_channel(1);
         let (second, sibling) = std::sync::mpsc::sync_channel(1);
         drop(departing); // The receiver can go away before ResidentSlot drops.
-        let (mut connection, mut peer) = UnixStream::pair().unwrap();
-        let result = admit_job_observed(
-            &[first, second],
-            None,
-            &resources,
+        let (connection, mut peer) = UnixStream::pair().unwrap();
+        let mut dispatcher = JobDispatcher {
+            senders: &[first, second],
+            resources: &resources,
+            ordinary_busy: None,
+            epoch: DaemonEpoch([9; 32]),
+            last: AdmissionId(0),
+        };
+        let result = dispatcher.admit_now(
             CompileWorkload::Foreground,
-            Job::Transaction(connection.try_clone().unwrap(), None),
-            &mut connection,
-            &mut AdmissionId(0),
+            Job::Transaction(connection, None),
             capacity,
-            DaemonEpoch([9; 32]),
         );
         assert!(matches!(result, Admission::Continue));
         assert!(sibling.try_recv().is_err());
         assert_eq!(resources.usage.lock().unwrap().grant_count(None), 0);
-        drop(connection);
+
         let mut response = Vec::new();
         peer.read_to_end(&mut response).unwrap();
         assert_eq!(response, [BUSY]);
@@ -7445,21 +7673,22 @@ mod tests {
             slot: 0,
         });
         assert!(resources.retire.load(Ordering::Acquire));
-        let (mut connection, _peer) = UnixStream::pair().unwrap();
-        let mut next = AdmissionId(7);
-        let admission = admit_job_observed(
-            &[],
-            None,
-            &resources,
+        let (connection, _peer) = UnixStream::pair().unwrap();
+
+        let mut dispatcher = JobDispatcher {
+            senders: &[],
+            resources: &resources,
+            ordinary_busy: None,
+            epoch: DaemonEpoch([9; 32]),
+            last: AdmissionId(7),
+        };
+        let admission = dispatcher.admit_now(
             CompileWorkload::Foreground,
-            Job::Transaction(connection.try_clone().unwrap(), None),
-            &mut connection,
-            &mut next,
+            Job::Transaction(connection, None),
             admission_capacity(4, WARM_WORKER_MB),
-            DaemonEpoch([9; 32]),
         );
         assert!(matches!(admission, Admission::NoWorkers));
-        assert_eq!(next.0, 7);
+        assert_eq!(dispatcher.last.0, 7);
     }
 
     #[test]
@@ -7654,22 +7883,19 @@ mod tests {
             let (senders, receivers): (Vec<_>, Vec<_>) = (0..workers)
                 .map(|_| std::sync::mpsc::sync_channel(1))
                 .unzip();
-            let (mut connection, peer) = UnixStream::pair().unwrap();
-            let worker_connection = connection.try_clone().unwrap();
+            let (connection, peer) = UnixStream::pair().unwrap();
+
             drop(peer);
-            let mut identity = AdmissionId(0);
+
+            let mut dispatcher = JobDispatcher {
+                senders: &senders,
+                resources: &resources,
+                ordinary_busy: None,
+                epoch: DaemonEpoch([9; 32]),
+                last: AdmissionId(0),
+            };
             assert!(matches!(
-                admit_job_observed(
-                    &senders,
-                    None,
-                    &resources,
-                    workload,
-                    Job::Transaction(worker_connection, None),
-                    &mut connection,
-                    &mut identity,
-                    capacity,
-                    DaemonEpoch([9; 32]),
-                ),
+                dispatcher.admit_now(workload, Job::Transaction(connection, None), capacity),
                 Admission::Continue
             ));
             let pending = receivers[slot].recv().unwrap();
@@ -8698,10 +8924,10 @@ mod tests {
             let capacity = admission_capacity(8, 2 * WARM_WORKER_MB);
             let (senders, receivers): (Vec<_>, Vec<_>) =
                 (0..2).map(|_| std::sync::mpsc::sync_channel(1)).unzip();
-            let (mut connection, peer) = UnixStream::pair().unwrap();
-            let worker_connection = connection.try_clone().unwrap();
+            let (connection, peer) = UnixStream::pair().unwrap();
+
             let mut peer = acknowledge.then_some(peer);
-            let mut next = AdmissionId(16);
+
             let trace = CapturedWriter::default();
             let subscriber = tracing_subscriber(
                 CapturedWriter::default(),
@@ -8709,22 +8935,23 @@ mod tests {
                 trace.clone(),
                 tracing_subscriber::EnvFilter::new("info"),
             );
+            let mut dispatcher = JobDispatcher {
+                senders: &senders,
+                resources: &resources,
+                ordinary_busy: None,
+                epoch: DaemonEpoch([9; 32]),
+                last: AdmissionId(16),
+            };
             tracing::subscriber::with_default(subscriber, || {
                 assert!(matches!(
-                    admit_job_observed(
-                        &senders,
-                        None,
-                        &resources,
+                    dispatcher.admit_now(
                         CompileWorkload::Foreground,
-                        Job::Transaction(worker_connection, None),
-                        &mut connection,
-                        &mut next,
-                        capacity,
-                        DaemonEpoch([9; 32]),
+                        Job::Transaction(connection, None),
+                        capacity
                     ),
                     Admission::Continue
                 ));
-                assert_eq!(next.0, 17);
+                assert_eq!(dispatcher.last.0, 17);
                 if let Some(peer) = peer.as_mut() {
                     let mut acknowledgement = [0; 9];
                     peer.read_exact(&mut acknowledgement).unwrap();
@@ -11199,7 +11426,7 @@ tidepool-reuse-error: witness failed\n";
             rotate_after: Some(rotate_after),
             rss_ceiling_mb: Some(rss_ceiling_mb),
             request_deadline_secs: std::num::NonZeroU64::new(request_deadline_secs),
-            watch_stamp: None,
+            watch_stamp: Some(directory.path().join("deployment")),
             persistent: true,
             run_id: None,
             log_path: None,
@@ -11227,6 +11454,153 @@ tidepool-reuse-error: witness failed\n";
             binding,
             server,
         }
+    }
+
+    #[test]
+    fn idle_shared_queue_recovers_when_host_cpu_observation_returns() {
+        let resources = ResourceAdmission::with_lanes(1, 2, 2, u64::MAX, 1, 1);
+        let epoch = DaemonEpoch([7; 32]);
+
+        let (senders, receivers): (Vec<_>, Vec<_>) =
+            (0..2).map(|_| std::sync::mpsc::sync_channel(1)).unzip();
+        let (server, mut client) = UnixStream::pair().unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(1)))
+            .unwrap();
+        let mut queue = ForegroundQueue::new().unwrap();
+        let mut dispatcher = JobDispatcher {
+            senders: &senders,
+            resources: &resources,
+            epoch,
+            ordinary_busy: None,
+            last: AdmissionId(0),
+        };
+        queue.push(server, None);
+        // An unreadable CPU controller reports zero even with idle lanes.
+        // No active permit exists to signal a release in this case.
+        let before = Instant::now();
+        queue.dispatch(&mut dispatcher, admission_capacity(0, u64::MAX));
+        assert_awaiting_grant(&client);
+        assert!(!queue.ready(before));
+        assert_eq!(dispatcher.last.0, 0);
+        assert!(queue.ready(Instant::now() + BUSY_RETRY_DELAY));
+        queue.dispatch(&mut dispatcher, admission_capacity(1, u64::MAX));
+        let mut decision = [0];
+        client.read_exact(&mut decision).unwrap();
+        assert_eq!(decision, [ACCEPTED]);
+        assert_eq!(read_admission_id(&mut client).unwrap().0, 1);
+        assert!(receivers[0].try_recv().unwrap().accepted.try_recv().is_ok());
+    }
+
+    fn queue_foreground(worker: &SharedControlWorker) -> UnixStream {
+        let mut client = UnixStream::connect(&worker.socket).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        client.write_all(TRANSACTION).unwrap();
+        client.write_all(&worker.binding.epoch).unwrap();
+        client
+            .write_all(&[CompileWorkload::Foreground.wire_tag(), 0])
+            .unwrap();
+        // The accept owner handles connections in order. A reply proves
+        // the transaction frame was decoded, even when admission must wait.
+        assert_eq!(
+            preflight(&worker.socket).unwrap().epoch,
+            worker.binding.epoch
+        );
+        client
+    }
+
+    fn assert_awaiting_grant(mut client: &UnixStream) {
+        client.set_nonblocking(true).unwrap();
+        let mut state = [0];
+        let decision = client.read(&mut state);
+        client.set_nonblocking(false).unwrap();
+        assert!(
+            matches!(&decision,Err(e) if e.kind()==io::ErrorKind::WouldBlock),
+            "expected no decision before a grant, got {decision:?} and {state:?}"
+        );
+    }
+
+    #[test]
+    fn shared_waiters_keep_arrival_order_when_a_middle_caller_cancels() {
+        let worker = shared_control_worker(19, 100, u64::MAX);
+        let mut held = begin_transaction(&worker.socket, &worker.binding.epoch).unwrap();
+        let mut sibling = begin_transaction(&worker.socket, &worker.binding.epoch).unwrap();
+        let mut first = queue_foreground(&worker);
+        let mut gone = queue_foreground(&worker);
+        let mut second = queue_foreground(&worker);
+        assert_awaiting_grant(&first);
+        assert_awaiting_grant(&gone);
+        assert_awaiting_grant(&second);
+        // No job, permit or identity belongs to the cancelled caller.
+        let cancellation = crate::CompilerTransactionCancellation::new();
+        cancellation.arm_daemon(&gone).unwrap();
+        cancellation.cancel();
+        let mut state = [0];
+        gone.read_exact(&mut state).unwrap();
+        assert_eq!(state, [BUSY]);
+        end_transaction(&mut held).unwrap();
+        first.read_exact(&mut state).unwrap();
+        assert_eq!(state, [ACCEPTED]);
+        assert_eq!(
+            read_admission_id(&mut first).unwrap().0,
+            sibling.admission_id.0 + 1
+        );
+        let mut late = queue_foreground(&worker);
+        assert_awaiting_grant(&second);
+        assert_awaiting_grant(&late);
+        end_transaction(&mut sibling).unwrap();
+        second.read_exact(&mut state).unwrap();
+        assert_eq!(state, [ACCEPTED]);
+        assert_eq!(
+            read_admission_id(&mut second).unwrap().0,
+            sibling.admission_id.0 + 2
+        );
+        request_stop(&worker.socket).unwrap();
+        late.read_exact(&mut state).unwrap();
+        assert_eq!(state, [REJECTED]);
+        read_frame(&mut late).unwrap();
+        for mut client in [first, second] {
+            client.write_all(&[TRANSACTION_END]).unwrap();
+            assert!(matches!(
+                read_transaction_event(&mut client).unwrap(),
+                TransactionEvent::Started(_)
+            ));
+            assert!(matches!(
+                read_transaction_event(&mut client).unwrap(),
+                TransactionEvent::EndAcknowledged
+            ));
+        }
+        assert_eq!(worker.server.join().unwrap().unwrap(), 0);
+    }
+
+    #[test]
+    fn shared_queue_bounds_waiters_and_rechecks_deployment_at_handoff() {
+        let worker = shared_control_worker(19, 100, u64::MAX);
+        let mut held = begin_transaction(&worker.socket, &worker.binding.epoch).unwrap();
+        let mut sibling = begin_transaction(&worker.socket, &worker.binding.epoch).unwrap();
+        let pending = (0..MAX_WAITING_TRANSACTIONS)
+            .map(|_| queue_foreground(&worker))
+            .collect::<Vec<_>>();
+        let mut excess = queue_foreground(&worker);
+        let mut state = [0];
+        excess.read_exact(&mut state).unwrap();
+        assert_eq!(state, [BUSY]);
+        for waiting in &pending {
+            assert_awaiting_grant(waiting);
+        }
+        // No further connections arrive. Releasing a grant must wake the
+        // accept owner and fence every still unaccepted transaction.
+        std::fs::write(worker.directory.path().join("deployment"), b"next").unwrap();
+        end_transaction(&mut held).unwrap();
+        for mut waiting in pending {
+            waiting.read_exact(&mut state).unwrap();
+            assert_eq!(state, [REJECTED]);
+            read_frame(&mut waiting).unwrap();
+        }
+        end_transaction(&mut sibling).unwrap();
+        assert_eq!(worker.server.join().unwrap().unwrap(), 0);
     }
 
     fn probe_shared_worker(directory: &Path, txn: &mut DaemonTransaction) -> (u32, u32) {
