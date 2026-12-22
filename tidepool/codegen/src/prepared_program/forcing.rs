@@ -224,7 +224,7 @@ pub(super) fn observe_results(
         remaining: budget,
         limit: budget,
     };
-    let mut index = super::observe::NurseryIndex::default();
+    let mut index = super::observe::ObservationIndex::default();
     let mut values = Vec::new();
     values
         .try_reserve_exact(result_slots.len())
@@ -426,7 +426,7 @@ pub(super) fn current_heap<'a>(
     statics: &'a StaticRegionCatalog,
     registry: &'a BTreeMap<usize, super::DescriptorMetadata>,
     old_space: &'a OldSpace,
-    index: &'a mut super::observe::NurseryIndex,
+    index: &'a mut super::observe::ObservationIndex,
 ) -> Result<super::observe::ObservationHeap<'a>, ExecutionError> {
     let nursery = super::observe::active_nursery(machine, vmctx)?;
     super::observe::ObservationHeap::new_with_static_catalog(

@@ -1594,7 +1594,7 @@ struct IntrinsicBuilder<'a> {
     vmctx: &'a mut VMContext,
     core: ConstructionCore,
     program: &'a CompiledProgram,
-    nursery_index: super::observe::NurseryIndex,
+    nursery_index: super::observe::ObservationIndex,
 }
 
 impl Drop for IntrinsicBuilder<'_> {
@@ -1618,7 +1618,7 @@ impl<'a> IntrinsicBuilder<'a> {
             vmctx,
             core: ConstructionCore::new(program as *const _ as u64),
             program,
-            nursery_index: super::observe::NurseryIndex::default(),
+            nursery_index: super::observe::ObservationIndex::default(),
         })
     }
 

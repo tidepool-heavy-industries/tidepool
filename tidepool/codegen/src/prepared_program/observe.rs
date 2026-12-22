@@ -1,6 +1,5 @@
 //! Non-forcing, bounded materialization while invocation storage remains owned.
 
-use std::borrow::Cow;
 use std::cell::Ref;
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -13,7 +12,7 @@ use tidepool_heap::external_storage::{
     ExternalPayloadOwner, ExternalStorageKind, ExternalStorageValidationError,
 };
 use tidepool_heap::managed_reference::{tag_of, tag_valid, untag};
-use tidepool_heap::static_region::StaticRegion;
+use tidepool_heap::static_region::{StaticLookupMetrics, StaticRegion, StaticRegionCatalog};
 use tidepool_repr::execution_schema::{RuntimeRep, StorageLayout};
 use tidepool_repr::Literal;
 
@@ -129,32 +128,40 @@ impl recursion::MappableFrame for ObservationFrame<recursion::PartiallyApplied> 
 enum DescriptorSource<'a> {
     Registry(&'a BTreeMap<usize, DescriptorMetadata>),
     #[cfg(test)]
-    Owned(BTreeMap<usize, Arc<ObjectDescriptor>>),
+    Fixture {
+        layouts: BTreeMap<usize, Arc<ObjectDescriptor>>,
+        constructors: &'a BTreeMap<usize, ConstructorObservation>,
+    },
 }
 
 impl DescriptorSource<'_> {
     fn get(&self, header: usize) -> Option<&Arc<ObjectDescriptor>> {
         match self {
-            DescriptorSource::Registry(registry) => {
-                registry.get(&header).map(|metadata| &metadata.descriptor)
-            }
+            Self::Registry(registry) => registry.get(&header).map(|metadata| &metadata.descriptor),
             #[cfg(test)]
-            DescriptorSource::Owned(map) => map.get(&header),
+            Self::Fixture { layouts, .. } => layouts.get(&header),
+        }
+    }
+
+    fn constructor(&self, header: usize) -> Option<&ConstructorObservation> {
+        match self {
+            Self::Registry(registry) => match &registry.get(&header)?.meaning {
+                DescriptorMeaning::Constructor(observation) => Some(observation),
+                DescriptorMeaning::Callable { .. }
+                | DescriptorMeaning::Pap
+                | DescriptorMeaning::External => None,
+            },
+            #[cfg(test)]
+            Self::Fixture { constructors, .. } => constructors.get(&header),
         }
     }
 }
 
 pub(super) struct ObservationHeap<'a> {
     nursery: &'a [u64],
-    /// Every installed program's immutable static image. A pointer is static
-    /// iff SOME region in this set admits it -- see [`Self::object`].
-    statics: StaticRegions<'a>,
-    static_metrics: tidepool_heap::static_region::StaticLookupMetrics,
+    view: ObservationView<'a>,
     old_space: Option<&'a dyn tidepool_heap::descriptor_region::DescriptorOldSpace>,
     descriptors: DescriptorSource<'a>,
-    starts: Cow<'a, [u64]>,
-    constructors: Option<&'a BTreeMap<usize, ConstructorObservation>>,
-    registry: Option<&'a BTreeMap<usize, DescriptorMetadata>>,
     external_owner: Option<&'a crate::machine_state::MachineState>,
 }
 
@@ -163,36 +170,34 @@ enum ObjectSearch {
     HeapOnly,
 }
 
-enum StaticRegions<'a> {
-    Borrowed(Ref<'a, tidepool_heap::static_region::StaticRegionCatalog>),
-    Catalog(&'a tidepool_heap::static_region::StaticRegionCatalog),
-    #[cfg_attr(not(test), allow(dead_code))]
-    Owned(Vec<&'a StaticRegion>),
+/// A quiescent machine owns one snapshot. A forcing traversal lends the
+/// current index and its counters to each short-lived view between forces.
+enum ObservationView<'a> {
+    Machine(Ref<'a, StaticRegionCatalog>, ObservationIndex),
+    Forcing(&'a StaticRegionCatalog, &'a ObservationIndex),
+    #[cfg(test)]
+    Fixture(&'a StaticRegion, ObservationIndex),
 }
 
-impl StaticRegions<'_> {
-    fn admit(
-        &self,
-        encoded: usize,
-        metrics: &tidepool_heap::static_region::StaticLookupMetrics,
-    ) -> Result<Option<&StaticRegion>, DescriptorTraceError> {
+impl ObservationView<'_> {
+    fn index(&self) -> &ObservationIndex {
         match self {
-            Self::Borrowed(regions) => regions.admit(encoded, metrics),
-            Self::Catalog(regions) => regions.admit(encoded, metrics),
-            Self::Owned(regions) => {
-                let mut probes = 0;
-                for region in regions {
-                    probes += 1;
-                    match region.admit(encoded) {
-                        Ok(None) => {}
-                        result => {
-                            metrics.record(regions.len(), probes, result.is_ok());
-                            return result.map(|value| value.map(|_| *region));
-                        }
-                    }
-                }
-                metrics.record(regions.len(), probes, false);
-                Ok(None)
+            Self::Machine(_, index) => index,
+            Self::Forcing(_, index) => index,
+            #[cfg(test)]
+            Self::Fixture(_, index) => index,
+        }
+    }
+
+    fn admit(&self, encoded: usize) -> Result<Option<&StaticRegion>, DescriptorTraceError> {
+        match self {
+            Self::Machine(regions, index) => regions.admit(encoded, &index.metrics),
+            Self::Forcing(regions, index) => regions.admit(encoded, &index.metrics),
+            #[cfg(test)]
+            Self::Fixture(region, index) => {
+                let result = region.admit(encoded);
+                index.metrics.record(1, 1, matches!(result, Ok(Some(_))));
+                result.map(|value| value.map(|_| *region))
             }
         }
     }
@@ -217,15 +222,27 @@ pub(super) fn active_nursery<'a>(
 /// The index carries its generation and scanned prefix together. A view
 /// borrows its bits only until the next force, even when the buffer moves
 /// back to the same address after multiple collections.
-#[derive(Default)]
-pub(super) struct NurseryIndex {
+pub(super) struct ObservationIndex {
+    metrics: StaticLookupMetrics,
     generation: u64,
     base: usize,
     words: usize,
     starts: Vec<u64>,
 }
 
-impl NurseryIndex {
+impl Default for ObservationIndex {
+    fn default() -> Self {
+        Self {
+            metrics: StaticLookupMetrics::new("observer"),
+            generation: 0,
+            base: 0,
+            words: 0,
+            starts: Vec::new(),
+        }
+    }
+}
+
+impl ObservationIndex {
     fn update(
         &mut self,
         nursery: &[u64],
@@ -283,87 +300,60 @@ impl<'a> ObservationHeap<'a> {
         descriptors: impl IntoIterator<Item = Arc<ObjectDescriptor>>,
         constructors: &'a BTreeMap<usize, ConstructorObservation>,
     ) -> Result<Self, ObservationFailure> {
-        Self::build(
+        let layouts = descriptors
+            .into_iter()
+            .map(|d| (d.initial_header_word(), d))
+            .collect();
+        let descriptors = DescriptorSource::Fixture {
+            layouts,
+            constructors,
+        };
+        let mut index = ObservationIndex::default();
+        index.update(nursery, 0, &descriptors)?;
+        Ok(Self {
             nursery,
-            vec![statics],
+            view: ObservationView::Fixture(statics, index),
+            old_space: None,
             descriptors,
-            Some(constructors),
-            None,
-        )
+            external_owner: None,
+        })
     }
 
     pub(super) fn new_with_registry(
         nursery: &'a [u64],
-        statics: Ref<'a, tidepool_heap::static_region::StaticRegionCatalog>,
+        statics: Ref<'a, StaticRegionCatalog>,
         registry: &'a BTreeMap<usize, DescriptorMetadata>,
         old_space: Option<&'a dyn tidepool_heap::descriptor_region::DescriptorOldSpace>,
         external_owner: &'a crate::machine_state::MachineState,
     ) -> Result<Self, ObservationFailure> {
         let descriptors = DescriptorSource::Registry(registry);
-        let mut index = NurseryIndex::default();
+        let mut index = ObservationIndex::default();
         index.update(nursery, external_owner.gc_generation(), &descriptors)?;
         Ok(Self {
-            static_metrics: tidepool_heap::static_region::StaticLookupMetrics::new("observer"),
             nursery,
-            statics: StaticRegions::Borrowed(statics),
+            view: ObservationView::Machine(statics, index),
             old_space,
             descriptors,
-            starts: Cow::Owned(index.starts),
-            constructors: None,
-            registry: Some(registry),
             external_owner: Some(external_owner),
         })
     }
 
     pub(super) fn new_with_static_catalog(
         nursery: &'a [u64],
-        statics: &'a tidepool_heap::static_region::StaticRegionCatalog,
+        statics: &'a StaticRegionCatalog,
         registry: &'a BTreeMap<usize, DescriptorMetadata>,
-        index: &'a mut NurseryIndex,
+        index: &'a mut ObservationIndex,
         old_space: Option<&'a dyn tidepool_heap::descriptor_region::DescriptorOldSpace>,
         external_owner: &'a crate::machine_state::MachineState,
     ) -> Result<Self, ObservationFailure> {
         let descriptors = DescriptorSource::Registry(registry);
         index.update(nursery, external_owner.gc_generation(), &descriptors)?;
-        let starts = index.starts.as_slice();
         Ok(Self {
-            static_metrics: tidepool_heap::static_region::StaticLookupMetrics::new("observer"),
             nursery,
-            statics: StaticRegions::Catalog(statics),
+            view: ObservationView::Forcing(statics, index),
             old_space,
             descriptors,
-            starts: Cow::Borrowed(starts),
-            constructors: None,
-            registry: Some(registry),
             external_owner: Some(external_owner),
-        })
-    }
-
-    #[cfg(test)]
-    fn build(
-        nursery: &'a [u64],
-        statics: Vec<&'a StaticRegion>,
-        descriptors: impl IntoIterator<Item = Arc<ObjectDescriptor>>,
-        constructors: Option<&'a BTreeMap<usize, ConstructorObservation>>,
-        registry: Option<&'a BTreeMap<usize, DescriptorMetadata>>,
-    ) -> Result<Self, ObservationFailure> {
-        let descriptors: BTreeMap<_, _> = descriptors
-            .into_iter()
-            .map(|descriptor| (descriptor.initial_header_word(), descriptor))
-            .collect();
-        let descriptors = DescriptorSource::Owned(descriptors);
-        let mut index = NurseryIndex::default();
-        index.update(nursery, 0, &descriptors)?;
-        Ok(Self {
-            static_metrics: tidepool_heap::static_region::StaticLookupMetrics::new("observer"),
-            nursery,
-            statics: StaticRegions::Owned(statics),
-            old_space: None,
-            descriptors,
-            starts: Cow::Owned(index.starts),
-            constructors,
-            registry,
-            external_owner: None,
         })
     }
 
@@ -371,7 +361,7 @@ impl<'a> ObservationHeap<'a> {
     /// remembered slot or by a nursery object outside the active roots.
     pub(super) fn extend_nursery_roots(&self, work: &mut Vec<usize>) {
         let base = self.nursery.as_ptr() as usize;
-        for (index, bits) in self.starts.iter().enumerate() {
+        for (index, bits) in self.view.index().starts.iter().enumerate() {
             let mut bits = *bits;
             while bits != 0 {
                 let word = index * 64 + bits.trailing_zeros() as usize;
@@ -397,7 +387,7 @@ impl<'a> ObservationHeap<'a> {
     ) -> Result<(&ObjectDescriptor, *const u8, DescriptorState), ObservationFailure> {
         let address = untag(encoded);
         let static_hit = match search {
-            ObjectSearch::All => self.statics.admit(encoded, &self.static_metrics)?,
+            ObjectSearch::All => self.view.admit(encoded)?,
             ObjectSearch::HeapOnly => None,
         };
         let old_pointer = if static_hit.is_some() {
@@ -426,7 +416,7 @@ impl<'a> ObservationHeap<'a> {
                 .ok_or(DescriptorTraceError::InvalidManagedPointer { address })?;
             if offset % 8 != 0
                 || offset / 8 >= self.nursery.len()
-                || self.starts[offset / 8 / 64] & (1_u64 << (offset / 8 % 64)) == 0
+                || self.view.index().starts[offset / 8 / 64] & (1_u64 << (offset / 8 % 64)) == 0
             {
                 return Err(DescriptorTraceError::InvalidManagedPointer { address }.into());
             }
@@ -481,7 +471,7 @@ impl<'a> ObservationHeap<'a> {
         encoded: usize,
         visit: impl FnMut(usize),
     ) -> Result<Traced, ObservationFailure> {
-        if let Some(region) = self.statics.admit(encoded, &self.static_metrics)? {
+        if let Some(region) = self.view.admit(encoded)? {
             return Ok(Traced::Static {
                 region_start: region.address_range().start,
             });
@@ -502,11 +492,7 @@ impl<'a> ObservationHeap<'a> {
     ) -> Result<ParcelTraceStep, super::ExecutionError> {
         let integrity =
             |error| super::ExecutionError::Observation(ObservationFailure::Integrity(error));
-        if let Some(region) = self
-            .statics
-            .admit(encoded, &self.static_metrics)
-            .map_err(integrity)?
-        {
+        if let Some(region) = self.view.admit(encoded).map_err(integrity)? {
             return Ok(ParcelTraceStep::Static {
                 region_start: region.address_range().start,
             });
@@ -1039,18 +1025,8 @@ impl ObservationHeap<'_> {
         object: *const u8,
     ) -> Result<(tidepool_repr::DataConId, Vec<ObservationSeed>), ObservationFailure> {
         let observation = self
-            .registry
-            .and_then(|registry| registry.get(&descriptor.initial_header_word()))
-            .and_then(|metadata| match &metadata.meaning {
-                DescriptorMeaning::Constructor(observation) => Some(observation),
-                DescriptorMeaning::Callable { .. }
-                | DescriptorMeaning::Pap
-                | DescriptorMeaning::External => None,
-            })
-            .or_else(|| {
-                self.constructors
-                    .and_then(|constructors| constructors.get(&descriptor.initial_header_word()))
-            })
+            .descriptors
+            .constructor(descriptor.initial_header_word())
             .ok_or(ObservationFailure::Integrity(
                 DescriptorTraceError::InvalidRange,
             ))?;
@@ -1314,9 +1290,9 @@ mod tests {
                 )
             })
             .collect();
-        let statics = tidepool_heap::static_region::StaticRegionCatalog::new();
+        let statics = StaticRegionCatalog::new();
         let machine = crate::machine_state::MachineState::new();
-        let mut index = NurseryIndex::default();
+        let mut index = ObservationIndex::default();
         for words in [2, 64, 128, nursery.len(), nursery.len()] {
             let prefix = &nursery[..words];
             let heap = ObservationHeap::new_with_static_catalog(
@@ -1326,8 +1302,10 @@ mod tests {
             let last = prefix.as_ptr().wrapping_add(words - 2) as usize;
             heap.validate_reference(last | 1).unwrap();
             assert!(heap.validate_reference((last + 8) | 1).is_err());
-            let borrowed = heap.starts.as_ptr();
+            let borrowed = heap.view.index().starts.as_ptr();
+            let metrics = std::ptr::from_ref(&heap.view.index().metrics);
             drop(heap);
+            assert_eq!(metrics, std::ptr::from_ref(&index.metrics));
             assert_eq!(
                 borrowed,
                 index.starts.as_ptr(),
