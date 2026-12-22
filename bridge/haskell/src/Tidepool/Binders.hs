@@ -84,15 +84,19 @@ import GHC.Parser.Lexer
   , unP
   )
 import GHC.Driver.Config.Parser (initParserOpts)
+import qualified GHC.Data.Strict as Strict
 import GHC.Data.StringBuffer (stringToStringBuffer)
 import GHC.Data.FastString (mkFastString, unpackFS)
-import GHC.Types.SrcLoc (mkRealSrcLoc, advanceSrcLoc, realSrcSpanStart, realSrcSpanEnd, srcLocLine)
+import GHC.Types.SrcLoc
+  ( mkRealSrcLoc, advanceSrcLoc, realSrcSpanStart, realSrcSpanEnd, srcLocLine
+  , bufPos, bufSpanStart, getBufSpan, combineRealSrcSpans
+  )
 import GHC.Types.Name.Reader (rdrNameOcc)
 import GHC.Types.Name.Occurrence (occNameString, isSymOcc)
 import GHC.Types.Error (errorsFound)
 import Control.Exception (evaluate)
 import Control.Monad.IO.Class (liftIO)
-import Data.Char (isSpace)
+import Data.Char (isSpace, isAlphaNum, toLower)
 import Data.Foldable (toList)
 import Data.List (foldl', intercalate, isInfixOf, isPrefixOf, nub, partition, stripPrefix)
 import Data.Maybe (mapMaybe)
@@ -269,9 +273,9 @@ data StmtBinders = StmtBinders
   , sbDeclItems :: [ExportItem]
   } deriving (Eq, Show)
 
--- | One source item in a notebook cell. Lexical items retain complete original
--- lines. Parsed statement fragments retain their original columns and interior
--- bytes; preceding statements on the first line become column-preserving spaces.
+-- | One source item in a notebook cell. A pragma owns its token. Source
+-- fragments keep their original columns and interior text; preceding items
+-- on a shared line become column-preserving spaces.
 data CellSourceItem = CellSourceItem
   { cellSourceSpan :: CellSourceSpan
   , cellSourceText :: String
@@ -544,11 +548,12 @@ collectPrologue flags = go emptyPrologue [] False
       , cellAnalysisSourceKind = KDecl
       }
 
-blankBeforeLine :: Int -> String -> String
-blankBeforeLine firstBodyLine source =
-  let offset = lineOffset source firstBodyLine
-      blank char = if char == '\n' then '\n' else ' '
-   in map blank (take offset source) ++ drop offset source
+-- A template's imports establish column-one layout. An indented first
+-- declaration needs an explicit separator there. Spend one space of the
+-- column padding so GHC still reports the authored start.
+topLevelDeclaration :: String -> String
+topLevelDeclaration (' ' : rest) = ';' : rest
+topLevelDeclaration source = source
 
 -- | One GHC-classified item of a notebook cell. The source and span always
 -- refer to the submitted cell; generated checking scaffolds never become the
@@ -717,7 +722,7 @@ analyzeCellWithGrouping ordered inherited dflags template source = do
     locatedDeclaration item =
       "{-# LINE " ++ show (cellStartLine (cellAnalysisSpan item))
       ++ " \"<cell>\" #-}\n"
-      ++ cellAnalysisSource item
+      ++ topLevelDeclaration (cellAnalysisSource item)
       ++ if null (cellAnalysisSource item)
           || last (cellAnalysisSource item) == '\n'
         then ""
@@ -901,10 +906,14 @@ declarationSourceWithTemplateFlags dflags template source = do
     defaults <- either (Left . CellHeaderFailure) Right (captureCompilerDefaultRecipe effective template)
     lexical <- lexCell effective source
     (prologue, _, bodyItems) <- collectPrologue effective lexical
-    let firstBodyLine = case bodyItems of
-          item : _ -> cellStartLine (cellSourceSpan (lexicalSource item))
-          [] -> maxBound
-    pure (DeclarationSource (prologue { prologueCompilerDefault = defaults }) (blankBeforeLine firstBodyLine source))
+    let blank char = if char == '\n' then '\n' else ' '
+        body = case map lexicalSource bodyItems of
+          [] -> map blank source
+          first : rest ->
+            let before = lineOffset source (cellStartLine (cellSourceSpan first))
+             in map blank (take before source) ++ topLevelDeclaration (cellSourceText first)
+                  ++ concatMap cellSourceText rest
+    pure (DeclarationSource (prologue { prologueCompilerDefault = defaults }) body)
 
 renderDeclarationForTemplate :: String -> DeclarationSource -> Either String String
 renderDeclarationForTemplate template source =
@@ -1147,9 +1156,10 @@ breakOn needle = go []
       | needle `isPrefixOf` rest =
           Just (reverse prefix, drop (length needle) rest)
       | char : more <- rest = go (char : prefix) more
--- | Split a notebook cell at real tokens beginning in column one on a later
--- line. GHC's lexer, not a second Haskell grammar, decides which newlines are
--- inside strings, quasiquotes, comments, and pragmas.
+
+-- | Split off leading pragmas, then start an item at each column-one token
+-- on a later line. GHC's lexer decides which newlines are inside strings,
+-- quasiquotes, comments, and pragmas.
 --
 -- This function only establishes lexical source items. Declaration grouping
 -- and statement/expression classification remain separate GHC parser steps.
@@ -1171,9 +1181,13 @@ cellHeader (_, ITimport) = CellImport
 cellHeader (sourceSpan, ITblockComment raw _)
   | Just rest <- stripPrefix "{-#" raw =
       let pragma kind = CellPragma (LocatedPragma kind (realCellSpan sourceSpan) raw)
-       in case takeWhile (not . isSpace) (dropWhile isSpace rest) of
-            "LANGUAGE" -> pragma LanguagePragma
-            "OPTIONS_GHC" -> pragma OptionsGhcPragma
+          -- GHC's file-header pragma names are case insensitive and OPTIONS
+          -- is an alias of OPTIONS_GHC. Retain the submitted spelling.
+          keyword = takeWhile (\c -> isAlphaNum c || c == '_') (dropWhile isSpace rest)
+       in case map toLower keyword of
+            "language" -> pragma LanguagePragma
+            "options" -> pragma OptionsGhcPragma
+            "options_ghc" -> pragma OptionsGhcPragma
             _ -> CellBody
 cellHeader _ = CellBody
 
@@ -1181,17 +1195,12 @@ lexCell :: DynFlags -> String -> Either CellSplitError [LexicalItem]
 lexCell dflags source =
   case lexTokenStream (initParserOpts dflags) (stringToStringBuffer source) location of
     PFailed _ -> Left CellLexFailure
-    POk _ tokens ->
-      let physical = mapMaybe realTokenSpan tokens
-          starts = boundaries 0 Nothing physical
-       in Right $ case starts of
-            [] -> []
-            start : rest -> slice start rest (drop (lineOffset source start) source)
-              (dropWhile ((< start) . srcSpanStartLine . fst) physical)
+    POk _ tokens -> leading tokens
   where
     location = mkRealSrcLoc (mkFastString "<cell>") 1 1
 
     realTokenSpan (L (RealSrcSpan realSpan _) token)
+      | ordinaryComment token = Nothing
       | srcSpanStartLine realSpan /= srcSpanEndLine realSpan
           || srcSpanStartCol realSpan /= srcSpanEndCol realSpan =
           Just (realSpan, token)
@@ -1201,12 +1210,30 @@ lexCell dflags source =
     ordinaryComment (ITblockComment raw _) = not ("{-#" `isPrefixOf` raw)
     ordinaryComment _ = False
 
+    -- A pragma owns just its token. The next material token can be on the
+    -- same line, indented, or follow a multi-line comment. Its BufPos indexes
+    -- decoded characters in the original String; its column expands tabs.
+    leading [] = Right []
+    leading (token : rest) = case realTokenSpan token of
+      Nothing -> leading rest
+      Just lead@(firstSpan, _)
+        | header@(CellPragma pragma) <- cellHeader lead ->
+            let item = CellSourceItem (locatedPragmaSpan pragma) (locatedPragmaSource pragma) Nothing
+             in (LexicalItem item header False :) <$> leading rest
+        | Strict.Just buffer <- getBufSpan (getLoc token) ->
+            let material = lead : mapMaybe realTokenSpan rest
+                remaining = replicate (srcSpanStartCol firstSpan - 1) ' '
+                  ++ drop (bufPos (bufSpanStart buffer)) source
+             in Right $ case boundaries 0 Nothing material of
+                  [] -> []
+                  start : more -> slice start more remaining material
+        | otherwise -> Left CellLexFailure
+
     -- GHC supplies tokens in source order. A parenthesized statement can
     -- continue in column one, and a comment never starts an item.
     boundaries :: Int -> Maybe Int -> [(RealSrcSpan, Token)] -> [Int]
     boundaries _ _ [] = []
     boundaries depth previous ((tokenSpan, token) : rest)
-      | ordinaryComment token = boundaries depth previous rest
       | previous == Nothing || (depth == 0 && srcSpanStartCol tokenSpan == 1 && Just line > previous) =
           line : boundaries nextDepth (Just line) rest
       | otherwise = boundaries nextDepth previous rest
@@ -1226,22 +1253,14 @@ lexCell dflags source =
     slice _ [] remaining tokens = sourceItem remaining tokens []
 
     sourceItem _ [] rest = rest
-    sourceItem text tokens@(lead : _) rest =
-      case filter (not . ordinaryComment . snd) tokens of
-        [] -> rest
-        material@((firstSpan, _) : _) ->
-          let lastSpan = foldl' (\_ (tokenSpan, _) -> tokenSpan) firstSpan material
-              item = CellSourceItem
-                { cellSourceSpan = CellSourceSpan
-                    { cellStartLine = srcSpanStartLine firstSpan
-                    , cellStartColumn = srcSpanStartCol firstSpan
-                    , cellEndLine = srcSpanEndLine lastSpan
-                    , cellEndColumn = srcSpanEndCol lastSpan
-                    }
-                , cellSourceText = text
-                , cellSourceDanglingOperator = trailingOperatorText (reverse material)
-                }
-           in LexicalItem item (cellHeader lead) (any (fixityToken . snd) material) : rest
+    sourceItem text material@(lead@(firstSpan, _) : _) rest =
+      let lastSpan = foldl' (\_ (tokenSpan, _) -> tokenSpan) firstSpan material
+          item = CellSourceItem
+            { cellSourceSpan = realCellSpan (combineRealSrcSpans firstSpan lastSpan)
+            , cellSourceText = text
+            , cellSourceDanglingOperator = trailingOperatorText (reverse material)
+            }
+       in LexicalItem item (cellHeader lead) (any (fixityToken . snd) material) : rest
 
 -- Offset of a one-based source line. Callers only supply lines from GHC spans.
 lineOffset :: String -> Int -> Int

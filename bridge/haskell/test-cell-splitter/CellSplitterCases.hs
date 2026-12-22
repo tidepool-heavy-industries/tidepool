@@ -3833,8 +3833,78 @@ danglingOperatorCells flags = do
           items -> fail (label ++ ": expected exactly one item, got " ++ show (length items))
         Left failure -> fail (label ++ ": expected acceptance, got " ++ renderCellSplitError failure)
 
+prologueTokenBoundaries :: DynFlags -> IO ()
+prologueTokenBoundaries flags = do
+  let pragma = "{-# LANGUAGE StandaloneDeriving, UndecidableInstances #-}"
+      options = "{-# OPTIONS_GHC -Wno-unused-imports #-}"
+      ordered input = analyzeOrderedCellWithFlags flags checkTemplate input
+        >>= either (fail . renderCellSplitError) pure
+      receipts = concatMap cellAnalysisSourceItems . cellPlanItems
+      start sourceSpan = (cellStartLine sourceSpan, cellStartColumn sourceSpan)
+      action = "answer <- pure (3 :: Int)"
+  forM_ [ (pragma ++ " ", [LanguagePragma], (1, length pragma + 2))
+        , (options ++ "\n  ", [OptionsGhcPragma], (2,3))
+        , ("{-# options -Wno-unused-imports #-} {-# language StandaloneDeriving #-}\n",
+            [OptionsGhcPragma, LanguagePragma], (2,1))
+        , ("{- before -} " ++ pragma ++ " " ++ options ++ "\n{- 😀 -}\t",
+            [LanguagePragma, OptionsGhcPragma], (2,9))
+        ] $ \(prefix, kinds, pos) -> do
+    plan <- ordered (prefix ++ action)
+    assertEqual "pragma token order" kinds
+      (map locatedPragmaKind (prologuePragmas (cellPlanPrologue plan)))
+    assertEqual "pragma and action ordinals" [0..length kinds]
+      (map cellAnalysisSourceOrdinal (receipts plan))
+    case cellPlanItems plan of
+      [header, item] -> do
+        assertEqual "separate prologue" True (cellAnalysisPrologueOnly header)
+        assertEqual "action form and authored column" (Just ActionBinding, pos)
+          (cellAnalysisBindingForm item, start (cellAnalysisSpan item))
+        assertEqual "action retained at original column" (replicate (snd pos - 1) ' ' ++ action)
+          (cellStatementSource item)
+      other -> fail ("expected pragma and action: " ++ show other)
+  forM_ [("{- note -} ", (1,12)), ("{- note\n-} ", (2,4)), (pragma ++ " ", (1, length pragma + 2))]
+      $ \(prefix,pos) -> do
+    plan <- ordered (prefix ++ "import Data.List\npure ()")
+    assertEqual "first material import token" [("import Data.List", pos)]
+      [(locatedImportSource item, start (locatedImportSpan item))
+      | item <- prologueImports (cellPlanPrologue plan)]
+  -- Both the cell checker and the declaration turn emit a module with
+  -- column-one imports. Reparse each to check the real declaration layout.
+  let declarationInput = pragma ++ " data A = A\nmore = A"
+      declarationTemplate = "module Header where\nimport Prelude\n{{CELL_IMPORTS}}\n{{TURN}}\n"
+      assertRendered rendered = do
+        assertEqual "pragma appears once" 1 (occurrences pragma rendered)
+        selected <- templateParserFlags flags rendered >>= either (fail . renderCellSplitError) pure
+        case unP Parser.parseModule (initParserState (initParserOpts selected)
+            (stringToStringBuffer rendered) (mkRealSrcLoc (mkFastString "<header>") 1 1)) of
+          PFailed _ -> fail ("inline declaration did not survive module layout: " ++ rendered)
+          POk _ parsed -> assertEqual "rendered declaration token column" [length pragma + 2]
+            [srcSpanStartCol loc | decl <- hsmodDecls (unLoc parsed), TyClD{} <- [unLoc decl],
+              RealSrcSpan loc _ <- [getLocA decl]]
+  mixed <- ordered declarationInput
+  assertEqual "inline declaration and following declaration retain separate ordinals" [0,1,2]
+    (map cellAnalysisSourceOrdinal (receipts mixed))
+  assertEqual "inline data declaration issues its Generic" ["A"]
+    (map genericDeclarationTarget (cellPlanGenericDeclarations mixed))
+  assertEqual "inline data declaration issues its Display" ["(A)"]
+    (map structuralDisplayTargetApplication (cellPlanStructuralDisplayTargets mixed))
+  either fail assertRendered (renderCellCheckSource checkTemplate mixed)
+  direct <- declarationSourceWithTemplateFlags flags declarationTemplate declarationInput
+    >>= either (fail . renderCellSplitError) pure
+  either fail assertRendered (renderDeclarationForTemplate declarationTemplate direct)
+  malformed <- analyzeOrderedCellWithFlags flags checkTemplate (pragma ++ " answer <-")
+  case malformed of
+    Left (CellStatementParseFailure bad) ->
+      assertEqual "malformed action after pragma" (1, length pragma + 2) (start bad)
+    other -> fail ("malformed action swallowed by prologue: " ++ show other)
+  late <- analyzeOrderedCellWithFlags flags checkTemplate ("import Data.List\n" ++ pragma ++ " pure ()")
+  case late of
+    Left (CellPrologueFailure bad _) -> assertEqual "late pragma after import" (2,1) (start bad)
+    other -> fail ("late pragma swallowed by import: " ++ show other)
+
 prologuePlans :: DynFlags -> IO ()
 prologuePlans flags = do
+  prologueTokenBoundaries flags
   let source = unlines
         [ "{-# LANGUAGE NoLambdaCase #-}"
         , "{-# OPTIONS_GHC -Wno-unused-imports #-}"
