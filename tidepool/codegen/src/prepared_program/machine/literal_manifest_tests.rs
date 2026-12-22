@@ -183,3 +183,77 @@ fn parcel_image_admits_reused_literal_after_source_machine_drop() {
     assert_installed_reader(&mut receiver, id, &image, reused_address);
     assert!(receiver.release(arrived));
 }
+
+#[test]
+fn repeated_literals_allocate_payload_once_across_plan_publish_and_snapshot() {
+    use crate::binding_table::cost_tests::measure;
+    use crate::machine_state::MachineState;
+    use crate::prepared_program::{plan::ProgramPlan, DescriptorInterner};
+    let costs = |size: usize| {
+        let mut wire = testing::wire_program();
+        let mut value = vec![0x41; size];
+        // Distinguish embedded and trailing payload NULs from the implicit terminator.
+        value[1] = 0;
+        value[size - 1] = 0;
+        for id in 1..=64 {
+            wire.bindings.push(Group::NonRecursive(TopBinding {
+                identity: testing::identity("Repeated", &format!("bytes{id}")),
+                binding: HeapBinding {
+                    id: ValueId(id),
+                    rhs: HeapRhs::Bytes(value.clone()),
+                },
+            }));
+        }
+        let program = linked(wire);
+        let machine = MachineState::new();
+        let plan = |program: &LinkedProgram| {
+            ProgramPlan::new(
+                program.prepared().definitions(),
+                &mut DescriptorInterner::default(),
+                &machine.interned_bytes(),
+                &Default::default(),
+            )
+            .unwrap()
+            .bytes
+        };
+
+        let mut image = None;
+        let cold = measure(|| image = Some(plan(&program))).1.requested_bytes();
+        let image = image.unwrap();
+        assert_eq!(image.storage_entries(), 1);
+        let retained = image.get(&value).unwrap();
+        let address = retained.as_ptr() as usize;
+        assert_eq!(image.logical_suffix(address), Some(value.as_slice()));
+        assert_eq!(retained.len(), size + 1);
+        assert_eq!(retained[size], 0);
+        let install = measure(|| machine.absorb_interned_bytes(image.allocations()))
+            .1
+            .requested_bytes();
+        let snapshot = machine.interned_bytes();
+        let warm = measure(|| {
+            let reused = plan(&program);
+            assert!(Arc::ptr_eq(reused.get(&value).unwrap(), retained));
+        })
+        .1
+        .requested_bytes();
+        let delta = plan(&byte_program("Delta", None));
+        let extend = measure(|| machine.absorb_interned_bytes(delta.allocations()))
+            .1
+            .requested_bytes();
+        assert!(snapshot.get(REUSED).is_none());
+        assert!(machine.interned_bytes().get(REUSED).is_some());
+        [cold, install, warm, extend]
+    };
+    // Exclude one-time initialization, then hold the binding inventory
+    // fixed and grow its one distinct literal.
+    costs(32);
+    let [cold, install, warm, extend] = costs(32);
+    let growth = 64 * 1024;
+    let larger = costs(32 + growth);
+    eprintln!("literal_allocated_bytes size=32 cold={cold} install={install} warm={warm} extend={extend} size=65568 phases={larger:?}");
+    assert_eq!(
+        larger,
+        [cold + growth as u64, install, warm, extend],
+        "allocated bytes for planning, publication, warm planning and snapshot extension"
+    );
+}

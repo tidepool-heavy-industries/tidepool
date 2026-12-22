@@ -504,7 +504,6 @@ pub(super) fn host_functions() -> [(&'static str, *const u8); 7] {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::BTreeMap;
     use std::sync::Arc;
     use tidepool_heap::external_storage::ExternalStorageKind;
     use tidepool_repr::execution_schema::ResultContract;
@@ -643,10 +642,7 @@ mod tests {
     #[test]
     fn reads_pinned_and_mutable_owner_bytes() {
         let pinned: Arc<[u8]> = Arc::from(&b"fixed\0"[..]);
-        let pool = super::super::static_bytes::PinnedBytes::new(BTreeMap::from([(
-            b"fixed".to_vec(),
-            pinned.clone(),
-        )]));
+        let pool = super::super::static_bytes::PinnedBytes::from_storage([pinned.clone()]);
         let machine = crate::machine_state::MachineState::new();
         machine.absorb_interned_bytes(pool.allocations());
         let mut vmctx = vmctx(&machine);
@@ -694,10 +690,7 @@ mod tests {
         bytes.extend(0xf123_4567_u32.to_ne_bytes());
         bytes.extend(address_bits.to_ne_bytes());
         let pinned: Arc<[u8]> = Arc::from(bytes);
-        let pool = super::super::static_bytes::PinnedBytes::new(BTreeMap::from([(
-            pinned.to_vec(),
-            pinned.clone(),
-        )]));
+        let pool = super::super::static_bytes::PinnedBytes::from_storage([pinned.clone()]);
         let machine = crate::machine_state::MachineState::new();
         machine.absorb_interned_bytes(pool.allocations());
         let mut vmctx = vmctx(&machine);
@@ -871,10 +864,7 @@ mod tests {
         pinned_bytes.push(0xbb);
         let pinned: Arc<[u8]> = Arc::from(pinned_bytes);
         let pinned_address = pinned.as_ptr() as usize + 1;
-        let pool = super::super::static_bytes::PinnedBytes::new(BTreeMap::from([(
-            pinned.to_vec(),
-            pinned,
-        )]));
+        let pool = super::super::static_bytes::PinnedBytes::from_storage([pinned]);
         let machine = crate::machine_state::MachineState::new();
         machine.absorb_interned_bytes(pool.allocations());
         let mut vmctx = vmctx(&machine);

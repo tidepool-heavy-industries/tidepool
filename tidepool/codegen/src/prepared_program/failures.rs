@@ -92,7 +92,7 @@ pub(super) unsafe extern "C" fn prepared_wired_in_error(
                     .map(|_| wired_in_failure(pool, kind, address))
             })
             .unwrap_or_else(|| {
-                let unowned = super::static_bytes::PinnedBytes::new(Default::default());
+                let unowned = super::static_bytes::PinnedBytes::empty();
                 wired_in_failure(&unowned, kind, address)
             }),
         None => Err(crate::host_fns::bad_pointer()),
@@ -133,16 +133,13 @@ pub(super) fn emit_wired_in_error(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{collections::BTreeMap, sync::Arc};
+    use std::sync::Arc;
 
     #[test]
     fn wired_message_uses_owned_utf8_and_ghc_untangle() {
         let payload: Arc<[u8]> = Arc::from(&b"Suite.hs:3|f\0"[..]);
         let address = payload.as_ptr() as usize;
-        let pool = super::super::static_bytes::PinnedBytes::new(BTreeMap::from([(
-            b"Suite.hs:3|f".to_vec(),
-            payload,
-        )]));
+        let pool = super::super::static_bytes::PinnedBytes::from_storage([payload]);
         assert_eq!(
             wired_in_failure(&pool, WiredInErrorKind::PatternMatch, address),
             Ok(RuntimeError::PatternMatchFailure(
@@ -159,10 +156,7 @@ mod tests {
     fn wired_message_is_bounded_and_lossily_owns_invalid_utf8() {
         let payload: Arc<[u8]> = Arc::from(&b"bad\xffmessage\0tail"[..]);
         let address = payload.as_ptr() as usize;
-        let pool = super::super::static_bytes::PinnedBytes::new(BTreeMap::from([(
-            b"bad\xffmessage\0tail".to_vec(),
-            payload,
-        )]));
+        let pool = super::super::static_bytes::PinnedBytes::from_storage([payload]);
         assert_eq!(
             wired_in_failure(&pool, WiredInErrorKind::DeferredType, address),
             Ok(RuntimeError::WiredInError {
@@ -178,7 +172,7 @@ mod tests {
 
     #[test]
     fn absent_sum_field_is_nullary_and_needs_no_message_address() {
-        let pool = super::super::static_bytes::PinnedBytes::new(BTreeMap::new());
+        let pool = super::super::static_bytes::PinnedBytes::empty();
         assert_eq!(
             wired_in_failure(&pool, WiredInErrorKind::AbsentSumField, usize::MAX),
             Ok(RuntimeError::WiredInError {
@@ -225,15 +219,10 @@ mod tests {
         let payload: Arc<[u8]> = Arc::from(&b"Suite.hs:3|f\0"[..]);
         let address = payload.as_ptr() as usize;
         let machine = crate::machine_state::MachineState::new();
+        machine
+            .absorb_interned_bytes(super::super::static_bytes::PinnedBytes::empty().allocations());
         machine.absorb_interned_bytes(
-            super::super::static_bytes::PinnedBytes::new(BTreeMap::new()).allocations(),
-        );
-        machine.absorb_interned_bytes(
-            super::super::static_bytes::PinnedBytes::new(BTreeMap::from([(
-                b"Suite.hs:3|f".to_vec(),
-                payload,
-            )]))
-            .allocations(),
+            super::super::static_bytes::PinnedBytes::from_storage([payload]).allocations(),
         );
         let mut vmctx = crate::context::VMContext::new(std::ptr::null_mut(), std::ptr::null());
         vmctx.machine_state = &machine as *const _ as *mut _;

@@ -235,7 +235,6 @@ pub(super) fn emit(
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
     use std::sync::atomic::AtomicBool;
     use std::sync::Arc;
 
@@ -272,9 +271,7 @@ mod tests {
             .expect("external input initialization");
         let pinned: Arc<[u8]> = Arc::from(&b"abc"[..]);
         let pinned_address = pinned.as_ptr() as usize;
-        machine.absorb_interned_bytes(
-            PinnedBytes::new(BTreeMap::from([(b"abc".to_vec(), pinned)])).allocations(),
-        );
+        machine.absorb_interned_bytes(PinnedBytes::from_storage([pinned]).allocations());
         let (digest, _) = bytes(&machine, DIGEST_BYTES);
 
         assert_eq!(

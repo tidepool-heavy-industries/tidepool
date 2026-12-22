@@ -1,6 +1,11 @@
 //! Immutable primitive-string storage and checked byte access.
 
-use std::{collections::BTreeMap, sync::Arc};
+use std::{
+    borrow::Borrow,
+    cmp::Ordering,
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 
 use crate::pipeline::CodegenPipeline;
 use cranelift_codegen::ir::{types, InstBuilder, MemFlags, Value};
@@ -19,7 +24,7 @@ use tidepool_heap::external_storage::ExternalStorageKind;
 /// values therefore remain valid after their producing image retires.
 #[derive(Clone, Default)]
 pub(crate) struct PinnedBytes {
-    by_value: BTreeMap<Vec<u8>, Arc<[u8]>>,
+    by_value: BTreeSet<ByContent>,
     allocations: LiteralAllocations,
 }
 
@@ -36,6 +41,43 @@ struct PinnedLiteral {
     logical_len: usize,
 }
 
+impl PinnedLiteral {
+    fn logical(&self) -> &[u8] {
+        &self.storage[..self.logical_len]
+    }
+}
+
+// Pick one canonical address per logical string without retaining or
+// copying a second payload in each plan, pool or snapshot.
+#[derive(Clone)]
+struct ByContent(PinnedLiteral);
+
+impl Borrow<[u8]> for ByContent {
+    fn borrow(&self) -> &[u8] {
+        self.0.logical()
+    }
+}
+
+impl PartialEq for ByContent {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.logical() == other.0.logical()
+    }
+}
+
+impl Eq for ByContent {}
+
+impl PartialOrd for ByContent {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for ByContent {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.0.logical().cmp(other.0.logical())
+    }
+}
+
 /// Physical storage newly retained by one install's literal-pool absorption.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct PinnedBytesAbsorption {
@@ -44,24 +86,48 @@ pub(crate) struct PinnedBytesAbsorption {
 }
 
 impl PinnedBytes {
-    pub(super) fn new(by_value: BTreeMap<Vec<u8>, Arc<[u8]>>) -> Self {
-        let by_address = by_value
-            .iter()
-            .map(|(value, storage)| {
-                debug_assert!(storage.starts_with(value));
-                (
-                    storage.as_ptr() as usize,
-                    PinnedLiteral {
-                        storage: Arc::clone(storage),
-                        logical_len: value.len(),
-                    },
-                )
-            })
-            .collect();
-        Self {
-            by_value,
-            allocations: LiteralAllocations { by_address },
+    /// A package or source import already has backing storage. A fresh
+    /// local literal needs exactly one allocation with GHC's implicit NUL.
+    pub(super) fn pin_local(&mut self, value: &[u8], existing: &Self) {
+        self.pin(value, existing, || {
+            value.iter().copied().chain(std::iter::once(0)).collect()
+        })
+    }
+
+    pub(super) fn pin_import(
+        &mut self,
+        import: &super::package_literals::LiteralImport,
+        existing: &Self,
+    ) {
+        self.pin(import.logical_bytes(), existing, || {
+            Arc::clone(import.storage())
+        })
+    }
+
+    fn pin(&mut self, value: &[u8], existing: &Self, mint: impl FnOnce() -> Arc<[u8]>) {
+        if self.get(value).is_some() {
+            return;
         }
+        let storage = existing.get(value).cloned().unwrap_or_else(mint);
+        debug_assert_eq!(storage.strip_suffix(&[0]), Some(value));
+        self.admit(PinnedLiteral {
+            logical_len: storage.len() - 1,
+            storage,
+        });
+    }
+
+    // Address primitive tests also exercise raw unterminated spans.
+    #[cfg(test)]
+    pub(super) fn from_storage<const N: usize>(spans: [Arc<[u8]>; N]) -> Self {
+        let mut pool = Self::empty();
+        for storage in spans {
+            let logical_len = storage.strip_suffix(&[0]).unwrap_or(&storage).len();
+            pool.admit(PinnedLiteral {
+                storage,
+                logical_len,
+            });
+        }
+        pool
     }
 
     pub(crate) fn empty() -> Self {
@@ -73,7 +139,7 @@ impl PinnedBytes {
     }
 
     pub(super) fn get(&self, logical: &[u8]) -> Option<&Arc<[u8]>> {
-        self.by_value.get(logical)
+        self.by_value.get(logical).map(|key| &key.0.storage)
     }
 
     pub(super) fn storage_entries(&self) -> usize {
@@ -120,22 +186,25 @@ impl PinnedBytes {
 
     /// Preserve the existing canonical address for each logical string while
     /// admitting every distinct physical allocation used by code or values.
+    fn admit(&mut self, literal: PinnedLiteral) -> bool {
+        let address = literal.storage.as_ptr() as usize;
+        let std::collections::btree_map::Entry::Vacant(entry) =
+            self.allocations.by_address.entry(address)
+        else {
+            return false;
+        };
+        entry.insert(literal.clone());
+        self.by_value.insert(ByContent(literal));
+        true
+    }
+
     pub(crate) fn absorb(&mut self, other: &LiteralAllocations) -> PinnedBytesAbsorption {
         let mut added = PinnedBytesAbsorption::default();
-        for (&address, literal) in &other.by_address {
-            let std::collections::btree_map::Entry::Vacant(entry) =
-                self.allocations.by_address.entry(address)
-            else {
-                continue;
-            };
-            entry.insert(literal.clone());
-            let value = &literal.storage[..literal.logical_len];
-            if !self.by_value.contains_key(value) {
-                self.by_value
-                    .insert(value.to_vec(), Arc::clone(&literal.storage));
+        for literal in other.by_address.values() {
+            if self.admit(literal.clone()) {
+                added.storage_entries += 1;
+                added.storage_bytes += literal.storage.len();
             }
-            added.storage_entries += 1;
-            added.storage_bytes += literal.storage.len();
         }
         added
     }
@@ -456,10 +525,8 @@ mod tests {
         let first = storage_for(b"shared");
         let second = storage_for(b"shared");
         assert_ne!(first.as_ptr(), second.as_ptr());
-        let program_a =
-            PinnedBytes::new(BTreeMap::from([(b"shared".to_vec(), Arc::clone(&first))]));
-        let program_b =
-            PinnedBytes::new(BTreeMap::from([(b"shared".to_vec(), Arc::clone(&second))]));
+        let program_a = PinnedBytes::from_storage([Arc::clone(&first)]);
+        let program_b = PinnedBytes::from_storage([Arc::clone(&second)]);
 
         let mut pool = PinnedBytes::empty();
         let first_absorption = pool.absorb(&program_a.allocations);
@@ -494,10 +561,7 @@ mod tests {
     #[test]
     fn shared_pool_noop_admission_keeps_snapshot_without_copying_tables() {
         let storage = storage_for(b"kept");
-        let manifest = Arc::new(PinnedBytes::new(BTreeMap::from([(
-            b"kept".to_vec(),
-            Arc::clone(&storage),
-        )])));
+        let manifest = PinnedBytes::from_storage([Arc::clone(&storage)]);
         let machine = crate::machine_state::MachineState::new();
         machine.absorb_interned_bytes(manifest.allocations());
         let snapshot = machine.interned_bytes();
@@ -516,10 +580,7 @@ mod tests {
         let distinct = storage_for(b"kept");
         let address = distinct.as_ptr() as usize;
         assert_ne!(address, storage.as_ptr() as usize);
-        let duplicate_content = Arc::new(PinnedBytes::new(BTreeMap::from([(
-            b"kept".to_vec(),
-            distinct,
-        )])));
+        let duplicate_content = PinnedBytes::from_storage([distinct]);
         machine.absorb_interned_bytes(duplicate_content.allocations());
         let admitted = machine.interned_bytes();
         assert!(!Arc::ptr_eq(&snapshot, &admitted));
@@ -577,18 +638,43 @@ mod tests {
         vmctx.machine_state = &machine as *const _ as *mut _;
         let storage: Arc<[u8]> = Arc::from(&b"ab\0"[..]);
         let base = storage.as_ptr() as usize;
-        machine.absorb_interned_bytes(
-            PinnedBytes::new(BTreeMap::from([(b"ab".to_vec(), storage)])).allocations(),
-        );
+        machine.absorb_interned_bytes(PinnedBytes::from_storage([storage]).allocations());
         let dest_ref = (start as usize | usize::from(descriptor.tag())) as *mut u8;
         test(&mut vmctx, &machine, &descriptor, base, dest_ref, payload);
     }
 
     #[test]
     fn logical_suffix_is_bounded_by_literal_bytes() {
-        let storage: Arc<[u8]> = Arc::from(&b"ab\0tail\0"[..]);
-        let base = storage.as_ptr() as usize;
-        let pool = PinnedBytes::new(BTreeMap::from([(b"ab\0tail".to_vec(), storage)]));
+        let values: [&[u8]; 9] = [
+            b"",
+            b"\0",
+            b"\0\0",
+            b"ab",
+            b"ab\0",
+            b"ab\0\0",
+            b"ab\0tail",
+            b"ab\0tail\0",
+            b"\xff",
+        ];
+        let mut image = PinnedBytes::empty();
+        let mut pool = PinnedBytes::empty();
+        for value in values.into_iter().rev() {
+            image.pin_local(value, &pool);
+        }
+        assert_eq!(
+            pool.absorb(image.allocations()).storage_entries,
+            values.len()
+        );
+        for value in values {
+            let storage = pool.get(value).unwrap();
+            assert!(Arc::ptr_eq(storage, image.get(value).unwrap()));
+            let base = storage.as_ptr() as usize;
+            assert_eq!(pool.logical_suffix(base), Some(value));
+            assert_eq!(pool.logical_suffix(base + value.len()), Some(&[][..]));
+            assert_eq!(pool.read_byte(base, value.len() as i64), Some(0));
+            assert_eq!(pool.read_byte(base, value.len() as i64 + 1), None);
+        }
+        let base = pool.get(b"ab\0tail").unwrap().as_ptr() as usize;
         assert_eq!(pool.logical_suffix(base), Some(&b"ab\0tail"[..]));
         assert_eq!(pool.logical_suffix(base + 2), Some(&b"\0tail"[..]));
         assert_eq!(pool.logical_suffix(base + 7), Some(&b""[..]));
@@ -633,7 +719,7 @@ mod tests {
     fn byte_pool_checks_bounds_without_dereferencing_raw_addresses() {
         let storage: Arc<[u8]> = Arc::from(&b"x\0"[..]);
         let base = storage.as_ptr() as usize;
-        let pool = PinnedBytes::new(BTreeMap::from([(b"x".to_vec(), storage)]));
+        let pool = PinnedBytes::from_storage([storage]);
         assert_eq!(pool.read_byte(base, 0), Some(b'x'));
         assert_eq!(pool.read_byte(base, 1), Some(0));
         assert_eq!(pool.read_byte(base + 2, -1), Some(0));
@@ -650,10 +736,7 @@ mod tests {
         let base = storage.as_ptr() as usize;
         let unterminated: Arc<[u8]> = Arc::from(&b"no nul"[..]);
         let unterminated_base = unterminated.as_ptr() as usize;
-        let pool = PinnedBytes::new(BTreeMap::from([
-            (b"ab\0tail".to_vec(), storage),
-            (b"no nul".to_vec(), unterminated),
-        ]));
+        let pool = PinnedBytes::from_storage([storage, unterminated]);
         assert_eq!(pool.c_string_len(base), Some(2));
         assert_eq!(pool.c_string_len(base + 1), Some(1));
         assert_eq!(pool.c_string_len(base + 2), Some(0));
@@ -668,7 +751,7 @@ mod tests {
     fn read_range_accepts_owned_empty_end_but_never_crosses_allocation() {
         let storage: Arc<[u8]> = Arc::from(&b"ab\0"[..]);
         let base = storage.as_ptr() as usize;
-        let pool = PinnedBytes::new(BTreeMap::from([(b"ab".to_vec(), storage)]));
+        let pool = PinnedBytes::from_storage([storage]);
         assert_eq!(pool.read_range(base, 3), Some(&b"ab\0"[..]));
         assert_eq!(pool.read_range(base + 1, 2), Some(&b"b\0"[..]));
         assert_eq!(pool.read_range(base + 3, 0), Some(&b""[..]));
@@ -684,10 +767,7 @@ mod tests {
         let second: Arc<[u8]> = Arc::from(&b"wxyz"[..]);
         let first_address = first.as_ptr() as usize;
         let second_address = second.as_ptr() as usize;
-        let pool = PinnedBytes::new(BTreeMap::from([
-            (first.to_vec(), first),
-            (second.to_vec(), second),
-        ]));
+        let pool = PinnedBytes::from_storage([first, second]);
 
         assert_eq!(
             pool.read_range_offset(first_address + 4, -4, 4),

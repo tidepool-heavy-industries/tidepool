@@ -39,6 +39,10 @@ impl AllocationCounts {
             "publication installation reallocated"
         );
     }
+
+    pub(crate) fn requested_bytes(self) -> u64 {
+        self.allocated_bytes + self.reallocated_bytes
+    }
 }
 
 thread_local! {
@@ -868,7 +872,7 @@ fn publication_checks_one_head_without_materializing_its_dependency_history() {
         .unwrap();
     assert_eq!(prepared.plan.retained, history.into_iter().collect());
     assert_eq!(
-        cost.allocated_bytes + cost.reallocated_bytes,
+        cost.requested_bytes(),
         0,
         "admission expanded the dependency history: {cost:?}"
     );
@@ -904,7 +908,7 @@ fn source_publication_preflight_reuses_frozen_membership() {
                 .unwrap();
         });
         assert_eq!(
-            cost.allocated_bytes + cost.reallocated_bytes,
+            cost.requested_bytes(),
             0,
             "unchanged native custody expanded {count} keys: {cost:?}"
         );

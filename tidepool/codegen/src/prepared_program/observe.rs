@@ -1188,7 +1188,6 @@ fn signed_value(value: usize, bits: u8) -> Result<i64, ObservationFailure> {
 mod tests {
     use super::*;
     use crate::descriptor_bridge::{marshal_descriptor_object, DescriptorValue};
-    use std::collections::BTreeMap;
     use std::sync::Arc;
     use tidepool_heap::execution_descriptor::ObjectDescriptor;
     use tidepool_heap::static_region::StaticImage;
@@ -1280,14 +1279,9 @@ mod tests {
     fn address_observation_authenticates_all_pools_and_charges_copied_bytes() {
         let storage: Arc<[u8]> = Arc::from(&b"ab\0tail\0"[..]);
         let address = storage.as_ptr() as usize;
-        let pool = super::super::static_bytes::PinnedBytes::new(BTreeMap::from([(
-            b"ab\0tail".to_vec(),
-            storage,
-        )]));
+        let pool = super::super::static_bytes::PinnedBytes::from_storage([storage]);
         let owner = crate::machine_state::MachineState::new();
-        owner.absorb_interned_bytes(
-            super::super::static_bytes::PinnedBytes::new(BTreeMap::new()).allocations(),
-        );
+        owner.absorb_interned_bytes(super::super::static_bytes::PinnedBytes::empty().allocations());
         owner.absorb_interned_bytes(pool.allocations());
         let statics = statics();
         let constructors = BTreeMap::new();

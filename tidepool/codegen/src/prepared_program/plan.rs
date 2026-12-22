@@ -233,7 +233,7 @@ impl<'a> ProgramPlan<'a> {
         let mut values = BTreeMap::new();
         let mut top_bindings = BTreeMap::new();
         let mut top_slots = BTreeMap::new();
-        let mut bytes = BTreeMap::new();
+        let mut bytes = PinnedBytes::empty();
 
         for binding in ordered_tops(program) {
             top_bindings.insert(binding.id, binding);
@@ -244,14 +244,7 @@ impl<'a> ProgramPlan<'a> {
         }
 
         for (_, literal) in literals.iter() {
-            let logical = literal.logical_bytes();
-            bytes.entry(logical.to_vec()).or_insert_with(|| {
-                Arc::clone(
-                    existing_bytes
-                        .get(logical)
-                        .unwrap_or_else(|| literal.storage()),
-                )
-            });
+            bytes.pin_import(literal, existing_bytes);
         }
 
         for frame in &program.expressions().nodes {
@@ -515,7 +508,7 @@ impl<'a> ProgramPlan<'a> {
             import_slots,
             root_words,
             interned_constructors,
-            bytes: Arc::new(PinnedBytes::new(bytes)),
+            bytes: Arc::new(bytes),
             heap_tops,
             pap_layouts,
         })
@@ -632,48 +625,30 @@ fn value_ref_rep(
 
 fn collect_binding_literals(
     binding: &HeapBinding,
-    bytes: &mut BTreeMap<Vec<u8>, Arc<[u8]>>,
+    bytes: &mut PinnedBytes,
     existing: &PinnedBytes,
 ) {
     match &binding.rhs {
-        HeapRhs::Bytes(value) => pin_bytes(value, bytes, existing),
+        HeapRhs::Bytes(value) => bytes.pin_local(value, existing),
         HeapRhs::Constructor { fields, .. } => collect_atoms(fields, bytes, existing),
         HeapRhs::Function { .. } | HeapRhs::Thunk { .. } => {}
     }
 }
 
-fn collect_atoms(atoms: &[Atom], bytes: &mut BTreeMap<Vec<u8>, Arc<[u8]>>, existing: &PinnedBytes) {
+fn collect_atoms(atoms: &[Atom], bytes: &mut PinnedBytes, existing: &PinnedBytes) {
     for atom in atoms {
         collect_atom(atom, bytes, existing);
     }
 }
 
-fn collect_atom(atom: &Atom, bytes: &mut BTreeMap<Vec<u8>, Arc<[u8]>>, existing: &PinnedBytes) {
+fn collect_atom(atom: &Atom, bytes: &mut PinnedBytes, existing: &PinnedBytes) {
     if let Atom::Scalar(literal) = atom {
         collect_literal(literal, bytes, existing);
     }
 }
 
-fn collect_literal(
-    literal: &ScalarLiteral,
-    bytes: &mut BTreeMap<Vec<u8>, Arc<[u8]>>,
-    existing: &PinnedBytes,
-) {
+fn collect_literal(literal: &ScalarLiteral, bytes: &mut PinnedBytes, existing: &PinnedBytes) {
     if let ScalarLiteral::Bytes(value) = literal {
-        pin_bytes(value, bytes, existing);
+        bytes.pin_local(value, existing);
     }
-}
-
-fn pin_bytes(value: &[u8], bytes: &mut BTreeMap<Vec<u8>, Arc<[u8]>>, existing: &PinnedBytes) {
-    bytes.entry(value.to_vec()).or_insert_with(|| {
-        if let Some(storage) = existing.get(value) {
-            return Arc::clone(storage);
-        }
-        // GHC's primitive string literals have an implicit trailing NUL; the
-        // wire payload is the logical key, not the complete backing storage.
-        let mut storage = Vec::with_capacity(value.len() + 1);
-        storage.extend_from_slice(value);
-        storage.push(0);
-        Arc::<[u8]>::from(storage)
-    });
 }
