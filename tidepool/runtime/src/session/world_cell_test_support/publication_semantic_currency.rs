@@ -202,6 +202,23 @@ fn reservations_refill_and_unrelated_private_facts_preserve_certificate_through_
     let decision = PublicationDecision::new();
     let certified = assert_preserved_certificate(a, |a| {
         let ticket_a = a.stage().unwrap();
+        let crate::session::StagedPublicationTarget::Declarations(staged) = &ticket_a.target else {
+            panic!("expected durable declaration")
+        };
+        assert_eq!(
+            staged.public_changes().len(),
+            1,
+            "one final owner row per publication"
+        );
+        let [crate::session::recovery_store::PreparedPublicOwnerChange::Replace {
+            expected_epoch,
+            next,
+        }] = staged.public_changes()
+        else {
+            panic!("expected the initialized owner to advance")
+        };
+        assert_eq!(next.owner, owner_a);
+        assert_eq!(next.epoch, *expected_epoch + 1);
         assert!(matches!(
             resident
                 .state

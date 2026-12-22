@@ -867,14 +867,18 @@ impl CertifiedPublication {
         }
     }
     pub fn stage(self) -> Result<StagedPublicManifest, SessionError> {
-        match self {
-            Self::Bindings(base) => base.stage_materialized(None, &[]),
+        let (target, declaration) = match &self {
+            Self::Bindings(base) => (base.stage_bindings()?, None),
             Self::Declarations(accepted) => {
-                let mut ticket = accepted.stage_materialized()?;
-                ticket.certified = Self::Declarations(accepted);
-                Ok(ticket)
+                let (target, declaration) = accepted.stage_materialized()?;
+                (target, Some(declaration))
             }
-        }
+        };
+        Ok(StagedPublicManifest {
+            certified: self,
+            target,
+            declaration,
+        })
     }
 }
 
@@ -1032,60 +1036,20 @@ impl PublicManifestBase {
     pub fn stage(self) -> Result<StagedPublicManifest, SessionError> {
         CertifiedPublication::Bindings(self).stage()
     }
-    fn stage_materialized(
-        self,
-        context: Option<recovery::PreparedCompilerContext>,
-        declared_names: &[String],
-    ) -> Result<StagedPublicManifest, SessionError> {
-        let target = match &self.target {
-            PublicPublicationBaseline::Ephemeral => StagedPublicationTarget::Ephemeral,
-            PublicPublicationBaseline::Durable(DurableWriteBase { owner, graph, .. })
-                if context.is_none() =>
-            {
-                let staged = graph
-                    .stage_binding_surface(
-                        owner,
-                        self.session,
-                        &self.final_bindings,
-                        self.final_source_instances.clone(),
-                    )
-                    .map_err(|error| recovery::graph_error(&self.path, error))?;
-                StagedPublicationTarget::Bindings(staged)
-            }
-            PublicPublicationBaseline::Durable(
-                write_base @ DurableWriteBase { owner, graph, .. },
-            ) => {
-                let mut surface = graph
-                    .surface(&owner)
-                    .map_err(|error| recovery::graph_error(&self.path, error))?
-                    .map(|surface| (*surface).clone())
-                    .unwrap_or_else(|| recovery::RecoveryPublicSurface::empty(owner.clone()));
-                surface.epoch = surface
-                    .epoch
-                    .checked_add(1)
-                    .ok_or(SessionError::WrongPublicManifestTicket)?;
-                surface.set_live_visibility(
-                    self.session,
-                    &self.final_bindings,
-                    declared_names,
-                    self.final_source_instances.clone(),
-                );
-                let mut candidate = graph.candidate();
-                candidate
-                    .replace_surface(surface)
-                    .map_err(|error| recovery::graph_error(&self.path, error))?;
-                let staged = candidate
-                    .prepare_publication(write_base)
-                    .and_then(|staged| staged.with_compiler_context(context))
-                    .map_err(|error| recovery::graph_error(&self.path, error))?;
-                StagedPublicationTarget::Declarations(staged)
-            }
+    fn stage_bindings(&self) -> Result<StagedPublicationTarget, SessionError> {
+        let PublicPublicationBaseline::Durable(base) = &self.target else {
+            return Ok(StagedPublicationTarget::Ephemeral);
         };
-        Ok(StagedPublicManifest {
-            certified: CertifiedPublication::Bindings(self),
-            target,
-            declaration: None,
-        })
+        let surface = base
+            .graph
+            .stage_binding_surface(
+                &base.owner,
+                self.session,
+                &self.final_bindings,
+                self.final_source_instances.clone(),
+            )
+            .map_err(|error| recovery::graph_error(&self.path, error))?;
+        Ok(StagedPublicationTarget::Bindings(surface))
     }
 }
 

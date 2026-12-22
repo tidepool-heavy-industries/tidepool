@@ -16,9 +16,7 @@ use tidepool_toolchain::declaration_join::{
 };
 
 use super::persistent::PersistentSession;
-use super::render::{
-    extend_exports_by_head, AdmittedDeclarationSurface, DeclTurn, JoinedDeclaration,
-};
+use super::render::{AdmittedDeclarationSurface, DeclTurn, JoinedDeclaration};
 use super::{
     recovery, DeclarationSource, PublicManifestBase, PublicVisibilitySnapshot, RecoveryPublicOwner,
     SessionError, SessionLib, StagedPublicManifest,
@@ -62,7 +60,8 @@ pub struct FrozenWorldExecution {
     private_base: Option<DeclarationTip>,
     declarations: FrozenDeclarations,
     write_ids: Vec<SessionVarId>,
-    head_replacements: Vec<DeclarationHeadReplacement>,
+    /// Exact winning value heads. Their names shadow values, never types or constructors.
+    binding_names: BTreeSet<String>,
     _completed_values: Vec<super::admission::CertifiedPrivateValueProof>,
     world: WorldExecutionIntent,
     pub(super) binding_policy: super::BindingPublicationPolicy,
@@ -149,15 +148,6 @@ pub(super) struct WorldExecutionIntent {
     /// execution's actual admissions. Publication composes it over the latest
     /// public selection without treating the frozen public base as current.
     pub(super) selection: PreparedWorldExecutionSelection,
-}
-
-/// Name-winning publication is separate from an exact withdrawal. A runtime
-/// value replaces the current term head even when another execution replaced
-/// the admitted declaration while this execution was suspended.
-#[derive(Clone)]
-struct DeclarationHeadReplacement {
-    namespace: ExportNamespace,
-    occurrence: String,
 }
 
 /// Captured causal facts before selecting whether this attempt needs a join.
@@ -528,12 +518,11 @@ impl FrozenWorldExecution {
 
     /// Names observed from the exact native identities selected for publication.
     pub fn native_binding_names(&self) -> Vec<String> {
-        self.private
-            .bindings
-            .iter()
-            .filter(|(_, id)| self.write_ids.contains(id))
-            .map(|(name, _)| name.clone())
-            .collect()
+        self.binding_names.iter().cloned().collect()
+    }
+
+    fn replaces_head(&self, head: &ExportIdentity) -> bool {
+        head.namespace == ExportNamespace::Value && self.binding_names.contains(&head.occurrence)
     }
 
     #[cfg(test)]
@@ -799,17 +788,11 @@ impl PersistentSession {
                 ));
             }
         }
-        let current_ids = private
-            .bindings
-            .iter()
-            .map(|(_, id)| id.raw())
-            .collect::<BTreeSet<_>>();
-        let mut write_ids = write_ids
-            .into_iter()
-            .filter(|id| current_ids.contains(&id.raw()))
-            .collect::<Vec<_>>();
-        write_ids.sort_by_key(|id| id.raw());
-        write_ids.dedup();
+        // Completed values came directly from this exact visibility snapshot.
+        // Only the independently mounted input can have ceased to be visible.
+        if binding_policy == super::BindingPublicationPolicy::ActivationInput {
+            write_ids.retain(|id| private.bindings.iter().any(|(_, current)| current == id));
+        }
         let final_declarations = tip(lib, private.declaration_tip)?;
         let final_projection = match lib.log.projection_at(private.declaration_tip) {
             None => FrozenDeclarationProjection::NeedsCertification {
@@ -856,17 +839,15 @@ impl PersistentSession {
                 "a final value write overlaps a retained declaration without certified private Value ownership or an exact retraction",
             ));
         }
-        let head_replacements = write_ids
+        let binding_names = write_ids
             .iter()
             .map(|id| {
-                let entry = self
-                    .bindings()
+                self.bindings()
                     .get(*id)
-                    .expect("final binding was validated");
-                DeclarationHeadReplacement {
-                    namespace: ExportNamespace::Value,
-                    occurrence: entry.name.0.clone(),
-                }
+                    .expect("final binding was validated")
+                    .name
+                    .0
+                    .clone()
             })
             .collect();
         self.bindings()
@@ -914,7 +895,7 @@ impl PersistentSession {
                     .collect(),
             },
             write_ids,
-            head_replacements,
+            binding_names,
             world,
             binding_policy,
         });
@@ -945,12 +926,9 @@ impl PersistentSession {
     ) -> Result<ExecutionPublication, SessionError> {
         let base = self.capture_declaration_target(owner, intent)?;
         let declaration_conflict = base.basis.declaration().is_some_and(|tip| {
-            tip.exports.iter().any(|export| {
-                base.intent.head_replacements.iter().any(|replacement| {
-                    replacement.namespace == export.head.namespace
-                        && replacement.occurrence == export.head.occurrence
-                })
-            })
+            tip.exports
+                .iter()
+                .any(|export| base.intent.replaces_head(&export.head))
         });
         if base.intent.writes().is_empty() && !declaration_conflict {
             Ok(ExecutionPublication::Bindings(base.public))
@@ -1139,12 +1117,7 @@ impl DeclarationPublicationBase {
             instances = merge_instances(&self.public.path, instances, write.evidence.instances())?;
             families.extend_from_slice(write.evidence.family_closure());
         }
-        exports.retain(|export| {
-            !self.intent.head_replacements.iter().any(|replacement| {
-                replacement.namespace == export.head.namespace
-                    && replacement.occurrence == export.head.occurrence
-            })
-        });
+        exports.retain(|export| !self.intent.replaces_head(&export.head));
         families.sort();
         families.dedup();
         Ok(PublicationSelection {
@@ -1388,31 +1361,34 @@ impl AcceptedDeclarationPublication {
     pub fn stage(self) -> Result<StagedPublicManifest, SessionError> {
         super::CertifiedPublication::Declarations(self).stage()
     }
-    pub(super) fn stage_materialized(&self) -> Result<StagedPublicManifest, SessionError> {
+    pub(super) fn stage_materialized(
+        &self,
+    ) -> Result<
+        (
+            super::StagedPublicationTarget,
+            PreparedDeclarationPublication,
+        ),
+        SessionError,
+    > {
         let base = &self.base;
-        let receipt = self.receipt.clone();
+        let receipt = &self.receipt;
         tracing::debug!(target: "exomonad_harness::timing",
             recompilation_reason = ?receipt.recompilation_reason(),
             "stage declaration publication");
-        let mut public = base.public.clone();
-        let context = receipt.composition().context().clone();
+        let public = &base.public;
         let binding_custody = receipt.native_binding_custody_requirements()?;
-        let error_path = public.path.clone();
-        let mut prepared_context = None;
-        if let super::PublicPublicationBaseline::Durable(super::DurableWriteBase {
-            owner,
-            graph,
-            artifact_root,
-            ..
-        }) = &mut public.target
-        {
-            let root = artifact_root.as_path();
+        let declaration = self.prepare_declaration()?;
+        let target = if let super::PublicPublicationBaseline::Durable(write_base) = &public.target {
+            let error_path = &public.path;
+            let root = write_base.artifact_root.as_path();
+            let graph = &write_base.graph;
+            let owner = &write_base.owner;
             let previous = graph
                 .surface(owner)
-                .map_err(|error| recovery::graph_error(&error_path, error))?;
+                .map_err(|error| recovery::graph_error(error_path, error))?;
             let (admitted, prepared) = graph.stage_compiler_context(
                 root,
-                &recovery::ScopedCompilerContext::new(context.clone()),
+                &recovery::ScopedCompilerContext::new(receipt.composition().context().clone()),
                 previous
                     .as_ref()
                     .and_then(|surface| surface.context_root.as_ref()),
@@ -1424,9 +1400,9 @@ impl AcceptedDeclarationPublication {
                     .insert_artifact(recovery::RecoveryArtifactClosure::Join(
                         receipt
                             .materialize_interface(root)
-                            .map_err(|error| invalid_at(&error_path, error.to_string()))?,
+                            .map_err(|error| invalid_at(error_path, error.to_string()))?,
                     ))
-                    .map_err(|error| recovery::graph_error(&error_path, error))?;
+                    .map_err(|error| recovery::graph_error(error_path, error))?;
             }
             let exports = receipt
                 .exports()
@@ -1442,18 +1418,8 @@ impl AcceptedDeclarationPublication {
             if let Some(public) = base.basis.declaration() {
                 implementation_refs.push(public.generation);
             }
-            let live_dependencies =
-                super::native_binding_dependencies(binding_custody.iter().cloned());
-            let mut workbench_imports = base
-                .basis
-                .declaration()
-                .map(|tip| tip.turn.workbench_imports.clone())
-                .unwrap_or_default();
-            for write in base.intent.writes() {
-                workbench_imports.extend(&write.turn.workbench_imports);
-            }
+            let live_dependencies = super::native_binding_dependencies(binding_custody);
             let context_root = prepared.root().clone();
-            prepared_context = Some(prepared);
             candidate
                 .insert_node(recovery::RecoveryNode {
                     id: base.reservation.generation,
@@ -1468,7 +1434,7 @@ impl AcceptedDeclarationPublication {
                         module: receipt.reserved().module.clone(),
                     }],
                     retracts: Vec::new(),
-                    workbench_imports: workbench_imports.specs().to_vec(),
+                    workbench_imports: declaration.joined.turn.workbench_imports.specs().to_vec(),
                     instances: recovery_instances(receipt.instances(), receipt.family_closure()),
                     state: if live_dependencies.is_empty() {
                         recovery::RecoveryNodeState::ExactArtifactClosure
@@ -1479,56 +1445,81 @@ impl AcceptedDeclarationPublication {
                     },
                     live_dependencies,
                 })
-                .map_err(|error| recovery::graph_error(&error_path, error))?;
+                .map_err(|error| recovery::graph_error(error_path, error))?;
+            // One owner row selects the declaration, native winners and epoch
+            // together. No intermediate projection is materialized or published.
             let mut surface = previous
                 .map(|surface| (*surface).clone())
                 .unwrap_or_else(|| recovery::RecoveryPublicSurface::empty(owner.clone()));
-            surface.declaration_root = Some(base.reservation.generation);
+            surface.declaration_root = Some(declaration.generation);
             surface.context_root = Some(context_root);
+            surface.epoch = surface
+                .epoch
+                .checked_add(1)
+                .ok_or(SessionError::WrongPublicManifestTicket)?;
+            surface.set_live_visibility(
+                public.session,
+                &public.final_bindings,
+                &declaration.declared_names,
+                public.final_source_instances.clone(),
+            );
             candidate
                 .replace_surface(surface)
-                .map_err(|e| recovery::graph_error(&error_path, e))?;
-            *graph = candidate
-                .seal()
-                .map_err(|e| recovery::graph_error(&error_path, e))?;
-        }
+                .map_err(|error| recovery::graph_error(error_path, error))?;
+            let staged = candidate
+                .prepare_publication(write_base)
+                .and_then(|staged| staged.with_compiler_context(Some(prepared)))
+                .map_err(|error| recovery::graph_error(error_path, error))?;
+            super::StagedPublicationTarget::Declarations(staged)
+        } else {
+            super::StagedPublicationTarget::Ephemeral
+        };
+        Ok((target, declaration))
+    }
 
-        let mut turn = base
-            .basis
-            .declaration()
-            .map(|tip| tip.turn.clone())
-            .unwrap_or_else(|| base.intent.writes()[0].turn.clone());
-        if base.basis.declaration().is_none() {
-            turn.items.clear();
-            turn.value_types.clear();
-            turn.workbench_imports = super::SourceImports::new();
-        }
+    fn prepare_declaration(&self) -> Result<PreparedDeclarationPublication, SessionError> {
+        let base = &self.base;
+        let receipt = &self.receipt;
+        let previous = base.basis.declaration().map(|tip| &tip.turn);
+        let template = previous
+            .or_else(|| base.intent.writes().first().map(|write| &write.turn))
+            .ok_or(SessionError::StaleStagedDeclaration)?;
+        // The accepted join already selects the exact export heads. Only the
+        // value annotations and authored imports still need to be composed.
+        let mut turn = DeclTurn {
+            normalized: DeclarationSource {
+                prologue: Default::default(),
+                body: String::new(),
+            },
+            external_imports: template.external_imports.clone(),
+            sources: Vec::new(),
+            workbench_imports: previous
+                .map(|turn| turn.workbench_imports.clone())
+                .unwrap_or_default(),
+            items: receipt
+                .exports()
+                .iter()
+                .map(super::ExportItem::try_from)
+                .collect::<Result<Vec<_>, _>>()?,
+            value_types: previous
+                .map(|turn| turn.value_types.clone())
+                .unwrap_or_default(),
+            retracts: Vec::new(),
+            parent: None,
+        };
         for write in base.intent.writes() {
-            turn.items.retain(|item| {
-                !write
-                    .retractions
-                    .iter()
-                    .any(|identity| item.head_name() == identity.occurrence)
-            });
-            turn.value_types.retain(|name, _| {
-                !write
-                    .turn
-                    .retracts
-                    .iter()
-                    .any(|retraction| retraction.selects(ExportNamespace::Value, name))
-            });
-            extend_exports_by_head(&mut turn.items, &write.turn.items);
+            if !write.turn.retracts.is_empty() {
+                turn.value_types.retain(|name, _| {
+                    !write
+                        .turn
+                        .retracts
+                        .iter()
+                        .any(|retraction| retraction.selects(ExportNamespace::Value, name))
+                });
+            }
             turn.value_types.extend(write.turn.value_types.clone());
             turn.workbench_imports.extend(&write.turn.workbench_imports);
         }
-        // Exact compiler winners own the final source surface. An exact
-        // retraction of an old head cannot erase a concurrently replaced head
-        // merely because its printed occurrence happens to match.
-        turn.items = receipt
-            .exports()
-            .iter()
-            .map(super::ExportItem::try_from)
-            .collect::<Result<Vec<_>, _>>()?;
         let private_owners = base
             .intent
             .writes()
@@ -1545,37 +1536,24 @@ impl AcceptedDeclarationPublication {
                 })
             })
             .flat_map(|export| std::iter::once(&export.head).chain(export.children.iter()))
-            .filter(|identity| identity.namespace != ExportNamespace::Type)
+            .filter(|identity| {
+                identity.namespace != ExportNamespace::Type
+                    && !base.intent.binding_names.contains(&identity.occurrence)
+            })
             .map(|identity| identity.occurrence.clone())
             .collect::<Vec<_>>();
-        let final_bindings = base
-            .intent
-            .write_ids
-            .iter()
-            .filter_map(|id| {
-                base.intent
-                    .private
-                    .bindings
-                    .iter()
-                    .find(|(_, current)| current == id)
-            })
-            .map(|(name, _)| name)
-            .collect::<BTreeSet<_>>();
-        declared_names.retain(|name| !final_bindings.contains(name));
         declared_names.sort();
         declared_names.dedup();
-        turn.value_types.retain(|name, _| {
-            turn.items
-                .iter()
-                .any(|item| matches!(item, super::ExportItem::Value { name: head } if head == name))
-        });
-        turn.parent = None;
-        turn.sources.clear();
-        turn.retracts.clear();
-        turn.normalized = DeclarationSource {
-            prologue: Default::default(),
-            body: String::new(),
-        };
+        let values = turn
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                super::ExportItem::Value { name } => Some(name.as_str()),
+                _ => None,
+            })
+            .collect::<BTreeSet<_>>();
+        turn.value_types
+            .retain(|name, _| values.contains(name.as_str()));
         let source_domain_owners = base
             .intent
             .writes()
@@ -1588,21 +1566,17 @@ impl AcceptedDeclarationPublication {
             .iter()
             .map(|write| write.native_source.clone())
             .collect();
-        let declaration = PreparedDeclarationPublication {
+        Ok(PreparedDeclarationPublication {
             source_domain_owners,
             native_sources,
             generation: base.reservation.generation,
             declared_names,
             joined: JoinedDeclaration {
                 turn,
-                evidence: receipt,
+                evidence: receipt.clone(),
                 surface: base.surface.clone(),
             },
-        };
-        let mut ticket =
-            public.stage_materialized(prepared_context, &declaration.declared_names)?;
-        ticket.declaration = Some(declaration);
-        Ok(ticket)
+        })
     }
 }
 

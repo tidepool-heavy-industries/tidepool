@@ -443,6 +443,11 @@ impl StagedCompilerContextPublication {
         self.staged.prepared.expected_revision
     }
 
+    #[cfg(test)]
+    pub(in crate::session) fn public_changes(&self) -> &[PreparedPublicOwnerChange] {
+        &self.staged.prepared.public_changes
+    }
+
     pub(crate) fn work(&self) -> crate::session::RecoveryPublicationWork {
         self.staged.work
     }
