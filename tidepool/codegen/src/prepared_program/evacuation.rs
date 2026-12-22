@@ -20,7 +20,7 @@
 use super::instance::InstanceImage;
 use super::machine::{PreparedHandle, PreparedMachine, ProgramId};
 use super::run::runtime_error;
-use super::{CompiledProgram, ExecutionError, ImportBindings};
+use super::{CompiledProgram, ExecutionError};
 use crate::resource_ledger::{SiteDependencies, SiteDependency};
 use crate::suspension::RealmId;
 use std::cell::RefCell;
@@ -31,7 +31,7 @@ use tidepool_heap::descriptor_region::DescriptorArena;
 use tidepool_heap::execution_descriptor::{DescriptorTraceError, ObjectDescriptor};
 use tidepool_heap::external_storage::ExternalStorageKind;
 use tidepool_heap::gc::evacuate::{export_reachable, MachineSpaces, NurseryView};
-use tidepool_repr::execution_schema::{ConstructorDecl, RuntimeRep, SymbolIdentity};
+use tidepool_repr::execution_schema::{ConstructorDecl, RuntimeRep};
 use tidepool_repr::shared_union::{SharedUnion, SharedUnionVisitor};
 
 /// Admit static roots carried by a parcel until their owning
@@ -79,20 +79,16 @@ impl Drop for PendingStaticRegions {
     }
 }
 
-/// For each import slot of an image: the identity imported and the index
-/// (into the parcel's roots) of the copied value the importer binds it to.
-pub type ParcelImports = Vec<(SymbolIdentity, usize)>;
-
 /// Logical evidence for a managed parcel root. Descriptor shape cannot tell
 /// lifted and unlifted references apart; addresses travel with literal owners.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-enum ParcelRootRep {
+pub(super) enum ParcelRootRep {
     Lifted,
     Unlifted,
 }
 
 impl ParcelRootRep {
-    fn runtime_rep(self) -> RuntimeRep {
+    pub(super) fn runtime_rep(self) -> RuntimeRep {
         match self {
             Self::Lifted => RuntimeRep::LiftedRef,
             Self::Unlifted => RuntimeRep::UnliftedRef,
@@ -122,12 +118,13 @@ impl ParcelRoot {
     }
 }
 
-/// One installation instance a parcel depends on, its shared code, and its
-/// import slots as [`ParcelImports`].
+/// One exact installation. The immutable image already identifies and orders
+/// its managed slots. Only their contiguous range in the dependencies that
+/// follow the exported value travels with this instance.
 pub struct ParcelImage {
     pub image: Arc<CompiledProgram>,
-    instance: Arc<InstanceImage>,
-    pub imports: ParcelImports,
+    pub(super) instance: Arc<InstanceImage>,
+    pub(super) imports: std::ops::Range<usize>,
 }
 
 #[cfg(test)]
@@ -328,13 +325,11 @@ impl PreparedMachine<'_> {
                     continue;
                 }
                 image_ids.insert(id, images.len());
-                let (image, instance, slots) = self.image_with_imports(id)?;
-                let mut imports = Vec::with_capacity(slots.len());
-                for (identity, root, retained_sites) in slots {
+                let start = roots.len() - 1;
+                let (image, instance) = self.visit_image_imports(id, |root, retained_sites| {
                     // Evidence belongs to this import occurrence, even when
                     // another slot points at the same value. The heap copier
                     // preserves physical sharing across these separate roots.
-                    let index = roots.len();
                     roots.push(root);
                     sites.push(retained_sites.cloned().unwrap_or_default());
                     work.push(root.word);
@@ -344,12 +339,11 @@ impl PreparedMachine<'_> {
                             image_work.extend(leaf.iter().map(|site| site.owner()));
                         },
                     );
-                    imports.push((identity, index));
-                }
+                })?;
                 images.push(ParcelImage {
                     image,
                     instance,
-                    imports,
+                    imports: start..roots.len() - 1,
                 });
             }
         }
@@ -557,11 +551,9 @@ impl PreparedMachine<'_> {
                 ));
             }
         }
-        let roots = parcel.roots().len();
-        self.handles.try_reserve_handles(roots).map_err(|_| {
+        self.handles.try_reserve_handles(1).map_err(|_| {
             runtime_error(&self.machine, crate::host_fns::RuntimeError::HeapOverflow)
         })?;
-        let mut handles = Vec::with_capacity(roots);
         let mut installed_ids = Vec::with_capacity(missing.len());
         let mut provisional_headers = Vec::new();
         let mut gc_provisional_headers = Vec::new();
@@ -746,32 +738,14 @@ impl PreparedMachine<'_> {
                 outcome?
             };
 
-            // Every root is retained before installation can allocate or collect.
-            for (&pointer, rep) in relocated.iter().zip(&root_reps) {
-                let rep = rep.runtime_rep();
-                let slot = crate::old_space::OwnedRootCell::new(&self.machine, pointer as *mut u8)
-                    .map_err(|cause| runtime_error(&self.machine, cause))?;
-                let raw = self.handles.insert_handle(slot, realm, rep);
-                handles.push(PreparedHandle::new(raw, rep));
-            }
-            for image in &missing {
-                let mut bindings = ImportBindings::new();
-                for (identity, index) in &image.imports {
-                    let index = *index;
-                    let handle = handles
-                        .get(index)
-                        .copied()
-                        .ok_or(ExecutionError::Invariant(
-                            "import_parcel: an image import names a root the parcel lacks",
-                        ))?;
-                    bindings.insert(identity.clone(), handle);
-                }
-                installed_ids.push(self.install_parcel_instance(
-                    &image.image,
-                    &image.instance,
-                    bindings,
-                )?);
-            }
+            let ([value, dependencies @ ..], [rep, import_reps @ ..]) =
+                (relocated.as_slice(), root_reps.as_slice())
+            else {
+                return Err(ExecutionError::Invariant("import_parcel: missing payload"));
+            };
+            let payload = crate::old_space::OwnedRootCell::new(&self.machine, *value as *mut u8)
+                .map_err(|cause| runtime_error(&self.machine, cause))?;
+            self.install_parcel_images(&missing, dependencies, import_reps, &mut installed_ids)?;
             // Only the successful exact instance map can remap issued owners.
             // Existing instances retain their current local import custody.
             let mut installed = installed_ids.iter().copied();
@@ -797,15 +771,17 @@ impl PreparedMachine<'_> {
             .into_iter()
             .map(SiteDependencies::from_graph)
             .collect::<Vec<_>>();
-            self.handles
-                .extend_handle_sites(handles[0].raw(), mapped_sites[0].clone());
             for (image, program) in missing.iter().zip(&installed_ids) {
-                self.retain_parcel_import_sites(*program, &image.imports, &mapped_sites)?;
+                self.retain_parcel_import_sites(
+                    *program,
+                    &mapped_sites[1..][image.imports.clone()],
+                )?;
             }
-            for handle in handles.drain(1..) {
-                self.release(handle);
-            }
-            Ok((handles[0], image_programs))
+            let rep = rep.runtime_rep();
+            let raw = self.handles.insert_handle(payload, realm, rep);
+            self.handles
+                .extend_handle_sites(raw, mapped_sites[0].clone());
+            Ok((PreparedHandle::new(raw, rep), image_programs))
         })();
         match result {
             Ok(imported) => {
@@ -824,9 +800,6 @@ impl PreparedMachine<'_> {
                 Ok(ImportedParcel { value, programs })
             }
             Err(error) => {
-                for handle in handles {
-                    self.release(handle);
-                }
                 if let Err(cleanup) = self.retire_failed_parcel_installs(&installed_ids) {
                     tracing::error!(
                         ?error,

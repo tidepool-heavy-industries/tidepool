@@ -719,6 +719,17 @@ impl PreparedHandle {
 /// [`ExecutionError::UnknownPreparedHandle`], never a silently-skipped slot.
 pub type ImportBindings = BTreeMap<SymbolIdentity, PreparedHandle>;
 
+/// Named handles come from the receiving machine. A parcel carries the exact
+/// compiled image, so its values already follow the managed import slot order.
+enum InstallImports<'a> {
+    Handles(&'a ImportBindings),
+    Parcel {
+        words: &'a RootWords,
+        reps: &'a [super::evacuation::ParcelRootRep],
+        indices: std::ops::Range<usize>,
+    },
+}
+
 /// [`PreparedMachine::park`]'s policy/evidence bundle -- grouped so the
 /// method stays under clippy's argument-count lint alongside the two
 /// identity/root parameters (`continuation`, `realm`) and the payload root
@@ -868,7 +879,7 @@ impl PreparedMachine<'static> {
         let id = machine.install(
             ProgramCustody::Shared(program),
             instance,
-            &ImportBindings::new(),
+            InstallImports::Handles(&ImportBindings::new()),
         )?;
         Ok((machine, id))
     }
@@ -887,7 +898,7 @@ impl<'code> PreparedMachine<'code> {
         let id = machine.install(
             ProgramCustody::Borrowed(program),
             instance,
-            &ImportBindings::new(),
+            InstallImports::Handles(&ImportBindings::new()),
         )?;
         Ok((machine, id))
     }
@@ -1022,7 +1033,11 @@ impl<'code> PreparedMachine<'code> {
         imports: ImportBindings,
     ) -> Result<ProgramId, ExecutionError> {
         let instance = InstanceImage::new(&image)?;
-        self.install(ProgramCustody::Shared(image), instance, &imports)
+        self.install(
+            ProgramCustody::Shared(image),
+            instance,
+            InstallImports::Handles(&imports),
+        )
     }
 
     /// Match a manifest in one pass over the receiver. Each instance owns
@@ -1054,19 +1069,48 @@ impl<'code> PreparedMachine<'code> {
         Ok(selected)
     }
 
-    /// The parcel importer already selected every missing instance under
-    /// the same exclusive machine borrow.
-    pub(super) fn install_parcel_instance(
+    /// An install can collect while a later instance's roots have yet to
+    /// enter its own block. Keep them in one traced buffer for that interval.
+    pub(super) fn install_parcel_images(
         &mut self,
-        image: &Arc<CompiledProgram>,
-        instance: &Arc<InstanceImage>,
-        imports: ImportBindings,
-    ) -> Result<ProgramId, ExecutionError> {
-        self.install(
-            ProgramCustody::Shared(Arc::clone(image)),
-            Arc::clone(instance),
-            &imports,
-        )
+        missing: &[&super::ParcelImage],
+        dependencies: &[usize],
+        reps: &[super::evacuation::ParcelRootRep],
+        installed: &mut Vec<ProgramId>,
+    ) -> Result<(), ExecutionError> {
+        if missing.is_empty() {
+            return Ok(());
+        }
+        let machine = Rc::clone(&self.machine);
+        let words = RootWords::new(dependencies.len())?;
+        let _registered = TemporaryRoots {
+            machine: &machine,
+            mark: machine.rust_roots_mark(),
+        };
+        for (index, &word) in dependencies.iter().enumerate() {
+            words.write(index, word as u64)?;
+            let slot = words.slot_address(index).ok_or(ExecutionError::Invariant(
+                "import_parcel: missing relocated word",
+            ))?;
+            machine.register_rust_root(slot);
+        }
+        for image in missing {
+            if reps.len() != dependencies.len() || reps.get(image.imports.clone()).is_none() {
+                return Err(ExecutionError::Invariant(
+                    "import_parcel: an image import names a root the parcel lacks",
+                ));
+            }
+            installed.push(self.install(
+                ProgramCustody::Shared(Arc::clone(&image.image)),
+                Arc::clone(&image.instance),
+                InstallImports::Parcel {
+                    words: &words,
+                    reps,
+                    indices: image.imports.clone(),
+                },
+            )?);
+        }
+        Ok(())
     }
 
     /// The program whose objects carry `header`, if any program owns it
@@ -1080,65 +1124,39 @@ impl<'code> PreparedMachine<'code> {
         self.region_owners.get(&start).copied()
     }
 
-    /// The shareable image of an installed program, with the current value
-    /// of each of its import slots (the identity it imported and the
-    /// encoded reference and admitted representation its block holds).
-    pub(super) fn image_with_imports(
-        &self,
+    /// Read each managed import in the order specified by this exact image.
+    pub(super) fn visit_image_imports<'machine>(
+        &'machine self,
         id: ProgramId,
-    ) -> Result<
-        (
-            Arc<CompiledProgram>,
-            Arc<InstanceImage>,
-            Vec<(
-                SymbolIdentity,
-                super::evacuation::ParcelRoot,
-                Option<&SiteDependencies>,
-            )>,
-        ),
-        ExecutionError,
-    > {
+        mut visit: impl FnMut(super::evacuation::ParcelRoot, Option<&'machine SiteDependencies>),
+    ) -> Result<(Arc<CompiledProgram>, Arc<InstanceImage>), ExecutionError> {
         let installed = self.programs.attached(id)?;
         let image = installed
             .program
             .shared()
             .ok_or(ExecutionError::BorrowedParcelCode)?;
         let compiled = installed.program.get();
-        let mut imports = Vec::with_capacity(compiled.import_slots.len());
-        for slot in &compiled.import_slots {
-            if slot.literal.is_some() {
-                continue;
-            }
+        for slot in compiled.managed_imports() {
             let word = installed
                 .roots
                 .read(slot.slot)
                 .map_err(|cause| runtime_error(&self.machine, cause))?;
             let root = super::evacuation::ParcelRoot::new(word as usize, slot.rep)?;
-            imports.push((slot.identity.clone(), root, installed.sites.get(&slot.slot)));
+            visit(root, installed.sites.get(&slot.slot));
         }
-        Ok((image, Arc::clone(&installed.instance), imports))
+        Ok((image, Arc::clone(&installed.instance)))
     }
 
     pub(super) fn retain_parcel_import_sites(
         &mut self,
         program: ProgramId,
-        imports: &super::evacuation::ParcelImports,
-        mapped_sites: &[SiteDependencies],
+        sites: &[SiteDependencies],
     ) -> Result<(), ExecutionError> {
         let installed = self.programs.attached_mut(program)?;
-        for (identity, root) in imports {
-            let slot = installed
-                .program
-                .get()
-                .import_slots
-                .iter()
-                .find(|slot| slot.literal.is_none() && &slot.identity == identity)
-                .ok_or(ExecutionError::Invariant(
-                    "import_parcel: import identity is absent",
-                ))?;
-            installed
-                .sites
-                .insert(slot.slot, mapped_sites[*root].clone());
+        for (slot, dependencies) in installed.program.get().managed_imports().zip(sites) {
+            if !dependencies.is_empty() {
+                installed.sites.insert(slot.slot, dependencies.clone());
+            }
         }
         Ok(())
     }
@@ -1157,7 +1175,7 @@ impl<'code> PreparedMachine<'code> {
         &mut self,
         program: ProgramCustody<'code>,
         instance: Arc<InstanceImage>,
-        imports: &ImportBindings,
+        imports: InstallImports<'_>,
     ) -> Result<ProgramId, ExecutionError> {
         self.machine
             .begin_prepared_call()
@@ -1203,23 +1221,11 @@ impl<'code> PreparedMachine<'code> {
         // Rollback (if any) deregisters the candidate block's roots while
         // `program` still owns the block.
         drop(transaction);
-        let statics = staged?;
+        let (statics, sites) = staged?;
         if let Some(catalog) = catalog? {
             self.static_catalog = Some(catalog);
         }
         let compiled = program.get();
-        let sites = compiled
-            .import_slots
-            .iter()
-            .filter_map(|slot| {
-                if slot.literal.is_some() {
-                    return None;
-                }
-                let handle = imports.get(&slot.identity)?;
-                let entry = self.handles.handle(handle.raw)?;
-                (!entry.sites.is_empty()).then(|| (slot.slot, entry.sites.clone()))
-            })
-            .collect();
         let image_instance = compiled.image_instance_id();
         // Shared descriptors (interned constructors, external wrappers) have
         // no owner; retiring this program leaves them.
@@ -1274,10 +1280,10 @@ impl<'code> PreparedMachine<'code> {
         &mut self,
         compiled: &CompiledProgram,
         instance: &InstanceImage,
-        imports: &ImportBindings,
+        mut imports: InstallImports<'_>,
         block: &RootWords,
         candidate_alloc_start: &mut Option<*mut u8>,
-    ) -> Result<Arc<StaticRegion>, ExecutionError> {
+    ) -> Result<(Arc<StaticRegion>, BTreeMap<usize, SiteDependencies>), ExecutionError> {
         if tracing::enabled!(target: "tidepool_codegen::constructor_custody", tracing::Level::TRACE)
         {
             for (declaration, descriptor) in &compiled.interned_constructors {
@@ -1308,47 +1314,63 @@ impl<'code> PreparedMachine<'code> {
         self.interner
             .check_absorb(compiled.constructor_declarations())?;
 
-        // Verify imports before touching shared state. Keep handles, never
-        // raw pointers, across the possible nursery collection.
-        let mut resolved_imports: Vec<(usize, ValueHandle)> =
-            Vec::with_capacity(compiled.import_slots.len());
-        // Pass 1, no heap access: every declared import must name a handle
-        // this machine retains, of the declared representation, with a
-        // live pointer. On an EMPTY machine (first program) the ledger has
-        // no handles, so a program with any import is refused here as
-        // `UnknownPreparedHandle` -- before the evaluatedness pass below
-        // could ask for an observation heap that does not exist yet (which
-        // would report `BadPointer` and latch the machine Unavailable for
-        // what is a caller error).
+        // Fill the private block before any collection. Check every handle
+        // and representation before asking for an observation heap, which
+        // doesn't exist yet on the first install.
+        let mut sites = BTreeMap::new();
         let mut evaluated_checks: Vec<(usize, &super::plan::ImportSlot)> = Vec::new();
         for slot in &compiled.import_slots {
             if let Some(literal) = &slot.literal {
                 block.write(slot.slot, literal.as_ptr() as u64)?;
                 continue;
             }
-            let handle = imports
-                .get(&slot.identity)
-                .copied()
-                .ok_or(ExecutionError::UnknownPreparedHandle)?;
-            if handle.rep != slot.rep {
-                return Err(ExecutionError::ImportShape {
-                    identity: Box::new(slot.identity.clone()),
-                    expected: ImportShapeFact::Representation(slot.rep),
-                    found: ImportShapeFact::Representation(handle.rep),
-                });
-            }
-            let entry = self
-                .handles
-                .handle(handle.raw)
-                .ok_or(ExecutionError::UnknownPreparedHandle)?;
-            let pointer = unsafe { entry.slot.current() } as usize;
+            let require_rep = |rep| {
+                if rep != slot.rep {
+                    return Err(ExecutionError::ImportShape {
+                        identity: Box::new(slot.identity.clone()),
+                        expected: ImportShapeFact::Representation(slot.rep),
+                        found: ImportShapeFact::Representation(rep),
+                    });
+                }
+                Ok(())
+            };
+            let pointer = match &mut imports {
+                InstallImports::Handles(bindings) => {
+                    let handle = bindings
+                        .get(&slot.identity)
+                        .ok_or(ExecutionError::UnknownPreparedHandle)?;
+                    require_rep(handle.rep)?;
+                    let entry = self
+                        .handles
+                        .handle(handle.raw)
+                        .ok_or(ExecutionError::UnknownPreparedHandle)?;
+                    if !entry.sites.is_empty() {
+                        sites.insert(slot.slot, entry.sites.clone());
+                    }
+                    unsafe { entry.slot.current() as usize }
+                }
+                InstallImports::Parcel {
+                    words,
+                    reps,
+                    indices,
+                } => {
+                    let index = indices.next().ok_or(ExecutionError::Invariant(
+                        "import_parcel: missing managed import",
+                    ))?;
+                    require_rep(reps[index].runtime_rep())?;
+                    words
+                        .read(index)
+                        .map_err(|cause| runtime_error(&self.machine, cause))?
+                        as usize
+                }
+            };
             if pointer == 0 {
                 return Err(ExecutionError::UnknownPreparedHandle);
             }
             if slot.required_evaluated {
                 evaluated_checks.push((pointer, slot));
             }
-            resolved_imports.push((slot.slot, handle.raw));
+            block.write(slot.slot, pointer as u64)?;
         }
         // Pass 2, one observation heap built only if some verified import
         // actually needs the evaluatedness check -- most installs need no
@@ -1366,9 +1388,20 @@ impl<'code> PreparedMachine<'code> {
             }
         }
 
-        bind_exact_imports(compiled, block, |_, slot| {
-            self.native_export(*imports.get(&slot.identity)?)
-        })?;
+        match imports {
+            InstallImports::Handles(bindings) => {
+                bind_exact_imports(compiled, block, |_, slot| {
+                    self.native_export(*bindings.get(&slot.identity)?)
+                })?;
+            }
+            InstallImports::Parcel { indices, .. } => {
+                if !indices.is_empty() {
+                    return Err(ExecutionError::Invariant(
+                        "import_parcel: extra managed import",
+                    ));
+                }
+            }
+        }
         let statics = Arc::clone(&instance.statics);
         let heap_tops: HashSet<_> = instance.heap_top_specs.iter().map(|spec| spec.id).collect();
         for (&id, &slot) in &compiled.top_slots {
@@ -1390,7 +1423,12 @@ impl<'code> PreparedMachine<'code> {
         let heap_reserve = heap_top_extent(&instance.heap_top_specs)?;
         // A heap top can capture an import. Publish its traced slot before
         // reserving space so initialization reads the post-collection address.
-        self.publish_imports(&resolved_imports, block)?;
+        for slot in compiled.managed_imports() {
+            let root = block
+                .slot_address(slot.slot)
+                .ok_or(ExecutionError::UnknownPreparedHandle)?;
+            self.machine.register_persistent_root(root);
+        }
         let base = self.reserve_heap_tops([(compiled, instance)], heap_reserve)?;
         *candidate_alloc_start = Some(base);
         let heap_used = initialize_heap_tops(
@@ -1419,7 +1457,7 @@ impl<'code> PreparedMachine<'code> {
             }
         }
 
-        Ok(statics)
+        Ok((statics, sites))
     }
 
     /// From the returned cursor until commit or rollback, the caller owns
@@ -2068,30 +2106,6 @@ impl<'code> PreparedMachine<'code> {
             return Err(runtime_error(&self.machine, crate::host_fns::bad_pointer()));
         }
         result
-    }
-
-    /// Publish each verified import into the candidate's root block as a
-    /// persistent root before collection or heap-top initialization. The
-    /// install transaction deregisters and zeros the whole block if any
-    /// subsequent step fails.
-    fn publish_imports(
-        &self,
-        resolved_imports: &[(usize, ValueHandle)],
-        block: &RootWords,
-    ) -> Result<(), ExecutionError> {
-        for &(slot, raw) in resolved_imports {
-            let pointer = self
-                .handles
-                .handle(raw)
-                .map(|entry| unsafe { entry.slot.current() } as u64)
-                .ok_or(ExecutionError::UnknownPreparedHandle)?;
-            block.write(slot, pointer)?;
-            let root = block
-                .slot_address(slot)
-                .ok_or(ExecutionError::UnknownPreparedHandle)?;
-            self.machine.register_persistent_root(root);
-        }
-        Ok(())
     }
 
     #[must_use]
@@ -5970,11 +5984,11 @@ mod tests {
         let parcel = source.export_parcel(value).unwrap();
         assert_eq!(parcel.images().len(), expected.len());
         for program in expected {
-            let (_, instance, _) = source.image_with_imports(program).unwrap();
+            let instance = &source.programs.attached(program).unwrap().instance;
             assert!(parcel
                 .images()
                 .iter()
-                .any(|image| image.names_instance(&instance)));
+                .any(|image| image.names_instance(instance)));
         }
         let (mut destination, scalar_call) = PreparedMachine::new_shared(
             Arc::new(CompiledProgram::compile(&scalar_dynamic_caller_program()).unwrap()),
@@ -5987,7 +6001,16 @@ mod tests {
             ImportBindings::new(),
         )
         .unwrap();
+        let probes = destination.machine.root_removal_probes();
+        let (live, issued) = destination.machine.root_cell_allocation_counts();
         let imported = destination.import_parcel(parcel, RealmId::ROOT).unwrap();
+        assert_eq!(
+            destination.machine.root_cell_allocation_counts(),
+            (live + 1, issued + 1),
+            "only the transferred result needs a persistent handle"
+        );
+        assert_eq!(destination.machine.rust_roots_len(), 0);
+        assert_eq!(destination.machine.root_removal_probes(), probes);
         drop(source);
         let call = PreparedCallOptions {
             observation_budget: 100,
@@ -6119,11 +6142,11 @@ mod tests {
             .iter()
             .enumerate()
             .filter_map(|(node, program)| {
-                let (_, instance, _) = source.image_with_imports(*program).unwrap();
+                let instance = &source.programs.attached(*program).unwrap().instance;
                 parcel
                     .images()
                     .iter()
-                    .any(|image| image.names_instance(&instance))
+                    .any(|image| image.names_instance(instance))
                     .then_some(node)
             })
             .collect::<BTreeSet<_>>();
@@ -6334,8 +6357,8 @@ mod tests {
             .unwrap();
         let parcel = source.export_parcel(closure).unwrap();
         assert_eq!(parcel.images().len(), 1);
-        let (_, instance, _) = source.image_with_imports(owner).unwrap();
-        assert!(parcel.images()[0].names_instance(&instance));
+        let instance = &source.programs.attached(owner).unwrap().instance;
+        assert!(parcel.images()[0].names_instance(instance));
         assert_eq!(parcel.bytes(), 16);
         let (mut destination, reader) = PreparedMachine::new_shared(code, options).unwrap();
         let caller = destination
@@ -6835,7 +6858,7 @@ mod tests {
         .expect("right installs an unrelated base image");
         let before = right.residency().programs;
         assert_eq!(right.handle_count(), 0);
-        let original = left.image_with_imports(caller).unwrap().1;
+        let original = Arc::clone(&left.programs.attached(caller).unwrap().instance);
         let crate::prepared_program::ImportedParcel { value: arrived, .. } = right
             .import_parcel(parcel, RealmId::ROOT)
             .expect("right imports, installing both images");
@@ -6847,8 +6870,9 @@ mod tests {
         let [Some(installed)] = right.match_instances([&original].into_iter()).unwrap()[..] else {
             panic!("the exact caller crossed the boundary")
         };
-        let (_, _, slots) = right.image_with_imports(installed).unwrap();
-        assert_eq!(slots[0].0, thunk_to_closure_identity());
+        let received = right.programs.attached(installed).unwrap().program.get();
+        let imported = received.managed_imports().next().unwrap();
+        assert_eq!(imported.identity, thunk_to_closure_identity());
         assert_eq!(right.residency().programs, before + 2);
         let repeated = left
             .export_parcel(entry)
@@ -6947,11 +6971,8 @@ mod tests {
             .collect::<Vec<_>>();
         assert_eq!(parcel.bytes() > 0, copied_heap);
         assert_eq!(parcel.images().len(), 2);
-        let identity = parcel.images()[0].imports[0].0.clone();
         let failing_image = usize::from(fail_after_first_install);
-        parcel.images_mut()[failing_image]
-            .imports
-            .push((identity, usize::MAX));
+        parcel.images_mut()[failing_image].imports.end = usize::MAX;
 
         let (mut receiver, base) = PreparedMachine::new(
             CompiledProgram::compile(&base_program(7_959)).expect("base"),
@@ -6981,10 +7002,11 @@ mod tests {
             );
         }
         let cells_after = receiver.machine.root_cell_allocation_counts();
-        assert_eq!(cells_after.0, cells_before.0);
-        assert!(
-            cells_after.1 > cells_before.1,
-            "the refusal must cover actually issued parcel cells"
+        assert_eq!(receiver.machine.rust_roots_len(), 0);
+        assert_eq!(
+            cells_after,
+            (cells_before.0, cells_before.1 + 1),
+            "rollback released the only result cell"
         );
         assert!(!receiver.unpin(base), "rollback releases its temporary pin");
         receiver
@@ -7347,7 +7369,13 @@ mod tests {
         assert!(
             parcel.images().iter().any(|image| Arc::ptr_eq(
                 &image.image,
-                &left.image_with_imports(consumer).unwrap().0
+                &left
+                    .programs
+                    .attached(consumer)
+                    .unwrap()
+                    .program
+                    .shared()
+                    .unwrap()
             )),
             "the parcel names B's image"
         );

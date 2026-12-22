@@ -54,7 +54,7 @@ mod no_success_tests;
 mod observe;
 pub(crate) mod resolve;
 mod roots;
-pub use evacuation::{ImportedParcel, Parcel, ParcelImage, ParcelImports};
+pub use evacuation::{ImportedParcel, Parcel, ParcelImage};
 pub use observe::{AddressOrigin, ObservationFailure};
 mod interner;
 pub use interner::DescriptorInterner;
@@ -616,6 +616,14 @@ impl CompiledProgram {
     /// Shared immutable evidence for every installation of this image.
     pub fn definition_facts(&self) -> &Arc<DefinitionFacts> {
         &self.definition_facts
+    }
+
+    /// Immutable byte addresses stay with their literal owner. Only managed
+    /// slots consume values from the parcel and participate in tracing.
+    fn managed_imports(&self) -> impl Iterator<Item = &plan::ImportSlot> {
+        self.import_slots
+            .iter()
+            .filter(|slot| slot.literal.is_none())
     }
 
     /// Collector roots in an installation's block, classified by the admitted

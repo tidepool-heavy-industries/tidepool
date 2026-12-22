@@ -16016,11 +16016,19 @@ mod authored_publication_tests {
             assert!(images
                 .iter()
                 .all(|image| rows.iter().any(|row| Arc::ptr_eq(image, &row.image))));
-            let carried = rows
-                .iter()
-                .flat_map(|row| row.imports.iter().map(|(identity, _)| identity))
-                .collect::<std::collections::BTreeSet<_>>();
-            assert_eq!(carried, identities.iter().collect());
+            // The slot layout belongs to the exact image. Check that both
+            // actual dependency owners still travel with it after collection.
+            for identity in &identities {
+                assert!(
+                    rows.iter().any(|row| row
+                        .image
+                        .definition_facts()
+                        .tops
+                        .values()
+                        .any(|(name, _)| name == identity)),
+                    "missing owner for {identity:?}"
+                );
+            }
         };
         drop(source);
 
