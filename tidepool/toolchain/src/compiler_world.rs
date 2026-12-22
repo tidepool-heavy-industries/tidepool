@@ -1180,7 +1180,7 @@ impl WorldObservationScaffold {
             declaration_projections: Arc::default(),
             metadata_bytes: 0,
         };
-        let bytes = world_bytes(&scaffold.value())?.len() as u64;
+        let bytes = world_bytes(&scaffold.value(&[]))?.len() as u64;
         if bytes > allowance {
             return Err(binding_capture_refusal(bytes, allowance));
         }
@@ -1215,7 +1215,7 @@ impl WorldObservationScaffold {
             }
         }
         self.declaration_projections = selected.into_values().collect();
-        let mut bytes = world_bytes(&self.value())?.len() as u64;
+        let mut bytes = world_bytes(&self.value(&[]))?.len() as u64;
         for projection in self.declaration_projections.iter() {
             let join = projection.join();
             bytes = bytes
@@ -1239,7 +1239,14 @@ impl WorldObservationScaffold {
         &self.type_interfaces
     }
 
-    fn value(&self) -> ciborium::value::Value {
+    fn value(
+        &self,
+        installed: &[crate::declaration_join::SelectedFacadeReference],
+    ) -> ciborium::value::Value {
+        let lexical = installed
+            .iter()
+            .map(|facade| facade.owner().module.as_str())
+            .collect::<BTreeSet<_>>();
         world_array(vec![
             match self.profile {
                 WorldObservationProfile::Workbench => 0u64,
@@ -1247,7 +1254,13 @@ impl WorldObservationScaffold {
             }
             .into(),
             world_text(self.fragment.as_ref()),
-            world_array(self.static_imports.iter().map(world_text).collect()),
+            world_array(
+                self.static_imports
+                    .iter()
+                    .filter(|spec| !lexical.contains(spec.as_str()))
+                    .map(world_text)
+                    .collect(),
+            ),
             if self.request_types.is_none() && self.input_type.is_none() {
                 ciborium::value::Value::Null
             } else {
@@ -1308,12 +1321,6 @@ fn declaration_metadata_bytes(
 }
 
 impl CompilerWorldLexicalSurface {
-    fn declaration_projections(&self) -> &[crate::declaration_join::PublicationComposition] {
-        self.observation
-            .as_ref()
-            .map_or(&[], |scaffold| &scaffold.declaration_projections)
-    }
-
     /// Original TYPE selections attached by the protected source issuer.
     pub(crate) fn observation_type_interfaces(
         &self,
@@ -1540,7 +1547,10 @@ impl CompilerWorldLexicalSurface {
             .map(declaration_value)
             .transpose()?
             .unwrap_or(ciborium::value::Value::Null);
-        let projections = self.declaration_projections();
+        // with_observation checked each overlapping selection against its
+        // installed reference. Only new requests need a second source of
+        // declarations. GHC must see one wildcard import per original.
+        let projections = &self.request_publications;
         let version = if !self.installed.is_empty() {
             "TPCWLEX4"
         } else if !projections.is_empty() {
@@ -1554,11 +1564,13 @@ impl CompilerWorldLexicalSurface {
             declaration,
             self.observation
                 .as_ref()
-                .map_or(ciborium::value::Value::Null, |scaffold| scaffold.value()),
+                .map_or(ciborium::value::Value::Null, |scaffold| {
+                    scaffold.value(&self.installed)
+                }),
         ];
         if !projections.is_empty() || !self.installed.is_empty() {
             let mut facades = Vec::with_capacity(projections.len());
-            for projection in projections {
+            for projection in projections.iter() {
                 projection
                     .selected_facade_reference()?
                     .validate_in(primary)?;
