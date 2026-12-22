@@ -522,7 +522,6 @@ assertAllRecoveredBodies = do
       (fstId, other) -> liftIO $ ioError (userError
         ("real package fst had no exact body (actual Id "
           ++ showSDocUnsafe (ppr (idName fstId)) ++ "): " ++ showLookup other))
-  assertSemigroupSubset root libdir
   assertRecoveredKindRep root
   assertPatErrorBody root
   assertRaiseContracts root
@@ -596,6 +595,7 @@ assertSemigroupSubset root libdir = runGhc (Just libdir) $ do
     }
   target <- guessTarget (root </> "test-prepared-stg" </> "RecoveredBody.hs") Nothing Nothing
   setTargets [target]
+  beforeLoad <- getSession
   _ <- load LoadAllTargets
   summary <- getModSummary (mkModuleName "RecoveredBody")
   parsed <- parseModule summary
@@ -681,20 +681,31 @@ assertSemigroupSubset root libdir = runGhc (Just libdir) $ do
       "reloaded owner context changed the recovered defining owner"
     Left failure -> ioError (userError
       ("recovery after owner eviction failed: " ++ show failure))
-  let missingOwner = pmModule prepared
+  -- HOME is readable from the HPT even with no interface file. Retry the same
+  -- owner across the real load boundary, retaining both caches.
+  let homeOwner = pmModule prepared
+      readOwner env = prepareRecoveredBodies env ownerCache bodyCache homeOwner []
       assertMissingInterface = do
-        sourceHome <- prepareRecoveredBodies hsc ownerCache bodyCache missingOwner []
+        sourceHome <- readOwner beforeLoad
         case sourceHome of
-          Left RecoveredModuleInterfaceFailure{} -> pure ()
+          Left (RecoveredModuleInterfaceFailure failedOwner _) | failedOwner == homeOwner -> pure ()
           Left failure -> ioError (userError
             ("missing source-home interface reported wrong failure: " ++ show failure))
           Right _ -> ioError (userError
             "missing source-home interface was unexpectedly readable")
-        failedContext <- lookupOwnerInterface ownerCache missingOwner
+        failedContext <- lookupOwnerInterface ownerCache homeOwner
         case failedContext of
           Nothing -> pure ()
           Just _ -> ioError (userError "failed interface read was cached")
-  liftIO $ assertMissingInterface >> assertMissingInterface
+  liftIO $ do
+    assertMissingInterface
+    assertMissingInterface
+    loaded <- readOwner hsc >>= either (fail . show) pure
+    assert (pmModule loaded == homeOwner) "HOME retry returned the wrong defining owner"
+    loadedContext <- lookupOwnerInterface ownerCache homeOwner
+    case loadedContext of
+      Nothing -> fail "successful HOME retry did not cache its owner"
+      Just _ -> pure ()
   where
     isSemigroupOwner identifier = case nameModule_maybe (varName identifier) of
       Just owner -> moduleNameString (moduleName owner)
