@@ -4830,6 +4830,23 @@ worldCanonicalOriginalReuse = withTiming $ withScratch $ \work ->
           (warm,additional,_,_) <- issue warmWork compiler identity reference "slice-warm" 151 narrow
           unless (new == 3 && additional == 0 && cold == warm)
             (fail ("canonical warm selection changed or reprojected groups: " ++ show (new,additional)))
+          -- A resident entry importing the same two exact owners is already
+          -- deferred with its canonical dependency before Make sees the graph.
+          let imports = ["import qualified CanonicalPartialConsumer"]
+              header = unlines (["{-# LANGUAGE DataKinds, NamedDefaults, FlexibleContexts #-}"
+                ,"{{CELL_PRAGMAS}}","module CellCheck where","import Prelude"
+                ,"import Control.Monad.Freer (Eff)"] ++ imports ++ ["{{CELL_IMPORTS}}"])
+              recipe = ResidentWorldCell ("let answer = " ++ narrow) header "'[]"
+              driver = "world.cell.private_drivers"
+          (resident,evidence,diagnostics) <- captureDiagnosticsWithCounters
+            [(driver,1),(shared,1)] $
+            issueCanonicalRecipe 2 compiler identity reference (rootB </> "slice-resident") 154
+              imports recipe [(0,PlannedBind 154)] $ \directory -> do
+                TList (TString "TPCWPRIVATE1":_) <- readCodecTerm (directory </> "item-0" </> "world-item.cbor")
+                readSlice directory
+          private <- either (fail . show) pure resident `onException` hPutStrLn stderr diagnostics
+          requireHeaders "slice-resident" evidence [(driver,[1]),(shared,[toInteger (length names)])]
+          unless (private == cold) (fail "private driver changed the selected canonical groups")
           (grown,added,_,_) <- issue warmWork compiler identity reference "slice-grown" 156 wide
           unless (added == 1 && grown /= cold)
             (fail ("canonical donor did not acquire one independent group: " ++ show added))
@@ -5076,14 +5093,15 @@ worldCanonicalOriginalReuse = withTiming $ withScratch $ \work ->
     prepareSlice compiler identity reference root label generation expression =
       issueCanonical compiler identity reference (root </> label) generation
         ["import qualified CanonicalPartialConsumer"] ("let answer = " ++ expression)
-        [(0,PlannedBind generation)] $ \directory -> do
-          products <- readUnofferedWorldProducts (directory </> "stage-0")
-          let names = ["CanonicalPartial","CanonicalPartialConsumer"]
-              selected = [(coverage,row) | (coverage,_,row@(TList [TString "main",TString name,_,_])) <- products
-                , elem (T.unpack name) names]
-          unless (map fst selected == replicate (length names) SelectedWorldGroups)
-            (fail ("canonical standalone cell did not issue selected support: " ++ show (map fst selected)))
-          selectedRows names (map snd selected)
+        [(0,PlannedBind generation)] readSlice
+    readSlice directory = do
+      products <- readUnofferedWorldProducts (directory </> "stage-0")
+      let names = ["CanonicalPartial","CanonicalPartialConsumer"]
+          selected = [(coverage,row) | (coverage,_,row@(TList [TString "main",TString name,_,_])) <- products
+            , elem (T.unpack name) names]
+      unless (map fst selected == replicate (length names) SelectedWorldGroups)
+        (fail ("canonical standalone cell did not issue selected support: " ++ show (map fst selected)))
+      selectedRows names (map snd selected)
     prepare = prepareWith False
     prepareWith sequential compiler identity reference root label generation = do
       let source = if sequential then unlines
@@ -5118,7 +5136,6 @@ worldCanonicalOriginalReuse = withTiming $ withScratch $ \work ->
         pure (Map.unionsWith (++) rows)
     issueCanonical compiler = issueCanonicalWith 2 compiler
     issueCanonicalWith canonicalCount compiler identity reference directory generation imports source slots readProducts = do
-      root <- rawWorldHex identity
       let template = unlines $
             ["{-# LANGUAGE DataKinds, FlexibleContexts, FlexibleInstances, UndecidableInstances, GADTs, StandaloneDeriving #-}"
             ,"{{CELL_PRAGMAS}}","module CellCheck where","import Prelude"
@@ -5127,8 +5144,11 @@ worldCanonicalOriginalReuse = withTiming $ withScratch $ \work ->
             ,"__tidepoolInEffectRow = id","{{CELL_DECLS}}"
             ,"__tidepool_cell_check :: Eff '[] ()"
             ,"__tidepool_cell_check = do { {{CELL_BODY}} ; pure () }"]
-          recipe = WorldCellRecipe source template
-          planRequest = WorldCellPlanRequest root (WorldCellSyntax [] Nothing) recipe Nothing (directory </> "plan.cbor")
+      issueCanonicalRecipe canonicalCount compiler identity reference directory generation imports
+        (WorldCellRecipe source template) slots readProducts
+    issueCanonicalRecipe canonicalCount compiler identity reference directory generation imports recipe slots readProducts = do
+      root <- rawWorldHex identity
+      let planRequest = WorldCellPlanRequest root (WorldCellSyntax [] Nothing) recipe Nothing (directory </> "plan.cbor")
       createDirectory directory
       planArgs <- decodeWorldArgs [WorldCellPlan planRequest]
       plan <- (withBoundCompilerRequest (const (pure ())) compiler (admitFixtureRequest planArgs) >=> finishCompletion) runBoundWorldCellPlan
