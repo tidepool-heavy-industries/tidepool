@@ -230,13 +230,15 @@ pub(super) fn install_tops<'a, T>(
     blocks: impl Iterator<Item = TopBlock<'a>> + Clone,
     link: impl FnOnce() -> Result<T, ExecutionError>,
 ) -> Result<T, ExecutionError> {
-    let mut remaining = &*nursery;
+    // These addresses outlive staging as writable heap objects, including
+    // thunk updates. Expose them from the mutable nursery reservation.
+    let mut remaining = &mut *nursery;
     for block in blocks.clone() {
         let extent = block.program.heap_tops.extent;
         let (reserved, rest) = remaining
-            .split_at_checked(extent)
+            .split_at_mut_checked(extent)
             .ok_or_else(|| runtime_error(machine, RuntimeError::HeapOverflow))?;
-        block.bind(reserved.as_ptr() as usize)?;
+        block.bind(reserved.as_mut_ptr() as usize)?;
         remaining = rest;
     }
     let result = link()?;
