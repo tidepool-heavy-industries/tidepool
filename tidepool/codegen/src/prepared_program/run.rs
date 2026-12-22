@@ -260,7 +260,7 @@ impl TopBlock<'_> {
         let mut dynamic = self.program.heap_tops.objects.iter().peekable();
         for (&id, &slot) in &self.program.top_slots {
             let address = if let Some(top) = dynamic.next_if(|top| top.id == id) {
-                let descriptor = &self.instance.descriptors[top.descriptor_slot];
+                let descriptor = &self.instance.descriptors[top.descriptor_slot.index()];
                 base + top.offset + usize::from(descriptor.tag())
             } else {
                 self.instance
@@ -290,7 +290,7 @@ impl TopBlock<'_> {
     fn initialize(&self, reserved: &mut [u8]) -> Result<(), RuntimeError> {
         let layout = &self.program.heap_tops;
         for top in &layout.objects {
-            let header = self.instance.descriptor_words[top.descriptor_slot].to_ne_bytes();
+            let header = self.instance.descriptor_words[top.descriptor_slot.index()].to_ne_bytes();
             reserved[top.offset..][..header.len()].copy_from_slice(&header);
         }
         for (offset, field) in &layout.fields {

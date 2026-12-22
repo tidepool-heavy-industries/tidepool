@@ -13,7 +13,7 @@
 //! buffers are transport only: adapters load managed values into rooted SSA
 //! before a safepoint and workers root reloaded results.
 
-use super::plan::ProgramPlan;
+use super::plan::{DescriptorSlot, ProgramPlan};
 use super::resolve;
 use crate::entry_abi::{EntryAbi, EnvironmentMode, NativeAbiProfile};
 use crate::pipeline::CodegenPipeline;
@@ -104,7 +104,7 @@ fn enter_serves_zero_argument_lift(
 pub(super) struct PapLayout {
     pub function: ValueId,
     pub descriptor: Arc<ObjectDescriptor>,
-    pub descriptor_slot: usize,
+    pub descriptor_slot: DescriptorSlot,
 }
 
 /// The only arity split used by dispatch admission and code emission. A failed
@@ -184,6 +184,7 @@ pub(super) fn classify(
 pub(super) fn layouts<'a>(
     target: &TargetDescriptor,
     functions: impl IntoIterator<Item = (ValueId, &'a Signature)>,
+    descriptors: &mut Vec<Arc<ObjectDescriptor>>,
 ) -> Result<BTreeMap<(ValueId, usize), PapLayout>, super::CompileError> {
     let mut layouts = BTreeMap::new();
     for (function, signature) in functions {
@@ -205,8 +206,8 @@ pub(super) fn layouts<'a>(
                 (function, pending),
                 PapLayout {
                     function,
+                    descriptor_slot: DescriptorSlot::append(descriptors, Arc::clone(&descriptor)),
                     descriptor,
-                    descriptor_slot: 0,
                 },
             );
         }
@@ -738,7 +739,7 @@ pub(super) fn emit_dispatchers(
                 target
             };
             exports.push(resolve::CallableExport {
-                header: function.descriptor.initial_header_word(),
+                descriptor_slot: function.descriptor_slot,
                 function: target,
                 signature,
             });
@@ -774,7 +775,7 @@ pub(super) fn emit_dispatchers(
             )?;
             owner_index += 1;
             exports.push(resolve::CallableExport {
-                header: layout.descriptor.initial_header_word(),
+                descriptor_slot: layout.descriptor_slot,
                 function: target,
                 signature,
             });
@@ -838,18 +839,18 @@ pub(super) fn emit_dispatchers(
     if enter_lifts {
         // Every header uses the same Tail entry and ABI. The adapter reads
         // the actual callee from the argument area, never from the header.
-        let mut headers = plan
+        let mut slots = plan
             .functions
             .values()
             .filter(|function| !function.signature.arguments.is_empty())
-            .map(|function| function.descriptor.initial_header_word())
+            .map(|function| function.descriptor_slot)
             .chain(
                 plan.pap_layouts
                     .values()
-                    .map(|layout| layout.descriptor.initial_header_word()),
+                    .map(|layout| layout.descriptor_slot),
             )
             .peekable();
-        if headers.peek().is_some() {
+        if slots.peek().is_some() {
             let function = super::adapter::emit_dynamic_adapter(
                 pipeline,
                 "prepared_dynamic_enter",
@@ -857,8 +858,8 @@ pub(super) fn emit_dispatchers(
                 &lift,
                 profile,
             )?;
-            exports.extend(headers.map(|header| resolve::CallableExport {
-                header,
+            exports.extend(slots.map(|descriptor_slot| resolve::CallableExport {
+                descriptor_slot,
                 function,
                 signature: lift.clone(),
             }));
@@ -1237,12 +1238,18 @@ mod tests {
             }
         )
         .is_none());
+        let mut descriptors = Vec::new();
         let layouts = layouts(
             &tidepool_repr::execution_schema::testing::target(),
             [(ValueId(9), &entry)],
+            &mut descriptors,
         )
         .unwrap();
         let pap = &layouts[&(ValueId(9), 1)];
+        assert!(Arc::ptr_eq(
+            &descriptors[pap.descriptor_slot.index()],
+            &pap.descriptor
+        ));
         assert_eq!(
             pap.descriptor.payload().logical_to_stored(),
             &[Some(0), None]

@@ -507,11 +507,11 @@ pub struct CompiledProgram {
     /// `PreparedMachine::install` registers these in the machine's
     /// resolution table, which `apply::emit_dispatchers`' fallback queries
     /// through `prepared_resolve_call`.
-    pub(crate) callables: Vec<resolve::CallableExport>,
+    callables: Vec<resolve::CallableExport>,
     /// Pins embedded demand addresses and records exact import slots.
     dispatchers: apply::Dispatchers,
-    /// Exact per-thunk entry state machines, keyed by descriptor header.
-    pub(crate) thunk_entries: Vec<(usize, FuncId)>,
+    /// Per-thunk native entry points, keyed by installation descriptor slot.
+    thunk_entries: Vec<(plan::DescriptorSlot, FuncId)>,
     /// Set exactly once, by whichever install (on whichever machine, and
     /// therefore possibly whichever thread) is first to install this image:
     /// see [`crate::prepared_program::machine::PreparedMachine::install`]'s
@@ -1425,8 +1425,7 @@ impl CompiledProgram {
             .thunks
             .iter()
             .map(|(&id, thunk)| entry::ThunkEntry {
-                descriptor: Arc::clone(&thunk.descriptor),
-                descriptor_slot: plan.descriptor_slots[&thunk.descriptor.initial_header_word()],
+                descriptor_slot: thunk.descriptor_slot,
                 body: thunk_bodies[&id],
                 policy: thunk.policy,
                 results: thunk.signature.results.clone(),
@@ -1442,7 +1441,7 @@ impl CompiledProgram {
                         Linkage::Local,
                         &entry::signature(),
                     )
-                    .map(|function| (thunk.descriptor.initial_header_word(), function))
+                    .map(|function| (thunk.descriptor_slot, function))
             })
             .collect::<Result<Vec<_>, _>>()?;
         // Evaluated objects are classified by the machine's descriptor space;
@@ -1531,8 +1530,7 @@ impl CompiledProgram {
                 },
             );
         }
-        for (declaration, descriptor) in plan.program.constructors().iter().zip(&plan.constructors)
-        {
+        for (declaration, descriptor) in &plan.interned_constructors {
             descriptor_registry.insert(
                 descriptor.initial_header_word(),
                 DescriptorMetadata {
@@ -1544,23 +1542,21 @@ impl CompiledProgram {
                 },
             );
         }
-        for (&_id, function) in &plan.functions {
-            descriptor_registry.insert(
-                function.descriptor.initial_header_word(),
-                DescriptorMetadata {
-                    descriptor: Arc::clone(&function.descriptor),
-                    meaning: DescriptorMeaning::Callable {
-                        #[cfg(test)]
-                        binding: _id,
-                    },
-                },
+        let callables_by_slot = plan
+            .functions
+            .iter()
+            .map(|(&id, function)| (id, function.descriptor_slot))
+            .chain(
+                plan.thunks
+                    .iter()
+                    .map(|(&id, thunk)| (id, thunk.descriptor_slot)),
             );
-        }
-        for (&_id, thunk) in &plan.thunks {
+        for (_id, slot) in callables_by_slot {
+            let descriptor = plan.descriptor(slot);
             descriptor_registry.insert(
-                thunk.descriptor.initial_header_word(),
+                descriptor.initial_header_word(),
                 DescriptorMetadata {
-                    descriptor: Arc::clone(&thunk.descriptor),
+                    descriptor: Arc::clone(descriptor),
                     meaning: DescriptorMeaning::Callable {
                         #[cfg(test)]
                         binding: _id,

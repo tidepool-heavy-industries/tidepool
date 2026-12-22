@@ -144,22 +144,7 @@ impl<'code> PreparedInvocation<'code> {
             roots: roots.as_mut_ptr(),
             descriptors: instance.descriptor_words.as_ptr(),
         });
-        machine.register_prepared_entries(
-            (&*environment as *const InstallationEnvironment).cast(),
-            program.callables.iter().map(|callable| {
-                (
-                    instance.header(callable.header),
-                    callable.signature.clone(),
-                    program.pipeline.get_function_ptr(callable.function),
-                )
-            }),
-            program.thunk_entries.iter().map(|&(header, function)| {
-                (
-                    instance.header(header),
-                    program.pipeline.get_function_ptr(function),
-                )
-            }),
-        );
+        instance.register_dispatch(program, &machine, &environment);
         machine.absorb_interned_bytes(program.bytes.allocations());
         machine.set_cancel_flag(Arc::clone(&cancel));
         machine.set_stack_map_registry(&program.pipeline.stack_maps);

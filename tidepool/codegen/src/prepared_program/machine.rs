@@ -1216,22 +1216,7 @@ impl<'code> PreparedMachine<'code> {
         // Last step: register this program's cross-program call/enter
         // resolution entries. Nothing after this point can fail, so no
         // rollback path needs to touch these registrations.
-        self.machine.register_prepared_entries(
-            (environment as *const InstallationEnvironment).cast(),
-            compiled.callables.iter().map(|c| {
-                (
-                    instance.header(c.header),
-                    c.signature.clone(),
-                    compiled.pipeline.get_function_ptr(c.function),
-                )
-            }),
-            compiled.thunk_entries.iter().map(|&(header, function)| {
-                (
-                    instance.header(header),
-                    compiled.pipeline.get_function_ptr(function),
-                )
-            }),
-        );
+        instance.register_dispatch(compiled, &self.machine, environment);
 
         self.interner.commit_absorb(&compiled.interned_constructors);
         self.interner.commit_externals(&compiled.externals);
@@ -3816,7 +3801,25 @@ mod tests {
             .install_shared(Arc::clone(&image), ImportBindings::new())
             .unwrap();
         let [retiring, live] = [first, second].map(|id| {
-            let instance = &machine.programs.retained[&id].instance;
+            let installed = &machine.programs.retained[&id];
+            let instance = &installed.instance;
+            let environment = (&*installed.environment as *const InstallationEnvironment).cast();
+            for offer in &image.callables {
+                let header = instance.descriptor_words[offer.descriptor_slot.index()];
+                let call = machine
+                    .machine
+                    .resolve_prepared_application(header, &offer.signature, 0)
+                    .unwrap();
+                assert_eq!(call.environment, environment);
+                assert_eq!(call.code, image.pipeline.get_function_ptr(offer.function));
+            }
+            for &(slot, function) in &image.thunk_entries {
+                let header = instance.descriptor_words[slot.index()];
+                assert_eq!(
+                    machine.machine.resolve_prepared_enter(header),
+                    Some((image.pipeline.get_function_ptr(function), environment))
+                );
+            }
             let (prefix, suffix) = instance.descriptor_words.split_at(shared.len());
             assert_eq!(prefix, shared);
             assert!(prefix
@@ -3828,6 +3831,10 @@ mod tests {
                 let descriptor = &instance.descriptor_registry[&header].descriptor;
                 assert_ne!(header, template.initial_header_word());
                 assert_eq!(descriptor.kind(), template.kind());
+                assert!(machine.machine.owns_prepared_entry(header));
+                assert!(!machine
+                    .machine
+                    .owns_prepared_entry(template.initial_header_word()));
                 assert_eq!(machine.header_owners.get(&header), Some(&id));
                 kinds.push(descriptor.kind());
             }
@@ -3841,10 +3848,12 @@ mod tests {
         let receipt = machine.collect_major(machine.quiesce().unwrap()).unwrap();
         assert_eq!(receipt.programs, [first]);
         for header in retiring {
+            assert!(!machine.machine.owns_prepared_entry(header));
             assert!(!machine.descriptor_registry.contains_key(&header));
             assert!(!machine.header_owners.contains_key(&header));
         }
         for header in live {
+            assert!(machine.machine.owns_prepared_entry(header));
             assert_eq!(machine.header_owners.get(&header), Some(&second));
         }
         assert!(machine.unpin(second));

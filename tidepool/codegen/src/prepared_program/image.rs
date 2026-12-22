@@ -79,7 +79,7 @@ pub(super) struct HeapTopLayout {
 pub(super) struct HeapTop {
     pub id: ValueId,
     pub slot: usize,
-    pub descriptor_slot: usize,
+    pub descriptor_slot: super::plan::DescriptorSlot,
     pub offset: usize,
 }
 
@@ -98,7 +98,10 @@ pub(super) fn build_heap_layout(plan: &ProgramPlan<'_>) -> Result<HeapTopLayout,
     // can walk them together even when slots followed declaration order.
     for &id in &plan.heap_tops {
         let binding = plan.top_bindings[&id];
-        let descriptor = top_descriptor(plan, binding)?;
+        let descriptor_slot = plan
+            .binding_slot(binding)
+            .ok_or(CompileError::MissingRepresentation(id))?;
+        let descriptor = plan.descriptor(descriptor_slot);
         let offset = layout.extent;
         layout.extent = offset
             .checked_add(descriptor.allocation_extent() as usize)
@@ -106,7 +109,7 @@ pub(super) fn build_heap_layout(plan: &ProgramPlan<'_>) -> Result<HeapTopLayout,
         layout.objects.push(HeapTop {
             id,
             slot: plan.top_slots[&id],
-            descriptor_slot: plan.descriptor_slots[&descriptor.initial_header_word()],
+            descriptor_slot,
             offset,
         });
         visit_fields(plan, binding, descriptor, |relative, field| {
@@ -141,7 +144,10 @@ pub(super) fn build_static_image(plan: &ProgramPlan<'_>) -> Result<StaticImage, 
         if plan.heap_tops.contains(&id) || matches!(binding.rhs, HeapRhs::Bytes(_)) {
             continue;
         }
-        let descriptor = top_descriptor(plan, binding)?;
+        let descriptor_slot = plan
+            .binding_slot(binding)
+            .ok_or(CompileError::MissingRepresentation(id))?;
+        let descriptor = plan.descriptor(descriptor_slot);
         let offset = total_bytes;
         total_bytes = total_bytes
             .checked_add(descriptor.allocation_extent() as usize)
@@ -191,26 +197,12 @@ pub(super) fn build_static_image(plan: &ProgramPlan<'_>) -> Result<StaticImage, 
         .into_iter()
         .map(|(id, (offset, _))| (id, offset))
         .collect();
-    let descriptors = plan.constructors.iter().cloned().chain(
+    let descriptors = plan.constructors().iter().cloned().chain(
         objects
             .into_iter()
             .map(|(_, descriptor, _)| Arc::clone(descriptor)),
     );
     Ok(StaticImage::new(words, relocations, entries, descriptors)?)
-}
-
-fn top_descriptor<'a>(
-    plan: &'a ProgramPlan<'_>,
-    binding: &HeapBinding,
-) -> Result<&'a Arc<ObjectDescriptor>, CompileError> {
-    let id = binding.id;
-    match &binding.rhs {
-        HeapRhs::Constructor { constructor, .. } => plan.constructors.get(constructor.0 as usize),
-        HeapRhs::Function { .. } => plan.functions.get(&id).map(|function| &function.descriptor),
-        HeapRhs::Thunk { .. } => plan.thunks.get(&id).map(|thunk| &thunk.descriptor),
-        HeapRhs::Bytes(_) => None,
-    }
-    .ok_or(CompileError::MissingRepresentation(id))
 }
 
 /// The descriptor already accounts for Void erasure, payload padding, and

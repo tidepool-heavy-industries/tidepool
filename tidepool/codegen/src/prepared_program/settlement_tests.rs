@@ -59,10 +59,7 @@ impl<'a> Invocation<'a> {
         machine.register_prepared_entries(
             (&*environment as *const InstallationEnvironment).cast(),
             std::iter::empty(),
-            program
-                .thunk_entries
-                .iter()
-                .map(|&(header, function)| (header, program.pipeline.get_function_ptr(function))),
+            program.enter_targets(&descriptor_words),
         );
         machine.set_stack_map_registry(&program.pipeline.stack_maps);
         machine

@@ -16,7 +16,7 @@ pub(super) struct FunctionPlan<'a> {
     pub parameters: &'a [ValueId],
     pub captures: &'a [ValueRef],
     pub body: usize,
-    pub descriptor: Arc<ObjectDescriptor>,
+    pub descriptor_slot: DescriptorSlot,
 }
 
 /// A thunk has the same captured environment layout as a function, but its
@@ -27,7 +27,7 @@ pub(super) struct ThunkPlan<'a> {
     pub captures: &'a [ValueRef],
     pub body: usize,
     pub policy: tidepool_repr::execution_schema::UpdatePolicy,
-    pub descriptor: Arc<ObjectDescriptor>,
+    pub descriptor_slot: DescriptorSlot,
 }
 
 /// One admitted import's machine-wide top-table slot. Imports occupy the
@@ -170,17 +170,35 @@ pub(super) fn result_instances(program: &DefinitionsView<'_>) -> BTreeSet<Result
         .collect()
 }
 
+/// Position in the descriptor vector shared by native loads, heap objects and
+/// dispatch exports. The header at this position belongs to the installation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct DescriptorSlot(usize);
+
+impl DescriptorSlot {
+    pub(super) fn index(self) -> usize {
+        self.0
+    }
+
+    pub(super) fn append(
+        descriptors: &mut Vec<Arc<ObjectDescriptor>>,
+        descriptor: Arc<ObjectDescriptor>,
+    ) -> Self {
+        let slot = Self(descriptors.len());
+        descriptors.push(descriptor);
+        slot
+    }
+}
+
 pub(super) struct ProgramPlan<'a> {
     pub program: DefinitionsView<'a>,
     pub value_reps: BTreeMap<ValueId, RuntimeRep>,
     pub functions: BTreeMap<ValueId, FunctionPlan<'a>>,
     pub thunks: BTreeMap<ValueId, ThunkPlan<'a>>,
     pub top_bindings: BTreeMap<ValueId, &'a HeapBinding>,
-    pub constructors: Vec<Arc<ObjectDescriptor>>,
     /// Pins the immutable role binding whose address JSON calls embed.
     pub json_layout: Option<Box<super::json::BoundJsonLayout>>,
     /// Stable native environment offsets for every descriptor this code emits.
-    pub descriptor_slots: BTreeMap<usize, usize>,
     pub descriptors: Vec<Arc<ObjectDescriptor>>,
     pub instance_descriptor_slots: std::ops::RangeFrom<usize>,
     /// Each constructor family's descriptors in declaration order, for
@@ -216,6 +234,26 @@ pub(super) struct ProgramPlan<'a> {
 }
 
 impl<'a> ProgramPlan<'a> {
+    pub(super) fn constructors(&self) -> &[Arc<ObjectDescriptor>] {
+        &self.descriptors[..self.program.constructors().len()]
+    }
+
+    pub(super) fn descriptor(&self, slot: DescriptorSlot) -> &Arc<ObjectDescriptor> {
+        &self.descriptors[slot.index()]
+    }
+
+    pub(super) fn binding_slot(&self, binding: &HeapBinding) -> Option<DescriptorSlot> {
+        match &binding.rhs {
+            HeapRhs::Constructor { constructor, .. } => {
+                let index = constructor.0 as usize;
+                (index < self.constructors().len()).then_some(DescriptorSlot(index))
+            }
+            HeapRhs::Function { .. } => Some(self.functions.get(&binding.id)?.descriptor_slot),
+            HeapRhs::Thunk { .. } => Some(self.thunks.get(&binding.id)?.descriptor_slot),
+            HeapRhs::Bytes(_) => None,
+        }
+    }
+
     /// Slots are block-local: every program owns its own root block, so no
     /// machine-wide base exists and two programs never share a slot range.
     pub fn new(
@@ -318,7 +356,32 @@ impl<'a> ProgramPlan<'a> {
         }
 
         let target = &program.envelope().target;
-        let mut constructors = Vec::with_capacity(program.constructors().len());
+        let bindings = all_bindings(program);
+        let mut owned_capacity = 0;
+        for binding in &bindings {
+            if let HeapRhs::Function {
+                signature: signature_id,
+                parameters,
+                ..
+            } = &binding.rhs
+            {
+                let signature = signature(program, *signature_id);
+                // One function and one PAP per nonempty unsaturated prefix.
+                owned_capacity += signature.arguments.len().max(1);
+                for (id, rep) in parameters.iter().zip(&signature.arguments) {
+                    values.insert(*id, *rep);
+                }
+            } else if matches!(binding.rhs, HeapRhs::Thunk { .. }) {
+                owned_capacity += 1;
+            }
+        }
+
+        // Constructor IDs index the shared prefix directly. External wrappers
+        // complete the prefix before any instance-owned slots are issued.
+        let externals = interner.externals(target)?;
+        let mut descriptors = Vec::with_capacity(
+            program.constructors().len() + externals.descriptors().len() + owned_capacity,
+        );
         let mut interned_constructors = Vec::with_capacity(program.constructors().len());
         let mut constructor_families: BTreeMap<TypeIdentity, Vec<Arc<ObjectDescriptor>>> =
             BTreeMap::new();
@@ -329,23 +392,11 @@ impl<'a> ProgramPlan<'a> {
                 .entry(declaration.family().clone())
                 .or_default()
                 .push(Arc::clone(&descriptor));
-            constructors.push(descriptor);
+            descriptors.push(descriptor);
         }
 
-        let bindings = all_bindings(program);
-        for binding in &bindings {
-            if let HeapRhs::Function {
-                signature: signature_id,
-                parameters,
-                ..
-            } = &binding.rhs
-            {
-                let signature = signature(program, *signature_id);
-                for (id, rep) in parameters.iter().zip(&signature.arguments) {
-                    values.insert(*id, *rep);
-                }
-            }
-        }
+        descriptors.extend(externals.descriptors().into_iter().cloned());
+        let instance_descriptor_slots = descriptors.len()..;
 
         let mut functions = BTreeMap::new();
         let mut thunks = BTreeMap::new();
@@ -378,7 +429,7 @@ impl<'a> ProgramPlan<'a> {
                             parameters,
                             captures,
                             body: *body,
-                            descriptor,
+                            descriptor_slot: DescriptorSlot::append(&mut descriptors, descriptor),
                         },
                     );
                 }
@@ -418,7 +469,7 @@ impl<'a> ProgramPlan<'a> {
                             captures,
                             body: *body,
                             policy: *update,
-                            descriptor,
+                            descriptor_slot: DescriptorSlot::append(&mut descriptors, descriptor),
                         },
                     );
                 }
@@ -460,43 +511,22 @@ impl<'a> ProgramPlan<'a> {
 
         let heap_tops =
             super::image::heap_top_partition(&top_bindings, |id| literals.get(id).is_some());
-        let mut pap_layouts = super::apply::layouts(
+        let pap_layouts = super::apply::layouts(
             target,
             functions
                 .iter()
                 .map(|(&id, function)| (id, function.signature)),
+            &mut descriptors,
         )?;
-        let externals = interner.externals(target)?;
-        // The shared prefix has process-wide identity. Only descriptors
-        // in the suffix need fresh identities for each installed instance.
-        let shared = constructors.iter().chain(externals.descriptors());
-        let per_instance = functions
-            .values()
-            .map(|function| &function.descriptor)
-            .chain(thunks.values().map(|thunk| &thunk.descriptor))
-            .chain(pap_layouts.values().map(|pap| &pap.descriptor));
-        let mut descriptors = Vec::with_capacity(shared.size_hint().0 + per_instance.size_hint().0);
-        descriptors.extend(shared.cloned());
-        let instance_descriptor_slots = descriptors.len()..;
-        descriptors.extend(per_instance.cloned());
-        let descriptor_slots: BTreeMap<usize, usize> = descriptors
-            .iter()
-            .enumerate()
-            .map(|(slot, descriptor)| (descriptor.initial_header_word(), slot))
-            .collect();
-        for pap in pap_layouts.values_mut() {
-            pap.descriptor_slot = descriptor_slots[&pap.descriptor.initial_header_word()];
-        }
-        let json_layout = super::json::bind_layout(&program, &constructors)?;
+        let json_layout =
+            super::json::bind_layout(&program, &descriptors[..program.constructors().len()])?;
         Ok(Self {
             program,
             functions,
             thunks,
             value_reps: values,
             top_bindings,
-            constructors,
             json_layout,
-            descriptor_slots,
             descriptors,
             instance_descriptor_slots,
             constructor_families,

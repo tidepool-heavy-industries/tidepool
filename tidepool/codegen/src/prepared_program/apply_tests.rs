@@ -147,9 +147,10 @@ fn pap_undersaturation_allocates() {
     let program = compile(wire);
     assert!(program.dispatchers.find(&partial).is_none());
     let mut lift_adapters = program.callables.iter().filter(|offer| {
+        let descriptor = &program.descriptors[offer.descriptor_slot.index()];
         offer.signature == lift
             && matches!(
-                program.descriptor_registry[&offer.header].meaning,
+                program.descriptor_registry[&descriptor.initial_header_word()].meaning,
                 super::DescriptorMeaning::Callable {
                     binding: ValueId(1)
                 } | super::DescriptorMeaning::Pap
@@ -161,7 +162,7 @@ fn pap_undersaturation_allocates() {
     let second = lift_adapters
         .next()
         .expect("lift export for the other header");
-    assert_ne!(first.header, second.header);
+    assert_ne!(first.descriptor_slot, second.descriptor_slot);
     assert_eq!(first.function, second.function);
     assert!(lift_adapters.next().is_none());
     let result = program

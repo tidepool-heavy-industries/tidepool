@@ -215,7 +215,7 @@ fn emit_function_at(
             &mut values,
             plan,
             function.captures,
-            &function.descriptor,
+            plan.descriptor(function.descriptor_slot),
             environment,
             id,
             function.body,
@@ -227,7 +227,7 @@ fn emit_function_at(
             &mut values,
             plan,
             thunk.captures,
-            &thunk.descriptor,
+            plan.descriptor(thunk.descriptor_slot),
             environment,
             id,
             thunk.body,
@@ -482,7 +482,7 @@ fn emit_function_at(
                             &plan.mut_var,
                             &plan.bytes_array,
                             plan.json_layout.as_deref(),
-                            &plan.constructors,
+                            plan.constructors(),
                         )?;
                         match (output, signature.results.returned_reps()) {
                             (Some(output), Some(reps)) => {
@@ -910,25 +910,17 @@ fn emit_let_group(
     if bindings.is_empty() {
         return Ok(());
     }
-    let mut descriptors = Vec::with_capacity(bindings.len());
+    let mut slots = Vec::with_capacity(bindings.len());
     let mut total = 0_u64;
     for binding in bindings {
-        let descriptor = match &binding.rhs {
-            HeapRhs::Constructor { constructor, .. } => {
-                plan.constructors.get(constructor.0 as usize)
-            }
-            HeapRhs::Function { .. } => plan
-                .functions
-                .get(&binding.id)
-                .map(|function| &function.descriptor),
-            HeapRhs::Thunk { .. } => plan.thunks.get(&binding.id).map(|thunk| &thunk.descriptor),
-            HeapRhs::Bytes(_) => return Err(unsupported(owner, node)),
-        }
-        .ok_or_else(|| unsupported(owner, node))?;
+        let slot = plan
+            .binding_slot(binding)
+            .ok_or_else(|| unsupported(owner, node))?;
+        let descriptor = plan.descriptor(slot);
         total = total
             .checked_add(u64::from(descriptor.allocation_extent()))
             .ok_or_else(|| unsupported(owner, node))?;
-        descriptors.push(descriptor);
+        slots.push(slot);
     }
     if total < 16 || !total.is_multiple_of(8) {
         return Err(unsupported(owner, node));
@@ -940,7 +932,8 @@ fn emit_let_group(
     let flags = MemFlags::trusted();
     let mut offset = 0_i64;
     let mut objects = Vec::with_capacity(bindings.len());
-    for (binding, descriptor) in bindings.iter().zip(&descriptors) {
+    for (binding, &slot) in bindings.iter().zip(&slots) {
+        let descriptor = plan.descriptor(slot);
         let object = if offset == 0 {
             base
         } else {
@@ -956,11 +949,9 @@ fn emit_let_group(
     // Every sibling address is now rooted and derived after the sole possible
     // safepoint. Header and payload initialization intentionally contains no
     // calls, so recursive references cannot observe a partially published group.
-    for ((binding, descriptor), object) in bindings.iter().zip(&descriptors).zip(objects) {
-        let header = descriptor_header_value(
-            builder,
-            plan.descriptor_slots[&descriptor.initial_header_word()],
-        );
+    for ((binding, slot), object) in bindings.iter().zip(slots).zip(objects) {
+        let descriptor = plan.descriptor(slot);
+        let header = descriptor_header_value(builder, slot);
         builder.ins().store(flags, header, object, 0);
         match &binding.rhs {
             HeapRhs::Constructor {
@@ -984,33 +975,7 @@ fn emit_let_group(
                         .store(flags, value, object, object_offset as i32);
                 }
             }
-            HeapRhs::Function { captures, .. } => {
-                for (logical, capture) in captures.iter().enumerate() {
-                    let (storage, object_offset) = match descriptor.logical_field(logical) {
-                        None => return Err(unsupported(owner, node)),
-                        Some(DescriptorLogicalField::Void) => continue,
-                        Some(DescriptorLogicalField::Stored {
-                            storage,
-                            object_offset,
-                        }) => (storage, object_offset),
-                    };
-                    let atom = Atom::Ref(capture.clone());
-                    let value = atom_value(
-                        builder,
-                        vmctx,
-                        values,
-                        plan,
-                        &atom,
-                        storage.rep(),
-                        owner,
-                        node,
-                    )?;
-                    builder
-                        .ins()
-                        .store(flags, value, object, object_offset as i32);
-                }
-            }
-            HeapRhs::Thunk { captures, .. } => {
+            HeapRhs::Function { captures, .. } | HeapRhs::Thunk { captures, .. } => {
                 for (logical, capture) in captures.iter().enumerate() {
                     let (storage, object_offset) = match descriptor.logical_field(logical) {
                         None => return Err(unsupported(owner, node)),
@@ -1171,7 +1136,7 @@ fn emit_case_dispatch(
                             let route = builder.create_block();
                             routes.push((route, constructor, index));
                             alternatives_by_descriptor
-                                .push((plan.constructors[constructor.0 as usize].clone(), route));
+                                .push((plan.constructors()[constructor.0 as usize].clone(), route));
                         }
                         AlternativePattern::Default => default = Some(alternative_blocks[index]),
                         AlternativePattern::Literal(_) => return Err(unsupported(owner, node)),
@@ -1192,7 +1157,7 @@ fn emit_case_dispatch(
                 for (route, constructor, index) in routes {
                     builder.switch_to_block(route);
                     let object = builder.ins().band_imm(scrutinee[0], !7_i64);
-                    let descriptor = &plan.constructors[constructor.0 as usize];
+                    let descriptor = &plan.constructors()[constructor.0 as usize];
                     let mut fields = Vec::with_capacity(descriptor.payload().fields().len());
                     for logical in 0..descriptor.payload().logical_to_stored().len() {
                         match descriptor.logical_field(logical) {
@@ -1452,7 +1417,7 @@ fn emit_construct(
         return Err(unsupported(owner, node));
     }
     let descriptor = plan
-        .constructors
+        .constructors()
         .get(constructor.0 as usize)
         .ok_or_else(|| unsupported(owner, node))?;
     let gc = pipeline
@@ -1669,7 +1634,10 @@ pub(super) fn root_slot_from_environment(
     value
 }
 
-pub(super) fn descriptor_header_value(builder: &mut FunctionBuilder<'_>, slot: usize) -> Value {
+pub(super) fn descriptor_header_value(
+    builder: &mut FunctionBuilder<'_>,
+    slot: super::plan::DescriptorSlot,
+) -> Value {
     let environment = installation_environment(builder);
     let descriptors = builder
         .ins()
@@ -1678,7 +1646,7 @@ pub(super) fn descriptor_header_value(builder: &mut FunctionBuilder<'_>, slot: u
         types::I64,
         MemFlags::trusted(),
         descriptors,
-        (slot * std::mem::size_of::<usize>()) as i32,
+        (slot.index() * std::mem::size_of::<usize>()) as i32,
     )
 }
 

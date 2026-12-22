@@ -9,16 +9,13 @@ use cranelift_codegen::{
 use cranelift_frontend::FunctionBuilder;
 use cranelift_frontend::FunctionBuilderContext;
 use cranelift_module::{FuncId, Module};
-use std::sync::Arc;
-use tidepool_heap::execution_descriptor::ObjectDescriptor;
 use tidepool_heap::execution_descriptor::{DescriptorState, FORWARDING_POINTER_OFFSET};
 use tidepool_repr::execution_schema::{ResultContract, UpdatePolicy};
 
 /// A view of the compiled owner's callable metadata while definitions are
 /// emitted. Function IDs are module relocations, not cast Rust function values.
 pub(super) struct ThunkEntry {
-    pub descriptor: Arc<ObjectDescriptor>,
-    pub descriptor_slot: usize,
+    pub descriptor_slot: super::plan::DescriptorSlot,
     pub body: FuncId,
     pub policy: UpdatePolicy,
     pub results: ResultContract,
