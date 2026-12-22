@@ -395,6 +395,7 @@ impl CompilerTransactionClose {
                     CompilerWorkerRetirement::Reaped(_) | CompilerWorkerRetirement::LaneRetired(_),
                 ..
             })
+            | CompilerTransactionRetirement::DaemonNotStarted(_)
             | CompilerTransactionRetirement::DaemonEndAcknowledged(_) => true,
             CompilerTransactionRetirement::DaemonObserved(_)
             | CompilerTransactionRetirement::DaemonUnobserved { .. }
@@ -550,6 +551,10 @@ pub enum CompilerRetirementDiagnostic {
     DaemonUnobserved {
         disconnect_error: Option<CompilerIoDiagnostic>,
     },
+    DaemonNotStarted {
+        epoch: [u8; 32],
+        admission_id: u64,
+    },
     DaemonEndAcknowledged {
         epoch: [u8; 32],
         admission_id: u64,
@@ -618,6 +623,12 @@ impl CompilerTransactionClose {
                             .as_ref()
                             .and_then(|result| result.as_ref().err())
                             .map(|error| CompilerIoDiagnostic::from_io(&error.source)),
+                    }
+                }
+                CompilerTransactionRetirement::DaemonNotStarted(proof) => {
+                    CompilerRetirementDiagnostic::DaemonNotStarted {
+                        epoch: proof.epoch,
+                        admission_id: proof.admission_id.get(),
                     }
                 }
                 CompilerTransactionRetirement::DaemonEndAcknowledged(ack) => {
@@ -812,7 +823,16 @@ pub enum CompilerTransactionRetirement {
     },
     Direct(DirectCompilerRetirement),
     DaemonObserved(DaemonCompilerRetirement),
+    DaemonNotStarted(DaemonUnstartedAdmission),
     DaemonEndAcknowledged(DaemonEndAcknowledgement),
+}
+
+/// The daemon accepted this exact admission but never handed it to a worker.
+/// Its inputs are released. No successful action, END or process reap is implied.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DaemonUnstartedAdmission {
+    pub(crate) epoch: [u8; 32],
+    pub(crate) admission_id: std::num::NonZeroU64,
 }
 
 /// Issued only by the sole reader after this accepted transaction's END byte
@@ -1765,6 +1785,27 @@ impl CompilerEndpoint {
         Self::bind_unscoped_with_required(cmd, cancellation, required.as_deref())
     }
 
+    pub(crate) fn from_daemon_binding(
+        socket: PathBuf,
+        binding: daemon::DaemonBinding,
+        required: Option<&OsStr>,
+    ) -> Result<Self, SpawnError> {
+        let identity = binding.identity();
+        if required.is_some_and(|expected| expected != OsStr::new(&identity.to_hex())) {
+            return Err(SpawnError::not_submitted(
+                &socket,
+                io::Error::other("required compiler daemon epoch or producer changed"),
+            ));
+        }
+        Ok(Self {
+            identity,
+            transport: Transport::Daemon {
+                socket,
+                epoch: binding.epoch,
+            },
+        })
+    }
+
     fn bind_unscoped_with_required(
         cmd: &ExtractCmd,
         cancellation: Option<&CompilerTransactionCancellation>,
@@ -1773,20 +1814,7 @@ impl CompilerEndpoint {
         if let Some(socket) = std::env::var_os(crate::DAEMON_SOCKET_ENV) {
             let socket = PathBuf::from(socket);
             if let Ok(binding) = daemon::preflight(&socket) {
-                let identity = binding.identity();
-                if required.is_some_and(|expected| expected != OsStr::new(&identity.to_hex())) {
-                    return Err(SpawnError::not_submitted(
-                        &socket,
-                        io::Error::other("required compiler daemon epoch or producer changed"),
-                    ));
-                }
-                return Ok(Self {
-                    identity,
-                    transport: Transport::Daemon {
-                        socket,
-                        epoch: binding.epoch,
-                    },
-                });
+                return Self::from_daemon_binding(socket, binding, required);
             }
         }
         if required.is_some() {
@@ -3339,6 +3367,13 @@ impl CompilerTransaction {
                                 ),
                             ),
                         }
+                    }
+                    Ok(daemon::DaemonClose::NotStarted(proof)) => {
+                        CompilerTransactionClose::Retired(CompilerTransactionCloseEvidence::new(
+                            prior
+                                .unwrap_or(CompilerTransactionCloseReason::FrontendReportedFailure),
+                            CompilerTransactionRetirement::DaemonNotStarted(proof),
+                        ))
                     }
                     Ok(daemon::DaemonClose::Retired(retirement)) => {
                         let confirmed = matches!(

@@ -211,6 +211,12 @@ for another request. A queue disconnect before acceptance refuses only
 the pending grant.
 
 Daemon acceptance issues an admission identity before the queued worker starts.
+An accepted job and its client socket transfer together after the whole ACK
+is written. Until BEGIN, dropping that job sends a failure naming the exact
+epoch and admission. This releases only that request's inputs. The close is
+abnormal and cannot authorize publication or replay. No worker location,
+termination or reap is implied. Once BEGIN may have started, only the worker
+owner can settle the transaction.
 Only a successful worker BEGIN issues the actual daemon epoch, slot and existing
 worker boot nonce. The v9 transaction stream carries that location once before
 output or END acknowledgement; malformed, duplicate, late or wrong-epoch metadata
@@ -344,7 +350,12 @@ keep compiler interpretation in the Haskell worker.
 Unix socket and bound stdio requests carry two little-endian u32-length
 frames, first the raw cwd and then one binary `ExtractRequest`. Daemon
 preflight returns `TPDPI006`. A one-shot Unix request uses `TPDRQ003` and
-a daemon transaction uses `TPDTR009`. A direct frontend bound through
+a daemon transaction uses `TPDTR009`. These versions extend only the failure
+path. An accepted transaction can receive tag 7 followed by its epoch and
+admission ID before any worker event. A one-shot failure without a report
+uses `TPDF0001` followed by this same event or a worker retirement.
+Earlier readers refuse either extension without producing an output.
+A direct frontend bound through
 `--compiler-endpoint-v2` announces `TPCID003` and accepts `TPDTR008` for
 transactions. Both endpoints require matched peers. The resident worker loop
 uses the same body after placement. Only the process command line carries

@@ -23,7 +23,11 @@
 //!                       parsed_requests:u64-LE emitted_outputs:u64-LE
 //!                       termination worker_retirement failure_cause
 //! retirement causes use the bounded typed failure-END cause codec.
+//! before_begin_failure ::= 7u8 epoch[32] admission_id:u64-LE
 //! response  ::= i32-LE(exit_code) frame(stdout) frame(stderr)
+//! A before_begin_failure can replace the first transaction event.
+//! A one-shot failure with no report is "TPDF0001" followed by
+//! before_begin_failure or a retired transaction event.
 //! ```
 //!
 //! `stop` is unauthenticated and carries no epoch: any local caller with
@@ -60,6 +64,7 @@ use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 use tracing_subscriber::Layer;
 
+use crate::endpoint::DaemonUnstartedAdmission;
 use crate::frontend::{DaemonConfig, FrontendError, PreparedWorker};
 use crate::native_demand::{self, Exchange};
 use crate::request::ExecutionGrant;
@@ -78,6 +83,8 @@ pub(crate) const MAX_REQUEST_FRAME_BYTES: u32 = 16 * 1024 * 1024;
 // Compiler artifacts are file-backed; only complete diagnostics cross this boundary.
 pub(crate) const MAX_RESPONSE_PAYLOAD_BYTES: u32 = 16 * 1024 * 1024;
 const UNCONFIRMED_RESPONSE: &[u8; 8] = b"TPCU0001";
+const DAEMON_FAILURE: &[u8; 8] = b"TPDF0001";
+const TRANSACTION_UNSTARTED: u8 = 7;
 const MAX_END_CAUSE_BYTES: u32 = 64 * 1024;
 const PREFLIGHT: &[u8; 8] = b"TPDPF001";
 const PREFLIGHT_RESPONSE: &[u8; 8] = b"TPDPI006";
@@ -579,7 +586,7 @@ pub(crate) struct DaemonTransaction {
     next_request: RequestOrdinal,
     received_outputs: u64,
     worker_location: Option<crate::CompilerWorkerLocation>,
-    terminal: Option<DaemonTerminal>,
+    terminal: Option<DaemonFailure>,
     framing_known: bool,
     end_sent: bool,
     request_abandoned: bool,
@@ -601,13 +608,74 @@ enum TransactionEvent {
     Started(crate::CompilerWorkerLocation),
     Output(Output),
     NativeDemand(Exchange, u64, u64),
-    Retired(DaemonTerminal),
+    Failed(DaemonFailure),
     EndAcknowledged,
 }
 
+#[derive(Debug)]
+enum DaemonFailure {
+    NotStarted(DaemonUnstartedAdmission),
+    Retired(DaemonTerminal),
+}
+
+#[derive(Debug)]
 pub(crate) enum DaemonClose {
     Clean(crate::endpoint::DaemonEndAcknowledgement),
     Retired(crate::endpoint::DaemonCompilerRetirement),
+    NotStarted(DaemonUnstartedAdmission),
+}
+
+impl From<DaemonFailure> for DaemonClose {
+    fn from(failure: DaemonFailure) -> Self {
+        match failure {
+            DaemonFailure::NotStarted(proof) => Self::NotStarted(proof),
+            DaemonFailure::Retired(terminal) => {
+                Self::Retired(crate::endpoint::DaemonCompilerRetirement {
+                    epoch: terminal.epoch,
+                    admission_id: terminal.admission_id.get(),
+                    worker_slot: terminal.worker_slot,
+                    worker: terminal.retirement.worker,
+                    termination: terminal.retirement.termination,
+                    failure: terminal.failure,
+                })
+            }
+        }
+    }
+}
+
+impl DaemonFailure {
+    fn matches(
+        &self,
+        epoch: &[u8; 32],
+        admission_id: AdmissionId,
+        location: Option<&crate::CompilerWorkerLocation>,
+        submitted: u64,
+        received: u64,
+    ) -> bool {
+        match self {
+            Self::NotStarted(proof) => {
+                location.is_none()
+                    && received == 0
+                    && &proof.epoch == epoch
+                    && proof.admission_id == admission_id.0
+            }
+            Self::Retired(terminal) => {
+                &terminal.epoch == epoch
+                    && terminal.admission_id == admission_id
+                    && location.is_none_or(|location| location.slot() == terminal.worker_slot)
+                    && terminal.emitted_outputs == received
+                    && (received..=submitted).contains(&terminal.parsed_requests)
+                    && terminal.parsed_requests - received <= 1
+            }
+        }
+    }
+
+    fn error(&self) -> DaemonError {
+        match self {
+            Self::NotStarted(proof) => DaemonError::NotStarted(*proof),
+            Self::Retired(terminal) => DaemonError::RequestRetired(terminal.failure.clone()),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -694,7 +762,6 @@ fn read_transaction_event_with_budget(
     reader: &mut impl Read,
     remaining: &mut u32,
 ) -> Result<TransactionEvent, DaemonError> {
-    use crate::endpoint::{read_retirement_cause, CompilerWorkerRetirement};
     match read_exact_or_crash(reader, 1)?[0] {
         TRANSACTION_STARTED => {
             let epoch = read_exact_or_crash(reader, 32)?
@@ -716,6 +783,22 @@ fn read_transaction_event_with_budget(
             let (stage, sequence) =
                 native_demand::read_coordinates(reader).map_err(DaemonError::Io)?;
             Ok(TransactionEvent::NativeDemand(exchange, stage, sequence))
+        }
+        TRANSACTION_END_ACK => Ok(TransactionEvent::EndAcknowledged),
+        tag => read_daemon_failure(reader, tag).map(TransactionEvent::Failed),
+    }
+}
+
+fn read_daemon_failure(reader: &mut impl Read, tag: u8) -> Result<DaemonFailure, DaemonError> {
+    use crate::endpoint::{read_retirement_cause, CompilerWorkerRetirement};
+    match tag {
+        TRANSACTION_UNSTARTED => {
+            let mut epoch = [0; 32];
+            reader.read_exact(&mut epoch).map_err(daemon_read_error)?;
+            Ok(DaemonFailure::NotStarted(DaemonUnstartedAdmission {
+                epoch,
+                admission_id: AdmissionId::read(reader)?.0,
+            }))
         }
         TRANSACTION_RETIRED => {
             let epoch = read_exact_or_crash(reader, 32)?
@@ -751,7 +834,7 @@ fn read_transaction_event_with_budget(
                 }
             };
             let failure = read_retirement_cause(reader).map_err(DaemonError::Io)?;
-            Ok(TransactionEvent::Retired(DaemonTerminal {
+            Ok(DaemonFailure::Retired(DaemonTerminal {
                 epoch,
                 admission_id,
                 worker_slot,
@@ -764,8 +847,7 @@ fn read_transaction_event_with_budget(
                 failure,
             }))
         }
-        TRANSACTION_END_ACK => Ok(TransactionEvent::EndAcknowledged),
-        _ => Err(DaemonError::Protocol("unknown transaction event".into())),
+        _ => Err(DaemonError::Protocol("unknown daemon failure event".into())),
     }
 }
 
@@ -888,22 +970,19 @@ impl DaemonTransaction {
                     "worker result precedes actual BEGIN location".into(),
                 ));
             }
-            if let TransactionEvent::Retired(terminal) = &event {
-                let submitted = self.next_request.0 - 1;
-                if terminal.epoch != self.epoch.0
-                    || terminal.admission_id != self.admission_id
-                    || self
-                        .worker_location
-                        .as_ref()
-                        .is_some_and(|location| location.slot() != terminal.worker_slot)
-                    || terminal.emitted_outputs != self.received_outputs
-                    || terminal.parsed_requests < terminal.emitted_outputs
-                    || terminal.parsed_requests > submitted
-                    || terminal.parsed_requests - terminal.emitted_outputs > 1
+            if let TransactionEvent::Failed(failure) = &event {
+                if self.terminal.is_some()
+                    || !failure.matches(
+                        &self.epoch.0,
+                        self.admission_id,
+                        self.worker_location.as_ref(),
+                        self.next_request.0 - 1,
+                        self.received_outputs,
+                    )
                 {
                     self.framing_known = false;
                     return Err(DaemonError::Protocol(
-                        "retirement differs from exact accepted transaction".into(),
+                        "failure differs from exact accepted transaction".into(),
                     ));
                 }
             }
@@ -1003,6 +1082,7 @@ pub(crate) enum DaemonError {
     AfterAcceptance(Box<DaemonError>),
     CompletionUnconfirmed(crate::CompilerCompletionFailure),
     RequestRetired(crate::endpoint::CompilerIoCause),
+    NotStarted(DaemonUnstartedAdmission),
     Protocol(String),
     ResponseTooLarge {
         declared: u64,
@@ -1060,6 +1140,9 @@ impl std::fmt::Display for DaemonError {
             DaemonError::CapacityRefusal(CapacityRefusal::MemoryUnavailable) => write!(
                 f,
                 "compiler daemon cannot admit the retained worker footprint within current memory headroom"
+            ),
+            DaemonError::NotStarted(proof) => write!(
+                f, "daemon admission {} ended before worker BEGIN", proof.admission_id
             ),
             DaemonError::RequestRetired(cause) => write!(
                 f,
@@ -1171,8 +1254,8 @@ fn execute_once(
         .set_read_timeout(Some(IO_TIMEOUT))
         .map_err(|error| DaemonError::AfterAcceptance(Box::new(DaemonError::Io(error))))?;
     let response_started = Instant::now();
-    let response =
-        decode_output(&mut stream).map_err(|error| DaemonError::AfterAcceptance(Box::new(error)));
+    let response = decode_daemon_output(&mut stream, epoch, admission_id)
+        .map_err(|error| DaemonError::AfterAcceptance(Box::new(error)));
     tracing::info!(
         phase = "compiler_response",
         elapsed_ms = u64::try_from(response_started.elapsed().as_millis()).unwrap_or(u64::MAX),
@@ -1578,7 +1661,7 @@ fn execute_transaction_request_inner(
             transaction.received_outputs += 1;
             Ok(output)
         }
-        TransactionEvent::Retired(terminal) => {
+        TransactionEvent::Failed(failure) => {
             let error = if transaction
                 .cancellation
                 .as_ref()
@@ -1586,9 +1669,9 @@ fn execute_transaction_request_inner(
             {
                 DaemonError::Cancelled
             } else {
-                DaemonError::RequestRetired(terminal.failure.clone())
+                failure.error()
             };
-            transaction.terminal = Some(terminal);
+            transaction.terminal = Some(failure);
             Err(DaemonError::AfterAcceptance(Box::new(error)))
         }
         TransactionEvent::NativeDemand(..) | TransactionEvent::EndAcknowledged => {
@@ -1651,7 +1734,10 @@ pub(crate) fn end_transaction(
             DaemonError::Protocol("failed response framing cannot establish retirement".into()),
         )));
     }
-    if transaction.terminal.is_none() && !transaction.end_sent && !transaction.request_abandoned {
+    if let Some(terminal) = transaction.terminal.take() {
+        return Ok(terminal.into());
+    }
+    if !transaction.end_sent && !transaction.request_abandoned {
         if transaction
             .cancellation
             .as_ref()
@@ -1676,37 +1762,22 @@ pub(crate) fn end_transaction(
             }
         }
     }
-    if transaction.terminal.is_none() {
-        let window = TransactionGc::configured().end_window(transaction.end_sent);
-        match transaction.read_event(Instant::now() + window)? {
-            TransactionEvent::Retired(terminal) => transaction.terminal = Some(terminal),
-            TransactionEvent::EndAcknowledged if transaction.end_sent => {
-                return Ok(DaemonClose::Clean(
-                    crate::endpoint::DaemonEndAcknowledgement {
-                        epoch: transaction.epoch.0,
-                        admission_id: transaction.admission_id.get(),
-                    },
-                ));
-            }
-            _ => {
-                transaction.framing_known = false;
-                return Err(DaemonError::AfterAcceptance(Box::new(
-                    DaemonError::Protocol("unexpected event while closing transaction".into()),
-                )));
-            }
+    let window = TransactionGc::configured().end_window(transaction.end_sent);
+    match transaction.read_event(Instant::now() + window)? {
+        TransactionEvent::Failed(failure) => Ok(failure.into()),
+        TransactionEvent::EndAcknowledged if transaction.end_sent => Ok(DaemonClose::Clean(
+            crate::endpoint::DaemonEndAcknowledgement {
+                epoch: transaction.epoch.0,
+                admission_id: transaction.admission_id.get(),
+            },
+        )),
+        _ => {
+            transaction.framing_known = false;
+            Err(DaemonError::AfterAcceptance(Box::new(
+                DaemonError::Protocol("unexpected event while closing transaction".into()),
+            )))
         }
     }
-    let terminal = transaction.terminal.take().expect("terminal just admitted");
-    Ok(DaemonClose::Retired(
-        crate::endpoint::DaemonCompilerRetirement {
-            epoch: terminal.epoch,
-            admission_id: terminal.admission_id.get(),
-            worker_slot: terminal.worker_slot,
-            worker: terminal.retirement.worker,
-            termination: terminal.retirement.termination,
-            failure: terminal.failure,
-        },
-    ))
 }
 
 fn decode_admission(reader: &mut impl Read, marker: u8) -> Result<AdmissionId, DaemonError> {
@@ -1985,8 +2056,43 @@ fn decode_response_with_budget<R: Read>(
     r: &mut R,
     remaining: &mut u32,
 ) -> Result<ReceivedCompilerDiagnostic, DaemonError> {
-    let code_bytes = read_exact_or_crash(r, 4)?;
-    if code_bytes.as_slice() == &UNCONFIRMED_RESPONSE[..4] {
+    let code = read_u32(r)? as i32;
+    decode_response_body(r, remaining, code)
+}
+
+/// Only the daemon can release an accepted one-shot request before BEGIN.
+/// A worker payload has no authority to speak for a daemon admission.
+fn decode_daemon_output(
+    reader: &mut impl Read,
+    epoch: &[u8; 32],
+    admission_id: AdmissionId,
+) -> Result<Output, DaemonError> {
+    let code = read_u32(reader)? as i32;
+    if code.to_le_bytes() == DAEMON_FAILURE[..4] {
+        if read_exact_or_crash(reader, 4)? != DAEMON_FAILURE[4..] {
+            return Err(DaemonError::Protocol(
+                "unknown daemon failure version".into(),
+            ));
+        }
+        let tag = read_exact_or_crash(reader, 1)?[0];
+        let failure = read_daemon_failure(reader, tag)?;
+        if !failure.matches(epoch, admission_id, None, 1, 0) {
+            return Err(DaemonError::Protocol(
+                "failure differs from one-shot admission".into(),
+            ));
+        }
+        return Err(failure.error());
+    }
+    let mut remaining = MAX_RESPONSE_PAYLOAD_BYTES;
+    decode_response_body(reader, &mut remaining, code).map(synthesize_output)
+}
+
+fn decode_response_body(
+    r: &mut impl Read,
+    remaining: &mut u32,
+    code: i32,
+) -> Result<ReceivedCompilerDiagnostic, DaemonError> {
+    if code.to_le_bytes() == UNCONFIRMED_RESPONSE[..4] {
         let version = read_exact_or_crash(r, 4)?;
         if version.as_slice() != &UNCONFIRMED_RESPONSE[4..] {
             return Err(DaemonError::Protocol(
@@ -2018,7 +2124,6 @@ fn decode_response_with_budget<R: Read>(
             },
         ));
     }
-    let code = i32::from_le_bytes([code_bytes[0], code_bytes[1], code_bytes[2], code_bytes[3]]);
     let stdout = read_response_frame(r, remaining)?;
     let stderr = read_response_frame(r, remaining)?;
     Ok(ReceivedCompilerDiagnostic {
@@ -2227,28 +2332,22 @@ impl ClientHandoff {
 /// memory, drain remaining transactions and replace the child.
 #[allow(clippy::too_many_arguments)]
 fn service_transaction(
-    job: Job,
+    accepted: AwaitingBegin,
     worker: &mut impl WorkerTransport,
     worker_slot: usize,
     transaction_ordinal: Option<u64>,
     config: &DaemonConfig,
     run_id: &str,
-    epoch: &[u8; 32],
     queue_wait: Duration,
-    admission_id: AdmissionId,
     workload: CompileWorkload,
     grant: ExecutionGrant,
     request_deadline: Duration,
     served: &mut u64,
     followed_rotation: &mut bool,
 ) -> Result<ConnectionOutcome, FrontendError> {
-    let (mut connection, mut client_requests) = match job {
-        Job::Transaction(client, _) => (client, ClientRequests::Ordered),
-        Job::Request(client, cwd, prepared) => {
-            (client, ClientRequests::Single(Some((cwd, prepared))))
-        }
-    };
-    let transaction = matches!(client_requests, ClientRequests::Ordered);
+    let DaemonEpoch(epoch) = accepted.epoch;
+    let admission_id = accepted.admission_id;
+    let transaction = matches!(accepted.job(), Job::Transaction(..));
     let compiler_workload = match workload {
         CompileWorkload::Foreground => "foreground",
         CompileWorkload::Preparation => "preparation",
@@ -2256,7 +2355,7 @@ fn service_transaction(
     tracing::info!(
         run_id,
         daemon_pid = std::process::id(),
-        daemon_epoch = %hex(epoch),
+        daemon_epoch = %hex(&epoch),
         worker_pid = worker.pid(),
         worker_slot, worker_lane=worker.lane(),
         admission_id = admission_id.get(),
@@ -2270,17 +2369,25 @@ fn service_transaction(
         "compiler job dequeued"
     );
     let mut handoff = ClientHandoff::new(request_deadline);
+    // The worker may consume BEGIN even if the call subsequently fails.
+    // Only the worker owner can settle the transaction from this point.
+    let (mut connection, mut client_requests) = match accepted.begin() {
+        Job::Transaction(client, _) => (client, ClientRequests::Ordered),
+        Job::Request(client, cwd, prepared) => {
+            (client, ClientRequests::Single(Some((cwd, prepared))))
+        }
+    };
     let mut transaction_failed = worker
         .begin_transaction_while_connected(&connection, request_deadline, admission_id)
         .err();
     if transaction && transaction_failed.is_none() {
         transaction_failed = handoff
             .send(&mut connection, None, |writer| {
-                write_worker_started(writer, epoch, worker_slot, &worker.instance())
+                write_worker_started(writer, &epoch, worker_slot, &worker.instance())
             })
             .err();
         if transaction_failed.is_none() {
-            tracing::info!(run_id, daemon_epoch=%hex(epoch),worker_pid=worker.pid(),worker_slot,worker_lane=worker.lane(),admission_id=admission_id.get(),"compiler transaction started");
+            tracing::info!(run_id, daemon_epoch=%hex(&epoch),worker_pid=worker.pid(),worker_slot,worker_lane=worker.lane(),admission_id=admission_id.get(),"compiler transaction started");
         }
     }
     let mut one_shot_response = None;
@@ -2317,7 +2424,7 @@ fn service_transaction(
                     run_id,
                     %compile_request,
                     execution_layer = "request_preparation",
-                    daemon_epoch = %hex(epoch),
+                    daemon_epoch = %hex(&epoch),
                     admission_id = admission_id.get(),
                     request_ordinal = request_ordinal.0,
                     phase = "compiler_request_preparation",
@@ -2336,7 +2443,7 @@ fn service_transaction(
                     run_id,
                     %compile_request,
                     execution_layer = "physical",
-                    physical_execution = %format!("{}:{}:{}", hex(epoch), admission_id.get(), request_ordinal.0),
+                    physical_execution = %format!("{}:{}:{}", hex(&epoch), admission_id.get(), request_ordinal.0),
                     request_mode = %request_mode,
                     admission_id = admission_id.get(),
                     compiler_workload,
@@ -2349,7 +2456,7 @@ fn service_transaction(
                     worker = worker_slot, worker_lane=worker.lane(),
                     worker_pid = worker.pid(),
                     daemon_pid = std::process::id(),
-                    daemon_epoch = %hex(epoch),
+                    daemon_epoch = %hex(&epoch),
                     transport = "daemon",
                 );
                 let _entered = request_span.enter();
@@ -2481,9 +2588,9 @@ fn service_transaction(
         // The accepted request(s) stay indeterminate; diagnostic bytes cannot
         // acknowledge END. Retire this worker before reporting that distinction.
         let retirement = worker.abort_transaction();
-        if transaction {
+        if transaction || one_shot_response.is_none() {
             let terminal = DaemonTerminal {
-                epoch: *epoch,
+                epoch,
                 admission_id,
                 worker_slot: worker_slot as u32,
                 parsed_requests: request_ordinal.0,
@@ -2502,6 +2609,11 @@ fn service_transaction(
                 run_id,
                 "transaction retirement",
                 handoff.send(&mut connection, None, |writer| {
+                    if !transaction {
+                        writer
+                            .write_all(DAEMON_FAILURE)
+                            .map_err(FrontendError::Io)?;
+                    }
                     write_retirement(writer, &terminal)
                 }),
             );
@@ -2794,13 +2906,65 @@ impl Job {
     }
 }
 
+/// A reservation may outlive the acceptance write. Only a complete ACK
+/// transfers the job and the responsibility to settle its admission.
 struct PendingJob {
-    admission_id: AdmissionId,
     queued_at: Instant,
-    job: Job,
-    accepted: std::sync::mpsc::Receiver<()>,
+    accepted: std::sync::mpsc::Receiver<AwaitingBegin>,
     permit: Option<AdmissionPermit>,
     resource_permit: ResourcePermit,
+}
+
+/// Until BEGIN, the client can release its inputs on proof that no worker
+/// received this admission. Even a dropped queue must settle an issued ACK.
+struct AwaitingBegin {
+    epoch: DaemonEpoch,
+    admission_id: AdmissionId,
+    job: Option<Job>,
+}
+
+impl AwaitingBegin {
+    fn new(job: Job, epoch: DaemonEpoch, admission_id: AdmissionId) -> Self {
+        Self {
+            job: Some(job),
+            epoch,
+            admission_id,
+        }
+    }
+
+    fn job(&self) -> &Job {
+        self.job.as_ref().expect("BEGIN consumes the admission")
+    }
+
+    fn begin(mut self) -> Job {
+        self.job.take().expect("BEGIN consumes the admission")
+    }
+}
+
+impl Drop for AwaitingBegin {
+    fn drop(&mut self) {
+        let Some(job) = &self.job else { return };
+        let mut client = job.client();
+        // The only preceding write was a nine-byte acceptance. Never wait
+        // for a reader during queue destruction. A short or failed terminal
+        // leaves the caller's input ownership unconfirmed.
+        let _ = client.shutdown(Shutdown::Read);
+        let mut frame = [0; 49];
+        frame[..8].copy_from_slice(DAEMON_FAILURE);
+        frame[8] = TRANSACTION_UNSTARTED;
+        frame[9..41].copy_from_slice(&self.epoch.0);
+        frame[41..].copy_from_slice(&self.admission_id.get().to_le_bytes());
+        let frame = match job {
+            Job::Transaction(..) => &frame[8..],
+            Job::Request(..) => &frame[..],
+        };
+        if let Err(error) = client
+            .set_nonblocking(true)
+            .and_then(|()| client.write_all(frame))
+        {
+            tracing::debug!(admission_id=self.admission_id.get(), %error, "pre-BEGIN failure delivery failed");
+        }
+    }
 }
 
 struct AdmissionPermit(std::sync::Arc<AtomicBool>);
@@ -3500,10 +3664,7 @@ impl JobDispatcher<'_> {
         permit: Option<AdmissionPermit>,
         mut resource_permit: ResourcePermit,
     ) -> Admission {
-        let Ok(mut connection) = job.client().try_clone() else {
-            write_busy(&mut job.client()).ok();
-            return Admission::Continue;
-        };
+        let mut connection = job.client();
         let workload = resource_permit.workload;
         let resources = &resource_permit.owner;
         let epoch = self.epoch;
@@ -3521,9 +3682,7 @@ impl JobDispatcher<'_> {
         compiler_jobs = resource_permit.grant.jobs, compiler_capabilities = resource_permit.grant.capabilities,
         "compiler resources reserved");
         match self.senders[resource_permit.slot].try_send(PendingJob {
-            admission_id,
             queued_at: Instant::now(),
-            job,
             accepted: accepted_rx,
             permit,
             resource_permit,
@@ -3542,7 +3701,9 @@ impl JobDispatcher<'_> {
             .and_then(|()| connection.flush())
             .is_ok()
         {
-            accepted_tx.send(()).ok();
+            // If the receiver retired during ACK, the returned job still
+            // owns its terminal. Never transfer a partially acknowledged job.
+            let _ = accepted_tx.send(AwaitingBegin::new(job, epoch, admission_id));
         }
         Admission::Continue
     }
@@ -3878,10 +4039,10 @@ fn serve_workers(
                     // The accept thread reserves the slot before writing the
                     // acceptance marker. A failed write drops this sender and
                     // the worker must not execute that unacknowledged job.
-                    if pending.accepted.recv().is_err() {
+                    let Ok(accepted) = pending.accepted.recv() else {
                         continue;
-                    }
-                    if pending.job.abandoned() {
+                    };
+                    if accepted.job().abandoned() {
                         continue;
                     }
                     // This admission remains independent of any incarnation
@@ -3896,15 +4057,13 @@ fn serve_workers(
                     let prior_worker_instance = worker.instance;
                     transaction_ordinal += 1;
                     let outcome = ready.and_then(|()| service_transaction(
-                        pending.job,
+                        accepted,
                         &mut worker,
                         slot,
                         Some(transaction_ordinal),
                         config,
                         run_id,
-                        epoch,
                         pending.queued_at.elapsed(),
-                        pending.admission_id,
                         workload,
                         grant,
                         request_deadline,
@@ -4728,10 +4887,10 @@ fn serve_shared(
             threads.spawn(move || {
                 let _dispatch = tracing::dispatcher::set_default(&dispatch);
                 for pending in rx {
-                    if pending.accepted.recv().is_err() {
+                    let Ok(accepted) = pending.accepted.recv() else {
                         continue;
-                    }
-                    if pending.job.abandoned() {
+                    };
+                    if accepted.job().abandoned() {
                         continue;
                     }
                     let mut state = process.lock().unwrap_or_else(|e| e.into_inner());
@@ -4767,7 +4926,7 @@ fn serve_shared(
                         });
                         break;
                     }
-                    let Ok(client) = pending.job.client().try_clone() else {
+                    let Ok(client) = accepted.job().client().try_clone() else {
                         continue;
                     };
                     let Ok(channel) = state.sockets[index].try_clone() else {
@@ -4794,15 +4953,13 @@ fn serve_shared(
                     let (workload, grant) = (permit.workload, permit.grant);
                     let mut requests = prior_served;
                     let outcome = service_transaction(
-                        pending.job,
+                        accepted,
                         &mut lane,
                         slot,
                         None,
                         config,
                         run_id,
-                        epoch,
                         pending.queued_at.elapsed(),
-                        pending.admission_id,
                         workload,
                         grant,
                         request_deadline,
@@ -5666,7 +5823,9 @@ pub(crate) fn write_response(
     mut stream: impl Write,
     response: &ReceivedCompilerDiagnostic,
 ) -> Result<(), FrontendError> {
-    if response.code.to_le_bytes() == UNCONFIRMED_RESPONSE[..4] {
+    if response.code.to_le_bytes() == UNCONFIRMED_RESPONSE[..4]
+        || response.code.to_le_bytes() == DAEMON_FAILURE[..4]
+    {
         return Err(FrontendError::Daemon(
             "compiler exit code is a reserved response control word".into(),
         ));
@@ -8423,15 +8582,17 @@ mod tests {
         let mut rotated = false;
         client.write_all(&[TRANSACTION_END]).unwrap();
         let outcome = service_transaction(
-            Job::Transaction(server, None),
+            AwaitingBegin::new(
+                Job::Transaction(server, None),
+                DaemonEpoch([0; 32]),
+                AdmissionId::FIRST,
+            ),
             &mut worker,
             0,
             Some(1),
             &config,
             "wait-error",
-            &[0; 32],
             Duration::ZERO,
-            AdmissionId::FIRST,
             CompileWorkload::Foreground,
             ExecutionGrant {
                 jobs: 1,
@@ -8459,7 +8620,8 @@ mod tests {
             "retained after uncertain reap",
             "unconfirmed retirement must not remove the owner's products"
         );
-        let TransactionEvent::Retired(terminal) = read_transaction_event(&mut client).unwrap()
+        let TransactionEvent::Failed(DaemonFailure::Retired(terminal)) =
+            read_transaction_event(&mut client).unwrap()
         else {
             panic!("negative retirement event required")
         };
@@ -8507,13 +8669,11 @@ mod tests {
             .unwrap();
         assert_eq!(queued.slot, 0);
         let (client, server) = UnixStream::pair().unwrap();
-        let (_accepted, acceptance) = std::sync::mpsc::channel();
+        let (accepted, acceptance) = std::sync::mpsc::channel();
         let queued_busy = std::sync::Arc::new(AtomicBool::new(true));
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
         tx.send(PendingJob {
-            admission_id: test_admission(99),
             queued_at: Instant::now(),
-            job: Job::Transaction(server, None),
             accepted: acceptance,
             permit: Some(AdmissionPermit(std::sync::Arc::clone(&queued_busy))),
             resource_permit: queued,
@@ -8530,9 +8690,19 @@ mod tests {
         }
         assert!(!resources.usage.lock().unwrap().processes[0].alive());
         assert!(!resources.usage.lock().unwrap().processes[1].alive());
+        accepted
+            .send(AwaitingBegin::new(
+                Job::Transaction(server, None),
+                DaemonEpoch([9; 32]),
+                test_admission(99),
+            ))
+            .unwrap();
         drop(rx); // Accepted queued work is never executed by an unavailable slot.
         assert!(!queued_busy.load(Ordering::Acquire));
         let mut client = client;
+        assert!(
+            matches!(read_transaction_event(&mut client), Ok(TransactionEvent::Failed(DaemonFailure::NotStarted(proof))) if proof.epoch == [9; 32] && proof.admission_id.get() == 99)
+        );
         assert_eq!(client.read(&mut [0u8; 1]).unwrap(), 0);
         assert_eq!(resources.usage.lock().unwrap().grant_count(None), 3);
         drop(third);
@@ -8669,15 +8839,17 @@ mod tests {
             let mut rotated = false;
             let mut replacements = 0;
             let outcome = service_transaction(
-                Job::Request(server, dir.path().to_owned(), request),
+                AwaitingBegin::new(
+                    Job::Request(server, dir.path().to_owned(), request),
+                    DaemonEpoch([0; 32]),
+                    AdmissionId::FIRST,
+                ),
                 worker,
                 0,
                 Some(1),
                 &config,
                 "products-rotation",
-                &[0; 32],
                 Duration::ZERO,
-                AdmissionId::FIRST,
                 CompileWorkload::Foreground,
                 ExecutionGrant {
                     jobs: 1,
@@ -9003,6 +9175,11 @@ mod tests {
                 // No worker receives this PendingJob. Dropping its queue must
                 // release both counters and the identity issued before ACCEPTED.
                 drop(receivers);
+                if let Some(peer) = peer.as_mut() {
+                    let mut bytes = Vec::new();
+                    peer.read_to_end(&mut bytes).unwrap();
+                    assert_eq!(bytes, [&[7][..], &[9; 32], &17u64.to_le_bytes()].concat());
+                }
                 let usage = resources.usage.lock().unwrap();
                 assert_eq!(
                     (
@@ -10436,6 +10613,58 @@ tidepool-reuse-error: witness failed\n";
     }
 
     #[test]
+    fn pre_begin_failure_requires_a_complete_exact_admission_without_worker_start() {
+        let mut wire = vec![7];
+        wire.extend_from_slice(&[0; 32]);
+        wire.extend_from_slice(&1u64.to_le_bytes());
+        for n in 0..wire.len() {
+            assert!(read_transaction_event(&mut &wire[..n]).is_err());
+        }
+        let one_shot = [b"TPDF0001".as_slice(), wire.as_slice()].concat();
+        for n in 0..one_shot.len() {
+            assert!(matches!(
+                decode_daemon_output(&mut &one_shot[..n], &[0; 32], AdmissionId::FIRST),
+                Err(DaemonError::IncompleteResponse)
+            ));
+        }
+        assert!(matches!(
+            decode_daemon_output(&mut &one_shot[..], &[0; 32], AdmissionId::FIRST),
+            Err(DaemonError::NotStarted(_))
+        ));
+        assert!(matches!(
+            decode_daemon_output(&mut &one_shot[..], &[0; 32], test_admission(2)),
+            Err(DaemonError::Protocol(_))
+        ));
+        assert!(!matches!(
+            decode_output(&mut &one_shot[..]),
+            Err(DaemonError::NotStarted(_))
+        ));
+        for (started, epoch, id) in [
+            (false, 0, 1u64),
+            (false, 1, 1),
+            (false, 0, 2),
+            (false, 0, 0),
+            (true, 0, 1),
+        ] {
+            let (client, mut server) = UnixStream::pair().unwrap();
+            let mut txn = DaemonTransaction::for_test(client);
+            if started {
+                write_worker_started(&mut server, &[0; 32], 0, &[2; 32]).unwrap();
+            }
+            wire[1] = epoch;
+            wire[33..].copy_from_slice(&id.to_le_bytes());
+            server.write_all(&wire).unwrap();
+            let close = end_transaction(&mut txn);
+            if !started && epoch == 0 && id == 1 {
+                assert!(matches!(close, Ok(DaemonClose::NotStarted(_))));
+            } else {
+                assert!(matches!(close, Err(DaemonError::Protocol(_))));
+                assert!(!txn.framing_known);
+            }
+        }
+    }
+
+    #[test]
     fn transaction_retirement_checks_exact_identity_and_response_boundary() {
         for case in 0..6 {
             let (client, mut server) = UnixStream::pair().unwrap();
@@ -10457,7 +10686,8 @@ tidepool-reuse-error: witness failed\n";
             write_retirement(&mut server, &terminal).unwrap();
             let result = transaction.read_event(Instant::now() + Duration::from_secs(1));
             if case == 0 || case == 5 {
-                let TransactionEvent::Retired(observed) = result.unwrap() else {
+                let TransactionEvent::Failed(DaemonFailure::Retired(observed)) = result.unwrap()
+                else {
                     panic!("wrong event")
                 };
                 assert_eq!(observed.retirement.worker, terminal.retirement.worker);
@@ -10765,15 +10995,17 @@ tidepool-reuse-error: witness failed\n";
                 }
                 client.write_all(&[TRANSACTION_END]).unwrap();
                 let outcome = service_transaction(
-                    Job::Transaction(connection, None),
+                    AwaitingBegin::new(
+                        Job::Transaction(connection, None),
+                        DaemonEpoch([9; 32]),
+                        test_admission(admission),
+                    ),
                     &mut worker,
                     0,
                     Some(transaction_ordinal),
                     &config,
                     "run-test",
-                    &[9; 32],
                     Duration::from_millis(17),
-                    test_admission(admission),
                     CompileWorkload::Foreground,
                     grant,
                     Duration::from_secs(10),
@@ -11716,11 +11948,26 @@ tidepool-reuse-error: witness failed\n";
     fn kill_before_worker_use(pid: u32) {
         crate::process::kill_process(pid).unwrap();
         let deadline = Instant::now() + Duration::from_secs(5);
-        while !fs::read_to_string(format!("/proc/{pid}/status"))
-            .unwrap()
-            .lines()
-            .any(|l| l.starts_with("State:\tZ"))
-        {
+        loop {
+            // The thread-group leader can be a zombie before the rest of
+            // the process exits. Observe the same waitability as try_wait
+            // without taking the worker owner's reap.
+            // SAFETY: waitid receives initialized storage for one siginfo_t
+            // and the exact child pid. WNOWAIT leaves the status available.
+            let observed = unsafe {
+                let mut info: libc::siginfo_t = std::mem::zeroed();
+                let status = libc::waitid(
+                    libc::P_PID,
+                    pid,
+                    &mut info,
+                    libc::WEXITED | libc::WNOWAIT | libc::WNOHANG,
+                );
+                assert_eq!(status, 0, "{}", io::Error::last_os_error());
+                info.si_pid()
+            };
+            if observed == pid as libc::pid_t {
+                break;
+            }
             assert!(Instant::now() < deadline, "child still running");
             std::thread::park_timeout(Duration::from_millis(5));
         }
@@ -11787,7 +12034,8 @@ tidepool-reuse-error: witness failed\n";
             crate::process::kill_process(pid).unwrap();
             let deadline = Instant::now() + Duration::from_secs(5);
             for mut transaction in active {
-                let TransactionEvent::Retired(terminal) = transaction.read_event(deadline).unwrap()
+                let TransactionEvent::Failed(DaemonFailure::Retired(terminal)) =
+                    transaction.read_event(deadline).unwrap()
                 else {
                     panic!("started work must retire on worker death");
                 };
@@ -11852,7 +12100,7 @@ tidepool-reuse-error: witness failed\n";
             .unwrap();
         partial.stream.write_all(&payload[1..]).unwrap();
         crate::process::kill_process(pid).unwrap();
-        let TransactionEvent::Retired(terminal) = partial
+        let TransactionEvent::Failed(DaemonFailure::Retired(terminal)) = partial
             .read_event(Instant::now() + Duration::from_secs(3))
             .unwrap()
         else {
@@ -12009,6 +12257,100 @@ tidepool-reuse-error: witness failed\n";
             assert!(retirement.current.is_none() && retirement.outstanding.is_empty());
             assert!(!scratch.try_exists().unwrap());
         }
+    }
+
+    #[test]
+    fn one_shot_worker_loss_before_output_reports_failure_after_acceptance() {
+        let worker = control_worker(18, 100, u64::MAX, 1, 1);
+        let run = || {
+            execute_test_request(
+                &worker.socket,
+                &worker.binding.epoch,
+                worker.directory.path(),
+                &["Expr.hs".into()],
+            )
+        };
+        let outcome = run();
+        assert_eq!(
+            fs::read(worker.directory.path().join("stalled")).unwrap(),
+            b"request"
+        );
+        let next = run().unwrap();
+        request_stop(&worker.socket).unwrap();
+        assert_eq!(worker.server.join().unwrap().unwrap(), 0);
+        assert_eq!(next.stdout, b"1");
+        assert!(
+            matches!(outcome, Err(DaemonError::AfterAcceptance(ref failure)) if matches!(**failure, DaemonError::RequestRetired(_))),
+            "missing one-shot retirement: {outcome:?}"
+        );
+    }
+
+    #[test]
+    fn failed_shared_replacement_settles_the_accepted_admission_before_begin() {
+        let trace = CapturedWriter::default();
+        let subscriber = tracing_subscriber(
+            CapturedWriter::default(),
+            CapturedWriter::default(),
+            trace.clone(),
+            tracing_subscriber::EnvFilter::new("info"),
+        );
+        let SharedControlWorker {
+            directory,
+            socket,
+            binding,
+            server,
+        } = tracing::subscriber::with_default(subscriber, || {
+            shared_control_worker(19, 100, u64::MAX)
+        });
+        let mut first = begin_transaction(&socket, &binding.epoch).unwrap();
+        let (pid, _) = probe_shared_worker(directory.path(), &mut first);
+        assert!(matches!(
+            end_transaction(&mut first),
+            Ok(DaemonClose::Clean(_))
+        ));
+        trace.await_release(&binding.epoch, first.admission_id);
+        fs::write(
+            directory.path().join("next-boot"),
+            b"TPLANE05\x01\0\0\0\x04\0\0\0",
+        )
+        .unwrap();
+        kill_before_worker_use(pid);
+
+        // The daemon still accepts this operation. The shared process
+        // discovers its dead worker before attempting BEGIN.
+        let expected = first.admission_id.successor().unwrap();
+        let epoch = binding.epoch;
+        let endpoint =
+            crate::CompilerEndpoint::from_daemon_binding(socket.clone(), binding, None).unwrap();
+        let mut command = crate::ExtractCmd::with_bin(crate::ResolvedExtractBin::assume_resolved(
+            directory.path().join("worker"),
+        ));
+        command.target("Admission.hs");
+        let inputs = Arc::new(tempfile::tempdir().unwrap());
+        let path = inputs.path().to_owned();
+        let mut reported = None;
+        let outcome = endpoint
+            .execute_with_input_directories(&command, vec![inputs], |close| reported = Some(close));
+        expect_shared_boot_refusal(server, &socket);
+        trace.await_release(&epoch, expected);
+        let error = outcome.action.unwrap_err();
+        assert!(!error.definitely_unsubmitted() && !error.permits_rebind());
+        assert_eq!(reported.as_ref(), Some(&outcome.close));
+        assert!(
+            !outcome.close.is_clean() && outcome.close.resources_retired(),
+            "wrong pre-BEGIN settlement: {:?}",
+            outcome.close
+        );
+        assert_eq!(
+            outcome.close.diagnostic().retirement,
+            Some(crate::CompilerRetirementDiagnostic::DaemonNotStarted {
+                epoch,
+                admission_id: expected.get()
+            })
+        );
+        assert!(!path.try_exists().unwrap());
+        let records = trace.text();
+        assert_eq!(records.matches("compiler job dequeued").count(), 1);
     }
 
     #[test]
@@ -12348,7 +12690,7 @@ tidepool-reuse-error: witness failed\n";
         stalled.stream.write_all(b"/").unwrap();
         stalled.stream.write_all(&64u32.to_le_bytes()).unwrap();
         let assert_unstarted = |txn: &mut DaemonTransaction| {
-            let TransactionEvent::Retired(terminal) = txn
+            let TransactionEvent::Failed(DaemonFailure::Retired(terminal)) = txn
                 .read_event(Instant::now() + Duration::from_secs(3))
                 .unwrap()
             else {
@@ -12414,7 +12756,7 @@ tidepool-reuse-error: witness failed\n";
                 retired.unwrap();
                 assert!(matches!(
                     read_transaction_event(&mut reader),
-                    Ok(TransactionEvent::Retired(_))
+                    Ok(TransactionEvent::Failed(DaemonFailure::Retired(_)))
                 ));
             }
         }
