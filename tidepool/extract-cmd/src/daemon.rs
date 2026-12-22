@@ -555,7 +555,7 @@ pub(crate) fn init_tracing(
 struct DaemonEpoch([u8; 32]);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct AdmissionId(NonZeroU64);
+pub(crate) struct AdmissionId(NonZeroU64);
 
 impl AdmissionId {
     const FIRST: Self = Self(NonZeroU64::MIN);
@@ -3073,7 +3073,9 @@ impl Drop for AwaitingBegin {
         // The only preceding write was a nine-byte acceptance. Never wait
         // for a reader during queue destruction. A short or failed terminal
         // leaves the caller's input ownership unconfirmed.
-        let _ = client.shutdown(Shutdown::Read);
+        if let Err(error) = client.shutdown(Shutdown::Read) {
+            tracing::debug!(admission_id=self.admission_id.get(), %error, "closing pre-BEGIN input failed");
+        }
         let mut frame = [0; 49];
         frame[..8].copy_from_slice(DAEMON_FAILURE);
         frame[8] = TRANSACTION_UNSTARTED;
@@ -3157,7 +3159,11 @@ impl ResourceUsage {
     fn notify_capacity(&mut self) {
         if let Some(wake) = self.wake.take() {
             // Nonblocking. A full socket already holds a wakeup.
-            let _ = wake.as_ref().write_all(&[1]);
+            if let Err(error) = wake.as_ref().write_all(&[1]) {
+                if error.kind() != io::ErrorKind::WouldBlock {
+                    tracing::debug!(%error, "compiler capacity notification failed");
+                }
+            }
         }
     }
 
@@ -3899,7 +3905,11 @@ impl<'a> JobDispatcher<'a> {
         {
             // If the receiver retired during ACK, the returned job still
             // owns its terminal. Never transfer a partially acknowledged job.
-            let _ = accepted_tx.send(AwaitingBegin::new(job, epoch, admission_id));
+            if let Err(std::sync::mpsc::SendError(unclaimed)) =
+                accepted_tx.send(AwaitingBegin::new(job, epoch, admission_id))
+            {
+                drop(unclaimed);
+            }
         }
         Admission::Continue
     }
@@ -7336,7 +7346,7 @@ mod tests {
 
     #[test]
     fn compiler_trace_profile_preserves_explicit_worker_log_level() {
-        let mut command = std::process::Command::new("worker");
+        let mut command = crate::process::command("worker");
         command.env("TIDEPOOL_LOG", "trace");
         CompilerTraceProfile::Full.apply_logging_environment(&mut command);
         assert_eq!(
@@ -11804,7 +11814,7 @@ tidepool-reuse-error: witness failed\n";
                     // cancelled waiter, before the peer sends any decision.
                     assert_eq!(stream.read(&mut [0]).unwrap(), 0);
                     if let Some(marker) = reply {
-                        let _ = stream.write_all(&[marker]);
+                        stream.write_all(&[marker]).unwrap();
                     }
                 });
                 let result = begin_transaction_once(
@@ -12072,7 +12082,7 @@ tidepool-reuse-error: witness failed\n";
             clippy::disallowed_methods,
             reason = "test fixture: fakes a stuck compiler worker, not a production launch site"
         )]
-        let mut child = std::process::Command::new("sleep")
+        let mut child = crate::process::command("sleep")
             .arg("30")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -12120,7 +12130,7 @@ tidepool-reuse-error: witness failed\n";
                 )]
                 let mut children = (0..2)
                     .map(|_| {
-                        std::process::Command::new("sleep")
+                        crate::process::command("sleep")
                             .arg("30")
                             .stdin(Stdio::piped())
                             .stdout(Stdio::piped())
@@ -12208,7 +12218,7 @@ tidepool-reuse-error: witness failed\n";
             clippy::disallowed_methods,
             reason = "test fixture: consumes one worker request and exits without replying"
         )]
-        let mut child = std::process::Command::new("dd")
+        let mut child = crate::process::command("dd")
             .args(["bs=1", &format!("count={request_bytes}"), "of=/dev/null"])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -12306,7 +12316,7 @@ tidepool-reuse-error: witness failed\n";
             clippy::disallowed_methods,
             reason = "test fixture: compile one immutable fake worker"
         )]
-        let built = std::process::Command::new("rustc")
+        let built = crate::process::command("rustc")
             .arg(&source)
             .arg("-o")
             .arg(&fixture)
@@ -12810,7 +12820,7 @@ tidepool-reuse-error: witness failed\n";
             child: vec![a, b],
             capabilities: 4,
         };
-        let mut command = std::process::Command::new("worker");
+        let mut command = crate::process::command("worker");
         lanes.install(&mut command);
         assert_eq!(
             command.get_args().collect::<Vec<_>>(),
@@ -13298,10 +13308,9 @@ tidepool-reuse-error: witness failed\n";
             std::thread::park_timeout(Duration::from_millis(10));
         }
         if !server.is_finished() {
-            if preflight_until(socket, Instant::now() + Duration::from_secs(1)).is_ok() {
-                let _ = request_stop(socket);
-            }
-            panic!("daemon failed to retire after rejecting the worker boot");
+            let stop = preflight_until(socket, Instant::now() + Duration::from_secs(1))
+                .map(|_| request_stop(socket));
+            panic!("daemon failed to retire after rejecting the worker boot, cleanup {stop:?}");
         }
         let result = server.join().unwrap();
         assert!(!socket.try_exists().unwrap());
@@ -14336,7 +14345,7 @@ fn main() {{
             clippy::disallowed_methods,
             reason = "test fixture: compiles a throwaway fake worker binary, not a production launch site"
         )]
-        let rustc = std::process::Command::new("rustc")
+        let rustc = crate::process::command("rustc")
             .arg(&source)
             .arg("-o")
             .arg(&worker_bin)
@@ -14496,7 +14505,7 @@ fn main() {{
             clippy::disallowed_methods,
             reason = "test fixture: compiles a throwaway fake worker binary"
         )]
-        let rustc = std::process::Command::new("rustc")
+        let rustc = crate::process::command("rustc")
             .arg(&source)
             .arg("-o")
             .arg(&worker_bin)
@@ -14654,7 +14663,7 @@ fn main() {{
             clippy::disallowed_methods,
             reason = "test fixture: compiles a throwaway fake worker binary, not a production launch site"
         )]
-        let rustc = std::process::Command::new("rustc")
+        let rustc = crate::process::command("rustc")
             .arg(&source)
             .arg("-o")
             .arg(&worker_bin)
@@ -14817,7 +14826,7 @@ fn main() {{
             clippy::disallowed_methods,
             reason = "test fixture: compiles a throwaway fake worker binary, not a production launch site"
         )]
-        let rustc = std::process::Command::new("rustc")
+        let rustc = crate::process::command("rustc")
             .arg(&source)
             .arg("-o")
             .arg(&worker_bin)
@@ -15553,7 +15562,7 @@ fn main() {
             clippy::disallowed_methods,
             reason = "test fixture: compile its own worker"
         )]
-        let built = std::process::Command::new("rustc")
+        let built = crate::process::command("rustc")
             .arg(&source)
             .arg("-o")
             .arg(&worker_bin)
@@ -15771,7 +15780,7 @@ fn main() {{
             clippy::disallowed_methods,
             reason = "test fixture: compiles a throwaway fake worker binary, not a production launch site"
         )]
-        let rustc = std::process::Command::new("rustc")
+        let rustc = crate::process::command("rustc")
             .arg(&source)
             .arg("-o")
             .arg(&worker_bin)
