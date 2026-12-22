@@ -59,6 +59,7 @@ fn request_row(request: &CompilerInvocation, message: &str, workload: &str) -> V
     fields["exit_code"] = json!(0);
     fields["worker_pid"] = json!(456);
     fields["worker"] = json!(1);
+    fields["worker_lane"] = json!(0);
     fields["compiler_jobs"] = json!(2);
     fields["compiler_capabilities"] = json!(3);
     fields["served"] = json!(2);
@@ -246,6 +247,7 @@ async fn measured_trace_opt_in_separates_qualified_preparation_from_cell_request
     assert_eq!(background.started["message"], "compiler request started");
     assert_eq!(background.finished["message"], "compiler request finished");
     assert_eq!(background.finished["worker_pid"], 456);
+    assert_eq!(background.report()["service_evidence"]["worker_lane"], 0);
 }
 
 #[test]
@@ -257,7 +259,7 @@ fn preparation_refusal_controls_preserve_default_and_reject_foreign_classes() {
         .enable_time()
         .build()
         .unwrap();
-    for (rows, allow_background) in [
+    for (mut rows, allow_background) in [
         (
             vec![request_row(
                 &preparation,
@@ -346,7 +348,30 @@ fn preparation_refusal_controls_preserve_default_and_reject_foreign_classes() {
             ],
             true,
         ),
+        (
+            vec![
+                request_row(&preparation, "compiler request started", "preparation"),
+                {
+                    let mut terminal =
+                        request_row(&preparation, "compiler request finished", "preparation");
+                    terminal["worker_lane"] = json!(1);
+                    terminal
+                },
+            ],
+            true,
+        ),
     ] {
+        // Keep a valid foreground completion so a timeout cannot mask a missed refusal.
+        rows.push(request_row(
+            &expected,
+            "compiler request started",
+            "foreground",
+        ));
+        rows.push(request_row(
+            &expected,
+            "compiler request finished",
+            "foreground",
+        ));
         let (_file, mut trace) = trace_with_rows(&rows);
         let attempt = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             if allow_background {

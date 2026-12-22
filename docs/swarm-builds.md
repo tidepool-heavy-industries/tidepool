@@ -341,7 +341,7 @@ swarm-build --disk-growth-gib 3 -- just --set native_profile production test-nat
   --expected-count 1 --retain-artifacts --compiler-diagnostics off --output-dir /absolute/evidence/warm
 ```
 
-The two cases under `actor_host::m1_host_tests::eight_actor_performance` use
+The swarm cases under `actor_host::m1_host_tests::eight_actor_performance` use
 eight child actors and ten measured waves. The original
 `production_engine_store_eight_actors_sequential_cells_minimal` gives each
 actor the same expression in a wave. In
@@ -349,7 +349,12 @@ actor the same expression in a wave. In
 captures its own seed during warmup and uses it in ten different expressions.
 Each row records its own request latency and the shared wave duration from
 release to the last provider observation. Count the latter once per wave.
-Compare each workload against the corresponding baseline at the same worker count.
+Compare each workload against its own baseline. Use `--compiler-workers` for
+GHC process count and `--compiler-lanes` for transactions per process. Both
+default to one on the daemon transport. Hold job grants and the total
+transaction count constant to compare two processes against one shared
+process. CPU, GC and allocation deltas reported by concurrent requests
+cover the whole GHC process and can overlap. Do not sum them across lanes.
 For detailed attribution, select the corresponding case without the `_minimal`
 suffix in `//exomonad/host:exomonad_host_measurements_tests`. The warm module also
 provides `production_engine_store_display_attribution_smoke` and its `_minimal`
@@ -357,6 +362,14 @@ counterpart. Each runs the first two real display inputs, one warmup and one
 measured operation, through the same Store and compiler checks. Each family fixes
 its compiler trace profile. The independent `--compiler-diagnostics off`
 switch uses ordinary scratch lifetimes in either family.
+
+To check same-process progress and cancellation use
+`//exomonad/host:exomonad_host_measurements_tests` with
+`--exact actor_host::m1_host_tests::eight_actor_performance::production_engine_store_captured_actor_shared_worker`,
+`--expected-count 1 --compiler-workers 1 --compiler-lanes 2 --foreground-jobs 2 --preparation-jobs 2`.
+The test holds a sibling transaction open after the worker acknowledges its
+start, cancels the other lane and checks a captured display on the rearmed
+lane in the original process.
 
 For context sensitivity use the same full-profile warm module and compare
 `production_engine_store_display_attribution_smoke` with
@@ -367,7 +380,7 @@ All measure the same second cell. The message controls verify the scripted
 history in the provider input. The binding controls demand all declarations
 in the warmup. These single observations are diagnostic.
 
-Add `--transaction-gc-diagnostic` to a retained full run to force a major
+Add `--transaction-gc-diagnostic` to a retained single-lane full run to force a major
 collection before each orderly compiler END. The runner checks the worker
 and daemon observations by process and transaction ordinal. Compare live
 bytes, RSS before and after collection, collection time and worker rotations.

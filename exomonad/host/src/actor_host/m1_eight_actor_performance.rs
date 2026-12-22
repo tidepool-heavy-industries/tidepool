@@ -67,6 +67,16 @@ impl Schedule {
 enum Placement {
     Same,
     Switched,
+    SharedWorker,
+}
+
+impl Placement {
+    fn target(self, index: usize) -> (usize, usize) {
+        match self {
+            Self::Same | Self::Switched => (index, 0),
+            Self::SharedWorker => (0, index),
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -386,6 +396,17 @@ async fn production_engine_store_captured_actor_switched_worker() {
     .await
 }
 
+#[tokio::test]
+#[ignore = "requires a full-profile daemon with one worker and two concurrent transactions"]
+async fn production_engine_store_captured_actor_shared_worker() {
+    measure_campaign(
+        MeasurementProfile::Full,
+        Schedule::Distinct,
+        Some(Placement::SharedWorker),
+    )
+    .await
+}
+
 async fn measure_campaign(
     profile: MeasurementProfile,
     schedule: Schedule,
@@ -410,8 +431,10 @@ async fn measure_campaign(
     require_owned_daemon(&boots[0]);
     assert_eq!(boots[0]["producer"], endpoint.producer_hex());
     let epoch = boots[0]["daemon_epoch"].as_str().unwrap();
-    if placement.is_some() {
-        assert_eq!(boots[0]["workers"], 2);
+    if let Some(arm) = placement {
+        let (last_worker, last_lane) = arm.target(1);
+        assert_eq!(boots[0]["workers"], last_worker + 1);
+        assert_eq!(boots[0]["lanes"], last_lane + 1);
     }
     let clients = ClientRequests::for_profile(profile);
     clients
@@ -523,7 +546,7 @@ async fn measure_campaign(
         trace.read();
     }
     // Each arm starts a fresh daemon and the same captured siblings. Give
-    // worker 1 its own binding history before worker 0 runs the primary prefix.
+    // the second transaction slot its own binding history before the primary prefix.
     let waves = match placement {
         None => (0..=PER_ACTOR)
             .map(|sequence| (sequence, None))
@@ -531,15 +554,24 @@ async fn measure_campaign(
         Some(arm) => vec![
             (0, Some((1, 1))),
             (0, Some((0, 0))),
-            (
-                1,
-                Some((0, usize::from(matches!(arm, Placement::Switched)))),
-            ),
+            (1, Some((0, usize::from(!matches!(arm, Placement::Same))))),
         ],
     };
     for (sequence, placement_step) in waves {
         let lease = if let Some((actor, slot)) = placement_step {
-            let lease = IdleWorker::leave_available(slot, &mut trace, epoch, &mut pids).await;
+            let lease = IdleTransaction::leave_available(
+                placement.unwrap(),
+                slot,
+                &mut trace,
+                epoch,
+                &mut pids,
+            )
+            .await;
+            if sequence > 0 && matches!(placement, Some(Placement::SharedWorker)) {
+                // Cancel the selected channel while its sibling holds a transaction.
+                // The next display must use the rearmed lane and the original World.
+                cancel_before_display(&mut trace, pids[slot].unwrap(), slot).await;
+            }
             released_at = Some(Instant::now());
             transport
                 .placement
@@ -577,10 +609,20 @@ async fn measure_campaign(
             let (actor, slot) = placement_step.unwrap();
             assert_eq!(observed.cell.actor, actor);
             let rows = lease.close(&mut trace).await;
+            if sequence > 0 && matches!(placement, Some(Placement::SharedWorker)) {
+                let checks = rows
+                    .iter()
+                    .filter(|row| {
+                        row["message"] == "compiler request finished"
+                            && row["request_mode"] == "ensure_exact_inputs"
+                    })
+                    .count();
+                assert_eq!(checks, 1, "lane handoff must reuse the resident world");
+            }
             Some(placement_observation(
                 &rows,
                 &clients.requests(&observed.cell.operation),
-                slot,
+                placement.unwrap().target(slot),
                 pids[slot].unwrap(),
                 &boots[0],
                 &mut completed,
@@ -770,16 +812,16 @@ async fn measure_campaign(
     }
 }
 
-// BEGIN can be accepted before the worker dequeues it. Hold both real
-// transactions, then wait for the selected slot's permit to be released.
-// The other transaction issues no compiler request during the measured cell.
-struct IdleWorker {
+// Hold both transactions through the worker's BEGIN acknowledgements. Release
+// only the selected permit until the provider receives the display. In the
+// shared arm this proves the second transaction runs inside the first's lifetime.
+struct IdleTransaction {
     transaction: CompilerTransaction,
-    slot: usize,
+    position: (usize, usize),
     admission: u64,
 }
 
-impl IdleWorker {
+impl IdleTransaction {
     async fn through(trace: &mut DaemonTrace, event: impl Fn(&Value) -> bool) -> Vec<Value> {
         tokio::time::timeout(Duration::from_secs(30), async {
             let mut rows = Vec::new();
@@ -797,7 +839,12 @@ impl IdleWorker {
         .expect("owned daemon observed the transaction barrier")
     }
 
-    async fn acquire(trace: &mut DaemonTrace, epoch: &str, pids: &mut [Option<u64>; 2]) -> Self {
+    async fn acquire(
+        arm: Placement,
+        trace: &mut DaemonTrace,
+        epoch: &str,
+        pids: &mut [Option<u64>; 2],
+    ) -> Self {
         let transaction = tokio::task::spawn_blocking(|| {
             ExtractCmd::new()
                 .unwrap()
@@ -809,7 +856,10 @@ impl IdleWorker {
         .await
         .unwrap();
         let dequeue = |row: &Value| row["message"] == "compiler job dequeued";
-        let rows = Self::through(trace, dequeue).await;
+        let rows = Self::through(trace, |row| {
+            row["message"] == "compiler transaction started"
+        })
+        .await;
         let grants = rows.iter().filter(|row| dequeue(row)).collect::<Vec<_>>();
         assert_eq!(grants.len(), 1, "exclusive idle transaction");
         let grant = grants[0];
@@ -819,17 +869,29 @@ impl IdleWorker {
         assert_eq!(grant["compiler_jobs"], 2);
         assert_eq!(grant["compiler_capabilities"], 2);
         let slot = grant["worker_slot"].as_u64().unwrap() as usize;
+        let lane = grant["worker_lane"].as_u64().unwrap() as usize;
+        let index = (0..2)
+            .find(|&i| arm.target(i) == (slot, lane))
+            .expect("declared worker and lane");
         let pid = grant["worker_pid"].as_u64().unwrap();
+        let admission = grant["admission_id"].as_u64().unwrap();
+        assert!(rows
+            .iter()
+            .any(|row| row["message"] == "compiler transaction started"
+                && row["admission_id"] == admission
+                && row["worker_slot"] == slot
+                && row["worker_lane"] == lane
+                && row["worker_pid"] == pid));
         assert!(pid > 0);
         assert_eq!(
-            *pids[slot].get_or_insert(pid),
+            *pids[index].get_or_insert(pid),
             pid,
             "worker rotated during controlled history"
         );
         Self {
             transaction,
-            slot,
-            admission: grant["admission_id"].as_u64().unwrap(),
+            position: (slot, lane),
+            admission,
         }
     }
 
@@ -841,22 +903,24 @@ impl IdleWorker {
         Self::through(trace, |row| {
             row["message"] == "compiler resources released"
                 && row["admission_id"] == self.admission
-                && row["worker_slot"] == self.slot
+                && row["worker_slot"] == self.position.0
+                && row["worker_lane"] == self.position.1
         })
         .await
     }
 
     async fn leave_available(
+        arm: Placement,
         slot: usize,
         trace: &mut DaemonTrace,
         epoch: &str,
         pids: &mut [Option<u64>; 2],
     ) -> Self {
-        let first = Self::acquire(trace, epoch, pids).await;
-        let second = Self::acquire(trace, epoch, pids).await;
-        assert_ne!(first.slot, second.slot);
-        assert_ne!(pids[0], pids[1]);
-        let (selected, idle) = if first.slot == slot {
+        let first = Self::acquire(arm, trace, epoch, pids).await;
+        let second = Self::acquire(arm, trace, epoch, pids).await;
+        assert_ne!(first.position, second.position);
+        assert_eq!(pids[0] == pids[1], matches!(arm, Placement::SharedWorker));
+        let (selected, idle) = if first.position == arm.target(slot) {
             (first, second)
         } else {
             (second, first)
@@ -866,10 +930,62 @@ impl IdleWorker {
     }
 }
 
+async fn cancel_before_display(trace: &mut DaemonTrace, pid: u64, expected_lane: usize) {
+    use tidepool_extract_cmd::{
+        with_compiler_transaction_cancellable, CompilerCloseReasonDiagnostic,
+        CompilerRetirementDiagnostic, CompilerTransactionCancellation, CompilerWorkerDiagnostic,
+    };
+    let close = tokio::task::spawn_blocking(|| {
+        let cancel = CompilerTransactionCancellation::new();
+        let mut observed = None;
+        let result = with_compiler_transaction_cancellable(
+            cancel.clone(),
+            |close| observed = Some(close),
+            || {
+                let parsed =
+                    tidepool_runtime::session::classify_block(&["let probe = True"], &mut |_| {
+                        panic!("classification must stay inside the outer transaction")
+                    })
+                    .unwrap();
+                assert_eq!(parsed.len(), 1);
+                assert_eq!(parsed[0].binders, ["probe"]);
+                cancel.cancel();
+            },
+        );
+        assert_eq!(observed.as_ref(), Some(&result.close));
+        result.close.diagnostic()
+    })
+    .await
+    .unwrap();
+    assert!(close.resources_retired);
+    assert_eq!(close.reason, Some(CompilerCloseReasonDiagnostic::Cancelled));
+    let Some(CompilerRetirementDiagnostic::DaemonObserved {
+        admission_id,
+        worker: CompilerWorkerDiagnostic::LaneRetired { lane },
+        termination_error: None,
+        ..
+    }) = close.retirement
+    else {
+        panic!("expected a confirmed lane cancellation, observed {close:?}");
+    };
+    assert_eq!(lane as usize, expected_lane);
+    let rows = IdleTransaction::through(trace, |row| {
+        row["message"] == "compiler resources released" && row["admission_id"] == admission_id
+    })
+    .await;
+    assert!(rows
+        .iter()
+        .any(|row| row["message"] == "compiler request finished"
+            && row["admission_id"] == admission_id
+            && row["worker_pid"] == pid
+            && row["worker_lane"] == lane
+            && row["exit_code"] == 0));
+}
+
 fn placement_observation(
     rows: &[Value],
     requests: &[CompilerInvocation],
-    slot: usize,
+    (slot, lane): (usize, usize),
     pid: u64,
     startup: &Value,
     completed: &mut HashSet<CompilerInvocation>,
@@ -891,6 +1007,7 @@ fn placement_observation(
             assert_eq!(row["transport"], "daemon");
             assert_eq!(row["exit_code"], 0);
             assert_eq!(row["worker"], slot);
+            assert_eq!(row["worker_lane"], lane);
             assert_eq!(row["worker_pid"], pid);
             assert_eq!(row["compiler_workload"], "foreground");
             assert_eq!(row["compiler_jobs"], 2);
@@ -950,6 +1067,6 @@ fn placement_observation(
         counts.contains_key("world.cell.canonical_recovery_roots"),
         "missing full-profile canonical counts"
     );
-    json!({"worker_slot":slot, "worker_pid":pid, "jobs":2, "capabilities":2, "service":service,
+    json!({"worker_slot":slot, "worker_lane":lane, "worker_pid":pid, "jobs":2, "capabilities":2, "service":service,
         "world_prepare_counts":counts, "world_prepare_summaries":summaries})
 }

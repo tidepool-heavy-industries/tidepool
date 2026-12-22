@@ -749,7 +749,7 @@ fn compiler_workload(row: &Value) -> &str {
     workload
 }
 
-fn grant_and_slot(row: &Value) -> (u64, u64, u64) {
+fn grant_and_slot(row: &Value) -> (u64, u64, u64, u64) {
     let jobs = row["compiler_jobs"]
         .as_u64()
         .unwrap_or_else(|| panic!("compiler trace lacks a numeric compiler_jobs grant: {row}"));
@@ -763,7 +763,10 @@ fn grant_and_slot(row: &Value) -> (u64, u64, u64) {
         jobs > 0 && capabilities > 0,
         "compiler request requires a positive grant: {row}"
     );
-    (jobs, capabilities, slot)
+    let lane = row["worker_lane"]
+        .as_u64()
+        .unwrap_or_else(|| panic!("compiler trace lacks a numeric worker lane: {row}"));
+    (jobs, capabilities, slot, lane)
 }
 
 fn validate_terminal(row: &Value) {
@@ -831,6 +834,35 @@ pub(super) struct PreparationBackground {
     pub(super) terminal_index: usize,
     pub(super) started: Value,
     pub(super) finished: Value,
+}
+
+impl PreparationBackground {
+    fn report(&self) -> Value {
+        json!({
+            "schema":1,
+            "runner_id":"warm_cell",
+            "kind":"compiler_preparation_background",
+            "index":self.start_index,
+            "terminal_index":self.terminal_index,
+            "daemon_epoch":self.finished["daemon_epoch"],
+            "daemon_pid":self.finished["daemon_pid"],
+            "physical_identity":self.invocation,
+            "started":self.started,
+            "terminal":self.finished,
+            "service_evidence":{
+                "worker_pid":self.finished["worker_pid"],
+                "worker_slot":self.finished["worker"],
+                "worker_lane":self.finished["worker_lane"],
+                "compiler_jobs":self.finished["compiler_jobs"],
+                "compiler_capabilities":self.finished["compiler_capabilities"],
+                "served":self.finished["served"],
+                "elapsed_ms":self.finished["elapsed_ms"],
+                "exit_code":self.finished["exit_code"],
+                "followed_rotation":self.finished["followed_rotation"]
+            },
+            "attribution":"separate-from-foreground-cell"
+        })
+    }
 }
 
 impl DaemonTrace {
@@ -1409,32 +1441,7 @@ async fn measure_warm_display_cells(profile: MeasurementProfile, campaign: Campa
                 })
             );
             for background in completion.preparation_background {
-                eprintln!(
-                    "resident-performance-background {}",
-                    json!({
-                        "schema":1,
-                        "runner_id":"warm_cell",
-                        "kind":"compiler_preparation_background",
-                        "index":background.start_index,
-                        "terminal_index":background.terminal_index,
-                        "daemon_epoch":epoch,
-                        "daemon_pid":daemon_pid,
-                        "physical_identity":background.invocation,
-                        "started":background.started,
-                        "terminal":background.finished,
-                        "service_evidence":{
-                            "worker_pid":background.finished["worker_pid"],
-                            "worker_slot":background.finished["worker"],
-                            "compiler_jobs":background.finished["compiler_jobs"],
-                            "compiler_capabilities":background.finished["compiler_capabilities"],
-                            "served":background.finished["served"],
-                            "elapsed_ms":background.finished["elapsed_ms"],
-                            "exit_code":background.finished["exit_code"],
-                            "followed_rotation":background.finished["followed_rotation"]
-                        },
-                        "attribution":"separate-from-foreground-cell"
-                    })
-                );
+                eprintln!("resident-performance-background {}", background.report());
             }
         } else {
             eprintln!(
@@ -1466,32 +1473,7 @@ async fn measure_warm_display_cells(profile: MeasurementProfile, campaign: Campa
         .final_preparation_drain(&epoch, &daemon_pid, measured_cells - 1)
         .await
     {
-        eprintln!(
-            "resident-performance-background {}",
-            json!({
-                "schema":1,
-                "runner_id":"warm_cell",
-                "kind":"compiler_preparation_background",
-                "index":background.start_index,
-                "terminal_index":background.terminal_index,
-                "daemon_epoch":epoch,
-                "daemon_pid":daemon_pid,
-                "physical_identity":background.invocation,
-                "started":background.started,
-                "terminal":background.finished,
-                "service_evidence":{
-                    "worker_pid":background.finished["worker_pid"],
-                    "worker_slot":background.finished["worker"],
-                    "compiler_jobs":background.finished["compiler_jobs"],
-                    "compiler_capabilities":background.finished["compiler_capabilities"],
-                    "served":background.finished["served"],
-                    "elapsed_ms":background.finished["elapsed_ms"],
-                    "exit_code":background.finished["exit_code"],
-                    "followed_rotation":background.finished["followed_rotation"]
-                },
-                "attribution":"separate-from-foreground-cell"
-            })
-        );
+        eprintln!("resident-performance-background {}", background.report());
     }
 }
 
