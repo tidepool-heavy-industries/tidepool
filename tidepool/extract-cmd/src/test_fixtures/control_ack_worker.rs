@@ -58,7 +58,10 @@ fn main() {
         return;
     }
     if std::env::args().any(|arg| arg == "--worker-loop-v4") {
+        // Exercise post-cancellation RSS settlement with a real resident set.
+        let live = (phase == 28).then(|| vec![1u8; 4 * 1024 * 1024]);
         serve_lanes(directory);
+        std::hint::black_box(live);
         return;
     }
     let first_worker = std::fs::OpenOptions::new()

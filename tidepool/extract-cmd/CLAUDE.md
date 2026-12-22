@@ -123,8 +123,9 @@ stops receiving grants until its replacement boots. The direct and
 single-lane worker loops use v3.
 
 One accept owner checks epoch and deployment fences, then routes through
-bounded lane queues. The lowest live lane remains available for foreground
-work. An eligible idle lane on a hinted process wins, then any eligible idle
+bounded lane queues. Foreground reserves the first lane on an available
+process that is free of preparation work. Recompute that choice as processes
+drain. An eligible idle lane on a hinted process wins, then any eligible idle
 lane. Under saturation shared workers refuse admission temporarily. Serial
 workers permit one pending foreground job behind another foreground job.
 A location denotes a process incarnation, and `worker_lane` identifies the
@@ -204,10 +205,17 @@ and current memory remaining after host/cgroup headroom. Explicit `--workers`
 selects count; `--rss-ceiling-mb` remains a settled-request rotation threshold,
 not live admission. Startup rejects a pool whose measured warm-worker footprint
 cannot fit its actual budget, before spawning workers or publishing a socket.
-Live admission counts idle retained RSS and the remaining growth to the measured
-warm footprint, separately from RSS rotation. Logs retain sizing and each admitted
-slot, workload, jobs and capabilities. This extends the daemon's existing owner;
-there is no second supervisor, global budget registry or jobserver.
+Each process owns one memory charge across its lanes. Live admission sums
+each process's remaining growth to the warm footprint against current
+headroom. For the pool budget it charges at least that footprint per process
+and retains any excess RSS until confirmed retirement. Unconfirmed workers
+keep their charge. Excess waiting for a drain causes temporary backpressure.
+
+The process owner checks the settled footprint even on lane cancellation.
+If a sibling is running, an oversized sample pauses new grants until a final
+quiescent observation. Excess above the ceiling or pool budget at that point,
+or missing RSS evidence, causes rotation. Logs retain sizing and each admitted
+slot, workload, jobs and capabilities.
 
 Mutable GHC interface/object products are private to a daemon epoch and worker
 lane below the requested logical build-products root. Successive requests and

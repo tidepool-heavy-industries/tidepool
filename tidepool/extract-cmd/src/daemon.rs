@@ -49,7 +49,7 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, ExitStatus, Output, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -138,13 +138,13 @@ pub(super) const DEFAULT_FOREGROUND_JOBS: usize = 2;
 const WARM_WORKER_MB: u64 = crate::SESSION_WORKER_RSS_CEILING_MB;
 /// Total resident-worker RSS budget a `--persistent` daemon sizes its worker
 /// pool from. The worker *count* is derived from this budget, not fixed:
-/// `worker_count_from_budget` picks as many `WARM_WORKER_MB` slots as the
+/// `worker_sizing_from_budget` picks as many `WARM_WORKER_MB` slots as the
 /// budget supports, up to `DEFAULT_WORKER_COUNT`, so the ceiling each slot
 /// gets (`budget / worker_count`) never drops below the figure a worker
 /// needs to actually stay warm. `--workers` and `--rss-ceiling-mb` keep their
 /// old meanings and, when given explicitly, override the derived figures.
 ///
-/// This is a CEILING on the default, not a fixed figure: `default_memory_budget_mb`
+/// This is a CEILING on the default, not a fixed figure: `budget_from_available`
 /// derives the actual default from memory available at daemon start, so two
 /// compiler daemons that size themselves independently (this repo's own
 /// persistent test daemon and an unrelated caller's, such as one Exomonad
@@ -156,7 +156,7 @@ const WARM_WORKER_MB: u64 = crate::SESSION_WORKER_RSS_CEILING_MB;
 /// `WARM_WORKER_MB` (7 GiB) per worker, leaving roughly 10 GiB for the
 /// concurrent native build issuing those `ghc-heavy` requests
 /// alongside the pool. A shared box sizes its worker count down on its own
-/// (see `worker_count_from_budget`); passing `--workers 2` remains available
+/// (see `worker_sizing_from_budget`); passing `--workers 2` remains available
 /// for a caller that wants to pin it.
 const DEFAULT_MEMORY_BUDGET_MB: u64 = 21 * 1024;
 /// Memory reserved out of what's available at daemon start, never claimed by
@@ -182,12 +182,6 @@ const MINIMUM_MEMORY_BUDGET_MB: u64 = 2 * 1024;
 /// Startup and admission additionally constrain this estimate using the
 /// resource observer's enclosing cgroup limits and live headroom. Observation
 /// adds no cross-process budget registry alongside command-resource admission.
-fn default_memory_budget_mb() -> u64 {
-    budget_from_available(available_memory_mb())
-}
-
-/// Pure sizing rule, split out from the `/proc` read so it can be tested
-/// without a real machine's memory state.
 fn budget_from_available(available_mb: Option<u64>) -> u64 {
     match available_mb {
         Some(available) => DEFAULT_MEMORY_BUDGET_MB
@@ -702,7 +696,8 @@ impl Read for TransactionReader<'_> {
 }
 
 fn read_transaction_event(reader: &mut impl Read) -> Result<TransactionEvent, DaemonError> {
-    read_transaction_event_with_budget(reader, &mut MAX_RESPONSE_PAYLOAD_BYTES)
+    let mut remaining = MAX_RESPONSE_PAYLOAD_BYTES;
+    read_transaction_event_with_budget(reader, &mut remaining)
 }
 
 fn read_transaction_event_with_budget(
@@ -859,7 +854,8 @@ impl DaemonTransaction {
         self.worker_location.as_ref()
     }
     fn read_event(&mut self, deadline: Instant) -> Result<TransactionEvent, DaemonError> {
-        self.read_event_with_budget(deadline, &mut MAX_RESPONSE_PAYLOAD_BYTES)
+        let mut remaining = MAX_RESPONSE_PAYLOAD_BYTES;
+        self.read_event_with_budget(deadline, &mut remaining)
     }
     fn read_event_with_budget(
         &mut self,
@@ -1972,7 +1968,8 @@ fn read_response_frame<R: Read>(r: &mut R, remaining: &mut u32) -> Result<Vec<u8
 pub(crate) fn decode_response<R: Read>(
     r: &mut R,
 ) -> Result<ReceivedCompilerDiagnostic, DaemonError> {
-    decode_response_with_budget(r, &mut MAX_RESPONSE_PAYLOAD_BYTES)
+    let mut remaining = MAX_RESPONSE_PAYLOAD_BYTES;
+    decode_response_with_budget(r, &mut remaining)
 }
 
 fn decode_response_with_budget<R: Read>(
@@ -2066,30 +2063,94 @@ enum RequestStep {
     Malformed,
 }
 
-/// What `serve`'s accept loop does after a connection has been serviced.
+/// One policy per process. Transaction lanes never own a second memory
+/// budget and cannot independently reboot the process.
+struct ProcessPolicy<'a> {
+    resources: &'a ResourceAdmission,
+    slot: usize,
+    run_id: &'a str,
+    rotate_after: u64,
+    rss_ceiling_mb: u64,
+}
+
+impl ProcessPolicy<'_> {
+    fn boot(&self, worker: &Worker) {
+        let rss = worker_rss_mb_logged(self.run_id, worker.pid());
+        self.resources
+            .publish_process(self.slot, worker.instance, rss);
+    }
+
+    fn settle(&self, pid: u32, served: u64, quiescent: bool, early_replacements: &mut u64) -> bool {
+        let rss = worker_rss_mb(pid).map_err(|error| {
+            tracing::warn!(run_id=self.run_id, pid, %error, "unknown settled worker RSS, draining");
+        }).ok();
+        if std::env::var("TIDEPOOL_TRANSACTION_GC_DIAGNOSTIC").as_deref() == Ok("1") {
+            tracing::info!(
+                run_id = self.run_id,
+                worker_pid = pid,
+                worker_slot = self.slot,
+                worker_rss_mb = rss,
+                boundary = "orderly_end",
+                "compiler worker RSS after transaction GC diagnostic"
+            );
+        }
+        let count_limit = served >= self.rotate_after;
+        let rotate = self.resources.settle_process(
+            self.slot,
+            rss,
+            self.rss_ceiling_mb,
+            count_limit,
+            quiescent,
+        );
+        if rotate {
+            tracing::info!(
+                run_id = self.run_id,
+                worker_slot = self.slot,
+                worker_pid = pid,
+                served,
+                rotate_after = self.rotate_after,
+                worker_rss_mb = rss,
+                rss_ceiling_mb = self.rss_ceiling_mb,
+                budget_mb = self.resources.memory_budget_mb,
+                "replacing compiler worker"
+            );
+            if !count_limit && served < EARLY_REPLACEMENT_SERVED_THRESHOLD {
+                *early_replacements += 1;
+                tracing::warn!(
+                    run_id = self.run_id,
+                    served,
+                    worker_rss_mb = rss,
+                    rss_ceiling_mb = self.rss_ceiling_mb,
+                    worker_slot = self.slot,
+                    early_replacements = *early_replacements,
+                    "memo loss: worker replaced for RSS after serving only a few requests"
+                );
+            }
+        }
+        rotate
+    }
+}
+
+#[derive(Clone, Copy)]
+enum WorkerRelease {
+    Healthy,
+    Reaped,
+}
+
 enum ConnectionOutcome {
-    Continue,
-    Retire,
+    Released(WorkerRelease),
     Quarantine(WorkerAbortRetirement),
 }
 
-/// Owns the pinned-worker portion of one connection's lifecycle: begin the
-/// worker transaction, serve one or more requests supplied by `next_request`,
-/// end the transaction, and apply failure replacement and RSS/served
-/// rotation. A plain (non-transaction) connection is served as a
-/// one-request transaction — `transaction` is false and `next_request`
-/// yields exactly one request — so both shapes share one lifecycle, one set
-/// of start/finish log records (`transaction` distinguishes them), and one
-/// rotation policy. `connection` is owned so a failure can close it
-/// immediately, before the worker is replaced: an accepted request stays
-/// indeterminate and must never be replayed.
+/// BEGIN through END or confirmed retirement. A one-shot job has one
+/// request inside the same extent. Only the process owner can publish
+/// memory, drain remaining transactions and replace the child.
 #[allow(clippy::too_many_arguments)]
 fn service_transaction(
     mut connection: UnixStream,
     worker: &mut impl WorkerTransport,
     worker_slot: usize,
     transaction_ordinal: u64,
-    prepared: &PreparedWorker,
     config: &DaemonConfig,
     run_id: &str,
     epoch: &[u8; 32],
@@ -2098,12 +2159,9 @@ fn service_transaction(
     workload: CompileWorkload,
     grant: ExecutionGrant,
     request_deadline: Duration,
-    rotate_after: u64,
-    rss_ceiling_mb: u64,
     transaction: bool,
     served: &mut u64,
     followed_rotation: &mut bool,
-    early_replacements: &mut u64,
     mut next_request: impl FnMut(&mut UnixStream) -> RequestStep,
 ) -> Result<ConnectionOutcome, FrontendError> {
     let compiler_workload = match workload {
@@ -2395,16 +2453,16 @@ fn service_transaction(
         if !config.persistent {
             return Err(error);
         }
-        if matches!(
-            retirement.worker,
-            crate::CompilerWorkerRetirement::LaneRetired(_)
-        ) {
-            return Ok(ConnectionOutcome::Continue);
-        }
-        worker.replace(prepared, false)?;
-        *served = 0;
-        *followed_rotation = true;
-        return Ok(ConnectionOutcome::Continue);
+        return Ok(ConnectionOutcome::Released(
+            if matches!(
+                retirement.worker,
+                crate::CompilerWorkerRetirement::LaneRetired(_)
+            ) {
+                WorkerRelease::Healthy
+            } else {
+                WorkerRelease::Reaped
+            },
+        ));
     }
     if transaction && orderly_end {
         log_send_failure(
@@ -2423,56 +2481,7 @@ fn service_transaction(
         }
     }
     drop(connection);
-    let worker_rss = worker_rss_mb_logged(run_id, worker.pid());
-    if std::env::var("TIDEPOOL_TRANSACTION_GC_DIAGNOSTIC").as_deref() == Ok("1") {
-        tracing::info!(
-            run_id,
-            worker_pid = worker.pid(),
-            worker_slot,
-            transaction_ordinal,
-            worker_rss_mb = worker_rss,
-            boundary = "orderly_end",
-            "compiler worker RSS after transaction GC diagnostic"
-        );
-    }
-    let rss_replacement = worker_rss > rss_ceiling_mb;
-    if *served >= rotate_after || rss_replacement {
-        // Replacing the worker discards its module memo. The slot retains
-        // its disk products across the reaped child replacement.
-        tracing::info!(
-            run_id,
-            served = *served,
-            rotate_after,
-            worker_rss_mb = worker_rss,
-            rss_ceiling_mb,
-            transaction,
-            "replacing compiler worker"
-        );
-        if rss_replacement && *served < EARLY_REPLACEMENT_SERVED_THRESHOLD {
-            *early_replacements += 1;
-            tracing::warn!(
-                run_id,
-                served = *served,
-                worker_rss_mb = worker_rss,
-                rss_ceiling_mb,
-                worker_slot,
-                early_replacements = *early_replacements,
-                "memo loss: worker replaced for RSS after serving only a few requests"
-            );
-        }
-        if config.persistent {
-            // Long-lived composition roots keep the protocol endpoint stable
-            // while bounding GHC state. The worker executable is boot-pinned
-            // by `PreparedWorker`, so replacing only this child does not
-            // change the endpoint's producer.
-            worker.replace(prepared, true)?;
-            *served = 0;
-            *followed_rotation = true;
-            return Ok(ConnectionOutcome::Continue);
-        }
-        return Ok(ConnectionOutcome::Retire);
-    }
-    Ok(ConnectionOutcome::Continue)
+    Ok(ConnectionOutcome::Released(WorkerRelease::Healthy))
 }
 
 fn validate_worker_footprint(workers: usize, budget_mb: u64) -> Result<(), FrontendError> {
@@ -2641,7 +2650,7 @@ fn serve_inner(
     let rotate_after = config.rotate_after.unwrap_or(DEFAULT_ROTATE_AFTER);
     let available_mb = available_memory_mb();
     let capacity = crate::resources::capacity();
-    let budget_mb = default_memory_budget_mb().min(capacity.memory_mb);
+    let budget_mb = budget_from_available(available_mb).min(capacity.memory_mb);
     let sizing = worker_sizing_from_budget(budget_mb);
     // Ordinary (non-`--persistent`) daemon mode always runs a single worker
     // and ignores `--workers` — see `DEFAULT_WORKER_COUNT`'s doc comment for
@@ -2763,6 +2772,7 @@ fn serve_inner(
         &epoch,
         &producer,
         worker_count,
+        budget_mb,
         rotate_after,
         rss_ceiling_mb,
         request_deadline,
@@ -2809,29 +2819,99 @@ enum SlotOccupancy {
 /// existing worker pool owns its release, including failed acceptance and panic.
 #[derive(Default)]
 struct ResourceUsage {
-    jobs: usize,
-    preparation: usize,
-    foreground: usize,
     cpus: usize,
     preparation_cpus: usize,
     slots: Vec<SlotOccupancy>,
     processes: Vec<ProcessUsage>,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum ProcessState {
+    #[default]
+    Available,
+    Draining,
+    Quarantined,
+    Released,
+}
+
 #[derive(Clone, Default)]
 struct ProcessUsage {
     instance: Option<[u8; 32]>,
-    draining: bool,
+    state: ProcessState,
+    rss_mb: u64,
     cpus: usize,
     preparation_cpus: usize,
+}
+
+impl ProcessUsage {
+    fn alive(&self) -> bool {
+        matches!(self.state, ProcessState::Available | ProcessState::Draining)
+    }
+}
+
+/// A retiring process still owns its memory. Its replacement may remove
+/// excess RSS, but no admission can spend that capacity before confirmed reap.
+#[derive(Default)]
+struct Footprint {
+    charged_mb: u64,
+    after_drain_mb: u64,
+    growth_mb: u64,
+}
+
+impl ResourceUsage {
+    #[cfg(test)]
+    fn grant_count(&self, workload: Option<CompileWorkload>) -> usize {
+        self.slots
+            .iter()
+            .map(|slot| match *slot {
+                SlotOccupancy::Idle => 0,
+                SlotOccupancy::Held(class) => {
+                    usize::from(workload.is_none_or(|wanted| wanted == class))
+                }
+                SlotOccupancy::ForegroundWithPending => {
+                    if workload == Some(CompileWorkload::Preparation) {
+                        0
+                    } else {
+                        2
+                    }
+                }
+            })
+            .sum()
+    }
+
+    fn footprint(&self) -> Footprint {
+        let mut total = Footprint::default();
+        for process in &self.processes {
+            if process.state == ProcessState::Released {
+                continue;
+            }
+            let charge = process.rss_mb.max(WARM_WORKER_MB);
+            total.charged_mb += charge;
+            total.after_drain_mb += if process.state == ProcessState::Draining {
+                WARM_WORKER_MB
+            } else {
+                charge
+            };
+            // A quarantined child's RSS cannot pay for a live sibling's
+            // growth. Live headroom already excludes every resident page.
+            if process.alive() {
+                total.growth_mb += WARM_WORKER_MB.saturating_sub(process.rss_mb);
+            }
+        }
+        total
+    }
+}
+
+enum AdmissionBlock {
+    Busy,
+    Refuse(CapacityRefusal),
+    NoWorkers,
 }
 
 struct ResourceAdmission {
     usage: Mutex<ResourceUsage>,
     lanes: usize,
     process_capabilities: usize,
-    worker_rss: Vec<AtomicU64>,
-    alive: Vec<AtomicBool>,
     memory_budget_mb: u64,
     foreground_jobs: usize,
     preparation_jobs: usize,
@@ -2849,7 +2929,6 @@ struct ResourcePermit {
 impl Drop for ResourcePermit {
     fn drop(&mut self) {
         let mut usage = self.owner.usage.lock().unwrap_or_else(|p| p.into_inner());
-        usage.jobs -= 1;
         // A cancelled pending send and a finished predecessor both leave
         // exactly one foreground grant in the slot.
         usage.slots[self.slot] = match usage.slots[self.slot] {
@@ -2863,13 +2942,9 @@ impl Drop for ResourcePermit {
         let cpus = self.grant.capabilities as usize;
         usage.processes[process].cpus -= cpus;
         usage.cpus -= cpus;
-        match self.workload {
-            CompileWorkload::Foreground => usage.foreground -= 1,
-            CompileWorkload::Preparation => {
-                usage.preparation -= 1;
-                usage.processes[process].preparation_cpus -= cpus;
-                usage.preparation_cpus -= cpus;
-            }
+        if self.workload == CompileWorkload::Preparation {
+            usage.processes[process].preparation_cpus -= cpus;
+            usage.preparation_cpus -= cpus;
         }
         drop(usage);
         if let Some((epoch, admission)) = self.identity {
@@ -2937,50 +3012,54 @@ impl ResourceAdmission {
             } else {
                 cpus.min(foreground_jobs.saturating_mul(lanes).max(preparation_jobs))
             },
-            worker_rss: (0..workers).map(|_| AtomicU64::new(0)).collect(),
-            alive: (0..workers).map(|_| AtomicBool::new(true)).collect(),
             memory_budget_mb,
             foreground_jobs,
             preparation_jobs,
         })
     }
 
+    fn check_capacity(
+        &self,
+        usage: &ResourceUsage,
+        workload: CompileWorkload,
+        capacity: crate::resources::ResourceCapacity,
+    ) -> Result<(), AdmissionBlock> {
+        let live = usage
+            .processes
+            .iter()
+            .filter(|process| process.alive())
+            .count();
+        if live == 0 {
+            return Err(AdmissionBlock::NoWorkers);
+        }
+        if workload == CompileWorkload::Preparation
+            && (live * self.lanes < 2 || capacity.cpus <= self.foreground_jobs)
+        {
+            return Err(AdmissionBlock::Refuse(
+                CapacityRefusal::PreparationUnsupported,
+            ));
+        }
+        let memory = usage.footprint();
+        if memory.growth_mb > capacity.memory_mb || memory.after_drain_mb > self.memory_budget_mb {
+            return Err(AdmissionBlock::Refuse(CapacityRefusal::MemoryUnavailable));
+        }
+        if memory.charged_mb > self.memory_budget_mb {
+            return Err(AdmissionBlock::Busy);
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
     fn refusal(
         &self,
         workload: CompileWorkload,
         capacity: crate::resources::ResourceCapacity,
     ) -> Option<CapacityRefusal> {
-        let live_workers = self
-            .alive
-            .iter()
-            .filter(|alive| alive.load(Ordering::Acquire))
-            .count();
-        if workload == CompileWorkload::Preparation
-            && (live_workers * self.lanes < 2
-                || capacity.cpus <= capacity.cpus.min(self.foreground_jobs))
-        {
-            return Some(CapacityRefusal::PreparationUnsupported);
+        let usage = self.usage.lock().unwrap();
+        match self.check_capacity(&usage, workload, capacity) {
+            Err(AdmissionBlock::Refuse(reason)) => Some(reason),
+            _ => None,
         }
-        (!self.memory_available(capacity)).then_some(CapacityRefusal::MemoryUnavailable)
-    }
-
-    // RSS and its remaining warm-up allowance belong to a process, independent
-    // of how many lanes it admits. Include idle residents in both observations.
-    fn memory_available(&self, capacity: crate::resources::ResourceCapacity) -> bool {
-        let resident: u64 = self
-            .worker_rss
-            .iter()
-            .map(|rss| rss.load(Ordering::Acquire))
-            .sum();
-        let projected: u64 = self
-            .worker_rss
-            .iter()
-            .zip(&self.alive)
-            .filter(|(_, alive)| alive.load(Ordering::Acquire))
-            .map(|(rss, _)| rss.load(Ordering::Acquire).max(WARM_WORKER_MB))
-            .sum();
-        projected <= self.memory_budget_mb
-            && projected <= capacity.memory_mb.saturating_add(resident)
     }
 
     #[cfg(test)]
@@ -2992,46 +3071,92 @@ impl ResourceAdmission {
         self.acquire_with_affinity(workload, capacity, None)
     }
 
-    fn observe_worker(&self, slot: usize, instance: [u8; 32]) {
-        let mut usage = self.usage.lock().unwrap_or_else(|p| p.into_inner());
-        let process = &mut usage.processes[slot];
-        process.instance = Some(instance);
-        process.draining = false;
-    }
-
-    fn drain_worker(&self, slot: usize) {
-        self.usage
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .processes[slot]
-            .draining = true;
-    }
-
+    #[cfg(test)]
     fn acquire_with_affinity(
         self: &std::sync::Arc<Self>,
         workload: CompileWorkload,
         capacity: crate::resources::ResourceCapacity,
         hint: Option<&crate::CompilerWorkerLocation>,
     ) -> Option<ResourcePermit> {
+        self.reserve(workload, capacity, hint).ok()
+    }
+
+    fn publish_process(&self, slot: usize, instance: [u8; 32], rss_mb: u64) {
         let mut usage = self.usage.lock().unwrap_or_else(|p| p.into_inner());
+        let process = &mut usage.processes[slot];
+        process.instance = Some(instance);
+        process.rss_mb = rss_mb;
+        process.state = ProcessState::Available;
+    }
+
+    fn retire_process(&self, slot: usize, state: ProcessState) {
+        let mut usage = self.usage.lock().unwrap_or_else(|p| p.into_inner());
+        usage.processes[slot].state = state;
+    }
+
+    // Publish the process charge and its capacity decision together. An
+    // explicit high ceiling can use slack in the pool, never strand it.
+    // A sibling may be at the peak of an allocation. Stop new grants and
+    // remeasure as the last transaction settles before discarding its memo.
+    fn settle_process(
+        &self,
+        slot: usize,
+        rss_mb: Option<u64>,
+        ceiling_mb: u64,
+        rotate: bool,
+        quiescent: bool,
+    ) -> bool {
+        let mut usage = self.usage.lock().unwrap_or_else(|p| p.into_inner());
+        let process = &mut usage.processes[slot];
+        if let Some(rss) = rss_mb {
+            process.rss_mb = rss;
+        }
+        if !quiescent && process.state == ProcessState::Draining {
+            return rotate;
+        }
+        process.state = ProcessState::Available;
+        let oversized = rss_mb.is_none_or(|rss| {
+            rss > ceiling_mb
+                || (rss > WARM_WORKER_MB
+                    && usage.footprint().after_drain_mb > self.memory_budget_mb)
+        });
+        if rotate || oversized {
+            usage.processes[slot].state = ProcessState::Draining;
+        }
+        rotate || (oversized && quiescent)
+    }
+
+    fn reserve(
+        self: &std::sync::Arc<Self>,
+        workload: CompileWorkload,
+        capacity: crate::resources::ResourceCapacity,
+        hint: Option<&crate::CompilerWorkerLocation>,
+    ) -> Result<ResourcePermit, AdmissionBlock> {
+        let mut usage = self.usage.lock().unwrap_or_else(|p| p.into_inner());
+        self.check_capacity(&usage, workload, capacity)?;
+        self.assign(&mut usage, workload, capacity, hint)
+            .ok_or(AdmissionBlock::Busy)
+    }
+
+    fn assign(
+        self: &std::sync::Arc<Self>,
+        usage: &mut ResourceUsage,
+        workload: CompileWorkload,
+        capacity: crate::resources::ResourceCapacity,
+        hint: Option<&crate::CompilerWorkerLocation>,
+    ) -> Option<ResourcePermit> {
         let workers = usage.slots.len();
-        let live = |slot: usize| self.alive[slot / self.lanes].load(Ordering::Acquire);
-        let reserved_slot = (0..workers).find(|&slot| live(slot))?;
-        let live_workers = (0..workers).filter(|&slot| live(slot)).count();
-        // Reserve a foreground lane even while preparation
-        // has spare CPU. A queued foreground job may use the existing pending slot.
-        if workload == CompileWorkload::Preparation
-            && usage.preparation >= live_workers.saturating_sub(1)
-        {
-            return None;
-        }
-        if usage.jobs >= live_workers + 1 {
-            return None;
-        }
+        // A drain can move the foreground reservation. Keep one available
+        // stream for it, skipping lanes already occupied by preparation.
+        // Occupancy itself bounds the queue, even across slot retirement.
+        let reserved_slot = (0..workers).find(|&slot| {
+            usage.processes[slot / self.lanes].state == ProcessState::Available
+                && usage.slots[slot] != SlotOccupancy::Held(CompileWorkload::Preparation)
+        })?;
         let foreground_cpus = capacity.cpus.min(self.foreground_jobs);
         let process_available = |slot: usize| {
             let process = &usage.processes[slot / self.lanes];
-            if process.draining {
+            if process.state != ProcessState::Available {
                 return 0;
             }
             let free = self.process_capabilities.saturating_sub(process.cpus);
@@ -3050,8 +3175,7 @@ impl ResourceAdmission {
             }
         };
         let eligible = |slot| {
-            live(slot)
-                && (workload == CompileWorkload::Foreground || slot != reserved_slot)
+            (workload == CompileWorkload::Foreground || slot != reserved_slot)
                 && process_available(slot) > 0
         };
         let preferred = hint.and_then(|hint| {
@@ -3083,9 +3207,6 @@ impl ResourceAdmission {
         } else {
             return None;
         };
-        if !self.memory_available(capacity) {
-            return None;
-        }
         let mut available = capacity
             .cpus
             .saturating_sub(usage.cpus)
@@ -3112,18 +3233,13 @@ impl ResourceAdmission {
             jobs: cpus as u32,
             capabilities: cpus as u32,
         };
-        usage.jobs += 1;
         usage.slots[slot] = occupancy;
         let process = slot / self.lanes;
         usage.processes[process].cpus += cpus;
         usage.cpus += cpus;
-        match workload {
-            CompileWorkload::Foreground => usage.foreground += 1,
-            CompileWorkload::Preparation => {
-                usage.preparation += 1;
-                usage.processes[process].preparation_cpus += cpus;
-                usage.preparation_cpus += cpus;
-            }
+        if workload == CompileWorkload::Preparation {
+            usage.processes[process].preparation_cpus += cpus;
+            usage.preparation_cpus += cpus;
         }
         Some(ResourcePermit {
             owner: std::sync::Arc::clone(self),
@@ -3232,21 +3348,25 @@ impl Drop for RetainedDaemonWorkers {
 struct ResidentSlot {
     resources: std::sync::Arc<ResourceAdmission>,
     slot: usize,
-    quarantined: bool,
 }
 
 impl ResidentSlot {
     fn quarantine(&mut self) {
-        self.quarantined = true;
-        self.resources.alive[self.slot].store(false, Ordering::Release);
+        self.resources
+            .retire_process(self.slot, ProcessState::Quarantined);
     }
 }
 
 impl Drop for ResidentSlot {
     fn drop(&mut self) {
-        self.resources.alive[self.slot].store(false, Ordering::Release);
-        if !self.quarantined {
-            self.resources.worker_rss[self.slot].store(0, Ordering::Release);
+        let mut usage = self
+            .resources
+            .usage
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let process = &mut usage.processes[self.slot];
+        if process.alive() {
+            process.state = ProcessState::Released;
         }
     }
 }
@@ -3292,12 +3412,6 @@ fn admit_job_observed(
     capacity: crate::resources::ResourceCapacity,
     epoch: DaemonEpoch,
 ) -> Admission {
-    if let Some(reason) = resources.refusal(workload, capacity) {
-        connection
-            .write_all(&[CAPACITY_REFUSAL, reason.wire_tag()])
-            .ok();
-        return Admission::Continue;
-    }
     let permit = if let Some(busy) = ordinary_busy {
         if busy
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
@@ -3314,20 +3428,32 @@ fn admit_job_observed(
         Job::Transaction(_, hint) => hint.as_ref().filter(|hint| hint.epoch() == &epoch.0),
         Job::Request(..) => None,
     };
-    let Some(mut resource_permit) = resources.acquire_with_affinity(workload, capacity, hint)
-    else {
-        if let Job::Request(_, cwd, prepared) = &job {
-            tracing::debug!(
-                compile_request = %compile_request_correlation(cwd, &prepared.request),
-                compiler_workload = match workload {
-                    CompileWorkload::Foreground => "foreground",
-                    CompileWorkload::Preparation => "preparation",
-                },
-                "compiler request waiting for capacity"
-            );
+    let mut resource_permit = match resources.reserve(workload, capacity, hint) {
+        Ok(permit) => permit,
+        Err(AdmissionBlock::Refuse(reason)) => {
+            connection
+                .write_all(&[CAPACITY_REFUSAL, reason.wire_tag()])
+                .ok();
+            return Admission::Continue;
         }
-        write_busy(connection).ok();
-        return Admission::Continue;
+        Err(AdmissionBlock::NoWorkers) => {
+            write_rejected(connection, "compiler daemon stopping").ok();
+            return Admission::NoWorkers;
+        }
+        Err(AdmissionBlock::Busy) => {
+            if let Job::Request(_, cwd, prepared) = &job {
+                tracing::debug!(
+                    compile_request = %compile_request_correlation(cwd, &prepared.request),
+                    compiler_workload = match workload {
+                        CompileWorkload::Foreground => "foreground",
+                        CompileWorkload::Preparation => "preparation",
+                    },
+                    "compiler request waiting for capacity"
+                );
+            }
+            write_busy(connection).ok();
+            return Admission::Continue;
+        }
     };
     let Some(next) = next_admission_id.0.checked_add(1) else {
         write_rejected(connection, "compiler admission identity exhausted").ok();
@@ -3438,6 +3564,7 @@ fn serve_workers(
     epoch: &[u8; 32],
     producer: &[u8; 32],
     worker_count: usize,
+    budget_mb: u64,
     rotate_after: u64,
     rss_ceiling_mb: u64,
     request_deadline: Duration,
@@ -3468,7 +3595,7 @@ fn serve_workers(
         worker_count,
         lanes,
         cpus,
-        default_memory_budget_mb().min(crate::resources::capacity().memory_mb),
+        budget_mb,
         config.foreground_jobs.unwrap_or(DEFAULT_FOREGROUND_JOBS),
         config.preparation_jobs.unwrap_or(4),
     );
@@ -3486,7 +3613,7 @@ fn serve_workers(
             let retirement = retirement.clone();
             slots.push(scope.spawn(move || -> Result<Option<QuarantinedSlot>, FrontendError> {
                 let _dispatch = tracing::dispatcher::set_default(&dispatch);
-                let mut resident = ResidentSlot { resources: std::sync::Arc::clone(&resources), slot, quarantined: false };
+                let mut resident = ResidentSlot { resources: std::sync::Arc::clone(&resources), slot };
                 if lanes > 1 {
                     return serve_shared(
                         config, prepared, run_id, epoch, slot, rotate_after, rss_ceiling_mb,
@@ -3498,7 +3625,8 @@ fn serve_workers(
                     return Err(FrontendError::Daemon("compiler slot has no lane".into()));
                 };
                 let mut worker=Worker::spawn_in_slot(prepared,epoch,slot,Some(retirement),owner.map(|owner|owner.deadline))?;
-                resources.observe_worker(slot, worker.instance);
+                let policy = ProcessPolicy { resources: &resources, slot, run_id, rotate_after, rss_ceiling_mb };
+                policy.boot(&worker);
                 tracing::info!(
                     run_id,
                     daemon_pid = std::process::id(),
@@ -3508,7 +3636,6 @@ fn serve_workers(
                     lanes,
                     "compiler worker ready"
                 );
-                resources.worker_rss[slot].store(worker_rss_mb(worker.child.id()).unwrap_or(0), Ordering::Release);
                 ready_tx.send(worker.package_boot.clone()).ok();
                 drop(ready_tx);
                 let mut served = 0u64;
@@ -3556,7 +3683,6 @@ fn serve_workers(
                         &mut worker,
                         slot,
                         transaction_ordinal,
-                        prepared,
                         config,
                         run_id,
                         epoch,
@@ -3565,25 +3691,16 @@ fn serve_workers(
                         workload,
                         grant,
                         request_deadline,
-                        rotate_after,
-                        rss_ceiling_mb,
                         transaction,
                         &mut served,
                         &mut followed_rotation,
-                        &mut early_replacements,
                         |connection| next_step(connection,transaction,&mut first_request,workload,grant,run_id),
                     );
-                    if worker.instance != prior_worker_instance {
-                        transaction_ordinal = 0;
-                    }
-                    if let Ok(rss) = worker_rss_mb(worker.child.id()) {
-                        resources.worker_rss[slot].store(rss, Ordering::Release);
-                    }
-                    // Publish the successfully booted replacement before an idle
-                    // permit can be observed by affinity admission.
-                    resources.observe_worker(slot, worker.instance);
-                    match outcome {
-                        Ok(ConnectionOutcome::Continue) => { drop(resource_permit); }
+                    let outcome = match outcome {
+                        Ok(ConnectionOutcome::Released(release)) => worker.settle_serial(
+                            &policy, prepared, config.persistent, release, &mut served, &mut followed_rotation, &mut early_replacements,
+                        ),
+                        Err(error) => Err(error),
                         Ok(ConnectionOutcome::Quarantine(retirement)) => {
                             resident.quarantine();
                             drop(job_rx);
@@ -3592,7 +3709,13 @@ fn serve_workers(
                                 _admission_permit: _permit, prior: None,
                             }));
                         }
-                        Ok(ConnectionOutcome::Retire) => {
+                    };
+                    if worker.instance != prior_worker_instance {
+                        transaction_ordinal = 0;
+                    }
+                    match outcome {
+                        Ok(std::ops::ControlFlow::Continue(())) => drop(resource_permit),
+                        Ok(std::ops::ControlFlow::Break(())) => {
                             retire.store(true, Ordering::Release);
                             break;
                         }
@@ -4055,6 +4178,7 @@ struct SharedProcess {
     rotate: bool,
     aborted: Option<WorkerAbortRetirement>,
     served: u64,
+    early_replacements: u64,
     ordinals: Vec<u64>,
     failed: Option<FrontendError>,
     retained: Vec<RetainedAdmission>,
@@ -4102,6 +4226,7 @@ impl SharedProcess {
             rotate: false,
             aborted: None,
             served: 0,
+            early_replacements: 0,
             ordinals: vec![0; resources.lanes],
             failed: None,
             retained: Vec::new(),
@@ -4240,17 +4365,6 @@ impl WorkerTransport for Lane {
     fn abort_transaction(&mut self) -> WorkerAbortRetirement {
         self.owner.retire()
     }
-    fn replace(&mut self, _: &PreparedWorker, orderly: bool) -> Result<(), FrontendError> {
-        if !orderly {
-            return Ok(());
-        }
-        self.owner
-            .process
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .rotate = true;
-        Ok(())
-    }
 }
 /// Each lane drives its own accepted connection through END. Only process
 /// replacement, scratch ownership and cancellation use the process mutex.
@@ -4293,11 +4407,14 @@ fn serve_shared(
             }
         }
     };
-    resources.observe_worker(slot, initial.worker.instance);
-    resources.worker_rss[slot].store(
-        worker_rss_mb(initial.worker.pid()).unwrap_or(0),
-        Ordering::Release,
-    );
+    let policy = ProcessPolicy {
+        resources,
+        slot,
+        run_id,
+        rotate_after,
+        rss_ceiling_mb,
+    };
+    policy.boot(&initial.worker);
     tracing::info!(run_id,daemon_pid=std::process::id(),daemon_epoch=%hex(epoch),worker_pid=initial.worker.pid(),worker_slot=slot,lanes=resources.lanes,"compiler worker ready");
     ready.send(initial.worker.package_boot.clone()).ok();
     drop(ready);
@@ -4310,6 +4427,7 @@ fn serve_shared(
     std::thread::scope(|threads| {
         for (index, rx) in receivers.into_iter().enumerate() {
             let rotate_tx = rotate_tx.clone();
+            let policy = &policy;
             let process = &process;
             let control = &control;
             let drained = &drained;
@@ -4373,7 +4491,6 @@ fn serve_shared(
                         &mut lane,
                         slot,
                         ordinal,
-                        prepared,
                         config,
                         run_id,
                         epoch,
@@ -4382,12 +4499,9 @@ fn serve_shared(
                         workload,
                         grant,
                         request_deadline,
-                        u64::MAX,
-                        rss_ceiling_mb,
                         transaction,
                         &mut requests,
                         &mut cold,
-                        &mut 0,
                         |connection| {
                             next_step(
                                 connection,
@@ -4401,20 +4515,21 @@ fn serve_shared(
                     );
                     let mut state = process.lock().unwrap_or_else(|e| e.into_inner());
                     state.clients.remove(&index);
-                    if let Ok(rss) = worker_rss_mb(lane.pid) {
-                        resources.worker_rss[slot].store(rss, Ordering::Release);
-                    }
                     state.served = state
                         .served
                         .saturating_add(requests.saturating_sub(prior_served));
-                    state.rotate |= state.served >= rotate_after;
-                    if state.rotate {
-                        resources.drain_worker(slot);
-                    }
                     match outcome {
-                        Ok(ConnectionOutcome::Continue) => {}
-                        Ok(ConnectionOutcome::Retire) => {
-                            retire.store(true, Ordering::Release);
+                        Ok(ConnectionOutcome::Released(_)) if state.aborted.is_some() => {
+                            resources.retire_process(slot, ProcessState::Draining);
+                        }
+                        Ok(ConnectionOutcome::Released(_)) => {
+                            let rotate = policy.settle(
+                                lane.pid,
+                                state.served,
+                                state.clients.is_empty(),
+                                &mut state.early_replacements,
+                            );
+                            state.rotate |= rotate;
                         }
                         Ok(ConnectionOutcome::Quarantine(_)) => {
                             state.retained.push(RetainedAdmission {
@@ -4466,11 +4581,7 @@ fn serve_shared(
             })();
             match result {
                 Ok(next) => {
-                    resources.observe_worker(slot, next.worker.instance);
-                    resources.worker_rss[slot].store(
-                        worker_rss_mb(next.worker.pid()).unwrap_or(0),
-                        Ordering::Release,
-                    );
+                    policy.boot(&next.worker);
                     tracing::info!(
                         run_id,
                         worker_slot = slot,
@@ -4482,6 +4593,7 @@ fn serve_shared(
                 }
                 Err(mut error) => {
                     if let FrontendError::UnconfirmedWorkers { retained, .. } = &mut error {
+                        resident.quarantine();
                         retained.retain_admission(permit, admission);
                     } else if matches!(
                         state.abort().worker,
@@ -5348,7 +5460,7 @@ fn worker_rss_mb_logged(run_id: &str, pid: u32) -> u64 {
                 run_id,
                 pid,
                 %error,
-                "could not read compiler worker RSS from /proc; rotation ceiling check treated it as 0 for this request"
+                "could not read compiler worker RSS from /proc"
             );
             0
         }
@@ -5366,7 +5478,7 @@ fn worker_rss_mb(pid: u32) -> io::Result<u64> {
                 .parse::<u64>()
                 .ok()
         })
-        .unwrap_or(0)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing worker VmRSS"))?
         / 1024)
 }
 
@@ -5758,7 +5870,6 @@ pub(crate) trait WorkerTransport: Sized + Send {
     fn interrupt(&self) -> io::Result<Interrupt>;
     fn place(&mut self, cwd: &Path, request: &mut ExtractRequest) -> Vec<u8>;
     fn abort_transaction(&mut self) -> WorkerAbortRetirement;
-    fn replace(&mut self, prepared: &PreparedWorker, orderly: bool) -> Result<(), FrontendError>;
 
     fn begin_transaction(&mut self) -> Result<(), FrontendError> {
         let stdin = self.stdin()?;
@@ -6166,15 +6277,40 @@ impl WorkerTransport for Worker {
     fn abort_transaction(&mut self) -> WorkerAbortRetirement {
         self.abort()
     }
-    fn replace(&mut self, prepared: &PreparedWorker, orderly: bool) -> Result<(), FrontendError> {
-        if orderly {
-            self.shutdown_for_rotation()?;
-        }
-        self.respawn(prepared)
-    }
 }
 
 impl Worker {
+    fn settle_serial(
+        &mut self,
+        policy: &ProcessPolicy<'_>,
+        prepared: &PreparedWorker,
+        persistent: bool,
+        release: WorkerRelease,
+        served: &mut u64,
+        followed_rotation: &mut bool,
+        early_replacements: &mut u64,
+    ) -> Result<std::ops::ControlFlow<()>, FrontendError> {
+        use std::ops::ControlFlow;
+        if matches!(release, WorkerRelease::Healthy) {
+            if !policy.settle(self.pid(), *served, true, early_replacements) {
+                return Ok(ControlFlow::Continue(()));
+            }
+            if !persistent {
+                return Ok(ControlFlow::Break(()));
+            }
+            self.shutdown_for_rotation()?;
+        } else {
+            policy
+                .resources
+                .retire_process(policy.slot, ProcessState::Draining);
+        }
+        self.respawn(prepared)?;
+        policy.boot(self);
+        *served = 0;
+        *followed_rotation = true;
+        Ok(ControlFlow::Continue(()))
+    }
+
     fn record_reaped(&self) {
         if let Some(owner) = &self.service_retirement {
             owner
@@ -6692,7 +6828,7 @@ mod tests {
         let capacity = admission_capacity(6, 2 * WARM_WORKER_MB);
         let resources =
             ResourceAdmission::with_lanes(2, 2, capacity.cpus, 2 * WARM_WORKER_MB, 2, 4);
-        resources.observe_worker(1, [7; 32]);
+        resources.publish_process(1, [7; 32], 0);
         let hint = crate::CompilerWorkerLocation::started([0; 32], 1, [7; 32]);
         let acquire =
             || resources.acquire_with_affinity(CompileWorkload::Foreground, capacity, Some(&hint));
@@ -6721,8 +6857,8 @@ mod tests {
         let capacity = admission_capacity(16, 2 * WARM_WORKER_MB);
         let resources =
             ResourceAdmission::with_lanes(2, 2, capacity.cpus, 2 * WARM_WORKER_MB, 2, 4);
-        resources.observe_worker(0, [1; 32]);
-        resources.observe_worker(1, [2; 32]);
+        resources.publish_process(0, [1; 32], 0);
+        resources.publish_process(1, [2; 32], 0);
         let acquire = |workload| resources.acquire_with_capacity(workload, capacity);
         let first = acquire(CompileWorkload::Preparation).unwrap();
         assert_eq!((first.slot, first.grant.jobs), (1, 2));
@@ -6732,7 +6868,7 @@ mod tests {
         assert_eq!((fg.slot, fg.grant.jobs), (0, 2));
         // The fourth lane has no capabilities and the host has eight to spare.
         assert!(acquire(CompileWorkload::Foreground).is_none());
-        resources.drain_worker(0);
+        resources.retire_process(0, ProcessState::Draining);
         drop(first);
         assert!(acquire(CompileWorkload::Foreground).is_none());
         drop(full);
@@ -6742,7 +6878,7 @@ mod tests {
             .unwrap();
         assert_eq!(spill.slot, 2);
         drop(fg);
-        resources.observe_worker(0, [3; 32]);
+        resources.publish_process(0, [3; 32], 0);
         assert_eq!(acquire(CompileWorkload::Foreground).unwrap().slot, 0);
     }
 
@@ -6751,7 +6887,7 @@ mod tests {
         let resources = ResourceAdmission::with_limits(3, 10 * WARM_WORKER_MB, 2, 4);
         let capacity = admission_capacity(16, 10 * WARM_WORKER_MB);
         for (slot, instance) in [[1; 32], [2; 32], [3; 32]].into_iter().enumerate() {
-            resources.observe_worker(slot, instance);
+            resources.publish_process(slot, instance, 0);
         }
         let hint = crate::CompilerWorkerLocation::started([7; 32], 1, [2; 32]);
         let preferred = resources
@@ -6800,7 +6936,7 @@ mod tests {
         let resources = ResourceAdmission::new(3, 3 * WARM_WORKER_MB);
         let capacity = admission_capacity(16, 3 * WARM_WORKER_MB);
         for slot in 0..3 {
-            resources.observe_worker(slot, [slot as u8; 32]);
+            resources.publish_process(slot, [slot as u8; 32], 0);
         }
         let first = resources
             .acquire_with_capacity(CompileWorkload::Foreground, capacity)
@@ -6839,7 +6975,7 @@ mod tests {
             "predecessor release restores queue capacity"
         );
         drop((pending, preparation, available));
-        assert_eq!(resources.usage.lock().unwrap().jobs, 0);
+        assert_eq!(resources.usage.lock().unwrap().grant_count(None), 0);
     }
 
     #[test]
@@ -6978,7 +7114,188 @@ mod tests {
         let usage = resources.usage.lock().unwrap();
         assert_eq!(usage.cpus, 0);
         assert_eq!(usage.preparation_cpus, 0);
-        assert_eq!(usage.jobs, 0);
+        assert_eq!(usage.grant_count(None), 0);
+    }
+
+    #[test]
+    fn pool_pressure_drains_once_and_readmits_without_losing_the_sibling() {
+        let budget = 3 * WARM_WORKER_MB;
+        for lanes in [1, 2] {
+            let resources = ResourceAdmission::with_lanes(3, lanes, 8, budget, 2, 4);
+            for slot in 0..3 {
+                resources.publish_process(slot, [slot as u8; 32], WARM_WORKER_MB);
+            }
+            let observe = |capacity| {
+                let (mut connection, mut client) = UnixStream::pair().unwrap();
+                let mut next = AdmissionId(11);
+                let (senders, _receivers): (Vec<_>, Vec<_>) = (0..3 * lanes)
+                    .map(|_| std::sync::mpsc::sync_channel(1))
+                    .unzip();
+                let admission = admit_job_observed(
+                    &senders,
+                    None,
+                    &resources,
+                    CompileWorkload::Foreground,
+                    Job::Transaction(connection.try_clone().unwrap(), None),
+                    &mut connection,
+                    &mut next,
+                    capacity,
+                    DaemonEpoch([9; 32]),
+                );
+                assert_eq!(next.0, 11);
+                assert!(matches!(admission, Admission::Continue));
+                drop(connection);
+                let mut bytes = Vec::new();
+                client.read_to_end(&mut bytes).unwrap();
+                bytes
+            };
+            let plenty = admission_capacity(8, budget);
+            let high = WARM_WORKER_MB + 1;
+            assert!(resources.settle_process(0, Some(high), 2 * WARM_WORKER_MB, false, true));
+            assert_eq!(observe(plenty), [BUSY]);
+            // The retiring process keeps its excess charge through reap.
+            assert!(!resources.settle_process(
+                1,
+                Some(WARM_WORKER_MB),
+                WARM_WORKER_MB,
+                false,
+                true
+            ));
+            assert!(resources
+                .acquire_with_capacity(CompileWorkload::Preparation, plenty)
+                .is_none());
+            resources.publish_process(0, [9; 32], 100);
+            assert_eq!(
+                observe(admission_capacity(8, WARM_WORKER_MB - 101)),
+                [
+                    CAPACITY_REFUSAL,
+                    CapacityRefusal::MemoryUnavailable.wire_tag()
+                ]
+            );
+            let foreground = resources
+                .acquire_with_capacity(CompileWorkload::Foreground, plenty)
+                .unwrap();
+            let prep = resources
+                .acquire_with_capacity(CompileWorkload::Preparation, plenty)
+                .unwrap();
+            assert_ne!(foreground.slot, prep.slot);
+        }
+    }
+
+    #[test]
+    fn draining_process_cannot_hold_the_foreground_reservation() {
+        let budget = 3 * WARM_WORKER_MB;
+        let resources = ResourceAdmission::with_lanes(3, 1, 8, budget, 2, 2);
+        let capacity = admission_capacity(8, budget);
+        let occupied = resources
+            .acquire_with_capacity(CompileWorkload::Preparation, capacity)
+            .unwrap();
+        assert_eq!(occupied.slot, 1);
+        resources.retire_process(0, ProcessState::Draining);
+        assert!(matches!(
+            resources.reserve(CompileWorkload::Preparation, capacity, None),
+            Err(AdmissionBlock::Busy)
+        ));
+        assert_eq!(
+            resources
+                .acquire_with_capacity(CompileWorkload::Foreground, capacity)
+                .unwrap()
+                .slot,
+            2
+        );
+        drop(occupied);
+        resources.retire_process(1, ProcessState::Draining);
+        assert!(matches!(
+            resources.reserve(CompileWorkload::Preparation, capacity, None),
+            Err(AdmissionBlock::Busy)
+        ));
+        resources.publish_process(0, [1; 32], 0);
+        assert_eq!(
+            resources
+                .acquire_with_capacity(CompileWorkload::Preparation, capacity)
+                .unwrap()
+                .slot,
+            2
+        );
+    }
+
+    #[test]
+    fn shared_peak_is_rechecked_after_the_last_client_finishes() {
+        let memory = 3 * WARM_WORKER_MB;
+        let resources = ResourceAdmission::with_lanes(2, 2, 8, memory, 2, 4);
+        let capacity = admission_capacity(8, memory);
+        let hint = crate::CompilerWorkerLocation::started([0; 32], 0, [7; 32]);
+        let acquire = || {
+            resources
+                .acquire_with_affinity(CompileWorkload::Foreground, capacity, Some(&hint))
+                .unwrap()
+                .slot
+        };
+        resources.publish_process(0, [7; 32], WARM_WORKER_MB);
+        resources.publish_process(1, [8; 32], WARM_WORKER_MB);
+        let ceiling = WARM_WORKER_MB + 1024;
+        // An explicit asymmetric ceiling can spend genuine slack.
+        assert!(!resources.settle_process(0, Some(ceiling), ceiling, false, true));
+        assert_eq!(acquire(), 0);
+        // A high sample blocks fresh grants to this process during drain.
+        assert!(!resources.settle_process(0, Some(ceiling + 1), ceiling, false, false));
+        assert_eq!(acquire(), 2);
+        assert!(!resources.settle_process(0, Some(ceiling), ceiling, false, true));
+        assert_eq!(acquire(), 0);
+        // Unreadable settlement cannot establish a smaller footprint.
+        assert!(resources.settle_process(0, None, ceiling, false, true));
+        assert_eq!(resources.usage.lock().unwrap().processes[0].rss_mb, ceiling);
+        assert_eq!(acquire(), 2);
+    }
+
+    #[test]
+    fn losing_the_last_worker_stops_admission() {
+        let resources = ResourceAdmission::new(1, WARM_WORKER_MB);
+        drop(ResidentSlot {
+            resources: resources.clone(),
+            slot: 0,
+        });
+        let (mut connection, _peer) = UnixStream::pair().unwrap();
+        let mut next = AdmissionId(7);
+        let admission = admit_job_observed(
+            &[],
+            None,
+            &resources,
+            CompileWorkload::Foreground,
+            Job::Transaction(connection.try_clone().unwrap(), None),
+            &mut connection,
+            &mut next,
+            admission_capacity(4, WARM_WORKER_MB),
+            DaemonEpoch([9; 32]),
+        );
+        assert!(matches!(admission, Admission::NoWorkers));
+        assert_eq!(next.0, 7);
+    }
+
+    #[test]
+    fn quarantined_process_cannot_finance_a_siblings_growth() {
+        let resources = ResourceAdmission::new(2, 2 * WARM_WORKER_MB);
+        let mut owner = ResidentSlot {
+            resources: resources.clone(),
+            slot: 0,
+        };
+        resources.publish_process(0, [0; 32], WARM_WORKER_MB);
+        resources.publish_process(1, [1; 32], 100);
+        owner.quarantine();
+        drop(owner);
+        let short = admission_capacity(8, WARM_WORKER_MB - 101);
+        assert_eq!(
+            resources.refusal(CompileWorkload::Foreground, short),
+            Some(CapacityRefusal::MemoryUnavailable)
+        );
+        assert!(resources
+            .acquire_with_capacity(CompileWorkload::Foreground, short)
+            .is_none());
+        let fits = admission_capacity(8, WARM_WORKER_MB - 100);
+        let permit = resources
+            .acquire_with_capacity(CompileWorkload::Foreground, fits)
+            .unwrap();
+        assert_eq!(permit.slot, 1);
     }
 
     #[test]
@@ -6990,8 +7307,8 @@ mod tests {
                 admission_capacity(8, 3 * WARM_WORKER_MB - 1)
             )
             .is_none());
-        for rss in &resources.worker_rss {
-            rss.store(WARM_WORKER_MB, Ordering::Release);
+        for slot in 0..3 {
+            resources.publish_process(slot, [slot as u8; 32], WARM_WORKER_MB);
         }
         let foreground = resources
             .acquire_with_capacity(CompileWorkload::Foreground, admission_capacity(8, 0))
@@ -6999,7 +7316,7 @@ mod tests {
         drop(foreground);
         // A retained oversized idle context consumes its own footprint and does
         // not become free memory because no request is currently using it.
-        resources.worker_rss[2].store(2 * WARM_WORKER_MB, Ordering::Release);
+        resources.publish_process(2, [2; 32], 2 * WARM_WORKER_MB);
         assert!(resources
             .acquire_with_capacity(
                 CompileWorkload::Preparation,
@@ -7009,7 +7326,7 @@ mod tests {
         assert!(resources
             .acquire_with_capacity(
                 CompileWorkload::Foreground,
-                admission_capacity(0, 10 * WARM_WORKER_MB)
+                admission_capacity(8, 10 * WARM_WORKER_MB)
             )
             .is_none());
     }
@@ -7039,7 +7356,7 @@ mod tests {
             let resources = ResourceAdmission::with_limits(workers, workers as u64 * WARM_WORKER_MB, foreground_jobs, preparation_jobs);
             let capacity = admission_capacity(cpus, workers as u64 * WARM_WORKER_MB);
             for slot in 0..workers {
-                resources.observe_worker(slot, [slot as u8; 32]);
+                resources.publish_process(slot, [slot as u8; 32], 0);
             }
             let mut held: Vec<ResourcePermit> = Vec::new();
             for (operation, index) in history {
@@ -7086,14 +7403,14 @@ mod tests {
                 let actual = resources.usage.lock().unwrap();
                 proptest::prop_assert_eq!(actual.cpus, used);
                 proptest::prop_assert_eq!(actual.preparation_cpus, preparation_cpus);
-                proptest::prop_assert_eq!(actual.jobs, held.len());
-                proptest::prop_assert_eq!(actual.foreground, held.iter().filter(|permit| permit.workload == CompileWorkload::Foreground).count());
-                proptest::prop_assert_eq!(actual.preparation, held.iter().filter(|permit| permit.workload == CompileWorkload::Preparation).count());
+                proptest::prop_assert_eq!(actual.grant_count(None), held.len());
+                proptest::prop_assert_eq!(actual.grant_count(Some(CompileWorkload::Foreground)), held.iter().filter(|permit| permit.workload == CompileWorkload::Foreground).count());
+                proptest::prop_assert_eq!(actual.grant_count(Some(CompileWorkload::Preparation)), held.iter().filter(|permit| permit.workload == CompileWorkload::Preparation).count());
                 proptest::prop_assert_eq!(&actual.slots, &slots);
             }
             drop(held);
             let actual = resources.usage.lock().unwrap();
-            proptest::prop_assert_eq!((actual.cpus, actual.preparation_cpus, actual.jobs), (0, 0, 0));
+            proptest::prop_assert_eq!((actual.cpus, actual.preparation_cpus, actual.grant_count(None)), (0, 0, 0));
             proptest::prop_assert!(actual.slots.iter().all(|used| *used == SlotOccupancy::Idle));
         }
     }
@@ -7133,7 +7450,7 @@ mod tests {
             assert!(pending.accepted.recv().is_err());
             {
                 let usage = resources.usage.lock().unwrap();
-                assert_eq!(usage.jobs, 1);
+                assert_eq!(usage.grant_count(None), 1);
                 assert_eq!(
                     usage.cpus,
                     pending.resource_permit.grant.capabilities as usize
@@ -7150,7 +7467,10 @@ mod tests {
             drop(pending);
             {
                 let usage = resources.usage.lock().unwrap();
-                assert_eq!((usage.jobs, usage.cpus, usage.preparation_cpus), (0, 0, 0));
+                assert_eq!(
+                    (usage.grant_count(None), usage.cpus, usage.preparation_cpus),
+                    (0, 0, 0)
+                );
                 assert!(usage.slots.iter().all(|used| *used == SlotOccupancy::Idle));
             }
             let foreground = resources
@@ -7574,13 +7894,11 @@ mod tests {
         let (server, mut client) = UnixStream::pair().unwrap();
         let mut served = 0;
         let mut rotated = false;
-        let mut replacements = 0;
         let outcome = service_transaction(
             server,
             &mut worker,
             0,
             1,
-            &prepared,
             &config,
             "wait-error",
             &[0; 32],
@@ -7592,12 +7910,9 @@ mod tests {
                 capabilities: 1,
             },
             Duration::from_secs(1),
-            100,
-            u64::MAX,
             true,
             &mut served,
             &mut rotated,
-            &mut replacements,
             |_| RequestStep::End,
         )
         .unwrap();
@@ -7613,7 +7928,6 @@ mod tests {
             "uncertain worker cannot be replaced"
         );
         assert!(!rotated);
-        assert_eq!(replacements, 0);
         assert_eq!(
             fs::read_to_string(retained_product).unwrap(),
             "retained after uncertain reap",
@@ -7683,19 +7997,18 @@ mod tests {
             .map(|slot| ResidentSlot {
                 resources: std::sync::Arc::clone(&resources),
                 slot,
-                quarantined: false,
             })
             .collect::<Vec<_>>();
         for guard in &mut guards {
             guard.quarantine();
         }
-        assert!(!resources.alive[0].load(Ordering::Acquire));
-        assert!(!resources.alive[1].load(Ordering::Acquire));
+        assert!(!resources.usage.lock().unwrap().processes[0].alive());
+        assert!(!resources.usage.lock().unwrap().processes[1].alive());
         drop(rx); // Accepted queued work is never executed by an unavailable slot.
         assert!(!queued_busy.load(Ordering::Acquire));
         let mut client = client;
         assert_eq!(client.read(&mut [0u8; 1]).unwrap(), 0);
-        assert_eq!(resources.usage.lock().unwrap().jobs, 3);
+        assert_eq!(resources.usage.lock().unwrap().grant_count(None), 3);
         drop(third);
         let failure = std::thread::scope(|scope| {
             let handles = owners
@@ -7708,7 +8021,7 @@ mod tests {
             )
             .unwrap_err()
         });
-        assert_eq!(resources.usage.lock().unwrap().jobs, 2);
+        assert_eq!(resources.usage.lock().unwrap().grant_count(None), 2);
         assert!(busy.iter().all(|owner| owner.load(Ordering::Acquire)));
         let FrontendError::UnconfirmedWorkers { retained, prior } = &failure else {
             panic!("all quarantined owners must survive the existing join path");
@@ -7720,7 +8033,7 @@ mod tests {
             .iter()
             .all(|owner| owner.worker.stdin.is_some()));
         drop(failure); // Explicit owner disposal; never a cleanup receipt.
-        assert_eq!(resources.usage.lock().unwrap().jobs, 0);
+        assert_eq!(resources.usage.lock().unwrap().grant_count(None), 0);
         assert!(busy.iter().all(|owner| !owner.load(Ordering::Acquire)));
         drop(guards);
         drop(dir);
@@ -7741,7 +8054,6 @@ mod tests {
         let mut resident = ResidentSlot {
             resources: std::sync::Arc::clone(&resources),
             slot,
-            quarantined: false,
         };
         let mut worker = Worker::spawn_in_slot(&prepared, &[7; 32], slot, None, None).unwrap();
         worker.child.kill().unwrap();
@@ -7774,11 +8086,11 @@ mod tests {
         resident.quarantine();
         retained.retain_admission(permit, Some(AdmissionPermit(std::sync::Arc::clone(&busy))));
         drop(resident);
-        assert!(!resources.alive[slot].load(Ordering::Acquire));
-        assert_eq!(resources.usage.lock().unwrap().jobs, 1);
+        assert!(!resources.usage.lock().unwrap().processes[slot].alive());
+        assert_eq!(resources.usage.lock().unwrap().grant_count(None), 1);
         drop(failure);
         assert_eq!(
-            resources.usage.lock().unwrap().jobs,
+            resources.usage.lock().unwrap().grant_count(None),
             1,
             "unconfirmed disposal must not free the enclosing acceptance"
         );
@@ -7837,7 +8149,6 @@ mod tests {
                 worker,
                 0,
                 1,
-                &prepared,
                 &config,
                 "products-rotation",
                 &[0; 32],
@@ -7849,19 +8160,38 @@ mod tests {
                     capabilities: 1,
                 },
                 Duration::from_secs(5),
-                1,
-                u64::MAX,
                 false,
                 &mut served,
                 &mut rotated,
-                &mut replacements,
                 |_| match request.take() {
                     Some(request) => RequestStep::Request(dir.path().to_owned(), request),
                     None => RequestStep::End,
                 },
             )
             .unwrap();
-            assert!(matches!(outcome, ConnectionOutcome::Continue));
+            let ConnectionOutcome::Released(release) = outcome else {
+                panic!("unexpected quarantine")
+            };
+            let resources = ResourceAdmission::new(1, WARM_WORKER_MB);
+            let policy = ProcessPolicy {
+                resources: &resources,
+                slot: 0,
+                run_id: "products-rotation",
+                rotate_after: 1,
+                rss_ceiling_mb: u64::MAX,
+            };
+            let result = worker
+                .settle_serial(
+                    &policy,
+                    &prepared,
+                    config.persistent,
+                    release,
+                    &mut served,
+                    &mut rotated,
+                    &mut replacements,
+                )
+                .unwrap();
+            assert!(result.is_continue());
             assert!(
                 rotated,
                 "the production service must complete periodic rotation"
@@ -8182,12 +8512,19 @@ mod tests {
                     assert_eq!(acknowledgement[0], ACCEPTED);
                     assert_eq!(&acknowledgement[1..], &17_u64.to_le_bytes());
                 }
-                assert_eq!(resources.usage.lock().unwrap().jobs, 1);
+                assert_eq!(resources.usage.lock().unwrap().grant_count(None), 1);
                 // No worker receives this PendingJob. Dropping its queue must
                 // release both counters and the identity issued before ACCEPTED.
                 drop(receivers);
                 let usage = resources.usage.lock().unwrap();
-                assert_eq!((usage.jobs, usage.foreground, usage.cpus), (0, 0, 0));
+                assert_eq!(
+                    (
+                        usage.grant_count(None),
+                        usage.grant_count(Some(CompileWorkload::Foreground)),
+                        usage.cpus
+                    ),
+                    (0, 0, 0)
+                );
                 assert!(usage.slots.iter().all(|held| *held == SlotOccupancy::Idle));
             });
             let events = trace
@@ -8235,11 +8572,25 @@ mod tests {
         tracing::subscriber::with_default(subscriber, || {
             // The service owner retains this exact permit through cleanup and
             // rotation. Only dropping it changes the independent usage census.
-            assert_eq!(resources.usage.lock().unwrap().foreground, 1);
+            assert_eq!(
+                resources
+                    .usage
+                    .lock()
+                    .unwrap()
+                    .grant_count(Some(CompileWorkload::Foreground)),
+                1
+            );
             assert!(trace.text().is_empty());
             drop(permit);
             let usage = resources.usage.lock().unwrap();
-            assert_eq!((usage.jobs, usage.foreground, usage.cpus), (0, 0, 0));
+            assert_eq!(
+                (
+                    usage.grant_count(None),
+                    usage.grant_count(Some(CompileWorkload::Foreground)),
+                    usage.cpus
+                ),
+                (0, 0, 0)
+            );
         });
         let events = trace
             .text()
@@ -9892,7 +10243,6 @@ tidepool-reuse-error: witness failed\n";
         );
         let mut served = 0;
         let mut followed_rotation = false;
-        let mut early_replacements = 0;
         tracing::subscriber::with_default(subscriber, || {
             for (transaction_ordinal, admission, request_count) in [(1, 41, 2), (2, 42, 0)] {
                 let (connection, mut client) = UnixStream::pair().unwrap();
@@ -9902,7 +10252,6 @@ tidepool-reuse-error: witness failed\n";
                     &mut worker,
                     0,
                     transaction_ordinal,
-                    &prepared,
                     &config,
                     "run-test",
                     &[9; 32],
@@ -9911,12 +10260,9 @@ tidepool-reuse-error: witness failed\n";
                     CompileWorkload::Foreground,
                     grant,
                     Duration::from_secs(10),
-                    100,
-                    u64::MAX,
                     true,
                     &mut served,
                     &mut followed_rotation,
-                    &mut early_replacements,
                     |_| {
                         if remaining == 0 {
                             RequestStep::End
@@ -10531,6 +10877,74 @@ tidepool-reuse-error: witness failed\n";
             .unwrap();
         assert!(built.success());
         fixture
+    }
+
+    #[test]
+    fn a_cancelled_last_lane_still_observes_the_worker_rss_ceiling() {
+        let directory = tempfile::tempdir().unwrap();
+        let executable = compile_control_ack_worker(directory.path());
+        std::fs::write(directory.path().join("phase"), [28]).unwrap();
+        let socket = directory.path().join("compiler.sock");
+        let prepared = PreparedWorker::for_test(executable).unwrap();
+        let config = DaemonConfig {
+            lanes: Some(2),
+            socket: socket.clone(),
+            rotate_after: Some(100),
+            rss_ceiling_mb: Some(2),
+            request_deadline_secs: Some(10),
+            watch_stamp: None,
+            persistent: true,
+            run_id: None,
+            log_path: None,
+            workers: Some(1),
+            foreground_jobs: Some(1),
+            preparation_jobs: None,
+        };
+        let server = std::thread::spawn(move || serve(&config, prepared));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let binding = loop {
+            if let Ok(binding) = preflight(&socket) {
+                break binding;
+            }
+            assert!(Instant::now() < deadline, "daemon did not become ready");
+            #[allow(
+                clippy::disallowed_methods,
+                reason = "test waits for actual daemon readiness"
+            )]
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        let request = |txn: &mut DaemonTransaction| {
+            let output =
+                execute_test_transaction_request(txn, directory.path(), &["Expr.hs".into()])
+                    .unwrap();
+            let text = String::from_utf8(output.stdout).unwrap();
+            let (pid, lane) = text.split_once(':').unwrap();
+            (pid.parse::<u32>().unwrap(), lane.parse::<u32>().unwrap())
+        };
+        let cancellation = crate::CompilerTransactionCancellation::new();
+        let mut first =
+            begin_transaction_with_cancellation(&socket, &binding.epoch, Some(&cancellation))
+                .unwrap();
+        let (pid, lane) = request(&mut first);
+        cancellation.cancel();
+        let close = end_transaction(&mut first).unwrap();
+        assert!(matches!(close, DaemonClose::Retired(ref observed)
+            if observed.worker == crate::CompilerWorkerRetirement::LaneRetired(lane)));
+        // A cancellation receipt can precede settlement. Observe reap before
+        // submitting work that might already have been admitted to the old PID.
+        let until = Instant::now() + Duration::from_secs(5);
+        while Path::new(&format!("/proc/{pid}")).try_exists().unwrap() && Instant::now() < until {
+            std::thread::park_timeout(Duration::from_millis(10));
+        }
+        let mut next = begin_transaction(&socket, &binding.epoch).unwrap();
+        let replacement = request(&mut next).0;
+        assert!(matches!(
+            end_transaction(&mut next),
+            Ok(DaemonClose::Clean(_))
+        ));
+        request_stop(&socket).unwrap();
+        assert_eq!(server.join().unwrap().unwrap(), 0);
+        assert_ne!(pid, replacement, "lost RSS rotation on lane cancellation");
     }
 
     #[test]
@@ -11172,7 +11586,8 @@ fn main() {{
         return;
     }}
 
-    stdin.read_exact(&mut one).unwrap(); // begin_transaction
+    if stdin.read(&mut one).unwrap() == 0 {{ return; }}
+    assert_eq!(one, [1]); // begin_transaction
     stdout.write_all(&[1]).unwrap();
     stdout.flush().unwrap();
 
@@ -11185,6 +11600,7 @@ fn main() {{
     stdin.read_exact(&mut one).unwrap(); // end_transaction
     stdout.write_all(&[1]).unwrap();
     stdout.flush().unwrap();
+    assert_eq!(stdin.read(&mut one).unwrap(), 0); // resident until owner shutdown
 }}
 "#,
                 sentinel = sentinel.display(),
@@ -11487,7 +11903,8 @@ fn main() {{
     let mut stdout = std::io::stdout();
     let mut one = [0u8; 1];
 
-    stdin.read_exact(&mut one).unwrap(); // begin_transaction
+    if stdin.read(&mut one).unwrap() == 0 {{ return; }}
+    assert_eq!(one, [1]); // begin_transaction
     stdout.write_all(&[1]).unwrap();
     stdout.flush().unwrap();
 
@@ -11504,6 +11921,7 @@ fn main() {{
     stdin.read_exact(&mut one).unwrap(); // end_transaction
     stdout.write_all(&[1]).unwrap();
     stdout.flush().unwrap();
+    assert_eq!(stdin.read(&mut one).unwrap(), 0); // resident until owner shutdown
 }}
 "#,
                 started = started_sentinel.display(),
@@ -12642,6 +13060,7 @@ fn main() {{
     stdin.read_exact(&mut one).unwrap(); // end_transaction
     stdout.write_all(&[1]).unwrap();
     stdout.flush().unwrap();
+    assert_eq!(stdin.read(&mut one).unwrap(), 0); // resident until owner shutdown
 }}
 "#,
                 sentinel = sentinel.display(),
