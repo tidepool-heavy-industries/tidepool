@@ -97,7 +97,7 @@ import GHC.Driver.Config.Diagnostic (initDiagOpts, initPrintConfig)
 import GHC.Driver.Errors (printOrThrowDiagnostics)
 import GHC.Iface.Load (loadInterface, WhereFrom(..))
 import GHC.Rename.Names (renameRawPkgQual)
-import GHC.Driver.Make (load', ModIfaceCache, newIfaceCache, filterModIfaceCache, addHmiToCache)
+import GHC.Driver.Make (noModError, load', ModIfaceCache, newIfaceCache, filterModIfaceCache, addHmiToCache)
 import qualified GHC.Linker.Loader as Linker
 import GHC.Linker.Types (Linkable(..), linkableObjs, linkableLibs)
 import GHC.Unit.Module.Env (moduleEnvElts)
@@ -122,7 +122,7 @@ import Codec.CBOR.Write (toStrictByteString)
 import GHC.Iface.Tidy (mkBootModDetailsTc)
 import GHC.Types.SourceFile (HscSource(..))
 import GHC.Types.Error (MessageClass(..), mkLocMessage, getMessages, mkMessages, errMsgDiagnostic, errMsgSeverity, unionMessages)
-import GHC.Types.SourceError (SourceError, srcErrorMessages, throwErrors)
+import GHC.Types.SourceError (SourceError, srcErrorMessages, throwErrors, throwOneError)
 import GHC.Parser.Header (getImports)
 import GHC.Driver.Config.Parser (initParserOpts)
 import GHC.Driver.Errors.Types (GhcMessage(..))
@@ -355,6 +355,7 @@ import Tidepool.RetainedUnfoldings
   , scopeRetainedModuleGraph, scopeRetainedSummaryHscEnv )
 import Tidepool.DependencyEvidence
   ( DependencyEvidence(..), DependencySource(..), DependencyResolution(..)
+  , DependencyCandidate(LiteralCandidate)
   , DependencyModule(..), DependencyImport(..), DependencyQualifier(..), ProductAvailability(..)
   , captureDependencySearchPath, dependencyCandidates, dependencyResolutionCandidates, revalidateDependencyResolutions
   , renderDependencyQualifier, sourceEvidenceWithFingerprint, selectedFreshHomeRequirements, revalidateDependencySources
@@ -385,7 +386,7 @@ import Tidepool.ImportAdmission.Internal
   , CompletedFiniteImportAdmission(..), CompletedWorldImportAdmission(..), WorldImportCompletionIdentity(..), IssuedSourceImports(..) )
 import Tidepool.ImportSyntax
   ( captureImportSyntax, matchDriverImports, beginImportRefinement, driverParsedModule
-  , driverImportOccurrences, importOccurrenceId, capturedParsedSource, refinedImportOccurrences )
+  , driverImportOccurrences, importOccurrenceId, importOccurrenceSpan, capturedParsedSource, refinedImportOccurrences )
 import Tidepool.ImportSyntax.Internal
   ( LocatedImport(..), ImportOccurrenceId(..), DriverImportSyntax(..)
   , ImportOccurrenceRoot(..), importOccurrenceRoot, rootImportId, sameImportSourcePolicy )
@@ -5381,7 +5382,7 @@ parseModuleWithImportRoot resolvePath owned summary = case owned of
 prepareImportAdmission :: PipelineVariant -> Map.Map (String,String) CanonicalInterfaceAdmission -> ModuleName -> HscEnv -> ModSummary
   -> CheckedValueImportAuthority -> MatchedImportDriver -> IO PreparedImportAdmission
 prepareImportAdmission variant canonicalAdmissions target environment actual checkedValues matched@(MatchedImportDriver
-    (ScopedImportAdmission captured _ (ImportAttempt _ _ root path fingerprint)) driver demands _) = do
+    (ScopedImportAdmission captured context (ImportAttempt _ _ root path fingerprint)) driver demands _) = do
   actualPath <- traverse (importDriverPath captured) (ml_hs_file (ms_location actual))
   let admitted = pm_mod_summary (driverParsedModule driver)
   unless (ms_mod actual == root && ms_hs_hash actual == fingerprint
@@ -5391,6 +5392,25 @@ prepareImportAdmission variant canonicalAdmissions target environment actual che
     found <- findImportedModule environment requested qualifier
     owner <- case found of
       Found _ owner -> pure owner
+      -- A written import in ordinary source has no preselected owner.
+      -- Finder uses doesFileExist, which conflates an absent source with
+      -- a failed lookup. Only confirmed absence is a source diagnostic.
+      NotFound {fr_paths=paths}
+        | OrdinaryImportContext <- context
+        , OrdinaryImportCapture PhysicalImportSource{} <- captured
+        , NoPkgQual <- qualifier, not boot
+        , requested `notElem` pvDownsweepExcludes variant
+        , isCleanModuleLookupMiss found, not (null paths)
+        , Just occurrence <- find ((== identity) . importOccurrenceId) (driverImportOccurrences driver) -> do
+            absent <- revalidateDependencyResolutions [DependencyResolution
+              { dependencyResolutionQualifier = dependencyQualifier qualifier
+              , dependencyResolutionModule = moduleNameString requested
+              , dependencyResolutionBoot = boot
+              , dependencyResolutionSelected = Nothing
+              , dependencyResolutionPaths = map LiteralCandidate paths
+              }]
+            unless absent (fail "import resolution changed after Finder lookup")
+            throwOneError (noModError environment (importOccurrenceSpan occurrence) requested found)
       _ -> do
         let detail = boundedDiagnosticText 4096 ("import frontend lacks its admitted selected module: "
               ++ moduleNameString requested ++ " (" ++ show (dependencyQualifier qualifier) ++ ")")

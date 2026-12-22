@@ -1068,13 +1068,13 @@ fn check_d_relative_target_and_distinct_cwd(bin: &Path, dir: &Path, socket: &Pat
 
     let identity = preflight_compiler_daemon(socket).unwrap();
     let original = std::env::current_dir().unwrap();
-    let run = |client: &Path, cmd: &ExtractCmd, succeeds: bool| {
+    let run = |client: &Path, cmd: &ExtractCmd, expected: Result<(), &str>| {
         std::env::set_current_dir(client).unwrap();
         let out = run_via_pinned_daemon(cmd, socket, &identity);
         std::env::set_current_dir(&original).unwrap();
         assert_eq!(
             out.status.success(),
-            succeeds,
+            expected.is_ok(),
             "request in {}: {} {}",
             client.display(),
             String::from_utf8_lossy(&out.stdout),
@@ -1083,19 +1083,16 @@ fn check_d_relative_target_and_distinct_cwd(bin: &Path, dir: &Path, socket: &Pat
         let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
         assert_eq!(
             report["outcome"],
-            if succeeds {
-                "success"
-            } else {
-                "source-failure"
-            },
+            expected.err().unwrap_or("success"),
             "{report}"
         );
+        report
     };
     // Identical source and explicit search roots, only the directory changes.
     let mut cmd = portable_command(bin, &dir.join("RelExpr.hs"), Path::new("out-d"));
     cmd.include(dir);
-    run(&int, &cmd, true);
-    run(&boolean, &cmd, false);
+    run(&int, &cmd, Ok(()));
+    run(&boolean, &cmd, Err("source-failure"));
     assert!(int.join("out-d/result.prepared.cbor").is_file());
     let evidence: serde_json::Value =
         serde_json::from_slice(&fs::read(int.join("out-d/dependencies.json")).unwrap()).unwrap();
@@ -1111,7 +1108,7 @@ fn check_d_relative_target_and_distinct_cwd(bin: &Path, dir: &Path, socket: &Pat
     assert!(!boolean.join("out-d/result.prepared.cbor").exists());
 
     let cmd = portable_command(bin, Path::new("../RelExpr.hs"), Path::new("relative"));
-    run(&int, &cmd, true);
+    run(&int, &cmd, Ok(()));
     assert!(int.join("relative/result.prepared.cbor").is_file());
 
     // An empty import root means the client's directory. If that
@@ -1122,9 +1119,26 @@ fn check_d_relative_target_and_distinct_cwd(bin: &Path, dir: &Path, socket: &Pat
     check
         .input(dir.join("RelExpr.hs"))
         .check_source()
-        .include("")
-        .include(&int);
-    run(&absent, &check, true);
+        .include("");
+    let report = run(&absent, &check, Err("source-failure"));
+    let diagnostic = &report["diagnostics"][0];
+    assert_eq!(diagnostic["severity"], "error", "{report}");
+    assert_eq!(diagnostic["span"]["startLine"], 2, "{report}");
+    assert_eq!(
+        Path::new(diagnostic["span"]["file"].as_str().unwrap()).file_name(),
+        Some(std::ffi::OsStr::new("RelExpr.hs")),
+        "{report}"
+    );
+
+    // Finder can also report NotFound when it could not inspect a candidate.
+    // The same request must retain that operational failure separately.
+    let obstructed = absent.join("OnlyInClient.hs");
+    std::os::unix::fs::symlink(&obstructed, &obstructed).unwrap();
+    run(&absent, &check, Err("worker-failure"));
+    fs::remove_file(obstructed).unwrap();
+
+    check.include(&int);
+    run(&absent, &check, Ok(()));
 
     // CPP flags are a separate GHC path from module imports.
     let source = write_fixture(
@@ -1143,7 +1157,7 @@ fn check_d_relative_target_and_distinct_cwd(bin: &Path, dir: &Path, socket: &Pat
     }
     let mut check = ExtractCmd::with_bin(ResolvedExtractBin::assume_resolved(bin));
     check.input(source).check_source();
-    run(&int, &check, true);
+    run(&int, &check, Ok(()));
 }
 
 /// A warm daemon must key resolved module guts by the request's include roots,
