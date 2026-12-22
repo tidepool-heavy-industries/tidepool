@@ -6457,7 +6457,11 @@ pub(super) mod checkpoint_scope_tests {
     fn bootstrap_session(
         root: &Path,
         id: u64,
-    ) -> (PersistentSession, ScopeId, RecoveryPublicOwner) {
+    ) -> (
+        PersistentSession,
+        Arc<super::super::RuntimeLexicalScopeLease>,
+        RecoveryPublicOwner,
+    ) {
         let mut lib = SessionLib::open(
             tidepool_repr::SessionId(id),
             root.join("session"),
@@ -6468,10 +6472,8 @@ pub(super) mod checkpoint_scope_tests {
         tidepool_testing::with_settlement(|settlement| recovery.attach_root(&mut lib, settlement))
             .unwrap();
         let mut session = PersistentSession::new(Some(lib), 1024 * 1024);
-        let public = session.mint_isolated_scope();
-        let initial =
-            super::super::prepared::tests::rooted_publication_fixture(&mut session, "original", id);
-        session.bind_in(public, initial).unwrap();
+        let source = session.mint_isolated_scope_with_lease().unwrap();
+        let public = source.scope();
         let owner = public_owner("root/bootstrap");
         assert!(matches!(
             session
@@ -6479,7 +6481,28 @@ pub(super) mod checkpoint_scope_tests {
                 .unwrap(),
             PublicManifestCommit::Durable
         ));
-        (session, public, owner)
+        (session, source, owner)
+    }
+
+    fn assert_durable_execution(
+        session: &mut PersistentSession,
+        owner: &RecoveryPublicOwner,
+        source: &Arc<super::super::RuntimeLexicalScopeLease>,
+    ) {
+        use crate::session::world_cell_test_support::{bootstrap_state_world_for, InputRecipe};
+        let effects = tidepool_testing::effect_surface::TestEffectSurface::minimal(&[]).unwrap();
+        let recipe = InputRecipe::capture(
+            effects.preamble().to_owned(),
+            effects.row().to_owned(),
+            effects.include_paths().to_vec(),
+        );
+        bootstrap_state_world_for(session, &recipe, source);
+        let execution = source_action(session, source, |session| {
+            session.begin_durable_private_execution(owner, source.scope())
+        })
+        .unwrap();
+        assert_eq!(execution.public_scope(), source.scope());
+        assert_eq!(execution.durable_owner(), Some(owner));
     }
 
     #[test]
@@ -6568,6 +6591,11 @@ pub(super) mod checkpoint_scope_tests {
             session.publish_durable_public_bootstrap(first).unwrap(),
             PublicManifestCommit::Durable
         ));
+        let published = session.public_visibility_snapshot_in(public).unwrap();
+        assert_eq!(
+            published.bindings,
+            vec![("firstInstallation".into(), SessionVarId::from_extract(929))]
+        );
         assert!(matches!(
             session.publish_durable_public_bootstrap(second),
             Err(SessionError::WrongPublicManifestTicket)
@@ -6580,13 +6608,13 @@ pub(super) mod checkpoint_scope_tests {
     fn durable_bootstrap_publishes_native_visibility_before_private_admission() {
         use super::super::prepared::tests::install_source_publication_fixture;
         let root = tempfile::tempdir().unwrap();
-        let (mut session, public, owner) = bootstrap_session(root.path(), 930);
+        let (mut session, source, owner) = bootstrap_session(root.path(), 930);
+        let public = source.scope();
         let seal = session
             .begin_durable_public_bootstrap(owner.clone(), public)
             .unwrap();
         let (target, added, _placement) = install_source_publication_fixture(&mut session, public);
         assert!(!added.is_empty());
-        session.advance_public_visibility(public);
         assert!(matches!(
             session.begin_durable_private_execution(&owner, public),
             Err(SessionError::InvalidDurablePublicAdmission {
@@ -6607,25 +6635,26 @@ pub(super) mod checkpoint_scope_tests {
         assert_eq!(after.source_instances, before.source_instances);
         assert_eq!(after.declaration_tip, before.declaration_tip);
         assert_eq!(after.epoch, 3);
-        session
-            .begin_durable_private_execution(&owner, public)
-            .unwrap();
+        assert_durable_execution(&mut session, &owner, &source);
         assert!(session.prepared_mut().unwrap().unpin(target));
     }
 
     #[test]
     fn durable_bootstrap_commit_error_fences_private_admission() {
         let root = tempfile::tempdir().unwrap();
-        let (mut session, public, owner) = bootstrap_session(root.path(), 931);
+        let (mut session, source, owner) = bootstrap_session(root.path(), 931);
+        let public = source.scope();
         let seal = session
             .begin_durable_public_bootstrap(owner.clone(), public)
             .unwrap();
-        let binding = super::super::prepared::tests::rooted_publication_fixture(
-            &mut session,
-            "bootstrapResult",
-            932,
-        );
-        session.bind_in(public, binding).unwrap();
+        source_action(&mut session, &source, |session| {
+            let binding = super::super::prepared::tests::rooted_publication_fixture(
+                session,
+                "bootstrapResult",
+                932,
+            );
+            session.bind_in(public, binding).unwrap();
+        });
         session.advance_public_visibility(public);
         let store = session.lib().durable_graph.as_ref().unwrap().store.clone();
         store.inject_fault(crate::session::recovery_store::StoreFault::CommitError);
@@ -6633,9 +6662,7 @@ pub(super) mod checkpoint_scope_tests {
             session.publish_durable_public_bootstrap(seal).unwrap(),
             PublicManifestCommit::RecoveryRequired { .. }
         ));
-        assert!(session
-            .begin_durable_private_execution(&owner, public)
-            .is_err());
+        assert!(session.durable_public_readiness(&owner, public).is_err());
         assert!(store.ensure_ready().is_err());
         assert!(session.resolve_in(public, "bootstrapResult").is_some());
     }
@@ -6644,8 +6671,9 @@ pub(super) mod checkpoint_scope_tests {
     fn durable_bootstrap_foreign_runtime_and_changed_declaration_preserve_manifest() {
         let root = tempfile::tempdir().unwrap();
         let foreign_root = tempfile::tempdir().unwrap();
-        let (mut session, public, owner) = bootstrap_session(root.path(), 933);
-        let (mut foreign, _, _) = bootstrap_session(foreign_root.path(), 934);
+        let (mut session, source, owner) = bootstrap_session(root.path(), 933);
+        let public = source.scope();
+        let (mut foreign, _foreign_source, _) = bootstrap_session(foreign_root.path(), 934);
         let seal = session
             .begin_durable_public_bootstrap(owner.clone(), public)
             .unwrap();
@@ -6676,7 +6704,8 @@ pub(super) mod checkpoint_scope_tests {
     #[test]
     fn durable_bootstrap_transaction_refusal_keeps_published_surface_and_blocks_admission() {
         let root = tempfile::tempdir().unwrap();
-        let (mut session, public, owner) = bootstrap_session(root.path(), 935);
+        let (mut session, source, owner) = bootstrap_session(root.path(), 935);
+        let public = source.scope();
         let seal = session
             .begin_durable_public_bootstrap(owner.clone(), public)
             .unwrap();
@@ -8471,8 +8500,8 @@ pub(super) mod checkpoint_scope_tests {
     #[test]
     fn generation_replacement_retains_a_readiness_and_scope_without_machine_epoch_change() {
         let root = tempfile::tempdir().unwrap();
-        let (mut session, a, owner) = bootstrap_session(root.path(), 960);
-        let lease_a = session.prepared_lexical_scope_lease(a).unwrap();
+        let (mut session, source, owner) = bootstrap_session(root.path(), 960);
+        let a = source.scope();
         let ready_a = session.durable_public_readiness(&owner, a).unwrap();
         let decision = PublicationDecision::new();
         let initial = session
@@ -8528,8 +8557,8 @@ pub(super) mod checkpoint_scope_tests {
         ));
         assert_eq!(decision.phase(), crate::session::PublicationPhase::Running);
         assert!(ready_a.is_ready());
-        session.validate_lexical_scope_lease(a, &lease_a).unwrap();
-        assert!(session.begin_durable_private_execution(&owner, a).is_ok());
+        session.validate_lexical_scope_lease(a, &source).unwrap();
+        assert_durable_execution(&mut session, &owner, &source);
         assert!(session.lib().current_exact_context_in(b).is_none());
 
         let head_b = store
@@ -8568,7 +8597,8 @@ pub(super) mod checkpoint_scope_tests {
     #[test]
     fn generation_cancel_and_scope_mutation_do_not_publish_prepared_b() {
         let root = tempfile::tempdir().unwrap();
-        let (mut session, a, owner) = bootstrap_session(root.path(), 961);
+        let (mut session, source, owner) = bootstrap_session(root.path(), 961);
+        let a = source.scope();
         let prepared = session
             .prepare_notebook_generation(a, &owner, None, generation_refs(1), None)
             .unwrap();
@@ -8613,12 +8643,12 @@ pub(super) mod checkpoint_scope_tests {
         let prepared = session
             .prepare_notebook_generation(b, &owner, Some(head.clone()), generation_refs(2), None)
             .unwrap();
-        let value = super::super::prepared::tests::rooted_publication_fixture(
-            &mut session,
-            "intruder",
-            963,
-        );
-        session.bind_in(b, value).unwrap();
+        let current_b = session.adopt_initial_notebook_scope(b).unwrap();
+        source_action(&mut session, &current_b, |session| {
+            let value =
+                super::super::prepared::tests::rooted_publication_fixture(session, "intruder", 963);
+            session.bind_in(b, value).unwrap();
+        });
         assert!(session
             .commit_notebook_generation(prepared, &PublicationDecision::new(), |_| panic!(
                 "mutated scope published"
@@ -8637,7 +8667,8 @@ pub(super) mod checkpoint_scope_tests {
         use crate::session::recovery_store::StoreFault;
 
         let root = tempfile::tempdir().unwrap();
-        let (mut session, a, owner) = bootstrap_session(root.path(), 966);
+        let (mut session, source, owner) = bootstrap_session(root.path(), 966);
+        let a = source.scope();
         let initial = session
             .prepare_notebook_generation(a, &owner, None, generation_refs(1), None)
             .unwrap();
@@ -8690,7 +8721,8 @@ pub(super) mod checkpoint_scope_tests {
     #[test]
     fn cancellation_during_confirmed_generation_commit_is_returned_to_the_actor() {
         let root = tempfile::tempdir().unwrap();
-        let (mut session, a, owner) = bootstrap_session(root.path(), 965);
+        let (mut session, source, owner) = bootstrap_session(root.path(), 965);
+        let a = source.scope();
         let initial = session
             .prepare_notebook_generation(a, &owner, None, generation_refs(1), None)
             .unwrap();
@@ -8814,9 +8846,9 @@ pub(super) mod checkpoint_scope_tests {
             Some(head_b.clone())
         );
         let b = recovered.recover_public_scope(&head_b.owner).unwrap();
-        assert!(recovered
-            .begin_durable_private_execution(&head_b.owner, b)
-            .is_ok());
+        let source = recovered.adopt_initial_notebook_scope(b).unwrap();
+        assert_durable_execution(&mut recovered, &head_b.owner, &source);
+        drop(source);
         drop(recovered);
         // Startup transfer happens before attaching any public owner in the
         // new incarnation. Inspecting B above must not change that contract.
@@ -8858,9 +8890,13 @@ pub(super) mod checkpoint_scope_tests {
             .unwrap();
         assert_eq!(successor_head.references, head_b.references);
         assert_eq!(successor_head.generation().get(), 1);
-        assert!(recovered
-            .begin_durable_private_execution(&head_b.owner, b)
-            .is_err());
+        assert!(matches!(
+            recovered.begin_durable_private_execution(&head_b.owner, target),
+            Err(SessionError::InvalidDurablePublicAdmission {
+                reason: super::super::DurablePublicAdmissionFailure::MissingSurface,
+                ..
+            })
+        ));
         let c = recovered.mint_isolated_scope();
         let prepared = recovered
             .prepare_notebook_generation(
@@ -8883,9 +8919,8 @@ pub(super) mod checkpoint_scope_tests {
                 .owner,
             owner_c
         );
-        assert!(recovered
-            .begin_durable_private_execution(&owner_c, c)
-            .is_ok());
+        let source = recovered.adopt_initial_notebook_scope(c).unwrap();
+        assert_durable_execution(&mut recovered, &owner_c, &source);
     }
     #[test]
     fn prepared_generation_refuses_foreign_machine_with_matching_scope_and_snapshot() {
