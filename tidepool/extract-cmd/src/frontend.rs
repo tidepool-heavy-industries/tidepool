@@ -1510,7 +1510,7 @@ pub(crate) struct DaemonConfig {
     pub socket: PathBuf,
     pub rotate_after: Option<u64>,
     pub rss_ceiling_mb: Option<u64>,
-    pub request_deadline_secs: Option<u64>,
+    pub request_deadline_secs: Option<std::num::NonZeroU64>,
     pub watch_stamp: Option<PathBuf>,
     pub persistent: bool,
     pub run_id: Option<String>,
@@ -1546,7 +1546,13 @@ fn parse_daemon(args: &[OsString]) -> Result<DaemonConfig, FrontendError> {
             "--socket" => socket = Some(PathBuf::from(next(&mut args, option)?)),
             "--rotate-after" => rotate_after = Some(number(&mut args, option)?),
             "--rss-ceiling-mb" => rss_ceiling_mb = Some(number(&mut args, option)?),
-            "--request-deadline-secs" => request_deadline_secs = Some(number(&mut args, option)?),
+            "--request-deadline-secs" => {
+                request_deadline_secs = Some(
+                    std::num::NonZeroU64::new(number(&mut args, option)?).ok_or_else(|| {
+                        FrontendError::Usage(format!("{option} requires a positive duration"))
+                    })?,
+                );
+            }
             "--watch-stamp" => watch_stamp = Some(PathBuf::from(next(&mut args, option)?)),
             "--persistent" => persistent = true,
             "--run-id" => {
@@ -2440,6 +2446,20 @@ mod tests {
             assert_eq!(configuration.workers, Some(2));
             assert_eq!(configuration.rss_ceiling_mb, Some(10 * 1024));
         }
+    }
+
+    #[test]
+    fn daemon_frame_deadline_must_allow_control_commands() {
+        let deadline = |seconds: &str| {
+            parse_daemon(&[
+                "--socket".into(),
+                "/tmp/compiler.sock".into(),
+                "--request-deadline-secs".into(),
+                seconds.into(),
+            ])
+        };
+        assert!(matches!(deadline("0"), Err(FrontendError::Usage(_))));
+        assert!(deadline("1").is_ok());
     }
 
     #[test]
