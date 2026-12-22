@@ -192,6 +192,12 @@ reaped and its scratch removed before replacement. Only an orderly shutdown
 with successful exit can preserve warm scratch. Final STOP reports
 unsuccessful worker exit.
 
+A serial slot that permanently loses its worker withdraws its own capacity.
+Healthy siblings keep serving. A draining slot still counts as live until
+replacement fails. The final loss retires the endpoint without waiting
+for another request. A queue disconnect before acceptance refuses only
+the pending grant.
+
 Daemon acceptance issues an admission identity before the queued worker starts.
 Only a successful worker BEGIN issues the actual daemon epoch, slot and existing
 worker boot nonce. The v9 transaction stream carries that location once before

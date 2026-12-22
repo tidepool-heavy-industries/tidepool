@@ -2875,6 +2875,7 @@ enum AdmissionBlock {
 
 struct ResourceAdmission {
     usage: Mutex<ResourceUsage>,
+    retire: AtomicBool,
     lanes: usize,
     process_capabilities: usize,
     memory_budget_mb: u64,
@@ -2964,6 +2965,7 @@ impl ResourceAdmission {
         preparation_jobs: usize,
     ) -> std::sync::Arc<Self> {
         std::sync::Arc::new(Self {
+            retire: AtomicBool::new(false),
             usage: Mutex::new(ResourceUsage {
                 slots: vec![SlotOccupancy::Idle; workers * lanes],
                 processes: vec![ProcessUsage::default(); workers],
@@ -3056,7 +3058,16 @@ impl ResourceAdmission {
 
     fn retire_process(&self, slot: usize, state: ProcessState) {
         let mut usage = self.usage.lock().unwrap_or_else(|p| p.into_inner());
-        usage.processes[slot].state = state;
+        let process = &mut usage.processes[slot];
+        // Dropping a quarantined owner cannot establish a successful reap.
+        if process.alive() {
+            process.state = state;
+            // A draining slot can still publish its successor. Only the
+            // final permanent loss retires admission without another client.
+            if !process.alive() && !usage.processes.iter().any(ProcessUsage::alive) {
+                self.retire.store(true, Ordering::Release);
+            }
+        }
     }
 
     // Publish the process charge and its capacity decision together. An
@@ -3324,15 +3335,8 @@ impl ResidentSlot {
 
 impl Drop for ResidentSlot {
     fn drop(&mut self) {
-        let mut usage = self
-            .resources
-            .usage
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
-        let process = &mut usage.processes[self.slot];
-        if process.alive() {
-            process.state = ProcessState::Released;
-        }
+        self.resources
+            .retire_process(self.slot, ProcessState::Released);
     }
 }
 
@@ -3443,13 +3447,11 @@ fn admit_job_observed(
         resource_permit,
     }) {
         Ok(()) => {}
-        Err(std::sync::mpsc::TrySendError::Full(_)) => {
+        // A slot can disappear between reservation and delivery. Nothing
+        // was accepted. Only the pool owner can decide the endpoint is lost.
+        Err(_) => {
             write_busy(connection).ok();
             return Admission::Continue;
-        }
-        Err(std::sync::mpsc::TrySendError::Disconnected(_)) => {
-            write_rejected(connection, "compiler daemon stopping").ok();
-            return Admission::NoWorkers;
         }
     }
     if connection
@@ -3569,7 +3571,7 @@ fn serve_workers(
         .map(|_| std::sync::mpsc::sync_channel::<PendingJob>(1))
         .unzip();
     let ordinary_busy = (!config.persistent).then(|| std::sync::Arc::new(AtomicBool::new(false)));
-    let retire = AtomicBool::new(false);
+    let retire = &resources.retire;
     std::thread::scope(|scope| -> Result<u8, FrontendError> {
         let (ready_tx, ready_rx) = std::sync::mpsc::channel();
         let mut slots = Vec::with_capacity(worker_count);
@@ -3577,7 +3579,6 @@ fn serve_workers(
         let mut all_receivers = job_rxs.into_iter();
         for (slot, retirement) in retirement.iter().enumerate() {
             let receivers = all_receivers.by_ref().take(lanes).collect::<Vec<_>>();
-            let retire = &retire;
             let ready_tx = ready_tx.clone();
             let resources = std::sync::Arc::clone(&resources);
             let dispatch = dispatch.clone();
@@ -3589,7 +3590,7 @@ fn serve_workers(
                     return serve_shared(
                         config, prepared, run_id, epoch, slot, rotate_after, rss_ceiling_mb,
                         request_deadline, retirement, Some(boot_deadline),
-                        &resources, ready_tx, receivers, retire, &mut resident,
+                        &resources, ready_tx, receivers, &mut resident,
                     );
                 }
                 let Some(job_rx) = receivers.into_iter().next() else {
@@ -3794,7 +3795,7 @@ fn serve_workers(
             if retire.load(Ordering::Acquire) {
                 break 'accept Ok(());
             }
-            let mut connection = match accept_ready(listener, &retire, 10) {
+            let mut connection = match accept_ready(listener, retire, 10) {
                 Ok(Some(connection)) => connection,
                 Ok(None) => continue,
                 Err(error) => break 'accept Err(FrontendError::Io(error)),
@@ -3821,6 +3822,9 @@ fn serve_workers(
                     Ok(false) => {}
                     Ok(true) => break 'accept Ok(()),
                     Err(error) => break 'accept Err(error),
+                }
+                if retire.load(Ordering::Acquire) {
+                    break 'accept Ok(());
                 }
                 let mut response = Vec::with_capacity(104);
                 response.extend_from_slice(PREFLIGHT_RESPONSE);
@@ -4401,7 +4405,6 @@ fn serve_shared(
     resources: &ResourceAdmission,
     ready: std::sync::mpsc::Sender<Option<crate::package_source::WorkerPackageBootReceipt>>,
     receivers: Vec<std::sync::mpsc::Receiver<PendingJob>>,
-    retire: &AtomicBool,
     resident: &mut ResidentSlot,
 ) -> Result<Option<QuarantinedSlot>, FrontendError> {
     let path = PathBuf::from(format!("daemon-{}", hex(epoch))).join(slot.to_string());
@@ -4558,7 +4561,7 @@ fn serve_shared(
                             state.failed = Some(FrontendError::Daemon(
                                 "shared worker retirement unconfirmed".into(),
                             ));
-                            retire.store(true, Ordering::Release);
+                            resources.retire.store(true, Ordering::Release);
                             drained.notify_all();
                             break;
                         }
@@ -4581,7 +4584,7 @@ fn serve_shared(
                         }
                     }
                     if state.failed.is_some() {
-                        retire.store(true, Ordering::Release);
+                        resources.retire.store(true, Ordering::Release);
                         drained.notify_all();
                         break;
                     }
@@ -4644,7 +4647,7 @@ fn serve_shared(
             }
 
             if state.failed.is_some() {
-                retire.store(true, Ordering::Release);
+                resources.retire.store(true, Ordering::Release);
             }
             drained.notify_all();
         }
@@ -7359,12 +7362,60 @@ mod tests {
     }
 
     #[test]
-    fn losing_the_last_worker_stops_admission() {
-        let resources = ResourceAdmission::new(1, WARM_WORKER_MB);
+    fn a_disconnected_queue_refuses_the_unaccepted_grant_and_preserves_its_sibling() {
+        let resources = ResourceAdmission::new(2, 2 * WARM_WORKER_MB);
+        let capacity = admission_capacity(4, 2 * WARM_WORKER_MB);
+        let (first, departing) = std::sync::mpsc::sync_channel(1);
+        let (second, sibling) = std::sync::mpsc::sync_channel(1);
+        drop(departing); // The receiver can go away before ResidentSlot drops.
+        let (mut connection, mut peer) = UnixStream::pair().unwrap();
+        let result = admit_job_observed(
+            &[first, second],
+            None,
+            &resources,
+            CompileWorkload::Foreground,
+            Job::Transaction(connection.try_clone().unwrap(), None),
+            &mut connection,
+            &mut AdmissionId(0),
+            capacity,
+            DaemonEpoch([9; 32]),
+        );
+        assert!(matches!(result, Admission::Continue));
+        assert!(sibling.try_recv().is_err());
+        assert_eq!(resources.usage.lock().unwrap().grant_count(None), 0);
+        drop(connection);
+        let mut response = Vec::new();
+        peer.read_to_end(&mut response).unwrap();
+        assert_eq!(response, [BUSY]);
         drop(ResidentSlot {
             resources: resources.clone(),
             slot: 0,
         });
+        assert_eq!(
+            resources
+                .acquire_with_capacity(CompileWorkload::Foreground, capacity)
+                .unwrap()
+                .slot,
+            1
+        );
+    }
+
+    #[test]
+    fn losing_the_last_worker_stops_admission() {
+        let resources = ResourceAdmission::new(2, 2 * WARM_WORKER_MB);
+        resources.retire_process(0, ProcessState::Draining);
+        let mut lost = ResidentSlot {
+            resources: resources.clone(),
+            slot: 1,
+        };
+        lost.quarantine();
+        drop(lost);
+        assert!(!resources.retire.load(Ordering::Acquire));
+        drop(ResidentSlot {
+            resources: resources.clone(),
+            slot: 0,
+        });
+        assert!(resources.retire.load(Ordering::Acquire));
         let (mut connection, _peer) = UnixStream::pair().unwrap();
         let mut next = AdmissionId(7);
         let admission = admit_job_observed(
@@ -8517,6 +8568,30 @@ mod tests {
     }
 
     impl CapturedWriter {
+        fn await_release(&self, epoch: &[u8; 32], admission: AdmissionId) {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                let observed = self.text();
+                if observed
+                    .lines()
+                    .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+                    .any(|row| {
+                        row["fields"]["phase"] == "compiler_capacity_release"
+                            && row["fields"]["admission_id"].as_u64() == Some(admission.0)
+                            && row["fields"]["daemon_epoch"] == hex(epoch)
+                    })
+                {
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "capacity release for admission {} absent: {observed}",
+                    admission.0
+                );
+                std::thread::park_timeout(Duration::from_millis(5));
+            }
+        }
+
         fn text(&self) -> String {
             String::from_utf8(self.0.lock().unwrap().clone()).unwrap()
         }
@@ -10997,6 +11072,24 @@ tidepool-reuse-error: witness failed\n";
         lanes: usize,
         request_deadline_secs: u64,
     ) -> SharedControlWorker {
+        control_pool(
+            phase,
+            rotate_after,
+            rss_ceiling_mb,
+            1,
+            lanes,
+            request_deadline_secs,
+        )
+    }
+
+    fn control_pool(
+        phase: u8,
+        rotate_after: u64,
+        rss_ceiling_mb: u64,
+        workers: usize,
+        lanes: usize,
+        request_deadline_secs: u64,
+    ) -> SharedControlWorker {
         let directory = tempfile::tempdir().unwrap();
         let executable = compile_control_ack_worker(directory.path());
         std::fs::write(directory.path().join("phase"), [phase]).unwrap();
@@ -11016,7 +11109,7 @@ tidepool-reuse-error: witness failed\n";
             persistent: true,
             run_id: None,
             log_path: None,
-            workers: Some(1),
+            workers: Some(workers),
         };
         let dispatch = tracing::dispatcher::get_default(Clone::clone);
         let server = std::thread::spawn(move || {
@@ -11109,15 +11202,7 @@ tidepool-reuse-error: witness failed\n";
             ));
             // END acknowledgement can precede the final RSS observation. Kill
             // only after the slot has actually returned its first permit.
-            let deadline = Instant::now() + Duration::from_secs(5);
-            while !trace.text().contains("compiler_capacity_release") {
-                assert!(
-                    Instant::now() < deadline,
-                    "no capacity release: {}",
-                    trace.text()
-                );
-                std::thread::park_timeout(Duration::from_millis(5));
-            }
+            trace.await_release(&binding.epoch, first.admission_id);
         }
         assert!(stale.try_exists().unwrap());
         if idle {
@@ -11431,10 +11516,67 @@ tidepool-reuse-error: witness failed\n";
         assert!(!records.contains("compiler worker ready"));
     }
 
-    fn expect_shared_boot_refusal(
+    #[test]
+    fn last_serial_slot_failure_retires_the_endpoint_without_another_request() {
+        use std::os::unix::fs::PermissionsExt;
+        let trace = CapturedWriter::default();
+        let subscriber = tracing_subscriber(
+            CapturedWriter::default(),
+            CapturedWriter::default(),
+            trace.clone(),
+            tracing_subscriber::EnvFilter::new("info"),
+        );
+        let SharedControlWorker {
+            directory,
+            socket,
+            binding,
+            server,
+        } = tracing::subscriber::with_default(subscriber, || {
+            control_pool(5, 1, u64::MAX, 2, 1, 10)
+        });
+        let probe = || {
+            assert_eq!(preflight(&socket).unwrap().epoch, binding.epoch);
+            let mut txn = begin_transaction(&socket, &binding.epoch).unwrap();
+            let response =
+                execute_test_transaction_request(&mut txn, directory.path(), &["Expr.hs".into()])
+                    .unwrap();
+            assert_eq!(response.stdout, b"1");
+            txn
+        };
+        let mut first = probe();
+        // Both running workers can still finish END. Only a fresh exec of
+        // this private fixture inode will fail.
+        fs::set_permissions(
+            directory.path().join("worker"),
+            fs::Permissions::from_mode(0o600),
+        )
+        .unwrap();
+        assert!(matches!(
+            end_transaction(&mut first),
+            Ok(DaemonClose::Clean(_))
+        ));
+        trace.await_release(&binding.epoch, first.admission_id);
+        let mut sibling = probe();
+        assert_ne!(
+            first.worker_location().unwrap().slot(),
+            sibling.worker_location().unwrap().slot()
+        );
+        assert!(matches!(
+            end_transaction(&mut sibling),
+            Ok(DaemonClose::Clean(_))
+        ));
+        let result = await_daemon_retirement(server, &socket);
+        assert!(
+            matches!(result, Err(FrontendError::DaemonSettlement(ref errors))
+            if errors.len() == 2 && errors.iter().all(|e| matches!(e, FrontendError::Io(error) if error.kind() == io::ErrorKind::PermissionDenied))),
+            "{result:?}"
+        );
+    }
+
+    fn await_daemon_retirement(
         server: std::thread::JoinHandle<Result<u8, FrontendError>>,
         socket: &Path,
-    ) {
+    ) -> Result<u8, FrontendError> {
         let deadline = Instant::now() + Duration::from_secs(5);
         while !server.is_finished() && Instant::now() < deadline {
             std::thread::park_timeout(Duration::from_millis(10));
@@ -11446,12 +11588,20 @@ tidepool-reuse-error: witness failed\n";
             panic!("daemon failed to retire after rejecting the worker boot");
         }
         let result = server.join().unwrap();
+        assert!(!socket.try_exists().unwrap());
+        result
+    }
+
+    fn expect_shared_boot_refusal(
+        server: std::thread::JoinHandle<Result<u8, FrontendError>>,
+        socket: &Path,
+    ) {
+        let result = await_daemon_retirement(server, socket);
         assert!(
             matches!(result, Err(FrontendError::DaemonSettlement(ref errors))
             if errors.iter().any(|error| matches!(error, FrontendError::WorkerBoot { primary, .. } if primary.kind() == io::ErrorKind::InvalidData))),
             "{result:?}"
         );
-        assert!(!socket.try_exists().unwrap());
     }
 
     #[test]
@@ -13250,33 +13400,6 @@ fn main() {{
                 )]
                 std::thread::sleep(Duration::from_millis(5));
             };
-            let await_release = |admission: AdmissionId| {
-                let deadline = Instant::now() + Duration::from_secs(10);
-                loop {
-                    let observed = trace.text();
-                    if observed
-                        .lines()
-                        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
-                        .any(|row| {
-                            row["fields"]["phase"] == "compiler_capacity_release"
-                                && row["fields"]["admission_id"].as_u64() == Some(admission.0)
-                                && row["fields"]["daemon_epoch"] == hex(&binding.epoch)
-                        })
-                    {
-                        break;
-                    }
-                    assert!(
-                        Instant::now() < deadline,
-                        "capacity release for admission {} absent: {observed}",
-                        admission.0
-                    );
-                    #[allow(
-                        clippy::disallowed_methods,
-                        reason = "bounded wait for exact owned resource release event"
-                    )]
-                    std::thread::sleep(Duration::from_millis(5));
-                }
-            };
             let mut first = begin_transaction(&socket, &binding.epoch).unwrap();
             assert!(
                 first.worker_location().is_none(),
@@ -13309,7 +13432,7 @@ fn main() {{
             let accepted = queued.admission_id;
             assert!(queued.worker_location().is_none());
             end_transaction(&mut first).unwrap();
-            await_release(first.admission_id);
+            trace.await_release(&binding.epoch, first.admission_id);
             // Slot 0 is now idle. The previously accepted job still belongs
             // to the hinted slot and retains its original CPU grant.
             queued.stream.set_nonblocking(true).unwrap();
@@ -13319,7 +13442,7 @@ fn main() {{
             );
             queued.stream.set_nonblocking(false).unwrap();
             end_transaction(&mut spill).unwrap();
-            await_release(spill.admission_id);
+            trace.await_release(&binding.epoch, spill.admission_id);
             assert!(
                 execute_test_transaction_request(&mut queued, dir.path(), &argv)
                     .unwrap()
@@ -13335,7 +13458,7 @@ fn main() {{
                 "queued execution reports the instance that actually started"
             );
             end_transaction(&mut queued).unwrap();
-            await_release(queued.admission_id);
+            trace.await_release(&binding.epoch, queued.admission_id);
             if rotate {
                 let mut stale = begin_transaction_for_workload_with_hint(
                     &socket,
