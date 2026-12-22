@@ -3536,6 +3536,39 @@ impl WorkbenchEffectState {
             }
         })
     }
+
+    fn after_tool_call(
+        &self,
+        request: &WorkbenchRequest,
+        cursor: &WorkbenchCursor,
+    ) -> Option<(
+        crate::resident_workbench::InstalledAfterTool,
+        crate::WorkbenchToolCall,
+    )> {
+        // Copy the committed input only for an installed hook. Builtin controls
+        // never invoke it, so a failing hook cannot block its own repair.
+        let handler = self.operation.installation()?.after_tool()?;
+        let call = request
+            .tool_call()
+            .filter(|_| self.resident_tool().is_some())
+            .cloned()
+            .or_else(|| {
+                let cell = cursor.cell.as_ref()?;
+                let name = self
+                    .operation
+                    .selected()
+                    .map_or(crate::HASKELL_TOOL, |call| {
+                        call.selected().endpoint().plan().name()
+                    });
+                Some(crate::WorkbenchToolCall {
+                    name: name.to_owned(),
+                    arguments: serde_json::Value::String(
+                        cell.checked.items[cursor.index].source.clone(),
+                    ),
+                })
+            })?;
+        Some((handler, call))
+    }
 }
 
 struct CheckedCellCursor {
@@ -10577,7 +10610,6 @@ where
             } = execution_state;
             let context = effects.context.clone();
             let context = &context;
-            let installed_tools = effects.operation.installation().cloned();
             let execution = request.execution_id().cloned();
             let mut resume = *resume;
             let total = cursor.total();
@@ -10681,8 +10713,9 @@ where
                         );
                         let request_start = if effects.initial_context {
                             owned_workbench::WorkbenchUnitStartRequest::InitialContext {
-                                dispatch: installed_tools
-                                    .as_ref()
+                                dispatch: effects
+                                    .operation
+                                    .installation()
                                     .and_then(crate::InstalledToolLease::tools)
                                     .expect("startup admission retains installed dispatcher")
                                     .dispatch
@@ -10850,35 +10883,6 @@ where
                         } else {
                             format!("{command_prefix}\n{output}")
                         };
-                        // Hook input retains the selected endpoint name. Generic
-                        // notebook calls use the notebook label; builtin controls
-                        // produce no hook call, keeping their repair routes usable.
-                        let hosted_call = request
-                            .tool_call()
-                            .filter(|_| effects.resident_tool().is_some())
-                            .cloned();
-                        let cell_call = if let (None, Some(CheckedCellCursor { checked, .. })) =
-                            (&hosted_call, &cursor.cell)
-                        {
-                            installed_tools
-                                .as_ref()
-                                .and_then(crate::InstalledToolLease::tools)
-                                .map(|_| crate::WorkbenchToolCall {
-                                    name: effects
-                                        .operation
-                                        .selected()
-                                        .map_or(crate::HASKELL_TOOL, |call| {
-                                            call.selected().endpoint().plan().name()
-                                        })
-                                        .to_string(),
-                                    arguments: serde_json::Value::String(
-                                        checked.items[cursor.index].source.clone(),
-                                    ),
-                                })
-                        } else {
-                            None
-                        };
-                        let call = hosted_call.or(cell_call);
                         let mut receipt = WorkbenchItemReceipt {
                             after_tool: None,
                             presentation: None,
@@ -10901,48 +10905,39 @@ where
                                 tidepool_runtime::session::WorkbenchPresentationOutcome::Published,
                             ));
                         }
-                        if let Some(call) = call {
-                            if let Some(handler) = installed_tools
-                                .as_ref()
-                                .and_then(crate::InstalledToolLease::after_tool)
-                            {
-                                {
-                                    let frame = after_tool_wait::capture(
-                                        handler,
-                                        call,
-                                        receipt.output.clone(),
-                                        receipt.value.clone(),
-                                        self.after_tool.begin(),
-                                        cursor.unit.display_budget.explicit,
-                                        after_tool_wait::ResultTarget::capture(
-                                            invocation.as_ref(),
-                                            request.checkpoint_boundary(),
-                                            cursor.index,
-                                        ),
-                                    );
-                                    let span = tracing::info_span!("after_tool_slot",
-                                        slot = %crate::after_tool::AFTER_TOOL_SLOT,
-                                        tool = %frame.call().name,
-                                        actor = %context.actor,
-                                        revision = %frame.revision(), ordinal = frame.ordinal(),
-                                    );
-                                    let hook = Box::new(WorkbenchAfterToolExecution {
-                                        frame,
-                                        receipt,
-                                        span,
-                                    });
-                                    if effects.supersession.is_some() {
-                                        use tidepool_runtime::session::workbench::WorkbenchAfterToolSkipReason;
-                                        let answer = WorkbenchAfterToolAnswer::Skipped(
-                                            WorkbenchAfterToolSkipReason::GenerationSuperseded,
-                                        );
-                                        return Ok(WorkbenchRunAdvance::AfterToolFinish(
-                                            hook, answer,
-                                        ));
-                                    }
-                                    return Ok(WorkbenchRunAdvance::AfterToolStart(hook));
-                                }
+                        if let Some((handler, call)) = effects.after_tool_call(request, cursor) {
+                            let frame = after_tool_wait::capture(
+                                handler,
+                                call,
+                                receipt.output.clone(),
+                                receipt.value.clone(),
+                                self.after_tool.begin(),
+                                cursor.unit.display_budget.explicit,
+                                after_tool_wait::ResultTarget::capture(
+                                    invocation.as_ref(),
+                                    request.checkpoint_boundary(),
+                                    cursor.index,
+                                ),
+                            );
+                            let span = tracing::info_span!("after_tool_slot",
+                                slot = %crate::after_tool::AFTER_TOOL_SLOT,
+                                tool = %frame.call().name,
+                                actor = %context.actor,
+                                revision = %frame.revision(), ordinal = frame.ordinal(),
+                            );
+                            let hook = Box::new(WorkbenchAfterToolExecution {
+                                frame,
+                                receipt,
+                                span,
+                            });
+                            if effects.supersession.is_some() {
+                                use tidepool_runtime::session::workbench::WorkbenchAfterToolSkipReason;
+                                let answer = WorkbenchAfterToolAnswer::Skipped(
+                                    WorkbenchAfterToolSkipReason::GenerationSuperseded,
+                                );
+                                return Ok(WorkbenchRunAdvance::AfterToolFinish(hook, answer));
                             }
+                            return Ok(WorkbenchRunAdvance::AfterToolStart(hook));
                         }
                         resume = WorkbenchResume::Receipt(receipt);
                         continue;
