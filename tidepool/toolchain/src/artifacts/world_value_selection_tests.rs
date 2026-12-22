@@ -708,6 +708,68 @@ fn real_world_value_selection_preserves_physical_owner_and_item_prefix() {
         step.append_pure_discard(last.clone()).unwrap().next_item(),
         3
     );
+
+    let frontier = world.private_frontier();
+    let before = program.item_successor(&world, first, []).unwrap();
+    assert!(!frontier.matches_world(before.world()));
+    assert!(Arc::ptr_eq(
+        world.restoration(),
+        before.world().restoration()
+    ));
+    assert!(matches!(
+        program.item_successor(before.world(), last, []),
+        Err(CompileError::ExtractFailed(_))
+    ));
+    let extra = crate::compiler_world::CompilerWorldBinding::from_checked_value(
+        "supplied",
+        operand.symbol(),
+        operand.session_var(),
+        0,
+        execution.value_interface_certificate().unwrap(),
+    );
+    assert!(matches!(
+        program.item_successor(&world, first, [extra]),
+        Err(CompileError::ExtractFailed(_))
+    ));
+    let action = program
+        .item_successor(before.world(), middle.checked_item(), [])
+        .unwrap();
+    let issued = middle
+        .compiler_context()
+        .compiler_source_support()
+        .acquired_native_closures();
+    assert!(action
+        .compiler_context()
+        .compiler_source_support()
+        .acquired_native_closures()
+        .same_held_owners(issued));
+    assert_eq!(
+        Arc::ptr_eq(before.world().restoration(), action.world().restoration()),
+        issued.is_empty()
+    );
+    let terminal = program.item_successor(action.world(), last, []).unwrap();
+    assert!(Arc::ptr_eq(
+        action.world().restoration(),
+        terminal.world().restoration()
+    ));
+    let completed = frontier.complete_program(&program, &terminal).unwrap();
+    assert!(!completed.matches_world(action.world()));
+    let progress = completed.publication();
+    assert!(matches!(
+        world.promote_private_bindings(&world, action.world(), 0, &progress, None, []),
+        Err(CompileError::ExtractFailed(_))
+    ));
+    let published = world
+        .promote_private_bindings(&world, terminal.world(), 0, &progress, None, [])
+        .unwrap();
+    assert_eq!(published.logical_id(), terminal.world().logical_id());
+    let unchanged = published
+        .promote_private_bindings(&world, terminal.world(), 0, &progress, None, [])
+        .unwrap();
+    assert!(Arc::ptr_eq(
+        published.restoration(),
+        unchanged.restoration()
+    ));
 }
 
 #[test]
