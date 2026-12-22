@@ -58,7 +58,7 @@ fn main() {
         return;
     }
     if std::env::args().any(|arg| arg == "--worker-loop-v4") {
-        serve_lanes();
+        serve_lanes(directory);
         return;
     }
     let first_worker = std::fs::OpenOptions::new()
@@ -330,7 +330,7 @@ fn native_exchange(
     output.flush().unwrap();
 }
 
-fn serve_lanes() {
+fn serve_lanes(directory: &std::path::Path) {
     use std::os::unix::io::FromRawFd;
     use std::os::unix::net::UnixStream;
     let listener = unsafe {
@@ -385,6 +385,16 @@ fn serve_lanes() {
     let mut cancel = [0; 4];
     while std::io::stdin().read_exact(&mut cancel).is_ok() {
         let lane = u32::from_be_bytes(cancel) as usize;
+        let barrier = directory.join("cancel-barrier");
+        if barrier.exists() {
+            let mut barrier = UnixStream::connect(barrier).unwrap();
+            barrier
+                .set_read_timeout(Some(std::time::Duration::from_secs(2)))
+                .unwrap();
+            let mut token = [0; 1];
+            barrier.read_exact(&mut token).unwrap();
+            assert_eq!(token, [1]);
+        }
         let (stream, thread) = threads[lane].take().unwrap();
         stream.shutdown(std::net::Shutdown::Both).unwrap();
         thread.join().unwrap();

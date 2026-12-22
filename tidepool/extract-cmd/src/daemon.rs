@@ -907,6 +907,10 @@ impl DaemonTransaction {
                 let submitted = self.next_request.0 - 1;
                 if terminal.epoch != self.epoch.0
                     || terminal.admission_id != self.admission_id.0
+                    || self
+                        .worker_location
+                        .as_ref()
+                        .is_some_and(|location| location.slot() != terminal.worker_slot)
                     || terminal.emitted_outputs != self.received_outputs
                     || terminal.parsed_requests < terminal.emitted_outputs
                     || terminal.parsed_requests > submitted
@@ -1487,13 +1491,20 @@ fn execute_transaction_request_inner(
             .as_ref()
             .is_some_and(|cancel| cancel.is_cancelled())
         {
-            transaction.framing_known = false;
+            if error.kind() == io::ErrorKind::BrokenPipe {
+                // A process fault closes the daemon's read half to wake idle
+                // clients. Its write half can still deliver exact retirement.
+                // Leave the response decoder at its known event boundary.
+                transaction.request_abandoned = true;
+            } else {
+                transaction.framing_known = false;
+            }
             return Err(DaemonError::AfterAcceptance(Box::new(DaemonError::Io(
                 error,
             ))));
         }
-        // Only our explicit write-half cancellation preserves known response
-        // framing after a partial outgoing request. Never resume a bad decoder.
+        // Explicit cancellation owns the write half. The decoder can still
+        // observe the retirement event for a partially written request.
     }
     let mut protocol = native
         .as_ref()
@@ -1663,12 +1674,18 @@ pub(crate) fn end_transaction(
                 .shutdown(Shutdown::Write)
                 .map_err(DaemonError::Io)?;
         } else {
-            transaction
-                .stream
-                .write_all(&[TRANSACTION_END])
-                .map_err(DaemonError::Io)?;
-            transaction.end_sent = true;
-            transaction.stream.flush().map_err(DaemonError::Io)?;
+            match transaction.stream.write_all(&[TRANSACTION_END]) {
+                Ok(()) => {
+                    transaction.end_sent = true;
+                    transaction.stream.flush().map_err(DaemonError::Io)?;
+                }
+                // A fault may have delivered retirement before we attempted
+                // END. Without an END write, only retirement is admissible.
+                Err(error) if error.kind() == io::ErrorKind::BrokenPipe => {
+                    transaction.request_abandoned = true;
+                }
+                Err(error) => return Err(DaemonError::Io(error)),
+            }
         }
     }
     if transaction.terminal.is_none() {
@@ -2798,12 +2815,21 @@ struct ResourceUsage {
     cpus: usize,
     preparation_cpus: usize,
     slots: Vec<SlotOccupancy>,
-    instances: Vec<Option<[u8; 32]>>,
+    processes: Vec<ProcessUsage>,
+}
+
+#[derive(Clone, Default)]
+struct ProcessUsage {
+    instance: Option<[u8; 32]>,
+    draining: bool,
+    cpus: usize,
+    preparation_cpus: usize,
 }
 
 struct ResourceAdmission {
     usage: Mutex<ResourceUsage>,
     lanes: usize,
+    process_capabilities: usize,
     worker_rss: Vec<AtomicU64>,
     alive: Vec<AtomicBool>,
     memory_budget_mb: u64,
@@ -2833,12 +2859,16 @@ impl Drop for ResourcePermit {
             SlotOccupancy::Held(_) => SlotOccupancy::Idle,
             SlotOccupancy::Idle => unreachable!("released an idle compiler slot"),
         };
-        usage.cpus -= self.grant.capabilities as usize;
+        let process = self.slot / self.owner.lanes;
+        let cpus = self.grant.capabilities as usize;
+        usage.processes[process].cpus -= cpus;
+        usage.cpus -= cpus;
         match self.workload {
             CompileWorkload::Foreground => usage.foreground -= 1,
             CompileWorkload::Preparation => {
                 usage.preparation -= 1;
-                usage.preparation_cpus -= self.grant.capabilities as usize;
+                usage.processes[process].preparation_cpus -= cpus;
+                usage.preparation_cpus -= cpus;
             }
         }
         drop(usage);
@@ -2878,6 +2908,7 @@ impl ResourceAdmission {
         Self::with_lanes(
             workers,
             1,
+            usize::MAX,
             memory_budget_mb,
             foreground_jobs,
             preparation_jobs,
@@ -2887,6 +2918,7 @@ impl ResourceAdmission {
     fn with_lanes(
         workers: usize,
         lanes: usize,
+        cpus: usize,
         memory_budget_mb: u64,
         foreground_jobs: usize,
         preparation_jobs: usize,
@@ -2894,10 +2926,17 @@ impl ResourceAdmission {
         std::sync::Arc::new(Self {
             usage: Mutex::new(ResourceUsage {
                 slots: vec![SlotOccupancy::Idle; workers * lanes],
-                instances: vec![None; workers],
+                processes: vec![ProcessUsage::default(); workers],
                 ..ResourceUsage::default()
             }),
             lanes,
+            // Serial workers change their RTS grant per request. A shared
+            // process has one fixed RTS pool for its entire lifetime.
+            process_capabilities: if lanes == 1 {
+                usize::MAX
+            } else {
+                cpus.min(foreground_jobs.saturating_mul(lanes).max(preparation_jobs))
+            },
             worker_rss: (0..workers).map(|_| AtomicU64::new(0)).collect(),
             alive: (0..workers).map(|_| AtomicBool::new(true)).collect(),
             memory_budget_mb,
@@ -2954,10 +2993,18 @@ impl ResourceAdmission {
     }
 
     fn observe_worker(&self, slot: usize, instance: [u8; 32]) {
+        let mut usage = self.usage.lock().unwrap_or_else(|p| p.into_inner());
+        let process = &mut usage.processes[slot];
+        process.instance = Some(instance);
+        process.draining = false;
+    }
+
+    fn drain_worker(&self, slot: usize) {
         self.usage
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .instances[slot] = Some(instance);
+            .processes[slot]
+            .draining = true;
     }
 
     fn acquire_with_affinity(
@@ -2981,11 +3028,36 @@ impl ResourceAdmission {
         if usage.jobs >= live_workers + 1 {
             return None;
         }
-        let eligible =
-            |slot| live(slot) && (workload == CompileWorkload::Foreground || slot != reserved_slot);
+        let foreground_cpus = capacity.cpus.min(self.foreground_jobs);
+        let process_available = |slot: usize| {
+            let process = &usage.processes[slot / self.lanes];
+            if process.draining {
+                return 0;
+            }
+            let free = self.process_capabilities.saturating_sub(process.cpus);
+            if workload == CompileWorkload::Preparation
+                && slot / self.lanes == reserved_slot / self.lanes
+            {
+                // Keep enough capabilities behind the reserved foreground
+                // lane even when the host has surplus CPUs.
+                free.min(
+                    self.process_capabilities
+                        .saturating_sub(foreground_cpus)
+                        .saturating_sub(process.preparation_cpus),
+                )
+            } else {
+                free
+            }
+        };
+        let eligible = |slot| {
+            live(slot)
+                && (workload == CompileWorkload::Foreground || slot != reserved_slot)
+                && process_available(slot) > 0
+        };
         let preferred = hint.and_then(|hint| {
             let process = usize::try_from(hint.slot()).ok()?;
-            (usage.instances.get(process)?.as_ref() == Some(hint.instance())).then_some(process)
+            (usage.processes.get(process)?.instance.as_ref() == Some(hint.instance()))
+                .then_some(process)
         });
         let choose = |occupancy| {
             let eligible = |slot: &usize| eligible(*slot) && usage.slots[*slot] == occupancy;
@@ -3014,8 +3086,10 @@ impl ResourceAdmission {
         if !self.memory_available(capacity) {
             return None;
         }
-        let foreground_cpus = capacity.cpus.min(self.foreground_jobs);
-        let mut available = capacity.cpus.saturating_sub(usage.cpus);
+        let mut available = capacity
+            .cpus
+            .saturating_sub(usage.cpus)
+            .min(process_available(slot));
         if workload == CompileWorkload::Preparation {
             // Accepted grants cannot change when another transaction finishes.
             // Keep preparation within its own budget even while a foreground
@@ -3040,11 +3114,14 @@ impl ResourceAdmission {
         };
         usage.jobs += 1;
         usage.slots[slot] = occupancy;
+        let process = slot / self.lanes;
+        usage.processes[process].cpus += cpus;
         usage.cpus += cpus;
         match workload {
             CompileWorkload::Foreground => usage.foreground += 1,
             CompileWorkload::Preparation => {
                 usage.preparation += 1;
+                usage.processes[process].preparation_cpus += cpus;
                 usage.preparation_cpus += cpus;
             }
         }
@@ -3390,6 +3467,7 @@ fn serve_workers(
     let resources = ResourceAdmission::with_lanes(
         worker_count,
         lanes,
+        cpus,
         default_memory_budget_mb().min(crate::resources::capacity().memory_mb),
         config.foreground_jobs.unwrap_or(DEFAULT_FOREGROUND_JOBS),
         config.preparation_jobs.unwrap_or(4),
@@ -3997,12 +4075,7 @@ impl SharedProcess {
             sockets.push(daemon);
             child.push(worker);
         }
-        let capabilities = resources
-            .foreground_jobs
-            .saturating_mul(resources.lanes)
-            .max(resources.preparation_jobs)
-            .min(crate::resources::capacity().cpus)
-            .max(1);
+        let capabilities = resources.process_capabilities;
         // The private directory keeps the Unix path short even in deeply nested workspaces.
         use std::os::unix::fs::PermissionsExt;
         let control = tempfile::Builder::new()
@@ -4035,30 +4108,6 @@ impl SharedProcess {
         })
     }
 
-    fn cancel(&mut self, lane: usize) -> Result<(), FrontendError> {
-        let id = (lane as u32).to_be_bytes();
-        let deadline = Instant::now() + crate::endpoint::DIRECT_CLOSE_TIMEOUT;
-        // Any partial frames are discarded with the old socket. Queue a fresh
-        // one before asking the child to join the task and rearm.
-        let next =
-            UnixStream::connect(self.control.path().join("lanes")).map_err(FrontendError::Io)?;
-        crate::process::write_all_until(self.worker.stdin()?, &id, deadline)
-            .map_err(FrontendError::Io)?;
-        let mut reply = [0u8; 4];
-        crate::process::read_exact_until(self.worker.stdout(), &mut reply, deadline, || false)
-            .map_err(FrontendError::Io)?;
-        if reply != id {
-            return Err(FrontendError::Daemon(
-                "unexpected worker lane cancellation receipt".into(),
-            ));
-        }
-        // The child must run its cancellation cleanup before a socket EOF
-        // can race the throw to the lane. Deadline failure aborts all sockets.
-        self.sockets[lane].shutdown(Shutdown::Both).ok();
-        self.sockets[lane] = next;
-        Ok(())
-    }
-
     fn abort(&mut self) -> WorkerAbortRetirement {
         if let Some(confirmed) = &self.aborted {
             return confirmed.clone();
@@ -4080,6 +4129,7 @@ impl SharedProcess {
 /// retirement receipt belongs to this admission only, never its replacement.
 pub(crate) struct LaneOwner {
     process: Arc<Mutex<SharedProcess>>,
+    control: Arc<Mutex<()>>,
     lane: usize,
     pid: u32,
     receipt: OnceLock<WorkerAbortRetirement>,
@@ -4089,16 +4139,57 @@ impl LaneOwner {
     fn retire(&self) -> WorkerAbortRetirement {
         self.receipt.get_or_init(|| self.cancel()).clone()
     }
+    fn rearm(&self, deadline: Instant) -> Result<UnixStream, FrontendError> {
+        use std::os::fd::AsFd;
+        let mut state = self.process.lock().unwrap_or_else(|e| e.into_inner());
+        // Duplicate only during cancellation. Persistent extra writers would
+        // suppress stdin EOF at orderly process shutdown.
+        let copy = |fd: std::os::fd::BorrowedFd<'_>| {
+            fd.try_clone_to_owned()
+                .map(fs::File::from)
+                .map_err(FrontendError::Io)
+        };
+        let mut input = copy(state.worker.stdin()?.as_fd())?;
+        let mut output = copy(state.worker.stdout().as_fd())?;
+        let socket = state.control.path().join("lanes");
+        drop(state);
+        // Queue the clean socket before the child accepts its replacement.
+        // The old socket may carry half a frame in either direction.
+        let next = UnixStream::connect(socket).map_err(FrontendError::Io)?;
+        let id = (self.lane as u32).to_be_bytes();
+        crate::process::write_all_until(&mut input, &id, deadline).map_err(FrontendError::Io)?;
+        let mut reply = [0u8; 4];
+        crate::process::read_exact_until(&mut output, &mut reply, deadline, || false)
+            .map_err(FrontendError::Io)?;
+        if reply != id {
+            return Err(FrontendError::Daemon(
+                "unexpected worker lane cancellation receipt".into(),
+            ));
+        }
+        Ok(next)
+    }
+
     fn cancel(&self) -> WorkerAbortRetirement {
+        // Only cancels serialize on the control pipe. Include waiting for an
+        // earlier cancel in this deadline, and allow time to deliver retirement.
+        let deadline = Instant::now() + crate::endpoint::DIRECT_CLOSE_TIMEOUT / 2;
+        let _control = self.control.lock().unwrap_or_else(|e| e.into_inner());
+        let result = self.rearm(deadline);
         let mut state = self.process.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(observed) = &state.aborted {
             return observed.clone();
         }
-        match state.cancel(self.lane) {
-            Ok(()) => WorkerAbortRetirement {
-                termination: Ok(()),
-                worker: crate::CompilerWorkerRetirement::LaneRetired(self.lane as u32),
-            },
+        match result {
+            Ok(next) => {
+                // Wait for child cleanup before generating EOF on the old
+                // socket. This also interrupts any in-flight daemon IO.
+                state.sockets[self.lane].shutdown(Shutdown::Both).ok();
+                state.sockets[self.lane] = next;
+                WorkerAbortRetirement {
+                    termination: Ok(()),
+                    worker: crate::CompilerWorkerRetirement::LaneRetired(self.lane as u32),
+                }
+            }
             Err(error) => {
                 tracing::warn!(worker_pid=self.pid,worker_lane=self.lane,%error,"lane cleanup unconfirmed, retiring shared compiler");
                 state.abort()
@@ -4211,6 +4302,7 @@ fn serve_shared(
     ready.send(initial.worker.package_boot.clone()).ok();
     drop(ready);
     let process = Arc::new(Mutex::new(initial));
+    let control = Arc::new(Mutex::new(()));
     let drained = std::sync::Condvar::new();
     // Linux ties PDEATHSIG to the spawning thread. The same long-lived slot
     // owner must spawn every incarnation and stay alive through final reap.
@@ -4219,6 +4311,7 @@ fn serve_shared(
         for (index, rx) in receivers.into_iter().enumerate() {
             let rotate_tx = rotate_tx.clone();
             let process = &process;
+            let control = &control;
             let drained = &drained;
             let dispatch = tracing::dispatcher::get_default(Clone::clone);
             threads.spawn(move || {
@@ -4238,7 +4331,10 @@ fn serve_shared(
                     };
                     let mut state = drained
                         .wait_while(process.lock().unwrap_or_else(|e| e.into_inner()), |s| {
-                            s.rotate && s.failed.is_none()
+                            // Existing grants may still run on a draining process.
+                            // Once the last transaction leaves, only the slot owner
+                            // can boot a replacement.
+                            s.rotate && s.clients.is_empty() && s.failed.is_none()
                         })
                         .unwrap_or_else(|e| e.into_inner());
                     if state.failed.is_some() {
@@ -4256,6 +4352,7 @@ fn serve_shared(
                     let mut lane = Lane {
                         owner: Arc::new(LaneOwner {
                             process: Arc::clone(process),
+                            control: Arc::clone(control),
                             lane: index,
                             pid: state.worker.pid(),
                             receipt: OnceLock::new(),
@@ -4311,6 +4408,9 @@ fn serve_shared(
                         .served
                         .saturating_add(requests.saturating_sub(prior_served));
                     state.rotate |= state.served >= rotate_after;
+                    if state.rotate {
+                        resources.drain_worker(slot);
+                    }
                     match outcome {
                         Ok(ConnectionOutcome::Continue) => {}
                         Ok(ConnectionOutcome::Retire) => {
@@ -6590,7 +6690,8 @@ mod tests {
     #[test]
     fn shared_lanes_charge_one_resident_and_follow_process_affinity() {
         let capacity = admission_capacity(6, 2 * WARM_WORKER_MB);
-        let resources = ResourceAdmission::with_lanes(2, 2, 2 * WARM_WORKER_MB, 2, 4);
+        let resources =
+            ResourceAdmission::with_lanes(2, 2, capacity.cpus, 2 * WARM_WORKER_MB, 2, 4);
         resources.observe_worker(1, [7; 32]);
         let hint = crate::CompilerWorkerLocation::started([0; 32], 1, [7; 32]);
         let acquire =
@@ -6605,7 +6706,7 @@ mod tests {
 
         // Plenty of CPU remains, but neither lane is available. Once the
         // second finishes it must be usable immediately by the next job.
-        let resources = ResourceAdmission::with_lanes(1, 2, WARM_WORKER_MB, 1, 1);
+        let resources = ResourceAdmission::with_lanes(1, 2, capacity.cpus, WARM_WORKER_MB, 1, 1);
         let acquire = |workload| resources.acquire_with_capacity(workload, capacity);
         let background = acquire(CompileWorkload::Preparation).unwrap();
         let first = acquire(CompileWorkload::Foreground).unwrap();
@@ -6613,6 +6714,36 @@ mod tests {
         assert!(acquire(CompileWorkload::Foreground).is_none());
         drop(background);
         assert_eq!(acquire(CompileWorkload::Foreground).unwrap().slot, 1);
+    }
+
+    #[test]
+    fn shared_lanes_obey_their_rts_pool_and_drain_as_one_process() {
+        let capacity = admission_capacity(16, 2 * WARM_WORKER_MB);
+        let resources =
+            ResourceAdmission::with_lanes(2, 2, capacity.cpus, 2 * WARM_WORKER_MB, 2, 4);
+        resources.observe_worker(0, [1; 32]);
+        resources.observe_worker(1, [2; 32]);
+        let acquire = |workload| resources.acquire_with_capacity(workload, capacity);
+        let first = acquire(CompileWorkload::Preparation).unwrap();
+        assert_eq!((first.slot, first.grant.jobs), (1, 2));
+        let full = acquire(CompileWorkload::Preparation).unwrap();
+        assert_eq!((full.slot, full.grant.jobs), (2, 4));
+        let fg = acquire(CompileWorkload::Foreground).unwrap();
+        assert_eq!((fg.slot, fg.grant.jobs), (0, 2));
+        // The fourth lane has no capabilities and the host has eight to spare.
+        assert!(acquire(CompileWorkload::Foreground).is_none());
+        resources.drain_worker(0);
+        drop(first);
+        assert!(acquire(CompileWorkload::Foreground).is_none());
+        drop(full);
+        let hint = crate::CompilerWorkerLocation::started([0; 32], 0, [1; 32]);
+        let spill = resources
+            .acquire_with_affinity(CompileWorkload::Foreground, capacity, Some(&hint))
+            .unwrap();
+        assert_eq!(spill.slot, 2);
+        drop(fg);
+        resources.observe_worker(0, [3; 32]);
+        assert_eq!(acquire(CompileWorkload::Foreground).unwrap().slot, 0);
     }
 
     #[test]
@@ -9502,6 +9633,45 @@ tidepool-reuse-error: witness failed\n";
     }
 
     #[test]
+    fn broken_pipe_accepts_only_exact_retirement_without_replay() {
+        for request in [false, true] {
+            for case in 0..3 {
+                let (client, mut server) = UnixStream::pair().unwrap();
+                let mut transaction = DaemonTransaction::for_test(client);
+                server.shutdown(Shutdown::Read).unwrap();
+                write_worker_started(&mut server, &[0; 32], 2, &[1; 32]).unwrap();
+                match case {
+                    0 => write_retirement(&mut server, &retirement_fixture(0, 0)).unwrap(),
+                    1 => {
+                        let mut wrong = retirement_fixture(0, 0);
+                        wrong.worker_slot = 1;
+                        write_retirement(&mut server, &wrong).unwrap();
+                    }
+                    _ => server.write_all(&[TRANSACTION_END_ACK]).unwrap(),
+                }
+                if request {
+                    let error = execute_test_transaction_request(
+                        &mut transaction,
+                        Path::new("/tmp"),
+                        &["Cell.hs".into()],
+                    )
+                    .unwrap_err();
+                    assert!(error.was_accepted());
+                    assert!(!error.permits_rebind());
+                }
+                let result = end_transaction(&mut transaction);
+                assert!(!transaction.end_sent);
+                assert!(transaction.request_abandoned);
+                if case == 0 {
+                    assert!(matches!(result, Ok(DaemonClose::Retired(_))));
+                } else {
+                    assert!(result.is_err());
+                }
+            }
+        }
+    }
+
+    #[test]
     fn transaction_cancellation_drains_before_during_and_after_response_without_replay() {
         for phase in 0..3 {
             let (client, mut server) = UnixStream::pair().unwrap();
@@ -9511,7 +9681,7 @@ tidepool-reuse-error: witness failed\n";
             transaction.cancellation = Some(cancellation.clone());
             let server_cancel = cancellation.clone();
             let server_thread = std::thread::spawn(move || {
-                write_worker_started(&mut server, &[0; 32], 0, &[1; 32]).unwrap();
+                write_worker_started(&mut server, &[0; 32], 2, &[1; 32]).unwrap();
                 if phase != 0 {
                     assert_eq!(
                         read_exact_or_crash(&mut server, 1).unwrap(),
@@ -10413,7 +10583,16 @@ tidepool-reuse-error: witness failed\n";
         let mut second = begin_transaction(&socket, &binding.epoch).unwrap();
         assert_eq!(request(&mut second), (pid, 1 - lane));
         assert_eq!(first.worker_location(), second.worker_location());
+        // The peer must exchange a request while the cancellation receipt is
+        // still withheld. Waiting for receipt under the process lock deadlocks.
+        let barrier = UnixListener::bind(directory.path().join("cancel-barrier")).unwrap();
         cancellation.cancel();
+        let mut release = accept_ready(&barrier, &AtomicBool::new(false), 5000)
+            .unwrap()
+            .expect("worker never received cancellation");
+        assert_eq!(request(&mut second), (pid, 1 - lane));
+        release.write_all(&[1]).unwrap();
+        std::fs::remove_file(directory.path().join("cancel-barrier")).unwrap();
         let DaemonClose::Retired(observed) = end_transaction(&mut first).unwrap() else {
             panic!("cancel must not publish")
         };
@@ -10435,13 +10614,10 @@ tidepool-reuse-error: witness failed\n";
             fault.worker,
             crate::CompilerWorkerRetirement::Reaped(_)
         ));
-        let TransactionEvent::Retired(sibling) = recovered
-            .read_event(Instant::now() + Duration::from_secs(10))
-            .unwrap()
-        else {
+        let DaemonClose::Retired(sibling) = end_transaction(&mut recovered).unwrap() else {
             panic!("sibling did not receive retirement")
         };
-        assert_eq!(fault.worker, sibling.retirement.worker);
+        assert_eq!(fault.worker, sibling.worker);
         let mut fresh = begin_transaction(&socket, &binding.epoch).unwrap();
         assert_ne!(request(&mut fresh).0, pid);
         assert!(matches!(

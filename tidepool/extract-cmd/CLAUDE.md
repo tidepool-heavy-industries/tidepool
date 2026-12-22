@@ -117,7 +117,10 @@ one memory footprint and a private ordered stream per transaction lane.
 A multi-lane worker receives inherited Unix socket pairs in
 `TIDEPOOL_WORKER_FDS`, ordered by zero-based lane index. The v4 worker loop
 uses stdin and stdout for process control and a fixed RTS capability budget.
-The direct and single-lane worker loops use v3.
+The same budget bounds all concurrent grants in that process, in addition
+to the live host limit. A draining process keeps its memory charge and
+stops receiving grants until its replacement boots. The direct and
+single-lane worker loops use v3.
 
 One accept owner checks epoch and deployment fences, then routes through
 bounded lane queues. The lowest live lane remains available for foreground
@@ -135,10 +138,14 @@ On loss of a shared transaction the daemon queues a
 fresh connection on the inherited private listener `TIDEPOOL_WORKER_REARM_FD`
 and sends the lane index as a big-endian u32 on stdin. The worker echoes it
 on stdout after joining that lane and rearming it. Only then does the daemon
-shut down its end of the old socket. This receipt retires the
-resources of that transaction only. Loss of the receipt or a hard process
-fault requires process retirement and interrupts every unfinished lane in
-that process. Accepted requests are never replayed.
+shut down its end of the old socket. This receipt retires the resources
+of that transaction only. Cancellations serialize on the control pipe.
+Other lanes can place and execute requests while cleanup runs. Loss of
+the receipt or a hard process fault requires process retirement and
+interrupts every unfinished lane in that process. A broken write can race
+a valid incoming retirement. The close owner may still drain it from a
+known event boundary and must check the actual BEGIN slot if observed.
+Accepted requests are never replayed.
 
 Daemon acceptance issues an admission identity before the queued worker starts.
 Only a successful worker BEGIN issues the actual daemon epoch, slot and existing
