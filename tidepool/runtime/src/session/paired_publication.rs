@@ -1706,6 +1706,38 @@ pub(in crate::session) mod tests {
         let complete = selection.families.len();
         selection.families.retain(|selected| selected != family);
         assert_eq!(selection.families.len() + 1, complete);
+        assert_join_rejected(base, selection, JoinRejection::InstanceMismatch, report)
+    }
+
+    pub(in crate::session) fn reject_missing_export(
+        first: AcceptedDeclarationPublication,
+        name: &str,
+        report: &mut dyn FnMut(crate::CompilerTransactionClose),
+    ) -> RejectedDeclarationPublication {
+        // A reused projection carries its own nominal receipt. The publication
+        // base owns the actual write suffix for a new join.
+        let mut selection = first.base.selected_facts(report).unwrap();
+        assert_eq!(
+            selection.exports,
+            canonical_exports(first.receipt.exports())
+        );
+        let export = selection
+            .exports
+            .iter_mut()
+            .find(|entry| {
+                entry.head.namespace == ExportNamespace::Value && entry.head.occurrence == name
+            })
+            .expect("the fixture publishes this value");
+        export.head.occurrence.push_str("Missing");
+        assert_join_rejected(first.base, selection, JoinRejection::ExportMismatch, report)
+    }
+
+    fn assert_join_rejected(
+        base: DeclarationPublicationBase,
+        selection: PublicationSelection,
+        expected: JoinRejection,
+        report: &mut dyn FnMut(crate::CompilerTransactionClose),
+    ) -> RejectedDeclarationPublication {
         let CertifiedDeclarationPublication::Rejected(rejected) = base
             .certify_new_join(
                 selection,
@@ -1714,79 +1746,13 @@ pub(in crate::session) mod tests {
             )
             .unwrap()
         else {
-            panic!("omitting an initial-context family must refuse the actual join");
+            panic!("altered selection should have caused {expected:?}");
         };
         assert!(matches!(
             rejected.receipt.outcome().decision,
-            tidepool_toolchain::declaration_join::JoinDecision::Rejected {
-                reason: tidepool_toolchain::declaration_join::JoinRejection::InstanceMismatch,
-                ..
-            }
+            JoinDecision::Rejected { reason, .. } if reason == expected
         ));
         rejected
-    }
-
-    pub(in crate::session) fn reject_missing_export(
-        first: AcceptedDeclarationPublication,
-        authored: &Arc<tidepool_toolchain::declaration_join::CertifiedAuthoredDeclaration>,
-    ) -> RejectedDeclarationPublication {
-        let surface = authored
-            .extend_source_surface(&AdmittedDeclarationSurface::default())
-            .unwrap();
-        let context = ExactDeclarationContext::empty()
-            .admit_authored_publication(std::slice::from_ref(authored), &surface)
-            .unwrap();
-        let scratch = Arc::new(tempfile::tempdir().unwrap());
-        let join_inputs = context
-            .publication_join_inputs(scratch.clone(), &surface)
-            .unwrap();
-        let original = join_inputs
-            .interface(&ExactModuleIdentity {
-                unit: authored.product().owner().unit.clone(),
-                module: authored.product().owner().module.clone(),
-            })
-            .unwrap();
-        let anchor = ModuleSnapshot {
-            module: original.module.clone(),
-            path: original.path.clone(),
-            sha256: original.sha256.clone(),
-        };
-        let mut input = first.receipt.input().clone();
-        input.private_tip = Some(anchor.clone());
-        input.writes[0].module = anchor;
-        input.reserved.path = scratch.path().join("rejected.hi");
-        input.expected_exports[0]
-            .head
-            .occurrence
-            .push_str("Missing");
-        let CertifiedPublicationJoin::Rejected(receipt) =
-            tidepool_testing::with_settlement(|settlement| {
-                tidepool_toolchain::declaration_join::certify_publication_join(
-                    tidepool_toolchain::declaration_join::DeclarationJoinSpec {
-                        expected_public_version: input.expected_public_version,
-                        public_module: input.public_module,
-                        private_base: input.private_base,
-                        private_tip: input.private_tip,
-                        writes: input.writes,
-                        reserved: input.reserved,
-                        family_closure: input.family_closure,
-                        expected_exports: input.expected_exports,
-                        expected_instances: input.expected_instances,
-                    },
-                    join_inputs,
-                    &first.base.includes,
-                    &first.base.session_root,
-                    settlement,
-                )
-            })
-            .unwrap()
-        else {
-            panic!("expected protected inventory rejection");
-        };
-        RejectedDeclarationPublication {
-            base: first.base,
-            receipt,
-        }
     }
 
     pub(in crate::session) fn assert_original_writes(

@@ -1718,8 +1718,12 @@ fn paired_first_authored_publication_preserves_atomic_visibility() {
         .machine_incarnation;
 
     let first = certify_declarations(&mut resident, &public_source, owner.clone(), intent.clone());
-    // A real certifier rejects an altered export inventory from this owned closure.
-    let rejected = reject_missing_export(first, &authored);
+    reused_projection(&first);
+    let rejected = source_action_with_original(
+        &mut resident,
+        public_source.original_source().clone(),
+        |_, report| reject_missing_export(first, "answer", report),
+    );
     assert!(matches!(
         resident
             .state

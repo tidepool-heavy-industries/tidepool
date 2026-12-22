@@ -524,22 +524,15 @@ fn declaration_rejection_baseline_refuses_retired_public_owner() {
     let public = source.scope();
     let admission = begin(&mut resident, &source, None);
     let private = admission.private_scope();
-    let original = execute_fixture_cell_for(
+    execute_fixture_cell_for(
         &mut resident,
         &source,
         &recipe,
         &admission,
         "retiredAnswer :: Int\nretiredAnswer = 1",
-    )
-    .0;
-    let authored = resident
-        .state
-        .lib()
-        .log
-        .certified_authored_arc_at(original)
-        .unwrap();
+    );
     let intent = resident.freeze_private_execution(&admission).unwrap();
-    let accepted = source_action_with_original(
+    let rejected = source_action_with_original(
         &mut resident,
         source.original_source().clone(),
         |resident, report| {
@@ -550,11 +543,14 @@ fn declaration_rejection_baseline_refuses_retired_public_owner() {
             else {
                 panic!("actual declaration publication")
             };
-            certify(base, report)
+            let accepted = certify(base, report);
+            crate::session::paired_publication::tests::reject_missing_export(
+                accepted,
+                "retiredAnswer",
+                report,
+            )
         },
     );
-    let rejected =
-        crate::session::paired_publication::tests::reject_missing_export(accepted, &authored);
     assert!(matches!(
         resident
             .revalidate_declaration_rejection(&rejected)
