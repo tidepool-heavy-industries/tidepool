@@ -81,12 +81,14 @@ impl NativeDemandControl {
         })
     }
 
-    pub fn checkpoint(&self) -> io::Result<()> {
-        if self
-            .cancellation
+    fn cancelled(&self) -> bool {
+        self.cancellation
             .as_ref()
             .is_some_and(CompilerTransactionCancellation::is_cancelled)
-        {
+    }
+
+    pub fn checkpoint(&self) -> io::Result<()> {
+        if self.cancelled() {
             return Err(io::Error::new(
                 io::ErrorKind::Interrupted,
                 "native demand cancelled",
@@ -99,6 +101,18 @@ impl NativeDemandControl {
             ));
         }
         Ok(())
+    }
+
+    // read_exact and write_all retry Interrupted indefinitely. Keep the host
+    // checkpoint error as the cause, but make cancellation terminal across
+    // the entire stream operation, including checks before and after IO.
+    fn stream_io<T>(&self, operation: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
+        match operation() {
+            Err(error) if error.kind() == io::ErrorKind::Interrupted && self.cancelled() => {
+                Err(io::Error::new(io::ErrorKind::ConnectionAborted, error))
+            }
+            result => result,
+        }
     }
 
     pub fn remaining(&self) -> io::Result<Duration> {
@@ -205,7 +219,7 @@ impl<W: Write + AsRawFd> Write for ControlledWriter<'_, W> {
         if bytes.is_empty() {
             return Ok(0);
         }
-        loop {
+        self.control.stream_io(|| loop {
             self.ready()?;
             match self.writer.write(bytes) {
                 Err(error)
@@ -222,10 +236,10 @@ impl<W: Write + AsRawFd> Write for ControlledWriter<'_, W> {
                     return result;
                 }
             }
-        }
+        })
     }
     fn flush(&mut self) -> io::Result<()> {
-        loop {
+        self.control.stream_io(|| loop {
             self.control.checkpoint()?;
             match self.writer.flush() {
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => self.ready()?,
@@ -235,7 +249,7 @@ impl<W: Write + AsRawFd> Write for ControlledWriter<'_, W> {
                     return result;
                 }
             }
-        }
+        })
     }
 }
 
@@ -275,23 +289,14 @@ pub(crate) fn ensure_worker_quiet(worker: std::os::fd::BorrowedFd<'_>) -> io::Re
 
 impl<R: Read + AsRawFd> Read for ControlledReader<'_, R> {
     fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
-        let deadline = self.control.instant()?;
-        crate::process::read_exact_until(self.reader, bytes, deadline, || {
-            self.control
-                .cancellation
-                .as_ref()
-                .is_some_and(CompilerTransactionCancellation::is_cancelled)
+        self.control.stream_io(|| {
+            let deadline = self.control.instant()?;
+            crate::process::read_exact_until(self.reader, bytes, deadline, || {
+                self.control.cancelled()
+            })?;
+            self.control.checkpoint()?;
+            Ok(bytes.len())
         })
-        .map_err(|error| {
-            // Read::read_exact retries Interrupted. Cancellation is terminal.
-            if error.kind() == io::ErrorKind::Interrupted {
-                io::Error::new(io::ErrorKind::ConnectionAborted, error)
-            } else {
-                error
-            }
-        })?;
-        self.control.checkpoint()?;
-        Ok(bytes.len())
     }
 }
 
@@ -648,12 +653,118 @@ impl Protocol {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::net::UnixStream;
 
     fn owner() -> NativeDemandOwner {
         NativeDemandOwner {
             admission: [1; 32],
             world: [2; 32],
             inputs: [3; 32],
+        }
+    }
+
+    #[test]
+    fn native_stream_cancellation_is_terminal_after_adapter_setup() {
+        let cancel = CompilerTransactionCancellation::new();
+        let control = Exchange::new(owner())
+            .unwrap()
+            .control(Some(cancel.clone()));
+        let (mut input, mut output) = UnixStream::pair().unwrap();
+        let mut reader = control.read(&mut input).unwrap();
+        let mut writer = control.writer(&mut output).unwrap();
+        cancel.cancel();
+
+        // A single call exposes a retryable error without hanging the test
+        // inside read_exact or write_all if cancellation leaks as EINTR.
+        assert_eq!(
+            [
+                reader.read(&mut [0]).unwrap_err().kind(),
+                writer.write(&[1]).unwrap_err().kind(),
+                writer.flush().unwrap_err().kind(),
+            ],
+            [io::ErrorKind::ConnectionAborted; 3]
+        );
+        assert!(!writer.wrote_bytes());
+        assert_eq!(
+            control.checkpoint().unwrap_err().kind(),
+            io::ErrorKind::Interrupted
+        );
+    }
+
+    #[test]
+    fn native_stream_retries_transient_interrupts_and_stops_on_cancellation_during_io() {
+        struct InterruptOnce {
+            socket: UnixStream,
+            attempts: u8,
+            cancel_on_transfer: Option<CompilerTransactionCancellation>,
+        }
+        impl InterruptOnce {
+            fn transfer(
+                &mut self,
+                operation: impl FnOnce(&mut UnixStream) -> io::Result<usize>,
+            ) -> io::Result<usize> {
+                self.attempts += 1;
+                if self.attempts == 1 {
+                    return Err(io::ErrorKind::Interrupted.into());
+                }
+                assert_eq!(self.attempts, 2, "successful IO was retried");
+                let count = operation(&mut self.socket)?;
+                if let Some(cancel) = self.cancel_on_transfer.take() {
+                    cancel.cancel();
+                }
+                Ok(count)
+            }
+        }
+        impl AsRawFd for InterruptOnce {
+            fn as_raw_fd(&self) -> std::os::fd::RawFd {
+                self.socket.as_raw_fd()
+            }
+        }
+        impl Read for InterruptOnce {
+            fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+                self.transfer(|socket| socket.read(bytes))
+            }
+        }
+        impl Write for InterruptOnce {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                self.transfer(|socket| socket.write(bytes))
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                self.socket.flush()
+            }
+        }
+
+        for cancel_during_io in [false, true] {
+            let mut exchange = Exchange::new(owner()).unwrap();
+            exchange.limit_deadline(Duration::from_secs(5)).unwrap();
+            let endpoint = |socket| {
+                let cancel = CompilerTransactionCancellation::new();
+                let control = exchange.control(Some(cancel.clone()));
+                (
+                    control,
+                    InterruptOnce {
+                        socket,
+                        attempts: 0,
+                        cancel_on_transfer: cancel_during_io.then_some(cancel),
+                    },
+                )
+            };
+            let expected = if cancel_during_io {
+                Err(io::ErrorKind::ConnectionAborted)
+            } else {
+                Ok(1)
+            };
+            let (input, output) = UnixStream::pair().unwrap();
+            let (sender, mut output) = endpoint(output);
+            let mut writer = sender.writer(&mut output).unwrap();
+            assert_eq!(writer.write(&[42]).map_err(|e| e.kind()), expected);
+            assert!(writer.wrote_bytes());
+
+            let (receiver, mut input) = endpoint(input);
+            let mut reader = receiver.read(&mut input).unwrap();
+            let mut bytes = [0];
+            assert_eq!(reader.read(&mut bytes).map_err(|e| e.kind()), expected);
+            assert_eq!(bytes, [42]);
         }
     }
 
