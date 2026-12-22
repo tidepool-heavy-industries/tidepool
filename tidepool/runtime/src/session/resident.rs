@@ -2865,18 +2865,6 @@ impl PreparedStartupEntry {
     }
 }
 
-/// A closed source entry installed in a runtime-minted fresh domain.
-enum StartupInput<'a> {
-    Ordinary {
-        code: TurnCode<'a>,
-        identity: StartupCompileIdentity,
-    },
-    Closed {
-        entry: &'a super::PreparedSourceEntry,
-        origin: &'a CapturedSourceOrigin,
-    },
-}
-
 /// Neither a scope description nor a raw TurnCode can construct this capsule.
 #[must_use]
 pub struct PreparedSourceStartupEntry {
@@ -9382,6 +9370,7 @@ where
         Ok(())
     }
 
+    #[cfg(test)]
     fn admit_turn_code_in<'a>(
         &mut self,
         scope: ScopeId,
@@ -10094,47 +10083,46 @@ where
         })
     }
 
-    /// Install and retain the original startup program without evaluating any
-    /// authored code. Its actor must admit the application before consuming it.
+    /// Install the prepared root in the actor's existing scope. Recovery
+    /// supplies source authority only after its owner transfer commits.
     pub fn prepare_startup_entry(
         &mut self,
-        code: TurnCode<'_>,
+        entry: &super::PreparedSourceEntry,
     ) -> Result<PreparedStartupEntry, ResidentError> {
-        refuse_checked_turn(&code)?;
-        let certification = code
-            .certification
-            .as_ref()
-            .as_ref()
-            .ok_or(ResidentError::UnsealedStartupEntry)?;
-        let proof = certification
-            .ordinary_original()
-            .ok_or(ResidentError::UnsealedStartupEntry)?;
-        if !proof.matches_bundle(
-            code.prepared(),
-            &certification.groups,
-            &certification.target_owners,
-            &certification.package_interfaces,
-            code.table(),
-            &code.sites,
-        ) {
-            return Err(ResidentError::UnsealedStartupEntry);
-        }
-        let identity = StartupCompileIdentity::Issued(Arc::clone(proof));
-        self.prepare_startup_entry_installed(code, identity)
+        self.settle_dropped_custody();
+        let scope = self.run_context.lexical_scope;
+        self.state
+            .admit_source_work_in(scope)
+            .map_err(SessionError::SourceAdmission)?;
+        let origin = self.startup_origin()?;
+        self.install_prepared_startup_in(scope, entry, origin)
     }
 
+    fn startup_origin(&self) -> Result<CapturedSourceOrigin, ResidentError> {
+        let transaction =
+            self.state
+                .source_transaction
+                .as_ref()
+                .ok_or(SessionError::SourceAdmission(
+                    super::SourceAdmissionError::MissingTransaction,
+                ))?;
+        CapturedSourceOrigin::capture(transaction)
+            .map_err(|error| SessionError::SourceAdmission(error).into())
+    }
+
+    #[cfg(test)]
     fn prepare_startup_entry_installed(
         &mut self,
         code: TurnCode<'_>,
-        compile_identity: StartupCompileIdentity,
+        identity: StartupCompileIdentity,
     ) -> Result<PreparedStartupEntry, ResidentError> {
-        self.prepare_startup_entry_in(
-            StartupInput::Ordinary {
-                code,
-                identity: compile_identity,
-            },
+        self.settle_dropped_custody();
+        let admission = self.admit_turn_code_in(
             self.run_context.lexical_scope,
-        )
+            code,
+            TurnInstallationAdmission::Compilation,
+        )?;
+        self.install_startup(admission, identity)
     }
 
     /// Install closed compiler-owned code into a fresh runtime domain. The
@@ -10145,22 +10133,12 @@ where
         source_entry: &super::PreparedSourceEntry,
     ) -> Result<PreparedSourceStartupEntry, ResidentError> {
         self.settle_dropped_custody();
-        let transaction =
-            self.state
-                .source_transaction
-                .as_ref()
-                .ok_or(SessionError::SourceAdmission(
-                    super::SourceAdmissionError::MissingTransaction,
-                ))?;
-        let origin =
-            CapturedSourceOrigin::capture(transaction).map_err(SessionError::SourceAdmission)?;
+        let origin = self.startup_origin()?;
         let installation_scope = self.state.mint_isolated_scope_with_lease()?;
-        let entry = self.prepare_startup_entry_in(
-            StartupInput::Closed {
-                entry: source_entry,
-                origin: &origin,
-            },
+        let entry = self.install_prepared_startup_in(
             installation_scope.scope(),
+            source_entry,
+            origin.clone(),
         )?;
         Ok(PreparedSourceStartupEntry {
             installation_scope,
@@ -10169,42 +10147,34 @@ where
         })
     }
 
-    fn prepare_startup_entry_in(
+    fn install_prepared_startup_in(
         &mut self,
-        input: StartupInput<'_>,
         scope: ScopeId,
+        entry: &super::PreparedSourceEntry,
+        origin: CapturedSourceOrigin,
     ) -> Result<PreparedStartupEntry, ResidentError> {
-        self.settle_dropped_custody();
+        let admission = AdmittedTurnCode {
+            code: entry.compiled().code(),
+            scope,
+            resolved: NativeTurnAdmission::Closed {
+                plan: Arc::clone(&entry.native),
+                origin,
+            },
+        };
+        let identity =
+            StartupCompileIdentity::Issued(entry.ordinary_original_compile_input().clone());
+        self.install_startup(admission, identity)
+    }
+
+    fn install_startup(
+        &mut self,
+        admission: AdmittedTurnCode<'_>,
+        compile_identity: StartupCompileIdentity,
+    ) -> Result<PreparedStartupEntry, ResidentError> {
+        let scope = admission.scope;
         if self.state.public_visibility_snapshot_in(scope).is_none() {
             return Err(PreparedRuntimeError::SourceScopeAdmission.into());
         }
-        let (admission, compile_identity) = match input {
-            StartupInput::Closed { entry, origin } => {
-                let code = entry.compiled().code();
-                let proof = code
-                    .certification
-                    .as_ref()
-                    .as_ref()
-                    .and_then(|certification| certification.ordinary_original())
-                    .ok_or(ResidentError::UnsealedStartupEntry)?;
-                let identity = StartupCompileIdentity::Issued(proof.clone());
-                (
-                    AdmittedTurnCode {
-                        code,
-                        scope,
-                        resolved: NativeTurnAdmission::Closed {
-                            plan: Arc::clone(&entry.native),
-                            origin: origin.clone(),
-                        },
-                    },
-                    identity,
-                )
-            }
-            StartupInput::Ordinary { code, identity } => (
-                self.admit_turn_code_in(scope, code, TurnInstallationAdmission::Compilation)?,
-                identity,
-            ),
-        };
         let provenance = self.provenance_for(&admission)?;
         let InstalledAdmittedTurn {
             program,
@@ -15134,11 +15104,20 @@ mod authored_publication_tests {
 
     #[test]
     fn startup_requires_compiler_seal_before_native_install() {
-        let (_root, mut session) = startup_session();
+        let code = startup_code(false);
+        let compiled = crate::session::CompiledTurn::from_prepared(
+            code.prepared_owner().clone(),
+            code.table().clone(),
+            Default::default(),
+            code.sites().to_vec(),
+        )
+        .unwrap();
+        let registry = Arc::new(ImageRegistry::new());
         assert!(matches!(
-            session.prepare_startup_entry(startup_code(false)),
+            crate::session::PreparedSourceEntry::prepare(Arc::new(compiled), registry.clone()),
             Err(ResidentError::UnsealedStartupEntry)
         ));
+        assert_eq!(registry.misses(), 0);
     }
 
     #[test]
@@ -16979,15 +16958,30 @@ mod authored_publication_tests {
                 .unwrap();
             // No CompiledTurn or borrowed code survives this transfer. The
             // admission and installed custody must retain its original inputs.
-            let code = compiled.into_code();
-            let outcome = source_action(&mut session, &source, |session, settlement| {
-                if startup {
-                    let entry = session.prepare_startup_entry(code).unwrap();
+            let outcome = if startup {
+                let prepared = crate::session::PreparedSourceEntry::prepare(
+                    Arc::new(compiled),
+                    Arc::new(ImageRegistry::new()),
+                )
+                .unwrap();
+                let registry = Arc::new(ImageRegistry::new());
+                session.set_image_registry(registry.clone());
+                source_action(&mut session, &source, |session, settlement| {
+                    let entry = session.prepare_startup_entry(&prepared).unwrap();
+                    assert_eq!(
+                        registry.hits() + registry.misses(),
+                        0,
+                        "install uses the exact prepared plan"
+                    );
+                    drop(prepared);
                     session.run_startup_entry(entry, settlement)
-                } else {
+                })
+            } else {
+                let code = compiled.into_code();
+                source_action(&mut session, &source, |session, settlement| {
                     session.run_with_sites("owned ordinary admission", code, settlement)
-                }
-            })
+                })
+            }
             .unwrap();
             let ResidentOutcome::Suspended { hole, request, .. } = outcome else {
                 panic!("the ordinary target must reach its real AgentTools request");
@@ -17307,7 +17301,7 @@ mod authored_publication_tests {
                 crate::CompilerTransactionCancellation::new(),
                 None,
                 |_| {},
-                |session, _| session.prepare_startup_entry(prepared.compiled().code()),
+                |session, _| session.prepare_startup_entry(&prepared),
             )
             .unwrap()
             .into_outcome();

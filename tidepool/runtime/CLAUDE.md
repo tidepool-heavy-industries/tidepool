@@ -104,11 +104,14 @@ its actual installing source transaction and existing lexical scope. An open or
 unsealed ordinary output cannot borrow checked source authority. Checked execution
 requires its actual runtime prefix and selected physical source membership;
 historical HOME rows keep their recorded provenance. Checked targets prepare
-direct imports and required byte producers. The scope's native slot permits
-select further dependency images only below fresh groups. Live instances retain
-their original ProgramFacts. Constructor admission and retained HOME obligations
-still cover the complete selected evidence, including descendants behind live
-instances. Explicit prepared-source startup owns its separate fresh-domain semantics.
+their executable closure, including byte producers. Complete immutable
+subtrees can be reused. The scope's native slot permits select installations
+only below fresh groups. Live instances retain their original ProgramFacts.
+Constructor admission and retained HOME obligations still cover the complete
+selected evidence, including descendants behind live instances.
+Root startup installs the already prepared entry in its admitted
+scope. Recovery defers this installation until ownership transfers. Explicit
+prepared-source startup still mints a separate fresh domain.
 
 Compiled turns retain immutable provenance selections and context identities.
 Compiler stages can contain several runtime items. Stage input selection owns

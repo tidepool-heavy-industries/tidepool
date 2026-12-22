@@ -15332,7 +15332,7 @@ where
                     }
                     crate::resident_actor::root_preparation::RootStartupCode::Recovered(
                         program,
-                    ) => session.prepare_startup_entry(program.code())?,
+                    ) => session.prepare_startup_entry(&program)?,
                 };
                 session
                     .run_startup_entry(entry, settlement)
@@ -30346,7 +30346,7 @@ let execution = Arc::new(execution);
                 ordinary_executions
             );
             workbench.access.with_compiler_machine(context, move |session, _, _, _| {
-            let entry = session.prepare_startup_entry(compiled.code())?;
+            let entry = session.prepare_startup_entry(&ready)?;
             assert!(entry.compile_input_identity().is_none(), "changed untracked quotation output cannot authorize durable successor continuity");
             Ok(())
         }).await.unwrap();

@@ -5,7 +5,7 @@ use harness::store::actor_output::{ActorOutputExecution, ActorOutputOrigin};
 use tidepool_runtime::session::ModuleEnv;
 
 async fn confirmed_post_factory_failure_releases_its_unpublished_host_lease(
-    program: Arc<tidepool_runtime::session::CompiledTurn>,
+    program: Arc<tidepool_runtime::session::PreparedSourceEntry>,
     descriptor: ActorDescriptor,
 ) {
     // This prepared program's real placement belongs to another machine.
@@ -150,17 +150,31 @@ async fn prepared_first_display_returns_admission_before_consumer_and_survives_f
                 LivePayloadPolicy::HASKELL_EFFECT_VALUE,
             )
             .expect("initial display actor placement");
-        let compiled = Arc::new(compiled);
+        // A fresh machine has no matching registry. Startup must install the
+        // producer's prepared plan directly, including all its dependencies.
+        let prepared = Arc::new(
+            tidepool_runtime::session::PreparedSourceEntry::prepare(
+                Arc::new(compiled),
+                Arc::new(tidepool_runtime::session::ImageRegistry::new()),
+            )
+            .unwrap(),
+        );
+        let prepared_count =
+            tidepool_codegen::prepared_program::CompiledProgram::successful_image_compilations();
         if !fails {
             confirmed_post_factory_failure_releases_its_unpublished_host_lease(
-                compiled.clone(),
+                prepared.clone(),
                 descriptor.clone(),
             )
             .await;
         }
         let (root, ()) = exomonad_actor::CompilerPreparationOwner::new()
-            .prepare_resident_root(|_| Ok((descriptor, machine, compiled, None, ())))
+            .prepare_resident_root(|_| Ok((descriptor, machine, prepared, None, ())))
             .expect("actual affine root issuer installs without evaluating startup");
+        assert_eq!(
+            prepared_count,
+            tidepool_codegen::prepared_program::CompiledProgram::successful_image_compilations()
+        );
         let (forest, mut deployments, admission) = ResidentForest::from_prepared_root(
             ActorWorkbenchSource::new(preamble, include),
             root,

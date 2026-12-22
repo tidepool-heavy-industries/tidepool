@@ -3589,7 +3589,7 @@ fn compile_root(
     (
         ActorDescriptor,
         ExomonadSession,
-        Arc<tidepool_runtime::session::CompiledTurn>,
+        Arc<tidepool_runtime::session::PreparedSourceEntry>,
         Option<tidepool_runtime::session::RecoveryPublicOwner>,
         CompiledRootMetadata,
     ),
@@ -3778,9 +3778,7 @@ fn compile_root(
         EffectRunPolicy::HandleOrSuspend,
         LivePayloadPolicy::HASKELL_EFFECT_VALUE,
     )?;
-    // The root's own bootstrap install goes through the run's registry, so
-    // every child session bootstraps with this same driver image rather
-    // than a second compile of it.
+    // Keep the driver's image registry for subsequent work on this machine.
     machine.set_image_registry(Arc::clone(&image_registry));
     let capabilities =
         admitted_capabilities(config.workspace_inputs.as_ref()).map_err(runtime_error)?;
@@ -3823,7 +3821,7 @@ fn compile_root(
     Ok((
         descriptor,
         machine,
-        Arc::clone(&compiled),
+        prepared,
         predecessor,
         CompiledRootMetadata {
             source,

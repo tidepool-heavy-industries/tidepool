@@ -4,7 +4,7 @@ use super::*;
 
 pub(crate) enum RootStartupCode {
     Installed(tidepool_runtime::session::PreparedStartupEntry),
-    Recovered(Arc<tidepool_runtime::session::CompiledTurn>),
+    Recovered(Arc<tidepool_runtime::session::PreparedSourceEntry>),
 }
 
 impl RootStartupCode {
@@ -12,7 +12,7 @@ impl RootStartupCode {
         match self {
             Self::Installed(entry) => entry.compile_input_identity(),
             Self::Recovered(program) => program
-                .ordinary_original_compile_input()?
+                .ordinary_original_compile_input()
                 .replay_eligible_identity(),
         }
     }
@@ -21,7 +21,7 @@ impl RootStartupCode {
 pub(crate) struct RootPreparationDraft<H, O, T> {
     pub descriptor: ActorDescriptor,
     pub machine: ResidentSession<H, O>,
-    pub program: Arc<tidepool_runtime::session::CompiledTurn>,
+    pub program: Arc<tidepool_runtime::session::PreparedSourceEntry>,
     pub predecessor: Option<tidepool_runtime::session::RecoveryPublicOwner>,
     pub metadata: T,
     pub startup: Option<RootStartupCode>,

@@ -997,7 +997,7 @@ impl CompilerPreparationOwner {
             (
                 crate::ActorDescriptor,
                 tidepool_runtime::session::ResidentSession<H, O>,
-                Arc<tidepool_runtime::session::CompiledTurn>,
+                Arc<tidepool_runtime::session::PreparedSourceEntry>,
                 Option<tidepool_runtime::session::RecoveryPublicOwner>,
                 T,
             ),
@@ -1149,7 +1149,7 @@ impl CompilerPreparationOwner {
                 if draft
                     .program
                     .ordinary_original_compile_input()
-                    .and_then(|proof| proof.replay_eligible_identity())
+                    .replay_eligible_identity()
                     .is_none()
                 {
                     return Err(std::io::Error::other(
@@ -1178,7 +1178,7 @@ impl CompilerPreparationOwner {
                     &mut draft.machine,
                     ticket,
                     &dependency,
-                    |session, _| session.prepare_startup_entry(draft.program.code()),
+                    |session, _| session.prepare_startup_entry(&draft.program),
                 );
                 observed_close = observation.observation();
                 draft.startup = Some(RootStartupCode::Installed(entry??));
