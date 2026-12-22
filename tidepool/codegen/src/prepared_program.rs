@@ -498,7 +498,7 @@ pub struct CompiledProgram {
     /// the same three from `ExternalDescriptors::shared`, so any installing
     /// machine's cache already agrees with what it carries.
     pub(crate) externals: ExternalDescriptors,
-    heap_tops: plan::HeapTopLayout,
+    heap_tops: image::HeapTopLayout,
     /// Platform C-ABI adapter `(vmctx, result_out, managed_ref) -> status`.
     /// The target is generated code which calls Tail `prepared_enter`.
     pub(crate) force_adapter: FuncId,
@@ -913,7 +913,7 @@ impl CompiledProgram {
         use cranelift_module::Linkage;
         use tidepool_repr::execution_schema::{HeapRhs, RuntimeRep};
         let plan = plan::ProgramPlan::new(definitions, interner, existing_bytes, literals)?;
-        let heap_tops = plan.heap_top_layout()?;
+        let heap_tops = image::build_heap_layout(&plan)?;
         let profile = NativeAbiProfile::new(plan.program.envelope().target.clone(), 0)?;
         phases.plan = clock.lap();
         let statics = image::build_static_image(&plan)?;

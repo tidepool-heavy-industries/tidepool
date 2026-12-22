@@ -30,33 +30,6 @@ pub(super) struct ThunkPlan<'a> {
     pub descriptor: Arc<ObjectDescriptor>,
 }
 
-/// The complete nursery layout of one image, independent of the selected
-/// instance and its current heap addresses. Offsets are relative to the image's
-/// reservation. Both object and field extents come from the emitted descriptors.
-#[derive(Default)]
-pub(super) struct HeapTopLayout {
-    pub extent: usize,
-    pub objects: Vec<HeapTop>,
-    pub fields: Vec<HeapField>,
-}
-
-pub(super) struct HeapTop {
-    pub id: ValueId,
-    pub slot: usize,
-    pub descriptor_slot: usize,
-    pub offset: usize,
-}
-
-pub(super) enum HeapField {
-    /// Resolved after every local and imported root has its final address.
-    Slot { offset: usize, slot: usize },
-    /// Includes addresses of literal bytes pinned by the compiled program.
-    Literal {
-        offset: usize,
-        value: super::image::LiteralBytes,
-    },
-}
-
 /// One admitted import's machine-wide top-table slot. Imports occupy the
 /// contiguous range immediately after this program's own top slots (see
 /// [`ProgramPlan::top_slots`]), so `PreparedMachine::install_program`'s
@@ -261,14 +234,12 @@ impl<'a> ProgramPlan<'a> {
         let mut top_slots = BTreeMap::new();
         let mut bytes = BTreeMap::new();
 
-        for group in program.bindings() {
-            for top in group_items(group) {
-                top_bindings.insert(top.binding.id, &top.binding);
-                let slot = top_slots.len();
-                top_slots.insert(top.binding.id, slot);
-                binding_rep(&program, &top.binding, &mut values);
-                collect_binding_literals(&top.binding, &mut bytes, existing_bytes);
-            }
+        for binding in ordered_tops(program) {
+            top_bindings.insert(binding.id, binding);
+            let slot = top_slots.len();
+            top_slots.insert(binding.id, slot);
+            binding_rep(&program, binding, &mut values);
+            collect_binding_literals(binding, &mut bytes, existing_bytes);
         }
 
         for (_, literal) in literals.iter() {
@@ -552,67 +523,6 @@ impl<'a> ProgramPlan<'a> {
 }
 
 impl<'a> ProgramPlan<'a> {
-    pub(super) fn heap_top_layout(&self) -> Result<HeapTopLayout, CompileError> {
-        use tidepool_repr::execution_schema::LayoutError;
-        let mut layout = HeapTopLayout::default();
-        layout.objects.reserve(self.heap_tops.len());
-        // Both this set and top_slots are ordered by ValueId, so installation
-        // can walk them together even when slot assignment followed source order.
-        for &id in &self.heap_tops {
-            let rhs = &self.top_bindings[&id].rhs;
-            let descriptor = match rhs {
-                HeapRhs::Function { .. } => &self.functions[&id].descriptor,
-                HeapRhs::Thunk { .. } => &self.thunks[&id].descriptor,
-                HeapRhs::Constructor { constructor, .. } => {
-                    &self.constructors[constructor.0 as usize]
-                }
-                HeapRhs::Bytes(_) => return Err(CompileError::MissingRepresentation(id)),
-            };
-            let offset = layout.extent;
-            layout.extent = offset
-                .checked_add(descriptor.allocation_extent() as usize)
-                .ok_or(LayoutError::Overflow)?;
-            layout.objects.push(HeapTop {
-                id,
-                slot: self.top_slots[&id],
-                descriptor_slot: self.descriptor_slots[&descriptor.initial_header_word()],
-                offset,
-            });
-            for field in descriptor.payload().fields() {
-                let logical = field.logical_index() as usize;
-                let atom = match rhs {
-                    HeapRhs::Constructor { fields, .. } => &fields[logical],
-                    HeapRhs::Function { captures, .. } | HeapRhs::Thunk { captures, .. } => {
-                        &Atom::Ref(captures[logical].clone())
-                    }
-                    HeapRhs::Bytes(_) => unreachable!(),
-                };
-                // Descriptor construction checks every stored field against
-                // this object's extent. Void fields have no storage.
-                let offset = offset + descriptor.payload_base() as usize + field.offset() as usize;
-                let size = field.size() as usize;
-                layout.fields.push(match atom {
-                    Atom::Ref(reference) => {
-                        let slot = match reference {
-                            ValueRef::Local(local) => self.top_slots[local],
-                            ValueRef::Global(global) => self.import_slots[global.0 as usize].slot,
-                        };
-                        if size != std::mem::size_of::<u64>() {
-                            return Err(CompileError::MissingRepresentation(id));
-                        }
-                        HeapField::Slot { offset, slot }
-                    }
-                    Atom::Scalar(literal) => HeapField::Literal {
-                        offset,
-                        value: super::image::literal_bytes(self, field.rep(), size, literal)?,
-                    },
-                    _ => return Err(CompileError::MissingRepresentation(id)),
-                });
-            }
-        }
-        Ok(layout)
-    }
-
     pub(super) fn diagnostic_binding(&self) -> ValueId {
         *self
             .top_bindings
@@ -643,11 +553,17 @@ fn group_items<T>(group: &Group<T>) -> &[T] {
     }
 }
 
+/// Declaration order is also the dense root slot order.
+pub(super) fn ordered_tops(program: DefinitionsView<'_>) -> impl Iterator<Item = &HeapBinding> {
+    program
+        .bindings()
+        .iter()
+        .flat_map(group_items)
+        .map(|top| &top.binding)
+}
+
 fn all_bindings<'a>(program: DefinitionsView<'a>) -> Vec<&'a HeapBinding> {
-    let mut bindings = Vec::new();
-    for group in program.bindings() {
-        bindings.extend(group_items(group).iter().map(|top| &top.binding));
-    }
+    let mut bindings: Vec<_> = ordered_tops(program).collect();
     for frame in &program.expressions().nodes {
         if let ExprFrame::Let {
             bindings: group, ..

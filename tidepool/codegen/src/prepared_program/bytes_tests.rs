@@ -728,9 +728,12 @@ fn heap_top_scalar_bytes_resolve_without_a_bytes_top() {
         constructor: ConstructorId(0),
         fields: vec![],
     });
-    for (id, reps) in [vec![], vec![RuntimeRep::LiftedRef, RuntimeRep::Address]]
-        .into_iter()
-        .enumerate()
+    for (id, reps) in [
+        vec![],
+        vec![RuntimeRep::LiftedRef, RuntimeRep::Void, RuntimeRep::Address],
+    ]
+    .into_iter()
+    .enumerate()
     {
         let layout = StorageLayout::for_reps(&wire.envelope.target, &reps).unwrap();
         wire.constructors.push(ConstructorDecl {
@@ -765,10 +768,12 @@ fn heap_top_scalar_bytes_resolve_without_a_bytes_top() {
             },
         });
     }
+    // Slot order differs from ValueId order, and the holder has an
+    // interior erased field. Neither ID nor logical index is a word offset.
     wire.bindings.push(Group::NonRecursive(TopBinding {
         identity: testing::identity("Bytes", "caf"),
         binding: HeapBinding {
-            id: ValueId(1),
+            id: ValueId(41),
             rhs: HeapRhs::Thunk {
                 signature: SignatureId(1),
                 update: UpdatePolicy::Memoize,
@@ -784,7 +789,8 @@ fn heap_top_scalar_bytes_resolve_without_a_bytes_top() {
             rhs: HeapRhs::Constructor {
                 constructor: ConstructorId(1),
                 fields: vec![
-                    Atom::Ref(ValueRef::Local(ValueId(1))),
+                    Atom::Ref(ValueRef::Local(ValueId(41))),
+                    Atom::Void,
                     Atom::Scalar(ScalarLiteral::Bytes(payload.clone())),
                 ],
             },
@@ -828,7 +834,7 @@ fn heap_top_scalar_bytes_resolve_without_a_bytes_top() {
     assert!(bytes.iter().all(|&byte| byte == 0));
     let (_, counts) = crate::binding_table::cost_tests::measure(|| {
         super::run::install_tops(&machine, bytes, std::iter::once(block), || {
-            for id in [ValueId(1), ValueId(2)] {
+            for id in [ValueId(41), ValueId(2)] {
                 let address = roots.read(program.top_slots[&id]).unwrap() as usize;
                 assert!((base..base + program.heap_tops.extent).contains(&address));
             }
@@ -840,7 +846,12 @@ fn heap_top_scalar_bytes_resolve_without_a_bytes_top() {
 
     let holder = &program.interned_constructors[1].1;
     let offset = (roots.read(program.top_slots[&ValueId(2)]).unwrap() as usize & !7) - base;
-    let address_slot = holder.payload().logical_to_stored()[1].unwrap() as usize;
+    let managed = offset + holder.payload_base() as usize;
+    assert_eq!(
+        u64::from_ne_bytes(bytes[managed..][..8].try_into().unwrap()),
+        roots.read(program.top_slots[&ValueId(41)]).unwrap(),
+    );
+    let address_slot = holder.payload().logical_to_stored()[2].unwrap() as usize;
     let field = &holder.payload().fields()[address_slot];
     let byte_offset = offset + holder.payload_base() as usize + field.offset() as usize;
     let embedded = usize::from_ne_bytes(bytes[byte_offset..][..8].try_into().unwrap());

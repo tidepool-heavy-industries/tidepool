@@ -1,6 +1,6 @@
+use super::image::TopField;
 use super::instance::InstanceImage;
 use super::machine::ProgramId;
-use super::plan::HeapField;
 use super::roots::RootWords;
 use super::{CompiledProgram, ObservationFailure, Unsupported};
 use crate::host_fns::RuntimeError;
@@ -286,15 +286,14 @@ impl TopBlock<'_> {
     fn initialize(&self, reserved: &mut [u8]) -> Result<(), RuntimeError> {
         let layout = &self.program.heap_tops;
         for top in &layout.objects {
-            let descriptor = &self.instance.descriptors[top.descriptor_slot];
-            let header = descriptor.initial_header_word().to_ne_bytes();
+            let header = self.instance.descriptor_words[top.descriptor_slot].to_ne_bytes();
             reserved[top.offset..][..header.len()].copy_from_slice(&header);
         }
-        for field in &layout.fields {
+        for (offset, field) in &layout.fields {
             match field {
-                HeapField::Slot { offset, slot } => {
-                    // A zero import signals a missing link. Top and import
-                    // addresses always point at live objects or pinned bytes.
+                TopField::Managed(slot) => {
+                    // A zero import signals a missing link. Every managed edge
+                    // must already address a live object in this machine.
                     let address = self.roots.read(*slot)?;
                     if address == 0 {
                         return Err(crate::host_fns::bad_pointer());
@@ -302,7 +301,7 @@ impl TopBlock<'_> {
                     let bytes = address.to_ne_bytes();
                     reserved[*offset..][..bytes.len()].copy_from_slice(&bytes);
                 }
-                HeapField::Literal { offset, value } => {
+                TopField::Literal(value) => {
                     let bytes = value.as_slice();
                     reserved[*offset..][..bytes.len()].copy_from_slice(bytes);
                 }

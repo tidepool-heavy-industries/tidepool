@@ -2,7 +2,7 @@ use super::{plan::ProgramPlan, CompileError, Unsupported};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ptr;
 use std::sync::Arc;
-use tidepool_heap::execution_descriptor::{DescriptorLogicalField, ObjectDescriptor};
+use tidepool_heap::execution_descriptor::ObjectDescriptor;
 use tidepool_heap::static_region::{StaticImage, StaticImageError, StaticRelocation};
 use tidepool_repr::execution_schema::{
     Atom, HeapBinding, HeapRhs, RuntimeRep, ScalarLiteral, ValueId, ValueRef,
@@ -48,12 +48,8 @@ pub(super) fn heap_top_partition(
             }
             HeapRhs::Bytes(_) => {}
         }
-        // A top whose own fields/captures reference an imported value cannot
-        // be static -- its pointer is only known once the machine installs
-        // the program and resolves the import, so it must become a heap top
-        // (initialized fresh at install time). Insert it directly, alongside
-        // the existing Thunk case above, so the reverse-closure walk below
-        // also pulls in every top that transitively depends on it.
+        // A managed import is only known at link time. Authenticated
+        // literal addresses already have pinned storage in the image.
         if has_global && heap.insert(owner) {
             pending.push(owner);
         }
@@ -70,43 +66,88 @@ pub(super) fn heap_top_partition(
     heap
 }
 
+/// The complete nursery layout of one image, independent of the selected
+/// instance and its current heap addresses. Offsets are relative to the image's
+/// reservation. Both object and field extents come from the emitted descriptors.
+#[derive(Default)]
+pub(super) struct HeapTopLayout {
+    pub extent: usize,
+    pub objects: Vec<HeapTop>,
+    pub fields: Vec<(usize, TopField<usize>)>,
+}
+
+pub(super) struct HeapTop {
+    pub id: ValueId,
+    pub slot: usize,
+    pub descriptor_slot: usize,
+    pub offset: usize,
+}
+
+/// Only managed edges depend on placement. A static image relocates these
+/// edges. A nursery image stores slots that will be read after linking.
+pub(super) enum TopField<R> {
+    Managed(R),
+    Literal(LiteralBytes),
+}
+
+pub(super) fn build_heap_layout(plan: &ProgramPlan<'_>) -> Result<HeapTopLayout, CompileError> {
+    use tidepool_repr::execution_schema::LayoutError;
+    let mut layout = HeapTopLayout::default();
+    layout.objects.reserve_exact(plan.heap_tops.len());
+    // Both this set and top_slots are ordered by ValueId, so installation
+    // can walk them together even when slots followed declaration order.
+    for &id in &plan.heap_tops {
+        let binding = plan.top_bindings[&id];
+        let descriptor = top_descriptor(plan, binding)?;
+        let offset = layout.extent;
+        layout.extent = offset
+            .checked_add(descriptor.allocation_extent() as usize)
+            .ok_or(LayoutError::Overflow)?;
+        layout.objects.push(HeapTop {
+            id,
+            slot: plan.top_slots[&id],
+            descriptor_slot: plan.descriptor_slots[&descriptor.initial_header_word()],
+            offset,
+        });
+        visit_fields(plan, binding, descriptor, |relative, field| {
+            let field = match field {
+                TopField::Managed(reference) => TopField::Managed(match reference {
+                    ValueRef::Local(id) => plan.top_slots[id],
+                    ValueRef::Global(global) => plan.import_slots[global.0 as usize].slot,
+                }),
+                TopField::Literal(value) => TopField::Literal(value),
+            };
+            layout.fields.push((offset + relative, field));
+            Ok(())
+        })?;
+    }
+    Ok(layout)
+}
+
 /// Reserve every top object before initializing any managed edge. Function
 /// captures and constructor fields use the same descriptor logical layout as
 /// generated allocation. Raw byte addresses point into ProgramPlan's pinned
 /// bytes, never the input artifact. Bytes tops occupy top-table slots but are
 /// not fake objects in the descriptor image.
 pub(super) fn build_static_image(plan: &ProgramPlan<'_>) -> Result<StaticImage, CompileError> {
-    let mut ordered_tops: Vec<_> = plan
-        .top_slots
-        .iter()
-        .map(|(id, slot)| (*slot, *id))
-        .collect();
-    ordered_tops.sort_unstable_by_key(|(slot, _)| *slot);
-
     let mut objects = Vec::new();
     objects
-        .try_reserve_exact(plan.top_slots.len())
+        .try_reserve_exact(plan.top_slots.len() - plan.heap_tops.len())
         .map_err(|_| CompileError::Static(StaticImageError::Allocation))?;
     let mut top_objects = BTreeMap::new();
     let mut total_bytes = 0usize;
-    for (_, id) in ordered_tops {
-        if plan.heap_tops.contains(&id) {
+    for binding in super::plan::ordered_tops(plan.program) {
+        let id = binding.id;
+        if plan.heap_tops.contains(&id) || matches!(binding.rhs, HeapRhs::Bytes(_)) {
             continue;
         }
-        let binding = plan
-            .top_bindings
-            .get(&id)
-            .copied()
-            .ok_or(CompileError::MissingRepresentation(id))?;
-        let Some(descriptor) = top_descriptor(plan, id, binding) else {
-            continue;
-        };
+        let descriptor = top_descriptor(plan, binding)?;
         let offset = total_bytes;
         total_bytes = total_bytes
             .checked_add(descriptor.allocation_extent() as usize)
             .ok_or(CompileError::Static(StaticImageError::Allocation))?;
-        top_objects.insert(id, (offset, Arc::clone(&descriptor)));
-        objects.push((id, binding, descriptor, offset));
+        top_objects.insert(id, (offset, descriptor.tag()));
+        objects.push((binding, descriptor, offset));
     }
 
     if !total_bytes.is_multiple_of(std::mem::size_of::<u64>()) {
@@ -122,7 +163,7 @@ pub(super) fn build_static_image(plan: &ProgramPlan<'_>) -> Result<StaticImage, 
     let mut relocations = Vec::new();
     let relocation_capacity = objects
         .iter()
-        .try_fold(0usize, |total, (_, _, descriptor, _)| {
+        .try_fold(0usize, |total, (_, descriptor, _)| {
             total
                 .checked_add(descriptor.trace_offsets().len())
                 .ok_or(CompileError::Static(StaticImageError::Allocation))
@@ -130,224 +171,93 @@ pub(super) fn build_static_image(plan: &ProgramPlan<'_>) -> Result<StaticImage, 
     relocations
         .try_reserve_exact(relocation_capacity)
         .map_err(|_| CompileError::Static(StaticImageError::Allocation))?;
-    for (_, binding, descriptor, offset) in &objects {
-        unsafe {
-            descriptor.initialize_header(words.as_mut_ptr().cast::<u8>().add(*offset));
-        }
-        match &binding.rhs {
-            HeapRhs::Constructor {
-                constructor,
-                fields,
-            } => {
-                let reps = &plan.program.constructors()[constructor.0 as usize].field_reps;
-                initialize_atoms(
+    for &(binding, descriptor, offset) in &objects {
+        words[offset / std::mem::size_of::<u64>()] = descriptor.initial_header_word() as u64;
+        visit_fields(plan, binding, descriptor, |relative, field| {
+            let field_offset = offset + relative;
+            match field {
+                TopField::Managed(reference) => add_relocation(
                     plan,
                     &top_objects,
-                    &mut words,
-                    *offset,
-                    descriptor,
-                    fields,
-                    reps,
+                    reference,
+                    field_offset,
                     &mut relocations,
-                )?;
+                ),
+                TopField::Literal(value) => write_bytes(&mut words, field_offset, value.as_slice()),
             }
-            HeapRhs::Function { .. } => {
-                let function = plan
-                    .functions
-                    .get(&binding.id)
-                    .ok_or(CompileError::MissingRepresentation(binding.id))?;
-                initialize_captures(
-                    plan,
-                    &top_objects,
-                    &mut words,
-                    *offset,
-                    descriptor,
-                    function.captures,
-                    &mut relocations,
-                )?;
-            }
-            HeapRhs::Bytes(_) | HeapRhs::Thunk { .. } => unreachable!(),
-        }
+        })?;
     }
-
-    let mut entries = BTreeMap::new();
-    for (id, (offset, _)) in top_objects {
-        entries.insert(id, offset);
-    }
-
-    let mut descriptors = Vec::new();
-    let descriptor_capacity = plan
-        .constructors
-        .len()
-        .checked_add(objects.len())
-        .ok_or(CompileError::Static(StaticImageError::Allocation))?;
-    descriptors
-        .try_reserve(descriptor_capacity)
-        .map_err(|_| CompileError::Static(StaticImageError::Allocation))?;
-    descriptors.extend(plan.constructors.iter().cloned());
-    descriptors.extend(
+    let entries = top_objects
+        .into_iter()
+        .map(|(id, (offset, _))| (id, offset))
+        .collect();
+    let descriptors = plan.constructors.iter().cloned().chain(
         objects
-            .iter()
-            .map(|(_, _, descriptor, _)| Arc::clone(descriptor)),
+            .into_iter()
+            .map(|(_, descriptor, _)| Arc::clone(descriptor)),
     );
     Ok(StaticImage::new(words, relocations, entries, descriptors)?)
 }
 
-fn top_descriptor(
-    plan: &ProgramPlan<'_>,
-    id: ValueId,
+fn top_descriptor<'a>(
+    plan: &'a ProgramPlan<'_>,
     binding: &HeapBinding,
-) -> Option<Arc<ObjectDescriptor>> {
+) -> Result<&'a Arc<ObjectDescriptor>, CompileError> {
+    let id = binding.id;
     match &binding.rhs {
-        HeapRhs::Constructor { constructor, .. } => {
-            plan.constructors.get(constructor.0 as usize).cloned()
-        }
-        HeapRhs::Function { .. } => plan
-            .functions
-            .get(&id)
-            .map(|function| Arc::clone(&function.descriptor)),
-        HeapRhs::Bytes(_) | HeapRhs::Thunk { .. } => None,
+        HeapRhs::Constructor { constructor, .. } => plan.constructors.get(constructor.0 as usize),
+        HeapRhs::Function { .. } => plan.functions.get(&id).map(|function| &function.descriptor),
+        HeapRhs::Thunk { .. } => plan.thunks.get(&id).map(|thunk| &thunk.descriptor),
+        HeapRhs::Bytes(_) => None,
     }
+    .ok_or(CompileError::MissingRepresentation(id))
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "static atom initialization independently borrows the plan, object index, image, descriptor, field values, representations, and relocation custody"
-)]
-fn initialize_atoms(
+/// The descriptor already accounts for Void erasure, payload padding, and
+/// the logical positions of captures and constructor fields. Every stored
+/// field lies in the allocation extent checked by descriptor construction.
+fn visit_fields(
     plan: &ProgramPlan<'_>,
-    top_objects: &BTreeMap<ValueId, (usize, Arc<ObjectDescriptor>)>,
-    words: &mut [u64],
-    object_offset: usize,
+    binding: &HeapBinding,
     descriptor: &ObjectDescriptor,
-    atoms: &[Atom],
-    reps: &[RuntimeRep],
-    relocations: &mut Vec<StaticRelocation>,
+    mut visit: impl FnMut(usize, TopField<&ValueRef>) -> Result<(), CompileError>,
 ) -> Result<(), CompileError> {
-    for (logical, (atom, rep)) in atoms.iter().zip(reps).enumerate() {
-        let (storage, field_offset) = match descriptor.logical_field(logical) {
-            None => return Err(invalid_static_value(plan)),
-            Some(DescriptorLogicalField::Void) => continue,
-            Some(DescriptorLogicalField::Stored {
-                storage,
-                object_offset,
-            }) => (storage, object_offset),
+    for storage in descriptor.payload().fields() {
+        let logical = storage.logical_index() as usize;
+        let atom = match &binding.rhs {
+            HeapRhs::Constructor { fields, .. } => &fields[logical],
+            HeapRhs::Function { captures, .. } | HeapRhs::Thunk { captures, .. } => {
+                &Atom::Ref(captures[logical].clone())
+            }
+            HeapRhs::Bytes(_) => unreachable!(),
         };
-        let field_offset = object_offset
-            .checked_add(field_offset as usize)
-            .ok_or(CompileError::Static(StaticImageError::Allocation))?;
-        initialize_atom(
-            plan,
-            top_objects,
-            words,
-            field_offset,
-            storage.size() as usize,
-            atom,
-            *rep,
-            relocations,
+        let size = storage.size() as usize;
+        let field = match (storage.rep(), atom) {
+            (RuntimeRep::LiftedRef | RuntimeRep::UnliftedRef, Atom::Ref(reference)) => {
+                if size != std::mem::size_of::<u64>() {
+                    return Err(CompileError::MissingRepresentation(binding.id));
+                }
+                TopField::Managed(reference)
+            }
+            (RuntimeRep::Address, Atom::Ref(reference)) => TopField::Literal(
+                LiteralBytes::address(resolve_address(plan, reference)?, size)?,
+            ),
+            (rep, Atom::Scalar(literal)) => {
+                TopField::Literal(literal_bytes(plan, rep, size, literal)?)
+            }
+            _ => return Err(invalid_top_value(plan)),
+        };
+        visit(
+            descriptor.payload_base() as usize + storage.offset() as usize,
+            field,
         )?;
     }
     Ok(())
-}
-
-fn initialize_captures(
-    plan: &ProgramPlan<'_>,
-    top_objects: &BTreeMap<ValueId, (usize, Arc<ObjectDescriptor>)>,
-    words: &mut [u64],
-    object_offset: usize,
-    descriptor: &ObjectDescriptor,
-    captures: &[ValueRef],
-    relocations: &mut Vec<StaticRelocation>,
-) -> Result<(), CompileError> {
-    for (logical, capture) in captures.iter().enumerate() {
-        let (storage, field_offset) = match descriptor.logical_field(logical) {
-            None => return Err(invalid_static_value(plan)),
-            Some(DescriptorLogicalField::Void) => continue,
-            Some(DescriptorLogicalField::Stored {
-                storage,
-                object_offset,
-            }) => (storage, object_offset),
-        };
-        let field_offset = object_offset
-            .checked_add(field_offset as usize)
-            .ok_or(CompileError::Static(StaticImageError::Allocation))?;
-        initialize_capture(
-            plan,
-            top_objects,
-            words,
-            field_offset,
-            storage.size() as usize,
-            capture,
-            storage.rep(),
-            relocations,
-        )?;
-    }
-    Ok(())
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "one static atom independently needs resolution state, image storage, field bounds, representation, value, and relocation custody"
-)]
-fn initialize_atom(
-    plan: &ProgramPlan<'_>,
-    top_objects: &BTreeMap<ValueId, (usize, Arc<ObjectDescriptor>)>,
-    words: &mut [u64],
-    field_offset: usize,
-    field_size: usize,
-    atom: &Atom,
-    rep: RuntimeRep,
-    relocations: &mut Vec<StaticRelocation>,
-) -> Result<(), CompileError> {
-    match (rep, atom) {
-        (RuntimeRep::LiftedRef | RuntimeRep::UnliftedRef, Atom::Ref(value)) => {
-            add_relocation(plan, top_objects, value, field_offset, relocations)
-        }
-        (RuntimeRep::Address, Atom::Ref(value)) => {
-            let address = resolve_address(plan, top_objects, value)?;
-            write_pointer(words, field_offset, field_size, address)
-        }
-        (_, Atom::Scalar(literal)) => {
-            let value = literal_bytes(plan, rep, field_size, literal)?;
-            write_bytes(words, field_offset, value.as_slice())
-        }
-        (RuntimeRep::Void, Atom::Void) => Ok(()),
-        _ => Err(invalid_static_value(plan)),
-    }
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "one static capture independently needs resolution state, image storage, field bounds, representation, value, and relocation custody"
-)]
-fn initialize_capture(
-    plan: &ProgramPlan<'_>,
-    top_objects: &BTreeMap<ValueId, (usize, Arc<ObjectDescriptor>)>,
-    words: &mut [u64],
-    field_offset: usize,
-    field_size: usize,
-    capture: &ValueRef,
-    rep: RuntimeRep,
-    relocations: &mut Vec<StaticRelocation>,
-) -> Result<(), CompileError> {
-    match rep {
-        RuntimeRep::LiftedRef | RuntimeRep::UnliftedRef => {
-            add_relocation(plan, top_objects, capture, field_offset, relocations)
-        }
-        RuntimeRep::Address => {
-            let address = resolve_address(plan, top_objects, capture)?;
-            write_pointer(words, field_offset, field_size, address)
-        }
-        RuntimeRep::Void => Ok(()),
-        RuntimeRep::Int(_) | RuntimeRep::Word(_) | RuntimeRep::Float(_) => {
-            Err(invalid_static_value(plan))
-        }
-    }
 }
 
 fn add_relocation(
     plan: &ProgramPlan<'_>,
-    top_objects: &BTreeMap<ValueId, (usize, Arc<ObjectDescriptor>)>,
+    top_objects: &BTreeMap<ValueId, (usize, u8)>,
     value: &ValueRef,
     slot_offset: usize,
     relocations: &mut Vec<StaticRelocation>,
@@ -362,7 +272,7 @@ fn add_relocation(
             super::GlobalRefusalPhase::StaticManagedCapture,
         )));
     };
-    let Some((target_offset, target_descriptor)) = top_objects.get(id) else {
+    let Some(&(target_offset, tag)) = top_objects.get(id) else {
         if plan.heap_tops.contains(id) {
             return Err(CompileError::Unsupported(Unsupported::StaticHeapEdge(*id)));
         }
@@ -370,67 +280,39 @@ fn add_relocation(
     };
     relocations.push(StaticRelocation {
         slot_offset,
-        target_offset: *target_offset,
-        tag: target_descriptor.tag(),
+        target_offset,
+        tag,
     });
     Ok(())
 }
 
-fn resolve_address(
-    plan: &ProgramPlan<'_>,
-    top_objects: &BTreeMap<ValueId, (usize, Arc<ObjectDescriptor>)>,
-    value: &ValueRef,
-) -> Result<usize, CompileError> {
-    let ValueRef::Local(id) = value else {
-        if let ValueRef::Global(id) = value {
-            if let Some(literal) = plan
-                .import_slots
-                .get(id.0 as usize)
-                .and_then(|slot| slot.literal.as_ref())
-            {
-                return Ok(literal.as_ptr() as usize);
-            }
+fn resolve_address(plan: &ProgramPlan<'_>, value: &ValueRef) -> Result<usize, CompileError> {
+    let bytes = match value {
+        ValueRef::Local(id) => {
+            let binding = plan
+                .top_bindings
+                .get(id)
+                .ok_or(CompileError::MissingRepresentation(*id))?;
+            let HeapRhs::Bytes(value) = &binding.rhs else {
+                return Err(invalid_top_value(plan));
+            };
+            plan.bytes
+                .get(value)
+                .ok_or(CompileError::MissingRepresentation(*id))?
         }
-        return Err(CompileError::Unsupported(super::unsupported_global(
-            &plan.program,
-            match value {
-                ValueRef::Global(id) => *id,
-                ValueRef::Local(_) => unreachable!(),
-            },
-            super::GlobalRefusalPhase::StaticAddressCapture,
-        )));
+        ValueRef::Global(id) => plan
+            .import_slots
+            .get(id.0 as usize)
+            .and_then(|slot| slot.literal.as_ref())
+            .ok_or_else(|| {
+                CompileError::Unsupported(super::unsupported_global(
+                    &plan.program,
+                    *id,
+                    super::GlobalRefusalPhase::StaticAddressCapture,
+                ))
+            })?,
     };
-    if top_objects.contains_key(id) {
-        return Err(invalid_static_value(plan));
-    }
-    let Some(binding) = plan.top_bindings.get(id) else {
-        return Err(CompileError::MissingRepresentation(*id));
-    };
-    let HeapRhs::Bytes(value) = &binding.rhs else {
-        return Err(invalid_static_value(plan));
-    };
-    Ok(plan
-        .bytes
-        .get(value)
-        .ok_or(CompileError::MissingRepresentation(*id))?
-        .as_ptr() as usize)
-}
-
-fn write_pointer(
-    words: &mut [u64],
-    offset: usize,
-    size: usize,
-    value: usize,
-) -> Result<(), CompileError> {
-    let bytes = value.to_ne_bytes();
-    if size != bytes.len() {
-        return Err(CompileError::Layout(
-            tidepool_repr::execution_schema::LayoutError::InvalidPointerWidth(
-                u8::try_from(size.saturating_mul(8)).unwrap_or(u8::MAX),
-            ),
-        ));
-    }
-    write_bytes(words, offset, &bytes)
+    Ok(bytes.as_ptr() as usize)
 }
 
 /// A native scalar is at most one word. Pinned addresses here refer to
@@ -441,12 +323,28 @@ pub(super) struct LiteralBytes {
 }
 
 impl LiteralBytes {
+    fn address(address: usize, size: usize) -> Result<Self, CompileError> {
+        if size != std::mem::size_of::<usize>() {
+            return Err(CompileError::Layout(
+                tidepool_repr::execution_schema::LayoutError::InvalidPointerWidth(
+                    u8::try_from(size.saturating_mul(8)).unwrap_or(u8::MAX),
+                ),
+            ));
+        }
+        let mut bytes = [0; 8];
+        bytes[..size].copy_from_slice(&address.to_ne_bytes());
+        Ok(Self {
+            bytes,
+            size: size as u8,
+        })
+    }
+
     pub(super) fn as_slice(&self) -> &[u8] {
         &self.bytes[..self.size as usize]
     }
 }
 
-pub(super) fn literal_bytes(
+fn literal_bytes(
     plan: &ProgramPlan<'_>,
     rep: RuntimeRep,
     size: usize,
@@ -465,14 +363,9 @@ pub(super) fn literal_bytes(
                         plan.diagnostic_binding(),
                     ))?
                     .as_ptr() as usize,
-                _ => return Err(invalid_static_value(plan)),
+                _ => return Err(invalid_top_value(plan)),
             };
-            if size != std::mem::size_of::<usize>() {
-                return Err(CompileError::Layout(LayoutError::InvalidPointerWidth(
-                    u8::try_from(size.saturating_mul(8)).unwrap_or(u8::MAX),
-                )));
-            }
-            bytes[..size].copy_from_slice(&address.to_ne_bytes());
+            return LiteralBytes::address(address, size);
         }
         (
             RuntimeRep::Int(_) | RuntimeRep::Word(_) | RuntimeRep::Float(_),
@@ -491,7 +384,7 @@ pub(super) fn literal_bytes(
                 bytes[..size].reverse();
             }
         }
-        _ => return Err(invalid_static_value(plan)),
+        _ => return Err(invalid_top_value(plan)),
     }
     Ok(LiteralBytes {
         bytes,
@@ -520,7 +413,7 @@ fn write_bytes(words: &mut [u64], offset: usize, bytes: &[u8]) -> Result<(), Com
     Ok(())
 }
 
-fn invalid_static_value(plan: &ProgramPlan<'_>) -> CompileError {
+fn invalid_top_value(plan: &ProgramPlan<'_>) -> CompileError {
     CompileError::Unsupported(Unsupported::Expression {
         binding: plan.diagnostic_binding(),
         node: 0,
