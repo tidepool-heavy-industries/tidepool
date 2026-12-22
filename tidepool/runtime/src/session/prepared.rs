@@ -762,6 +762,7 @@ impl PreparedRuntimeError {
                 | ExecutionError::HostIdConflict { .. }
                 | ExecutionError::ForeignExternals
                 | ExecutionError::BorrowedParcelCode
+                | ExecutionError::NonTransferableAddress
                 // An evacuation refusal leaves both machines as they were.
                 | ExecutionError::Evacuation(_)
                 | ExecutionError::UnknownProgram(_)
@@ -6501,6 +6502,15 @@ pub(super) mod tests {
         assert!(!PreparedRuntimeError::certified_target_owners()
             .to_string()
             .contains("missing historical source"));
+    }
+
+    #[test]
+    fn parcel_address_refusal_preserves_machine_reuse() {
+        let error = PreparedRuntimeError::Run(ExecutionError::NonTransferableAddress);
+        let facts = error.failure_facts();
+        assert_eq!(error.stage(), PreparedFailureStage::Run);
+        assert_eq!(facts.kind(), Some(PreparedFailureKind::Rejected));
+        assert!(!facts.requires_recovery());
     }
 
     #[test]
