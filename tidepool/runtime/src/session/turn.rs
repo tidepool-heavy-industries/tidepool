@@ -9243,6 +9243,9 @@ prepare_cell_program_admitted(owner, admission, report)
 
     #[test]
     fn decode_turn_out_bind_variant() {
+        let head = tidepool_repr::execution_schema::testing::type_identity(
+            tidepool_repr::execution_schema::testing::identity("GHC.Types", "Int"),
+        );
         let v = CborValue::Array(vec![
             CborValue::Text("Bind".into()),
             CborValue::Array(vec![
@@ -9254,11 +9257,7 @@ prepare_cell_program_admitted(owner, admission, report)
                     CborValue::Text("Tidepool.Session.Val.G3".into()),
                     CborValue::Text("ForceData".into()),
                     CborValue::Text("Int".into()),
-                    tidepool_repr::execution_schema::encode_type_identity_value(
-                        &tidepool_repr::execution_schema::testing::type_identity(
-                            tidepool_repr::execution_schema::testing::identity("GHC.Types", "Int"),
-                        ),
-                    ),
+                    tidepool_repr::execution_schema::encode_type_identity_value(&head),
                     CborValue::Null,
                 ])]),
                 CborValue::Array(vec![CborValue::Array(vec![
@@ -9291,14 +9290,7 @@ prepare_cell_program_admitted(owner, admission, report)
                 assert_eq!(bound[0].var_id, 42);
                 assert_eq!(bound[0].tier, ValueTier::ForceData);
                 assert_eq!(bound[0].host_authority, None);
-                assert_eq!(
-                    bound[0].root_head.as_ref().map(|head| (
-                        head.symbol.unit.as_str(),
-                        head.symbol.module.as_str(),
-                        head.symbol.occurrence.as_str(),
-                    )),
-                    Some(("main", "GHC.Types", "Int")),
-                );
+                assert_eq!(bound[0].root_head.as_ref(), Some(&head));
                 assert_eq!(
                     asks,
                     vec![YieldSite {
