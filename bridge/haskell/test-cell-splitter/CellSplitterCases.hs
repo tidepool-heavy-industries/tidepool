@@ -3503,6 +3503,30 @@ lexicalIslands flags = do
         , "  _ -> reviewers"
         ]
 
+-- Build each slice independently, including the trivia that belongs to the
+-- end of the previous item. Compare physical source and spans in the same
+-- run, so a correct count cannot conceal a shifted cursor.
+lexicalCursorHistories :: DynFlags -> IO ()
+lexicalCursorHistories flags = do
+  let examples =
+        [ (["a <- pure \"α😀\"", "-- trailing"], Nothing)
+        , (["(a,", "b) <- pure (1, 2)", ""], Nothing)
+        , (["n = 1", "  + 2", "{- nowhere", "x <- pure 4", "-}"], Nothing)
+        , (["pure a +  -- incomplete"], Just "+")
+        , (["payload <- [bash|", "echo text", "|]"], Nothing)
+        ]
+      source = unlines . fst
+      propertyValue slices =
+        let input = "-- heading\n\n" ++ concatMap source slices
+            expected = zip3 (scanl (+) 3 (map (length . fst) slices)) (map source slices) (map snd slices)
+            receipt item = (cellStartLine (cellSourceSpan item), cellSourceText item, cellSourceDanglingOperator item)
+         in QC.cover 25 (length slices > 10) "many slices"
+              $ QC.cover 25 (any ((== Just "+") . snd) slices) "trailing operator"
+              $ QC.counterexample input ((map receipt <$> splitCellWithFlags flags input) QC.=== Right expected)
+  result <- QC.quickCheckWithResult QC.stdArgs {QC.maxSuccess=100} $
+    QC.checkCoverage (QC.forAllShrink (QC.listOf (QC.elements examples)) (QC.shrinkList (const [])) propertyValue)
+  unless (QC.isSuccess result) (fail "cell cursor lost an authored boundary")
+
 commentsPragmasAndLayout :: DynFlags -> IO ()
 commentsPragmasAndLayout flags = do
   items <- split flags layoutCell

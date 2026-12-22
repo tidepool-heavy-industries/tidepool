@@ -95,7 +95,7 @@ import Control.Exception (evaluate)
 import Control.Monad.IO.Class (liftIO)
 import Data.Char (isSpace)
 import Data.Foldable (toList)
-import Data.List (foldl', intercalate, isInfixOf, isPrefixOf, nub, partition, sort, stripPrefix)
+import Data.List (foldl', intercalate, isInfixOf, isPrefixOf, nub, partition, stripPrefix)
 import Data.Maybe (catMaybes, isJust, mapMaybe)
 import Data.Text (Text)
 import qualified Data.Text as T
@@ -447,10 +447,13 @@ emptyPrologue :: SourcePrologue
 emptyPrologue = SourcePrologue [] [] emptyCompilerDefaultRecipe
 
 spanToCellSpan :: SrcSpan -> CellSourceSpan
-spanToCellSpan (RealSrcSpan sourceSpan _) = CellSourceSpan
+spanToCellSpan (RealSrcSpan sourceSpan _) = realCellSpan sourceSpan
+spanToCellSpan _ = CellSourceSpan 1 1 1 1
+
+realCellSpan :: RealSrcSpan -> CellSourceSpan
+realCellSpan sourceSpan = CellSourceSpan
   (srcSpanStartLine sourceSpan) (srcSpanStartCol sourceSpan)
   (srcSpanEndLine sourceSpan) (srcSpanEndCol sourceSpan)
-spanToCellSpan _ = CellSourceSpan 1 1 1 1
 
 cellEffectiveFlags :: DynFlags -> String -> String -> IO (Either CellSplitError DynFlags)
 cellEffectiveFlags initial = cellHeaderFlags (foldl' xopt_set initial stmtExtensions)
@@ -496,20 +499,17 @@ cellHeaderFlags defaults template source = do
 
 collectPrologue
   :: DynFlags
-  -> [CellSourceItem]
+  -> [LexicalItem]
   -> Either CellSplitError (SourcePrologue, [CellAnalysisSourceItem], [CellSourceItem])
 collectPrologue flags = go emptyPrologue [] False
   where
     go prologue headers _ [] = finish prologue headers []
-    go prologue headers seenImport items@(item : rest) =
-      case firstToken item of
-        Just (L sourceSpan (ITblockComment raw _))
-          | not seenImport, Just kind <- pragmaKind raw ->
-              let pragma = LocatedPragma kind (spanToCellSpan sourceSpan) raw
-               in go prologue { prologuePragmas = pragma : prologuePragmas prologue }
-                    (item : headers) seenImport rest
-          | otherwise -> finish prologue headers items
-        Just (L _ ITimport) ->
+    go prologue headers seenImport items@(LexicalItem item header : rest) =
+      case header of
+        CellPragma pragma | not seenImport ->
+          go prologue { prologuePragmas = pragma : prologuePragmas prologue }
+            (item : headers) seenImport rest
+        CellImport ->
           case unP Parser.parseImport
             (initParserState (initParserOpts flags)
               (stringToStringBuffer (cellSourceText item))
@@ -536,34 +536,16 @@ collectPrologue flags = go emptyPrologue [] False
           ( prologue { prologuePragmas = reverse (prologuePragmas prologue)
                      , prologueImports = reverse (prologueImports prologue) }
           , zipWith headerItem (reverse headers) [0..]
-          , items )
+          , map lexicalSource items )
 
-    latePrologueItem item = case firstToken item of
-      Just (L _ ITimport) -> Just item
-      Just (L _ (ITblockComment raw _)) | isJust (pragmaKind raw) -> Just item
-      _ -> Nothing
-
-    firstToken item =
-      case lexTokenStream (initParserOpts flags)
-        (stringToStringBuffer (cellSourceText item))
-        (mkRealSrcLoc (mkFastString "<cell>")
-          (cellStartLine (cellSourceSpan item)) 1) of
-        PFailed _ -> Nothing
-        POk _ (token : _) -> Just token
-        POk _ [] -> Nothing
+    latePrologueItem (LexicalItem _ CellBody) = Nothing
+    latePrologueItem (LexicalItem item _) = Just item
 
     headerItem item ordinal = CellAnalysisSourceItem
       { cellAnalysisSourceOrdinal = ordinal
       , cellAnalysisSourceSpan = cellSourceSpan item
       , cellAnalysisSourceKind = KDecl
       }
-
-    pragmaKind raw = do
-      rest <- stripPrefix "{-#" raw
-      case takeWhile (not . isSpace) (dropWhile isSpace rest) of
-        "LANGUAGE" -> Just LanguagePragma
-        "OPTIONS_GHC" -> Just OptionsGhcPragma
-        _ -> Nothing
 
 blankBeforeLine :: Int -> String -> String
 blankBeforeLine firstBodyLine source =
@@ -636,13 +618,8 @@ analyzeCellWithGrouping ordered inherited dflags template source = do
   pure $ do
     effective <- flags
     defaults <- either (Left . CellHeaderFailure) Right (captureCompilerDefaultRecipe effective template)
-    lexical <- splitCellWithFlags effective source
-    (prologue, headerItems, bodyItems) <- collectPrologue effective lexical
-    let firstBodyLine = case bodyItems of
-          item : _ -> cellStartLine (cellSourceSpan item)
-          [] -> maxBound
-        bodySource = blankBeforeLine firstBodyLine source
-    body <- splitCellWithFlags effective bodySource
+    lexical <- lexCell effective source
+    (prologue, headerItems, body) <- collectPrologue effective lexical
     statements <- concat <$> traverse (refineExecutableSourceItems effective) body
     classified <- traverse (uncurry (classify effective)) (zip [length headerItems..] statements)
     -- Retained declaration imports are part of the next cell's namespace.
@@ -962,7 +939,7 @@ declarationSourceWithTemplateFlags dflags template source = do
   pure $ do
     effective <- flags
     defaults <- either (Left . CellHeaderFailure) Right (captureCompilerDefaultRecipe effective template)
-    lexical <- splitCellWithFlags effective source
+    lexical <- lexCell effective source
     (prologue, _, bodyItems) <- collectPrologue effective lexical
     let firstBodyLine = case bodyItems of
           item : _ -> cellStartLine (cellSourceSpan item)
@@ -1217,71 +1194,93 @@ breakOn needle = go []
 -- This function only establishes lexical source items. Declaration grouping
 -- and statement/expression classification remain separate GHC parser steps.
 splitCellWithFlags :: DynFlags -> String -> Either CellSplitError [CellSourceItem]
-splitCellWithFlags dflags0 source =
-  case lexTokenStream popts buffer location of
+splitCellWithFlags dflags source = map lexicalSource <$> lexCell dflags source
+
+-- Project the header once while the original tokens and their spans are
+-- available. Neither source receipts nor the prologue keep the lexer alive.
+data LexicalItem = LexicalItem CellSourceItem CellHeader
+
+lexicalSource :: LexicalItem -> CellSourceItem
+lexicalSource (LexicalItem item _) = item
+
+data CellHeader = CellPragma LocatedPragma | CellImport | CellBody
+
+cellHeader :: (RealSrcSpan, Token) -> CellHeader
+cellHeader (_, ITimport) = CellImport
+cellHeader (sourceSpan, ITblockComment raw _)
+  | Just rest <- stripPrefix "{-#" raw =
+      let pragma kind = CellPragma (LocatedPragma kind (realCellSpan sourceSpan) raw)
+       in case takeWhile (not . isSpace) (dropWhile isSpace rest) of
+            "LANGUAGE" -> pragma LanguagePragma
+            "OPTIONS_GHC" -> pragma OptionsGhcPragma
+            _ -> CellBody
+cellHeader _ = CellBody
+
+lexCell :: DynFlags -> String -> Either CellSplitError [LexicalItem]
+lexCell dflags source =
+  case lexTokenStream (initParserOpts dflags) (stringToStringBuffer source) location of
     PFailed _ -> Left CellLexFailure
     POk _ tokens ->
-      let locatedTokens = mapMaybe realTokenSpan tokens
-          boundaryLines = reverse (snd (foldl boundary (0 :: Int, []) locatedTokens))
-          starts = nub (sort boundaryLines)
-       in Right (mapMaybe (sourceItem locatedTokens) (zip starts (drop 1 starts ++ [maxBound])))
+      let physical = mapMaybe realTokenSpan tokens
+          starts = boundaries 0 Nothing physical
+       in Right $ case starts of
+            [] -> []
+            start : rest -> slice start rest (drop (lineOffset source start) source)
+              (dropWhile ((< start) . srcSpanStartLine . fst) physical)
   where
-    popts = initParserOpts dflags0
-    buffer = stringToStringBuffer source
     location = mkRealSrcLoc (mkFastString "<cell>") 1 1
 
     realTokenSpan (L (RealSrcSpan realSpan _) token)
       | srcSpanStartLine realSpan /= srcSpanEndLine realSpan
-          || srcSpanStartCol realSpan /= srcSpanEndCol realSpan
-      , not (ordinaryComment token) =
+          || srcSpanStartCol realSpan /= srcSpanEndCol realSpan =
           Just (realSpan, token)
     realTokenSpan _ = Nothing
 
-    boundary (depth, starts) (tokenSpan, token) =
-      let starts' = if null starts || (depth == 0 && srcSpanStartCol tokenSpan == 1)
-            then srcSpanStartLine tokenSpan : starts
-            else starts
-          depth' = case token of
-            IToparen -> depth + 1
-            ITcparen -> max 0 (depth - 1)
-            _ -> depth
-       in (depth', starts')
-
     ordinaryComment (ITlineComment _ _) = True
-    ordinaryComment (ITblockComment raw _) =
-      not ("{-#" `isPrefixOf` raw)
+    ordinaryComment (ITblockComment raw _) = not ("{-#" `isPrefixOf` raw)
     ordinaryComment _ = False
 
-    sourceItem locatedTokens (startLine, nextLine) = do
-      let itemTokens =
-            [ pair
-            | pair@(tokenSpan, _) <- locatedTokens
-            , srcSpanStartLine tokenSpan >= startLine
-            , srcSpanStartLine tokenSpan < nextLine
-            ]
-      firstSpan <- fmap fst (safeHead itemTokens)
-      lastSpan <- fmap fst (safeLast itemTokens)
-      let startOffset = lineOffset source startLine
-          endOffset =
-            if nextLine == maxBound
-              then length source
-              else lineOffset source nextLine
-      pure CellSourceItem
-        { cellSourceSpan = CellSourceSpan
-            { cellStartLine = srcSpanStartLine firstSpan
-            , cellStartColumn = srcSpanStartCol firstSpan
-            , cellEndLine = srcSpanEndLine lastSpan
-            , cellEndColumn = srcSpanEndCol lastSpan
-            }
-        , cellSourceText = take (endOffset - startOffset) (drop startOffset source)
-        , cellSourceDanglingOperator = trailingOperatorText (reverse itemTokens)
-        }
+    -- GHC supplies tokens in source order. A parenthesized statement can
+    -- continue in column one, and a comment never starts an item.
+    boundaries :: Int -> Maybe Int -> [(RealSrcSpan, Token)] -> [Int]
+    boundaries _ _ [] = []
+    boundaries depth previous ((tokenSpan, token) : rest)
+      | ordinaryComment token = boundaries depth previous rest
+      | previous == Nothing || (depth == 0 && srcSpanStartCol tokenSpan == 1 && Just line > previous) =
+          line : boundaries nextDepth (Just line) rest
+      | otherwise = boundaries nextDepth previous rest
+      where
+        line = srcSpanStartLine tokenSpan
+        nextDepth = case token of
+          IToparen -> depth + 1
+          ITcparen -> max 0 (depth - 1)
+          _ -> depth
 
-    safeHead [] = Nothing
-    safeHead (value : _) = Just value
+    -- Advance both cursors together. Offsets are relative to the unconsumed
+    -- suffix, so neither tokens nor Unicode source prefixes are rescanned.
+    slice start (next : rest) remaining tokens =
+      let (here, later) = span ((< next) . srcSpanStartLine . fst) tokens
+          (text, suffix) = splitAt (lineOffset remaining (next - start + 1)) remaining
+       in sourceItem text here (slice next rest suffix later)
+    slice _ [] remaining tokens = sourceItem remaining tokens []
 
-    safeLast [] = Nothing
-    safeLast values = Just (last values)
+    sourceItem _ [] rest = rest
+    sourceItem text tokens@(lead : _) rest =
+      case filter (not . ordinaryComment . snd) tokens of
+        [] -> rest
+        material@((firstSpan, _) : _) ->
+          let lastSpan = foldl' (\_ (tokenSpan, _) -> tokenSpan) firstSpan material
+              item = CellSourceItem
+                { cellSourceSpan = CellSourceSpan
+                    { cellStartLine = srcSpanStartLine firstSpan
+                    , cellStartColumn = srcSpanStartCol firstSpan
+                    , cellEndLine = srcSpanEndLine lastSpan
+                    , cellEndColumn = srcSpanEndCol lastSpan
+                    }
+                , cellSourceText = text
+                , cellSourceDanglingOperator = trailingOperatorText (reverse material)
+                }
+           in LexicalItem item (cellHeader lead) : rest
 
 -- Offset of a one-based source line. Callers only supply lines from GHC spans.
 lineOffset :: String -> Int -> Int
