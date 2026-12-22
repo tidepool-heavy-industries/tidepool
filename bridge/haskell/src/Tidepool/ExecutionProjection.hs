@@ -11,13 +11,15 @@ module Tidepool.ExecutionProjection
   , projectPreparedModuleGroups, projectPreparedModuleGroupsSelected
   , PreparedHomeSelection, prepareHomeSelection, prepareTargetHomeSelection, homeSelectionContext, homeRecoveryBasis
   , PreparedPackageTarget, PreparedPackageProjection, projectPreparedPackageProjection
+  , StaticPackageGraph, packageProjectionGraph
   , packageProjectionGlobals, packageProjectionDemandSeeds, attachPreparedPackageDemand
+  , packageTargetDefinitions, packageTargetInterfaces, packageTargetImportedOwners
   , PackageTargetId, packageTargetId, packageTargetName, packageTargetProgram
   , packageTargetProgramBytes, packageTargetProgramDigest, packageTargetConstructors, packageTargetGroups
   , packageTargetImports, packageTargetHomeImports, packageTargetCurrentHomeGroups, packageTargetPriorHomeImports, packageTargetHistoricalHomeImports, packageTargetOriginalImports, packageTargetLocalHomeBindings
   , ProjectedPackageGroup, projectPreparedPackageGroups
   , projectedPackageModule, projectedPackageDefiningVersion, projectedPackageInterfaceSha256, projectedPackageInterfaceBody, projectedPackageEncoding
-  , projectedPackageConstructors, projectedPackageYieldSites
+  , packageTargetYieldSites
   , PreparedModuleProducts, OriginalGroupOmission(..), OriginalGroupOmissionReason(..)
   , projectPreparedModuleProducts, projectOriginalHomeModuleProducts
   , projectOriginalHomeModuleProductDemand, projectSelectedOriginalHomeGroups
@@ -243,12 +245,12 @@ data EntryContractAdmission = FinalEntryContracts | DeferredEntryContracts
 -- Whole-program projection retains its selected current originals; an original
 -- group keeps its complete local binder set and imports other resolved tops.
 data PreparedTopScope
-  = WholeProgramScope (Set SymbolIdentity) (Set SymbolIdentity)
+  = WholeProgramScope (Set SymbolIdentity) (Map SymbolIdentity ProjectedGroup)
   | OriginalGroupScope (Set SymbolIdentity)
 
 importsResolvedTop :: PreparedTopScope -> SymbolIdentity -> Bool
 importsResolvedTop (WholeProgramScope originals packages) symbol =
-  symbol `Set.member` originals || symbol `Set.member` packages
+  symbol `Set.member` originals || symbol `Map.member` packages
 importsResolvedTop (OriginalGroupScope local) symbol = symbol `Set.notMember` local
 
 data PState = PState
@@ -326,7 +328,7 @@ projectLiteralAtomForTest :: TargetDescriptor -> Literal -> Either ProjectionErr
 projectLiteralAtomForTest machine literal = evalStateT (projectLiteralAtom literal)
   (PState 0 0 emptyVarEnv emptyVarEnv emptyVarEnv emptyVarEnv Map.empty [] Map.empty
     0 0 0 0 emptyVarEnv Seq.empty (unionIdentityResolvers []) Map.empty Seq.empty Seq.empty Map.empty Map.empty Map.empty Seq.empty Seq.empty Map.empty
-    machine Map.empty Set.empty Nothing Nothing Nothing Nothing (WholeProgramScope Set.empty Set.empty) ExecutableTarget FinalEntryContracts [] [])
+    machine Map.empty Set.empty Nothing Nothing Nothing Nothing (WholeProgramScope Set.empty Map.empty) ExecutableTarget FinalEntryContracts [] [])
 
 projectPrepared :: ProjectionContext -> [PreparedModule] -> Either ProjectionError WireProgram
 projectPrepared _ [] = Left (UnsupportedPreparedShape "execution program has no modules")
@@ -1471,11 +1473,11 @@ projectedPackageYieldSites = projectedGroupYieldSites . projectedPackageEvidence
 projectPreparedPackageGroups :: PreparedBodyCache -> ProjectionContext -> [PreparedComponents]
   -> PreparedReachability -> IO (Either ProjectionError [ProjectedPackageGroup])
 projectPreparedPackageGroups cache context components reach =
-  runExceptT $ projectPreparedPackageGroupsWithIdentities cache context components reach
+  runExceptT $ fst <$> projectPreparedPackageGroupsWithIdentities cache context components reach
     (buildTopIdentityMap (concatMap preparedComponentModules components))
 
 projectPreparedPackageGroupsWithIdentities :: PreparedBodyCache -> ProjectionContext -> [PreparedComponents]
-  -> PreparedReachability -> VarEnv SymbolIdentity -> ExceptT ProjectionError IO [ProjectedPackageGroup]
+  -> PreparedReachability -> VarEnv SymbolIdentity -> ExceptT ProjectionError IO ([ProjectedPackageGroup], Maybe [PackageGroupDonor])
 projectPreparedPackageGroupsWithIdentities cache context components reach identities = do
   unless (length owners == Set.size (Set.fromList owners))
     (throwError (InvalidPreparedRepresentation "package projection repeats a defining owner"))
@@ -1483,20 +1485,24 @@ projectPreparedPackageGroupsWithIdentities cache context components reach identi
   liftIO $ do
     timing <- readTimingEnabled
     when timing $ do
-      let reused = [group | (True,group) <- rows]
+      let reused = [group | (True,group,_) <- rows]
       emitCount True "package_projection.lowered_groups" (fromIntegral (length rows - length reused))
       emitCount True "package_projection.reused_groups" (fromIntegral (length reused))
       emitCount True "package_projection.reused_bytes" (sum
         [fromIntegral (BS.length (projectedGroupEncodingBytes (projectedPackageEncoding group))) | group <- reused])
-  pure (map snd rows)
+  -- Detach the same static evidence as a unit hit. The transient lowering
+  -- also owns unneeded type-use state for the consuming projection.
+  let selected (_,group,Just (PackageGroupDonor _ _ encoding issued)) =
+        group {projectedPackageEvidence = ProjectedGroupEvidence encoding issued [] mempty []}
+      selected (_,group,Nothing) = group
+  pure (map selected rows, traverse (\(_,_,donorRow) -> donorRow) rows)
   where
     -- Shared package definitions cannot borrow the consuming target's answer roots.
     packageContext = context
       { projectionEntry = SymbolIdentity "" "" "value" "" Nothing
       , projectionAuxiliaryRoots = [] }
     owners = map (fatOriginalOwner . preparedComponentVersion) components
-    envelope = ProgramEnvelope schemaVersion (projectionProfile context) (projectionToolchain context)
-      executionAbiVersion (projectionTarget context)
+    envelope = packageEnvelope context
     authorities = packageProjectionAuthorities context
     -- projectReference checks raw spellings before resolving globals, while
     -- internGlobal consults generations at the assigned spelling. Neither
@@ -1570,7 +1576,8 @@ projectPreparedPackageGroupsWithIdentities cache context components reach identi
             , Just binding <- [Map.lookup ordinal selected]
             , Just saved <- [donor prepared binding (projectedPackageEvidence group)]]
       liftIO (retainPreparedUnitProjections cache unit additions)
-      pure [(Map.member ordinal inherited,group) | (ordinal,group) <- groups]
+      pure [(reused,group,Map.lookup ordinal (if reused then known else additions))
+           | (ordinal,group) <- groups, let reused = Map.member ordinal inherited]
 
 -- The attachment identity is local to the worker. Independent projections
 -- can have the same name and program bytes but different dependency selections.
@@ -1585,7 +1592,7 @@ data PreparedPackageTarget = PreparedPackageTarget
   , attachedBytes :: BS.ByteString
   , attachedDigest :: BS.ByteString
   , attachedConstructors :: [IssuedConstructor]
-  , attachedGroups :: [ProjectedPackageGroup]
+  , attachedGraph :: !PackageGraph
   , attachedImports :: [SymbolIdentity]
   , attachedHomeImports :: [(Text, Text, Word, [SymbolIdentity])]
   , targetCurrentHomeGroups :: Set (String, String, Word)
@@ -1613,10 +1620,22 @@ packageTargetProgramDigest :: PreparedPackageTarget -> BS.ByteString
 packageTargetProgramDigest = attachedDigest
 
 packageTargetConstructors :: PreparedPackageTarget -> [IssuedConstructor]
-packageTargetConstructors = attachedConstructors
+packageTargetConstructors target = attachedConstructors target ++ graphConstructors (attachedGraph target)
+
+packageTargetYieldSites :: PreparedPackageTarget -> [Effect.YieldSite]
+packageTargetYieldSites = graphYieldSites . attachedGraph
 
 packageTargetGroups :: PreparedPackageTarget -> [ProjectedPackageGroup]
-packageTargetGroups = attachedGroups
+packageTargetGroups = graphGroups . attachedGraph
+
+packageTargetDefinitions :: PreparedPackageTarget -> Map SymbolIdentity ProjectedGroup
+packageTargetDefinitions = graphDefinitions . attachedGraph
+
+packageTargetInterfaces :: PreparedPackageTarget -> Map Module BS.ByteString
+packageTargetInterfaces = graphInterfaces . attachedGraph
+
+packageTargetImportedOwners :: PreparedPackageTarget -> Set Module
+packageTargetImportedOwners = graphImportedOwners . attachedGraph
 
 packageTargetImports :: PreparedPackageTarget -> [SymbolIdentity]
 packageTargetImports = attachedImports
@@ -1642,16 +1661,19 @@ packageTargetHistoricalHomeImports = targetHistoricalHomeImports
 -- A recovery round retains one final-shaped projection and its attachment
 -- basis. Entry contracts remain deferred until that round's demand is closed.
 data PreparedPackageProjection = PreparedPackageProjection
-  PreparedCandidate (Set SymbolIdentity)
+  PreparedCandidate (Set SymbolIdentity) (Maybe StaticPackageGraph)
   ((WireProgram, [IssuedConstructor]) -> OriginalExternalDemand
     -> Map (WorldOriginalReference, SymbolIdentity) [SymbolIdentity]
     -> PackageTargetId -> PreparedPackageTarget)
 
 packageProjectionGlobals :: PreparedPackageProjection -> [GlobalDecl]
-packageProjectionGlobals (PreparedPackageProjection candidate _ _) = candidateGlobals candidate
+packageProjectionGlobals (PreparedPackageProjection candidate _ _ _) = candidateGlobals candidate
+
+packageProjectionGraph :: PreparedPackageProjection -> Maybe StaticPackageGraph
+packageProjectionGraph (PreparedPackageProjection _ _ graph _) = graph
 
 packageProjectionDemandSeeds :: PreparedPackageProjection -> [OriginalDemandSeed]
-packageProjectionDemandSeeds (PreparedPackageProjection candidate localHome _) =
+packageProjectionDemandSeeds (PreparedPackageProjection candidate localHome _ _) =
   [ExternalOriginalReference (globalIdentity global) | global <- candidateGlobals candidate
     , isNothing (globalRequiredGeneration global)]
     ++ map CurrentOriginalDefinition (Set.toAscList localHome)
@@ -1659,7 +1681,7 @@ packageProjectionDemandSeeds (PreparedPackageProjection candidate localHome _) =
 attachPreparedPackageDemand :: PreparedPackageProjection -> OriginalExternalDemand
   -> Map (WorldOriginalReference, SymbolIdentity) [SymbolIdentity]
   -> IO (Either ProjectionError PreparedPackageTarget)
-attachPreparedPackageDemand (PreparedPackageProjection candidate _ attach) demand originals =
+attachPreparedPackageDemand (PreparedPackageProjection candidate _ _ attach) demand originals =
   case finalizePreparedCandidate candidate of
     Left failure -> pure (Left failure)
     Right finalized -> do
@@ -1738,19 +1760,90 @@ homeRecoveryBasis (PreparedHomeSelection context index _ views facts) =
 originalImportSymbols :: ProjectionContext -> Set SymbolIdentity
 originalImportSymbols = Set.fromList . Map.elems . projectionCurrentOriginals
 
+-- Issued once for the selected package groups. Occurrence order and any
+-- repeated imports stay on the groups. These indexes answer set-valued
+-- questions about that exact graph during executable attachment.
+data PackageGraph = PackageGraph
+  { graphGroups :: ![ProjectedPackageGroup]
+  , graphGroupCount :: !Int
+  , graphDefinitions :: !(Map SymbolIdentity ProjectedGroup)
+  , graphInterfaces :: !(Map Module BS.ByteString)
+  , graphImportedOwners :: !(Set Module)
+  , graphConstructors :: [IssuedConstructor]
+  , graphYieldSites :: [Effect.YieldSite]
+  }
+
+issuePackageGraph :: [ProjectedPackageGroup] -> ExceptT ProjectionError IO PackageGraph
+issuePackageGraph groups = do
+  let products = map (projectedGroupEncodingInput . projectedPackageEncoding) groups
+      exports = [(symbol,group) | group <- products, symbol <- projectedBinders group]
+      definitions = Map.fromList exports
+      imported = Set.fromList
+        [symbolOwner (globalIdentity global) | group <- products, global <- projectedGlobals (projectedBody group)]
+      -- Component issuance has already refused repeated owners. Every group
+      -- from one component uses the same defining interface byte witness.
+      interfaces = Map.fromList
+        [(projectedPackageModule group, projectedPackageInterfaceSha256 group) | group <- groups]
+  unless (length exports == Map.size definitions)
+    (throwError (InvalidPreparedRepresentation "package products repeat an exported binder"))
+  pure $! PackageGraph groups (length groups) definitions interfaces imported
+    (concatMap projectedPackageConstructors groups) (concatMap projectedPackageYieldSites groups)
+
+-- Only an exact PackageExpansion may return this graph. The expansion owns
+-- the live unit checks, root types, reachability and package authorities.
+-- The projection additionally owns the wire envelope, all assigned spellings
+-- and the absence of HOME, Original and retained aliases at every symbol use.
+data StaticPackageGraph = StaticPackageGraph
+  { staticEnvelope :: !ProgramEnvelope
+  , staticAuthorities :: !PackageAuthorities
+  , staticOwners :: !(Set Module)
+  , staticIdentities :: !(VarEnv SymbolIdentity)
+  , staticNames :: !(Map Name ())
+  , staticSymbols :: !(Map SymbolIdentity ())
+  , staticGraph :: !PackageGraph
+  }
+
+packageEnvelope :: ProjectionContext -> ProgramEnvelope
+packageEnvelope context = ProgramEnvelope schemaVersion (projectionProfile context)
+  (projectionToolchain context) executionAbiVersion (projectionTarget context)
+
+matchesStaticGraph :: ProjectionContext -> PreparedHomeIndex -> StaticPackageGraph -> Bool
+matchesStaticGraph context index graph =
+  staticEnvelope graph == packageEnvelope context
+  && staticAuthorities graph == packageProjectionAuthorities context
+  && Map.null (homeStableSpellings index)
+  && Set.disjoint (homeDefiningOwners index) (staticOwners graph)
+  && Map.disjoint (indexedHomeNames index) (staticNames graph)
+  && Map.disjoint (projectionCurrentOriginals context) (staticNames graph)
+  && Map.disjoint (projectionRetainedGenerations context) (staticSymbols graph)
+
+issueStaticGraph :: ProjectionContext -> PreparedHomeIndex -> [PreparedModule] -> Set Module
+  -> VarEnv SymbolIdentity -> PackageGraph -> [PackageGroupDonor] -> Maybe StaticPackageGraph
+issueStaticGraph context index modules owners identities graph donors
+  | all (null . pmSiteRejections) modules, matchesStaticGraph context index result = Just result
+  | otherwise = Nothing
+  where
+    -- The unfiltered package tops and stable spellings participate in identity
+    -- assignment even when demand omits their bodies. Disjoint HOME names and
+    -- owners make the combined assignment the union of the two separate ones.
+    uses = concat [references | PackageGroupDonor _ references _ _ <- donors]
+    names = Map.fromList ([(name,()) | PackageSymbolUse name _ _ <- uses]
+      ++ [(name,()) | prepared <- modules, name <- Map.keys (pmStableTopSpellings prepared)]
+      ++ [(varName binder,()) | prepared <- modules, (binding,_) <- pmBindings prepared, binder <- topBinders binding])
+    symbols = Map.fromList
+      [(symbol,()) | PackageSymbolUse _ raw mapped <- uses, symbol <- raw : maybe [] pure mapped]
+    result = StaticPackageGraph (packageEnvelope context) (packageProjectionAuthorities context)
+      owners (identities `minusUFM` homeTopIdentities index) names symbols graph
+
 projectPreparedPackageProjection :: PreparedBodyCache -> HscEnv -> [HostBindingRepresentation] -> Text
   -> PreparedHomeSelection
-  -> [PreparedComponents] -> [PreparedComponents] -> PreparedReachability
+  -> [PreparedComponents] -> [PreparedComponents] -> PreparedReachability -> Maybe StaticPackageGraph
   -> IO (Either ProjectionError PreparedPackageProjection)
 projectPreparedPackageProjection cache env hostBindings targetName
-    (PreparedHomeSelection basis index originalIdentities views _) extraHome components reach = runExceptT $ do
+    (PreparedHomeSelection basis index originalIdentities views _) extraHome components reach offered = runExceptT $ do
   let context = basis {projectionEntry = (projectionEntry basis) {symbolOccurrence = targetName}}
       recoveredHome = concatMap preparedComponentModules extraHome
       home = indexedHomeModules index ++ recoveredHome
-      packageModules = concatMap preparedComponentModules components
-      modules = home ++ packageModules
-      identities = extendHomeIdentities index (recoveredHome ++ packageModules)
-      packageOwners = Set.fromList (map pmModule packageModules)
       -- A reached terminal may be the sole reason to retain this module's
       -- context even though its executable binding view is empty.
       selectedHome = [filterPreparedBindings reachable prepared
@@ -1772,13 +1865,24 @@ projectPreparedPackageProjection cache env hostBindings targetName
       isPackageImport global =
         isNothing (globalRequiredGeneration global)
           && isPackageImportIdentity (globalIdentity global)
-  unless (all ((`Set.notMember` packageOwners) . pmModule) home)
-    (throwError (InvalidPreparedRepresentation "package target repeats a defining owner as local code"))
-  products <- projectPreparedPackageGroupsWithIdentities cache context components reach identities
-  let exports = concatMap (projectedBinders . projectedGroupWire . projectedPackageEvidence) products
-      imported = Set.fromList exports
-  unless (length exports == Set.size imported)
-    (throwError (InvalidPreparedRepresentation "package products repeat an exported binder"))
+  (graph,modules,identities,checkpoint) <- case offered of
+    Just issued | null extraHome && matchesStaticGraph context index issued -> do
+      liftIO $ do
+        timing <- readTimingEnabled
+        emitCount timing "package_projection.held_groups" (fromIntegral (graphGroupCount (staticGraph issued)))
+      pure (staticGraph issued,home,homeTopIdentities index `plusUFM` staticIdentities issued,offered)
+    _ -> do
+      let packageModules = concatMap preparedComponentModules components
+          packageOwners = Set.fromList (map pmModule packageModules)
+          assigned = extendHomeIdentities index (recoveredHome ++ packageModules)
+      unless (all ((`Set.notMember` packageOwners) . pmModule) home)
+        (throwError (InvalidPreparedRepresentation "package target repeats a defining owner as local code"))
+      (products,donors) <- projectPreparedPackageGroupsWithIdentities cache context components reach assigned
+      issued <- issuePackageGraph products
+      let held | null extraHome = donors >>= issueStaticGraph context index packageModules packageOwners assigned issued
+               | otherwise = Nothing
+      pure (issued,home ++ packageModules,assigned,held)
+  let imported = graphDefinitions graph
   PreparedProjection checkedContext selected checkedIdentities <-
     liftEither (finishProjection context modules identities selectedHome)
   candidate <- liftEither $ projectPreparedCandidateWithImports (WholeProgramScope originalIdentities imported) hostBindings
@@ -1788,11 +1892,11 @@ projectPreparedPackageProjection cache env hostBindings targetName
       attach (program, constructors) demand originalImports ticket =
         let targetImports = [globalIdentity global | global <- programGlobals program, isPackageImport global]
             bytes = encodeWireProgram program
-        in PreparedPackageTarget ticket targetName program bytes (SHA256.hash bytes) constructors products targetImports
+        in PreparedPackageTarget ticket targetName program bytes (SHA256.hash bytes) constructors graph targetImports
           (originalExternalHomeImports demand) (originalExternalHomeGroups demand)
           (originalExternalPriorHomeGroups demand) (originalExternalHistoricalHomeImports demand)
           originalImports localHomeBindings
-  pure (PreparedPackageProjection candidate localHomeBindings attach)
+  pure (PreparedPackageProjection candidate localHomeBindings checkpoint attach)
 
 -- The exact compiler Names travel with their stable full-owner identities.
 -- Filtering groups before assigning private spellings would change collisions.
@@ -1846,7 +1950,7 @@ finalizePreparedCandidate (PreparedCandidate program constructors failures _) = 
 projectPreparedCandidateWithHostBindings :: [HostBindingRepresentation] -> ProjectionContext
   -> [PreparedModule] -> VarEnv SymbolIdentity -> Either ProjectionError PreparedCandidate
 projectPreparedCandidateWithHostBindings bindings context =
-  projectPreparedCandidateWithImports (WholeProgramScope (originalImportSymbols context) Set.empty)
+  projectPreparedCandidateWithImports (WholeProgramScope (originalImportSymbols context) Map.empty)
     bindings context
 
 projectPreparedCandidateWithImports :: PreparedTopScope -> [HostBindingRepresentation]

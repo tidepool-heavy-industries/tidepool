@@ -38,12 +38,14 @@ import Tidepool.ExecutionProjection
   , PreparedReferenceWorklist, discoverPreparedReferences
   , PreparedHomeSelection, prepareHomeSelection, homeRecoveryBasis, indexedHomeModules
   , PackageAuthorities, packageProjectionAuthorities, closedPackageReach, attachPackageReach
+  , StaticPackageGraph, packageProjectionGraph, PreparedPackageProjection, ProjectionError, projectPreparedPackageProjection
   , ReferenceFact(..), preparedUnitRecoveryFacts, prepareHomeIndex, indexedPreparedSeedUniques
   , preparedTargetReferences, preparedRootIdentity, topBinders )
-import Tidepool.ExecutionSchema (SymbolIdentity)
+import Tidepool.ExecutionSchema (SymbolIdentity(..))
+import Tidepool.HostBindingAuthority (HostBindingRepresentation)
 import Tidepool.FatIface
   ( FatIfaceCache, FatIfaceMissing, FatIfaceComponentLookup(..), OwnerInterfaceCache
-  , lookupFatIfaceComponents )
+  , fatOriginalOwner, lookupFatIfaceComponents )
 import Tidepool.PreparedStg
   ( PackagePreparationContext, packagePreparationEnvironment, newPreparedComponentUnitsPreparerWithPackages
   , PreparedBodyCache, PreparedModule, pmModule, RecoveredModuleFailure(..)
@@ -51,7 +53,7 @@ import Tidepool.PreparedStg
   , newPreparedComponentUnitsPreparer, preparedComponentTaskKnown, preparedComponentTaskPending
   , preparedUnitTaskKey, preparedUnitModule, samePreparedUnit, runPreparedUnitTaskWithTiming, finishPreparedComponentTask
   , packageComponentsCurrent, preparedUnitReferences, includesPreparedComponents
-  , preparedComponentModules, preparedComponentUnitRows, validatePreparedComponents )
+  , preparedComponentModules, preparedComponentUnitRows, preparedComponentVersion, validatePreparedComponents )
 import Tidepool.CompilerExecution (CompilerExecutor, runCompilerWorklistWithAttempt)
 import Tidepool.Resolve (ExactBodyLookup(..), recoverExactBody)
 import Tidepool.PreparedBuiltins (deferredFunction, wiredInErrorKind)
@@ -199,19 +201,26 @@ newPreparedRecoveryWithDemand :: Maybe CompilerExecutor
   -> ProjectionContext -> [PreparedModule] -> [Id]
   -> IO (SymbolIdentity -> IO PreparedRecovery)
 newPreparedRecoveryWithDemand executor demand env cache ownerCache bodyCache context home =
-  newPreparedRecoveryUsing Nothing (const (pure ())) Nothing executor demand env cache ownerCache bodyCache
+  newPreparedRecoveryUsing Nothing (const (pure ())) Nothing executor
+    (\entry roots closed _ -> demand entry roots closed) env cache ownerCache bodyCache
     (prepareHomeSelection context (prepareHomeIndex home))
+
+-- The demand owner can project exactly this round's recovered package graph.
+-- A checkpoint is offered only after current admission, and only this
+-- round's projection can supply the graph published with a new expansion.
+type ProjectPackageTarget = [HostBindingRepresentation] -> IO (Either ProjectionError PreparedPackageProjection)
+type PackageDemand = SymbolIdentity -> [Id] -> RecoveredClosure -> ProjectPackageTarget -> IO [Id]
 
 newPreparedRecoveryWithDemandAndReuse :: PackagePreparationContext -> IORef (Maybe PackageExpansion)
   -> (SymbolIdentity -> IO ()) -> Maybe ReuseContext -> Maybe CompilerExecutor
-  -> (SymbolIdentity -> [Id] -> RecoveredClosure -> IO [Id])
+  -> PackageDemand
   -> HscEnv -> FatIfaceCache -> OwnerInterfaceCache -> PreparedBodyCache
   -> PreparedHomeSelection -> [Id]
   -> IO (SymbolIdentity -> IO PreparedRecovery)
 newPreparedRecoveryWithDemandAndReuse packages slot = newPreparedRecoveryUsing (Just (packages,slot))
 
 newPreparedRecoveryUsing :: Maybe (PackagePreparationContext, IORef (Maybe PackageExpansion)) -> (SymbolIdentity -> IO ()) -> Maybe ReuseContext -> Maybe CompilerExecutor
-  -> (SymbolIdentity -> [Id] -> RecoveredClosure -> IO [Id]) -> HscEnv -> FatIfaceCache -> OwnerInterfaceCache
+  -> PackageDemand -> HscEnv -> FatIfaceCache -> OwnerInterfaceCache
   -> PreparedBodyCache -> PreparedHomeSelection -> [Id] -> IO (SymbolIdentity -> IO PreparedRecovery)
 newPreparedRecoveryUsing reusePackages checkDependency reuse executor demand env cache ownerCache bodyCache selection initialRoots = do
   timing <- readTimingEnabled
@@ -407,13 +416,26 @@ newPreparedRecoveryUsing reusePackages checkDependency reuse executor demand env
               requestPackageDemand = do
                 current <- readIORef state
                 mapM_ validatePreparedComponents (Map.elems (recoveryPrepared current))
-                projectDemand current
-              -- A held expansion already checked its immutable component
-              -- assemblies. Its new consumer still issues its own projection.
-              projectDemand current = do
+                projectDemand Nothing current
+              projectDemand offered current = do
                 selectedRoots <- readIORef rootState
                 hits <- readIORef factHits
-                discovered <- demand entry selectedRoots (closureOf current hits)
+                -- Late projections of another prefix cannot supply the graph
+                -- for this call, even when both happen in the same demand loop.
+                projected <- newIORef Nothing
+                let closed = closureOf current hits
+                    isHome component = isHomeUnit (hsc_home_unit env)
+                      (moduleUnit (fatOriginalOwner (preparedComponentVersion component)))
+                    projectTarget bindings = do
+                      result <- projectPreparedPackageProjection bodyCache env bindings (symbolOccurrence entry)
+                        selection (filter isHome (closureComponentSelections closed))
+                        (filter (not . isHome) (closureComponentSelections closed)) (closureReachability closed) offered
+                      forM_ result (writeIORef projected . packageProjectionGraph)
+                      pure result
+                discovered <- demand entry selectedRoots closed projectTarget
+                observed <- readIORef projected
+                modifyIORef' pendingExpansion
+                  (fmap (\(fixed,slot,key,before,_) -> (fixed,slot,key,before,observed)))
                 let rootsByName = Map.fromList [(varName binder,binder) | binder <- selectedRoots]
                     extended = Map.union rootsByName (Map.fromList [(varName binder,binder) | binder <- discovered])
                 if Map.size rootsByName == Map.size extended then pure [] else do
@@ -438,13 +460,13 @@ newPreparedRecoveryUsing reusePackages checkDependency reuse executor demand env
                               let restored = attachExpansion baseContext current relation
                               writeIORef state restored
                               emitCount timing "prepared_recover_package_expansion_hits" 1
-                              projectDemand restored
+                              projectDemand (expansionProjection relation) restored
                           _ -> miss fixed slot key current
                     _ -> writeIORef pendingExpansion Nothing >> expand RootsChanged
               miss fixed slot key current = do
                 emitCount timing "prepared_recover_package_expansion_misses" 1
                 writeIORef checks []
-                writeIORef pendingExpansion (Just (fixed,slot,key,current))
+                writeIORef pendingExpansion (Just (fixed,slot,key,current,Nothing))
                 expand RootsChanged
               admitUnit owner key unit = do
                 current <- readIORef state
@@ -541,9 +563,9 @@ newPreparedRecoveryUsing reusePackages checkDependency reuse executor demand env
             (\attempt (_,_,task) -> timeSection (runPreparedUnitTaskWithTiming reuse attempt task)) started complete initialJobs
           settled <- readIORef state
           pending <- readIORef pendingExpansion
-          forM_ pending $ \(fixed,slot,key,before) -> do
+          forM_ pending $ \(fixed,slot,key,before,projection) -> do
             dependencies <- reverse <$> readIORef checks
-            let relation = packageExpansion homeReach key before settled dependencies
+            let relation = packageExpansion homeReach key before settled dependencies projection
             when (not (Map.null (recoveryPrepared settled)) && null (recoveryFailures settled)
                 && all (packageName env . fst) dependencies
                 && matchesExpansion baseContext homeReach key before relation) $ do
@@ -605,7 +627,9 @@ data PackageExpansion = PackageExpansion
   , expansionChecks :: ![SymbolIdentity]
   , expansionReach :: !PreparedReachability
   , expansionReached :: !(Set.Set Word64)
-  , expansionUses :: !(Map.Map Name SymbolIdentity)
+  , expansionNames :: !(Map.Map Name ())
+  , expansionSymbols :: !(Map.Map SymbolIdentity ())
+  , expansionProjection :: !(Maybe StaticPackageGraph)
   }
 
 packageName :: HscEnv -> Name -> Bool
@@ -617,13 +641,15 @@ packageBoundary env context roots current =
     (recoveryDemand current) (Set.filter (packageName env) (recoveryAttempted current))
 
 packageExpansion :: PreparedReachability -> PackageBoundary -> RecoveryState -> RecoveryState
-  -> [(Name,SymbolIdentity)] -> PackageExpansion
-packageExpansion home key@(PackageBoundary _ roots _ _) before settled checks =
+  -> [(Name,SymbolIdentity)] -> Maybe StaticPackageGraph -> PackageExpansion
+packageExpansion home key@(PackageBoundary _ roots _ _) before settled checks projection =
   PackageExpansion key (recoveryPrepared settled) (recoveryDemand settled)
     (Set.fromList (map fst checks)) (map snd checks) reach
     (reachedPackageTops before reach)
-    (Map.fromList (concatMap uses units))
+    (Map.fromList [(name,()) | (name,_) <- references])
+    (Map.fromList [(symbol,()) | (_,symbol) <- references]) projection
   where
+    references = concatMap uses units
     reach = closedPackageReach home (map getUnique (Map.keys roots)) (recoveryReach settled)
     units = [row | bucket <- Map.elems (recoveryLiveUnits settled), row <- Map.elems bucket]
     uses (unit,_) = [(varName binder, preparedRootIdentity binder)
@@ -647,8 +673,8 @@ matchesExpansion context home (PackageBoundary authorities roots owners attempts
     && Map.isSubmapOfBy (flip includesPreparedComponents) (recoveryPrepared current) (expansionComponents relation)
     && reachedPackageTops current packages == expansionReached relation
     && disjointUniqSets (admittedTops home) (reachedUniques packages)
-    && Map.foldrWithKey (\name symbol ok -> Map.notMember name (projectionCurrentOriginals context)
-         && Map.notMember symbol (projectionRetainedGenerations context) && ok) True (expansionUses relation)
+    && Map.disjoint (projectionCurrentOriginals context) (expansionNames relation)
+    && Map.disjoint (projectionRetainedGenerations context) (expansionSymbols relation)
 
 attachExpansion :: ProjectionContext -> RecoveryState -> PackageExpansion -> RecoveryState
 attachExpansion context current relation = current

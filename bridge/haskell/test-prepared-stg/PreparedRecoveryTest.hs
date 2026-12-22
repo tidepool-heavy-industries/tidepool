@@ -1193,7 +1193,7 @@ packageExpansionAuthority = withRootProjectionFixture $ \packages environment pr
   bodies <- newPreparedBodyCache
   slot <- newIORef Nothing
   let recoverFor selected held live requested check = do
-        let demand _ roots _ = pure [requested | null roots]
+        let demand _ roots _ _ = pure [requested | null roots]
         run <- newPreparedRecoveryWithDemandAndReuse packages held check Nothing Nothing demand
           environment cache owners live (Projection.prepareHomeSelection selected index) []
         preparedRecoveryClosure <$> run (projectionEntry selected)
@@ -1228,11 +1228,48 @@ packageExpansionAuthority = withRootProjectionFixture $ \packages environment pr
   restored <- recoverFor alternate slot bodies identifier allow
   assert (observe restored == observe reference)
     "withdrawn generation changed the restored package closure"
+  -- Identical package inputs can serve a different HOME entry, while
+  -- changing only the projection profile still requires fresh code. The
+  -- original projection remains addressable through the same checkpoint.
+  graphSlot <- newIORef Nothing
+  let projectAt selected = do
+        result <- newIORef Nothing
+        prefix <- newIORef Nothing
+        let demand _ [] _ projectTarget = do
+              writeIORef prefix (Just (projectTarget []))
+              pure [identifier]
+            demand _ _ _ projectTarget = do
+              projection <- projectTarget [] >>= either (fail . show) pure
+              paired <- attachPreparedPackageDemand projection emptyOriginalExternalDemand Map.empty
+                >>= either (fail . show) pure
+              writeIORef result (Just paired)
+              -- A delayed projection of the prefix must not replace this
+              -- round's graph after the package roots have grown.
+              earlier <- readIORef prefix >>= maybe (fail "missing recovery prefix") pure
+              _ <- earlier >>= either (fail . show) pure
+              pure []
+        run <- newPreparedRecoveryWithDemandAndReuse packages graphSlot allow Nothing Nothing demand
+          environment cache owners bodies (Projection.prepareHomeSelection selected index) []
+        _ <- run (projectionEntry selected)
+        paired <- readIORef result >>= maybe (fail "package recovery missed the final projection") pure
+        groups <- evaluate (packageTargetGroups paired)
+        assert (not (null groups)) "package projection fixture lacks issued code"
+        physical <- makeStableName groups
+        pure (physical,map (projectedGroupEncodingBytes . projectedPackageEncoding) groups,
+          Projection.packageTargetProgramBytes paired)
+  (firstGraph,firstCode,firstTarget) <- projectAt context
+  (nextGraph,nextCode,nextTarget) <- projectAt alternate
+  (differentGraph,differentCode,_) <- projectAt (alternate {projectionProfile = "different-profile"})
+  (again,againCode,_) <- projectAt context
+  assert (firstGraph == nextGraph && firstCode == nextCode && firstTarget /= nextTarget
+      && differentGraph /= nextGraph && differentCode /= nextCode
+      && again == firstGraph && againCode == firstCode)
+    "held package graph changed with HOME roots or crossed a projection profile"
   -- A later wave must rebuild the reference ledger from the shared units.
   (extra,_) <- resolvePackageGlobal environment
     (SymbolIdentity "ghc-internal" "GHC.Internal.Base" "value" "id" Nothing) >>= either fail pure
   let extended held = do
-        let more _ roots _ = pure $ case roots of
+        let more _ roots _ _ = pure $ case roots of
               [] -> [identifier]
               [_] -> [extra]
               _ -> []
@@ -1588,7 +1625,7 @@ scenario = do
         "fresh HOME projection lost an owner or its unique entry group"
       let projector = Projection.prepareHomeSelection context (Projection.prepareHomeIndex homes)
           projectTarget name = projectPreparedPackageProjection bodyCache hsc [] name projector
-            [] (closureComponentSelections closure) (closureReachability closure)
+            [] (closureComponentSelections closure) (closureReachability closure) Nothing
           missing = entry {symbolOccurrence = "absentPreparedEntry"}
       projectTarget (symbolOccurrence missing) >>= \case
         Left (MissingPreparedEntry requested) | requested == missing -> pure ()
@@ -1629,7 +1666,7 @@ scenario = do
             (map (preparedModuleReachFacts importedContext) (concatMap preparedComponentModules
               (closureComponentSelections closure))) baseReach
       selected <- projectPreparedPackageProjection bodyCache hsc []
-        (symbolOccurrence entry) imports [] (closureComponentSelections closure) importedReach
+        (symbolOccurrence entry) imports [] (closureComponentSelections closure) importedReach Nothing
       projected <- either (fail . show) attach selected
       let importedProgram = packageTargetProgram projected
           globals = map globalIdentity (programGlobals importedProgram)

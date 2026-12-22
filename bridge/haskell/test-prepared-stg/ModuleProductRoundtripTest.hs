@@ -660,7 +660,7 @@ verifyOriginalProductCatalogue work = do
           fail ("target HOME recovery lost its census, closure or body cut "
             ++ show (projectionAuxiliaryRoots selected,bodies reach,bodies full))
         cache <- newPreparedBodyCache
-        projectPreparedPackageProjection cache env [] (Schema.symbolOccurrence entry) selection [] [] reach
+        projectPreparedPackageProjection cache env [] (Schema.symbolOccurrence entry) selection [] [] reach Nothing
       auxiliary root = targetContext {projectionAuxiliaryRoots = [projectionEntry root]}
   blocked <- projectScope (auxiliary rejected) Nothing
   case blocked of

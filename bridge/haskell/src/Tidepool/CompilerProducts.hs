@@ -114,7 +114,7 @@ import Tidepool.ExecutionProjection
   , indexedOriginalModule, indexedOriginalRaw, indexedOriginalSymbols, assembleOriginalHomeIndex, forceHomeNames
   , PreparedPackageTarget
   , packageTargetName, packageTargetGroups, packageTargetImports, packageTargetHomeImports, packageTargetPriorHomeImports, packageTargetOriginalImports
-  , projectedPackageModule
+  , projectedPackageModule, packageTargetInterfaces
   , projectedPackageInterfaceSha256, projectedPackageDefiningVersion, projectedPackageEncoding )
 import Tidepool.DeclarationJoin (authoredDeclarationBinders)
 import Tidepool.PlannedDeclaration
@@ -640,16 +640,19 @@ retainPreparedPackageTargets provenance targets captures context = do
         rowOwner = preparedStageInputs context >> (preparedRowCache context >>= originalProjectionRowOwner)
     unless (BS.length producer == 32 && BS.length profile == 32)
       (fail "package product deployment commitments are malformed")
-    inputs <- forM targets $ \target -> forM (packageTargetGroups target) $ \group -> do
-      let owner = projectedPackageModule group
-      body <- maybe (fail "package product lacks its captured defining interface") pure
-        (Map.lookup owner captures)
-      unless (artifactDigestBytes body == projectedPackageInterfaceSha256 group)
-        (fail "package product differs from its captured defining interface")
-      let code = PackageCodeOwner
-            (T.pack (unitString (moduleUnit owner))) (T.pack (moduleNameString (moduleName owner)))
-            producer profile (projectedPackageInterfaceSha256 group) (projectedPackageDefiningVersion group)
-      pure (code, projectedPackageEncoding group)
+    inputs <- forM targets $ \target -> do
+      -- Each graph has one defining interface per owner. Different targets
+      -- may select different bodies, so keep their ordered groups separate.
+      forM_ (Map.toAscList (packageTargetInterfaces target)) $ \(owner,seal) -> do
+        body <- maybe (fail "package product lacks its captured defining interface") pure
+          (Map.lookup owner captures)
+        unless (artifactDigestBytes body == seal)
+          (fail "package product differs from its captured defining interface")
+      pure [(PackageCodeOwner
+          (T.pack (unitString (moduleUnit owner))) (T.pack (moduleNameString (moduleName owner)))
+          producer profile (projectedPackageInterfaceSha256 group) (projectedPackageDefiningVersion group),
+          projectedPackageEncoding group)
+        | group <- packageTargetGroups target, let owner = projectedPackageModule group]
     (hit,relation) <- acquireWorldPackageRelation rowOwner inputs
     bound <- either fail pure (bindPackageTargets (map packageTargetName targets) relation)
     forM_ (preparedStageInputs context) $ \_ -> do

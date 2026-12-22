@@ -75,16 +75,15 @@ import Tidepool.ExactScope
 import Tidepool.ExecutionSchema
   ( SymbolIdentity(..), WireProgram(..), SiteRow(..), ProjectedGroup(..), GlobalDecl(..) )
 import qualified Tidepool.ExecutionSchema as Execution
-import Tidepool.ExecutionEncode (encodeWireProgram, moduleProductInput, projectedGroupEncodingInput)
+import Tidepool.ExecutionEncode (encodeWireProgram, moduleProductInput)
 import Tidepool.ExecutionProjection
   ( ProjectionContext(..), ProjectionError(..), prepareComponentProjectionWithReachability
   , PreparedCandidate, PreparedPackageProjection, projectSelectedCandidateWithHostBindings, candidateGlobals
   , finalizePreparedCandidate, preparedTopIdentities, preparedModuleProductOutcomes
   , preparedRootIdentity, PreparedPackageTarget, prepareHomeIndex, prepareHomeSelection, prepareTargetHomeSelection
-  , homeSelectionContext, projectPreparedPackageProjection
+  , homeSelectionContext, packageTargetDefinitions, packageTargetInterfaces, packageTargetImportedOwners
   , packageProjectionGlobals, packageProjectionDemandSeeds, attachPreparedPackageDemand
-  , packageTargetProgram, packageTargetProgramBytes, packageTargetConstructors, packageTargetGroups, projectedPackageModule, projectedPackageInterfaceSha256, projectedPackageEncoding
-  , projectedPackageConstructors, projectedPackageYieldSites
+  , packageTargetProgram, packageTargetProgramBytes, packageTargetConstructors, packageTargetYieldSites
   , packageTargetCurrentHomeGroups, packageTargetPriorHomeImports )
 import Tidepool.HostBindingAuthority (HostBindingRepresentation, hostBindingRepresentationJsonAuthority)
 import Tidepool.ConstructorIdentity (IssuedConstructor)
@@ -96,8 +95,7 @@ import Tidepool.ModuleCandidates (ModuleCandidate(..), CandidateGroup(..))
 import Tidepool.WorkerServer (NativeDemandExchange)
 import Tidepool.DependencyPlan
 import Tidepool.PreparedStg (PreparedModule, pmModule, pmYieldSites, pmIdentityResolver
-  , preparedComponentVersion, capturePreparedPackageInterfaces, packagePreparationEnvironment)
-import Tidepool.FatIface (fatOriginalOwner)
+  , capturePreparedPackageInterfaces, packagePreparationEnvironment)
 import Tidepool.ArtifactBytes (ArtifactBytes, artifactSha256)
 import Tidepool.PackageWitness (PackageImportEvidence(..), PackageImportRoot(..))
 import Tidepool.PreparedRecovery
@@ -913,7 +911,7 @@ prepareArtifactsWithProjectionIntent prior project originalInterfaces outDir com
           forM_ (Map.lookup identity known) $ \old -> unless (old == seal)
             (throwIO (NativePackageSealConflict identity))
           pure (Map.insert identity seal known))
-        demandPackages entry packageRoots recovered = do
+        demandPackages entry packageRoots recovered projectTarget = do
           let target = T.unpack (symbolOccurrence entry)
               roots = Set.toAscList (Set.fromList (map preparedRootIdentity packageRoots))
               context = contextFor target
@@ -925,15 +923,7 @@ prepareArtifactsWithProjectionIntent prior project originalInterfaces outDir com
               selected <- project (prepareComponentProjectionWithReachability reachabilityContext
                 (closureHomeModules recovered) (closureComponentSelections recovered) (closureReachability recovered))
               PortableCandidate <$> project (projectSelectedCandidateWithHostBindings hostBindings selected)
-            NativeOriginals -> do
-              let isHome component = isHomeUnit (hsc_home_unit hscEnv)
-                    (moduleUnit (fatOriginalOwner (preparedComponentVersion component)))
-                  homeComponents = filter isHome (closureComponentSelections recovered)
-                  packageComponents = filter (not . isHome) (closureComponentSelections recovered)
-              projected <- projectPreparedPackageProjection (compilerPreparedBodies recoveryCaches) hscEnv hostBindings
-                (symbolOccurrence entry) homeSelection homeComponents packageComponents
-                (closureReachability recovered)
-              NativeProjection <$> project projected
+            NativeOriginals -> projectTarget hostBindings >>= fmap NativeProjection . project
           let globals = case pending of
                 PortableCandidate candidate -> candidateGlobals candidate
                 NativeProjection projection -> packageProjectionGlobals projection
@@ -995,23 +985,16 @@ prepareArtifactsWithProjectionIntent prior project originalInterfaces outDir com
                 pure (PortableFinal program constructors roots)
               NativeProjection projection -> do
                 paired <- attachPreparedPackageDemand projection demand originalImports >>= project
-                let groups = packageTargetGroups paired
+                let defining = packageTargetInterfaces paired
                     moduleOf identity = mkModule (stringToUnit (T.unpack (symbolUnit identity)))
                       (mkModuleName (T.unpack (symbolModule identity)))
-                    packageGlobals = concatMap
-                      (Execution.projectedGlobals . Execution.projectedBody . projectedGroupEncodingInput . projectedPackageEncoding) groups
-                    imported = Set.fromList (map (moduleOf . Execution.globalIdentity) packageGlobals
-                      ++ [moduleOf (Execution.globalIdentity global)
-                         | global <- programGlobals (packageTargetProgram paired)
-                         , not (isHomeUnit (hsc_home_unit hscEnv) (moduleUnit (moduleOf (Execution.globalIdentity global))))])
-                unless (all (not . isHomeUnit (hsc_home_unit hscEnv) . moduleUnit . moduleOf . Execution.globalIdentity) packageGlobals)
+                    packageImports = packageTargetImportedOwners paired
+                    imported = Set.union packageImports $ Set.fromList
+                      [moduleOf (Execution.globalIdentity global)
+                      | global <- programGlobals (packageTargetProgram paired)
+                      , not (isHomeUnit (hsc_home_unit hscEnv) (moduleUnit (moduleOf (Execution.globalIdentity global))))]
+                unless (all (not . isHomeUnit (hsc_home_unit hscEnv) . moduleUnit) packageImports)
                   (fail "package product imports a HOME compiler owner")
-                defining <- foldM (\known group -> do
-                  let owner = projectedPackageModule group
-                      seal = projectedPackageInterfaceSha256 group
-                  forM_ (Map.lookup owner known) $ \old -> unless (old == seal)
-                    (fail "package products disagree on their defining interface")
-                  pure (Map.insert owner seal known)) Map.empty groups
                 expected <- foldM (\known (identity,seal) -> do
                   let owner = moduleOf identity
                   forM_ (Map.lookup owner known) $ \old -> unless (old == seal)
@@ -1053,12 +1036,10 @@ prepareArtifactsWithProjectionIntent prior project originalInterfaces outDir com
       let recovered = preparedRecoveryClosure closed
       final <- readIORef finalProjections >>= maybe
         (fail "closed recovery did not issue its final projection") pure . Map.lookup (projectionEntry context)
-      let (program,constructors,packageGroups,roots,packageTarget) = case final of
-            PortableFinal output declarations required -> (output,declarations,[],required,Nothing)
+      let (program,constructors,roots,packageTarget) = case final of
+            PortableFinal output declarations required -> (output,declarations,required,Nothing)
             NativeFinal output _ required ->
-              let groups = packageTargetGroups output in
-              (packageTargetProgram output,packageTargetConstructors output
-                ++ concatMap projectedPackageConstructors groups,groups,required,Just output)
+              (packageTargetProgram output,packageTargetConstructors output,required,Just output)
       reportRecoveryResiduals target (closureFailures recovered)
       when (intent == PortableExecutable) $ do
         let homeUnit = T.pack (unitString (moduleUnit targetModule))
@@ -1066,15 +1047,15 @@ prepareArtifactsWithProjectionIntent prior project originalInterfaces outDir com
               , symbolUnit (Execution.globalIdentity global) == homeUnit]
         unless (null unresolvedHome) $
           fail ("portable output has unresolved home imports: " ++ show unresolvedHome)
-      let defined = Set.union (Set.fromList (concatMap
-            (Execution.projectedBinders . projectedGroupEncodingInput . projectedPackageEncoding) packageGroups)) $ Set.fromList
+      let packageDefinitions = maybe Map.empty packageTargetDefinitions packageTarget
+          localDefinitions = Set.fromList
             [identity | group <- programBindings program
             , Execution.TopBinding identity _ <- case group of
                 Execution.NonRecursive binding -> [binding]
                 Execution.Recursive bindings -> bindings]
-      when (any (`Set.notMember` defined) roots) $
-        ioError (userError ("required original-group package root has no executable definition: "
-          ++ show (filter (`Set.notMember` defined) roots)))
+          missing = [root | root <- roots, Set.notMember root localDefinitions, Map.notMember root packageDefinitions]
+      unless (null missing) $
+        ioError (userError ("required original-group package root has no executable definition: " ++ show missing))
       bytes <- measureCompilerTimingPhase projectionTiming OutputEncoding $ timePhase timing "prepared_encode" $
         evaluate (maybe (encodeWireProgram program) packageTargetProgramBytes packageTarget)
       let admitted = Set.fromList (map siteId (programSites program))
@@ -1097,7 +1078,7 @@ prepareArtifactsWithProjectionIntent prior project originalInterfaces outDir com
           pure (current ++ previous)
       -- Local/package sites are sealed in this phase. Imported original sites
       -- retain the exact interface witnesses sealed by their producing stage.
-      targetSites <- forM (yieldSites ++ concatMap projectedPackageYieldSites packageGroups) $ \site -> do
+      targetSites <- forM (yieldSites ++ maybe [] packageTargetYieldSites packageTarget) $ \site -> do
         witnesses <- forM (Tidepool.EffectSchema.ysInputTypeWitnesses site) $ \witness ->
           maybe (pure Nothing) (sealCheckedTypeWitness originalInterfaces) witness
         pure site { Tidepool.EffectSchema.ysInputTypeWitnesses = witnesses }

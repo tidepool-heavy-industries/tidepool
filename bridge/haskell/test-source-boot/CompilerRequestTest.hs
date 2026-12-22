@@ -935,7 +935,8 @@ recoveryOutputPublicationHistory = withTiming $ withRequestFixture $ \_ request 
   let counters = [(label,4096) | label <-
         ["prepared_recover_units_started", "prepared_recover_cached_units", "prepared_recover_unit_fact_admissions"
         ,"prepared_recover_package_expansion_hits", "prepared_recover_package_expansion_misses"
-        ,"prepared_recover_package_expansion_stored"]]
+        ,"prepared_recover_package_expansion_stored", "package_projection.held_groups"
+        ,"package_projection.lowered_groups", "package_projection.reused_groups"]]
       prepare name targetName = do
         let directory = work </> name
         createDirectory directory
@@ -982,6 +983,14 @@ recoveryOutputPublicationHistory = withTiming $ withRequestFixture $ \_ request 
       && count "prepared_recover_unit_fact_admissions" warmCounts < count "prepared_recover_unit_fact_admissions" retryCounts
       && count "prepared_recover_units_started" warmCounts == 0)
     (fail ("package expansion did not follow output publication: " ++ show (map counts [failedCounts,retryCounts,warmCounts])))
+  let traversed observed = count "package_projection.lowered_groups" observed
+        + count "package_projection.reused_groups" observed
+      finalCount = fromIntegral (length warmFacts)
+  unless (all (\cold -> count "package_projection.held_groups" cold == 0
+        && traversed cold >= finalCount) [failedCounts,retryCounts]
+      && count "package_projection.held_groups" warmCounts == finalCount
+      && traversed warmCounts + finalCount == traversed retryCounts)
+    (fail ("warm demand revisited the issued package groups: " ++ show (map counts [failedCounts,retryCounts,warmCounts])))
   let selectedTarget artifacts = case artifacts of
         [artifact] -> paTarget artifact == "__result" && any
           (\(identity,binding) -> symbolModule identity == "BoundPreparedA"
@@ -997,6 +1006,7 @@ recoveryOutputPublicationHistory = withTiming $ withRequestFixture $ \_ request 
   (_,_,_,_,_,changedFacts,changedCounts) <- prepare "changed-roots" "alternate"
   unless (count "prepared_recover_package_expansion_hits" changedCounts == 0
       && count "prepared_recover_package_expansion_misses" changedCounts == 1
+      && count "package_projection.held_groups" changedCounts == 0
       && changedFacts /= warmFacts)
     (fail ("changed package roots accepted stale expansion: " ++ show (counts changedCounts)))
 
