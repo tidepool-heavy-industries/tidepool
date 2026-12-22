@@ -640,7 +640,6 @@ mod cancellation_receipt_tests {
                 let mut state = WorkbenchExecutionState {
                     cell_span: cell_execution_span(&context, &request),
                     request,
-                    replay_request: None,
                     invocation: None,
                     cursor,
                     effects: WorkbenchEffectState {

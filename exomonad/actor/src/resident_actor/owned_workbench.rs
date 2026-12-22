@@ -968,7 +968,6 @@ where
                 .map(tidepool_runtime::session::normalize_workbench_input),
         );
         let execution = request.execution_id().cloned();
-        let replay_request = execution.as_ref().map(|_| request.clone());
         let reservation_owner = RequestReservationOwner::Workbench {
             execution: execution.unwrap_or_else(|| {
                 WorkbenchExecutionId::from_digest(*uuid::Uuid::new_v4().as_bytes())
@@ -1122,7 +1121,6 @@ where
                     terminal_transfer: None,
                 },
                 request,
-                replay_request,
                 invocation,
                 cursor: WorkbenchCursor::default(),
             }),
@@ -1219,7 +1217,7 @@ where
                 };
                 if let Some(cell) = cell {
                     match install_cell_preparation(
-                        &mut owned.state.request,
+                        &owned.state.request,
                         &mut owned.state.cursor,
                         cell,
                     ) {
@@ -1241,7 +1239,7 @@ where
                 behavior.runtime_observation.publish_workbench_posture(
                     crate::ActorWorkbenchPosture::RunningUnit {
                         input_unit_index: 0,
-                        total: owned.state.request.items.len(),
+                        total: owned.state.cursor.total(),
                     },
                 );
                 Ok(WorkbenchAdvance::Park(Self::continue_owned_task(
@@ -2156,9 +2154,9 @@ where
             owned
                 .state
                 .cursor
-                .cell_check
+                .cell
                 .as_ref()
-                .map(|checked| checked.items.as_slice()),
+                .map(|cell| cell.checked.items.as_slice()),
         );
         if owned.private.is_some() && owned.state.effects.supersession.is_some() {
             let claimed = match owned.cleanup.registration().claim_superseded_settlement(
@@ -2296,8 +2294,8 @@ where
                 Box::pin(async move {
                     // The claimed checkout aborts remaining native frames before
                     // runtime settles the original private checked execution.
-                    if let Some(dependencies) = owned.state.cursor.dependencies.as_mut() {
-                        dependencies.retire_input_for_publication().await?;
+                    if let Some(cell) = owned.state.cursor.cell.as_mut() {
+                        cell.dependencies.retire_input_for_publication().await?;
                     }
                     runner.settle_superseded_private_execution(claimed).await
                 })
@@ -2350,8 +2348,8 @@ where
                     let actor = context.actor;
                     tracing::info!(target: "exomonad_actor::workbench_phase", actor = %actor, phase = "private_publish_started", "workbench phase");
                     let published = async {
-                        if let Some(dependencies) = owned.state.cursor.dependencies.as_mut() {
-                            dependencies.retire_input_for_publication().await?;
+                        if let Some(cell) = owned.state.cursor.cell.as_mut() {
+                            cell.dependencies.retire_input_for_publication().await?;
                         }
                         runner.publish_private_execution(context, private).await
                     }

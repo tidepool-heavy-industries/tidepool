@@ -51,8 +51,7 @@ impl ContextCheckpointBoundary {
 /// item sequencing and input mounting through this transport-neutral value.
 #[derive(Debug, Clone, PartialEq)]
 pub struct WorkbenchRequest {
-    /// Compiler-prepared cell items or one trusted hosted tool invocation.
-    pub items: Vec<String>,
+    operation: WorkbenchOperation,
     /// Optional structured payload mounted as @input :: Aeson.Value@.
     pub input: Option<serde_json::Value>,
     /// Request the frontend's expanded diagnostic receipt when supported.
@@ -65,11 +64,14 @@ pub struct WorkbenchRequest {
     execution_id: Option<WorkbenchExecutionId>,
     /// Trusted transport coordinates; never accepted from authored JSON.
     checkpoint_boundary: Option<ContextCheckpointBoundary>,
-    /// Trusted named-handler selection; arguments are data, never Haskell source.
-    tool_call: Option<WorkbenchToolCall>,
-    /// Raw notebook cell awaiting GHC split/classify/preflight in the owning
-    /// actor session.
-    cell_source: Option<String>,
+}
+
+/// Preparation changes the cursor. The original operation remains the replay key.
+#[derive(Debug, Clone, PartialEq)]
+enum WorkbenchOperation {
+    Cell(String),
+    Tool(WorkbenchToolCall),
+    Retained(String),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -83,52 +85,55 @@ impl WorkbenchRequest {
     /// the entry separately; the label is diagnostic data, never authored source.
     pub fn for_retained_operation(label: &str, input: serde_json::Value) -> Self {
         Self {
-            items: vec![label.to_owned()],
+            operation: WorkbenchOperation::Retained(label.to_owned()),
             input: Some(input),
             verbose: None,
             execution_id: None,
             checkpoint_boundary: None,
-            tool_call: None,
-            cell_source: None,
         }
     }
     pub fn for_tool(name: String, arguments: serde_json::Value) -> Self {
         Self {
-            items: vec![name.clone()],
+            operation: WorkbenchOperation::Tool(WorkbenchToolCall { name, arguments }),
             input: None,
             verbose: None,
             execution_id: None,
             checkpoint_boundary: None,
-            tool_call: Some(WorkbenchToolCall { name, arguments }),
-            cell_source: None,
         }
     }
 
     pub fn tool_call(&self) -> Option<&WorkbenchToolCall> {
-        self.tool_call.as_ref()
+        match &self.operation {
+            WorkbenchOperation::Tool(call) => Some(call),
+            _ => None,
+        }
     }
 
     #[must_use]
     pub fn from_cell_input(source: &str) -> Self {
         Self {
-            items: Vec::new(),
+            operation: WorkbenchOperation::Cell(source.to_owned()),
             input: None,
             verbose: None,
             execution_id: None,
             checkpoint_boundary: None,
-            tool_call: None,
-            cell_source: Some(source.to_owned()),
         }
     }
 
     #[must_use]
     pub fn cell_source(&self) -> Option<&str> {
-        self.cell_source.as_deref()
+        match &self.operation {
+            WorkbenchOperation::Cell(source) => Some(source),
+            _ => None,
+        }
     }
 
-    pub fn install_cell_items(&mut self, items: Vec<String>) {
-        self.items = items;
-        self.cell_source = None;
+    pub(crate) fn operation_label(&self) -> Option<&str> {
+        match &self.operation {
+            WorkbenchOperation::Cell(_) => None,
+            WorkbenchOperation::Tool(call) => Some(&call.name),
+            WorkbenchOperation::Retained(label) => Some(label),
+        }
     }
 
     #[must_use]
@@ -161,7 +166,7 @@ mod tests {
     #[test]
     fn cell_source_and_tool_arguments_have_distinct_replay_identity() {
         let cell = WorkbenchRequest::from_cell_input("pure ()");
-        assert!(cell.items.is_empty());
+        assert_eq!(cell.operation_label(), None);
         assert_eq!(cell.cell_source(), Some("pure ()"));
         assert!(cell.tool_call().is_none());
         assert!(cell.execution_id().is_none());
@@ -177,7 +182,12 @@ mod tests {
     fn named_tool_arguments_are_data_and_part_of_replay_identity() {
         let script = "cat <<'EOF'\n\":} [bash| λ |]\"\nEOF\n";
         let request = WorkbenchRequest::for_tool("bash".into(), script.into());
-        assert_eq!(request.items, ["bash"]);
+        assert_eq!(request.operation_label(), Some("bash"));
+        let retained = WorkbenchRequest::for_retained_operation("bash", script.into());
+        assert_eq!(retained.operation_label(), Some("bash"));
+        assert!(retained.tool_call().is_none());
+        assert!(retained.cell_source().is_none());
+        assert_ne!(retained, request);
         assert_eq!(request.tool_call().unwrap().arguments, script);
         assert_eq!(request, request.clone());
         assert_ne!(

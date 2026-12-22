@@ -1831,7 +1831,7 @@ impl ResidentToolClient {
             tracing::info!(actor = %self.actor.identity(), execution = %execution,
                 call_id = %operation.0.call_id,
                 context_call_id = operation.0.model_operation().map(|original| original.call_id.as_str()).unwrap_or(""),
-                turn_id = %operation.0.request_id(), items = invocation.request().items.len(), "workbench cell dispatched to its actor");
+                turn_id = %operation.0.request_id(), authored = invocation.request().cell_source().is_some(), "workbench cell dispatched to its actor");
         } else if invocation.hosted_checkpoint_capture.is_some()
             || invocation.context_binding.is_some()
         {

@@ -3293,7 +3293,6 @@ struct WorkbenchExecutionState {
     cell_span: tracing::Span,
     effects: WorkbenchEffectState,
     request: WorkbenchRequest,
-    replay_request: Option<WorkbenchRequest>,
     invocation: Option<crate::resident_tools::WorkbenchCallKey>,
     cursor: WorkbenchCursor,
 }
@@ -3305,22 +3304,19 @@ fn cell_execution_span(context: &ActorSessionContext, request: &WorkbenchRequest
         actor = %context.actor,
         execution = request.execution_id().map(|id| id.as_str()),
         tool = request.tool_call().map(|call| call.name.as_str()),
-        items = request.items.len(),
+        authored = request.cell_source().is_some(),
     )
 }
 
 fn install_cell_preparation(
-    request: &mut WorkbenchRequest,
+    request: &WorkbenchRequest,
     cursor: &mut WorkbenchCursor,
     prepared_result: Result<
         (tidepool_runtime::session::CellCheck, PreparedCell),
         ResidentActorWorkbenchError,
     >,
 ) -> Result<Option<KernelStep<WorkbenchResponse>>, WorkbenchExecutionFailure> {
-    let cell_source = request
-        .cell_source()
-        .expect("authored cell preparation")
-        .to_owned();
+    let cell_source = request.cell_source().expect("authored cell preparation");
     let (checked, prepared) = match prepared_result {
         Ok(checked) => checked,
         Err(ResidentActorWorkbenchError::CellCheck(failure))
@@ -3329,7 +3325,7 @@ fn install_cell_preparation(
         {
             return Ok(Some(KernelStep::Continue(cell_check_rejection(
                 failure,
-                &cell_source,
+                cell_source,
             ))));
         }
         Err(source) => return Err(workbench_failure(&[], 0, 1, source)),
@@ -3344,20 +3340,15 @@ fn install_cell_preparation(
             ),
         ));
     }
-    request.install_cell_items(
-        checked
-            .items
-            .iter()
-            .map(|item| item.source.clone())
-            .collect(),
-    );
     let PreparedCell {
         items,
         dependencies,
     } = prepared;
-    cursor.dependencies = Some(dependencies.into());
-    cursor.prepared_cell = items.into_iter();
-    cursor.cell_check = Some(checked);
+    cursor.cell = Some(CheckedCellCursor {
+        remaining: items.into_iter(),
+        dependencies: dependencies.into(),
+        checked,
+    });
     Ok(None)
 }
 
@@ -3547,10 +3538,14 @@ impl WorkbenchEffectState {
     }
 }
 
+struct CheckedCellCursor {
+    remaining: std::vec::IntoIter<crate::resident_workbench::PreparedCellItem>,
+    dependencies: crate::resident_workbench::CellPreparationLease,
+    checked: tidepool_runtime::session::CellCheck,
+}
+
 struct WorkbenchCursor {
-    prepared_cell: std::vec::IntoIter<crate::resident_workbench::PreparedCellItem>,
-    dependencies: Option<crate::resident_workbench::CellPreparationLease>,
-    cell_check: Option<tidepool_runtime::session::CellCheck>,
+    cell: Option<CheckedCellCursor>,
     receipts: Vec<WorkbenchItemReceipt>,
     cell_display_remaining: usize,
     index: usize,
@@ -3670,12 +3665,18 @@ struct WorkbenchUnitState {
     display_budget: WorkbenchDisplayBudget,
 }
 
+impl WorkbenchCursor {
+    fn total(&self) -> usize {
+        self.cell
+            .as_ref()
+            .map_or(1, |cell| cell.checked.items.len())
+    }
+}
+
 impl Default for WorkbenchCursor {
     fn default() -> Self {
         Self {
-            prepared_cell: Default::default(),
-            dependencies: None,
-            cell_check: None,
+            cell: None,
             receipts: Vec::new(),
             cell_display_remaining: 8192,
             index: 0,
@@ -10579,11 +10580,12 @@ where
             let installed_tools = effects.operation.installation().cloned();
             let execution = request.execution_id().cloned();
             let mut resume = *resume;
-            while cursor.index < request.items.len() {
+            let total = cursor.total();
+            while cursor.index < total {
                 let (mut frame, native) = match resume {
                     WorkbenchResume::Receipt(mut receipt) => {
                         let command_prefix = render_effect_output(&cursor.unit.effect_output);
-                        if let Some(checked) = &cursor.cell_check {
+                        if let Some(CheckedCellCursor { checked, .. }) = &cursor.cell {
                             let spent = if checked.items[cursor.index].verdict.kind
                                 == tidepool_runtime::session::TurnKind::Expr
                             {
@@ -10601,18 +10603,18 @@ where
                         if effects.supersession.is_some() {
                             return Ok(WorkbenchRunAdvance::Complete(KernelStep::Continue(
                                 workbench_response(
-                                    if cursor.index < request.items.len() {
+                                    if cursor.index < total {
                                         WorkbenchRunStatus::Completed
                                     } else {
                                         WorkbenchRunStatus::Committed
                                     },
                                     std::mem::take(&mut cursor.receipts),
                                     cursor.index,
-                                    request.items.len(),
+                                    total,
                                     cursor
-                                        .cell_check
+                                        .cell
                                         .as_ref()
-                                        .map(|checked| checked.items.as_slice()),
+                                        .map(|cell| cell.checked.items.as_slice()),
                                 ),
                             )));
                         }
@@ -10621,7 +10623,13 @@ where
                     }
                     WorkbenchResume::Fragment(frame, native) => (frame, native),
                     WorkbenchResume::Next => {
-                        let source = request.items[cursor.index].clone();
+                        let source = match &cursor.cell {
+                            Some(cell) => cell.checked.items[cursor.index].source.as_str(),
+                            None => request
+                                .operation_label()
+                                .expect("single installed operation"),
+                        }
+                        .to_owned();
                         cursor.unit = WorkbenchUnitState::default();
                         // Leave room for a later stop/error receipt without hiding offered command output.
                         let display_budget = if request.tool_call().is_some() {
@@ -10645,18 +10653,13 @@ where
                                 .explicit
                                 .min(cursor.cell_display_remaining);
                         }
-                        let block = ParsedBlock {
-                            ordinal: cursor.index + 1,
-                            total: request.items.len(),
-                            source,
-                        };
                         // The input-unit level of the span tree. Held across this
                         // iteration's two await points by instrumenting the futures
                         // themselves, never by a guard.
                         let unit_span = tracing::info_span!(
                             "unit",
                             index = cursor.index,
-                            total = request.items.len(),
+                            total,
                             kind = if request.tool_call().is_some() {
                                 "tool"
                             } else {
@@ -10667,13 +10670,13 @@ where
                             target: "exomonad::content",
                             parent: &unit_span,
                             index = cursor.index,
-                            source = %block.source,
+                            source = %source,
                             "input unit source"
                         );
                         self.runtime_observation.publish_workbench_posture(
                             crate::ActorWorkbenchPosture::RunningUnit {
                                 input_unit_index: cursor.index,
-                                total: request.items.len(),
+                                total,
                             },
                         );
                         let request_start = if effects.initial_context {
@@ -10696,18 +10699,26 @@ where
                                 spec = %tools.provenance(), "hosted tool call served by an installed spec");
                             owned_workbench::WorkbenchUnitStartRequest::Tool { call: call.clone() }
                         } else {
-                            let prepared = cursor.prepared_cell.next().ok_or_else(|| {
-                                workbench_failure(
-                                    &cursor.receipts,
-                                    cursor.index,
-                                    request.items.len(),
-                                    ResidentActorWorkbenchError::CompileInfrastructure(
-                                        "authored unit has no remaining prepared item".into(),
-                                    ),
-                                )
-                            })?;
+                            let prepared = cursor
+                                .cell
+                                .as_mut()
+                                .and_then(|cell| cell.remaining.next())
+                                .ok_or_else(|| {
+                                    workbench_failure(
+                                        &cursor.receipts,
+                                        cursor.index,
+                                        total,
+                                        ResidentActorWorkbenchError::CompileInfrastructure(
+                                            "authored unit has no remaining prepared item".into(),
+                                        ),
+                                    )
+                                })?;
                             owned_workbench::WorkbenchUnitStartRequest::Prepared {
-                                block,
+                                block: ParsedBlock {
+                                    ordinal: cursor.index + 1,
+                                    total,
+                                    source,
+                                },
                                 item: prepared,
                             }
                         };
@@ -10734,7 +10745,7 @@ where
                                     execution: execution.as_ref(),
                                     invocation: invocation.as_ref(),
                                     input_unit_index: cursor.index,
-                                    total: request.items.len(),
+                                    total,
                                     named_tool: request.tool_call().is_some(),
                                     operations: &mut cursor.unit.operations,
                                     effect_ordinal: &mut cursor.unit.effect_ordinal,
@@ -10792,11 +10803,7 @@ where
                                 }
                     }
                     Err(source) => {
-                        return Err(workbench_failure_from_active_unit(
-                            cursor,
-                            request.items.len(),
-                            source,
-                        ));
+                        return Err(workbench_failure_from_active_unit(cursor, total, source));
                     }
                 };
                 let command_prefix = render_effect_output(&cursor.unit.effect_output);
@@ -10814,7 +10821,7 @@ where
                             return Err(workbench_failure_after_unit(
                                 &cursor.receipts,
                                 cursor.index,
-                                request.items.len(),
+                                total,
                                 ResidentActorWorkbenchError::ActorProtocol(
                                     "named tool completed without publishing its semantic result"
                                         .into(),
@@ -10825,9 +10832,9 @@ where
                         }
                         let mut warnings = warnings;
                         let (checked_warnings, diagnostics) = cursor
-                            .cell_check
+                            .cell
                             .as_ref()
-                            .map(|checked| committed_declaration_warnings(checked, cursor.index))
+                            .map(|cell| committed_declaration_warnings(&cell.checked, cursor.index))
                             .unwrap_or_default();
                         warnings.extend(checked_warnings);
                         let output = if request.tool_call().is_some() {
@@ -10850,7 +10857,9 @@ where
                             .tool_call()
                             .filter(|_| effects.resident_tool().is_some())
                             .cloned();
-                        let cell_call = if hosted_call.is_none() && cursor.cell_check.is_some() {
+                        let cell_call = if let (None, Some(CheckedCellCursor { checked, .. })) =
+                            (&hosted_call, &cursor.cell)
+                        {
                             installed_tools
                                 .as_ref()
                                 .and_then(crate::InstalledToolLease::tools)
@@ -10863,7 +10872,7 @@ where
                                         })
                                         .to_string(),
                                     arguments: serde_json::Value::String(
-                                        request.items[cursor.index].clone(),
+                                        checked.items[cursor.index].source.clone(),
                                     ),
                                 })
                         } else {
@@ -10996,11 +11005,11 @@ where
                                 WorkbenchRunStatus::Rejected,
                                 std::mem::take(&mut cursor.receipts),
                                 cursor.index,
-                                request.items.len(),
+                                total,
                                 cursor
-                                    .cell_check
+                                    .cell
                                     .as_ref()
-                                    .map(|checked| checked.items.as_slice()),
+                                    .map(|cell| cell.checked.items.as_slice()),
                             ),
                         )));
                     }
@@ -11028,7 +11037,7 @@ where
                             workbench_failure_after_unit(
                                 &cursor.receipts,
                                 cursor.index,
-                                request.items.len(),
+                                total,
                                 error,
                                 cursor.unit.operations.clone(),
                                 &cursor.unit.recovered_bindings,
@@ -11062,7 +11071,7 @@ where
                                     completed_input_units: cursor.index + 1,
                                 },
                                 publication: None,
-                                total: request.items.len(),
+                                total,
                                 source,
                             })?;
                         return Ok(WorkbenchRunAdvance::Complete(KernelStep::ContinueLater(
@@ -11070,11 +11079,11 @@ where
                                 WorkbenchRunStatus::Replied,
                                 std::mem::take(&mut cursor.receipts),
                                 cursor.index + 1,
-                                request.items.len(),
+                                total,
                                 cursor
-                                    .cell_check
+                                    .cell
                                     .as_ref()
-                                    .map(|checked| checked.items.as_slice()),
+                                    .map(|cell| cell.checked.items.as_slice()),
                             ),
                         )));
                     }
@@ -11087,7 +11096,7 @@ where
                             return Err(workbench_failure_after_unit(
                                 &cursor.receipts,
                                 cursor.index,
-                                request.items.len(),
+                                total,
                                 ResidentActorWorkbenchError::ActorProtocol(
                                     "actor settled a second request before resuming the first"
                                         .into(),
@@ -11118,7 +11127,7 @@ where
                                     return Err(workbench_failure_after_unit(
                                         &cursor.receipts,
                                         cursor.index,
-                                        request.items.len(),
+                                        total,
                                         ResidentActorWorkbenchError::ActorProtocol(
                                             "cancellation did not match the active request".into(),
                                         ),
@@ -11134,7 +11143,7 @@ where
                                     return Err(workbench_failure_after_unit(
                                         &cursor.receipts,
                                         cursor.index,
-                                        request.items.len(),
+                                        total,
                                         ResidentActorWorkbenchError::ActorProtocol(
                                             "cancellation lost its active request".into(),
                                         ),
@@ -11151,7 +11160,7 @@ where
                             return Err(workbench_failure_after_unit(
                                 &cursor.receipts,
                                 cursor.index,
-                                request.items.len(),
+                                total,
                                 ResidentActorWorkbenchError::ActorProtocol(
                                     "cancellation lost its mailbox continuation".into(),
                                 ),
@@ -11202,11 +11211,11 @@ where
                                 WorkbenchRunStatus::RequestCancelled,
                                 std::mem::take(&mut cursor.receipts),
                                 cursor.index + 1,
-                                request.items.len(),
+                                total,
                                 cursor
-                                    .cell_check
+                                    .cell
                                     .as_ref()
-                                    .map(|checked| checked.items.as_slice()),
+                                    .map(|cell| cell.checked.items.as_slice()),
                             ),
                         )));
                     }
@@ -11219,12 +11228,12 @@ where
                 workbench_response(
                     WorkbenchRunStatus::Committed,
                     std::mem::take(&mut cursor.receipts),
-                    request.items.len(),
-                    request.items.len(),
+                    total,
+                    total,
                     cursor
-                        .cell_check
+                        .cell
                         .as_ref()
-                        .map(|checked| checked.items.as_slice()),
+                        .map(|cell| cell.checked.items.as_slice()),
                 ),
             )))
         };
@@ -11494,8 +11503,7 @@ where
                 binding.finish(exit);
             }
         }
-        if let (Some(execution), Some(request)) = (execution, execution_state.replay_request.take())
-        {
+        if let Some(execution) = execution {
             let reply = match &result {
                 Ok(
                     KernelStep::Continue(response)
@@ -11514,7 +11522,7 @@ where
             );
             self.workbench_executions.lock().record(
                 execution,
-                request,
+                execution_state.request.clone(),
                 reply,
                 cancellation,
                 execution_state.invocation.as_ref(),
@@ -16251,15 +16259,14 @@ mod tests {
                 crate::WorkbenchCancellationCause::Unknown,
             ),
         ] {
-            let mut request = crate::WorkbenchRequest::from_cell_input(":}");
+            let request = crate::WorkbenchRequest::from_cell_input(":}");
             let mut cursor = super::WorkbenchCursor::default();
-            let failure = super::install_cell_preparation(&mut request, &mut cursor, Err(error))
+            let failure = super::install_cell_preparation(&request, &mut cursor, Err(error))
                 .expect_err("non-source failure must retain its failure boundary");
             assert!(failure.receipts.is_empty());
             assert!(failure.publication.is_none());
-            assert!(request.items.is_empty());
+            assert!(cursor.cell.is_none());
             assert_eq!(request.cell_source(), Some(":}"));
-            assert_eq!(cursor.prepared_cell.len(), 0);
             match failure.source {
                 ResidentActorWorkbenchError::CompileInfrastructure(diagnostic) => {
                     assert_eq!(diagnostic, expected)

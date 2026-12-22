@@ -157,7 +157,6 @@ fn execution_with_id(
                 terminal_transfer: None,
             },
             request,
-            replay_request: None,
             invocation: None,
             cursor: WorkbenchCursor::default(),
         }),
