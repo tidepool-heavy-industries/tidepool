@@ -283,7 +283,7 @@ impl Parcel {
             &root_ptrs,
             &self.arena,
             self.externals,
-            destination.destination(),
+            destination.destination()?,
             descriptors,
         )?
         .copy(admitted, Some(external))?;
@@ -414,7 +414,7 @@ pub unsafe fn export_reachable(
         &root_ptrs,
         source,
         external_handles,
-        arena.destination(),
+        arena.destination()?,
         descriptors,
         &payloads,
     );
@@ -620,7 +620,7 @@ mod tests {
         let capacity = (children + 1) * 16;
         let mut space = DescriptorSpace::new(descriptors.iter().cloned()).unwrap();
         let mut source = DescriptorArena::reserve(capacity, &mut space).unwrap();
-        let base = source.destination().as_mut_ptr();
+        let base = source.destination().unwrap().as_mut_ptr();
         let mut slots = vec![2 * children as u64];
         for child in 0..children {
             let word = (base as usize + (child + 1) * 16) | usize::from(bytes.tag());

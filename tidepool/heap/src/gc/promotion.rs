@@ -187,7 +187,7 @@ unsafe fn promote_and_fixup_inner(
         all_roots,
         from_start,
         from_used,
-        destination.destination(),
+        destination.destination().map_err(Preparation)?,
         nursery_spare,
         descriptors,
     )
@@ -278,7 +278,7 @@ pub unsafe fn compact_descriptor_arenas(
         roots,
         source,
         external_handles,
-        destination.destination(),
+        destination.destination().map_err(Preparation)?,
         descriptors,
     )
     .map_err(Preparation)?
@@ -451,7 +451,7 @@ mod tests {
         assert_eq!(untag(promoted_child), untag(sibling_child));
         assert_eq!(
             untag(promoted_child),
-            untag(destination.destination().as_ptr() as usize + extent)
+            untag(destination.allocation_range().start + extent)
         );
         let _ = c;
     }
@@ -619,7 +619,7 @@ mod tests {
                     && value == root_object as usize + 8));
         let state = unsafe { descriptor.state(root_object, extent) }.unwrap();
         assert_eq!(state, DescriptorState::Forwarded);
-        assert!(!destination.destination().is_empty());
+        assert!(!destination.allocation_range().is_empty());
     }
 
     #[test]
@@ -766,7 +766,7 @@ mod tests {
             )
         };
         let old_object = unsafe {
-            let object = previous.destination().as_mut_ptr();
+            let object = previous.destination().unwrap().as_mut_ptr();
             descriptor.initialize_header(object);
             std::ptr::write(
                 object.cast::<usize>(),
@@ -840,19 +840,19 @@ mod tests {
         let tag = usize::from(descriptor.tag());
         let child = unsafe {
             let child = write_node(
-                second.destination().as_mut_ptr(),
+                second.destination().unwrap().as_mut_ptr(),
                 0,
                 &descriptor,
                 std::ptr::null_mut(),
             );
-            let base = first.destination().as_mut_ptr();
+            let base = first.destination().unwrap().as_mut_ptr();
             write_node(base, 0, &descriptor, (child as usize | tag) as *mut u8);
             write_node(base, extent, &descriptor, std::ptr::null_mut());
             child
         };
         first.seal(extent * 2, &mut descriptors).unwrap();
         second.seal(extent, &mut descriptors).unwrap();
-        let parent = first.destination().as_mut_ptr();
+        let parent = first.allocation_range().start as *mut u8;
         let arenas = [first, second];
         let mut parent_root = (parent as usize | tag) as *mut u8;
         let mut child_root = (child as usize | tag) as *mut u8;
@@ -903,7 +903,7 @@ mod tests {
         let mut broken = DescriptorArena::reserve(extent, &mut descriptors).unwrap();
         let mut root = unsafe {
             write_node(
-                broken.destination().as_mut_ptr(),
+                broken.destination().unwrap().as_mut_ptr(),
                 0,
                 &descriptor,
                 invalid as *mut u8,
@@ -1044,7 +1044,7 @@ mod tests {
         let payload_value = unsafe { *payload.0.get() as usize };
         assert_eq!(
             untag(payload_value),
-            destination.destination().as_ptr() as usize + extent
+            destination.allocation_range().start + extent
         );
         assert_eq!(tag_of(payload_value), leaf.tag());
         let _ = leaf_object;

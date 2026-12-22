@@ -712,7 +712,12 @@ mod tests {
         let reserve =
             |space: &mut DescriptorSpace| DescriptorArena::reserve(extent * 4, space).unwrap();
         let seal = |arena: &mut DescriptorArena, count, space: &mut DescriptorSpace| {
-            for object in arena.destination().chunks_exact_mut(extent).take(count) {
+            for object in arena
+                .destination()
+                .unwrap()
+                .chunks_exact_mut(extent)
+                .take(count)
+            {
                 // SAFETY: one complete, otherwise empty leaf per chunk.
                 unsafe { leaf.initialize_header(object.as_mut_ptr()) };
             }

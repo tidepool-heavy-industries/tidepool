@@ -63,11 +63,55 @@ pub struct DescriptorArena {
 
 type LayoutIndex = HashMap<usize, Arc<ObjectDescriptor>>;
 
-/// A completed arena owns only the layouts that occur at its exact
-/// object starts. A common singleton needs no private hash table.
+// Store as many owners as fit in the space of the spill table itself.
+// Crossing this threshold changes lookup representation, never admission.
+const INLINE_LAYOUTS: usize =
+    std::mem::size_of::<LayoutIndex>() / std::mem::size_of::<Option<Arc<ObjectDescriptor>>>();
+
+#[derive(Default)]
+struct InlineLayouts([Option<Arc<ObjectDescriptor>>; INLINE_LAYOUTS]);
+
+impl InlineLayouts {
+    fn iter(&self) -> impl Iterator<Item = &ObjectDescriptor> {
+        self.0.iter().map_while(Option::as_deref)
+    }
+
+    fn get(&self, header: usize) -> Option<&ObjectDescriptor> {
+        self.iter()
+            .find(|owner| owner.initial_header_word() == header)
+    }
+
+    /// Only distinct, authenticated owners enter here. The spill table
+    /// was reserved before forwarding and must never grow during sealing.
+    fn pin(
+        &mut self,
+        spill: &mut LayoutIndex,
+        owner: &Arc<ObjectDescriptor>,
+    ) -> Result<(), DescriptorTraceError> {
+        if spill.is_empty() {
+            if let Some(slot) = self.0.iter_mut().find(|slot| slot.is_none()) {
+                *slot = Some(Arc::clone(owner));
+                return Ok(());
+            }
+            if spill.capacity() <= INLINE_LAYOUTS {
+                return Err(DescriptorTraceError::MetadataIntegrity);
+            }
+            for pinned in self.0.iter_mut().filter_map(Option::take) {
+                spill.insert(pinned.initial_header_word(), pinned);
+            }
+        }
+        if spill.len() == spill.capacity() {
+            return Err(DescriptorTraceError::MetadataIntegrity);
+        }
+        spill.insert(owner.initial_header_word(), Arc::clone(owner));
+        Ok(())
+    }
+}
+
+/// A completed arena owns only the layouts that occur at its exact object starts.
 enum ArenaDescriptors {
     Building(LayoutIndex),
-    Single(Arc<ObjectDescriptor>),
+    Inline(InlineLayouts),
     Indexed(LayoutIndex),
 }
 
@@ -75,9 +119,7 @@ impl ArenaDescriptors {
     fn get(&self, header: usize) -> Option<&ObjectDescriptor> {
         match self {
             Self::Building(_) => None,
-            Self::Single(owner) => {
-                (owner.initial_header_word() == header).then_some(owner.as_ref())
-            }
+            Self::Inline(owners) => owners.get(header),
             Self::Indexed(owners) => owners.get(&header).map(Arc::as_ref),
         }
     }
@@ -127,10 +169,13 @@ impl DescriptorArena {
 
     /// No managed address has been published yet. The collector fills this
     /// prefix while OldSpace keeps the allocation alive on both success/error.
-    pub fn destination(&mut self) -> &mut [u8] {
-        unsafe {
-            std::slice::from_raw_parts_mut(self.words.as_mut_ptr().cast(), self.words.len() * 8)
+    pub fn destination(&mut self) -> Result<&mut [u8], DescriptorTraceError> {
+        if !matches!(self.descriptors, ArenaDescriptors::Building(_)) {
+            return Err(DescriptorTraceError::MetadataIntegrity);
         }
+        Ok(unsafe {
+            std::slice::from_raw_parts_mut(self.words.as_mut_ptr().cast(), self.words.len() * 8)
+        })
     }
 
     /// Validate headers and build exact starts without further allocation.
@@ -147,22 +192,25 @@ impl DescriptorArena {
             return Err(DescriptorTraceError::MetadataIntegrity);
         };
         owners.clear();
+        let mut inline = InlineLayouts::default();
         self.starts.fill(0);
         let mut offset = 0;
         while offset < used {
             let object = unsafe { self.words.as_ptr().cast::<u8>().add(offset) };
             let header = unsafe { object.cast::<usize>().read() };
             let key = header & !7;
-            let descriptor = if let Some(pinned) = owners.get(&key) {
+            let pinned = if owners.is_empty() {
+                inline.get(key)
+            } else {
+                owners.get(&key).map(Arc::as_ref)
+            };
+            let descriptor = if let Some(pinned) = pinned {
                 pinned
             } else {
                 let owner = space
                     .descriptor_owner(key)
                     .ok_or(DescriptorTraceError::UnknownDescriptor { address: key })?;
-                if owners.len() == owners.capacity() {
-                    return Err(DescriptorTraceError::MetadataIntegrity);
-                }
-                owners.insert(key, Arc::clone(owner));
+                inline.pin(owners, owner)?;
                 owner
             };
             let extent = descriptor.allocation_extent() as usize;
@@ -176,14 +224,10 @@ impl DescriptorArena {
             self.starts[offset / 8 / 64] |= 1 << (offset / 8 % 64);
             offset += extent;
         }
-        let mut pins = std::mem::take(owners);
-        self.descriptors = if pins.len() <= 1 {
-            let pin = pins.drain().next();
+        let pins = std::mem::take(owners);
+        self.descriptors = if pins.is_empty() {
             space.recycle_arena_index(pins);
-            match pin {
-                Some((_, owner)) => ArenaDescriptors::Single(owner),
-                None => ArenaDescriptors::Indexed(HashMap::new()),
-            }
+            ArenaDescriptors::Inline(inline)
         } else {
             ArenaDescriptors::Indexed(pins)
         };
@@ -193,13 +237,15 @@ impl DescriptorArena {
 
     /// Every distinct layout retained by this sealed copy.
     pub(crate) fn headers(&self) -> impl Iterator<Item = usize> + '_ {
-        let (single, indexed) = match &self.descriptors {
-            ArenaDescriptors::Single(owner) => (Some(owner.initial_header_word()), None),
+        let (inline, indexed) = match &self.descriptors {
+            ArenaDescriptors::Inline(owners) => (Some(owners), None),
             ArenaDescriptors::Indexed(pins) => (None, Some(pins)),
             ArenaDescriptors::Building(_) => (None, None),
         };
-        single
+        inline
             .into_iter()
+            .flat_map(InlineLayouts::iter)
+            .map(ObjectDescriptor::initial_header_word)
             .chain(indexed.into_iter().flat_map(|pins| pins.keys().copied()))
     }
 
@@ -342,12 +388,12 @@ mod tests {
         let extent = library[17].allocation_extent() as usize;
         let mut space = DescriptorSpace::new(library.iter().cloned()).unwrap();
         let mut arena = DescriptorArena::reserve(extent * 2, &mut space).unwrap();
-        for object in arena.destination().chunks_exact_mut(extent) {
+        for object in arena.destination().unwrap().chunks_exact_mut(extent) {
             // SAFETY: each chunk holds one complete, fieldless constructor.
             unsafe { library[17].initialize_header(object.as_mut_ptr()) };
         }
         arena.seal(extent * 2, &mut space).unwrap();
-        assert!(matches!(arena.descriptors, ArenaDescriptors::Single(_)));
+        assert!(matches!(arena.descriptors, ArenaDescriptors::Inline(_)));
         drop(space);
         drop(library);
         assert_eq!(
@@ -371,6 +417,87 @@ mod tests {
     }
 
     #[test]
+    fn small_arenas_do_not_capture_the_spill_table() {
+        let library: Vec<_> = (0..1024).map(|_| leaf()).collect();
+        let extent = library[0].allocation_extent() as usize;
+        let mut space = DescriptorSpace::new(library.iter().cloned()).unwrap();
+        let mut copies = Vec::new();
+        // A large promotion followed by small compactions used to leave the
+        // most expensive reservation attached to a handful of objects.
+        for (reserved, count) in [(515, 1), (6, 3), (515, 0), (12, 4)] {
+            let mut arena = DescriptorArena::reserve(extent * reserved, &mut space).unwrap();
+            for (object, descriptor) in arena
+                .destination()
+                .unwrap()
+                .chunks_exact_mut(extent)
+                .zip(&library[..count])
+            {
+                // SAFETY: each chunk is one fieldless constructor.
+                unsafe { descriptor.initialize_header(object.as_mut_ptr()) };
+            }
+            arena.seal(extent * count, &mut space).unwrap();
+            assert_eq!(arena.headers().count(), count);
+            if let ArenaDescriptors::Indexed(layouts) = &arena.descriptors {
+                assert_eq!(
+                    layouts.capacity(),
+                    0,
+                    "{count} object copy kept the spill table"
+                );
+            }
+            copies.push(arena);
+        }
+        let next = DescriptorArena::reserve(0, &mut space).unwrap();
+        assert!(
+            matches!(&next.descriptors, ArenaDescriptors::Building(map) if map.is_empty() && map.capacity() >= 515)
+        );
+        for copy in &mut copies {
+            assert!(matches!(
+                copy.destination(),
+                Err(DescriptorTraceError::MetadataIntegrity)
+            ));
+        }
+    }
+
+    #[test]
+    fn spill_preserves_the_exact_owners_and_accepts_duplicates_at_capacity() {
+        let index = LayoutIndex::with_capacity(INLINE_LAYOUTS + 1);
+        let distinct = index.capacity();
+        let library: Vec<_> = (0..distinct).map(|_| leaf()).collect();
+        let extent = library[0].allocation_extent() as usize;
+        let mut space = DescriptorSpace::new(library.iter().cloned()).unwrap();
+        let mut arena = DescriptorArena::reserve(2 * distinct * extent, &mut space).unwrap();
+        assert!(
+            matches!(&arena.descriptors, ArenaDescriptors::Building(map) if map.capacity() == distinct)
+        );
+        for (object, owner) in arena
+            .destination()
+            .unwrap()
+            .chunks_exact_mut(extent)
+            .zip(library.iter().chain(library.iter().rev()))
+        {
+            // SAFETY: the chunks match the descriptor extent exactly.
+            unsafe { owner.initialize_header(object.as_mut_ptr()) };
+        }
+        arena.seal(2 * distinct * extent, &mut space).unwrap();
+        drop(space);
+        assert_eq!(arena.headers().count(), distinct);
+        let mut seen = 0;
+        let mut expected = library.iter().chain(library.iter().rev());
+        arena
+            .walk_sealed(|_, descriptor| {
+                let owner = expected.next().unwrap();
+                assert!(std::ptr::eq(descriptor, owner.as_ref()));
+                assert_eq!(Arc::strong_count(owner), 2);
+                seen += 1;
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(seen, 2 * distinct);
+        drop(arena);
+        assert!(library.iter().all(|owner| Arc::strong_count(owner) == 1));
+    }
+
+    #[test]
     fn seal_authenticates_every_distinct_descriptor_before_publication() {
         let a = leaf();
         let b = leaf();
@@ -381,6 +508,7 @@ mod tests {
         let fill = |arena: &mut DescriptorArena, last: &ObjectDescriptor| {
             for (object, desc) in arena
                 .destination()
+                .unwrap()
                 .chunks_exact_mut(extent)
                 .zip([&*a, &*b, &*a, last])
             {
@@ -426,7 +554,7 @@ mod tests {
         );
         let mut space = DescriptorSpace::new([Arc::clone(&descriptor)]).unwrap();
         let mut arena = DescriptorArena::reserve(32, &mut space).unwrap();
-        let base = arena.destination().as_mut_ptr();
+        let base = arena.destination().unwrap().as_mut_ptr();
         unsafe {
             descriptor.initialize_header(base);
             // A scalar word can equal a pinned descriptor. Only the allocation

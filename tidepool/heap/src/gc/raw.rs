@@ -73,7 +73,7 @@ pub struct DescriptorSpace {
     static_catalog: Rc<RefCell<crate::static_region::StaticRegionCatalog>>,
     static_metrics: crate::static_region::StaticLookupMetrics,
     descriptors: HashMap<usize, Arc<ObjectDescriptor>>,
-    /// Reused when a promotion contains at most one distinct layout.
+    /// Reused when a copy fits its layout owners inline.
     arena_scratch: HashMap<usize, Arc<ObjectDescriptor>>,
     object_starts: Vec<u64>,
     root_slots: Vec<usize>,
@@ -3552,7 +3552,7 @@ mod descriptor_copy_tests {
         let mut space = DescriptorSpace::new([Arc::clone(&thunk), Arc::clone(&result)]).unwrap();
         let mut old = DescriptorArena::reserve(result_extent, &mut space).unwrap();
         let old_value = unsafe {
-            let object = old.destination().as_mut_ptr();
+            let object = old.destination().unwrap().as_mut_ptr();
             result.initialize_header(object);
             std::ptr::write(
                 object.cast::<usize>(),
