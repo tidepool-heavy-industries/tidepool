@@ -12886,7 +12886,10 @@ mod custody_release_tests {
 
 #[cfg(test)]
 mod authored_publication_tests {
-    use super::exact_recovery_acceptance_tests::{owner, persist_empty_public, TestSuccessor};
+    use super::exact_recovery_acceptance_tests::{
+        begin_recovery_execution, complete_recovery_cell, owner, persist_empty_public,
+        publish_recovery_world, recovery_world, TestSuccessor,
+    };
     use super::*;
     use crate::session::recovery_test_fixture::{domain_state, graph, RecoveryFixture};
     use crate::session::{
@@ -15165,8 +15168,7 @@ mod authored_publication_tests {
     #[test]
     fn startup_accepts_authenticated_nonzero_successor_transfer_without_native_remint() {
         use crate::session::{
-            CertifiedDeclarationPublication, PersistentSession, PublicManifestCommit,
-            PublicationDecision, RecoveryPublicOwner, RecoveryRunAuthority,
+            PublicManifestCommit, RecoveryPublicOwner, RecoveryRunAuthority,
             RecoverySuccessorAuthority,
         };
 
@@ -15217,43 +15219,23 @@ mod authored_publication_tests {
             .unwrap();
             lib
         };
-        let mut producer = PersistentSession::new(
-            Some(library(SessionId(4501), &producer_source)),
-            1024 * 1024,
+        let effects = tidepool_testing::effect_surface::TestEffectSurface::minimal(&[]).unwrap();
+        let mut producer = recovery_world(
+            library(SessionId(4501), &producer_source),
+            &effects,
+            Some(owner(1)),
         );
-        let public = producer.mint_isolated_scope();
-        producer
-            .initialize_durable_public_scope(owner(1), public)
+        let admission = begin_recovery_execution(&mut producer);
+        complete_recovery_cell(
+            &mut producer,
+            &admission,
+            include_str!("fixtures/recovery-original.hs"),
+        );
+        publish_recovery_world(&mut producer, &admission, owner(1));
+        let published = producer
+            .resident
+            .public_visibility_snapshot_in(producer.source.scope())
             .unwrap();
-        let admission = producer.begin_private_execution(public).unwrap();
-        tidepool_testing::with_settlement(|settlement| {
-            producer.define_scoped_in(
-                admission.private_scope(),
-                &[include_str!("fixtures/recovery-original.hs")],
-                settlement,
-            )
-        })
-        .unwrap();
-        let intent = producer.freeze_private_execution(&admission).unwrap();
-        let CertifiedDeclarationPublication::Accepted(accepted) =
-            tidepool_testing::with_settlement(|settlement| {
-                producer
-                    .restage_declaration_publication(owner(1), intent)
-                    .unwrap()
-                    .certify(settlement)
-            })
-            .unwrap()
-        else {
-            panic!("original declarations must publish");
-        };
-        assert!(matches!(
-            producer
-                .attempt_public_manifest(accepted.stage().unwrap(), &PublicationDecision::new())
-                .map(crate::session::settled_manifest_attempt)
-                .unwrap(),
-            PublicManifestCommit::Durable
-        ));
-        let published = producer.public_visibility_snapshot_in(public).unwrap();
         assert_ne!(published.declaration_tip, Generation(0));
         drop(producer);
 
@@ -15265,7 +15247,8 @@ mod authored_publication_tests {
                 1024 * 1024,
                 Some(library(SessionId(4502), &source)),
             );
-            let scope = session.mint_isolated_scope();
+            let lease = session.mint_isolated_scope_with_lease().unwrap();
+            let scope = lease.scope();
             session
                 .set_run_context(SessionRunContext {
                     lexical_scope: scope,
@@ -15277,12 +15260,13 @@ mod authored_publication_tests {
                     &mut session.state,
                     scope,
                 );
-            let entry = session
-                .prepare_startup_entry_installed(
+            let entry = source_action(&mut session, &lease, |session, _| {
+                session.prepare_startup_entry_installed(
                     startup_code(false),
                     StartupCompileIdentity::Fixture,
                 )
-                .unwrap();
+            })
+            .unwrap();
             let program = entry.program.unwrap();
             let original = session.public_visibility_snapshot_in(scope).unwrap();
             assert_eq!(original.declaration_tip, Generation(0));
@@ -16312,15 +16296,15 @@ mod authored_publication_tests {
 
     #[test]
     fn certified_authored_capture_freeze_join_preserves_original_domains() {
-        use crate::session::{
-            CertifiedDeclarationPublication, ExecutionPublication, SourceImports,
-        };
         use tidepool_codegen::prepared_program::{
             PendingGroupInventory, SourceBinder, SourceGroupOutline,
         };
+        use tidepool_toolchain::artifacts::PhysicalNativeGroup;
         use tidepool_toolchain::certified_products::{
-            certify_inherited_products, InheritedProductInput, PendingImportOwner,
+            certify_inherited_products, CertificationError, InheritedProductInput,
+            InputDecisionRefusal, PendingImportOwner,
         };
+        use tidepool_toolchain::linked_native::NativeCodeGrant;
         use tidepool_toolchain::recovery_artifacts::{
             materialize_certified_products, verify_materialized_ref,
         };
@@ -16337,91 +16321,70 @@ mod authored_publication_tests {
         let recovery = crate::session::recovery_test_fixture::RecoveryFixture::create(root.path());
         tidepool_testing::with_settlement(|settlement| recovery.attach_root(&mut lib, settlement))
             .unwrap();
-        let mut session =
-            TestSession::unbootstrapped(frunk::HNil, EmptyOutput, 1024 * 1024, Some(lib));
-        let public = session.state.mint_scope(ScopeId::ROOT).unwrap();
         let owner = super::super::RecoveryPublicOwner::new(
             &tidepool_repr::ActorPath::parse("root/certified-domain").unwrap(),
             1,
         )
         .unwrap();
-        session
-            .bind_durable_public_scope(owner.clone(), public)
-            .unwrap();
-        let d = session.begin_private_execution(public).unwrap();
-        let d_generation = tidepool_testing::with_settlement(|settlement| {
-            session.define_scoped_with_imports_in(
-                d.private_scope(),
-                &["d :: Int -> Int\nd x = x + 41\n{-# NOINLINE d #-}"],
-                &SourceImports::new(),
-                settlement,
-            )
-        })
-        .unwrap();
-        let original_d = session
+        let effects = tidepool_testing::effect_surface::TestEffectSurface::minimal(&[]).unwrap();
+        let mut world = recovery_world(lib, &effects, Some(owner.clone()));
+        let public = world.source.scope();
+        let d = begin_recovery_execution(&mut world);
+        let (d_generation, _, _) = complete_recovery_cell(
+            &mut world,
+            &d,
+            "d :: Int -> Int\nd x = x + 41\n{-# NOINLINE d #-}",
+        );
+        let original_d = world
+            .resident
             .state
             .lib()
             .log
             .certified_authored_arc_at(d_generation)
             .unwrap();
         let d_owner = original_d.product().owner().clone();
-        let intent = session.freeze_private_execution(&d).unwrap();
-        let ExecutionPublication::Declarations(base) = session
-            .restage_execution_publication(owner.clone(), intent)
-            .unwrap()
-        else {
-            panic!("certified D must produce a declaration publication");
-        };
-        let CertifiedDeclarationPublication::Accepted(joined) =
-            tidepool_testing::with_settlement(|settlement| base.certify(settlement)).unwrap()
-        else {
-            panic!("certified D join rejected");
-        };
-        assert!(matches!(
-            session
-                .attempt_public_manifest(
-                    joined.stage().unwrap(),
-                    &super::super::PublicationDecision::new()
-                )
-                .map(crate::session::settled_manifest_attempt)
-                .unwrap(),
-            super::super::PublicManifestCommit::Durable
-        ));
-        let public_before = session
+        publish_recovery_world(&mut world, &d, owner.clone());
+        let public_before = world
+            .resident
             .state
             .bindings()
-            .source_domain_selection_in(session.state.scope_tree(), public)
+            .source_domain_selection_in(world.resident.state.scope_tree(), public)
             .unwrap();
         let public_d = public_before
             .domain_for_owner(public_before.current(), &d_owner)
             .unwrap();
-        let e = session.begin_private_execution(public).unwrap();
-        let captured = session
+        let e = begin_recovery_execution(&mut world);
+        let captured = world
+            .resident
             .state
             .bindings()
-            .source_domain_selection_in(session.state.scope_tree(), e.private_scope())
+            .source_domain_selection_in(world.resident.state.scope_tree(), e.private_scope())
             .unwrap();
         assert!(
             captured.inherited().is_empty(),
             "D has no native instance at capture"
         );
-        assert!(session.state.prepared().is_none());
+        assert!(world.resident.state.prepared().is_none());
+        // Private execution captures a fresh binding tip and continues the
+        // admitted source domain. Publishing E freezes its own domain graph.
         assert_ne!(
+            world.resident.state.binding_tip_id(e.private_scope()),
+            world.resident.state.binding_tip_id(public),
+        );
+        assert_eq!(captured.current(), public_before.current());
+        assert_eq!(
             captured
                 .domain_for_owner(captured.current(), &d_owner)
                 .unwrap(),
             public_d
         );
-        let e_generation = tidepool_testing::with_settlement(|settlement| {
-            session.define_scoped_with_imports_in(
-                e.private_scope(),
-                &["e :: Int -> Int\ne x = d x + 1\n{-# NOINLINE e #-}"],
-                &SourceImports::new(),
-                settlement,
-            )
-        })
-        .unwrap();
-        let original_e = session
+        let (e_generation, _, _) = complete_recovery_cell(
+            &mut world,
+            &e,
+            "e :: Int -> Int\ne x = d x + 1\n{-# NOINLINE e #-}",
+        );
+        let original_e = world
+            .resident
             .state
             .lib()
             .log
@@ -16438,28 +16401,8 @@ mod authored_publication_tests {
             *original_d.product(),
             "capture preserves full immutable original D"
         );
-        let intent = session.freeze_private_execution(&e).unwrap();
-        let ExecutionPublication::Declarations(base) = session
-            .restage_execution_publication(owner, intent)
-            .unwrap()
-        else {
-            panic!("certified E must produce a declaration publication");
-        };
-        let CertifiedDeclarationPublication::Accepted(joined) =
-            tidepool_testing::with_settlement(|settlement| base.certify(settlement)).unwrap()
-        else {
-            panic!("certified E join rejected");
-        };
-        assert!(matches!(
-            session
-                .attempt_public_manifest(
-                    joined.stage().unwrap(),
-                    &super::super::PublicationDecision::new()
-                )
-                .map(crate::session::settled_manifest_attempt)
-                .unwrap(),
-            super::super::PublicManifestCommit::Durable
-        ));
+        publish_recovery_world(&mut world, &e, owner);
+        let session = &mut world.resident;
         session.retire_scope(d.private_scope());
         session.retire_scope(e.private_scope());
         let selection = session
@@ -16483,8 +16426,8 @@ mod authored_publication_tests {
         );
         assert!(selection.inherited().is_empty());
 
-        // Re-admit the actual durable original products, then demand both
-        // public heads through the same domain planner used by the installer.
+        // Verified bytes prove custody. They cannot select a continuation's
+        // exact OriginalBinding on behalf of the next checked cell.
         let view = session.state.compile_view_in(public).unwrap();
         let context = view.exact_declaration_context().unwrap();
         let products = context.recovery_products();
@@ -16505,7 +16448,61 @@ mod authored_publication_tests {
             .iter()
             .map(|artifact| InheritedProductInput { artifact })
             .collect::<Vec<_>>();
-        let groups = certify_inherited_products(&inputs, &[]).unwrap();
+        assert!(matches!(
+            certify_inherited_products(&inputs, &[]),
+            Err(CertificationError::InputDecision {
+                reason: InputDecisionRefusal::MissingContinuationOwner,
+                ..
+            })
+        ));
+
+        // Ask the actual continuation to select both originals before any
+        // native installation. Check each physical grant against its issuer.
+        let late = begin_recovery_execution(&mut world);
+        let admission = super::world_cell_test_support::plan_fixture_cell_for(
+            &mut world.resident,
+            &world.recipe,
+            "let late = d (e (1 :: Int))",
+            late.clone(),
+        )
+        .unwrap();
+        let (_, checked) = tidepool_testing::with_settlement(|report| {
+            crate::session::turn::compile_cell_program_admitted(admission, report)
+        })
+        .unwrap();
+        let [item] = checked.program().items() else {
+            panic!("one checked binding must select both originals");
+        };
+        let selected = item
+            .native_products()
+            .unwrap()
+            .native_source_products()
+            .unwrap();
+        let linked = selected.linked_native_target().unwrap();
+        let d_source = original_d.native_source_selection().unwrap();
+        let e_source = original_e.native_source_selection().unwrap();
+        let mut groups = Vec::new();
+        for acquired in linked.acquired() {
+            let NativeCodeGrant::Home { product, .. } = acquired.grant() else {
+                continue;
+            };
+            let expected = if product.owner() == &d_owner {
+                &d_source
+            } else if product.owner() == &e_owner {
+                &e_source
+            } else {
+                continue;
+            };
+            let PhysicalNativeGroup::Historical(group) =
+                selected.physical_group_for(linked, &acquired).unwrap()
+            else {
+                panic!("a continuation must retain the published physical group");
+            };
+            assert!(expected.admits(&group));
+            groups.push(Arc::clone(product));
+        }
+        let session = &mut world.resident;
+        assert!(session.residency().is_none());
         let binder = |owner: &tidepool_repr::execution_schema::CachedHomeOwner,
                       occurrence: &str| {
             let identity = groups
@@ -16558,6 +16555,8 @@ mod authored_publication_tests {
             demanded.iter().map(|g| (&g.owner().module, g.original_ordinal(), g.domain())).collect::<Vec<_>>(),
             groups.iter().filter(|g| g.owner() == &e_owner).map(|g| (g.group().binders(), g.imports())).collect::<Vec<_>>()
         );
+        drop(checked);
+        session.retire_scope(late.private_scope());
         session.retire_scope(public);
         assert_eq!(session.persistent_roots_count(), 0);
         assert!(session.residency().is_none());
@@ -17510,18 +17509,37 @@ mod authored_publication_tests {
 
     #[test]
     fn authored_native_readiness_shares_run_fence_and_rejects_transferred_epoch() {
+        use crate::session::world_cell_test_support::{
+            bootstrap_state_world_for, bootstrap_world_for, state_source_action, InputRecipe,
+        };
+        use crate::session::{RecoveryPublicOwner, RuntimeLexicalScopeLease, SessionError};
+
         tidepool_testing::eval_harness::require_extract();
+        let effects = tidepool_testing::effect_surface::TestEffectSurface::minimal(&[]).unwrap();
+        let recipe = InputRecipe::capture(
+            effects.preamble().to_owned(),
+            effects.row().to_owned(),
+            effects.include_paths().to_vec(),
+        );
+        let admit = |session: &mut PersistentSession,
+                     owner: &RecoveryPublicOwner,
+                     source: &Arc<RuntimeLexicalScopeLease>| {
+            state_source_action(session, source.original_source().clone(), |session| {
+                session.begin_durable_private_execution(owner, source.scope())
+            })
+        };
         let root = tempfile::tempdir().unwrap();
         let recovery = crate::session::recovery_test_fixture::RecoveryFixture::create(root.path());
         let mut lib =
             SessionLib::open(SessionId(997), root.path(), ModuleEnv::standalone_default())
                 .unwrap()
-                .with_validation_include(vec![tidepool_testing::eval_harness::prelude_path()]);
+                .with_validation_include(recipe.include.clone());
         tidepool_testing::with_settlement(|settlement| recovery.attach_root(&mut lib, settlement))
             .unwrap();
         let mut session =
             ResidentSession::unbootstrapped(frunk::HNil, EmptyOutput, 1024, Some(lib));
-        let public = session.mint_scope(ScopeId::ROOT).unwrap();
+        let source = session.mint_notebook_scope_with_lease(None).unwrap();
+        let public = source.scope();
         let owner = crate::session::RecoveryPublicOwner::new(
             &tidepool_repr::ActorPath::parse("root/authored").unwrap(),
             1,
@@ -17531,7 +17549,8 @@ mod authored_publication_tests {
             .initialize_durable_public_scope(owner.clone(), public)
             .unwrap();
         let readiness = session.durable_public_readiness(&owner, public).unwrap();
-        let sibling_scope = session.mint_scope(ScopeId::ROOT).unwrap();
+        let sibling_source = session.mint_notebook_scope_with_lease(None).unwrap();
+        let sibling_scope = sibling_source.scope();
         let sibling_owner = crate::session::RecoveryPublicOwner::new(
             &tidepool_repr::ActorPath::parse("root/sibling").unwrap(),
             1,
@@ -17547,7 +17566,11 @@ mod authored_publication_tests {
         let sibling_before = session
             .public_visibility_snapshot_in(sibling_scope)
             .unwrap();
-        let _execution = session.begin_private_execution(public).unwrap();
+        bootstrap_world_for(&mut session, &recipe, &source);
+        bootstrap_world_for(&mut session, &recipe, &sibling_source);
+        let _execution = admit(&mut session.state, &owner, &source).unwrap();
+        let _sibling_execution =
+            admit(&mut session.state, &sibling_owner, &sibling_source).unwrap();
         assert!(readiness.is_ready());
         assert!(sibling.is_ready());
 
@@ -17561,12 +17584,12 @@ mod authored_publication_tests {
             .is_err());
         assert!(!readiness.is_ready());
         assert!(!sibling.is_ready());
-        assert!(session
-            .begin_durable_private_execution(&owner, public)
-            .is_err());
-        assert!(session
-            .begin_durable_private_execution(&sibling_owner, sibling_scope)
-            .is_err());
+        for (actor, lease) in [(&owner, &source), (&sibling_owner, &sibling_source)] {
+            assert!(matches!(
+                admit(&mut session.state, actor, lease),
+                Err(SessionError::RecoveryStore(_))
+            ));
+        }
         assert_eq!(
             session.public_visibility_snapshot_in(public),
             Some(public_before)
@@ -17582,15 +17605,22 @@ mod authored_publication_tests {
             SessionLib::open(SessionId(998), root.path(), ModuleEnv::standalone_default()).unwrap();
         tidepool_testing::with_settlement(|settlement| reopened.attach_root(&mut lib, settlement))
             .unwrap();
-        let mut recovered = PersistentSession::new(Some(lib), 1024);
+        let mut recovered = PersistentSession::new(
+            Some(lib.with_validation_include(recipe.include.clone())),
+            1024,
+        );
         let recovered_public = recovered.recover_public_scope(&owner).unwrap();
         let recovered_sibling = recovered.recover_public_scope(&sibling_owner).unwrap();
-        recovered
-            .begin_durable_private_execution(&owner, recovered_public)
+        let restored = recovered
+            .adopt_initial_notebook_scope(recovered_public)
             .unwrap();
-        recovered
-            .begin_durable_private_execution(&sibling_owner, recovered_sibling)
+        let restored_sibling = recovered
+            .adopt_initial_notebook_scope(recovered_sibling)
             .unwrap();
+        for (actor, lease) in [(&owner, &restored), (&sibling_owner, &restored_sibling)] {
+            bootstrap_state_world_for(&mut recovered, &recipe, lease);
+            admit(&mut recovered, actor, lease).unwrap();
+        }
         assert!(!readiness.is_ready());
         assert!(!sibling.is_ready());
         let current = recovered

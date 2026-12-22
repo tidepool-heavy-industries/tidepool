@@ -12,24 +12,15 @@ pub(super) fn owner(incarnation: u64) -> RecoveryPublicOwner {
 use crate::session::recovery_test_fixture::{domain_state, graph, RecoveryFixture};
 pub(in crate::session) use crate::session::recovery_test_fixture::{run_owner, TestRunOwner};
 
-#[derive(Clone)]
-struct EmptyOutput;
-impl OutputSink for EmptyOutput {
-    fn drain(&self) -> Vec<String> {
-        Vec::new()
-    }
-    fn snapshot(&self) -> Vec<String> {
-        Vec::new()
-    }
+use super::world_cell_test_support::FixtureOutput as EmptyOutput;
+
+pub(super) struct RecoveryWorld {
+    pub(super) resident: ResidentSession<frunk::HNil, EmptyOutput>,
+    pub(super) source: Arc<RuntimeLexicalScopeLease>,
+    pub(super) recipe: super::world_cell_test_support::InputRecipe,
 }
 
-struct RecoveryWorld {
-    resident: ResidentSession<frunk::HNil, EmptyOutput>,
-    source: Arc<RuntimeLexicalScopeLease>,
-    recipe: super::world_cell_test_support::InputRecipe,
-}
-
-fn recovery_world(
+pub(super) fn recovery_world(
     lib: SessionLib,
     effects: &TestEffectSurface,
     public_owner: Option<RecoveryPublicOwner>,
@@ -69,7 +60,9 @@ fn recovery_world(
     }
 }
 
-fn begin_recovery_execution(world: &mut RecoveryWorld) -> Arc<PrivateExecutionAdmission> {
+pub(super) fn begin_recovery_execution(
+    world: &mut RecoveryWorld,
+) -> Arc<PrivateExecutionAdmission> {
     let public = world.source.scope();
     Arc::new(
         super::world_cell_test_support::source_action_with_original(
@@ -81,7 +74,7 @@ fn begin_recovery_execution(world: &mut RecoveryWorld) -> Arc<PrivateExecutionAd
     )
 }
 
-fn complete_recovery_cell(
+pub(super) fn complete_recovery_cell(
     world: &mut RecoveryWorld,
     execution: &Arc<PrivateExecutionAdmission>,
     source: &str,
@@ -95,7 +88,7 @@ fn complete_recovery_cell(
     )
 }
 
-fn publish_recovery_world(
+pub(super) fn publish_recovery_world(
     world: &mut RecoveryWorld,
     execution: &Arc<PrivateExecutionAdmission>,
     public_owner: RecoveryPublicOwner,
@@ -105,11 +98,13 @@ fn publish_recovery_world(
         &mut world.resident,
         world.source.original_source().clone(),
         |resident, report| {
-            resident
-                .state
-                .restage_declaration_publication(public_owner, frozen)
+            let ExecutionPublication::Declarations(base) = resident
+                .restage_execution_publication(public_owner, frozen)
                 .unwrap()
-                .certify(report)
+            else {
+                panic!("checked authored items require a declaration publication");
+            };
+            base.certify(report)
         },
     )
     .unwrap();
@@ -1378,6 +1373,22 @@ fn successor_transfer_fences_old_admissions_after_commit_or_commit_error() {
                 }),
             )
             .unwrap();
+        assert!(matches!(
+            world.source.validate_lexical_issuer(),
+            Err(SourceAdmissionError::StaleSourceLease)
+        ));
+        assert!(matches!(
+            session.freeze_private_execution(&old),
+            Err(SessionError::TransitionRefused(
+                crate::session::SessionTransitionReason::OwnerChanged
+            ))
+        ));
+        assert!(matches!(
+            session.restage_execution_publication(owner(2), old_intent),
+            Err(SessionError::TransitionRefused(
+                crate::session::SessionTransitionReason::OwnerChanged
+            ))
+        ));
         if uncertain {
             assert!(matches!(
                 outcome,
@@ -1385,7 +1396,6 @@ fn successor_transfer_fences_old_admissions_after_commit_or_commit_error() {
             ));
             assert_eq!(session.public_visibility_snapshot_in(target), Some(before));
             assert!(recovery.store.ensure_ready().is_err());
-            assert!(session.begin_private_execution(target).is_err());
             let reopened = RecoveryFixture::reopen(recovery.owner.clone());
             let mut recovered = PersistentSession::new(Some(library(4422, &reopened, &[])), 1024);
             assert!(recovered.recover_public_scope(&owner(1)).is_err());
@@ -1397,21 +1407,18 @@ fn successor_transfer_fences_old_admissions_after_commit_or_commit_error() {
                     .epoch,
                 2
             );
-            assert!(session.begin_private_execution(target).is_err());
+            assert!(matches!(
+                world.source.with_source_compiler_transaction(
+                    tidepool_toolchain::artifacts::CompileWorkload::Foreground,
+                    crate::CompilerTransactionCancellation::new(),
+                    None,
+                    |_| {},
+                    |_, _| panic!("reopening cannot revive the uncertain owner's lease"),
+                ),
+                Err(SourceAdmissionError::StaleSourceLease)
+            ));
         } else {
             assert!(matches!(outcome, PublicManifestCommit::Durable));
-            assert!(matches!(
-                session.freeze_private_execution(&old),
-                Err(SessionError::TransitionRefused(
-                    crate::session::SessionTransitionReason::OwnerChanged
-                ))
-            ));
-            assert!(matches!(
-                session.restage_execution_publication(owner(2), old_intent),
-                Err(SessionError::TransitionRefused(
-                    crate::session::SessionTransitionReason::OwnerChanged
-                ))
-            ));
             assert!(session.recover_public_scope(&owner(1)).is_err());
             assert_eq!(
                 session.public_visibility_snapshot_in(target).unwrap().epoch,
