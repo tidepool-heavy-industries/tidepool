@@ -2645,40 +2645,6 @@ impl PersistentSession {
         })
     }
 
-    /// Prepare an exact checked-prefix successor before durable adoption. The
-    /// returned activation owns its snapshot and only installs it after COMMIT.
-    pub(super) fn adopt_staged_declaration_with_activation<A: FnOnce(&mut super::SessionLib)>(
-        &mut self,
-        staged: super::StagedDeclaration,
-        prepare: impl FnOnce(
-            SessionCompileView,
-            super::PublicVisibilitySnapshot,
-            Arc<super::admission::RuntimeLexicalScopeLease>,
-        ) -> Result<A, SessionError>,
-    ) -> Result<DeclarationPlaneCommit, SessionError> {
-        let source = staged.scope();
-        let mut successor = None;
-        let committed = self.adopt_staged_declaration_prepared(
-            staged,
-            |session, staged, origin, changes, next_epoch| {
-                let origin = origin.ok_or(SessionError::StaleStagedDeclaration)?;
-                let (view, visibility, retained) =
-                    session.prepare_declaration_successor(staged, origin, changes, next_epoch)?;
-                successor = Some(retained.scope());
-                prepare(view, visibility, retained)
-            },
-        );
-        if committed.is_ok() {
-            let context = self.lib().current_scoped_compiler_context_in(source);
-            self.lib_mut()
-                .tips
-                .get_mut(&successor.expect("prepared declaration successor"))
-                .expect("installed declaration successor scope")
-                .exact_context = context;
-        }
-        committed
-    }
-
     /// Prepare the immutable World and runtime witness from the same binding
     /// delta that the declaration commit consumes. No compiler view is rebuilt.
     pub(super) fn adopt_staged_declaration_with_world_activation<
@@ -2772,7 +2738,7 @@ impl PersistentSession {
         &mut self,
         staged: super::StagedDeclaration,
         prepare: impl FnOnce(
-            &mut Self,
+            &Self,
             &super::StagedDeclaration,
             Option<&tidepool_codegen::binding_table::PreparedSourceOwnerOrigin>,
             &tidepool_codegen::binding_table::PreparedDeclarationBindingChanges,
@@ -2897,119 +2863,6 @@ impl PersistentSession {
         timing.finish(result.is_ok());
         result
     }
-    fn prepare_declaration_successor(
-        &mut self,
-        staged: &super::StagedDeclaration,
-        origin: &tidepool_codegen::binding_table::PreparedSourceOwnerOrigin,
-        changes: &tidepool_codegen::binding_table::PreparedDeclarationBindingChanges,
-        next_epoch: u64,
-    ) -> Result<
-        (
-            SessionCompileView,
-            super::PublicVisibilitySnapshot,
-            Arc<super::admission::RuntimeLexicalScopeLease>,
-        ),
-        SessionError,
-    > {
-        let scope = staged.scope();
-        let certificate = staged
-            .certified_authored
-            .as_ref()
-            .ok_or(SessionError::StaleStagedDeclaration)?;
-        let child = self.scopes.mint_isolated();
-        // This lease stays private until the successor snapshot is installed.
-        // Refusal drops it through the same retirement owner as ordinary captures.
-        let retained = self.prepared_lexical_scope_lease(child)?;
-        let capture = self
-            .bindings
-            .prepare_seed_detached_scope_for_declaration(
-                &self.scopes,
-                scope,
-                child,
-                origin,
-                changes,
-            )
-            .map_err(SessionError::InvalidPublicBindingPromotion)?;
-        let entries = self
-            .bindings
-            .prepared_iter_current_in(&self.scopes, scope, Some(origin), changes)
-            .map_err(SessionError::InvalidPublicBindingPromotion)?
-            .into_iter()
-            .map(|(name, entry)| (name, entry.id, entry.module))
-            .collect::<Vec<_>>();
-        let source_selection = self
-            .bindings
-            .prepared_scope_snapshot_in(&self.scopes, scope, Some(origin), Some(changes))
-            .map_err(SessionError::InvalidPublicBindingPromotion)?;
-        self.bindings.commit_prepared_detached_scope(capture);
-        let lib = self
-            .lib
-            .as_mut()
-            .ok_or(SessionError::StaleStagedDeclaration)?;
-        let mut tip = lib
-            .tips
-            .get(&scope)
-            .cloned()
-            .ok_or(SessionError::StaleStagedDeclaration)?;
-        tip.tip = staged.generation;
-        tip.exact_context = Some(super::recovery::ScopedCompilerContext::new(
-            certificate.projection.context().clone(),
-        ));
-        lib.tips.insert(child, tip);
-
-        let mut view = self.build_scoped_compile_view(scope, self.lib());
-        let projection = Arc::make_mut(&mut view.projection);
-        projection.library = Some(super::view::CompileLibrary::Certified {
-            original: staged.module,
-            projection: certificate.projection.clone(),
-        });
-        projection.exact_context = Some(certificate.projection.context().clone());
-        projection
-            .persistent_imports
-            .extend(&staged.turn.workbench_imports);
-        projection.visible_values = entries.iter().map(|(_, _, module)| *module).collect();
-        let mut names = HashMap::<SessionModule, Vec<String>>::new();
-        for (name, _, module) in &entries {
-            names.entry(*module).or_default().push(name.0.clone());
-        }
-        projection.visible_value_names = names.into_iter().collect();
-        projection.reachable_values = self
-            .bindings
-            .scope_reachable_modules(&self.scopes, child)
-            .filter(|module| !self.is_stub_module(*module))
-            .collect();
-        projection.shadowing = self
-            .lib()
-            .log
-            .current_items_with_turn(staged.base_tip, &staged.turn);
-        projection
-            .shadowing
-            .extend(entries.iter().map(|(name, _, _)| super::ExportItem::Value {
-                name: name.0.clone(),
-            }));
-        view.injected_values = self
-            .bindings
-            .live_modules()
-            .filter(|module| !self.is_stub_module(*module))
-            .collect();
-        let mut bindings = entries
-            .into_iter()
-            .map(|(name, id, _)| (name.0, id))
-            .collect::<Vec<_>>();
-        bindings.sort_by(|a, b| a.0.cmp(&b.0));
-        let source_instances = self.bindings.source_instance_keys_in(&self.scopes, scope);
-        let visibility = super::PublicVisibilitySnapshot {
-            scope,
-            epoch: next_epoch,
-            declaration_tip: staged.generation,
-            machine_incarnation: self.machine_incarnation,
-            bindings,
-            source_instances,
-            source_selection: Arc::new(source_selection),
-        };
-        Ok((view.canonicalize(), visibility, retained))
-    }
-
     pub fn discard_staged_declaration(&self, staged: &super::StagedDeclaration) {
         if let Some(lib) = &self.lib {
             lib.discard_staged(staged);

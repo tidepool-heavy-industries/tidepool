@@ -1014,7 +1014,7 @@ fn prepared_source_promotion_installs_native_custody_without_allocation() {
 }
 
 #[test]
-fn prospective_native_source_capture_cancel_and_retire_keep_exact_shared_handles() {
+fn declarations_and_captures_share_exact_native_handles_through_last_release() {
     let (image, binder) = source_image();
     let mut scenario = Scenario::new(3, 0, &image, &binder);
     let parent = scenario.parent;
@@ -1040,40 +1040,20 @@ fn prospective_native_source_capture_cancel_and_retire_keep_exact_shared_handles
         .table
         .prepare_declaration_binding_changes_in(parent, &[], &["value_000".into()])
         .unwrap();
-    let cancelled = scenario.tree.mint_isolated();
-    let prepared = scenario
-        .table
-        .prepare_seed_detached_scope_for_declaration(
-            &scenario.tree,
-            parent,
-            cancelled,
-            &origin,
-            &changes,
-        )
-        .unwrap();
-    drop(prepared);
     for (key, count) in &before_shares {
         assert_eq!(scenario.table.source_instances[key].shares, *count);
     }
     assert_eq!(scenario.machine.handle_count(), 3);
     let child = scenario.tree.mint_isolated();
-    let prepared = scenario
-        .table
-        .prepare_seed_detached_scope_for_declaration(
-            &scenario.tree,
-            parent,
-            child,
-            &origin,
-            &changes,
-        )
-        .unwrap();
     measure(|| {
         scenario.table.commit_source_owner_origin(origin);
         scenario.table.commit_declaration_binding_changes(changes);
-        scenario.table.commit_prepared_detached_scope(prepared);
     })
     .1
     .assert_nonallocating();
+    scenario
+        .table
+        .seed_detached_scope(&scenario.tree, parent, child);
     assert_eq!(
         scenario
             .table

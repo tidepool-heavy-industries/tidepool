@@ -163,11 +163,6 @@ fn declaration_custody_preparation_cancel_foreign_and_overflow_leave_roots_uncha
         )
         .unwrap();
     assert_eq!(table.lease_count(id), 0);
-    let child = tree.mint_isolated();
-    assert!(matches!(
-        table.prepare_seed_detached_scope_for_declaration(&tree, scope, child, &origin, &changes),
-        Err(BindingPromotionError::UnverifiableSourceSelection)
-    ));
     drop(changes);
     assert_eq!(table.scope_witness(&tree, scope), Some(before.clone()));
     for ids in [vec![foreign_id], vec![SessionVarId::from_extract(999)]] {
@@ -500,16 +495,6 @@ fn declaration_all_prospective_owners_require_same_issuance_even_for_equal_suppo
                     table.prepared_scope_snapshot_in(&tree, scope, Some(origin), Some(changes)),
                     Err(BindingPromotionError::StaleOrForeignDeclarationPreparation)
                 ));
-                assert!(matches!(
-                    table.prepared_iter_current_in(&tree, scope, Some(origin), changes),
-                    Err(BindingPromotionError::StaleOrForeignDeclarationPreparation)
-                ));
-                assert!(matches!(
-                    table.prepare_seed_detached_scope_for_declaration(
-                        &tree, scope, child, origin, changes
-                    ),
-                    Err(BindingPromotionError::StaleOrForeignDeclarationPreparation)
-                ));
             });
         }
         without_allocations(|| {
@@ -519,10 +504,6 @@ fn declaration_all_prospective_owners_require_same_issuance_even_for_equal_suppo
             ));
             assert!(matches!(
                 table.prepared_scope_snapshot_in(&tree, scope, Some(&x), None),
-                Err(BindingPromotionError::StaleOrForeignDeclarationPreparation)
-            ));
-            assert!(matches!(
-                table.prepared_iter_current_in(&tree, scope, None, &dx),
                 Err(BindingPromotionError::StaleOrForeignDeclarationPreparation)
             ));
         });
@@ -536,21 +517,13 @@ fn declaration_all_prospective_owners_require_same_issuance_even_for_equal_suppo
         let expected = table
             .prepared_scope_snapshot_in(&tree, scope, Some(&x), Some(&dx))
             .unwrap();
-        let expected_visible = table
-            .prepared_iter_current_in(&tree, scope, Some(&x), &dx)
-            .unwrap()
-            .into_iter()
-            .map(|(name, entry)| (name.0, entry.id))
-            .collect::<Vec<_>>();
-        let detached = table
-            .prepare_seed_detached_scope_for_declaration(&tree, scope, child, &x, &dx)
-            .unwrap();
+        let expected_visible = visible(&table, &tree, scope);
         without_allocations(|| {
             table.commit_source_owner_origin(x);
             table.commit_declaration_binding_changes(dx);
-            table.commit_prepared_detached_scope(detached);
         });
         assert_eq!(table.scope_snapshot(&tree, scope).unwrap(), expected);
+        table.seed_detached_scope(&tree, scope, child);
         assert_eq!(visible(&table, &tree, child), expected_visible);
     }
 }
@@ -559,7 +532,6 @@ fn declaration_all_prospective_owners_require_same_issuance_even_for_equal_suppo
 fn declaration_prospective_owners_refuse_foreign_or_stale_bare_preparations() {
     let mut tree = ScopeTree::new();
     let scope = tree.mint_isolated();
-    let child = tree.mint_isolated();
     let mut table = BindingTable::new();
     let mut foreign = BindingTable::new();
     let origin = foreign
@@ -571,16 +543,6 @@ fn declaration_prospective_owners_refuse_foreign_or_stale_bare_preparations() {
     without_allocations(|| {
         assert!(matches!(
             table.prepared_scope_snapshot_in(&tree, scope, Some(&origin), Some(&changes)),
-            Err(BindingPromotionError::StaleOrForeignDeclarationPreparation)
-        ));
-        assert!(matches!(
-            table.prepared_iter_current_in(&tree, scope, Some(&origin), &changes),
-            Err(BindingPromotionError::StaleOrForeignDeclarationPreparation)
-        ));
-        assert!(matches!(
-            table.prepare_seed_detached_scope_for_declaration(
-                &tree, scope, child, &origin, &changes
-            ),
             Err(BindingPromotionError::StaleOrForeignDeclarationPreparation)
         ));
     });
@@ -596,18 +558,7 @@ fn declaration_prospective_owners_refuse_foreign_or_stale_bare_preparations() {
             table.prepared_scope_snapshot_in(&tree, scope, Some(&origin), Some(&changes)),
             Err(BindingPromotionError::StaleOrForeignDeclarationPreparation)
         ));
-        assert!(matches!(
-            table.prepared_iter_current_in(&tree, scope, Some(&origin), &changes),
-            Err(BindingPromotionError::StaleOrForeignDeclarationPreparation)
-        ));
-        assert!(matches!(
-            table.prepare_seed_detached_scope_for_declaration(
-                &tree, scope, child, &origin, &changes
-            ),
-            Err(BindingPromotionError::StaleOrForeignDeclarationPreparation)
-        ));
     });
-    assert!(table.tip_id(child).is_none());
     assert_eq!(table.lease_count(SessionVarId::from_extract(261)), 0);
 }
 
@@ -1032,12 +983,7 @@ fn declaration_prepare_cancel_and_commit_preserve_exact_observation_history() {
     let prospective = table
         .prepared_scope_snapshot_in(&tree, child, Some(&origin), Some(&changes))
         .unwrap();
-    let prospective_visible: Vec<_> = table
-        .prepared_iter_current_in(&tree, child, Some(&origin), &changes)
-        .unwrap()
-        .into_iter()
-        .map(|(name, entry)| (name.0, entry.id))
-        .collect();
+    let prospective_visible = vec![("first".to_owned(), first)];
     without_allocations(|| {
         table.commit_source_owner_origin(origin);
         table.commit_declaration_binding_changes(changes);
@@ -1334,7 +1280,7 @@ fn cancelled_promotion_then_name_removal_does_not_grow_revision_index() {
 }
 
 #[test]
-fn prepared_detached_capture_cancellation_and_install_preserve_exact_future_tip() {
+fn detached_capture_after_adoption_preserves_hidden_dependencies() {
     let mut tree = ScopeTree::new();
     let parent = tree.mint_isolated();
     let older = tree.mint_isolated();
@@ -1368,9 +1314,6 @@ fn prepared_detached_capture_cancellation_and_install_preserve_exact_future_tip(
     let changes = table
         .prepare_declaration_binding_changes_in(parent, &[observation.var()], &["answer".into()])
         .unwrap();
-    let capture = table
-        .prepare_seed_detached_scope_for_declaration(&tree, parent, child, &origin, &changes)
-        .unwrap();
     assert_eq!(before, table.scope_snapshot(&tree, parent).unwrap());
     assert_eq!(
         counts,
@@ -1378,19 +1321,11 @@ fn prepared_detached_capture_cancellation_and_install_preserve_exact_future_tip(
     );
     assert_eq!(next_tip, table.next_tip);
     assert!(table.tip_id(child).is_none());
-    drop(capture);
-    assert_eq!(
-        counts,
-        [hidden, dependency, observation].map(|id| table.lease_count(id))
-    );
-    let capture = table
-        .prepare_seed_detached_scope_for_declaration(&tree, parent, child, &origin, &changes)
-        .unwrap();
     without_allocations(|| {
         table.commit_source_owner_origin(origin);
         table.commit_declaration_binding_changes(changes);
-        table.commit_prepared_detached_scope(capture);
     });
+    table.seed_detached_scope(&tree, parent, child);
     assert!(table.resolve_in(&tree, child, "answer").is_none());
     assert!(table.resolve_in(&tree, child, "observation").is_none());
     assert!(table.tips[&child].retained.contains(&observation));
@@ -1407,16 +1342,6 @@ fn prepared_detached_capture_cancellation_and_install_preserve_exact_future_tip(
         table.source_selection[&child].current,
         table.source_selection[&parent].current
     );
-    let origin = table
-        .prepare_source_owner_origin_in(&tree, parent, owner)
-        .unwrap();
-    let changes = table
-        .prepare_declaration_binding_changes_in(parent, &[], &[])
-        .unwrap();
-    assert!(matches!(
-        table.prepare_seed_detached_scope_for_declaration(&tree, parent, child, &origin, &changes),
-        Err(BindingPromotionError::UnverifiableSourceSelection)
-    ));
     table.drain_scope(older);
     assert!(table.lease_count(dependency) > 0);
     assert!(table.drain_scope(parent).is_empty());
@@ -1427,7 +1352,7 @@ fn prepared_detached_capture_cancellation_and_install_preserve_exact_future_tip(
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(128))]
     #[test]
-    fn prospective_detached_histories_keep_cancellation_and_repeated_custody_exact(
+    fn declaration_histories_keep_cancellation_and_repeated_capture_custody_exact(
         history in prop::collection::vec((0u8..4, any::<bool>(), any::<bool>()), 1..32)
     ) {
         let mut tree = ScopeTree::new();
@@ -1444,37 +1369,33 @@ proptest! {
                 skinny_iface_sha256: [1; 32], product_sha256: [2; 32],
             };
             let child = tree.mint_isolated();
-            let origin = table.prepare_source_owner_origin_in(&tree, parent, owner.clone()).unwrap();
+            let origin = table.prepare_source_owner_origin_in(&tree, parent, owner).unwrap();
             let removals = if remove { vec![name] } else { Vec::new() };
             let changes = table.prepare_declaration_binding_changes_in(parent, &[], &removals).unwrap();
             let before = table.scope_snapshot(&tree, parent).unwrap();
             let counts: Vec<_> = ids.iter().map(|id| table.lease_count(*id)).collect();
             let next_tip = table.next_tip;
-            let token = table.prepare_seed_detached_scope_for_declaration(&tree, parent, child, &origin, &changes).unwrap();
             prop_assert_eq!(table.scope_snapshot(&tree, parent).unwrap(), before);
             prop_assert_eq!(ids.iter().map(|id| table.lease_count(*id)).collect::<Vec<_>>(), counts);
             prop_assert_eq!(table.next_tip, next_tip);
             if commit {
-                let prospective: Vec<_> = table.prepared_iter_current_in(&tree, parent, Some(&origin), &changes).unwrap().into_iter()
-                    .map(|(name, entry)| (name.0, entry.id)).collect();
+                let mut prospective = visible(&table, &tree, parent);
+                prospective.retain(|(n, _)| !removals.contains(n));
                 without_allocations(|| {
                     table.commit_source_owner_origin(origin);
                     table.commit_declaration_binding_changes(changes);
-                    table.commit_prepared_detached_scope(token);
                 });
+                table.seed_detached_scope(&tree, parent, child);
                 prop_assert_eq!(visible(&table, &tree, child), prospective);
                 captured.push(child);
                 for id in &ids { prop_assert_eq!(table.lease_count(*id), 1); }
                 let duplicate = tree.mint_isolated();
-                let origin = table.prepare_source_owner_origin_in(&tree, parent, owner).unwrap();
-                let changes = table.prepare_declaration_binding_changes_in(parent, &[], &[]).unwrap();
-                let token = table.prepare_seed_detached_scope_for_declaration(&tree, parent, duplicate, &origin, &changes).unwrap();
-                without_allocations(|| table.commit_prepared_detached_scope(token));
+                table.seed_detached_scope(&tree, parent, duplicate);
                 prop_assert!(Arc::ptr_eq(&table.tips[&child].leases, &table.tips[&duplicate].leases));
                 for id in &ids { prop_assert_eq!(table.lease_count(*id), 1); }
                 captured.push(duplicate);
             } else {
-                drop((origin, changes, token));
+                drop((origin, changes));
                 prop_assert_eq!(table.lease_count(id), 0);
             }
         }
