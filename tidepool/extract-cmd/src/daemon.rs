@@ -7816,13 +7816,41 @@ mod tests {
     }
 
     #[test]
+    fn rotation_after_clean_early_exit_reports_only_scratch_failure() {
+        let (_directory, mut worker, owned, _) = scratch_failure_fixture();
+        // In the other ordering EOF wins before abort observes the child.
+        assert!(worker.reap_confirmed().unwrap().success());
+        assert!(
+            matches!(worker.abort().worker,crate::CompilerWorkerRetirement::Reaped(status) if status.success())
+        );
+        let result = worker.shutdown_for_rotation();
+        let Err(FrontendError::ScratchCleanup { status, failures }) = result else {
+            panic!("wrong retirement evidence: {result:?}");
+        };
+        assert!(status.success());
+        assert_eq!(failures.len(), 1);
+        assert_eq!(failures[0].path, owned);
+        assert!(worker.build_products_namespace.directories.contains(&owned));
+        fs::remove_file(&owned).unwrap();
+        worker.build_products_namespace.cleanup_checked().unwrap();
+    }
+
+    #[test]
     fn unsuccessful_worker_retirement_keeps_secondary_scratch_failure() {
         for (rotation, aborted) in [(false, false), (true, false), (true, true)] {
             let (_directory, mut worker, owned, response) = scratch_failure_fixture();
             if aborted {
+                // The fixture exits cleanly on EOF. Keep a writer through
+                // abort so this case observes unsuccessful retirement.
+                let _input = worker
+                    .stdin()
+                    .unwrap()
+                    .as_fd()
+                    .try_clone_to_owned()
+                    .unwrap();
                 assert!(matches!(
                     worker.abort().worker,
-                    crate::CompilerWorkerRetirement::Reaped(_)
+                    crate::CompilerWorkerRetirement::Reaped(status) if !status.success()
                 ));
             } else {
                 worker.child.kill().unwrap();
@@ -7837,7 +7865,7 @@ mod tests {
                 "completed action is independent of worker retirement"
             );
             let Err(FrontendError::WorkerClose { status, scratch }) = result else {
-                panic!("worker and scratch failures must both be retained");
+                panic!("missing worker or scratch failure (rotation {rotation}, abort {aborted}): {result:?}");
             };
             assert!(!status.success());
             assert_eq!(scratch.len(), 1);
