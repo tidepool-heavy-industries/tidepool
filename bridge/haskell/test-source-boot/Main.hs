@@ -7,7 +7,7 @@ import CompilerRequestTest (workerRequestAdmissionBeforeEffects, nativeReceiptId
 import CompilerRequestTest (checkedPublicModuleHistories, worldAcquisitionDiagnostics, worldRequestSlotBoundaries, worldRequestBoundaries, worldMaterializationBoundaries)
 import BoundedReadTest (boundedReadChecks)
 import RequestInputsTest (unusedPackageEvidence, unusedArgumentBoundaries, diagnosticCounterCapture, ownedArenaRangeReads, artifactByteOwnership, requestInputHistories, requestInputBoundaries, retainedCompilationPublication, fixtureIssuerCountingHistories, ownedScopeInputReuse, capturedCanonicalPromotionRefusesReadableMissingInputs, compilerTimingControl, validationTimingControl, compilerTimingRoundtrip, compilerTaskAttemptHistories, freshOutputSealSetLaws, worldRowBudgetChecks, worldTransportRelease, concurrentWorldCells, worldCellPlanReacquisition, worldCellAdmissionParse, worldSelectedHomeSupport, worldPackageRelationOffers, worldResidencyBoundaries, worldRecoveryCustody, worldRejectionDiagnosticBoundaries)
-import RequestInputsTest (candidateNativeCensusTransport, canonicalLoadFailureTransport)
+import RequestInputsTest (candidateNativeCensusTransport, canonicalLoadFailureTransport, canonicalLoadInterruption)
 import RequestInputsTest (compilerServiceBootBoundaries, worldCanonicalOriginalReuse, worldCarriedImportTypes, worldCarriedLiteralBash, worldBashMixedInputs, worldImportProvenanceLaws)
 import RequestInputsTest (bufferedImportSyntaxBoundaries, bufferedImportRefinementLineage)
 import RequestInputsTest (sourceEvidenceEquality, worldDependencyEvidenceHistory, worldOperandIdentityVectors, worldProductIdentityVectors)
@@ -70,6 +70,7 @@ tests = testGroup "source-boot"
   , testCase "retained compilation publication" retainedCompilationPublication
   , testCase "compiler aggregate timing outcomes" compilerTimingControl
   , testCase "validation timing outcomes" validationTimingControl
+  , testCase "canonical Make joins interrupted workers before releasing the session" canonicalLoadInterruption
   , testCase "canonical Make retains dependency failure and cancellation" canonicalLoadFailureTransport
   , testCase "compiler timing producer consumer roundtrip" compilerTimingRoundtrip
   , testCase "compiler task attempt histories" compilerTaskAttemptHistories

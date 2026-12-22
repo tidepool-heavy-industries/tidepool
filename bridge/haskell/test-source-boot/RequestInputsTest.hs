@@ -2,7 +2,7 @@
 {-# LANGUAGE ForeignFunctionInterface #-}
 {-# LANGUAGE PatternSynonyms #-}
 
-module RequestInputsTest (unusedArgumentBoundaries, unusedPackageEvidence, worldOperandIdentityVectors, worldProductIdentityVectors, canonicalLoadFailureTransport, candidateNativeCensusTransport, diagnosticCounterCapture, ownedArenaRangeReads, artifactByteOwnership, sourceEvidenceEquality, worldDependencyEvidenceHistory, requestInputHistories, requestInputBoundaries, retainedCompilationPublication, fixtureIssuerCountingHistories, ownedScopeInputReuse, capturedCanonicalPromotionRefusesReadableMissingInputs, compilerTimingControl, validationTimingControl, compilerTimingRoundtrip, compilerTaskAttemptHistories, freshOutputSealSetLaws, worldRowBudgetChecks, compilerServiceBootBoundaries, worldTransportRelease, concurrentWorldCells, worldCellPlanReacquisition, worldCellAdmissionParse, worldSelectedHomeSupport, worldPackageRelationOffers, worldCanonicalOriginalReuse, worldCarriedImportTypes, worldCarriedLiteralBash, worldBashMixedInputs, worldImportProvenanceLaws, worldResidencyBoundaries, worldRecoveryCustody, worldRejectionDiagnosticBoundaries, worldValueTypeHistories, worldCapturedValueTypeHistories, worldHistoricalValueTypeSelections, bufferedImportSyntaxBoundaries, bufferedImportRefinementLineage) where
+module RequestInputsTest (unusedArgumentBoundaries, unusedPackageEvidence, worldOperandIdentityVectors, worldProductIdentityVectors, canonicalLoadInterruption, canonicalLoadFailureTransport, candidateNativeCensusTransport, diagnosticCounterCapture, ownedArenaRangeReads, artifactByteOwnership, sourceEvidenceEquality, worldDependencyEvidenceHistory, requestInputHistories, requestInputBoundaries, retainedCompilationPublication, fixtureIssuerCountingHistories, ownedScopeInputReuse, capturedCanonicalPromotionRefusesReadableMissingInputs, compilerTimingControl, validationTimingControl, compilerTimingRoundtrip, compilerTaskAttemptHistories, freshOutputSealSetLaws, worldRowBudgetChecks, compilerServiceBootBoundaries, worldTransportRelease, concurrentWorldCells, worldCellPlanReacquisition, worldCellAdmissionParse, worldSelectedHomeSupport, worldPackageRelationOffers, worldCanonicalOriginalReuse, worldCarriedImportTypes, worldCarriedLiteralBash, worldBashMixedInputs, worldImportProvenanceLaws, worldResidencyBoundaries, worldRecoveryCustody, worldRejectionDiagnosticBoundaries, worldValueTypeHistories, worldCapturedValueTypeHistories, worldHistoricalValueTypeSelections, bufferedImportSyntaxBoundaries, bufferedImportRefinementLineage) where
 
 import Tidepool.Logging (withCompilerDiagnostics, captureDiagnosticScope, diagnosticSink)
 import Tidepool.GhcPipeline (withConcurrentCompilerScopes, WorldCellStageIdentity(..), encodeWorldCellStageIdentity, worldProductContextDigest, PhasePreparationWork(..), pprNativeInputBasis, pprAcceptedCandidates, scopedParserFlags)
@@ -8239,6 +8239,47 @@ worldRejectionDiagnosticBoundaries = do
 data UnclassifiedLoadFault = UnclassifiedLoadFault deriving (Eq, Show)
 instance Exception UnclassifiedLoadFault
 
+-- Interrupt the request from a live dependency frontend. No child may
+-- outlive the lane or complete work that depends on this module. Exercise
+-- both Make's single-worker loop and its parallel pipeline scheduler.
+canonicalLoadInterruption :: IO ()
+canonicalLoadInterruption = withTiming $ forM_ [1,2] $ \jobs -> withScratch $ \work -> do
+  forM_ ["CanonicalSource.hs","CanonicalDependency.hs"] $ \name ->
+    copyFile ("test-source-boot/fixtures" </> name) (work </> name)
+  grant <- either fail pure (compilerExecutionGrant jobs)
+  withConcurrentCompilerScopes [] $ \scopes -> do
+    lane <- myThreadId
+    entered <- newIORef False
+    joined <- newIORef False
+    downstream <- newIORef False
+    blocked <- newEmptyMVar
+    let report line
+          | "tidepool-canonical-frontend module=CanonicalDependency" `isPrefixOf` line =
+              mask $ \restore -> do
+                writeIORef entered True
+                stopped <- try $ restore $ do
+                  cancelCompilerRequestFromWorker lane
+                  -- Only a broken join waits for the watchdog.
+                  void (timeout 5000000 (takeMVar blocked))
+                case stopped of
+                  Left ThreadKilled -> writeIORef joined True >> throwIO ThreadKilled
+                  Left other -> throwIO other
+                  Right () -> pure ()
+          | "tidepool-canonical-frontend module=CanonicalSource" `isPrefixOf` line =
+              writeIORef downstream True
+          | otherwise = pure ()
+        build = scopes (pure ()) $ \compiler ->
+          (withCompilerExecutor (const (pure ())) grant >=> finishCompletion) $ \executor ->
+            void (scopedCompile compiler (WithCompilerExecution grant executor (PreparedProducts Nothing))
+              Set.empty GeneralCompile Nothing (work </> "CanonicalSource.hs") [work] Nothing)
+    result <- try (withCompilerDiagnostics report build)
+    observed <- mapM readIORef [entered,joined,downstream]
+    putMVar blocked ()
+    unless (result == Left ThreadKilled && observed == [True,True,False])
+      (fail ("Make cancellation jobs=" ++ show jobs
+        ++ " (result,entered/joined/downstream)=" ++ show (result,observed)))
+    build
+
 -- Fail a real dependency frontend after typechecking, outside the typed target
 -- preparation callback. Make's Failed flag must not replace the original cause.
 canonicalLoadFailureTransport :: IO ()
@@ -8267,27 +8308,6 @@ canonicalLoadFailureTransport = withTiming $ withScratch $ \work -> do
   cancellationReached <- readIORef cancellationFired
   unless (cancellationReached && either (== ThreadKilled) (const False) cancelled)
     (fail "dependency frontend request cancellation lost ThreadKilled")
-  -- Cancel a lane during an actual Make callback. The parent must retain
-  -- its session, diagnostics and scratch until Make finishes the graph.
-  withConcurrentCompilerScopes [] $ \scopes -> do
-    lane <- myThreadId
-    entered <- newIORef False
-    drained <- newIORef False
-    let report line
-          | "tidepool-canonical-frontend module=CanonicalDependency" `isPrefixOf` line =
-              writeIORef entered True >> cancelCompilerRequestFromWorker lane
-          | "tidepool-canonical-frontend module=CanonicalSource" `isPrefixOf` line =
-              writeIORef drained True
-          | otherwise = pure ()
-        build = scopes (pure ()) $ \compiler ->
-          void (scopedCompile compiler (PreparedProducts Nothing) Set.empty GeneralCompile
-            Nothing (work </> "CanonicalSource.hs") [work] Nothing)
-    result <- try (withCompilerDiagnostics report build)
-    unless (result == Left ThreadKilled) (fail "lost cancellation while draining Make")
-    start <- readIORef entered
-    settled <- readIORef drained
-    unless (start && settled) (fail "compiler lane released a live Make dependency graph")
-    build
   let diagnosticFailure :: Exception failure => IO () -> (failure -> Bool) -> IO ()
       diagnosticFailure reportFailure matches = do
         frontendFired <- newIORef False

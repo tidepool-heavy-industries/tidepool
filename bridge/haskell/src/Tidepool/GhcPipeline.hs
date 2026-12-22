@@ -97,7 +97,7 @@ import GHC.Driver.Config.Diagnostic (initDiagOpts, initPrintConfig)
 import GHC.Driver.Errors (printOrThrowDiagnostics)
 import GHC.Iface.Load (loadInterface, WhereFrom(..))
 import GHC.Rename.Names (renameRawPkgQual)
-import GHC.Driver.Make (ModIfaceCache, newIfaceCache, filterModIfaceCache, addHmiToCache)
+import GHC.Driver.Make (load', ModIfaceCache, newIfaceCache, filterModIfaceCache, addHmiToCache)
 import qualified GHC.Linker.Loader as Linker
 import GHC.Linker.Types (Linkable(..), linkableObjs, linkableLibs)
 import GHC.Unit.Module.Env (moduleEnvElts)
@@ -338,7 +338,7 @@ import Tidepool.ExecutionProjection
   , OriginalProjectionCache, newOriginalProjectionCacheWithRowOwner, mergeOriginalProjectionSnapshots, inheritOriginalProjectionSnapshot, inheritReboundOriginalProjections, evictOriginalProjectionMatching
   , preparedRootIdentity )
 import Tidepool.CompilerExecution
-  ( CompilerExecutionGrant, serialCompilerExecutionGrant, compilerModuleJobs, loadCompilerGraph
+  ( CompilerExecutionGrant, serialCompilerExecutionGrant, compilerModuleJobs
   , CompilerExecutor, sameCompilerExecutor, requireCompilerExecutorOpen, withCompilerExecutor, runCompilerTasksWithAttempt, dependencyClosedReuse )
 import Tidepool.PreparedSites
   ( resolvePreparedSiblings, resolvePreparedInterfaceSiblings, preparedExecutableDependencies )
@@ -8868,7 +8868,7 @@ runCompileCycle selection cycleState retained incarnation timing requestIdentity
       loadT0 <- monotonicTime
       loadResources <- beginResourceTiming timing
       liftIO markInterpreterMutation
-      loadFlag <- loadCompilerGraph loadCache loadHowMuch
+      loadFlag <- load' loadCache loadHowMuch
         dependencyDiagnostic (Just batchMsg)
         (scopeRetainedModuleGraph (mapMG canonicalizeLoadSummary loadGraph))
       case loadFlag of

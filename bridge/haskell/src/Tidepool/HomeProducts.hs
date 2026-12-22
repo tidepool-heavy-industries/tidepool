@@ -34,6 +34,7 @@ import GHC
   ( Ghc, ModSummary(..), getSession, parseModule, setSession, typecheckModule
   , tm_internals_, ms_mod_name, LoadHowMuch(LoadAllTargets), SuccessFlag(..)
   , topSortModuleGraph )
+import GHC.Driver.Make (load')
 import GHC.Driver.Env
   ( HscEnv(..), hsc_HPT, hscUpdateHPT )
 import GHC.Driver.Backend (backendGeneratesCode)
@@ -61,7 +62,6 @@ import GHC.Unit.Home.ModInfo
 import GHC.Unit.Module.Graph
   ( ModuleGraph, ModuleGraphNode(..), NodeKey(..), mgModSummaries', mkModuleGraph
   , mgTransDeps, mkNodeKey, nodeDependencies )
-import Tidepool.CompilerExecution (loadCompilerGraph)
 import GHC.Types.Error (mkUnknownDiagnostic)
 import GHC.Data.Graph.Directed (flattenSCCs)
 import GHC.Unit.Module.ModDetails (md_exports, md_insts, md_types)
@@ -614,7 +614,7 @@ hydrateCandidateHomeProductsWithOriginalsUsing forkContext initial loadGraph int
         flag <- withSourceValidationViews sourceGraph ordinaryByModule $ \viewGraph -> do
           setSession initial {hsc_mod_graph = viewGraph}
           timeDetailPhase timing "ghc_setup" "home_products_source_load" $
-            loadCompilerGraph Nothing LoadAllTargets mkUnknownDiagnostic (Just validateLoaded)
+            load' Nothing LoadAllTargets mkUnknownDiagnostic (Just validateLoaded)
               (scopeRetainedModuleGraph viewGraph)
         unless (case flag of Succeeded -> True; Failed -> False) $
           liftIO (ioError (userError "cached home SOURCE graph failed fresh load"))
