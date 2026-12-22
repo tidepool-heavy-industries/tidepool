@@ -5546,11 +5546,7 @@ mod tests {
                                     value_interface.is_none(),
                                     "expression has no value interface"
                                 );
-                                resident.run_with_sites(
-                                    "expression_discard",
-                                    compiled.code(),
-                                    settlement,
-                                )
+                                resident.run_discarding_result(compiled.code(), settlement)
                             } else {
                                 artifacts.push(
                                     value_interface.expect("checked binding value interface"),
@@ -8260,7 +8256,7 @@ prepare_cell_program_admitted(owner, admission, report)
                     &mut resident,
                     original_source.clone(),
                     |resident, settlement| {
-                        resident.run_with_sites("expression_discard", compiled.code(), settlement)
+                        resident.run_discarding_result(compiled.code(), settlement)
                     },
                 )
                 .unwrap();

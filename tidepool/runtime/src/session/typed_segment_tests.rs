@@ -2117,11 +2117,14 @@ fn checked_resume_uses_the_parked_owner_and_refuses_revocation_before_effects() 
             })
             .unwrap(),
         );
-        let specification = fixture_cell_recipe(
-            &session.recipe,
-            include_str!("fixtures/typed-segment-checked-resume.hs"),
-            &SourceImports::new(),
-        );
+        let source = include_str!("fixtures/typed-segment-checked-resume.hs");
+        let observing = matches!(scenario, Scenario::CompleteObservation);
+        let source = if observing {
+            source.strip_prefix("parkedValue <- ").unwrap()
+        } else {
+            source
+        };
+        let specification = fixture_cell_recipe(&session.recipe, source, &SourceImports::new());
         let admission =
             plan_fixture_specification_for(&mut session.resident, specification, execution.clone())
                 .unwrap();
@@ -2162,8 +2165,9 @@ fn checked_resume_uses_the_parked_owner_and_refuses_revocation_before_effects() 
             &mut session.resident,
             original.clone(),
             |resident, report| {
-                if matches!(scenario, Scenario::CompleteObservation) {
-                    return resident.run_with_sites("expression_discard", compiled.code(), report);
+                if observing {
+                    assert!(bound.is_empty());
+                    return resident.run_discarding_result(compiled.code(), report);
                 }
                 resident.run_bind_with_sites(
                     "parkedValue",
@@ -2199,15 +2203,21 @@ fn checked_resume_uses_the_parked_owner_and_refuses_revocation_before_effects() 
                 )
                 .unwrap();
                 assert!(matches!(
-                    completed,
-                    crate::session::ResidentOutcome::Completed { .. }
+                    (observing, completed),
+                    (
+                        true,
+                        crate::session::ResidentOutcome::CompletedWithoutResult { .. }
+                    ) | (false, crate::session::ResidentOutcome::Completed { .. })
                 ));
                 assert_eq!(session.observed(), [1, 2]);
                 assert_eq!(prefix.snapshot().compiler_prefix().next_item(), 1);
-                assert!(session
-                    .resident
-                    .current_binding_in(execution.private_scope(), "parkedValue")
-                    .is_some());
+                assert_eq!(
+                    session
+                        .resident
+                        .current_binding_in(execution.private_scope(), "parkedValue")
+                        .is_some(),
+                    !observing
+                );
                 let repeated = tidepool_testing::with_settlement(|report| {
                     session.resident.resume_classified(rewrapped, (), report)
                 });

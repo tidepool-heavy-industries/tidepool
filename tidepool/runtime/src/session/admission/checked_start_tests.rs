@@ -158,7 +158,7 @@ fn run_value(
     };
     if reservation.item().kind() == tidepool_toolchain::checked_cell::CheckedItemKind::Expression {
         assert!(reservation.item().expression_lift().unwrap().is_some());
-        session.run_with_sites("expression_discard", compiled.code(), report)
+        session.run_discarding_result(compiled.code(), report)
     } else {
         session.run_bind_with_sites(
             "checkedStart",
