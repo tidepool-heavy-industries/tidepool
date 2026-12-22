@@ -420,30 +420,21 @@ impl OwnedServiceRun {
             }
         }
         self.publish();
-        let mut stop = if self.daemon.is_some()
-            && !self
-                .pump
-                .as_ref()
-                .is_some_and(|pump| pump.stop_requested() || pump.terminal().is_some())
-        {
-            self.report
-                .socket_path
-                .as_ref()
-                .zip(self.pump.as_ref().and_then(|pump| pump.epoch()))
-                .map(|(socket, epoch)| daemon::StopRequest::start_epoch(socket, &epoch))
-        } else {
-            None
-        };
-        if let Some(Err(error)) = stop.as_ref() {
-            // A startup terminal may precede endpoint publication. Missing STOP
-            // is separate from the affirmative worker/socket terminal and reap.
-            if self.report.service_terminal.is_none() {
-                self.settlements.push(FrontendError::Daemon(format!(
-                    "compiler STOP failed: {error}"
-                )));
+        // The daemon can retire between the last carrier poll and observation
+        // of its exit. Drain queued evidence before addressing the socket.
+        self.poll();
+        let mut stop = match (&self.daemon, &self.pump, &self.report.socket_path) {
+            (Some(_), Some(pump), Some(socket))
+                if !pump.stop_requested() && pump.terminal().is_none() =>
+            {
+                pump.epoch().map(|epoch| {
+                    daemon::StopRequest::start_epoch(socket, &epoch).map_err(|error| {
+                        FrontendError::Daemon(format!("compiler STOP failed: {error}"))
+                    })
+                })
             }
-            stop = None;
-        }
+            _ => None,
+        };
         let mut reaped = None;
         while self.daemon.is_some() && std::time::Instant::now() < deadline {
             self.poll();
@@ -451,10 +442,7 @@ impl OwnedServiceRun {
                 match request.poll() {
                     Ok(true) => stop = None,
                     Ok(false) => {}
-                    Err(error) => {
-                        self.settlements.push(FrontendError::Io(error));
-                        stop = None;
-                    }
+                    Err(error) => stop = Some(Err(FrontendError::Io(error))),
                 }
             }
             match self.daemon.as_mut().unwrap().observe() {
@@ -468,11 +456,6 @@ impl OwnedServiceRun {
                     break;
                 }
             }
-        }
-        if stop.is_some() {
-            self.settlements.push(FrontendError::Daemon(
-                "compiler STOP acknowledgement unconfirmed".into(),
-            ));
         }
         if reaped.is_none() {
             if let Some(child) = &mut self.daemon {
@@ -511,6 +494,17 @@ impl OwnedServiceRun {
             None
         };
         if self.daemon.is_some() && proof.is_none() {
+            // A STOP can race independent teardown. Its transport failure
+            // matters only when the exact terminal and reap did not settle
+            // ownership. An ACK alone can never establish that proof.
+            if let Some(attempt) = stop {
+                self.settlements.push(match attempt {
+                    Ok(_) => {
+                        FrontendError::Daemon("compiler STOP acknowledgement unconfirmed".into())
+                    }
+                    Err(error) => error,
+                });
+            }
             self.settlements.push(FrontendError::Daemon(
                 "complete matching worker/socket retirement not observed".into(),
             ));
@@ -998,6 +992,15 @@ fn owned_daemon(invocation: OwnedInvocation<'_>) -> Result<u8, FrontendError> {
                 child_args,
             } => (*program, *child_args),
             OwnedAction::Serve { .. } => loop {
+                // Drain after the exit observation so a final StopRequested
+                // cannot be mistaken for an unsolicited daemon exit.
+                let exited = owner
+                    .daemon
+                    .as_mut()
+                    .unwrap()
+                    .observe()
+                    .map_err(FrontendError::Io)?
+                    .is_some();
                 owner.poll();
                 if owner.carrier_broken {
                     return Err(FrontendError::Daemon(
@@ -1018,16 +1021,7 @@ fn owned_daemon(invocation: OwnedInvocation<'_>) -> Result<u8, FrontendError> {
                     };
                     return Ok(0);
                 }
-                if owner.report.service_terminal.is_some()
-                    || owner
-                        .daemon
-                        .as_mut()
-                        .unwrap()
-                        .0
-                        .try_wait()
-                        .map_err(FrontendError::Io)?
-                        .is_some()
-                {
+                if owner.report.service_terminal.is_some() || exited {
                     return Err(FrontendError::Daemon(
                         "compiler service terminated without an orderly STOP request".into(),
                     ));
@@ -1812,53 +1806,75 @@ mod tests {
 
     static ENV: Mutex<()> = Mutex::new(());
 
-    fn service_owner_fixture(
-        root: &Path,
-        daemon_code: u8,
-        failures: Vec<String>,
-    ) -> OwnedServiceRun {
-        use crate::service::{
-            AcquisitionObservation, Observation, ObservationStatus, ServiceMessage, ServiceTerminal,
-        };
-        let mut command = crate::process::command(
-            std::env::var_os("TIDEPOOL_TEST_BASH").expect("declared test Bash"),
-        );
-        command.args(["-c", &format!("exit {daemon_code}")]);
-        let daemon = crate::process::OwnedChild(command.spawn().unwrap());
-        let (read, mut write) = std::os::unix::net::UnixStream::pair().unwrap();
-        let pump = crate::service::ServicePump::new(read, [1; 32], daemon.0.id(), root.to_owned())
+    struct ServiceCarrier {
+        stream: std::os::unix::net::UnixStream,
+        // The daemon exits only after its last control frame is queued.
+        _exit: std::process::ChildStdin,
+    }
+
+    impl ServiceCarrier {
+        fn send(&mut self, message: crate::service::ServiceMessage) {
+            crate::service::send(
+                &mut self.stream,
+                [1; 32],
+                message,
+                std::time::Instant::now() + std::time::Duration::from_secs(2),
+            )
             .unwrap();
-        for message in [
-            ServiceMessage::Boot { epoch: [2; 32] },
-            ServiceMessage::Acquisition {
-                outcome: AcquisitionObservation::NotConfigured,
-            },
-            ServiceMessage::Terminal {
-                observation: ServiceTerminal {
+        }
+
+        fn retire(mut self, failures: Vec<String>) {
+            self.send(crate::service::ServiceMessage::Terminal {
+                observation: crate::service::ServiceTerminal {
                     epoch: [2; 32],
                     workers_retired: true,
                     socket_retired: true,
                     failures,
                 },
-            },
-        ] {
-            crate::service::send(
-                &mut write,
-                [1; 32],
-                message,
-                std::time::Instant::now() + std::time::Duration::from_secs(1),
-            )
-            .unwrap();
+            });
         }
-        drop(write);
+    }
+
+    fn ready_service_owner(root: &Path, daemon_code: u8) -> (OwnedServiceRun, ServiceCarrier) {
+        use crate::service::{
+            AcquisitionObservation, Observation, ObservationStatus, ServiceMessage,
+        };
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(root, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mut command = crate::process::command(
+            std::env::var_os("TIDEPOOL_TEST_BASH").expect("declared test Bash"),
+        );
+        command
+            .stdin(Stdio::piped())
+            .args(["-c", &format!("read -r _ || :; exit {daemon_code}")]);
+        let mut daemon = crate::process::OwnedChild(command.spawn().unwrap());
+        let (read, stream) = std::os::unix::net::UnixStream::pair().unwrap();
+        let pump = crate::service::ServicePump::new(read, [1; 32], daemon.0.id(), root.to_owned())
+            .unwrap();
+        let identity = crate::CompilerIdentity::daemon([3; 32], [4; 32], [2; 32]);
+        let mut carrier = ServiceCarrier {
+            stream,
+            _exit: daemon.0.stdin.take().unwrap(),
+        };
+        carrier.send(ServiceMessage::Boot { epoch: [2; 32] });
+        carrier.send(ServiceMessage::Acquisition {
+            outcome: AcquisitionObservation::NotConfigured,
+        });
+        carrier.send(ServiceMessage::Ready {
+            endpoint: identity.to_hex(),
+        });
         let mut report = crate::service::OwnedServiceReport::new(root.to_owned(), [1; 32], false);
         let mut workload_command =
             crate::process::command(std::env::var_os("TIDEPOOL_TEST_BASH").unwrap());
         let status = workload_command.args(["-c", "exit 0"]).status().unwrap();
         report.action = Observation::exited(ObservationStatus::Exited, status);
         report.daemon_pid = Some(daemon.0.id());
+        report.daemon_reap = Observation::state(ObservationStatus::Pending);
+        report.producer = Some(identity.producer_hex());
+        report.endpoint = Some(identity.to_hex());
+        report.socket_path = Some(root.join("compiler.sock"));
         std::fs::create_dir(root.join("cache")).unwrap();
-        OwnedServiceRun {
+        let mut owner = OwnedServiceRun {
             report,
             daemon: Some(daemon),
             workload: None,
@@ -1868,8 +1884,168 @@ mod tests {
             publication: vec![],
             settlements: vec![],
             carrier_broken: false,
+        };
+        owner.poll();
+        assert_eq!(
+            owner.pump.as_ref().unwrap().endpoint(),
+            owner.report.endpoint.as_deref()
+        );
+        (owner, carrier)
+    }
+
+    fn service_owner_fixture(
+        root: &Path,
+        daemon_code: u8,
+        failures: Vec<String>,
+    ) -> OwnedServiceRun {
+        let (owner, carrier) = ready_service_owner(root, daemon_code);
+        carrier.retire(failures);
+        owner
+    }
+
+    #[test]
+    fn owner_settles_terminal_queued_between_poll_and_daemon_exit_observation() {
+        use crate::service::{Observation, ObservationStatus};
+        for rebound in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let (mut owner, carrier) = ready_service_owner(root.path(), 37);
+            owner.report.action = Observation::state(ObservationStatus::Running);
+            let path = owner.report.socket_path.as_ref().unwrap();
+            drop(std::os::unix::net::UnixListener::bind(path).unwrap());
+            std::fs::remove_file(path).unwrap();
+            carrier.retire(vec!["worker replacement failed".into()]);
+            assert_eq!(
+                owner.daemon.as_mut().unwrap().0.wait().unwrap().code(),
+                Some(37)
+            );
+            assert!(owner.report.service_terminal.is_none());
+            let successor = rebound.then(|| std::os::unix::net::UnixListener::bind(path).unwrap());
+
+            let action = Err(FrontendError::Daemon("service exited before STOP".into()));
+            let FrontendError::OwnedService {
+                action,
+                settlement,
+                service,
+                ..
+            } = owner.finish(action).unwrap_err()
+            else {
+                panic!("missing service failure");
+            };
+            assert!(action.is_err());
+            assert!(service
+                .iter()
+                .any(|cause| cause == "worker replacement failed"));
+            assert!(settlement.is_empty(), "{settlement:?}");
+            let report = crate::read_owned_compiler_service_report(root.path()).unwrap();
+            assert_eq!(
+                report.retirement(),
+                Some(crate::CompilerServiceRetirement::DaemonFailed)
+            );
+            assert!(root.path().join("cache").is_dir());
+            if let Some(listener) = successor {
+                listener.set_nonblocking(true).unwrap();
+                assert_eq!(
+                    listener.accept().unwrap_err().kind(),
+                    io::ErrorKind::WouldBlock,
+                    "the retired epoch must never contact a replacement socket"
+                );
+            }
         }
     }
+
+    #[test]
+    fn owner_observes_retirement_independently_of_stop_acknowledgement() {
+        use crate::service::ServiceMessage::StopRequested;
+        use std::time::{Duration, Instant};
+
+        #[derive(Clone, Copy)]
+        enum Shutdown {
+            FailedBeforeAck,
+            AcceptedWithoutAck,
+            AckWithoutTerminal,
+        }
+        use Shutdown::*;
+
+        for shutdown in [FailedBeforeAck, AcceptedWithoutAck, AckWithoutTerminal] {
+            let root = tempfile::tempdir().unwrap();
+            let (owner, mut carrier) = ready_service_owner(root.path(), 0);
+            let path = owner.report.socket_path.clone().unwrap();
+            let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let peer = std::thread::spawn(move || {
+                let deadline = Instant::now() + Duration::from_secs(3);
+                let mut connection = loop {
+                    match listener.accept() {
+                        Ok((stream, _)) => break stream,
+                        Err(e)
+                            if e.kind() == io::ErrorKind::WouldBlock
+                                && Instant::now() < deadline =>
+                        {
+                            std::thread::yield_now()
+                        }
+                        Err(e) => panic!("owner never requested STOP: {e}"),
+                    }
+                };
+                let mut request = [0; 40];
+                crate::process::read_exact_until(&mut connection, &mut request, deadline, || false)
+                    .unwrap();
+                assert_eq!(&request[8..], &[2; 32]);
+                drop(listener);
+                std::fs::remove_file(path).unwrap();
+                match shutdown {
+                    FailedBeforeAck => {
+                        drop(connection);
+                        carrier.retire(vec!["service failed".into()]);
+                        None
+                    }
+                    AcceptedWithoutAck => {
+                        carrier.send(StopRequested);
+                        carrier.retire(vec![]);
+                        // Keep the ack pending until the frontend observes the reap.
+                        Some(connection)
+                    }
+                    AckWithoutTerminal => {
+                        carrier.send(StopRequested);
+                        connection.write_all(&[1]).unwrap();
+                        None
+                    }
+                }
+            });
+            let outcome = owner.finish(Ok(0));
+            drop(peer.join().unwrap());
+            let report = crate::read_owned_compiler_service_report(root.path()).unwrap();
+            match shutdown {
+                FailedBeforeAck => {
+                    let FrontendError::OwnedService {
+                        action,
+                        settlement,
+                        service,
+                        ..
+                    } = outcome.unwrap_err()
+                    else {
+                        panic!("missing service failure");
+                    };
+                    assert_eq!(action.unwrap(), 0);
+                    assert_eq!(service, ["service failed"]);
+                    assert!(settlement.is_empty(), "{settlement:?}");
+                    assert_eq!(
+                        report.retirement(),
+                        Some(crate::CompilerServiceRetirement::DaemonFailed)
+                    );
+                }
+                AcceptedWithoutAck => {
+                    assert_eq!(outcome.unwrap(), 0);
+                    assert!(report.is_retired_successfully());
+                }
+                AckWithoutTerminal => {
+                    assert!(outcome.is_err());
+                    assert!(report.retirement().is_none());
+                    assert!(root.path().join("cache").is_dir());
+                }
+            }
+        }
+    }
+
     #[test]
     fn invalid_lane_width_is_refused_before_preparation_or_socket_acquisition() {
         let root = tempfile::tempdir().unwrap();
