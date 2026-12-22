@@ -1,0 +1,153 @@
+--- a/compiler/GHC/Driver/Make.hs
++++ b/compiler/GHC/Driver/Make.hs
+@@ -2898,5 +2898,5 @@
+                     , diag_wrapper = diag_wrapper
+                     }
+-  in runAllPipelines (NumProcessorsLimit 1) env all_pipelines
++  in runAllPipelines (NumProcessorsLimit 1) env all_pipelines Nothing
+
+ runNjobsAbstractSem :: Int -> (AbstractSem -> IO a) -> IO a
+@@ -2939,7 +2939,6 @@
+   -- will add it's LogQueue into this queue.
+   log_queue_queue_var <- newTVarIO newLogQueueQueue
+-  -- Thread which coordinates the printing of logs
+-  wait_log_thread <- logThread (hsc_logger plugin_hsc_env) stopped_var log_queue_queue_var
+-
++  let logger = logThread (hsc_logger plugin_hsc_env) stopped_var log_queue_queue_var
++      stop_logger = atomically $ writeTVar stopped_var True
+
+   -- Make the logger thread-safe, in case there is some output which isn't sent via the LogQueue.
+@@ -2954,63 +2953,60 @@
+                       , diag_wrapper = diag_wrapper
+                       }
+-    -- Reset the number of capabilities once the upsweep ends.
+-    runAllPipelines worker_limit env all_pipelines
+-    atomically $ writeTVar stopped_var True
+-    wait_log_thread
+-
+-withLocalTmpFS :: TmpFs -> (TmpFs -> IO a) -> IO a
+-withLocalTmpFS tmpfs act = do
+-  let initialiser = do
+-        liftIO $ forkTmpFsFrom tmpfs
+-      finaliser tmpfs_local = do
+-        liftIO $ mergeTmpFsInto tmpfs_local tmpfs
+-       -- Add remaining files which weren't cleaned up into local tmp fs for
+-       -- clean-up later.
+-       -- Clear the logQueue if this node had it's own log queue
+-  MC.bracket initialiser finaliser act
+-
+-withLocalTmpFSMake :: MakeEnv -> (MakeEnv -> IO a) -> IO a
+-withLocalTmpFSMake env k =
+-  withLocalTmpFS (hsc_tmpfs (hsc_env env)) $ \lcl_tmpfs
+-    -> k (env { hsc_env = (hsc_env env) { hsc_tmpfs = lcl_tmpfs }})
+-
+-
+--- | Run the given actions and then wait for them all to finish.
+-runAllPipelines :: WorkerLimit -> MakeEnv -> [MakeAction] -> IO ()
+-runAllPipelines worker_limit env acts = do
+-  let single_worker = isWorkerLimitSequential worker_limit
+-      spawn_actions :: IO [ThreadId]
+-      spawn_actions = if single_worker
+-        then (:[]) <$> (forkIOWithUnmask $ \unmask -> void $ runLoop (\io -> io unmask) env acts)
+-        else runLoop forkIOWithUnmask env acts
+-
+-      kill_actions :: [ThreadId] -> IO ()
+-      kill_actions tids = mapM_ killThread tids
+-
+-  MC.bracket spawn_actions kill_actions $ \_ -> do
+-    mapM_ waitMakeAction acts
+-
+--- | Execute each action in order, limiting the amount of parallelism by the given
+--- semaphore.
++    runAllPipelines worker_limit env all_pipelines (Just (logger, stop_logger))
++
++-- MakeAction results release dependencies. A worker
++-- may fail before publishing a result or while releasing its local state.
++-- Observe the first exception independently of the order of dependencies.
++runAllPipelines :: WorkerLimit -> MakeEnv -> [MakeAction] -> Maybe (IO (), IO ()) -> IO ()
++runAllPipelines worker_limit env acts logging = do
++  children <- newIORef [] :: IO (IORef [(ThreadId, TMVar ())])
++  failure <- newEmptyTMVarIO :: IO (TMVar MC.SomeException)
++  let spawn :: ((forall a. IO a -> IO a) -> IO ()) -> IO (IO ())
++      spawn action = MC.mask_ $ do
++        atomically (tryReadTMVar failure) >>= mapM_ throwIO
++        done <- newEmptyTMVarIO
++        tid <- forkIOWithUnmask $ \unmask -> do
++          result <- MC.try (action unmask)
++          atomically $ do
++            case result of
++              Left err -> void (tryPutTMVar failure err)
++              Right () -> pure ()
++            putTMVar done ()
++        modifyIORef' children ((tid, done) :)
++        pure $ atomically $ (readTMVar failure >>= throwSTM) `orElse` readTMVar done
++
++      -- A second interrupt must never release a session with live workers.
++      -- Kill every registered worker, then wait for its finalizers.
++      cancel = MC.uninterruptibleMask_ $ do
++        active <- readIORef children
++        mapM_ (killThread . fst) active
++        mapM_ (atomically . readTMVar . snd) active
++
++      run = do
++        finish_logger <- forM logging $ \(logger, stop_logger) -> do
++          join_logger <- spawn (\unmask -> unmask logger)
++          pure (stop_logger >> join_logger)
++        waits <- if isWorkerLimitSequential worker_limit
++          then (:[]) <$> spawn (\unmask -> void $ runLoop (\io -> io unmask) env acts)
++          else runLoop spawn env acts
++        sequence_ waits
++        sequence_ finish_logger
++
++  run `MC.onException` cancel
++
++-- Execute each action in order, limiting parallelism with the semaphore.
+ runLoop :: (((forall a. IO a -> IO a) -> IO ()) -> IO a) -> MakeEnv -> [MakeAction] -> IO [a]
+-runLoop _ _env [] = return []
+-runLoop fork_thread env (MakeAction act res_var :acts) = do
+-
+-  -- withLocalTmpFs has to occur outside of fork to remain deterministic
+-  new_thread <- withLocalTmpFSMake env $ \lcl_env ->
+-    fork_thread $ \unmask -> (do
+-            mres <- (unmask $ run_pipeline lcl_env act)
+-                      `MC.onException` (putMVar res_var Nothing) -- Defensive: If there's an unhandled exception then still signal the failure.
+-            putMVar res_var mres)
+-  threads <- runLoop fork_thread env acts
+-  return (new_thread : threads)
+-  where
+-      run_pipeline :: MakeEnv -> RunMakeM a -> IO (Maybe a)
+-      run_pipeline env p = runMaybeT (runReaderT p env)
++runLoop fork_thread env acts = forM acts $ \(MakeAction act res_var) -> do
++  -- Allocate prefixes in plan order. Only the worker can return its files,
++  -- after the last use even on failure or cancellation.
++  let parent = hsc_tmpfs (hsc_env env)
++  local_tmpfs <- forkTmpFsFrom parent
++  let lcl_env = env { hsc_env = (hsc_env env) { hsc_tmpfs = local_tmpfs } }
++  fork_thread $ \unmask -> do
++    mres <- unmask (runMaybeT (runReaderT act lcl_env))
++              `MC.finally` mergeTmpFsInto local_tmpfs parent
++    putMVar res_var mres
+
+ data MakeAction = forall a . MakeAction !(RunMakeM a) !(MVar (Maybe a))
+-
+-waitMakeAction :: MakeAction -> IO ()
+-waitMakeAction (MakeAction _ mvar) = () <$ readMVar mvar
+
+ {- Note [GHC Heap Invariants]
+--- a/compiler/GHC/Driver/Pipeline/LogQueue.hs
++++ b/compiler/GHC/Driver/Pipeline/LogQueue.hs
+@@ -103,11 +103,8 @@
+ logThread :: Logger -> TVar Bool -- Signal that no more new logs will be added, clear the queue and exit
+                     -> TVar LogQueueQueue -- Queue for logs
+-                    -> IO (IO ())
+-logThread logger stopped lqq_var = do
+-  finished_var <- newEmptyMVar
+-  _ <- forkIO $ print_logs *> putMVar finished_var ()
+-  return (takeMVar finished_var)
++                    -> IO ()
++logThread logger stopped lqq_var = print_logs
+   where
+-    finish = mapM (printLogs logger)
++    finish = mapM_ (printLogs logger)
+
+     print_logs = join $ atomically $ do

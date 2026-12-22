@@ -115,6 +115,7 @@
                 (old: {
                   patches = (old.patches or [ ]) ++ [
                     ./nix/ghc-make-cache-filter.patch
+                    ./nix/ghc-make-join.patch
                     ./nix/ghc-shared-package-interfaces.patch
                     ./nix/ghc-task-local-pragmas.patch
                     ./nix/ghc-imported-package-families.patch
