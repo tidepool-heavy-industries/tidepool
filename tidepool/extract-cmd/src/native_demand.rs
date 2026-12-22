@@ -95,7 +95,7 @@ impl NativeDemandControl {
         if monotonic_nanos()? >= self.deadline.0 {
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,
-                "native demand request deadline exceeded",
+                "compiler transport deadline exceeded",
             ));
         }
         Ok(())
@@ -192,7 +192,7 @@ impl<W: AsRawFd> ControlledWriter<'_, W> {
             if descriptor.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
                 return Err(io::Error::new(
                     io::ErrorKind::BrokenPipe,
-                    "native exchange writer closed",
+                    "compiler transport writer closed",
                 ));
             }
             return Ok(());
@@ -779,6 +779,14 @@ mod tests {
         let mut server = original.clone();
         server.limit_deadline(Duration::from_secs(1)).unwrap();
         assert!(server.deadline < original.deadline);
+        let handoff =
+            NativeDemandControl::for_handoff(Duration::from_secs(5), Some(&server)).unwrap();
+        assert_eq!(handoff.deadline, server.deadline);
+        let short = NativeDemandControl::for_handoff(Duration::ZERO, Some(&server)).unwrap();
+        assert_eq!(
+            short.checkpoint().unwrap_err().kind(),
+            io::ErrorKind::TimedOut
+        );
         let mut client = Protocol::client(original.clone());
         client.demand(&server, 0, 1).unwrap();
         assert_eq!(client.exchange().deadline, server.deadline);

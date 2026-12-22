@@ -63,6 +63,13 @@ An ordinary one-shot response is delivered only after the worker acknowledges
 transaction cleanup, so a client closing after receiving it preserves the warm
 worker. Explicit transactions stream request responses and acknowledge cleanup
 separately when the client closes the transaction.
+Daemon writes use one absolute deadline per response event, including headers,
+payloads and failure reports. The shorter of the request timeout and the
+five-second close window applies. Native exchanges keep any earlier deadline.
+If delivery fails after writing part of an event, the connection closes
+without appending retirement bytes inside the incomplete frame. The worker
+owner still settles the transaction. A client that stops reading cannot pin
+process replacement or daemon shutdown indefinitely.
 Request-owned input descriptors and owned lookup directories stay alive through
 that acknowledgement. Scoped callers register the original physical owner with
 the transaction owner; uncertain

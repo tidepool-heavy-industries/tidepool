@@ -118,7 +118,9 @@ fn main() {
                 std::thread::sleep(std::time::Duration::from_secs(3600));
             }
             request_count += 1;
-            let stdout = if first_worker && phase == 17 {
+            let stdout = if payload.windows(8).any(|w| w == b"Giant.hs") {
+                "Q".repeat(8 * 1024 * 1024)
+            } else if first_worker && phase == 17 {
                 "body-report-v1".to_owned()
             } else {
                 request_count.to_string()

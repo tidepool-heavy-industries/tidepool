@@ -10986,6 +10986,37 @@ tidepool-reuse-error: witness failed\n";
     }
 
     #[test]
+    fn client_handoff_only_delivers_retirement_at_a_frame_boundary() {
+        for partial in [false, true] {
+            let (mut reader, mut writer) = UnixStream::pair().unwrap();
+            let mut handoff = ClientHandoff::new(DEFAULT_REQUEST_DEADLINE);
+            let first = handoff.send(&mut writer, None, |stream| {
+                if partial {
+                    stream.write_all(&[TRANSACTION_OUTPUT]).unwrap();
+                }
+                Err(FrontendError::Io(io::ErrorKind::TimedOut.into()))
+            });
+            assert!(first.is_err());
+            let retired = handoff.send(&mut writer, None, |stream| {
+                write_retirement(stream, &retirement_fixture(0, 0))
+            });
+            drop(writer);
+            if partial {
+                assert!(retired.is_err());
+                let mut bytes = Vec::new();
+                reader.read_to_end(&mut bytes).unwrap();
+                assert_eq!(bytes, [TRANSACTION_OUTPUT]);
+            } else {
+                retired.unwrap();
+                assert!(matches!(
+                    read_transaction_event(&mut reader),
+                    Ok(TransactionEvent::Retired(_))
+                ));
+            }
+        }
+    }
+
+    #[test]
     fn stalled_response_cannot_block_shared_fault_recovery_or_stop() {
         let directory = tempfile::tempdir().unwrap();
         let executable = compile_control_ack_worker(directory.path());
@@ -11037,6 +11068,10 @@ tidepool-reuse-error: witness failed\n";
         let mut peer = begin_transaction(&socket, &binding.epoch).unwrap();
         assert_eq!(request(&mut peer), (pid, 1 - lane));
         let giant = test_request(&["Giant.hs".into()]);
+        // The same response must arrive intact for a reader making progress.
+        let valid = execute_transaction_request(&mut peer, directory.path(), &giant).unwrap();
+        assert_eq!(valid.stdout.len(), 8 * 1024 * 1024);
+        assert!(valid.stdout.iter().all(|b| *b == b'Q'));
         stalled.stream.write_all(&[TRANSACTION_REQUEST]).unwrap();
         stalled
             .stream
@@ -11377,10 +11412,18 @@ tidepool-reuse-error: witness failed\n";
     fn one_shot_response_commits_after_cleanup_and_only_early_disconnect_replaces_worker() {
         let scratch = tempfile::tempdir().unwrap();
         let fixture = compile_control_ack_worker(scratch.path());
-        for (phase, cancel) in [(2, false), (2, true), (17, false), (17, true)] {
-            let dir = scratch
-                .path()
-                .join(format!("phase-{phase}-cancel-{cancel}"));
+        #[derive(Debug, Clone, Copy, PartialEq)]
+        enum Reader {
+            Drain,
+            Cancel,
+            Stalled,
+        }
+        for (phase, reader) in [2, 17].into_iter().flat_map(|phase| {
+            [Reader::Drain, Reader::Cancel, Reader::Stalled].map(|reader| (phase, reader))
+        }) {
+            let cancel = reader == Reader::Cancel;
+            let stalled = reader == Reader::Stalled;
+            let dir = scratch.path().join(format!("phase-{phase}-{reader:?}"));
             std::fs::create_dir(&dir).unwrap();
             let worker_bin = dir.join("worker");
             std::fs::copy(&fixture, &worker_bin).unwrap();
@@ -11392,7 +11435,7 @@ tidepool-reuse-error: witness failed\n";
                 socket: socket.clone(),
                 rotate_after: Some(100),
                 rss_ceiling_mb: Some(u64::MAX),
-                request_deadline_secs: Some(10),
+                request_deadline_secs: Some(if stalled { 1 } else { 10 }),
                 watch_stamp: None,
                 persistent: true,
                 run_id: None,
@@ -11419,7 +11462,7 @@ tidepool-reuse-error: witness failed\n";
                 )]
                 std::thread::sleep(Duration::from_millis(10));
             };
-            let argv = vec![OsString::from("Expr.hs")];
+            let argv = vec![OsString::from(if stalled { "Giant.hs" } else { "Expr.hs" })];
             let mut client = UnixStream::connect(&socket).unwrap();
             client.write_all(REQUEST).unwrap();
             client.write_all(&binding.epoch).unwrap();
@@ -11453,6 +11496,26 @@ tidepool-reuse-error: witness failed\n";
                     client
                         .set_read_timeout(Some(Duration::from_secs(4)))
                         .unwrap();
+                    if stalled {
+                        // Both the ordinary and failed-END envelopes can fill
+                        // the socket after worker cleanup. STOP must still join
+                        // this slot without another byte read by the client.
+                        let prefix = read_exact_or_crash(&mut client, 4).unwrap();
+                        assert_eq!(
+                            prefix,
+                            if phase == 17 {
+                                &UNCONFIRMED_RESPONSE[..4]
+                            } else {
+                                &[0; 4]
+                            }
+                        );
+                        request_stop(&socket).unwrap();
+                        settled_rx
+                            .recv_timeout(Duration::from_secs(4))
+                            .expect("stalled one-shot response blocked STOP");
+                        assert_eq!(server.join().unwrap().unwrap(), 0);
+                        continue;
+                    }
                     if phase == 17 {
                         let error = decode_output(&mut client).unwrap_err();
                         let retained = error.completion_failure().unwrap();
