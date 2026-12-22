@@ -141,50 +141,42 @@ async fn retired_scope_with_owner(
 }
 
 #[tokio::test]
-async fn compiler_inspection_requires_cleanup_owner_before_checkout() {
+async fn metadata_inspection_needs_no_task_local_compiler_owner() {
     crate::resident_workbench::with_test_compiler_owner(|preparation| async move {
-        // Source preparation lifetime is explicit, while this new task has no
-        // inherited task-local compiler owner for the inspection being refused.
-        tokio::spawn(
-            async move { compiler_inspection_without_task_local_owner(preparation).await },
-        )
+        // Keep the bound source alive without inheriting its task-local compiler owner.
+        tokio::spawn(async move {
+            assert!(matches!(
+                crate::capabilities::CompilerOwnerScope::current(),
+                Err(ResidentActorWorkbenchError::CompilerCleanupOwnerUnavailable)
+            ));
+            let compiler_spawns = tidepool_extract_cmd::extract_spawn_count();
+            for (request, expected) in [
+                (
+                    InspectionRequest::Recovery,
+                    "declaration recovery is not configured",
+                ),
+                (InspectionRequest::Bindings, "no persistent bindings"),
+            ] {
+                let (machines, workbench, session, _, _root) = fixture(preparation.clone());
+                let actor = context(session, ScopeId::ROOT);
+                let expected_context = actor.run_context();
+                let result = inspect(&workbench, actor, request).await.unwrap();
+                assert!(
+                    matches!(&result, InspectionResult::Rendered(text) if text == expected),
+                    "unexpected metadata inspection result: {result:?}"
+                );
+                assert_eq!(machines.kind(session), Some(SlotKind::Idle));
+                assert_eq!(
+                    machines.peek(session, ResidentSession::run_context),
+                    Some(expected_context)
+                );
+            }
+            assert_eq!(tidepool_extract_cmd::extract_spawn_count(), compiler_spawns);
+        })
         .await
         .unwrap();
     })
     .await;
-}
-
-async fn compiler_inspection_without_task_local_owner(
-    preparation: crate::CompilerPreparationClient,
-) {
-    assert!(crate::capabilities::CompilerOwnerScope::current().is_err());
-    let compiler_spawns = tidepool_extract_cmd::extract_spawn_count();
-    for request in [InspectionRequest::Recovery, InspectionRequest::Bindings] {
-        let (machines, workbench, session, _, _root) = fixture(preparation.clone());
-        let before = machines
-            .peek(session, ResidentSession::run_context)
-            .unwrap();
-        let error = inspect(&workbench, context(session, ScopeId::ROOT), request)
-            .await
-            .unwrap_err();
-        assert!(
-            matches!(
-                error,
-                ResidentActorWorkbenchError::CompilerCleanupOwnerUnavailable
-            ),
-            "unexpected inspection refusal: {error:?}"
-        );
-        assert_eq!(machines.kind(session), Some(SlotKind::Idle));
-        assert_eq!(
-            machines.peek(session, ResidentSession::run_context),
-            Some(before)
-        );
-    }
-    assert_eq!(
-        tidepool_extract_cmd::extract_spawn_count(),
-        compiler_spawns,
-        "missing task-local inspection authority must refuse before compiler work"
-    );
 }
 
 #[tokio::test]
