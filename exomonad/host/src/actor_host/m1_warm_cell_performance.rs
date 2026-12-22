@@ -11,13 +11,19 @@ use tracing_subscriber::prelude::*;
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum MeasurementProfile {
     Minimal,
+    /// Attribute the host path with the same worker settings as latency runs.
+    Host,
     Full,
 }
 
 impl MeasurementProfile {
+    fn host_timings(self) -> bool {
+        matches!(self, Self::Host | Self::Full)
+    }
+
     pub(super) fn check_compiler_profile(self) {
         let expected = match self {
-            Self::Minimal => "minimal",
+            Self::Minimal | Self::Host => "minimal",
             Self::Full => "full",
         };
         assert_eq!(
@@ -133,7 +139,7 @@ pub(super) struct ClientRequests(Arc<Mutex<CompilerAttribution>>);
 impl ClientRequests {
     pub(super) fn for_profile(profile: MeasurementProfile) -> Self {
         Self(Arc::new(Mutex::new(CompilerAttribution {
-            collect_timings: profile == MeasurementProfile::Full,
+            collect_timings: profile.host_timings(),
             ..Default::default()
         })))
     }
@@ -170,6 +176,9 @@ impl ClientRequests {
             // span's registry parents, including through a formatter-only span.
             .with(tracing_subscriber::filter::filter_fn(move |meta| {
                 if write_phase_log && logged_phase(meta) {
+                    return true;
+                }
+                if collect_timings && operation_timings::is_compiler_phase(meta) {
                     return true;
                 }
                 let fields = meta.fields();
@@ -265,12 +274,14 @@ where
         event: &tracing::Event<'_>,
         context: tracing_subscriber::layer::Context<'_, S>,
     ) {
-        if matches!(
-            event.metadata().target(),
-            "exomonad_harness::timing"
-                | "tidepool_codegen::image_registry"
-                | "exomonad_actor::workbench_phase"
-        ) {
+        if operation_timings::is_compiler_phase(event.metadata())
+            || matches!(
+                event.metadata().target(),
+                "exomonad_harness::timing"
+                    | "tidepool_codegen::image_registry"
+                    | "exomonad_actor::workbench_phase"
+            )
+        {
             let execution = context.event_scope(event).and_then(|mut scope| {
                 scope.find_map(|ancestor| ancestor.extensions().get::<CellExecution>().cloned())
             });
@@ -314,6 +325,15 @@ where
                 !state.executions.contains_key(execution),
                 "one dispatch per exact execution"
             );
+            if state.timings.contains_key(&operation) {
+                assert!(
+                    !state
+                        .executions
+                        .values()
+                        .any(|observed| observed == &operation),
+                    "one execution per timed display"
+                );
+            }
             state.executions.insert(execution.clone(), operation);
             return;
         }
@@ -364,6 +384,9 @@ where
             state.requests.get(&operation).map_or(0, Vec::len) < 100,
             "bounded per-operation compiler observations"
         );
+        if let Some(timing) = state.timings.get_mut(&operation) {
+            timing.identified(&request);
+        }
         state.owners.insert(request.key(), operation.clone());
         state.requests.entry(operation).or_default().push(request);
     }
@@ -1111,7 +1134,7 @@ async fn production_engine_store_display_attribution_smoke() {
 #[tokio::test]
 #[ignore = "requires the minimal-profile owned measurement daemon"]
 async fn production_engine_store_display_attribution_smoke_minimal() {
-    measure_warm_display_cells(MeasurementProfile::Minimal, Campaign::Smoke).await
+    measure_warm_display_cells(MeasurementProfile::Host, Campaign::Smoke).await
 }
 
 #[tokio::test]
@@ -1183,7 +1206,7 @@ async fn measure_warm_display_cells(profile: MeasurementProfile, campaign: Campa
     assert!(daemon_pid.as_u64().is_some_and(|pid| pid > 0));
     let clients = ClientRequests::for_profile(profile);
     clients
-        .subscriber(true)
+        .subscriber(profile == MeasurementProfile::Full)
         .try_init()
         .expect("isolated fixture owns the process tracing subscriber");
     let mut workloads: Vec<Workload> =

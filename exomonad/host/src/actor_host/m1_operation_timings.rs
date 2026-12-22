@@ -1,4 +1,4 @@
-//! Compact measurements of the three owners traversed by each scripted display.
+//! Host measurements within the dispatched execution of each scripted display.
 use super::{ClientRequests, CompilerInvocation, MeasurementProfile, OperationId};
 use crate::run_map::{InvocationOutcome, InvocationSummary};
 use serde::Serialize;
@@ -10,10 +10,55 @@ use tracing_subscriber::fmt::format::{FormatFields, JsonFields, Writer};
 pub(super) struct OperationTimings {
     boundaries_unix_ns: std::collections::BTreeMap<&'static str, u64>,
     checked_world_request: Option<CompilerInvocation>,
+    #[serde(skip)]
+    pending: PendingAdmission,
+    compiler_admissions: Vec<CompilerAdmission>,
     prepare: Option<InvocationSummary>,
     seal: Option<InvocationSummary>,
     native: Option<InvocationSummary>,
+    // The bootstrap checkout is already retained in native.
+    resident_checkouts: Vec<InvocationSummary>,
     image_registry: Vec<ImageBucket>,
+}
+
+/// Client elapsed times are truncated to integer milliseconds by the issuer.
+/// They include transport time and must not be added to daemon queue time.
+#[derive(Serialize)]
+struct CompilerAdmission {
+    first_request: CompilerInvocation,
+    preflight_ms: u64,
+    admission_ms: u64,
+}
+
+#[derive(Default)]
+enum PendingAdmission {
+    #[default]
+    Idle,
+    Preflight(u64),
+    Admitted {
+        preflight_ms: u64,
+        admission_ms: u64,
+    },
+}
+
+#[derive(serde::Deserialize)]
+#[serde(tag = "phase")]
+enum CompilerPhase {
+    #[serde(rename = "compiler_preflight")]
+    Preflight { elapsed_ms: u64 },
+    #[serde(rename = "compiler_transaction_admission")]
+    Admission { elapsed_ms: u64, transport: String },
+    #[serde(other)]
+    Other,
+}
+
+pub(super) fn is_compiler_phase(meta: &tracing::Metadata<'_>) -> bool {
+    meta.is_event()
+        && matches!(
+            meta.target(),
+            "tidepool_extract_cmd::daemon" | "tidepool_extract_cmd::endpoint"
+        )
+        && meta.fields().field("phase").is_some()
 }
 
 #[derive(Default, Serialize, PartialEq, Eq)]
@@ -78,7 +123,67 @@ impl tracing::field::Visit for ImageObservation {
 }
 
 impl OperationTimings {
+    // Each scripted display makes serial compiler transactions. The client
+    // emits these two observations before identifying its first request.
+    fn compiler_phase(&mut self, target: &str, phase: CompilerPhase) {
+        self.pending = match (target, &self.pending, phase) {
+            (_, _, CompilerPhase::Other) => return,
+            (
+                "tidepool_extract_cmd::daemon",
+                PendingAdmission::Idle,
+                CompilerPhase::Preflight { elapsed_ms },
+            ) => PendingAdmission::Preflight(elapsed_ms),
+            (
+                "tidepool_extract_cmd::endpoint",
+                PendingAdmission::Preflight(ms),
+                CompilerPhase::Admission {
+                    elapsed_ms,
+                    transport,
+                },
+            ) if transport == "daemon" => PendingAdmission::Admitted {
+                preflight_ms: *ms,
+                admission_ms: elapsed_ms,
+            },
+            _ => panic!("unexpected compiler admission phase or owner"),
+        };
+    }
+
+    pub(super) fn identified(&mut self, request: &CompilerInvocation) {
+        if request.request_ordinal == 1 {
+            let PendingAdmission::Admitted {
+                preflight_ms,
+                admission_ms,
+            } = self.pending
+            else {
+                panic!("missing client preflight or transaction admission");
+            };
+            self.compiler_admissions.push(CompilerAdmission {
+                first_request: request.clone(),
+                preflight_ms,
+                admission_ms,
+            });
+            self.pending = PendingAdmission::Idle;
+        } else {
+            let first = &self
+                .compiler_admissions
+                .last()
+                .expect("missing first request")
+                .first_request;
+            assert!(matches!(self.pending, PendingAdmission::Idle));
+            assert_eq!(first.daemon_epoch, request.daemon_epoch);
+            assert_eq!(first.admission_id, request.admission_id);
+        }
+    }
+
     fn summary(&mut self, summary: InvocationSummary) {
+        assert!(matches!(summary.outcome, InvocationOutcome::Complete));
+        let start = summary.start_ns.expect("monotonic start");
+        let end = summary.end_ns.expect("monotonic end");
+        assert_eq!(
+            end.checked_sub(start),
+            Some(summary.wall_ns),
+            "invalid host interval"
+        );
         let slot = match summary.sequence.as_str() {
             "cell.prepare" => &mut self.prepare,
             "cell.seal" => &mut self.seal,
@@ -90,13 +195,14 @@ impl OperationTimings {
             {
                 &mut self.native
             }
+            "runtime.resident_checkout" => {
+                self.resident_checkouts.push(summary);
+                return;
+            }
             _ => return,
         };
-        assert!(matches!(summary.outcome, InvocationOutcome::Complete));
-        assert!(
-            slot.replace(summary).is_none(),
-            "unexpected repeated display timing owner"
-        );
+        assert!(slot.is_none(), "unexpected repeated display timing owner");
+        *slot = Some(summary);
     }
 
     fn image(&mut self, mut event: ImageObservation) {
@@ -140,8 +246,7 @@ impl OperationTimings {
 
 #[derive(Default)]
 struct SummaryHeader {
-    preparation: bool,
-    native: bool,
+    selected: bool,
     invocation: bool,
 }
 
@@ -149,10 +254,15 @@ impl tracing::field::Visit for SummaryHeader {
     fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
         match field.name() {
             "timing_kind" => self.invocation = value == "invocation_summary",
-            "sequence" => self.preparation = matches!(value, "cell.prepare" | "cell.seal"),
-            // A resident checkout can own the native turn's nested intervals.
-            // The typed decoder checks the exact sequence after this cheap prefilter.
-            "phases_json" => self.native = value.contains("runtime.native_turn"),
+            "sequence" => {
+                self.selected = matches!(
+                    value,
+                    "cell.prepare"
+                        | "cell.seal"
+                        | "runtime.native_turn"
+                        | "runtime.resident_checkout"
+                )
+            }
             _ => {}
         }
     }
@@ -170,6 +280,10 @@ impl tracing::field::Visit for Boundary {
         match field.name() {
             "phase" => {
                 self.phase = match value {
+                    "private_begin_started" => Some("private_begin_started"),
+                    "private_begin_completed" => Some("private_begin_completed"),
+                    "private_publish_started" => Some("private_publish_started"),
+                    "private_publish_completed" => Some("private_publish_completed"),
                     "cell_prepare_started" => Some("cell_prepare_started"),
                     "cell_prepare_completed" => Some("cell_prepare_completed"),
                     "native_item_bootstrap_started" => Some("native_item_bootstrap_started"),
@@ -238,17 +352,27 @@ pub(super) fn record(
         }
         return;
     }
-    let summary = event.metadata().target() == "exomonad_harness::timing";
+    let summary = meta.target() == "exomonad_harness::timing";
     if summary {
         let mut header = SummaryHeader::default();
         event.record(&mut header);
-        if !header.invocation || (!header.preparation && !header.native) {
+        if !header.invocation || !header.selected {
             return;
         }
+    }
+    if summary || is_compiler_phase(meta) {
         let mut fields = String::new();
         JsonFields::new()
             .format_fields(Writer::new(&mut fields), event)
-            .expect("JSON summary fields");
+            .expect("JSON measurement fields");
+        if !summary {
+            let phase =
+                serde_json::from_str(&fields).expect("typed compiler phase in milliseconds");
+            if let Some(timings) = clients.0.lock().timings.get_mut(&operation) {
+                timings.compiler_phase(meta.target(), phase);
+            }
+            return;
+        }
         let observation = InvocationSummary::from_measurement_fields(&fields, execution)
             .expect("valid host invocation summary");
         if let Some(timings) = clients.0.lock().timings.get_mut(&operation) {
@@ -267,7 +391,7 @@ pub(in super::super) struct TimingFile(pub(super) Option<File>);
 
 impl TimingFile {
     pub(in super::super) fn open(profile: MeasurementProfile) -> Self {
-        let file = (profile == MeasurementProfile::Full).then(|| {
+        let file = profile.host_timings().then(|| {
             let root = std::env::var_os("TIDEPOOL_TEST_ARTIFACT_ROOT")
                 .expect("owned measurement artifacts");
             File::create_new(std::path::Path::new(&root).join("operation-timings.jsonl"))
@@ -286,6 +410,14 @@ impl TimingFile {
             .expect("owned operation timings");
         let phases = &observation.boundaries_unix_ns;
         assert!(
+            matches!(observation.pending, PendingAdmission::Idle),
+            "unmatched compiler phase"
+        );
+        assert!(
+            !observation.compiler_admissions.is_empty(),
+            "missing compiler admissions"
+        );
+        assert!(
             phases["cell_prepare_started"] <= phases["world_output_admitted"]
                 && phases["world_output_admitted"] <= phases["cell_prepare_completed"]
                 && phases["cell_prepare_completed"] <= phases["native_item_bootstrap_started"]
@@ -302,6 +434,27 @@ impl TimingFile {
         let execution = prepare.execution.as_ref().expect("actual cell execution");
         assert_eq!(seal.execution.as_ref(), Some(execution));
         assert_eq!(native.execution.as_ref(), Some(execution));
+        let mut previous_end = None;
+        for checkout in &observation.resident_checkouts {
+            assert_eq!(checkout.execution.as_ref(), Some(execution));
+            assert!(
+                previous_end <= checkout.start_ns,
+                "overlapping resident checkouts"
+            );
+            assert!(
+                checkout.end_ns <= native.start_ns || checkout.start_ns >= native.end_ns,
+                "repeated bootstrap checkout"
+            );
+            previous_end = checkout.end_ns;
+        }
+        assert!(observation
+            .resident_checkouts
+            .first()
+            .is_some_and(|checkout| checkout.end_ns <= native.start_ns));
+        assert!(observation
+            .resident_checkouts
+            .last()
+            .is_some_and(|checkout| checkout.start_ns >= native.end_ns));
         assert!(
             !observation.image_registry.is_empty(),
             "native image decisions for this operation"

@@ -24,6 +24,16 @@ fn identified(admission_id: u64, request_ordinal: u64) {
         "compiler request identified");
 }
 
+fn preflight(elapsed_ms: u64) {
+    tracing::info!(target:"tidepool_extract_cmd::daemon", phase="compiler_preflight",
+        elapsed_ms, "compiler phase finished");
+}
+
+fn admitted(elapsed_ms: u64) {
+    tracing::info!(target:"tidepool_extract_cmd::endpoint", phase="compiler_transaction_admission",
+        transport="daemon", elapsed_ms, "compiler transaction admitted");
+}
+
 fn invocation(admission_id: u64, request_ordinal: u64) -> CompilerInvocation {
     CompilerInvocation {
         daemon_epoch: "a".repeat(64),
@@ -501,6 +511,57 @@ fn preparation_background_observations_have_a_hard_bound() {
 }
 
 #[test]
+fn display_measurement_rejects_unpaired_crossed_and_mistyped_compiler_timings() {
+    let clients = ClientRequests::for_profile(MeasurementProfile::Host);
+    let first = operation("one", "/root/A");
+    let second = operation("two", "/root/B");
+    clients.issue_display(&first, true);
+    clients.issue_display(&second, true);
+    let rejected = |f: &dyn Fn()| {
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).is_err());
+    };
+    tracing::subscriber::with_default(clients.subscriber(false), || {
+        dispatched(&first, "A");
+        dispatched(&second, "B");
+        let a = tracing::info_span!(target:"exomonad_actor::resident_actor", "cell", execution="A");
+        let b = tracing::info_span!(target:"exomonad_actor::resident_actor", "cell", execution="B");
+        preflight(42); // Unscoped events cannot supply either operation.
+        a.in_scope(|| {
+            rejected(&|| admitted(3));
+            rejected(&|| {
+                tracing::info!(target:"tidepool_extract_cmd::daemon",
+                phase="compiler_preflight", elapsed_ns=5_u64)
+            });
+            preflight(0);
+            rejected(&|| preflight(2));
+            rejected(&|| identified(7, 1));
+        });
+        b.in_scope(|| {
+            rejected(&|| admitted(7));
+            preflight(3);
+            admitted(7);
+            identified(8, 1);
+        });
+        a.in_scope(|| {
+            admitted(8);
+            rejected(&|| admitted(2));
+            identified(7, 1);
+            rejected(&|| identified(8, 2));
+            identified(7, 2);
+        });
+        b.in_scope(|| identified(8, 2));
+    });
+    assert_eq!(
+        clients.requests(&first),
+        [invocation(7, 1), invocation(7, 2)]
+    );
+    assert_eq!(
+        clients.requests(&second),
+        [invocation(8, 1), invocation(8, 2)]
+    );
+}
+
+#[test]
 fn display_measurement_filter_preserves_exact_native_and_host_owners() {
     use tidepool_toolchain::timing::InvocationTiming;
     fn expensive_value() -> u64 {
@@ -515,30 +576,42 @@ fn display_measurement_filter_preserves_exact_native_and_host_owners() {
     let first = operation("request-A", "/root/A");
     let second = operation("request-B", "/root/B");
     let setup = operation("setup", "/root");
-    for profile in [MeasurementProfile::Minimal, MeasurementProfile::Full] {
+    for profile in [
+        MeasurementProfile::Minimal,
+        MeasurementProfile::Host,
+        MeasurementProfile::Full,
+    ] {
         let clients = ClientRequests::for_profile(profile);
         clients.issue_display(&first, true);
         clients.issue_display(&second, true);
         clients.issue(&setup);
-        tracing::subscriber::with_default(clients.subscriber(true), || {
-            assert!(!tracing::enabled!(target:"foreign", tracing::Level::DEBUG));
-            assert_eq!(
-                tracing::enabled!(target:"exomonad_harness::timing", tracing::Level::DEBUG),
-                profile == MeasurementProfile::Full
-            );
-            dispatched(&first, "exec-A");
-            dispatched(&second, "exec-B");
-            dispatched(&setup, "exec-setup");
-            for (id, n) in [("exec-B", 42), ("exec-setup", 43), ("exec-A", 41)] {
-                let span = tracing::info_span!(target:"exomonad_actor::resident_actor", "cell", execution=id);
-                span.in_scope(|| {
+        tracing::subscriber::with_default(
+            clients.subscriber(profile == MeasurementProfile::Full),
+            || {
+                assert!(!tracing::enabled!(target:"foreign", tracing::Level::DEBUG));
+                assert_eq!(
+                    tracing::enabled!(target:"exomonad_harness::timing", tracing::Level::DEBUG),
+                    profile.host_timings()
+                );
+                dispatched(&first, "exec-A");
+                dispatched(&second, "exec-B");
+                dispatched(&setup, "exec-setup");
+                for (id, n) in [("exec-B", 42), ("exec-setup", 43), ("exec-A", 41)] {
+                    let span = tracing::info_span!(target:"exomonad_actor::resident_actor", "cell", execution=id);
+                    span.in_scope(|| {
+                    InvocationTiming::start_diagnostic_summary("runtime.resident_checkout", "before").finish(true);
                     tracing::info!(target:"exomonad_actor::workbench_phase", phase="cell_prepare_started","workbench phase");
                     // Production moves just the current cell_prepare span to
                     // the blocking pool, which must retain its cell ancestor.
                     let prepare = tracing::info_span!(target:"exomonad_actor::workbench_phase", "cell_prepare", source_bytes=5);
                     let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
                     prepare.in_scope(|| runtime.block_on(async {
-                        tidepool_runtime::spawn_blocking_in_span(move || identified(n, 1)).await.unwrap();
+                        tidepool_runtime::spawn_blocking_in_span(move || {
+                            preflight(n);
+                            admitted(n + 1);
+                            identified(n, 1);
+                            identified(n, 2);
+                        }).await.unwrap();
                     }));
                     tracing::debug!(target:"exomonad_harness::timing", output_certificate=?[0_u8;32],
                         compile_request=%"0123456789abcdef", "checked World cell output admitted");
@@ -553,13 +626,23 @@ fn display_measurement_filter_preserves_exact_native_and_host_owners() {
                     image_decision(n);
                     image_decision(n);
                     tracing::info!(target:"exomonad_actor::workbench_phase", phase="native_item_bootstrap_completed","workbench phase");
+                    for phase in ["allowance", "display"] {
+                        InvocationTiming::start_diagnostic_summary("runtime.resident_checkout", phase).finish(true);
+                    }
                     image_decision(n);
                     tracing::debug!(target:"foreign", ignored=%expensive_value(), "ignored");
                 });
-            }
-        });
-        assert_eq!(clients.requests(&first), [invocation(41, 1)]);
-        assert_eq!(clients.requests(&second), [invocation(42, 1)]);
+                }
+            },
+        );
+        assert_eq!(
+            clients.requests(&first),
+            [invocation(41, 1), invocation(41, 2)]
+        );
+        assert_eq!(
+            clients.requests(&second),
+            [invocation(42, 1), invocation(42, 2)]
+        );
         assert!(!clients.0.lock().timings.contains_key(&setup));
         if profile == MeasurementProfile::Minimal {
             assert!(clients.0.lock().timings.is_empty());
@@ -583,8 +666,21 @@ fn display_measurement_filter_preserves_exact_native_and_host_owners() {
             let timing = &row["timing"];
             assert_eq!(
                 timing["checked_world_request"],
-                serde_json::to_value(invocation(registry, 1)).unwrap()
+                serde_json::to_value(invocation(registry, 2)).unwrap()
             );
+            assert_eq!(
+                timing["compiler_admissions"],
+                json!([{
+                    "first_request":invocation(registry, 1),
+                    "preflight_ms":registry, "admission_ms":registry + 1,
+                }])
+            );
+            let checkouts = timing["resident_checkouts"].as_array().unwrap();
+            assert_eq!(checkouts.len(), 3);
+            for (checkout, phase) in checkouts.iter().zip(["before", "allowance", "display"]) {
+                assert_eq!(checkout["execution"], execution);
+                assert_eq!(checkout["phases"][0]["phase"], phase);
+            }
             for owner in ["prepare", "seal", "native"] {
                 assert_eq!(timing[owner]["execution"], execution);
             }
