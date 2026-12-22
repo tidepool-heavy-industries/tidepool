@@ -128,6 +128,13 @@ interfaces never select imports. Changing the selection requires a new scope. A 
 may reuse its inherited stored initial context as a serialization baseline after
 the graph checks store owner, domain, lineage and receipt identity. That receipt
 does not create a semantic declaration parent.
+
+The scope's exact declaration context comes from its issued projection. Keep
+request imports in the live World. A completed value or discard can acquire
+native code without publishing a declaration. On World eviction carry those
+exact native owners forward separately, then attach them to the next admitted
+primary. Native custody must never select lexical inputs or request imports.
+
 Installation creates fresh runtime execution observations and still resolves
 current lexical domains, generations, bindings and snapshots. Static plans
 must not retain runtime provenance or renderer owners: a renderer can retain its

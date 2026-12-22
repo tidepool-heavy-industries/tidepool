@@ -123,6 +123,87 @@ fn publish_observation(
 }
 
 #[test]
+fn completed_values_and_discards_preserve_the_issued_declaration() {
+    let root = tempfile::tempdir().unwrap();
+    let (mut resident, recipe, _recovery) = captured_session(root.path(), 9897, true);
+    let owner = owner("root/suffix");
+    let source = bootstrap_scope(&mut resident, &recipe, Some(&owner));
+    let execution = begin(&mut resident, &source, Some(&owner));
+    let scope = execution.private_scope();
+    let generation = execute_fixture_cell_for(
+        &mut resident,
+        &source,
+        &recipe,
+        &execution,
+        "answer :: Int\nanswer = 42",
+    )
+    .0;
+    let projection = resident
+        .state
+        .lib()
+        .log
+        .projection_at(generation)
+        .unwrap()
+        .clone();
+    let before = resident.state.compile_view_in(scope).unwrap();
+    let mut complete = |suffix| {
+        let (current, declarations, _) =
+            execute_fixture_cell_for(&mut resident, &source, &recipe, &execution, suffix);
+        assert!(declarations.is_empty());
+        assert_eq!(current, generation);
+        let selected = resident
+            .state
+            .lib()
+            .current_exact_context_in(scope)
+            .unwrap();
+        assert!(
+            Arc::ptr_eq(&selected, projection.context()),
+            "the {suffix:?} successor must retain the authenticated declaration projection"
+        );
+        resident.state.compile_view_in(scope).unwrap()
+    };
+    let with_binding = complete("let observed = answer + 1");
+    assert_ne!(before.visible_values(), with_binding.visible_values());
+    let discarded = complete("(observed :: Int)");
+    assert!(Arc::ptr_eq(&with_binding.projection, &discarded.projection));
+    // The action can advance native ownership without adding lexical names.
+    let action = complete("pure (observed :: Int)");
+    assert_eq!(action.visible_values(), discarded.visible_values());
+    let observed = resident.state.resolve_in(scope, "observed").unwrap().id;
+    let intent = resident.freeze_private_execution(&execution).unwrap();
+    let accepted = source_action_with_original(
+        &mut resident,
+        source.original_source().clone(),
+        |resident, report| {
+            let ExecutionPublication::Declarations(base) = resident
+                .state
+                .restage_execution_publication(owner.clone(), intent)
+                .unwrap()
+            else {
+                panic!("mixed declaration and value require paired publication")
+            };
+            certify(base, report)
+        },
+    );
+    assert_reused_projection(&accepted);
+    assert!(matches!(
+        resident
+            .state
+            .attempt_public_manifest(accepted.stage().unwrap(), &PublicationDecision::new())
+            .unwrap(),
+        PublicationAttempt::Settled(PublicManifestCommit::Durable)
+    ));
+    assert_eq!(
+        resident
+            .state
+            .resolve_in(source.scope(), "observed")
+            .unwrap()
+            .id,
+        observed
+    );
+}
+
+#[test]
 fn reservations_refill_and_unrelated_private_facts_preserve_certificate_through_reopen() {
     let root = tempfile::tempdir().unwrap();
     let (mut resident, recipe, recovery) = captured_session(root.path(), 9891, true);

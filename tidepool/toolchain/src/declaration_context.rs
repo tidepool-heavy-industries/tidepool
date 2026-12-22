@@ -5973,16 +5973,26 @@ impl WorldPrimaryInputs {
         &self,
         issued: &Arc<ExactDeclarationContext>,
     ) -> Result<Option<Self>, CompileError> {
+        self.native_completion_from_owners(
+            issued.owner.facts.producer,
+            issued.compiler_source_support().acquired_native_closures(),
+        )
+    }
+
+    /// Merge live and cold completion through the same owner check. The
+    /// retained occurrences carry their own exact artifact and group edges.
+    pub(crate) fn native_completion_from_owners(
+        &self,
+        producer: [u8; 32],
+        incoming: &crate::artifact_inventory::AcquiredNativeClosures,
+    ) -> Result<Option<Self>, CompileError> {
         let primary = &self.context;
-        if primary.owner.facts.producer == [0; 32]
-            || primary.owner.facts.producer != issued.owner.facts.producer
-        {
+        if primary.owner.facts.producer == [0; 32] || primary.owner.facts.producer != producer {
             return Err(failure(
                 "native completion differs from the primary compiler producer",
             ));
         }
         let held = self.inputs.source_support.acquired_native_closures();
-        let incoming = issued.compiler_source_support().acquired_native_closures();
         if incoming.is_empty() || held.same_held_owners(incoming) {
             crate::host_work::checkpoint()?;
             return Ok(None);
@@ -5990,7 +6000,7 @@ impl WorldPrimaryInputs {
         let support = self
             .inputs
             .source_support
-            .with_acquired_native_closures_from(issued.compiler_source_support())?;
+            .with_acquired_native_closures(incoming)?;
         // An older private result may be a strict subset of the public owner.
         if support.acquired_native_closures().same_held_owners(held) {
             return Ok(None);

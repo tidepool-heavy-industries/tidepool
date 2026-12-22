@@ -7644,7 +7644,7 @@ where
                     .lib()
                     .tips
                     .get(&scope)
-                    .and_then(|tip| tip.inspection_world.as_ref())
+                    .and_then(|tip| tip.inspection_world.live())
                     .filter(|association| Arc::ptr_eq(association, snapshot.association()))
                     .cloned()
                     .ok_or(SessionError::StaleStagedDeclaration)?;
@@ -7758,7 +7758,8 @@ where
                 .tips
                 .get_mut(&scope)
                 .expect("committed activation retains its private association")
-                .inspection_world = Some(after.clone());
+                .inspection_world
+                .install(after.clone());
             let write = prepared_write.committed(handle.raw().0, after);
             // This exact owner exists before acceptance or any later refusal.
             // Drop transfers unresolved cleanup to the resident queue.
@@ -8093,7 +8094,7 @@ where
             .lib()
             .tips
             .get(&scope)
-            .and_then(|tip| tip.inspection_world.clone())
+            .and_then(|tip| tip.inspection_world.live().cloned())
             .ok_or(SessionError::WorldCellPublicationBaseStale)?;
         // Fresh ID AND fresh name: this operation cannot retract a logical
         // head, nor retroactively classify a previously visible host binding.
@@ -8214,7 +8215,7 @@ where
                         .lib()
                         .tips
                         .get(&scope)
-                        .and_then(|tip| tip.inspection_world.as_ref())
+                        .and_then(|tip| tip.inspection_world.live())
                         .is_none_or(|live| !Arc::ptr_eq(live, &before))
                     {
                         Some("inspection world")
@@ -8249,7 +8250,8 @@ where
                     .tips
                     .get_mut(&scope)
                     .expect("validated private association")
-                    .inspection_world = Some(after.clone());
+                    .inspection_world
+                    .install(after.clone());
                 let retained = if hidden {
                     write.retain_private_hidden_mount(&self.state, execution.clone(), before, after)
                 } else {
@@ -8602,7 +8604,7 @@ where
                             .lib()
                             .tips
                             .get(&scope)
-                            .and_then(|tip| tip.inspection_world.clone())
+                            .and_then(|tip| tip.inspection_world.live().cloned())
                             .ok_or(SessionError::WorldCellPublicationBaseStale)?;
                         if !association
                             .base
@@ -8639,7 +8641,8 @@ where
                             .tips
                             .get_mut(&scope)
                             .expect("validated private association")
-                            .inspection_world = Some(updated);
+                            .inspection_world
+                            .install(updated);
                         Ok(())
                     })())
                 },

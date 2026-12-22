@@ -210,7 +210,7 @@ fn cold_world_acquisition_checks_original_before_capturing_source() {
         .lib()
         .tips
         .get(&scope)
-        .is_none_or(|tip| tip.inspection_world.is_none()));
+        .is_none_or(|tip| tip.inspection_world.live().is_none()));
 }
 
 #[test]

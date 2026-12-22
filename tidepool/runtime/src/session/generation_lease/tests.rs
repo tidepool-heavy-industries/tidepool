@@ -951,7 +951,7 @@ fn checked_declaration_refusal_preserves_prefix_then_installs_prepared_successor
     let projection = prefix.snapshot();
     let current = session.lib().tips[&private]
         .inspection_world
-        .as_ref()
+        .live()
         .expect("declaration adoption must publish its actual successor World");
     assert!(session.inspection_world_base_is_current(
         &current.base,

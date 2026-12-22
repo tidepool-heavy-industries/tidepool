@@ -6081,8 +6081,15 @@ impl CompilerSourceSupport {
         &self,
         incoming: &Self,
     ) -> Result<Self, CompileError> {
+        self.with_acquired_native_closures(incoming.acquired_native_closures())
+    }
+
+    pub(crate) fn with_acquired_native_closures(
+        &self,
+        incoming: &AcquiredNativeClosures,
+    ) -> Result<Self, CompileError> {
         let mut draft = self.reopen();
-        draft.append_acquired_closures(&incoming.native_closures)?;
+        draft.append_acquired_closures(incoming)?;
         draft.close()
     }
 

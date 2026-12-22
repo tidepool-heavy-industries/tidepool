@@ -739,11 +739,6 @@ fn real_world_value_selection_preserves_physical_owner_and_item_prefix() {
         .compiler_context()
         .compiler_source_support()
         .acquired_native_closures();
-    assert!(action
-        .compiler_context()
-        .compiler_source_support()
-        .acquired_native_closures()
-        .same_held_owners(issued));
     assert!(!issued.is_empty(), "effect must acquire new native support");
     assert!(!Arc::ptr_eq(
         before.world().restoration(),
@@ -766,6 +761,14 @@ fn real_world_value_selection_preserves_physical_owner_and_item_prefix() {
         .promote_private_bindings(&world, terminal.world(), 0, &progress, None, [])
         .unwrap();
     assert_eq!(published.logical_id(), terminal.world().logical_id());
+    settle(|| {
+        crate::compiler_world::assert_observation_completion(
+            action.world(),
+            &published,
+            issued,
+            &endpoint,
+        )
+    });
     let observation = crate::host_work::HostWorkObservation::new();
     let unchanged = observation
         .scope(|| {

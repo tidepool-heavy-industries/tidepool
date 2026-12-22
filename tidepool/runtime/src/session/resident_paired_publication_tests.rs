@@ -460,7 +460,7 @@ fn atomic_initial_source_world_recovers_its_generation_zero_selection() {
     assert!(Arc::ptr_eq(
         &resident.state.lib().tips[&scope]
             .inspection_world
-            .as_ref()
+            .live()
             .unwrap()
             .world,
         &issued_world
@@ -1050,7 +1050,8 @@ fn changed_public_source_family_history(fresh_private: bool) {
         .unwrap();
     let old_world = resident.state.lib().tips[&public]
         .inspection_world
-        .clone()
+        .live()
+        .cloned()
         .unwrap();
     let pending = resident
         .stage_published_source_original_selections_in(public, Vec::new())
@@ -1096,7 +1097,7 @@ fn changed_public_source_family_history(fresh_private: bool) {
         assert!(Arc::ptr_eq(
             resident.state.lib().tips[&public]
                 .inspection_world
-                .as_ref()
+                .live()
                 .unwrap(),
             &old_world
         ));
@@ -1129,7 +1130,7 @@ fn changed_public_source_family_history(fresh_private: bool) {
     assert!(Arc::ptr_eq(
         &resident.state.lib().tips[&public]
             .inspection_world
-            .as_ref()
+            .live()
             .unwrap()
             .world,
         &issued_world
@@ -3900,7 +3901,7 @@ fn expressions_allocate_no_bindings_across_publication_and_recovery() {
         assert_eq!(public_names, expected);
         let world_names = resident.state.lib().tips[&public]
             .inspection_world
-            .as_ref()
+            .live()
             .unwrap()
             .world
             .restoration()

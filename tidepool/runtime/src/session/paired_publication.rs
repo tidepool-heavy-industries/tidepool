@@ -673,7 +673,7 @@ impl PersistentSession {
             .lib()
             .tips
             .get(&admission.private_scope())
-            .and_then(|tip| tip.inspection_world.as_ref())
+            .and_then(|tip| tip.inspection_world.live())
             .ok_or(SessionError::WorldCellPublicationBaseStale)?
             .world
             .clone();
@@ -719,7 +719,7 @@ impl PersistentSession {
             .lib()
             .tips
             .get(&private_scope)
-            .and_then(|tip| tip.inspection_world.clone())
+            .and_then(|tip| tip.inspection_world.live().cloned())
             .ok_or(SessionError::WorldCellPublicationBaseStale)?;
         if !self.retained_world_base_is_current(
             &private_world.base,

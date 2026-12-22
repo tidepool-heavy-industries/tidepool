@@ -1602,9 +1602,19 @@ impl CompilerWorldLexicalSurface {
     }
 }
 
+/// Acquired native occurrences of a live World, independent of its compiler
+/// namespace, request-only imports, binding choices and scratch directory.
+/// Only the issuing World can supply these live owners after eviction.
+pub struct RetainedWorldCompletion {
+    producer: [u8; 32],
+    profile: [u8; 32],
+    closures: crate::artifact_inventory::AcquiredNativeClosures,
+}
+
 #[derive(Clone)]
 pub struct CompilerWorldOpenInputs {
     primary_context: Arc<ExactDeclarationContext>,
+    completion: Option<Arc<RetainedWorldCompletion>>,
     resources: WorldInputResources,
 }
 
@@ -1629,6 +1639,7 @@ impl CompilerWorldOpenInputs {
     ) -> Result<Self, CompileError> {
         Ok(Self {
             primary_context,
+            completion: None,
             resources: WorldInputResources {
                 support_receipts: Arc::default(),
                 support_facts: Arc::default(),
@@ -2241,6 +2252,24 @@ impl CompilerWorld {
         &self.restoration
     }
 
+    /// Keep exact completion custody when discarding the optional World.
+    /// Empty compiler-only Worlds need no auxiliary owner.
+    pub fn retain_native_completion(&self) -> Option<Arc<RetainedWorldCompletion>> {
+        let restoration = &self.restoration;
+        let closures = restoration
+            .primary_inputs
+            .context()
+            .compiler_source_support()
+            .acquired_native_closures();
+        (!closures.is_empty()).then(|| {
+            Arc::new(RetainedWorldCompletion {
+                producer: restoration.producer,
+                profile: restoration.profile,
+                closures: closures.clone(),
+            })
+        })
+    }
+
     /// Admit the original TYPE owners and protected lexical scaffold as one
     /// derived product of this held predecessor.
     pub fn with_observation_scaffold(
@@ -2458,9 +2487,9 @@ impl PrivateSettledFrontier {
     }
 }
 
-/// A successful checked item's next compiler state. The context is borrowed
-/// from the same World, so callers cannot pair a warm World with older cold
-/// restoration facts. Only checked item advancement issues this owner.
+/// A successful checked item's next compiler state, including its native
+/// completion. The active World is not the scope's declaration projection.
+/// Only checked item advancement issues this owner.
 pub struct CheckedWorldSuccessor {
     world: Arc<CompilerWorld>,
 }
@@ -2468,10 +2497,6 @@ pub struct CheckedWorldSuccessor {
 impl CheckedWorldSuccessor {
     pub fn world(&self) -> &Arc<CompilerWorld> {
         &self.world
-    }
-
-    pub fn compiler_context(&self) -> &Arc<ExactDeclarationContext> {
-        self.world.restoration.primary_inputs.context()
     }
 }
 
@@ -5257,6 +5282,16 @@ fn world_transport_fixture_value(
 }
 
 impl CompilerWorldOpenInputs {
+    /// A cold World gets lexical and TYPE authority from its own selected
+    /// primary. Only already-issued native completion survives the old World.
+    pub fn with_retained_completion(
+        mut self,
+        completion: Option<Arc<RetainedWorldCompletion>>,
+    ) -> Self {
+        self.completion = completion;
+        self
+    }
+
     fn prepare(
         self,
         endpoint: &crate::toolchain::AdmittedCompilerEndpoint,
@@ -5277,9 +5312,21 @@ impl CompilerWorldOpenInputs {
         producer: [u8; 32],
         profile: [u8; 32],
     ) -> Result<Arc<CompilerWorldRestoration>, CompileError> {
-        let primary = self
+        let mut primary = self
             .resources
             .capture_primary(&self.primary_context, producer)?;
+        if let Some(completion) = self.completion {
+            if completion.profile != profile {
+                return Err(source_failure(
+                    "native completion differs from the compiler profile",
+                ));
+            }
+            if let Some(advanced) =
+                primary.native_completion_from_owners(completion.producer, &completion.closures)?
+            {
+                primary = advanced;
+            }
+        }
         self.resources.prepare_for(primary, producer, profile)
     }
 }
@@ -5785,6 +5832,64 @@ fn ensure_world(
         .lock()
         .map_err(|_| source_failure("world realization lock poisoned"))? = Some(ready);
     Ok(reference)
+}
+
+#[cfg(test)]
+pub(crate) fn assert_observation_completion(
+    action: &CompilerWorld,
+    published: &CompilerWorld,
+    issued: &crate::artifact_inventory::AcquiredNativeClosures,
+    endpoint: &crate::toolchain::AdmittedCompilerEndpoint,
+) -> Result<(), CompileError> {
+    let action = action
+        .retain_native_completion()
+        .expect("effect acquired native code");
+    let held = published
+        .retain_native_completion()
+        .expect("publication retained completion");
+    assert!(action.closures.same_held_owners(issued));
+    assert!(held.closures.same_held_owners(issued));
+    let prior = &published.restoration.inputs;
+    let cold = crate::artifacts::ModuleCandidateOffer::compiler_world_inputs(
+        None,
+        prior.bindings.clone(),
+        prior.sources.clone(),
+        prior.lexical.clone(),
+    )?;
+    let empty = cold.clone().prepare(endpoint)?;
+    assert!(empty
+        .primary_inputs
+        .context()
+        .compiler_source_support()
+        .acquired_native_closures()
+        .is_empty());
+    let retained = cold.with_retained_completion(Some(held.clone()));
+    let restored = open_world(retained.clone(), endpoint)?;
+    assert_eq!(published.logical_id(), restored.logical_id());
+    assert!(restored
+        .retain_native_completion()
+        .expect("cold observation retained completion")
+        .closures
+        .same_held_owners(issued));
+    let mut producer = held.producer;
+    producer[0] ^= 1;
+    let mut profile = held.profile;
+    profile[0] ^= 1;
+    for (producer, profile) in [(producer, held.profile), (held.producer, profile)] {
+        let crossed = Arc::new(RetainedWorldCompletion {
+            producer,
+            profile,
+            closures: held.closures.clone(),
+        });
+        assert!(matches!(
+            retained
+                .clone()
+                .with_retained_completion(Some(crossed))
+                .prepare(endpoint),
+            Err(CompileError::ExtractFailed(_))
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(test)]

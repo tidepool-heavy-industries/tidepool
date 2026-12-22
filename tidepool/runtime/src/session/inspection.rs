@@ -3,10 +3,12 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use ciborium::value::Value as CborValue;
 use tempfile::TempDir;
 use tidepool_extract_cmd::ExtractCmd;
+use tidepool_toolchain::compiler_world::RetainedWorldCompletion;
 
 use crate::{timing, CompileError};
 
@@ -571,6 +573,46 @@ impl InspectionWorldBase {
     }
 }
 
+/// The live World owns completion while it is installed. Eviction retains
+/// just the issued native occurrences, independent of request imports or
+/// compiler scratch. A later cold open selects its own scope primary.
+#[derive(Clone, Default)]
+pub(super) enum ScopeWorld {
+    #[default]
+    Empty,
+    Retained(Arc<RetainedWorldCompletion>),
+    Live(Arc<InspectionWorldAssociation>),
+}
+
+impl ScopeWorld {
+    pub(super) fn live(&self) -> Option<&Arc<InspectionWorldAssociation>> {
+        match self {
+            Self::Live(association) => Some(association),
+            _ => None,
+        }
+    }
+
+    pub(super) fn completion(&self) -> Option<Arc<RetainedWorldCompletion>> {
+        match self {
+            Self::Empty => None,
+            Self::Retained(completion) => Some(completion.clone()),
+            Self::Live(association) => association.world.retain_native_completion(),
+        }
+    }
+
+    pub(super) fn install(&mut self, association: Arc<InspectionWorldAssociation>) {
+        *self = Self::Live(association);
+    }
+
+    pub(super) fn evicted(&self) -> Self {
+        self.completion().map_or(Self::Empty, Self::Retained)
+    }
+
+    pub(super) fn evict(&mut self) {
+        *self = self.evicted();
+    }
+}
+
 pub(super) enum InspectionWorldInputs {
     Published {
         world: std::sync::Arc<tidepool_toolchain::compiler_world::CompilerWorld>,
@@ -578,6 +620,7 @@ pub(super) enum InspectionWorldInputs {
             Option<std::sync::Arc<tidepool_toolchain::declaration_join::ExactDeclarationContext>>,
     },
     Cold {
+        completion: Option<Arc<RetainedWorldCompletion>>,
         primary:
             Option<std::sync::Arc<tidepool_toolchain::declaration_join::ExactDeclarationContext>>,
         bindings: tidepool_toolchain::compiler_world::VisibleWorldBindings,
@@ -764,6 +807,7 @@ fn acquire_compiler_world(
             }
         },
         InspectionWorldInputs::Cold {
+            completion,
             primary,
             bindings,
             lexical,
@@ -778,7 +822,8 @@ fn acquire_compiler_world(
             };
             let cold = tidepool_toolchain::artifacts::ModuleCandidateOffer::compiler_world_inputs(
                 primary, bindings, sources, lexical,
-            )?;
+            )?
+            .with_retained_completion(completion);
             let command = ExtractCmd::new().map_err(|error| CompileError::Io(error.into()))?;
             let endpoint = tidepool_toolchain::toolchain::AdmittedCompilerEndpoint::from_bound(
                 command.bind().map_err(CompileError::CompilerEndpoint)?,

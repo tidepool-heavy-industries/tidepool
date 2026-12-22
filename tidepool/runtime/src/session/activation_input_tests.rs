@@ -7543,7 +7543,7 @@ fn private_host_preparation_preserves_active_frontier_across_hidden_refusal_and_
     let world = |resident: &TestSession| {
         resident.state.lib().tips[&private]
             .inspection_world
-            .as_ref()
+            .live()
             .unwrap()
             .world
             .clone()
@@ -8107,7 +8107,7 @@ fn active_world_item_freeze_refusal_preserves_completion_and_publication() {
     resident.bootstrap_world(&recipe);
     let borrowed = resident.state.lib().tips[&resident.public_context().lexical_scope]
         .inspection_world
-        .as_ref()
+        .live()
         .unwrap()
         .clone();
     let execution = begin_fixture_execution(&mut resident);
@@ -8116,7 +8116,7 @@ fn active_world_item_freeze_refusal_preserves_completion_and_publication() {
             &borrowed.world,
             &resident.state.lib().tips[&execution.private_scope()]
                 .inspection_world
-                .as_ref()
+                .live()
                 .unwrap()
                 .world
         ),
@@ -8161,7 +8161,7 @@ fn active_world_item_freeze_refusal_preserves_completion_and_publication() {
         .unwrap();
     let private_world = resident.state.lib().tips[&execution.private_scope()]
         .inspection_world
-        .as_ref()
+        .live()
         .unwrap()
         .world
         .clone();
@@ -8178,7 +8178,7 @@ fn active_world_item_freeze_refusal_preserves_completion_and_publication() {
         &private_world,
         &resident.state.lib().tips[&execution.private_scope()]
             .inspection_world
-            .as_ref()
+            .live()
             .unwrap()
             .world
     ));
@@ -10181,7 +10181,7 @@ mod admission_pair_tests {
         .expect("the same preparation admits the genuine TEXT recipe before mutation");
         let world = resident.state.lib().tips[&private]
             .inspection_world
-            .as_ref()
+            .live()
             .unwrap()
             .world
             .clone();
@@ -10199,7 +10199,7 @@ mod admission_pair_tests {
             &world,
             &resident.state.lib().tips[&private]
                 .inspection_world
-                .as_ref()
+                .live()
                 .unwrap()
                 .world
         ));

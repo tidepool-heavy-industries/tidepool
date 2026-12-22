@@ -1959,7 +1959,7 @@ impl PersistentSession {
             .lib()
             .tips
             .get(&scope)
-            .and_then(|state| state.inspection_world.as_ref())
+            .and_then(|state| state.inspection_world.live())
             .filter(|association| {
                 self.inspection_world_base_is_current(&association.base, source, original_source)
             })
@@ -2083,6 +2083,11 @@ impl PersistentSession {
                 ),
             },
             inputs: InspectionWorldInputs::Cold {
+                completion: self
+                    .lib()
+                    .tips
+                    .get(&scope)
+                    .and_then(|tip| tip.inspection_world.completion()),
                 primary,
                 bindings,
                 lexical,
@@ -2263,7 +2268,7 @@ impl PersistentSession {
                                     source_sha256 = ?source.sha256(), scope = ?association.base.scope,
                                     "compiler world association installed");
                                 self.lib_mut().tips.entry(association.base.scope).or_default()
-                                    .inspection_world = Some(association.clone());
+                                    .inspection_world.install(association.clone());
                             }
                             true
                         },
@@ -2302,7 +2307,7 @@ impl PersistentSession {
                             .lib()
                             .tips
                             .get(&association.base.scope)
-                            .and_then(|state| state.inspection_world.as_ref())
+                            .and_then(|state| state.inspection_world.live())
                             .is_some_and(|installed| Arc::ptr_eq(installed, association))
                     {
                         return Err(SessionError::WrongPublicManifestTicket);
@@ -2335,11 +2340,6 @@ impl PersistentSession {
                 .copied()
                 .unwrap_or(0),
         })
-    }
-
-    pub(super) fn invalidate_compile_view_in(&self, scope: ScopeId) {
-        let replaced = self.compile_views.lock().remove(&scope);
-        drop(replaced);
     }
 
     fn scoped_compile_view_in(&self, scope: ScopeId) -> Option<Arc<CachedCompileView>> {
@@ -3132,7 +3132,7 @@ impl PersistentSession {
                     Err(SessionError::InitialNotebookFacadesChanged)
                 };
             }
-            if state.inspection_world.is_some() {
+            if state.inspection_world.live().is_some() {
                 return Err(SessionError::InitialNotebookFacadesChanged);
             }
         }
@@ -3428,7 +3428,7 @@ impl PersistentSession {
                 exact_context: recovered_context,
                 published_sources,
                 native_sources: Default::default(),
-                inspection_world: None,
+                inspection_world: Default::default(),
                 initial_facades,
             },
         );
@@ -3730,7 +3730,11 @@ impl PersistentSession {
                     .get(&target)
                     .map(|tip| tip.native_sources.clone())
                     .unwrap_or_default(),
-                inspection_world: None,
+                inspection_world: lib
+                    .tips
+                    .get(&target)
+                    .map(|tip| tip.inspection_world.evicted())
+                    .unwrap_or_default(),
                 initial_facades: lib.initial_facades_in(target).cloned(),
             },
         );
@@ -3881,7 +3885,7 @@ impl PersistentSession {
                 exact_context: context,
                 published_sources,
                 native_sources: Default::default(),
-                inspection_world: None,
+                inspection_world: Default::default(),
                 initial_facades,
             },
         );
@@ -4222,7 +4226,7 @@ impl PersistentSession {
             let public = lib
                 .tips
                 .get(&public_scope)
-                .and_then(|tip| tip.inspection_world.as_ref())
+                .and_then(|tip| tip.inspection_world.live())
                 .ok_or(SessionError::WorldCellPublicationBaseStale)?;
             let public_custody = public.base.observed_leases()?;
             if !self.retained_world_base_is_current(
@@ -4429,7 +4433,7 @@ impl PersistentSession {
         let live = lib
             .tips
             .get(&intent.private_scope())
-            .and_then(|state| state.inspection_world.as_ref());
+            .and_then(|state| state.inspection_world.live());
         if !live.is_some_and(|association| Arc::ptr_eq(association, &world.private))
             || !self.retained_world_base_is_current(
                 &world.private.base,
@@ -4461,7 +4465,7 @@ impl PersistentSession {
                     .lib
                     .as_ref()
                     .and_then(|lib| lib.tips.get(&ticket.public_scope))
-                    .and_then(|tip| tip.inspection_world.as_ref())
+                    .and_then(|tip| tip.inspection_world.live())
                 {
                     let current = public.base.observed_leases()?;
                     originals.push(current.original_source);
@@ -4656,7 +4660,7 @@ impl PersistentSession {
                 .lib()
                 .tips
                 .get(&ticket.public_scope)
-                .and_then(|tip| tip.inspection_world.as_ref())
+                .and_then(|tip| tip.inspection_world.live())
                 .ok_or(SessionError::WorldCellPublicationBaseStale)?;
             let public_custody = public.base.observed_leases()?;
             if !self.retained_world_base_is_current(
@@ -4823,7 +4827,7 @@ impl PersistentSession {
                     .expect("preflight library")
                     .tips
                     .get(&public_scope)
-                    .and_then(|tip| tip.inspection_world.as_ref())
+                    .and_then(|tip| tip.inspection_world.live())
                     .expect("prepared public World")
                     .world
                     .logical_id(),
@@ -4841,7 +4845,8 @@ impl PersistentSession {
                     lib.tips
                         .get_mut(&public_scope)
                         .expect("the prepared public World association exists")
-                        .inspection_world = Some(world);
+                        .inspection_world
+                        .install(world);
                 }
             });
         match &outcome {
@@ -10254,6 +10259,8 @@ impl PersistentSession {
                 },
                 observation: None,
                 inputs: super::inspection::InspectionWorldInputs::Cold {
+                    // This generation starts in a separately admitted empty scope.
+                    completion: None,
                     primary: Some(source.context.exact().clone()),
                     bindings: tidepool_toolchain::compiler_world::VisibleWorldBindings::from_published_bindings(
                         prepared.scope.0,
@@ -10467,7 +10474,7 @@ impl PersistentSession {
                 exact_context: None,
                 published_sources: Vec::new(),
                 native_sources: Default::default(),
-                inspection_world: None,
+                inspection_world: Default::default(),
                 initial_facades: None,
             });
         if let Some(source) = &source {
@@ -10558,7 +10565,8 @@ impl PersistentSession {
                         .tips
                         .get_mut(&scope)
                         .expect("committed notebook scope")
-                        .inspection_world = Some(world.association.clone());
+                        .inspection_world
+                        .install(world.association.clone());
                 }
                 on_visible(readiness.clone());
                 match receipt.installed_blocking() {

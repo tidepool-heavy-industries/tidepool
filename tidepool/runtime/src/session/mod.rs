@@ -803,7 +803,7 @@ impl PublicationViewWitness {
                         .lib()
                         .tips
                         .get(&scope)
-                        .and_then(|tip| tip.inspection_world.as_ref())
+                        .and_then(|tip| tip.inspection_world.live())
                         .is_some_and(|association| association.world.logical_id() == logical),
             ),
         }
@@ -1224,11 +1224,14 @@ pub struct SessionLib {
 #[derive(Clone, Default)]
 pub(crate) struct ScopeDeclarationState {
     pub(crate) tip: Generation,
+    /// Authenticated scope selection. A checked World may also carry
+    /// request-only imports and completion, neither of which chooses this
+    /// declaration projection or grants a stored receipt.
     pub(crate) exact_context: Option<recovery::ScopedCompilerContext>,
     pub(crate) published_sources:
         Vec<Arc<tidepool_toolchain::artifacts::PublishedSourceOriginalSelection>>,
     pub(crate) native_sources: resident::HistoricalNativeSources,
-    pub(crate) inspection_world: Option<Arc<inspection::InspectionWorldAssociation>>,
+    inspection_world: inspection::ScopeWorld,
     pub(crate) initial_facades: Option<lexical_projection::InitialDeclarationFacades>,
 }
 
@@ -2111,7 +2114,7 @@ impl SessionLib {
                 exact_context: context.map(recovery::ScopedCompilerContext::new),
                 published_sources: Vec::new(),
                 native_sources: Default::default(),
-                inspection_world: None,
+                inspection_world: Default::default(),
                 initial_facades: None,
             });
     }

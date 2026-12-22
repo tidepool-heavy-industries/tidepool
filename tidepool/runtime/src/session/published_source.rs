@@ -480,7 +480,7 @@ impl PersistentSession {
         let mut tip = self.lib().tips.get(&scope).cloned().unwrap_or_default();
         tip.tip = pending.admitted.declaration_tip;
         tip.exact_context = Some(context);
-        tip.inspection_world = Some(world.association.clone());
+        tip.inspection_world.install(world.association.clone());
         for source in pending.selections {
             tip.native_sources.retain_publication(&source);
             let selection = source.selection;

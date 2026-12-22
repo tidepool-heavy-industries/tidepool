@@ -576,23 +576,31 @@ fn finite_source_original_feeds_public_world_cells_after_prior_cutoff() {
         None,
     );
 
-    // The optional warm association owns no replacement for the cold Tip
-    // context. Rebuild through that actual context before demanding code again.
+    // Evict the active World. The scope keeps its exact lexical selection
+    // and the live occurrence owners needed for a cold activation.
     let context = resident
         .state
         .lib()
         .current_exact_context_in(public_b)
-        .expect("successful B items retain their completion-bearing context");
-    let association = resident
+        .expect("B retains the published source selection");
+    let world = &mut resident
         .state
         .lib_mut()
         .tips
         .get_mut(&public_b)
         .unwrap()
-        .inspection_world
-        .take()
-        .expect("the last successful item installed its actual successor");
-    drop(association);
+        .inspection_world;
+    let evicted = Arc::downgrade(&world.live().unwrap().world);
+    world.evict();
+    assert!(world.live().is_none());
+    assert!(
+        evicted.upgrade().is_none(),
+        "native custody cannot keep the compiler World alive"
+    );
+    assert!(
+        world.completion().is_some(),
+        "the checked package code survives eviction"
+    );
     assert!(Arc::ptr_eq(
         &context,
         &resident

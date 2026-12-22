@@ -1187,7 +1187,7 @@ impl PendingHostValueWrite {
                 .lib()
                 .tips
                 .get(&execution.private_scope())
-                .and_then(|tip| tip.inspection_world.as_ref())
+                .and_then(|tip| tip.inspection_world.live())
                 .is_none_or(|live| !Arc::ptr_eq(live, &before))
             || certified.name != binder.name
             || certified.var_id != binder.var_id
@@ -1345,7 +1345,7 @@ impl PendingHostValueWrite {
                 .lib()
                 .tips
                 .get(&self.scope)
-                .and_then(|tip| tip.inspection_world.as_ref())
+                .and_then(|tip| tip.inspection_world.live())
                 .is_some_and(|live| Arc::ptr_eq(live, &after))
         {
             return Err(SessionError::StaleStagedDeclaration);
@@ -1383,7 +1383,7 @@ impl PendingHostValueWrite {
                 .lib()
                 .tips
                 .get(&self.scope)
-                .and_then(|tip| tip.inspection_world.as_ref())
+                .and_then(|tip| tip.inspection_world.live())
                 .is_some_and(|live| Arc::ptr_eq(live, &after))
         {
             return Err(SessionError::StaleStagedDeclaration);
@@ -1462,7 +1462,7 @@ impl PendingHostValueWrite {
                 .lib()
                 .tips
                 .get(&self.scope)
-                .and_then(|tip| tip.inspection_world.as_ref())
+                .and_then(|tip| tip.inspection_world.live())
                 .is_some_and(|live| {
                     Arc::ptr_eq(&live.base.owner, session.admission_owner())
                         && live.base.epoch == session.admission_owner().epoch()
@@ -3247,7 +3247,7 @@ impl RuntimeCheckedPrefixSnapshot {
             .lib()
             .tips
             .get(&scope)
-            .and_then(|tip| tip.inspection_world.as_ref())
+            .and_then(|tip| tip.inspection_world.live())
         else {
             return Ok(false);
         };
@@ -4245,7 +4245,7 @@ impl CheckedTurnCompletion {
                     .lib()
                     .tips
                     .get(&scope)
-                    .and_then(|tip| tip.inspection_world.as_ref())
+                    .and_then(|tip| tip.inspection_world.live())
                     .ok_or(SessionError::MissingPublishedCompilerWorld(scope))?;
                 let source = self.prefix.admission.world_source_reference()?;
                 let original = self.prefix.admission.original_source()?;
@@ -4279,12 +4279,16 @@ impl CheckedTurnCompletion {
             // Keep all original issuer observations; never refresh their epochs.
             // Witness exhaustion disables reuse without losing installed-product
             // ownership through a new fallible postcommit check.
-            session
+            let world = &mut session
                 .lib_mut()
                 .tips
                 .get_mut(&scope)
                 .expect("checked installation preserves its admitted scope")
-                .inspection_world = refreshed;
+                .inspection_world;
+            match refreshed {
+                Some(association) => world.install(association),
+                None => world.evict(),
+            }
         }
         Ok(installed)
     }
@@ -4563,7 +4567,7 @@ fn prepare_checked_snapshot(
         .lib()
         .tips
         .get(&scope)
-        .and_then(|tip| tip.inspection_world.as_ref())
+        .and_then(|tip| tip.inspection_world.live())
         .is_none_or(|association| !Arc::ptr_eq(&association.world, state.snapshot().world()))
     {
         return Err(SessionError::StaleStagedDeclaration);
@@ -4624,11 +4628,7 @@ impl PreparedCheckedSnapshot {
                 .tips
                 .get_mut(&scope)
                 .expect("prepared capture scope");
-            tip.exact_context = Some(super::recovery::ScopedCompilerContext::new(
-                successor.compiler_context().clone(),
-            ));
-            tip.inspection_world = Some(association);
-            session.invalidate_compile_view_in(scope);
+            tip.inspection_world.install(association);
             Arc::new(world_checked_snapshot(
                 successor.world().clone(),
                 key,
@@ -5499,7 +5499,7 @@ impl PersistentSession {
                     .lib()
                     .tips
                     .get(&scope)
-                    .and_then(|tip| tip.inspection_world.as_ref())
+                    .and_then(|tip| tip.inspection_world.live())
                     .is_none_or(|association| !Arc::ptr_eq(&association.world, &predecessor))
                 {
                     return Err(SessionError::StaleStagedDeclaration);
@@ -5577,7 +5577,6 @@ impl PersistentSession {
                         },
                         world: Arc::clone(successor.world()),
                     });
-                    let context = Arc::clone(successor.compiler_context());
                     let next = Arc::new(world_checked_snapshot(
                         Arc::clone(successor.world()),
                         key,
@@ -5590,9 +5589,8 @@ impl PersistentSession {
                     ));
                     Ok(move |lib: &mut super::SessionLib| {
                         let tip = lib.tips.get_mut(&scope).expect("prepared declaration scope");
-                        tip.exact_context = Some(super::recovery::ScopedCompilerContext::new(context));
                         tip.native_sources.insert(authored_source);
-                        tip.inspection_world = Some(association);
+                        tip.inspection_world.install(association);
                         state.commit(next, &prefix.program);
                         if let Some((state, progress)) = lifecycle.as_mut().zip(progress) {
                             state.authored = progress;
@@ -6066,7 +6064,7 @@ impl PersistentSession {
         // inspection world. Borrowing private scopes never take this path.
         if self.has_lib() {
             if let Some(state) = self.lib_mut().tips.get_mut(&scope) {
-                state.inspection_world = None;
+                state.inspection_world.evict();
             }
         }
     }
@@ -6325,7 +6323,7 @@ impl PersistentSession {
                 self.lib()
                     .tips
                     .get(&scope)
-                    .and_then(|tip| tip.inspection_world.as_ref())
+                    .and_then(|tip| tip.inspection_world.live())
                     .is_none_or(|association| !Arc::ptr_eq(association, preparation.association()))
             })
         {
@@ -6464,7 +6462,7 @@ impl PersistentSession {
             .lib()
             .tips
             .get(&scope)
-            .and_then(|tip| tip.inspection_world.as_ref())
+            .and_then(|tip| tip.inspection_world.live())
             .cloned()
             .ok_or(SessionError::MissingPublishedCompilerWorld(scope))?;
         let original_source = execution.original_source()?;
@@ -6784,7 +6782,7 @@ impl PersistentSession {
                     .lib()
                     .tips
                     .get(&execution.private_scope())
-                    .and_then(|tip| tip.inspection_world.as_ref())
+                    .and_then(|tip| tip.inspection_world.live())
                     .is_none_or(|current| !Arc::ptr_eq(current, &association))
             {
                 return Err(SessionError::StaleStagedDeclaration);
@@ -6793,7 +6791,8 @@ impl PersistentSession {
                 .tips
                 .get_mut(&execution.private_scope())
                 .expect("validated private World association")
-                .inspection_world = Some(successor_association.clone());
+                .inspection_world
+                .install(successor_association.clone());
             for (id, disposition) in &processed {
                 state.unapplied_visible_hosts.remove(id);
                 tracing::debug!(target: "tidepool::session::private_host_mount",
@@ -7009,7 +7008,7 @@ impl PersistentSession {
             .require_lib()?
             .tips
             .get(&public_scope)
-            .and_then(|state| state.inspection_world.as_ref())
+            .and_then(|state| state.inspection_world.live())
             .map(|association| association.base.source.clone())
             .ok_or(SessionError::MissingPublishedCompilerWorld(public_scope))?;
         self.begin_world_private_execution(public_scope, &source, &original_source)
@@ -7033,7 +7032,7 @@ impl PersistentSession {
             .require_lib()?
             .tips
             .get(&public_scope)
-            .and_then(|state| state.inspection_world.as_ref())
+            .and_then(|state| state.inspection_world.live())
             .filter(|association| {
                 self.inspection_world_base_is_current(&association.base, source, original_source)
             })
@@ -7194,7 +7193,8 @@ impl PersistentSession {
                                 .tips
                                 .entry(private_scope)
                                 .or_default()
-                                .inspection_world = Some(association);
+                                .inspection_world
+                                .install(association);
                             Ok(())
                         },
                     )
@@ -7332,7 +7332,7 @@ impl PersistentSession {
             .lib()
             .tips
             .get(&scope)
-            .and_then(|tip| tip.inspection_world.as_ref())
+            .and_then(|tip| tip.inspection_world.live())
             .is_none_or(|association| !Arc::ptr_eq(association, snapshot.association()))
         {
             Some("preparation association")
@@ -7456,7 +7456,7 @@ impl PersistentSession {
             None => library
                 .tips
                 .get(&scope)
-                .and_then(|state| state.inspection_world.as_ref())
+                .and_then(|state| state.inspection_world.live())
                 .cloned()
                 .ok_or(SessionError::MissingPublishedCompilerWorld(scope))?,
         };
