@@ -3184,7 +3184,6 @@ pub struct RuntimeCheckedPrefixSnapshot {
     session_root: PathBuf,
     visibility: PublicVisibilitySnapshot,
     interfaces: CheckedInterfaces,
-    native_shares: Vec<SourceLeaseKey>,
     scoped_inputs: ScopedResolvedInputs,
     compiler_prefix: tidepool_toolchain::checked_cell::ExactCompiledPrefix,
     digest: [u8; 32],
@@ -3261,7 +3260,7 @@ impl RuntimeCheckedPrefixSnapshot {
         self.interfaces.iter()
     }
     pub fn native_shares(&self) -> &[SourceLeaseKey] {
-        &self.native_shares
+        &self.visibility.source_instances
     }
     /// The original baseline remains available independently of settlements.
     pub fn admitted_retained_imports(&self) -> impl Iterator<Item = (&SymbolIdentity, u64)> {
@@ -4658,7 +4657,6 @@ fn world_checked_snapshot(
     admission: [u8; 32],
     scoped_inputs: ScopedResolvedInputs,
 ) -> RuntimeCheckedPrefixSnapshot {
-    let native_shares = visibility.source_instances.clone();
     let mut digest = blake3::Hasher::new();
     let mut frame = |bytes: &[u8]| {
         digest.update(&(bytes.len() as u64).to_le_bytes());
@@ -4687,7 +4685,7 @@ fn world_checked_snapshot(
     frame(&interfaces.commitment);
     frame(b"actual-native-imports");
     frame(&scoped_inputs.commitment);
-    for key in &native_shares {
+    for key in visibility.source_instances.iter() {
         frame(b"native");
         frame(&key.instance.raw().to_le_bytes());
         frame(&key.value.0.to_le_bytes());
@@ -4698,7 +4696,6 @@ fn world_checked_snapshot(
         key,
         visibility,
         interfaces,
-        native_shares,
         scoped_inputs,
         compiler_prefix,
         digest: *digest.finalize().as_bytes(),

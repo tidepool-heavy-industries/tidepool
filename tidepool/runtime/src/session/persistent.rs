@@ -15,7 +15,7 @@ use std::sync::{
 };
 
 use tidepool_codegen::binding_table::{
-    BindingEntry, BindingScopeWitness, BindingTable, BindingTipId, SourceLeaseKey,
+    BindingEntry, BindingScopeWitness, BindingTable, BindingTipId, SourceLeaseKey, SourceLeaseKeys,
 };
 use tidepool_codegen::machine::{CancelHandle, MachineDisposition};
 #[cfg(test)]
@@ -2997,12 +2997,7 @@ impl PersistentSession {
             .map(|(name, id, _)| (name.0, id))
             .collect::<Vec<_>>();
         bindings.sort_by(|a, b| a.0.cmp(&b.0));
-        let mut source_instances = self
-            .bindings
-            .source_instance_keys_in(&self.scopes, scope)
-            .into_iter()
-            .collect::<Vec<_>>();
-        source_instances.sort();
+        let source_instances = self.bindings.source_instance_keys_in(&self.scopes, scope);
         let visibility = super::PublicVisibilitySnapshot {
             scope,
             epoch: next_epoch,
@@ -3403,12 +3398,7 @@ impl PersistentSession {
             .map(|(name, entry)| (name.0.clone(), entry.id))
             .collect();
         bindings.sort_by(|a, b| a.0.cmp(&b.0));
-        let mut source_instances: Vec<_> = self
-            .bindings
-            .source_instance_keys_in(&self.scopes, scope)
-            .into_iter()
-            .collect();
-        source_instances.sort();
+        let source_instances = self.bindings.source_instance_keys_in(&self.scopes, scope);
         Some(super::PublicVisibilitySnapshot {
             scope,
             epoch: self
@@ -4301,29 +4291,12 @@ impl PersistentSession {
         write_ids: Vec<SessionVarId>,
         source_keys: Vec<SourceLeaseKey>,
     ) -> Result<PublicManifestBase, SessionError> {
-        self.snapshot_publication_target(
+        self.snapshot_publication_target_with_world(
             Some(owner),
             public_scope,
             private_scope,
             write_ids,
-            source_keys,
-        )
-    }
-
-    pub(super) fn snapshot_publication_target(
-        &self,
-        owner: Option<RecoveryPublicOwner>,
-        public_scope: ScopeId,
-        private_scope: ScopeId,
-        write_ids: Vec<SessionVarId>,
-        source_keys: Vec<SourceLeaseKey>,
-    ) -> Result<PublicManifestBase, SessionError> {
-        self.snapshot_publication_target_with_world(
-            owner,
-            public_scope,
-            private_scope,
-            write_ids,
-            source_keys,
+            SourceLeaseKeys::from_unsorted(source_keys),
             None,
         )
     }
@@ -4334,7 +4307,7 @@ impl PersistentSession {
         public_scope: ScopeId,
         private_scope: ScopeId,
         write_ids: Vec<SessionVarId>,
-        mut source_keys: Vec<SourceLeaseKey>,
+        source_keys: SourceLeaseKeys,
         world: Option<&super::paired_publication::WorldExecutionIntent>,
     ) -> Result<PublicManifestBase, SessionError> {
         if !self.scopes.is_live(public_scope) {
@@ -4364,8 +4337,6 @@ impl PersistentSession {
                 .durable_graph
                 .as_ref()
                 .and_then(|state| state.graph.resident_surface(owner));
-            source_keys.sort_unstable();
-            source_keys.dedup();
             self.recovery_source_instances(
                 previous.as_deref(),
                 &expected_public.source_instances,
@@ -7006,12 +6977,16 @@ pub(super) mod checkpoint_scope_tests {
             .unwrap();
         let borrowed = session.mint_detached_scope(a).unwrap();
         let borrowed_lease = session.prepared_lexical_scope_lease(borrowed).unwrap();
-        for (scope, keys) in [(a, &keys_a), (b, &keys_b)] {
-            let staged = session
+        for (scope, capture, keys) in [(a, capture_a, &keys_a), (b, capture_b, &keys_b)] {
+            let frozen = session.public_visibility_snapshot_in(capture).unwrap();
+            let publication = session
                 .snapshot_publication(owner.clone(), public, scope, vec![], keys.to_vec())
-                .unwrap()
-                .stage()
                 .unwrap();
+            assert!(std::ptr::eq(
+                &*frozen.source_instances,
+                &*publication.semantic.expected_private.source_instances,
+            ));
+            let staged = publication.stage().unwrap();
             assert!(matches!(
                 session
                     .attempt_public_manifest(staged, &PublicationDecision::new())
@@ -7019,6 +6994,8 @@ pub(super) mod checkpoint_scope_tests {
                     .unwrap(),
                 PublicManifestCommit::Durable
             ));
+            let current = session.public_visibility_snapshot_in(scope).unwrap();
+            assert!(std::ptr::eq(&*frozen.source_instances, &*current.source_instances));
         }
         assert_eq!(
             session
@@ -7043,6 +7020,12 @@ pub(super) mod checkpoint_scope_tests {
         let unchanged = session
             .snapshot_publication(owner.clone(), public, a, vec![], overlapping)
             .unwrap();
+        assert_eq!(unchanged.source_keys, unchanged.semantic.expected_private.source_instances);
+        let before = session.public_visibility_snapshot_in(public).unwrap();
+        assert!(std::ptr::eq(
+            &*before.source_instances,
+            &*unchanged.semantic.expected_public.source_instances,
+        ));
         assert!(
             prior
                 .source_instances

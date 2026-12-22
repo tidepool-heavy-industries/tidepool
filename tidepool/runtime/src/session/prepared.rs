@@ -6286,7 +6286,7 @@ pub(super) mod tests {
         let published = session.public_visibility_snapshot_in(public).unwrap();
         assert_eq!(published.epoch, 1);
         assert_eq!(published.machine_incarnation, Some(incarnation));
-        assert_eq!(published.source_instances, keys.to_vec());
+        assert_eq!(&*published.source_instances, keys.as_slice());
         let graph = crate::session::recovery_test_fixture::graph(session.lib());
         let surface = graph
             .public_surfaces()
@@ -6340,11 +6340,11 @@ pub(super) mod tests {
 
         assert_eq!(session.retire_scope(private).roots_released, 0);
         assert_eq!(
-            session
+            &*session
                 .public_visibility_snapshot_in(public)
                 .unwrap()
                 .source_instances,
-            keys.to_vec()
+            keys.as_slice()
         );
         assert_eq!(session.retire_scope(public).roots_released, keys.len());
         // Retiring the leases releases their handles. Quiescence then retires

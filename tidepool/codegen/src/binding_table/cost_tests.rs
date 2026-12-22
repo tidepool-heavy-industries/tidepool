@@ -351,40 +351,9 @@ impl Scenario {
             scenario.bind(unrelated, format!("other_{index:03}"));
         }
         let count = n + baseline;
-        let code = crate::prepared_program::native_code_tests::prepare_closed(
-            tidepool_repr::native_code::NativeCodeBody::Home(image.group().code_identity()),
-            &ImageRegistry::new(),
-        );
-        let receipt = scenario
-            .machine
-            .install_shared_batch_with_leases(
-                (0..count)
-                    .map(|_| BatchProgram {
-                        image: Arc::clone(code.image()),
-                        imports: vec![],
-                    })
-                    .collect(),
-                (0..count)
-                    .map(|index| {
-                        BatchLeaseRequest::new(
-                            index,
-                            code.request(
-                                image.domain(),
-                                image
-                                    .group()
-                                    .exported_values()
-                                    .find(|(identity, _)| *identity == &binder.binder)
-                                    .unwrap()
-                                    .1,
-                            )
-                            .unwrap(),
-                        )
-                    })
-                    .collect(),
-            )
-            .unwrap();
+        let leases = scenario.install_sources(count, image, binder);
         let mut instances = HashSet::new();
-        for (index, lease) in receipt.leases.into_iter().enumerate() {
+        for (index, lease) in leases.into_iter().enumerate() {
             assert!(
                 instances.insert(lease.instance()),
                 "native installations are independent"
@@ -434,10 +403,58 @@ impl Scenario {
         scenario
     }
 
+    fn install_sources(
+        &mut self,
+        count: usize,
+        image: &DemandedImage,
+        binder: &SourceBinder,
+    ) -> Vec<NativeInstanceLease> {
+        let code = crate::prepared_program::native_code_tests::prepare_closed(
+            tidepool_repr::native_code::NativeCodeBody::Home(image.group().code_identity()),
+            &ImageRegistry::new(),
+        );
+        self.machine
+            .install_shared_batch_with_leases(
+                (0..count)
+                    .map(|_| BatchProgram {
+                        image: Arc::clone(code.image()),
+                        imports: vec![],
+                    })
+                    .collect(),
+                (0..count)
+                    .map(|index| {
+                        BatchLeaseRequest::new(
+                            index,
+                            code.request(
+                                image.domain(),
+                                image
+                                    .group()
+                                    .exported_values()
+                                    .find(|(identity, _)| *identity == &binder.binder)
+                                    .unwrap()
+                                    .1,
+                            )
+                            .unwrap(),
+                        )
+                    })
+                    .collect(),
+            )
+            .unwrap()
+            .leases
+    }
+
     fn release_sources(&mut self, sources: Vec<NativeInstanceLease>) {
         for token in sources {
             assert!(self.machine.release(token.handle()));
         }
+    }
+
+    fn checked_source_keys(&self, scope: ScopeId) -> SourceLeaseKeys {
+        let observed = self.table.source_instance_keys_in(&self.tree, scope);
+        let mut expected: Vec<_> = self.table.source_instance_keys_in_slow(&self.tree, scope).into_iter().collect();
+        expected.sort();
+        assert_eq!(&*observed, expected);
+        observed
     }
 }
 
@@ -715,33 +732,7 @@ fn growing_prefix_captures_measure_physical_lease_work_and_independent_readers()
 fn native_retraction_does_not_extend_last_owner_through_new_captures() {
     let (image, binder) = source_image();
     let mut scenario = Scenario::new(1, 0, &image, &binder);
-    let code = crate::prepared_program::native_code_tests::prepare_closed(
-        tidepool_repr::native_code::NativeCodeBody::Home(image.group().code_identity()),
-        &ImageRegistry::new(),
-    );
-    let receipt = scenario
-        .machine
-        .install_shared_batch_with_leases(
-            vec![BatchProgram {
-                image: Arc::clone(code.image()),
-                imports: vec![],
-            }],
-            vec![BatchLeaseRequest::new(
-                0,
-                code.request(
-                    image.domain(),
-                    image
-                        .group()
-                        .exported_values()
-                        .find(|(identity, _)| *identity == &binder.binder)
-                        .unwrap()
-                        .1,
-                )
-                .unwrap(),
-            )],
-        )
-        .unwrap();
-    let token = receipt.leases.into_iter().next().unwrap();
+    let token = scenario.install_sources(1, &image, &binder).pop().unwrap();
     let key = scenario
         .table
         .register_source_instance_in(&scenario.tree, scenario.child, token)
@@ -750,10 +741,10 @@ fn native_retraction_does_not_extend_last_owner_through_new_captures() {
     scenario
         .table
         .seed_detached_scope(&scenario.tree, scenario.child, older);
-    assert!(scenario
-        .table
-        .source_instance_keys_in(&scenario.tree, older)
-        .contains(&key));
+    let held = scenario.checked_source_keys(older);
+    let projection = Arc::downgrade(&held.0);
+    assert!(held.contains(&key));
+    assert!(Arc::ptr_eq(&held.0, &scenario.checked_source_keys(scenario.child).0));
     assert!(scenario
         .table
         .retire_source_instances_in(scenario.child, &[key.clone()])
@@ -763,12 +754,11 @@ fn native_retraction_does_not_extend_last_owner_through_new_captures() {
     scenario
         .table
         .seed_detached_scope(&scenario.tree, scenario.child, newer);
-    assert!(!scenario
-        .table
-        .source_instance_keys_in(&scenario.tree, newer)
-        .contains(&key));
+    assert!(!scenario.checked_source_keys(newer).contains(&key));
+    assert!(scenario.checked_source_keys(older).contains(&key));
     assert_eq!(scenario.machine.handle_count(), 2);
     scenario.tree.retire(older);
+    assert!(scenario.checked_source_keys(older).is_empty());
     let drained = scenario.table.drain_scope_with_sources(older);
     assert_eq!(
         drained.source_instances.len(),
@@ -777,6 +767,9 @@ fn native_retraction_does_not_extend_last_owner_through_new_captures() {
     );
     scenario.release_sources(drained.source_instances);
     assert_eq!(scenario.machine.handle_count(), 1);
+    assert!(held.contains(&key), "an observation does not own its lease");
+    drop(held);
+    assert!(projection.upgrade().is_none(), "no newer frame pins the prior observation");
     for scope in [scenario.parent, scenario.child, scenario.unrelated, newer] {
         scenario.tree.retire(scope);
         let drained = scenario.table.drain_scope_with_sources(scope);
@@ -790,16 +783,88 @@ fn native_retraction_does_not_extend_last_owner_through_new_captures() {
 }
 
 #[test]
+fn source_publication_preflight_reuses_frozen_membership() {
+    let (image, binder) = source_image();
+    // Hold the display workload's four visible bindings fixed as physical
+    // source custody grows to the observed 1,606 instances.
+    for count in [1_606, 4] {
+        let mut scenario = Scenario::new(4, 0, &image, &binder);
+        let public = scenario.parent;
+        if count > 4 {
+            for lease in scenario.install_sources(count - 4, &image, &binder) {
+                scenario.table.register_source_instance_in(&scenario.tree, public, lease).unwrap();
+            }
+        }
+        let source = scenario.tree.mint_isolated();
+        scenario.table.seed_detached_scope(&scenario.tree, public, source);
+        assert_eq!(scenario.table.iter_current_in(&scenario.tree, source).len(), 4);
+        let keys = scenario.checked_source_keys(public);
+        assert_eq!(keys.len(), count);
+        let (_, cost) = measure(|| {
+            let captured = scenario.table.source_instance_keys_in(&scenario.tree, source);
+            assert!(Arc::ptr_eq(&keys.0, &captured.0));
+            scenario
+                .table
+                .validate_exact_publication_in(&scenario.tree, source, public, &[], &captured)
+                .unwrap();
+        });
+        assert_eq!(
+            cost.allocated_bytes + cost.reallocated_bytes,
+            0,
+            "unchanged native custody expanded {count} keys: {cost:?}"
+        );
+        for scope in [public, source, scenario.child, scenario.unrelated] {
+            let drained = scenario.table.drain_scope_with_sources(scope);
+            scenario.release_sources(drained.source_instances);
+        }
+        assert_eq!(scenario.machine.handle_count(), 0);
+    }
+}
+
+#[test]
+fn overlapping_source_captures_diverge_on_addition_and_refuse_foreign_keys() {
+    let (image, binder) = source_image();
+    let mut scenario = Scenario::new(4, 0, &image, &binder);
+    let public = scenario.parent;
+    let left = scenario.child;
+    let right = scenario.tree.mint_isolated();
+    let common = scenario.checked_source_keys(public);
+    scenario.table.seed_detached_scope(&scenario.tree, public, right);
+    for (scope, lease) in [left, right].into_iter().zip(scenario.install_sources(2, &image, &binder)) {
+        assert!(Arc::ptr_eq(&common.0, &scenario.checked_source_keys(scope).0));
+        scenario.table.register_source_instance_in(&scenario.tree, scope, lease).unwrap();
+        let extended = scenario.checked_source_keys(scope);
+        assert_eq!(extended.len(), common.len() + 1);
+        assert!(common.iter().all(|key| extended.contains(key)));
+    }
+    assert!(Arc::ptr_eq(&common.0, &scenario.checked_source_keys(public).0));
+    let a = scenario.checked_source_keys(left);
+    let b = scenario.checked_source_keys(right);
+    assert_ne!(a, b);
+    assert_eq!(
+        scenario.table.validate_exact_publication_in(&scenario.tree, left, public, &[], &b),
+        Err(BindingPromotionError::MissingOrForeignSourceInstance)
+    );
+    let install = scenario.table.prepare_exact_publication_in(&scenario.tree, left, public, &[], &a).unwrap();
+    assert!(Arc::ptr_eq(&common.0, &scenario.checked_source_keys(public).0));
+    scenario.table.commit_exact_binding_promotion(install);
+    assert_eq!(scenario.checked_source_keys(public), a);
+    assert!(Arc::ptr_eq(&b.0, &scenario.checked_source_keys(right).0));
+    for scope in [left, right, public, scenario.unrelated] {
+        scenario.tree.retire(scope);
+        let drained = scenario.table.drain_scope_with_sources(scope);
+        scenario.release_sources(drained.source_instances);
+    }
+    assert_eq!(scenario.machine.handle_count(), 0);
+}
+
+#[test]
 fn prepared_source_promotion_installs_native_custody_without_allocation() {
     let (image, binder) = source_image();
     let mut scenario = Scenario::new(3, 0, &image, &binder);
     let source = scenario.parent;
     let target = scenario.unrelated;
-    let keys: Vec<_> = scenario
-        .table
-        .source_instance_keys_in(&scenario.tree, source)
-        .into_iter()
-        .collect();
+    let keys = scenario.table.source_instance_keys_in(&scenario.tree, source);
     let before = scenario
         .table
         .scope_snapshot(&scenario.tree, target)
@@ -829,7 +894,7 @@ fn prepared_source_promotion_installs_native_custody_without_allocation() {
         scenario
             .table
             .source_instance_keys_in(&scenario.tree, target),
-        keys.into_iter().collect()
+        keys
     );
     let drained = scenario.table.drain_scope_with_sources(source);
     scenario.release_sources(drained.source_instances);

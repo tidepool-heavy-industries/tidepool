@@ -294,7 +294,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use tidepool_codegen::binding_table::SourceLeaseKey;
+use tidepool_codegen::binding_table::SourceLeaseKeys;
 use tidepool_codegen::scope::ScopeId;
 use tidepool_repr::{Generation, SessionId, SessionModule, SessionVarId};
 
@@ -693,7 +693,7 @@ pub struct PublicVisibilitySnapshot {
     pub declaration_tip: Generation,
     pub machine_incarnation: Option<SessionId>,
     pub bindings: Vec<(String, SessionVarId)>,
-    pub source_instances: Vec<SourceLeaseKey>,
+    pub source_instances: SourceLeaseKeys,
     pub source_selection: Arc<tidepool_codegen::binding_table::BindingScopeSnapshot>,
 }
 
@@ -837,7 +837,7 @@ pub struct PublicManifestBase {
     public_scope: ScopeId,
     private_scope: ScopeId,
     write_ids: Vec<SessionVarId>,
-    source_keys: Vec<SourceLeaseKey>,
+    source_keys: SourceLeaseKeys,
     final_bindings: Vec<(String, SessionVarId)>,
     final_source_instances: recovery::RecoverySourceInstances,
 }
@@ -1535,7 +1535,7 @@ impl SessionLib {
         public_scope: ScopeId,
         private_scope: ScopeId,
         write_ids: Vec<SessionVarId>,
-        source_keys: Vec<SourceLeaseKey>,
+        source_keys: SourceLeaseKeys,
         final_bindings: Vec<(String, SessionVarId)>,
         final_source_instances: recovery::RecoverySourceInstances,
     ) -> Result<PublicManifestBase, SessionError> {

@@ -1637,9 +1637,7 @@ mod tests {
             .prepare_world_execution_selection_delta(&tree, disjoint_later, &later_completed)
             .unwrap();
         let later_keys = table
-            .source_instance_keys_in(&tree, disjoint_later)
-            .into_iter()
-            .collect::<Vec<_>>();
+            .source_instance_keys_in(&tree, disjoint_later);
         let later_prepared = table
             .prepare_exact_publication_in(&tree, disjoint_later, disjoint_public, &[], &later_keys)
             .unwrap();
@@ -1659,9 +1657,7 @@ mod tests {
             .prepare_world_execution_selection_delta(&tree, disjoint_private, &private_completed)
             .unwrap();
         let private_keys = table
-            .source_instance_keys_in(&tree, disjoint_private)
-            .into_iter()
-            .collect::<Vec<_>>();
+            .source_instance_keys_in(&tree, disjoint_private);
         let private_prepared = table
             .prepare_exact_publication_in(
                 &tree,
@@ -1743,9 +1739,7 @@ mod tests {
             .prepare_world_execution_selection_delta(&tree, conflict_later, &completed_later)
             .unwrap();
         let later_keys = table
-            .source_instance_keys_in(&tree, conflict_later)
-            .into_iter()
-            .collect::<Vec<_>>();
+            .source_instance_keys_in(&tree, conflict_later);
         let public_prepared = table
             .prepare_exact_publication_in(&tree, conflict_later, conflict_public, &[], &later_keys)
             .unwrap();
@@ -1766,9 +1760,7 @@ mod tests {
             .len();
         assert!(before >= 2);
         let private_keys = table
-            .source_instance_keys_in(&tree, conflict_private)
-            .into_iter()
-            .collect::<Vec<_>>();
+            .source_instance_keys_in(&tree, conflict_private);
         let prepared = table
             .prepare_exact_publication_in(
                 &tree,
