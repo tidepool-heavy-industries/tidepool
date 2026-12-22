@@ -13,6 +13,7 @@ module Tidepool.WorldSources
 import Control.Monad (forM_, unless)
 import qualified Data.ByteString as BS
 import Data.List (isPrefixOf, stripPrefix)
+import qualified Data.Map.Lazy as Lazy
 import qualified Data.Map.Strict as Map
 import GHC.Utils.Fingerprint (Fingerprint, fingerprintByteString)
 import System.FilePath
@@ -27,13 +28,15 @@ import qualified Tidepool.DependencyEvidence as Dependency
 
 data WorldSource = WorldSource !Int !FilePath !FilePath ArtifactBytes Fingerprint
 type Files = Map.Map FilePath WorldSource
-data WorldSources = WorldSources !BS.ByteString [(FilePath,Files)] !(Map.Map FilePath Files)
+data WorldSources = WorldSources !BS.ByteString [FilePath] !(Map.Map FilePath Files) !ModuleIndex
+data ModuleIndex = ModuleIndex !(Map.Map String ModuleSelection) [Files]
+data ModuleSelection = ModuleSelection Lookup Lookup
 
 sourceDomain :: WorldSources -> BS.ByteString
-sourceDomain (WorldSources domain _ _) = domain
+sourceDomain (WorldSources domain _ _ _) = domain
 
 sourceRoots :: WorldSources -> [FilePath]
-sourceRoots (WorldSources _ roots _) = map fst roots
+sourceRoots (WorldSources _ roots _ _) = roots
 
 sourceLabel, sourceRelative :: WorldSource -> FilePath
 sourceLabel (WorldSource _ _ label _ _) = label
@@ -88,7 +91,7 @@ worldSources domain inputs = do
       order = Map.keys labels
   unless (Map.size labels == length roots && not (or (zipWith isPrefixOf order (drop 1 order))))
     (Left "ambiguous World source roots")
-  pure (WorldSources domain roots labels)
+  pure (WorldSources domain (map fst roots) labels (indexModules (map snd roots)))
 
 -- Neither an obstructing file nor a directory proves absence. The receiving
 -- host requires a genuine negative witness for every earlier candidate.
@@ -97,13 +100,13 @@ data Lookup = Present WorldSource | Absent | Unavailable | Outside
 lookupSource :: WorldSources -> FilePath -> Maybe WorldSource
 -- Exact membership already proves canonical spelling. Both coordinates
 -- were checked at capture. Only lookupPath needs to classify a miss.
-lookupSource (WorldSources _ _ labels) path = do
+lookupSource (WorldSources _ _ labels _) path = do
   (prefix,files) <- Map.lookupLE path labels
   relative <- stripPrefix prefix path
   Map.lookup relative files
 
 lookupPath :: WorldSources -> FilePath -> Lookup
-lookupPath (WorldSources _ _ labels) path
+lookupPath (WorldSources _ _ labels _) path
   | not (canonical path) = Outside
   | Just (prefix,files) <- Map.lookupLE path labels
   , Just relative <- stripPrefix prefix path = lookupRelative files relative
@@ -131,21 +134,41 @@ moduleCandidates :: WorldSources -> String -> [FilePath]
 moduleCandidates namespace name =
   [root </> moduleStem name ++ ext | root <- sourceRoots namespace, ext <- sourceExtensions]
 
--- A SOURCE import first resolves the ordinary winner. Its boot file must
--- be adjacent to that exact source, even if an earlier orphan boot exists.
+-- The stem of a module has no dots. A file at a candidate path, or
+-- underneath a directory at that path, therefore shares the prefix up to
+-- the first dot. A file blocking a parent directory has no dots at all.
+-- A name absent from this finite index need only search roots that can
+-- contain such a parent. Never retain a caller's arbitrary negative queries.
+indexModules :: [Files] -> ModuleIndex
+indexModules roots = ModuleIndex selections possibleBlockers
+  where
+    selections = Lazy.fromList
+      [(name,selectModule roots name)
+      | files <- roots, path <- Map.keys files
+      , let (prefix,suffix) = break (== '.') path, not (null suffix)
+      , let name = map (\c -> if c == pathSeparator then '.' else c) prefix]
+    possibleBlockers = filter (any (notElem '.') . Map.keys) roots
+
 lookupModule :: WorldSources -> String -> Bool -> Lookup
-lookupModule sources@(WorldSources _ roots _) name boot
-  | pathSeparator `elem` name || isAbsolute stem || not (canonical stem) = Outside
-  | otherwise = choose [lookupRelative files (stem ++ ext)
-      | (_,files) <- roots, ext <- sourceExtensions]
+lookupModule (WorldSources _ _ _ (ModuleIndex selections possibleBlockers)) name boot =
+  case Map.findWithDefault (selectModule possibleBlockers name) name selections of
+    ModuleSelection regular sibling -> if boot then sibling else regular
+
+-- A SOURCE import requires the ordinary winner's own boot file. The
+-- captured root is still in hand, even after passing an earlier orphan.
+selectModule :: [Files] -> String -> ModuleSelection
+selectModule roots name
+  | pathSeparator `elem` name || isAbsolute stem || not (canonical stem) = both Outside
+  | otherwise = choose [(files,lookupRelative files (stem ++ ext))
+      | files <- roots, ext <- sourceExtensions]
   where
     stem = moduleStem name
-    choose [] = Absent
-    choose (Present file:_)
-      | boot = lookupPath sources (sourceLabel file ++ "-boot")
-      | otherwise = Present file
-    choose (Absent:rest) = choose rest
-    choose (other:_) = other
+    both result = ModuleSelection result result
+    choose [] = both Absent
+    choose ((_,Absent):rest) = choose rest
+    choose ((files,Present file):_) =
+      ModuleSelection (Present file) (lookupRelative files (sourceRelative file ++ "-boot"))
+    choose ((_,other):_) = both other
 
 data VerificationFailure
   = UnknownSource FilePath

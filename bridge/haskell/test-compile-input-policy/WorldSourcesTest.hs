@@ -4,6 +4,7 @@ import Control.Exception (bracket)
 import Control.Monad (forM_, unless, when)
 import qualified Data.ByteString as BS
 import Data.Either (isLeft, isRight)
+import Data.List (isPrefixOf)
 import Data.Maybe (isJust)
 import qualified Data.Map.Strict as Map
 import GHC.Utils.Fingerprint (fingerprintByteString)
@@ -20,6 +21,7 @@ worldSourcesTests :: TestTree
 worldSourcesTests = testGroup "immutable World sources"
   [ testCase "conflicting files and overlapping roots refuse at admission" admission
   , testCase "ordered lookup binds boot to the ordinary winner" search
+  , testCase "module selections agree with ordered search across captured layouts" selections
   , testCase "implicit resolutions distinguish obstruction and absence" verify
   , testCase "generated sources bind the issued file or resident bytes" generated
   ]
@@ -74,6 +76,49 @@ search = do
     case (lookupPath sources path,lookupSource sources path) of
       (Outside,Nothing) -> pure ()
       _ -> fail ("escaped namespace " ++ show path)
+
+data Selection = Chosen Int FilePath | Missing | Blocked | Invalid
+  deriving (Eq,Show)
+
+-- Independent linear scan. A path component can be obstructed by a file,
+-- or the candidate itself can be a directory. Either ends ordinary search.
+selections :: IO ()
+selections = do
+  let layouts =
+        [ [],["A"],["A/B"],["A/B.hs"],["A/B.lhs"],["A/B.hsig"],["A/B.lhsig"]
+        , ["A/B.hs-boot"],["A/B.hs","A/B.hs-boot"],["A/B.lhs","A/B.lhs-boot","A/B.hs-boot"]
+        , ["A/B.hs","A/B.hs-boot/Child"],["A/B.hs/Child"],["A/B.hs2"],["A/B.lhs/Child"]
+        , ["A/B.lhs","A/B.hs"],["A/B.hsig","A/B.hsig-boot"],["A/B/Ω+.hs"],["A.B.hs"] ]
+      orders = [] : [["A/Bx.hs"],["A"],["A/B.hs"]] : [[a,b] | a <- layouts, b <- layouts]
+      names = [("A","A"),("A.B","A/B"),("A.B.Ω+","A/B/Ω+"),("A.C","A/C"),("Unseen","Unseen")]
+      candidates stem = map (stem ++) [".hs",".lhs",".hsig",".lhsig"]
+      inspect i files path
+        | path `elem` files = Chosen i path
+        | any (\file -> (file ++ "/") `isPrefixOf` path || (path ++ "/") `isPrefixOf` file) files = Blocked
+        | otherwise = Missing
+      expected roots stem boot =
+        case dropWhile (== Missing)
+            [inspect i files path | (i,files) <- zip [0..] roots, path <- candidates stem] of
+          Chosen i path : _ | boot -> inspect i (roots !! i) (path ++ "-boot")
+          first : _ -> first
+          [] -> Missing
+      observe (Present file) = Chosen (sourceOrdinal file) (sourceRelative file)
+      observe Absent = Missing
+      observe Unavailable = Blocked
+      observe Outside = Invalid
+  forM_ orders $ \roots -> do
+    let tables = [("/r" ++ show i,Map.fromList [(file,BS.singleton (fromIntegral i)) | file <- files])
+                 | (i,files) <- zip [0::Int ..] roots]
+    sources <- either fail pure (worldSources domain tables)
+    let check name boot result = do
+          let actual = observe (lookupModule sources name boot)
+          unless (actual == result) (fail (show (roots,name,boot,result,actual)))
+    forM_ names $ \(name,stem) -> do
+      unless (moduleCandidates sources name == [root ++ "/" ++ path | (root,_) <- tables, path <- candidates stem])
+        (fail ("changed diagnostic candidate order " ++ show (roots,name)))
+      forM_ [True,False,True] $ \boot -> check name boot (expected roots stem boot)
+    forM_ ["","A/B","A..B","A.",".A","A\0B"] $ \name ->
+      forM_ [False,True] $ \boot -> check name boot Invalid
 
 verify :: IO ()
 verify = do
