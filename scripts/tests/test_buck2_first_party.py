@@ -567,12 +567,17 @@ sha2-0_11_0 = { package = "sha2", version = "=0.11.0" }
                 self.assertIn(module, families["owned"]["members"]["exclude_modules"])
 
     def test_impossible_exclusions_refuse_before_graph_publication(self):
-        generator = self.root / "scripts/buck2-first-party.py"
-        source = generator.read_text()
-        needle = '"exclude_modules": [*measurements, *live, "actor_host::embedded_recovery_tests::process_helpers", *browser]'
-        self.assertIn(needle, source)
-        generator.write_text(source.replace(needle,
-            '"exclude_modules": ["actor_host::embedded_policy::tests", *measurements, *live, "actor_host::embedded_recovery_tests::process_helpers", *browser]'))
+        # Mutate the contract at the validation boundary, independent of
+        # how the generator constructs the hosted family's selector lists.
+        with (self.root / "build/rust/execution-contract.py").open("a") as owner:
+            owner.write("""
+validate_unmodified_contract = validate_contract
+
+def validate_contract(data):
+    if "hosted" in data["families"]:
+        data["families"]["hosted"]["members"]["exclude_modules"].append("unrelated_suite")
+    return validate_unmodified_contract(data)
+""")
         self.write("exomonad/host/BUCK", "retained graph")
         result = self.generate("--package", "exomonad-host")
         self.assertNotEqual(result.returncode, 0)
@@ -812,8 +817,19 @@ sha2-0_11_0 = { package = "sha2", version = "=0.11.0" }
     def test_owned_compiler_lifecycle_declares_rooted_resources_only_for_its_case(self):
         metadata = json.loads(self.metadata.read_text())
         package = next(p for p in metadata["packages"] if p["name"] == "tidepool-extract-cmd")
-        self.write("tidepool/extract-cmd/tests/daemon_integration.rs",
-                   '#[test] #[ignore] fn owned_compiler_case_preserves_isolation_and_confirms_cleanup() {}')
+        lifecycle = "owned_compiler_case_preserves_isolation_and_confirms_cleanup"
+        self.write("tidepool/extract-cmd/tests/daemon_integration.rs", f"""
+#[test] fn portable_case() {{}}
+mod compiler_inputs {{ #[test] fn inputs() {{}} }}
+mod native_fairness {{
+    #[test] fn scheduling() {{}}
+    mod measurements {{ #[test] fn timing() {{}} }}
+}}
+mod rooted_controls {{
+    #[test] fn {lifecycle}() {{}}
+    mod process_helpers {{ #[test] fn child() {{}} }}
+}}
+""")
         package["targets"].extend(self.package("unused", "tidepool/extract-cmd", [
             ("daemon_integration", "test", "tests/daemon_integration.rs"),
         ])["targets"])
@@ -828,8 +844,28 @@ sha2-0_11_0 = { package = "sha2", version = "=0.11.0" }
         self.assertIn("//build/package:compiler_service_deployment", case["resources"])
         self.assertIn("TIDEPOOL_COMPILER_SERVICE_SOURCE_CONFIG", case["resource_env"])
         self.assertNotIn("LD_LIBRARY_PATH", case["resource_env"])
-        self.assertNotIn("TIDEPOOL_COMPILER_SERVICE_SOURCE_CONFIG", self.rule(
-            "tidepool/extract-cmd", "daemon_integration").get("resource_env", {}))
+        directory = "tidepool/extract-cmd"
+        contract = self.family_contract(directory, "daemon_integration_binary")
+        spec = importlib.util.spec_from_file_location("daemon_contract", self.root / "build/rust/execution-contract.py")
+        owner = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(owner)
+        cases = {
+            "portable_case": "portable",
+            "compiler_inputs::inputs": "pure",
+            "native_fairness::scheduling": "pure",
+            "native_fairness::measurements::timing": "measurements",
+            f"rooted_controls::{lifecycle}": "rooted",
+            "rooted_controls::process_helpers::child": "process_helpers",
+        }
+        self.assertEqual(owner.validate_discovery(contract, cases), cases)
+        self.assertEqual(case["execution_family"], cases[case["exact_tests"][0]])
+        for family in set(cases.values()):
+            rule = self.rule(directory, f"daemon_integration_{family}_tests", "tidepool_rust_test_cases")
+            self.assertEqual(rule["execution_family"], family)
+            self.assertEqual(rule["execution_contract"], case["execution_contract"])
+            rooted = family in ("rooted", "measurements", "process_helpers")
+            self.assertEqual("TIDEPOOL_COMPILER_SERVICE_SOURCE_CONFIG" in rule.get("resource_env", {}), rooted)
+            self.assertEqual("//build/package:compiler_service_deployment" in rule.get("resources", []), rooted)
         buck = self.root / "tidepool/extract-cmd/BUCK"
         declaration = next(line + '\n' for line in buck.read_text().splitlines() if line.startswith('load("//build/rust:defs.bzl"'))
         self.assertIn(declaration, buck.read_text())
