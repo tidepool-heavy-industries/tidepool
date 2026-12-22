@@ -5572,7 +5572,7 @@ mod tests {
                                 matches!(
                                     outcome,
                                     crate::session::ResidentOutcome::Completed { .. }
-                                        | crate::session::ResidentOutcome::BindingsCommitted { .. }
+                                        | crate::session::ResidentOutcome::CompletedWithoutResult { .. }
                                 ),
                                 "native completion: {outcome:?}"
                             );

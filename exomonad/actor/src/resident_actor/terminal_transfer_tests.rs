@@ -172,7 +172,7 @@ async fn resumed_reply_requires_publication_and_cannot_succeed_after_retirement(
         behavior.pending_program = Some(PendingActorProgram {
             transfer: None,
             resumption: ActorResumption::Program {
-                outcome: ResidentOutcome::BindingsCommitted { output: Vec::new() },
+                outcome: ResidentOutcome::CompletedWithoutResult { output: Vec::new() },
                 cleanup: None,
             },
         });

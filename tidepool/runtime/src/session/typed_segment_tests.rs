@@ -525,10 +525,8 @@ fn execute_semantic_cell(
                 }
                 let outcome =
                     source_action_with_original(resident, original.clone(), |resident, report| {
-                        if item.kind() != CheckedItemKind::Bind {
-                            resident.run_with_sites("expression_discard", compiled.code(), report)
-                        } else if bound.is_empty() {
-                            resident.run_with_sites(label, compiled.code(), report)
+                        if bound.is_empty() {
+                            resident.run_discarding_result(compiled.code(), report)
                         } else if bound.len() == 1 {
                             resident.run_bind_with_sites(
                                 &bound[0].name,
@@ -547,13 +545,13 @@ fn execute_semantic_cell(
                             )
                         }
                     })?;
-                if item.kind() == CheckedItemKind::Bind && bound.len() > 1 {
+                if bound.len() != 1 {
                     assert!(
                         matches!(
                             outcome,
-                            crate::session::ResidentOutcome::BindingsCommitted { .. }
+                            crate::session::ResidentOutcome::CompletedWithoutResult { .. }
                         ),
-                        "projected semantic bind must publish all original binders: {outcome:?}"
+                        "discarded and projected results require no presentation: {outcome:?}"
                     );
                 } else {
                     assert!(matches!(outcome, crate::session::ResidentOutcome::Completed { .. }),

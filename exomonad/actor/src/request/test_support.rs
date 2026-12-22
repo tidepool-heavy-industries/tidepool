@@ -246,7 +246,7 @@ impl Fixture {
         );
         assert!(matches!(
             installed.into_outcome().action.unwrap(),
-            ResidentOutcome::BindingsCommitted { .. }
+            ResidentOutcome::CompletedWithoutResult { .. }
         ));
         (root, resident, context)
     }

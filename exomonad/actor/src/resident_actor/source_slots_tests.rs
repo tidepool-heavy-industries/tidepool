@@ -127,7 +127,7 @@ impl Fixture {
         )
         .unwrap()
         .unwrap();
-        assert!(matches!(bound, ResidentOutcome::BindingsCommitted { .. }));
+        assert!(matches!(bound, ResidentOutcome::CompletedWithoutResult { .. }));
         self.roots.lock().push(root);
         (session, dependency)
     }

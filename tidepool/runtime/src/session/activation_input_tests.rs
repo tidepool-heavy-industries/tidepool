@@ -794,7 +794,7 @@ impl InputFixture {
         })
         .expect("install the checked native protocol receiver and Unit reply");
         assert!(
-            matches!(outcome, ResidentOutcome::BindingsCommitted { .. }),
+            matches!(outcome, ResidentOutcome::CompletedWithoutResult { .. }),
             "projected native binding completion: {outcome:?}"
         );
         publish_checked_fixture(&mut resident, &execution, binding_count);
@@ -1494,7 +1494,7 @@ fn request_receiver_capture_preserves_exact_authority_and_refusal_cleanup() {
         )
     })
     .unwrap();
-    assert!(matches!(outcome, ResidentOutcome::BindingsCommitted { .. }));
+    assert!(matches!(outcome, ResidentOutcome::CompletedWithoutResult { .. }));
     publish_checked_fixture(&mut resident, &execution, binders.len());
     resident.set_run_context(resident.public_context()).unwrap();
     resident.retire_scope(execution.private_scope());
@@ -2489,7 +2489,7 @@ fn resident_parcel_executes_evaluated_receive_value_after_producer_retirement() 
                 settlement
             ))
         .unwrap(),
-        ResidentOutcome::BindingsCommitted { .. }
+        ResidentOutcome::CompletedWithoutResult { .. }
     ));
 
     let submissions = tidepool_extract_cmd::extract_spawn_count();
@@ -2908,7 +2908,7 @@ fn shared_request_site_composes_but_demands_unique_original_preview_context() {
             )
         })
         .unwrap(),
-        ResidentOutcome::BindingsCommitted { .. }
+        ResidentOutcome::CompletedWithoutResult { .. }
     ));
     let receiver = source
         .retain_visible_binding_custody("sharedReceiver")

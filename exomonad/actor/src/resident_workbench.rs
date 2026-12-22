@@ -6513,7 +6513,7 @@ fn outcome_continuation_id(outcome: &ResidentOutcome) -> Option<String> {
             Some(hole.cont_id().to_owned())
         }
         ResidentOutcome::Completed { .. }
-        | ResidentOutcome::BindingsCommitted { .. }
+        | ResidentOutcome::CompletedWithoutResult { .. }
         | ResidentOutcome::SupersededReturn { .. } => None,
     }
 }
@@ -12709,11 +12709,7 @@ where
     let outcome = match (&placement, bound.as_slice()) {
         (tidepool_toolchain::checked_cell::CheckedPlannedCellSlot::Expression, [])
         | (tidepool_toolchain::checked_cell::CheckedPlannedCellSlot::Bind { .. }, []) => session
-            .run_with_sites(
-                "actor_interactive_discard_bind",
-                compiled.into_code(),
-                settlement,
-            ),
+            .run_discarding_result(compiled.into_code(), settlement),
         (tidepool_toolchain::checked_cell::CheckedPlannedCellSlot::Bind { value }, [binder]) => {
             session.run_bind_with_sites(
                 "actor_interactive_bind",
@@ -12959,31 +12955,23 @@ where
             result,
             bindings,
         } => settle_superseded_fragment(fragment, output, result, bindings),
-        ResidentOutcome::BindingsCommitted { output } => {
-            let bound_name = match &fragment.display {
-                WorkbenchDisplay::Binding { binders, .. } => Some(
-                    binders
-                        .iter()
-                        .map(|binder| binder.name.as_str())
-                        .collect::<Vec<_>>()
-                        .join(", "),
-                ),
-                WorkbenchDisplay::Discard
-                | WorkbenchDisplay::Expression
-                | WorkbenchDisplay::Tool
-                | WorkbenchDisplay::ToolDispatch => None,
-            };
-            let receipt = projected_binding_receipt(bound_name.as_deref(), &output)?;
+        ResidentOutcome::CompletedWithoutResult { output } => {
             let installed_bindings = match fragment.display {
                 WorkbenchDisplay::Binding { binders, .. } => {
-                    binders.into_iter().map(|binder| binder.name).collect()
+                    let names: Vec<_> = binders.into_iter().map(|binder| binder.name).collect();
+                    fragment.output.push(projected_binding_receipt(&names.join(", "), &output));
+                    names
                 }
-                WorkbenchDisplay::Discard
-                | WorkbenchDisplay::Expression
-                | WorkbenchDisplay::Tool
-                | WorkbenchDisplay::ToolDispatch => Vec::new(),
+                WorkbenchDisplay::Discard | WorkbenchDisplay::Expression => {
+                    fragment.output.extend(output);
+                    Vec::new()
+                }
+                WorkbenchDisplay::Tool | WorkbenchDisplay::ToolDispatch => {
+                    return Err(ResidentActorWorkbenchError::ActorProtocol(
+                        "tool completed without its requested result".into(),
+                    ));
+                }
             };
-            fragment.output.push(receipt);
             Ok(ResidentWorkbenchStep::Committed {
                 output: fragment.output.join("\n"),
                 value: None,
@@ -14505,7 +14493,7 @@ where
     ) -> Result<ResidentActorBoundary, ResidentActorWorkbenchError> {
         let (hole, request) = match outcome {
             ResidentOutcome::Completed { .. }
-            | ResidentOutcome::BindingsCommitted { .. }
+            | ResidentOutcome::CompletedWithoutResult { .. }
             | ResidentOutcome::SupersededReturn { .. } => {
                 return Ok(ResidentActorBoundary::Completed);
             }
@@ -15492,7 +15480,7 @@ where
                 ResidentOutcome::Deferred { hole, work, .. } => {
                     outcome = self.run_external(context.clone(), hole, work).await?;
                 }
-                ResidentOutcome::BindingsCommitted { .. }
+                ResidentOutcome::CompletedWithoutResult { .. }
                 | ResidentOutcome::SupersededReturn { .. } => {
                     return Err(ResidentActorWorkbenchError::ActorProtocol(
                         "shutdown completed with an unsupported checked return".into(),
@@ -18271,21 +18259,13 @@ fn observe_inspection_work<T>(
     }
 }
 
-fn projected_binding_receipt(
-    bound_name: Option<&str>,
-    output: &[String],
-) -> Result<String, ResidentActorWorkbenchError> {
-    let name = bound_name.ok_or_else(|| {
-        ResidentActorWorkbenchError::ActorProtocol(
-            "projected binding completed without binder metadata".into(),
-        )
-    })?;
+fn projected_binding_receipt(name: &str, output: &[String]) -> String {
     let mut receipt = format!("bound `{name}`");
     if !output.is_empty() {
         receipt.push_str("\n\nOutput:\n");
         receipt.push_str(&output.join("\n"));
     }
-    Ok(receipt)
+    receipt
 }
 
 #[cfg(test)]
@@ -36744,7 +36724,7 @@ let execution = Arc::new(execution);
             )
         })
         .unwrap();
-        assert!(matches!(outcome, ResidentOutcome::BindingsCommitted { .. }));
+        assert!(matches!(outcome, ResidentOutcome::CompletedWithoutResult { .. }));
         let intent = fixture_setup(&mut session, &fixture_source, |session| {
             session.freeze_private_execution(&execution).unwrap()
         });
@@ -38915,6 +38895,7 @@ let execution = Arc::new(execution);
                 panic!("sleep effect must suspend once");
             };
             let resumed = workbench_runner_for_test(&workbench).resume_unit(context.clone(), hole).await.expect("one effect resumes");
+            assert!(matches!(resumed, ResidentOutcome::CompletedWithoutResult { .. }));
             let settled = workbench.settle_item(context.clone(), *fragment, resumed).await.unwrap();
             let ResidentWorkbenchStep::Committed { output, value, installed_bindings, .. } = settled else {
                 panic!("one effect must complete the expression");

@@ -487,7 +487,7 @@ fn run_installed_program<U, H: DispatchEffect<U>>(
     )?;
     loop {
         match run {
-            PreparedRun::Done { value, .. } => return Ok(value),
+            PreparedRun::Done { value: Some(value), .. } => return Ok(value),
             PreparedRun::Deferred { id, work, .. } => {
                 let response = match work {
                     DeferredEffect::Blocking(work) => {
@@ -548,8 +548,8 @@ fn run_installed_program<U, H: DispatchEffect<U>>(
                     constructor,
                 }));
             }
-            PreparedRun::Projected { .. } => {
-                unreachable!("SettlePlan::Observe never produces a projected run")
+            PreparedRun::Done { value: None, .. } | PreparedRun::Projected { .. } => {
+                unreachable!("SettlePlan::Observe always presents a result")
             }
         }
     }

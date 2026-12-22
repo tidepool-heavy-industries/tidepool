@@ -3199,10 +3199,9 @@ pub enum ResidentOutcome {
         output: Vec<String>,
         result: EvalResult,
     },
-    /// A projected pattern bind completed and its named values were installed
-    /// in the resident lexical scope. Unlike an expression completion, this
-    /// operation has no result value of its own.
-    BindingsCommitted { output: Vec<String> },
+    /// Effects completed and any projected bindings were installed. The
+    /// caller requested no presentation of the return value.
+    CompletedWithoutResult { output: Vec<String> },
     /// An already-issued checked return completed after its exact source
     /// retirement. Its semantic result survives; captured bindings were discarded.
     SupersededReturn {
@@ -3423,7 +3422,7 @@ impl ResidentError {
     fn turn_finalization(outcome: ResidentOutcome, source: ResidentError) -> Self {
         let output = match outcome {
             ResidentOutcome::Completed { output, .. }
-            | ResidentOutcome::BindingsCommitted { output }
+            | ResidentOutcome::CompletedWithoutResult { output }
             | ResidentOutcome::SupersededReturn { output, .. }
             | ResidentOutcome::Suspended { output, .. }
             | ResidentOutcome::Deferred { output, .. } => output,
@@ -3508,6 +3507,7 @@ mod failure_layer_tests {
 /// remain bounded observations. The purpose follows a parked continuation.
 #[derive(Clone, Copy, Debug)]
 enum ResultObservation {
+    Discard,
     Presentation,
     Protocol,
 }
@@ -3915,7 +3915,7 @@ struct InstalledAdmittedTurn<'a> {
 pub(crate) enum PreparedRun {
     Done {
         handle: PreparedHandle,
-        value: HaskellValue,
+        value: Option<HaskellValue>,
     },
     /// A projected tuple split into one retained handle per binder.
     Projected { fields: Vec<PreparedHandle> },
@@ -3966,6 +3966,7 @@ fn hole_seed_of(
 /// The eval-thread preparation plan for a turn run in `mode`.
 fn settle_plan_of(mode: &PreparedTurnMode<'_>) -> SettlePlan {
     match mode {
+        PreparedTurnMode::Value(ResultObservation::Discard) => SettlePlan::Discard,
         PreparedTurnMode::Value(ResultObservation::Presentation) => SettlePlan::Observe,
         PreparedTurnMode::Value(ResultObservation::Protocol) => SettlePlan::Protocol,
         PreparedTurnMode::Binding { binder, .. } => SettlePlan::Bind(binder.tier),
@@ -3980,6 +3981,7 @@ fn settle_plan_of(mode: &PreparedTurnMode<'_>) -> SettlePlan {
 /// as-is, since a function cannot be observed without applying it.
 #[derive(Clone)]
 pub(crate) enum SettlePlan {
+    Discard,
     /// Observe the value and return it as the turn's result.
     Observe,
     /// Materialize a complete internal protocol value for typed decoding.
@@ -4508,18 +4510,19 @@ pub(crate) fn finish_prepared<H: DispatchEffect<O>, O>(
         settlement = resumed.settlement;
     };
     match plan {
+        SettlePlan::Discard => Ok(PreparedRun::Done { handle, value: None }),
         // Transient entries materialize their result under a bounded observation
         // budget. Cuts use the oversize sentinel without invalidating completed
         // effects; persistent bindings use Bind or Project below.
         SettlePlan::Observe => match engine.observe_bounded(program, handle) {
-            Ok(value) => Ok(PreparedRun::Done { handle, value }),
+            Ok(value) => Ok(PreparedRun::Done { handle, value: Some(value) }),
             Err(error) => {
                 engine.release(handle);
                 Err(error)
             }
         },
         SettlePlan::Protocol => match engine.observe_protocol(program, handle) {
-            Ok(value) => Ok(PreparedRun::Done { handle, value }),
+            Ok(value) => Ok(PreparedRun::Done { handle, value: Some(value) }),
             Err(error) => {
                 engine.release(handle);
                 Err(error)
@@ -4528,14 +4531,14 @@ pub(crate) fn finish_prepared<H: DispatchEffect<O>, O>(
         // Exhausting the observation budget does not invalidate a retained
         // binding or its completed effects. Keep the handle and report the cut.
         SettlePlan::Bind(ValueTier::ForceData) => match engine.observe(program, handle) {
-            Ok(value) => Ok(PreparedRun::Done { handle, value }),
+            Ok(value) => Ok(PreparedRun::Done { handle, value: Some(value) }),
             Err(error) if error.failure_facts().fallback().is_observation_budget() => {
                 Ok(PreparedRun::Done {
                     handle,
-                    value: HaskellValue::Con(
+                    value: Some(HaskellValue::Con(
                         tidepool_codegen::observation::OVERSIZE_SENTINEL,
                         Vec::new(),
-                    ),
+                    )),
                 })
             }
             Err(error) => {
@@ -4545,7 +4548,7 @@ pub(crate) fn finish_prepared<H: DispatchEffect<O>, O>(
         },
         SettlePlan::Bind(ValueTier::RetainOpaque) => Ok(PreparedRun::Done {
             handle,
-            value: HaskellValue::Con(tidepool_codegen::observation::CLOSURE_SENTINEL, Vec::new()),
+            value: Some(HaskellValue::Con(tidepool_codegen::observation::CLOSURE_SENTINEL, Vec::new())),
         }),
         SettlePlan::Project(tiers) => {
             let fields = engine.fields(handle, realm, tiers.len());
@@ -9407,6 +9410,20 @@ where
         self.run_transient_with_sites(name_hint, code, settlement)
     }
 
+    /// Run the effects and pattern match of a checked item with no captures.
+    /// The disposition follows the continuation through every suspension.
+    pub fn run_discarding_result(
+        &mut self,
+        code: TurnCode<'_>,
+        settlement: &mut dyn FnMut(crate::CompilerTransactionClose),
+    ) -> Result<ResidentOutcome, ResidentError> {
+        self.run_prepared(
+            code,
+            PreparedTurnMode::Value(ResultObservation::Discard),
+            settlement,
+        )
+    }
+
     fn validate_mounted_activation_input(
         &self,
         mounted: &MountedActivationInput,
@@ -10267,7 +10284,7 @@ where
                         settlement,
                     )?
                     .into_checked()?;
-                self.classify_parked(ParkedRun::CompletedProject, resumed, seed, provenance)
+                self.classify_parked(ParkedRun::CompletedValue(None), resumed, seed, provenance)
             }
             PreparedRun::Suspended {
                 id,
@@ -10345,7 +10362,7 @@ where
         measurement.advance("capture_settlement");
         if matches!(
             &outcome,
-            ResidentOutcome::Completed { .. } | ResidentOutcome::BindingsCommitted { .. }
+            ResidentOutcome::Completed { .. } | ResidentOutcome::CompletedWithoutResult { .. }
         ) {
             if let Some(captured) = captured {
                 let (ticket, values) = captured.into_parts();
@@ -10366,7 +10383,7 @@ where
                                 bindings,
                             }
                         }
-                        ResidentOutcome::BindingsCommitted { output } => {
+                        ResidentOutcome::CompletedWithoutResult { output } => {
                             ResidentOutcome::SupersededReturn {
                                 output,
                                 result: None,
@@ -11683,7 +11700,7 @@ where
             }
         }
         match outcome {
-            ParkedRun::CompletedValue(value) => {
+            ParkedRun::CompletedValue(Some(value)) => {
                 self.retire_resumed(resumed);
                 let output = self.captured.drain();
                 ResidentOutcome::Completed {
@@ -11691,9 +11708,9 @@ where
                     result: EvalResult::new(value, self.state.session_table().clone(), Vec::new()),
                 }
             }
-            ParkedRun::CompletedProject => {
+            ParkedRun::CompletedValue(None) => {
                 self.retire_resumed(resumed);
-                ResidentOutcome::BindingsCommitted {
+                ResidentOutcome::CompletedWithoutResult {
                     output: self.captured.drain(),
                 }
             }
@@ -12968,7 +12985,7 @@ mod authored_publication_tests {
         .unwrap();
         assert!(matches!(
             completed,
-            ResidentOutcome::BindingsCommitted { .. }
+            ResidentOutcome::CompletedWithoutResult { .. }
         ));
         assert_eq!(fixture.prefix.snapshot().compiler_prefix().next_item(), 1);
         assert!(fixture
@@ -17409,13 +17426,8 @@ mod host_binding_authority_tests {
 /// The result crossing the eval-thread boundary carries typed [`ValueHandle`]
 /// identities. The owning machine retains their values under the turn's
 /// resource scope until publication adopts them into ROOT.
-/// `CompletedProject` is the multi-binder lane; `CompletedRender` remains
-/// unreachable because resident turns do not use render parking. Live-payload
-/// presence is dropped because the payload itself is acquired explicitly from
-/// its frame.
 enum ParkedRun {
-    CompletedValue(HaskellValue),
-    CompletedProject,
+    CompletedValue(Option<HaskellValue>),
     Suspended {
         id: ContinuationId,
         request: HaskellValue,
