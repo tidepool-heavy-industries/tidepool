@@ -658,8 +658,11 @@ compilePreparedRequest request@(BoundCompilerRequest _ _ _ admitted _ _ _) targe
   authority <- acquirePreparedOutputAuthority request
   (completed,worklist) <- case (admitted,preparedOutputIntent request) of
     (AdmittedHeldCellPrepareOperation _,_) -> throwIO CheckedPurposeMismatch
-    (_,NativeOriginals) -> compileWithWorklist request selection retained purpose session path
-    (_,PortableExecutable) -> do
+    -- The observer starts a whole-product worklist before concrete output
+    -- roots are known. Preview support belongs to the final executable.
+    (_,NativeOriginals) | isNothing (boundRequestExactScope request >>= scopeActivationPreview) ->
+      compileWithWorklist request selection retained purpose session path
+    _ -> do
       completed <- compileBoundCompleted request selection retained purpose session path
       pure (completed,Nothing)
   route <- case target of

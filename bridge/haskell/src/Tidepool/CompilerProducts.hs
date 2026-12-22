@@ -92,7 +92,7 @@ import Tidepool.ImportAdmission
 import Tidepool.ExactScope
   ( WorldOriginalReference, WorldInputFacts, worldInputsProducer, worldInputsProfile, ExactScope , scopeProducerSha256, scopeSemanticSha256, scopeProducts, scopeRecipeOriginals, scopeExecutionOwners, scopeInterfaces, ExactScopeOriginal(..), ExactProduct(..), ExactOriginalGroup(..), scopeValueInterfaces
   , ExactScopeValidationReason(..), revalidateExactScopesAtWithOutputs
-  , originalCarrier, scopeHistoricalSourceRequirements, scopeAvailableNativeGroupObservations
+  , originalCarrier, scopeHistoricalSourceRequirements, scopeAvailableNativeGroupObservations, scopeActivationPreview
   , acquireWorldPackageRelation, chargeHeldProducts, FreshOutputSeals, freshOutputSealsFromWrites, freshOutputSealFacts, appendFreshOutputSeals, reuseWorldDependencyEncoding, writeWorldSourceSelection
   , ShippedSources, scopeInterfaceToken, canonicalProofInterfaceBody, canonicalProofOriginalBody, CanonicalInterfaceProof, CanonicalInterfaceAdmission(..), captureRecompiledMetadata, originalGroupFromProjected, ExactInterfaceEvidence(..), sameCanonicalCertificate)
 import Tidepool.ExecutionEncode
@@ -1162,10 +1162,16 @@ supportFinalization DeferredSupport = Nothing
 supportFinalization (CanonicalSupport original) = Just original
 supportFinalization (ExactSupport original) = Just original
 
-selectableSupport :: SupportSource -> Bool
-selectableSupport DeferredSupport = True
-selectableSupport CanonicalSupport{} = True
-selectableSupport ExactSupport{} = False
+-- Only a closed executable can issue support with partial coverage. A World
+-- stage and a pure activation renderer have different original issuers.
+data SupportDemand = CompleteSupport | WorldExecutable | ActivationExecutable
+  deriving (Eq)
+
+selectableSupport :: SupportDemand -> SupportSource -> Bool
+selectableSupport WorldExecutable DeferredSupport = True
+selectableSupport WorldExecutable CanonicalSupport{} = True
+selectableSupport ActivationExecutable ExactSupport{} = True
+selectableSupport _ _ = False
 
 -- The interface map used for acquisition includes newly admitted support.
 -- Keep its observation with the selection until the worklist settles.
@@ -1200,7 +1206,7 @@ observeOriginalProjectionWithRecovery collector cache executor retained auxiliar
     (completionCanonicalInterfaces inputs) retained owner
     "__original_projection" auxiliaryRoots json (completionJsonSourceOrigins inputs)
   let context = baseContext {projectionCurrentOriginals = basisOriginalBindings (completionNativeInputBasis inputs)}
-  worklist <- newOriginalProductWorklist (completionNativeInputBasis inputs) collector cache executor (Just (completionReuseContext inputs)) env exact interfaces context
+  worklist <- newOriginalProductWorklist CompleteSupport (completionNativeInputBasis inputs) collector cache executor (Just (completionReuseContext inputs)) env exact interfaces context
     (basisOriginalBinders (completionNativeInputBasis inputs)) (completionSourceOwners inputs) (completionSiblings inputs) Nothing
     (completionAcquiredCanonicalOriginals inputs)
   pure (PreparedModuleObserver (worklistObserve worklist) (worklistComplete worklist),worklist)
@@ -1256,18 +1262,26 @@ prepareOriginalProductsUsingCollectorWithReuse roots basis collector stable exec
       | otherwise -> throwIO WorldCellCorrupt
     Just PrivateCheckedOnlyOutputRoots -> private (const Set.empty)
     _ -> pure (Nothing,initial,Set.fromList . requiredOutputRoots <$> roots)
-  worklist <- newOriginalProductWorklist basis completedRaw cache executor reuse env exact interfaces context external
+  demand <- case sourceInputs of
+    Just inputs -> withPreparedWorldStageInputs inputs $ \_ facts _ ->
+      pure (if worldCellSingleExecutableStage facts then WorldExecutable else CompleteSupport)
+    Nothing
+      | Just (ExecutableOutputRoots entry [] _) <- roots
+      , entry == projectionEntry context
+      , Just _ <- exact >>= scopeActivationPreview -> pure ActivationExecutable
+      | otherwise -> pure CompleteSupport
+  worklist <- newOriginalProductWorklist demand basis completedRaw cache executor reuse env exact interfaces context external
     (Set.fromList (map pmModule originals)) siblings sourceInputs acquired
   worklistStart worklist demands originals
   (modules,products) <- worklistFinish worklist
   pure (modules,products {preparedPrivateDriver = driver})
 
-newOriginalProductWorklist :: StageNativeInputBasis -> OriginalProjectionCollector -> PreparedBodyCache -> CompilerExecutor
+newOriginalProductWorklist :: SupportDemand -> StageNativeInputBasis -> OriginalProjectionCollector -> PreparedBodyCache -> CompilerExecutor
   -> Maybe ReuseContext -> HscEnv -> Maybe ExactScope -> Map.Map ModuleName ModIface -> ProjectionContext
   -> Set.Set SymbolIdentity -> Set.Set Module -> Map.Map String Id
   -> Maybe WorldStageInputs
   -> Map.Map Module AdmittedFinalizedOriginal -> IO OriginalProductWorklist
-newOriginalProductWorklist pipelineBasis completedRaw cache executor reuse env exact interfaces context external sourceOwners frozenSiblings sourceInputs acquired = do
+newOriginalProductWorklist demand pipelineBasis completedRaw cache executor reuse env exact interfaces context external sourceOwners frozenSiblings sourceInputs acquired = do
   nativeBasis <- maybe (pure pipelineBasis) (admitPriorNative pipelineBasis) sourceInputs
   basis <- foldM admitCanonical nativeBasis (maybe [] stageCanonicalInputs sourceInputs)
   timing <- readTimingEnabled
@@ -1279,12 +1293,8 @@ newOriginalProductWorklist pipelineBasis completedRaw cache executor reuse env e
   admittedRef <- newIORef acquired
   attemptedRef <- newIORef Set.empty
   knownRef <- newIORef external
-  -- A preceding prologue has already supplied its certified native owners
-  -- through admitPriorNative. All executable roots arrive before settlement.
-  singleExecutable <- case sourceInputs of
-    Nothing -> pure False
-    Just inputs -> withPreparedWorldStageInputs inputs $ \_ facts _ ->
-      pure (worldCellSingleExecutableStage facts)
+  -- A preceding prologue has supplied its certified native owners through
+  -- admitPriorNative. All executable roots arrive before settlement.
   requestedRef <- newIORef Map.empty
   supportRef <- newIORef Map.empty
   let lookupCanonical = basisRecoverableCanonicalSource basis
@@ -1304,6 +1314,16 @@ newOriginalProductWorklist pipelineBasis completedRaw cache executor reuse env e
             _ -> Nothing
       report stage decision reason owner bytes = forM_ reuse $ \identity ->
         emitReuse timing identity stage decision reason owner 1 bytes
+      -- Imported native owners are never eligible for HOME emission. An
+      -- exact preview may reach an unissued group of an admitted carrier.
+      -- Leave that edge unresolved until executable projection distinguishes
+      -- a real dependency from a sibling of the generated entry.
+      acquireOriginal _ owner _ missing
+        | demand == ActivationExecutable
+        , Just (NativeInventory.ExactNativeModule _ product) <-
+            Map.lookup owner (NativeInventory.inputBasisImportedModules basis)
+        , all (all (`Set.notMember` missing) . originalBinders) (originalGroups product) =
+            pure Nothing
       acquireOriginal siblings owner producer missing = do
         _ <- either throwIO pure (homeModuleProjectionScope basis owner)
         local <- case sourceInputs of
@@ -1418,7 +1438,7 @@ newOriginalProductWorklist pipelineBasis completedRaw cache executor reuse env e
         forM_ sourceInputs $ \inputs -> withPreparedWorldStageInputs inputs $ \_ facts _ ->
           forM_ (worldCellDependencyBasis facts) $ \basis ->
             requireUnambiguousDependencySymbols basis reached
-        when singleExecutable $ do
+        when (demand /= CompleteSupport) $ do
           let byOwner = Map.fromListWith Set.union
                 [(owner,Set.singleton identity) | identity <- Set.toList reached
                   , let owner = symbolOwner identity
@@ -1487,7 +1507,7 @@ newOriginalProductWorklist pipelineBasis completedRaw cache executor reuse env e
               report PreparedBody ReuseWork
                 (if observation == PreparedBodyDisabled then CacheDisabled else Recovery)
                 version Nothing
-            selection <- if singleExecutable && selectableSupport source && Map.notMember owner admitted
+            selection <- if selectableSupport demand source && Map.notMember owner admitted
               then do
                 unless (pmModule original == owner) (throwIO WorldCellCorrupt)
                 beginSupportSelection basis completedRaw env selected context original
