@@ -195,8 +195,12 @@ Standalone toolchain APIs retain their resolution contract in
 
 Worker requests use `TPREQ033`. Field 57 acquires one world without source
 request fields; field 58 queries public module metadata through the same
-`CompilerRequest` executor admission. Fields 59 and 60 carry the held-world
-cell plan and preparation recipes. `TPCELLPLAN9` binds an operand semantic identity
+`CompilerRequest` executor admission. Field 64 projects the logical World,
+ordered lexical import lines and optional declaration module for syntax planning
+under the rooted worker's producer and parser flags. It neither acquires a World
+nor authorizes source selection. Field 60 re-parses the recipe against the held
+World and checks the plan and reserved slots before preparation. Field 59 is
+retired. `TPCELLPLAN9` binds an operand semantic identity
 (exposure and full selected reference including its row-fact CID), independent
 of request-local descriptor paths. Preparation verifies the descriptor SHA256
 and recomputes that identity after exact row/dependency admission, before
@@ -628,8 +632,8 @@ signatures supply the exact type authority.
 
 Parser receipts use `TPCELLPLAN3`, including the parser-owned
 action/let/recursive binding form. The parser-only `--cell-plan` operation
-supplies syntax decisions. Held-World planning uses `TPCELLPLAN8` and only parses
-the recipe; it does not compile imports or retain a plan cache. The receipt binds
+supplies syntax decisions. World cell planning uses `TPCELLPLAN9` and parses the
+recipe with its projected lexical syntax. The receipt binds
 the logical World, producer, recipe and operand seal, and survives END and worker
 replacement. Receiving admission validates its current physical realization
 separately, then reparses and checks the exact logical receipt and ordered slots.

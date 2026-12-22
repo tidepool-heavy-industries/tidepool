@@ -173,7 +173,7 @@ data BoundCompilerRequest = BoundCompilerRequest CompilerScope RequestOptions Ad
 data AdmittedCompilerOperation
   = AdmittedExactOperation (Maybe ExactScope)
   | AdmittedHeldQueryOperation (Maybe HeldWorldQueryBinding) WorldQueryRequest
-  | AdmittedHeldCellPlanOperation (Maybe HeldWorldQueryBinding) WorldCellPlanRequest
+  | AdmittedCellPlanOperation WorldCellPlanRequest
   | AdmittedHeldCellPrepareOperation HeldWorldCellPreparation
 
 data HeldWorldCellPreparation
@@ -232,9 +232,7 @@ withBoundCompilerRequestWithNativeDemand sink native compilerScope parsed use = 
         AdmittedWorldQuery question -> AdmittedHeldQueryOperation <$>
           scopedReadHeldWorld compilerScope (worldQueryIdentity question) (worldQueryRealization question)
           <*> pure question
-        AdmittedWorldCellPlan question -> AdmittedHeldCellPlanOperation <$>
-          scopedReadHeldWorld compilerScope (worldCellPlanIdentity question) (worldCellPlanRealization question)
-          <*> pure question
+        AdmittedWorldCellPlan question -> pure (AdmittedCellPlanOperation question)
         AdmittedWorldCellPrepare question -> do
           validation <- scopedValidateWorldCell compilerScope grant executor question
           let preparation = case validation of
@@ -264,7 +262,7 @@ compileBoundCompleted (BoundCompilerRequest scope args _ admitted grant executor
       (maybe normalizedPurpose (ExactScopeCompile normalizedPurpose) exact) session path
       (optionIncludes args) (optionBuildProductsDir args)
     AdmittedHeldQueryOperation _ _ -> throwIO CheckedPurposeMismatch
-    AdmittedHeldCellPlanOperation _ _ -> throwIO CheckedPurposeMismatch
+    AdmittedCellPlanOperation _ -> throwIO CheckedPurposeMismatch
     AdmittedHeldCellPrepareOperation _ -> throwIO CheckedPurposeMismatch
 
 -- World source and purpose are issued by the admitted stage. The ordinary
@@ -749,7 +747,7 @@ runBoundWorldCellPlan :: BoundCompilerRequest -> IO BS.ByteString
 runBoundWorldCellPlan (BoundCompilerRequest scope _ _ admitted grant executor _) = do
   requireCompilerExecutorOpen executor
   case admitted of
-    AdmittedHeldCellPlanOperation held question -> scopedPlanWorldCell scope held grant executor question
+    AdmittedCellPlanOperation question -> scopedPlanWorldCell scope grant executor question
     _ -> throwIO CheckedPurposeMismatch
 
 runBoundWorldQuery :: BoundCompilerRequest -> IO BS.ByteString

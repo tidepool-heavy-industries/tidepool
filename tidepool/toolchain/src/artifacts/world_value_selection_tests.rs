@@ -1712,6 +1712,30 @@ mod active_only {
             assert_eq!(initial.get(Counter::WorldEnsureComplete), 1);
             assert!(matches!(world.last_admission_residency().unwrap(), Some(tidepool_extract_cmd::WorldResidency::ActiveOnly(_))));
             let logical_world = *world.logical_id();
+            // The active-only acquisition ended. Planning must not probe
+            // or restore its World even when a physical miss is certain.
+            let (plan, _) = settle(|| {
+                crate::compiler_world::plan_cell(
+                    &endpoint,
+                    &world,
+                    Arc::new(tidepool_extract_cmd::WorldCellRecipe {
+                        source: "let answer = 42".into(),
+                        template: include_str!("../../tests/fixtures/world-native/CellTemplate.hs").into(),
+                        turn_templates: Vec::new(),
+                    }),
+                    None,
+                )
+            });
+            assert!(Arc::ptr_eq(&plan.world_owned(), &world));
+            assert_eq!(plan.items()[0].binders(), &["answer"]);
+            let planned = observation.snapshot();
+            for counter in [
+                Counter::WorldEnsureResidentProbe,
+                Counter::WorldEnsureNeedsAcquisition,
+                Counter::WorldEnsureComplete,
+            ] {
+                assert_eq!(planned.get(counter), initial.get(counter), "{counter:?}");
+            }
             for _ in 0..2 {
                 let before = observation.snapshot();
                 settle(|| {

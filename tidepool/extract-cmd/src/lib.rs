@@ -1144,8 +1144,9 @@ mod tests {
         command.input("already-selected.hs");
         let before = command.request_bytes();
         let refused = command.world_cell_plan(WorldCellPlanRequest {
-            world: "a".repeat(64),
-            realization: crate::WorldRealizationRef::parse(&("11".repeat(32) + ".7")).unwrap(),
+            world: [0xaa; 32],
+            import_lines: std::sync::Arc::default(),
+            declaration_module: None,
             recipe: std::sync::Arc::new(WorldCellRecipe {
                 source: "pure ()".into(),
                 template: "template".into(),

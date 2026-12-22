@@ -108,7 +108,7 @@ import Tidepool.ExtractRequest
   ( ExactInputsRequest(..), ExactInputsAcquisition(..), EnsureExactInputsOutcome(..), ExactInputsRejection(..)
   , WorldResidency(..), WorldNonRetentionReason(..), WorldAcquisitionMiss(..), encodeEnsureExactInputsOutcomeWithin
   , WorldQueryRequest(..), WorldQueryQuestion(..), WorldPublicQuestion(..), WorldObservationQuery(..)
-  , WorldCellRecipe(..), WorldCellOperandRequest(..), WorldCellPlanRequest(..), WorldCellPrepareRequest(..), PlannedCellSlot(..)
+  , WorldCellRecipe(..), WorldCellOperandRequest(..), WorldCellSyntax(..), WorldCellPlanRequest(..), WorldCellPrepareRequest(..), PlannedCellSlot(..)
   , StructuredInspection(..), InspectionProvenance(..)
   , InspectionRequest(..), RequestField(..), RequestShapeError(..), RequestOperation(..), WorkerRequest(..)
   , ExactNameInspection(..), StructuredNameScope(..), StructuredNameNamespace(..)
@@ -1259,11 +1259,11 @@ checkingSourceRequestRoundTrip = do
     other -> fail ("retired request bytes accepted: " ++ show other)
 
   [singleFlag, singlePayload] <- pure (workerArgv [ActivationPreview])
-  forM_ ["07", "22", "2d"] $ \retiredTag -> do
+  forM_ ["07", "22", "2d", "3b"] $ \retiredTag -> do
     let retiredField = take (length singlePayload - 2) singlePayload ++ retiredTag
     case workerRequestFromArgv [singleFlag, retiredField] of
       Left message | "retired field tag" `isInfixOf` message -> pure ()
-      other -> fail ("retired fold/type-pin field accepted: " ++ show other)
+      other -> fail ("retired worker field accepted: " ++ show other)
 
   let planning = [Input "Cell.hs", CellPlan, CellTemplate "template", CellOut "cell-out"]
   [planningFlag, planningPayload] <- pure (workerArgv planning)
@@ -1398,11 +1398,12 @@ checkingSourceRequestRoundTrip = do
         other -> fail ("invalid world query accepted: " ++ show other)
 
   let cellRecipe = WorldCellRecipe "x <- pure 1" "{{CELL_IMPORTS}}\n{{CELL_BODY}}" [("bind","module Bind where")]
-      cellPlan = WorldCellPlanRequest world realization cellRecipe Nothing "plan.cbor"
+      syntax = WorldCellSyntax ["import Z ()","import qualified A as Q"] (Just "Lib7")
+      cellPlan = WorldCellPlanRequest (BS.replicate 32 170) syntax cellRecipe Nothing "plan.cbor"
       cellPrepare = WorldCellPrepareRequest world realization cellRecipe Nothing "plan-receipt" (BS.replicate 32 98) 19
         [(0,PlannedBind 7),(1,PlannedExpression)] "operation" "prepared.cbor" [(BS.replicate 32 42,65537),(BS.replicate 32 127,4097)]
         [(BS.replicate 32 135,1617)]
-      cases = [(WorldCellPlan cellPlan,WorldCellPlanOperation cellPlan,"5450524551303333000100000001000000010000003b400000006161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616142000000313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131312e370b00000078203c2d207075726520311e0000007b7b43454c4c5f494d504f5254537d7d0a7b7b43454c4c5f424f44597d7d010000000400000062696e64110000006d6f64756c652042696e642077686572650009000000706c616e2e63626f72")
+      cases = [(WorldCellPlan cellPlan,WorldCellPlanOperation cellPlan,"54505245513033330001000000010000000100000040aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa020000000b000000696d706f7274205a20282917000000696d706f7274207175616c69666965642041206173205101040000004c6962370b00000078203c2d207075726520311e0000007b7b43454c4c5f494d504f5254537d7d0a7b7b43454c4c5f424f44597d7d010000000400000062696e64110000006d6f64756c652042696e642077686572650009000000706c616e2e63626f72")
               ,(WorldCellPrepare cellPrepare,WorldCellPrepareOperation cellPrepare,"5450524551303333000100000001000000010000003c400000006161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616142000000313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131312e370b00000078203c2d207075726520311e0000007b7b43454c4c5f494d504f5254537d7d0a7b7b43454c4c5f424f44597d7d010000000400000062696e64110000006d6f64756c652042696e64207768657265000c000000706c616e2d7265636569707462626262626262626262626262626262626262626262626262626262626262621300000000000000020000000000000000000000020700000000000000010000000000000003090000006f7065726174696f6e0d00000070726570617265642e63626f72020000002a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a01000100000000007f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f01100000000000000100000087878787878787878787878787878787878787878787878787878787878787875106000000000000")]
   let operand = Just (WorldCellOperandRequest "private-input.cbor" (BS.replicate 32 7) (BS.replicate 32 8))
   forM_ [WorldCellPlan cellPlan {worldCellPlanOperand=Just (BS.replicate 32 8)}
@@ -1444,6 +1445,8 @@ checkingSourceRequestRoundTrip = do
       other -> fail ("held cell rejected the ordinary ordered expression alternatives: " ++ show other)
   forM_ [cellPlan {worldCellPlanRecipe=cellRecipe {worldCellSource=replicate (1024*1024+1) 'λ'}}
         ,cellPlan {worldCellPlanRecipe=cellRecipe {worldCellTurnTemplates=[("","body")]}}
+        ,cellPlan {worldCellPlanSyntax=WorldCellSyntax ["import A\nimport B"] Nothing}
+        ,cellPlan {worldCellPlanSyntax=WorldCellSyntax [] (Just "")}
         ,cellPlan {worldCellPlanOutput=replicate 65537 'x'}] $ \invalid ->
     case workerRequestFromArgv (workerArgv [WorldCellPlan invalid]) of
       Left _ -> pure ()

@@ -5986,18 +5986,17 @@ pub fn plan_cell(
         let mut resources = tidepool_extract_cmd::CompilerInputResources::default();
         resources.add_directory(directory.clone());
         let operand_identity = operand.as_ref().map(|operand| operand.semantic_sha256());
-        let world_id = world_hex(world.logical_id());
-        tidepool_extract_cmd::WorldCellPlanRequest::validate_borrowed(
-            &world_id,
-            &recipe,
-            operand_identity.as_ref(),
-            &output,
-            None,
-        )
-        .map_err(|error| source_failure(error.to_string()))?;
+        let lexical = &world.restoration.inputs.lexical;
         let request = tidepool_extract_cmd::WorldCellPlanRequest {
-            world: world_id,
-            realization: ensure_world(world, endpoint.identity())?,
+            world: *world.logical_id(),
+            import_lines: Arc::clone(&lexical.import_lines),
+            declaration_module: lexical
+                .declaration
+                .as_ref()
+                .map(|selection| match selection {
+                    WorldDeclarationSelection::Joined(join) => join.reserved().module.clone(),
+                    WorldDeclarationSelection::Recovered(tip) => tip.root().module.clone(),
+                }),
             recipe: Arc::clone(&recipe),
             operand: operand_identity,
             output: output.clone(),

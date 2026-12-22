@@ -293,7 +293,7 @@ import Tidepool.ExtractRequest
   ( ExactInputsRequest(..), ExactInputsAcquisition(..), validExactInputsRequest, EnsureExactInputsOutcome(..), ExactInputsRejection(..)
   , WorldResidency(..), WorldNonRetentionReason(..), WorldAcquisitionMiss(..)
   , WorldQueryRequest(..), WorldQueryQuestion(..), WorldPublicQuestion(..), publicQuestionInspection, publicQuestionIsType, WorldObservationQuery(..), InspectionRequest(..), StructuredInspection(..), StructuredNameScope(..)
-  , WorldCellPlanRequest(..), WorldCellPrepareRequest(..), WorldCellOperandRequest(..), WorldCellRecipe(..), PlannedCellSlot(..)
+  , WorldCellSyntax(..), WorldCellPlanRequest(..), WorldCellPrepareRequest(..), WorldCellOperandRequest(..), WorldCellRecipe(..), PlannedCellSlot(..)
   , StructuredNameNamespace(..), InspectionProvenance(..) )
 import Tidepool.Session
   ( SessionModule(..), SessionModuleKind(..), SessionScope(..)
@@ -3670,28 +3670,30 @@ frameWorldQuery body
       <> BS.pack [fromIntegral (BS.length body `div` (256 ^ power)) | power <- [0..3 :: Int]] <> body
 
 
--- Parser facts are recomputed at admission.
--- The receipt binds the logical World and recipe across END. The receiving
--- operation validates its current realization separately before reparsing.
+-- Issuance consumes projected syntax only. Preparation rebuilds that syntax
+-- from the current held World before accepting the plan across END.
 newtype HeldWorldCellPlan = HeldWorldCellPlan CellSourcePlan
 
-data WorldCellPlanning result where
-  IssueWorldCellPlan :: WorldCellPlanRequest -> WorldCellPlanning BS.ByteString
-  CheckWorldCellPlan :: WorldCellPrepareRequest
-    -> WorldCellPlanning (Either WorldCellRefusal HeldWorldCellPlan)
+heldWorldCellSyntax :: WorldInputFacts -> WorldCellSyntax
+heldWorldCellSyntax facts =
+  let lexical = worldInputsLexicalSurface facts
+  in WorldCellSyntax (worldLexicalImportLines lexical)
+       (exactModule . worldDeclarationInterface <$> worldLexicalDeclaration lexical)
 
-parseWorldCellPlan :: DynFlags -> WorldInputFacts -> WorldCellRecipe -> IO CellSourcePlan
-parseWorldCellPlan flags facts recipe = do
-  inherited <- worldCellInheritedImports flags facts recipe
-  analyzeOrderedCellWithImports inherited flags (worldCellTemplate recipe) (worldCellSource recipe)
+parseWorldCellPlan :: DynFlags -> CompilerExecutor -> WorldCellSyntax -> WorldCellRecipe -> IO CellSourcePlan
+parseWorldCellPlan flags executor syntax recipe = do
+  inherited <- worldCellInheritedImports flags syntax recipe
+  plan <- analyzeOrderedCellWithImports inherited flags (worldCellTemplate recipe) (worldCellSource recipe)
     >>= either (throwIO . SourceRejection . renderCellSplitError) pure
+  requireCompilerExecutorOpen executor
+  pure plan
 
 operandSemanticIdentity :: WorldCellOperandRequest -> BS.ByteString
 operandSemanticIdentity (WorldCellOperandRequest _ _ semantic) = semantic
 
-encodeHeldWorldCellPlan :: WorldInputFacts -> WorldCellRecipe
-  -> Maybe BS.ByteString -> HeldWorldCellPlan -> BS.ByteString
-encodeHeldWorldCellPlan facts recipe operand (HeldWorldCellPlan plan) =
+encodeWorldCellPlan :: BS.ByteString -> BS.ByteString -> WorldCellRecipe
+  -> Maybe BS.ByteString -> CellSourcePlan -> BS.ByteString
+encodeWorldCellPlan identity producer recipe operand plan =
   let text = WorldEncoding.encodeString . Text.pack
       digest = SHA256.hash . TextEncoding.encodeUtf8 . Text.pack
       templates = worldCellTurnTemplates recipe
@@ -3701,8 +3703,8 @@ encodeHeldWorldCellPlan facts recipe operand (HeldWorldCellPlan plan) =
         Just RecursiveBinding -> "recursive"
         Nothing -> "none"
   in toStrictByteString (WorldEncoding.encodeListLen 9 <> text "TPCELLPLAN9"
-    <> WorldEncoding.encodeBytes (worldInputsIdentityBytes facts)
-    <> WorldEncoding.encodeBytes (worldInputsProducer facts)
+    <> WorldEncoding.encodeBytes identity
+    <> WorldEncoding.encodeBytes producer
     <> WorldEncoding.encodeBytes (digest (worldCellSource recipe))
     <> WorldEncoding.encodeBytes (digest (worldCellTemplate recipe))
     <> WorldEncoding.encodeListLen (fromIntegral (length templates))
@@ -3717,8 +3719,8 @@ data WorldCellRefusal = WorldCellUnsupported | WorldCellUnavailable | WorldCellC
 instance Exception WorldCellRefusal
 
 validateHeldWorldCell :: WorldInputFacts -> WorldCellPrepareRequest
-  -> HeldWorldCellPlan -> Either WorldCellRefusal HeldWorldCellPlan
-validateHeldWorldCell facts question selected@(HeldWorldCellPlan plan) =
+  -> CellSourcePlan -> Either WorldCellRefusal HeldWorldCellPlan
+validateHeldWorldCell facts question plan =
   let slots = worldCellPrepareSlots question
       matches (ordinal,slot) (index,item) = ordinal == fromIntegral index && case (sbKind (cellAnalysisVerdict item),slot) of
         (KDecl,PlannedPrologue _) -> index == 0 && cellAnalysisPrologueOnly item
@@ -3727,37 +3729,12 @@ validateHeldWorldCell facts question selected@(HeldWorldCellPlan plan) =
         (KExpr,PlannedExpression) -> True
         _ -> False
       actual = zip [0..] (cellPlanItems plan)
-  in if encodeHeldWorldCellPlan facts (worldCellPrepareRecipe question)
-        (operandSemanticIdentity <$> worldCellPrepareOperand question) selected /= worldCellPreparePlan question
+  in if encodeWorldCellPlan (worldInputsIdentityBytes facts) (worldInputsProducer facts)
+        (worldCellPrepareRecipe question) (operandSemanticIdentity <$> worldCellPrepareOperand question) plan
+        /= worldCellPreparePlan question
       || length slots /= length actual || not (and (zipWith matches slots actual))
     then Left WorldCellCorrupt
-    else Right selected
-
-runHeldWorldCellPlanning :: HscEnv -> Bool -> HeldCompilerWorld -> CompilerExecutor
-  -> WorldCellPlanning result -> Ghc result
-runHeldWorldCellPlanning baseEnv timing (HeldCompilerWorld facts _ _ _) executor operation =
-  timeDetailPhase timing "world_cell" (case operation of
-    IssueWorldCellPlan {} -> "plan_issue"
-    CheckWorldCellPlan {} -> "plan_check") $ do
-    liftIO (requireCompilerExecutorOpen executor)
-    let recipe = case operation of
-          IssueWorldCellPlan question -> worldCellPlanRecipe question
-          CheckWorldCellPlan question -> worldCellPrepareRecipe question
-        operand = case operation of
-          IssueWorldCellPlan question -> worldCellPlanOperand question
-          CheckWorldCellPlan question -> operandSemanticIdentity <$> worldCellPrepareOperand question
-    liftIO (emitCount timing (case operation of
-      IssueWorldCellPlan {} -> "world.cell.plan_parses"
-      CheckWorldCellPlan {} -> "world.cell.admission_parses") 1)
-    plan <- liftIO (parseWorldCellPlan (hsc_dflags baseEnv) facts recipe)
-    let selected = HeldWorldCellPlan plan
-    liftIO (requireCompilerExecutorOpen executor)
-    case operation of
-      IssueWorldCellPlan _ -> do
-        let bytes = encodeHeldWorldCellPlan facts recipe operand selected
-        _ <- liftIO (evaluate (BS.length bytes))
-        pure bytes
-      CheckWorldCellPlan question -> liftIO (evaluate (validateHeldWorldCell facts question selected))
+    else Right (HeldWorldCellPlan plan)
 
 -- Issued once after plan validation. Decodes and the sealed operand belong
 -- to this live admission, including generated-instance retries.
@@ -3772,16 +3749,14 @@ data WorldSourceOperation result where
     -> WorldSourceOperation (CompletedCompilerResult checked)
   WorldObservationSource :: IO () -> WorldObservationStage -> WorldSourceOperation BS.ByteString
 
-worldCellInheritedImports :: DynFlags -> WorldInputFacts -> WorldCellRecipe -> IO [LocatedImport]
-worldCellInheritedImports flags facts recipe = do
-  lexical <- analyzeOrderedCellWithFlags flags (worldCellTemplate recipe)
-    (unlines (worldLexicalImportLines (worldInputsLexicalSurface facts)))
+worldCellInheritedImports :: DynFlags -> WorldCellSyntax -> WorldCellRecipe -> IO [LocatedImport]
+worldCellInheritedImports flags (WorldCellSyntax imports facade) recipe = do
+  lexical <- analyzeOrderedCellWithFlags flags (worldCellTemplate recipe) (unlines imports)
     >>= either (throwIO . SourceRejection . renderCellSplitError) pure
-  let declaration = case worldLexicalDeclaration (worldInputsLexicalSurface facts) of
+  let declaration = case facade of
         Nothing -> []
-        Just facade -> [LocatedImport (CellSourceSpan 1 1 1 1)
-          ("import " ++ exactModule (worldDeclarationInterface facade))
-          InheritedLexicalImport [mkModuleName (exactModule (worldDeclarationInterface facade))]]
+        Just name -> [LocatedImport (CellSourceSpan 1 1 1 1)
+          ("import " ++ name) InheritedLexicalImport [mkModuleName name]]
   pure (map (\(LocatedImport span source _ namespaces) -> LocatedImport span source InheritedLexicalImport namespaces)
     (prologueImports (cellPlanPrologue lexical)) ++ declaration)
 
@@ -10581,7 +10556,7 @@ data CompilerScope = CompilerScope
   , ownedScopedEnsureWorld :: ExactInputsRequest -> IO EnsureExactInputsOutcome
   , ownedScopedReadHeldWorld :: String -> String -> IO (Maybe HeldWorldQueryBinding)
   , ownedScopedQueryWorld :: Maybe HeldWorldQueryBinding -> CompilerExecutionGrant -> CompilerExecutor -> WorldQueryRequest -> IO BS.ByteString
-  , ownedScopedPlanWorldCell :: Maybe HeldWorldQueryBinding -> CompilerExecutionGrant -> CompilerExecutor -> WorldCellPlanRequest -> IO BS.ByteString
+  , ownedScopedPlanWorldCell :: CompilerExecutionGrant -> CompilerExecutor -> WorldCellPlanRequest -> IO BS.ByteString
   , ownedScopedValidateWorldCell :: CompilerExecutionGrant -> CompilerExecutor -> WorldCellPrepareRequest -> IO (Either WorldCellRefusal HeldWorldCellAdmission)
   , ownedScopedPrepareWorldCellStage :: HeldWorldCellAdmission -> IO (Maybe HeldWorldCellStage)
   , ownedScopedCompileWorldCell :: forall result. HeldWorldCellAdmission
@@ -10674,7 +10649,7 @@ scopedReadHeldWorld = ownedScopedReadHeldWorld
 scopedQueryWorld :: CompilerScope -> Maybe HeldWorldQueryBinding -> CompilerExecutionGrant -> CompilerExecutor -> WorldQueryRequest -> IO BS.ByteString
 scopedQueryWorld = ownedScopedQueryWorld
 
-scopedPlanWorldCell :: CompilerScope -> Maybe HeldWorldQueryBinding -> CompilerExecutionGrant -> CompilerExecutor -> WorldCellPlanRequest -> IO BS.ByteString
+scopedPlanWorldCell :: CompilerScope -> CompilerExecutionGrant -> CompilerExecutor -> WorldCellPlanRequest -> IO BS.ByteString
 scopedPlanWorldCell = ownedScopedPlanWorldCell
 
 scopedValidateWorldCell :: CompilerScope -> CompilerExecutionGrant -> CompilerExecutor
@@ -11339,18 +11314,18 @@ withResidentCompilerScopes baseIncludes useRequests = do
                               WorldScopedQuery operand -> handleWorldObservationFailure operand (worldInputsIdentityBytes current)
                                 (runWorldObservation requireQueryActive producer selected baseEnv timing interpreterAttempt world grant executor operand)) session
                     _ -> pure (encodeUnavailableWorldQuery question)
-                planWorldCell expected _grant executor question = runGuarded $ do
+                planWorldCell _grant executor question = runGuarded $ do
                   requireCompilerExecutorOpen executor
-                  -- The request retains only a scope-issued small binding. Read
-                  -- the held payload after the actual phase/executor checks.
-                  held <- readIORef heldWorld
-                  case (expected,held) of
-                    (Just (HeldWorldQueryBinding identity reference),Just world@(HeldCompilerWorld facts issued _ _))
-                      | worldInputsIdentity facts == identity && issued == reference
-                        && worldCellPlanIdentity question == identity
-                        && worldCellPlanRealization question == worldRealizationText reference -> do
-                          reflectGhc (runHeldWorldCellPlanning baseEnv timing world executor
-                            (IssueWorldCellPlan question)) session
+                  case (producer,packageAssociation) of
+                    (Just (CompilerProducerIdentity issued),Just _) ->
+                      timeDetailPhase timing "world_cell" "plan_issue" $ do
+                        emitCount timing "world.cell.plan_parses" 1
+                        let recipe = worldCellPlanRecipe question
+                        plan <- parseWorldCellPlan baseFlags executor (worldCellPlanSyntax question) recipe
+                        let bytes = encodeWorldCellPlan (worldCellPlanIdentity question) issued recipe
+                              (worldCellPlanOperand question) plan
+                        _ <- evaluate (BS.length bytes)
+                        pure bytes
                     _ -> throwIO WorldCellUnavailable
                 validateWorldCell grant executor question = runGuarded $ do
                   requireCompilerExecutorOpen executor
@@ -11360,8 +11335,11 @@ withResidentCompilerScopes baseIncludes useRequests = do
                       | worldCellPrepareIdentity question == worldInputsIdentity facts
                         && worldCellPrepareRealization question == worldRealizationText issued -> do
                           selected <- readIORef universe
-                          admitted <- reflectGhc (runHeldWorldCellPlanning baseEnv timing world executor
-                            (CheckWorldCellPlan question)) session
+                          let syntax = heldWorldCellSyntax facts
+                          admitted <- timeDetailPhase timing "world_cell" "plan_check" $ do
+                            emitCount timing "world.cell.admission_parses" 1
+                            plan <- parseWorldCellPlan baseFlags executor syntax (worldCellPrepareRecipe question)
+                            evaluate (validateHeldWorldCell facts question plan)
                           case admitted of
                             Left refusal -> pure (Left refusal)
                             Right plan -> do
@@ -11373,7 +11351,7 @@ withResidentCompilerScopes baseIncludes useRequests = do
                               world <- readIORef heldWorld >>= maybe (throwIO WorldCellUnavailable) pure
                               selected <- readIORef universe
                               basis <- heldWorldDemandScope selected timing world
-                              inherited <- worldCellInheritedImports parserFlags facts (worldCellPrepareRecipe question)
+                              inherited <- worldCellInheritedImports parserFlags syntax (worldCellPrepareRecipe question)
                               prefix <- newIORef (WorldCellPrefix 0 EmptyPrefixHomes (mkModuleGraph []) Nothing [] basis inherited WorldStagePending)
                               pure (Right (HeldWorldCellAdmission phase
                                 (HeldWorldQueryBinding (worldInputsIdentity facts) issued) question plan grant executor prefix (WorldCellAdmissionInputs reader captured)))

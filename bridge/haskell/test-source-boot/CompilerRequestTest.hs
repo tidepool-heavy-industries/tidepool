@@ -274,7 +274,7 @@ worldRequestBoundaries = do
   requirePhase CompilerTransactionReleased lateEnsure
   try lateQuery >>= requireCancellation
   let recipe = WorldCellRecipe "(this must not parse" "module CellCheck where" []
-      cellPlan = WorldCellPlanRequest root foreignReference recipe Nothing "/unavailable/cell-plan.cbor"
+      cellPlan = WorldCellPlanRequest (BS.replicate 32 170) (WorldCellSyntax [] Nothing) recipe Nothing "/unavailable/cell-plan.cbor"
       cellPrepare = WorldCellPrepareRequest root foreignReference recipe Nothing "untrusted-receipt" (BS.replicate 32 1) 17
         [] "/unavailable/cell-operation" "/unavailable/cell-prepared.cbor" [] []
       decode fields = case workerRequestFromArgv (workerArgv fields) of
@@ -286,7 +286,7 @@ worldRequestBoundaries = do
     latePlan <- (withBoundCompilerRequest (const (pure ())) scope (admitFixtureRequest planArgs) >=> finishCompletion) $ \request -> do
       absent <- try (runBoundWorldCellPlan request) :: IO (Either WorldCellRefusal BS.ByteString)
       unless (either (== WorldCellUnavailable) (const False) absent)
-        (fail "unheld plan parsed source or obtained a compiler world")
+        (fail "unrooted plan parsed source or issued a producer identity")
       pure (void (runBoundWorldCellPlan request))
     latePrepare <- (withBoundCompilerRequest (const (pure ())) scope (admitFixtureRequest prepareArgs) >=> finishCompletion) $ \request -> do
       absent <- boundWorldCellPreparation request

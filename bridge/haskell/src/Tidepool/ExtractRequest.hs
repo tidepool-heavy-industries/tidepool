@@ -7,7 +7,7 @@ module Tidepool.ExtractRequest
   ( CompileWorkload(..)
   , ExactInputsRequest(..), ExactInputsAcquisition(..), validExactInputsRequest
   , WorldQueryRequest(..), WorldQueryQuestion(..), WorldPublicQuestion(..), WorldObservationQuery(..), publicQuestionInspection, publicQuestionIsType
-  , WorldCellRecipe(..), WorldCellOperandRequest(..), WorldCellPlanRequest(..), WorldCellPrepareRequest(..), PlannedCellSlot(..)
+  , WorldCellRecipe(..), WorldCellOperandRequest(..), WorldCellSyntax(..), WorldCellPlanRequest(..), WorldCellPrepareRequest(..), PlannedCellSlot(..)
   , EnsureExactInputsOutcome(..), ExactInputsRejection(..), WorldResidency(..), WorldNonRetentionReason(..), WorldAcquisitionMiss(..), encodeEnsureExactInputsOutcomeWithin
   , RequestField(..)
   , InspectionRequest(..)
@@ -140,9 +140,14 @@ data WorldCellRecipe = WorldCellRecipe
 data WorldCellOperandRequest = WorldCellOperandRequest FilePath BS.ByteString BS.ByteString
   deriving (Eq, Show)
 
+-- Only source syntax crosses the planning boundary. The declaration module
+-- is distinct from authored import lines and has no interface authority.
+data WorldCellSyntax = WorldCellSyntax [String] (Maybe String)
+  deriving (Eq, Show)
+
 data WorldCellPlanRequest = WorldCellPlanRequest
-  { worldCellPlanIdentity :: String
-  , worldCellPlanRealization :: String
+  { worldCellPlanIdentity :: BS.ByteString
+  , worldCellPlanSyntax :: WorldCellSyntax
   , worldCellPlanRecipe :: WorldCellRecipe
   , worldCellPlanOperand :: Maybe BS.ByteString
   , worldCellPlanOutput :: FilePath
@@ -182,11 +187,14 @@ utf8Within limit = (<= limit) . toInteger . LBS.length
   . LBS.take (fromInteger (limit + 1)) . LTE.encodeUtf8 . LT.pack
 
 validWorldCellPlanRequest :: WorldCellPlanRequest -> Bool
-validWorldCellPlanRequest request = validWorldIdentity (worldCellPlanIdentity request)
-  && validWorldRealizationReference (worldCellPlanRealization request)
+validWorldCellPlanRequest request = BS.length (worldCellPlanIdentity request) == 32
+  && all validLine imports && maybe True validLine declaration
   && validWorldCellRecipe (worldCellPlanRecipe request)
   && maybe True ((== 32) . BS.length) (worldCellPlanOperand request)
   && validWorldCellPath (worldCellPlanOutput request)
+  where
+    WorldCellSyntax imports declaration = worldCellPlanSyntax request
+    validLine line = validReference line && '\n' `notElem` line
 
 validWorldCellOperand :: WorldCellOperandRequest -> Bool
 validWorldCellOperand (WorldCellOperandRequest path sha semantic) = validWorldCellPath path && BS.length sha == 32 && BS.length semantic == 32
@@ -1061,8 +1069,8 @@ encodeField field = case field of
       CompleteExactInputs manifest -> BS.singleton 1 <> textFrame manifest
       SuccessorExactInputs predecessor reference manifest ->
         BS.singleton 2 <> textFrame predecessor <> textFrame reference <> textFrame manifest
-  WorldCellPlan request -> BS.singleton 59
-    <> textFrame (worldCellPlanIdentity request) <> textFrame (worldCellPlanRealization request)
+  WorldCellPlan request -> BS.singleton 64
+    <> worldCellPlanIdentity request <> encodeWorldCellSyntax (worldCellPlanSyntax request)
     <> encodeWorldCellRecipe (worldCellPlanRecipe request)
     <> encodeWorldCellOperandIdentity (worldCellPlanOperand request) <> textFrame (worldCellPlanOutput request)
   WorldCellPrepare request -> BS.singleton 60
@@ -1120,6 +1128,11 @@ encodeSymbolIdentity identity =
 encodeMaybeText :: Maybe T.Text -> BS.ByteString
 encodeMaybeText Nothing = BS.singleton 0
 encodeMaybeText (Just value) = BS.singleton 1 <> textFrame (T.unpack value)
+
+encodeWorldCellSyntax :: WorldCellSyntax -> BS.ByteString
+encodeWorldCellSyntax (WorldCellSyntax imports declaration) =
+  putU32 (length imports) <> foldMap textFrame imports
+    <> maybe (BS.singleton 0) ((BS.singleton 1 <>) . textFrame) declaration
 
 encodeWorldCellRecipe :: WorldCellRecipe -> BS.ByteString
 encodeWorldCellRecipe recipe = textFrame (worldCellSource recipe) <> textFrame (worldCellTemplate recipe)
@@ -1317,15 +1330,22 @@ pField bytes = do
       let request = WorldQueryRequest root reference question output
       if validWorldQueryRequest request then Right (WorldQuery request,afterOutput)
         else Left "worker request: invalid world query"
-    59 -> do
-      (root,a) <- pCellText 64 rest
-      (reference,b) <- pText a
+    59 -> retired tag
+    64 -> do
+      let (root,a) = BS.splitAt 32 rest
+      (imports,afterImports) <- pCellList maxBound 5 pText a
+      (declaration,b) <- case BS.uncons afterImports of
+        Just (0,next) -> Right (Nothing,next)
+        Just (1,next) -> do
+          (name,afterName) <- pText next
+          Right (Just name,afterName)
+        _ -> Left "worker request: invalid cell declaration module"
       (recipe,c) <- pWorldCellRecipe b
       (operand,afterOperand) <- pWorldCellOperandIdentity c
       (output,d) <- pCellText 65536 afterOperand
-      let request = WorldCellPlanRequest root reference recipe operand output
+      let request = WorldCellPlanRequest root (WorldCellSyntax imports declaration) recipe operand output
       if validWorldCellPlanRequest request then Right (WorldCellPlan request,d)
-        else Left "worker request: invalid held world cell plan"
+        else Left "worker request: invalid world cell plan"
     60 -> do
       (root,a) <- pCellText 64 rest
       (reference,b) <- pText a

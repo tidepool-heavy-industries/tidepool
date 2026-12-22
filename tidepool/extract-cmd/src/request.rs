@@ -350,8 +350,10 @@ impl WorldCellOperandRequest {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WorldCellPlanRequest {
-    pub world: String,
-    pub realization: WorldRealizationRef,
+    pub world: [u8; 32],
+    /// Ordered source syntax only. Preparation selects its own held World.
+    pub import_lines: Arc<[String]>,
+    pub declaration_module: Option<String>,
     pub recipe: Arc<WorldCellRecipe>,
     pub operand: Option<[u8; 32]>,
     pub output: PathBuf,
@@ -367,42 +369,37 @@ impl WorldCellPlanRequest {
         self.validate_transport().is_ok()
     }
 
-    /// Check the existing frame budget without copying source bodies.
+    /// Check the frame budget before copying any of the source bodies.
     pub fn validate_transport(&self) -> Result<(), ProtocolError> {
-        Self::validate_borrowed(
-            &self.world,
-            &self.recipe,
-            self.operand.as_ref(),
-            &self.output,
-            Some(&self.realization),
-        )
-    }
-
-    /// Before acquisition, reserve the protocol's maximum reference size.
-    /// The complete request still requires an actual issued reference.
-    pub fn validate_borrowed(
-        world: &str,
-        recipe: &WorldCellRecipe,
-        operand: Option<&[u8; 32]>,
-        output: &Path,
-        realization: Option<&WorldRealizationRef>,
-    ) -> Result<(), ProtocolError> {
-        if !valid_world_identity(world) || !recipe.valid() || !valid_cell_path(output) {
+        if !self.recipe.valid()
+            || !valid_cell_path(&self.output)
+            || self
+                .declaration_module
+                .as_deref()
+                .is_some_and(|name| !valid_reference(name) || name.contains('\n'))
+        {
             return Err(ProtocolError::InvalidWorldCell);
         }
+        let imports = self.import_lines.iter().try_fold(4usize, |bytes, line| {
+            if !valid_reference(line) || line.contains('\n') {
+                return Err(ProtocolError::InvalidWorldCell);
+            }
+            Ok(bytes + 4 + line.len())
+        })?;
         check_world_cell_bytes(
             21 + 1
-                + 4
-                + world.len()
-                + 4
-                + realization.map_or(WorldRealizationRef::MAX_ENCODED_LEN, |reference| {
-                    reference.as_str().len()
-                })
-                + recipe.encoded_len()
+                + self.world.len()
+                + imports
                 + 1
-                + operand.map_or(0, |_| 32)
+                + self
+                    .declaration_module
+                    .as_ref()
+                    .map_or(0, |name| 4 + name.len())
+                + self.recipe.encoded_len()
+                + 1
+                + self.operand.map_or(0, |_| 32)
                 + 4
-                + output.as_os_str().len(),
+                + self.output.as_os_str().len(),
         )
     }
 }
@@ -1256,10 +1253,20 @@ impl ExtractRequest {
                         output,
                     })
                 }
-                59 => {
+                59 => return Err(ProtocolError::RetiredFieldTag(tag)),
+                64 => {
                     check_world_cell_bytes(bytes.len())?;
-                    let world = decoder.cell_string(64)?;
-                    let realization = decoder.world_realization()?;
+                    let world = decoder.fixed()?;
+                    let count = decoder.count(5)?;
+                    let mut import_lines = Vec::with_capacity(count);
+                    for _ in 0..count {
+                        import_lines.push(decoder.string()?);
+                    }
+                    let declaration_module = match decoder.byte()? {
+                        0 => None,
+                        1 => Some(decoder.string()?),
+                        _ => return Err(ProtocolError::InvalidWorldCell),
+                    };
                     let recipe = Arc::new(decoder.world_cell_recipe()?);
                     let operand = match decoder.byte()? {
                         0 => None,
@@ -1269,7 +1276,8 @@ impl ExtractRequest {
                     let output = PathBuf::from(decoder.cell_string(65536)?);
                     Field::WorldCellPlan(WorldCellPlanRequest {
                         world,
-                        realization,
+                        import_lines: import_lines.into(),
+                        declaration_module,
                         recipe,
                         operand,
                         output,
@@ -1833,9 +1841,11 @@ impl ExtractRequest {
                 Field::ActivationPreview => flags.push("--activation-preview".into()),
                 Field::InspectionStrict => flags.push("--inspection-strict".into()),
                 Field::PortableOutput => flags.push("--portable-output".into()),
-                Field::WorldCellPlan(request) => {
-                    flag(&mut flags, "<world-cell-plan>", OsStr::new(&request.world))
-                }
+                Field::WorldCellPlan(request) => flag(
+                    &mut flags,
+                    "<world-cell-plan>",
+                    OsStr::new(&hex(&request.world)),
+                ),
                 Field::WorldCellPrepare(request) => flag(
                     &mut flags,
                     "<world-cell-prepare>",
@@ -2237,9 +2247,19 @@ fn encode_field(out: &mut Vec<u8>, field: &Field) {
         Field::InspectionStrict => out.push(42),
         Field::PortableOutput => out.push(53),
         Field::WorldCellPlan(request) => {
-            out.push(59);
-            push_frame(out, OsStr::new(&request.world));
-            push_frame(out, OsStr::new(&request.realization));
+            out.push(64);
+            out.extend_from_slice(&request.world);
+            push_u32(out, request.import_lines.len());
+            for line in request.import_lines.iter() {
+                push_frame(out, OsStr::new(line));
+            }
+            match &request.declaration_module {
+                None => out.push(0),
+                Some(name) => {
+                    out.push(1);
+                    push_frame(out, OsStr::new(name));
+                }
+            }
             encode_world_cell_recipe(out, &request.recipe);
             match &request.operand {
                 None => out.push(0),
@@ -3268,7 +3288,7 @@ mod tests {
 
     #[test]
     fn typed_protocol_rejects_retired_fields_explicitly() {
-        for tag in [6, 7, 9, 10, 14, 31, 34, 39, 45] {
+        for tag in [6, 7, 9, 10, 14, 31, 34, 39, 45, 59] {
             let mut request = ExtractRequest::default().encode()[..17].to_vec();
             request.extend_from_slice(&1u32.to_le_bytes());
             request.push(tag);
@@ -3500,15 +3520,16 @@ mod tests {
             turn_templates: vec![("bind".into(), "module Bind where".into())],
         });
         let plan = WorldCellPlanRequest {
-            world: "a".repeat(64),
-            realization: WorldRealizationRef::parse(WORLD_REALIZATION).unwrap(),
+            world: [0xaa; 32],
+            import_lines: Arc::from(["import Z ()".into(), "import qualified A as Q".into()]),
+            declaration_module: Some("Lib7".into()),
             recipe: recipe.clone(),
             operand: None,
             output: "plan.cbor".into(),
         };
         let prepare = WorldCellPrepareRequest {
-            world: plan.world.clone(),
-            realization: plan.realization.clone(),
+            world: hex(&plan.world),
+            realization: WorldRealizationRef::parse(WORLD_REALIZATION).unwrap(),
             recipe,
             operand: None,
             plan: Arc::from(&b"plan-receipt"[..]),
@@ -3525,7 +3546,7 @@ mod tests {
         };
         assert!(Arc::ptr_eq(&plan.recipe, &prepare.recipe));
         assert!(Arc::ptr_eq(&plan.recipe, &plan.clone().recipe));
-        let plan_bytes = unhex("5450524551303333000100000001000000010000003b400000006161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616142000000313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131312e370b00000078203c2d207075726520311e0000007b7b43454c4c5f494d504f5254537d7d0a7b7b43454c4c5f424f44597d7d010000000400000062696e64110000006d6f64756c652042696e642077686572650009000000706c616e2e63626f72").unwrap();
+        let plan_bytes = unhex("54505245513033330001000000010000000100000040aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa020000000b000000696d706f7274205a20282917000000696d706f7274207175616c69666965642041206173205101040000004c6962370b00000078203c2d207075726520311e0000007b7b43454c4c5f494d504f5254537d7d0a7b7b43454c4c5f424f44597d7d010000000400000062696e64110000006d6f64756c652042696e642077686572650009000000706c616e2e63626f72").unwrap();
         let prepare_bytes = unhex("5450524551303333000100000001000000010000003c400000006161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616142000000313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131312e370b00000078203c2d207075726520311e0000007b7b43454c4c5f494d504f5254537d7d0a7b7b43454c4c5f424f44597d7d010000000400000062696e64110000006d6f64756c652042696e64207768657265000c000000706c616e2d7265636569707462626262626262626262626262626262626262626262626262626262626262621300000000000000020000000000000000000000020700000000000000010000000000000003090000006f7065726174696f6e0d00000070726570617265642e63626f72020000002a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a01000100000000007f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f01100000000000000100000087878787878787878787878787878787878787878787878787878787878787875106000000000000").unwrap();
         let mut plan_request = ExtractRequest::default();
         plan_request.world_cell_plan(plan.clone()).unwrap();
@@ -3572,6 +3593,8 @@ mod tests {
             semantic_sha256: [38; 32],
         };
         let mut with_operand = plan.clone();
+        with_operand.declaration_module = None;
+        with_operand.import_lines = Arc::default();
         with_operand.operand = Some(operand.semantic_sha256);
         let mut request = ExtractRequest::default();
         request.world_cell_plan(with_operand.clone()).unwrap();
@@ -3601,6 +3624,12 @@ mod tests {
             Err(ProtocolError::InvalidWorldCell)
         );
         let mut bad_recipes = Vec::new();
+        let mut value = plan.clone();
+        value.import_lines = Arc::from(["import A\nimport B".into()]);
+        bad_recipes.push(value);
+        let mut value = plan.clone();
+        value.declaration_module = Some(String::new());
+        bad_recipes.push(value);
         let mut value = plan.clone();
         Arc::make_mut(&mut value.recipe).source = "λ".repeat((1 << 20) + 1);
         bad_recipes.push(value);
@@ -3755,16 +3784,6 @@ mod tests {
         let realization = WorldRealizationRef::parse(WORLD_REALIZATION).unwrap();
         for borrowed_reference in [Some(&realization), None] {
             assert_eq!(
-                WorldCellPlanRequest::validate_borrowed(
-                    &world,
-                    &recipe,
-                    None,
-                    Path::new("plan.cbor"),
-                    borrowed_reference,
-                ),
-                Ok(())
-            );
-            assert_eq!(
                 WorldCellPrepareRequest::row_offer_capacity(
                     &world,
                     borrowed_reference,
@@ -3833,8 +3852,9 @@ mod tests {
         });
         let mut request = ExtractRequest::default();
         let refused = match request.world_cell_plan(WorldCellPlanRequest {
-            world: "a".repeat(64),
-            realization: WorldRealizationRef::parse(WORLD_REALIZATION).unwrap(),
+            world: [0xaa; 32],
+            import_lines: Arc::default(),
+            declaration_module: None,
             recipe,
             operand: None,
             output: "plan.cbor".into(),

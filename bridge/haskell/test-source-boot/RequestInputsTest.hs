@@ -135,7 +135,7 @@ import Tidepool.ExactScope
   , newExactInputOwner, newWorldInputReader, worldIfaceDecoder, readExactScopeWithOwner, scopeInterfaceBytes, readScopedInterfaces, reuseWorldDependencyEncoding
   , exactInputRetentionLimits, optionalInputByteLimit, commitWorldInputRetention, publishModuleRowDonor, moduleRowRetention
   , acquireWorldPackageRelation
-  , worldInputsLexicalSurface, worldLexicalImportLines, worldLexicalDeclaration
+  , worldInputsLexicalSurface, worldLexicalImportLines, worldLexicalDeclaration, worldDeclarationInterface
   , WorldObservationProfile(..), worldLexicalObservation, worldObservationProfile
   , worldObservationFragment, worldObservationImports, worldObservationRequestTypes, worldObservationInputType
   , worldInputsSources, worldSourceDomainSha256
@@ -151,7 +151,7 @@ import Tidepool.CompilerRequest (withBoundCompilerRequest, runBoundWorldQuery, r
 import Tidepool.WorkerDiagnostics (sourceFailureDiagnostics)
 import Tidepool.ExtractRequest
   ( AdmittedWorkerRequest, admitWorkerRequest, WorkerRequest, ExactInputsRequest(..), ExactInputsAcquisition(..), EnsureExactInputsOutcome(..), WorldResidency(..), WorldNonRetentionReason(..), WorldAcquisitionMiss(..)
-  , WorldCellRecipe(..), WorldCellOperandRequest(..), WorldCellPlanRequest(..), WorldCellPrepareRequest(..), PlannedCellSlot(..)
+  , WorldCellRecipe(..), WorldCellOperandRequest(..), WorldCellSyntax(..), WorldCellPlanRequest(..), WorldCellPrepareRequest(..), PlannedCellSlot(..)
   , WorldQueryRequest(..), WorldQueryQuestion(..), WorldPublicQuestion(..), WorldObservationQuery(..)
   , StructuredInspection(..), StructuredNameScope(..), StructuredNameNamespace(..), InspectionProvenance(..)
   , RequestField(..), workerArgv, workerRequestFromArgv )
@@ -3558,8 +3558,7 @@ worldCarriedImportFixture fixtureCase = withTiming $ withScratch $ \work ->
               -- Parser planning correlates the operand seal without granting
               -- its module to a compiler consumer, even on a warm World.
               let expressionRecipe = WorldCellRecipe "(1 :: Int)" operandTemplate []
-              expressionArgs <- decodeWorldArgs [WorldCellPlan (WorldCellPlanRequest (worldInputsIdentity facts)
-                reference expressionRecipe (operandRequestIdentity <$> operand) (rootB </> (label ++ "-expression.cbor")))]
+              expressionArgs <- decodeWorldArgs [WorldCellPlan (fixtureWorldPlan facts expressionRecipe (operandRequestIdentity <$> operand) (rootB </> (label ++ "-expression.cbor")))]
               _ <- (withBoundCompilerRequest (const (pure ())) compiler (admitFixtureRequest expressionArgs) >=> finishCompletion)
                 runBoundWorldCellPlan
               (outcome,diagnostics) <- captureDiagnostics $ try $
@@ -3642,8 +3641,7 @@ worldCarriedImportFixture fixtureCase = withTiming $ withScratch $ \work ->
                 let directory = sourceRoot </> (label ++ "-" ++ alias)
                     recipe = WorldCellRecipe (imports ++ "operandPrefix = (1 :: Int)\n" ++ alias ++ " `seq` operandPrefix") aliasTemplate []
                 createDirectory directory
-                planArgs <- decodeWorldArgs [WorldCellPlan (WorldCellPlanRequest (worldInputsIdentity selectedFacts)
-                  reference recipe (Just (operandRequestIdentity selectedOperand)) (directory </> "plan.cbor"))]
+                planArgs <- decodeWorldArgs [WorldCellPlan (fixtureWorldPlan selectedFacts recipe (Just (operandRequestIdentity selectedOperand)) (directory </> "plan.cbor"))]
                 plan <- (withBoundCompilerRequest (const (pure ())) compiler (admitFixtureRequest planArgs) >=> finishCompletion) runBoundWorldCellPlan
                 -- Repack only after planning: both the sealed arena endpoint and
                 -- receiving TYPE paths change, while the exact row facts remain.
@@ -3770,8 +3768,7 @@ worldCarriedImportFixture fixtureCase = withTiming $ withScratch $ \work ->
                   recipe = WorldCellRecipe source template []
                   directory = memoRoot </> "stages"
               createDirectory directory
-              planArgs <- decodeWorldArgs [WorldCellPlan (WorldCellPlanRequest (worldInputsIdentity memoFacts)
-                memoReference recipe Nothing (directory </> "plan.cbor"))]
+              planArgs <- decodeWorldArgs [WorldCellPlan (fixtureWorldPlan memoFacts recipe Nothing (directory </> "plan.cbor"))]
               plan <- (withBoundCompilerRequest (const (pure ())) compiler (admitFixtureRequest planArgs)
                 >=> finishCompletion) runBoundWorldCellPlan
               let question = WorldCellPrepareRequest (worldInputsIdentity memoFacts) memoReference recipe Nothing plan
@@ -4371,7 +4368,7 @@ worldCarriedImportFixture fixtureCase = withTiming $ withScratch $ \work ->
       let directory = root </> label
           recipe = WorldCellRecipe source template []
       createDirectory directory
-      planArgs <- decodeWorldArgs [WorldCellPlan (WorldCellPlanRequest (worldInputsIdentity facts) reference recipe (operandRequestIdentity <$> operand) (directory </> "plan.cbor"))]
+      planArgs <- decodeWorldArgs [WorldCellPlan (fixtureWorldPlan facts recipe (operandRequestIdentity <$> operand) (directory </> "plan.cbor"))]
       plan <- (withBoundCompilerRequest (const (pure ())) compiler (admitFixtureRequest planArgs) >=> finishCompletion) runBoundWorldCellPlan
       slots <- scopedRunGhc compiler $ do
         environment <- getSession
@@ -4642,10 +4639,11 @@ worldCanonicalOriginalReuse = withTiming $ withScratch $ \work ->
         -- Other agents can finish planning before this sibling prepares.
         -- These newer realizations own no committed canonical products.
         forM_ pending $ \(waiting,path) -> runScope (pure ()) $ \compiler -> do
-          reference <- scopedEnsureWorld compiler (ExactInputsRequest waiting (CompleteExactInputs path))
+          _ <- scopedEnsureWorld compiler (ExactInputsRequest waiting (CompleteExactInputs path))
             >>= requireReady
+          root <- rawWorldHex waiting
           let recipe = WorldCellRecipe "let pending = True" "" []
-              planRequest = WorldCellPlanRequest waiting reference recipe Nothing (path ++ ".plan")
+              planRequest = WorldCellPlanRequest root (WorldCellSyntax [] Nothing) recipe Nothing (path ++ ".plan")
           args <- decodeWorldArgs [WorldCellPlan planRequest]
           _ <- (withBoundCompilerRequest (const (pure ())) compiler (admitFixtureRequest args) >=> finishCompletion) runBoundWorldCellPlan
           pure ()
@@ -4949,7 +4947,7 @@ worldCanonicalOriginalReuse = withTiming $ withScratch $ \work ->
           identity = worldInputsIdentity facts
       createDirectory directory
       planArgs <- decodeWorldArgs [WorldCellPlan
-        (WorldCellPlanRequest identity reference recipe Nothing (directory </> "plan.cbor"))]
+        (fixtureWorldPlan facts recipe Nothing (directory </> "plan.cbor"))]
       plan <- (withBoundCompilerRequest (const (pure ())) compiler (admitFixtureRequest planArgs) >=> finishCompletion) runBoundWorldCellPlan
       let question = WorldCellPrepareRequest identity reference recipe Nothing plan (BS.replicate 32 31)
             901 [(0,PlannedPrologue 901),(1,PlannedDeclaration 902)] directory (directory </> "prepared.cbor") [] []
@@ -5093,6 +5091,7 @@ worldCanonicalOriginalReuse = withTiming $ withScratch $ \work ->
         pure (Map.unionsWith (++) rows)
     issueCanonical compiler = issueCanonicalWith 2 compiler
     issueCanonicalWith canonicalCount compiler identity reference directory generation imports source slots readProducts = do
+      root <- rawWorldHex identity
       let template = unlines $
             ["{-# LANGUAGE DataKinds, FlexibleContexts, FlexibleInstances, UndecidableInstances, GADTs, StandaloneDeriving #-}"
             ,"{{CELL_PRAGMAS}}","module CellCheck where","import Prelude"
@@ -5102,7 +5101,7 @@ worldCanonicalOriginalReuse = withTiming $ withScratch $ \work ->
             ,"__tidepool_cell_check :: Eff '[] ()"
             ,"__tidepool_cell_check = do { {{CELL_BODY}} ; pure () }"]
           recipe = WorldCellRecipe source template []
-          planRequest = WorldCellPlanRequest identity reference recipe Nothing (directory </> "plan.cbor")
+          planRequest = WorldCellPlanRequest root (WorldCellSyntax [] Nothing) recipe Nothing (directory </> "plan.cbor")
       createDirectory directory
       planArgs <- decodeWorldArgs [WorldCellPlan planRequest]
       plan <- (withBoundCompilerRequest (const (pure ())) compiler (admitFixtureRequest planArgs) >=> finishCompletion) runBoundWorldCellPlan
@@ -5332,7 +5331,7 @@ worldTransportRelease = withCapturedWorldContext $ \handles work producer profil
           unless (held == ExactInputsReady identity reference WorldRetainedAtAdmission)
             (fail "closing original transport lost the resident World")
           planArgs <- decodeWorldArgs [WorldCellPlan
-            (WorldCellPlanRequest identity reference recipe Nothing (work </> "released-plan.cbor"))]
+            (fixtureWorldPlan facts recipe Nothing (work </> "released-plan.cbor"))]
           plan <- (withBoundCompilerRequest (const (pure ())) compiler (admitFixtureRequest planArgs)
             >=> finishCompletion) runBoundWorldCellPlan
           let question = WorldCellPrepareRequest identity reference recipe Nothing plan
@@ -5347,6 +5346,12 @@ worldTransportRelease = withCapturedWorldContext $ \handles work producer profil
 
 -- A parser receipt crosses END; its receiving compilation must reacquire the
 -- same logical inputs without borrowing the old worker's realization.
+fixtureWorldPlan :: WorldInputFacts -> WorldCellRecipe -> Maybe BS.ByteString -> FilePath -> WorldCellPlanRequest
+fixtureWorldPlan facts =
+  let lexical = worldInputsLexicalSurface facts
+      facade = exactModule . worldDeclarationInterface <$> worldLexicalDeclaration lexical
+  in WorldCellPlanRequest (worldInputsIdentityBytes facts) (WorldCellSyntax (worldLexicalImportLines lexical) facade)
+
 worldCellPlanReacquisition :: IO ()
 worldCellPlanReacquisition = withCapturedWorldContext $ \handles work producer profile parcel _ -> do
   generatedRoot <- lookupEnv "TIDEPOOL_TEST_EFFECTS_DIR" >>= maybe
@@ -5370,21 +5375,33 @@ worldCellPlanReacquisition = withCapturedWorldContext $ \handles work producer p
           ExactInputsReady actual reference (WorldActiveOnly (WorldStorageAllowanceExceeded required 0))
             | actual == identity && required > 0 -> pure reference
           other -> fail ("plan reacquisition did not use active-only custody: " ++ show other)
-      issue compiler reference = do
-        args <- decodeWorldArgs [WorldCellPlan
-          (WorldCellPlanRequest identity reference recipe Nothing (work </> "plan.cbor"))]
+      project = fixtureWorldPlan facts recipe Nothing (work </> "plan.cbor")
+      -- Both lexical paths participate in generated-name freshness.
+      generic = recipe { worldCellSource="data Choice = Blue | Red"
+                       , worldCellTemplate="{-# LANGUAGE StandaloneDeriving #-}\n" ++ template }
+      genericPlan = project { worldCellPlanRecipe=generic }
+      issue compiler projection = do
+        args <- decodeWorldArgs [WorldCellPlan projection]
         (withBoundCompilerRequest (const (pure ())) compiler (admitFixtureRequest args)
           >=> finishCompletion) runBoundWorldCellPlan
   withRootedCompilerEnvironment directory $ withQuietStdout $
     withFixtureEnvironment "TIDEPOOL_RETAINED_ORIGINAL_INPUT_BYTES" "0" $ do
-      (oldReference,plan) <- withResidentCompilerScopes [] $ \scopes -> scopes (pure ()) $ \compiler -> do
-        reference <- acquire compiler
-        bytes <- issue compiler reference
-        pure (reference,bytes)
+      oldReference <- withResidentCompilerScopes [] $ \scopes -> scopes (pure ()) acquire
       released <- atomicModifyIORef' handles (\owned -> ([],owned))
       unless (not (null released)) (fail "reacquisition fixture owned no old transport")
       mapM_ hClose released
       removeFile packet
+      -- The parser has never acquired a World and cannot read the old inputs.
+      (plan,changed) <- withResidentCompilerScopes [] $ \scopes -> scopes (pure ()) $ \compiler -> do
+        bytes <- issue compiler project
+        ordinary <- issue compiler genericPlan
+        changed <- forM
+          [ WorldCellSyntax ["import qualified Prelude as TidepoolCompilerGeneric"] Nothing
+          , WorldCellSyntax [] (Just "TidepoolCompilerGeneric") ] $ \syntax -> do
+            other <- issue compiler genericPlan {worldCellPlanSyntax=syntax}
+            when (other == ordinary) (fail "planning ignored inherited syntax when selecting generated names")
+            pure other
+        pure (bytes,changed)
       (replacementPacket,_) <- writeWorldCellAdmissionPacketWithSources handles work producer profile parcel generated
       replacement <- newExactInputOwner >>= \owner -> readWorldInputsWithOwner owner replacementPacket
       unless (replacementPacket == packet && worldInputsIdentity replacement == identity)
@@ -5404,6 +5421,8 @@ worldCellPlanReacquisition = withCapturedWorldContext $ \handles work producer p
                 result <- scopedValidateWorldCell compiler grant executor changed
                 unless (either (== expected) (const False) result)
                   (fail ("changed plan boundary did not refuse with " ++ show expected))
+          forM_ changed $ \other ->
+            refuse WorldCellCorrupt question {worldCellPrepareRecipe=generic,worldCellPreparePlan=other}
           refuse WorldCellUnavailable question {worldCellPrepareRealization=oldReference}
           refuse WorldCellUnavailable question {worldCellPrepareIdentity=identity ++ "0"}
           refuse WorldCellCorrupt question {worldCellPrepareRecipe=recipe {worldCellSource="answer :: Int\nanswer = 2"}}
@@ -5416,7 +5435,7 @@ worldCellPlanReacquisition = withCapturedWorldContext $ \handles work producer p
             completed <- prepareWorldCell request >>= either (fail . show) pure
             unless (length completed == 1) (fail "reacquired plan did not compile its actual declaration")
             mapM_ (commitPreparedWorldDependencies request) completed
-        repeated <- issue compiler reference
+        repeated <- issue compiler project
         unless (repeated == plan) (fail "logical parser facts changed with their physical realization")
 
 assertLogicalWorldCellPlanReceipt :: BS.ByteString -> IO ()
@@ -5608,7 +5627,7 @@ worldPackageRelationOffers = withCapturedWorldContext $ \handles work producer p
       ExactInputsReady _ reference _ <- scopedEnsureWorld compiler
         (ExactInputsRequest identity (CompleteExactInputs packet))
       planArgs <- decodeWorldArgs [WorldCellPlan
-        (WorldCellPlanRequest identity reference recipe Nothing (work </> "plan.cbor"))]
+        (fixtureWorldPlan facts recipe Nothing (work </> "plan.cbor"))]
       plan <- (withBoundCompilerRequest (const (pure ())) compiler (admitFixtureRequest planArgs)
         >=> finishCompletion) runBoundWorldCellPlan
       let question = WorldCellPrepareRequest identity reference recipe Nothing plan
@@ -5685,7 +5704,7 @@ worldPackageRelationOffers = withCapturedWorldContext $ \handles work producer p
           inlineRecipe = WorldCellRecipe "let answer = (reverse :: [Int] -> [Int])" inlineTemplate []
       createDirectory inlineDirectory
       inlinePlanArgs <- decodeWorldArgs [WorldCellPlan
-        (WorldCellPlanRequest identity reference inlineRecipe Nothing (inlineDirectory </> "plan.cbor"))]
+        (fixtureWorldPlan facts inlineRecipe Nothing (inlineDirectory </> "plan.cbor"))]
       inlinePlan <- (withBoundCompilerRequest (const (pure ())) compiler (admitFixtureRequest inlinePlanArgs)
         >=> finishCompletion) runBoundWorldCellPlan
       inlineArgs <- decodeWorldArgs [WorldCellPrepare question
@@ -5751,7 +5770,7 @@ worldSelectedHomeSupport = withCapturedWorldContext $ \handles work producer pro
             let issue package index label statements stageCount executableOffset = do
                   let output = work </> label
                       recipe = WorldCellRecipe (unlines (map fst statements)) (template (extra index) package) []
-                      planRequest = WorldCellPlanRequest identity reference recipe Nothing (output </> "plan.cbor")
+                      planRequest = fixtureWorldPlan facts recipe Nothing (output </> "plan.cbor")
                   createDirectory output
                   planArgs <- decodeWorldArgs [WorldCellPlan planRequest]
                   plan <- (withBoundCompilerRequest (const (pure ())) compiler (admitFixtureRequest planArgs)
@@ -6019,7 +6038,7 @@ worldCellAdmissionParse = withCapturedWorldContext $ \handles work producer prof
                   "import qualified WorldObservationNames\n{{CELL_IMPORTS}}" (T.pack template))
                 recipe = WorldCellRecipe "let answer = WorldObservationNames.observation1" offerTemplate []
                 planOut = work </> "cell-plan.cbor"
-                planRequest = WorldCellPlanRequest identity reference recipe Nothing planOut
+                planRequest = fixtureWorldPlan facts recipe Nothing planOut
             planArgs <- decodeWorldArgs [WorldCellPlan planRequest]
             planBytes <- (withBoundCompilerRequest (const (pure ())) compiler (admitFixtureRequest planArgs) >=> finishCompletion) $ \request ->
               runBoundWorldCellPlan request
@@ -6847,8 +6866,7 @@ worldCellAdmissionParse = withCapturedWorldContext $ \handles work producer prof
                   ExactInputsReady _ actual _ | actual == acrossReference -> pure ()
                   _ -> fail "cross-END plan lost its held World realization"
           acrossBytes <- runScope (pure ()) $ \compiler -> do
-            acquireAcross compiler
-            args <- decodeWorldArgs [WorldCellPlan (WorldCellPlanRequest identity acrossReference
+            args <- decodeWorldArgs [WorldCellPlan (fixtureWorldPlan facts
               acrossRecipe Nothing (work </> "across-end-plan.cbor"))]
             (withBoundCompilerRequest (const (pure ())) compiler (admitFixtureRequest args)
               >=> finishCompletion) runBoundWorldCellPlan
@@ -6872,7 +6890,7 @@ worldCellAdmissionParse = withCapturedWorldContext $ \handles work producer prof
                 {worldCellTemplate=T.unpack (T.replace "{{CELL_IMPORTS}}"
                   "import WorldCancellationNames\n{{CELL_IMPORTS}}" (T.pack (worldCellTemplate originalRecipe)))
                 ,worldCellSource="let cancellationResult = cancellationName"}
-              cancellationQuestion = WorldCellPlanRequest identity reference cancellationRecipe Nothing
+              cancellationQuestion = fixtureWorldPlan facts cancellationRecipe Nothing
                 (work </> "cancellation-plan.cbor")
               acquire compiler = do
                 ready <- scopedEnsureWorld compiler (ExactInputsRequest identity (ResidentExactInputs reference))
