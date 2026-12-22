@@ -7120,6 +7120,8 @@ pub(super) mod checkpoint_scope_tests {
         use super::super::prepared::tests::{
             authored_domain_fixture, authored_domain_owner, install_runtime_fixture_in,
         };
+        use tidepool_repr::native_code::NativeCodeBody;
+
         let targets = authored_domain_fixture();
         let root = tempfile::tempdir().unwrap();
         let recovery = crate::session::recovery_test_fixture::RecoveryFixture::create(root.path());
@@ -7149,7 +7151,7 @@ pub(super) mod checkpoint_scope_tests {
                 public,
                 &[],
                 &authored_custody,
-                &[owner],
+                std::slice::from_ref(&owner),
             )
             .unwrap();
         session
@@ -7171,22 +7173,50 @@ pub(super) mod checkpoint_scope_tests {
         let later = session.mint_detached_scope(public).unwrap();
         let (late_target, late_keys, _placement_late) =
             install_runtime_fixture_in(&mut session, later, targets, "dLater");
-        assert_eq!(late_keys.len(), 1);
-        assert_eq!(
-            session
-                .bindings
-                .native_instance(&late_keys[0])
-                .unwrap()
-                .export()
-                .occurrence,
-            "d2"
-        );
-        for original in &keys_a {
-            assert!(selected_sources(&session, later)
-                .iter()
-                .any(|lease| lease.instance() == original.instance
-                    && lease.value() == original.value));
+        // GHC can float helpers out of d2. Every new root must come from
+        // the exact D products acquired by dLater, never a fresh support CAF.
+        let mut expected = Vec::new();
+        for acquired in targets.artifacts.targets["dLater"]
+            .linked_native_target()
+            .unwrap()
+            .acquired()
+        {
+            let code = acquired.code();
+            if matches!(code.body(), NativeCodeBody::Home(body) if body.owner() == &owner) {
+                expected.extend(
+                    code.body()
+                        .exported_values()
+                        .map(|(symbol, value)| (code.id(), value, symbol.clone())),
+                );
+            }
         }
+        let mut installed: Vec<_> = late_keys
+            .iter()
+            .map(|key| {
+                let lease = session.bindings.native_instance(key).unwrap();
+                (lease.binding_key(), key.value, lease.export().clone())
+            })
+            .collect();
+        expected.sort_unstable();
+        installed.sort_unstable();
+        assert_eq!(installed, expected);
+        assert_eq!(
+            installed
+                .iter()
+                .filter(|(_, _, symbol)| symbol.occurrence == "d2")
+                .count(),
+            1
+        );
+        let mut selected: Vec<_> = session
+            .bindings
+            .selected_source_instances_in(&session.scopes, later)
+            .iter()
+            .map(SourceLeaseKey::of)
+            .collect();
+        let mut exact_keys: Vec<_> = keys_a.iter().chain(&late_keys).cloned().collect();
+        selected.sort_unstable();
+        exact_keys.sort_unstable();
+        assert_eq!(selected, exact_keys);
         for target in [target_a, target_b, late_target] {
             assert!(session.prepared_mut().unwrap().unpin(target));
         }
