@@ -66,7 +66,7 @@ import GHC.Stg.Syntax (GenStgTopBinding(..), GenStgBinding(..))
 import GHC (GhcLink(NoLink), LoadHowMuch(LoadAllTargets), SuccessFlag(..), noBackend, guessTarget, setTargets, depanal)
 import GHC.Driver.Main (Messager)
 import GHC.Driver.Make (load')
-import GHC.Utils.TmpFs (TempFileLifetime(TFL_GhcSession), addFilesToClean)
+import GHC.Utils.TmpFs (TmpFs, initTmpFs, TempFileLifetime(TFL_GhcSession), addFilesToClean)
 import GHC.Types.Var.Set (unionVarSet)
 import GHC.Core qualified as Core
 import GHC.Builtin.Names (ioTyConKey, ioTyConName)
@@ -122,17 +122,14 @@ import GHC.Unit.Module.Graph (ModuleGraph, ModuleGraphNode(..), mgModSummaries',
 import GHC.Types.SourceFile (HscSource(..))
 import Control.Monad.IO.Class (liftIO)
 import GHC.Driver.Session (parseDynamicFilePragma, parseDynamicFlagsCmdLine, hasPprDebug
+  , DumpFlag(Opt_D_dump_if_trace), GeneralFlag(Opt_IgnoreInterfacePragmas), dopt_set, gopt_set
   , backend, ghcLink, parMakeCount, ParMakeCount(ParMakeThisMany)
   , objectDir, hieDir, importPaths, ghcMode, GhcMode(CompManager, OneShot), targetProfile, wopt_set, xopt, WarningFlag(Opt_WarnMissingSignatures))
 import GHC.LanguageExtensions.Type qualified as LangExt
 import GHC.Types.Error (isEmptyMessages, MessageClass(MCOutput, MCDiagnostic), Severity(SevError), mkUnknownDiagnostic)
 import GHC.Types.SourceError (SourceError)
 import GHC.Types.Name.Set (nameSetElemsStable)
-import System.Mem (performMajorGC)
-import System.Mem.Weak qualified as Weak
 import GHC.Driver.Pipeline.Phases (PhaseHook(..))
-import GHC.Driver.Session (DumpFlag(Opt_D_dump_if_trace), GeneralFlag(Opt_IgnoreInterfacePragmas), dopt_set, gopt_set)
-import GHC.Utils.TmpFs (TmpFs, initTmpFs)
 import GHC.Driver.Hooks (runPhaseHook, hscCompileCoreExprHook, runMetaHook)
 import GHC.Iface.Make (mkIfaceTc)
 import GHC.Iface.Recomp (MaybeValidated(..), checkOldIface)
@@ -196,7 +193,7 @@ import Tidepool.GhcPipeline
   ( PreparedModuleObserver(..), PreparedModuleCompletionInputs(..) )
 import Tidepool.Timing (ReuseContext(..))
 import Tidepool.CompilerExecution (compilerExecutionGrant, withCompilerExecutor, runCompilerTasks, serialCompilerExecutionGrant)
-import System.Mem (performGC)
+import System.Mem (performGC, performMajorGC)
 import System.Mem.Weak (Weak, deRefWeak, mkWeakPtr)
 import System.Mem.StableName (makeStableName)
 import Tidepool.PreparedFormatting (resolveFormattingAuthority)
@@ -9174,7 +9171,7 @@ verifyHydration work cold = do
 -- They must already be dead before another scope demands these definitions.
 {-# NOINLINE importFromPrivateScope #-}
 importFromPrivateScope
-  :: HscEnv -> IO (Module, [(String,Weak.Weak (IORef Int))], Weak.Weak TmpFs, IORef Int)
+  :: HscEnv -> IO (Module, [(String,Weak (IORef Int))], Weak TmpFs, IORef Int)
 importFromPrivateScope lane = do
   logToken <- newIORef (0 :: Int)
   phaseToken <- newIORef (0 :: Int)
@@ -9186,7 +9183,7 @@ importFromPrivateScope lane = do
     \(label,token) -> do
       witness <- mkWeakIORef token (pure ())
       pure (label,witness)
-  weakTmp <- Weak.mkWeakPtr tmp Nothing
+  weakTmp <- mkWeakPtr tmp Nothing
   let touched marker = atomicModifyIORef' marker (\n -> (n+1,())) >>
         atomicModifyIORef' calls (\n -> (n+1,()))
       traced = hscUpdateFlags
@@ -9223,9 +9220,9 @@ sharedLazyPackageLifetime =
       scopedRunGhc scope getSession >>= importFromPrivateScope
     performMajorGC >> performMajorGC
     hooksLive <- fmap catMaybes $ forM marker $ \(label,witness) -> do
-      live <- Weak.deRefWeak witness
+      live <- deRefWeak witness
       pure (label <$ live)
-    tmpLive <- isJust <$> Weak.deRefWeak tmp
+    tmpLive <- isJust <$> deRefWeak tmp
     runScope (pure ()) $ \scope -> do
       lane <- scopedRunGhc scope getSession
       before <- hscEPS lane
