@@ -519,8 +519,6 @@ where
         .collect::<Result<Vec<_>, _>>()?;
     let inputs = tidepool_runtime::session::RuntimeCompileInputs::new(None, projections)
         .map_err(tidepool_runtime::session::SessionError::Compile)?;
-    let actor_view = context.compile_view_with_inputs(view.clone(), inputs)?;
-    let include = actor_view.include_paths(base_include);
     let mut local = Vec::new();
     let mut selections: std::collections::BTreeMap<usize, Vec<ExportIdentity>> = Default::default();
     let mut select = |name: String, expected: tidepool_runtime::NominalHead| {
@@ -595,6 +593,10 @@ where
     for (name, expected) in rooted {
         purpose.selected(select(name, expected))?;
     }
+    // Resolve nominal identities before composing compiler inputs. An
+    // unrelated original conflict must not mask shadowing or ambiguity.
+    let actor_view = context.compile_view_with_inputs(view.clone(), inputs)?;
+    let include = actor_view.include_paths(base_include);
     let mut facades = Vec::new();
     if !local.is_empty() {
         let names = local.iter().map(String::as_str).collect::<Vec<_>>();
@@ -1723,16 +1725,20 @@ mod tests {
             .unwrap();
         assert!(defined.close().resources_retired());
         defined.into_outcome().action.unwrap();
-        assert!(matches!(
-            tidepool_testing::with_settlement(|settlement| super::materialize_entry_facades(
+        let refusal = tidepool_testing::with_settlement(|settlement| {
+            super::materialize_entry_facades(
                 &session,
                 &inherited,
                 &shadow_context,
                 effects.include_paths(),
-                settlement
-            )),
-            Err(super::ActorStartCaptureError::ShadowDrift { .. })
-        ));
+                settlement,
+            )
+        })
+        .unwrap_err();
+        assert!(
+            matches!(refusal, super::ActorStartCaptureError::ShadowDrift { .. }),
+            "{refusal:?}"
+        );
         let materialized = session
             .with_source_compiler_transaction(
                 shadow_source.original_source().clone(),
@@ -1770,29 +1776,43 @@ mod tests {
                 ..SessionRunContext::ROOT
             })
             .unwrap();
-        assert!(matches!(
-            tidepool_testing::with_settlement(|settlement| super::materialize_entry_facades(
+        let refusal = tidepool_testing::with_settlement(|settlement| {
+            super::materialize_entry_facades(
                 &grandchild,
                 &inherited,
                 &ambiguous,
                 effects.include_paths(),
                 settlement,
-            )),
-            Err(super::ActorStartCaptureError::AmbiguousIncarnation { .. })
-        ));
+            )
+        })
+        .unwrap_err();
+        assert!(
+            matches!(
+                refusal,
+                super::ActorStartCaptureError::AmbiguousIncarnation { .. }
+            ),
+            "{refusal:?}"
+        );
         context.source_imports.release_capture();
-        assert!(matches!(
-            tidepool_testing::with_settlement(|settlement| super::materialize_entry_facades(
+        let refusal = tidepool_testing::with_settlement(|settlement| {
+            super::materialize_entry_facades(
                 &session,
                 &mixed,
                 &context,
                 effects.include_paths(),
-                settlement
-            )),
-            Err(super::ActorStartCaptureError::CompileView(
-                crate::ActorCompileViewError::ReleasedDeclarationCapture
-            ))
-        ));
+                settlement,
+            )
+        })
+        .unwrap_err();
+        assert!(
+            matches!(
+                refusal,
+                super::ActorStartCaptureError::CompileView(
+                    crate::ActorCompileViewError::ReleasedDeclarationCapture
+                )
+            ),
+            "{refusal:?}"
+        );
     }
 
     #[test]
