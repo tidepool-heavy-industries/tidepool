@@ -39,7 +39,7 @@ researcherSpecTests = testGroup "researcher example"
               assertEqual "domain tool names" [String "search", String "open"]
                 (map (field "name") tools)
               mapM_ (\tool -> do
-                assertEqual "sync scheduling" (String "before_next_inference") (field "schedule" tool)
+                assertEqual "sync scheduling" (String "context_ordered") (field "schedule" tool)
                 assertEqual "ordinary handlers" (String "resident_handler") (field "implementation" tool)
                 assertEqual "object input" (String "object") (field "type" (field "inputSchema" tool))) tools
             other -> assertFailure (show other)
