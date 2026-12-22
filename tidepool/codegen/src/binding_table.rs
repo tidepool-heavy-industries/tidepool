@@ -751,9 +751,9 @@ struct SourceAdmissionOwner {
 
 /// One install's exact changes to lexical selection and physical custody.
 /// It cannot be cloned; failed-turn cleanup applies this delta at most once.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct SourceScopeAdmission {
-    owner: Option<SourceAdmissionOwner>,
+    owner: SourceAdmissionOwner,
     owned: Vec<SourceLeaseKey>,
     selected: Vec<(
         crate::prepared_program::SourceInstanceDomain,
@@ -783,11 +783,7 @@ impl SourceScopeAdmission {
         scope: ScopeId,
         mut before: BindingScopeSnapshot,
     ) -> BindingScopeSnapshot {
-        assert_eq!(
-            self.owner.as_ref().map(|owner| owner.scope),
-            Some(scope),
-            "source registration scope"
-        );
+        assert_eq!(self.owner.scope, scope, "source registration scope");
         assert!(
             !self.rolled_back.load(std::sync::atomic::Ordering::Relaxed),
             "source registration remains installed"
@@ -801,7 +797,7 @@ impl SourceScopeAdmission {
 
 static_assertions::assert_impl_all!(SourceScopeAdmission: Send, Sync);
 
-static_assertions::assert_not_impl_any!(SourceScopeAdmission: Clone, Copy, std::ops::Deref);
+static_assertions::assert_not_impl_any!(SourceScopeAdmission: Default, Clone, Copy, std::ops::Deref);
 static_assertions::assert_not_impl_any!(&SourceScopeAdmission: IntoIterator);
 
 struct ScopedSourceLease {
@@ -2558,11 +2554,14 @@ impl BindingTable {
             return Err(tokens);
         }
         let mut admission = SourceScopeAdmission {
-            owner: Some(SourceAdmissionOwner {
+            owner: SourceAdmissionOwner {
                 table: Arc::clone(&self.preparation_owner),
                 scope,
-            }),
-            ..Default::default()
+            },
+            owned: Vec::new(),
+            selected: Vec::new(),
+            shares: HashSet::new(),
+            rolled_back: false.into(),
         };
         let custody = self.source_membership_in(tree, scope);
         let mut attached = HashSet::new();
@@ -2604,7 +2603,7 @@ impl BindingTable {
         scope: ScopeId,
         admission: &SourceScopeAdmission,
     ) -> Option<Vec<NativeInstanceLease>> {
-        let owner = admission.owner.as_ref()?;
+        let owner = &admission.owner;
         if !Arc::ptr_eq(&owner.table, &self.preparation_owner)
             || owner.scope != scope
             || admission

@@ -2838,8 +2838,7 @@ impl Drop for PrivateHostBindingLease {
 #[must_use]
 #[derive(Debug)]
 pub struct PreparedStartupEntry {
-    program: Option<ProgramId>,
-    source_keys: tidepool_codegen::binding_table::SourceScopeAdmission,
+    installation: Option<StartupInstallation>,
     provenance: Arc<ProgramProvenance>,
     admitted: super::PublicVisibilitySnapshot,
     realm: RealmId,
@@ -2909,23 +2908,16 @@ static_assertions::assert_not_impl_any!(PreparedSourceStartupEntry: Clone, Copy)
 static_assertions::assert_not_impl_any!(PreparedStartupEntry: Clone, Copy);
 
 #[derive(Debug)]
-struct AbandonedStartupEntry {
+struct StartupInstallation {
     program: ProgramId,
     scope: ScopeId,
-    source_keys: tidepool_codegen::binding_table::SourceScopeAdmission,
+    source_keys: Option<tidepool_codegen::binding_table::SourceScopeAdmission>,
 }
 
 impl Drop for PreparedStartupEntry {
     fn drop(&mut self) {
-        if let Some(program) = self.program.take() {
-            self.cleanup
-                .startup_entries
-                .lock()
-                .push(AbandonedStartupEntry {
-                    program,
-                    scope: self.admitted.scope,
-                    source_keys: std::mem::take(&mut self.source_keys),
-                });
+        if let Some(installation) = self.installation.take() {
+            self.cleanup.startup_entries.lock().push(installation);
         }
         // The existing binding lease releases custody and signals cleanup
         // after the abandoned native program has entered the queue.
@@ -3032,7 +3024,7 @@ pub(super) struct CustodyCleanup {
     binding_leases: Mutex<Vec<Vec<SessionVarId>>>,
     notify: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     external_leases: AtomicUsize,
-    startup_entries: Mutex<Vec<AbandonedStartupEntry>>,
+    startup_entries: Mutex<Vec<StartupInstallation>>,
     private_host_bindings: Mutex<Vec<AbandonedPrivateHostBinding>>,
 }
 
@@ -3929,7 +3921,7 @@ struct PreparedProgramProvenance {
 /// publication; moving the native image does not release that custody.
 struct InstalledAdmittedTurn<'a> {
     program: ProgramId,
-    source_keys: tidepool_codegen::binding_table::SourceScopeAdmission,
+    source_keys: Option<tidepool_codegen::binding_table::SourceScopeAdmission>,
     provenance: Arc<ProgramProvenance>,
     _inputs: (
         std::borrow::Cow<'a, DataConTable>,
@@ -5904,9 +5896,9 @@ where
     fn retire_failed_turn_source_instances(
         &mut self,
         scope: ScopeId,
-        keys: &tidepool_codegen::binding_table::SourceScopeAdmission,
+        keys: Option<&tidepool_codegen::binding_table::SourceScopeAdmission>,
     ) {
-        if !keys.is_empty() {
+        if let Some(keys) = keys.filter(|keys| !keys.is_empty()) {
             assert!(
                 self.state.retire_failed_turn_source_instances(scope, keys),
                 "failed turn retains its exact newly registered source roots"
@@ -8798,7 +8790,7 @@ where
             engine.unpin(program);
         }
         if mounted.is_err() {
-            self.retire_failed_turn_source_instances(scope, &source_keys);
+            self.retire_failed_turn_source_instances(scope, source_keys.as_ref());
         }
         mounted
     }
@@ -9883,11 +9875,11 @@ where
         let run = match ran {
             Ok(Ok(run)) => run,
             Ok(Err(error)) => {
-                self.retire_failed_turn_source_instances(lexical_scope, &source_keys);
+                self.retire_failed_turn_source_instances(lexical_scope, source_keys.as_ref());
                 return Err(error.into());
             }
             Err(error) => {
-                self.retire_failed_turn_source_instances(lexical_scope, &source_keys);
+                self.retire_failed_turn_source_instances(lexical_scope, source_keys.as_ref());
                 return Err(error);
             }
         };
@@ -9948,32 +9940,34 @@ where
             }
         }
         let (metadata, sites, prepared, certification) = code.into_parts();
+        let certified = |installed: super::persistent::InstalledCertifiedTurn| {
+            let (program, admission, sources) = installed.into_parts();
+            (program, Some(admission), sources)
+        };
         let (program, source_keys, native_sources) = match resolved {
-            NativeTurnAdmission::Closed { plan, origin } => match checked {
+            NativeTurnAdmission::Closed { plan, origin } => certified(match checked {
                 Some(checked) => {
                     checked.install_closed_turn_in(&mut self.state, scope, &metadata, &plan)?
                 }
                 None => self
                     .state
                     .install_closed_turn_in(scope, &metadata, &plan, &origin)?,
-            }
-            .into_parts(),
-            NativeTurnAdmission::Native(resolved) => match checked {
+            }),
+            NativeTurnAdmission::Native(resolved) => certified(match checked {
                 Some(checked) => {
                     checked.install_native_turn_in(&mut self.state, scope, &metadata, resolved)?
                 }
                 None => self
                     .state
                     .install_native_turn_in(scope, &metadata, resolved)?,
-            }
-            .into_parts(),
+            }),
             NativeTurnAdmission::Portable => {
                 if matches!(images, TurnImageAcquisition::Ready { .. }) {
                     return Err(PreparedRuntimeError::certified_target_owners().into());
                 }
                 let (program, native_sources) =
                     self.install_prepared_with_sources(Arc::unwrap_or_clone(prepared), &metadata)?;
-                (program, Default::default(), native_sources)
+                (program, None, native_sources)
             }
         };
         // Every fallible metadata check preceded installation. Runtime sources
@@ -10097,8 +10091,11 @@ where
             .public_visibility_snapshot_in(scope)
             .expect("installation preserves its live lexical scope");
         Ok(PreparedStartupEntry {
-            program: Some(program),
-            source_keys,
+            installation: Some(StartupInstallation {
+                program,
+                scope: admitted.scope,
+                source_keys,
+            }),
             provenance,
             admitted,
             realm: self.run_context.resource_scope,
@@ -10170,7 +10167,11 @@ where
         {
             return Err(ResidentError::StaleStartupEntry);
         }
-        let program = entry.program.expect("startup capsule consumes once");
+        let program = entry
+            .installation
+            .as_ref()
+            .expect("startup capsule consumes once")
+            .program;
         let provenance = Arc::clone(&entry.provenance);
         let realm = entry.realm;
         let park = ParkPolicy {
@@ -10201,8 +10202,7 @@ where
         };
         // Evaluation now owns its returned value or parked frame. Until this
         // handoff, the capsule also guards unwinds on the calling thread.
-        entry.program = None;
-        entry.source_keys = Default::default();
+        entry.installation = None;
         if let Some(engine) = self.state.prepared_mut() {
             engine.unpin(program);
         }
@@ -11623,9 +11623,10 @@ where
                 engine.unpin(entry.program);
             }
             if self.state.scope_tree().is_live(entry.scope) {
-                let changed = self
-                    .state
-                    .retire_failed_turn_source_instances(entry.scope, &entry.source_keys);
+                let changed = entry.source_keys.as_ref().is_some_and(|keys| {
+                    self.state
+                        .retire_failed_turn_source_instances(entry.scope, keys)
+                });
                 if changed {
                     self.advance_public_visibility(entry.scope);
                 }
@@ -15204,7 +15205,7 @@ mod authored_publication_tests {
                 )
             })
             .unwrap();
-            let program = entry.program.unwrap();
+            let program = entry.installation.as_ref().unwrap().program;
             let original = session.public_visibility_snapshot_in(scope).unwrap();
             assert_eq!(original.declaration_tip, Generation(0));
             assert!(!original.source_instances.is_empty());
@@ -15237,7 +15238,7 @@ mod authored_publication_tests {
             assert_eq!(transferred.source_instances, original.source_instances);
             assert_eq!(transferred.source_selection, original.source_selection);
             assert_eq!(session.state.prepared().unwrap().codegen_totals(), compiled);
-            assert_eq!(entry.program, Some(program));
+            assert_eq!(entry.installation.as_ref().unwrap().program, program);
             let committed = recovery.state();
             session
                 .state
@@ -15336,7 +15337,7 @@ mod authored_publication_tests {
         })
         .unwrap();
         assert_eq!(session.outstanding_custody(), 1);
-        let program = entry.program.unwrap();
+        let program = entry.installation.as_ref().unwrap().program;
         drop(entry);
         assert_eq!(session.settle_dropped_custody(), 1);
         assert!(
@@ -15357,7 +15358,7 @@ mod authored_publication_tests {
                 )
             })
             .unwrap();
-            let program = entry.program.unwrap();
+            let program = entry.installation.as_ref().unwrap().program;
             let source = lexical.original_source().clone();
             let released_source = Arc::downgrade(&source);
             let action: Box<dyn FnOnce() + Send> = if mode == 0 {
@@ -15629,8 +15630,11 @@ mod authored_publication_tests {
         // The native fixture issuer returns this exact install and admission
         // together; the test exercises capsule custody without compiler claims.
         let entry = PreparedStartupEntry {
-            program: Some(program),
-            source_keys,
+            installation: Some(StartupInstallation {
+                program,
+                scope: ScopeId::ROOT,
+                source_keys: Some(source_keys),
+            }),
             provenance: Arc::default(),
             admitted: session
                 .public_visibility_snapshot_in(ScopeId::ROOT)
@@ -15656,7 +15660,10 @@ mod authored_publication_tests {
             assert_eq!(abandoned.len(), 1);
             assert_eq!(abandoned[0].program, program);
             assert_eq!(abandoned[0].scope, ScopeId::ROOT);
-            assert_eq!(abandoned[0].source_keys.selected_keys(), installed_keys);
+            assert_eq!(
+                abandoned[0].source_keys.as_ref().unwrap().selected_keys(),
+                installed_keys
+            );
         }
         assert_eq!(session.settle_dropped_custody(), 1);
         assert_eq!(session.outstanding_custody(), 0);
@@ -17015,7 +17022,7 @@ mod authored_publication_tests {
             abandoned.installation_scope.scope(),
             candidate.lease().scope()
         );
-        let program = abandoned.entry.program.unwrap();
+        let program = abandoned.entry.installation.as_ref().unwrap().program;
         let cancelled = session.mint_unpublished_notebook_scope(None).unwrap();
         let cancelled_source = cancelled.lease().original_source().clone();
         let cancelled_entry = session
@@ -17031,7 +17038,7 @@ mod authored_publication_tests {
             .into_outcome()
             .action
             .unwrap();
-        let cancelled_program = cancelled_entry.entry.program.unwrap();
+        let cancelled_program = cancelled_entry.entry.installation.as_ref().unwrap().program;
         drop(cancelled);
         assert!(matches!(
             cancelled_source.source_admission().admit(),
@@ -17210,7 +17217,7 @@ mod authored_publication_tests {
             "actual closed source executed after prior cutoff; witnessed native sites={sites}"
         );
         cutoff.reopen(prior.lease().original_source()).unwrap();
-        let prior_program = prior_entry.entry.program.unwrap();
+        let prior_program = prior_entry.entry.installation.as_ref().unwrap().program;
         drop(prior_entry);
         session.settle_dropped_custody();
         assert!(!session
