@@ -15,7 +15,7 @@ module Tidepool.PreparedStg
   , HomeUnitFailure(..), acquireHomeUnit, pmHomeUnit, validateHomeUnits
   , prepareModule, PreparedModuleTask, acquirePreparedModule, runPreparedModuleTask
   , PreparedSiteEnvironment, resolvePreparedSiteEnvironment, preparedSiteDependenciesMatch, preparedSiteDependenciesEquivalent
-  , acquirePreparedModuleWithSiteEnvironment, prepareModuleWithSiteEnvironment
+  , acquirePreparedModuleWithSiteEnvironment, prepareModuleWithSiteEnvironment, acquireDriverModule
   , PrivateDriver, tidyPrivateDriver, privateDriverGuts, privateDriverInstanceOwners, acquirePrivateDriver
   , RecoveredModuleInput(..)
   , RecoveredModuleFailure(..)
@@ -49,6 +49,7 @@ import Control.Monad (unless, when, forM, forM_, foldM)
 import Control.Concurrent.MVar (MVar, modifyMVar, modifyMVar_, newMVar, readMVar)
 import Data.List (foldl', partition, sortOn)
 import Data.List.NonEmpty (NonEmpty(..))
+import Data.List.NonEmpty qualified as NE
 import Data.Maybe (fromMaybe, listToMaybe, isJust)
 import Data.IntMap.Strict qualified as IntMap
 import Data.IntSet qualified as IntSet
@@ -144,7 +145,7 @@ import Tidepool.Timing (readTimingEnabled, timePhase, timeModuleDetailPhase, emi
 import Tidepool.TypePolicy (TypeGraph, emptyTypeGraph)
 import Tidepool.FatIface
   ( ExactInterfaceFailure(..), readHomeInterface, readCapturedDefiningInterface
-  , CoreOutline, CoreComponent, finalizedCoreOutline, coreComponentForName
+  , CoreOutline, CoreComponent, finalizedCoreOutline, coreComponentForName, allCoreComponents
   , FatOriginalVersion, fatOriginalOwner, fatOriginalFingerprints, fatComponentVersion
   , fatComponentOrdinals, fatComponentOrdinal, fatComponentBindings, fatComponentReservedSpellings
   , FatIfaceSelection, fatSelectionVersion, fatSelectionComponents
@@ -165,7 +166,9 @@ pmCoverage :: PreparedModule -> PreparedCoverage
 pmCoverage = preparedCoverage
 
 pmHasOriginalRoster :: PreparedModule -> Bool
-pmHasOriginalRoster = (== OriginalRoster) . preparedRoster
+pmHasOriginalRoster prepared = case preparedRoster prepared of
+  BindingView{} -> False
+  _ -> True
 
 pmBindings :: PreparedModule -> [(CgStgTopBinding, IdSet)]
 pmBindings = preparedBindings
@@ -217,6 +220,7 @@ preparedBindingsWithOrdinals prepared = zip coordinates (pmBindings prepared)
   where
     coordinates = case preparedRoster prepared of
       BindingView indices -> indices
+      CompleteHomeRoster indices -> indices
       OriginalRoster -> case pmCoverage prepared of
         HomeComponent (HomeCoordinates unit width) ->
           [fromIntegral (homeUnitSlot unit + i * width) | i <- [0..]]
@@ -283,15 +287,16 @@ type PreparedVariants = Sites.OrderedAlternatives PreparedAlternativeKey Prepare
 preparedVariant :: PreparedModule -> PreparedVariants
 preparedVariant prepared = Sites.singletonOrderedAlternative (preparedAlternativeKey prepared) prepared
 
--- | Complete fresh and admitted retained originals share this preparation owner.
+-- Standalone eager preparation also supplies an independent reference for
+-- checks of the canonical partition, sites and entry contracts.
 prepareModule :: HscEnv -> ModLocation -> Map String Id -> FinalizedModule -> IO PreparedModule
 prepareModule env location siblings finalized =
-  acquirePreparedModule env location siblings finalized >>= runPreparedModuleTask
+  acquireDirectModule Nothing env location siblings finalized >>= runPreparedModuleTask
 
 prepareModuleWithSiteEnvironment :: PreparedSiteEnvironment -> HscEnv -> ModLocation
   -> Map String Id -> FinalizedModule -> IO PreparedModule
 prepareModuleWithSiteEnvironment environment env location siblings finalized =
-  acquirePreparedModuleWithSiteEnvironment environment env location siblings finalized >>= runPreparedModuleTask
+  acquireDriverModule environment env location siblings finalized >>= runPreparedModuleTask
 
 -- | Acquired under the selected compiler context. The task retains typed
 -- lowering inputs. Its resolver stays lazy for modules needing no nominal
@@ -303,15 +308,19 @@ runPreparedModuleTask (PreparedModuleTask _ action) = action
 
 acquirePreparedModule :: HscEnv -> ModLocation -> Map String Id -> FinalizedModule
   -> IO PreparedModuleTask
-acquirePreparedModule = acquireFinalizedModule Nothing
+acquirePreparedModule = acquireCompleteHome Nothing
 
 acquirePreparedModuleWithSiteEnvironment :: PreparedSiteEnvironment -> HscEnv -> ModLocation
   -> Map String Id -> FinalizedModule -> IO PreparedModuleTask
-acquirePreparedModuleWithSiteEnvironment = acquireFinalizedModule . Just
+acquirePreparedModuleWithSiteEnvironment = acquireCompleteHome . Just
 
-acquireFinalizedModule :: Maybe PreparedSiteEnvironment -> HscEnv -> ModLocation
+acquireDriverModule :: PreparedSiteEnvironment -> HscEnv -> ModLocation
   -> Map String Id -> FinalizedModule -> IO PreparedModuleTask
-acquireFinalizedModule environment env location siblings finalized =
+acquireDriverModule = acquireDirectModule . Just
+
+acquireDirectModule :: Maybe PreparedSiteEnvironment -> HscEnv -> ModLocation
+  -> Map String Id -> FinalizedModule -> IO PreparedModuleTask
+acquireDirectModule environment env location siblings finalized =
   acquireCompleteBindings (Just (hm_iface (finalizedHomeModInfo finalized)))
     environment env location siblings (finalizedTidyGuts finalized)
 
@@ -357,7 +366,7 @@ acquireCompleteBindings :: Maybe ModIface -> Maybe PreparedSiteEnvironment -> Hs
   -> ModLocation -> Map String Id -> CgGuts -> IO PreparedModuleTask
 acquireCompleteBindings defining environment env location siblings guts =
   acquireTypedBindings (ProvisionalEntries Map.empty) IncludeConstructorWorkers
-    defining environment CompleteSourceModule env (cg_module guts) location
+    defining environment DirectSource env (cg_module guts) location
     (cg_tycons guts) (resolvePreparedSiblings (cg_binds guts)) siblings (cg_binds guts)
 
 -- | Exact optimized bindings retain their defining module and interface
@@ -402,7 +411,7 @@ acquireRecoveredModuleUsingSiteEnvironment :: Maybe PreparedSiteEnvironment
   -> HscEnv -> RecoveredModuleInput -> IO PreparedModuleTask
 acquireRecoveredModuleUsingSiteEnvironment environment env input =
   acquireTypedBindings (ProvisionalEntries (recoveredEntries input)) IncludeConstructorWorkers
-    Nothing environment ExactBodySubset env (recoveredModule input) (recoveredLocation input)
+    Nothing environment RecoveredSubset env (recoveredModule input) (recoveredLocation input)
     (recoveredTyCons input) (resolvePreparedSiblings (recoveredBindings input)) Map.empty
     (recoveredBindings input)
 
@@ -519,46 +528,51 @@ instance Show HomeUnitFailure where
     HomeGroupOrdinalOverflow owner unit ordinal -> "HOME group ordinal for " ++ showSDocUnsafe (ppr owner)
       ++ " " ++ show unit ++ " exceeds " ++ show (maxBound :: Word32) ++ ": " ++ show ordinal
 
+-- The extent determines only the typed admission and the resulting roster.
+-- Both extents hand the same private components to CorePrep, including the
+-- constructor workers as one separate unit.
+data HomeExtent = EntireHome !HomePlan | OneUnit !HomeUnit
+
+data BindingPreparation = DirectSource | RecoveredSubset | PrepareHome !HomeExtent
+
 acquireHomeUnit :: PreparedSiteEnvironment -> HscEnv -> ModLocation -> Map String Id
   -> HomeUnit -> IO PreparedModuleTask
-acquireHomeUnit sites env location imported unit = case unit of
-  HomeWorkers plan -> acquire plan IncludeConstructorWorkers [] id
-  HomeBindings plan component -> acquire plan OmitConstructorWorkers
-    (IntMap.elems (fatComponentBindings component)) (issueComponentSpellings "$tp.home." component)
-  where
-    acquire plan workers bindings spellings = do
-      let original = homePlanOriginal plan
-          owner = homePlanOwner plan
-          defining = hm_iface (finalizedHomeModInfo original)
-          key = homeUnitKey unit
-          width = fromIntegral (homePlanGroupCount plan) + 1
-          coverage = HomeComponent (HomeCoordinates key width)
-      unless (mi_module defining == owner
-          && toUnitId (moduleUnit owner) `Set.member` hsc_all_home_unit_ids env
-          && finalizedInterfaceNameCache original == nameCacheIdentity (hsc_NC env))
-        (throwIO (HomeUnitOwnerMismatch owner))
-      PreparedModuleTask resolver lower <- acquireTypedBindings (HomeEntries original) workers
-        (Just defining) (Just sites) coverage env owner location (cg_tycons (finalizedTidyGuts original))
-        (homeSiblings plan) imported bindings
-      pure $ PreparedModuleTask resolver $ do
-        prepared <- lower
-        -- Check before narrowing, including every generated top. The first
-        -- slot is fixed by the complete private component, never its rank.
-        let count = length (pmBindings prepared)
-            highest = toInteger (homeUnitSlot key) + toInteger width * toInteger (count - 1)
-        when (count > 0 && highest > toInteger (maxBound :: Word32))
-          (throwIO (HomeGroupOrdinalOverflow owner key highest))
-        evaluate (spellings prepared)
+acquireHomeUnit sites env location imported =
+  acquireHome (Just sites) env location imported . OneUnit
+
+acquireCompleteHome :: Maybe PreparedSiteEnvironment -> HscEnv -> ModLocation -> Map String Id
+  -> FinalizedModule -> IO PreparedModuleTask
+acquireCompleteHome sites env location imported =
+  acquireHome sites env location imported . EntireHome . homePlan
+
+acquireHome :: Maybe PreparedSiteEnvironment -> HscEnv -> ModLocation -> Map String Id
+  -> HomeExtent -> IO PreparedModuleTask
+acquireHome sites env location imported extent = do
+  let (plan,workers,bindings) = case extent of
+        EntireHome home -> (home,IncludeConstructorWorkers,cg_binds guts)
+        OneUnit (HomeWorkers home) -> (home,IncludeConstructorWorkers,[])
+        OneUnit (HomeBindings home component) ->
+          (home,OmitConstructorWorkers,IntMap.elems (fatComponentBindings component))
+      original = homePlanOriginal plan
+      guts = finalizedTidyGuts original
+      owner = homePlanOwner plan
+      defining = hm_iface (finalizedHomeModInfo original)
+  unless (mi_module defining == owner
+      && toUnitId (moduleUnit owner) `Set.member` hsc_all_home_unit_ids env
+      && finalizedInterfaceNameCache original == nameCacheIdentity (hsc_NC env))
+    (throwIO (HomeUnitOwnerMismatch owner))
+  acquireTypedBindings (HomeEntries original) workers (Just defining) sites
+    (PrepareHome extent) env owner location (cg_tycons guts) (homeSiblings plan) imported bindings
 
 -- All sources elaborate while Core still retains its types. The declaring
 -- interface supplies entry facts before lowering and in the final projection.
 acquireTypedBindings :: PreparedEntryContext -> ConstructorWorkerPolicy
-  -> Maybe ModIface -> Maybe PreparedSiteEnvironment -> PreparedCoverage -> HscEnv -> Module -> ModLocation
+  -> Maybe ModIface -> Maybe PreparedSiteEnvironment -> BindingPreparation -> HscEnv -> Module -> ModLocation
   -> [TyCon] -> Map String Id -> Map String Id -> [CoreBind] -> IO PreparedModuleTask
-acquireTypedBindings entries workers defining selected coverage env owner location tycons ownedSiblings imported input = do
+acquireTypedBindings entries workers defining selected preparation env owner location tycons ownedSiblings imported input = do
   timing <- readTimingEnabled
-  bindings <- case coverage of
-    CompleteSourceModule -> pure input
+  bindings <- case preparation of
+    DirectSource -> pure input
     _ -> mapM (restoreRecoveredEntries entries) input
   let dataTyCons = workerTyCons workers tycons
       census = censusPreparedIntrinsics dataTyCons bindings
@@ -571,12 +585,12 @@ acquireTypedBindings entries workers defining selected coverage env owner locati
   -- Acquisition has demanded the complete selected typed graphs, including
   -- lazy package declarations. Freeze once before issuing any numeric site;
   -- executable projection retains precisely this same immutable resolver.
-  emitCount timing (case coverage of
-    CompleteSourceModule -> "identity_resolver_capture_source_module"
-    HomeComponent{} -> "identity_resolver_capture_home_component"
-    ExactBodySubset | isHomeUnit (hsc_home_unit env) (moduleUnit owner) ->
+  emitCount timing (case preparation of
+    PrepareHome OneUnit{} -> "identity_resolver_capture_home_component"
+    RecoveredSubset | isHomeUnit (hsc_home_unit env) (moduleUnit owner) ->
       "identity_resolver_capture_recovered_home"
-    ExactBodySubset -> "identity_resolver_capture_recovered_package") 1
+    RecoveredSubset -> "identity_resolver_capture_recovered_package"
+    _ -> "identity_resolver_capture_source_module") 1
   resolver <- captureIdentityResolver env defining
   (rewritten, sites, preparedSites, graph, rejections, carrier, dependencies) <- case acquired of
     Nothing -> pure (bindings, [], [], emptyTypeGraph, [], Nothing, Nothing)
@@ -585,11 +599,8 @@ acquireTypedBindings entries workers defining selected coverage env owner locati
         (completePreparedSites resolver task)
       carrier <- evaluate (Sites.preparedSiteRequestAuthority environment)
       pure (bodies, yields, issued, types, failures, carrier, Just evidence)
-  let subset = case coverage of
-        CompleteSourceModule -> []
-        _ -> recoveredSubsetScope owner rewritten
-  acquireBindingsWithScope resolver timing subset entries env owner location dataTyCons
-    rewritten coverage ownedSiblings sites preparedSites graph rejections carrier dependencies census
+  acquireBindingsWithScope resolver timing entries env owner location dataTyCons
+    rewritten preparation ownedSiblings sites preparedSites graph rejections carrier dependencies census
 
 -- | An exact subset can reference other external tops in its defining module.
 -- Admit only those free Ids to GHC's preparation scope; they remain dependency
@@ -1798,7 +1809,7 @@ acquireRecoveredWithWorkers :: ConstructorWorkerPolicy -> Maybe PreparedSiteEnvi
 acquireRecoveredWithWorkers workers environment hscEnv owner context bindings = do
   prepared <- trySynchronous $
     acquireTypedBindings (DeclaringEntries context) workers (Just (ownerInterfaceModIface context))
-      environment ExactBodySubset hscEnv owner (ownerInterfaceLocation context)
+      environment RecoveredSubset hscEnv owner (ownerInterfaceLocation context)
       (ownerInterfaceTyCons context) (resolvePreparedSiblings bindings) Map.empty bindings
   pure $ case prepared of
     Left reason -> Left (RecoveredModulePreparationFailure owner reason)
@@ -1882,22 +1893,44 @@ preparationFlags flags = foldl' gopt_set
   (foldl' gopt_unset flags [Opt_StgLiftLams,Opt_ByteCode])
   [Opt_StgCSE,Opt_DoCoreLinting,Opt_DoStgLinting]
 
-acquireBindingsWithScope :: IdentityResolver -> Bool -> [Id] -> PreparedEntryContext
+acquireBindingsWithScope :: IdentityResolver -> Bool -> PreparedEntryContext
   -> HscEnv -> Module -> ModLocation -> [TyCon] -> [CoreBind]
-  -> PreparedCoverage -> Map String Id -> [YieldSite] -> [PreparedSite] -> TypeGraph
+  -> BindingPreparation -> Map String Id -> [YieldSite] -> [PreparedSite] -> TypeGraph
   -> [SiteRejection] -> Maybe TyCon -> Maybe PreparedSiteDependencies -> IntrinsicCensus -> IO PreparedModuleTask
-acquireBindingsWithScope resolver timing subsetScope entries hscEnv thisModule location dataTyCons optimizedCore coverage
+acquireBindingsWithScope resolver timing entries hscEnv thisModule location workers rewritten preparation
     siblings yieldSites sites graph rejections carrierTyCon dependencies census = do
   let preparedFlags = preparationFlags (hsc_dflags hscEnv)
       logger = hsc_logger hscEnv
-      interactiveVars = subsetScope ++ interactiveInScope (hsc_IC hscEnv)
-      coreLint = lintCoreBindings preparedFlags CorePrep [] optimizedCore
       stgOptions = initStgPipelineOpts preparedFlags False
-      originalTopNames = Set.fromList (map varName (bindersOfBinds optimizedCore))
+      originalTopNames = Set.fromList (map varName (bindersOfBinds rewritten))
 
   _ <- evaluate (Set.size originalTopNames)
   corePrepConfig <- initCorePrepConfig (hscEnv { hsc_dflags = preparedFlags })
-  let lower = do
+  let lower = case preparation of
+        DirectSource -> lowerGroup CompleteSourceModule workers rewritten
+        RecoveredSubset -> lowerGroup ExactBodySubset workers rewritten
+        PrepareHome (OneUnit unit) -> lowerUnit unit rewritten
+        PrepareHome (EntireHome plan) -> lowerCompleteHome plan rewritten lowerUnit
+      lowerUnit unit bindings = do
+        let (plan,dataTyCons,spellings) = case unit of
+              HomeWorkers home -> (home,workers,id)
+              HomeBindings home component -> (home,[],issueComponentSpellings "$tp.home." component)
+            key = homeUnitKey unit
+            width = fromIntegral (homePlanGroupCount plan) + 1
+        prepared <- lowerGroup (HomeComponent (HomeCoordinates key width)) dataTyCons bindings
+        -- Check before narrowing, including every generated top. The first
+        -- slot is fixed by the complete private component, never its rank.
+        let count = length (pmBindings prepared)
+            highest = toInteger (homeUnitSlot key) + toInteger width * toInteger (count - 1)
+        when (count > 0 && highest > toInteger (maxBound :: Word32))
+          (throwIO (HomeGroupOrdinalOverflow thisModule key highest))
+        evaluate (spellings prepared)
+      lowerGroup coverage dataTyCons optimizedCore = do
+        let subsetScope = case coverage of
+              CompleteSourceModule -> []
+              _ -> recoveredSubsetScope thisModule optimizedCore
+            interactiveVars = subsetScope ++ interactiveInScope (hsc_IC hscEnv)
+            coreLint = lintCoreBindings preparedFlags CorePrep [] optimizedCore
         displayLintResults logger False (text "Tidepool prepared-STG pre-CorePrep")
           (text "optimized Core") coreLint
         preppedCore <- corePrepPgm logger corePrepConfig
@@ -1954,3 +1987,38 @@ acquireBindingsWithScope resolver timing subsetScope entries hscEnv thisModule l
           ++ showSDocUnsafe (ppr reference)))
   pure $ PreparedModuleTask resolver $
     timeModuleDetailPhase timing "prepared_graph" "prepared_stg_service" thisModule lower
+
+-- Site elaboration preserves the binder roster. Complete preparation can
+-- therefore freeze one resolver and site arena, partition its rewritten Core
+-- by original ordinal, then reunite STG without rebasing any site numbers.
+-- Never use this operation to combine independently acquired unit arenas.
+lowerCompleteHome :: HomePlan -> [CoreBind]
+  -> (HomeUnit -> [CoreBind] -> IO PreparedModule) -> IO PreparedModule
+lowerCompleteHome plan rewritten lower = do
+  let owner = homePlanOwner plan
+      indexed = IntMap.fromDistinctAscList (zip [0..] rewritten)
+      components = allCoreComponents (homeCore plan)
+      bindings component = do
+        let original = fatComponentBindings component
+            selected = IntMap.restrictKeys indexed (IntMap.keysSet original)
+            names = map varName . bindersOfBinds . IntMap.elems
+        unless (names original == names selected) (throwIO (HomeUnitOwnerMismatch owner))
+        lower (HomeBindings plan component) (IntMap.elems selected)
+  unless (IntMap.size indexed == homePlanGroupCount plan
+      && sum (map (IntMap.size . fatComponentBindings) components) == IntMap.size indexed)
+    (throwIO (HomeUnitOwnerMismatch owner))
+  -- An empty module still needs a complete, compiler-issued empty roster.
+  units <- case (homeConstructorWorkers plan,components) of
+    (Nothing,x:xs) -> (:|) <$> bindings x <*> traverse bindings xs
+    _ -> (:|) <$> lower (HomeWorkers plan) [] <*> traverse bindings components
+  unless (validateHomeUnits units) (throwIO (HomeUnitOwnerMismatch owner))
+  let parts = NE.toList units
+      ordered = sortOn fst (concatMap preparedBindingsWithOrdinals parts)
+      tags = foldl' plusNameEnv emptyNameEnv (map pmTagSigs parts)
+  pure (NE.head units)
+    { preparedCoverage = CompleteSourceModule
+    , preparedRoster = CompleteHomeRoster (map fst ordered)
+    , preparedBindings = map snd ordered
+    , preparedStableTopSpellings = Map.unions (map pmStableTopSpellings parts)
+    , preparedTagSigs = tags
+    }

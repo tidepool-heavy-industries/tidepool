@@ -4794,7 +4794,7 @@ worldCanonicalOriginalReuse = withTiming $ withScratch $ \work ->
                   rebuilt = "exact_scope.typechecked_interfaces"
               (result,evidence,diagnostics) <- captureDiagnosticsWithCounters [(homes,4),(rebuilt,8)] $
                 prepareSlice compiler declarationIdentity reference rootB label generation "CanonicalPartialConsumer.usePartial 7"
-              requireSelectedProducts expected result `onException` hPutStrLn stderr diagnostics
+              requireProducts expected result `onException` hPutStrLn stderr diagnostics
               (,,) <$> either (fail . show) pure result <*> observed evidence homes <*> observed evidence rebuilt
         (first,initial,cold) <- run "declared-cold" 136
         (second,borrowed,warm) <- run "declared-warm" 137
@@ -4814,7 +4814,7 @@ worldCanonicalOriginalReuse = withTiming $ withScratch $ \work ->
             lowered = "original_home_prepared_core_groups"
         prepareIn identity packetPath $ \compiler reference -> do
           rows <- prepareSlice compiler identity reference rootB "disjoint-first" 181 narrow
-          requireSelectedProducts expected rows
+          requireProducts expected rows
         prepareIn partialIdentity partialPath $ \compiler reference -> do
           rows <- issueCanonical compiler partialIdentity reference (rootB </> "disjoint-second") 182
             ["import qualified CanonicalPartialConsumer"] "let answer = CanonicalPartialConsumer.independent 5 7"
@@ -4831,7 +4831,7 @@ worldCanonicalOriginalReuse = withTiming $ withScratch $ \work ->
                 let counters = [lowered,scanned,donorRank consumer]
                 (result,evidence,diagnostics) <- captureDiagnosticsWithCounters [(key,8) | key <- counters] $
                   prepareSlice compiler siblingIdentity reference rootB label generation wide
-                requireSelectedProducts expected result `onException` hPutStrLn stderr diagnostics
+                requireProducts expected result `onException` hPutStrLn stderr diagnostics
                 work <- observed evidence lowered
                 tickets <- observed evidence scanned
                 borrowed <- sort <$> observed evidence (donorRank consumer)
@@ -4888,7 +4888,7 @@ worldCanonicalOriginalReuse = withTiming $ withScratch $ \work ->
                     ++ [("world.cell.source_frontends.main:" ++ name,1) | name <- names]
               (result,evidence,diagnostics) <- captureDiagnosticsWithCounters counters $
                 prepareSlice compiler world reference rootB label generation expression
-              requireSelectedProducts expected result `onException` hPutStrLn stderr diagnostics
+              requireProducts expected result `onException` hPutStrLn stderr diagnostics
               noSelectedFrontends names evidence
               fresh <- observed evidence projected
               offers <- observed evidence offered
@@ -5178,17 +5178,13 @@ worldCanonicalOriginalReuse = withTiming $ withScratch $ \work ->
             _ -> fail "fresh source interface changed within one World history"
         _ -> fail "fresh source did not issue a compiled product"
       Left refusal -> fail ("fresh source refused: " ++ show refusal)
-    requireProducts = checkProducts (==)
-    requireSelectedProducts = checkProducts (\actual issued -> case (actual,issued) of
-      (TBytes body,TBytes reference) -> sameGroupDefinition body reference
-      _ -> False)
-    checkProducts matches expected actual = case fmap (Map.delete "FreshCanonicalBridge") actual of
+    requireProducts expected actual = case fmap (Map.delete "FreshCanonicalBridge") actual of
       Right products | Map.keysSet products == Map.keysSet expected ->
         forM_ (Map.toList products) $ \(name,rows) -> case Map.lookup name expected of
           Just [TList [TString "main",TString owner,TBytes iface,TList issuedGroups]] -> do
             selected <- fmap concat $ forM rows $ \row -> case row of
               TList [TString "main",TString actualOwner,TBytes actualIface,TList groups]
-                | owner == actualOwner,iface == actualIface,all (\group -> any (matches group) issuedGroups) groups -> pure groups
+                | owner == actualOwner,iface == actualIface,all (`elem` issuedGroups) groups -> pure groups
               _ -> fail "relocated native output replaced an issued interface, body, or import"
             let occurrence = if name == "CanonicalPartial" then "partial" else "usePartial"
             unless (any (defines name occurrence) selected)
@@ -6157,20 +6153,6 @@ worldPackageRelationOffers = withCapturedWorldContext $ \handles work producer p
 
 -- A trailing declaration needs a previously unreached export. Its preceding
 -- executable stage supplies an independent complete inventory for comparison.
--- A complete module and a component selection have different carriers.
--- Re-encode the complete group at the selected ordinal and compare every
--- byte, including the binder roster, code and ordered external references.
-sameGroupDefinition :: BS.ByteString -> BS.ByteString -> Bool
-sameGroupDefinition selected complete = case (group selected,group complete) of
-  (Just (ordinal,_),Just (_,fields)) -> selected == toStrictByteString (encodeTerm
-    (TList (TString "TPGRP":TInt 2:TInt ordinal:fields)))
-  _ -> False
-  where
-    group bytes = case deserialiseFromBytes decodeTerm (BL.fromStrict bytes) of
-      Right (rest,TList (TString "TPGRP":TInt 2:TInt ordinal:fields))
-        | BL.null rest -> Just (ordinal,fields)
-      _ -> Nothing
-
 worldSelectedHomeSupport :: IO ()
 worldSelectedHomeSupport = withCapturedWorldContext $ \handles work producer profile parcel _ -> do
   generatedRoot <- lookupEnv "TIDEPOOL_TEST_EFFECTS_DIR" >>= maybe
@@ -6463,20 +6445,15 @@ worldSelectedHomeSupport = withCapturedWorldContext $ \handles work producer pro
       && all (\(coverage,iface,_) -> coverage == SelectedWorldGroups && iface == wholeIface)
         [first,joint,otherOnly,separate])
     (fail "single-stage and multi-stage World products lost their coverage or defining interface")
-  -- Coordinates belong to the particular sealed product. Compare identical
-  -- coordinates and bytes across independent selection histories, then compare
-  -- the complete compiler's bytes after changing only its ordinal field.
+  -- A selected row must be byte-identical to the corresponding full row,
+  -- including the ordinal, after growth, narrowing and a compiler restart.
   unless (sort paired == sort (reached ++ other))
     (fail "HOME selection growth relabeled an existing component")
   let check names actual = do
         let wanted = [row | row@(_,binders,_) <- allRows, any (`elem` names) binders]
             ordinals = [ordinal | (ordinal,_,_) <- actual]
-            matches (_,binders,body) = case
-                [bytes | (_,declared,bytes) <- wanted, binders == declared] of
-              [bytes] -> sameGroupDefinition body bytes
-              _ -> False
         unless (sort (concat [binders | (_,binders,_) <- actual]) == sort names
-            && length (nub ordinals) == length names && all matches actual)
+            && length (nub ordinals) == length names && sort actual == sort wanted)
           (fail ("selected HOME groups differ from complete definitions for "
             ++ show names ++ "; actual=" ++ show [(n,bs) | (n,bs,_) <- actual]
             ++ "; available=" ++ show [(n,bs) | (n,bs,_) <- allRows]))
