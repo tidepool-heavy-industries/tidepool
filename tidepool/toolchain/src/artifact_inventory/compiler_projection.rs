@@ -2703,11 +2703,30 @@ impl ResolvedCompilerRole {
         }
     }
 
+    fn with_issued_roots(self, offer: &IssuedNativeOffer) -> Result<Self, CompileError> {
+        let groups = offer
+            .proof()
+            .into_iter()
+            .flat_map(|proof| proof.selection.snapshot().roots.keys())
+            .filter_map(|root| match root {
+                InventoryNodeKey::Group(group) if group.binding.artifact() == offer.original() => {
+                    Some(*group)
+                }
+                _ => None,
+            });
+        self.with_native_choices(
+            offer.custody_lease(),
+            groups.map(|group| SelectedNativeGroup::acquire(group, offer)),
+        )
+    }
+
     fn with_native_choices(
         mut self,
+        custody: &ViewLease,
         groups: impl IntoIterator<Item = Result<SelectedNativeGroup, CompileError>>,
     ) -> Result<Self, CompileError> {
         let SelectedCompilerRow::Original {
+            interface,
             original,
             native_choice,
             ..
@@ -2723,6 +2742,18 @@ impl ResolvedCompilerRole {
             let binding = group.binding();
             if binding.binding.artifact() != original.0.artifact {
                 return Err(failure("input decision group differs from its original"));
+            }
+            native_availability::validate_input_carrier(custody, binding, original.0, interface.0)?;
+            if let Some(acquired) = group.acquired() {
+                if !acquired
+                    .offer()
+                    .original_acquisition()
+                    .same_issuing_authority(&original.1)
+                {
+                    return Err(failure(
+                        "selected original closure crossed acquired output owners",
+                    ));
+                }
             }
             if let Some(prior) = selected.get(&binding.original_ordinal) {
                 if !prior.same_acquisition(&group) {
@@ -4031,31 +4062,11 @@ impl CompilerSourceSupport {
                     original.binding,
                 )?;
                 drop(state);
-                let groups = checked_input_group_choices(
-                    original_id,
-                    offer
-                        .proof()
-                        .into_iter()
-                        .flat_map(|proof| proof.selection.snapshot().roots.keys())
-                        .filter_map(|root| match root {
-                            InventoryNodeKey::Group(group)
-                                if group.binding.artifact() == original_id =>
-                            {
-                                Some(*group)
-                            }
-                            _ => None,
-                        }),
-                )?;
                 ResolvedCompilerRole::from_issued_bindings(
                     (canonical.binding, Arc::clone(&canonical.entry)),
                     Some((original.binding, Arc::clone(offer.original_acquisition()))),
                 )
-                .with_native_choices(
-                    groups
-                        .values()
-                        .copied()
-                        .map(|group| SelectedNativeGroup::acquire(group, &offer)),
-                )?
+                .with_issued_roots(&offer)?
             } else {
                 ResolvedCompilerRole::from_issued_bindings(
                     (canonical.binding, Arc::clone(&canonical.entry)),
@@ -5159,7 +5170,9 @@ impl CompilerSourceSupport {
                         _ => Ok(SelectedNativeGroup::Missing(group)),
                     }
                 });
-            let row = row.clone().with_native_choices(choices)?;
+            let row = row
+                .clone()
+                .with_native_choices(&self.artifacts.lease, choices)?;
             selected.changed_owners.insert(owner.clone());
             selected.rows.insert(owner.clone(), row);
         }
@@ -5194,30 +5207,7 @@ impl CompilerSourceSupport {
         let mut offers = Vec::new();
         for (owner, role) in projection.snapshot_roles() {
             if let Some(original) = role.original() {
-                let proof = NativeOriginalRequirement::from_role(role.clone())
-                    .map(|proof| Ok(Some(proof)))
-                    .unwrap_or_else(|| {
-                        NativeOriginalRequirement::from_selected_view(original, &artifacts)
-                    })?;
-                let groups = checked_input_group_choices(
-                    original,
-                    proof.iter().flat_map(|proof| {
-                        proof
-                            .selection
-                            .snapshot()
-                            .roots
-                            .keys()
-                            .filter_map(|node| match node {
-                                ArtifactBindingNode::Group(group)
-                                    if group.binding.artifact() == original =>
-                                {
-                                    Some(*group)
-                                }
-                                _ => None,
-                            })
-                            .collect::<Vec<_>>()
-                    }),
-                )?;
+                let proof = NativeOriginalRequirement::from_selected_view(original, &artifacts)?;
                 let input = CompilerPrimaryInput::Original(CompilerPrimaryRow {
                     owner,
                     row: &selected[owner],
@@ -5225,15 +5215,7 @@ impl CompilerSourceSupport {
                 });
                 let offer = IssuedNativeOffer::issue(input, proof, validation)?;
                 let row = selected.remove(owner).expect("issued compiler row");
-                selected.insert(
-                    owner.clone(),
-                    row.with_native_choices(
-                        groups
-                            .values()
-                            .copied()
-                            .map(|group| SelectedNativeGroup::acquire(group, &offer)),
-                    )?,
-                );
+                selected.insert(owner.clone(), row.with_issued_roots(&offer)?);
                 offers.push(offer);
             }
         }
@@ -6325,40 +6307,11 @@ impl CompilerSourceSupport {
                         "recorded input decision is outside its authenticated custody",
                     ));
                 }
-                let carriers = state
-                    .outgoing(node)
-                    .filter_map(|(target, dependency)| match target {
-                        InventoryNodeKey::Artifact(carrier)
-                            if *dependency == ArtifactDependency::Interface
-                                && carrier.artifact == original =>
-                        {
-                            Some(carrier)
-                        }
-                        _ => None,
-                    })
-                    .collect::<Vec<_>>();
-                let [carrier] = carriers.as_slice() else {
-                    return Err(failure(
-                        "recorded input decision has no unique original carrier",
-                    ));
-                };
-                if !restored
-                    .artifacts
-                    .lease
-                    .selection
-                    .scopes
-                    .contains_key(&carrier.selection)
-                    || !restored.artifacts.lease.payloads.contains_key(&original)
-                {
-                    return Err(failure(
-                        "recorded input decision lost its acquisition owner",
-                    ));
-                }
             }
             let permission = restored.native_availability.issued_row(original);
-            let row = row
-                .clone()
-                .with_native_choices(groups.values().map(|&binding| {
+            let row = row.clone().with_native_choices(
+                &restored.artifacts.lease,
+                groups.values().map(|&binding| {
                     Ok(match permission {
                         Some(permission) => SelectedNativeGroup::Recovered {
                             binding,
@@ -6366,7 +6319,8 @@ impl CompilerSourceSupport {
                         },
                         None => SelectedNativeGroup::Missing(binding),
                     })
-                }))?;
+                }),
+            )?;
             selected.changed_owners.insert(owner.clone());
             selected.rows.insert(owner.clone(), row);
         }
@@ -6816,7 +6770,8 @@ impl CompilerSourceSupport {
                     if selected_groups.peek().is_none() {
                         projected.select_type_only();
                     } else {
-                        projected = projected.with_native_choices(selected_groups)?;
+                        projected = projected
+                            .with_native_choices(&self.artifacts.lease, selected_groups)?;
                     }
                 }
             }
@@ -6889,20 +6844,8 @@ impl CompilerSourceSupport {
                     }
                     _ => None,
                 })
-                .map(|group| {
-                    let choice = acquire(group)?;
-                    if !choice
-                        .offer()
-                        .original_acquisition()
-                        .same_issuing_authority(&original.1)
-                    {
-                        return Err(failure(
-                            "selected original closure crossed acquired output owners",
-                        ));
-                    }
-                    Ok(SelectedNativeGroup::Acquired(choice))
-                });
-            let row = row.clone().with_native_choices(choices)?;
+                .map(|group| acquire(group).map(SelectedNativeGroup::Acquired));
+            let row = row.clone().with_native_choices(&native.lease, choices)?;
             selected.changed_owners.insert(owner.clone());
             selected.rows.insert(owner.clone(), row);
         }
@@ -12786,6 +12729,37 @@ mod tests {
             assert_eq!(
                 current_metadata.ambiguous_native_owners,
                 prior_metadata.ambiguous_native_owners
+            );
+            // The old parent is still used through the caller. Only its direct
+            // selection changes here, without changing a byte of its payload.
+            let facts = joined.native_fact_owner();
+            let recover = |rows| {
+                CompilerSourceSupport::authenticate_recorded_rows(
+                    joined.artifacts.clone(),
+                    rows,
+                    &facts.offers,
+                    &facts.native_availability,
+                    &mut crate::recovery_artifacts::PackageInterfaceValidation::default(),
+                )
+            };
+            let restored = recover(joined.recorded_rows()).unwrap();
+            assert_eq!(restored.recorded_rows(), joined.recorded_rows());
+            let mut crossed = joined.recorded_rows().clone();
+            let RecordedCompilerRow::Original {
+                native_choices: RecordedNativeChoices::Issued { groups },
+                ..
+            } = crossed.get_mut(owner).expect("winner row")
+            else {
+                panic!("the fixture issued the receiving Original");
+            };
+            groups.insert(7, historical_parent);
+            assert!(
+                matches!(recover(&crossed), Err(CompileError::ArtifactInventory(error))
+                if error.native_refusal == Some(NativeAdmissionRefusal::InputNoCompatibleCandidate {
+                    selected_original: Some(pair(&winner).1), canonical: pair(&winner).0.artifact,
+                    selected_canonical: Some(pair(&winner).0),
+                })),
+                "a historical edge cannot select a different direct Original"
             );
             drop(prior_constructor);
             assert_eq!(pair(&joined), pair(&winner));

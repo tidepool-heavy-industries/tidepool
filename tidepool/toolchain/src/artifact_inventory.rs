@@ -1406,21 +1406,29 @@ impl NativeOriginalRequirement {
                 "native original requirement is outside issuer custody",
             ));
         }
-        let roots = view
-            .roots()
-            .iter()
-            .filter(|node| {
-                matches!(node,
-                InventoryNodeKey::Group(group) if group.binding.artifact() == original)
-            })
-            .copied()
-            .collect::<Vec<_>>();
+        // Each selected ordinal has one issuing root. Broader custody can
+        // contain other issuances, but a direct input cannot choose both.
+        let mut roots = BTreeMap::new();
+        for &node in view.roots() {
+            let InventoryNodeKey::Group(group) = node else {
+                continue;
+            };
+            if group.binding.artifact() == original
+                && roots
+                    .insert(group.original_ordinal, node)
+                    .is_some_and(|prior| prior != node)
+            {
+                return Err(admission_failure(
+                    ArtifactInventoryFailure::BindingAmbiguity { artifact: original },
+                ));
+            }
+        }
         if roots.is_empty() {
             return Ok(None);
         }
         drop(state);
         let mut selected = view.retain_projected_materializations(view.inventory().retain(
-            roots,
+            roots.into_values().collect(),
             Vec::new(),
             Vec::new(),
             Vec::new(),
@@ -1600,27 +1608,6 @@ impl NativeOriginalRequirement {
             _ => None,
         }
     }
-}
-
-fn checked_input_group_choices(
-    original: ArtifactId,
-    groups: impl IntoIterator<Item = NativeGroupBinding>,
-) -> Result<imbl::OrdMap<u32, NativeGroupBinding>, CompileError> {
-    let mut selected = imbl::OrdMap::new();
-    for group in groups {
-        if group.binding.artifact() != original {
-            return Err(failure("input decision group differs from its original"));
-        }
-        if selected
-            .insert(group.original_ordinal, group)
-            .is_some_and(|previous| previous != group)
-        {
-            return Err(admission_failure(
-                ArtifactInventoryFailure::BindingAmbiguity { artifact: original },
-            ));
-        }
-    }
-    Ok(selected)
 }
 
 enum ArtifactRootIntent<'a> {

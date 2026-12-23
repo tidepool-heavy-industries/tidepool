@@ -1562,6 +1562,14 @@ struct NativeSupportRef<'a> {
 }
 
 impl<'a> NativeSupportRef<'a> {
+    fn retained(lease: &'a ViewLease) -> Self {
+        Self {
+            snapshot: &lease.selection,
+            payloads: &lease.payloads,
+            offer: None,
+        }
+    }
+
     fn checked(
         state: &InventoryState,
         parent: &'a ArtifactView,
@@ -1786,16 +1794,37 @@ impl<'a> NativeSupportRef<'a> {
     }
 }
 
+/// A direct input binds the exact body and canonical interface selected by
+/// the row. The Group itself may have been issued in a separate scope.
+pub(super) fn validate_input_carrier(
+    lease: &ViewLease,
+    group: NativeGroupBinding,
+    original: ArtifactBinding,
+    interface: ArtifactBinding,
+) -> Result<(), CompileError> {
+    let actual = NativeSupportRef::retained(lease).carrier_pair(group, interface.artifact)?;
+    if actual != (original, interface) {
+        return Err(native_admission_failure(
+            NativeGroupKey {
+                artifact: original.artifact,
+                original_ordinal: group.original_ordinal,
+            },
+            NativeAdmissionRefusal::InputNoCompatibleCandidate {
+                selected_original: Some(original),
+                canonical: interface.artifact,
+                selected_canonical: Some(interface),
+            },
+        ));
+    }
+    Ok(())
+}
+
 pub(super) fn issued_carrier_pair(
     parent: &ArtifactView,
     group: NativeGroupBinding,
     canonical: ArtifactId,
 ) -> Result<(ArtifactBinding, ArtifactBinding), CompileError> {
-    let support = NativeSupportRef {
-        snapshot: &parent.lease.selection,
-        payloads: &parent.lease.payloads,
-        offer: None,
-    };
+    let support = NativeSupportRef::retained(&parent.lease);
     support.closure(group)?;
     support.carrier_pair(group, canonical)
 }
@@ -1809,11 +1838,7 @@ pub(super) fn scoped_carrier_pair(
     if !owned.contains(&InventoryNodeKey::Group(group)) {
         return Err(failure("native carrier query lacks exact acquired group"));
     }
-    let support = NativeSupportRef {
-        snapshot: &parent.lease.selection,
-        payloads: &parent.lease.payloads,
-        offer: None,
-    };
+    let support = NativeSupportRef::retained(&parent.lease);
     let pair = support.carrier_pair(group, canonical)?;
     if !owned.contains(&InventoryNodeKey::Artifact(pair.0))
         || !owned.contains(&InventoryNodeKey::Artifact(pair.1))
