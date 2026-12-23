@@ -38,7 +38,7 @@ fixtureBytes = do
          DependencySource "/decoder-fixture/Support.hs" sha]
         [] [] [DependencyModule "main" "Expr" False "@generated-source" [] ProductReady,
                DependencyModule "main" "Support" False "/decoder-fixture/Support.hs" [] ProductReady]
-      recipe = ExecutionSourceRecipe sha Nothing [] ("/decoder-fixture/Expr.hs", source)
+      recipe = ExecutionSourceRecipe sha Nothing [] source
         evidence [ExecutionSourceOwner (original "Expr") True Nothing,
                   ExecutionSourceOwner (original "Support") True Nothing]
         [(("main", "Expr"), [("main", "Support")])]
@@ -85,10 +85,13 @@ executionSourceDecodeChecks = do
         (\decoded -> evaluate (forceGraph decoded) >> pure ()) (decode (encode value))
       include value = at 5 (const (TList [TString value])) term
       unit value = at 8 (at 0 (at 0 (const (TString value)))) term
-      source value = at 6 (at 1 (const (TString value))) term
+      source value = at 6 (const (TString value)) term
       repeated count = at 7 (at 2 (const (TList
         [TList [TString (T.pack ("/decoder-fixture/" ++ show index)), TString (T.replicate 64 "a")]
         | index <- [1..count :: Int]]))) term
+  let legacy = at 1 (const (TInt 1)) $
+        at 6 (\body -> TList [TString "/decoder-fixture/Expr.hs",body]) term
+  refuse "v1 graph with scratch path" "unsupported original execution graph" legacy
   forM_
     [ ("sources", "source paths", at 7 (at 2 duplicate) term)
     , ("modules", "module owners", at 7 (at 4 duplicate) term)
@@ -121,7 +124,7 @@ executionSourceDecodeChecks = do
         TString (T.replicate 64 "a"), TString (T.replicate 64 "a"), TString sha]
   expectParcelRejection "duplicate original execution graphs" decodeExecutionSourceDescriptors parcel
   expectParcelRejection "duplicate original execution references" decodeExecutionSourceReferences (encode (TList [reference, reference]))
-  putStrLn "execution source decoder: 21 admission cases passed"
+  putStrLn "execution source decoder: 22 admission cases passed"
 
 executionSourceFileCustodyChecks :: ExecutionSourceGraph -> IO ()
 executionSourceFileCustodyChecks graph = bracket newRoot removePathForcibly $ \root -> do
@@ -222,7 +225,7 @@ contextualDependencyChecks = do
           : [DependencySource (path name) sha | name <- ["Child","Parent","Wrapper"]])
         [DependencyResolution DependencyUnqualified "Prelude" False Nothing [LiteralCandidate (path "Absent")]]
         [] [node "Child" [],node "Parent" ["Child"],node "Wrapper" ["Parent"]]
-      recipe = ExecutionSourceRecipe sha Nothing [] (path "Expr",source) evidence
+      recipe = ExecutionSourceRecipe sha Nothing [] source evidence
         [ExecutionSourceOwner child True Nothing,ExecutionSourceOwner parent True Nothing,
          ExecutionSourceOwner wrapper True Nothing] [] []
       issue value = either (fail . show) (maybe (fail "context recipe was withheld") pure)
@@ -302,7 +305,7 @@ executionSourceResolutionBudgetChecks = do
         _ -> error "resolution fixture inventory is not a list"
       recipe evidence = ExecutionSourceRecipe (executionGraphProducer graph)
         (executionGraphSemantic graph) (executionGraphIncludes graph)
-        (executionGeneratedOrigin graph) evidence (executionGraphOwners graph)
+        (executionGeneratedSource graph) evidence (executionGraphOwners graph)
         (executionGraphExactImports graph) (executionGraphPackages graph)
   accepted "65536 aggregate candidate paths" atLimit
   refused "65537 individually valid aggregate candidate paths" overLimit
@@ -355,7 +358,7 @@ forceGraph :: ExecutionSourceGraph -> Int
 forceGraph graph = chars (executionGraphSha256 graph) + BS.length (executionGraphBytes graph)
   + chars (executionGraphProducer graph) + optional chars (executionGraphSemantic graph)
   + sum (map chars (executionGraphIncludes graph))
-  + chars (fst (executionGeneratedOrigin graph)) + chars (snd (executionGeneratedOrigin graph))
+  + chars (executionGeneratedSource graph)
   + boolean (dependencyCacheSafe evidence) + boolean (dependencySelectionComplete evidence)
   + sum [chars (dependencySourcePath row) + chars (dependencySourceSha256 row) | row <- dependencySources evidence]
   + sum [qualifier (dependencyResolutionQualifier row) + chars (dependencyResolutionModule row)
@@ -403,7 +406,7 @@ executionSourceDecodeSnapshots output files = do
     snapshot graph = let evidence = executionGraphEvidence graph in TList
       [ string (executionGraphSha256 graph), string (executionGraphProducer graph),
         maybe' string (executionGraphSemantic graph), list string (executionGraphIncludes graph),
-        TList [string (fst (executionGeneratedOrigin graph)), string (snd (executionGeneratedOrigin graph))],
+        string (executionGeneratedSource graph),
         TList [TBool (dependencyCacheSafe evidence), TBool (dependencySelectionComplete evidence),
           list (\row -> TList [string (dependencySourcePath row), string (dependencySourceSha256 row)]) (dependencySources evidence),
           list (\row -> TList [string (renderDependencyQualifier (dependencyResolutionQualifier row)),

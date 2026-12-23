@@ -3150,8 +3150,6 @@ pub(crate) mod tests {
         let root = tempfile::tempdir().unwrap();
         let mut record = candidate_fixture(root.path(), "Library");
         let owner = record.verified().certification().owner().clone();
-        let input = root.path().join("Input.hs");
-        fs::write(&input, &record.target_source).unwrap();
         let make_graph = |producer: &[u8], semantic_sha256| {
             let ExecutionSourceAdmission::Available(graph) =
                 CertifiedExecutionSourceGraph::admit(ExecutionSourceGraphInput {
@@ -3161,7 +3159,6 @@ pub(crate) mod tests {
                         ),
                     semantic_sha256,
                     include: &record.include,
-                    source_path: &input,
                     source: &record.target_source,
                     evidence: &record.evidence,
                     exact_imports: &BTreeMap::new(),
@@ -4164,8 +4161,6 @@ pub(crate) mod tests {
             parse_sha(&a.source_sha256).unwrap()
         );
         let owners = vec![finalized_a.owner().clone(), original.owner().clone()];
-        let input = root.path().join("Input.hs");
-        fs::write(&input, &a.target_source).unwrap();
         let ExecutionSourceAdmission::Available(graph) =
             CertifiedExecutionSourceGraph::admit(ExecutionSourceGraphInput {
                 producer: crate::artifact_inventory::CanonicalProducerIdentity::from_producer_bytes(
@@ -4173,7 +4168,6 @@ pub(crate) mod tests {
                 ),
                 semantic_sha256: None,
                 include: &a.include,
-                source_path: &input,
                 source: &a.target_source,
                 evidence: &a.evidence,
                 exact_imports: &BTreeMap::new(),
