@@ -11459,20 +11459,47 @@ mod completed_response_tests {
             ciborium::de::from_reader(std::fs::read(&manifest_path).unwrap().as_slice()).unwrap();
         let acquisition = envelope.as_array().unwrap()[7].as_array().unwrap();
         assert_eq!(acquisition[0].as_text(), Some("continue-originals"));
-        let mut aliases = BTreeSet::new();
+        use crate::declaration_context::original_inputs::OriginalInputKind as Kind;
+        use std::io::Write;
+
+        let mut aliases = BTreeMap::<_, BTreeSet<_>>::new();
         for image in acquisition[2].as_array().unwrap() {
             for part in image.as_array().unwrap()[4].as_array().unwrap() {
-                let path = PathBuf::from(part.as_array().unwrap()[1].as_text().unwrap());
-                if aliases.insert(path.clone()) {
-                    if aliases.len() % 2 == 0 {
-                        std::fs::remove_file(path).unwrap();
-                    } else {
-                        std::fs::write(path, b"changed after candidate capture").unwrap();
-                    }
-                }
+                let fields = part.as_array().unwrap();
+                let kind = fields[0].as_text().unwrap();
+                let path = PathBuf::from(fields[1].as_text().unwrap());
+                aliases.entry(kind).or_default().insert(path);
             }
         }
-        assert!(aliases.len() >= 5);
+        // The live arena owns the native product and census without scratch
+        // files. Introducing conflicting files there must be as harmless as
+        // changing or removing materialized interface companions.
+        let changed = b"changed after candidate capture";
+        for kind in [Kind::Native, Kind::Census] {
+            for path in aliases.remove(kind.wire_tag()).unwrap() {
+                std::fs::File::create_new(path)
+                    .unwrap()
+                    .write_all(changed)
+                    .unwrap();
+            }
+        }
+        for kind in [Kind::Interface, Kind::Packages] {
+            for path in aliases.remove(kind.wire_tag()).unwrap() {
+                std::fs::remove_file(path).unwrap();
+            }
+        }
+        for kind in [Kind::Certificate, Kind::Core] {
+            assert!(aliases.contains_key(kind.wire_tag()), "missing {kind:?}");
+        }
+        for path in aliases.into_values().flatten() {
+            std::fs::File::options()
+                .write(true)
+                .truncate(true)
+                .open(path)
+                .unwrap()
+                .write_all(changed)
+                .unwrap();
+        }
         drop(inspection_resources);
         let input = root.join("ResponseConsumer.hs");
         std::fs::write(&input, CONSUMER).unwrap();
