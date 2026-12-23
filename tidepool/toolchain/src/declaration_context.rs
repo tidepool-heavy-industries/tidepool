@@ -25846,6 +25846,7 @@ mod tests {
         struct NativeLinks {
             version: u32,
             roles: SnapshotMapRoot,
+            offers: SnapshotMapRoot,
         }
         // Recorded row transport also decodes facts only. Its mandatory birth
         // domain cannot become a default-empty publication policy.
@@ -25888,7 +25889,7 @@ mod tests {
         let role_links: RoleLinks = read_value(&store, &role_cid).unwrap();
         let ProvenanceLinks::Published { native_facts } = role_links.provenance;
         let native_links: NativeLinks = read_value(&store, &native_facts).unwrap();
-        assert_eq!(native_links.version, 3);
+        assert_eq!(native_links.version, 4);
         assert_ne!(native_links.roles.cid(), &native_facts);
         struct BrokenBlock<'a> {
             store: &'a MemoryBlockstore,
@@ -25914,7 +25915,11 @@ mod tests {
                 unreachable!("reader never writes")
             }
         }
-        for blocked in [native_facts, *native_links.roles.cid()] {
+        for blocked in [
+            native_facts,
+            *native_links.roles.cid(),
+            *native_links.offers.cid(),
+        ] {
             let broken = BrokenBlock {
                 store: &store,
                 blocked,
@@ -25922,7 +25927,7 @@ mod tests {
             };
             assert!(
                 matches!(hydrate_context(&broken, written.root()), Err(SnapshotError::MissingBlock(cid)) if cid == blocked),
-                "missing actual authority or typed birth-role root must refuse"
+                "a missing publication descriptor, role map or offer map must refuse"
             );
         }
         let broken = BrokenBlock {
