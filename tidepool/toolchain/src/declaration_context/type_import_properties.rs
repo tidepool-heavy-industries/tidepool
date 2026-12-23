@@ -298,13 +298,13 @@ fn independent_issuers_share_a_fresh_projection_in_either_order() {
         .unwrap();
     // A sealed value can replay its exact bindings, but two sealed histories
     // cannot be joined by choosing either issuer for their shared child.
-    let issued = primary.with_type_interfaces(&imports[..1]).unwrap();
+    let issued = primary.retain_exact_type_interfaces(&imports[..1]).unwrap();
     let exact = reopen(issued.primary);
     assert_eq!(
         left,
         graph.check(exact.context(), &graph.reachable(&[INDEPENDENT, INPUT]))
     );
-    let conflict = exact.with_type_interfaces(&imports[1..]);
+    let conflict = exact.retain_exact_type_interfaces(&imports[1..]);
     assert!(
         matches!(conflict, Err(CompileError::ArtifactInventory(cause))
         if matches!(cause.failure, ArtifactInventoryFailure::BindingAmbiguity { artifact }

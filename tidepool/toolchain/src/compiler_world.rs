@@ -2341,13 +2341,7 @@ impl CompilerWorld {
                 position: None,
             }));
         }
-        self.with_primary_and_lexical(
-            &lexical
-                .observation_type_interfaces()
-                .cloned()
-                .collect::<Vec<_>>(),
-            Some(&lexical),
-        )
+        self.with_primary_and_lexical(lexical.observation_type_interfaces(), Some(&lexical))
     }
 }
 
@@ -3071,16 +3065,16 @@ impl CompilerWorld {
     /// Extend the held primary with only canonical TYPE roles selected by
     /// the original signature owners. Native choices and lexical source
     /// authority remain with the existing primary owner.
-    pub fn with_type_interfaces(
+    pub(crate) fn with_imported_type_interfaces<'a>(
         self: &Arc<Self>,
-        contexts: &[Arc<crate::declaration_context::SelectedTypeInterfaces>],
+        contexts: impl IntoIterator<Item = &'a Arc<crate::declaration_context::SelectedTypeInterfaces>>,
     ) -> Result<Arc<Self>, CompileError> {
         self.with_primary_and_lexical(contexts, None)
     }
 
-    fn with_primary_and_lexical(
+    fn with_primary_and_lexical<'a>(
         self: &Arc<Self>,
-        contexts: &[Arc<crate::declaration_context::SelectedTypeInterfaces>],
+        contexts: impl IntoIterator<Item = &'a Arc<crate::declaration_context::SelectedTypeInterfaces>>,
         lexical: Option<&CompilerWorldLexicalSurface>,
     ) -> Result<Arc<Self>, CompileError> {
         let prior = &self.restoration;
@@ -5489,13 +5483,7 @@ impl WorldInputResources {
         );
         let primary = Arc::new(context).capture_world_primary_inputs(producer)?;
         Ok(primary
-            .import_type_interfaces(
-                &self
-                    .lexical
-                    .observation_type_interfaces()
-                    .cloned()
-                    .collect::<Vec<_>>(),
-            )?
+            .import_type_interfaces(self.lexical.observation_type_interfaces())?
             .primary)
     }
 

@@ -6005,7 +6005,7 @@ impl WorldPrimaryInputs {
         Ok(Some(Self { inputs, context }))
     }
 
-    pub(crate) fn with_type_interfaces(
+    pub(crate) fn retain_exact_type_interfaces(
         &self,
         contexts: &[Arc<SelectedTypeInterfaces>],
     ) -> Result<WorldPrimaryTypeInterfaces, CompileError> {
@@ -6025,19 +6025,18 @@ impl WorldPrimaryInputs {
         let (support, changed_owners) = self
             .inputs
             .source_support
-            .with_type_interfaces(&incoming, producer)?;
+            .retain_exact_type_interfaces(&incoming, producer)?;
         self.with_type_delta(support, changed_owners)
     }
 
-    pub(crate) fn import_type_interfaces(
+    pub(crate) fn import_type_interfaces<'a>(
         &self,
-        contexts: &[Arc<SelectedTypeInterfaces>],
+        contexts: impl IntoIterator<Item = &'a Arc<SelectedTypeInterfaces>>,
     ) -> Result<WorldPrimaryTypeInterfaces, CompileError> {
-        let incoming = contexts.iter().map(Arc::as_ref).collect::<Vec<_>>();
-        let (support, changed_owners) = self
-            .inputs
-            .source_support
-            .import_type_interfaces(&incoming, self.context.owner.facts.producer)?;
+        let (support, changed_owners) = self.inputs.source_support.import_type_interfaces(
+            contexts.into_iter().map(Arc::as_ref),
+            self.context.owner.facts.producer,
+        )?;
         self.with_type_delta(support, changed_owners)
     }
 
@@ -13793,7 +13792,9 @@ impl WorldProgramContinuation {
         let stage_primary = if checked_types.is_empty() {
             self.primary.clone()
         } else {
-            self.primary.with_type_interfaces(&checked_types)?.primary
+            self.primary
+                .retain_exact_type_interfaces(&checked_types)?
+                .primary
         };
         let stage_inputs = stage_primary.inputs();
         timing.advance("prefix_inputs");
@@ -17442,14 +17443,14 @@ impl ExactDeclarationContext {
     }
 
     /// Prepare newly introduced names against the receiving selection.
-    pub fn extend_type_interfaces(
+    pub(crate) fn extend_type_interfaces(
         self,
         context: &SelectedTypeInterfaces,
     ) -> Result<Self, CompileError> {
         let receiver = self.admit_producer(context.toolchain_identity_sha256())?;
         let (selected, changed) = receiver
             .compiler_source_support()
-            .import_type_interfaces(&[context], context.toolchain_identity_sha256())?;
+            .import_type_interfaces([context], context.toolchain_identity_sha256())?;
         if changed.is_empty() {
             return Ok(receiver);
         }
@@ -17464,10 +17465,12 @@ impl ExactDeclarationContext {
         context: &SelectedTypeInterfaces,
     ) -> Result<Self, CompileError> {
         self = self.admit_producer(context.toolchain_identity_sha256())?;
-        let (selected, _) = self.compiler_source_support().with_type_interfaces(
-            &[context.compiler_source_support()],
-            context.toolchain_identity_sha256(),
-        )?;
+        let (selected, _) = self
+            .compiler_source_support()
+            .retain_exact_type_interfaces(
+                &[context.compiler_source_support()],
+                context.toolchain_identity_sha256(),
+            )?;
         self = self.rebuild(|facts| facts.compiler_support = selected);
         self.finish()
     }
@@ -29863,7 +29866,7 @@ mod tests {
                     .collect::<Vec<_>>();
                 let (joined, owners) = baseline
                     .compiler_source_support()
-                    .with_type_interfaces(&inputs, types.toolchain_identity_sha256())
+                    .retain_exact_type_interfaces(&inputs, types.toolchain_identity_sha256())
                     .unwrap();
                 assert_eq!(
                     owners.len(),
@@ -39338,7 +39341,7 @@ let selection = crate::certified_products::CertifiedSourceSelection::from_compil
         let observation = crate::host_work::HostWorkObservation::new();
         let advanced = observation.scope(|| {
             captured
-                .with_type_interfaces(&[Arc::clone(&incoming)])
+                .retain_exact_type_interfaces(&[Arc::clone(&incoming)])
                 .unwrap()
         });
         assert_eq!(advanced.changed_owners, vec![owner.clone()]);
@@ -39408,7 +39411,10 @@ let selection = crate::certified_products::CertifiedSourceSelection::from_compil
                 .compiler_source_support()
                 .recorded_rows()
         );
-        let repeated = advanced.primary.with_type_interfaces(&[incoming]).unwrap();
+        let repeated = advanced
+            .primary
+            .retain_exact_type_interfaces(&[incoming])
+            .unwrap();
         assert!(repeated.changed_owners.is_empty());
         assert!(Arc::ptr_eq(
             &repeated.primary.inputs,
@@ -39418,7 +39424,7 @@ let selection = crate::certified_products::CertifiedSourceSelection::from_compil
             &repeated.primary.context,
             &advanced.primary.context
         ));
-        let empty = repeated.primary.with_type_interfaces(&[]).unwrap();
+        let empty = repeated.primary.retain_exact_type_interfaces(&[]).unwrap();
         assert!(Arc::ptr_eq(&empty.primary.inputs, &repeated.primary.inputs));
         let foreign = Arc::new(
             ExactDeclarationContext::new(&[], &[], vec![])
@@ -39428,7 +39434,7 @@ let selection = crate::certified_products::CertifiedSourceSelection::from_compil
         );
         let foreign = Arc::new(foreign.select_original_type_interfaces(&[], &[]).unwrap());
         assert!(
-            captured.with_type_interfaces(&[foreign]).is_err(),
+            captured.retain_exact_type_interfaces(&[foreign]).is_err(),
             "even empty type evidence must match the producer"
         );
     }

@@ -2004,7 +2004,7 @@ fn real_host_json_interfaces_reuse_prepared_type_backing_and_compile_a_consumer(
         "the two acquisitions must be distinguishable"
     );
     let recipient = world
-        .with_type_interfaces(&[restored])
+        .with_imported_type_interfaces(&[restored])
         .unwrap()
         .prepare_host_types(std::slice::from_ref(&prototype))
         .unwrap();

@@ -17371,7 +17371,7 @@ mod tests {
         {
             let first = type_support(&left, &left_roles);
             let second = type_support(&right, &right_roles);
-            let extended = first.with_type_interfaces(&[&second], [2; 32]);
+            let extended = first.retain_exact_type_interfaces(&[&second], [2; 32]);
             if same_view {
                 let (same, additions) = extended.unwrap();
                 assert!(additions.is_empty());

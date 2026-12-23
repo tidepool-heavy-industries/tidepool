@@ -3175,9 +3175,9 @@ struct CheckedTypeImport<'a> {
 }
 
 impl<'a> CheckedTypeImport<'a> {
-    fn prepare(
+    fn prepare<'s>(
         receiver: &'a CompilerSourceSupport,
-        incoming: &[&crate::declaration_context::SelectedTypeInterfaces],
+        incoming: impl IntoIterator<Item = &'s crate::declaration_context::SelectedTypeInterfaces>,
         producer: [u8; 32],
     ) -> Result<Self, CompileError> {
         let mut additions =
@@ -5521,9 +5521,9 @@ impl CompilerSourceSupport {
 
     /// A fresh signature may share equivalent dependencies with this compiler.
     /// Stored values use the strict operation below and retain their own issuer.
-    pub(crate) fn import_type_interfaces(
+    pub(crate) fn import_type_interfaces<'s>(
         &self,
-        incoming: &[&crate::declaration_context::SelectedTypeInterfaces],
+        incoming: impl IntoIterator<Item = &'s crate::declaration_context::SelectedTypeInterfaces>,
         producer: [u8; 32],
     ) -> Result<(Self, Vec<ExactModuleIdentity>), CompileError> {
         CheckedTypeImport::prepare(self, incoming, producer)?.install()
@@ -5531,7 +5531,7 @@ impl CompilerSourceSupport {
 
     /// Add only already-admitted type roles. Existing roles retain their exact
     /// canonical/native binding pairs and all executable choices remain shared.
-    pub(crate) fn with_type_interfaces(
+    pub(crate) fn retain_exact_type_interfaces(
         &self,
         incoming: &[&Self],
         producer: [u8; 32],
@@ -9059,7 +9059,7 @@ mod tests {
                     .select_original_type_interfaces(&[], &[&signature])
                     .unwrap(),
             );
-            let changed = original.with_type_interfaces(&[incoming]).unwrap();
+            let changed = original.retain_exact_type_interfaces(&[incoming]).unwrap();
             let artifacts = changed.primary.inputs().artifacts();
             assert!(artifacts.reads.read_projection.get().is_none());
             let observed_inventory = artifacts.inventory();
@@ -10163,7 +10163,9 @@ mod tests {
         let observation = crate::host_work::HostWorkObservation::new();
         observation.scope(|| {
             let narrowed = support.select_support_roots(vec![first]).unwrap();
-            narrowed.with_type_interfaces(&[&support], [2; 32]).unwrap();
+            narrowed
+                .retain_exact_type_interfaces(&[&support], [2; 32])
+                .unwrap();
         });
 
         let phases: Vec<serde_json::Value> =
@@ -10861,7 +10863,7 @@ mod tests {
             .any(|owner| retained.selected[owner].interface().0
                 != foreign_interfaces.selected[owner].interface().0));
         assert!(matches!(
-            retained.with_type_interfaces(&[&foreign_interfaces], [2; 32]),
+            retained.retain_exact_type_interfaces(&[&foreign_interfaces], [2; 32]),
             Err(CompileError::ArtifactInventory(ArtifactInventoryError {
                 failure: ArtifactInventoryFailure::BindingAmbiguity { .. },
                 ..
@@ -11778,7 +11780,9 @@ mod tests {
             let registry_slots = inventory.0.lock().unwrap().views.len();
             type_query_work::take();
             crate::exact_context::take_native_fact_work();
-            let (changed, owners) = source.with_type_interfaces(&[&incoming], [2; 32]).unwrap();
+            let (changed, owners) = source
+                .retain_exact_type_interfaces(&[&incoming], [2; 32])
+                .unwrap();
             let updated_metadata = changed.type_interface_metadata(&metadata, &owners).unwrap();
             let work = type_query_work::take();
             let native_work = crate::exact_context::take_native_fact_work();
@@ -11853,7 +11857,9 @@ mod tests {
                 oracle.artifacts.capture_graph_selection()
             );
             type_query_work::take();
-            let (same, owners) = changed.with_type_interfaces(&[&incoming], [2; 32]).unwrap();
+            let (same, owners) = changed
+                .retain_exact_type_interfaces(&[&incoming], [2; 32])
+                .unwrap();
             assert!(owners.is_empty());
             assert!(Arc::ptr_eq(&same.selected, &changed.selected));
             assert!(Arc::ptr_eq(&same.artifacts.lease, &changed.artifacts.lease));
@@ -11906,7 +11912,7 @@ mod tests {
             same_bytes.selected[&owner].interface().0
         );
         assert!(matches!(
-            source.with_type_interfaces(&[&same_bytes], [2; 32]),
+            source.retain_exact_type_interfaces(&[&same_bytes], [2; 32]),
             Err(CompileError::ArtifactInventory(ArtifactInventoryError {
                 failure: ArtifactInventoryFailure::BindingAmbiguity { .. },
                 ..
@@ -11925,7 +11931,7 @@ mod tests {
         ));
         let conflicting = issue(vec![different, extra]);
         assert!(matches!(
-            source.with_type_interfaces(&[&conflicting], [2; 32]),
+            source.retain_exact_type_interfaces(&[&conflicting], [2; 32]),
             Err(CompileError::ArtifactInventory(ArtifactInventoryError {
                 failure: ArtifactInventoryFailure::OwnerConflict { .. },
                 ..
@@ -11943,7 +11949,9 @@ mod tests {
         )
         .unwrap();
         assert!(
-            source.with_type_interfaces(&[&native], [2; 32]).is_err(),
+            source
+                .retain_exact_type_interfaces(&[&native], [2; 32])
+                .is_err(),
             "type-only ingress must not import implementation roles"
         );
     }
@@ -12040,7 +12048,7 @@ mod tests {
                 .unwrap();
             let projected = projected_context.compiler_source_support();
             let (changed, owners) = baseline
-                .with_type_interfaces(&[projected], [2; 32])
+                .retain_exact_type_interfaces(&[projected], [2; 32])
                 .unwrap();
             let maintained = changed.type_interface_metadata(&metadata, &owners).unwrap();
             let work = type_query_work::take();
@@ -12234,7 +12242,9 @@ mod tests {
             assert!(!baseline.native_offers.is_empty());
             let observation = HostWorkObservation::new();
             let (changed, owners) = observation
-                .scope(|| baseline.with_type_interfaces(&[&projected, &other_projected], producer))
+                .scope(|| {
+                    baseline.retain_exact_type_interfaces(&[&projected, &other_projected], producer)
+                })
                 .unwrap();
             assert_eq!(owners.len(), 3);
             let work = observation.snapshot();

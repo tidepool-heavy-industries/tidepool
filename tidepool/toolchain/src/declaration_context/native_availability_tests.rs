@@ -6824,7 +6824,9 @@ fn candidate_availability_preserves_interface_only_with_historical_dependency() 
                 )
                 .unwrap(),
             );
-            let advanced = initial.with_type_interfaces(&[type_context]).unwrap();
+            let advanced = initial
+                .retain_exact_type_interfaces(&[type_context])
+                .unwrap();
             assert_eq!(advanced.changed_owners, vec![owner.clone()]);
             let cold = advanced
                 .primary
@@ -14840,7 +14842,7 @@ fn source_support_retains_every_original_in_a_shared_native_contribution() {
         .support_for_owners(vec![entries[3].descriptor.owner.clone()])
         .unwrap();
     let (narrowed, _) = narrowed
-        .with_type_interfaces(&[&root_type], producer)
+        .retain_exact_type_interfaces(&[&root_type], producer)
         .unwrap();
     assert!(
         narrowed.projection().snapshot_roles()[&entries[3].descriptor.owner]

@@ -1645,11 +1645,11 @@ impl crate::compiler_world::CompilerWorld {
         self: &Arc<Self>,
         prototypes: &[Arc<ExactHostBindingPrototype>],
     ) -> Result<PreparedHostTypes, CompileError> {
-        let inputs = prototypes
-            .iter()
-            .map(|prototype| prototype.type_interfaces.clone())
-            .collect::<Vec<_>>();
-        let world = self.with_type_interfaces(&inputs)?;
+        let world = self.with_imported_type_interfaces(
+            prototypes
+                .iter()
+                .map(|prototype| prototype.type_interfaces()),
+        )?;
         let prepared = prototypes
             .iter()
             .map(|prototype| prototype.project(world.host_binding_context()))
@@ -5783,7 +5783,7 @@ mod tests {
         }
     }
 
-    use super::{CheckedPrefixSequence, CheckedValueInputs, RequestTypeSignatures};
+    use super::{CheckedPrefixSequence, CheckedValueInputs};
     use std::sync::{
         atomic::{AtomicUsize, Ordering},
         Arc,

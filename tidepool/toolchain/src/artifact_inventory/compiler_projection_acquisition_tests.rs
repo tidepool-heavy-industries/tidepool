@@ -1441,7 +1441,7 @@ fn assert_interface_extension_preserves_native_topology(
     assert!(receiver.compiler_roles().get(added_owner).is_none());
     assert_ne!(incoming.selected[owner].interface().0, canonical.0);
     let (extended, changed) = receiver
-        .import_type_interfaces(&[&addition], producer)
+        .import_type_interfaces([&addition], producer)
         .unwrap();
     assert!(changed.contains(added_owner));
     assert!(
