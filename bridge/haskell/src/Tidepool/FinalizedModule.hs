@@ -1,7 +1,7 @@
 -- | Immutable output shared by interface certification and executable preparation.
 module Tidepool.FinalizedModule
   ( FinalizedModule, newFinalizedModule, finalizedHomeModInfo, finalizedTidyGuts
-  , captureFinalizedInterface, finalizedInterfaceNameCache, sameFinalizedInterfaceOwner, homeInterfaceUsageOwners
+  , captureFinalizedInterface, finalizedInterfaceNameCache, sameFinalizedInterfaceOwner, FinalizedIdentity, finalizedIdentity, homeInterfaceUsageOwners
   , CompletedModuleInterface, completedModuleInterfaceFinalized, completedModuleInterfaceHome, sameCompletedModuleInterfaceOwner ) where
 
 import GHC.Unit.Module.ModIface (ModIface, mi_module, mi_usages)
@@ -13,7 +13,7 @@ import Data.Set qualified as Set
 
 import Tidepool.FinalizedModule.Internal
   ( FinalizedModule, newFinalizedModule, finalizedHomeModInfo, finalizedTidyGuts
-  , captureFinalizedInterface, finalizedInterfaceNameCache, sameFinalizedInterfaceOwner
+  , captureFinalizedInterface, finalizedInterfaceNameCache, sameFinalizedInterfaceOwner, FinalizedIdentity, finalizedIdentity
   , CompletedModuleInterface, completedModuleInterfaceFinalized, completedModuleInterfaceHome, sameCompletedModuleInterfaceOwner )
 
 -- GHC records indirect home type uses independently of authored imports.

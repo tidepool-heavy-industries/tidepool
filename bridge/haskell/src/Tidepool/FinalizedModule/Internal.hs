@@ -4,7 +4,7 @@ module Tidepool.FinalizedModule.Internal
   ( FinalizedModule, newFinalizedModule, finalizedHomeModInfo, finalizedTidyGuts
   , emptyForeignStubs, FinalizedCoreFailure(..), UnsupportedCoreMetadata(..), isUnsupportedFinalizedCore
   , captureFinalizedCore, captureFinalizedInterface, decodeFinalizedCore, attachFinalizedCore
-  , finalizedCoreSiteInstances, serializeOriginalInterface, finalizedInterfaceNameCache, sameFinalizedInterfaceOwner
+  , finalizedCoreSiteInstances, serializeOriginalInterface, finalizedInterfaceNameCache, sameFinalizedInterfaceOwner, FinalizedIdentity, finalizedIdentity
   , CompletedModuleInterface, retainCompletedModuleInterface, completedModuleInterfaceFinalized
   , completedModuleInterfaceHome, sameCompletedModuleInterfaceOwner
   ) where
@@ -80,8 +80,15 @@ finalizedHomeModInfo = ownedHomeModInfo
 finalizedInterfaceNameCache :: FinalizedModule -> NameCacheIdentity
 finalizedInterfaceNameCache = ownedInterfaceNameCache
 
+-- A fresh source can be prepared before its canonical certificate exists.
+-- This key names exactly that live finalization within this compiler.
+newtype FinalizedIdentity = FinalizedIdentity Unique deriving (Eq, Ord)
+
+finalizedIdentity :: FinalizedModule -> FinalizedIdentity
+finalizedIdentity = FinalizedIdentity . ownedInterfaceIdentity
+
 sameFinalizedInterfaceOwner :: FinalizedModule -> FinalizedModule -> Bool
-sameFinalizedInterfaceOwner left right = ownedInterfaceIdentity left == ownedInterfaceIdentity right
+sameFinalizedInterfaceOwner left right = finalizedIdentity left == finalizedIdentity right
 
 -- The compile loop retains the actual loaded HMI after GHC has tied SOURCE
 -- knots. Its immutable interface bytes still belong to the original producer.

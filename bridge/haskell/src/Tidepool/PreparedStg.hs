@@ -1,3 +1,4 @@
+{-# LANGUAGE LambdaCase #-}
 {-# LANGUAGE PatternSynonyms #-}
 
 -- | The request-local GHC handoff used to inspect the prepared program before
@@ -21,6 +22,9 @@ module Tidepool.PreparedStg
   , prepareRecoveredModule
   , prepareRecoveredBodies
   , PreparedBodyCache, newPreparedBodyCache, inheritPreparedBodyOwner, preparedBodyHasOriginalVersion, evictPreparedBodyMatching
+  , HomeSharing(..), HomeOffer(..), certifyHomePreparation
+  , HomeSupport, supportPlan, HomeWork(..), homeWorkFor
+  , HomeAcquirer, prepareSourceHome, newPreparedExactHome, newPreparedCanonicalHome
   , ActiveOriginals, newActiveOriginals, OriginalLowering(IndependentOriginal), shareOriginalLowering
   , OriginalReceiver, ReboundOriginal, reboundOriginalBodies, OriginalInheritance(..), inheritOriginalVersion
   , PreparedBodySnapshot, mergePreparedBodySnapshots, preparedOriginalAllocations, freezePreparedBodyCache, thawPreparedBodyCache, restrictPreparedBodySnapshot, packagePreparedBodySnapshot
@@ -47,6 +51,8 @@ import Data.List (foldl', sortOn)
 import Data.List.NonEmpty (NonEmpty(..))
 import Data.Maybe (fromMaybe, listToMaybe, isJust)
 import Data.IntMap.Strict qualified as IntMap
+import Data.IntSet qualified as IntSet
+import Data.IORef (newIORef, readIORef, writeIORef)
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
 import Data.Set qualified as Set
@@ -80,10 +86,11 @@ import GHC.Driver.Config.CoreToStg.Prep
 import GHC.Driver.Config.Stg.Pipeline (initStgPipelineOpts)
 import GHC.Driver.Main (hscTidy)
 import GHC.Driver.Env (HscEnv(..), hsc_home_unit, hsc_HPT, hsc_all_home_unit_ids)
-import GHC.Unit.Home.ModInfo (eltsHpt)
+import GHC.Unit.Home.ModInfo (eltsHpt, homeModInfoByteCode, homeModInfoObject)
 import GHC.Unit.Home (isHomeUnit)
 import GHC.Driver.Session
-  (GeneralFlag(..), gopt_set, gopt_unset)
+  (DynFlags, GeneralFlag(..), gopt, gopt_set, gopt_unset, targetProfile, needSourceNotes)
+import GHC.Platform.Profile (Profile)
 import GHC.IfaceToCore (typecheckIface)
 import GHC.Stg.Pipeline (StgCgInfos, stg2stgWithExternalScope)
 import GHC.Stg.Syntax (CgStgTopBinding, GenStgTopBinding(..), GenStgBinding(..))
@@ -121,8 +128,8 @@ import Tidepool.TypeSyntaxIdentity (encodeTypeSyntaxIdentity)
 import Tidepool.PreparedFacts (PreparedReferenceGroups, preparedReferenceGroups)
 import Tidepool.PreparedStg.Internal
 import Tidepool.FinalizedModule
-  ( FinalizedModule, finalizedTidyGuts, finalizedHomeModInfo
-  , finalizedInterfaceNameCache, sameFinalizedInterfaceOwner )
+  ( FinalizedModule, finalizedTidyGuts, finalizedHomeModInfo, finalizedInterfaceNameCache
+  , FinalizedIdentity, finalizedIdentity, sameFinalizedInterfaceOwner )
 import Tidepool.ConstructorIdentity (IdentityResolver, captureIdentityResolver)
 import GHC.Unit.Home.ModInfo (hm_iface, hm_details)
 import Tidepool.ExactScope (ExactScope)
@@ -632,6 +639,7 @@ completedFatUnit (CompletedFatComponent _ unit _) = unit
 data PreparedBodyCache = PreparedBodyCache
   { cachedExactBodies :: MVar (Map Module (Map PreparedBodyKey PreparedVariants))
   , cachedOriginalModules :: MVar (Map Module (Map OriginalVersion PreparedOriginalAlternatives))
+  , cachedHomeUnits :: !(MVar HomePreparations)
   , cachedFatComponents :: MVar (Map Module (Shared.LoadCache PreparedUnitKey CompletedFatComponent))
   }
 
@@ -639,6 +647,7 @@ data PreparedBodyCache = PreparedBodyCache
 data PreparedBodySnapshot = PreparedBodySnapshot
   !(Map Module (Map PreparedBodyKey PreparedVariants))
   !(Map Module (Map OriginalVersion PreparedOriginalAlternatives))
+  !HomePreparations
   !(Map Module (Shared.CompletedLoads PreparedUnitKey CompletedFatComponent))
 
 -- A concurrently prepared component may carry a different declaring knot
@@ -646,11 +655,12 @@ data PreparedBodySnapshot = PreparedBodySnapshot
 -- canonical bodies carry their own OriginalVersion and site observations.
 mergePreparedBodySnapshots :: OwnerInterfaceSnapshot -> OwnerInterfaceSnapshot
   -> PreparedBodySnapshot -> PreparedBodySnapshot -> PreparedBodySnapshot
-mergePreparedBodySnapshots retained incoming (PreparedBodySnapshot exact originals units)
-    (PreparedBodySnapshot moreExact moreOriginals moreUnits) =
+mergePreparedBodySnapshots retained incoming (PreparedBodySnapshot exact originals local units)
+    (PreparedBodySnapshot moreExact moreOriginals added moreUnits) =
   PreparedBodySnapshot
     (Map.unionWith (Map.unionWith mergePreparedVariants) exact (compatible moreExact))
     (Map.unionWith (Map.unionWith mergeOriginalAlternatives) originals moreOriginals)
+    (Map.unionWith (Map.unionWith mergeHomePreparation) local added)
     (Map.unionWith (Shared.mergeCompletedLoads mergeFatComponent) units (compatible moreUnits))
   where
     compatible :: Map Module a -> Map Module a
@@ -661,34 +671,38 @@ mergePreparedBodySnapshots retained incoming (PreparedBodySnapshot exact origina
 -- Raw projection evidence is tied to a particular prepared allocation. A
 -- second cold lane may independently produce an equivalent alternative.
 preparedOriginalAllocations :: PreparedBodySnapshot -> Module -> [StableName PreparedModule]
-preparedOriginalAllocations (PreparedBodySnapshot _ originals _) owner =
+preparedOriginalAllocations (PreparedBodySnapshot _ originals selected _) owner =
   [token | versions <- maybe [] pure (Map.lookup owner originals)
     , alternatives <- Map.elems versions
+    , PreparedOriginalAlternative _ _ token <- Sites.orderedAlternatives alternatives]
+  ++ [token | versions <- maybe [] pure (Map.lookup owner selected)
+    , HomePreparation _ units <- Map.elems versions, alternatives <- Map.elems units
     , PreparedOriginalAlternative _ _ token <- Sites.orderedAlternatives alternatives]
 
 freezePreparedBodyCache :: PreparedBodyCache -> IO PreparedBodySnapshot
 freezePreparedBodyCache cache = PreparedBodySnapshot
   <$> readMVar (cachedExactBodies cache)
   <*> readMVar (cachedOriginalModules cache)
+  <*> readMVar (cachedHomeUnits cache)
   <*> (readMVar (cachedFatComponents cache) >>= traverse Shared.freezeLoadCache)
 
 thawPreparedBodyCache :: PreparedBodySnapshot -> IO PreparedBodyCache
-thawPreparedBodyCache (PreparedBodySnapshot exact originals components) = PreparedBodyCache
-  <$> newMVar exact <*> newMVar originals
+thawPreparedBodyCache (PreparedBodySnapshot exact originals homes components) = PreparedBodyCache
+  <$> newMVar exact <*> newMVar originals <*> newMVar homes
   <*> (traverse Shared.thawLoadCache components >>= newMVar)
 
 restrictPreparedBodySnapshot :: Set.Set Module -> PreparedBodySnapshot -> PreparedBodySnapshot
-restrictPreparedBodySnapshot owners (PreparedBodySnapshot exact originals components) =
+restrictPreparedBodySnapshot owners (PreparedBodySnapshot exact originals homes components) =
   PreparedBodySnapshot (Map.restrictKeys exact owners) (Map.restrictKeys originals owners)
-    (Map.restrictKeys components owners)
+    (Map.restrictKeys homes owners) (Map.restrictKeys components owners)
 
 -- Package retention is admitted against the actual defining-context issuer.
 -- Context-sensitive exact bodies and HOME original projections stay local.
 packagePreparedBodySnapshot :: PackagePreparationContext -> OwnerInterfaceSnapshot
   -> PreparedBodySnapshot -> PreparedBodySnapshot
 packagePreparedBodySnapshot (PackagePreparationContext universe environment) owners
-    (PreparedBodySnapshot _ _ components) =
-  PreparedBodySnapshot Map.empty Map.empty (Map.mapWithKey select
+    (PreparedBodySnapshot _ _ _ components) =
+  PreparedBodySnapshot Map.empty Map.empty Map.empty (Map.mapWithKey select
     (Map.filterWithKey (\owner _ -> not (isHomeUnit (hsc_home_unit environment) (moduleUnit owner))) components))
   where
     select owner = Shared.selectCompletedLoads
@@ -720,7 +734,7 @@ packageComponentsCurrent basis owners cache selected = do
 
 packageComponentsSelected :: PackagePreparationContext -> OwnerInterfaceSnapshot -> PreparedBodySnapshot
   -> PreparedComponents -> Bool
-packageComponentsSelected basis owners (PreparedBodySnapshot _ _ buckets) components =
+packageComponentsSelected basis owners (PreparedBodySnapshot _ _ _ buckets) components =
   case Map.lookup owner buckets of
     Nothing -> False
     Just bucket -> componentsSelected basis (lookupOwnerInterfaceSnapshot owners owner)
@@ -750,16 +764,19 @@ data PreparedBodyKey
   deriving (Eq, Ord)
 
 newPreparedBodyCache :: IO PreparedBodyCache
-newPreparedBodyCache = PreparedBodyCache <$> newMVar Map.empty <*> newMVar Map.empty <*> newMVar Map.empty
+newPreparedBodyCache = PreparedBodyCache <$> newMVar Map.empty <*> newMVar Map.empty
+  <*> newMVar Map.empty <*> newMVar Map.empty
 
 -- A request borrows immutable body alternatives for one exact demanded owner.
 -- The destination's mutable buckets remain private to the current completion.
 inheritPreparedBodyOwner :: PreparedBodyCache -> PreparedBodySnapshot -> Module -> IO ()
-inheritPreparedBodyOwner target (PreparedBodySnapshot exact originals _) owner = do
+inheritPreparedBodyOwner target (PreparedBodySnapshot exact originals homes _) owner = do
   forM_ (Map.lookup owner exact) $ \entries -> modifyMVar_ (cachedExactBodies target) $ \current -> pure
     (Map.insertWith (Map.unionWith mergePreparedVariants) owner entries current)
   forM_ (Map.lookup owner originals) $ \entries -> modifyMVar_ (cachedOriginalModules target) $ \current -> pure
     (Map.insertWith (Map.unionWith mergeOriginalAlternatives) owner entries current)
+  forM_ (Map.lookup owner homes) $ \entries -> modifyMVar_ (cachedHomeUnits target) $ \current -> pure
+    (Map.insertWith (Map.unionWith (flip mergeHomePreparation)) owner entries current)
 
 -- Issued by the same acquisition that checks the current canonical proof.
 -- Imported siblings must be those actually available at this demand.
@@ -788,7 +805,7 @@ inheritOriginalVersion (OriginalReceiver env sites siblings) target version = tr
     owner = originalVersionOwner version
     tryDonors [] = pure OriginalUnavailable
     tryDonors (offer:rest) = do
-      (PreparedBodySnapshot _ originals _,evidence) <- offer
+      (PreparedBodySnapshot _ originals _ _,evidence) <- offer
       result <- case lookupOwnerEntry owner version originals of
         Nothing -> pure OriginalUnavailable
         Just alternatives -> tryBodies evidence (Sites.orderedAlternatives alternatives)
@@ -843,21 +860,24 @@ rebindOriginal sites siblings resolve prepared
 -- Only running, independently admitted canonical tasks may share lowering.
 -- Claim the work in the executor, never while building a task list. No caller
 -- can wait for an unsubmitted task. Keep no completed entries here.
+data OriginalPart = FullOriginal !OriginalVersion | SelectedHome !HomeKey !FatPreparationUnit
+  deriving (Eq, Ord)
+
 data ActiveOriginals policy = ActiveOriginals
-  !(MVar (Map (policy,OriginalVersion) (Shared.Entry PreparedModule)))
+  !(MVar (Map (policy,OriginalPart) (Shared.Entry PreparedModule)))
 
 newActiveOriginals :: IO (ActiveOriginals policy)
 newActiveOriginals = ActiveOriginals <$> newMVar Map.empty
 
 data OriginalLowering
   = IndependentOriginal
-  | SharedOriginal !(OriginalVersion -> IO PreparedModule -> IO (Bool,PreparedModule))
+  | SharedOriginal !(OriginalPart -> IO PreparedModule -> IO (Bool,PreparedModule))
 
 shareOriginalLowering :: Ord policy => ActiveOriginals policy -> policy -> OriginalLowering
 shareOriginalLowering (ActiveOriginals active) policy = SharedOriginal $ \version ->
   Shared.lookupSharedLoad active id const (\_ _ -> False) (policy,version)
 
-lowerOriginal :: OriginalLowering -> OriginalVersion -> PreparedSiteEnvironment
+lowerOriginal :: OriginalLowering -> OriginalPart -> PreparedSiteEnvironment
   -> Map String Id -> PreparedModuleTask -> IO PreparedModule
 lowerOriginal IndependentOriginal _ _ _ task = runPreparedModuleTask task
 lowerOriginal (SharedOriginal share) version sites siblings (PreparedModuleTask resolver run) = do
@@ -871,8 +891,12 @@ lowerOriginal (SharedOriginal share) version sites siblings (PreparedModuleTask 
       Nothing -> emitCount timing "world.cell.concurrent_canonical_mismatches" 1 >> lower
 
 preparedBodyHasOriginalVersion :: PreparedBodyCache -> OriginalVersion -> IO Bool
-preparedBodyHasOriginalVersion cache version =
-  isJust . lookupOwnerEntry (originalVersionOwner version) version <$> readMVar (cachedOriginalModules cache)
+preparedBodyHasOriginalVersion cache version = do
+  let owner = originalVersionOwner version
+  full <- lookupOwnerEntry owner version <$> readMVar (cachedOriginalModules cache)
+  if isJust full then pure True else do
+    units <- Map.lookup owner <$> readMVar (cachedHomeUnits cache)
+    pure (any (any (canonicalVersion version) . Map.keys) units)
 
 -- The first source chooses the unit. Other checkpoints can contribute
 -- ordinals only for that very same preparation.
@@ -893,6 +917,8 @@ evictPreparedBodyMatching :: PreparedBodyCache -> (Module -> Bool) -> IO ()
 evictPreparedBodyMatching cache stale = do
   modifyMVar_ (cachedExactBodies cache) (pure . Map.filterWithKey (\owner _ -> not (stale owner)))
   modifyMVar_ (cachedOriginalModules cache)
+    (pure . Map.filterWithKey (\owner _ -> not (stale owner)))
+  modifyMVar_ (cachedHomeUnits cache)
     (pure . Map.filterWithKey (\owner _ -> not (stale owner)))
   modifyMVar_ (cachedFatComponents cache)
     (pure . Map.filterWithKey (\owner _ -> not (stale owner)))
@@ -937,6 +963,240 @@ insertOriginalAlternative owner version alternative =
   Map.insertWith (Map.unionWith (flip mergeOriginalAlternatives)) owner
     (Map.singleton version (originalAlternative alternative))
 
+-- Full products and selected components have different rosters and durable
+-- coordinates. Their prepared bodies can never substitute for one another.
+data HomeOrigin
+  = LiveHome !FinalizedIdentity
+  | CertifiedHome !(Maybe BS.ByteString) !OriginalVersion
+  deriving (Eq, Ord)
+
+data HomeKey = HomeKey !HomeOrigin !HomeProfile deriving (Eq, Ord)
+data HomeProfile = HomeProfile !Profile !IntSet.IntSet deriving (Eq, Ord)
+
+-- These are the variable inputs to GHC's CorePrep, CoreToStg and STG
+-- pipeline configurations under preparationFlags. A debug path or interactive
+-- scope would add inputs that are not owned by this immutable original.
+homeProfile :: HscEnv -> Maybe HomeProfile
+homeProfile env
+  | needSourceNotes flags || not (null (interactiveInScope (hsc_IC env))) = Nothing
+  | otherwise = Just $! HomeProfile (targetProfile flags) enabled
+  where
+    flags = preparationFlags (hsc_dflags env)
+    enabled = IntSet.fromList [fromEnum flag | flag <-
+      [ Opt_CatchNonexhaustiveCases, Opt_DoCleverArgEtaExpansion, Opt_PedanticBottoms
+      , Opt_DictsCheap, Opt_SpecEval, Opt_SpecEvalDictFun, Opt_AutoSccsOnIndividualCafs
+      , Opt_InfoTableMap, Opt_ExternalDynamicRefs, Opt_DistinctConstructorTables, Opt_StgStats ]
+      , gopt flag flags]
+
+canonicalVersion :: OriginalVersion -> HomeKey -> Bool
+canonicalVersion version (HomeKey (CertifiedHome _ actual) _) = actual == version
+canonicalVersion _ _ = False
+
+type HomePreparations = Map Module (Map HomeKey HomePreparation)
+data HomePreparation = HomePreparation !HomePlan !(Map FatPreparationUnit PreparedOriginalAlternatives)
+
+mergeHomePreparation :: HomePreparation -> HomePreparation -> HomePreparation
+mergeHomePreparation (HomePreparation first previous) (HomePreparation _ incoming) =
+  HomePreparation first (Map.unionWith mergeOriginalAlternatives previous incoming)
+
+-- Live units obtain a portable original identity only from the writer that
+-- matched this exact finalization. Keep the same allocation for source hits.
+certifyHomePreparation :: PreparedBodyCache -> BS.ByteString -> OriginalVersion -> FinalizedModule -> IO Bool
+certifyHomePreparation cache domain version original = modifyMVar (cachedHomeUnits cache) $ \known -> do
+  let owner = originalVersionOwner version
+      entries = Map.findWithDefault Map.empty owner known
+      additions = Map.fromList
+        [(HomeKey (CertifiedHome (Just domain) version) profile, issued)
+        | (HomeKey (LiveHome key) profile,issued) <- Map.toList entries
+        , key == finalizedIdentity original]
+  if Map.null additions then pure (known,False)
+    else pure (Map.insert owner (Map.unionWith mergeHomePreparation entries additions) known,True)
+
+-- The issuing workspace supplies already committed alternatives. No donor
+-- callbacks or mutable loader state travel into a completed snapshot.
+data HomeSharing
+  = PrivateHomes
+  | SharedHomes !BS.ByteString !OriginalLowering
+      !(OriginalVersion -> IO ()) !(OriginalVersion -> IO [HomeOffer])
+
+data HomeOffer = HomeOffer !PreparedBodySnapshot !(ReboundOriginal -> IO ())
+
+homeDomain :: HomeSharing -> Maybe BS.ByteString
+homeDomain PrivateHomes = Nothing
+homeDomain (SharedHomes domain _ _ _) = Just domain
+
+homeLowering :: HomeSharing -> OriginalLowering
+homeLowering PrivateHomes = IndependentOriginal
+homeLowering (SharedHomes _ strategy _ _) = strategy
+
+data HomeSupport = HomeSupport !HomePlan !(HomeUnit -> IO (PreparedBodyReuse, PreparedModuleTask))
+
+supportPlan :: HomeSupport -> HomePlan
+supportPlan (HomeSupport plan _) = plan
+
+data HomeWork = HomeWork !FatPreparationUnit !Int !(IO (PreparedBodyReuse, PreparedModuleTask))
+
+homeWorkFor :: HomeSupport -> SymbolIdentity -> Maybe HomeWork
+homeWorkFor (HomeSupport plan acquire) symbol = do
+  unit <- homeUnitFor plan symbol
+  pure (HomeWork (homeUnitKey unit) (homeUnitGroupCount unit) (acquire unit))
+
+type HomeAcquirer = Map String Id -> Module -> IO (Maybe (AdmittedFinalizedOriginal, HomeSupport))
+
+type OriginalRecovery = Module -> Maybe (OriginalVersion,FinalizedModule)
+  -> IO (Maybe (OriginalVersion,AdmittedFinalizedOriginal))
+
+newPreparedExactHome :: HscEnv -> PreparedBodyCache -> HomeSharing -> ExactScope -> IO HomeAcquirer
+newPreparedExactHome env cache sharing scope = do
+  admitted <- admitOriginalRecoveryScope env scope
+  newPreparedHome env cache sharing (originalVersionInRecoveryScope admitted)
+    (recoverAdmittedFinalizedOriginalWithPrevious admitted)
+
+newPreparedCanonicalHome :: HscEnv -> PreparedBodyCache -> HomeSharing
+  -> (Module -> Maybe CanonicalOriginalInput) -> IO HomeAcquirer
+newPreparedCanonicalHome env cache sharing inputs =
+  newPreparedHome env cache sharing (\owner -> inputs owner >>= canonicalOriginalVersion)
+    (recoverCanonical env inputs)
+
+recoverCanonical :: HscEnv -> (Module -> Maybe CanonicalOriginalInput) -> OriginalRecovery
+recoverCanonical env inputs owner previous = case inputs owner of
+  Nothing -> pure Nothing
+  Just input -> recoverCanonicalOriginalWithPrevious env input previous
+
+-- Admission authenticates the current inputs even if we can borrow the
+-- immutable outline and every demanded prepared unit. Search siblings only
+-- after a local miss, then retain their offers just for this acquisition.
+newPreparedHome :: HscEnv -> PreparedBodyCache -> HomeSharing
+  -> (Module -> Maybe OriginalVersion) -> OriginalRecovery -> IO HomeAcquirer
+newPreparedHome env cache sharing versionFor recover = do
+  sites <- resolvePreparedSiteEnvironment env
+  let profile = homeProfile env
+  pure $ \siblings owner -> case versionFor owner of
+    Nothing -> pure Nothing
+    Just version -> do
+      let key = HomeKey (CertifiedHome (homeDomain sharing) version) <$> profile
+      case sharing of
+        PrivateHomes -> pure ()
+        SharedHomes _ _ inherit _ -> inherit version
+      current <- readMVar (cachedHomeUnits cache)
+      let at rows = key >>= \selected -> lookupOwnerEntry owner selected rows
+          local = at current
+      offered <- newIORef Nothing
+      let offers = case (sharing,key) of
+            (SharedHomes _ _ _ find,Just _) -> readIORef offered >>= \case
+              Just candidates -> pure candidates
+              Nothing -> do
+                donors <- find version
+                let candidates = [(units,accepted)
+                      | HomeOffer (PreparedBodySnapshot _ _ rows _) accepted <- donors
+                      , Just units@(HomePreparation plan _) <- [at rows]
+                      , homeCompatible env (homePlanOriginal plan)]
+                writeIORef offered (Just candidates)
+                pure candidates
+            _ -> pure []
+      previous <- case local of
+        Just (HomePreparation plan _) | homeCompatible env (homePlanOriginal plan) -> pure (Just plan)
+        _ -> fmap (listToMaybe . map (\(HomePreparation plan _,_) -> plan)) offers
+      acquired <- recover owner (fmap (\plan -> (version,homePlanOriginal plan)) previous)
+      forM acquired $ \(issued,admitted) -> do
+        unless (issued == version) (throwIO (HomeUnitOwnerMismatch owner))
+        let original = admittedOriginalModule admitted
+            plan = case previous of
+              Just known | sameFinalizedInterfaceOwner original (homePlanOriginal known) -> known
+              _ -> homePlan original
+        support <- prepareHomeSupport sites env (admittedOriginalLocation admitted) siblings
+          cache sharing plan key local offers
+        pure (admitted,support)
+
+homeCompatible :: HscEnv -> FinalizedModule -> Bool
+homeCompatible env original = finalizedInterfaceNameCache original == nameCacheIdentity (hsc_NC env)
+  && not (isJust (homeModInfoByteCode home) || isJust (homeModInfoObject home))
+  where home = finalizedHomeModInfo original
+
+prepareSourceHome :: PreparedSiteEnvironment -> HscEnv -> ModLocation -> Map String Id
+  -> PreparedBodyCache -> HomeSharing -> FinalizedModule -> IO HomeSupport
+prepareSourceHome sites env location siblings cache sharing original = do
+  let key = HomeKey (LiveHome (finalizedIdentity original)) <$> homeProfile env
+      owner = cg_module (finalizedTidyGuts original)
+  existing <- readMVar (cachedHomeUnits cache)
+  let local = key >>= \selected -> lookupOwnerEntry owner selected existing
+      plan = case local of
+        Just (HomePreparation known _) -> known
+        Nothing -> homePlan original
+  prepareHomeSupport sites env location siblings cache sharing plan key local (pure [])
+
+prepareHomeSupport :: PreparedSiteEnvironment -> HscEnv -> ModLocation -> Map String Id
+  -> PreparedBodyCache -> HomeSharing -> HomePlan -> Maybe HomeKey -> Maybe HomePreparation
+  -> IO [(HomePreparation,ReboundOriginal -> IO ())] -> IO HomeSupport
+prepareHomeSupport sites env location siblings cache sharing plan selected local offers = do
+  disabled <- bodyReuseDisabled
+  timing <- readTimingEnabled
+  let original = homePlanOriginal plan
+      owner = homePlanOwner plan
+      reusable = homeCompatible env original
+      keep key unit prepared = do
+        allocation <- evaluate prepared >>= makeStableName
+        let alternative = PreparedOriginalAlternative original prepared allocation
+            incoming = HomePreparation plan (Map.singleton unit (originalAlternative alternative))
+        modifyMVar_ (cachedHomeUnits cache) $ \known -> evaluate
+          (Map.insertWith (Map.unionWith mergeHomePreparation) owner (Map.singleton key incoming) known)
+      ready body = PreparedModuleTask (pmIdentityResolver body) (pure body)
+      alternatives part (HomePreparation _ units) =
+        maybe [] Sites.orderedAlternatives (Map.lookup part units)
+      admit prepared = evaluate prepared {preparedExpectedEntries=HomeEntries original}
+      -- A sibling has its own resolver even for an identical canonical key.
+      -- Re-establish the receiver's type syntax and site carrier before use.
+      borrow _ _ [] = pure Nothing
+      borrow key part ((PreparedOriginalAlternative _ body token,accept):rest) = do
+        rebound <- rebindOriginal sites siblings
+          (captureIdentityResolver env (Just (hm_iface (finalizedHomeModInfo original)))) body
+        case rebound of
+          Nothing -> borrow key part rest
+          Just prepared -> do
+            current <- admit prepared
+            keep key part current
+            accept (ReboundOriginal token current)
+            pure (Just current)
+      lookupUnit key part = do
+        let here = maybe [] (alternatives part) local
+        case [body | PreparedOriginalAlternative issued body _ <- here
+              , sameFinalizedInterfaceOwner original issued
+              , preparedSiteDependenciesMatch sites siblings body] of
+          body:_ -> pure (Just body)
+          [] -> do
+            -- A concurrent sender can contribute a disjoint unit from a
+            -- separate decoding of the same version. Its entry view is local
+            -- to that decoding until this transfer.
+            rebound <- borrow key part
+              [(row,const (pure ())) | row@(PreparedOriginalAlternative issued _ _) <- here
+                , not (sameFinalizedInterfaceOwner original issued)]
+            case rebound of
+              Just body -> pure (Just body)
+              Nothing -> do
+                donors <- offers
+                borrow key part [(row,accept) | (units,accept) <- donors, row <- alternatives part units]
+      acquire unit = do
+        let part = homeUnitKey unit
+            key = if reusable then selected else Nothing
+        hit <- maybe (pure Nothing) (\version -> lookupUnit version part) key
+        case hit of
+          Just body | not disabled -> pure (PreparedBodyReused,ready body)
+          _ -> do
+            task@(PreparedModuleTask resolver _) <- acquireHomeUnit sites env location siblings unit
+            let observation = if isJust hit then PreparedBodyDisabled else PreparedBodyMiss
+                lower = do
+                  emitCount timing "original_home_prepared_core_groups" (fromIntegral (homeUnitGroupCount unit))
+                  case key of
+                    Nothing -> runPreparedModuleTask task
+                    Just version -> do
+                      let strategy = if disabled then IndependentOriginal else homeLowering sharing
+                      issued <- lowerOriginal strategy (SelectedHome version part) sites siblings task
+                      body <- admit issued
+                      keep version part body
+                      pure body
+            pure (observation,PreparedModuleTask resolver lower)
+  pure (HomeSupport plan acquire)
+
 -- Full original groups share the retained body owner with recovered subsets.
 -- Canonical version and current site dependencies admit preparation separately;
 -- a changed site witness can still reuse validated immutable decoded Core.
@@ -966,9 +1226,7 @@ newPreparedCanonicalModuleTaskPreparerWithLookup env cache lookupInput inherit =
   timing <- readTimingEnabled
   prepare <- newPreparedOriginalTaskPreparer env cache inherit
     (\owner -> lookupInput owner >>= canonicalOriginalVersion)
-    (\owner previous -> case lookupInput owner of
-      Nothing -> pure Nothing
-      Just input -> recoverCanonicalOriginalWithPrevious env input previous)
+    (recoverCanonical env lookupInput)
   pure $ \siblings owner -> do
     acquired <- prepare siblings owner
     forM_ acquired $ \(_,reuse,_) -> do
@@ -981,8 +1239,7 @@ newPreparedCanonicalModuleTaskPreparerWithLookup env cache lookupInput inherit =
 newPreparedOriginalTaskPreparer :: HscEnv -> PreparedBodyCache
   -> (OriginalReceiver -> OriginalVersion -> IO OriginalLowering)
   -> (Module -> Maybe OriginalVersion)
-  -> (Module -> Maybe (OriginalVersion,FinalizedModule)
-      -> IO (Maybe (OriginalVersion,AdmittedFinalizedOriginal)))
+  -> OriginalRecovery
   -> IO (Map String Id -> Module
     -> IO (Maybe (AdmittedFinalizedOriginal,PreparedBodyReuse,PreparedModuleTask)))
 newPreparedOriginalTaskPreparer env cache inherit versionFor recover = do
@@ -1013,7 +1270,7 @@ newPreparedOriginalTaskPreparer env cache inherit versionFor recover = do
               lowering | disabled || key /= Just version = IndependentOriginal
                        | otherwise = strategy
           pure (Just (admitted,observation,PreparedModuleTask resolver $ do
-            prepared <- lowerOriginal lowering version siteEnvironment siblings task
+            prepared <- lowerOriginal lowering (FullOriginal version) siteEnvironment siblings task
             allocation <- evaluate prepared >>= makeStableName
             modifyMVar_ (cachedOriginalModules cache)
               (pure . insertOriginalAlternative (originalVersionOwner version) version
@@ -1582,23 +1839,18 @@ trySynchronous action = do
       Nothing -> pure (Left (displayException (exception :: SomeException)))
     Right value -> pure (Right value)
 
+preparationFlags :: DynFlags -> DynFlags
+preparationFlags flags = foldl' gopt_set
+  (foldl' gopt_unset flags [Opt_StgLiftLams,Opt_ByteCode])
+  [Opt_StgCSE,Opt_DoCoreLinting,Opt_DoStgLinting]
+
 acquireBindingsWithScope :: IdentityResolver -> Bool -> [Id] -> PreparedEntryContext
   -> HscEnv -> Module -> ModLocation -> [TyCon] -> [CoreBind]
   -> PreparedCoverage -> Map String Id -> [YieldSite] -> [PreparedSite] -> TypeGraph
   -> [SiteRejection] -> Maybe TyCon -> Maybe PreparedSiteDependencies -> IntrinsicCensus -> IO PreparedModuleTask
 acquireBindingsWithScope resolver timing subsetScope entries hscEnv thisModule location dataTyCons optimizedCore coverage
     siblings yieldSites sites graph rejections carrierTyCon dependencies census = do
-  let baseFlags = hsc_dflags hscEnv
-      preparedFlags =
-        gopt_set
-          (gopt_set
-            (gopt_set
-              (gopt_unset
-                (gopt_unset baseFlags Opt_StgLiftLams)
-                Opt_ByteCode)
-              Opt_StgCSE)
-            Opt_DoCoreLinting)
-          Opt_DoStgLinting
+  let preparedFlags = preparationFlags (hsc_dflags hscEnv)
       logger = hsc_logger hscEnv
       interactiveVars = subsetScope ++ interactiveInScope (hsc_IC hscEnv)
       coreLint = lintCoreBindings preparedFlags CorePrep [] optimizedCore

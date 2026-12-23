@@ -187,6 +187,7 @@ import Tidepool.PreparedStg
   , acquirePreparedModuleWithSiteEnvironment, resolvePreparedSiteEnvironment
   , runPreparedModuleTask, thawPreparedBodyCache, restrictPreparedBodySnapshot
   , OriginalLowering(IndependentOriginal), newActiveOriginals, shareOriginalLowering
+  , newPreparedCanonicalHome, newPreparedExactHome, HomeSharing(..), HomeOffer(..), HomeWork(..), homeWorkFor
   , freezePreparedBodyCache, OriginalInheritance(..), inheritOriginalVersion, newPreparedCanonicalModuleTaskPreparer
   , preparedSiteDependenciesEquivalent )
 import Tidepool.GhcPipeline
@@ -247,7 +248,7 @@ import Tidepool.ExactHydration (captureGeneratedScaffoldSource, parseCapturedGen
 import Tidepool.ImportSyntax (captureImportSyntax, matchDriverImports, beginImportRefinement)
 import Tidepool.ExactHydration (newPackageFinderFacts, forkExactContextWithPackageFacts, retainClosedHomeContext, serializeOriginalInterface, ExactContextForkFailure(..))
 import Tidepool.ExtractUtil (getLibdir)
-import Tidepool.HomeProducts (hydrateCandidateHomeProducts, admittedOriginalProof, admittedOriginalInterface, captureCanonicalOriginalInputs)
+import Tidepool.HomeProducts (hydrateCandidateHomeProducts, admittedOriginalProof, admittedOriginalInterface, lookupCanonicalOriginalInput, captureCanonicalOriginalInputs)
 import Tidepool.GhcPipeline
   ( PipelineSelection(..), PreparedPipelineResult, pprPipelineResult, pprModules, pprProductInterfaces
   , pprFinalizedModules, pprPackageImports, pprCandidateAdmissions, pprOriginalBindings, pprAcceptedCandidates
@@ -5057,9 +5058,26 @@ candidateRequestSitedSiblingsAt work = do
         prepare available fullOwner >>= \case
           Just (_,PreparedBodyMiss,task) -> pure (task,prepare available fullOwner)
           _ -> fail "cold canonical task unexpectedly inherited a published body"
-      checkSharing samePolicy sameHelper cancelProducer = do
-        (firstTask,_) <- prepareOne True siblingsA
-        (nextTask,repeatTask) <- prepareOne samePolicy (if sameHelper then siblingsA else siblingsB)
+      domain = BS.replicate 32 7
+      supportFor prepare available = prepare available fullOwner >>= \case
+        Nothing -> fail "missing original support owner"
+        Just (admitted,support) -> do
+          let result = SymbolIdentity "main" "HydratedRequestTarget" "value" "result" Nothing
+          HomeWork _ _ get <- maybe (fail "missing request component") pure (homeWorkFor support result)
+          (observation,task) <- get
+          pure (Just (admitted,observation,task))
+      prepareComponent policy available = do
+        bodies <- newPreparedBodyCache
+        let sharing = SharedHomes domain (shareOriginalLowering active policy)
+              (const (pure ())) (const (pure []))
+        prepare <- newPreparedCanonicalHome (hydratedExactEnvironment installed) bodies
+          sharing (lookupCanonicalOriginalInput canonical)
+        supportFor prepare available >>= \case
+          Just (_,PreparedBodyMiss,task) -> pure (task,supportFor prepare available)
+          _ -> fail "cold unit unexpectedly inherited a published original"
+      checkSharing prepare samePolicy sameHelper cancelProducer = do
+        (firstTask,_) <- prepare True siblingsA
+        (nextTask,repeatTask) <- prepare samePolicy (if sameHelper then siblingsA else siblingsB)
         entered <- newEmptyMVar
         release <- newEmptyMVar
         notes <- newIORef []
@@ -5092,9 +5110,40 @@ candidateRequestSitedSiblingsAt work = do
                 repeated <- runPreparedModuleTask warm >>= evaluate >>= makeStableName
                 unless (issued == repeated) (fail "receiver lost its private warm allocation")
               _ -> fail "receiver did not publish its completed canonical task"
-  forM_ [(True,True,False),(True,False,False),(False,True,False),(True,True,True)] $
-    \(policy,helper,cancel) -> timeout 30000000 (checkSharing policy helper cancel)
-      >>= maybe (fail ("concurrent canonical task timeout " ++ show (policy,helper,cancel))) pure
+  forM_ [prepareOne,prepareComponent] $ \prepare ->
+    forM_ [(True,True,False),(True,False,False),(False,True,False),(True,True,True)] $
+      \(policy,helper,cancel) -> timeout 30000000 (checkSharing prepare policy helper cancel)
+        >>= maybe (fail ("concurrent canonical task timeout " ++ show (policy,helper,cancel))) pure
+  -- A complete donor is insufficient for component coordinates. Once the
+  -- component has been prepared, transfer only across the issuing domain and
+  -- a matching typed site. Each receiving scope retains its own resolver.
+  unitBodies <- newPreparedBodyCache
+  let share issuer offers = SharedHomes issuer IndependentOriginal (const (pure ())) (const (pure offers))
+      acquireUnit cache sharing available = do
+        prepare <- newPreparedExactHome fullEnv cache sharing fullScope
+        Just (_,reuse,task) <- supportFor prepare available
+        body <- runPreparedModuleTask task
+        unless (length (pmYieldSites body) == 1 && null (pmSiteRejections body)) $
+          fail "request component lost its typed site"
+        pure (reuse,body)
+  (initial,unit) <- acquireUnit unitBodies (share domain [HomeOffer donor
+    (\_ -> fail "a complete module donated a partial ordinal")]) siblingsA
+  unless (initial == PreparedBodyMiss) (fail "complete and component body caches overlapped")
+  unitDonor <- freezePreparedBodyCache unitBodies
+  forM_ [(domain,siblingsA,PreparedBodyReused),(domain,siblingsB,PreparedBodyMiss),
+      (BS.replicate 32 6,siblingsA,PreparedBodyMiss)] $ \(issuer,available,expected) -> do
+    isolated <- newPreparedBodyCache
+    transfers <- newIORef (0 :: Int)
+    let offer = HomeOffer unitDonor (\_ -> modifyIORef' transfers (+1))
+    (reuse,accepted) <- acquireUnit isolated (share issuer [offer]) available
+    count <- readIORef transfers
+    unless (reuse == expected && count == fromEnum (expected == PreparedBodyReused)) $
+      fail ("wrong cross-context unit transfer " ++ show (expected,reuse,count))
+    when (reuse == PreparedBodyReused) $ do
+      a <- evaluate unit >>= makeStableName
+      b <- evaluate accepted >>= makeStableName
+      unless (a /= b && preparedSiteDependenciesEquivalent unit accepted) $
+        fail "component receiver did not rebind its site and resolver"
   [_,incompatible] <- forM [(siblingsA,True),(siblingsB,False)] $ \(supplied,expectedReuse) -> do
     targetBodies <- newPreparedBodyCache
     transfer <- newPreparedCanonicalModuleTaskPreparer (hydratedExactEnvironment installed) targetBodies canonical $ \receiver version -> do

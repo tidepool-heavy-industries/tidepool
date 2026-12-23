@@ -13,7 +13,7 @@ module Tidepool.HomeProducts
   , recoverCanonicalOriginalWithPrevious
   , AdmittedFinalizedOriginal, recoverAdmittedFinalizedOriginal, admitCompiledCanonicalOriginal
   , admittedOriginalModule, admittedOriginalProof, admittedOriginalInterface
-  , admittedOriginalLocation, OriginalVersion, originalVersionOwner, originalVersionInScope, originalVersionLookup, originalVersionSeal
+  , admittedOriginalLocation, OriginalVersion, originalVersionOwner, certifiedOriginalVersion, originalVersionInScope, originalVersionLookup, originalVersionSeal
   , OriginalRecoveryScope, admitOriginalRecoveryScope, originalVersionInRecoveryScope, recoverAdmittedFinalizedOriginalWithPrevious
   , validateCapturedAdmittedCore ) where
 
@@ -216,8 +216,7 @@ captureCanonicalOriginalInputs producer closure sources = do
     expectedPackages <- canonicalProofOriginalBody captured path packageSha
     unless (encodePackageImports artifact packages == artifactBytes expectedPackages)
       (throwIO CandidateOriginalPackagesMismatch)
-    let version = (\core -> OriginalVersion owner producer (canonicalCertificateSha256 captured)
-          (canonicalCoreSha256 core) (exactSha256 artifact) packageSha) <$> canonicalCoreArtifact captured
+    let version = certifiedOriginalVersion producer owner captured
     pure (owner,CanonicalOriginalInput metadata home packages version)
   let issued = Map.fromList inputs
   unless (Map.size issued == length inputs) (throwIO CandidateOriginalOwnerMismatch)
@@ -311,6 +310,17 @@ data OriginalVersion = OriginalVersion Module String String String String String
 
 originalVersionOwner :: OriginalVersion -> Module
 originalVersionOwner (OriginalVersion owner _ _ _ _ _) = owner
+
+-- Feed the issuer's actual certificate back to a completed live source.
+-- An interface without retained Core cannot offer prepared units by version.
+certifiedOriginalVersion :: String -> Module -> CanonicalInterfaceProof -> Maybe OriginalVersion
+certifiedOriginalVersion producer owner proof = do
+  unless (isSourceOriginal (canonicalOrigin proof)
+      && canonicalProofMatchesOwner producer (originalOwnerKey owner) proof) Nothing
+  core <- canonicalCoreArtifact proof
+  let (artifact,_,packageSha) = canonicalInterfaceInput proof
+  pure (OriginalVersion owner producer (canonicalCertificateSha256 proof)
+    (canonicalCoreSha256 core) (exactSha256 artifact) packageSha)
 
 -- Diagnostic rendering of the same complete canonical cache identity. The
 -- length-delimited representation excludes paths and request-local identity.
