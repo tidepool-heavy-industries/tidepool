@@ -19330,15 +19330,18 @@ pub(crate) mod tests {
                 fallback.package_imports_bytes(),
             ),
         ];
+        let manifest = world_module_manifest(
+            &members.map(|(owner, body, _)| (owner.unit.as_str(), owner.module.as_str(), body)),
+        );
+        let pack = world_module_pack(&members.map(|(_, body, _)| body));
         let bytes = receipt_bytes(&value_array([
-            value_text("TPEXECMOD"),
+            value_text("TPFRAGARCH"),
             Value::Integer(1.into()),
-            Value::Array(
-                members
-                    .iter()
-                    .map(|(_, body, _)| Value::Bytes(body.to_vec()))
-                    .collect(),
-            ),
+            value_array([
+                value_text("preview"),
+                Value::Bytes(manifest),
+                Value::Bytes(pack),
+            ]),
         ]));
         let packages = crate::module_candidates::tests::package_bundle_with_sidecars(
             members
