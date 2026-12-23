@@ -459,7 +459,9 @@ For World requests, `TPCWPRIMARY3` distinguishes interface-only inputs, complete
 Original bindings and partial Original bindings. A partial binding carries the
 ordered physical ordinals and their nonempty binder identities. Use those facts
 to select the defining reference for a present symbol. Rust still checks the
-grant at use. Keep current compiler roles separate from historical custody.
+grant at use. For an absent group, a reached source-less import with a partial
+Original can use its own retained Core and checked TYPE closure. Recovery adds
+no source claim. Keep current compiler roles separate from historical custody.
 
 Canonical module certificates bind the compiler producer, finalized interface
 and package bytes, original source digest, exact dependency seals, optional
