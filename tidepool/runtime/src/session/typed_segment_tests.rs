@@ -3711,20 +3711,15 @@ mod world_component_controls {
         let mut old_owners = std::collections::BTreeSet::new();
         session.execute(
             "world_emission_baseline",
-            "baselinePlannedValue <- pure (Carrier.carrierBaseline 2)",
+            "plannedCall <- pure (\\x -> Carrier.lateCarrierDouble (Carrier.lateCarrierIncrement x))",
             CellDeclarationExpectation::Total(0),
             AuthorityChecks::Configured,
             &imports,
             |program| {
-                let native = program.items()[0].native().unwrap();
-                let turn: ciborium::value::Value =
-                    ciborium::de::from_reader(program.items()[0].native_turn_bytes().unwrap())
-                        .unwrap();
-                let fields = turn.as_array().unwrap()[1].as_array().unwrap();
-                let sites =
-                    tidepool_toolchain::artifacts::decode_turn_yield_sites(&fields[3]).unwrap();
-                let context = native
-                    .original_execution_context(&native.target_owned(), native.table(), &sites)
+                let context = program.items()[0]
+                    .native_products()
+                    .unwrap()
+                    .original_execution_context()
                     .unwrap();
                 old_owners.extend(
                     context.recovery_products().iter().map(|product| {
@@ -3733,10 +3728,12 @@ mod world_component_controls {
                 );
             },
         );
-        assert!(!old_owners.is_empty());
+        assert!(old_owners.contains(&("main".to_owned(), "SegmentProbeSupport".to_owned())));
+        // Only the retained closure calls these helpers. A new direct reference
+        // can legitimately need a fresh selection from the same module.
         session.execute(
             "world_warm_emission",
-            include_str!("fixtures/typed-segment-warm-carrier.hs"),
+            "segmentRecord (plannedCall 2)",
             CellDeclarationExpectation::Total(0),
             AuthorityChecks::NativeEmissionOwnersAbsent(&old_owners),
             &imports,
