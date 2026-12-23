@@ -2272,6 +2272,15 @@ pub(crate) enum InputNativeDecision {
     IssuedChoices(IssuedNativeChoices),
 }
 
+impl InputNativeDecision {
+    pub(crate) fn binding(&self, ordinal: u32) -> Option<NativeGroupBinding> {
+        match self {
+            Self::UnissuedPolicy => None,
+            Self::IssuedChoices(choices) => choices.binding(ordinal),
+        }
+    }
+}
+
 /// A native body may have several scoped carriers. The issuer of the
 /// individual group determines which carrier pair must match.
 #[derive(Clone, Copy)]

@@ -5130,7 +5130,7 @@ impl SelectedNativeInputs {
             .values()
             .filter_map(move |row| {
                 let group = row.groups.get(&ordinal)?;
-                (group.exposure() == NativeExposure::Historical).then_some(&group.dependencies)
+                group.historical().then_some(&group.dependencies)
             })
             .flatten()
     }
@@ -5175,7 +5175,7 @@ impl SelectedNativeInputs {
                     .get(&row.original_artifact_id())
                     .ok_or_else(|| failure("advertised compiler input lacks its launch census"))?;
                 match body.groups.get(&ordinal) {
-                    Some(group) if group.exposure() == NativeExposure::Direct => {
+                    Some(group) if !group.historical() => {
                         AdvertisedGrant::Direct { purpose, group }
                     }
                     _ => AdvertisedGrant::Unavailable,
@@ -5231,7 +5231,7 @@ impl<'a> AdvertisedGroup<'a> {
         if !eligible {
             return Ok(None);
         }
-        let [issuer] = group.direct.as_slice() else {
+        let [issuer] = group.direct.issuers() else {
             return Err(admission_failure(
                 ArtifactInventoryFailure::BindingAmbiguity {
                     artifact: self.row.original_artifact_id(),
@@ -5242,32 +5242,49 @@ impl<'a> AdvertisedGroup<'a> {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum NativeExposure {
-    Direct,
-    Historical,
+/// A wire key is (Original artifact, ordinal). Execution demand selects
+/// one exact binding. An unselected offer may have multiple candidates.
+#[derive(Debug)]
+enum DirectNativeGroup {
+    Offered(Vec<ChosenNativeGroupSupport>),
+    Selected(ChosenNativeGroupSupport),
 }
 
-/// A wire key is (Original artifact, ordinal). Keep its exact issuing bindings
-/// until a use selects one. A dependency never adds a second direct candidate.
+impl Default for DirectNativeGroup {
+    fn default() -> Self {
+        Self::Offered(Vec::new())
+    }
+}
+
+impl DirectNativeGroup {
+    fn issuers(&self) -> &[ChosenNativeGroupSupport] {
+        match self {
+            Self::Offered(offers) => offers,
+            Self::Selected(root) => std::slice::from_ref(root),
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 struct NativeCensusGroup {
-    direct: Vec<ChosenNativeGroupSupport>,
+    direct: DirectNativeGroup,
     dependencies: Vec<ChosenNativeGroupSupport>,
 }
 
 impl NativeCensusGroup {
-    fn exposure(&self) -> NativeExposure {
-        if self.direct.is_empty() {
-            NativeExposure::Historical
-        } else {
-            NativeExposure::Direct
-        }
+    fn historical(&self) -> bool {
+        self.direct.issuers().is_empty()
     }
 
     fn issuers(&self) -> impl Iterator<Item = &ChosenNativeGroupSupport> {
-        self.direct.iter().chain(&self.dependencies)
+        self.direct.issuers().iter().chain(&self.dependencies)
     }
+}
+
+enum CensusUse {
+    Selected,
+    Offered,
+    Dependency,
 }
 
 #[derive(Debug)]
@@ -5277,38 +5294,28 @@ struct NativeCensusRow {
 }
 
 impl NativeCensusRow {
-    /// A grant can survive withdrawal of execution demand. Only the role's
-    /// chosen occurrence, with its actual issuer, can appear as selected.
-    fn selected_ordinals<'a>(
-        &'a self,
-        roles: AdmittedCompilerRoles<'a>,
-    ) -> impl Iterator<Item = u32> + 'a {
-        let owner = &self.input.original.descriptor.owner;
-        self.groups.iter().filter_map(move |(&ordinal, group)| {
-            group
-                .direct
-                .iter()
-                .any(|issuer| {
-                    roles.selects_native_root_from(
-                        owner,
-                        issuer.binding,
-                        issuer.contribution.offer(),
-                    )
-                })
-                .then_some(ordinal)
+    fn selected_ordinals(&self) -> impl Iterator<Item = u32> + '_ {
+        self.groups.iter().filter_map(|(&ordinal, group)| {
+            matches!(group.direct, DirectNativeGroup::Selected(_)).then_some(ordinal)
         })
     }
 
-    fn ordinals(&self, exposure: NativeExposure) -> impl Iterator<Item = u32> + '_ {
+    fn direct_ordinals(&self) -> impl Iterator<Item = u32> + '_ {
         self.groups
             .iter()
-            .filter_map(move |(&ordinal, group)| (group.exposure() == exposure).then_some(ordinal))
+            .filter_map(|(&ordinal, group)| (!group.historical()).then_some(ordinal))
+    }
+
+    fn historical_ordinals(&self) -> impl Iterator<Item = u32> + '_ {
+        self.groups
+            .iter()
+            .filter_map(|(&ordinal, group)| group.historical().then_some(ordinal))
     }
 
     fn insert(
         &mut self,
         support: ChosenNativeGroupSupport,
-        exposure: NativeExposure,
+        usage: CensusUse,
         pending: &mut Vec<ChosenNativeGroupSupport>,
         budget: NativeDemandBudget<'_>,
     ) -> Result<(), CompileError> {
@@ -5336,9 +5343,20 @@ impl NativeCensusRow {
         }
         budget.reserve::<ChosenNativeGroupSupport>(2)?;
         pending.push(support.clone());
-        match exposure {
-            NativeExposure::Direct => group.direct.push(support),
-            NativeExposure::Historical => group.dependencies.push(support),
+        match usage {
+            CensusUse::Dependency => group.dependencies.push(support),
+            CensusUse::Offered => {
+                let DirectNativeGroup::Offered(offers) = &mut group.direct else {
+                    return Err(failure("offered group conflicts with a direct choice"));
+                };
+                offers.push(support);
+            }
+            CensusUse::Selected => {
+                if !group.historical() {
+                    return Err(failure("compiler group has competing direct choices"));
+                }
+                group.direct = DirectNativeGroup::Selected(support);
+            }
         }
         Ok(())
     }
@@ -5367,17 +5385,28 @@ impl NativeCensus {
             let carrier = source
                 .direct_native_carrier(&row.original.descriptor.owner, row.canonical)
                 .ok_or_else(|| failure("compiler Original lacks a direct carrier"))?;
+            let decision = source
+                .compiler_roles()
+                .native_decision(&row.original.descriptor.owner);
             let selected = census.row(row, budget)?;
             for contribution in row.contributions.iter() {
                 for binding in contribution.original_groups(id) {
                     budget.checkpoint()?;
                     if carrier.accepts(contribution, binding)? {
+                        // A binding can be backed by several equivalent offers.
+                        // The wire records the chosen scope. Executing it still
+                        // requires the live acquisition at root admission.
+                        let usage = match decision.binding(binding.original_ordinal) {
+                            Some(chosen) if binding == chosen => CensusUse::Selected,
+                            Some(_) => continue,
+                            None => CensusUse::Offered,
+                        };
                         selected.insert(
                             ChosenNativeGroupSupport {
                                 binding,
                                 contribution: Arc::clone(contribution),
                             },
-                            NativeExposure::Direct,
+                            usage,
                             &mut pending,
                             budget,
                         )?;
@@ -5419,7 +5448,7 @@ impl NativeCensus {
                         binding: *binding,
                         contribution: Arc::clone(parent.contribution()),
                     },
-                    NativeExposure::Historical,
+                    CensusUse::Dependency,
                     &mut pending,
                     budget,
                 )?;
@@ -19868,7 +19897,7 @@ impl HistoricalCensusInputs {
         let mut rows = Vec::new();
         for (id, row) in &census.0 {
             budget.checkpoint()?;
-            let ordinals: Vec<_> = row.ordinals(NativeExposure::Historical).collect();
+            let ordinals: Vec<_> = row.historical_ordinals().collect();
             if ordinals.is_empty() {
                 continue;
             }
@@ -20094,7 +20123,7 @@ impl PreparedNativeCompilerTransport {
                                 text("issued-groups"),
                                 Value::Array(
                                     census
-                                        .ordinals(NativeExposure::Direct)
+                                        .direct_ordinals()
                                         .map(|ordinal| Value::Integer(ordinal.into()))
                                         .collect(),
                                 ),
@@ -20109,9 +20138,7 @@ impl PreparedNativeCompilerTransport {
                             path_value(&artifact.path)?,
                             Value::Array(
                                 census
-                                    .selected_ordinals(
-                                        compiler.compiler_source_support().compiler_roles(),
-                                    )
+                                    .selected_ordinals()
                                     .map(|ordinal| Value::Integer(ordinal.into()))
                                     .collect(),
                             ),

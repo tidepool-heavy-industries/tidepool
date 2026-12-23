@@ -4950,6 +4950,130 @@ fn explicit_original_census_keeps_parent_dependencies_with_their_issuer() {
 }
 
 #[test]
+fn explicit_home_grant_keeps_reached_groups_on_the_same_carrier() {
+    use crate::artifact_inventory::NativeArtifactDemand;
+    let scratch = tempfile::tempdir().unwrap();
+    let slots = crate::certified_products::tests::HomePackageSlots::new(scratch.path());
+    let producer = CanonicalProducerIdentity::from_producer_bytes(PRODUCER).sha256();
+    let child = fixture_finalized_product(
+        original_groups_fixture_with_interface(
+            "SharedCarrierChild",
+            vec![(7, slots.imports.clone()), (9001, vec![])],
+            105,
+            &slots.packages,
+            b"SharedCarrierChild".to_vec(),
+        ),
+        producer,
+    );
+    let original = |product: &CertifiedRecoveryProduct| {
+        Arc::new(ArtifactEntry::original(producer, product.clone()).unwrap())
+    };
+    let inventory = ArtifactInventory::default();
+    let entry = original(&child);
+    let owner = &entry.descriptor.owner;
+    // Issue the carrier pair once. Each extension chooses group 7 in its own scope.
+    let base = inventory
+        .admit_shared_with_demand(
+            &inventory.empty_view(),
+            vec![entry.clone()],
+            NativeArtifactDemand::ScopeInterfaces,
+        )
+        .unwrap();
+    let key = NativeGroupKey {
+        artifact: entry.descriptor.id,
+        original_ordinal: 7,
+    };
+    let direct = fixture_compiler_support(
+        CompilerInputProjection::from_issued_entries(std::slice::from_ref(&entry)).unwrap(),
+        inventory
+            .admit_recovery_selection(&base, vec![entry.clone()], &BTreeSet::from([key]))
+            .unwrap(),
+        &mut PackageInterfaceValidation::default(),
+    );
+    let issue_parent = |name, version| {
+        let parent = dependent_product(name, version, vec![(7, vec![source_import(&child, 7)])]);
+        let other = original(&parent);
+        let interface = Arc::new(ArtifactEntry::canonical(child.module_interface().clone()));
+        let projection =
+            CompilerInputProjection::from_issued_entries(&[other.clone(), interface.clone()])
+                .unwrap();
+        let groups = BTreeSet::from([
+            key,
+            NativeGroupKey {
+                artifact: other.descriptor.id,
+                original_ordinal: 7,
+            },
+        ]);
+        let view = inventory
+            .admit_recovery_selection(&base, vec![entry.clone(), other, interface], &groups)
+            .unwrap();
+        let support =
+            fixture_compiler_support(projection, view, &mut PackageInterfaceValidation::default());
+        (parent, support)
+    };
+    let (parent, reached) = issue_parent("SharedCarrierParent", 106);
+    let (other_parent, dormant) = issue_parent("SharedCarrierUnused", 107);
+    let selected = direct.world_primary_type_row(owner).unwrap();
+    let pair = (
+        *selected.original_binding.unwrap(),
+        *selected.interface_binding,
+    );
+    let grants = [&direct, &reached, &dormant].map(|support| {
+        let row = support
+            .native_availability()
+            .issued_row(key.artifact)
+            .unwrap();
+        let [binding] = row
+            .dependency_support(key, child.owner())
+            .unwrap()
+            .groups()
+            .collect::<Vec<_>>()[..]
+        else {
+            panic!("one group per issuer")
+        };
+        let group = row.exact_group_support(binding).unwrap();
+        assert_eq!(
+            group
+                .contribution()
+                .group_carrier_pair(binding, pair.1.artifact)
+                .unwrap(),
+            pair
+        );
+        binding
+    });
+    assert_eq!(BTreeSet::from(grants).len(), 3);
+    let mut resources = tidepool_extract_cmd::CompilerInputResources::default();
+    let mut launch = |support| {
+        let context = ExactDeclarationContext::new(&[], &[], vec![])
+            .unwrap()
+            .extend_issued_compiler_support(support)
+            .unwrap();
+        ExactCompileContext::new(Arc::new(context))
+            .prepare_compilation(scratch.path(), PRODUCER)
+            .unwrap()
+            .materialize(&mut resources)
+            .unwrap()
+    };
+    let joined = direct.merge(&reached).unwrap();
+    let request = launch(&joined);
+    let control = launch(&dormant);
+    let source = request.compiler_inputs().compiler_source_support();
+    assert_eq!(source.recorded_input_decisions()[owner][&7], grants[0]);
+    let wire = wire_row(&request, &owner.module);
+    assert_eq!(wire.classification, text("compiler-original"));
+    assert_eq!(wire.selected_ordinals, [7]);
+    assert_eq!(wire.availability, issued_mode(&[7]));
+    slots.assert_unversioned_home_aliases(
+        &child,
+        &request,
+        &parent,
+        &control,
+        &other_parent,
+        grants,
+    );
+}
+
+#[test]
 fn one_package_annotation_covers_only_the_reached_issuers_of_a_private_group() {
     let root = tempfile::tempdir().unwrap();
     let slots = crate::certified_products::tests::HomePackageSlots::new(root.path());

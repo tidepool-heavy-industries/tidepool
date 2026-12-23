@@ -6727,9 +6727,6 @@ pub(crate) fn select_input_native_group_candidates(
             owner: identity.clone(),
             reason,
         })?;
-    let crate::artifact_inventory::InputNativeDecision::IssuedChoices(choices) = choices else {
-        return Ok(candidates);
-    };
     if let Some(chosen) = choices.binding(key.original_ordinal) {
         if !candidates.contains(&chosen) {
             return Err(CertificationError::InputDecision {
