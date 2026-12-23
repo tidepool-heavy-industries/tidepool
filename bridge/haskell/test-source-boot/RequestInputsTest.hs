@@ -4706,8 +4706,10 @@ worldCanonicalOriginalReuse = withTiming $ withScratch $ \work ->
           examined <- observed evidence scanned
           newest <- observed evidence (donorRank "CanonicalPartial")
           oldest <- observed evidence (donorRank "CanonicalPartialConsumer")
-          -- Ranks include the three intervening plans, excluding the receiver.
-          unless (examined == [5] && newest == [1] && oldest == [5])
+          -- Each borrowed component reports its donor. The newer sibling
+          -- supplies partial, the oldest supplies usePartial and relay.
+          -- Three intervening plans contribute to ranks, never to coverage.
+          unless (examined == [5] && newest == [1] && oldest == [5,5])
             (fail ("canonical recovery used the wrong donors: " ++ show (examined,newest,oldest)))
           borrowed <- observed evidence "world.cell.sibling_canonical_bodies"
           offered <- observed evidence "world.cell.sibling_projection_offers"
@@ -5164,14 +5166,16 @@ worldCanonicalOriginalReuse = withTiming $ withScratch $ \work ->
     freshInterface result = case result of
       Right products -> case Map.lookup "FreshCanonicalBridge" products of
         Just rows -> do
-          identities <- forM rows $ \row -> case row of
-            TList [TString "main",TString "FreshCanonicalBridge",TBytes iface,TList groups] -> do
-              let bytes = BS.concat [body | TBytes body <- groups]
-              unless ("main/FreshCanonicalBridge.hs" `BS.isInfixOf` bytes
-                  && "Authored.hs" `BS.isInfixOf` bytes)
-                (fail "fresh error literals lost logical source or authored LINE coordinates")
-              pure iface
+          selected <- forM rows $ \row -> case row of
+            TList [TString "main",TString "FreshCanonicalBridge",TBytes iface,TList groups] ->
+              pure (iface,groups)
             _ -> fail "fresh source lost its actual compiled interface identity"
+          let identities = map fst selected
+              groups = concatMap snd selected
+              bytes = BS.concat [body | TBytes body <- groups]
+          unless ("main/FreshCanonicalBridge.hs" `BS.isInfixOf` bytes
+              && "Authored.hs" `BS.isInfixOf` bytes)
+            (fail "fresh error literals lost logical source or authored LINE coordinates")
           case Set.toList (Set.fromList identities) of
             [identity] -> pure identity
             _ -> fail "fresh source interface changed within one World history"
@@ -5213,7 +5217,11 @@ worldCanonicalOriginalReuse = withTiming $ withScratch $ \work ->
               unless (not (null groups)) (fail "canonical original native product has no groups")
               pure (Just (T.unpack name,[row]))
         _ -> pure Nothing
-      pure (Map.fromList [entry | Just entry <- rows])
+      let issued = [entry | Just entry <- rows]
+          result = Map.fromList issued
+      unless (length issued == Map.size result)
+        (fail "one stage repeated a canonical owner")
+      pure result
     prepareSlice compiler identity reference root label generation expression =
       issueCanonical compiler identity reference (root </> label) generation
         ["import qualified CanonicalPartialConsumer"] ("let answer = " ++ expression)
@@ -5233,7 +5241,10 @@ worldCanonicalOriginalReuse = withTiming $ withScratch $ \work ->
             ,"let early = CanonicalPartial.partial (Just 7)","readRetained :: Int -> Int"
             ,"readRetained value = CanonicalPartialConsumer.usePartial value","let answer = readRetained 7"]
             else unlines ["import qualified FreshCanonicalBridge","readRetained :: Int -> Int"
-              ,"readRetained value = FreshCanonicalBridge.bridge value","let answer = readRetained 7"]
+              -- Demand each coordinate independently. The missing field in
+              -- bridge may make the subsequent call to authored unreachable.
+              ,"readRetained value = if value < 0 then FreshCanonicalBridge.authored value else FreshCanonicalBridge.bridge value"
+              ,"let answer = readRetained 7"]
           slots = if sequential then [(0,PlannedPrologue generation),(1,PlannedBind (generation+1))
               ,(2,PlannedDeclaration (generation+2)),(3,PlannedBind (generation+3))]
             else [(0,PlannedPrologue generation),(1,PlannedDeclaration (generation+1)),(2,PlannedBind (generation+2))]
@@ -5254,9 +5265,14 @@ worldCanonicalOriginalReuse = withTiming $ withScratch $ \work ->
                 && symbolOccurrence binder == "partial") priorEdges)
             (fail "sequential World history did not consume its prior exact native source owner")
           putStrLn "sequential native seals: retained Partial at stage1, distinct Consumer at stage2, exact prior Source edge"
-        rows <- forM [0..length slots-1] $ \ordinal ->
-          readUnofferedModuleProducts (directory </> ("stage-" ++ show ordinal)) >>=
-            selectedRows ["CanonicalPartial","CanonicalPartialConsumer","FreshCanonicalBridge"] . map snd
+        rows <- forM [0..length slots-1] $ \ordinal -> do
+          products <- readUnofferedWorldProducts (directory </> ("stage-" ++ show ordinal))
+          let names = ["CanonicalPartial","CanonicalPartialConsumer","FreshCanonicalBridge"]
+              support = [(coverage,row) | (coverage,_,row@(TList [TString "main",TString owner,_,_])) <- products
+                , T.unpack owner `elem` names]
+          unless (all ((== SelectedWorldGroups) . fst) support)
+            (fail "staged canonical support was widened to a complete carrier")
+          selectedRows names (map snd support)
         pure (Map.unionsWith (++) rows)
     issueCanonical compiler = issueCanonicalWith 2 compiler
     issueCanonicalWith canonicalCount compiler identity reference directory generation imports source slots readProducts = do
