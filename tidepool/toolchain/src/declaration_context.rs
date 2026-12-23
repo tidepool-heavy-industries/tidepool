@@ -40644,8 +40644,8 @@ let selection = crate::certified_products::CertifiedSourceSelection::from_compil
                 .unwrap();
         let original_id =
             ArtifactEntry::original_artifact_id(issued.owner.facts.producer, certificate.product());
-        // Empty lexical publication already selects the authored interface while
-        // retaining its issued native availability for the protected recipe.
+        // The empty lexical publication retains the body but selects only
+        // its interface. A protected import needs an acquired original.
         let context = Arc::new(issued);
         assert_ne!(
             context.compiler_metadata_snapshot().unwrap().entries
@@ -40653,7 +40653,7 @@ let selection = crate::certified_products::CertifiedSourceSelection::from_compil
                 .descriptor
                 .id,
             original_id,
-            "the baseline winner is an interface; the protected recipe offers its original"
+            "the baseline selects only the interface"
         );
         let persistent_semantic = context.semantic_sha256();
         let endpoint = tidepool_extract_cmd::ExtractCmd::new()
@@ -40672,11 +40672,26 @@ let selection = crate::certified_products::CertifiedSourceSelection::from_compil
             .unwrap()
             .materialize(&mut ordinary_resources)
             .unwrap();
-        let mut request_resources = tidepool_extract_cmd::CompilerInputResources::default();
-        let mut request = ExactCompileContext::new(context.clone())
+        let planned = ExactCompileContext::new(context.clone())
             .with_generated_planned_imports(Some(&certificate), [source.as_str()])
-            .unwrap()
-            .prepare_compilation(&directory.path().join("planned"), producer)
+            .unwrap();
+        assert!(
+            planned
+                .prepare_compilation(&directory.path().join("unselected"), producer)
+                .is_err(),
+            "the scaffold cannot turn a retained body into an original role"
+        );
+        let selected = certificate
+            .publication_compiler_support(&BTreeSet::from([identity("main", &owner.module_name())]))
+            .unwrap();
+        let mut request_resources = tidepool_extract_cmd::CompilerInputResources::default();
+        let mut request = planned
+            .prepare_compilation_with_private_input(
+                &directory.path().join("planned"),
+                producer,
+                None,
+                Some(OriginalCompilerInputs::from_issued_support(&selected)),
+            )
             .unwrap()
             .materialize(&mut request_resources)
             .unwrap();
@@ -40690,12 +40705,16 @@ let selection = crate::certified_products::CertifiedSourceSelection::from_compil
         let manifest: Value =
             ciborium::de::from_reader(std::fs::read(&request.manifest).unwrap().as_slice())
                 .unwrap();
-        let rows = manifest.as_array().unwrap()[6].as_array().unwrap();
+        let rows = current_scope_fields(&manifest)[6].as_array().unwrap();
         let selected = rows
             .iter()
             .filter(|row| row.as_array().unwrap()[1] == text(owner.module_name()))
             .collect::<Vec<_>>();
         assert_eq!(selected.len(), 1);
+        assert_eq!(
+            selected[0].as_array().unwrap()[9],
+            text("compiler-original")
+        );
         assert_eq!(
             selected[0].as_array().unwrap()[2],
             text(hex(&certificate.product().owner().module_version.0))
