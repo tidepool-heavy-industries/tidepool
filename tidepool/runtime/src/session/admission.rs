@@ -8363,24 +8363,35 @@ mod tests {
             .is_empty());
     }
 
+    fn bind_uncertified_value(
+        session: &mut PersistentSession,
+        placement: &Arc<RuntimeLexicalScopeLease>,
+        name: &str,
+        generation: u64,
+    ) -> (tidepool_repr::SessionVarId, tidepool_repr::SessionModule) {
+        native_source_action(session, placement, |session| {
+            let mut value = crate::session::prepared::tests::rooted_publication_fixture(
+                session, name, generation,
+            );
+            value.value.identity.module = value.module.module_name();
+            let identity = (value.id, value.module);
+            session.bind_in(placement.scope(), value).unwrap();
+            identity
+        })
+    }
+
     #[test]
     fn checked_admission_refuses_disk_only_interface_for_live_value() {
         let root = tempfile::tempdir().unwrap();
         let lib =
             SessionLib::open(SessionId(987), root.path(), ModuleEnv::standalone_default()).unwrap();
         let mut session = PersistentSession::new(Some(lib), 1024 * 1024);
-        let mut value = crate::session::prepared::tests::rooted_publication_fixture(
-            &mut session,
-            "unregistered",
-            912,
-        );
-        value.value.identity.module = value.module.module_name();
-        let module = value.module;
-        session.bind(value).unwrap();
+        let placement = session.mint_isolated_scope_with_lease().unwrap();
+        let (_, module) = bind_uncertified_value(&mut session, &placement, "unregistered", 912);
         let path = root.path().join(module.relative_hi_path());
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(path, [9, 9, 9]).unwrap();
-        let view = session.compile_view_in(ScopeId::ROOT).unwrap();
+        let view = session.compile_view_in(placement.scope()).unwrap();
         assert!(matches!(session.capture_value_interfaces(&view),
             Err(SessionError::MissingRetainedValueInterface(owner)) if owner == module));
     }
@@ -8391,21 +8402,20 @@ mod tests {
         let lib =
             SessionLib::open(SessionId(985), root.path(), ModuleEnv::standalone_default()).unwrap();
         let mut session = PersistentSession::new(Some(lib), 1024 * 1024);
-        let mut value = crate::session::prepared::tests::rooted_publication_fixture(
-            &mut session,
-            "untrusted",
-            915,
-        );
-        value.value.identity.module = value.module.module_name();
-        let module = value.module;
-        session.bind(value).unwrap();
-        session.retain_fixture_value_interface(module, Arc::from([1, 2, 3]));
-        let view = session.compile_view_in(ScopeId::ROOT).unwrap();
-        assert!(matches!(session.capture_value_interfaces(&view),
-            Err(SessionError::MissingRetainedValueInterface(owner)) if owner == module));
-        session.mark_legacy_value_interface(module);
-        assert!(matches!(session.capture_value_interfaces(&view),
-            Err(SessionError::MissingRetainedValueInterface(owner)) if owner == module));
+        let raw = session.mint_isolated_scope_with_lease().unwrap();
+        let legacy = session.mint_isolated_scope_with_lease().unwrap();
+        let (_, raw_module) = bind_uncertified_value(&mut session, &raw, "untrusted", 915);
+        session.retain_fixture_value_interface(raw_module, Arc::from([1, 2, 3]));
+        let (_, legacy_module) = bind_uncertified_value(&mut session, &legacy, "legacy", 916);
+        session.mark_legacy_value_interface(legacy_module);
+        assert!(session.retained_value_interface(raw_module).is_some());
+        assert!(session.retained_value_interface(legacy_module).is_none());
+        for (placement, module) in [(&raw, raw_module), (&legacy, legacy_module)] {
+            let view = session.compile_view_in(placement.scope()).unwrap();
+            assert_eq!(view.reachable_values(), &[module]);
+            assert!(matches!(session.capture_value_interfaces(&view),
+                Err(SessionError::MissingRetainedValueInterface(owner)) if owner == module));
+        }
     }
 
     #[test]
@@ -8414,20 +8424,14 @@ mod tests {
         let lib =
             SessionLib::open(SessionId(986), root.path(), ModuleEnv::standalone_default()).unwrap();
         let mut session = PersistentSession::new(Some(lib), 1024 * 1024);
-        let mut value = crate::session::prepared::tests::rooted_publication_fixture(
-            &mut session,
-            "ordinary",
-            914,
-        );
-        value.value.identity.module = value.module.module_name();
-        let module = value.module;
-        session.bind(value).unwrap();
+        let placement = session.mint_isolated_scope_with_lease().unwrap();
+        let (_, module) = bind_uncertified_value(&mut session, &placement, "ordinary", 914);
         session.mark_legacy_value_interface(module);
         let path = root.path().join(module.relative_hi_path());
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(path, [9, 8, 7]).unwrap();
         assert!(session.retained_checked_value_artifact(module).is_none());
-        let view = session.compile_view_in(ScopeId::ROOT).unwrap();
+        let view = session.compile_view_in(placement.scope()).unwrap();
         assert!(matches!(session.capture_value_interfaces(&view),
             Err(SessionError::MissingRetainedValueInterface(owner)) if owner == module));
     }
@@ -8514,23 +8518,18 @@ mod tests {
         let lib =
             SessionLib::open(SessionId(994), root.path(), ModuleEnv::standalone_default()).unwrap();
         let mut session = PersistentSession::new(Some(lib), 1024 * 1024);
-        let public = session.mint_scope(ScopeId::ROOT).unwrap();
-        let private = session.mint_detached_scope(public).unwrap();
-        let sibling = session.mint_scope(ScopeId::ROOT).unwrap();
-        let foreign = crate::session::prepared::tests::rooted_publication_fixture(
-            &mut session,
-            "foreign",
-            918,
-        );
-        let foreign_module = foreign.module;
-        session.bind_in(sibling, foreign).unwrap();
-        let setup =
-            crate::session::prepared::tests::rooted_publication_fixture(&mut session, "input", 919);
-        let setup_module = setup.module;
-        session.bind_in(private, setup).unwrap();
-        let ordinary = session.compile_view_in(private).unwrap();
-        assert!(ordinary.injected_values().contains(&foreign_module));
-        let protected = ordinary.with_scoped_injection();
+        let public = session.mint_isolated_scope_with_lease().unwrap();
+        let private_scope = session.mint_detached_scope(public.scope()).unwrap();
+        let private = session.prepared_lexical_scope_lease(private_scope).unwrap();
+        let sibling = session.mint_isolated_scope_with_lease().unwrap();
+        let (_, foreign_module) = bind_uncertified_value(&mut session, &sibling, "foreign", 918);
+        let (_, setup_module) = bind_uncertified_value(&mut session, &private, "input", 919);
+        let sibling_view = session.compile_view_in(sibling.scope()).unwrap();
+        assert_eq!(sibling_view.reachable_values(), &[foreign_module]);
+        let protected = session
+            .compile_view_in(private_scope)
+            .unwrap()
+            .with_scoped_injection();
         assert_eq!(protected.injected_values(), protected.reachable_values());
         assert!(protected.injected_values().contains(&setup_module));
         assert!(!protected.injected_values().contains(&foreign_module));
@@ -8760,19 +8759,15 @@ mod tests {
                 SessionLib::open(SessionId(989), root.path(), ModuleEnv::standalone_default())
                     .unwrap();
             let mut session = PersistentSession::new(Some(lib), 1024 * 1024);
-            let source = session.mint_scope(ScopeId::ROOT).unwrap();
+            let source = session.mint_isolated_scope_with_lease().unwrap();
             let mut latest = None;
             let mut older_reader = None;
             let mut ids = Vec::new();
             for offset in 0..count {
-                let value = crate::session::prepared::tests::rooted_publication_fixture(
-                    &mut session,
-                    "shadowed",
-                    800 + offset,
-                );
-                ids.push(value.id);
-                session.bind_in(source, value).unwrap();
-                latest = Some(session.retain_lexical_scope(source).unwrap());
+                let (id, _) =
+                    bind_uncertified_value(&mut session, &source, "shadowed", 800 + offset);
+                ids.push(id);
+                latest = Some(session.retain_lexical_scope(source.scope()).unwrap());
                 if offset == 0 && count > 1 {
                     older_reader = latest.clone();
                 }
@@ -8786,12 +8781,20 @@ mod tests {
             session.reap_admission_leases();
             assert_eq!(session.scope_tree().len(), 3);
             assert_eq!(session.bindings().lease_count(ids[0]), 1);
-            session.retire_scope(source);
+            let latest = latest.unwrap();
+            let child = session.mint_scope_from_lease(&latest).unwrap();
+            session.retire_scope(source.scope());
+            // A borrowed capture keeps its roots but cannot issue another
+            // child once the source it depends on has retired.
+            assert!(matches!(
+                session.mint_scope_from_lease(&latest),
+                Err(SessionError::SourceAdmission(
+                    super::super::SourceAdmissionError::StaleSourceLease
+                ))
+            ));
             for id in &ids {
                 assert!(session.bindings().get(*id).is_some());
             }
-            let latest = latest.unwrap();
-            let child = session.mint_scope_from_lease(&latest).unwrap();
             drop(latest);
             session.reap_admission_leases();
             for id in &ids {
@@ -8810,18 +8813,15 @@ mod tests {
         let lib =
             SessionLib::open(SessionId(988), root.path(), ModuleEnv::standalone_default()).unwrap();
         let mut session = PersistentSession::new(Some(lib), 1024 * 1024);
-        let source = session.mint_scope(ScopeId::ROOT).unwrap();
-        let value = crate::session::prepared::tests::rooted_publication_fixture(
-            &mut session,
-            "capturedRoot",
-            702,
-        );
-        let id = value.id;
-        session.bind_in(source, value).unwrap();
-        let lease = session.retain_lexical_scope(source).unwrap();
-        let admitted = lease.clone();
-        session.retire_scope(source);
-        drop(lease);
+        let source = session.mint_isolated_scope_with_lease().unwrap();
+        let (id, _) = bind_uncertified_value(&mut session, &source, "capturedRoot", 702);
+        // A checkpoint owns a frozen environment independently of its
+        // issuing notebook and the token that granted access to it.
+        let captured = session.capture_checkpoint_scope(source.scope()).unwrap();
+        let admitted = captured.retained_capsule().clone();
+        let mut disposal = captured.into_disposal();
+        session.retire_scope(source.scope());
+        session.retire_checkpoint_scope(&mut disposal).unwrap();
         session.reap_admission_leases();
         assert!(session.scope_tree().is_live(admitted.scope()));
         let child = session.mint_scope_from_lease(&admitted).unwrap();
@@ -8849,10 +8849,10 @@ mod tests {
         };
         let mut first = make_session();
         let mut second = make_session();
-        let source = first.mint_scope(ScopeId::ROOT).unwrap();
-        second.mint_scope(ScopeId::ROOT).unwrap();
-        let lease = first.retain_lexical_scope(source).unwrap();
-        let foreign = second.retain_lexical_scope(source).unwrap();
+        let source = first.mint_isolated_scope_with_lease().unwrap();
+        let other = second.mint_isolated_scope_with_lease().unwrap();
+        let lease = first.retain_lexical_scope(source.scope()).unwrap();
+        let foreign = second.retain_lexical_scope(other.scope()).unwrap();
         assert_eq!(lease.scope(), foreign.scope());
         first
             .validate_lexical_scope_lease(lease.scope(), &lease)
@@ -8862,7 +8862,7 @@ mod tests {
             Err(SessionError::StaleStagedDeclaration)
         ));
         assert!(matches!(
-            first.validate_lexical_scope_lease(source, &lease),
+            first.validate_lexical_scope_lease(source.scope(), &lease),
             Err(SessionError::StaleStagedDeclaration)
         ));
         let next = first.prepare_execution_admission_epoch_advance().unwrap();
@@ -8877,10 +8877,18 @@ mod tests {
             Err(SessionError::StaleStagedDeclaration)
         ));
         assert_eq!(first.scope_tree().len(), scopes_before);
-        // Custody survives invalidation; only the unconsumed placement grant
-        // is stale. A newly captured exact lease can authorize this owner.
+        // The old scope still holds its values, but a new capture cannot
+        // refresh a prerequisite issued before the owner transfer.
         assert!(first.scope_tree().is_live(lease.scope()));
-        let fresh = first.retain_lexical_scope(lease.scope()).unwrap();
+        assert!(matches!(
+            first.retain_lexical_scope(lease.scope()),
+            Err(SessionError::SourceAdmission(
+                super::super::SourceAdmissionError::StaleSourceLease
+            ))
+        ));
+        first.reap_admission_leases();
+        assert_eq!(first.scope_tree().len(), scopes_before);
+        let fresh = first.mint_isolated_scope_with_lease().unwrap();
         first
             .validate_lexical_scope_lease(fresh.scope(), &fresh)
             .unwrap();
