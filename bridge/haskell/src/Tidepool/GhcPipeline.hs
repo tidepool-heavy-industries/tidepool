@@ -12365,10 +12365,20 @@ sameModuleIssuer left right = completedModuleEpoch left == completedModuleEpoch 
   && sameFinalizedInterfaceOwner (original left) (original right)
   where original = payloadFinalized . gmePayload . completedModuleEntry
 
--- Each key owns one immutable product. Upgrade incomplete acceleration once,
--- retaining the original completed facts on ordinary hits across changing views.
+-- A transaction can hold several completions and publish them in any order.
+-- Interpreter rotations retire earlier linkables. Only results from the
+-- same lifetime may contribute to each other's recovery.
+mergeInLatestEpoch :: (a -> Word64) -> (a -> a -> a) -> a -> a -> a
+mergeInLatestEpoch epoch combine incoming previous = case compare (epoch incoming) (epoch previous) of
+  LT -> previous
+  GT -> incoming
+  EQ -> combine incoming previous
+
 preferModuleVersion :: CompletedModuleVersion -> CompletedModuleVersion -> CompletedModuleVersion
-preferModuleVersion incoming previous
+preferModuleVersion = mergeInLatestEpoch completedModuleEpoch mergeSourceVersion
+
+mergeSourceVersion :: CompletedModuleVersion -> CompletedModuleVersion -> CompletedModuleVersion
+mergeSourceVersion incoming previous
   | sameIssuer = selected
       { completedModuleRecovery=mergeHomeRecovery products
           (completedModuleRecovery previous) (completedModuleRecovery incoming)
@@ -12380,7 +12390,6 @@ preferModuleVersion incoming previous
     sameIssuer = sameModuleIssuer incoming previous
     products = foldl' addProduct (completedModuleProducts previous) (completedModuleProducts incoming)
     selected
-      | completedModuleEpoch incoming /= completedModuleEpoch previous = incoming
       | hasCode (completedModuleHome incoming)
           && not (hasCode (completedModuleHome previous)) = incoming
       | isJust (payloadProduct (gmePayload (completedModuleEntry incoming)))
@@ -12395,13 +12404,17 @@ preferModuleVersion incoming previous
     hasCode home = isJust (homeMod_bytecode (hm_linkable home)) || isJust (homeMod_object (hm_linkable home))
 
 preferOriginalVersion :: CompletedOriginalVersion -> CompletedOriginalVersion -> CompletedOriginalVersion
-preferOriginalVersion incoming previous = selected
-  {completedOriginalRecovery=completedOriginalRecovery incoming}
+preferOriginalVersion = mergeInLatestEpoch completedOriginalEpoch mergeOriginalRecovery
   where
-    selected
-      | completedOriginalEpoch incoming /= completedOriginalEpoch previous = incoming
-      | hasCode (completedOriginalHome incoming) && not (hasCode (completedOriginalHome previous)) = incoming
-      | otherwise = previous
+    -- One admitted digest can acquire different components in separate
+    -- completions. Choosing its loaded interface cannot choose its coverage.
+    mergeOriginalRecovery incoming previous = selected
+      { completedOriginalRecovery=mergeHomeRecovery []
+          (completedOriginalRecovery previous) (completedOriginalRecovery incoming) }
+      where
+        selected
+          | hasCode (completedOriginalHome incoming) && not (hasCode (completedOriginalHome previous)) = incoming
+          | otherwise = previous
     hasCode home = isJust (homeMod_bytecode (hm_linkable home)) || isJust (homeMod_object (hm_linkable home))
 
 -- Keep all compatible loaded code, including inactive private graphs. Only a

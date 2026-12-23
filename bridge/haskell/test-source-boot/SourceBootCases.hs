@@ -11,7 +11,9 @@ import Tidepool.CompilerRequest
   , compilePreparedRequest, PreparedCompilationTarget(..), newPreparedCompilationInterfaceArtifacts
   , prepareArtifactsWithIntent, writePreparedRequestProducts
   , PreparedArtifactOutput(..), paProgram, paPackageTarget )
-import Tidepool.ExtractRequest ( AdmittedWorkerRequest, admitWorkerRequest, WorkerRequest,RequestField(..), workerArgv, workerRequestFromArgv)
+import Tidepool.ExtractRequest
+  ( AdmittedWorkerRequest, admitWorkerRequest, WorkerRequest, RequestField(..)
+  , RequestDirectory(ProcessDirectory), workerArgv, workerRequestFromArgv )
 
 import Tidepool.ExactScope (newExactInputOwner, commitWorldInputRetention, emptyWorldPayloads, optionalInputByteLimit, exactInputRetentionLimits, reuseSupportEncoding, moduleRowRetention, freshOutputSealFacts, previewOriginalTarget, scopePreviewSourceDomain)
 import Tidepool.ArtifactBytes (captureArtifactBytes, artifactSha256, artifactBytes)
@@ -251,7 +253,7 @@ import Tidepool.ExactHydration (newPackageFinderFacts, forkExactContextWithPacka
 import Tidepool.ExtractUtil (getLibdir)
 import Tidepool.HomeProducts (hydrateCandidateHomeProducts, admittedOriginalProof, admittedOriginalInterface, admittedOriginalModule, lookupCanonicalOriginalInput, captureCanonicalOriginalInputs)
 import Tidepool.GhcPipeline
-  ( PipelineSelection(..), PreparedPipelineResult, pprPipelineResult, pprModules, pprProductInterfaces
+  ( PipelineSelection(..), PreparedPipelineResult, pprPipelineResult, pprModules, pprFrozenSiblings, pprProductInterfaces
   , pprFinalizedModules, pprPackageImports, pprCandidateAdmissions, pprOriginalBindings, pprAcceptedCandidates
   , preparedCandidateOriginal, preparedCandidateProof, preparedCandidateRoots, prHscEnv, prShippedSources, prCanonicalInterfaceAdmissions, prResultType, prCapturedType, prCheckedBinderPins, prWarnings
   , prTargetTcGblEnv, prInjectedSessionInterfaces, CheckedEnvironmentResult(..)
@@ -261,7 +263,9 @@ import Tidepool.GhcPipeline
   , renderType, generatedScaffoldRecipe, activationPreviewInputType
   , CompilePurpose(..), runPipelineSelected, runPipelineSessionSelected, withResidentPipelineSelected
   , withResidentPipelineSelectedRequests, withExactInterfaceTransaction, withResidentCompilerScopes
-  , CompilerScope, scopedCompile, scopedRunGhc, scopedNativeProductProvenance )
+  , CompilerScope, scopedCompile, scopedRunGhc, scopedNativeProductProvenance
+  , scopedReadExactScope, scopedCompileCompleted, completedCompilerResult, completedCompilerRecovery
+  , compilerPreparedBodies, compilerOriginalProjections, publishCompilerOnlyRecovery )
 import Tidepool.ModuleCandidates (ModuleCandidate(..), CandidateGroup(..), CandidateGlobal(..)
   , readModuleCandidates, readModuleCandidatesWithGraphs, candidateExecutionSources, candidateOriginalIdentity
   , candidateNativeCensusPath, candidateNativeCensusSha256
@@ -4822,20 +4826,33 @@ originalProjectionProductsWithRequest compiler work request = do
       | (owner,Right groups) <- preparedModuleProductOutcomes completeProducts]
   capturedScopePath <- writeGenuineCandidateLexicalScope []
     ["ProjectionOwner","ProjectionUnavailableProvider","ProjectionIndependent"] work capturedFixture
-  capturedScope <- readExactScope capturedScopePath >>= either fail pure
+  capturedScope <- scopedReadExactScope compiler capturedScopePath >>= either fail pure
   let sourceFreeScope = emptySessionScope {ssRoot=work,ssExactScope=Just capturedScopePath}
-  captured <- runPipelineSessionSelected (PreparedProducts Nothing) Set.empty GeneralCompile
-    (Just sourceFreeScope) (work </> "ProjectionConsumer.hs") [work] Nothing
+      compileConsumer = scopedCompileCompleted compiler ProcessDirectory
+        (PreparedProducts Nothing) Set.empty (ExactScopeCompile GeneralCompile capturedScope)
+        (Just sourceFreeScope) (work </> "ProjectionConsumer.hs") [work] Nothing
+  -- Install the interfaces once. The pending completions borrow the same
+  -- originals but recover disjoint bodies or none before publishing.
+  compileConsumer >>= publishCompilerOnlyRecovery
+  delayed <- compileConsumer
+  current <- compileConsumer
+  emptyBranch <- compileConsumer
+  let captured = completedCompilerResult current
+      recovery = completedCompilerRecovery current
+      bodyCache = compilerPreparedBodies recovery
+      rawCache = compilerOriginalProjections recovery
   unless (preparedNames captured == ["ProjectionConsumer"]) $
     fail "original cache fixture unexpectedly supplied recovered source bodies"
-  bodyCache <- newPreparedBodyCache
-  rawCache <- newOriginalProjectionCollector
   capturedContext <- prepareCompilerProjectionContext captured Map.empty (pmModule consumer)
     "usesGood" [] Nothing
   let capturedEnv = prHscEnv (pprPipelineResult captured)
-      demand executor = prepareOriginalProductsWithCache (pprNativeInputBasis captured) bodyCache (Just rawCache) executor
-        capturedEnv (Just capturedScope) (pprProductInterfaces captured) capturedContext
-        Set.empty (pprModules captured)
+      demandFrom executor branch context =
+        let prepared = completedCompilerResult branch
+            caches = completedCompilerRecovery branch
+        in prepareOriginalProductsWithCache (pprNativeInputBasis prepared) (compilerPreparedBodies caches)
+          (Just (compilerOriginalProjections caches)) executor (prHscEnv (pprPipelineResult prepared))
+          (Just capturedScope) (pprProductInterfaces prepared) context Set.empty (pprModules prepared)
+      demand executor = demandFrom executor current capturedContext
       recoveredIdentities originals = fmap Map.fromList $ forM
         [value | value <- originals, pmModule value /= pmModule consumer] $ \value -> do
           stable <- makeStableName value
@@ -4901,6 +4918,36 @@ originalProjectionProductsWithRequest compiler work request = do
       unless (either (const False) (const True) terminal)
         (fail "terminal original validation depended on its captured Core path")
       ) `finally` BS.writeFile (canonicalCorePath core) originalCore
+    let independentBody branch = do
+          let prepared = completedCompilerResult branch
+          acquire <- newPreparedOriginalModuleTaskPreparer (prHscEnv (pprPipelineResult prepared))
+            (compilerPreparedBodies (completedCompilerRecovery branch)) capturedScope
+          acquire (pprFrozenSiblings prepared) (pmModule independent) >>= \case
+            Nothing -> fail "independent original missing from the admitted scope"
+            Just (_,observation,task) -> do
+              body <- runPreparedModuleTask task >>= makeStableName
+              pure (observation,body)
+        checkPublished expected failure = do
+          next <- compileConsumer
+          context <- prepareCompilerProjectionContext (completedCompilerResult next) Map.empty
+            (pmModule consumer) "usesGood" [] Nothing
+          (bodies,_) <- demandFrom executor next context
+          actual <- recoveredIdentities bodies
+          unless (actual == firstBodies) (fail failure)
+          (observation,body) <- independentBody next
+          case expected of
+            Nothing -> unless (observation == PreparedBodyMiss) $
+              fail "an unpublished independent original escaped its completion"
+            Just original -> unless (observation == PreparedBodyReused && body == original) $
+              fail "publication lost the independent original"
+    (initial,delayedBody) <- independentBody delayed
+    unless (initial == PreparedBodyMiss) (fail "independent original was already warm")
+    publishCompilerOnlyRecovery current
+    checkPublished Nothing "ordinary publication lost the recovered originals"
+    publishCompilerOnlyRecovery delayed
+    checkPublished (Just delayedBody) "delayed publication displaced recovered originals"
+    publishCompilerOnlyRecovery emptyBranch
+    checkPublished (Just delayedBody) "empty publication displaced recovered originals"
   let wrongUnitBinders = Set.map (\identity -> identity {symbolUnit = "other-unit"}) providerBinders
   case requireOriginalExecutableGlobals pairedEnv (Set.union wrongUnitBinders incompleteBinders)
       (programGlobals badProgram) of
