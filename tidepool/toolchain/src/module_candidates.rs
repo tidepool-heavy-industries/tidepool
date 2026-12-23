@@ -2602,10 +2602,12 @@ fn prepare_records<R: Into<CandidateRecord>>(
         phase = "candidate_record_validation", validation_ms = validation_elapsed.as_millis() as u64,
         product_decode_ms = decode_elapsed.as_millis() as u64, decoded_product_bytes = decoded_bytes,
         validated = validated.len());
-    if let Some(context) = context {
-        retain_compatible_dependencies(&mut validated, context, &include);
-    }
+    // A canonical refusal can invalidate another owner's selected source edge
+    // and vice versa. Both conditions must hold on the same surviving set.
     loop {
+        if let Some(context) = context {
+            retain_compatible_dependencies(&mut validated, context, &include);
+        }
         let mut available = context
             .map(|context| context.interface_seals.clone())
             .unwrap_or_default();
@@ -5046,6 +5048,40 @@ pub(crate) mod tests {
         dependent.module_interface_proof = Some(canonical);
         dependent.original_certification = finalized.certification_bytes().to_vec();
         dependent.original_owner = OriginalOwner::from_owner(&owner);
+        let mut importer = candidate_fixture(sources.path(), "Importer");
+        import_candidate(&mut importer, &dependent);
+        let select = |context: &ExactCandidateContext| {
+            select_context_records(
+                scratch.path(),
+                vec![dependent.clone(), independent.clone(), importer.clone()],
+                context,
+            )
+        };
+        let contextual = select(&ExactCandidateContext::new(
+            BTreeSet::new(),
+            BTreeSet::new(),
+        ));
+        assert_eq!(
+            contextual.by_owner.keys().cloned().collect::<Vec<_>>(),
+            vec![("u".into(), "B".into())],
+            "an importer cannot outlive a candidate rejected by canonical closure",
+        );
+        let complete =
+            ExactCandidateContext::new(BTreeSet::new(), BTreeSet::new()).with_interface_seals(
+                BTreeMap::from([(("u".to_owned(), "Missing".to_owned()), [0x55; 32])]),
+            );
+        assert_eq!(
+            select(&complete)
+                .by_owner
+                .keys()
+                .cloned()
+                .collect::<Vec<_>>(),
+            vec![
+                ("u".into(), "A".into()),
+                ("u".into(), "B".into()),
+                ("u".into(), "Importer".into()),
+            ],
+        );
         for (index, record) in [&dependent, &independent, &beyond_limit]
             .into_iter()
             .enumerate()
