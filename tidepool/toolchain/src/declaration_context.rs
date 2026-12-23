@@ -13,7 +13,7 @@ use crate::artifact_inventory::{
     ArtifactDependency, ArtifactEntry, ArtifactGraphSelection, ArtifactId, ArtifactInventory,
     ArtifactInventoryFailure, ArtifactPayload, ArtifactView, CanonicalProducerIdentity,
     CompilerArtifactMetadata, CompilerInputProjection, CompilerInputRole, JoinedInterfaceRole,
-    NativeGroupKey,
+    NativeCarrierChoice, NativeGroupKey,
 };
 use crate::certified_products::{IssuedSelectedNativeGroup, PendingCertifiedGroup};
 use crate::declaration_join::{
@@ -1820,57 +1820,6 @@ impl NativeGroupChoiceIdentity {
     }
 }
 
-/// A direct compiler use is qualified by the effective role of this request.
-/// Restored availability can contain many old issuers for the same payload.
-#[derive(Clone, Copy)]
-enum NativeCarrierChoice {
-    Explicit,
-    Private(ArtifactBinding),
-    Pair {
-        original: ArtifactBinding,
-        interface: ArtifactBinding,
-    },
-}
-
-impl NativeCarrierChoice {
-    fn direct(
-        source: &crate::artifact_inventory::CompilerSourceSupport,
-        owner: &ExactModuleIdentity,
-        canonical: ArtifactId,
-    ) -> Option<Self> {
-        let role = source.compiler_roles().get(owner)?;
-        match role.original() {
-            Some(_) => Some(Self::Explicit),
-            None => source
-                .private_native_interface(owner, canonical)
-                .map(Self::Private),
-        }
-    }
-
-    fn accepts(
-        self,
-        contribution: &crate::artifact_inventory::NativeOfferContribution,
-        binding: crate::artifact_inventory::NativeGroupBinding,
-    ) -> Result<bool, CompileError> {
-        Ok(match self {
-            Self::Explicit => true,
-            Self::Private(interface) => {
-                contribution
-                    .group_carrier_pair(binding, interface.artifact)?
-                    .1
-                    == interface
-            }
-            Self::Pair {
-                original,
-                interface,
-            } => {
-                contribution.group_carrier_pair(binding, interface.artifact)?
-                    == (original, interface)
-            }
-        })
-    }
-}
-
 impl ChosenNativeGroupSupport {
     pub(crate) fn issued_group(&self) -> Result<&Arc<IssuedSelectedNativeGroup>, CompileError> {
         self.contribution.issued_group(self.binding)
@@ -2071,8 +2020,7 @@ impl NativeTransportAvailability {
         }
         let carrier = match choice {
             NativeGroupChoiceIdentity::CompilerRole(_) => {
-                let Some(carrier) = NativeCarrierChoice::direct(source, &identity, canonical)
-                else {
+                let Some(carrier) = source.direct_native_carrier(&identity, canonical) else {
                     return Ok(None);
                 };
                 carrier
@@ -2116,15 +2064,13 @@ impl NativeTransportAvailability {
             candidates.keys().copied().collect(),
         )
         .map_err(compiler_evidence_failure)?;
-        if selected.is_empty() && !matches!(carrier, NativeCarrierChoice::Explicit)
-            || !self.permits(key.original_ordinal)
-        {
+        let mut selected = selected.into_iter();
+        let Some(binding) = selected.next() else {
+            return Ok(None);
+        };
+        if !self.permits(key.original_ordinal) {
             return Ok(None);
         }
-        let mut selected = selected.into_iter();
-        let binding = selected
-            .next()
-            .ok_or_else(|| failure("permitted native group lacks its scoped contribution"))?;
         if selected.next().is_some() {
             return Err(crate::artifact_inventory::admission_failure(
                 crate::artifact_inventory::ArtifactInventoryFailure::BindingAmbiguity {
@@ -5331,6 +5277,28 @@ struct NativeCensusRow {
 }
 
 impl NativeCensusRow {
+    /// A grant can survive withdrawal of execution demand. Only the role's
+    /// chosen occurrence, with its actual issuer, can appear as selected.
+    fn selected_ordinals<'a>(
+        &'a self,
+        roles: AdmittedCompilerRoles<'a>,
+    ) -> impl Iterator<Item = u32> + 'a {
+        let owner = &self.input.original.descriptor.owner;
+        self.groups.iter().filter_map(move |(&ordinal, group)| {
+            group
+                .direct
+                .iter()
+                .any(|issuer| {
+                    roles.selects_native_root_from(
+                        owner,
+                        issuer.binding,
+                        issuer.contribution.offer(),
+                    )
+                })
+                .then_some(ordinal)
+        })
+    }
+
     fn ordinals(&self, exposure: NativeExposure) -> impl Iterator<Item = u32> + '_ {
         self.groups
             .iter()
@@ -5396,9 +5364,9 @@ impl NativeCensus {
             let row = held
                 .issued_row(id)
                 .ok_or_else(|| failure("compiler Original lacks issued availability"))?;
-            let carrier =
-                NativeCarrierChoice::direct(source, &row.original.descriptor.owner, row.canonical)
-                    .ok_or_else(|| failure("compiler Original lacks a direct carrier"))?;
+            let carrier = source
+                .direct_native_carrier(&row.original.descriptor.owner, row.canonical)
+                .ok_or_else(|| failure("compiler Original lacks a direct carrier"))?;
             let selected = census.row(row, budget)?;
             for contribution in row.contributions.iter() {
                 for binding in contribution.original_groups(id) {
@@ -5786,7 +5754,21 @@ impl NativeInputSelection {
     ) -> Result<(), CompileError> {
         for availability in self.availability.0.values() {
             let entry = &availability.original;
-            for selected in projection.selected_role_groups(entry) {
+            let id = entry.descriptor.id;
+            if !projection
+                .entries
+                .get(&entry.descriptor.owner)
+                .is_some_and(|role| role.descriptor.id == id)
+            {
+                continue;
+            }
+            // This is an integrity check on the whole physical selection.
+            // Its dependencies can include issuers outside the compiler role.
+            for selected in projection
+                .retained
+                .selected_native_groups
+                .range(NativeGroupKey::for_artifact(id))
+            {
                 if !availability.permits(selected.original_ordinal) {
                     return Err(failure(format!(
                         "selected native group is outside issued availability: stage=whole-selected owner={:?} group={selected:?}",
@@ -20126,9 +20108,11 @@ impl PreparedNativeCompilerTransport {
                             text(hex(&owner.product_sha256)),
                             path_value(&artifact.path)?,
                             Value::Array(
-                                compiler_metadata
-                                    .selected_role_groups(entry)
-                                    .map(|group| Value::Integer(group.original_ordinal.into()))
+                                census
+                                    .selected_ordinals(
+                                        compiler.compiler_source_support().compiler_roles(),
+                                    )
+                                    .map(|ordinal| Value::Integer(ordinal.into()))
                                     .collect(),
                             ),
                             Value::Array(vec![

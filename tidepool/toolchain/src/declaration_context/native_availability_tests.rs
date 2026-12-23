@@ -4800,6 +4800,156 @@ fn direct_and_reached_private_groups_share_one_census_without_sharing_their_gran
 }
 
 #[test]
+fn explicit_original_census_keeps_parent_dependencies_with_their_issuer() {
+    use crate::artifact_inventory::NativeAdmissionRefusal;
+    use crate::certified_products::tests::{prepared_target_fixture, source_target_observations};
+    let child = product("ExplicitChild", 101);
+    let owner = identity(&child.owner().unit, &child.owner().module);
+    let unused = product("ExplicitUnused", 102);
+    let parent = |name, version, ordinal| {
+        dependent_product(
+            name,
+            version,
+            vec![(7, vec![source_import(&child, ordinal)])],
+        )
+    };
+    let partial = partial_context(
+        &parent("ExplicitLeft", 103, 7),
+        &child,
+        &unused,
+        ChildSelection::Original(7),
+    );
+    let full = native_context(&child);
+    // The other parent reaches a disjoint group, the same group, or a group
+    // already covered by a Full grant. Only its own edge carries the other issuer.
+    for (root, ordinal, mode) in [
+        (&partial, 9001, issued_mode(&[7])),
+        (&partial, 7, issued_mode(&[7])),
+        (&full, 9001, full_mode()),
+    ] {
+        let other = parent("ExplicitRight", 104, ordinal);
+        let history = partial_context(&other, &child, &unused, ChildSelection::Dependency(ordinal));
+        let direct = root.compiler_source_support();
+        let historical = history.compiler_source_support();
+        assert_ne!(
+            direct
+                .world_primary_type_row(&owner)
+                .unwrap()
+                .interface_binding,
+            historical
+                .world_primary_type_row(&owner)
+                .unwrap()
+                .interface_binding
+        );
+        let selected = &direct.recorded_input_decisions()[&owner];
+        let support = direct.merge(historical).unwrap();
+        let context = ExactDeclarationContext::new(&[], &[], vec![])
+            .unwrap()
+            .extend_issued_compiler_support(&support)
+            .unwrap();
+        let scratch = tempfile::tempdir().unwrap();
+        let mut resources = tidepool_extract_cmd::CompilerInputResources::default();
+        let request = ExactCompileContext::new(Arc::new(context))
+            .prepare_compilation(scratch.path(), PRODUCER)
+            .unwrap()
+            .materialize(&mut resources)
+            .unwrap();
+        let wire = wire_row(&request, &owner.module);
+        assert_eq!(wire.classification, text("compiler-original"));
+        let key = NativeGroupKey {
+            artifact: wire.artifact,
+            original_ordinal: ordinal,
+        };
+        let [dependency] = historical
+            .native_availability()
+            .dependency_support(key, child.owner())
+            .unwrap()
+            .groups()
+            .collect::<Vec<_>>()[..]
+        else {
+            panic!("one parent edge");
+        };
+        let inputs = request.compiler_inputs();
+        let source = inputs.compiler_source_support();
+        assert_eq!(&source.recorded_input_decisions()[&owner], selected);
+        let row = inputs.native_availability(wire.artifact).unwrap();
+        let mut validation = PackageInterfaceValidation::default();
+        let operation = Arc::clone(&validation.inventory);
+        let selection = request.fixture_physical_source_selection(&operation);
+        let physical =
+            CapturedCompilerStage::issue(selection, inputs.artifacts(), vec![], &mut validation)
+                .unwrap();
+        let mut demand = |product: &CertifiedRecoveryProduct, ordinal| {
+            let observations = source_target_observations(&[(product, ordinal)]);
+            let prepared = prepared_target_fixture(&observations);
+            let observed =
+                AuthenticatedTargetImports::issue(&prepared, &observations, &operation).unwrap();
+            let target = physical
+                .issued_artifacts()
+                .inventory()
+                .select_native_target(
+                    physical.physical_cohort(),
+                    observed,
+                    None,
+                    None,
+                    &[],
+                    &BTreeMap::new(),
+                    &mut validation,
+                )?;
+            let resolved = target.resolve()?;
+            Ok::<_, CompileError>(
+                resolved
+                    .groups()
+                    .iter()
+                    .copied()
+                    .filter(|group| group.binding.artifact() == wire.artifact)
+                    .collect::<Vec<_>>(),
+            )
+        };
+        assert_eq!(demand(&other, 7).unwrap(), [dependency]);
+        let expected = selected.get(&ordinal).copied();
+        assert_ne!(expected, Some(dependency));
+        let target = demand(&child, ordinal);
+        if let Some(grant) = expected {
+            assert_eq!(target.unwrap(), [grant]);
+        } else {
+            let Err(CompileError::ArtifactInventory(error)) = target else {
+                panic!("unselected root should be refused: {target:?}");
+            };
+            assert_eq!(
+                error.native_refusal,
+                Some(NativeAdmissionRefusal::RootChoiceExplicitEmpty {
+                    owner: owner.clone(),
+                    original_ordinal: ordinal
+                })
+            );
+        }
+        let chosen = row
+            .choose_group(
+                source,
+                key,
+                NativeGroupChoiceIdentity::CompilerRole(row.canonical),
+                child.owner(),
+                &operation,
+            )
+            .unwrap();
+        assert_eq!(
+            chosen.as_ref().map(ChosenNativeGroupSupport::binding),
+            expected
+        );
+        let [reached] = request.selected_native.reached_dependencies(key) else {
+            panic!("the dependency must retain its own issuer");
+        };
+        assert_eq!(reached.binding(), dependency);
+        assert_eq!(
+            wire.selected_ordinals,
+            selected.keys().copied().collect::<Vec<_>>()
+        );
+        assert_eq!(wire.availability, mode);
+    }
+}
+
+#[test]
 fn one_package_annotation_covers_only_the_reached_issuers_of_a_private_group() {
     let root = tempfile::tempdir().unwrap();
     let slots = crate::certified_products::tests::HomePackageSlots::new(root.path());
@@ -11926,6 +12076,16 @@ fn public_bound_recovery_preserves_selected_full_offer_after_execution_withdrawa
             .unwrap();
         let availability =
             &request.compiler_inputs().native_selection.availability.0[&entry.descriptor.id];
+        let wire = wire_row(&request, "BoundOffer");
+        assert!(wire.selected_ordinals.is_empty());
+        assert_eq!(
+            wire.availability,
+            if index == 0 {
+                full_mode()
+            } else {
+                issued_mode(&[])
+            }
+        );
         assert_eq!(
             &availability.mode,
             if index == 0 {

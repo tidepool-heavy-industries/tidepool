@@ -36,7 +36,7 @@ pub use ownership_observation::{
 mod native_availability;
 pub(crate) use compiler_projection::{
     AcquiredNativeClosures, CarriedCompilerSelection, CompilerPrimaryInput, CompilerSourceSupport,
-    DemandCompilerProjection, InputNativeDecision, SelectedCompilerRows,
+    DemandCompilerProjection, InputNativeDecision, NativeCarrierChoice, SelectedCompilerRows,
 };
 pub use compiler_projection::{
     AdmittedCompilerRoles, AssemblyRoleView, CompilerInputProjection, CompilerInputRole,
@@ -7743,24 +7743,6 @@ pub(crate) struct CompilerArtifactMetadata {
 }
 
 impl CompilerArtifactMetadata {
-    /// A private carrier can supply code without being a compiler role. Even
-    /// equal native bodies can have independent selections under other certificates.
-    pub(crate) fn selected_role_groups(
-        &self,
-        original: &ArtifactEntry,
-    ) -> impl Iterator<Item = &NativeGroupKey> {
-        let id = original.descriptor.id;
-        self.entries
-            .get(&original.descriptor.owner)
-            .filter(|role| role.descriptor.id == id)
-            .into_iter()
-            .flat_map(move |_| {
-                self.retained
-                    .selected_native_groups
-                    .range(NativeGroupKey::for_artifact(id))
-            })
-    }
-
     pub(crate) fn materialization_key(&self) -> [u8; 32] {
         digest(
             &serde_json::to_vec(&(

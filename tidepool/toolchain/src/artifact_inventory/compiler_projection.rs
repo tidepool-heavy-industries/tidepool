@@ -2272,6 +2272,39 @@ pub(crate) enum InputNativeDecision {
     IssuedChoices(IssuedNativeChoices),
 }
 
+/// A native body may have several scoped carriers. The issuer of the
+/// individual group determines which carrier pair must match.
+#[derive(Clone, Copy)]
+pub(crate) enum NativeCarrierChoice {
+    Private(ArtifactBinding),
+    Pair {
+        original: ArtifactBinding,
+        interface: ArtifactBinding,
+    },
+}
+
+impl NativeCarrierChoice {
+    pub(crate) fn accepts(
+        self,
+        contribution: &NativeOfferContribution,
+        binding: NativeGroupBinding,
+    ) -> Result<bool, CompileError> {
+        match self {
+            Self::Private(interface) => Ok(contribution
+                .group_carrier_pair(binding, interface.artifact)?
+                .1
+                == interface),
+            Self::Pair {
+                original,
+                interface,
+            } => Ok(
+                contribution.group_carrier_pair(binding, interface.artifact)?
+                    == (original, interface),
+            ),
+        }
+    }
+}
+
 /// An explicit empty selection withholds every group. Each selected ordinal
 /// carries one binding and the evidence from that same choice.
 #[derive(Clone, Debug)]
@@ -5799,22 +5832,32 @@ impl CompilerSourceSupport {
             .collect()
     }
 
-    /// A private body may accompany an interface-only row only on that
-    /// row's exact, originally issued canonical binding.
-    pub(crate) fn private_native_interface(
+    /// The compiler may use groups carried by the selected body and
+    /// interface. An interface-only role can admit a private carrier only
+    /// under the original issuance of that exact interface.
+    pub(crate) fn direct_native_carrier(
         &self,
         owner: &ExactModuleIdentity,
         canonical: ArtifactId,
-    ) -> Option<ArtifactBinding> {
+    ) -> Option<NativeCarrierChoice> {
         let row = self.selected.get(owner)?;
-        if row.original().is_some() {
+        let interface = row.interface().0;
+        if interface.artifact != canonical {
             return None;
         }
-        self.artifacts
-            .lease
-            .selection
-            .implicit_native_interface(canonical)
-            .filter(|binding| *binding == row.interface().0)
+        match row.original() {
+            Some((original, _)) => Some(NativeCarrierChoice::Pair {
+                original: *original,
+                interface,
+            }),
+            None => self
+                .artifacts
+                .lease
+                .selection
+                .implicit_native_interface(canonical)
+                .filter(|binding| *binding == interface)
+                .map(NativeCarrierChoice::Private),
+        }
     }
 
     pub(crate) fn checked_native_input_decision(
