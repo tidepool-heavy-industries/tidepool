@@ -17,6 +17,7 @@ const SECOND: DataConId = DataConId(2);
 const UNKNOWN: DataConId = DataConId(3);
 
 fn table() -> DataConTable {
+    const FAMILY: &str = "TestRequest";
     let mut table = DataConTable::new();
     for (id, name) in [
         (FIRST, "FirstRequest"),
@@ -25,20 +26,23 @@ fn table() -> DataConTable {
     ] {
         table
             .insert_checked(DataCon {
-                identity: tidepool_repr::execution_schema::SymbolIdentity {
-                    unit: "fixture".into(),
-                    module: "Fixture".into(),
-                    namespace: "constructor".into(),
-                    occurrence: name.to_owned(),
-                    record_parent: None,
-                },
+                identity: tidepool_repr::execution_schema::testing::metadata_identity(
+                    tidepool_repr::execution_schema::SymbolIdentity {
+                        unit: "fixture".into(),
+                        module: "Test".into(),
+                        namespace: "constructor".into(),
+                        occurrence: name.to_owned(),
+                        record_parent: None,
+                    },
+                    FAMILY,
+                ),
                 id,
                 name: name.into(),
                 tag: id.0 as u32,
                 rep_arity: 1,
                 field_bangs: vec![],
                 qualified_name: Some(format!("Test.{name}")),
-                type_name: "TestRequest".into(),
+                type_name: FAMILY.into(),
             })
             .expect("valid fixture metadata");
     }
