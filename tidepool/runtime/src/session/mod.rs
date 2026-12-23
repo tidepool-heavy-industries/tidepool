@@ -165,8 +165,8 @@ pub use admission::{
     ReservedNotebookScope, ResidentSessionWork, RuntimeCellAdmission, RuntimeCheckedItemAdmission,
     RuntimeCheckedPrefix, RuntimeCheckedPrefixSnapshot, RuntimeCheckedReturnOwner,
     RuntimeDurablePublicReadiness, RuntimeHostBindingAdmission, RuntimeLexicalScopeLease,
-    RuntimeOriginalSource, RuntimeScopeDisposal, RuntimeWorldCellOperand,
-    SupersededCompilerProgress, SupersededPrivateExecution, UnpublishedNotebookScope,
+    RuntimeOriginalSource, RuntimeScopeDisposal, SupersededCompilerProgress,
+    SupersededPrivateExecution, UnpublishedNotebookScope,
 };
 pub use paired_publication::FrozenWorldExecution;
 pub use paired_publication::{

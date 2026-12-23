@@ -217,18 +217,43 @@ pub(in crate::session) fn bootstrap_state_world_for(
     world
 }
 
-pub(in crate::session) fn prepare_state_fixture_snapshot(
+pub(in crate::session) fn prepare_state_fixture_cell(
     state: &mut PersistentSession,
     execution: Arc<PrivateExecutionAdmission>,
-) -> Result<crate::session::PrivatePreparationWork, SessionError> {
+) -> Result<crate::session::PrivateCellPreparation, SessionError> {
     let mut resident = ResidentSession::from_persistent_for_test(
         frunk::HNil,
         FixtureOutput,
         std::mem::replace(state, PersistentSession::new(None, 1024)),
     );
-    let snapshot = resident.prepare_private_execution_snapshot(execution);
+    let preparation = resident.prepare_private_execution(execution, None);
     *state = resident.state;
-    snapshot
+    preparation
+}
+
+pub(in crate::session) fn parse_private_fixture_cell(
+    original: &Arc<RuntimeOriginalSource>,
+    preparation: crate::session::PrivateCellPreparation,
+    specification: Arc<tidepool_extract_cmd::WorldCellRecipe>,
+) -> Result<turn::RuntimeWorldCellPlan, WorldInspectionError> {
+    assert!(!preparation.has_input());
+
+    let settled = original
+        .with_source_compiler_transaction(
+            tidepool_toolchain::artifacts::CompileWorkload::Foreground,
+            crate::CompilerTransactionCancellation::new(),
+            None,
+            |_| {},
+            |owner, _| {
+                turn::prepare_world_cell_plan_admitted(
+                    owner,
+                    turn::WorldCellPreparation::Private(preparation),
+                    specification,
+                )
+            },
+        )
+        .map_err(crate::RuntimeError::from)?;
+    turn::finish_world_cell_plan_admitted(settled)
 }
 
 pub(in crate::session) fn plan_state_fixture_specification_for(
@@ -246,26 +271,15 @@ pub(in crate::session) fn plan_state_fixture_specification_for(
             crate::CompilerTransactionCancellation::new(),
             None,
             |_| {},
-            |state, _| prepare_state_fixture_snapshot(state, execution.clone()),
+            |state, _| prepare_state_fixture_cell(state, execution.clone()),
         )
         .map_err(crate::RuntimeError::from)?;
     assert!(settled.close().resources_retired());
-    let snapshot = settled
+    let preparation = settled
         .into_outcome()
         .action
         .map_err(crate::RuntimeError::from)?;
-    let settled = original
-        .with_source_compiler_transaction(
-            tidepool_toolchain::artifacts::CompileWorkload::Foreground,
-            crate::CompilerTransactionCancellation::new(),
-            None,
-            |_| {},
-            |owner, _| {
-                turn::prepare_world_cell_plan_admitted(owner, snapshot.world(), specification, None)
-            },
-        )
-        .map_err(crate::RuntimeError::from)?;
-    let plan = turn::finish_world_cell_plan_admitted(settled)?;
+    let plan = parse_private_fixture_cell(&original, preparation, specification)?;
     let settled = state
         .with_source_compiler_transaction(
             original,
@@ -273,9 +287,7 @@ pub(in crate::session) fn plan_state_fixture_specification_for(
             crate::CompilerTransactionCancellation::new(),
             None,
             |_| {},
-            |state, _| {
-                state.admit_world_planned_cell_with_snapshot(execution, snapshot, plan, None)
-            },
+            |state, _| state.admit_world_planned_cell_with_input(execution, plan, None),
         )
         .map_err(crate::RuntimeError::from)?;
     assert!(settled.close().resources_retired());
@@ -626,22 +638,9 @@ where
         resident.prepare_private_execution(execution.clone(), None)
     })
     .map_err(crate::RuntimeError::from)?;
-    let (snapshot, operand) = preparation.into_parts();
-    assert!(operand.is_none());
-    let settled = original
-        .with_source_compiler_transaction(
-            tidepool_toolchain::artifacts::CompileWorkload::Foreground,
-            crate::CompilerTransactionCancellation::new(),
-            None,
-            |_| {},
-            |owner, _| {
-                turn::prepare_world_cell_plan_admitted(owner, snapshot.world(), specification, None)
-            },
-        )
-        .map_err(crate::RuntimeError::from)?;
-    let plan = turn::finish_world_cell_plan_admitted(settled)?;
+    let plan = parse_private_fixture_cell(&original, preparation, specification)?;
     source_action_with_original(resident, original, |resident, _| {
-        resident.admit_world_planned_cell_with_snapshot(execution, snapshot, plan, None)
+        resident.admit_world_planned_cell_with_input(execution, plan, None)
     })
     .map_err(crate::RuntimeError::from)
     .map_err(Into::into)

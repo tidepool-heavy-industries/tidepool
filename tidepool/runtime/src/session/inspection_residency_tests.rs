@@ -567,9 +567,8 @@ fn work_capture_and_reservation_refuse_a_real_foreign_session_lease() {
             |owner, _| {
                 crate::session::turn::prepare_world_cell_plan_admitted(
                     owner,
-                    snapshot.world(),
+                    crate::session::turn::WorldCellPreparation::Host(snapshot.world().clone()),
                     specification.clone(),
-                    None,
                 )
             },
         )
@@ -612,9 +611,8 @@ fn work_capture_and_reservation_refuse_a_real_foreign_session_lease() {
             |owner, _| {
                 crate::session::turn::prepare_world_cell_plan_admitted(
                     owner,
-                    snapshot.world(),
+                    crate::session::turn::WorldCellPreparation::Host(snapshot.world().clone()),
                     specification,
-                    None,
                 )
             },
         )

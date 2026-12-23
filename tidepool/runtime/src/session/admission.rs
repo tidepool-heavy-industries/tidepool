@@ -449,20 +449,59 @@ pub struct PrivatePreparationSnapshot {
     selected_input: Option<tidepool_repr::SessionVarId>,
 }
 
-/// One readiness issuance, including the exact optional hidden operand.
-/// Neither part is minted against a different compiler predecessor.
+/// A parser receives the exact readiness snapshot and its hidden input together.
+/// A private cell without a hidden input still needs its execution's source.
+#[derive(Clone)]
 pub struct PrivateCellPreparation {
-    pub(super) snapshot: PrivatePreparationWork,
-    pub(super) operand: Option<Arc<RuntimeWorldCellOperand>>,
+    snapshot: PrivatePreparationWork,
+    operand: Option<Arc<RuntimeWorldCellOperand>>,
 }
 
 impl PrivateCellPreparation {
+    pub(super) fn issue(
+        session: &PersistentSession,
+        snapshot: PrivatePreparationWork,
+        selected: Option<(&PendingHostValueWrite, super::resident::BindingLease)>,
+    ) -> Result<Self, SessionError> {
+        if snapshot.selected_input != selected.as_ref().map(|(input, _)| input.id) {
+            return Err(SessionError::StaleStagedDeclaration);
+        }
+        let operand = selected
+            .map(|(input, binding)| input.world_cell_operand(session, &snapshot, binding))
+            .transpose()?;
+        snapshot.ensure_current()?;
+        Ok(Self { snapshot, operand })
+    }
+
     pub fn snapshot(&self) -> &PrivatePreparationWork {
         &self.snapshot
     }
 
-    pub fn into_parts(self) -> (PrivatePreparationWork, Option<Arc<RuntimeWorldCellOperand>>) {
-        (self.snapshot, self.operand)
+    pub fn world(&self) -> &Arc<tidepool_toolchain::compiler_world::CompilerWorld> {
+        self.snapshot.world()
+    }
+
+    pub fn has_input(&self) -> bool {
+        self.operand.is_some()
+    }
+
+    pub(super) fn admit_parser(
+        &self,
+        source: &super::RuntimeSourceCompilerTransaction,
+    ) -> Result<
+        Option<Arc<tidepool_toolchain::compiler_world::CompilerWorldCellOperand>>,
+        SessionError,
+    > {
+        // Preparation can wait for a compiler lease while its input retires.
+        // Reservation rechecks changes that race the actual parser request.
+        self.snapshot.ensure_current()?;
+        let execution = self.snapshot.execution();
+        let expected = execution.original_source()?;
+        source.admit_original(&expected, Some(execution.retained_lexical_scope()))?;
+        Ok(self
+            .operand
+            .as_ref()
+            .map(|operand| Arc::clone(&operand.compiler)))
     }
 }
 
@@ -506,6 +545,10 @@ impl PrivateHostCarrierPreparation {
 }
 
 impl PrivatePreparationSnapshot {
+    pub(super) fn ensure_current(&self) -> Result<(), SessionError> {
+        execution_snapshot_is_ready(&self.execution.state.lock(), self)
+    }
+
     pub(super) fn execution(&self) -> &Arc<PrivateExecutionAdmission> {
         &self.execution
     }
@@ -746,7 +789,7 @@ impl PersistentSession {
         authority_digest: [u8; 32],
     ) -> Result<Arc<RuntimeBindingInterfaceReservation>, SessionError> {
         let execution = snapshot.execution();
-        execution.ensure_snapshot_current(snapshot)?;
+        snapshot.ensure_current()?;
         let binding = super::resident::RuntimeActivationInput::binding_name().to_owned();
         let predecessor = match self.resolve_in(execution.private_scope(), &binding) {
             None => ActivationBindingPredecessor::Fresh,
@@ -1130,34 +1173,20 @@ pub(super) struct PrivateVisibleHostPublication {
 
 /// One actual private host input, paired with its compiler interface and roots.
 /// This never adds the input to the public compiler World.
-pub struct RuntimeWorldCellOperand {
-    pub(super) compiler: Arc<tidepool_toolchain::compiler_world::CompilerWorldCellOperand>,
-    execution: Arc<PrivateExecutionAdmission>,
-    id: tidepool_repr::SessionVarId,
+struct RuntimeWorldCellOperand {
+    compiler: Arc<tidepool_toolchain::compiler_world::CompilerWorldCellOperand>,
     write: CertifiedPrivateValueWrite,
     _binding: super::resident::BindingLease,
 }
 
 impl RuntimeWorldCellOperand {
-    pub(super) fn admit_preparation(
-        &self,
-        source: &super::RuntimeSourceCompilerTransaction,
-        _world: &tidepool_toolchain::compiler_world::CompilerWorld,
-    ) -> Result<(), SessionError> {
-        let expected = self.execution.original_source()?;
-        source.admit_original(&expected, Some(self.execution.retained_lexical_scope()))?;
-        Ok(())
-    }
-
     fn matches(
         &self,
-        execution: &Arc<PrivateExecutionAdmission>,
         input: &PendingHostValueWrite,
         compiler: &Arc<tidepool_toolchain::compiler_world::CompilerWorldCellOperand>,
     ) -> bool {
-        Arc::ptr_eq(&self.execution, execution)
-            && Arc::ptr_eq(&self.compiler, compiler)
-            && self.id == input.id
+        Arc::ptr_eq(&self.compiler, compiler)
+            && self.compiler.session_var() == input.id
             && self.write.name == input.write.name
             && self.write.identity == input.write.identity
             && self.write.generation == input.write.generation
@@ -1265,18 +1294,14 @@ impl PendingHostValueWrite {
         self.id
     }
 
-    pub(super) fn world_cell_operand(
+    fn world_cell_operand(
         &self,
         session: &PersistentSession,
-        execution: Arc<PrivateExecutionAdmission>,
         snapshot: &PrivatePreparationSnapshot,
         binding: super::resident::BindingLease,
     ) -> Result<Arc<RuntimeWorldCellOperand>, SessionError> {
-        self.private_hidden_mount_key(session, &execution)?;
-        if !Arc::ptr_eq(&snapshot.execution, &execution)
-            || snapshot.selected_input != Some(self.id)
-            || !binding.retained_bindings().contains(&self.id)
-        {
+        self.private_hidden_mount_key(session, snapshot.execution())?;
+        if !binding.retained_bindings().contains(&self.id) {
             return Err(SessionError::StaleStagedDeclaration);
         }
         let world = snapshot.world();
@@ -1310,8 +1335,6 @@ impl PendingHostValueWrite {
         }
         Ok(Arc::new(RuntimeWorldCellOperand {
             compiler,
-            execution,
-            id: self.id,
             write: self.write.clone(),
             _binding: binding,
         }))
@@ -1880,13 +1903,6 @@ impl PrivateExecutionAdmission {
         {
             state.authored = PrivateAuthoredProgram::Failed;
         }
-    }
-
-    pub(super) fn ensure_snapshot_current(
-        &self,
-        snapshot: &PrivatePreparationSnapshot,
-    ) -> Result<(), SessionError> {
-        execution_snapshot_is_ready(&self.state.lock(), snapshot)
     }
 
     pub(super) fn accepted_host_progress(&self) -> Option<Arc<PrivateHostBindingProgress>> {
@@ -6346,7 +6362,7 @@ impl PersistentSession {
         let execution = admission.private_execution();
         let preparation = match (execution, preparation.as_ref()) {
             (Some(execution), Some(snapshot)) if Arc::ptr_eq(&snapshot.execution, execution) => {
-                execution.ensure_snapshot_current(snapshot)?;
+                snapshot.ensure_current()?;
                 Some(snapshot)
             }
             (None, None) if admission.host_carrier().is_some() => None,
@@ -7281,49 +7297,31 @@ impl PersistentSession {
     }
 
     // boundary: see CELL-PREPARATION-BOUNDARY.md
-    /// Reserve runtime identities for the actual parser plan of the held
-    /// private compiler world. This issues expectations, never checked output.
-    pub fn admit_world_planned_cell_for_execution(
-        &mut self,
-        execution: Arc<PrivateExecutionAdmission>,
-        plan: super::turn::RuntimeWorldCellPlan,
-        residency: super::ResidentSessionResidency,
-    ) -> Result<CellAdmissionWork, SessionError> {
-        let snapshot = self.prepare_private_execution_snapshot(execution.clone(), residency)?;
-        self.admit_world_planned_cell_with_snapshot(execution, snapshot, plan, None)
-    }
-
+    /// Reserve using the preparation that actually ran the parser. A later
+    /// readiness check cannot supply a replacement for this plan's input.
     pub fn admit_world_planned_cell_with_input(
         &mut self,
         execution: Arc<PrivateExecutionAdmission>,
         plan: super::turn::RuntimeWorldCellPlan,
         input: Option<&PendingHostValueWrite>,
-        residency: super::ResidentSessionResidency,
     ) -> Result<CellAdmissionWork, SessionError> {
-        let snapshot = self.prepare_private_execution_snapshot_with_input(
-            execution.clone(),
-            input,
-            residency,
-        )?;
-        self.admit_world_planned_cell_with_snapshot(execution, snapshot, plan, input)
-    }
-
-    pub fn admit_world_planned_cell_with_snapshot(
-        &mut self,
-        execution: Arc<PrivateExecutionAdmission>,
-        snapshot: PrivatePreparationWork,
-        plan: super::turn::RuntimeWorldCellPlan,
-        input: Option<&PendingHostValueWrite>,
-    ) -> Result<CellAdmissionWork, SessionError> {
+        let (
+            plan,
+            super::turn::WorldCellPreparation::Private(PrivateCellPreparation {
+                snapshot,
+                operand,
+            }),
+        ) = plan.into_parts()
+        else {
+            return Err(SessionError::StaleStagedDeclaration);
+        };
         snapshot.residency().validate_for(self)?;
-        execution.ensure_snapshot_current(&snapshot)?;
-        if !Arc::ptr_eq(&snapshot.execution, &execution) {
+        if !Arc::ptr_eq(snapshot.execution(), &execution) {
             return Err(SessionError::StaleStagedDeclaration);
         }
-        let (plan, operand) = plan.into_parts();
+        snapshot.ensure_current()?;
         match (&operand, input, plan.operand()) {
-            (Some(operand), Some(input), Some(compiler))
-                if operand.matches(&execution, input, compiler) => {}
+            (Some(operand), Some(input), Some(compiler)) if operand.matches(input, compiler) => {}
             (None, None, None) => {}
             _ => {
                 tracing::debug!(
@@ -7478,8 +7476,10 @@ impl PersistentSession {
         private_preparation: Option<Arc<PrivateHostCarrierPreparation>>,
         residency: super::ResidentSessionResidency,
     ) -> Result<CellAdmissionWork, SessionError> {
-        let (plan, operand) = plan.into_parts();
-        if operand.is_some() || plan.operand().is_some() {
+        let (plan, super::turn::WorldCellPreparation::Host(_)) = plan.into_parts() else {
+            return Err(SessionError::StaleStagedDeclaration);
+        };
+        if plan.operand().is_some() {
             return Err(SessionError::StaleStagedDeclaration);
         }
         use tidepool_toolchain::cell_plan::ParsedCellPlanKind as Kind;

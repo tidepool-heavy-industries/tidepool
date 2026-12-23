@@ -3031,39 +3031,17 @@ impl std::ops::Deref for SettledCellProgram {
     }
 }
 
-// boundary: see CELL-PREPARATION-BOUNDARY.md
-/// Parse authored source in the execution's held compiler world. The recipe
-/// carries authored source and protected templates only: includes, imports,
-/// the baseline and every other compiler input come from the published world
-/// rather than from a reconstructed compile view.
-fn plan_world_cell_admitted(
-    source: &super::RuntimeSourceCompilerTransaction,
-    world: &Arc<tidepool_toolchain::compiler_world::CompilerWorld>,
-    recipe: Arc<tidepool_extract_cmd::WorldCellRecipe>,
-    operand: Option<Arc<super::RuntimeWorldCellOperand>>,
-) -> Result<RuntimeWorldCellPlan, super::WorldInspectionError> {
-    match &operand {
-        Some(operand) => operand
-            .admit_preparation(source, world)
-            .map_err(crate::RuntimeError::from)?,
-        None => source.admit(None).map_err(crate::RuntimeError::from)?,
-    }
-    let command = extract_cmd()?;
-    let endpoint = bind_extract_cmd(&command)?;
-    let plan = tidepool_toolchain::compiler_world::plan_cell(
-        &endpoint,
-        world,
-        recipe,
-        operand.as_ref().map(|operand| operand.compiler.clone()),
-    )?;
-    Ok(RuntimeWorldCellPlan { plan, operand })
+/// Host carriers have their own mount and publication rules. Every authored
+/// private cell has a readiness snapshot, even without an input.
+pub enum WorldCellPreparation {
+    Host(Arc<tidepool_toolchain::compiler_world::CompilerWorld>),
+    Private(super::PrivateCellPreparation),
 }
 
-/// A settled parser result paired with the exact private operand it inspected.
-/// Only runtime preparation constructs this pair; native admission consumes it.
+/// The settled parser result and the preparation that selected its input.
 pub struct RuntimeWorldCellPlan {
     plan: Arc<tidepool_toolchain::cell_plan::CompilerWorldCellPlan>,
-    operand: Option<Arc<super::RuntimeWorldCellOperand>>,
+    preparation: WorldCellPreparation,
 }
 
 impl RuntimeWorldCellPlan {
@@ -3071,9 +3049,9 @@ impl RuntimeWorldCellPlan {
         self,
     ) -> (
         Arc<tidepool_toolchain::cell_plan::CompilerWorldCellPlan>,
-        Option<Arc<super::RuntimeWorldCellOperand>>,
+        WorldCellPreparation,
     ) {
-        (self.plan, self.operand)
+        (self.plan, self.preparation)
     }
 }
 
@@ -3082,18 +3060,35 @@ pub struct PreparedWorldCellPlan {
     plan: RuntimeWorldCellPlan,
 }
 
+// boundary: see CELL-PREPARATION-BOUNDARY.md
+/// Admit the caller's held World and original source before submitting any
+/// parser work. The recipe carries authored source and protected templates.
 pub fn prepare_world_cell_plan_admitted(
     source: &super::RuntimeSourceCompilerTransaction,
-    world: &Arc<tidepool_toolchain::compiler_world::CompilerWorld>,
+    preparation: WorldCellPreparation,
     recipe: Arc<tidepool_extract_cmd::WorldCellRecipe>,
-    operand: Option<Arc<super::RuntimeWorldCellOperand>>,
 ) -> Result<PreparedWorldCellPlan, super::WorldInspectionError> {
     let origin = crate::CompilerTransactionOrigin::current().ok_or(
         CompileError::CompilerPublication(crate::CompilerTransactionPublicationError::MissingOwner),
     )?;
+    let (world, operand) = match &preparation {
+        WorldCellPreparation::Private(private) => (
+            private.world(),
+            private
+                .admit_parser(source)
+                .map_err(crate::RuntimeError::from)?,
+        ),
+        WorldCellPreparation::Host(world) => {
+            source.admit(None).map_err(crate::RuntimeError::from)?;
+            (world, None)
+        }
+    };
+    let command = extract_cmd()?;
+    let endpoint = bind_extract_cmd(&command)?;
+    let plan = tidepool_toolchain::compiler_world::plan_cell(&endpoint, world, recipe, operand)?;
     Ok(PreparedWorldCellPlan {
         origin,
-        plan: plan_world_cell_admitted(source, world, recipe, operand)?,
+        plan: RuntimeWorldCellPlan { plan, preparation },
     })
 }
 
@@ -5598,7 +5593,7 @@ mod tests {
             Self::execute_in(&mut self.resident, cell);
         }
 
-        fn assert_foreign_source_capture_refused(&mut self, first: Option<&Path>) {
+        fn assert_parser_keeps_world_across_foreign_capture(&mut self, first: Option<&Path>) {
             use crate::session::world_cell_test_support::{
                 source_action_with_original, InputRecipe,
             };
@@ -5615,9 +5610,9 @@ mod tests {
             assert_ne!(foreign.sources.seal(), self.recipe.sources.seal());
             assert_ne!(foreign.reference.sha256(), self.recipe.reference.sha256());
             let original = self.execution.original_source().unwrap();
-            let snapshot =
+            let preparation =
                 source_action_with_original(&mut self.resident, original.clone(), |resident, _| {
-                    resident.prepare_private_execution_snapshot(self.execution.clone())
+                    resident.prepare_private_execution(self.execution.clone(), None)
                 })
                 .unwrap();
             let admitted = self
@@ -5644,13 +5639,18 @@ mod tests {
             let completed = crate::session::finish_admitted_compiler_world(settled).unwrap();
             assert_ne!(
                 completed.world().logical_id(),
-                snapshot.world().logical_id()
+                preparation.world().logical_id()
             );
             let specification = crate::session::world_cell_test_support::fixture_cell_recipe(
                 &foreign,
                 "let foreignSourceProbe = (0 :: Int)",
                 &crate::session::SourceImports::new(),
             );
+            let issued_world = Arc::clone(preparation.world());
+            let before = self
+                .resident
+                .public_visibility_snapshot_in(self.execution.private_scope())
+                .unwrap();
             let settled = original
                 .with_source_compiler_transaction(
                     tidepool_toolchain::artifacts::CompileWorkload::Foreground,
@@ -5660,31 +5660,18 @@ mod tests {
                     |owner, _| {
                         prepare_world_cell_plan_admitted(
                             owner,
-                            completed.world(),
+                            WorldCellPreparation::Private(preparation),
                             specification,
-                            None,
                         )
                     },
                 )
                 .unwrap();
-            let plan = finish_world_cell_plan_admitted(settled).unwrap();
-            let before = self
-                .resident
-                .public_visibility_snapshot_in(self.execution.private_scope())
-                .unwrap();
-            let refused =
-                source_action_with_original(&mut self.resident, original, |resident, _| {
-                    resident.admit_world_planned_cell_with_snapshot(
-                        self.execution.clone(),
-                        snapshot,
-                        plan,
-                        None,
-                    )
-                });
-            assert!(matches!(
-                refused,
-                Err(crate::session::SessionError::StaleStagedDeclaration)
-            ));
+            let (plan, origin) = finish_world_cell_plan_admitted(settled)
+                .unwrap()
+                .into_parts();
+            assert!(matches!(origin, WorldCellPreparation::Private(_)));
+            assert!(Arc::ptr_eq(plan.world_owned(), &issued_world));
+            assert_ne!(plan.world().logical_id(), completed.world().logical_id());
             assert_eq!(
                 self.resident
                     .public_visibility_snapshot_in(self.execution.private_scope())
@@ -5982,7 +5969,7 @@ mod tests {
             .resident
             .public_visibility_snapshot_in(fixture.execution.private_scope())
             .unwrap();
-        fixture.assert_foreign_source_capture_refused(None);
+        fixture.assert_parser_keeps_world_across_foreign_capture(None);
         assert_eq!(
             fixture
                 .resident
@@ -6023,7 +6010,7 @@ mod tests {
             .resident
             .public_visibility_snapshot_in(fixture.execution.private_scope())
             .unwrap();
-        fixture.assert_foreign_source_capture_refused(None);
+        fixture.assert_parser_keeps_world_across_foreign_capture(None);
         assert_eq!(
             fixture
                 .resident
@@ -6068,7 +6055,7 @@ mod tests {
             "ordering the same actual roots changes the source namespace"
         );
         assert_ne!(ordered.reference.sha256(), reversed.reference.sha256());
-        fixture.assert_foreign_source_capture_refused(Some(&shadow));
+        fixture.assert_parser_keeps_world_across_foreign_capture(Some(&shadow));
         assert_eq!(
             fixture
                 .resident
@@ -7240,9 +7227,8 @@ prepare_cell_program_admitted(owner, admission, report)
                 |owner, _| {
                     prepare_world_cell_plan_admitted(
                         owner,
-                        &world,
+                        WorldCellPreparation::Host(world.clone()),
                         crate::session::world_cell_test_support::world_recipe(&specification),
-                        None,
                     )
                 },
             )

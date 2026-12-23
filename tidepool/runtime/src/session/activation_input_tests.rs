@@ -297,8 +297,8 @@ pub(in crate::session) fn run_historical_original_recovery_fixture() {
 }
 
 use super::world_cell_test_support::{
-    bootstrap_world_for, fixture_cell_recipe, plan_fixture_cell_for, source_action_with_original,
-    InputRecipe,
+    bootstrap_world_for, fixture_cell_recipe, parse_private_fixture_cell, plan_fixture_cell_for,
+    source_action_with_original, InputRecipe,
 };
 use super::*;
 use crate::session::prepared::tests::{assert_isolated_apply_support, assert_no_turn_scaffolds};
@@ -1879,7 +1879,7 @@ fn plan_fixture_cell(
         .expect("plan fixture through its actual World")
 }
 
-fn parse_fixture_cell(
+fn parse_host_fixture_cell(
     resident: &mut TestSession,
     world: &Arc<tidepool_toolchain::compiler_world::CompilerWorld>,
     specification: Arc<tidepool_extract_cmd::WorldCellRecipe>,
@@ -1891,7 +1891,13 @@ fn parse_fixture_cell(
             crate::CompilerTransactionCancellation::new(),
             None,
             |_| {},
-            |owner, _| turn::prepare_world_cell_plan_admitted(owner, world, specification, None),
+            |owner, _| {
+                turn::prepare_world_cell_plan_admitted(
+                    owner,
+                    turn::WorldCellPreparation::Host(world.clone()),
+                    specification,
+                )
+            },
         )
         .unwrap();
     turn::finish_world_cell_plan_admitted(settled).expect("parse fixture through its actual World")
@@ -1966,20 +1972,22 @@ fn completed_checked_metadata_does_not_retain_compiler_work_custody() {
         resident.prepare_private_execution(execution.clone(), None)
     })
     .unwrap();
-    let (snapshot, operand) = preparation.into_parts();
-    assert!(operand.is_none());
-    let snapshot_facts = snapshot.facts().clone();
-    let cloned_work = snapshot.clone();
-    assert!(Arc::ptr_eq(snapshot.facts(), cloned_work.facts()));
+    let snapshot_facts = preparation.snapshot().facts().clone();
+    let cloned_work = preparation.snapshot().clone();
+    assert!(Arc::ptr_eq(
+        preparation.snapshot().facts(),
+        cloned_work.facts()
+    ));
     assert_eq!(resident.external_custody_count(), 2);
     drop(cloned_work);
-    let plan = parse_fixture_cell(
-        &mut resident,
-        snapshot.world(),
+    let plan = parse_private_fixture_cell(
+        resident.public_source.original_source(),
+        preparation,
         fixture_cell_recipe(&recipe, "_ <- pure (41 :: Int)", &SourceImports::new()),
-    );
+    )
+    .unwrap();
     let admission = source_action(&mut resident, |resident, _| {
-        resident.admit_world_planned_cell_with_snapshot(execution.clone(), snapshot, plan, None)
+        resident.admit_world_planned_cell_with_input(execution.clone(), plan, None)
     })
     .unwrap();
     let admission_facts = admission.facts().clone();
@@ -6988,15 +6996,17 @@ fn durable_activation_binding_retains_private_authored_source_after_retirement_a
         resident.prepare_private_execution(activation_execution.clone(), None)
     })
     .unwrap();
-    let (snapshot, operand) = preparation.into_parts();
-    assert!(operand.is_none());
-    let (input, interface) =
-        issued_captured_input_with_private(&mut resident, captured, Some(snapshot.facts()));
+    assert!(!preparation.has_input());
+    let (input, interface) = issued_captured_input_with_private(
+        &mut resident,
+        captured,
+        Some(preparation.snapshot().facts()),
+    );
     let mounted = source_action(&mut resident, |resident, settlement| {
         resident.mount_activation_input(input, interface, settlement)
     })
     .unwrap();
-    drop(snapshot);
+    drop(preparation);
     let published_binding = mounted.binding();
     assert!(!before_binding_ids.contains(&published_binding));
     let view = resident
@@ -7739,7 +7749,7 @@ fn checked_text_host_carrier(
         &format!("{name} <- pure ((case TidepoolHostExts.noinline (TidepoolHostText.pack \"\") of TidepoolHostTextInternal.Text bytes offset length -> TidepoolHostTextInternal.Text bytes offset length) :: TidepoolHostText.Text)"),
         &imports,
     );
-    let plan = parse_fixture_cell(resident, preparation.world(), specification);
+    let plan = parse_host_fixture_cell(resident, preparation.world(), specification);
     let admission = source_action(resident, |resident, _| {
         let residency = resident.acquire_session_residency();
         resident.admit_world_planned_private_host_carrier(
@@ -10117,10 +10127,12 @@ fn frozen_activation_replays_same_input_and_refuses_second_private_input() {
         resident.prepare_private_execution(execution.clone(), None)
     })
     .unwrap();
-    let (snapshot, operand) = preparation.into_parts();
-    assert!(operand.is_none());
-    let (input, interface) =
-        issued_captured_input_with_private(&mut resident, first, Some(snapshot.facts()));
+    assert!(!preparation.has_input());
+    let (input, interface) = issued_captured_input_with_private(
+        &mut resident,
+        first,
+        Some(preparation.snapshot().facts()),
+    );
     let mounted = source_action(&mut resident, |resident, settlement| {
         resident.mount_activation_input(input, interface, settlement)
     })
@@ -10149,8 +10161,7 @@ fn frozen_activation_replays_same_input_and_refuses_second_private_input() {
         resident.prepare_private_execution(execution.clone(), None)
     })
     .unwrap();
-    let (snapshot, operand) = preparation.into_parts();
-    assert!(operand.is_none());
+    assert!(!preparation.has_input());
     let visibility = resident
         .public_visibility_snapshot_in(execution.private_scope())
         .unwrap();
@@ -10158,7 +10169,7 @@ fn frozen_activation_replays_same_input_and_refuses_second_private_input() {
     let interface_requests = tidepool_toolchain::artifacts::host_binding_interface_request_count();
     let parked = resident.parked_count();
     let refused = source_action(&mut resident, |resident, _| {
-        resident.admit_activation_input_for_execution(snapshot.facts(), second)
+        resident.admit_activation_input_for_execution(preparation.snapshot().facts(), second)
     });
     assert!(
         matches!(refused, Err(ResidentError::Session(SessionError::HostBindingNameCollision {
@@ -10468,16 +10479,15 @@ mod admission_pair_tests {
             resident.prepare_private_execution(execution.clone(), None)
         })
         .unwrap();
-        let (snapshot, operand) = preparation.into_parts();
-        assert!(operand.is_none());
-        let plan = parse_fixture_cell(
-            &mut resident,
-            snapshot.world(),
+        let plan = parse_private_fixture_cell(
+            resident.public_source.original_source(),
+            preparation,
             fixture_cell_recipe(&recipe, "answer <- pure (42 :: Int)", &SourceImports::new()),
-        );
+        )
+        .unwrap();
         unrelated_observation(&mut resident, private, 1);
         let admission = source_action(&mut resident, |resident, _| {
-            resident.admit_world_planned_cell_with_snapshot(execution.clone(), snapshot, plan, None)
+            resident.admit_world_planned_cell_with_input(execution.clone(), plan, None)
         })
         .unwrap();
         unrelated_observation(&mut resident, private, 2);
@@ -10525,7 +10535,7 @@ mod admission_pair_tests {
             "hostValue <- pure ((case TidepoolHostExts.noinline (TidepoolHostText.pack \"\") of TidepoolHostTextInternal.Text bytes offset length -> TidepoolHostTextInternal.Text bytes offset length) :: TidepoolHostText.Text)",
             &imports,
         );
-        let plan = parse_fixture_cell(&mut resident, preparation.world(), specification);
+        let plan = parse_host_fixture_cell(&mut resident, preparation.world(), specification);
         unrelated_observation(&mut resident, private, 4);
         let admission = source_action(&mut resident, |resident, _| {
             let residency = resident.acquire_session_residency();
@@ -10597,7 +10607,7 @@ mod admission_pair_tests {
             &imports,
         );
         let baseline_plan =
-            parse_fixture_cell(&mut resident, preparation.world(), specification.clone());
+            parse_host_fixture_cell(&mut resident, preparation.world(), specification.clone());
         source_action(&mut resident, |resident, _| {
             let residency = resident.acquire_session_residency();
             resident.admit_world_planned_private_host_carrier(
@@ -10634,7 +10644,7 @@ mod admission_pair_tests {
                 .unwrap()
                 .world
         ));
-        let plan = parse_fixture_cell(&mut resident, preparation.world(), specification);
+        let plan = parse_host_fixture_cell(&mut resident, preparation.world(), specification);
         let before = resident.state.val_gen();
         assert!(matches!(
             source_action(&mut resident, |resident, _| {

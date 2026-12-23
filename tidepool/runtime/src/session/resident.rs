@@ -5500,17 +5500,6 @@ where
         })
     }
 
-    pub fn admit_world_planned_cell_for_execution(
-        &mut self,
-        execution: Arc<super::PrivateExecutionAdmission>,
-        plan: super::turn::RuntimeWorldCellPlan,
-    ) -> Result<super::CellAdmissionWork, SessionError> {
-        self.settle_dropped_custody();
-        let residency = self.acquire_session_residency();
-        self.state
-            .admit_world_planned_cell_for_execution(execution, plan, residency)
-    }
-
     /// Reserve against the exact atomic private input mount retained by its guard.
     pub fn admit_world_planned_cell_with_input(
         &mut self,
@@ -5519,9 +5508,8 @@ where
         input: Option<&super::PendingHostValueWrite>,
     ) -> Result<super::CellAdmissionWork, SessionError> {
         self.settle_dropped_custody();
-        let residency = self.acquire_session_residency();
         self.state
-            .admit_world_planned_cell_with_input(execution, plan, input, residency)
+            .admit_world_planned_cell_with_input(execution, plan, input)
     }
 
     pub fn prepare_private_execution_snapshot(
@@ -5542,19 +5530,14 @@ where
     ) -> Result<super::PrivateCellPreparation, SessionError> {
         self.settle_dropped_custody();
         let residency = self.acquire_session_residency();
-        let snapshot = self.state.prepare_private_execution_snapshot_with_input(
-            execution.clone(),
-            input,
-            residency,
-        )?;
-        let operand = input
-            .map(|input| {
-                let binding = self.lease_bindings(&[tidepool_repr::VarId(input.id().raw())]);
-                input.world_cell_operand(&self.state, execution.clone(), &snapshot, binding)
-            })
-            .transpose()?;
-        execution.ensure_snapshot_current(&snapshot)?;
-        Ok(super::PrivateCellPreparation { snapshot, operand })
+        let snapshot = self
+            .state
+            .prepare_private_execution_snapshot_with_input(execution, input, residency)?;
+        let selected = input.map(|input| {
+            let binding = self.lease_bindings(&[tidepool_repr::VarId(input.id().raw())]);
+            (input, binding)
+        });
+        super::PrivateCellPreparation::issue(&self.state, snapshot, selected)
     }
 
     /// Select a checked constructor or pin the original prototype for a
@@ -5596,32 +5579,6 @@ where
     ) -> Result<tidepool_toolchain::compiler_world::PrivatePublicationDiagnostic, SessionError>
     {
         self.state.private_publication_diagnostic(execution)
-    }
-
-    pub fn admit_world_planned_cell_with_snapshot(
-        &mut self,
-        execution: Arc<super::PrivateExecutionAdmission>,
-        snapshot: super::PrivatePreparationWork,
-        plan: super::turn::RuntimeWorldCellPlan,
-        input: Option<&super::PendingHostValueWrite>,
-    ) -> Result<super::CellAdmissionWork, SessionError> {
-        self.settle_dropped_custody();
-        self.state
-            .admit_world_planned_cell_with_snapshot(execution, snapshot, plan, input)
-    }
-
-    /// Capture the actual private input through its original mount receipt.
-    /// Its binding lease survives compiler waiting and uncertain delivery.
-    pub fn world_cell_operand_for_input(
-        &mut self,
-        execution: Arc<super::PrivateExecutionAdmission>,
-        snapshot: &super::PrivatePreparationSnapshot,
-        input: &super::PendingHostValueWrite,
-    ) -> Result<Arc<super::RuntimeWorldCellOperand>, SessionError> {
-        self.settle_dropped_custody();
-        input.private_hidden_mount_key(&self.state, &execution)?;
-        let binding = self.lease_bindings(&[tidepool_repr::VarId(input.id().raw())]);
-        input.world_cell_operand(&self.state, execution, snapshot, binding)
     }
 
     pub fn admit_checked_item(
@@ -7416,7 +7373,7 @@ where
         }
         let binding = SessionVarId::from_extract(binder.var_id);
         if let Some(snapshot) = private {
-            snapshot.execution().ensure_snapshot_current(snapshot)?;
+            snapshot.ensure_current()?;
         }
         self.state.validate_new_binding_ids([binding])?;
         let raw = owner

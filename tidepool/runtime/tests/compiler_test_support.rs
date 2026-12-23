@@ -210,7 +210,7 @@ pub(super) fn plan_checked_cell(
     specification: Arc<tidepool_extract_cmd::WorldCellRecipe>,
 ) -> tidepool_runtime::session::CellAdmissionWork {
     use tidepool_runtime::session::turn::{
-        finish_world_cell_plan_admitted, prepare_world_cell_plan_admitted,
+        finish_world_cell_plan_admitted, prepare_world_cell_plan_admitted, WorldCellPreparation,
     };
     let settled = session
         .with_source_compiler_transaction(
@@ -223,8 +223,9 @@ pub(super) fn plan_checked_cell(
         )
         .unwrap();
     assert!(settled.close().resources_retired());
-    let (snapshot, operand) = settled.into_outcome().action.unwrap().into_parts();
-    assert!(operand.is_none());
+    let preparation = settled.into_outcome().action.unwrap();
+    assert!(!preparation.has_input());
+
     let settled = source_owner
         .with_source_compiler_transaction(
             tidepool_toolchain::artifacts::CompileWorkload::Foreground,
@@ -232,7 +233,11 @@ pub(super) fn plan_checked_cell(
             None,
             |_| {},
             |owner, _| {
-                prepare_world_cell_plan_admitted(owner, snapshot.world(), specification, None)
+                prepare_world_cell_plan_admitted(
+                    owner,
+                    WorldCellPreparation::Private(preparation),
+                    specification,
+                )
             },
         )
         .unwrap();
@@ -244,9 +249,7 @@ pub(super) fn plan_checked_cell(
             tidepool_runtime::CompilerTransactionCancellation::new(),
             None,
             |_| {},
-            |session, _| {
-                session.admit_world_planned_cell_with_snapshot(execution, snapshot, plan, None)
-            },
+            |session, _| session.admit_world_planned_cell_with_input(execution, plan, None),
         )
         .unwrap();
     assert!(settled.close().resources_retired());

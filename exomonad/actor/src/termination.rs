@@ -457,9 +457,9 @@ impl ResidentCompilerWork for tidepool_runtime::session::AdmittedInspectionWorld
         self.residency()
     }
 }
-impl ResidentCompilerWork for tidepool_runtime::session::PrivatePreparationWork {
+impl ResidentCompilerWork for tidepool_runtime::session::PrivateCellPreparation {
     fn residency(&self) -> &tidepool_runtime::session::ResidentSessionResidency {
-        self.residency()
+        self.snapshot().residency()
     }
 }
 impl ResidentCompilerWork for tidepool_runtime::session::CellAdmissionWork {

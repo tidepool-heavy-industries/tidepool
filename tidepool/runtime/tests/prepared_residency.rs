@@ -183,7 +183,10 @@ impl CheckedExecution {
         imports: &str,
     ) -> tidepool_runtime::session::PreparedHostCarrier {
         use tidepool_runtime::session::{
-            turn::{finish_world_cell_plan_admitted, prepare_world_cell_plan_admitted},
+            turn::{
+                finish_world_cell_plan_admitted, prepare_world_cell_plan_admitted,
+                WorldCellPreparation,
+            },
             HostCarrier,
         };
         let digest = [19; 32];
@@ -238,9 +241,8 @@ impl CheckedExecution {
                 |owner, _| {
                     prepare_world_cell_plan_admitted(
                         owner,
-                        preparation.world(),
+                        WorldCellPreparation::Host(preparation.world().clone()),
                         specification,
-                        None,
                     )
                 },
             )

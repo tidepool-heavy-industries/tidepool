@@ -6,6 +6,7 @@ use tidepool_repr::SessionId;
 use tidepool_runtime::session::turn::{
     consume_cell_program_item, finish_cell_program_admitted, finish_world_cell_plan_admitted,
     prepare_cell_program_admitted, prepare_world_cell_plan_admitted, TurnResult,
+    WorldCellPreparation,
 };
 use tidepool_runtime::session::{
     resident_cell_check_template, ModuleEnv, ResidentOutcome, ResidentSession,
@@ -109,98 +110,98 @@ fn bash_controls(shadow_provider: bool) {
         "Tidepool.Effects.Core (CommandSpec(..))",
     ])
     .template_text();
-    let mut prepare = |label: &str,
-                       text: &str,
-                       execute: bool|
-     -> Result<Vec<CheckedItemKind>, String> {
-        let template = resident_cell_check_template(effects.preamble(), effects.row(), &imports);
-        let recipe = Arc::new(tidepool_extract_cmd::WorldCellRecipe {
-            source: text.into(),
-            environment: tidepool_extract_cmd::WorldCellEnvironment::Custom(template),
-        });
-        let (snapshot, operand) = action(&mut session, &source, |session, _| {
-            session.prepare_private_execution(execution.clone(), None)
-        })
-        .map_err(|error| format!("{label} snapshot: {error:?}"))?
-        .into_parts();
-        assert!(operand.is_none());
-        let settled = source
-            .with_source_compiler_transaction(
-                tidepool_toolchain::artifacts::CompileWorkload::Foreground,
-                tidepool_runtime::CompilerTransactionCancellation::new(),
-                None,
-                |_| {},
-                |owner, _| prepare_world_cell_plan_admitted(owner, snapshot.world(), recipe, None),
-            )
-            .unwrap();
-        let plan = finish_world_cell_plan_admitted(settled)
-            .map_err(|error| format!("{label} plan: {error:?}"))?;
-        let admission = action(&mut session, &source, |session, _| {
-            session.admit_world_planned_cell_with_snapshot(execution.clone(), snapshot, plan, None)
-        })
-        .map_err(|error| format!("{label} admission: {error:?}"))?;
-        let settled = source
-            .with_source_compiler_transaction(
-                tidepool_toolchain::artifacts::CompileWorkload::Foreground,
-                tidepool_runtime::CompilerTransactionCancellation::new(),
-                None,
-                |_| {},
-                |owner, report| prepare_cell_program_admitted(owner, admission, report),
-            )
-            .unwrap();
-        let (checked, program) = finish_cell_program_admitted(settled)
-            .map_err(|error| format!("{label} preparation: {error:?}"))?;
-        let kinds = program
-            .items()
-            .iter()
-            .map(|item| {
-                let kind = item.checked_item().kind();
-                assert_eq!(
-                    item.native().is_some(),
-                    kind != CheckedItemKind::Declaration
-                );
-                kind
-            })
-            .collect::<Vec<_>>();
-        assert!(!kinds.is_empty());
-        if execute {
-            action(&mut session, &source, |session, report| {
-                let prefix = session.begin_cell_program(program).unwrap().unwrap();
-                for index in 0..checked.items.len() {
-                    let item = checked.checked_item(index).unwrap();
-                    let kind = item.kind();
-                    let reservation = session.admit_checked_item(prefix.clone(), item).unwrap();
-                    if kind == CheckedItemKind::Declaration {
-                        session.adopt_checked_declaration(reservation).unwrap();
-                        continue;
-                    }
-                    let TurnResult::Bind {
-                        bound, compiled, ..
-                    } = consume_cell_program_item(reservation.clone()).unwrap()
-                    else {
-                        panic!("{label}: expected native binding");
-                    };
-                    let [binder] = bound.as_slice() else {
-                        panic!("{label}: singleton capture");
-                    };
-                    let outcome = session
-                        .run_bind_with_sites(
-                            &binder.name,
-                            compiled.code(),
-                            binder,
-                            reservation.value_generation().unwrap(),
-                            report,
-                        )
-                        .unwrap();
-                    assert!(
-                        matches!(outcome, ResidentOutcome::Completed { .. }),
-                        "{label}: {outcome:?}"
-                    );
-                }
+    let mut prepare =
+        |label: &str, text: &str, execute: bool| -> Result<Vec<CheckedItemKind>, String> {
+            let template =
+                resident_cell_check_template(effects.preamble(), effects.row(), &imports);
+            let recipe = Arc::new(tidepool_extract_cmd::WorldCellRecipe {
+                source: text.into(),
+                environment: tidepool_extract_cmd::WorldCellEnvironment::Custom(template),
             });
-        }
-        Ok(kinds)
-    };
+            let preparation = action(&mut session, &source, |session, _| {
+                session.prepare_private_execution(execution.clone(), None)
+            })
+            .map_err(|error| format!("{label} snapshot: {error:?}"))?;
+            assert!(!preparation.has_input());
+
+            let private_cell = WorldCellPreparation::Private(preparation);
+            let settled = source
+                .with_source_compiler_transaction(
+                    tidepool_toolchain::artifacts::CompileWorkload::Foreground,
+                    tidepool_runtime::CompilerTransactionCancellation::new(),
+                    None,
+                    |_| {},
+                    |owner, _| prepare_world_cell_plan_admitted(owner, private_cell, recipe),
+                )
+                .unwrap();
+            let plan = finish_world_cell_plan_admitted(settled)
+                .map_err(|error| format!("{label} plan: {error:?}"))?;
+            let admission = action(&mut session, &source, |session, _| {
+                session.admit_world_planned_cell_with_input(execution.clone(), plan, None)
+            })
+            .map_err(|error| format!("{label} admission: {error:?}"))?;
+            let settled = source
+                .with_source_compiler_transaction(
+                    tidepool_toolchain::artifacts::CompileWorkload::Foreground,
+                    tidepool_runtime::CompilerTransactionCancellation::new(),
+                    None,
+                    |_| {},
+                    |owner, report| prepare_cell_program_admitted(owner, admission, report),
+                )
+                .unwrap();
+            let (checked, program) = finish_cell_program_admitted(settled)
+                .map_err(|error| format!("{label} preparation: {error:?}"))?;
+            let kinds = program
+                .items()
+                .iter()
+                .map(|item| {
+                    let kind = item.checked_item().kind();
+                    assert_eq!(
+                        item.native().is_some(),
+                        kind != CheckedItemKind::Declaration
+                    );
+                    kind
+                })
+                .collect::<Vec<_>>();
+            assert!(!kinds.is_empty());
+            if execute {
+                action(&mut session, &source, |session, report| {
+                    let prefix = session.begin_cell_program(program).unwrap().unwrap();
+                    for index in 0..checked.items.len() {
+                        let item = checked.checked_item(index).unwrap();
+                        let kind = item.kind();
+                        let reservation = session.admit_checked_item(prefix.clone(), item).unwrap();
+                        if kind == CheckedItemKind::Declaration {
+                            session.adopt_checked_declaration(reservation).unwrap();
+                            continue;
+                        }
+                        let TurnResult::Bind {
+                            bound, compiled, ..
+                        } = consume_cell_program_item(reservation.clone()).unwrap()
+                        else {
+                            panic!("{label}: expected native binding");
+                        };
+                        let [binder] = bound.as_slice() else {
+                            panic!("{label}: singleton capture");
+                        };
+                        let outcome = session
+                            .run_bind_with_sites(
+                                &binder.name,
+                                compiled.code(),
+                                binder,
+                                reservation.value_generation().unwrap(),
+                                report,
+                            )
+                            .unwrap();
+                        assert!(
+                            matches!(outcome, ResidentOutcome::Completed { .. }),
+                            "{label}: {outcome:?}"
+                        );
+                    }
+                });
+            }
+            Ok(kinds)
+        };
     let after_import = "import qualified CheckedQuoterFacade as Selected\nresult <- pure (Selected.describe [Selected.bash|literal|])";
     if shadow_provider {
         for (cell, reason) in [

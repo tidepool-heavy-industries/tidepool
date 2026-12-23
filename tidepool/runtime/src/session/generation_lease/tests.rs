@@ -614,8 +614,9 @@ fn uncertain_refill_fences_previously_confirmed_tail() {
 #[test]
 fn fenced_run_refuses_value_only_cell_and_private_scope_activation() {
     use crate::session::world_cell_test_support::{
-        begin_state_fixture_execution, fixture_cell_recipe, plan_state_fixture_specification_for,
-        state_source_action, InputRecipe,
+        begin_state_fixture_execution, fixture_cell_recipe, parse_private_fixture_cell,
+        plan_state_fixture_specification_for, prepare_state_fixture_cell, state_source_action,
+        InputRecipe,
     };
     tidepool_testing::eval_harness::require_extract();
     let effects = tidepool_testing::effect_surface::TestEffectSurface::minimal(&[]).unwrap();
@@ -644,37 +645,18 @@ fn fenced_run_refuses_value_only_cell_and_private_scope_activation() {
         .is_some());
     assert_eq!(session.lib().generation(), Generation(0));
     let original = private.original_source().unwrap();
-    let snapshot = state_source_action(&mut session, original.clone(), |session| {
-        crate::session::world_cell_test_support::prepare_state_fixture_snapshot(
-            session,
-            private.clone(),
-        )
+    let preparation = state_source_action(&mut session, original.clone(), |session| {
+        prepare_state_fixture_cell(session, private.clone())
     })
     .unwrap();
-    let prepared = original
-        .with_source_compiler_transaction(
-            tidepool_toolchain::artifacts::CompileWorkload::Foreground,
-            crate::CompilerTransactionCancellation::new(),
-            None,
-            |_| {},
-            |owner, _| {
-                crate::session::turn::prepare_world_cell_plan_admitted(
-                    owner,
-                    snapshot.world(),
-                    specification,
-                    None,
-                )
-            },
-        )
-        .unwrap();
-    let plan = crate::session::turn::finish_world_cell_plan_admitted(prepared).unwrap();
+    let plan = parse_private_fixture_cell(&original, preparation, specification).unwrap();
     let value_generation = session.val_gen();
     let scopes = session.scope_tree().len();
     run.store.inject_fault(StoreFault::CommitError);
     assert!(sibling.reserve_declaration_generation_durable().is_err());
     assert!(
         state_source_action(&mut session, original, |session| session
-            .admit_world_planned_cell_with_snapshot(private, snapshot, plan, None))
+            .admit_world_planned_cell_with_input(private, plan, None))
         .is_err()
     );
     assert_eq!(session.val_gen(), value_generation);
