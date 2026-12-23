@@ -104,7 +104,6 @@ fn registry_open_reports_typed_failure_when_a_file_blocks_the_root() {
 fn registry_put_reports_typed_failure_when_the_records_dir_is_read_only() {
     let base = tempfile::TempDir::new().expect("tempdir");
     let base_anchor = DirectoryAnchor::open_existing(base.path()).unwrap();
-    let root = base.path().join("registry");
     let registry = WorktreeRegistry::open(&base_anchor, "registry").expect("open registry");
     let records_dir = registry.root().join("records");
 
