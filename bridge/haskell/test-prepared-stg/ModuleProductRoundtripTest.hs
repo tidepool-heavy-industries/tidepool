@@ -7,7 +7,7 @@ module ModuleProductRoundtripTest
 import Tidepool.GhcPipeline (pprNativeInputBasis)
 import Tidepool.PreparedStg.Internal (PreparedModule(..))
 import Control.Exception (bracket, try)
-import Control.Monad ((>=>), forM_, unless)
+import Control.Monad ((>=>), forM_, unless, when)
 import Control.Monad.IO.Class (liftIO)
 import Crypto.Hash.SHA256 qualified as SHA256
 import Data.ByteString qualified as BS
@@ -27,12 +27,14 @@ import GHC.Iface.Binary (CompressionIFace(..), TraceBinIFace(..), writeBinIface)
 import GHC.Iface.Recomp.Flags (fingerprintDynFlags, fingerprintOptFlags)
 import GHC.Iface.Recomp.Binary (putNameLiterally)
 import GHC.Iface.Recomp (MaybeValidated(..), checkOldIface)
+import GHC.Stg.Syntax qualified as Stg
 import GHC.Types.Id (idName)
 import GHC.Types.Name (nameOccName)
 import GHC.Types.Name.Occurrence (occNameString)
 import GHC.Types.Unique (getKey)
 import GHC.Types.Unique.FM (sizeUFM)
 import GHC.Types.Var (varUnique)
+import GHC.Types.Var.Set (emptyDVarSet)
 import GHC.Types.Unique.Set (nonDetEltsUniqSet)
 import GHC.Unit.Finder (addHomeModuleToFinder)
 import GHC.Unit.Home.ModInfo (HomeModInfo(..), lookupHpt)
@@ -55,11 +57,14 @@ import Tidepool.ExecutionProjection
   , projectOriginalHomeModuleProducts, projectSelectedOriginalHomeGroups, preparedModuleProductOutcomes
   , prepareHomeIndex, preparedModuleReachFacts, preparedRootIdentity, projectedGroupWire
   , indexedHomeNames, preparedTopIdentityBindings, preparedSeedUniques
-  , projectCachedOriginalWithTops, assembleOriginalHomeIndex, extendPrivateHomeIndex
+  , projectCachedOriginalWithTops, lookupCachedOriginalWithTops
+  , assembleOriginalProducts, assembleOriginalHomeIndex, extendPrivateHomeIndex
   , freezeOriginalProjectionCache, thawOriginalProjectionCache, mergeOriginalProjectionSnapshots
   , rawProjectionObservation
-  , beginSupportSelection, extendSupportSelection, finishSupportSelection
-  , indexedOriginalRaw, settleOriginalHomeModuleProducts
+  , beginSupportSelection, supportSymbols, extendSupportSelection, finishSupportSelection
+  , OriginalProjectionCache, IndexedOriginal, indexedOriginalRaw, settleOriginalHomeModuleProducts
+  , PreparedModuleProducts, OriginalGroupOmission(..), OriginalGroupOmissionReason(..)
+  , preparedModuleProductOmissions, preparedModuleProductConstructors
   , prepareHomeSelection, prepareTargetHomeSelection, homeRecoveryBasis
   , PreparedReachability(..), indexedPreparedSeedUniques, admitReachFacts
   , projectPreparedPackageProjection, packageProjectionGlobals, packageProjectionDemandSeeds
@@ -69,10 +74,12 @@ import Tidepool.ExactHydration
   ( ExactIfaceArtifact(..), freshExactContext, readExactIfaceArtifacts, hydrateExactScope, newOriginalInterfaceArtifacts
   , noCheckedValueImports, noGeneratedScaffoldImports, projectExactLexicalGraph, exactInterfaceSummary )
 import Tidepool.GhcPipeline
-  ( prHscEnv, PipelineSelection(..), pprPipelineResult, pprModules, pprProductInterfaces, pprFinalizedModules
+  ( prHscEnv, PipelineSelection(..), PreparedPipelineResult, pprPipelineResult, pprModules
+  , pprProductInterfaces, pprFinalizedModules, pprFrozenSiblings
   , pprAcceptedCandidates, runPipelineSelected )
 import Tidepool.PreparedSites (SiteRejection(..))
 import Tidepool.PreparedStg (pmModule, pmBindings, pmSiteRejections, preparedBindingGroups, filterPreparedBindings, newPreparedBodyCache, freezePreparedBodyCache)
+import Tidepool.PreparedStg qualified as Prepared
 import Tidepool.RetainedUnfoldings (scopeRetainedSummaryHscEnv)
 import Tidepool.ModuleCandidates (candidateModule)
 import Tidepool.Test.GenuineCandidate
@@ -370,6 +377,149 @@ catalogueClosure rows = close Map.empty
               , Schema.globalRequiredGeneration global == Nothing]
         in close (Map.insert key group seen) (children ++ rest)
       _ -> close seen rest
+
+prepareCatalogueUnit :: PreparedPipelineResult -> PreparedModule -> IO (Schema.SymbolIdentity -> IO PreparedModule)
+prepareCatalogueUnit result complete = do
+  let owner = pmModule complete
+      env = prHscEnv (pprPipelineResult result)
+  original <- maybe (fail "missing HOME catalogue original") pure
+    (Map.lookup (moduleName owner) (pprFinalizedModules result))
+  location <- case [ms_location summary | ModuleNode _ summary <- mgModSummaries' (hsc_mod_graph env)
+      , ms_mod summary == owner] of
+    [found] -> pure found
+    _ -> fail "missing HOME catalogue source location"
+  sites <- Prepared.resolvePreparedSiteEnvironment env
+  let plan = Prepared.homePlan original
+  pure $ \symbol -> do
+    unit <- maybe (fail ("no HOME unit for " ++ show symbol)) pure (Prepared.homeUnitFor plan symbol)
+    Prepared.acquireHomeUnit sites env location (pprFrozenSiblings result) unit
+      >>= Prepared.runPreparedModuleTask
+
+selectCatalogueUnits :: PreparedPipelineResult -> OriginalProjectionCache -> ProjectionContext
+  -> Set.Set Schema.SymbolIdentity -> [PreparedModule] -> IO ([Bool],[IndexedOriginal])
+selectCatalogueUnits result cache context roots units = do
+  let begin prepared = beginSupportSelection (pprNativeInputBasis result) cache
+        (prHscEnv (pprPipelineResult result)) (pprProductInterfaces result) context prepared
+        >>= maybe (fail "HOME component lost its original roster") pure
+      close requested current =
+        let (next,edges) = unzip (map (extendSupportSelection requested) current)
+            pending = Set.unions edges
+        in if Set.null pending then next else close pending next
+  selections <- traverse begin units
+  let symbols = Set.fromList (Map.elems (preparedTopIdentityBindings units))
+  unless (Set.unions (map supportSymbols selections) == symbols && Set.isSubsetOf roots symbols) $
+    fail "HOME component lost a routing name"
+  unzip <$> traverse finishSupportSelection (close roots selections)
+
+-- A failed group remains evidence at its own coordinate. Its dependent
+-- disappears, while the independent constructor worker survives settlement.
+verifyComponentOmissions :: PreparedPipelineResult -> PreparedModule -> ProjectionContext
+  -> PreparedModuleProducts -> IO ()
+verifyComponentOmissions result complete context products = do
+  prepare <- prepareCatalogueUnit result complete
+  cache <- Products.newOriginalProjectionCollector
+  let worker = (projectionEntry context) { Schema.symbolOccurrence = "SafeTag" }
+      env = prHscEnv (pprPipelineResult result)
+      eager = [group | (owner,Right gs) <- preparedModuleProductOutcomes products
+        , owner == pmModule complete, group <- gs]
+      available = Set.fromList (concatMap projectedBinders eager)
+      rejected = [row | (owner,rows) <- preparedModuleProductOmissions products
+        , owner == pmModule complete, row <- rows]
+  -- GHC can float the rejected operation into its own helper. Ask for
+  -- the actual failed edge instead of guessing a generated spelling.
+  (raw,dependent) <- case [(a,b) | OriginalGroupOmission _ [a] (ProjectionFailed RejectedTypedSite{}) <- rejected
+      , OriginalGroupOmission _ [b] (DependsOnUnavailable [c]) <- rejected, a == c] of
+    [pair] -> pure pair
+    _ -> fail "missing eager typed-site rejection and immediate dependent"
+  failedUnit <- prepare raw
+  dependentUnit <- prepare dependent
+  workerUnit <- prepare worker
+  let units = [failedUnit,dependentUnit,workerUnit]
+  -- Delay the very same constructor. Its declaring interface requires
+  -- an evaluated entry, even before settlement with the other components.
+  case Prepared.preparedBindingsWithOrdinals workerUnit of
+    [(ordinal,(Stg.StgTopLifted (Stg.StgNonRec binder (Stg.StgRhsCon ccs con number _ [] ty)),uses))] -> do
+      let thunk = Stg.StgRhsClosure emptyDVarSet ccs Stg.Updatable [] (Stg.StgConApp con number [] []) ty
+          wrong = workerUnit { preparedBindings = [(Stg.StgTopLifted (Stg.StgNonRec binder thunk),uses)] }
+      case projectSelectedOriginalHomeGroups (pprNativeInputBasis result) env (pprProductInterfaces result)
+          context wrong (Set.singleton ordinal) of
+        Left (RecoveredEntryContractMismatch name _ True _ False) | name == worker -> pure ()
+        Left failure -> fail ("unexpected worker entry refusal " ++ show failure)
+        Right _ -> fail "an original HOME component published a thunk as an evaluated constructor"
+    _ -> fail "worker unit lost its nullary constructor"
+  forM_ [units, reverse units] $ \ordered -> do
+    (_,rows) <- selectCatalogueUnits result cache context (Set.fromList [dependent,worker]) ordered
+    selected <- either (fail . show) pure (assembleOriginalProducts rows)
+    let (settled,missing) = settleOriginalHomeModuleProducts env available selected
+        omissions = preparedModuleProductOmissions settled
+        outcomes = preparedModuleProductOutcomes settled
+    constructors <- either (fail . show) pure (preparedModuleProductConstructors settled)
+    case (map snd outcomes,map snd omissions) of
+      ([Right [kept]],[[OriginalGroupOmission failed [a] (ProjectionFailed RejectedTypedSite{}),
+                        OriginalGroupOmission blocked [b] (DependsOnUnavailable [c])]])
+        | Set.null missing && a == raw && b == dependent && c == raw && failed /= blocked
+        , projectedBinders kept == [worker] && not (null constructors)
+        , [projectedBody kept] == [projectedBody group | group <- eager, projectedBinders group == [worker]] ->
+            pure ()
+      actual -> fail ("component omission or worker evidence changed " ++ show (missing,actual))
+
+-- Use the eager catalogue as an independent oracle. The same-owner edge
+-- crosses a preparation boundary only in the selected case. The coordinates
+-- can differ from the eager roster, but the wire bodies must be identical.
+verifyComponentProducts :: PreparedPipelineResult -> PreparedModule -> ProjectionContext
+  -> Schema.SymbolIdentity -> Schema.SymbolIdentity -> [ProjectedGroup] -> IO ()
+verifyComponentProducts result complete context via external eager = do
+  prepare <- prepareCatalogueUnit result complete
+  cache <- Products.newOriginalProjectionCollector
+  let owner = pmModule complete
+      env = prHscEnv (pprPipelineResult result)
+      interfaces = pprProductInterfaces result
+      basis = pprNativeInputBasis result
+      root = projectionEntry context
+      settleUnits selection available units = do
+        (hits,rows) <- selectCatalogueUnits result cache selection (Set.singleton root) units
+        products <- either (fail . show) pure (assembleOriginalProducts rows)
+        let (index,reused) = assembleOriginalHomeIndex rows
+            keys = Set.fromList . map getKey . nonDetEltsUniqSet
+            (settled,missing) = settleOriginalHomeModuleProducts env available products
+        unless (reused == length units && indexedHomeNames index == preparedTopIdentityBindings units
+            && keys (indexedPreparedSeedUniques selection index) == keys (preparedSeedUniques selection units)) $
+          fail "component HOME index differs from a full scan"
+        case preparedModuleProductOutcomes settled of
+          [(issued,Right groups)] | issued == owner && Set.null missing -> pure (hits,rows,groups)
+          failed -> fail ("HOME component settlement failed " ++ show (missing, map snd failed))
+      bodies groups = Map.fromList [(projectedBinders group,projectedBody group) | group <- groups]
+  caller <- prepare root
+  callee <- prepare via
+  (cold,rows,groups) <- settleUnits context (Set.singleton external) [caller,callee]
+  unless (all not cold && bodies groups == bodies eager && length groups == length eager) $
+    fail ("selected component bodies differ from eager projection " ++ show (cold,groups,eager))
+  -- A component cannot issue a complete module, even after reaching all of
+  -- its groups. A refused whole request must preserve earlier group hits.
+  (_,denied) <- projectCachedOriginalWithTops basis cache env interfaces context caller
+  cached <- lookupCachedOriginalWithTops basis cache env interfaces context caller
+  filtered <- beginSupportSelection basis cache env interfaces context (filterPreparedBindings (const True) caller)
+  case preparedModuleProductOutcomes (fst (settleOriginalHomeModuleProducts env mempty [indexedOriginalRaw denied])) of
+    [(_,Left (InvalidPreparedRepresentation _))] | isNothing cached && isNothing filtered -> pure ()
+    _ -> fail "component or binding view was promoted to an original roster"
+  (_,whole) <- projectCachedOriginalWithTops basis cache env interfaces context complete
+  forM_ [rows ++ rows, whole : rows] $ \overlap -> case assembleOriginalProducts overlap of
+    Left (InvalidPreparedRepresentation _) -> pure ()
+    _ -> fail "duplicate or mixed-coverage HOME components were admitted"
+  -- Replaying the same Core in reverse order creates new physical bodies
+  -- with the original coordinates. It cannot replace the first cache entry.
+  fresh <- traverse prepare [via,root]
+  (rebuilt,_,replayed) <- settleUnits context (Set.singleton external) fresh
+  unless (all not rebuilt && replayed == groups) $
+    fail "replayed HOME components changed coordinates or shared unverified projections"
+  (warm,_,reversed) <- settleUnits context (Set.singleton external) [callee,caller]
+  unless (and warm && reversed == groups) $
+    fail "warm reverse demand altered group evidence or renumbered ordinals"
+  let retained = context { projectionRetainedGenerations = Map.singleton via 7 }
+  (reused,_,isolated) <- settleUnits retained mempty [caller]
+  unless (reused == [False] && [Schema.globalRequiredGeneration global | group <- isolated
+      , global <- projectedGlobals (projectedBody group), Schema.globalIdentity global == via] == [Just 7]) $
+    fail "a new same-owner generation reused stale evidence or expanded its callee"
 
 verifyOriginalProductCatalogue :: FilePath -> IO ()
 verifyOriginalProductCatalogue work = do
@@ -675,6 +825,8 @@ verifyOriginalProductCatalogue work = do
       && Map.member entryGroup (expectedSupport indirect)
       && Map.disjoint (expectedSupport independent) (expectedSupport indirect)) $
     fail "support fixture lost its transitive or independent entry"
+  verifyComponentProducts result moduleB driver entry safe (Map.elems (expectedSupport indirect))
+  verifyComponentOmissions result moduleA helper products
   forM_ [indirect,entry,independent] $ \root -> do
     checkExecutable <- executable root
     requirePreviewProjection (checkExecutable (Set.singleton safe))
@@ -697,7 +849,7 @@ verifyOriginalProductCatalogue work = do
   let branch root = do
         fork <- Products.newOriginalProjectionCollector
         (hit,row) <- selectSupport fork root
-        unless (not hit) (fail "a private projection branch reported a cold hit")
+        when hit (fail "a private projection branch reported a cold hit")
         checkAvailable root (settle row (Set.singleton safe))
         freezeOriginalProjectionCache fork
   left <- branch indirect

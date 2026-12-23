@@ -31,9 +31,9 @@ module Tidepool.ExecutionProjection
   , inheritOriginalProjectionSnapshot, inheritReboundOriginalProjections, evictOriginalProjectionMatching, projectCachedOriginalHomeModuleProducts
   , lookupCachedOriginalHomeModuleProducts, lookupCachedOriginalWithTops, projectCachedOriginalWithTops
   , IndexedOriginal, indexedOriginalModule, indexedOriginalRaw, indexedOriginalSymbols
-  , assembleOriginalHomeIndex, extendPrivateHomeIndex, forceHomeNames
+  , assembleOriginalProducts, assembleOriginalHomeIndex, extendPrivateHomeIndex, forceHomeNames
   , rawOriginalProductOwner, rawOriginalProductBinders, rawOriginalProductDemands
-  , SupportSelection, beginSupportSelection, extendSupportSelection, finishSupportSelection
+  , SupportSelection, beginSupportSelection, supportSymbols, extendSupportSelection, finishSupportSelection
   , rawProjectionObservation, observeRawOriginalGroupWork
   , settleOriginalHomeModuleProducts, settleOriginalHomeModuleProductsWithoutOwners
   , SettledModuleGroups, settledModuleProductRows, encodeSettledModuleProduct
@@ -84,7 +84,7 @@ import Data.ByteString qualified as BS
 import Data.IntMap.Strict qualified as IntMap
 import Data.IntMap.Lazy qualified as LazyIntMap
 import Data.List.NonEmpty qualified as NE
-import Data.List (mapAccumL)
+import Data.List (mapAccumL, partition)
 import Data.Foldable (find, toList)
 import Data.Sequence (Seq, (|>))
 import Data.Sequence qualified as Seq
@@ -171,7 +171,8 @@ import Tidepool.PreparedStg
   ( PreparedModule, PreparedCoverage(..), pmModule, pmCoverage, pmHasOriginalRoster, pmBindings
   , ReboundOriginal, reboundOriginalBodies
   , pmIdentityResolver, pmTypeGraph, pmPreparedSites, pmSiteRejections, pmRequestSiteTyCon, pmStableTopSpellings, pmOriginalTopNames
-  , preparedBindingGroups, emptyPreparedBindingView, filterPreparedBindings, preparedRejectsIntrinsic, preparedExpectedEntry
+  , preparedBindingsWithOrdinals, preparedBindingGroups, emptyPreparedBindingView, filterPreparedBindings, preparedRejectsIntrinsic, preparedExpectedEntry
+  , pmHomeUnit, validateHomeUnits
   , PreparedUnit, preparedUnitReferences, preparedUnitModule, preparedComponentUnits
   , PreparedBodySnapshot, preparedOriginalAllocations, PreparedBodyCache, preparedUnitProjections, retainPreparedUnitProjections, preparedUsesSiteAuthority
   , PreparedComponents, preparedComponentModules, preparedComponentVersion, preparedComponentInterfaceBody )
@@ -389,13 +390,19 @@ newtype PreparedModuleProducts = PreparedModuleProducts
 
 projectPreparedModuleProducts :: ProjectionContext -> [PreparedModule] -> PreparedModuleProducts
 projectPreparedModuleProducts context modules = PreparedModuleProducts
-  [(pmModule prepared, traverse (\(_,_,result) -> result)
-      (projectPreparedModuleGroupResultsFor ExecutableTarget context prepared Nothing), [], Nothing)
-    | prepared <- modules]
+  [(pmModule prepared, project prepared, [], Nothing) | prepared <- modules]
+  where
+    project prepared = do
+      requireWholeOwner prepared
+      traverse (\(_,_,result) -> result)
+        (projectPreparedModuleGroupResultsFor ExecutableTarget context prepared Nothing)
 
--- The compiler's actual home unit, complete source coverage and current module
--- own original issuance. Package globals are sealed later against their exact
--- canonical defining interfaces; executable targets keep their live imports.
+requireWholeOwner :: PreparedModule -> Either ProjectionError ()
+requireWholeOwner prepared = when (isJust (pmHomeUnit prepared)) $
+  Left (InvalidPreparedRepresentation "a HOME component cannot issue a complete module")
+
+-- Whole HOME requests require complete source coverage. Selected requests
+-- can instead use the defining compiler's unfiltered component rosters.
 projectOriginalHomeModuleProducts :: StageNativeInputBasis -> HscEnv -> Map ModuleName ModIface
   -> ProjectionContext -> Set SymbolIdentity -> [PreparedModule]
   -> PreparedModuleProducts
@@ -703,7 +710,7 @@ originalStructure prepared =
     -- The old Map.fromList over surviving groups picked the last eligible
     -- definition. Try candidates in that order using this request's scope.
     ordinals = Map.fromListWith (++)
-      [(symbol,[ordinal]) | (ordinal,(binding,_)) <- zip [0..] (pmBindings prepared)
+      [(symbol,[ordinal]) | (ordinal,(binding,_)) <- preparedBindingsWithOrdinals prepared
         , binder <- topBinders binding, Just symbol <- [lookupVarEnv (homeTopIdentities home) binder]]
 
 normalizeStructure :: OriginalStructure -> ProjectionContext -> ProjectionContext
@@ -797,9 +804,11 @@ projectCachedOriginalWithTops basis cache@(OriginalProjectionCache _ entries) en
         emitCount enabled "original_rebound_group_hits" (fromIntegral (length
           [() | (ordinal,_,Right _) <- groups, Map.member ordinal reusable]))
       _ -> pure ()
-    modifyMVar_ entries (evaluate . Map.insertWith mergeOriginalProjectionAlternatives owner
-      (singletonOriginalProjection (OriginalProjectionEntry identity structure normalized homes hasInterface
-        (() <$ homeModuleProjectionScope basis owner) (CompleteProjection raw))))
+    -- A whole-owner refusal must not replace a valid selection for this unit.
+    when (isNothing (pmHomeUnit prepared)) $
+      modifyMVar_ entries (evaluate . Map.insertWith mergeOriginalProjectionAlternatives owner
+        (singletonOriginalProjection (OriginalProjectionEntry identity structure normalized homes hasInterface
+          (() <$ homeModuleProjectionScope basis owner) (CompleteProjection raw))))
     pure (False,indexedOriginal prepared raw structure)
 
 originalProjectionBasis :: StageNativeInputBasis -> ProjectionContext -> PreparedModule
@@ -830,7 +839,7 @@ projectSelectedOriginalHomeGroups basis env interfaces suppliedContext prepared 
 projectOriginalHomeModuleInputs :: StageNativeInputBasis -> HscEnv -> Map ModuleName ModIface
   -> ProjectionContext -> PreparedModule -> OriginalStructure -> OriginalProjectionRequest result -> result
 projectOriginalHomeModuleInputs basis env interfaces context prepared inputs request = case request of
-  WholeModuleProjection reusable -> RawModuleProducts (case original of
+  WholeModuleProjection reusable -> RawModuleProducts (case requireWholeOwner prepared >> original of
     Left reason -> RejectedOriginalModule owner reason
     Right (Just purpose) -> OriginalModuleSemantics WholeOriginal owner (lower purpose reusable Nothing)
     Right Nothing -> ExecutableModuleSemantics owner executable) Nothing
@@ -840,7 +849,7 @@ projectOriginalHomeModuleInputs basis env interfaces context prepared inputs req
     _ -> Nothing
   SelectedHomeGroups ordinals -> do
     purpose <- original >>= maybe (Left (InvalidPreparedRepresentation
-      "selected HOME groups require complete source and a matching home interface")) Right
+      "selected HOME groups require an original roster and a matching home interface")) Right
     groups <- traverse (\(_,_,result) -> result)
       (lower purpose Map.empty (Just ordinals))
     unless (map (projectedOriginalOrdinal . projectedGroupWire) groups == Set.toAscList ordinals) $
@@ -852,9 +861,13 @@ projectOriginalHomeModuleInputs basis env interfaces context prepared inputs req
     isHome modul = toUnitId (moduleUnit modul) `Set.member` hsc_all_home_unit_ids env
     original = do
       -- Imported owners cannot emit even when the supplied view is empty.
-      purpose <- case Map.lookup (moduleName owner) interfaces of
-        Just interface | pmCoverage prepared == CompleteSourceModule && isHome owner
-          && mi_module interface == owner -> do
+      let originalInterface = case pmCoverage prepared of
+            ExactBodySubset -> Nothing
+            CompleteSourceModule -> declared
+            HomeComponent{} -> declared
+          declared = Map.lookup (moduleName owner) interfaces
+      purpose <- case originalInterface of
+        Just interface | isHome owner && mi_module interface == owner -> do
             scope <- either (Left . NativeInventoryProjectionError) Right (homeModuleProjectionScope basis owner)
             pure (Just (OriginalHomeProduct scope isHome))
         _ -> pure Nothing
@@ -1000,9 +1013,15 @@ rawOriginalProductDemands raw = Set.unions
 -- the existing projection cache, never the lazy roster or its environment.
 type SupportGroup = (Word32, [SymbolIdentity], Either ProjectionError ProjectedGroupEvidence)
 data SupportSelection = SupportSelection
+  !(Set SymbolIdentity)
   (SymbolIdentity -> Maybe SupportGroup)
   !(Map Word32 SupportGroup)
   (Map Word32 SupportGroup -> IO (Bool, IndexedOriginal))
+
+-- Includes private and floated tops known only after lowering. The complete
+-- unit census routes demand; it grants neither reach nor emitted coverage.
+supportSymbols :: SupportSelection -> Set SymbolIdentity
+supportSymbols (SupportSelection symbols _ _ _) = symbols
 
 beginSupportSelection :: StageNativeInputBasis -> OriginalProjectionCache -> HscEnv
   -> Map ModuleName ModIface -> ProjectionContext -> PreparedModule -> IO (Maybe SupportSelection)
@@ -1056,24 +1075,51 @@ beginSupportSelection basis cache@(OriginalProjectionCache _ entries) env interf
                       | otherwise = Nothing
             in pure (True,indexedOriginal prepared
               (RawModuleProducts (OriginalModuleSemantics SelectedOriginal owner (Map.elems reached)) token) structure)
-      pure (SupportSelection (resolve (`Map.lookup` complete)) Map.empty select)
+      pure (SupportSelection (structureTops structure) (resolve (`Map.lookup` complete)) Map.empty select)
     _ -> pure $ do
       groups <- projectOriginalHomeModuleInputs basis env interfaces normalized prepared structure SupportRoster
       let fresh ordinal = LazyIntMap.lookup (fromIntegral ordinal) groups >>= id
           lookupGroup binder = case resolve reuse binder of
             Just group -> Just group
             Nothing -> resolve fresh binder
-      pure (SupportSelection lookupGroup Map.empty publish)
+      pure (SupportSelection (structureTops structure) lookupGroup Map.empty publish)
 
 extendSupportSelection :: Set SymbolIdentity -> SupportSelection -> (SupportSelection, Set SymbolIdentity)
-extendSupportSelection requested (SupportSelection resolve reached finish) =
+extendSupportSelection requested (SupportSelection symbols resolve reached finish) =
   let added = Map.fromList [(ordinal,group) | symbol <- Set.toList requested
         , Just group@(ordinal,_,_) <- [resolve symbol], Map.notMember ordinal reached]
-  in (SupportSelection resolve (Map.union reached added) finish,
+  in (SupportSelection symbols resolve (Map.union reached added) finish,
        Set.unions [groupDemands evidence | (_,_,Right evidence) <- Map.elems added])
 
 finishSupportSelection :: SupportSelection -> IO (Bool,IndexedOriginal)
-finishSupportSelection (SupportSelection _ reached finish) = finish reached
+finishSupportSelection (SupportSelection _ _ reached finish) = finish reached
+
+-- Each issued component keeps its own evidence arena and projection cache
+-- entry. Settlement and certification see one selection per defining owner,
+-- in the coordinates assigned before any reachability filter.
+assembleOriginalProducts :: [IndexedOriginal] -> Either ProjectionError [RawModuleProducts]
+assembleOriginalProducts rows = traverse assemble $ Map.toAscList $
+  Map.fromListWith (<>) [(pmModule (indexedOriginalModule row),row NE.:| []) | row <- rows]
+  where
+    assemble (_,row NE.:| []) | isNothing (pmHomeUnit (indexedOriginalModule row)) =
+      pure (indexedOriginalRaw row)
+    assemble (owner,units) = do
+      unless (validateHomeUnits (indexedOriginalModule <$> units)) $
+        Left (InvalidPreparedRepresentation "incompatible or overlapping HOME components")
+      let symbols = map indexedOriginalSymbols (NE.toList units)
+      unless (Set.size (Set.unions symbols) == sum (map Set.size symbols)) $
+        Left (InvalidPreparedIdentity "ambiguous HOME component binder")
+      fragments <- traverse (selected owner . indexedOriginalRaw) units
+      let outcomes = concat (NE.toList fragments)
+          ordered = Map.fromList [(ordinal,group) | group@(ordinal,_,_) <- outcomes]
+      unless (Map.size ordered == length outcomes) $
+        Left (InvalidPreparedIdentity "overlapping HOME component group coordinates")
+      case units of
+        row NE.:| [] -> pure (indexedOriginalRaw row)
+        _ -> pure (RawModuleProducts (OriginalModuleSemantics SelectedOriginal owner (Map.elems ordered)) Nothing)
+    selected owner (RawModuleProducts (OriginalModuleSemantics SelectedOriginal issued groups) _)
+      | issued == owner = Right groups
+    selected _ _ = Left (InvalidPreparedRepresentation "HOME component lacks a selected projection")
 
 -- Settlement runs only after queued/running work and completion-driven demand
 -- are empty. Native cycles are ordinary identity edges, never scheduling gates.
@@ -1426,9 +1472,9 @@ projectGroups strategy purpose context inherited identities codeOrdinal prepared
       binders <- traverse (\binder -> maybe
         (Left (UnsupportedPreparedShape "prepared top has no identity")) Right
         (lookupVarEnv identities binder)) (topBinders binding)
-      -- identities contains exactly this module's topBinders, including
-      -- introduced tops and constructor workers. Every resolved symbol outside
-      -- this complete local binder set therefore belongs to another group.
+      -- A resolved symbol outside this group belongs to a different group.
+      -- Same-owner globals absent from a HOME component's own roster remain
+      -- imports. Settlement will require their selected supplier or generation.
       let initial = initialFor (OriginalGroupScope (Set.fromList binders))
       selected <- selectPreparedEvidence evidenceIndex (topBinders binding)
       let evidence = selected { selectedEvidencePlan = Just modulePlan }
@@ -1585,7 +1631,7 @@ projectPreparedPackageGroupsWithIdentities cache context components reach identi
     projectModuleGroups owner definingVersion interfaceBody unit = do
       let prepared = preparedUnitModule unit
           selected = Map.fromDistinctAscList
-            [ (ordinal,binding) | (ordinal, (binding,_)) <- zip [0..] (pmBindings prepared), reached binding ]
+            [ (ordinal,binding) | (ordinal, (binding,_)) <- preparedBindingsWithOrdinals prepared, reached binding ]
       known <- liftIO (preparedUnitProjections cache unit)
       let inherited = Map.mapMaybe reuse (Map.restrictKeys known (Map.keysSet selected))
       groups <- forM (projectPreparedModuleGroupResultsWithIdentities ExecutableTarget packageContext inherited
@@ -2491,8 +2537,8 @@ preparedSeedUniques context home = mkUniqSet
   where
     identities = buildTopIdentityMap home
 
--- The complete HOME census is issued before any selection or filtering.
--- Keep it with the exact ordered modules for which private names were assigned.
+-- Every admitted HOME roster is indexed before filtering. Keep each
+-- component's own prepared body and typed-site arena with its definitions.
 -- The reverse index allows several GHC uniques for one external identity.
 data PreparedHomeIndex = PreparedHomeIndex
   { homeModulesInOrder :: [PreparedModule]
@@ -2534,20 +2580,24 @@ detachModuleTops :: VarEnv SymbolIdentity -> Map Name SymbolIdentity -> ModuleTo
 detachModuleTops identities names = ModuleTops identities names
   (mkUniqSet (map getUnique (Map.keys names))) (indexHomeSeeds names)
 
--- Internal spellings reserve suffixes within the defining module's local
--- namespace. External names are fixed in the separate value namespace.
--- Overlap, shared uniques or stable spellings require ordered assignment.
+-- Independently indexed HOME components have fixed private spellings.
+-- Other modules still require ordered assignment for overlapping namespaces,
+-- explicit spelling overrides or shared compiler Names.
 assembleOriginalHomeIndex :: [IndexedOriginal] -> (PreparedHomeIndex, Int)
 assembleOriginalHomeIndex rows
-  | any (not . Map.null . pmStableTopSpellings) home
-      || Set.size namespaces /= length home
+  | any (not . Map.null . pmStableTopSpellings) ordinary
+      || Set.size namespaces /= length ordinary
+      || any ((`Set.member` namespaces) . namespace) components
       || Map.size names /= sum (map Map.size byName) = (prepareHomeIndex home, 0)
-  | otherwise = (PreparedHomeIndex home definitions identities names seeds Map.empty
+  | otherwise = (PreparedHomeIndex home definitions identities names seeds spellings
       (Set.fromList (map pmModule home)), length home)
   where
     home = map indexedOriginalModule rows
-    namespaces = Set.fromList [(unitString (moduleUnit owner),moduleNameString (moduleName owner))
-      | owner <- map pmModule home]
+    (components,ordinary) = partition (isJust . pmHomeUnit) home
+    namespace prepared = let owner = pmModule prepared
+      in (unitString (moduleUnit owner),moduleNameString (moduleName owner))
+    namespaces = Set.fromList (map namespace ordinary)
+    spellings = Map.unions (map pmStableTopSpellings components)
     indexes = [index | IndexedOriginal _ _ _ index <- rows]
     byName = [entries | ModuleTops _ entries _ _ <- indexes]
     names = Map.unions byName
@@ -3784,13 +3834,8 @@ projectTopPair prepared binder rhs = do
 -- are available. Only selected emitted tops must satisfy the defining entry;
 -- expected interface facts never substitute for the body's actual ABI.
 validateExpectedEntry :: PreparedModule -> Id -> HeapRhs -> P ()
-validateExpectedEntry prepared binder rhs = do
-  purpose <- gets projectionPurpose
-  case purpose of
-    OriginalHomeProduct _ _ -> pure ()
-    ExecutableTarget -> validate
- where
-  validate = case preparedExpectedEntry prepared binder of
+validateExpectedEntry prepared binder rhs =
+  case preparedExpectedEntry prepared binder of
     Nothing -> pure ()
     Just original -> do
       (required, requiresEvaluated) <- importedEntry original
