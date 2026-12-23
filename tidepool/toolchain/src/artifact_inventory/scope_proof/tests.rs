@@ -177,6 +177,7 @@ fn type_import_refuses_native_nodes_and_edges_even_with_a_matching_digest() {
             )]),
         )]),
     ] {
+        assert!(ScopeProofV3::issue_type_import(&malformed, provisional).is_none());
         let proof = ScopeProofV3::issue_as(&malformed, provisional, ScopeKind::TypeImport).unwrap();
         assert!(proof.authenticated_rows().is_err());
     }
@@ -203,6 +204,14 @@ fn type_import_refuses_an_original_with_otherwise_valid_interface_edges() {
         (key(&original), vec![key(&canonical)]),
         (key(&canonical), vec![]),
     ]);
+    // Even proof-only siblings may not reference a known Original via an
+    // ordinary Interface edge to an earlier (valid) physical scope.
+    let physical = Arc::new(ScopeProofV3::issue(&graph, provisional).unwrap());
+    let external = rows(&[(node(99, 0), vec![physical.dependencies[0].0])]);
+    let derived = Arc::new(ScopeProofV3::issue_type_import(&external, provisional).unwrap());
+    let proofs = [physical, derived];
+    let payloads = BTreeMap::from([(original.descriptor.id, original.clone())]);
+    assert!(authenticate_custody(&proofs, &payloads).is_err());
     for kind in [ScopeKind::Issued, ScopeKind::TypeImport] {
         let proof = ScopeProofV3::issue_as(&graph, provisional, kind).unwrap();
         let bindings = proof

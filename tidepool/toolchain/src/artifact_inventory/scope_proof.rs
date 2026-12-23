@@ -110,9 +110,7 @@ impl ScopeProofV3 {
         rows: &BindingRows,
         provisional: ArtifactSelectionId,
     ) -> Option<Self> {
-        let proof = Self::issue_as(rows, provisional, ScopeKind::TypeImport)?;
-        debug_assert!(proof.has_only_type_edges());
-        Some(proof)
+        Self::issue_as(rows, provisional, ScopeKind::TypeImport).filter(Self::has_only_type_edges)
     }
 
     fn issue_as(
@@ -159,14 +157,19 @@ impl ScopeProofV3 {
         })
     }
 
-    fn has_only_type_edges(&self) -> bool {
+    fn references(&self) -> impl Iterator<Item = &ArtifactBindingNode> {
         self.nodes
             .iter()
+            .chain(self.dependencies.iter().map(|(_, target, _)| target))
+    }
+
+    fn has_only_type_edges(&self) -> bool {
+        self.references()
             .all(|node| matches!(node, ArtifactBindingNode::Artifact(_)))
-            && self.dependencies.iter().all(|(_, target, label)| {
-                matches!(target, ArtifactBindingNode::Artifact(_))
-                    && *label == ArtifactDependency::Interface
-            })
+            && self
+                .dependencies
+                .iter()
+                .all(|(_, _, label)| *label == ArtifactDependency::Interface)
     }
 
     fn authenticated_rows(&self) -> Result<BindingRows, CompileError> {
@@ -244,7 +247,7 @@ pub(super) fn authenticate_custody(
         // A retained ancestor may lack sibling payloads. Every reachable
         // binding must have its certified payload at selection recovery.
         if proof.is_type_import()
-            && proof.nodes.iter().any(|node| {
+            && proof.references().any(|node| {
                 payloads
                     .get(&node.artifact())
                     .is_some_and(|entry| !entry.is_compiler_interface())
