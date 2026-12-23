@@ -17723,7 +17723,8 @@ impl ExactDeclarationContext {
             .owner
             .facts
             .compiler_support
-            .without_value_roots(&excluded_value_roots)?;
+            .without_value_roots(&excluded_value_roots)?
+            .for_activation_preview(original)?;
         context = context.rebuild(|facts| facts.compiler_support = updated);
         let context = context.finish()?;
         if original.preview_graph(&context)? != graph {

@@ -5283,7 +5283,7 @@ fn preview_distinguishes_a_single_partial_dependency_from_an_explicit_original()
         let context = partial_context(&parent, &child, &unused, selection);
         let directory = tempfile::tempdir().unwrap();
         let mut resources = tidepool_extract_cmd::CompilerInputResources::default();
-        let request = ExactCompileContext::new(context)
+        let request = ExactCompileContext::new(Arc::clone(&context))
             .prepare_activation_preview(directory.path(), PRODUCER, Value::Null, None)
             .unwrap()
             .materialize(&mut resources)
@@ -5301,6 +5301,19 @@ fn preview_distinguishes_a_single_partial_dependency_from_an_explicit_original()
         let manifest = scope(&request);
         let history = manifest[12].as_array().unwrap();
         if pinned {
+            let products = request.fixture_physical_source_selection(
+                &tidepool_repr::execution_schema::InventoryOperation::new(Default::default()),
+            );
+            let sources = execution_evidence::PreviewSources::capture(
+                &identity(&parent.owner().unit, &parent.owner().module),
+                context.compiler_source_support(),
+                &products,
+            )
+            .unwrap();
+            assert!(
+                !sources.contains(id),
+                "a carried partial Original is not a program output"
+            );
             assert_eq!(wire_mode(&request, "PreviewChild"), issued_mode(&[7]));
             assert!(history.is_empty());
         } else {

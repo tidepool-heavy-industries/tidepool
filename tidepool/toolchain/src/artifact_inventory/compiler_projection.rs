@@ -7085,6 +7085,43 @@ impl CompilerSourceSupport {
     ) -> Result<Self, CompileError> {
         let artifacts = self.artifacts.without_value_interface_roots(excluded)?;
         let projection = self.projection.within_view(&artifacts);
+        if excluded.is_empty() && projection == self.projection {
+            return Ok(self.clone());
+        }
+        self.rebuild(projection, artifacts, self.native_offers.iter().cloned())
+    }
+
+    /// A renderer may ask for binders absent from the execution's partial
+    /// body. Its canonical source can replace the direct Original role only
+    /// while both acquired rows and their native choices still agree.
+    pub(crate) fn for_activation_preview(
+        self,
+        execution: &crate::declaration_context::OriginalExecutionEvidence,
+    ) -> Result<Self, CompileError> {
+        let projection = self.projection.project_roles(|owner, role| {
+            let source = role
+                .original()
+                .and_then(|original| execution.preview_source_issuer(original))
+                .and_then(|issuer| issuer.selected.get(owner));
+            Some(
+                if source
+                    .is_some_and(|issued| self.selected[owner].same_selected_acquisition(issued))
+                {
+                    CompilerInputRole::InterfaceOnly {
+                        interface: role.interface(),
+                    }
+                } else {
+                    role.clone()
+                },
+            )
+        });
+        if projection == self.projection {
+            return Ok(self);
+        }
+        let artifacts = self
+            .artifacts
+            .with_compiler_projection(&projection)?
+            .into_owned();
         self.rebuild(projection, artifacts, self.native_offers.iter().cloned())
     }
 

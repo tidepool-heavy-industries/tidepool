@@ -84,6 +84,57 @@ impl OriginalExecutionOrigin {
     }
 }
 
+/// A program can supply canonical Core for its own partial outputs, including
+/// earlier stages of that program. A carried Original remains a pinned input
+/// even when the inventory holds its source. IDs name selected rows within
+/// the original execution, never entries to acquire from another inventory.
+#[derive(Debug, Eq, PartialEq)]
+pub(super) struct PreviewSources(BTreeSet<ArtifactId>);
+
+impl PreviewSources {
+    pub(super) fn capture(
+        target: &ExactModuleIdentity,
+        support: &crate::artifact_inventory::CompilerSourceSupport,
+        products: &crate::certified_products::CertifiedSourceSelection,
+    ) -> Result<Self, CompileError> {
+        let roles = support.compiler_roles();
+        let interfaces = support.selected_interfaces()?;
+        let mut sources = BTreeSet::new();
+        for (owner, role) in roles.iter() {
+            crate::host_work::checkpoint()?;
+            let Some(id) = role.original() else { continue };
+            if owner == target || role.is_published_source_original() {
+                continue;
+            }
+            let Some(row) = support.native_availability().issued_row(id) else {
+                continue;
+            };
+            if row.mode != NativeTransportMode::IssuedGroups {
+                continue;
+            }
+            let Some(offer) = products
+                .completed_compiler_output_offer(owner)
+                .map_err(compiler_evidence_failure)?
+            else {
+                continue;
+            };
+            if row.offers().any(|selected| selected.same_issuance(offer))
+                && offer.matches_direct_canonical_binding(id, role.interface(), support.artifacts())
+                && roles.original_acquisition(owner).is_some_and(|entry| entry.same_issuing_authority(offer.original_acquisition()))
+                && interfaces.get(owner).is_some_and(|entry| matches!(&entry.payload,
+                    ArtifactPayload::Canonical(interface) if interface.can_prepare_original_from_core()))
+            {
+                sources.insert(id);
+            }
+        }
+        Ok(Self(sources))
+    }
+
+    pub(super) fn contains(&self, id: ArtifactId) -> bool {
+        self.0.contains(&id)
+    }
+}
+
 /// One actual output's execution custody and instance census. Native custody is
 /// finalized before this owner is issued; context transformations cannot alter it.
 #[derive(Debug)]
@@ -92,6 +143,7 @@ pub struct OriginalExecutionEvidence {
     target: ExactModuleIdentity,
     origin: OriginalExecutionOrigin,
     census: OriginalInstanceCensus,
+    preview_sources: PreviewSources,
     identity: OnceLock<[u8; 32]>,
 }
 
@@ -186,6 +238,15 @@ impl OriginalExecutionEvidence {
             OriginalExecutionOrigin::World(world) => Value::Bytes(world.domain.to_vec()),
         }
     }
+    pub(crate) fn preview_source_issuer(
+        &self,
+        original: ArtifactId,
+    ) -> Option<&crate::artifact_inventory::CompilerSourceSupport> {
+        self.preview_sources
+            .contains(original)
+            .then(|| self.context.compiler_source_support())
+    }
+
     pub(crate) fn preview_root(&self) -> Value {
         let Some(root) = self.origin.private_root() else {
             return module_value(&self.target);
@@ -245,9 +306,16 @@ impl OriginalExecutionEvidence {
                 ]),
             };
             let facts = Value::Array(vec![
-                text("TPEXACTEXECUTION2"),
+                text("TPEXACTEXECUTION3"),
                 Value::Bytes(self.context.authenticated_observation_identity().to_vec()),
                 self.preview_source_domain(),
+                Value::Array(
+                    self.preview_sources
+                        .0
+                        .iter()
+                        .map(|id| Value::Bytes(id.0.to_vec()))
+                        .collect(),
+                ),
                 match self.origin.private_root() {
                     None => module_value(&self.target),
                     Some(root) => Value::Array(vec![
@@ -267,6 +335,7 @@ impl OriginalExecutionEvidence {
         std::ptr::eq(self, other)
             || (self.target == other.target
                 && self.origin == other.origin
+                && self.preview_sources == other.preview_sources
                 && self.census == other.census
                 && self.context.same_recorded_facts(&other.context))
     }
@@ -275,6 +344,7 @@ impl OriginalExecutionEvidence {
         std::ptr::eq(self, other)
             || (self.target == other.target
                 && self.origin == other.origin
+                && self.preview_sources == other.preview_sources
                 && self.census == other.census
                 && self.context.same_authenticated_context(&other.context))
     }
@@ -396,7 +466,13 @@ impl OriginalExecutionDraft {
         target
             .resolve()?
             .ensure_original_execution_custody(&context)?;
+        let preview_sources = PreviewSources::capture(
+            &self.target,
+            context.compiler_source_support(),
+            output.source_selection(),
+        )?;
         Ok(Arc::new(OriginalExecutionEvidence {
+            preview_sources,
             context,
             target: self.target,
             origin: self.origin,
