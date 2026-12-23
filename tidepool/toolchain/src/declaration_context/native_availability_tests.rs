@@ -6906,8 +6906,15 @@ fn private_transport_refuses_selected_dependency_product_and_interface_conflicts
         )
         .unwrap();
         let normalized = prior.merge(&current_rows).unwrap().into_rows();
-        let receiver =
-            fixture_compiler_support(projection.clone(), view.clone(), &mut offer_validation);
+        // The receiver observes the historical offers. Issuing new offers from
+        // the conflicting interface would reject the fixture before receipt.
+        let receiver = recover_fixture_compiler_support(
+            projection.clone(),
+            view.clone(),
+            [],
+            &mut offer_validation,
+        )
+        .unwrap();
         let filtered = normalized
             .for_compiler_roles(receiver.compiler_roles(), &view)
             .unwrap();
@@ -10880,6 +10887,119 @@ fn complete_snapshot_recovery_keeps_proof_only_native_offer_scopes() {
     assert_eq!(histories, 6);
 }
 
+fn capture_compiler_inventory(
+    context: &ExactDeclarationContext,
+    path: &Path,
+) -> RecoveredArtifactInventory {
+    std::fs::create_dir_all(path).unwrap();
+    let (products, interfaces) = partition_native_recovery_references(
+        context
+            .materialize_recovery_artifacts(
+                path,
+                &context.artifact_view().artifact_ids().into_iter().collect(),
+            )
+            .unwrap(),
+    );
+    let graph = context.snapshot().graph_selection().unwrap();
+    RecoveredArtifactInventory::capture_bound(
+        path,
+        &products,
+        &interfaces,
+        &[],
+        &[],
+        &context.artifact_view().descriptors(),
+        &graph.bindings,
+        &context.artifact_view().binding_dependencies(),
+    )
+    .unwrap()
+}
+
+#[test]
+fn compiler_wire_groups_follow_the_selected_certificate_when_native_bytes_repeat() {
+    use crate::artifact_inventory::NativeGroupKey;
+    let producer = CanonicalProducerIdentity::from_producer_bytes(PRODUCER).sha256();
+    let module = "SharedBody";
+    let [historical, current] = [1, 2].map(|source| {
+        crate::certified_products::fixture_finalized_product_with_source(
+            original_groups_fixture_with_interface(
+                module,
+                vec![(7, vec![]), (9001, vec![])],
+                11,
+                &BTreeMap::new(),
+                module.as_bytes().to_vec(),
+            ),
+            producer,
+            [source; 32],
+        )
+    });
+    assert_eq!(historical.owner(), current.owner());
+    for (prior, selected) in [(9001, 7), (7, 7), (7, 9001)] {
+        let inventory = ArtifactInventory::default();
+        let issue = |product: &CertifiedRecoveryProduct, ordinal| {
+            let entry = Arc::new(ArtifactEntry::original(producer, product.clone()).unwrap());
+            let key = NativeGroupKey {
+                artifact: entry.descriptor.id,
+                original_ordinal: ordinal,
+            };
+            let view = inventory
+                .admit_recovery_selection(
+                    &inventory.empty_view(),
+                    vec![entry.clone()],
+                    &BTreeSet::from([key]),
+                )
+                .unwrap();
+            (entry, key, view)
+        };
+        let (_, previous_key, previous) = issue(&historical, prior);
+        let (next, current_key, active) = issue(&current, selected);
+        assert_ne!(current_key.artifact, previous_key.artifact);
+        let projection = CompilerInputProjection::from_issued_entries(&[next]).unwrap();
+        let extended = active
+            .merge_fixture_selected(&previous, &projection)
+            .unwrap();
+        let context = ExactDeclarationContext::from_facts(DeclarationContextFacts {
+            producer,
+            compiler_support: fixture_compiler_support(
+                projection,
+                extended,
+                &mut PackageInterfaceValidation::default(),
+            ),
+            lexical: Default::default(),
+            source_scope: Default::default(),
+            template_imports: None,
+        })
+        .finish()
+        .unwrap();
+
+        let root = tempfile::tempdir().unwrap();
+        let recorded = encoded_fixture_snapshot(&context);
+        let acquired = capture_compiler_inventory(&context, &root.path().join("products"));
+        let restored = acquired
+            .context_for_expected_snapshot(recorded.root(), &recorded)
+            .unwrap()
+            .finish()
+            .unwrap();
+        for inputs in [context, restored] {
+            // Both selections survive. Only the current role contributes to this wire row.
+            assert_eq!(
+                inputs.artifact_view().selected_native_groups(),
+                BTreeSet::from([previous_key, current_key])
+            );
+            let scratch = tempfile::tempdir_in(root.path()).unwrap();
+            let mut resources = tidepool_extract_cmd::CompilerInputResources::default();
+            let request = ExactCompileContext::new(Arc::new(inputs))
+                .prepare_compilation(scratch.path(), PRODUCER)
+                .unwrap()
+                .materialize(&mut resources)
+                .unwrap();
+            let wire = wire_row(&request, module);
+            assert_eq!(wire.classification, text("compiler-original"));
+            assert_eq!(wire.availability, issued_mode(&[selected]));
+            assert_eq!(wire.selected_ordinals, vec![selected]);
+        }
+    }
+}
+
 #[test]
 fn public_bound_recovery_preserves_selected_full_offer_after_execution_withdrawal() {
     let offer_operation = std::sync::Arc::new(
@@ -10903,38 +11023,16 @@ fn public_bound_recovery_preserves_selected_full_offer_after_execution_withdrawa
         compiler_support: crate::declaration_context::issue_fixture_compiler_support(
             projection.clone(),
             artifacts,
-            &mut offer_validation,
+            // Disk recovery issues fresh physical rows in a separate operation.
+            &mut crate::recovery_artifacts::PackageInterfaceValidation::default(),
         )
         .unwrap(),
         lexical: Default::default(),
         source_scope: Default::default(),
         template_imports: None,
     });
-    let acquire = |context: &ExactDeclarationContext, path: &Path| {
-        std::fs::create_dir_all(path).unwrap();
-        let (products, interfaces) = partition_native_recovery_references(
-            context
-                .materialize_recovery_artifacts(
-                    path,
-                    &context.artifact_view().artifact_ids().into_iter().collect(),
-                )
-                .unwrap(),
-        );
-        let graph = context.snapshot().graph_selection().unwrap();
-        RecoveredArtifactInventory::capture_bound(
-            path,
-            &products,
-            &interfaces,
-            &[],
-            &[],
-            &context.artifact_view().descriptors(),
-            &graph.bindings,
-            &context.artifact_view().binding_dependencies(),
-        )
-        .unwrap()
-    };
     let root = tempfile::tempdir().unwrap();
-    let captured = acquire(&initial, &root.path().join("initial"));
+    let captured = capture_compiler_inventory(&initial, &root.path().join("initial"));
     assert!(
         captured
             .context_all_groups(&[entry.descriptor.id], Vec::new(), &mut offer_validation)
@@ -10998,7 +11096,8 @@ fn public_bound_recovery_preserves_selected_full_offer_after_execution_withdrawa
             store.put_keyed(&cid, &bytes).unwrap();
         }
         let receipt = hydrate_context(&store, receipt.root()).unwrap();
-        let recovered = acquire(&context, &root.path().join(format!("recovered-{index}")));
+        let recovered =
+            capture_compiler_inventory(&context, &root.path().join(format!("recovered-{index}")));
         let mut restored = recovered
             .context_for_expected_snapshot(receipt.root(), &receipt)
             .unwrap();

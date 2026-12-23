@@ -226,6 +226,17 @@ pub struct NativeGroupKey {
     pub original_ordinal: u32,
 }
 
+impl NativeGroupKey {
+    /// Native selections are ordered by certificate, then original ordinal.
+    pub(crate) fn for_artifact(artifact: ArtifactId) -> std::ops::RangeInclusive<Self> {
+        let key = |original_ordinal| Self {
+            artifact,
+            original_ordinal,
+        };
+        key(u32::MIN)..=key(u32::MAX)
+    }
+}
+
 /// Immutable issuer-selected artifacts and executable groups. Decoding these
 /// facts grants no authority; retention checks them against authenticated live
 /// custody and requires their complete exact dependency closure.
@@ -7870,6 +7881,24 @@ pub(crate) struct CompilerArtifactMetadata {
 }
 
 impl CompilerArtifactMetadata {
+    /// A private carrier can supply code without being a compiler role. Even
+    /// equal native bodies can have independent selections under other certificates.
+    pub(crate) fn selected_role_groups(
+        &self,
+        original: &ArtifactEntry,
+    ) -> impl Iterator<Item = &NativeGroupKey> {
+        let id = original.descriptor.id;
+        self.entries
+            .get(&original.descriptor.owner)
+            .filter(|role| role.descriptor.id == id)
+            .into_iter()
+            .flat_map(move |_| {
+                self.retained
+                    .selected_native_groups
+                    .range(NativeGroupKey::for_artifact(id))
+            })
+    }
+
     pub(crate) fn materialization_key(&self) -> [u8; 32] {
         digest(
             &serde_json::to_vec(&(

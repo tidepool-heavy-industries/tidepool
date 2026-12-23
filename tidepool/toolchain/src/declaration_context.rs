@@ -5445,22 +5445,15 @@ impl NativeInputSelection {
         &self,
         projection: &CompilerArtifactMetadata,
     ) -> Result<(), CompileError> {
-        for selected in projection.retained.selected_native_groups.iter() {
-            let Some(entry) = projection
-                .entries
-                .values()
-                .find(|entry| entry.descriptor.id == selected.artifact)
-            else {
-                continue;
-            };
-            let Some(availability) = self.availability.0.get(&selected.artifact) else {
-                continue;
-            };
-            if !availability.permits(selected.original_ordinal) {
-                return Err(failure(format!(
-                    "selected native group is outside issued availability: stage=whole-selected owner={:?} group={selected:?}",
-                    entry.descriptor.owner,
-                )));
+        for availability in self.availability.0.values() {
+            let entry = &availability.original;
+            for selected in projection.selected_role_groups(entry) {
+                if !availability.permits(selected.original_ordinal) {
+                    return Err(failure(format!(
+                        "selected native group is outside issued availability: stage=whole-selected owner={:?} group={selected:?}",
+                        entry.descriptor.owner,
+                    )));
+                }
             }
         }
         Ok(())
@@ -9738,22 +9731,6 @@ impl RetainedArtifactRow {
                 RetainedArtifactPayload::InterfaceOnly => None,
                 RetainedArtifactPayload::Native { product, .. } => Some(product.clone()),
             },
-        }
-    }
-
-    fn native_certification(&self) -> Result<Value, CompileError> {
-        match &self.payload {
-            RetainedArtifactPayload::Native {
-                certification_path,
-                certification_sha256,
-                ..
-            } => Ok(Value::Array(vec![
-                path_value(certification_path)?,
-                text(hex(certification_sha256)),
-            ])),
-            RetainedArtifactPayload::InterfaceOnly => {
-                Err(failure("original certificate anchor is missing"))
-            }
         }
     }
 }
@@ -19785,11 +19762,12 @@ impl PreparedNativeCompilerTransport {
         let compiler_metadata = &compiler.metadata;
         let semantic_sha256 = context.semantic_sha256();
         let selected_rows = retained.selected_rows(metadata);
-        let transported_artifacts = metadata
-            .entries
-            .values()
-            .map(|entry| selected_rows[&entry.descriptor.id].artifact())
-            .collect::<Vec<_>>();
+        let transported = || {
+            metadata
+                .entries
+                .values()
+                .map(|entry| (entry, selected_rows[&entry.descriptor.id]))
+        };
         let selected_bindings = compiler
             .artifacts()
             .selected_native_binding_rows()
@@ -19820,37 +19798,20 @@ impl PreparedNativeCompilerTransport {
             compiler.artifacts(),
             &group_rows,
         )?);
-        let artifacts_by_owner = transported_artifacts
-            .iter()
-            .map(|artifact| {
-                (
-                    (
-                        artifact.interface.unit.as_str(),
-                        artifact.interface.module.as_str(),
-                    ),
-                    artifact,
-                )
-            })
-            .collect::<BTreeMap<_, _>>();
         let execution_scope = retained
             .execution_scope
             .as_ref()
             .map(|scope| compiler_execution_scope(scope, compiler_metadata))
             .transpose()?;
-        // Compiler role membership gates which owners this request issues, but
-        // the executable product belongs to the transported row. Re-deriving
-        // the role from the compiler's metadata demoted an owner that is both
-        // a compiler-role interface and an advertised private-native original,
-        // leaving its native group without a product anchor downstream.
-        let artifacts = transported_artifacts
-            .iter()
-            .filter(|artifact| {
-                compiler_metadata.entries.contains_key(&identity(
-                    &artifact.interface.unit,
-                    &artifact.interface.module,
-                ))
+        // A compiler interface may also carry a private native original.
+        // The role chooses membership, the transported row supplies the product.
+        let artifacts = transported()
+            .filter(|(entry, _)| {
+                compiler_metadata
+                    .entries
+                    .contains_key(&entry.descriptor.owner)
             })
-            .cloned()
+            .map(|(_, row)| row.artifact())
             .collect::<Vec<_>>();
         let fields = vec![
             text("TPEXACTSCOPE"),
@@ -19858,10 +19819,9 @@ impl PreparedNativeCompilerTransport {
             text(hex(&semantic_sha256)),
             text(producer.hex()),
             Value::Array(
-                transported_artifacts
-                    .iter()
-                    .map(|artifact| {
-                        let iface = &artifact.interface;
+                transported()
+                    .map(|(entry, row)| {
+                        let iface = &row.interface;
                         let packages = iface.path.with_extension("hi.packages");
                         Ok(Value::Array(vec![
                             text(&iface.unit),
@@ -19878,15 +19838,8 @@ impl PreparedNativeCompilerTransport {
                                     .collect(),
                             ),
                             path_value(&packages)?,
-                            text(hex(&metadata.entries
-                                [&identity(&iface.unit, &iface.module)]
-                                .descriptor
-                                .package_imports_sha256)),
-                            selected_rows[&metadata.entries[&identity(&iface.unit, &iface.module)]
-                                .descriptor
-                                .id]
-                                .interface_evidence
-                                .clone(),
+                            text(hex(&entry.descriptor.package_imports_sha256)),
+                            row.interface_evidence.clone(),
                         ]))
                     })
                     .collect::<Result<Vec<_>, CompileError>>()?,
@@ -19906,32 +19859,22 @@ impl PreparedNativeCompilerTransport {
                     .collect(),
             ),
             Value::Array(
-                metadata
-                    .entries
-                    .values()
-                    .filter_map(|entry| match &entry.payload {
-                        ArtifactPayload::Original(product) => Some(product),
+                transported()
+                    .filter_map(|(entry, row)| match &entry.payload {
+                        ArtifactPayload::Original(product) => Some((entry, product, row)),
                         _ => None,
                     })
-                    .map(|product| {
+                    .map(|(entry, product, row)| {
                         let owner = product.owner();
-                        let artifact = artifacts_by_owner
-                            .get(&(owner.unit.as_str(), owner.module.as_str()))
-                            .and_then(|artifact| artifact.product.as_ref())
-                            .ok_or_else(|| failure("original product anchor is missing"))?;
-                        let selected = metadata.entries[&identity(&owner.unit, &owner.module)]
-                            .descriptor
-                            .id;
-                        let independent = compiler_metadata
-                            .entries
-                            .get(&identity(&owner.unit, &owner.module))
-                            .is_some_and(|entry| entry.descriptor.id == selected);
-                        let census = groups
-                            .iter()
-                            .filter(|group| independent && group.owner() == owner)
-                            .map(PendingCertifiedGroup::group)
-                            .collect::<Vec<_>>();
-                        let availability = selected_native.availability.0[&selected].as_ref();
+                        let RetainedArtifactPayload::Native {
+                            product: artifact,
+                            certification_path,
+                            certification_sha256,
+                        } = &row.payload
+                        else {
+                            return Err(failure("original product anchor is missing"));
+                        };
+                        let availability = &selected_native.availability.0[&entry.descriptor.id];
                         let mode = match &availability.mode {
                             NativeTransportMode::Full => Value::Array(vec![text("full-carrier")]),
                             NativeTransportMode::IssuedGroups => Value::Array(vec![
@@ -19953,15 +19896,15 @@ impl PreparedNativeCompilerTransport {
                             text(hex(&owner.product_sha256)),
                             path_value(&artifact.path)?,
                             Value::Array(
-                                census
-                                    .into_iter()
-                                    .map(|group| Value::Integer(group.original_ordinal().into()))
+                                compiler_metadata
+                                    .selected_role_groups(entry)
+                                    .map(|group| Value::Integer(group.original_ordinal.into()))
                                     .collect(),
                             ),
-                            selected_rows[&metadata.entries[&identity(&owner.unit, &owner.module)]
-                                .descriptor
-                                .id]
-                                .native_certification()?,
+                            Value::Array(vec![
+                                path_value(certification_path)?,
+                                text(hex(certification_sha256)),
+                            ]),
                             mode,
                             text(match availability.classification {
                                 NativeInputClassification::CompilerRole => "compiler-original",

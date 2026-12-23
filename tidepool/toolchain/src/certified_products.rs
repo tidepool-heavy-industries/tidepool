@@ -12812,15 +12812,9 @@ pub(crate) fn validate_available_originals_with_validation(
                 }
             }
         }
-        let own = advertised.range(
-            crate::artifact_inventory::NativeGroupKey {
-                artifact: original,
-                original_ordinal: 0,
-            }..=crate::artifact_inventory::NativeGroupKey {
-                artifact: original,
-                original_ordinal: u32::MAX,
-            },
-        );
+        let own = advertised.range(crate::artifact_inventory::NativeGroupKey::for_artifact(
+            original,
+        ));
         let roots = own
             .copied()
             .chain(closure.iter().copied())
