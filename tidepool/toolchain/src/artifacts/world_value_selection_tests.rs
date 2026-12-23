@@ -1929,6 +1929,7 @@ fn real_host_json_interfaces_reuse_prepared_type_backing_and_compile_a_consumer(
         original.items()[0].native().unwrap(),
     )
     .unwrap();
+    assert_observation_type_retirement(&world, None, &prototype);
     let directory = test_support::compiler_input_directory().unwrap();
     let warmed = prototype
         .type_interfaces()
@@ -2003,11 +2004,14 @@ fn real_host_json_interfaces_reuse_prepared_type_backing_and_compile_a_consumer(
         receiver_paths, sender_paths,
         "the two acquisitions must be distinguishable"
     );
-    let recipient = world
-        .with_imported_type_interfaces(&[restored])
-        .unwrap()
-        .prepare_host_types(std::slice::from_ref(&prototype))
-        .unwrap();
+    let recipient = world.with_imported_type_interfaces(&[restored]).unwrap();
+    let recipient = assert_observation_type_retirement(
+        &recipient,
+        Some(recipient.host_binding_context()),
+        &prototype,
+    )
+    .prepare_host_types(std::slice::from_ref(&prototype))
+    .unwrap();
 
     let mut interfaces = Vec::new();
     let prepared = world
@@ -2133,9 +2137,11 @@ fn real_host_json_interfaces_reuse_prepared_type_backing_and_compile_a_consumer(
                 ),
             ],
         )?;
+        let released =
+            assert_observation_type_retirement(visible.world(), None, interface.prototype());
         let checked = prepare_checked_with_template(
             &endpoint,
-            visible.world(),
+            &released,
             &source,
             "let observed = TidepoolHostJson.Array [hostFirst, hostSecond]".into(),
             None,
@@ -2147,6 +2153,61 @@ fn real_host_json_interfaces_reuse_prepared_type_backing_and_compile_a_consumer(
     let consumer = prepared.seal(&admission).unwrap();
     assert_eq!(consumer.items().len(), 1);
     assert!(consumer.items()[0].native().is_some());
+}
+
+/// The same TYPE owners can also occur in live checked values. Their separate
+/// witnesses must survive even when the primary no longer selects those owners.
+fn assert_observation_type_retirement(
+    world: &Arc<CompilerWorld>,
+    scope: Option<&crate::declaration_context::ExactDeclarationContext>,
+    prototype: &Arc<crate::checked_cell::ExactHostBindingPrototype>,
+) -> Arc<CompilerWorld> {
+    use crate::compiler_world::{WorldObservationProfile, WorldObservationScaffold};
+    let scaffold = |fragment: &'static str, input| {
+        Arc::new(
+            WorldObservationScaffold::new(
+                WorldObservationProfile::Workbench,
+                Arc::from(fragment),
+                Vec::new(),
+                None,
+                input,
+            )
+            .unwrap(),
+        )
+    };
+    let observation = scaffold(
+        "sessionInput :: TidepoolActivationInput\nsessionInput = undefined\n",
+        Some(prototype.clone()),
+    );
+    let observed = world
+        .with_observation_scaffold(scope, Some(observation.clone()))
+        .unwrap();
+    assert!(!observed.host_binding_context().compiler_roles().is_empty());
+    assert!(Arc::ptr_eq(
+        &observed,
+        &observed
+            .with_observation_scaffold(scope, Some(observation))
+            .unwrap()
+    ));
+    // Ordinary cells still supply a scaffold after the request has ended.
+    let ordinary = scaffold("ordinaryObservation = ()", None);
+    let fresh = world
+        .with_observation_scaffold(scope, Some(ordinary.clone()))
+        .unwrap();
+    let replaced = observed
+        .with_observation_scaffold(scope, Some(ordinary))
+        .unwrap();
+    assert_eq!(replaced.logical_id(), fresh.logical_id());
+    let released = observed.with_observation_scaffold(scope, None).unwrap();
+    assert!(released
+        .host_binding_context()
+        .same_authenticated_context(world.host_binding_context()));
+    assert_eq!(
+        released.logical_id(),
+        world.logical_id(),
+        "retiring a private annotation must restore the original cold primary"
+    );
+    released
 }
 
 fn checked_value_successor(

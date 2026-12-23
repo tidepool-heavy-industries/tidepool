@@ -1352,6 +1352,33 @@ impl CompilerWorldLexicalSurface {
             .flat_map(|scaffold| scaffold.type_interfaces())
     }
 
+    /// Incremental TYPE import anchors every existing owner. Once an observation
+    /// contributes rows, changing its issuers must select the whole new batch
+    /// against the scope again, even when neither request imports a facade.
+    fn can_extend_primary_from(&self, previous: &Self) -> bool {
+        if !same_declaration_projections(&self.request_publications, &previous.request_publications)
+        {
+            return false;
+        }
+        fn selections(
+            lexical: &CompilerWorldLexicalSurface,
+        ) -> impl Iterator<Item = &crate::artifact_inventory::CompilerSourceSupport> {
+            lexical
+                .observation_type_interfaces()
+                .map(|types| types.compiler_source_support())
+                .filter(|support| !support.compiler_roles().is_empty())
+        }
+        let mut prior = selections(previous).peekable();
+        if prior.peek().is_none() {
+            return true;
+        }
+        let mut next = selections(self);
+        prior.all(|old| {
+            next.next()
+                .is_some_and(|new| std::ptr::eq(old, new) || old.same_selected_acquisitions(new))
+        }) && next.next().is_none()
+    }
+
     /// Complete Haskell import statements used to render compiler source.
     /// This checks statement framing and size; the compiler parses the syntax.
     /// Source publication requires its selected context's lexical proof.
@@ -2321,10 +2348,7 @@ impl CompilerWorld {
             .clone()
             .with_observation(observation)?;
         let prior = &self.restoration;
-        if !same_declaration_projections(
-            &prior.inputs.lexical.request_publications,
-            &lexical.request_publications,
-        ) {
+        if !lexical.can_extend_primary_from(&prior.inputs.lexical) {
             // A new request replaces its private selection. Rebuild from the scope
             // owner's current primary while preserving completion custody for live values.
             let mut inputs = prior.inputs.clone();
