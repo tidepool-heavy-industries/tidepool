@@ -274,7 +274,7 @@ import Tidepool.OriginalProductRoots (reconcileOriginalProducts, unrecoveredExac
 import Tidepool.PackageWitness (observationPackageSource, PackageImportEvidence(..), PackageImportRoot(..), encodePackageImports, emptyPackageImports, decodeCapturedPackageImports, readPackageImports, revalidatePackageImports
   , packageImportRoot, validatePackageImportRoot, withPackageRootObservations
   , packageImportRootWithin, validatePackageImportRootWithin)
-import Tidepool.PreparedStg (pmModule, pmCoverage, pmBindings, pmOriginalTopNames, pmYieldSites, pmSiteRejections)
+import Tidepool.PreparedStg (pmModule, pmCoverage, pmBindings, preparedBindingsWithOrdinals, pmOriginalTopNames, pmYieldSites, pmSiteRejections)
 import Tidepool.FatIface (ExactInterfaceFailure(..), readCapturedDefiningInterface, readPackageInterface, newOwnerInterfaceCache, freezeOwnerInterfaceCache, lookupOwnerPackageCatalog)
 import Tidepool.Session (SessionScope(..), emptySessionScope, capturedSessionCompilerProduct, injectSessionScopeWithCaptures, renderSessionModule
   , preparedResumeTargetName, preparedApplyEntryTargetName, preparedApplyValueTargetName)
@@ -3101,8 +3101,8 @@ originalConstructorMetadataClosure effects = withTiming $ withScratch $ \work ->
   -- Resolve the real defining Id from this compilation's prepared owners.
   sibling <- maybe (fail "site closure control lacks the actual typed currentRequest sibling") pure
     (Map.lookup "Tidepool.Agent.Reply.Internal.currentRequest" (Map.unions (map pmSitedSiblings modules)))
-  let actualFloatedOrdinals = [fromIntegral ordinal
-        | (ordinal,(binding,_)) <- zip [0 :: Int ..] (pmBindings requestPrepared)
+  let actualFloatedOrdinals = [ordinal
+        | (ordinal,(binding,_)) <- preparedBindingsWithOrdinals requestPrepared
         , any ((`Set.notMember` pmOriginalTopNames requestPrepared) . varName) (topBinders binding)
         , any ((== varName sibling) . varName)
             (preparedImportedIds (extractPreparedFacts requestOwner [binding]))]
@@ -3115,8 +3115,8 @@ originalConstructorMetadataClosure effects = withTiming $ withScratch $ \work ->
       && all (any ((`Set.member` Set.fromList (map ysSite expectedSites)) . siteId)
             . projectedSites . projectedBody) floatedGroups) $
     fail "captured floated original closure lacks its source owner's issued site/type graph"
-  let independentOrdinals = Set.fromList [fromIntegral ordinal
-        | (ordinal,(binding,_)) <- zip [0 :: Int ..] (pmBindings requestPrepared)
+  let independentOrdinals = Set.fromList [ordinal
+        | (ordinal,(binding,_)) <- preparedBindingsWithOrdinals requestPrepared
         , any ((`elem` ["continue","independent"]) . getOccString) (topBinders binding)]
   unless (Set.size independentOrdinals == 2
       && any ((== "invalid") . getOccString . srBinder) (pmSiteRejections requestPrepared)) $

@@ -23,7 +23,7 @@ import Tidepool.ExecutionProjection
 import Tidepool.ExecutionSchema
 import Tidepool.ExecutionEncode (encodeWireProgram, encodeProjectedGroup)
 import Tidepool.PreparedSites (SiteRejection(..))
-import Tidepool.PreparedStg (pmModule, pmBindings, pmYieldSites, pmSiteRejections)
+import Tidepool.PreparedStg (pmModule, preparedBindingsWithOrdinals, pmYieldSites, pmSiteRejections)
 
 progressBoundaryChecks :: FilePath -> IO ()
 progressBoundaryChecks effects = bracket scratch removeDirectoryRecursive $ \work -> do
@@ -98,7 +98,7 @@ progressBoundaryChecks effects = bracket scratch removeDirectoryRecursive $ \wor
     [Right values] -> pure values
     _ -> fail "unrelated raw group discarded the safe original product"
   safeOrdinal <- case
-    [fromIntegral ordinal | (ordinal, (binding, _)) <- zip [0 :: Int ..] (pmBindings prepared)
+    [ordinal | (ordinal, (binding, _)) <- preparedBindingsWithOrdinals prepared
     , any ((== "safeSibling") . getOccString) (topBinders binding)] of
     [ordinal] -> pure ordinal
     _ -> fail "safe original sibling lost its defining group"
