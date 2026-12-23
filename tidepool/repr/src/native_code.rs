@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::execution_schema::{
-    encoding::hash_projected_group, CertifiedGroupCode, DefinitionsView, InventoryOperation,
+    encoding::hash_package_group, CertifiedGroupCode, DefinitionsView, InventoryOperation,
     PackageGroupCode, ParseError, SymbolIdentity, ValueId,
 };
 
@@ -49,7 +49,7 @@ impl NativeCodeBody {
         .exported_values()
     }
     fn key(&self, operation: &InventoryOperation) -> Result<NativeCodeBodyKey, NativeCodeError> {
-        let (nominal, group) = match self {
+        let (nominal, definitions_sha256) = match self {
             Self::Home(code) => {
                 let owner = code.owner();
                 operation.charge(owner.unit.len().saturating_add(owner.module.len()))?;
@@ -64,7 +64,7 @@ impl NativeCodeBody {
                         },
                         original_ordinal: code.original_ordinal(),
                     },
-                    code.projected_group(),
+                    *code.projected_group().fragment_sha256(),
                 )
             }
             Self::Package(code) => {
@@ -106,13 +106,13 @@ impl NativeCodeBody {
                         },
                         definitions,
                     },
-                    code.projected_group(),
+                    hash_package_group(code, operation)?,
                 )
             }
         };
         Ok(NativeCodeBodyKey {
             nominal,
-            definitions_sha256: hash_projected_group(group, operation)?,
+            definitions_sha256,
         })
     }
 }

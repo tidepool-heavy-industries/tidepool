@@ -180,6 +180,17 @@ fn module_framing_normalizes_outer_widths_and_preserves_opaque_group_bytes() {
     assert_eq!(products[0].interface, [0x42, 0x00, 0xff]);
     assert_eq!(products.len(), 1);
     assert_eq!(products[0].framing(), singleton);
+    use sha2::{Digest, Sha256};
+    let projection = &products[0].groups[0];
+    assert_eq!(
+        *projection.fragment_sha256(),
+        <[u8; 32]>::from(Sha256::digest(&opaque))
+    );
+    assert_eq!(encoding::encode_projected_group(projection), group);
+    assert_ne!(
+        *projection.fragment_sha256(),
+        <[u8; 32]>::from(Sha256::digest(&group))
+    );
     let Value::Array(header) = ciborium::de::from_reader(products[0].framing()).unwrap() else {
         unreachable!()
     };

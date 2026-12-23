@@ -1229,11 +1229,18 @@ pub enum ImportOwner {
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub struct ProjectedGroup {
     original_ordinal: u32,
+    fragment_sha256: [u8; 32],
     binders: SharedContent<Vec<SymbolIdentity>>,
     definitions: SharedContent<ProgramDefinitions>,
 }
 
 impl ProjectedGroup {
+    /// SHA-256 of the exact TPGRP bytes admitted with this immutable projection.
+    /// Equivalent CBOR encodings can have different commitments.
+    pub fn fragment_sha256(&self) -> &[u8; 32] {
+        &self.fragment_sha256
+    }
+
     pub fn definitions(&self) -> DefinitionsView<'_> {
         DefinitionsView::from(self.definitions.as_ref())
     }
@@ -1377,19 +1384,43 @@ pub struct PackageCodeOwner {
 }
 
 /// Entry-free package definitions without HOME source or literal authority.
-#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+#[derive(Clone, Debug)]
 pub struct PackageGroupCode {
     owner: Arc<PackageCodeOwner>,
     group: ProjectedGroup,
 }
 
+impl PartialEq for PackageGroupCode {
+    fn eq(&self, other: &Self) -> bool {
+        self.identity() == other.identity()
+    }
+}
+impl Eq for PackageGroupCode {}
+impl std::hash::Hash for PackageGroupCode {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.identity().hash(state);
+    }
+}
+
 impl PackageGroupCode {
+    // A package subset may renumber its groups. Neither that ordinal nor
+    // the transport encoding changes the package definitions.
+    fn identity(
+        &self,
+    ) -> (
+        &PackageCodeOwner,
+        &SharedContent<Vec<SymbolIdentity>>,
+        &SharedContent<ProgramDefinitions>,
+    ) {
+        (&self.owner, &self.group.binders, &self.group.definitions)
+    }
+
     pub(crate) fn projected_group(&self) -> &ProjectedGroup {
         &self.group
     }
     /// Validate the structural owner and export inventory. Product
     /// authentication and dependency selection belong to the package issuer.
-    pub fn admit(owner: PackageCodeOwner, mut group: ProjectedGroup) -> Result<Self, ParseError> {
+    pub fn admit(owner: PackageCodeOwner, group: ProjectedGroup) -> Result<Self, ParseError> {
         group.validate_code_owner(&owner.unit, &owner.module)?;
         if group
             .globals()
@@ -1400,8 +1431,6 @@ impl PackageGroupCode {
                 "package group cannot capture machine-local import generations".into(),
             ));
         }
-        // A package subset can renumber groups without changing their code.
-        group.original_ordinal = 0;
         Ok(Self {
             owner: Arc::new(owner),
             group,
@@ -1569,8 +1598,11 @@ fn parse_projected_group_with_budget(
             "projected group binder".into(),
         ));
     }
+    use sha2::{Digest, Sha256};
+    budget.charge(bytes.len())?;
     Ok(ProjectedGroup {
         original_ordinal,
+        fragment_sha256: Sha256::digest(bytes).into(),
         binders: SharedContent::new(binders),
         definitions: SharedContent::new(definitions),
     })
@@ -2442,6 +2474,13 @@ mod certified_exports_tests {
         let mut group = testing::projected_group(wire, 11).unwrap();
         group.binders =
             SharedContent::new(expected.iter().map(|(binder, _)| binder.clone()).collect());
+        group.fragment_sha256 = encoding::canonical_group_sha256(
+            group.original_ordinal,
+            group.binders(),
+            group.definitions(),
+            None,
+        )
+        .unwrap();
         (group, expected)
     }
 

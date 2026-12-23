@@ -24,11 +24,14 @@ proptest! {
         let encoded = encode_projected_group(&group);
         prop_assert_eq!(&encoded, &legacy::encode_projected_group(&group));
         prop_assert_eq!(parse_projected_group(&encoded, &requirements, DecodeLimits::default()).unwrap(), group.clone());
+        let expected = <[u8;32]>::from(Sha256::digest(&encoded));
+        prop_assert_eq!(*group.fragment_sha256(), expected);
+        let digest = |operation: &InventoryOperation| operation.with_budget(|budget| canonical_group_sha256(ordinal, group.binders(), group.definitions(), Some(budget)));
         let operation = InventoryOperation::new(InventoryDecodeLimits { max_work: encoded.len(), ..Default::default() });
-        prop_assert_eq!(hash_projected_group(&group, &operation).unwrap(), <[u8;32]>::from(Sha256::digest(&encoded)));
+        prop_assert_eq!(digest(&operation).unwrap(), expected);
         prop_assert_eq!(operation.work_usage().unwrap(), (encoded.len(), 0));
         let short = InventoryOperation::new(InventoryDecodeLimits { max_work: encoded.len()-1, ..Default::default() });
-        prop_assert!(matches!(hash_projected_group(&group, &short), Err(ParseError::LimitExceeded("work"))));
+        prop_assert!(matches!(digest(&short), Err(ParseError::LimitExceeded("work"))));
         prop_assert!(short.work_usage().unwrap().0 <= encoded.len()-1);
     }
 }
