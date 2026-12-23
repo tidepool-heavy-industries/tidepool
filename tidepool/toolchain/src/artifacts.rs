@@ -3221,17 +3221,12 @@ fn admit_native_target_products(
         baseline,
         validation,
     )?);
-    let package_closure = package_catalog.select(
+    let package_interfaces = package_catalog.certify_target(
+        prepared,
         selected_groups.groups(),
         selected_target.imports(),
-        &validation.inventory,
-    )?;
-    let package_interfaces = certified_products::certify_target_package_interfaces_with_validation(
-        prepared,
-        &package_closure,
         validation,
-    )
-    .map_err(compiler_evidence_failure)?;
+    )?;
     timing::record_stage_with_owners(
         timing::NO_NODE,
         timing::NO_ROUND,
@@ -3304,14 +3299,8 @@ fn validate_activation_preview_output_context(
 }
 
 struct PackageInterfaceCatalog<'a> {
-    current: std::borrow::Cow<
-        'a,
-        BTreeMap<(String, String), certified_products::PackageInterfaceWitness>,
-    >,
-    interfaces: std::borrow::Cow<
-        'a,
-        BTreeMap<(String, String), certified_products::PackageInterfaceWitness>,
-    >,
+    observed: &'a BTreeMap<(String, String), certified_products::PackageInterfaceWitness>,
+    held: std::borrow::Cow<'a, certified_products::InheritedPackageInterfaces>,
 }
 
 impl certified_products::PackageInterfaceLookup for PackageInterfaceCatalog<'_> {
@@ -3319,23 +3308,24 @@ impl certified_products::PackageInterfaceLookup for PackageInterfaceCatalog<'_> 
         &self,
         owner: &(String, String),
     ) -> Option<certified_products::PackageInterfaceRef<'_>> {
-        self.current
+        self.held
             .get(owner)
-            .or_else(|| self.interfaces.get(owner))
-            .map(certified_products::PackageInterfaceRef::Observed)
+            .map(|token| certified_products::PackageInterfaceRef::Held(token))
+            .or_else(|| self.observed.lookup(owner))
     }
 }
 
 impl PackageInterfaceCatalog<'_> {
-    /// Availability supports owner admission; only authenticated target imports
-    /// and selected native imports transfer inherited package authority.
-    pub fn select(
+    /// Fresh additions are target evidence. A repeated observation verifies
+    /// the current file but transfers held authority only on actual demand.
+    fn certify_target(
         &self,
+        target: &Arc<PreparedProgram>,
         groups: &[certified_products::PendingCertifiedGroup],
         target_imports: &[certified_products::PendingImportOwner],
-        operation: &tidepool_repr::execution_schema::InventoryOperation,
-    ) -> Result<BTreeMap<(String, String), certified_products::PackageInterfaceWitness>, CompileError>
-    {
+        validation: &mut crate::recovery_artifacts::PackageInterfaceValidation,
+    ) -> Result<certified_products::CertifiedTargetPackageInterfaces, CompileError> {
+        let operation = &validation.inventory;
         let mut demanded = BTreeMap::new();
         for import in groups
             .iter()
@@ -3369,47 +3359,20 @@ impl PackageInterfaceCatalog<'_> {
                 ));
             }
         }
-        for (owner, witness) in self.current.iter() {
-            certified_products::charge_package_copy(owner, witness, operation)
-                .map_err(compiler_evidence_failure)?;
-        }
-        let mut selected = self.current.as_ref().clone();
-        for (owner, digest) in demanded {
-            let witness = self
-                .current
-                .get(&owner)
-                .or_else(|| self.interfaces.get(&owner))
-                .filter(|witness| witness.sha256 == digest)
-                .ok_or_else(|| {
-                    tracing::debug!(
-                        target: "tidepool::artifacts::package_selection",
-                        ?owner,
-                        requested_sha256 = ?digest,
-                        current_sha256 = ?self.current.get(&owner).map(|witness| witness.sha256),
-                        inherited_sha256 = ?self.interfaces.get(&owner).map(|witness| witness.sha256),
-                        current_path = ?self.current.get(&owner).map(|witness| &witness.selected_path),
-                        inherited_path = ?self.interfaces.get(&owner).map(|witness| &witness.selected_path),
-                        demanding_groups = ?groups.iter().filter(|group| group.imports().iter().any(|import|
-                            matches!(import, certified_products::PendingImportOwner::Package { unit, module, interface_digest, .. }
-                                if (&owner.0, &owner.1, &digest) == (unit, module, interface_digest))))
-                            .map(|group| (group.owner(), group.group().original_ordinal(), group.origin()))
-                            .collect::<Vec<_>>(),
-                        target_demand = target_imports.iter().any(|import|
-                            matches!(import, certified_products::PendingImportOwner::Package { unit, module, interface_digest, .. }
-                                if (&owner.0, &owner.1, &digest) == (unit, module, interface_digest))),
-                        "selected target package interface unavailable",
-                    );
-                    CompileError::ExtractFailed(
-                        "target package demand lacks matching available interface".into(),
-                    )
-                })?;
-            if !selected.contains_key(&owner) {
-                certified_products::charge_package_copy(&owner, witness, operation)
-                    .map_err(compiler_evidence_failure)?;
-                selected.insert(owner, witness.clone());
+        for (owner, witness) in self.observed {
+            if self.held.contains_key(owner) || demanded.contains_key(owner) {
+                continue;
             }
+            operation
+                .reserve::<((String, String), [u8; 32], [usize; 4])>(1)
+                .map_err(|error| compiler_evidence_failure(error.into()))?;
+            operation
+                .charge(owner.0.len() + owner.1.len())
+                .map_err(|error| compiler_evidence_failure(error.into()))?;
+            demanded.insert(owner.clone(), witness.sha256);
         }
-        Ok(selected)
+        certified_products::certify_demanded_package_interfaces(target, demanded, self, validation)
+            .map_err(compiler_evidence_failure)
     }
 }
 
@@ -3418,8 +3381,8 @@ fn segment_package_availability<'a>(
     additions: &'a BTreeMap<(String, String), certified_products::PackageInterfaceWitness>,
 ) -> PackageInterfaceCatalog<'a> {
     PackageInterfaceCatalog {
-        current: std::borrow::Cow::Borrowed(additions),
-        interfaces: std::borrow::Cow::Owned(originals.package_witnesses()),
+        observed: additions,
+        held: std::borrow::Cow::Borrowed(originals.package_availability()),
     }
 }
 
@@ -3428,23 +3391,15 @@ fn package_availability_with_validation<'a>(
     certified: &certified_products::CertifiedProducts,
     validation: &mut crate::recovery_artifacts::PackageInterfaceValidation,
 ) -> Result<PackageInterfaceCatalog<'a>, CompileError> {
-    let reconciled = certified_products::reconcile_ordinary_package_interfaces(
+    let held = certified_products::reconcile_ordinary_package_interfaces(
         &certified.recovery_products,
         packages,
         validation,
     )
     .map_err(compiler_evidence_failure)?;
-    let (mut interfaces, decisions) = reconciled.into_parts();
-    let mut current = BTreeMap::new();
-    for decision in &decisions {
-        interfaces.insert(decision.owner().clone(), decision.selected().clone());
-        if decision.is_new() {
-            current.insert(decision.owner().clone(), decision.selected().clone());
-        }
-    }
     Ok(PackageInterfaceCatalog {
-        current: std::borrow::Cow::Owned(current),
-        interfaces: std::borrow::Cow::Owned(interfaces),
+        observed: packages,
+        held: std::borrow::Cow::Owned(held),
     })
 }
 
@@ -4828,19 +4783,13 @@ fn compile_invocation_inner(
                         }),
                         &mut validation,
                     )?);
-                let package_closure = package_catalog.select(
+                target.package_interfaces = package_catalog.certify_target(
+                    target.prepared.prepared_shared(),
                     selected_groups.groups(),
                     selected_target.imports(),
-                    &validation.inventory,
+                    &mut validation,
                 )?;
                 target.pending_imports = selected_target.imports().to_vec();
-                target.package_interfaces =
-                    certified_products::certify_target_package_interfaces_with_validation(
-                        target.prepared.prepared_shared(),
-                        &package_closure,
-                        &mut validation,
-                    )
-                    .map_err(compiler_evidence_failure)?;
                 let native_inputs = selected_target
                     .with_certified_groups(Arc::clone(&selected_groups))?
                     .link_native_target(
@@ -9102,35 +9051,18 @@ mod module_product_tests {
             |_, _, _| {},
         )
         .unwrap();
-        let inherited = certified_products::inherited_package_witnesses_with_validation(
-            &compiled.recovery_products,
-            &mut crate::recovery_artifacts::PackageInterfaceValidation::default(),
-        )
-        .unwrap();
-        let (owner, selected) = inherited
+        let (owner, token) = compiled
+            .recovery_products
             .iter()
+            .flat_map(|product| product.original_native().package_interfaces().iter())
             .next()
-            .expect("a tuple program retains its package interface");
-        let token = compiled.recovery_products.iter().find_map(|product| {
-            product
-                .original_native()
-                .package_interfaces()
-                .get(owner)
-                .filter(|token| token.sha256() == &selected.sha256)
-                .cloned()
-        });
-        let token = token.expect("the real compiler output retains package custody");
-
-        // The producer's captured copy, not an ambient GHC path, is the first
-        // issued location. Remove it after retaining the exact token bytes.
-        std::fs::remove_file(&selected.selected_path)
-            .expect("remove the completed transaction's package copy");
+            .expect("the real compiler output retains package custody");
         let retained = tempfile::tempdir().unwrap();
         let relocated = retained.path().join("External.hi");
         std::fs::write(&relocated, token.bytes().as_ref()).unwrap();
         let observed = certified_products::PackageInterfaceWitness {
             selected_path: relocated.clone(),
-            sha256: selected.sha256,
+            sha256: *token.sha256(),
         };
         let certified = certified_products::CertifiedProducts {
             home_contracts: None,
@@ -9141,57 +9073,38 @@ mod module_product_tests {
             retained_core_products: Default::default(),
         };
         let mut validation = crate::recovery_artifacts::PackageInterfaceValidation::default();
-        let receipt = BTreeMap::from([(owner.clone(), observed.clone())]);
-        let reconciled = certified_products::reconcile_ordinary_package_interfaces(
-            &compiled.recovery_products,
-            &receipt,
-            &mut validation,
-        )
-        .unwrap();
-        let [reuse] = reconciled.decisions() else {
-            panic!("one ordinary package observation expected");
-        };
-        assert_eq!(
-            reuse.kind(),
-            certified_products::PackageInterfaceSelectionKind::Reuse
-        );
-        assert_eq!(reuse.selected(), selected);
-        assert_eq!(reuse.observed(), &observed);
-        assert!(reuse
-            .token()
-            .is_some_and(|token| token.sha256() == &selected.sha256));
-        assert!(matches!(
-            reuse.issuer(),
-            Some(certified_products::PackageInterfaceIssuer::Original(issuer))
-                if compiled
-                    .recovery_products
-                    .iter()
-                    .any(|product| product.owner() == issuer)
-        ));
-
-        let mut validation = crate::recovery_artifacts::PackageInterfaceValidation::default();
+        let receipt = BTreeMap::from([(owner.clone(), observed)]);
         let catalog =
             package_availability_with_validation(&receipt, &certified, &mut validation).unwrap();
-        assert!(catalog.current.is_empty());
-        assert_eq!(&catalog.interfaces[owner], selected);
+        assert!(Arc::ptr_eq(&catalog.held[owner], token));
+        std::fs::remove_file(relocated).unwrap();
+        let target = compiled.targets["value"].prepared.prepared_shared();
+        let undemanded = catalog
+            .certify_target(target, &[], &[], &mut validation)
+            .unwrap();
+        assert_eq!(undemanded.interface_digest(&owner.0, &owner.1), None);
 
         let binder = tidepool_repr::execution_schema::SymbolIdentity {
             unit: owner.0.clone(),
             ..testing::identity(&owner.1, "entry")
         };
         let selected_for_target = catalog
-            .select(
+            .certify_target(
+                target,
                 &[],
                 &[certified_products::PendingImportOwner::Package {
                     unit: owner.0.clone(),
                     module: owner.1.clone(),
                     binder,
-                    interface_digest: selected.sha256,
+                    interface_digest: *token.sha256(),
                 }],
-                &validation.inventory,
+                &mut crate::recovery_artifacts::PackageInterfaceValidation::default(),
             )
             .unwrap();
-        assert_eq!(&selected_for_target[owner], selected);
+        assert_eq!(
+            selected_for_target.interface_digest(&owner.0, &owner.1),
+            Some(*token.sha256())
+        );
     }
 
     #[test]
@@ -9225,11 +9138,7 @@ mod module_product_tests {
             .iter()
             .find(|product| product.owner().module == "PackageConsumer")
             .unwrap();
-        let selected = certified_products::inherited_package_witnesses_with_validation(
-            std::slice::from_ref(product),
-            &mut crate::recovery_artifacts::PackageInterfaceValidation::default(),
-        )
-        .unwrap();
+        let selected = product.original_native().package_interfaces();
         assert!(
             !selected.is_empty(),
             "producer must actually select package interfaces"
@@ -9259,19 +9168,13 @@ mod module_product_tests {
             .iter()
             .find(|(owner, _)| owner.1 == "Data.Char")
             .expect("compiler must issue the imported facade");
-        assert!(!selected.contains_key(source_owner));
+        assert!(selected.get(source_owner).is_none());
         assert!(matches!(
             validate_imports(product.original_native().package_interfaces()),
             Err(crate::recovery_artifacts::RecoveryArtifactError::InvalidPackageImports(path))
                 if &path == source_path
         ));
 
-        for witness in selected.values() {
-            // Diagnostic mode can retain the issuing transaction's scratch.
-            if witness.selected_path.exists() {
-                std::fs::remove_file(&witness.selected_path).unwrap();
-            }
-        }
         drop(first);
         let next =
             compile(2).expect("reopen cached HOME with its retained package interface tokens");

@@ -258,13 +258,14 @@ fn select_original_groups(
 }
 
 fn selected_package_closure(
+    target: &Arc<PreparedProgram>,
     current: &BTreeMap<(String, String), PackageInterfaceWitness>,
     certified: &CapturedProducts,
     groups: &[certified_products::PendingCertifiedGroup],
     validation: &mut PackageInterfaceValidation,
-) -> Result<BTreeMap<(String, String), PackageInterfaceWitness>, CompileError> {
+) -> Result<certified_products::CertifiedTargetPackageInterfaces, CompileError> {
     let catalog = package_availability_with_validation(current, certified.data(), validation)?;
-    catalog.select(groups, &[], &validation.inventory)
+    catalog.certify_target(target, groups, &[], validation)
 }
 
 #[test]
@@ -654,6 +655,7 @@ fn private_original_package_witness_survives_sparse_literal_target() {
     assert_eq!(public_inputs.artifacts(), &public_before);
     assert_eq!(public_original.semantic_sha256(), public_original_hash);
     let inherited = selected_package_closure(
+        &target,
         &BTreeMap::new(),
         &issued,
         admitted.certified_groups().as_ref(),
@@ -661,25 +663,29 @@ fn private_original_package_witness_survives_sparse_literal_target() {
     )
     .unwrap();
     assert_eq!(
-        inherited.get(&(PACKAGE_UNIT.into(), PACKAGE_MODULE.into())),
-        Some(&witness)
+        inherited.interface_digest(PACKAGE_UNIT, PACKAGE_MODULE),
+        Some(witness.sha256)
     );
-    assert!(!inherited.contains_key(&arbitrary_owner));
+    assert_eq!(
+        inherited.interface_digest(&arbitrary_owner.0, &arbitrary_owner.1),
+        None
+    );
     std::fs::write(&witness.selected_path, b"changed package interface").unwrap();
     assert!(matches!(
         PackageInterfaceValidation::default().verify(&witness.selected_path, &witness.sha256),
         Err(crate::recovery_artifacts::RecoveryArtifactError::DigestMismatch(path))
             if path == witness.selected_path
     ));
-    assert_eq!(
+    assert!(
         selected_package_closure(
+            &target,
             &BTreeMap::new(),
             &issued,
             admitted.certified_groups().as_ref(),
             &mut PackageInterfaceValidation::default(),
         )
-        .unwrap(),
-        inherited,
+        .unwrap()
+        .matches_bundle(&inherited, &target),
         "already captured package custody survives mutation of its original path"
     );
     std::fs::remove_file(&witness.selected_path).unwrap();
@@ -690,19 +696,15 @@ fn private_original_package_witness_survives_sparse_literal_target() {
     ));
     let mut validation = PackageInterfaceValidation::default();
     let missing_path_selection = selected_package_closure(
+        &target,
         &BTreeMap::new(),
         &issued,
         admitted.certified_groups().as_ref(),
         &mut validation,
     )
     .unwrap();
-    assert_eq!(missing_path_selection, inherited);
-    let retained_target = certified_products::certify_target_package_interfaces_with_validation(
-        &target,
-        &missing_path_selection,
-        &mut validation,
-    )
-    .unwrap();
+    assert!(missing_path_selection.matches_bundle(&inherited, &target));
+    let retained_target = missing_path_selection;
     assert!(retained_target.matches_target(&target));
     assert_eq!(
         retained_target.interface_digest(PACKAGE_UNIT, PACKAGE_MODULE),
@@ -722,15 +724,16 @@ fn private_original_package_witness_survives_sparse_literal_target() {
             sha256: witness.sha256,
         },
     )]);
-    assert_eq!(
+    assert!(
         selected_package_closure(
+            &target,
             &alias,
             &issued,
             admitted.certified_groups().as_ref(),
             &mut PackageInterfaceValidation::default()
         )
-        .unwrap(),
-        inherited,
+        .unwrap()
+        .matches_bundle(&inherited, &target),
         "equal authenticated package bytes at another path reuse inherited custody"
     );
     let conflicting_path = directory.path().join("Conflicting.hi");
@@ -744,6 +747,7 @@ fn private_original_package_witness_survives_sparse_literal_target() {
         },
     )]);
     assert!(matches!(selected_package_closure(
+        &target,
         &conflicting, &issued, admitted.certified_groups().as_ref(),
         &mut PackageInterfaceValidation::default()),
         Err(CompileError::CompilerEvidence(error)) if matches!(error.as_ref(),
@@ -753,23 +757,21 @@ fn private_original_package_witness_survives_sparse_literal_target() {
         witness.clone(),
     )]);
     let current = selected_package_closure(
+        &target,
         &current,
         &issued,
         admitted.certified_groups().as_ref(),
         &mut PackageInterfaceValidation::default(),
     )
     .unwrap();
-    let current_target = certified_products::certify_target_package_interfaces_with_validation(
-        &target,
-        &current,
-        &mut PackageInterfaceValidation::default(),
-    )
-    .unwrap();
     assert_eq!(
-        current_target.interface_digest(PACKAGE_UNIT, PACKAGE_MODULE),
+        current.interface_digest(PACKAGE_UNIT, PACKAGE_MODULE),
         Some(witness.sha256)
     );
-    assert!(!current.contains_key(&arbitrary_owner));
+    assert_eq!(
+        current.interface_digest(&arbitrary_owner.0, &arbitrary_owner.1),
+        None
+    );
 
     // Custody without a selected native package edge does not grant a target
     // package witness, even when the original still owns that witness.
@@ -780,9 +782,16 @@ fn private_original_package_witness_survives_sparse_literal_target() {
         unselected_validation,
     )
     .unwrap()
-    .select(&[], &[], &unselected_validation.inventory)
+    .certify_target(&target, &[], &[], unselected_validation)
     .unwrap();
-    assert!(unselected.is_empty());
+    assert_eq!(
+        unselected.interface_digest(PACKAGE_UNIT, PACKAGE_MODULE),
+        None
+    );
+    assert_eq!(
+        unselected.interface_digest(&arbitrary_owner.0, &arbitrary_owner.1),
+        None
+    );
 
     // Empty demand retains package custody without granting Source execution.
     // The earlier permitted request can also consume a direct package global.
@@ -930,35 +939,28 @@ fn private_original_package_witness_survives_sparse_literal_target() {
         )
         .unwrap();
     assert_eq!(late_groups.len(), 1);
-    let selection_operation = PackageInterfaceValidation::default().inventory.clone();
-    let direct_only = catalog
-        .select(&[], &late_imports[1..], &selection_operation)
-        .unwrap();
-    assert_eq!(
-        direct_only.get(&(PACKAGE_UNIT.into(), PACKAGE_MODULE.into())),
-        Some(&witness)
-    );
-    let native_only = catalog
-        .select(&late_groups, &[], &selection_operation)
-        .unwrap();
-    assert_eq!(
-        native_only.get(&(PACKAGE_UNIT.into(), PACKAGE_MODULE.into())),
-        Some(&witness)
-    );
-    let late_closure = catalog
-        .select(&late_groups, late_imports, &selection_operation)
-        .unwrap();
-    let late_interfaces = certified_products::certify_target_package_interfaces_with_validation(
-        &late_target,
-        &late_closure,
-        &mut PackageInterfaceValidation::default(),
-    )
-    .unwrap();
-    assert_eq!(
-        late_interfaces.interface_digest(PACKAGE_UNIT, PACKAGE_MODULE),
-        Some(witness.sha256)
-    );
-    assert!(!late_closure.contains_key(&arbitrary_owner));
+    for (groups, imports) in [
+        (&[][..], &late_imports[1..]),
+        (&late_groups[..], &[][..]),
+        (&late_groups[..], late_imports),
+    ] {
+        let selected = catalog
+            .certify_target(
+                &late_target,
+                groups,
+                imports,
+                &mut PackageInterfaceValidation::default(),
+            )
+            .unwrap();
+        assert_eq!(
+            selected.interface_digest(PACKAGE_UNIT, PACKAGE_MODULE),
+            Some(witness.sha256)
+        );
+        assert_eq!(
+            selected.interface_digest(&arbitrary_owner.0, &arbitrary_owner.1),
+            None
+        );
+    }
     assert!(late_request.context().lexical_graph().is_empty());
     assert!(late_request.context().compiler_input_roles().is_empty());
     let archive_root = directory.path().join("two-native-groups");
@@ -975,13 +977,16 @@ fn private_original_package_witness_survives_sparse_literal_target() {
     let selected_validation = &mut PackageInterfaceValidation::default();
     let selected_groups = select_original_groups(subset.data(), selected_validation).unwrap();
     let all_groups = selected_package_closure(
+        &target,
         &BTreeMap::new(),
         &subset,
         selected_groups.groups(),
         selected_validation,
     )
     .unwrap();
-    assert!(all_groups.contains_key(&arbitrary_owner));
+    assert!(all_groups
+        .interface_digest(&arbitrary_owner.0, &arbitrary_owner.1)
+        .is_some());
     let subset_groups = selected_groups
         .groups()
         .iter()
@@ -991,31 +996,33 @@ fn private_original_package_witness_survives_sparse_literal_target() {
     let selected =
         package_availability_with_validation(&BTreeMap::new(), subset.data(), selected_validation)
             .unwrap()
-            .select(&subset_groups, &[], &selected_validation.inventory)
+            .certify_target(&target, &subset_groups, &[], selected_validation)
             .unwrap();
     assert_eq!(
-        selected.get(&(PACKAGE_UNIT.into(), PACKAGE_MODULE.into())),
-        Some(&witness)
+        selected.interface_digest(PACKAGE_UNIT, PACKAGE_MODULE),
+        Some(witness.sha256)
     );
-    assert!(!selected.contains_key(&arbitrary_owner));
+    assert_eq!(
+        selected.interface_digest(&arbitrary_owner.0, &arbitrary_owner.1),
+        None
+    );
 
     // The later output has only a source global and an external Bytes binding.
     // Its sparse module receipt cannot repeat the private reader's imports,
     // and Bytes does not issue a local package export witness in the worker.
     let inherited = selected_package_closure(
+        &target,
         &BTreeMap::new(),
         &issued,
         admitted.certified_groups().as_ref(),
         &mut PackageInterfaceValidation::default(),
     )
     .unwrap();
-    assert!(!inherited.contains_key(&arbitrary_owner));
-    let certified_target = certified_products::certify_target_package_interfaces_with_validation(
-        &target,
-        &inherited,
-        &mut PackageInterfaceValidation::default(),
-    )
-    .unwrap();
+    assert_eq!(
+        inherited.interface_digest(&arbitrary_owner.0, &arbitrary_owner.1),
+        None
+    );
+    let certified_target = inherited;
     assert!(certified_target.matches_target(&target));
     assert_eq!(public.semantic_sha256(), public_hash);
     assert!(request.context().lexical_graph().is_empty());

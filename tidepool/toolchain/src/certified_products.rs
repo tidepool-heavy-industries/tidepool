@@ -1113,150 +1113,10 @@ pub struct PackageInterfaceWitness {
     pub sha256: [u8; 32],
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum PackageInterfaceSelectionKind {
-    Reuse,
-    NewSelection,
-}
-
-#[derive(Clone, Debug)]
-pub(crate) enum PackageInterfaceIssuer {
-    Original(CachedHomeOwner),
-    CurrentOutput,
-}
-
-#[derive(Clone, Debug)]
-pub(crate) enum InheritedPackageInterfaceCustody {
-    Issued {
-        issuer: PackageInterfaceIssuer,
-        token: Arc<CertifiedPackageInterface>,
-    },
-    Legacy,
-}
-
-#[derive(Clone, Debug)]
-pub(crate) struct InheritedPackageInterface {
-    witness: PackageInterfaceWitness,
-    custody: InheritedPackageInterfaceCustody,
-}
-
-impl InheritedPackageInterface {
-    fn issued(
-        witness: PackageInterfaceWitness,
-        issuer: PackageInterfaceIssuer,
-        token: Arc<CertifiedPackageInterface>,
-    ) -> Self {
-        Self {
-            witness,
-            custody: InheritedPackageInterfaceCustody::Issued { issuer, token },
-        }
-    }
-
-    fn legacy(witness: PackageInterfaceWitness) -> Self {
-        Self {
-            witness,
-            custody: InheritedPackageInterfaceCustody::Legacy,
-        }
-    }
-
-    pub(crate) fn witness(&self) -> &PackageInterfaceWitness {
-        &self.witness
-    }
-
-    fn custody(&self) -> &InheritedPackageInterfaceCustody {
-        &self.custody
-    }
-
-    #[cfg(test)]
-    fn token(&self) -> Option<&Arc<CertifiedPackageInterface>> {
-        match &self.custody {
-            InheritedPackageInterfaceCustody::Issued { token, .. } => Some(token),
-            InheritedPackageInterfaceCustody::Legacy => None,
-        }
-    }
-
-    #[cfg(test)]
-    fn issuer(&self) -> Option<&PackageInterfaceIssuer> {
-        match &self.custody {
-            InheritedPackageInterfaceCustody::Issued { issuer, .. } => Some(issuer),
-            InheritedPackageInterfaceCustody::Legacy => None,
-        }
-    }
-}
-
-#[derive(Clone, Debug)]
-pub(crate) enum PackageInterfaceDecisionAction {
-    Reuse {
-        selected: PackageInterfaceWitness,
-        custody: InheritedPackageInterfaceCustody,
-    },
-    New,
-}
-
-#[derive(Clone, Debug)]
-pub(crate) struct PackageInterfaceDecision {
-    owner: (String, String),
-    observed: PackageInterfaceWitness,
-    action: PackageInterfaceDecisionAction,
-}
-
-impl PackageInterfaceDecision {
-    pub(crate) fn owner(&self) -> &(String, String) {
-        &self.owner
-    }
-
-    pub(crate) fn selected(&self) -> &PackageInterfaceWitness {
-        match &self.action {
-            PackageInterfaceDecisionAction::Reuse { selected, .. } => selected,
-            PackageInterfaceDecisionAction::New => &self.observed,
-        }
-    }
-
-    pub(crate) fn observed(&self) -> &PackageInterfaceWitness {
-        &self.observed
-    }
-
-    pub(crate) fn token(&self) -> Option<&Arc<CertifiedPackageInterface>> {
-        match &self.action {
-            PackageInterfaceDecisionAction::Reuse {
-                custody: InheritedPackageInterfaceCustody::Issued { token, .. },
-                ..
-            } => Some(token),
-            PackageInterfaceDecisionAction::Reuse {
-                custody: InheritedPackageInterfaceCustody::Legacy,
-                ..
-            }
-            | PackageInterfaceDecisionAction::New => None,
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn issuer(&self) -> Option<&PackageInterfaceIssuer> {
-        match &self.action {
-            PackageInterfaceDecisionAction::Reuse {
-                custody: InheritedPackageInterfaceCustody::Issued { issuer, .. },
-                ..
-            } => Some(issuer),
-            PackageInterfaceDecisionAction::Reuse {
-                custody: InheritedPackageInterfaceCustody::Legacy,
-                ..
-            }
-            | PackageInterfaceDecisionAction::New => None,
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn kind(&self) -> PackageInterfaceSelectionKind {
-        match self.action {
-            PackageInterfaceDecisionAction::Reuse { .. } => PackageInterfaceSelectionKind::Reuse,
-            PackageInterfaceDecisionAction::New => PackageInterfaceSelectionKind::NewSelection,
-        }
-    }
-
-    pub(crate) fn is_new(&self) -> bool {
-        matches!(self.action, PackageInterfaceDecisionAction::New)
-    }
-}
+/// One immutable interface per exact package owner. A receiving compiler's
+/// observation of that same owner is checked separately on every admission.
+pub(crate) type InheritedPackageInterfaces =
+    BTreeMap<(String, String), Arc<CertifiedPackageInterface>>;
 
 /// A compiler observation still has a physical location to check. Once
 /// acquired, the interface carries its own bytes and exact package owner.
@@ -1301,7 +1161,8 @@ impl PackageInterfaceLookup for BTreeMap<(String, String), PackageInterfaceWitne
 }
 impl PackageInterfaceLookup for PackageInterfaceCustody {
     fn lookup(&self, owner: &(String, String)) -> Option<PackageInterfaceRef<'_>> {
-        self.get(owner).map(|token| PackageInterfaceRef::Held(token))
+        self.get(owner)
+            .map(|token| PackageInterfaceRef::Held(token))
     }
 }
 
@@ -1345,157 +1206,115 @@ pub(crate) fn certify_target_package_interfaces(
     )
 }
 
-pub(crate) fn certify_target_package_interfaces_with_validation(
-    target: &std::sync::Arc<PreparedProgram>,
+#[cfg(test)]
+fn certify_target_package_interfaces_with_validation(
+    target: &Arc<PreparedProgram>,
     packages: &BTreeMap<(String, String), PackageInterfaceWitness>,
     validation: &mut PackageInterfaceValidation,
 ) -> CertResult<CertifiedTargetPackageInterfaces> {
-    let mut interfaces = BTreeMap::new();
-    for (owner, witness) in packages {
-        if owner.0.is_empty() || owner.1.is_empty() || !witness.selected_path.is_absolute() {
+    certify_demanded_package_interfaces(
+        target,
+        packages
+            .iter()
+            .map(|(owner, witness)| (owner.clone(), witness.sha256))
+            .collect(),
+        packages,
+        validation,
+    )
+}
+
+/// Bind only the demanded closure to this target. Availability can include
+/// other package byte owners carried by unrelated originals.
+pub(crate) fn certify_demanded_package_interfaces(
+    target: &Arc<PreparedProgram>,
+    interfaces: BTreeMap<(String, String), [u8; 32]>,
+    available: &impl PackageInterfaceLookup,
+    validation: &mut PackageInterfaceValidation,
+) -> CertResult<CertifiedTargetPackageInterfaces> {
+    for (owner, digest) in &interfaces {
+        if owner.0.is_empty() || owner.1.is_empty() {
             return Err(CertificationError::Mismatch(
                 "target package interface owner",
             ));
         }
-        verify_package_interface(validation, witness)?;
-        interfaces.insert(owner.clone(), witness.sha256);
+        let selected = available.lookup(owner);
+        let interface = selected
+            .filter(|selected| selected.sha256() == digest)
+            .ok_or_else(|| {
+                tracing::debug!(
+                    target: "tidepool::artifacts::package_selection",
+                    ?owner,
+                    requested_sha256 = ?digest,
+                    available_sha256 = ?selected.map(|interface| *interface.sha256()),
+                    "selected target package interface unavailable",
+                );
+                CertificationError::Mismatch(
+                    "target package demand lacks matching available interface",
+                )
+            })?;
+        interface.verify(owner, validation)?;
     }
     Ok(CertifiedTargetPackageInterfaces {
-        target: Some(target.clone()),
+        target: Some(Arc::clone(target)),
         interfaces,
     })
 }
 
-pub(crate) fn inherited_package_witnesses_with_validation(
-    products: &[crate::recovery_artifacts::CertifiedRecoveryProduct],
+fn retain_package_interface(
+    selected: &mut InheritedPackageInterfaces,
+    owner: &(String, String),
+    token: &Arc<CertifiedPackageInterface>,
     validation: &mut PackageInterfaceValidation,
-) -> CertResult<BTreeMap<(String, String), PackageInterfaceWitness>> {
-    Ok(
-        inherited_package_interfaces_with_validation(products, validation)?
-            .into_iter()
-            .map(|(owner, inherited)| (owner, inherited.witness))
-            .collect(),
-    )
+) -> CertResult<()> {
+    PackageInterfaceRef::Held(token).verify(owner, validation)?;
+    if let Some(previous) = selected.get(owner) {
+        return if previous.sha256() == token.sha256() {
+            Ok(())
+        } else {
+            Err(CertificationError::Mismatch("inherited package selection"))
+        };
+    }
+    validation
+        .inventory
+        .reserve::<((String, String), Arc<CertifiedPackageInterface>, [usize; 4])>(1)?;
+    validation.inventory.charge(owner.0.len() + owner.1.len())?;
+    selected.insert(owner.clone(), Arc::clone(token));
+    Ok(())
 }
 
-fn inherited_package_interfaces_with_validation(
+pub(crate) fn inherited_package_interfaces_with_validation(
     products: &[crate::recovery_artifacts::CertifiedRecoveryProduct],
     validation: &mut PackageInterfaceValidation,
-) -> CertResult<BTreeMap<(String, String), InheritedPackageInterface>> {
-    let mut selected: BTreeMap<(String, String), InheritedPackageInterface> = BTreeMap::new();
+) -> CertResult<InheritedPackageInterfaces> {
+    let mut selected = InheritedPackageInterfaces::new();
     for product in products {
-        let witness = product.original_native();
-        witness.validate_package_interfaces(validation)?;
-        let packages = &witness.packages;
-        let custody = witness.package_interfaces();
-        for (owner, interface) in packages {
-            verify_package_interface(validation, interface)?;
-            match selected.get(owner) {
-                Some(old) if old.witness.sha256 != interface.sha256 => {
-                    return Err(CertificationError::Mismatch("inherited package selection"));
-                }
-                Some(_) => continue,
-                None => {}
-            }
-            let token = custody
-                .get(owner)
-                .filter(|token| token.sha256() == &interface.sha256)
-                .cloned()
-                .ok_or(CertificationError::Mismatch(
-                    "inherited package interface custody",
-                ))?;
-            let inherited = InheritedPackageInterface::issued(
-                interface.clone(),
-                PackageInterfaceIssuer::Original(product.owner().clone()),
-                token,
-            );
-            // The returned selection owns its containers; the issued witness
-            // retains immutable native facts under the original byte anchors.
-            validation
-                .inventory
-                .reserve::<(String, String, InheritedPackageInterface, [usize; 4])>(1)?;
-            validation.inventory.charge(owner.0.len())?;
-            validation.inventory.charge(owner.1.len())?;
-            validation
-                .inventory
-                .charge(interface.selected_path.as_os_str().as_encoded_bytes().len())?;
-            selected.insert(owner.clone(), inherited);
+        for (owner, token) in product.original_native().package_interfaces().iter() {
+            retain_package_interface(&mut selected, owner, token, validation)?;
         }
     }
     Ok(selected)
 }
 
-/// Ordinary package observations reconciled against interfaces already issued
-/// by retained originals. Only genuine new selections remain in `current`;
-/// authenticated overlaps retain the inherited witness and its custody.
-pub(crate) struct OrdinaryPackageInterfaces {
-    inherited: BTreeMap<(String, String), InheritedPackageInterface>,
-    decisions: Vec<PackageInterfaceDecision>,
-}
-
-impl OrdinaryPackageInterfaces {
-    #[cfg(test)]
-    pub(crate) fn decisions(&self) -> &[PackageInterfaceDecision] {
-        &self.decisions
-    }
-
-    #[cfg(test)]
-    pub(crate) fn inherited(&self) -> &BTreeMap<(String, String), InheritedPackageInterface> {
-        &self.inherited
-    }
-
-    pub(crate) fn into_parts(
-        self,
-    ) -> (
-        BTreeMap<(String, String), PackageInterfaceWitness>,
-        Vec<PackageInterfaceDecision>,
-    ) {
-        (
-            self.inherited
-                .into_iter()
-                .map(|(owner, inherited)| (owner, inherited.witness))
-                .collect(),
-            self.decisions,
-        )
-    }
-}
-
+/// Incoming evidence is a current observation even when the receipt repeats
+/// an issued selection. A historical token must never satisfy that file read.
 pub(crate) fn reconcile_ordinary_package_interfaces(
     products: &[crate::recovery_artifacts::CertifiedRecoveryProduct],
     receipt_packages: &BTreeMap<(String, String), PackageInterfaceWitness>,
     validation: &mut PackageInterfaceValidation,
-) -> CertResult<OrdinaryPackageInterfaces> {
+) -> CertResult<InheritedPackageInterfaces> {
     let inherited = inherited_package_interfaces_with_validation(products, validation)?;
-    let mut decisions = Vec::new();
     for (owner, witness) in receipt_packages {
-        verify_package_interface(validation, witness)?;
-        match inherited.get(owner) {
-            Some(inherited) if inherited.witness.sha256 != witness.sha256 => {
-                return Err(CertificationError::Mismatch(
-                    "exact inherited package selection differs from current target",
-                ));
-            }
-            Some(inherited) => {
-                decisions.push(PackageInterfaceDecision {
-                    owner: owner.clone(),
-                    observed: witness.clone(),
-                    action: PackageInterfaceDecisionAction::Reuse {
-                        selected: inherited.witness.clone(),
-                        custody: inherited.custody.clone(),
-                    },
-                });
-            }
-            None => decisions.push(PackageInterfaceDecision {
-                owner: owner.clone(),
-                observed: witness.clone(),
-                action: PackageInterfaceDecisionAction::New,
-            }),
+        PackageInterfaceRef::Observed(witness).verify(owner, validation)?;
+        if inherited
+            .get(owner)
+            .is_some_and(|token| token.sha256() != &witness.sha256)
+        {
+            return Err(CertificationError::Mismatch(
+                "exact inherited package selection differs from current target",
+            ));
         }
     }
-    Ok(OrdinaryPackageInterfaces {
-        inherited,
-        decisions,
-    })
+    Ok(inherited)
 }
 
 /// A group whose retained globals still need an exact live binding or native
@@ -1750,7 +1569,7 @@ pub(crate) struct CertifiedSegmentOriginals {
     raw: ParsedModuleProducts,
     receipt: CertifiedReceipt,
     products: CapturedProducts,
-    package_availability: BTreeMap<(String, String), InheritedPackageInterface>,
+    package_availability: InheritedPackageInterfaces,
     artifact_entries: Arc<[Arc<crate::artifact_inventory::ArtifactEntry>]>,
     value_entries: Arc<[Arc<crate::artifact_inventory::ArtifactEntry>]>,
     value_entry_index: BTreeMap<
@@ -2024,29 +1843,15 @@ impl CertifiedSegmentOriginals {
             &products.data.recovery_products,
             validation,
         )?;
+        // A physical segment always supplies captured custody for every receipt row.
         for (owner, witness) in &receipt.packages {
-            if let Some(previous) = package_availability.get(owner) {
-                if previous.witness.sha256 != witness.sha256 {
-                    return Err(CertificationError::Mismatch(
-                        "segment original package selection",
-                    ));
-                }
-            } else {
-                charge_package_copy(owner, witness, &validation.inventory)?;
-                let custody = package_interfaces
-                    .get(owner)
-                    .filter(|token| token.sha256() == &witness.sha256)
-                    .cloned()
-                    .map(|token| {
-                        InheritedPackageInterface::issued(
-                            witness.clone(),
-                            PackageInterfaceIssuer::CurrentOutput,
-                            token,
-                        )
-                    })
-                    .unwrap_or_else(|| InheritedPackageInterface::legacy(witness.clone()));
-                package_availability.insert(owner.clone(), custody);
-            }
+            let token = package_interfaces
+                .get(owner)
+                .filter(|token| token.sha256() == &witness.sha256)
+                .ok_or(CertificationError::Mismatch(
+                    "segment original package selection",
+                ))?;
+            retain_package_interface(&mut package_availability, owner, token, validation)?;
         }
         timing.advance("source_membership");
         let original_sources = AvailableOriginalSources::authenticate(
@@ -2193,17 +1998,8 @@ impl CertifiedSegmentOriginals {
         &self.products.data.recovery_products
     }
 
-    pub(crate) fn package_availability(
-        &self,
-    ) -> &BTreeMap<(String, String), InheritedPackageInterface> {
+    pub(crate) fn package_availability(&self) -> &InheritedPackageInterfaces {
         &self.package_availability
-    }
-
-    pub(crate) fn package_witnesses(&self) -> BTreeMap<(String, String), PackageInterfaceWitness> {
-        self.package_availability
-            .iter()
-            .map(|(owner, inherited)| (owner.clone(), inherited.witness.clone()))
-            .collect()
     }
 
     pub(crate) fn artifact_entries(&self) -> &[Arc<crate::artifact_inventory::ArtifactEntry>] {
@@ -2315,13 +2111,12 @@ impl CertifiedSegmentOriginals {
                 ));
             }
         }
-        let reconciled = reconcile_segment_package_additions(
-            &item.packages,
+        let additions = reconcile_segment_package_additions(
+            item.packages,
             &self.receipt.packages,
             &self.package_availability,
             validation,
         )?;
-        let additions = reconciled.into_additions();
         // This owner has authenticated both the stage manifest and its input
         // selection. Bind them once; downstream package completion cannot
         // substitute an arbitrary source selection or another emitted stage.
@@ -2502,126 +2297,32 @@ impl CertifiedSegmentOriginals {
     }
 }
 
-/// Retain the selected authority and its byte evidence for an already-issued
-/// package interface whose copied location has changed. The inherited witness
-/// keeps its original issuance provenance; only its authenticated bytes are
-/// re-registered under the issued logical path.
-fn retain_inherited_package_custody(
-    inherited: &InheritedPackageInterface,
-    validation: &mut PackageInterfaceValidation,
-) -> CertResult<()> {
-    match inherited.custody() {
-        InheritedPackageInterfaceCustody::Issued { token, .. } => {
-            // The exact token paired with the selected witness survives removal
-            // of the producer copy without reopening storage.
-            validation
-                .register_package_interface(&inherited.witness.selected_path, token)
-                .map_err(package_validation_error)
-        }
-        InheritedPackageInterfaceCustody::Legacy => {
-            // Legacy witnesses have no retained token. Their selected path is
-            // the only byte authority and keeps missing/inaccessible/corrupt
-            // observations as distinct typed refusals.
-            verify_package_interface(validation, &inherited.witness)
-        }
-    }
-}
-
-/// An incoming segment-item package observation, classified against the
-/// inherited issued selection at the admission boundary.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum SegmentPackageAddition {
-    /// The owner has no inherited witness: a genuinely new interface selection.
-    NewSelection,
-    /// The owner already holds the same authenticated seal: this observation
-    /// reuses the issued interface through a retained copy, not a new choice.
-    Reuse,
-}
-
-fn classify_segment_package_addition(
-    owner: &(String, String),
-    witness: &PackageInterfaceWitness,
-    receipt_packages: &BTreeMap<(String, String), PackageInterfaceWitness>,
-    available_packages: &BTreeMap<(String, String), InheritedPackageInterface>,
-) -> CertResult<SegmentPackageAddition> {
-    // The producer computes item deltas against its emitted receipt. An
-    // inherited native witness can independently retain the same package.
-    if receipt_packages.contains_key(owner) {
-        return Err(CertificationError::Mismatch(
-            "item repeats an original package selection",
-        ));
-    }
-    match available_packages.get(owner) {
-        Some(previous) if previous.witness.sha256 != witness.sha256 => Err(
-            CertificationError::Mismatch("item replaces an inherited package selection"),
-        ),
-        Some(_) => Ok(SegmentPackageAddition::Reuse),
-        None => Ok(SegmentPackageAddition::NewSelection),
-    }
-}
-
+/// The compiler emits item deltas against the segment receipt. An inherited
+/// original may hold another copy without appearing in that receipt.
 fn reconcile_segment_package_additions(
-    item_packages: &BTreeMap<(String, String), PackageInterfaceWitness>,
+    mut item_packages: BTreeMap<(String, String), PackageInterfaceWitness>,
     receipt_packages: &BTreeMap<(String, String), PackageInterfaceWitness>,
-    available_packages: &BTreeMap<(String, String), InheritedPackageInterface>,
+    available_packages: &InheritedPackageInterfaces,
     validation: &mut PackageInterfaceValidation,
-) -> CertResult<SegmentPackageAdditions> {
-    let mut decisions = Vec::new();
-    for (owner, witness) in item_packages {
-        match classify_segment_package_addition(
-            owner,
-            witness,
-            receipt_packages,
-            available_packages,
-        )? {
-            SegmentPackageAddition::NewSelection => {
-                verify_package_interface(validation, witness)?;
-                decisions.push(PackageInterfaceDecision {
-                    owner: owner.clone(),
-                    observed: witness.clone(),
-                    action: PackageInterfaceDecisionAction::New,
-                });
-            }
-            SegmentPackageAddition::Reuse => {
-                verify_package_interface(validation, witness)?;
-                let inherited = available_packages
-                    .get(owner)
-                    .expect("reused owner retains its inherited witness");
-                retain_inherited_package_custody(inherited, validation)?;
-                decisions.push(PackageInterfaceDecision {
-                    owner: owner.clone(),
-                    observed: witness.clone(),
-                    action: PackageInterfaceDecisionAction::Reuse {
-                        selected: inherited.witness.clone(),
-                        custody: inherited.custody.clone(),
-                    },
-                });
-            }
+) -> CertResult<BTreeMap<(String, String), PackageInterfaceWitness>> {
+    for (owner, witness) in &item_packages {
+        if receipt_packages.contains_key(owner) {
+            return Err(CertificationError::Mismatch(
+                "item repeats an original package selection",
+            ));
         }
+        if available_packages
+            .get(owner)
+            .is_some_and(|token| token.sha256() != &witness.sha256)
+        {
+            return Err(CertificationError::Mismatch(
+                "item replaces an inherited package selection",
+            ));
+        }
+        PackageInterfaceRef::Observed(witness).verify(owner, validation)?;
     }
-    Ok(SegmentPackageAdditions { decisions })
-}
-
-struct SegmentPackageAdditions {
-    decisions: Vec<PackageInterfaceDecision>,
-}
-
-impl SegmentPackageAdditions {
-    fn into_additions(self) -> BTreeMap<(String, String), PackageInterfaceWitness> {
-        self.decisions
-            .into_iter()
-            .filter(|decision| decision.is_new())
-            .map(|decision| {
-                let selected = decision.selected().clone();
-                (decision.owner, selected)
-            })
-            .collect()
-    }
-
-    #[cfg(test)]
-    fn decisions(&self) -> &[PackageInterfaceDecision] {
-        &self.decisions
-    }
+    item_packages.retain(|owner, _| !available_packages.contains_key(owner));
+    Ok(item_packages)
 }
 
 /// Assembly authority issued only after complete native promotion certification.
@@ -5614,18 +5315,6 @@ fn read_bounded_stream(
         }));
     }
     Ok(bytes)
-}
-
-pub(crate) fn charge_package_copy(
-    owner: &(String, String),
-    witness: &PackageInterfaceWitness,
-    operation: &InventoryOperation,
-) -> CertResult<()> {
-    operation.reserve::<((String, String), PackageInterfaceWitness, [usize; 4])>(1)?;
-    operation.charge(
-        owner.0.len() + owner.1.len() + witness.selected_path.as_os_str().as_encoded_bytes().len(),
-    )?;
-    Ok(())
 }
 
 fn verify_package_interface(
@@ -18523,8 +18212,11 @@ pub(crate) mod tests {
         let before = observed();
         let mut changed = PackageInterfaceValidation::default();
         let inherited =
-            inherited_package_witnesses_with_validation(&products, &mut changed).unwrap();
-        assert_eq!(inherited, packages);
+            inherited_package_interfaces_with_validation(&products, &mut changed).unwrap();
+        assert_eq!(inherited.len(), packages.len());
+        for (owner, token) in &inherited {
+            assert_eq!(token.sha256(), &packages[owner].sha256);
+        }
         assert_eq!(observed(), before);
 
         let mut current = PackageInterfaceValidation::default();
@@ -33518,61 +33210,33 @@ pub(crate) mod tests {
         )
         .unwrap();
         assert!(HOME_CERTIFICATION_DECODES.with(std::cell::Cell::get) > before);
-        let expected = inherited_package_witnesses_with_validation(
+        let expected = inherited_package_interfaces_with_validation(
             std::slice::from_ref(&reconstructed),
             &mut reconstructed_validation,
         )
         .unwrap();
-        assert_eq!(expected, packages);
+        assert_eq!(expected.len(), packages.len());
+        for (owner, token) in &expected {
+            assert_eq!(token.sha256(), &packages[owner].sha256);
+        }
         let reconstructed_spent = reconstructed_validation.inventory.work_usage().unwrap().0;
         let mut validation = PackageInterfaceValidation::default();
         let inventory = validation.inventory.clone();
         let before = HOME_CERTIFICATION_DECODES.with(std::cell::Cell::get);
-        let selected = inherited_package_witnesses_with_validation(
+        let selected = inherited_package_interfaces_with_validation(
             std::slice::from_ref(&issued),
             &mut validation,
         )
         .unwrap();
         assert_eq!(selected, expected);
-        let available = inherited_package_interfaces_with_validation(
-            std::slice::from_ref(&issued),
-            &mut PackageInterfaceValidation::default(),
-        )
-        .unwrap();
-        let (owner, inherited_package) = available.iter().next().unwrap();
-        let witness = inherited_package.witness();
-        assert!(matches!(
-            classify_segment_package_addition(owner, witness, &BTreeMap::new(), &available),
-            Ok(SegmentPackageAddition::Reuse)
-        ));
-        assert!(matches!(
-            classify_segment_package_addition(owner, witness, &selected, &available),
-            Err(CertificationError::Mismatch(
-                "item repeats an original package selection"
-            ))
-        ));
-        let mut conflicting = witness.clone();
-        conflicting.sha256[0] ^= 1;
-        assert!(matches!(
-            classify_segment_package_addition(owner, &conflicting, &BTreeMap::new(), &available),
-            Err(CertificationError::Mismatch(
-                "item replaces an inherited package selection"
-            ))
-        ));
-        let mut another_path = witness.clone();
-        another_path.selected_path = root.path().join("AnotherExternal.hi");
-        assert!(matches!(
-            classify_segment_package_addition(owner, &another_path, &BTreeMap::new(), &available),
-            Ok(SegmentPackageAddition::Reuse),
-        ));
-        assert!(matches!(
-            classify_segment_package_addition(
-                &("absent-package".into(), "Absent".into()),
-                &another_path,
-                &BTreeMap::new(),
-                &available
-            ),
-            Ok(SegmentPackageAddition::NewSelection),
+        let (owner, token) = selected.iter().next().unwrap();
+        assert!(Arc::ptr_eq(
+            token,
+            issued
+                .original_native()
+                .package_interfaces()
+                .get(owner)
+                .unwrap()
         ));
         assert_eq!(
             HOME_CERTIFICATION_DECODES.with(std::cell::Cell::get),
@@ -33580,7 +33244,7 @@ pub(crate) mod tests {
         );
         let spent = inventory.work_usage().unwrap().0;
         assert!(spent > 0 && spent < reconstructed_spent);
-        let repeated = inherited_package_witnesses_with_validation(
+        let repeated = inherited_package_interfaces_with_validation(
             &[issued.clone(), issued.clone()],
             &mut validation,
         )
@@ -33594,28 +33258,14 @@ pub(crate) mod tests {
             inventory.work_usage().unwrap().0 > spent,
             "owned output copies stay charged"
         );
-        assert_ne!(
-            selected
-                .values()
-                .next()
-                .unwrap()
-                .selected_path
-                .as_os_str()
-                .as_encoded_bytes()
-                .as_ptr(),
-            repeated
-                .values()
-                .next()
-                .unwrap()
-                .selected_path
-                .as_os_str()
-                .as_encoded_bytes()
-                .as_ptr()
+        assert!(
+            Arc::ptr_eq(token, &repeated[owner]),
+            "both selections use the same immutable package"
         );
         let remaining = inventory.work_usage().unwrap().1;
         inventory.charge(remaining).unwrap();
         assert!(matches!(
-            inherited_package_witnesses_with_validation(
+            inherited_package_interfaces_with_validation(
                 std::slice::from_ref(&issued),
                 &mut validation,
             ),
@@ -33625,7 +33275,7 @@ pub(crate) mod tests {
         ));
         assert_eq!(inventory.work_usage().unwrap().1, 0);
         assert_eq!(
-            inherited_package_witnesses_with_validation(
+            inherited_package_interfaces_with_validation(
                 &[issued],
                 &mut PackageInterfaceValidation::default(),
             )
@@ -33724,6 +33374,19 @@ pub(crate) mod tests {
 
         // The issued token survives removal of its producer transaction path.
         std::fs::remove_file(&selected).unwrap();
+        assert!(
+            matches!(
+                reconcile_ordinary_package_interfaces(
+                    std::slice::from_ref(&issued),
+                    &packages,
+                    &mut PackageInterfaceValidation::default(),
+                ),
+                Err(CertificationError::CapturedModulePayload(
+                    crate::recovery_artifacts::RecoveryArtifactError::Unavailable(path)
+                )) if path == selected
+            ),
+            "a held token must not authenticate a fresh claim for the missing file"
+        );
         let relocated_witness = PackageInterfaceWitness {
             selected_path: relocated.clone(),
             sha256: sha(&[0x43]),
@@ -33749,24 +33412,14 @@ pub(crate) mod tests {
         .unwrap();
         let after = crate::recovery_artifacts::package_interface_io();
         assert_eq!((after.0 - before.0, after.1 - before.1), (2, 2));
-        let reuse = reconciled
-            .decisions()
-            .iter()
-            .find(|observation| observation.kind() == PackageInterfaceSelectionKind::Reuse)
-            .unwrap();
-        assert_eq!(reuse.selected(), &selected_witness);
-        assert_eq!(reuse.observed(), &relocated_witness);
-        assert_eq!(
-            reuse.token().map(|token| token.sha256()),
-            Some(&sha(&[0x43]))
+        assert!(Arc::ptr_eq(&reconciled[&owner], token));
+        assert!(!reconciled.contains_key(&new_owner));
+        assert!(
+            matches!(verify_package_interface(&mut validation, &selected_witness),
+            Err(CertificationError::CapturedModulePayload(
+                crate::recovery_artifacts::RecoveryArtifactError::Unavailable(path)
+            )) if path == selected)
         );
-        assert!(reconciled.decisions().iter().any(|observation| {
-            observation.kind() == PackageInterfaceSelectionKind::NewSelection
-                && observation.owner() == &new_owner
-                && observation.selected().selected_path == root.path().join("New.hi")
-        }));
-        assert_eq!(reconciled.inherited()[&owner].witness(), &selected_witness);
-        verify_package_interface(&mut validation, &selected_witness).unwrap();
 
         // A fresh admission, after the producer path was removed, reaches the
         // same selected token and reads only the relocated observation.
@@ -33783,15 +33436,7 @@ pub(crate) mod tests {
             (cold_after.0 - cold_before.0, cold_after.1 - cold_before.1),
             (1, 1)
         );
-        assert!(cold_reconciled
-            .decisions()
-            .iter()
-            .all(|decision| !decision.is_new()));
-        assert_eq!(
-            cold_reconciled.inherited()[&owner].witness(),
-            &selected_witness
-        );
-        verify_package_interface(&mut cold, &selected_witness).unwrap();
+        assert!(Arc::ptr_eq(&cold_reconciled[&owner], token));
 
         // Same bytes at another owner classify as that owner's new selection,
         // never as reuse of the already selected external-package owner.
@@ -33802,11 +33447,8 @@ pub(crate) mod tests {
             &mut PackageInterfaceValidation::default(),
         )
         .unwrap();
-        assert!(separated
-            .decisions()
-            .iter()
-            .any(|decision| decision.owner() == &wrong_owner && decision.is_new()));
-        assert_eq!(separated.inherited()[&owner].witness(), &selected_witness);
+        assert!(!separated.contains_key(&wrong_owner));
+        assert!(Arc::ptr_eq(&separated[&owner], token));
 
         // A genuine different seal refuses rather than replacing the inherited
         // selection, even when the incoming observation is readable.
@@ -33916,27 +33558,33 @@ pub(crate) mod tests {
 
         let mut validation = PackageInterfaceValidation::default();
         let reconciled = reconcile_segment_package_additions(
-            &item,
+            item.clone(),
             &BTreeMap::new(),
             &available,
             &mut validation,
         )
         .unwrap();
-        let [observation] = reconciled.decisions() else {
-            panic!("one segment package observation expected");
-        };
-        assert_eq!(observation.kind(), PackageInterfaceSelectionKind::Reuse);
-        assert_eq!(observation.selected(), &selected_witness);
-        assert_eq!(observation.observed(), &item[&owner]);
-        assert_eq!(
-            observation.token().map(|token| token.sha256()),
-            Some(&sha(&[0x43]))
-        );
-        verify_package_interface(&mut validation, &selected_witness).unwrap();
+        assert!(reconciled.is_empty());
+        assert!(Arc::ptr_eq(
+            &available[&owner],
+            issued
+                .original_native()
+                .package_interfaces()
+                .get(&owner)
+                .unwrap()
+        ));
+        assert!(matches!(reconcile_segment_package_additions(
+            packages,
+            &BTreeMap::new(),
+            &available,
+            &mut validation,
+        ), Err(CertificationError::CapturedModulePayload(
+            crate::recovery_artifacts::RecoveryArtifactError::Unavailable(path)
+        )) if path == selected));
 
         assert!(matches!(
             reconcile_segment_package_additions(
-                &item,
+                item.clone(),
                 &item,
                 &available,
                 &mut PackageInterfaceValidation::default(),
@@ -33949,7 +33597,7 @@ pub(crate) mod tests {
         conflict.get_mut(&owner).unwrap().sha256[0] ^= 1;
         assert!(matches!(
             reconcile_segment_package_additions(
-                &conflict,
+                conflict,
                 &BTreeMap::new(),
                 &available,
                 &mut PackageInterfaceValidation::default(),
@@ -33961,22 +33609,22 @@ pub(crate) mod tests {
 
         let wrong_owner = ("other-package".to_owned(), "External".to_owned());
         let separated = reconcile_segment_package_additions(
-            &BTreeMap::from([(wrong_owner.clone(), item[&owner].clone())]),
+            BTreeMap::from([(wrong_owner.clone(), item[&owner].clone())]),
             &BTreeMap::new(),
             &available,
             &mut PackageInterfaceValidation::default(),
         )
         .unwrap();
-        assert!(separated
-            .decisions()
-            .iter()
-            .any(|decision| decision.owner() == &wrong_owner && decision.is_new()));
-        assert_eq!(available[&owner].witness(), &selected_witness);
+        assert_eq!(
+            separated,
+            BTreeMap::from([(wrong_owner, item[&owner].clone())])
+        );
+        assert_eq!(available[&owner].sha256(), &selected_witness.sha256);
 
         std::fs::write(&relocated, [0x44]).unwrap();
         assert!(matches!(
             reconcile_segment_package_additions(
-                &item,
+                item.clone(),
                 &BTreeMap::new(),
                 &available,
                 &mut PackageInterfaceValidation::default(),
@@ -34066,7 +33714,7 @@ pub(crate) mod tests {
             // Equal authenticated bytes at two observed locations are one
             // issued selection; the inherited merge keeps the first witness
             // rather than treating the retained copy as a replacement.
-            let merged = inherited_package_witnesses_with_validation(
+            let merged = inherited_package_interfaces_with_validation(
                 &products,
                 &mut PackageInterfaceValidation::default(),
             )
@@ -34075,7 +33723,7 @@ pub(crate) mod tests {
             assert_eq!(
                 merged
                     .get(&("external-package".to_owned(), "External".to_owned()))
-                    .map(|witness| witness.sha256),
+                    .map(|token| *token.sha256()),
                 Some(sha(&[0x43]))
             );
         }
@@ -34112,37 +33760,31 @@ pub(crate) mod tests {
         );
         let changed = recovered_witness_fixtures(&[changed_first]);
         assert!(matches!(
-            inherited_package_witnesses_with_validation(
+            inherited_package_interfaces_with_validation(
                 &[changed[0].product.clone(), originals[1].product.clone()],
                 &mut PackageInterfaceValidation::default(),
             ),
             Err(CertificationError::Mismatch("inherited package selection"))
         ));
-        // Native custody retains the issued bytes independently of the current
-        // file, so the inherited witness survives a changed or removed copy.
-        assert_eq!(
-            inherited_package_witnesses_with_validation(
+        let (owner, _) = packages.iter().next().unwrap();
+        for byte in [0x43, 0x44] {
+            std::fs::write(&first, [byte]).unwrap();
+            let inherited = inherited_package_interfaces_with_validation(
                 std::slice::from_ref(&first_product),
                 &mut PackageInterfaceValidation::default(),
             )
-            .unwrap(),
-            packages
-        );
-        std::fs::write(&first, [0x44]).unwrap();
-        assert_eq!(
-            inherited_package_witnesses_with_validation(
-                std::slice::from_ref(&first_product),
-                &mut PackageInterfaceValidation::default(),
-            )
-            .unwrap(),
-            packages
-        );
+            .unwrap();
+            assert!(Arc::ptr_eq(
+                &inherited[owner],
+                first_product
+                    .original_native()
+                    .package_interfaces()
+                    .get(owner)
+                    .unwrap()
+            ));
+        }
         std::fs::write(&first, [0x43]).unwrap();
-        // A raw package acquisition authenticates the current file independently
-        // of retained Original custody.
-        let raw_packages = decode_home_witness(first_product.certification_bytes())
-            .unwrap()
-            .packages;
+        let raw_packages = packages;
         PackageInterfaceCustody::capture_verified_packages(
             &raw_packages,
             &mut PackageInterfaceValidation::default(),
@@ -34204,12 +33846,22 @@ pub(crate) mod tests {
         .unwrap()
         .remove(&owner)
         .unwrap();
-        // Retained bytes survive producer removal and
-        // re-register under the issued logical path without reopening storage.
         std::fs::remove_file(&path).unwrap();
         let mut native_validation = PackageInterfaceValidation::default();
-        retain_inherited_package_custody(&native, &mut native_validation).unwrap();
-        assert!(verify_package_interface(&mut native_validation, &native.witness).is_ok());
+        PackageInterfaceRef::Held(&native)
+            .verify(&owner, &mut native_validation)
+            .unwrap();
+        assert!(matches!(
+            PackageInterfaceRef::Held(&native)
+                .verify(&("other".into(), owner.1.clone()), &mut native_validation),
+            Err(CertificationError::Mismatch("package interface witness"))
+        ));
+        assert!(matches!(
+            PackageInterfaceRef::Observed(&packages[&owner]).verify(&owner, &mut native_validation),
+            Err(CertificationError::CapturedModulePayload(
+                crate::recovery_artifacts::RecoveryArtifactError::Unavailable(missing)
+            )) if missing == path
+        ));
 
         // Raw package acquisition independently authenticates current storage.
         std::fs::write(&path, [0x43]).unwrap();
@@ -34320,14 +33972,14 @@ pub(crate) mod tests {
         .unwrap()
         .remove(&owner)
         .unwrap();
-        assert_eq!(selected.witness.selected_path, first_path);
-        assert!(Arc::ptr_eq(selected.token().unwrap(), &first_token));
-        assert!(!Arc::ptr_eq(selected.token().unwrap(), &second_token));
-        assert!(matches!(
-            selected.issuer(),
-            Some(PackageInterfaceIssuer::Original(issuer))
-                if issuer == originals[0].product.owner()
-        ));
+        assert!(Arc::ptr_eq(&selected, &first_token));
+        assert!(!Arc::ptr_eq(&selected, &second_token));
+        let reverse = inherited_package_interfaces_with_validation(
+            &[originals[1].product.clone(), originals[0].product.clone()],
+            &mut PackageInterfaceValidation::default(),
+        )
+        .unwrap();
+        assert!(Arc::ptr_eq(&reverse[&owner], &second_token));
 
         let draft_first = crate::recovery_artifacts::OriginalDraft::from_certification(
             originals[0].product.owner().clone(),
@@ -34345,7 +33997,8 @@ pub(crate) mod tests {
         ));
 
         std::fs::remove_file(&first_path).unwrap();
-        retain_inherited_package_custody(&selected, &mut PackageInterfaceValidation::default())
+        PackageInterfaceRef::Held(&selected)
+            .verify(&owner, &mut PackageInterfaceValidation::default())
             .unwrap();
         assert!(matches!(
             certify_original_draft_with_validation(
