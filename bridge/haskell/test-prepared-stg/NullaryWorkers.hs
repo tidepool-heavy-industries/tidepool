@@ -2,8 +2,8 @@ module NullaryWorkers where
 
 import Prelude
 
--- Keep each worker reference in the prepared STG, including two references to
--- the same list constructor so projection must intern one object.
+-- Separate public bindings let component lowering keep references to the
+-- aliases even when whole-module preparation substitutes their workers.
 nullaryList :: [Int]
 nullaryList = []
 {-# NOINLINE nullaryList #-}
@@ -31,6 +31,12 @@ result =
   (nullaryList, nullaryListAgain, nullaryBool, nullaryMaybe
   , nonNullaryWorker)
 {-# NOINLINE result #-}
+
+-- Exercise the actual workers independently of cross-binding substitution.
+-- Both list fields must reference a single interned nullary object.
+workerTuple :: ([Int], [Int], Bool, Maybe Int, Int -> [Int] -> [Int])
+workerTuple = ([], [], True, Nothing, nonNullaryWorker)
+{-# NOINLINE workerTuple #-}
 
 -- The defining worker is available as a real local top as well as an argument.
 data Local = Local

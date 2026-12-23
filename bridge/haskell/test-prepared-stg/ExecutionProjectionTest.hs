@@ -14,6 +14,7 @@ import Tidepool.PreparedStg.Internal (PreparedModule(..))
 import Control.Exception (bracket)
 import Control.Monad (forM_, unless, when)
 import Data.ByteString qualified as BS
+import Data.Graph qualified as Graph
 import Data.List (nub)
 import Data.Word (Word64)
 import Data.Map.Strict qualified as Map
@@ -29,8 +30,8 @@ import GHC.Core.DataCon (dataConName, dataConRepArity)
 import GHC.Core.TyCon (tyConName)
 import GHC.Types.Basic (TypeOrConstraint(TypeLike, ConstraintLike))
 import GHC.Types.Literal (Literal(..), LitNumType(..))
-import GHC.Types.Id (idType, isDataConWorkId_maybe)
-import GHC.Types.Name (nameModule_maybe, nameOccName)
+import GHC.Types.Id (idType)
+import GHC.Types.Name (isExternalName, nameModule_maybe, nameOccName)
 import GHC.Types.Name.Occurrence (occNameString)
 import GHC.Types.Var (Id, varName)
 import GHC.Unit.Module (mkModule, moduleName, moduleNameString, moduleUnit)
@@ -40,7 +41,7 @@ import System.Directory (createDirectoryIfMissing, getCurrentDirectory, getTempo
 import System.IO (hClose, openTempFile)
 import System.FilePath ((</>))
 import System.Process (readProcess)
-import Tidepool.PreparedStg (pmModule, pmBindings)
+import Tidepool.PreparedStg (pmModule, pmBindings, filterPreparedBindings)
 import Tidepool.PreparedBuiltins (nullaryWorkerConstructor)
 import GHC.Types.Var.Set (unionVarSet)
 import Tidepool.PreparedFacts (PreparedFacts(..), extractPreparedFacts)
@@ -310,11 +311,17 @@ verifyNullaryWorkerProjection = do
   prepared <- runPipelineSelected PreparedStg
     (root </> "test-prepared-stg" </> "NullaryWorkers.hs")
     [root </> "test-prepared-stg"]
-  assertNullaryWorkerReferences prepared
   let context = ProjectionContext { projectionProfile = "ghc-9.12-prepared-stg", projectionToolchain = "ghc-9.12.2", projectionTarget = (TargetDescriptor X86_64 LittleEndian 64 64 "sysv64" []), projectionRetainedGenerations = Map.empty, projectionCurrentOriginals = Map.empty, projectionEntry = (SymbolIdentity "main" "NullaryWorkers" "value" "result" Nothing), projectionAuxiliaryRoots = [], projectionFormattingAuthority = Nothing, projectionTimeAuthority = Nothing, projectionTextUnit = Nothing, projectionJsonAuthority = Nothing }
-  program <- case projectPreparedTarget context (pprModules prepared) of
-    Left failure -> ioError (userError ("nullary worker projection failed: " <> show failure))
-    Right value -> pure value
+      workerRoot = (projectionEntry context) {symbolOccurrence="workerTuple"}
+      compile selected = either (fail . show) pure (projectPreparedTarget selected (pprModules prepared))
+  assertNullaryWorkerReferences workerRoot prepared
+  program <- compile (context {projectionEntry=workerRoot})
+  aliased <- compile context
+  case (tupleValues program,tupleValues aliased) of
+    (Just direct@((first,_):(second,_):_),Just indirect)
+      | first == second, map snd direct == map snd indirect
+      , map (symbolOccurrence . constructorSymbol . snd) direct == ["[]","[]","True","Nothing"] -> pure ()
+    actual -> fail ("worker and alias tuples lost their nullary constructor values: " ++ show actual)
   let nonNullaryConstructors =
         [ occNameString (nameOccName (dataConName constructor))
         | module_ <- pprModules prepared
@@ -367,9 +374,9 @@ verifyNullaryWorkerProjection = do
   forM_ [0,7] $ \generation -> do
     let retained = Map.fromList [(preparedRootIdentity binder,generation) | binder <- references]
         retainedContext = context {projectionRetainedGenerations=retained,
-          projectionAuxiliaryRoots=[localRoot]}
+          projectionAuxiliaryRoots=[workerRoot,localRoot]}
     noWorkerGlobals =<< check retainedContext modules
-    noWorkerGlobals =<< check (context {projectionAuxiliaryRoots=[localRoot]}) modules
+    noWorkerGlobals =<< check (context {projectionAuxiliaryRoots=[workerRoot,localRoot]}) modules
     -- Keep a retained worker in a mixed group with an ordinary definition.
     -- This is a projection-input mutation, not a reissued compiler completion.
     forM_ localWorkers $ \(owner,worker) -> do
@@ -379,10 +386,11 @@ verifyNullaryWorkerProjection = do
             , preparedRootIdentity binder == localRoot]
       case (workerGroups,others) of
         ([(binder,rhs,facts)],[(other,otherRhs,otherFacts)]) -> do
-          let mixed = owner {preparedBindings =
+          let retainedOwner = filterPreparedBindings (notElem other . topBinders . fst) owner
+              mergeWorker (binding,_) | binder `elem` topBinders binding =
                 (StgTopLifted (StgRec [(binder,rhs),(other,otherRhs)]),unionVarSet facts otherFacts)
-                : [(binding,free) | (binding,free) <- pmBindings owner
-                    , all (\value -> value /= binder && value /= other) (topBinders binding)]}
+              mergeWorker row = row
+              mixed = retainedOwner {preparedBindings=map mergeWorker (pmBindings retainedOwner)}
           projected <- check retainedContext
             [if pmModule module_ == pmModule owner then mixed else module_ | module_ <- modules]
           noWorkerGlobals projected
@@ -391,21 +399,34 @@ verifyNullaryWorkerProjection = do
             (fail "mixed retained nullary worker was lost or duplicated")
         _ -> fail "nullary fixture lacks separate worker and argument groups"
   where
+    -- Follow the tuple's four data fields through the program's actual
+    -- value and constructor tables. Alias identities can differ across STG.
+    tupleValues program = do
+      let values = [(identifier,rhs) | group <- programBindings program
+            , TopBinding _ (HeapBinding identifier rhs) <- groupItems group]
+          resolve (Ref (Local identifier)) = do
+            Constructor (ConstructorId index) [] <- lookup identifier values
+            declaration:_ <- pure (drop (fromIntegral index) (programConstructors program))
+            pure (identifier,constructorIdentity declaration)
+          resolve _ = Nothing
+      Constructor _ [first,second,third,fourth,_] <- lookup (programEntry program) values
+      traverse resolve [first,second,third,fourth]
     fieldFree (HeapBinding _ (Constructor _ [])) = True
     fieldFree _ = False
     groupItems (NonRecursive item) = [item]
     groupItems (Recursive items) = items
 
-assertNullaryWorkerReferences :: PreparedPipelineResult -> IO ()
-assertNullaryWorkerReferences prepared = do
+assertNullaryWorkerReferences :: SymbolIdentity -> PreparedPipelineResult -> IO ()
+assertNullaryWorkerReferences root prepared = do
   let occurrences =
         [ occNameString (nameOccName (varName binder))
         | module_ <- pprModules prepared
-        , binder <- preparedReferencedIds
-            (extractPreparedFacts (pmModule module_) (map fst (pmBindings module_)))
-        , Just _ <- [isDataConWorkId_maybe binder]
+        , (binding,_) <- pmBindings module_
+        , any ((== root) . preparedRootIdentity) (topBinders binding)
+        , binder <- preparedReferencedIds (extractPreparedFacts (pmModule module_) [binding])
+        , Just _ <- [nullaryWorkerConstructor binder]
         ]
-  unless (all (`elem` occurrences) ["[]", "True", "Nothing"])
+  unless (occurrences == ["[]", "[]", "True", "Nothing"])
     (ioError (userError
       ("nullary fixture did not retain typed worker references: "
         <> show occurrences)))
@@ -673,10 +694,7 @@ verifyMissingHomeTop context modules = case projectPrepared context stripped of
   Right _ -> ioError (userError
     "absent home top was projected as an import or otherwise accepted")
   where
-    stripped =
-      [ prepared { preparedBindings = filter (not . isMissingTop . fst) (pmBindings prepared) }
-      | prepared <- modules
-      ]
+    stripped = map (filterPreparedBindings (not . isMissingTop . fst)) modules
     isMissingTop binding = any
       ((== "sameOccurrenceTop") . occNameString . nameOccName . varName)
       (topBindersForTest binding)
@@ -689,22 +707,36 @@ verifySuiteCollisionRegression = do
   case projectPreparedTarget (context identity) (pprModules prepared) of
     Left failure -> ioError (userError ("Suite collision repro changed: " <> show failure))
     Right program -> do
-      let localSats = localSatOccurrences program
-      unless (Set.size localSats >= 2
-          && all (Text.isPrefixOf "sat.") (Set.toList localSats))
+      -- Find the collision in GHC's actual private Names. Canonical HOME
+      -- spellings need not retain the original occurrence as a prefix.
+      [suite] <- pure [owner | owner <- pprModules prepared
+        , moduleNameString (moduleName (pmModule owner)) == "Suite"]
+      let rows = [(binder,varName binder,dependencies) | (binding,_) <- pmBindings suite
+            , let binders = topBinders binding
+                  facts = extractPreparedFacts (pmModule suite) [binding]
+                  dependencies = map varName (binders ++ preparedReferencedIds facts)
+            , binder <- binders]
+          (graph,node,index) = Graph.graphFromEdges rows
+      [root] <- pure [vertex | (binder,name,_) <- rows, isExternalName name
+        , preparedRootIdentity binder == identity, Just vertex <- [index name]]
+      let reached = [name | vertex <- Graph.reachable graph root
+            , let (_,name,_) = node vertex
+            , not (isExternalName name), occNameString (nameOccName name) == "sat"]
+          symbols = preparedTopIdentityBindings [suite]
+          expected = Set.fromList [symbol | name <- reached, Just symbol <- [Map.lookup name symbols]]
+          actual = [(symbol,heapBindingId binding) | group <- programBindings program
+            , TopBinding symbol binding <- groupItems group, symbol `Set.member` expected]
+      unless (length reached >= 2 && Set.size expected == length reached
+          && all ((== "local") . symbolNamespace) (Set.toList expected)
+          && Set.fromList (map fst actual) == expected && length actual == length reached
+          && length (nub (map snd actual)) == length reached)
         (ioError (userError
-          ("known Suite sat collision lost a home dependency: " <> show localSats)))
-      unless (all genuineGlobal (programGlobals program))
+          ("known Suite sat collision lost a home dependency: " <> show (length reached,expected,actual))))
+      unless (all genuineGlobal (programGlobals program)
+          && all ((`Set.notMember` expected) . globalIdentity) (programGlobals program))
         (ioError (userError
           "known Suite sat collision emitted a fake internal global"))
   where
-    localSatOccurrences program = Set.fromList
-      [ symbolOccurrence symbol
-      | group <- programBindings program
-      , TopBinding symbol _ <- groupItems group
-      , symbolNamespace symbol == "local"
-      , Text.isPrefixOf "sat." (symbolOccurrence symbol)
-      ]
     groupItems (NonRecursive item) = [item]
     groupItems (Recursive items) = items
     genuineGlobal global = symbolUnit (globalIdentity global) /= "<interactive>"
