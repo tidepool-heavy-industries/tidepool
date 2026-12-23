@@ -167,6 +167,7 @@ pub struct SourceDomainSelection {
     anchors: HashMap<(SourceInstanceDomain, HomeCodeOwner, u32), SourceInstanceLease>,
 }
 
+#[cfg(test)]
 impl SourceDomainSelection {
     fn validate_domains(
         current: SourceInstanceDomain,
@@ -277,7 +278,8 @@ impl SourceDomainSelection {
             anchors,
         })
     }
-
+}
+impl SourceDomainSelection {
     pub fn current(&self) -> SourceInstanceDomain {
         self.current
     }
@@ -362,16 +364,19 @@ impl PendingScopedSourceDemand {
     }
 }
 
-/// One native root admission. Existing physical roots require a sealed demand
-/// whose exact anchor is revalidated by the owning binding table.
+/// A new root is bound to its installation domain. A reused root takes
+/// its domain only from the permit that selected its physical instance.
 pub struct NativeInstanceAttachment {
-    domain: SourceInstanceDomain,
     lease: NativeInstanceLease,
-    anchor: Option<NativeInstanceLease>,
-    native_slot: Option<(
-        crate::binding_table::WorldNativeSlotPermit,
-        super::WorldNativeInstanceWitness,
-    )>,
+    origin: AttachmentOrigin,
+}
+
+enum AttachmentOrigin {
+    Installed(SourceInstanceDomain),
+    Selected {
+        permit: crate::binding_table::WorldNativeSlotPermit,
+        witness: super::WorldNativeInstanceWitness,
+    },
 }
 
 static_assertions::assert_not_impl_any!(NativeInstanceAttachment: Clone, Copy);
@@ -382,64 +387,45 @@ impl NativeInstanceAttachment {
         lease: NativeInstanceLease,
     ) -> Self {
         Self {
-            domain,
             lease,
-            anchor: None,
-            native_slot: None,
+            origin: AttachmentOrigin::Installed(domain),
         }
     }
-    pub(crate) fn inherited(
-        demand: &InheritedSourceDemand,
-        lease: SourceInstanceLease,
-    ) -> Result<Self, DemandError> {
-        if lease.instance() != demand.anchor().instance()
-            || lease.owner() != demand.owner()
-            || lease.original_ordinal() != demand.original_ordinal()
-            || lease.binder() != demand.binder()
-            || lease.value() != demand.value()
-        {
-            return Err(DemandError::InvalidInheritedInstance(
-                demand.binder().clone(),
-            ));
-        }
-        Ok(Self {
-            domain: demand.domain(),
-            lease: NativeInstanceLease::Home(lease),
-            anchor: Some(NativeInstanceLease::Home(demand.anchor().clone())),
-            native_slot: None,
-        })
-    }
+
     pub(crate) fn from_world_native_slot(
         lease: NativeInstanceLease,
         permit: crate::binding_table::WorldNativeSlotPermit,
         witness: super::WorldNativeInstanceWitness,
     ) -> Self {
         Self {
-            domain: permit.domain(),
             lease,
-            anchor: None,
-            native_slot: Some((permit, witness)),
+            origin: AttachmentOrigin::Selected { permit, witness },
         }
     }
+
     pub(crate) fn native_slot(
         &self,
-    ) -> Option<&(
-        crate::binding_table::WorldNativeSlotPermit,
-        super::WorldNativeInstanceWitness,
+    ) -> Option<(
+        &crate::binding_table::WorldNativeSlotPermit,
+        &super::WorldNativeInstanceWitness,
     )> {
-        self.native_slot.as_ref()
+        match &self.origin {
+            AttachmentOrigin::Selected { permit, witness } => Some((permit, witness)),
+            AttachmentOrigin::Installed(_) => None,
+        }
     }
+
     pub(crate) fn domain(&self) -> SourceInstanceDomain {
-        self.domain
+        match &self.origin {
+            AttachmentOrigin::Installed(domain) => *domain,
+            AttachmentOrigin::Selected { permit, .. } => permit.domain(),
+        }
     }
     pub fn lease(&self) -> &NativeInstanceLease {
         &self.lease
     }
-    pub(crate) fn anchor(&self) -> Option<&NativeInstanceLease> {
-        self.anchor.as_ref()
-    }
     pub(crate) fn into_parts(self) -> (SourceInstanceDomain, NativeInstanceLease) {
-        (self.domain, self.lease)
+        (self.domain(), self.lease)
     }
 }
 
@@ -1834,7 +1820,7 @@ mod tests {
                 groups[installed.len()].original_ordinal()
             );
             let programs = machine
-                .install_shared_batch(vec![BatchProgram {
+                .install_shared_batch(vec![BatchProgram::Standalone {
                     image: Arc::clone(images[0].image()),
                     imports: vec![],
                 }])
@@ -2133,8 +2119,8 @@ mod selection_tests {
             );
             let receipt = machine
                 .install_shared_batch_with_leases(
-                    vec![BatchProgram {
-                        image: Arc::clone(code.image()),
+                    vec![BatchProgram::Linked {
+                        code: code.clone(),
                         imports: vec![],
                     }],
                     vec![BatchLeaseRequest::new(

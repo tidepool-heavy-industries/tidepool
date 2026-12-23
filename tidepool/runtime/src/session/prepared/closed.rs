@@ -4,8 +4,8 @@ use super::super::admission::AuthorizedRetainedValue;
 use super::*;
 use tidepool_codegen::binding_table::WorldNativeSlotPermit;
 use tidepool_codegen::prepared_program::{
-    NativeDomainSelection, NativeExportRequest, PreparedNativeCode, ScopedNativeExport,
-    SourceInstanceDomain, WorldNativeInstanceWitness,
+    NativeDomainSelection, NativeExportRequest, PreparedNativeCode, PreparedNativeTarget,
+    ScopedNativeExport, SourceInstanceDomain, WorldNativeInstanceWitness,
 };
 use tidepool_repr::execution_schema::GlobalId;
 use tidepool_repr::native_code::{
@@ -91,7 +91,7 @@ pub(in crate::session) struct NativeInstantiationPlan {
     linked: Arc<LinkedNativeTarget>,
     programs: Arc<DependencyImages>,
     preparation: ImagePreparation,
-    target: Arc<CompiledProgram>,
+    target: PreparedNativeTarget,
     apply_support: ApplySupport,
 }
 
@@ -115,7 +115,7 @@ impl ApplySupport {
 /// The reduced compiler helpers and their exact slots in the issued target.
 /// This image owns no invocation or mutable source selection.
 struct ApplySupportPlan {
-    image: Arc<CompiledProgram>,
+    target: PreparedNativeTarget,
     entry: ValueId,
     target_globals: Box<[GlobalId]>,
 }
@@ -238,7 +238,7 @@ impl NativeInstantiationPlan {
                 Self::prepare_dependency(acquired.code(), registry, &mut programs)?;
             }
         }
-        let target = CompiledProgram::prepare_linked_target(
+        let target = PreparedNativeTarget::prepare(
             linked.prepared(),
             linked.imports().iter().map(Self::target_import),
             &programs,
@@ -253,7 +253,7 @@ impl NativeInstantiationPlan {
                 apply_pinned
             }
         };
-        let apply_support = Self::prepare_apply_support(linked, registry, pinned)?;
+        let apply_support = Self::prepare_apply_support(linked, &programs, registry, pinned)?;
         Ok(Self {
             linked: Arc::clone(linked),
             programs: Arc::new(programs),
@@ -345,6 +345,7 @@ impl NativeInstantiationPlan {
 
     fn prepare_apply_support(
         linked: &LinkedNativeTarget,
+        programs: &DependencyImages,
         registry: &ImageRegistry,
         pinned: bool,
     ) -> Result<ApplySupport, PreparedRuntimeError> {
@@ -400,14 +401,18 @@ impl NativeInstantiationPlan {
         }
         // Helper extraction admits only lifted resume imports. Their concrete
         // destinations stay with the target and enter the installation batch.
-        let image = registry
-            .get_or_compile_prepared(&prepared, || {
-                CompiledProgram::compile_prepared_definitions(&prepared).map(Arc::new)
-            })
-            .map_err(PreparedRuntimeError::Compile)?;
+        let target = PreparedNativeTarget::prepare(
+            &prepared,
+            target_globals
+                .iter()
+                .map(|global| Self::target_import(&linked.imports()[global.0 as usize])),
+            programs,
+            registry,
+        )
+        .map_err(PreparedRuntimeError::Compile)?;
         record_host_work(HostWorkCounter::NativeApplySupportPrepared, 1);
         Ok(ApplySupport::Prepared(ApplySupportPlan {
-            image,
+            target,
             entry: prepared.entry(),
             target_globals,
         }))
@@ -449,15 +454,15 @@ impl NativeInstantiationPlan {
         }
     }
     pub(in crate::session) fn target_image(&self) -> &Arc<CompiledProgram> {
-        &self.target
+        self.target.image()
     }
     pub(in crate::session) fn images(&self) -> impl Iterator<Item = &Arc<CompiledProgram>> {
-        std::iter::once(&self.target)
+        std::iter::once(self.target.image())
             .chain(
                 self.apply_support
                     .prepared()
                     .into_iter()
-                    .map(|support| &support.image),
+                    .map(|support| support.target.image()),
             )
             .chain(self.programs.values().map(|program| program.image()))
     }
@@ -481,8 +486,8 @@ impl NativeInstantiationPlan {
             .programs
             .values()
             .map(|program| {
-                Ok(BatchProgram {
-                    image: program.image().clone(),
+                Ok(BatchProgram::Linked {
+                    code: program.clone(),
                     imports: program
                         .code()
                         .imports()
@@ -491,8 +496,8 @@ impl NativeInstantiationPlan {
                 })
             })
             .collect::<Result<Vec<_>, PreparedRuntimeError>>()?;
-        batch.push(BatchProgram {
-            image: self.target.clone(),
+        batch.push(BatchProgram::Target {
+            target: self.target.clone(),
             imports: self
                 .linked
                 .imports()
@@ -502,8 +507,8 @@ impl NativeInstantiationPlan {
                 .collect::<Result<_, _>>()?,
         });
         if let Some(support) = self.apply_support.prepared() {
-            batch.push(BatchProgram {
-                image: Arc::clone(&support.image),
+            batch.push(BatchProgram::Target {
+                target: support.target.clone(),
                 imports: support
                     .target_globals
                     .iter()
@@ -772,7 +777,7 @@ impl NativeInstantiationPlan {
     pub(in crate::session) fn target_constructors(
         &self,
     ) -> impl Iterator<Item = &tidepool_repr::execution_schema::ConstructorDecl> + Clone {
-        self.target.constructor_declarations()
+        self.target.image().constructor_declarations()
     }
     pub(in crate::session) fn dependency_constructors(
         &self,
@@ -1124,7 +1129,7 @@ impl NativeInstantiation {
     fn trace_source_imports(&self) {
         use tidepool_repr::native_code::DiagnosticDigest;
 
-        let target_image_instance = self.plan.target.image_instance_id();
+        let target_image_instance = self.plan.target.image().image_instance_id();
         let mut source_imports_resolved = 0u64;
         for slot in self.resolved_slots() {
             let ScopedNativeSlot::Local {
@@ -1354,9 +1359,8 @@ impl PreparedEngine {
                         occurrence, value, ..
                     } => {
                         if let Some(lease) = existing.get(&(*occurrence, *value)) {
-                            Ok(BatchImport::Existing {
+                            Ok(BatchImport::Native {
                                 handle: lease.handle(),
-                                entry_signature: lease.entry_signature().cloned(),
                             })
                         } else if let Some(witness) = instantiation.native_anchors.get(occurrence) {
                             let permit =
@@ -1378,7 +1382,7 @@ impl PreparedEngine {
                     }
                     ScopedNativeSlot::Retained(authorized) => {
                         let capture = authorized.value();
-                        Ok(BatchImport::Existing {
+                        Ok(BatchImport::Retained {
                             handle: capture.handle,
                             entry_signature: None,
                         })
@@ -1388,8 +1392,8 @@ impl PreparedEngine {
             let mut batch = fresh
                 .iter()
                 .map(|occurrence| {
-                    Ok(BatchProgram {
-                        image: Arc::clone(instantiation.programs[&occurrence.program].image()),
+                    Ok(BatchProgram::Linked {
+                        code: Arc::clone(&instantiation.programs[&occurrence.program]),
                         imports: instantiation.fresh[occurrence]
                             .imports
                             .iter()
@@ -1398,8 +1402,8 @@ impl PreparedEngine {
                     })
                 })
                 .collect::<Result<Vec<_>, PreparedRuntimeError>>()?;
-            batch.push(BatchProgram {
-                image: Arc::clone(&plan.target),
+            batch.push(BatchProgram::Target {
+                target: plan.target.clone(),
                 imports: instantiation
                     .target_imports
                     .iter()
@@ -1417,8 +1421,8 @@ impl PreparedEngine {
                     .iter()
                     .map(|global| import(&instantiation.target_imports[global.0 as usize]))
                     .collect::<Result<_, _>>()?;
-                batch.push(BatchProgram {
-                    image: Arc::clone(&support.image),
+                batch.push(BatchProgram::Target {
+                    target: support.target.clone(),
                     imports: slots,
                 });
             }
@@ -1434,7 +1438,7 @@ impl PreparedEngine {
                         (facts, &instantiation.fresh[&occurrence].imports)
                     }
                     None => {
-                        let mut facts = ProgramFacts::from_image(&plan.target, Some(plan.linked.entry()));
+                        let mut facts = ProgramFacts::from_image(plan.target.image(), Some(plan.linked.entry()));
                         facts.native_sources = sources.target.clone();
                         facts.code_owner = Some(NativeProgramCode::Invocation { _target: Arc::clone(&plan.linked) });
                         (facts, &instantiation.target_imports)
@@ -1469,7 +1473,7 @@ impl PreparedEngine {
             facts.last_mut().expect("target is final").settled = settled;
             if let Some(support) = support {
                 let mut support_facts =
-                    ProgramFacts::from_image(&support.image, Some(support.entry));
+                    ProgramFacts::from_image(support.target.image(), Some(support.entry));
                 support_facts.settled = settled;
                 facts.push(support_facts);
             }
@@ -1551,7 +1555,6 @@ impl PreparedEngine {
             let target = programs.pop().expect("target follows dependency groups");
             attachments.extend(installed.source_attachments);
             Ok(CertifiedTurnInstall {
-                native_sources: target.admitted.facts.native_sources.clone(),
                 target,
                 groups: programs,
                 leases: installed.leases,

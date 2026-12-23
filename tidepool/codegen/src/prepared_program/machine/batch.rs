@@ -1,13 +1,14 @@
 //! Atomic installation of mutually importing native group images.
 
+use super::super::native_code::{NativeInput, PreparedNativeTarget};
 use super::super::plan::{ImportSlot, ManagedImport, ManagedRep};
 use super::super::static_bytes::PinnedBytesAbsorption;
 use super::super::{
-    DemandedPackageImage, InheritedSourceDemand, NativeInstanceLease, PackageInstanceLease,
-    PreparedNativeCode, SourceBinder, SourceInstanceLease,
+    NativeInstanceLease, PackageInstanceLease, PreparedNativeCode, SourceBinder,
+    SourceInstanceLease,
 };
 use super::*;
-use tidepool_repr::execution_schema::{HomeCodeOwner, Signature};
+use tidepool_repr::execution_schema::Signature;
 use tidepool_repr::native_code::{NativeCodeBody, NativeCodeId};
 
 /// One import slot's already admitted owner. `Source` selects a top in this
@@ -17,7 +18,12 @@ pub enum BatchImport {
         permit: crate::binding_table::WorldNativeSlotPermit,
         witness: super::WorldNativeInstanceWitness,
     },
-    Existing {
+    /// The machine's root ledger supplies the code, slot and signature.
+    Native {
+        handle: PreparedHandle,
+    },
+    /// The session has checked the live value and its declared generation.
+    Retained {
         handle: PreparedHandle,
         entry_signature: Option<Signature>,
     },
@@ -27,10 +33,22 @@ pub enum BatchImport {
     },
 }
 
-pub struct BatchProgram {
-    pub image: Arc<CompiledProgram>,
-    /// In the image's declared GlobalId order.
-    pub imports: Vec<BatchImport>,
+/// Every production batch member carries the selected links independently
+/// of its cached image. Only a dependency can publish a native group.
+pub enum BatchProgram {
+    Linked {
+        code: Arc<PreparedNativeCode>,
+        imports: Vec<BatchImport>,
+    },
+    Target {
+        target: PreparedNativeTarget,
+        imports: Vec<BatchImport>,
+    },
+    #[cfg(test)]
+    Standalone {
+        image: Arc<CompiledProgram>,
+        imports: Vec<BatchImport>,
+    },
 }
 
 struct BatchClosureSummary {
@@ -48,20 +66,66 @@ struct BatchClosureSummary {
 }
 
 impl BatchProgram {
+    fn image(&self) -> &Arc<CompiledProgram> {
+        match self {
+            Self::Linked { code, .. } => code.image(),
+            Self::Target { target, .. } => target.image(),
+            #[cfg(test)]
+            Self::Standalone { image, .. } => image,
+        }
+    }
+
+    fn imports(&self) -> &[BatchImport] {
+        match self {
+            Self::Linked { imports, .. } | Self::Target { imports, .. } => imports,
+            #[cfg(test)]
+            Self::Standalone { imports, .. } => imports,
+        }
+    }
+
+    fn linked_id(&self) -> Option<NativeCodeId> {
+        match self {
+            Self::Linked { code, .. } => Some(code.code().id()),
+            _ => None,
+        }
+    }
+
+    /// The actual producer must agree even if two choices have identical
+    /// image pointers, literal bytes and symbol/representation contracts.
+    fn validate_input(
+        &self,
+        position: usize,
+        slot: &ImportSlot,
+        selected: Option<NativeInput>,
+    ) -> Result<(), ExecutionError> {
+        let expected = match self {
+            Self::Linked { code, .. } => code.code().imports().nth(position).map(NativeInput::from),
+            Self::Target { target, .. } => target.inputs().get(position).copied(),
+            #[cfg(test)]
+            Self::Standalone { .. } => return Ok(()),
+        };
+        if expected.is_none() || expected != selected {
+            return Err(ExecutionError::BatchSourceContract(Box::new(
+                slot.identity().clone(),
+            )));
+        }
+        Ok(())
+    }
+
     /// Validate a closed code-only recipe without allocating machine state.
     /// Captured live values must use the separate installation boundary.
     pub fn validate_closed(batch: &[Self]) -> Result<(), ExecutionError> {
         for (index, candidate) in batch.iter().enumerate() {
-            if candidate.imports.len() != candidate.image.import_slots.len() {
+            if candidate.imports().len() != candidate.image().import_slots.len() {
                 return Err(ExecutionError::Invariant(
                     "batch import count differs from image",
                 ));
             }
             for (position, (slot, origin)) in candidate
-                .image
+                .image()
                 .import_slots
                 .iter()
-                .zip(&candidate.imports)
+                .zip(candidate.imports())
                 .enumerate()
             {
                 let BatchImport::Source { group, binding } = origin else {
@@ -87,7 +151,7 @@ impl BatchProgram {
             .get(group)
             .ok_or(ExecutionError::UnknownPreparedHandle)?;
         let export = target
-            .image
+            .image()
             .top_exports
             .get(&binding)
             .ok_or(ExecutionError::MissingEntry(binding))?;
@@ -130,13 +194,19 @@ impl BatchProgram {
             });
         }
         if let ImportSlot::Literal { literal, .. } = slot {
-            if !literal.matches_producer(&target.image, binding) {
+            if !literal.matches_producer(target.image(), binding) {
                 return Err(ExecutionError::BatchSourceContract(Box::new(
                     literal.identity().clone(),
                 )));
             }
         }
-        Ok(())
+        batch[index].validate_input(
+            import_position,
+            slot,
+            target
+                .linked_id()
+                .map(|id| NativeInput::Code { id, value: binding }),
+        )
     }
 }
 
@@ -170,25 +240,9 @@ pub struct BatchLeaseRequest {
 /// root in an already selected physical instance.
 #[derive(Clone)]
 pub struct NativeExportRequest {
-    pub(super) image: Arc<CompiledProgram>,
     code: Arc<PreparedNativeCode>,
-    pub(super) evidence: LeaseRequestEvidence,
-    pub(super) binding: ValueId,
-    pub(super) domain: super::super::SourceInstanceDomain,
-}
-
-#[derive(Clone)]
-pub(super) enum LeaseRequestEvidence {
-    Home {
-        key: NativeCodeId,
-        original_ordinal: u32,
-        owner: HomeCodeOwner,
-        binder: SourceBinder,
-    },
-    Package {
-        key: NativeCodeId,
-        image: Arc<DemandedPackageImage>,
-    },
+    binding: ValueId,
+    domain: super::super::SourceInstanceDomain,
 }
 
 impl NativeExportRequest {
@@ -210,48 +264,18 @@ impl NativeExportRequest {
             .top_exports
             .get(&value)
             .ok_or(ExecutionError::MissingEntry(value))?;
-        let key = code.code().id();
-        let evidence =
-            match code.code().body() {
-                NativeCodeBody::Home(body) => {
-                    if !body.exported_values().any(|(identity, selected)| {
-                        selected == value && identity == &export.identity
-                    }) {
-                        return Err(ExecutionError::BatchSourceContract(Box::new(
-                            export.identity.clone(),
-                        )));
-                    }
-                    LeaseRequestEvidence::Home {
-                        key,
-                        original_ordinal: body.original_ordinal(),
-                        owner: body.owner().clone(),
-                        binder: SourceBinder {
-                            certificate: body.owner().certificate,
-                            binder: export.identity.clone(),
-                        },
-                    }
-                }
-                NativeCodeBody::Package(body) => {
-                    if !body.exported_values().any(|(identity, selected)| {
-                        selected == value && identity == &export.identity
-                    }) {
-                        return Err(ExecutionError::BatchSourceContract(Box::new(
-                            export.identity.clone(),
-                        )));
-                    }
-                    let image = code.package_image().ok_or(ExecutionError::Invariant(
-                        "prepared package code lacks its package image",
-                    ))?;
-                    LeaseRequestEvidence::Package {
-                        key,
-                        image: Arc::clone(image),
-                    }
-                }
-            };
+        if !code
+            .code()
+            .body()
+            .exported_values()
+            .any(|(identity, selected)| selected == value && identity == &export.identity)
+        {
+            return Err(ExecutionError::BatchSourceContract(Box::new(
+                export.identity.clone(),
+            )));
+        }
         Ok(Self {
-            image: Arc::clone(code.image()),
             code,
-            evidence,
             binding: value,
             domain,
         })
@@ -264,53 +288,37 @@ impl NativeExportRequest {
     pub fn binding_key(&self) -> NativeCodeId {
         self.code.code().id()
     }
-    pub(super) fn matches_image_evidence(&self, image: &CompiledProgram) -> bool {
-        let Some(export) = image.top_exports.get(&self.binding) else {
-            return false;
-        };
-        match &self.evidence {
-            LeaseRequestEvidence::Home {
-                key: _,
-                original_ordinal,
-                owner,
-                binder,
-            } => {
-                image.certified_source() == Some((owner, *original_ordinal))
-                    && binder.certificate == owner.certificate
-                    && binder.binder == export.identity
-            }
-            LeaseRequestEvidence::Package { image: package, .. } => {
-                std::ptr::eq(image, package.image().as_ref())
-            }
-        }
-    }
+
     pub(super) fn into_lease(
         self,
         instance: GroupInstanceId,
         handle: PreparedHandle,
     ) -> NativeInstanceLease {
-        let export = &self.image.top_exports[&self.binding];
-        match self.evidence {
-            LeaseRequestEvidence::Home {
-                key,
-                original_ordinal,
-                owner,
-                binder,
-            } => NativeInstanceLease::Home(SourceInstanceLease::new(
+        let export = &self.code.image().top_exports[&self.binding];
+        let key = self.binding_key();
+        match self.code.code().body() {
+            NativeCodeBody::Home(body) => NativeInstanceLease::Home(SourceInstanceLease::new(
                 instance,
                 key,
-                owner,
-                original_ordinal,
-                binder,
+                body.owner().clone(),
+                body.original_ordinal(),
+                SourceBinder {
+                    certificate: body.owner().certificate,
+                    binder: export.identity.clone(),
+                },
                 self.binding,
                 handle,
                 export.entry_signature.clone(),
             )),
-            LeaseRequestEvidence::Package { key, image } => {
+            NativeCodeBody::Package(_) => {
+                let package = self
+                    .code
+                    .package_image()
+                    .expect("prepared package code owns its package image");
                 NativeInstanceLease::Package(PackageInstanceLease::new(
                     instance,
                     key,
-                    image,
+                    Arc::clone(package),
                     export.identity.clone(),
                     self.binding,
                     handle,
@@ -527,6 +535,7 @@ impl<'a, 'code> ImportChecks<'a, 'code> {
 
 struct Candidate<'code, I = Vec<BatchImport>> {
     id: ProgramId,
+    attachment: RootAttachment,
     program: ProgramCustody<'code>,
     instance: Arc<InstanceImage>,
     roots: RootWords,
@@ -538,6 +547,7 @@ struct Candidate<'code, I = Vec<BatchImport>> {
 impl<'code, I> Candidate<'code, I> {
     fn new(
         id: ProgramId,
+        attachment: RootAttachment,
         program: ProgramCustody<'code>,
         instance: Arc<InstanceImage>,
         imports: I,
@@ -549,6 +559,7 @@ impl<'code, I> Candidate<'code, I> {
         });
         Ok(Self {
             id,
+            attachment,
             program,
             instance,
             roots,
@@ -576,99 +587,6 @@ struct PublishedBatch<T> {
 }
 
 impl<'code> PreparedMachine<'code> {
-    /// Root a newly demanded sibling binder from an exact lexical group
-    /// instance already held by `anchor`. The original program's CAFs stay
-    /// shared; this creates one new scoped handle without reinstalling code.
-    pub fn retain_certified_source_top(
-        &mut self,
-        requested: &InheritedSourceDemand,
-    ) -> Result<SourceInstanceLease, ExecutionError> {
-        let anchor = requested.anchor();
-        let binder = requested.binder();
-        let mismatch = || ExecutionError::BatchSourceContract(Box::new(binder.binder.clone()));
-        if anchor.owner() != requested.owner()
-            || anchor.original_ordinal() != requested.original_ordinal()
-            || binder.certificate != requested.owner().certificate
-        {
-            return Err(mismatch());
-        }
-        let value = requested.value();
-        let installed = self.programs.attached(anchor.instance().program())?;
-        let image = installed.program.get();
-        if image.certified_source() != Some((requested.owner(), requested.original_ordinal()))
-            || image
-                .top_exports
-                .get(&anchor.value())
-                .map(|top| &top.identity)
-                != Some(&anchor.binder().binder)
-            || image.top_exports.get(&value).map(|top| &top.identity) != Some(&binder.binder)
-        {
-            return Err(mismatch());
-        }
-        let entry_signature = image.top_exports[&value].entry_signature.clone();
-        self.handle_is_evaluated(anchor.handle())?;
-        let handle = self.retain_top(anchor.instance().program(), value)?;
-        self.handles
-            .retain_native_instance(handle.raw, anchor.instance().program(), value);
-        Ok(SourceInstanceLease::new(
-            anchor.instance(),
-            anchor.binding(),
-            requested.owner().clone(),
-            requested.original_ordinal(),
-            binder.clone(),
-            value,
-            handle,
-            entry_signature,
-        ))
-    }
-
-    /// Issue a sibling attachment only from this machine's fresh rooted lease.
-    pub fn retain_certified_source_attachment(
-        &mut self,
-        requested: &InheritedSourceDemand,
-    ) -> Result<super::super::NativeInstanceAttachment, ExecutionError> {
-        let lease = self.retain_certified_source_top(requested)?;
-        Ok(
-            super::super::NativeInstanceAttachment::inherited(requested, lease)
-                .expect("machine validated exact sibling provenance"),
-        )
-    }
-
-    /// Attach one staged physical sibling to another exact selected domain.
-    pub fn share_certified_source_attachment(
-        &self,
-        requested: &InheritedSourceDemand,
-        staged: &super::super::NativeInstanceAttachment,
-    ) -> Result<super::super::NativeInstanceAttachment, ExecutionError> {
-        let token = staged.lease();
-        self.handle_is_evaluated(token.handle())?;
-        self.handle_is_evaluated(requested.anchor().handle())?;
-        let image = self
-            .programs
-            .attached(requested.anchor().instance().program())?
-            .program
-            .get();
-        if image.certified_source() != Some((requested.owner(), requested.original_ordinal()))
-            || image
-                .top_exports
-                .get(&requested.value())
-                .map(|top| &top.identity)
-                != Some(&requested.binder().binder)
-        {
-            return Err(ExecutionError::BatchSourceContract(Box::new(
-                requested.binder().binder.clone(),
-            )));
-        }
-        let NativeInstanceLease::Home(token) = token else {
-            return Err(ExecutionError::BatchSourceContract(Box::new(
-                requested.binder().binder.clone(),
-            )));
-        };
-        super::super::NativeInstanceAttachment::inherited(requested, token.clone()).map_err(|_| {
-            ExecutionError::BatchSourceContract(Box::new(requested.binder().binder.clone()))
-        })
-    }
-
     /// Validate a one-shot source attachment against this still-live machine.
     pub fn validate_source_attachment(
         &self,
@@ -685,12 +603,15 @@ impl<'code> PreparedMachine<'code> {
             }
         }
         self.handle_is_evaluated(lease.handle())?;
-        let image = self
-            .programs
-            .attached(lease.instance().program())?
-            .program
-            .get();
+        let installed = self.programs.attached(lease.instance().program())?;
+        let image = installed.program.get();
         let mismatch = || ExecutionError::BatchSourceContract(Box::new(lease.export().clone()));
+        if installed.attachment.native_binding() != Some(lease.binding_key())
+            || self.handles.native_export(lease.handle().raw)
+                != Some((lease.instance().program(), lease.value()))
+        {
+            return Err(mismatch());
+        }
         match lease {
             NativeInstanceLease::Home(home) => {
                 if image.certified_source() != Some((home.owner(), home.original_ordinal()))
@@ -760,34 +681,16 @@ impl<'code> PreparedMachine<'code> {
                 "source lease selects absent batch group",
             ))?;
             let export = candidate
-                .image
+                .image()
                 .top_exports
                 .get(&request.export.binding)
                 .ok_or(ExecutionError::MissingEntry(request.export.binding))?;
-            let valid_evidence = match &request.export.evidence {
-                LeaseRequestEvidence::Home {
-                    original_ordinal,
-                    owner,
-                    binder,
-                    ..
-                } => {
-                    candidate.image.certified_source() == Some((owner, *original_ordinal))
-                        && export.identity == binder.binder
-                        && binder.certificate == owner.certificate
-                        && binder.binder.unit == owner.unit
-                        && binder.binder.module == owner.module
-                }
-                LeaseRequestEvidence::Package { image, .. } => {
-                    Arc::ptr_eq(image.image(), &candidate.image)
-                        && image.group().binders().contains(&export.identity)
-                }
-            };
             if candidate
-                .image
+                .image()
                 .byte_tops
                 .contains_key(&request.export.binding)
-                || !Arc::ptr_eq(&candidate.image, &request.export.image)
-                || !valid_evidence
+                || !Arc::ptr_eq(candidate.image(), request.export.code.image())
+                || candidate.linked_id() != Some(request.export.binding_key())
             {
                 return Err(ExecutionError::BatchSourceContract(Box::new(
                     export.identity.clone(),
@@ -803,21 +706,30 @@ impl<'code> PreparedMachine<'code> {
         let mut imported_sites = Vec::with_capacity(batch.len());
         for (index, candidate) in batch.iter().enumerate() {
             let mut sites = BTreeMap::new();
-            if candidate.imports.len() != candidate.image.import_slots.len() {
+            if candidate.imports().len() != candidate.image().import_slots.len() {
                 return Err(ExecutionError::Invariant(
                     "batch import count differs from image",
                 ));
             }
             for (import_position, (slot, origin)) in candidate
-                .image
+                .image()
                 .import_slots
                 .iter()
-                .zip(&candidate.imports)
+                .zip(candidate.imports())
                 .enumerate()
             {
-                match origin {
+                let (handle, entry_signature) = match origin {
                     BatchImport::WorldNativeLiteral { permit, witness } => {
                         self.validate_world_native_literal_import(permit, witness, slot)?;
+                        candidate.validate_input(
+                            import_position,
+                            slot,
+                            Some(NativeInput::Code {
+                                id: permit.request.binding_key(),
+                                value: permit.request.value(),
+                            }),
+                        )?;
+                        continue;
                     }
                     BatchImport::Source { group, binding } => {
                         BatchProgram::validate_source(
@@ -828,43 +740,74 @@ impl<'code> PreparedMachine<'code> {
                             *group,
                             *binding,
                         )?;
+                        continue;
                     }
-                    BatchImport::Existing {
+                    BatchImport::Native { handle } => {
+                        let mismatch = || {
+                            ExecutionError::BatchSourceContract(Box::new(slot.identity().clone()))
+                        };
+                        let (program, value) = self
+                            .handles
+                            .native_export(handle.raw)
+                            .ok_or_else(mismatch)?;
+                        let producer = self.programs.attached(program)?;
+                        let id = producer.attachment.native_binding().ok_or_else(mismatch)?;
+                        candidate.validate_input(
+                            import_position,
+                            slot,
+                            Some(NativeInput::Code { id, value }),
+                        )?;
+                        let export = producer
+                            .program
+                            .get()
+                            .top_exports
+                            .get(&value)
+                            .ok_or_else(mismatch)?;
+                        if &export.identity != slot.identity() {
+                            return Err(mismatch());
+                        }
+                        (*handle, export.entry_signature.as_ref())
+                    }
+                    BatchImport::Retained {
                         handle,
                         entry_signature,
                     } => {
-                        let ImportSlot::Managed(slot) = slot else {
-                            return Err(ExecutionError::BatchSourceContract(Box::new(
-                                slot.identity().clone(),
-                            )));
-                        };
-                        if slot
-                            .entry_signature
-                            .as_ref()
-                            .is_some_and(|expected| entry_signature.as_ref() != Some(expected))
-                        {
-                            return Err(ExecutionError::BatchImportContract(Box::new(
-                                super::super::BatchImportContractMismatch {
-                                    program: index,
-                                    import_position,
-                                    owner: None,
-                                    selected: super::super::BatchImportSelection::Existing {
-                                        handle: *handle,
-                                    },
-                                    required_identity: slot.identity.clone(),
-                                    offered_identity: None,
-                                    required_signature: slot.entry_signature.clone(),
-                                    offered_signature: entry_signature.clone(),
-                                },
-                            )));
-                        }
-                        let retained = checks.handle(slot, *handle)?;
-                        if !retained.is_empty() {
-                            sites.insert(slot.slot, retained.clone());
-                        }
-                        external.push((index, slot.slot, *handle));
+                        candidate.validate_input(
+                            import_position,
+                            slot,
+                            Some(NativeInput::Retained),
+                        )?;
+                        (*handle, entry_signature.as_ref())
                     }
+                };
+                let ImportSlot::Managed(slot) = slot else {
+                    return Err(ExecutionError::BatchSourceContract(Box::new(
+                        slot.identity().clone(),
+                    )));
+                };
+                if slot
+                    .entry_signature
+                    .as_ref()
+                    .is_some_and(|expected| entry_signature != Some(expected))
+                {
+                    return Err(ExecutionError::BatchImportContract(Box::new(
+                        super::super::BatchImportContractMismatch {
+                            program: index,
+                            import_position,
+                            owner: None,
+                            selected: super::super::BatchImportSelection::Existing { handle },
+                            required_identity: slot.identity.clone(),
+                            offered_identity: None,
+                            required_signature: slot.entry_signature.clone(),
+                            offered_signature: entry_signature.cloned(),
+                        },
+                    )));
                 }
+                let retained = checks.handle(slot, handle)?;
+                if !retained.is_empty() {
+                    sites.insert(slot.slot, retained.clone());
+                }
+                external.push((index, slot.slot, handle));
             }
             imported_sites.push(sites);
         }
@@ -876,17 +819,29 @@ impl<'code> PreparedMachine<'code> {
         self.interner.check_absorb(
             batch
                 .iter()
-                .flat_map(|candidate| self.installation_constructors(&candidate.image)),
+                .flat_map(|candidate| self.installation_constructors(candidate.image())),
         )?;
 
         let mut candidates = Vec::with_capacity(batch.len());
         for ((id, item), sites) in ids.zip(batch).zip(imported_sites) {
-            let instance = InstanceImage::new(&item.image)?;
+            let instance = InstanceImage::new(item.image())?;
+            let image = Arc::clone(item.image());
+            let attachment = item
+                .linked_id()
+                .map_or(RootAttachment::Attached, RootAttachment::native);
+            let imports = match item {
+                BatchProgram::Linked { imports, .. } | BatchProgram::Target { imports, .. } => {
+                    imports
+                }
+                #[cfg(test)]
+                BatchProgram::Standalone { imports, .. } => imports,
+            };
             let mut candidate = Candidate::new(
                 id,
-                ProgramCustody::Shared(item.image),
+                attachment,
+                ProgramCustody::Shared(image),
                 instance,
-                item.imports,
+                imports,
             )?;
             candidate.sites = sites;
             candidates.push(candidate);
@@ -1145,7 +1100,7 @@ impl<'code> PreparedMachine<'code> {
             self.programs.publish(
                 id,
                 InstalledProgram {
-                    attachment: RootAttachment::Attached,
+                    attachment: candidate.attachment,
                     program: candidate.program,
                     instance: candidate.instance,
                     roots: candidate.roots,
@@ -1199,7 +1154,7 @@ impl<'code> PreparedMachine<'code> {
 
         self.interner
             .check_absorb(self.installation_constructors(compiled))?;
-        let mut candidate = Candidate::new(id, program, instance, ())?;
+        let mut candidate = Candidate::new(id, RootAttachment::Attached, program, instance, ())?;
         let compiled = candidate.program.get();
         let mut external = Vec::new();
         let mut checks = ImportChecks::new(self);
@@ -1256,7 +1211,9 @@ impl<'code> PreparedMachine<'code> {
                             binding: *binding,
                         })
                     }
-                    BatchImport::Existing { handle, .. } => self.native_export(*handle),
+                    BatchImport::Retained { handle, .. } | BatchImport::Native { handle } => {
+                        self.native_export(*handle)
+                    }
                     BatchImport::WorldNativeLiteral { .. } => None,
                 }
             })?;
@@ -1282,6 +1239,7 @@ impl<'code> PreparedMachine<'code> {
             ))?;
             let mut candidate = Candidate::new(
                 id,
+                RootAttachment::Attached,
                 ProgramCustody::Shared(Arc::clone(&image.image)),
                 Arc::clone(&image.instance),
                 range,
@@ -1642,6 +1600,10 @@ mod tests {
     }
 
     fn certified_caf_group() -> CertifiedGroup {
+        certified_caf_group_from(HomeCertificate([1; 32]))
+    }
+
+    fn certified_caf_group_from(certificate: HomeCertificate) -> CertifiedGroup {
         let mut wire = testing::wire_program();
         wire.signatures[0].results = ResultContract::Returns(vec![RuntimeRep::LiftedRef]);
         wire.constructors.push(ConstructorDecl {
@@ -1679,7 +1641,7 @@ mod tests {
             HomeCodeOwner {
                 unit: "fixture".into(),
                 module: "Fixture".into(),
-                certificate: HomeCertificate([1; 32]),
+                certificate,
             },
             testing::projected_group(wire, 12).unwrap(),
             vec![],
@@ -1752,7 +1714,7 @@ mod tests {
         })
         .unwrap();
         let ids = machine
-            .install_shared_batch(vec![BatchProgram {
+            .install_shared_batch(vec![BatchProgram::Standalone {
                 image: producer,
                 imports: vec![],
             }])
@@ -1854,21 +1816,21 @@ mod tests {
         let receipt = machine
             .install_shared_batch_with_leases(
                 vec![
-                    BatchProgram {
+                    BatchProgram::Standalone {
                         image: group("a", 0, "old"),
-                        imports: vec![BatchImport::Existing {
+                        imports: vec![BatchImport::Retained {
                             handle: token,
                             entry_signature: offered_signature,
                         }],
                     },
-                    BatchProgram {
+                    BatchProgram::Standalone {
                         image: group("b", 1, "a"),
                         imports: vec![BatchImport::Source {
                             group: 0,
                             binding: ValueId(0),
                         }],
                     },
-                    BatchProgram {
+                    BatchProgram::Standalone {
                         image: group("c", 2, "a"),
                         imports: vec![BatchImport::Source {
                             group: 0,
@@ -2000,10 +1962,10 @@ mod tests {
             let receipt = machine
                 .install_shared_batch_with_leases(
                     (0..=n)
-                        .map(|index| BatchProgram {
+                        .map(|index| BatchProgram::Standalone {
                             image: chain_code.clone(),
                             imports: vec![
-                                BatchImport::Existing {
+                                BatchImport::Retained {
                                     handle: tokens[index],
                                     entry_signature: offered_signature.clone(),
                                 },
@@ -2242,21 +2204,21 @@ mod tests {
         .unwrap();
         let batch = || {
             vec![
-                BatchProgram {
+                BatchProgram::Standalone {
                     image: Arc::clone(&a),
                     imports: vec![BatchImport::Source {
                         group: 1,
                         binding: ValueId(0),
                     }],
                 },
-                BatchProgram {
+                BatchProgram::Standalone {
                     image: Arc::clone(&b),
                     imports: vec![BatchImport::Source {
                         group: 0,
                         binding: ValueId(0),
                     }],
                 },
-                BatchProgram {
+                BatchProgram::Standalone {
                     image: Arc::clone(&c),
                     imports: vec![BatchImport::Source {
                         group: 2,
@@ -2337,14 +2299,14 @@ mod tests {
         let b = group("b", 7, "a");
         move || {
             vec![
-                BatchProgram {
+                BatchProgram::Standalone {
                     image: Arc::clone(&a),
                     imports: vec![BatchImport::Source {
                         group: 1,
                         binding: ValueId(0),
                     }],
                 },
-                BatchProgram {
+                BatchProgram::Standalone {
                     image: Arc::clone(&b),
                     imports: vec![BatchImport::Source {
                         group: 0,
@@ -2436,14 +2398,14 @@ mod tests {
         .unwrap();
         let ids = machine
             .install_shared_batch(vec![
-                BatchProgram {
+                BatchProgram::Standalone {
                     image: a,
                     imports: vec![BatchImport::Source {
                         group: 1,
                         binding: ValueId(0),
                     }],
                 },
-                BatchProgram {
+                BatchProgram::Standalone {
                     image: b,
                     imports: vec![BatchImport::Source {
                         group: 0,
@@ -2534,11 +2496,11 @@ mod tests {
         let installed = machine
             .install_shared_batch_with_leases(
                 vec![
-                    BatchProgram {
-                        image: Arc::clone(code.image()),
+                    BatchProgram::Linked {
+                        code: code.clone(),
                         imports: vec![],
                     },
-                    BatchProgram {
+                    BatchProgram::Standalone {
                         image: target,
                         imports: vec![BatchImport::Source {
                             group: 0,
@@ -2624,8 +2586,8 @@ mod tests {
         .unwrap();
         let installed = machine
             .install_shared_batch_with_leases(
-                vec![BatchProgram {
-                    image: Arc::clone(code.image()),
+                vec![BatchProgram::Linked {
+                    code: code.clone(),
                     imports: vec![],
                 }],
                 requests,
@@ -2701,11 +2663,11 @@ mod tests {
         let installed = machine
             .install_shared_batch_with_leases(
                 vec![
-                    BatchProgram {
-                        image: Arc::clone(code.image()),
+                    BatchProgram::Linked {
+                        code: code.clone(),
                         imports: vec![],
                     },
-                    BatchProgram {
+                    BatchProgram::Standalone {
                         image: target,
                         imports: vec![BatchImport::Source {
                             group: 0,
@@ -2756,7 +2718,7 @@ mod tests {
         .unwrap();
         let before = machine.residency();
         assert!(machine
-            .install_shared_batch(vec![BatchProgram {
+            .install_shared_batch(vec![BatchProgram::Standalone {
                 image,
                 imports: vec![BatchImport::Source {
                     group: 1,
@@ -2776,14 +2738,14 @@ mod tests {
         })
         .unwrap();
         let result = machine.install_shared_batch(vec![
-            BatchProgram {
+            BatchProgram::Standalone {
                 image: a,
                 imports: vec![BatchImport::Source {
                     group: 1,
                     binding: ValueId(0),
                 }],
             },
-            BatchProgram {
+            BatchProgram::Standalone {
                 image: b,
                 imports: vec![BatchImport::Source {
                     group: 0,
@@ -2836,13 +2798,13 @@ mod tests {
         })
         .unwrap();
         let first = machine
-            .install_shared_batch(vec![BatchProgram {
+            .install_shared_batch(vec![BatchProgram::Standalone {
                 image: Arc::clone(&image),
                 imports: vec![],
             }])
             .unwrap()[0];
         let second = machine
-            .install_shared_batch(vec![BatchProgram {
+            .install_shared_batch(vec![BatchProgram::Standalone {
                 image,
                 imports: vec![],
             }])
@@ -2868,7 +2830,7 @@ mod tests {
         })
         .unwrap();
         machine
-            .install_shared_batch(vec![BatchProgram {
+            .install_shared_batch(vec![BatchProgram::Standalone {
                 image: Arc::clone(&image),
                 imports: vec![],
             }])
@@ -2889,7 +2851,7 @@ mod tests {
             .is_empty());
         assert_eq!(machine.machine.stack_map_link_count(), 0);
         let second = machine
-            .install_shared_batch(vec![BatchProgram {
+            .install_shared_batch(vec![BatchProgram::Standalone {
                 image,
                 imports: vec![],
             }])
@@ -2923,7 +2885,7 @@ mod tests {
         let extent = image.heap_tops.extent;
         assert!(extent > 0);
         let batch = || {
-            vec![BatchProgram {
+            vec![BatchProgram::Standalone {
                 image: Arc::clone(&image),
                 imports: vec![],
             }]
@@ -3001,13 +2963,13 @@ mod tests {
         })
         .unwrap();
         let first = machine
-            .install_shared_batch(vec![BatchProgram {
+            .install_shared_batch(vec![BatchProgram::Standalone {
                 image: Arc::clone(&image),
                 imports: vec![],
             }])
             .unwrap()[0];
         let second = machine
-            .install_shared_batch(vec![BatchProgram {
+            .install_shared_batch(vec![BatchProgram::Standalone {
                 image,
                 imports: vec![],
             }])
@@ -3075,8 +3037,8 @@ mod tests {
             // Unlike retain_top, the issued lease roots a movable nursery object.
             let source = machine
                 .install_shared_batch_with_leases(
-                    vec![BatchProgram {
-                        image: Arc::clone(&export.image),
+                    vec![BatchProgram::Linked {
+                        code: Arc::clone(export.code()),
                         imports: vec![],
                     }],
                     vec![BatchLeaseRequest::new(0, export.clone())],
@@ -3086,9 +3048,9 @@ mod tests {
             let install = |machine: &mut PreparedMachine<'_>| {
                 if batch {
                     machine
-                        .install_shared_batch(vec![BatchProgram {
+                        .install_shared_batch(vec![BatchProgram::Standalone {
                             image: Arc::clone(&node),
-                            imports: vec![BatchImport::Existing {
+                            imports: vec![BatchImport::Retained {
                                 handle,
                                 entry_signature: None,
                             }],
@@ -3136,7 +3098,7 @@ mod tests {
             assert_eq!(machine.top_words(source.programs[0])[0], moved as u64);
             assert_eq!(
                 machine.installation_cursor().unwrap().0,
-                export.image.heap_tops.extent
+                export.code().image().heap_tops.extent
             );
 
             crate::host_fns::set_gc_poison(false);
@@ -3176,7 +3138,7 @@ mod tests {
         let (start, _) = machine.machine.gc_active_range().unwrap();
         machine.vmctx.alloc_ptr = start.wrapping_sub(8);
         assert!(matches!(
-            machine.install_shared_batch(vec![BatchProgram {
+            machine.install_shared_batch(vec![BatchProgram::Standalone {
                 image,
                 imports: vec![]
             }]),
@@ -3199,8 +3161,8 @@ mod tests {
         interrupt_installation(|| {
             machine
                 .install_shared_batch_with_leases(
-                    vec![BatchProgram {
-                        image: Arc::clone(&export.image),
+                    vec![BatchProgram::Linked {
+                        code: Arc::clone(export.code()),
                         imports: vec![],
                     }],
                     vec![BatchLeaseRequest::new(0, export)],
@@ -3217,8 +3179,8 @@ mod tests {
         let export = caf_export();
         let request = || BatchLeaseRequest::new(0, export.clone());
         let batch = || {
-            vec![BatchProgram {
-                image: Arc::clone(&export.image),
+            vec![BatchProgram::Linked {
+                code: Arc::clone(export.code()),
                 imports: vec![],
             }]
         };
@@ -3226,11 +3188,12 @@ mod tests {
             nursery_bytes: 4096,
         })
         .unwrap();
-        let mut mislabeled = request();
-        let LeaseRequestEvidence::Home { owner, .. } = &mut mislabeled.export.evidence else {
-            panic!("HOME fixture");
-        };
-        owner.certificate = HomeCertificate([9; 32]);
+        let other = linked_home(
+            certified_caf_group_from(HomeCertificate([9; 32])).code_identity(),
+            &ImageRegistry::new(),
+        );
+        let mislabeled =
+            BatchLeaseRequest::new(0, other.request(export.domain(), ValueId(0)).unwrap());
         assert!(matches!(
             machine.install_shared_batch_with_leases(batch(), vec![mislabeled]),
             Err(ExecutionError::BatchSourceContract(_))
@@ -3283,14 +3246,14 @@ mod tests {
         machine.fail_catalog_after_stage = true;
         let batch = || {
             vec![
-                BatchProgram {
+                BatchProgram::Standalone {
                     image: Arc::clone(&a),
                     imports: vec![BatchImport::Source {
                         group: 1,
                         binding: ValueId(0),
                     }],
                 },
-                BatchProgram {
+                BatchProgram::Standalone {
                     image: Arc::clone(&b),
                     imports: vec![BatchImport::Source {
                         group: 0,

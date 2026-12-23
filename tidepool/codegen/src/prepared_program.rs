@@ -123,7 +123,7 @@ pub use demand::{
     ScopedSourceGroupDemand, SealedDemand, SourceBinder, SourceDomainSelection, SourceGroupOutline,
     SourceInstanceDomain, SourceInstanceLease,
 };
-pub use native_code::PreparedNativeCode;
+pub use native_code::{PreparedNativeCode, PreparedNativeTarget};
 #[cfg(test)]
 mod double_to_int_tests;
 mod entry;
@@ -150,6 +150,7 @@ pub use admission::{admit_prepared, admit_program, supports_operation};
 /// The native boundary that refused one declared or referenced global.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GlobalRefusalPhase {
+    LinkedInput,
     NonReferenceRepresentation,
     StaticManagedCapture,
     StaticAddressCapture,
@@ -751,22 +752,6 @@ impl CompiledProgram {
             )
             .map(Arc::new)
         })
-    }
-
-    /// Project only address slots from the target's actual ordered links.
-    /// Installation still requires the caller's acquired grants.
-    pub fn prepare_linked_target(
-        prepared: &PreparedProgram,
-        imports: impl ExactSizeIterator<Item = tidepool_repr::native_code::NativeCodeImport>,
-        images: &BTreeMap<tidepool_repr::native_code::NativeCodeId, Arc<PreparedNativeCode>>,
-        registry: &ImageRegistry,
-    ) -> Result<Arc<Self>, CompileError> {
-        let literals = package_literals::LiteralBindings::select_linked(
-            &prepared.definitions(),
-            imports,
-            images,
-        )?;
-        Self::compile_target_literals(prepared, &literals, registry)
     }
 
     #[cfg(test)]

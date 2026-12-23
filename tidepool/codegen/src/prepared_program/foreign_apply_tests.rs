@@ -256,11 +256,11 @@ fn saturated_import_dispatch_preserves_roots_and_dynamic_fallback() {
         assert_eq!(caller.root_block_words(), if evaluated { 4 } else { 2 });
         let ids = machine
             .install_shared_batch(vec![
-                BatchProgram {
+                BatchProgram::Standalone {
                     image: Arc::clone(&producer),
                     imports: vec![],
                 },
-                BatchProgram {
+                BatchProgram::Standalone {
                     image: caller,
                     imports: vec![BatchImport::Source {
                         group: 0,
@@ -351,8 +351,8 @@ fn exact_import_uses_the_selected_installation_across_later_calls_and_retirement
     let receipt = machine
         .install_shared_batch_with_leases(
             (0..2)
-                .map(|_| BatchProgram {
-                    image: Arc::clone(producer.image()),
+                .map(|_| BatchProgram::Linked {
+                    code: producer.clone(),
                     imports: vec![],
                 })
                 .collect(),
@@ -381,9 +381,9 @@ fn exact_import_uses_the_selected_installation_across_later_calls_and_retirement
         .install_shared_batch(
             [right.handle(), ordinary]
                 .into_iter()
-                .map(|handle| BatchProgram {
+                .map(|handle| BatchProgram::Standalone {
                     image: Arc::clone(&caller),
-                    imports: vec![BatchImport::Existing {
+                    imports: vec![BatchImport::Retained {
                         handle,
                         entry_signature: Some(signature.clone()),
                     }],

@@ -79,7 +79,7 @@ import Tidepool.CertifiedProducts
   , bindPackageTargets, packageTargetOwners, issuePackageLinkIndex, historicalHomeGroups
   , PackageLinkIndex, emptyPackageLinkIndex, packageLinkIndexRelation )
 import Tidepool.OriginalProductRoots
-  ( OriginalProduction(..), ReconciledOriginalProducts, reconcileOriginalProducts, PriorHomeGroup )
+  ( ReconciledOriginalProducts, reconcileOriginalProducts, extendReconciledCoverage, PriorHomeGroup )
 import Tidepool.DependencyEvidence
 import qualified Tidepool.WorldSources as WorldSources
 import Tidepool.ExactHydration
@@ -89,13 +89,13 @@ import Tidepool.ImportAdmission
   , ExactCompilationPublication(..), writeCheckedExactCompilationWithOutputsAndPublication
   )
 import Tidepool.ExactScope
-  ( NativeCoverage(CompleteNative), nativeFragments, extendNativeCoverage, nativeFragmentGroups, WorldOriginalReference, WorldInputFacts, worldInputsProducer, worldInputsProfile, ExactScope , scopeProducerSha256, scopeSemanticSha256, scopeProducts, scopeRecipeOriginals, scopeExecutionOwners, scopeInterfaces, ExactScopeOriginal(..), ExactProduct(..), ExactOriginalGroup(..), scopeValueInterfaces
+  ( extendNativeCoverage, nativeFragmentGroups, WorldOriginalReference, WorldInputFacts, worldInputsProducer, worldInputsProfile, ExactScope , scopeProducerSha256, scopeSemanticSha256, scopeProducts, scopeRecipeOriginals, scopeExecutionOwners, scopeInterfaces, ExactScopeOriginal(..), ExactProduct(..), ExactOriginalGroup(..), scopeValueInterfaces
   , ExactScopeValidationReason(..), revalidateExactScopesAtWithOutputs
-  , originalCarrier, scopeHistoricalSourceRequirements, scopeAvailableNativeGroupObservations, scopeActivationPreview, scopeWithheldNativeBinders
+  , originalCarrier, scopeNativeSourceRequirements, scopeAvailableNativeGroupObservations, scopeActivationPreview, scopeWithheldNativeBinders
   , acquireWorldPackageRelation, chargeHeldProducts, FreshOutputSeals, freshOutputSealsFromWrites, freshOutputSealFacts, appendFreshOutputSeals, reuseWorldDependencyEncoding, writeWorldSourceSelection
-  , ShippedSources, scopeInterfaceToken, canonicalProofInterfaceBody, canonicalProofOriginalBody, CanonicalInterfaceProof, CanonicalInterfaceAdmission(..), captureRecompiledMetadata, originalGroupFromProjected, ExactInterfaceEvidence(..), sameCanonicalCertificate)
+  , ShippedSources, scopeInterfaceToken, canonicalProofInterfaceBody, canonicalProofOriginalBody, CanonicalInterfaceProof, CanonicalInterfaceAdmission(..), captureRecompiledMetadata, ExactInterfaceEvidence(..), sameCanonicalCertificate)
 import Tidepool.ExecutionEncode
-  ( ModuleProductEncoding, ModuleProductGroups(..), moduleProductGroups, moduleProductInput, moduleProductBytes, moduleProductDigest )
+  ( ModuleProductEncoding, moduleProductInput, moduleProductBytes, moduleProductDigest )
 import Tidepool.ExecutionProjection
   ( ProjectionContext(..), ProjectionError(..), PreparedModuleProducts, OriginalGroupOmission(..)
   , preparedModuleProductGroupMetadata, SettledModuleGroups, settledModuleProductRows, encodeSettledModuleProduct, preparedModuleProductOmissions, resolveTextPackageUnit
@@ -809,15 +809,6 @@ admitCurrentOriginalProducts originalInterfaces outDir prepared productContext =
         (finalizedLocalAdmissions finalized) (pprProductInterfaces prepared) (pprPackageImports prepared)
       let (products,selectedGroups) = unzip admittedRows
       validateWorldRowSizes (map originalProductEncoding products)
-      reconciled <- either (ioError . userError) pure (reconcileOriginalProducts
-        (compilationScope <$> preparedExactCompilation prepared)
-        [(T.unpack unit, T.unpack name, production (map originalGroupFromProjected groups))
-          | product <- products
-          , let encoded = originalProductEncoding product
-                (unit,name,_,groups) = moduleProductInput encoded
-                production = case moduleProductGroups encoded of
-                  CompleteModuleGroups{} -> CompleteProduction
-                  SelectedModuleGroups{} -> FragmentProduction])
       priorNames <- maybe (pure Map.empty) (stagedOriginalBindings prepared)
         (preparedPriorOriginalProducts productContext)
       externalNames <- mergeOriginalBindings priorNames (pprOriginalBindings prepared)
@@ -830,7 +821,7 @@ admitCurrentOriginalProducts originalInterfaces outDir prepared productContext =
           pure site { Effect.ysInputTypeWitnesses = witnesses }
         pure (coordinate,(constructors,sealedSites))
       let homeIndex = preparedProductIndex admittedContext
-      nativeInventory <- sealAdmittedNativeInventory prepared admittedContext finalized
+      (reconciled,nativeInventory) <- sealAdmittedNativeInventory prepared admittedContext finalized
         homeIndex products >>= either throwIO pure
       executableIndex <- case preparedPrivateDriver admittedContext of
         Nothing -> pure homeIndex
@@ -859,7 +850,7 @@ admitCurrentOriginalProducts originalInterfaces outDir prepared productContext =
 -- exact destination instead of passing through that index again.
 sealAdmittedNativeInventory :: PreparedPipelineResult -> PreparedProductContext -> FinalizedModuleArtifacts
   -> PreparedHomeIndex -> [ObservedOriginalProduct]
-  -> IO (Either NativeInventoryError NativeInventory.StageNativeInventory)
+  -> IO (Either NativeInventoryError (ReconciledOriginalProducts,NativeInventory.StageNativeInventory))
 sealAdmittedNativeInventory prepared context finalized homeIndex products = do
   -- Keep admission inside the issuing stage's lifetime. No physical
   -- module version is needed to index local groups by ordinal.
@@ -872,7 +863,11 @@ sealAdmittedNativeInventory prepared context finalized homeIndex products = do
       observations = [(identity,scopeAvailableNativeGroupObservations scope) | (identity,scope) <- scopes]
   pure $ do
     emitted <- traverse emittedModule products
-    coverage <- foldM addCoverage (maybe Map.empty NativeInventory.certifiedNativeCoverage prior) emitted
+    reconciled <- backingResult (reconcileOriginalProducts
+      (compilationScope <$> preparedExactCompilation prepared)
+      (map NativeInventory.emittedModuleEncoding emitted))
+    coverage <- backingResult (extendReconciledCoverage
+      (maybe Map.empty NativeInventory.certifiedNativeCoverage prior) reconciled)
     emittedSeeds <- fmap concat $ forM emitted $ \module_ -> do
       let (unit,name,_,groups) = moduleProductInput (NativeInventory.emittedModuleEncoding module_)
       forM groups $ \group -> do
@@ -927,7 +922,7 @@ sealAdmittedNativeInventory prepared context finalized homeIndex products = do
     candidateSources <- backingResult $ fmap concat $ forM candidates $ \admission ->
       let census = NativeInventory.admittedCandidateNativeCensus admission
       in Native.nativeCensusSourceRequirements census (Native.nativeCensusGroupObservations census)
-    exactSources <- backingResult $ concat <$> traverse (scopeHistoricalSourceRequirements . snd) scopes
+    let exactSources = concatMap (scopeNativeSourceRequirements . snd) scopes
     forM_ (candidateSources ++ exactSources) $ \((unit,name,version,iface,native),ordinal,binder) -> do
       key <- nativeKey (T.pack unit,T.pack name,Just (T.pack version),ordinal)
       expected <- borrowedIdentity key (T.pack iface) (T.pack native)
@@ -947,7 +942,7 @@ sealAdmittedNativeInventory prepared context finalized homeIndex products = do
         Just group | identity `elem` NativeInventory.admittedGroupBinders group -> Right ()
         _ -> Left (NativeInventoryMissingGroup key)
       _ -> Right ()
-    pure NativeInventory.StageNativeInventory
+    pure (reconciled,NativeInventory.StageNativeInventory
       { NativeInventory.inventoryInputBasis = basis
       , NativeInventory.inventoryGroups = groups
       , NativeInventory.inventorySelectedBindings = selected
@@ -958,7 +953,7 @@ sealAdmittedNativeInventory prepared context finalized homeIndex products = do
       , NativeInventory.inventoryNativeCoverage = coverage
       , NativeInventory.inventoryEmittedModules = emitted
       , NativeInventory.inventoryFinalized = finalized
-      }
+      })
   where
     env = prHscEnv (pprPipelineResult prepared)
     basis = preparedNativeInputBasis context
@@ -975,19 +970,6 @@ sealAdmittedNativeInventory prepared context finalized homeIndex products = do
     shape = either (Left . NativeInventoryCoordinateError) Right
     nativeKey (unit,name,version,ordinal) = Execution.NativeGroupKey (Execution.ModuleOwnerKey unit name)
       <$> traverse (shape . Execution.parseSha256Hex) version <*> shape (Execution.checkedGroupOrdinal ordinal)
-    -- Coverage only reserves coordinates. It cannot confer binder or
-    -- execution authority, and a union of slices is always another slice.
-    addCoverage known module_ = do
-      let payload = NativeInventory.emittedModuleEncoding module_
-          (unit,name,_,groups) = moduleProductInput payload
-          key = (unit,name)
-      let require = either (Left . NativeInventoryBackingFailure) Right
-      issued <- case moduleProductGroups payload of
-        CompleteModuleGroups{} -> pure CompleteNative
-        SelectedModuleGroups{} -> require (nativeFragments
-          [(projectedOriginalOrdinal group,projectedBinders group) | group <- groups])
-      coverage <- maybe (pure issued) (require . (`extendNativeCoverage` issued)) (Map.lookup key known)
-      pure (Map.insert key coverage known)
     borrowedIdentity key iface native = NativeInventory.BorrowedBackingIdentity key
       <$> shape (Execution.parseSha256Hex iface) <*> shape (Execution.parseSha256Hex native)
     emittedModule product = do

@@ -1196,8 +1196,8 @@ mod tests {
         );
         let installed = machine
             .install_shared_batch_with_leases(
-                vec![BatchProgram {
-                    image: Arc::clone(package.image()),
+                vec![BatchProgram::Linked {
+                    code: package.clone(),
                     imports: vec![],
                 }],
                 vec![BatchLeaseRequest::new(
@@ -1336,8 +1336,8 @@ mod tests {
             .current();
         let merged_install = machine
             .install_shared_batch_with_leases(
-                vec![BatchProgram {
-                    image: Arc::clone(merged_package.image()),
+                vec![BatchProgram::Linked {
+                    code: merged_package.clone(),
                     imports: vec![],
                 }],
                 vec![BatchLeaseRequest::new(
@@ -1367,8 +1367,8 @@ mod tests {
             .current();
         let later_install = machine
             .install_shared_batch_with_leases(
-                vec![BatchProgram {
-                    image: Arc::clone(later_package.image()),
+                vec![BatchProgram::Linked {
+                    code: later_package.clone(),
                     imports: vec![],
                 }],
                 vec![BatchLeaseRequest::new(
@@ -1504,8 +1504,8 @@ mod tests {
                 .current();
             let receipt = machine
                 .install_shared_batch_with_leases(
-                    vec![BatchProgram {
-                        image: Arc::clone(package.image()),
+                    vec![BatchProgram::Linked {
+                        code: package.clone(),
                         imports: vec![],
                     }],
                     vec![BatchLeaseRequest::new(
@@ -1935,15 +1935,15 @@ mod tests {
         .unwrap();
         let install = |machine: &mut PreparedMachine<'_>, domain| {
             let batch = vec![
-                BatchProgram {
+                BatchProgram::Standalone {
                     image: target.clone(),
                     imports: vec![BatchImport::Source {
                         group: 1,
                         binding: ValueId(0),
                     }],
                 },
-                BatchProgram {
-                    image: image.clone(),
+                BatchProgram::Linked {
+                    code: package.clone(),
                     imports: vec![],
                 },
             ];
@@ -2012,9 +2012,9 @@ mod tests {
         assert!(machine
             .lookup_world_native_slot(&foreign_permit, Some(&anchor))
             .is_err());
-        let closed_with_live_import = vec![BatchProgram {
+        let closed_with_live_import = vec![BatchProgram::Standalone {
             image: Arc::clone(&target),
-            imports: vec![BatchImport::Existing {
+            imports: vec![BatchImport::Retained {
                 handle: left,
                 entry_signature: image
                     .export_contract(ValueId(0))
@@ -2043,11 +2043,10 @@ mod tests {
             .unwrap();
         assert_eq!(sibling.lease().instance(), anchor.instance());
         let sibling_handle = sibling.lease().handle();
-        let sibling_admission = table
-            .register_source_instances_in_domains(&tree, scopes[0], vec![sibling], &machine)
+        let sibling_admission = slots
+            .admit(&mut table, &tree, scopes[0], vec![sibling])
             .ok()
             .unwrap();
-        machine.commit_world_native_slots(slots);
         let reused = table
             .retained_world_native_attachment(&permit, &witness)
             .unwrap();
@@ -2271,22 +2270,22 @@ mod tests {
         let receipt = machine
             .install_shared_batch_with_leases(
                 vec![
-                    BatchProgram {
+                    BatchProgram::Standalone {
                         image: consumer("entry"),
                         imports: vec![BatchImport::Source {
                             group: 1,
                             binding: ValueId(0),
                         }],
                     },
-                    BatchProgram {
-                        image: Arc::clone(package.image()),
+                    BatchProgram::Linked {
+                        code: package.clone(),
                         imports: vec![BatchImport::Source {
                             group: 2,
                             binding: ValueId(0),
                         }],
                     },
-                    BatchProgram {
-                        image: Arc::clone(provider.image()),
+                    BatchProgram::Linked {
+                        code: provider.clone(),
                         imports: vec![],
                     },
                 ],
@@ -2357,20 +2356,19 @@ mod tests {
         let sibling_handle = sibling.lease().handle();
         let sibling_signature = sibling.lease().entry_signature().cloned();
         assert_eq!(sibling.lease().instance(), anchor.instance());
-        let sibling_admission = table
-            .register_source_instances_in_domains(
+        let sibling_admission = slots
+            .admit(
+                &mut table,
                 &tree,
                 crate::scope::ScopeId::ROOT,
                 vec![sibling],
-                &machine,
             )
             .ok()
             .unwrap();
-        machine.commit_world_native_slots(slots);
         let sibling_consumer = machine
-            .install_shared_batch(vec![BatchProgram {
+            .install_shared_batch(vec![BatchProgram::Standalone {
                 image: consumer("sibling"),
-                imports: vec![BatchImport::Existing {
+                imports: vec![BatchImport::Retained {
                     handle: sibling_handle,
                     entry_signature: sibling_signature,
                 }],

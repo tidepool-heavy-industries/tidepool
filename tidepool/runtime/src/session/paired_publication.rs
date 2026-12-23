@@ -538,6 +538,21 @@ impl FrozenWorldExecution {
         }
     }
 
+    pub(super) fn check_projection_originals(
+        &self,
+        projection: &super::CertifiedDeclarationProjection,
+    ) -> Result<(), ProjectionRecompileReason> {
+        let retained = projection.context().artifact_view();
+        for write in self.writes() {
+            if !write.evidence.product().is_retained_by(retained) {
+                return Err(ProjectionRecompileReason::OriginalImplementationMissing {
+                    owner: module_owner(&write.evidence),
+                });
+            }
+        }
+        Ok(())
+    }
+
     fn shadows_public_declaration(
         &self,
         lib: &SessionLib,
@@ -1225,16 +1240,8 @@ impl DeclarationPublicationBase {
         if surface != &self.surface {
             return recompile(Reason::SourceSurfaceChanged);
         }
-        let products = projection.context().recovery_products();
-        for write in self.intent.writes() {
-            if !products
-                .iter()
-                .any(|product| product.owner() == write.evidence.product().owner())
-            {
-                return recompile(Reason::OriginalImplementationMissing {
-                    owner: module_owner(&write.evidence),
-                });
-            }
+        if let Err(reason) = self.intent.check_projection_originals(projection) {
+            return recompile(reason);
         }
         ProjectionReuseDecision::Reuse {
             projection: projection.clone(),

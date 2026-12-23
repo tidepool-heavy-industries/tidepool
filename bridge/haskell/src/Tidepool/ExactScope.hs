@@ -33,7 +33,7 @@ module Tidepool.ExactScope
   , revalidateExactScopesAtWithOutputs
   , extendExactExecutionSources, extendExactExecutionSourcesWithinBudget
   , scopeExecutionNativeOwners
-  , scopeAvailableOriginalProducts, scopeAvailableNativeInputs, scopeWithheldNativeBinders, scopeAvailableNativeGroupObservations, scopeHistoricalNativeGroups, scopeHistoricalSourceRequirements, originalCarrier, scopeNativeOriginalResolution
+  , scopeAvailableOriginalProducts, scopeAvailableNativeInputs, scopeWithheldNativeBinders, scopeAvailableNativeGroupObservations, scopeHistoricalNativeGroups, scopeNativeSourceRequirements, originalCarrier, scopeNativeOriginalResolution
   , originalGroupFromProjected
   , WorldInputFacts, WorldInputPayload, worldInputsPayload, CapturedWorldSources, WorldSourceRoot
   , WorldBinding, WorldBindingRow, worldInputsBindingScope, worldInputsBindings
@@ -163,7 +163,7 @@ data ExactScope = ExactScope
   , ownedScopeLexical :: [((String, String), [(String, String)])]
   , ownedScopeProducts :: [ExactScopeOriginal]
   , ownedScopeHistoricalGroups :: [(Native.HomeOwner, [NativeGroupObservation])]
-  , ownedScopeOriginalResolutions :: NativeResolutionIndex
+  , ownedScopeNativeDependencies :: !NativeDependencyIndex
   , ownedScopeExecutionGraphs :: [ExecutionSourceGraph]
   , ownedScopeExecutionOwners :: [ExecutionSourceRef]
   , ownedScopePurpose :: ExactScopePurpose
@@ -987,15 +987,11 @@ scopeAvailableNativeGroupObservations scope = mapM available (scopeProducts scop
 scopeHistoricalNativeGroups :: ExactScope -> [(Native.HomeOwner, [NativeGroupObservation])]
 scopeHistoricalNativeGroups = ownedScopeHistoricalGroups
 
--- Direct groups in a mixed scope can depend on an admitted predecessor or
--- candidate whose physical carrier is first available at stage inventory.
-scopeHistoricalSourceRequirements :: ExactScope -> Either String [(Native.HomeOwner,Word,SymbolIdentity)]
-scopeHistoricalSourceRequirements scope
-  | null (scopeHistoricalNativeGroups scope) = Right []
-  | otherwise = concat <$> traverse requirements (Map.elems direct)
-  where
-    AdmittedScopeInputs _ _ _ direct _ = scopeInputs scope
-    requirements admitted = availableCensusGroups admitted >>= uncurry Native.nativeCensusSourceRequirements
+-- The scope authenticates the destination seals for every available Source
+-- occurrence. A candidate or a predecessor may first provide the matching
+-- group during stage admission. Retain those facts with the exact scope.
+scopeNativeSourceRequirements :: ExactScope -> [(Native.HomeOwner,Word,SymbolIdentity)]
+scopeNativeSourceRequirements = nativeSourceRequirements . ownedScopeNativeDependencies
 
 originalCarrier :: ExactProduct -> Native.HomeOwner
 originalCarrier product = (originalUnit product,originalModule product,originalVersion product,
@@ -1004,13 +1000,22 @@ originalCarrier product = (originalUnit product,originalModule product,originalV
 -- Several scoped issuances can contribute observations for one physical
 -- group. Resolution is checked by source artifact at admission. A consumer
 -- must still present the corresponding observed binding and binder.
-type NativeResolutionIndex = Map.Map (Native.HomeOwner,Word,Word) [NativeOriginalResolution]
+type NativeObservationKey = (Native.HomeOwner,Word,Word)
+
+data NativeDependencyIndex = NativeDependencyIndex
+  { nativeResolutions :: !(Map.Map NativeObservationKey [NativeOriginalResolution])
+  , nativeSourceRequirements :: ![(Native.HomeOwner,Word,SymbolIdentity)]
+  } deriving (Eq, Show)
+
+data AdmittedNativeUse
+  = ResolvedOriginal !NativeObservationKey !NativeOriginalResolution
+  | ResolvedSource !Native.HomeOwner !Word !SymbolIdentity
 
 scopeNativeOriginalResolution :: ExactScope -> Native.HomeOwner -> Word -> Word
   -> Native.NativeGlobalObservation -> Either String (String,String,String,Word)
 scopeNativeOriginalResolution scope owner ordinal index global = do
   rows <- maybe (Left "native Original resolution is absent") Right
-    (Map.lookup (owner,ordinal,index) (ownedScopeOriginalResolutions scope))
+    (Map.lookup (owner,ordinal,index) (nativeResolutions (ownedScopeNativeDependencies scope)))
   case Set.toList (Set.fromList [resolutionTarget row | row <- rows
             , resolutionBinder row == Native.nativeGlobalIdentity global
             , resolutionImport row == Native.nativeGlobalImport global]) of
@@ -1107,7 +1112,7 @@ availableCensusGroups admitted = do
 -- to physical coordinates for the stage. Neither a matching owner nor a
 -- matching version can authorize a withheld group of another issuance.
 admitNativeDependencies :: Map.Map InterfaceOwner AdmittedOriginalCensus
-  -> [(NativeArtifact,CensusSelection)] -> [NativeOriginalResolution] -> Either String NativeResolutionIndex
+  -> [(NativeArtifact,CensusSelection)] -> [NativeOriginalResolution] -> Either String NativeDependencyIndex
 admitNativeDependencies direct history offered = do
   current <- forM (Map.elems direct) $ \admitted ->
     (,) (admittedArtifact admitted) <$> availableCensusGroups admitted
@@ -1122,7 +1127,6 @@ admitNativeDependencies direct history offered = do
       oldGroups = Map.fromList (groupRows history)
       allGroups = Map.union directGroups oldGroups
       historicalKeys = Map.keysSet oldGroups
-      historicalVersions = Set.fromList [physicalKey (nativeCensusOwner census) | (_,(census,_)) <- history]
       occurrences = Map.fromListWith (++)
         [((nativeCensusOwner census,ordinal),[(artifact,ordinal)])
         | (artifact,(census,groups)) <- selections, group <- groups
@@ -1160,17 +1164,18 @@ admitNativeDependencies direct history offered = do
                 (Left "native Original resolution differs from its historical Original artifact")
               children <- requireTarget "native Original resolution target lacks its exact available group binder"
                 (targetId,targetOrdinal) binder
-              pure (children,[((carrier,ordinal,index),[row])])
-            Native.NativeSourceImport u m v targetOrdinal binder
-              | not (null history) -> do
-                target <- maybe (Left "native source dependency lacks its sealed destination carrier") Right
-                  (Map.lookup (u,m,v) sources)
-                forM_ (Map.lookup (u,m,v) carriers) $ \actual -> unless (actual == target)
-                  (Left "native source dependency differs from its sealed destination carrier")
-                children <- if fromHistory || Set.member (u,m,v) historicalVersions
-                  then sourceTarget artifact carrier target targetOrdinal binder
-                  else pure []
-                pure (children,[])
+              pure (children,[ResolvedOriginal (carrier,ordinal,index) row])
+            Native.NativeSourceImport u m v targetOrdinal binder -> do
+              target <- maybe (Left "native source dependency lacks its sealed destination carrier") Right
+                (Map.lookup (u,m,v) sources)
+              children <- case Map.lookup (u,m,v) carriers of
+                Just actual -> do
+                  unless (actual == target)
+                    (Left "native source dependency differs from its sealed destination carrier")
+                  sourceTarget artifact carrier target targetOrdinal binder
+                Nothing | fromHistory -> Left "historical native source dependency lacks its sealed destination carrier"
+                        | otherwise -> pure []
+              pure (children,[ResolvedSource target targetOrdinal binder])
             _ -> pure ([],[])
         pure ((artifact,ordinal),concatMap fst edges,concatMap snd edges)
       match fromHistory (artifact,(census,groups)) =
@@ -1193,12 +1198,13 @@ admitNativeDependencies direct history offered = do
   historicalRows <- concat <$> traverse (match True) history
   let dependencies = Map.fromList [(key,edges) | (key,edges,_) <- historicalRows]
       roots = concat [edges | (_,edges,_) <- currentRows]
-      matched = concat [rows | (_,_,rows) <- currentRows ++ historicalRows]
+      matched = [(key,[row]) | (_,_,uses) <- currentRows ++ historicalRows, ResolvedOriginal key row <- uses]
+      sources = [(target,ordinal,binder) | (_,_,uses) <- currentRows, ResolvedSource target ordinal binder <- uses]
   unless (length matched == Map.size offeredIndex)
     (Left "native Original resolutions differ from available census observations")
   unless (visit dependencies Set.empty roots == historicalKeys)
     (Left "historical native groups exceed the reached source closure")
-  pure (Map.fromListWith (++) matched)
+  pure (NativeDependencyIndex (Map.fromListWith (++) matched) sources)
 
 selectedCensusProducts :: [OfferedNativeProduct] -> Map.Map InterfaceOwner AdmittedOriginalCensus -> IO [ExactScopeOriginal]
 selectedCensusProducts offered admitted = forM offered $ \(OfferedNativeProduct product (NativeOrdinalSelection ordinals) _ _ classify _) -> do

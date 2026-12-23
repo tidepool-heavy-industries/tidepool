@@ -9,7 +9,16 @@ use std::collections::BTreeSet;
 use tidepool_bridge_derive::FromHaskell;
 use tidepool_effect::dispatch::{EffectContext, EffectHandler, Response};
 use tidepool_effect::EffectError;
-use tidepool_toolchain::artifact_inventory::{ArtifactKind, NativeGroupKey};
+use tidepool_repr::execution_schema::{
+    InventoryOperation, ModuleProductCoverage, ProjectedGroup, RawModuleProduct,
+};
+use tidepool_toolchain::{
+    artifact_inventory::{ArtifactDescriptor, ArtifactKind, NativeGroupKey, NativeRequirementRoot},
+    checked_cell::CellProgramItem,
+    declaration_join::ExactDeclarationContext,
+    linked_native::{AcquiredNativeImport, NativeOccurrenceId},
+    recovery_artifacts::CertifiedRecoveryProduct,
+};
 
 #[path = "staged_world_acceptance_tests.rs"]
 mod staged_world_acceptance;
@@ -2954,217 +2963,204 @@ fn compiler_issued_binding_survives_capture_and_releases_interface_and_root() {
     );
 }
 
-#[test]
-fn warm_target_selects_previously_unselected_original_native_groups() {
-    use tidepool_repr::execution_schema::{
-        InventoryOperation, ModuleProductCoverage, ProjectedGroup, RawModuleProduct,
-    };
-    use tidepool_toolchain::{
-        artifact_inventory::{ArtifactDescriptor, NativeRequirementRoot},
-        checked_cell::CellProgramItem,
-        declaration_join::ExactDeclarationContext,
-        linked_native::{AcquiredNativeImport, NativeOccurrenceId},
-        recovery_artifacts::CertifiedRecoveryProduct,
-    };
+struct SupportCarrier {
+    product: CertifiedRecoveryProduct,
+    descriptor: ArtifactDescriptor,
+    coverage: ModuleProductCoverage,
+    body: RawModuleProduct,
+}
 
-    struct Carrier {
-        product: CertifiedRecoveryProduct,
-        descriptor: ArtifactDescriptor,
-        coverage: ModuleProductCoverage,
-        body: RawModuleProduct,
-    }
-
-    impl Carrier {
-        fn read(item: &CellProgramItem) -> (Arc<ExactDeclarationContext>, Vec<Self>) {
-            let context = item
-                .native_products()
-                .unwrap()
-                .original_execution_context()
-                .unwrap();
-            let descriptors = context.artifact_view().descriptors();
-            let operation = InventoryOperation::new(Default::default());
-            let requirements =
-                tidepool_toolchain::prepared_artifact::production_requirements().unwrap();
-            let carriers = context
-                .recovery_products()
-                .into_iter()
-                .filter(|product| {
-                    product.owner().unit == "main"
-                        && product.owner().module == "SegmentProbeSupport"
-                })
-                .map(|product| {
-                    let digest: [u8; 32] = sha2::Sha256::digest(product.product_bytes()).into();
-                    assert_eq!(product.owner().product_sha256, digest);
-                    let descriptor = descriptors
-                        .iter()
-                        .find(|descriptor| {
-                            descriptor.kind == ArtifactKind::OriginalModule
-                                && descriptor.owner.unit == product.owner().unit
-                                && descriptor.owner.module == product.owner().module
-                                && descriptor.product_sha256 == Some(digest)
-                        })
-                        .expect("the exact original and its product digest")
-                        .clone();
-                    let (body, coverage) = operation
-                        .parse_recovery_module_product(product.product_bytes(), &requirements)
-                        .unwrap();
-                    assert_eq!(body.interface, product.interface_bytes());
-                    Self {
-                        product,
-                        descriptor,
-                        coverage,
-                        body,
-                    }
-                })
-                .collect();
-            (context, carriers)
-        }
-
-        fn group(&self, name: &str) -> Option<&ProjectedGroup> {
-            self.body.groups.iter().find(|group| {
-                group
-                    .binders()
-                    .iter()
-                    .any(|binder| binder.module == self.body.module && binder.occurrence == name)
-            })
-        }
-
-        fn key(&self, group: &ProjectedGroup) -> NativeGroupKey {
-            NativeGroupKey {
-                artifact: self.descriptor.id,
-                original_ordinal: group.original_ordinal(),
-            }
-        }
-
-        fn required_key(&self, name: &str) -> NativeGroupKey {
-            self.key(
-                self.group(name)
-                    .unwrap_or_else(|| panic!("missing operation {name}")),
-            )
-        }
-
-        // Follow the raw program independently of the linked target. The
-        // private recursive helpers may be renamed or split during lowering.
-        fn late_closure(&self) -> BTreeSet<NativeGroupKey> {
-            let root = self.group("lateCarrierDouble").unwrap();
-            let mut reached = BTreeSet::new();
-            let mut pending = vec![root];
-            while let Some(group) = pending.pop() {
-                if !reached.insert(self.key(group)) {
-                    continue;
-                }
-                for global in group.globals() {
-                    let id = &global.identity;
-                    if id.unit == self.body.unit && id.module == self.body.module {
-                        pending.push(
-                            self.body
-                                .groups
-                                .iter()
-                                .find(|child| child.binders().contains(id))
-                                .expect("each local import belongs to this exact carrier"),
-                        );
-                    }
-                }
-            }
-            for name in ["lateCarrierIncrement", "lateCarrierTextLength"] {
-                let leaf = self.group(name).unwrap();
-                assert!(reached.contains(&self.key(leaf)));
-                assert!(
-                    !root
-                        .globals()
-                        .iter()
-                        .any(|edge| leaf.binders().contains(&edge.identity)),
-                    "{name} must be reached through the private implementation"
-                );
-            }
-            reached
-        }
-    }
-
-    // The context owns recovery products. Only the linked target can tell us which
-    // groups the item acquired, including any supplied by an earlier publication.
-    fn selected(item: &CellProgramItem, carriers: &[Carrier]) -> BTreeSet<NativeGroupKey> {
-        let target = item
+impl SupportCarrier {
+    fn read(item: &CellProgramItem) -> (Arc<ExactDeclarationContext>, Vec<Self>) {
+        let context = item
             .native_products()
             .unwrap()
-            .linked_native_target()
+            .original_execution_context()
             .unwrap();
-        let Some(NativeOccurrenceId::Home(entry)) = target.entry_occurrence() else {
-            panic!("the item must link a HOME entry")
-        };
-        assert_eq!(
-            item.native()
-                .unwrap()
-                .typed_entry()
-                .native_requirement_root()
-                .expect("HOME fixture"),
-            NativeRequirementRoot::Group {
-                artifact: entry.binding.artifact(),
-                original_ordinal: entry.original_ordinal,
-            }
-        );
-        let mut saw_entry = false;
-        let mut groups = BTreeSet::new();
-        for (binding, acquired) in target.acquired_homes() {
-            saw_entry |= binding == entry;
-            let tidepool_repr::native_code::NativeCodeBody::Home(body) = acquired.code().body()
-            else {
-                panic!("HOME occurrence must have a HOME body")
-            };
-            if body.owner().module != "SegmentProbeSupport" {
-                continue;
-            }
-            let carrier = carriers
-                .iter()
-                .find(|carrier| carrier.descriptor.id == binding.binding.artifact())
-                .expect("an acquired probe group must have a retained product");
-            assert_eq!(body.owner(), &carrier.product.home_code_owner());
-            assert_eq!(acquired.home_code_owner(), Some(body.owner()));
-            assert_eq!(body.original_ordinal(), binding.original_ordinal);
-            let globals = body.definitions().globals();
-            assert_eq!(globals.len(), acquired.imports().len());
-            for (global, import) in globals.iter().zip(acquired.imports()) {
-                let id = &global.identity;
-                if id.unit != body.owner().unit || id.module != body.owner().module {
-                    continue;
+        let descriptors = context.artifact_view().descriptors();
+        let operation = InventoryOperation::new(Default::default());
+        let requirements =
+            tidepool_toolchain::prepared_artifact::production_requirements().unwrap();
+        let carriers = context
+            .recovery_products()
+            .into_iter()
+            .filter(|product| {
+                product.owner().unit == "main" && product.owner().module == "SegmentProbeSupport"
+            })
+            .map(|product| {
+                let digest: [u8; 32] = sha2::Sha256::digest(product.product_bytes()).into();
+                assert_eq!(product.owner().product_sha256, digest);
+                let descriptor = descriptors
+                    .iter()
+                    .find(|descriptor| descriptor.id == product.artifact_id())
+                    .expect("the exact issued receipt is retained")
+                    .clone();
+                assert_eq!(descriptor.kind, ArtifactKind::OriginalModule);
+                assert_eq!(descriptor.product_sha256, Some(digest));
+                let (body, coverage) = operation
+                    .parse_recovery_module_product(product.product_bytes(), &requirements)
+                    .unwrap();
+                assert_eq!(body.interface, product.interface_bytes());
+                Self {
+                    product,
+                    descriptor,
+                    coverage,
+                    body,
                 }
-                let AcquiredNativeImport::Code {
-                    acquired: child,
-                    value,
-                } = import
-                else {
-                    panic!("local helper {id:?} must be a code import")
-                };
-                let NativeOccurrenceId::Home(child_binding) = child.occurrence() else {
-                    panic!("local helper {id:?} must have a HOME issuer")
-                };
-                assert_eq!(child_binding.binding, binding.binding);
-                assert!(child
-                    .code()
-                    .body()
-                    .exported_values()
-                    .any(|export| export == (id, value)));
-            }
-            assert!(groups.insert(NativeGroupKey {
-                artifact: binding.binding.artifact(),
-                original_ordinal: binding.original_ordinal,
-            }));
-        }
-        assert!(saw_entry);
-        groups
+            })
+            .collect();
+        (context, carriers)
     }
 
-    // A standalone action supplies a slice. A declaration also makes the unused
-    // groups available, so this history tests availability separately from selection.
+    fn group(&self, name: &str) -> Option<&ProjectedGroup> {
+        self.body.groups.iter().find(|group| {
+            group
+                .binders()
+                .iter()
+                .any(|binder| binder.module == self.body.module && binder.occurrence == name)
+        })
+    }
+
+    fn key(&self, group: &ProjectedGroup) -> NativeGroupKey {
+        NativeGroupKey {
+            artifact: self.descriptor.id,
+            original_ordinal: group.original_ordinal(),
+        }
+    }
+
+    fn required_key(&self, name: &str) -> NativeGroupKey {
+        self.key(
+            self.group(name)
+                .unwrap_or_else(|| panic!("missing operation {name}")),
+        )
+    }
+
+    // Follow the raw program independently of the linked target. The
+    // private recursive helpers may be renamed or split during lowering.
+    fn late_closure(&self) -> BTreeSet<NativeGroupKey> {
+        let root = self.group("lateCarrierDouble").unwrap();
+        let mut reached = BTreeSet::new();
+        let mut pending = vec![root];
+        while let Some(group) = pending.pop() {
+            if !reached.insert(self.key(group)) {
+                continue;
+            }
+            for global in group.globals() {
+                let id = &global.identity;
+                if id.unit == self.body.unit && id.module == self.body.module {
+                    pending.push(
+                        self.body
+                            .groups
+                            .iter()
+                            .find(|child| child.binders().contains(id))
+                            .expect("each local import belongs to this exact carrier"),
+                    );
+                }
+            }
+        }
+        for name in ["lateCarrierIncrement", "lateCarrierTextLength"] {
+            let leaf = self.group(name).unwrap();
+            assert!(reached.contains(&self.key(leaf)));
+            assert!(
+                !root
+                    .globals()
+                    .iter()
+                    .any(|edge| leaf.binders().contains(&edge.identity)),
+                "{name} must be reached through the private implementation"
+            );
+        }
+        reached
+    }
+}
+
+// The context owns recovery products. Only the linked target can tell us which
+// groups the item acquired, including any supplied by an earlier publication.
+fn selected_support_groups(
+    item: &CellProgramItem,
+    carriers: &[SupportCarrier],
+) -> BTreeSet<NativeGroupKey> {
+    let target = item
+        .native_products()
+        .unwrap()
+        .linked_native_target()
+        .unwrap();
+    let Some(NativeOccurrenceId::Home(entry)) = target.entry_occurrence() else {
+        panic!("the item must link a HOME entry")
+    };
+    assert_eq!(
+        item.native()
+            .unwrap()
+            .typed_entry()
+            .native_requirement_root()
+            .expect("HOME fixture"),
+        NativeRequirementRoot::Group {
+            artifact: entry.binding.artifact(),
+            original_ordinal: entry.original_ordinal,
+        }
+    );
+    let mut saw_entry = false;
+    let mut groups = BTreeSet::new();
+    for (binding, acquired) in target.acquired_homes() {
+        saw_entry |= binding == entry;
+        let tidepool_repr::native_code::NativeCodeBody::Home(body) = acquired.code().body() else {
+            panic!("HOME occurrence must have a HOME body")
+        };
+        if body.owner().module != "SegmentProbeSupport" {
+            continue;
+        }
+        let carrier = carriers
+            .iter()
+            .find(|carrier| carrier.descriptor.id == binding.binding.artifact())
+            .expect("an acquired probe group must have a retained product");
+        assert_eq!(body.owner(), &carrier.product.home_code_owner());
+        assert_eq!(acquired.home_code_owner(), Some(body.owner()));
+        assert_eq!(body.original_ordinal(), binding.original_ordinal);
+        let globals = body.definitions().globals();
+        assert_eq!(globals.len(), acquired.imports().len());
+        for (global, import) in globals.iter().zip(acquired.imports()) {
+            let id = &global.identity;
+            if id.unit != body.owner().unit || id.module != body.owner().module {
+                continue;
+            }
+            let AcquiredNativeImport::Code {
+                acquired: child,
+                value,
+            } = import
+            else {
+                panic!("local helper {id:?} must be a code import")
+            };
+            let NativeOccurrenceId::Home(child_binding) = child.occurrence() else {
+                panic!("local helper {id:?} must have a HOME issuer")
+            };
+            assert_eq!(child_binding.binding, binding.binding);
+            assert!(child
+                .code()
+                .body()
+                .exported_values()
+                .any(|export| export == (id, value)));
+        }
+        assert!(groups.insert(NativeGroupKey {
+            artifact: binding.binding.artifact(),
+            original_ordinal: binding.original_ordinal,
+        }));
+    }
+    assert!(saw_entry);
+    groups
+}
+
+#[test]
+fn warm_target_selects_previously_unselected_original_native_groups() {
+    // A sibling can demand the late helpers physically while the baseline
+    // target still has no grant to them. A declaration alone has no such demand.
     let expected = ghc_trace("let seed = (2 :: Int)\nsegmentRecord (2 * seed + length \"tag\")");
     assert_eq!(expected, [7]);
     let mut first_selection = None;
-    for (declarations, prefix, coverage) in [
-        (0, "", ModuleProductCoverage::Selected),
+    for (declarations, prefix, sibling) in [
+        (0, "", ""),
         (
             1,
             "data WarmCarrierOwner = WarmCarrierOwner\n",
-            ModuleProductCoverage::Complete,
+            "\nsiblingValue <- pure (Carrier.lateCarrierDouble 2 + Carrier.lateCarrierNegate 1)",
         ),
     ] {
         let mut session = SemanticSession::new();
@@ -3173,7 +3169,9 @@ fn warm_target_selects_previously_unselected_original_native_groups() {
         session
             .execute_observed(
                 "warm_native_cold_baseline",
-                &format!("{prefix}baselinePlannedValue <- pure (Carrier.carrierBaseline 2)"),
+                &format!(
+                    "{prefix}baselinePlannedValue <- pure (Carrier.carrierBaseline 2){sibling}"
+                ),
                 CellDeclarationExpectation::Total(declarations),
                 SemanticChecks::None,
                 &imports,
@@ -3183,11 +3181,21 @@ fn warm_target_selects_previously_unselected_original_native_groups() {
                         let Some(native) = item.native() else {
                             continue;
                         };
+                        if native.item().binders() == ["siblingValue"] {
+                            let (_, carriers) = SupportCarrier::read(item);
+                            let [carrier] = carriers.as_slice() else {
+                                panic!("one shared delivery")
+                            };
+                            let mut expected = carrier.late_closure();
+                            assert!(expected.insert(carrier.required_key("lateCarrierNegate")));
+                            assert_eq!(selected_support_groups(item, &carriers), expected);
+                            continue;
+                        }
                         assert!(cold.is_none());
                         assert_eq!(native.item().binders(), ["baselinePlannedValue"]);
-                        let (_, mut carriers) = Carrier::read(item);
+                        let (_, mut carriers) = SupportCarrier::read(item);
                         assert_eq!(carriers.len(), 1);
-                        let groups = selected(item, &carriers);
+                        let groups = selected_support_groups(item, &carriers);
                         cold = Some((
                             carriers.pop().unwrap(),
                             groups,
@@ -3211,7 +3219,7 @@ fn warm_target_selects_previously_unselected_original_native_groups() {
                 .unwrap(),
             &baseline_proof
         ));
-        assert_eq!(original.coverage, coverage);
+        assert_eq!(original.coverage, ModuleProductCoverage::Selected);
         let baseline = original.required_key("carrierBaseline");
         assert_eq!(initially_selected, BTreeSet::from([baseline]));
         let late = [
@@ -3220,15 +3228,14 @@ fn warm_target_selects_previously_unselected_original_native_groups() {
             "lateCarrierNegate",
             "lateCarrierTextLength",
         ];
-        match coverage {
-            ModuleProductCoverage::Selected => assert_eq!(original.body.groups.len(), 1),
-            ModuleProductCoverage::Complete => {
-                let mut available = BTreeSet::from([baseline]);
-                for name in late {
-                    assert!(available.insert(original.required_key(name)));
-                }
-                assert!(original.late_closure().is_disjoint(&initially_selected));
+        if sibling.is_empty() {
+            assert_eq!(original.body.groups.len(), 1);
+        } else {
+            let mut available = BTreeSet::from([baseline]);
+            for name in late {
+                assert!(available.insert(original.required_key(name)));
             }
+            assert!(original.late_closure().is_disjoint(&initially_selected));
         }
 
         let mut observed = 0;
@@ -3247,7 +3254,7 @@ fn warm_target_selects_previously_unselected_original_native_groups() {
                             continue;
                         };
                         observed += 1;
-                        let (context, carriers) = Carrier::read(item);
+                        let (context, carriers) = SupportCarrier::read(item);
                         assert_eq!(carriers.len(), 2);
                         let retained = carriers
                             .iter()
@@ -3271,7 +3278,7 @@ fn warm_target_selects_previously_unselected_original_native_groups() {
                         assert!(added.group("carrierBaseline").is_none());
                         let demanded = added.late_closure();
                         assert_eq!(demanded.len(), added.body.groups.len());
-                        let groups = selected(item, &carriers);
+                        let groups = selected_support_groups(item, &carriers);
                         if native.item().binders() == ["warmCarrierResult"] {
                             assert_eq!(groups, demanded);
                             // Compare like selections across histories. An ordinal
@@ -3313,7 +3320,7 @@ fn warm_target_selects_previously_unselected_original_native_groups() {
         let retained = after.recovery_products();
         assert!(retained
             .iter()
-            .any(|row| row.owner() == original.product.owner()
+            .any(|row| row.artifact_id() == original.product.artifact_id()
                 && row.product_bytes() == original.product.product_bytes()));
         assert!(after
             .artifact_view()

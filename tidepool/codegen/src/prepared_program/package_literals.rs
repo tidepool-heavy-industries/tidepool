@@ -12,7 +12,8 @@ use tidepool_repr::execution_schema::{
     HomeCodeOwner, ImportOwner, RuntimeRep, SymbolIdentity, ValueId,
 };
 
-use tidepool_repr::native_code::{NativeCodeBody, NativeCodeId, NativeCodeImport};
+use super::native_code::NativeInput;
+use tidepool_repr::native_code::{NativeCodeBody, NativeCodeId};
 
 #[cfg(test)]
 mod tests;
@@ -186,17 +187,17 @@ impl LiteralBindings {
     /// another image, even if the two exports have identical storage.
     pub(super) fn select_linked(
         definitions: &DefinitionsView<'_>,
-        imports: impl ExactSizeIterator<Item = NativeCodeImport>,
+        imports: impl ExactSizeIterator<Item = NativeInput>,
         images: &BTreeMap<NativeCodeId, Arc<PreparedNativeCode>>,
     ) -> Result<Self, CompileError> {
         Self::select_slots(definitions, imports, |_, import| {
-            let NativeCodeImport::Code { code, value } = import else {
+            let NativeInput::Code { id, value } = import else {
                 return Ok(None);
             };
-            let Some(image) = images.get(&code.id()).filter(|image| image.code() == &code) else {
+            let Some(image) = images.get(&id).filter(|image| image.code().id() == id) else {
                 return Ok(None);
             };
-            Ok(match code.body() {
+            Ok(match image.code().body() {
                 NativeCodeBody::Home(_) => image
                     .image()
                     .source_literal_export()

@@ -461,6 +461,12 @@ impl PartialEq for CertifiedRecoveryProduct {
 impl Eq for CertifiedRecoveryProduct {}
 
 impl CertifiedRecoveryProduct {
+    /// Immutable identity of the certified original, including the source receipt.
+    /// Multiple binding scopes can refer to this same artifact.
+    pub fn artifact_id(&self) -> crate::artifact_inventory::ArtifactId {
+        self.original_native().descriptor().id
+    }
+
     pub(crate) fn same_durable_artifact(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.facts, &other.facts) || self.facts == other.facts
     }
@@ -537,6 +543,18 @@ impl CertifiedRecoveryProduct {
             OriginalAdmission::Fresh(admission) => Some(admission),
         }
     }
+
+    /// Check physical custody of this receipt independently of fresh source
+    /// admission, lexical visibility and executable group selection.
+    pub fn is_retained_by(&self, view: &crate::artifact_inventory::ArtifactView) -> bool {
+        use crate::artifact_inventory::ArtifactPayload;
+        view.observed_payload(&self.artifact_id())
+            .is_some_and(|entry| match &entry.payload {
+                ArtifactPayload::Original(product) => self.same_durable_artifact(product),
+                _ => false,
+            })
+    }
+
     pub fn owner(&self) -> &CachedHomeOwner {
         &self.owner
     }
@@ -4602,6 +4620,8 @@ mod tests {
         assert_ne!(first_graph.digest(), second_graph.digest());
         let products = [first_graph, second_graph].map(|graph| graph_product(&originals[0], graph));
         assert_eq!(products[0].owner(), products[1].owner());
+        assert_eq!(products[0].home_code_owner(), products[1].home_code_owner());
+        assert_ne!(products[0].artifact_id(), products[1].artifact_id());
         assert_ne!(
             products[0].certification_bytes(),
             products[1].certification_bytes()
@@ -4618,6 +4638,22 @@ mod tests {
         assert_eq!(references[0].fragments, references[1].fragments);
         assert_ne!(references[0].header_path(), references[1].header_path());
         for (reference, product) in references.iter().zip(&products) {
+            let recovered = crate::declaration_context::ExactDeclarationContext::capture_recovery(
+                run.path(),
+                std::slice::from_ref(reference),
+                &[],
+                &[],
+                vec![],
+            )
+            .unwrap();
+            for requested in &products {
+                assert_eq!(
+                    requested.is_retained_by(recovered.artifact_view()),
+                    requested.certification_bytes() == product.certification_bytes(),
+                    "the same module bytes cannot stand in for a different source receipt",
+                );
+            }
+
             let verified = verify_materialized_ref(run.path(), reference).unwrap();
             assert_eq!(
                 verified.certification_bytes(),

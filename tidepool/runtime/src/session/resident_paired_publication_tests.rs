@@ -13,6 +13,7 @@ use crate::session::paired_publication::{
     },
     AcceptedDeclarationPublication, CertifiedDeclarationPublication,
     DeclarationPublicationRejection, ExecutionPublication, FrozenWorldExecution,
+    ProjectionRecompileReason,
 };
 use crate::session::{
     recovery, turn, Generation, ModuleEnv, PreparedSourceEntry, PublicManifestCommit,
@@ -2519,7 +2520,7 @@ fn detached_projection_continuation(case: DetachedContinuation) {
         .unwrap();
     bootstrap_public_world_for(&mut resident, &recipe, &source, Some(&owner));
     let execution = begin_execution(&mut resident, &source, &owner);
-    execute_cell(
+    let first_answer = execute_cell(
         &mut resident,
         &source,
         &recipe,
@@ -2563,6 +2564,19 @@ fn detached_projection_continuation(case: DetachedContinuation) {
         unit: answer.unit.clone(),
         module: answer.module.clone(),
     };
+    let first_projection = resident
+        .state
+        .lib()
+        .log
+        .projection_at(first_answer)
+        .unwrap();
+    assert_eq!(
+        intent.check_projection_originals(first_projection),
+        Err(ProjectionRecompileReason::OriginalImplementationMissing {
+            owner: answer_owner.clone(),
+        }),
+        "the earlier projection cannot publish a later definition of answer",
+    );
     let module = publication
         .accepted_join_for_test()
         .reserved()

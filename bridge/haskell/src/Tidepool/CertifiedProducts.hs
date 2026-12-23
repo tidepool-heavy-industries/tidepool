@@ -67,15 +67,15 @@ import Tidepool.ExecutionSchema
   , ResultContract(..), RuntimeRep(..), Signature(..), SignatureId(..)
   , SymbolIdentity(..), WireProgram(..), WitnessOwnerFor(..), CertifiedGroupFor(..), GlobalWitnessFor, NativeInputRow(..), evaluationGuarantee, isGuaranteedEvaluated, projectedNativeInputRows, NativeRowError(..), Generation(..) )
 import qualified Tidepool.ExecutionSchema as NativeKey
-import Tidepool.ExecutionEncode (moduleProductInput)
+import Tidepool.ExecutionEncode (moduleProductInput, prepareModuleProductEncoding)
 import Tidepool.ExecutionProjection
   ( PackageTargetId, packageTargetId, PreparedPackageTarget, packageTargetName
   , packageTargetProgram, packageTargetProgramDigest, packageTargetImports
   , packageTargetOriginalImports, packageTargetPriorHomeImports, packageTargetHistoricalHomeImports, packageTargetLocalHomeBindings )
 import Tidepool.ExactScope
-  ( ExactInputOwner, reuseSupportEncoding, ExactScope, scopeAvailableNativeGroupObservations, scopeHistoricalNativeGroups, scopeHistoricalSourceRequirements, originalCarrier, scopeNativeOriginalResolution, scopeInterfaces, ExactProduct(..), ExactOriginalGroup(..), scopeValueInterfaces
+  ( ExactInputOwner, reuseSupportEncoding, ExactScope, scopeAvailableNativeGroupObservations, scopeHistoricalNativeGroups, scopeNativeSourceRequirements, originalCarrier, scopeNativeOriginalResolution, scopeInterfaces, ExactProduct(..), ExactOriginalGroup(..), scopeValueInterfaces
   , WorldOriginalReference, worldOriginalReferenceOwner, worldOriginalReferenceBindings
-  , CanonicalInterfaceProof, canonicalCertificateSha256, canonicalSourceSha256, originalGroupFromProjected
+  , CanonicalInterfaceProof, canonicalCertificateSha256, canonicalSourceSha256
   , canonicalInterfaceInput, canonicalProofOriginalBody
   , FreshOutputSeals, freshOutputSealFacts, emptyFreshOutputSeals, freshOutputSealsFromWrites
   , appendOfferedPackageInterfaces, appendFreshOutputSeals )
@@ -83,7 +83,7 @@ import qualified Tidepool.EffectSchema as Effect
 import Tidepool.CborEncode (encodeAsks)
 import Tidepool.NativeOriginalCensus qualified as Native
 import Tidepool.OriginalProductRoots
-  ( OriginalProduction(..), ReconciledOriginalProducts, reconcileOriginalProducts, unrecoveredExactProducts
+  ( ReconciledOriginalProducts, reconcileOriginalProducts, unrecoveredExactProducts
   , PriorHomeGroup )
 import Tidepool.ModuleCandidates
   ( CandidateGlobal(..), CandidateGroup(..), ModuleCandidate(..) )
@@ -834,8 +834,7 @@ encodeCertifiedProducts
   -> DependencyEvidence -> BS.ByteString -> BS.ByteString
   -> IO (Either String BS.ByteString)
 encodeCertifiedProducts env sourceRecipe interfaces finalized cached exact fresh targets evidence productBytes evidenceBytes =
-  case reconcileOriginalProducts exact
-      [(T.unpack unit,T.unpack name,CompleteProduction (map originalGroupFromProjected groups)) | (unit,name,_,groups) <- fresh] of
+  case reconcileOriginalProducts exact (map prepareModuleProductEncoding fresh) of
     Left reason -> pure (Left reason)
     Right reconciled -> encodeDataProducts reconciled
   where
@@ -1358,7 +1357,7 @@ encodeCertifiedOriginalProductsWithCapture packageSource issuer offered outputRo
                   let census = admittedCandidateNativeCensus admission in
                   Native.nativeCensusSourceRequirements census (Native.nativeCensusGroupObservations census)
                     >>= validateSourceBacking context
-                forM_ exact $ \scope -> scopeHistoricalSourceRequirements scope >>= validateSourceBacking context
+                forM_ exact (validateSourceBacking context . scopeNativeSourceRequirements)
                 let retainedNames = Set.fromList (map packageTargetName validationTargets)
                     requiredNames = Set.unions
                       [Map.keysSet (packageLinkIndexTargetRoots packageLinks)

@@ -2418,7 +2418,8 @@ impl BindingTable {
     /// Admit the one machine root for a newly materialized source binder.
     /// A second lexical installation has a different GroupInstanceId even if
     /// its immutable code key and source binder are identical.
-    pub fn register_source_instance_in(
+    #[cfg(test)]
+    fn register_source_instance_in(
         &mut self,
         tree: &ScopeTree,
         scope: ScopeId,
@@ -2468,7 +2469,7 @@ impl BindingTable {
     /// Admit a domain-qualified native batch before committing its machine pins.
     /// Domains must already belong to this captured view and every physical root
     /// must be new; independent mutable roots are never chosen by code identity.
-    pub fn register_source_instances_in_domains(
+    pub(crate) fn register_source_instances_in_domains(
         &mut self,
         tree: &ScopeTree,
         scope: ScopeId,
@@ -2506,22 +2507,6 @@ impl BindingTable {
                     return Err(tokens);
                 }
                 if !self.source_instances.contains_key(&key) && !installs.insert(key.clone()) {
-                    return Err(tokens);
-                }
-            } else if let Some(anchor) = attachment.anchor() {
-                let anchor_key = SourceLeaseKey::of(anchor);
-                let selected = view
-                    .domains
-                    .get(&domain)
-                    .is_some_and(|record| record.selected.contains(&anchor_key));
-                if !selected
-                    || self.source_instances.get(&anchor_key).is_none_or(|anchor| {
-                        !same_source_lease(
-                            &anchor.token,
-                            attachment.anchor().expect("anchor branch"),
-                        )
-                    })
-                {
                     return Err(tokens);
                 }
             } else if self.source_instances.contains_key(&key) || !installs.insert(key.clone()) {
@@ -2648,38 +2633,6 @@ impl BindingTable {
         self.retire_owned_sources(scope, &admission.owned, &mut released);
         self.changed(scope);
         Some(released)
-    }
-
-    /// An exact existing sibling root can be attached to a second captured
-    /// domain only through its already selected physical group anchor.
-    pub fn retained_source_sibling_attachment(
-        &self,
-        demand: &crate::prepared_program::InheritedSourceDemand,
-    ) -> Option<crate::prepared_program::NativeInstanceAttachment> {
-        let anchor = self.source_instances.get(&SourceLeaseKey {
-            instance: demand.anchor().instance(),
-            value: demand.anchor().value(),
-        })?;
-        if !same_source_lease(
-            &anchor.token,
-            &NativeInstanceLease::Home(demand.anchor().clone()),
-        ) {
-            return None;
-        }
-        let key = SourceLeaseKey {
-            instance: demand.anchor().instance(),
-            value: demand.value(),
-        };
-        let NativeInstanceLease::Home(token) = &self.source_instances.get(&key)?.token else {
-            return None;
-        };
-        (token.owner() == demand.owner()
-            && token.original_ordinal() == demand.original_ordinal()
-            && token.value() == demand.value())
-        .then(|| {
-            crate::prepared_program::NativeInstanceAttachment::inherited(demand, token.clone()).ok()
-        })
-        .flatten()
     }
 
     #[cfg(test)]
@@ -2876,7 +2829,8 @@ impl BindingTable {
 
     /// Freeze exact original-owner origins and their retained mutable choices.
     /// Every returned lease is backed by this scope's current physical custody.
-    pub fn source_domain_selection_in(
+    #[cfg(test)]
+    pub(crate) fn source_domain_selection_in(
         &self,
         tree: &ScopeTree,
         scope: ScopeId,
