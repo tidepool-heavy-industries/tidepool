@@ -515,11 +515,29 @@ pub(super) struct InspectionWorldLeases {
     pub(super) target: std::sync::Arc<super::RuntimeLexicalScopeLease>,
 }
 
+enum InspectionLeaseCheck {
+    Observe,
+    RequireOpen,
+}
+
 impl InspectionWorldBase {
-    /// Upgrade exact observations for an existing owner to validate. This
-    /// retains lifetime only; the caller still owns admission/settlement gates.
+    /// Existing work can validate exact custody after a fence.
     pub(super) fn observed_leases(
         &self,
+    ) -> Result<InspectionWorldLeases, super::SourceAdmissionError> {
+        self.checked_leases(InspectionLeaseCheck::Observe)
+    }
+
+    /// New work must acquire actual Open admission for both exact leases.
+    pub(super) fn acquire_leases(
+        &self,
+    ) -> Result<InspectionWorldLeases, super::SourceAdmissionError> {
+        self.checked_leases(InspectionLeaseCheck::RequireOpen)
+    }
+
+    fn checked_leases(
+        &self,
+        check: InspectionLeaseCheck,
     ) -> Result<InspectionWorldLeases, super::SourceAdmissionError> {
         let original_source = self
             .original_source
@@ -531,33 +549,24 @@ impl InspectionWorldBase {
             .0
             .upgrade()
             .ok_or(super::SourceAdmissionError::StaleSourceLease)?;
-        super::RuntimeOriginalSource::with_sources_and_targets(
-            [original_source.clone()],
-            [target.clone()],
-            |_, _| {
-                Ok(InspectionWorldLeases {
-                    original_source,
-                    target,
-                })
-            },
-        )
-    }
-
-    /// New work must acquire actual Open admission for both exact leases.
-    pub(super) fn acquire_leases(
-        &self,
-    ) -> Result<InspectionWorldLeases, super::SourceAdmissionError> {
-        let custody = self.observed_leases()?;
-        super::RuntimeOriginalSource::with_sources_and_targets(
-            [custody.original_source.clone()],
-            [custody.target.clone()],
-            |sources, _| {
-                super::RuntimeSourceAdmission::with_open_admissions(
-                    sources.iter().map(|source| source.source_admission()),
-                    || custody,
-                )
-            },
-        )
+        // Each route validates the pair under the same ordered issuer locks.
+        // Open admission takes its gate locks inside that validation.
+        match check {
+            InspectionLeaseCheck::Observe => {
+                super::RuntimeOriginalSource::with_sources_and_targets(
+                    [original_source.clone()],
+                    [target.clone()],
+                    |_, _| Ok(()),
+                )?
+            }
+            InspectionLeaseCheck::RequireOpen => {
+                original_source.with_open_target(&target, || ())?
+            }
+        }
+        Ok(InspectionWorldLeases {
+            original_source,
+            target,
+        })
     }
 
     pub(super) fn acquire_custody(

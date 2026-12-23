@@ -23329,38 +23329,59 @@ pub(crate) mod request_tests {
         }).await;
     }
 
-    #[derive(Clone, Copy)]
-    enum WorldEnsureExpectation {
-        ResidentHit,
-        RefusedBeforeEnsure,
+    #[derive(Clone, Copy, Debug)]
+    enum HotWorldQuery {
+        SameLease,
+        Transferred,
+        FencedTransfer,
     }
 
     fn assert_world_hot_work(
         snapshot: &tidepool_toolchain::timing::HostWorkSnapshot,
-        ensure: WorldEnsureExpectation,
+        query: HotWorldQuery,
     ) {
-        use tidepool_toolchain::timing::HostWorkCounter;
-        assert_eq!(snapshot.get(HostWorkCounter::WorldBorrowHit), 1);
-        assert!(snapshot.get(HostWorkCounter::WorldKeyFactRead) > 0);
-        let resident = u64::from(matches!(ensure, WorldEnsureExpectation::ResidentHit));
-        assert_eq!(
-            snapshot.get(HostWorkCounter::WorldEnsureResidentProbe),
-            resident
-        );
-        assert_eq!(
-            snapshot.get(HostWorkCounter::WorldEnsureResidentHit),
-            resident
-        );
+        use tidepool_toolchain::timing::HostWorkCounter::{self, *};
+        use HotWorldQuery::*;
+
+        // These fixtures have no prerequisites. Acquisition, compiler admission
+        // and installation still check live custody, even on a resident hit.
+        // The compiler checks the source at entry and before the admission hook,
+        // then claims both actual leases. A fence stops work during acquisition.
         for counter in HostWorkCounter::ALL {
-            if !matches!(
-                counter,
-                HostWorkCounter::WorldBorrowHit
-                    | HostWorkCounter::WorldKeyFactRead
-                    | HostWorkCounter::WorldEnsureResidentProbe
-                    | HostWorkCounter::WorldEnsureResidentHit
-            ) {
-                assert_eq!(snapshot.get(counter), 0, "hot query performed {counter:?}");
-            }
+            let expected = match (query, counter) {
+                (_, WorldBorrowHit) => 1,
+                (FencedTransfer, WorldKeyFactRead) => 3,
+                (_, WorldKeyFactRead) => 4,
+                (SameLease | Transferred, WorldEnsureResidentProbe | WorldEnsureResidentHit) => 1,
+
+                // The operation and target alias one lexical lease and one original.
+                (SameLease, SourceDagNode) => 5,
+                (
+                    SameLease,
+                    SourceDagDuplicate | SourceDagMembershipComparison | LexicalDagNode,
+                ) => 3,
+                (SameLease, LexicalDagDuplicate | LexicalDagMembershipComparison) => 1,
+                (SameLease, GateDagNode) => 2,
+
+                // The original and receiving scope now issue independent gates.
+                (Transferred, SourceDagNode) => 8,
+                (Transferred, SourceDagMembershipComparison | LexicalDagNode | GateDagNode) => 4,
+                (Transferred, SourceDagDuplicate | LexicalDagMembershipComparison) => 1,
+                (Transferred, GateDagMembershipComparison) => 2,
+                (FencedTransfer, SourceDagNode | GateDagNode) => 2,
+                (
+                    FencedTransfer,
+                    SourceDagMembershipComparison | LexicalDagNode | GateDagMembershipComparison,
+                ) => 1,
+
+                // No graph edges, history preparation, source hashing or new World.
+                _ => 0,
+            };
+            assert_eq!(
+                snapshot.get(counter),
+                expected,
+                "{query:?} hot query performed {counter:?}"
+            );
         }
     }
 
@@ -23925,7 +23946,7 @@ pub(crate) mod request_tests {
                     let answer = installed_world_query(&workbench, context.clone(), captured.clone(), "WorldQuestion", kind, observation.clone()).await;
                     assert_eq!(answer.provenance().fingerprint, fingerprint);
                     assert!(matches!(answer.answer(), tidepool_toolchain::compiler_world::WorldAnswer::Info { .. } | tidepool_toolchain::compiler_world::WorldAnswer::Type { .. }));
-                    assert_world_hot_work(&observation.snapshot(), WorldEnsureExpectation::ResidentHit);
+                    assert_world_hot_work(&observation.snapshot(), HotWorldQuery::SameLease);
                 }
             }
             assert_eq!(owner.captures.load(std::sync::atomic::Ordering::Relaxed), 1);
@@ -23989,7 +24010,7 @@ pub(crate) mod request_tests {
                 );
                 assert_world_hot_work(
                     &refusal.snapshot(),
-                    WorldEnsureExpectation::RefusedBeforeEnsure,
+                    HotWorldQuery::FencedTransfer,
                 );
                 fence
                     .reopen_with(lease.original_source(), |reopen| {
@@ -24016,7 +24037,7 @@ pub(crate) mod request_tests {
                     matches!(answer.answer(), tidepool_toolchain::compiler_world::WorldAnswer::Type { info, .. }
                 if info.expression.canonical == "Int")
                 );
-                assert_world_hot_work(&reopened.snapshot(), WorldEnsureExpectation::ResidentHit);
+                assert_world_hot_work(&reopened.snapshot(), HotWorldQuery::Transferred);
             }
             let checked = HostWorkObservation::new();
             let check_observation = checked.clone();
@@ -24046,8 +24067,11 @@ pub(crate) mod request_tests {
             let (machines, mut context, source, _root) = actor_registry_fixture();
             let first_body = "module WorldQuestion where\nknown :: Int\nknown = 7\n";
             let second_body = "module WorldQuestion where\nknown :: Bool\nknown = True\n";
-            let mut bodies = vec![None; 11]; bodies[4] = Some(first_body); bodies[10] = Some(second_body);
-            let (captured, owner) = world_query_test_source(&bodies);
+            let mut bodies = vec![vec![]; 11];
+            bodies[4].push(("WorldQuestion.hs", first_body));
+            bodies[10].push(("WorldQuestion.hs", second_body));
+            let support = source.base_include.clone();
+            let (captured, owner) = world_query_test_source_files_with_support(&bodies, &support);
             context.source_layer = crate::ActorSourceRoots::Complete(captured.clone());
             let workbench = ResidentActorWorkbench::new(machines, source.bind_preparation(preparation_client), None);
             workbench_runner_for_test(&workbench).adopt_final_source_scope(context.clone()).await.unwrap();
@@ -24127,7 +24151,8 @@ pub(crate) mod request_tests {
             assert!(matches!(initially_absent.resolution(), WorldModuleResolution::Absent(missing) if missing.module == "CreatedLater"));
             let mut reversed_bodies = bodies.clone();
             reversed_bodies.swap(4, 10);
-            let (reversed, _reversed_owner) = world_query_test_source(&reversed_bodies);
+            let (reversed, _reversed_owner) = world_query_test_source_files_with_support(&reversed_bodies, &support);
+            let crossed = reversed.generation_evidence().unwrap().reference.clone();
             let reversed_for_context = reversed.clone();
             let reversed_context = workbench.access.with_machine(context.clone(), move |session, context, _| {
                 let placement = crate::ActorPlacement { lexical_scope: session.mint_isolated_scope(), ..context.placement };
@@ -24150,17 +24175,32 @@ pub(crate) mod request_tests {
             let hot = HostWorkObservation::new();
             let retained = installed_world_query(&workbench, context.clone(), captured.clone(), "WorldQuestion", StructuredInspectionKind::Type, hot.clone()).await;
             assert!(matches!(retained.answer(), tidepool_toolchain::compiler_world::WorldAnswer::Type { info, .. } if info.expression.canonical == "Int"));
-            assert_world_hot_work(&hot.snapshot(), WorldEnsureExpectation::ResidentHit);
+            assert_world_hot_work(&hot.snapshot(), HotWorldQuery::SameLease);
             let absent = installed_world_query(&workbench, context.clone(), captured.clone(), "CreatedLater", StructuredInspectionKind::Info, HostWorkObservation::new()).await;
             assert!(matches!(absent.resolution(), WorldModuleResolution::Absent(missing) if missing.module == "CreatedLater"));
             assert!(matches!(absent.answer(), tidepool_toolchain::compiler_world::WorldAnswer::Absent(absence) if absence.module == "CreatedLater"));
-            let stale = workbench.query_public_module_world(context.clone(), tidepool_runtime::session::NameQuery {
-                scope: tidepool_runtime::session::NameScope::PublicModule("WorldQuestion".into()),
-                namespace: tidepool_runtime::session::NameNamespace::Value, name: "known".into(),
-            }, StructuredInspectionKind::Type, Some(HostWorkObservation::new())).await.unwrap();
+            // The captured generation survives disk edits. Crossing the source
+            // generation alone must fail, then the same completion still installs.
+            let reference = captured.generation_evidence().unwrap().reference.clone();
+            assert_ne!(reference.sha256(), crossed.sha256());
+            let (completed, reference, lease) = workbench.access.with_machine(context.clone(), move |session, context, _| {
+                let lease = context.source_dependency().source_lease()?;
+                assert!(!session.install_inspection_world_if_current(&retained, &crossed, lease.original_source()));
+                assert!(session.install_inspection_world_if_current(&retained, &reference, lease.original_source()));
+                assert!(session.current_binding_in(context.placement.lexical_scope, "publishedLater").is_none());
+                Ok((retained, reference, lease))
+            }).await.unwrap();
+
+            // Publication changes the runtime view under the same source and scope.
+            let (writer, private, _cleanup) = workbench.shared_view()
+                .admit_private_cell_with_source_for_test(context.clone(), captured, owner)
+                .await;
+            writer.execute_cell_for_test(private.clone(), "publishedLater <- pure (9 :: Int)").await.unwrap();
+            writer.publish_completed_cell_for_test(private).await.unwrap();
             workbench.access.with_machine(context.clone(), move |session, context, _| {
-                let original = context.source_dependency().source_lease()?.original_source().clone();
-                assert!(!session.install_inspection_world_if_current(&stale, &captured.generation_evidence().unwrap().reference, &original));
+                assert!(Arc::ptr_eq(&lease, &context.source_dependency().source_lease()?));
+                assert!(session.current_binding_in(context.placement.lexical_scope, "publishedLater").is_some());
+                assert!(!session.install_inspection_world_if_current(&completed, &reference, lease.original_source()));
                 Ok(())
             }).await.unwrap();
             let (unsupported, unsupported_owner) = world_query_test_source(&[]);
@@ -24225,19 +24265,32 @@ pub(crate) mod request_tests {
             assert!(matches!(direct.answer(), tidepool_toolchain::compiler_world::WorldAnswer::Info { info, .. }
                 if info.identifier.name == "Just"));
             let (mismatched, _mismatched_owner) = world_query_test_source(&[Some("module Different where\nknown :: Int\nknown = 7\n")]);
-            let mismatch_layer = mismatched.clone();
             let mismatch_context = workbench.access.with_machine(context, move |session, context, _| {
                 let placement = crate::ActorPlacement { lexical_scope: session.mint_isolated_scope(), ..context.placement };
                 let mut selected = crate::ActorDescriptor::new("mismatched source name", placement)
                     .admit_independent_world().session_context(crate::ActorRef::first(crate::ActorId(4)));
-                selected.source_layer = crate::ActorSourceRoots::Complete(mismatch_layer);
+                selected.source_layer = crate::ActorSourceRoots::Complete(mismatched);
                 Ok(selected)
             }).await.unwrap();
             workbench_runner_for_test(&workbench).adopt_final_source_scope(mismatch_context.clone()).await.unwrap();
-            let refused = installed_world_query(&workbench, mismatch_context, mismatched, "WorldQuestion", StructuredInspectionKind::Type, HostWorkObservation::new()).await;
-            assert!(matches!(refused.resolution(), WorldModuleResolution::Rejected(
-                tidepool_toolchain::compiler_world::WorldQueryRejection::Unavailable
-                | tidepool_toolchain::compiler_world::WorldQueryRejection::Corrupt)));
+            // Captured HOME discovery validates the header before a World can
+            // answer. The compiler should point at the declared name "Different".
+            let refused = workbench.query_public_module_world(mismatch_context, tidepool_runtime::session::NameQuery {
+                scope: tidepool_runtime::session::NameScope::PublicModule("WorldQuestion".into()),
+                namespace: tidepool_runtime::session::NameNamespace::Value, name: "known".into(),
+            }, StructuredInspectionKind::Type, Some(HostWorkObservation::new())).await;
+            let diagnostics = match refused {
+                Err(ResidentActorWorkbenchError::Resident(ResidentError::Run(
+                    tidepool_runtime::RuntimeError::Compile(CompileError::Diagnostics(diagnostics)),
+                ))) => diagnostics,
+                Err(other) => panic!("mismatched module lost its compiler diagnostic: {other:?}"),
+                Ok(_) => panic!("mismatched module produced a World answer"),
+            };
+            assert!(diagnostics.iter().any(|diagnostic|
+                diagnostic.severity == tidepool_toolchain::diag::DiagnosticSeverity::Error
+                    && diagnostic.span.as_ref().is_some_and(|span| span.file == "main/WorldQuestion.hs"
+                        && (span.start_line, span.start_col, span.end_line, span.end_col) == (1, 8, 1, 17))
+            ), "{diagnostics:?}");
         }).await;
     }
 
