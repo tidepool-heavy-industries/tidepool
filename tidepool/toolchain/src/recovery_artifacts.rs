@@ -1581,7 +1581,8 @@ pub(crate) struct PackageInterfaceValidation {
     captured: BTreeMap<PathBuf, CapturedPackageInterface>,
     // Budget for copied file-read payloads. Captured-output Arcs already have
     // a physical owner and share their bytes without another payload copy.
-    retained_bytes: usize,
+    retained_package_bytes: usize,
+    retained_graph_bytes: usize,
     hash_bytes: u64,
     read_bytes: u64,
     written_bytes: u64,
@@ -1607,6 +1608,38 @@ struct CapturedPackageInterface {
 }
 
 impl PackageInterfaceValidation {
+    /// An advisory receipt carries its own historical package namespace.
+    /// Discard those observations on every exit while preserving the shared
+    /// immutable graph inventory, work accounting and total retention budget.
+    pub(crate) fn with_isolated_package_observations<T>(
+        &mut self,
+        observe: impl FnOnce(&mut Self) -> T,
+    ) -> T {
+        struct Scope<'a> {
+            validation: &'a mut PackageInterfaceValidation,
+            captured: BTreeMap<PathBuf, CapturedPackageInterface>,
+            retained_package_bytes: usize,
+        }
+        impl Drop for Scope<'_> {
+            fn drop(&mut self) {
+                self.validation.captured = std::mem::take(&mut self.captured);
+                self.validation.retained_package_bytes = self.retained_package_bytes;
+            }
+        }
+        let scope = Scope {
+            captured: std::mem::take(&mut self.captured),
+            retained_package_bytes: self.retained_package_bytes,
+            validation: self,
+        };
+        observe(scope.validation)
+    }
+
+    fn retention_remaining(&self, limit: usize) -> usize {
+        limit
+            .saturating_sub(self.retained_package_bytes)
+            .saturating_sub(self.retained_graph_bytes)
+    }
+
     /// The entry admission owns one complete verification scope. Physical
     /// observations leave it only with successfully admitted semantic facts.
     pub(crate) fn capture_entry<T, E>(
@@ -1681,7 +1714,8 @@ impl PackageInterfaceValidation {
             native_code_components: BTreeMap::new(),
             native_group_rows: Default::default(),
             captured: BTreeMap::new(),
-            retained_bytes: 0,
+            retained_package_bytes: 0,
+            retained_graph_bytes: 0,
             hash_bytes: 0,
             read_bytes: 0,
             written_bytes: 0,
@@ -1938,8 +1972,8 @@ impl PackageInterfaceValidation {
         }
         let sha256 = self.digest(&bytes);
         self.verify_digest(path, path, bytes.len(), sha256, expected_sha256, false)?;
-        if bytes.len() <= retain_limit.saturating_sub(self.retained_bytes) {
-            self.retained_bytes += bytes.len();
+        if bytes.len() <= self.retention_remaining(retain_limit) {
+            self.retained_package_bytes += bytes.len();
             self.captured.insert(
                 path.to_path_buf(),
                 CapturedPackageInterface {
@@ -2013,10 +2047,8 @@ fn verify_execution_source(
         let graph =
             crate::execution_source::CertifiedExecutionSourceGraph::recover_verified(bytes, digest)
                 .map_err(|_| RecoveryArtifactError::InvalidReference)?;
-        if graph.bytes().len()
-            <= PACKAGE_VALIDATION_RETAIN_LIMIT.saturating_sub(validation.retained_bytes)
-        {
-            validation.retained_bytes += graph.bytes().len();
+        if graph.bytes().len() <= validation.retention_remaining(PACKAGE_VALIDATION_RETAIN_LIMIT) {
+            validation.retained_graph_bytes += graph.bytes().len();
             validation.execution_sources.insert(path, graph.clone());
         }
         graph
@@ -4675,18 +4707,22 @@ mod tests {
         assert_eq!(validation.home_witness_validations, references.len());
         let mut graph_validation = PackageInterfaceValidation::default();
         for (reference, owner) in references.iter().zip(&owners) {
-            verify_execution_source(
-                run.path(),
-                reference.execution_source.as_ref().unwrap(),
-                [7; 32],
-                owner,
-                &mut graph_validation,
-            )
-            .unwrap();
+            graph_validation
+                .with_isolated_package_observations(|validation| {
+                    verify_execution_source(
+                        run.path(),
+                        reference.execution_source.as_ref().unwrap(),
+                        [7; 32],
+                        owner,
+                        validation,
+                    )
+                })
+                .unwrap();
         }
         assert_eq!(graph_validation.hash_bytes, graph.bytes().len() as u64);
+        assert_eq!(graph_validation.retained_graph_bytes, graph.bytes().len());
         let mut uncaptured = PackageInterfaceValidation {
-            retained_bytes: PACKAGE_VALIDATION_RETAIN_LIMIT,
+            retained_package_bytes: PACKAGE_VALIDATION_RETAIN_LIMIT,
             ..Default::default()
         };
         for (reference, owner) in references.iter().zip(&owners) {
@@ -5191,6 +5227,43 @@ mod tests {
     }
 
     #[test]
+    fn package_observations_do_not_cross_advisory_receipts() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("Dependency.hi");
+        let mut validation = PackageInterfaceValidation::default();
+        let original = b"retained";
+        let retained = Sha256::digest(original).into();
+        fs::write(&path, original).unwrap();
+        validation.verify(&path, &retained).unwrap();
+        for bytes in [b"stale" as &[u8], b"current"] {
+            fs::write(&path, bytes).unwrap();
+            let digest = Sha256::digest(bytes).into();
+            let conflict = validation.with_isolated_package_observations(|isolated| {
+                isolated.verify(&path, &digest).unwrap();
+                assert_eq!(
+                    isolated.retained_package_bytes,
+                    original.len() + bytes.len()
+                );
+                isolated.verify(&path, &retained)
+            });
+            assert!(matches!(
+                conflict,
+                Err(RecoveryArtifactError::DigestMismatch(_))
+            ));
+            assert_eq!(validation.retained_package_bytes, original.len());
+            validation.verify(&path, &retained).unwrap();
+            assert!(matches!(
+                validation.verify(&path, &digest),
+                Err(RecoveryArtifactError::DigestMismatch(_))
+            ));
+        }
+        assert_eq!(
+            validation.read_bytes,
+            (original.len() + b"stale".len() + b"current".len()) as u64
+        );
+    }
+
+    #[test]
     fn artifact_work_counts_consumed_bytes_and_preserves_validation_boundaries() {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("payload");
@@ -5299,12 +5372,15 @@ mod tests {
                 validation.verify_captured(&issuing_path, &physical_path, &expected, &bytes)?;
                 assert_eq!(validation.work().hash_bytes, bytes.len() as u64);
                 validation.verify(&issuing_path, &expected)?;
-                validation.retained_bytes = PACKAGE_VALIDATION_RETAIN_LIMIT;
+                validation.retained_package_bytes = PACKAGE_VALIDATION_RETAIN_LIMIT;
                 let uncached = root.path().join("another-issuing-output/package.hi");
                 validation.verify_captured(&uncached, &physical_path, &expected, &bytes)?;
                 assert!(validation.captured.contains_key(&uncached));
                 validation.verify(&uncached, &expected)?;
-                assert_eq!(validation.retained_bytes, PACKAGE_VALIDATION_RETAIN_LIMIT);
+                assert_eq!(
+                    validation.retained_package_bytes,
+                    PACKAGE_VALIDATION_RETAIN_LIMIT
+                );
                 assert!(matches!(
                     validation.verify_captured(
                         &issuing_path,
@@ -5391,7 +5467,7 @@ mod tests {
         assert!(stage.captured.is_empty());
         fs::write(&path, b"other").unwrap();
         assert!(stage.verify_with_budget(&path, &first, 0).is_err());
-        assert_eq!(stage.retained_bytes, 0);
+        assert_eq!(stage.retained_package_bytes, 0);
     }
 
     #[test]
