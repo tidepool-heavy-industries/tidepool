@@ -3925,10 +3925,10 @@ originalNativeCensusRoundTripChecks environment scope owner available = do
   nativeBytes <- BS.readFile descriptorPath
   nativeTerm <- decode nativeBytes
   case nativeTerm of
-    TList [TString "TPHOMEOWNERS",TInt 7,_,_,_,_,_,_,_] -> pure ()
-    _ -> fail "native census control lacks an actual HOME v7 certificate"
+    TList [TString "TPHOMEOWNERS",TInt 8,TBytes _,TList _] -> pure ()
+    _ -> fail "native census control lacks an actual HOME v8 certificate"
   unless (digest nativeBytes == descriptorSha && encode nativeTerm == nativeBytes) $
-    fail "actual HOME v7 bytes did not retain their canonical roundtrip and SHA"
+    fail "actual HOME v8 bytes did not retain their canonical roundtrip and SHA"
   indexed <- readOriginalNativeCensus descriptorPath descriptorSha
   let groups = nativeCensusExactGroups indexed
       ordinals = map originalOrdinal groups
@@ -3987,13 +3987,16 @@ originalNativeCensusRoundTripChecks environment scope owner available = do
           (TList [TString (T.pack certificateCopy),TString (T.pack (digest certificateBytes))])))) fields
   rejectCertificate "certificate-version" legacyCertificate
   changedCanonical <- case nativeTerm of
-    TList [magic,version,nativeOwner,groups,sources,packages,execution,requirements,TString sha] ->
-      let changed = case T.uncons sha of
-            Just ('0',rest) -> T.cons '1' rest
-            Just (_,rest) -> T.cons '0' rest
-            Nothing -> T.replicate 64 "0"
-      in pure (TList [magic,version,nativeOwner,groups,sources,packages,execution,requirements,TString changed])
-    _ -> fail "actual HOME v7 certificate lacks its bound canonical owner"
+    TList [magic,version,TBytes header,fragments] -> decode header >>= \case
+      TList [nativeOwner,coverage,sources,packages,execution,requirements,TString sha,edges] ->
+        let changed = case T.uncons sha of
+              Just ('0',rest) -> T.cons '1' rest
+              Just (_,rest) -> T.cons '0' rest
+              Nothing -> T.replicate 64 "0"
+            amended = TList [nativeOwner,coverage,sources,packages,execution,requirements,TString changed,edges]
+        in pure (TList [magic,version,TBytes (encode amended),fragments])
+      _ -> fail "actual HOME certificate lacks its bound canonical owner"
+    _ -> fail "actual HOME certificate lacks a fragment roster"
   rejectCertificate "canonical-owner" changedCanonical
   (BS.writeFile descriptorPath (BS.snoc nativeBytes 0) >> readExactScope (scopeManifestPath scope) >>= \case
       Left _ -> pure ()
@@ -4014,14 +4017,16 @@ nativeOriginalBindingCensusDecoding = do
       symbol name occurrence = TList [TString "main",TString name,TString "value",TString occurrence,TNull]
       binding a b = TList [TBytes (BS.replicate 32 a),TBytes (BS.replicate 32 b)]
       owner = [TString "original-binding",TString "main",TString "Decl.J",binding 1 2,binding 3 4]
-      certificate fields = toStrictByteString $ encodeTerm $ TList
-        [TString "TPHOMEOWNERS",TInt 6
-        ,TList [TString "main",TString "Decl.K",seal,seal,seal]
-        ,TList [TList [TInt 0,TList [symbol "Decl.K" "k"]
-          ,TList [TList [symbol "Decl.J" "j",TList [TString "lifted",TInt 0],TNull,TBool False,TList fields]]]]
-        ,TList [],TList [],TNull,TList [],TNull]
-      decode fields = let bytes = certificate fields in
-        Native.decodeOriginalNativeCensusBody (digest bytes) (captureArtifactBytes bytes)
+      frame = TBytes . toStrictByteString . encodeTerm
+      header fields = TList
+        [TList [TString "main",TString "Decl.K",seal,seal,seal],TString "selected"
+        ,TList [],TList [],TNull,TList [],TNull,TList [TList [TInt 0,TList [TList fields]]]]
+      group = TList [TInt 0,TBytes (BS.replicate 32 7),TList [symbol "Decl.K" "k"]
+        ,TList [TList [symbol "Decl.J" "j",TList [TString "lifted",TInt 0],TNull,TBool False]],TNull]
+      certificate magic version fields groups = toStrictByteString $ encodeTerm $ TList
+        [TString magic,TInt version,frame (header fields),TList (map frame groups)]
+      decodeBytes' bytes = Native.decodeOriginalNativeCensusBody (digest bytes) (captureArtifactBytes bytes)
+      decode fields = decodeBytes' (certificate "TPHOMEOWNERS" 8 fields [group])
       observed census = [Native.nativeGlobalImport global
         | group <- Native.nativeCensusGroupObservations census, global <- Native.nativeGroupGlobals group]
       refused fields = do
@@ -4030,23 +4035,18 @@ nativeOriginalBindingCensusDecoding = do
           Left _ -> pure ()
           Right _ -> fail "malformed original binding census was accepted"
   census <- decode owner
-  oldFields <- case deserialiseFromBytes decodeTerm (BSL.fromStrict (certificate owner)) of
-    Right (remaining,TList fields) | BSL.null remaining -> pure fields
-    _ -> fail "legacy census fixture did not decode"
-  let version7 magic = encodeTerm $ TList
-        [case (index,field) of
-          (0,_) -> TString magic
-          (1,_) -> TInt 7
-          (3,TList groups) -> TList [TList (row ++ [TNull]) | TList row <- groups]
-          _ -> field | (index,field) <- zip [0::Int ..] oldFields]
-      decode7 magic = let bytes = toStrictByteString (version7 magic) in
-        Native.decodeOriginalNativeCensusBody (digest bytes) (captureArtifactBytes bytes)
-  current <- decode7 "TPHOMEOWNERS"
-  unless (observed current == observed census) (fail "Home7 unavailable companion changed native observations")
-  wrongMagic <- try (decode7 "NOT_HOME_OWNERS") :: IO (Either IOException Native.OriginalNativeCensus)
-  case wrongMagic of
-    Left _ -> pure ()
-    Right _ -> fail "wrong magic with Home7 version was accepted"
+  when (Native.nativeCensusIsComplete census)
+    (fail "selected groups gave complete native coverage")
+  forM_ [ certificate "NOT_HOME_OWNERS" 8 owner [group]
+        , certificate "TPHOMEOWNERS" 7 owner [group]
+        , certificate "TPHOMEOWNERS" 6 owner [group]
+        , certificate "TPHOMEOWNERS" 8 owner []
+        , certificate "TPHOMEOWNERS" 8 owner [group,group]
+        ] $ \bytes -> do
+    result <- try (decodeBytes' bytes) :: IO (Either IOException Native.OriginalNativeCensus)
+    case result of
+      Left _ -> pure ()
+      Right _ -> fail "malformed HOME fragment envelope was accepted"
   unless (observed census == [Native.NativeOriginalBindingImport "main" "Decl.J"
       (BS.replicate 32 1,BS.replicate 32 2) (BS.replicate 32 3,BS.replicate 32 4)]) $
     fail "native original binding decoder discarded an artifact or selection"
