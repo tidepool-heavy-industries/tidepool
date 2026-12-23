@@ -826,15 +826,11 @@ impl<'code> PreparedMachine<'code> {
         for ((id, item), sites) in ids.zip(batch).zip(imported_sites) {
             let instance = InstanceImage::new(item.image())?;
             let image = Arc::clone(item.image());
-            let attachment = item
-                .linked_id()
-                .map_or(RootAttachment::Attached, RootAttachment::native);
-            let imports = match item {
-                BatchProgram::Linked { imports, .. } | BatchProgram::Target { imports, .. } => {
-                    imports
-                }
+            let (attachment, imports) = match item {
+                BatchProgram::Linked { code, imports } => (RootAttachment::native(code), imports),
+                BatchProgram::Target { imports, .. } => (RootAttachment::Attached, imports),
                 #[cfg(test)]
-                BatchProgram::Standalone { imports, .. } => imports,
+                BatchProgram::Standalone { imports, .. } => (RootAttachment::Attached, imports),
             };
             let mut candidate = Candidate::new(
                 id,

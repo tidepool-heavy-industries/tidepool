@@ -6124,10 +6124,9 @@ pub(super) mod tests {
             super::super::turn::CompiledTurn::from_runtime_target(targets, "result").unwrap();
         let code = compiled.code();
         let mut session = super::super::persistent::PersistentSession::new(None, 1024 * 1024);
-        let plan = Arc::new(
-            NativeInstantiationPlan::prepare_code(&code, &session.certified_image_registry())
-                .unwrap(),
-        );
+        // Portable startup code may have been prepared outside this session.
+        let plan =
+            Arc::new(NativeInstantiationPlan::prepare_code(&code, &ImageRegistry::new()).unwrap());
         let source = session.mint_isolated_scope_with_lease().unwrap();
         let foreign = session.mint_isolated_scope_with_lease().unwrap();
         let scope = source.scope();
@@ -6158,6 +6157,12 @@ pub(super) mod tests {
                     Err(PreparedRuntimeError::SourceScopeAdmission)));
                 assert_eq!(session.residency().unwrap(), before);
                 let newly_rooted = session.bindings().source_instances_in(session.scope_tree(), scope);
+                let (repeated, added, _) = session.install_closed_turn_in(scope, compiled.table(),
+                    &ClosedInstantiationPlan::restrict(plan).unwrap(),
+                    &super::super::resident::CapturedSourceOrigin::from_runtime_targets(targets)
+                ).unwrap().into_parts();
+                assert!(added.is_empty(), "the independent registry must reuse each selected root");
+                assert!(session.prepared_mut().unwrap().unpin(repeated));
                 assert!(session.retire_failed_turn_source_instances(scope, &source_keys));
                 assert!(session.bindings().source_instances_in(session.scope_tree(), scope).is_empty());
                 assert!(session.prepared_mut().unwrap().unpin(installed));

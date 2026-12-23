@@ -1245,9 +1245,20 @@ impl PreparedEngine {
                 return Err(PreparedRuntimeError::SourceScopeAdmission);
             }
             if let Some(witness) = expected {
-                self.machine
+                let installed = self
+                    .machine
                     .validate_world_native_witness(witness, permit)
                     .map_err(PreparedRuntimeError::Install)?;
+                let held = self
+                    .programs
+                    .get(&witness.instance().program())
+                    .ok_or_else(PreparedRuntimeError::certified_target_owners)?;
+                if !matches!(&held.code_owner, Some(NativeProgramCode::Dependency { code })
+                    if Arc::ptr_eq(code, installed))
+                    || !Arc::ptr_eq(&held.definitions, installed.image().definition_facts())
+                {
+                    return Err(PreparedRuntimeError::certified_target_owners());
+                }
             }
         }
         let fresh = instantiation.fresh.keys().copied().collect::<Vec<_>>();
@@ -1313,21 +1324,6 @@ impl PreparedEngine {
                     .image()
                     .export_contract(value)
                     .ok_or_else(|| PreparedRuntimeError::certified_target_owners())?;
-                if let Some(witness) = instantiation.native_anchors.get(&occurrence) {
-                    let held = self
-                        .programs
-                        .get(&witness.instance().program())
-                        .ok_or_else(|| PreparedRuntimeError::certified_target_owners())?;
-                    let Some(NativeProgramCode::Dependency { code: held_code }) = &held.code_owner
-                    else {
-                        return Err(PreparedRuntimeError::certified_target_owners());
-                    };
-                    if held_code.code().id() != program.code().id()
-                        || !Arc::ptr_eq(&held.definitions, program.image().definition_facts())
-                    {
-                        return Err(PreparedRuntimeError::certified_target_owners());
-                    }
-                }
                 if contract.rep == RuntimeRep::Address {
                     continue;
                 }

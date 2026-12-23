@@ -3,24 +3,28 @@ use crate::binding_table::source_selections::WorldNativeDomainOwner;
 use crate::binding_table::{
     BindingTable, SourceScopeAdmission, WorldNativeDomainRetirement, WorldNativeSlotPermit,
 };
-use crate::prepared_program::{NativeInstanceAttachment, NativeInstanceLease, ScopedNativeExport};
+use crate::prepared_program::{
+    NativeInstanceAttachment, NativeInstanceLease, PreparedNativeCode, ScopedNativeExport,
+};
 use crate::scope::{ScopeId, ScopeTree};
 use std::sync::Weak;
 use tidepool_repr::native_code::NativeCodeId;
 
-/// A non-rooting identity of one actual roots-attached native installation.
+/// One distinct marker per physical installation. Two installations may
+/// share the same prepared code, and two registries may prepare distinct
+/// images for one code ID. Witnesses hold only a weak marker.
 pub(super) struct WorldNativeGroupMarker {
-    binding: NativeCodeId,
+    code: Arc<PreparedNativeCode>,
 }
 
 impl RootAttachment {
-    pub(super) fn native(binding: NativeCodeId) -> Self {
-        Self::Native(Arc::new(WorldNativeGroupMarker { binding }))
+    pub(super) fn native(code: Arc<PreparedNativeCode>) -> Self {
+        Self::Native(Arc::new(WorldNativeGroupMarker { code }))
     }
 
     pub(super) fn native_binding(&self) -> Option<NativeCodeId> {
         match self {
-            Self::Native(marker) => Some(marker.binding),
+            Self::Native(marker) => Some(marker.code.code().id()),
             Self::Attached | Self::Detached => None,
         }
     }
@@ -130,31 +134,22 @@ impl<'code> PreparedMachine<'code> {
         ))
     }
 
-    fn check_world_native_group(
-        installed: &InstalledProgram<'_>,
-        permit: &WorldNativeSlotPermit,
-    ) -> Result<(), ExecutionError> {
-        let request = &permit.request;
-        if permit.owner.upgrade().is_none()
-            || installed.attachment.native_binding() != Some(request.binding_key())
-            || !std::ptr::eq(installed.program.get(), request.code().image().as_ref())
-        {
-            return Err(Self::native_request_error(permit));
-        }
-        Ok(())
-    }
-
     fn world_native_marker(
         &self,
         instance: GroupInstanceId,
         permit: &WorldNativeSlotPermit,
-    ) -> Result<Weak<WorldNativeGroupMarker>, ExecutionError> {
+    ) -> Result<&Arc<WorldNativeGroupMarker>, ExecutionError> {
         let installed = self.programs.attached(instance.program())?;
-        Self::check_world_native_group(installed, permit)?;
-        match &installed.attachment {
-            RootAttachment::Native(marker) => Ok(Arc::downgrade(marker)),
-            _ => Err(Self::native_request_error(permit)),
+        let RootAttachment::Native(marker) = &installed.attachment else {
+            return Err(Self::native_request_error(permit));
+        };
+        if permit.owner.upgrade().is_none()
+            || marker.code.code().id() != permit.request.binding_key()
+            || !std::ptr::eq(installed.program.get(), marker.code.image().as_ref())
+        {
+            return Err(Self::native_request_error(permit));
         }
+        Ok(marker)
     }
 
     /// Reconcile an actual selected anchor before considering lazy occupancy.
@@ -188,7 +183,7 @@ impl<'code> PreparedMachine<'code> {
         } else {
             return Ok(None);
         };
-        let marker = self.world_native_marker(instance, permit)?;
+        let marker = Arc::downgrade(self.world_native_marker(instance, permit)?);
         Ok(Some(WorldNativeInstanceWitness {
             instance,
             marker,
@@ -196,22 +191,19 @@ impl<'code> PreparedMachine<'code> {
         }))
     }
 
+    /// An immutable ID selects the graph. Only its installed marker can
+    /// supply the actual image, export storage and definition facts.
     pub fn validate_world_native_witness(
         &self,
         witness: &WorldNativeInstanceWitness,
         permit: &WorldNativeSlotPermit,
-    ) -> Result<(), ExecutionError> {
-        let installed = self.programs.attached(witness.instance.program())?;
-        Self::check_world_native_group(installed, permit)?;
-        let valid = witness.domain.ptr_eq(&permit.owner)
-            && matches!(&installed.attachment,
-                RootAttachment::Native(marker)
-                    if witness.marker.ptr_eq(&Arc::downgrade(marker))
-                        && marker.binding == permit.request.binding_key());
-        if !valid {
+    ) -> Result<&Arc<PreparedNativeCode>, ExecutionError> {
+        let marker = self.world_native_marker(witness.instance, permit)?;
+        if !witness.domain.ptr_eq(&permit.owner) || !witness.marker.ptr_eq(&Arc::downgrade(marker))
+        {
             return Err(Self::native_request_error(permit));
         }
-        Ok(())
+        Ok(&marker.code)
     }
 
     /// Reserve every mutable index slot before source custody commits. The
@@ -306,14 +298,19 @@ impl<'code> PreparedMachine<'code> {
         witness: &WorldNativeInstanceWitness,
         permit: &WorldNativeSlotPermit,
     ) -> Result<NativeInstanceAttachment, ExecutionError> {
-        self.validate_world_native_witness(witness, permit)?;
-        let handle = self.retain_top(witness.instance.program(), permit.request.value())?;
+        let installed = self.validate_world_native_witness(witness, permit)?;
+        let request = if Arc::ptr_eq(installed, permit.request().code()) {
+            permit.request().clone()
+        } else {
+            installed.request(permit.domain(), permit.request().value())?
+        };
+        let handle = self.retain_top(witness.instance.program(), request.value())?;
         self.handles.retain_native_instance(
             handle.raw,
             witness.instance.program(),
             permit.request.value(),
         );
-        let lease = permit.request.clone().into_lease(witness.instance, handle);
+        let lease = request.into_lease(witness.instance, handle);
         Ok(NativeInstanceAttachment::from_world_native_slot(
             lease,
             permit.clone(),
@@ -326,15 +323,11 @@ impl<'code> PreparedMachine<'code> {
         witness: &WorldNativeInstanceWitness,
         permit: &WorldNativeSlotPermit,
     ) -> Result<BatchImport, ExecutionError> {
-        self.validate_world_native_witness(witness, permit)?;
-        let request = &permit.request;
-        let export = &request.code().image().top_exports[&request.value()];
+        let image = self.validate_world_native_witness(witness, permit)?.image();
+        let value = permit.request.value();
+        let export = &image.top_exports[&value];
         if export.rep != tidepool_repr::execution_schema::RuntimeRep::Address
-            || !request
-                .code()
-                .image()
-                .byte_tops
-                .contains_key(&request.value())
+            || !image.byte_tops.contains_key(&value)
         {
             return Err(Self::native_request_error(permit));
         }
@@ -350,9 +343,9 @@ impl<'code> PreparedMachine<'code> {
         witness: &WorldNativeInstanceWitness,
         slot: &crate::prepared_program::plan::ImportSlot,
     ) -> Result<(), ExecutionError> {
-        self.validate_world_native_witness(witness, permit)?;
-        let request = &permit.request;
-        let export = &request.code().image().top_exports[&request.value()];
+        let image = self.validate_world_native_witness(witness, permit)?.image();
+        let value = permit.request.value();
+        let export = &image.top_exports[&value];
         let Some(literal) = slot.literal() else {
             return Err(Self::native_request_error(permit));
         };
@@ -362,7 +355,7 @@ impl<'code> PreparedMachine<'code> {
             || !export.evaluated
             || export.entry_signature.is_some()
             || &export.identity != literal.identity()
-            || !literal.matches_producer(request.code().image(), request.value())
+            || !literal.matches_producer(image, value)
         {
             return Err(Self::native_request_error(permit));
         }
@@ -375,7 +368,7 @@ mod tests {
     use super::*;
     use crate::prepared_program::{
         BatchImport, BatchLeaseRequest, BatchProgram, ImageRegistry, PreparedCallOptions,
-        PreparedNativeCode, PreparedResult,
+        PreparedResult,
     };
     use crate::suspension::RealmId;
     use tidepool_repr::execution_schema::{
@@ -1143,6 +1136,23 @@ mod tests {
             .ok()
             .unwrap();
         let repeated_permit = permit(&mut table, &tree, scope, &repeated, 0);
+        let independent = ImageRegistry::new()
+            .prepare_without_literal_imports(first.code())
+            .unwrap()
+            .unwrap();
+        assert!(!Arc::ptr_eq(first.image(), independent.image()));
+        let independent_permit = permit(&mut table, &tree, scope, &independent, 0);
+        let anchor = &installed.leases[0];
+        let repeated_witness = machine
+            .lookup_world_native_slot(&independent_permit, Some(anchor))
+            .unwrap()
+            .expect("the independently prepared request selected the installed code");
+        assert_eq!(repeated_witness.instance(), instance);
+        let retained = table
+            .retained_world_native_attachment(&independent_permit, &repeated_witness)
+            .unwrap();
+        machine.validate_source_attachment(&retained).unwrap();
+        assert_eq!(retained.lease().handle(), anchor.handle());
         assert_eq!(
             machine
                 .lookup_world_native_slot(&repeated_permit, None)
@@ -1369,15 +1379,21 @@ mod tests {
             .prepare_world_native_slot_publication(vec![(address.clone(), group)])
             .unwrap();
         staged.admit(&mut table, &tree, scope, vec![]).ok().unwrap();
+        // A later startup may prepare the same code in its own registry.
+        // The selected slot must still refer to the actual installed image.
+        let independent = package_bytes(b"package-slot", [3; 32]);
+        assert_eq!(package.code().id(), independent.code().id());
+        assert!(!Arc::ptr_eq(package.image(), independent.image()));
+        let independent_address = permit(&mut table, &tree, scope, &independent, 2);
         let literal_witness = machine
-            .lookup_world_native_slot(&address, None)
+            .lookup_world_native_slot(&independent_address, None)
             .unwrap()
             .unwrap();
-        let literal_image = literal_consumer(&package);
+        let literal_image = literal_consumer(&independent);
         let closed = vec![BatchProgram::Linked {
             code: literal_image.clone(),
             imports: vec![machine
-                .world_native_literal_import(&literal_witness, &address)
+                .world_native_literal_import(&literal_witness, &independent_address)
                 .unwrap()],
         }];
         assert!(
@@ -1411,7 +1427,7 @@ mod tests {
             ));
             assert_eq!(machine.residency().programs, before);
         }
-        let value = permit(&mut table, &tree, scope, &package, 1);
+        let value = permit(&mut table, &tree, scope, &independent, 1);
         let witness = machine
             .lookup_world_native_slot(&value, None)
             .unwrap()
@@ -1456,6 +1472,11 @@ mod tests {
         let root = machine
             .retain_world_native_export(&witness, &value)
             .unwrap();
+        machine.validate_source_attachment(&root).unwrap();
+        let NativeInstanceLease::Package(lease) = root.lease() else {
+            panic!("PACKAGE export");
+        };
+        assert!(Arc::ptr_eq(lease.image().image(), package.image()));
         let root_handle = root.lease().handle();
         let foreign_scope = tree.mint_isolated();
         let rejected = table
