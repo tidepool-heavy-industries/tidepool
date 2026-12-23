@@ -446,7 +446,7 @@ historicalNativeRecords scope = fmap concat $ forM (scopeHistoricalNativeGroups 
 candidateNativeGlobalWitness :: Native.NativeGlobalObservation -> Either String GlobalWitness
 candidateNativeGlobalWitness global = do
   owner <- case Native.nativeGlobalImport global of
-      Native.NativeSourceImport unit name version ordinal _ ->
+      Native.NativeSourceImport (unit,name,version,_,_) ordinal _ ->
         Right (SourceOwner (T.pack unit) (T.pack name) (Just (T.pack version)) ordinal)
       Native.NativeRetainedImport _ generation -> Right (RetainedOwner generation)
       Native.NativePackageImport unit name seal _ -> Right (PackageOwner (T.pack unit) (T.pack name) (T.pack seal))
@@ -1353,10 +1353,8 @@ encodeCertifiedOriginalProductsWithCapture packageSource issuer offered outputRo
                 completeGroups <- mergeCertifiedGroupObservations currentGroups
                   (maybe Map.empty (certifiedNativeGroups . targetNativeStore) prior)
                 let context = makeContext completeGroups
-                forM_ admissions $ \admission ->
-                  let census = admittedCandidateNativeCensus admission in
-                  Native.nativeCensusSourceRequirements census (Native.nativeCensusGroupObservations census)
-                    >>= validateSourceBacking context
+                forM_ admissions
+                  (validateSourceBacking context . Native.nativeCensusSourceRequirements . admittedCandidateNativeCensus)
                 forM_ exact (validateSourceBacking context . scopeNativeSourceRequirements)
                 let retainedNames = Set.fromList (map packageTargetName validationTargets)
                     requiredNames = Set.unions

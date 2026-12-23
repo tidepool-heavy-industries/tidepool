@@ -1145,7 +1145,7 @@ admitNativeDependencies direct history offered = do
           [] -> Left mismatch
           _ -> Left "native source dependency has ambiguous destination artifacts"
         requireTarget mismatch key binder
-      matchGroup fromHistory artifact census sources group = do
+      matchGroup fromHistory artifact census group = do
         let carrier@(unit,name,version,_,_) = nativeCensusOwner census
             ordinal = Native.nativeGroupOrdinal group
         edges <- forM (zip [0..] (Native.nativeGroupGlobals group)) $ \(index,global) ->
@@ -1165,10 +1165,8 @@ admitNativeDependencies direct history offered = do
               children <- requireTarget "native Original resolution target lacks its exact available group binder"
                 (targetId,targetOrdinal) binder
               pure (children,[ResolvedOriginal (carrier,ordinal,index) row])
-            Native.NativeSourceImport u m v targetOrdinal binder -> do
-              target <- maybe (Left "native source dependency lacks its sealed destination carrier") Right
-                (Map.lookup (u,m,v) sources)
-              children <- case Map.lookup (u,m,v) carriers of
+            Native.NativeSourceImport target targetOrdinal binder -> do
+              children <- case Map.lookup (physicalKey target) carriers of
                 Just actual -> do
                   unless (actual == target)
                     (Left "native source dependency differs from its sealed destination carrier")
@@ -1179,8 +1177,7 @@ admitNativeDependencies direct history offered = do
             _ -> pure ([],[])
         pure ((artifact,ordinal),concatMap fst edges,concatMap snd edges)
       match fromHistory (artifact,(census,groups)) =
-        let sources = Map.fromList [(physicalKey carrier,carrier) | carrier <- Native.nativeCensusSourceOwners census]
-        in traverse (matchGroup fromHistory artifact census sources) groups
+        traverse (matchGroup fromHistory artifact census) groups
       visit _ seen [] = seen
       visit edges seen (key:rest)
         | Set.member key seen = visit edges seen rest
