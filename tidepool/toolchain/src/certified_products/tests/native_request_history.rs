@@ -146,7 +146,7 @@ struct NativeTransportCoverage {
     duplicate_joins: usize,
     reversed_joins: usize,
     joined_preparations: usize,
-    raw_alias_refusals: usize,
+    raw_alias_preparations: usize,
     namespace_pins: usize,
     output_request_preparations: usize,
     dependent_issuances: usize,
@@ -760,9 +760,8 @@ fn replay_native_transport_history(
         assert_eq!(left.binding.artifact(), right.binding.artifact());
         assert_eq!(left.original_ordinal, right.original_ordinal);
         assert!(expected_scoped.contains(&left) && expected_scoped.contains(&right));
-        // These recovered graphs own exact scoped nodes, not a shared physical
-        // product issuance. Actual shared-issuer aliases have separate positive
-        // coverage in retained_group_materialization_keeps_scope_aliases_on_cold_and_cache_hits.
+        // Each scope retains its own selected links even though the materialized
+        // census can enumerate their equal immutable group just once.
         let operation = InventoryOperation::new(Default::default());
         for binding in [left, right] {
             assert!(joined_support
@@ -779,22 +778,11 @@ fn replay_native_transport_history(
             None,
             Some(joined),
         );
-    if raw_aliases {
-        let error = request
-            .err()
-            .expect("raw scoped aliases lack a shared physical row issuer");
-        assert!(
-            matches!(&error, CompileError::ExtractFailed(detail)
-            if detail == "exact declaration context: scoped aliases have competing physical row issuers"),
-            "raw alias export must refuse at the physical row owner: {error:?}"
-        );
-        coverage.raw_alias_refusals += 1;
-        return;
-    }
     let request = request.unwrap();
     let mut request_resources = tidepool_extract_cmd::CompilerInputResources::default();
     let request = request.materialize(&mut request_resources).unwrap();
     coverage.joined_preparations += 1;
+    coverage.raw_alias_preparations += usize::from(raw_aliases);
     let inputs = request.compiler_inputs();
     assert_eq!(
         inputs.metadata().retained.selected_native_groups.as_ref(),
@@ -1489,19 +1477,19 @@ fn private_transport_preserves_independent_closures_and_exact_demand() {
     assert_eq!(coverage.equal_payload_scopes, 16);
     assert_eq!(coverage.captures, 72);
     assert_eq!(coverage.partial_with_ambient_full, 24);
-    assert_eq!(coverage.issued_demand_preservations, 16);
-    assert_eq!(coverage.joined_preparations, 16);
-    assert_eq!(coverage.raw_alias_refusals, 8);
+    assert_eq!(coverage.issued_demand_preservations, 24);
+    assert_eq!(coverage.joined_preparations, 24);
+    assert_eq!(coverage.raw_alias_preparations, 8);
     assert_eq!(coverage.namespace_pins, 24);
-    assert_eq!(coverage.output_request_preparations, 16);
-    assert_eq!(coverage.dependent_issuances, 16);
-    assert_eq!(coverage.private_output_handoffs, 16);
-    assert_eq!(coverage.recoveries, 32);
-    assert_eq!(coverage.produced_demands, 16);
-    assert_eq!(coverage.recovered_input_refusals, 32);
+    assert_eq!(coverage.output_request_preparations, 24);
+    assert_eq!(coverage.dependent_issuances, 24);
+    assert_eq!(coverage.private_output_handoffs, 24);
+    assert_eq!(coverage.recoveries, 48);
+    assert_eq!(coverage.produced_demands, 24);
+    assert_eq!(coverage.recovered_input_refusals, 48);
     assert_eq!(coverage.unselected_root_refusals, 8);
-    assert_eq!(coverage.unselected_dependency_refusals, 16);
-    assert_eq!(coverage.acquired_dependency_demands, 16);
+    assert_eq!(coverage.unselected_dependency_refusals, 24);
+    assert_eq!(coverage.acquired_dependency_demands, 24);
     assert!(coverage.successful_demands > 0);
     tracing::debug!(?coverage, "native transport deterministic support");
 }

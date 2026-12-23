@@ -1076,7 +1076,7 @@ impl<'a> PhysicalCohortInputs<'a> {
             Some(&offered),
             NativeGroupBaselineScope::SelectedBindings,
         )?;
-        for (binding, row) in &groups.rows {
+        for (binding, row) in groups.rows() {
             if let Some(prior) = issued.get(binding) {
                 if !Arc::ptr_eq(prior, row) {
                     return Err(failure("physical cohort reissued a demanded native row"));
@@ -2375,17 +2375,6 @@ impl RequestNativeAvailability {
         CompileError,
     > {
         let mut rows: BTreeMap<_, Arc<IssuedSelectedNativeGroup>> = BTreeMap::new();
-        let trace_enabled =
-            tracing::enabled!(target: "tidepool_toolchain::artifacts", tracing::Level::WARN);
-        let mut traced_conflict = false;
-        let mut observed = BTreeMap::<
-            NativeGroupKey,
-            (
-                crate::artifact_inventory::NativeGroupBinding,
-                &Arc<crate::artifact_inventory::NativeOfferContribution>,
-                &Arc<IssuedSelectedNativeGroup>,
-            ),
-        >::new();
         for binding in bindings {
             crate::host_work::checkpoint()?;
             operation
@@ -2402,42 +2391,6 @@ impl RequestNativeAvailability {
                     continue;
                 }
                 let row = contribution.issued_group(*binding)?;
-                if trace_enabled && !traced_conflict {
-                    let key = NativeGroupKey {
-                        artifact: binding.binding.artifact(),
-                        original_ordinal: binding.original_ordinal,
-                    };
-                    if let Some((previous_binding, previous_contribution, previous_row)) =
-                        observed.get(&key)
-                    {
-                        if !previous_row.product().same_issuance(row.product()) {
-                            let comparison = previous_row.product().compare_issuance(row.product());
-                            tracing::warn!(target: "tidepool_toolchain::artifacts",
-                                phase = "native_input_offer_issuer_conflict", ?key,
-                                ?previous_binding, incoming_binding = ?binding,
-                                source = ?NativeGroupRowOrigin::OfferedInput,
-                                same_offer_issuance = previous_contribution.offer().same_issuance(contribution.offer()),
-                                same_contribution_acquisition = previous_contribution.same_acquisition(contribution),
-                                same_group_allocation = comparison.same_group_allocation,
-                                same_pending_imports_allocation = comparison.same_pending_imports_allocation,
-                                groups_equal = comparison.groups_equal,
-                                pending_imports_equal = comparison.pending_imports_equal,
-                                selected_imports_equal = previous_row.imports() == row.imports(),
-                                "observed different physical issuers in selected input offers");
-                            traced_conflict = true;
-                        }
-                    } else {
-                        operation
-                            .reserve::<(
-                                NativeGroupKey,
-                                crate::artifact_inventory::NativeGroupBinding,
-                                usize,
-                                usize,
-                            )>(1)
-                            .map_err(|error| compiler_evidence_failure(error.into()))?;
-                        observed.insert(key, (*binding, contribution, row));
-                    }
-                }
                 if let Some(prior) = rows.get(binding) {
                     if !prior.same_selected_issuance(row) {
                         return Err(failure(
@@ -11493,13 +11446,10 @@ impl<'a> ProductInputGroups<'a> {
     pub(crate) fn issued_rows(
         self,
     ) -> impl Iterator<
-        Item = Result<
-            (
-                crate::artifact_inventory::NativeGroupBinding,
-                &'a IssuedSelectedNativeGroup,
-            ),
-            crate::certified_products::CertificationError,
-        >,
+        Item = (
+            crate::artifact_inventory::NativeGroupBinding,
+            &'a IssuedSelectedNativeGroup,
+        ),
     > {
         let (exact, world) = match self {
             Self::Exact(groups) => (Some(groups), None),
@@ -11508,21 +11458,16 @@ impl<'a> ProductInputGroups<'a> {
         exact
             .into_iter()
             .flat_map(|groups| {
-                groups.selected.keys().map(move |binding| {
-                    groups
-                        .rows
-                        .get(binding)
-                        .map(|row| (*binding, row.as_ref()))
-                        .ok_or(crate::certified_products::CertificationError::Mismatch(
-                            "selected binding lacks its issued row",
-                        ))
-                })
+                groups
+                    .selected
+                    .iter()
+                    .map(|(binding, row)| (*binding, row.as_ref()))
             })
             .chain(world.into_iter().flat_map(|groups| {
                 groups
                     .rows
                     .iter()
-                    .map(|(binding, row)| Ok((*binding, row.issued.as_ref())))
+                    .map(|(binding, row)| (*binding, row.issued.as_ref()))
             }))
     }
 }
@@ -14984,48 +14929,54 @@ pub(crate) fn assert_world_repeated_source_refusals(
             );
             let groups = prior.certified_groups();
             let mut changed = CertifiedArtifactGroupBindings {
-                rows: groups.rows.clone(),
+                custody: groups.custody.clone(),
                 view: groups.view.clone(),
                 groups: Arc::clone(&groups.groups),
                 selected: groups.selected.clone(),
             };
-            let (binding, entry) = changed
+            // An immutable row cannot lose its links in place. Substituting
+            // another issued row under the same key must be refused too.
+            let alternate = groups
                 .selected
-                .iter_mut()
-                .find(|(_, entry)| !entry.imports.is_empty())
+                .values()
+                .chain(
+                    segment
+                        .inputs
+                        .groups
+                        .selected_rows()
+                        .values()
+                        .map(|row| &row.issued),
+                )
+                .find(|row| row.imports().is_empty())
+                .expect("actual mixed target has a native leaf");
+            let entry = changed
+                .selected
+                .values_mut()
+                .find(|entry| !entry.imports().is_empty())
                 .expect("actual mixed target has a selected native import");
-            let binding = *binding;
-            entry.imports = Arc::from([]);
-            assert!(changed.selected.contains_key(&binding));
-            let error = certify_artifact_view_groups(
-                &combined,
-                None,
-                Some(CertifiedNativeGroupBaseline::WorldPrefix {
-                    stage: &segment.inputs.groups,
-                    prior: &changed,
-                }),
-                &mut validation,
-                None,
+            *entry = Arc::clone(alternate);
+            for scope in [
                 NativeGroupBaselineScope::EntirePrefix,
-            )
-            .unwrap_err();
-            assert!(error
-                .to_string()
-                .contains("changed an issued native import destination"));
-            let selected_error = certify_artifact_view_groups(
-                &combined,
-                None,
-                Some(CertifiedNativeGroupBaseline::WorldPrefix {
-                    stage: &segment.inputs.groups,
-                    prior: &changed,
-                }),
-                &mut validation,
-                None,
                 NativeGroupBaselineScope::SelectedBindings,
-            )
-            .unwrap_err();
-            assert!(selected_error.to_string().contains("changed an issued native import destination"),
-                "selected-only reuse cannot change an overlapping selected row's exact ordered links");
+            ] {
+                let error = certify_artifact_view_groups(
+                    &combined,
+                    None,
+                    Some(CertifiedNativeGroupBaseline::WorldPrefix {
+                        stage: &segment.inputs.groups,
+                        prior: &changed,
+                    }),
+                    &mut validation,
+                    None,
+                    scope,
+                )
+                .unwrap_err();
+                assert!(
+                    matches!(&error, CompileError::CompilerEvidence(cause)
+                        if matches!(cause.as_ref(), crate::certified_products::CertificationError::Mismatch("shared original home groups"))),
+                    "unexpected exact row conflict: {error:?}"
+                );
+            }
             let mut foreign = PackageInterfaceValidation::default();
             assert!(
                 certify_artifact_view_groups(
@@ -20163,21 +20114,16 @@ pub(crate) fn validate_artifact_view_groups_with_validation(
         .map_err(compiler_evidence_failure)
 }
 
-/// One selected binding's physical group and exact ordered import destinations.
-#[derive(Clone, PartialEq)]
-struct CertifiedGroupBindingEntry {
-    physical_index: usize,
-    imports: Arc<[crate::certified_products::SelectedNativeImport]>,
-}
-
-/// Certified physical groups stay paired with the exact bindings selected by
-/// the same view. Independent scoped edges may share one physical group row.
+/// Each occurrence keeps its original issuance and ordered imports. The
+/// physical group census may coalesce immutable products, never their links.
 pub(crate) struct CertifiedArtifactGroupBindings {
     view: crate::artifact_inventory::NativeGroupViewStamp,
-    // Custody may include bindings outside this view's selected execution.
-    rows: BTreeMap<crate::artifact_inventory::NativeGroupBinding, Arc<IssuedSelectedNativeGroup>>,
+    // Selected rows and unselected custody are disjoint.
+    custody:
+        BTreeMap<crate::artifact_inventory::NativeGroupBinding, Arc<IssuedSelectedNativeGroup>>,
     groups: Arc<[PendingCertifiedGroup]>,
-    selected: BTreeMap<crate::artifact_inventory::NativeGroupBinding, CertifiedGroupBindingEntry>,
+    selected:
+        BTreeMap<crate::artifact_inventory::NativeGroupBinding, Arc<IssuedSelectedNativeGroup>>,
 }
 
 impl std::fmt::Debug for CertifiedArtifactGroupBindings {
@@ -20212,76 +20158,75 @@ impl CertifiedArtifactGroupBindings {
             &Arc<IssuedSelectedNativeGroup>,
         >,
     ) -> Result<Self, CompileError> {
-        let (stamp, selected_bindings) = view.selected_native_binding_rows();
-        let mut groups: Vec<PendingCertifiedGroup> = Vec::new();
-        let mut positions = BTreeMap::<NativeGroupKey, usize>::new();
-        let mut selected = BTreeMap::<_, CertifiedGroupBindingEntry>::new();
-        for binding in selected_bindings {
-            let row = rows
-                .get(&binding)
+        let (stamp, selected) = view.selected_native_binding_rows();
+        Self::from_selection(
+            stamp,
+            selected,
+            rows.iter()
+                .map(|(binding, row)| (*binding, Arc::clone(row)))
+                .collect(),
+        )
+    }
+
+    fn from_selection(
+        view: crate::artifact_inventory::NativeGroupViewStamp,
+        bindings: Vec<crate::artifact_inventory::NativeGroupBinding>,
+        mut custody: BTreeMap<
+            crate::artifact_inventory::NativeGroupBinding,
+            Arc<IssuedSelectedNativeGroup>,
+        >,
+    ) -> Result<Self, CompileError> {
+        let mut physical = BTreeMap::<NativeGroupKey, PendingCertifiedGroup>::new();
+        let mut selected = BTreeMap::new();
+        for binding in bindings {
+            crate::host_work::checkpoint()?;
+            let row = custody
+                .remove(&binding)
                 .ok_or_else(|| failure("selected binding lacks its issued materialization row"))?;
             let key = NativeGroupKey {
                 artifact: binding.binding.artifact(),
                 original_ordinal: binding.original_ordinal,
             };
-            let index = if let Some(index) = positions.get(&key).copied() {
-                if !groups[index].same_issuance(row.product()) {
-                    if tracing::enabled!(target: "tidepool_toolchain::artifacts", tracing::Level::WARN)
-                    {
-                        let previous_binding = selected.iter().find_map(|(binding, entry)| {
-                            (entry.physical_index == index).then_some(binding)
-                        });
-                        let comparison = groups[index].compare_issuance(row.product());
-                        tracing::warn!(target: "tidepool_toolchain::artifacts",
-                            phase = "native_physical_issuer_conflict", ?key,
-                            ?previous_binding,
-                            previous_origin = ?NativeGroupRowOrigin::MaterializedRequest,
-                            incoming_binding = ?binding,
-                            incoming_origin = ?NativeGroupRowOrigin::MaterializedRequest,
-                            same_origin = comparison.same_origin,
-                            same_owner = comparison.same_owner,
-                            same_group_allocation = comparison.same_group_allocation,
-                            same_pending_imports_allocation = comparison.same_pending_imports_allocation,
-                            groups_equal = comparison.groups_equal,
-                            pending_imports_equal = comparison.pending_imports_equal,
-                            "materialized request has competing issued physical owners");
-                    }
+            let product = row.product().as_ref();
+            // An independently restored alias may own disjoint allocations.
+            // Keep the exact acquired row for every consumer of a binding.
+            // Only the flat census of immutable products is shared by key.
+            if let Some(previous) = physical.get(&key) {
+                if !previous.same_immutable_product(product) {
                     return Err(failure(
-                        "scoped aliases have competing physical row issuers",
+                        "scoped groups disagree on their immutable physical row",
                     ));
                 }
-                index
             } else {
-                let index = groups.len();
-                groups.push(row.product().as_ref().clone());
-                positions.insert(key, index);
-                index
-            };
-            selected.insert(
-                binding,
-                CertifiedGroupBindingEntry {
-                    physical_index: index,
-                    imports: Arc::clone(row.shared_imports()),
-                },
-            );
+                physical.insert(key, product.clone());
+            }
+            selected.insert(binding, row);
         }
+        let groups = physical.into_values().collect::<Vec<_>>().into();
         Ok(Self {
-            view: stamp,
-            rows: rows
-                .iter()
-                .map(|(binding, row)| (*binding, Arc::clone(row)))
-                .collect(),
-            groups: groups.into(),
+            view,
+            custody,
+            groups,
             selected,
         })
+    }
+
+    fn rows(
+        &self,
+    ) -> impl Iterator<
+        Item = (
+            &crate::artifact_inventory::NativeGroupBinding,
+            &Arc<IssuedSelectedNativeGroup>,
+        ),
+    > {
+        self.selected.iter().chain(&self.custody)
     }
 
     fn shared_rows(
         &self,
     ) -> imbl::OrdMap<crate::artifact_inventory::NativeGroupBinding, Arc<IssuedSelectedNativeGroup>>
     {
-        self.rows
-            .iter()
+        self.rows()
             .map(|(binding, row)| (*binding, Arc::clone(row)))
             .collect()
     }
@@ -20290,7 +20235,9 @@ impl CertifiedArtifactGroupBindings {
         &self,
         binding: crate::artifact_inventory::NativeGroupBinding,
     ) -> Option<&Arc<IssuedSelectedNativeGroup>> {
-        self.rows.get(&binding)
+        self.selected
+            .get(&binding)
+            .or_else(|| self.custody.get(&binding))
     }
 
     pub(crate) fn groups(&self) -> &Arc<[PendingCertifiedGroup]> {
@@ -20303,23 +20250,21 @@ impl CertifiedArtifactGroupBindings {
     ) -> Option<&PendingCertifiedGroup> {
         self.selected
             .get(&binding)
-            .map(|entry| &self.groups[entry.physical_index])
+            .map(|row| row.product().as_ref())
     }
 
     pub(crate) fn imports(
         &self,
         binding: crate::artifact_inventory::NativeGroupBinding,
     ) -> Option<&[crate::certified_products::SelectedNativeImport]> {
-        self.selected
-            .get(&binding)
-            .map(|entry| entry.imports.as_ref())
+        self.selected.get(&binding).map(|row| row.imports())
     }
 
     pub(crate) fn shared_imports(
         &self,
         binding: crate::artifact_inventory::NativeGroupBinding,
     ) -> Option<&Arc<[crate::certified_products::SelectedNativeImport]>> {
-        self.selected.get(&binding).map(|entry| &entry.imports)
+        self.selected.get(&binding).map(|row| row.shared_imports())
     }
 
     pub(crate) fn matches_view(&self, view: &ArtifactView) -> bool {
@@ -20384,19 +20329,6 @@ enum NativeGroupBaselineScope {
     SelectedBindings,
 }
 
-/// The owner supplying a row at the selected physical-group join.
-#[derive(Clone, Copy, Debug)]
-enum NativeGroupRowOrigin {
-    MaterializedRequest,
-    DemandBaseline,
-    TargetBaseline,
-    WorldStageBaseline,
-    WorldTargetBaseline,
-    InitialRequestBaseline,
-    MaterializationBaseline,
-    OfferedInput,
-}
-
 fn certify_artifact_view_groups(
     view: &ArtifactView,
     candidates: Option<&crate::certified_products::IssuedGroupCandidates>,
@@ -20457,127 +20389,6 @@ fn certify_artifact_view_groups(
             }
         }
     }
-    let mut current = Vec::new();
-    let mut current_positions = BTreeMap::new();
-    let mut inherited_origins = BTreeMap::new();
-    let mut inherit = |binding: crate::artifact_inventory::NativeGroupBinding,
-                       origin: NativeGroupRowOrigin,
-                       group: &PendingCertifiedGroup|
-     -> Result<(), CompileError> {
-        let key = NativeGroupKey {
-            artifact: binding.binding.artifact(),
-            original_ordinal: binding.original_ordinal,
-        };
-        crate::host_work::checkpoint()?;
-        if !metadata.selected_native_groups.contains(&key) {
-            return Err(failure("artifact view removed a previously selected group"));
-        }
-        if let Some(position) = current_positions.get(&key) {
-            let candidate: &PendingCertifiedGroup = &current[*position];
-            if !candidate.same_issuance(group) {
-                if tracing::enabled!(target: "tidepool_toolchain::artifacts", tracing::Level::WARN)
-                {
-                    let (previous_binding, previous_origin) = &inherited_origins[&key];
-                    let comparison = candidate.compare_issuance(group);
-                    tracing::warn!(target: "tidepool_toolchain::artifacts",
-                        phase = "native_physical_issuer_conflict", ?key,
-                        ?previous_binding, ?previous_origin,
-                        incoming_binding = ?binding, incoming_origin = ?origin,
-                        same_origin = comparison.same_origin,
-                        same_owner = comparison.same_owner,
-                        same_group_allocation = comparison.same_group_allocation,
-                        same_pending_imports_allocation = comparison.same_pending_imports_allocation,
-                        groups_equal = comparison.groups_equal,
-                        pending_imports_equal = comparison.pending_imports_equal,
-                        "selected physical group has competing issued owners");
-                }
-                return Err(failure(
-                    "scoped aliases have competing physical row issuers",
-                ));
-            }
-        } else {
-            validation
-                .inventory
-                .reserve::<(
-                    PendingCertifiedGroup,
-                    crate::artifact_inventory::NativeGroupBinding,
-                    NativeGroupRowOrigin,
-                )>(1)
-                .map_err(|error| compiler_evidence_failure(error.into()))?;
-            current_positions.insert(key, current.len());
-            inherited_origins.insert(key, (binding, origin));
-            current.push(group.clone());
-        }
-        Ok(())
-    };
-    let mut inherit_binding = |binding: crate::artifact_inventory::NativeGroupBinding,
-                               origin: NativeGroupRowOrigin,
-                               group: &PendingCertifiedGroup|
-     -> Result<(), CompileError> {
-        if !selected.contains(&binding) {
-            match baseline_scope {
-                NativeGroupBaselineScope::SelectedBindings => return Ok(()),
-                NativeGroupBaselineScope::EntirePrefix => {
-                    return Err(failure("artifact view removed an issued native binding"));
-                }
-            }
-        }
-        inherit(binding, origin, group)
-    };
-    match bound_baseline {
-        Some(CertifiedNativeGroupBaseline::Demand(groups)) => {
-            for (binding, group) in groups.bound_rows() {
-                inherit_binding(binding, NativeGroupRowOrigin::DemandBaseline, group)?;
-            }
-        }
-        Some(CertifiedNativeGroupBaseline::Target(groups)) => {
-            for (binding, entry) in &groups.selected {
-                inherit_binding(
-                    *binding,
-                    NativeGroupRowOrigin::TargetBaseline,
-                    &groups.groups[entry.physical_index],
-                )?;
-            }
-        }
-        Some(CertifiedNativeGroupBaseline::WorldPrefix { stage, prior }) => {
-            for (binding, group) in stage.bound_rows() {
-                inherit_binding(binding, NativeGroupRowOrigin::WorldStageBaseline, group)?;
-            }
-            for (binding, entry) in &prior.selected {
-                inherit_binding(
-                    *binding,
-                    NativeGroupRowOrigin::WorldTargetBaseline,
-                    &prior.groups[entry.physical_index],
-                )?;
-            }
-        }
-        Some(CertifiedNativeGroupBaseline::InitialRequest(request)) => {
-            for (binding, entry) in &request.groups.selected {
-                inherit_binding(
-                    *binding,
-                    NativeGroupRowOrigin::InitialRequestBaseline,
-                    &request.groups.groups[entry.physical_index],
-                )?;
-            }
-        }
-        Some(CertifiedNativeGroupBaseline::Rows(rows)) => {
-            for (binding, row) in rows.iter() {
-                inherit_binding(
-                    *binding,
-                    NativeGroupRowOrigin::MaterializationBaseline,
-                    row.product(),
-                )?;
-            }
-        }
-        _ => {}
-    }
-    if let Some(issued) = issued_rows {
-        for binding in &selected_bindings {
-            if let Some(row) = issued.get(binding) {
-                inherit_binding(*binding, NativeGroupRowOrigin::OfferedInput, row.product())?;
-            }
-        }
-    }
     // Borrow the opaque selected row from its issuing owner. Revalidating the
     // scoped links below does not grant permission to issue a replacement row.
     validation
@@ -20596,10 +20407,14 @@ fn certify_artifact_view_groups(
         })
         .collect::<BTreeMap<_, _>>();
     let mut inherit_row = |binding, row: &Arc<IssuedSelectedNativeGroup>| {
-        if baseline_scope == NativeGroupBaselineScope::SelectedBindings
-            && !selected.contains(&binding)
-        {
-            return Ok(());
+        crate::host_work::checkpoint()?;
+        if !selected.contains(&binding) {
+            return match baseline_scope {
+                NativeGroupBaselineScope::SelectedBindings => Ok(()),
+                NativeGroupBaselineScope::EntirePrefix => {
+                    Err(failure("artifact view removed an issued native binding"))
+                }
+            };
         }
         if let Some(previous) = shared_rows.get(&binding) {
             if !previous.same_selected_issuance(row) {
@@ -20619,7 +20434,7 @@ fn certify_artifact_view_groups(
             }
         }
         Some(CertifiedNativeGroupBaseline::Target(groups)) => {
-            for (binding, row) in &groups.rows {
+            for (binding, row) in &groups.selected {
                 inherit_row(*binding, row)?;
             }
         }
@@ -20627,12 +20442,12 @@ fn certify_artifact_view_groups(
             for (binding, row) in stage.selected_rows() {
                 inherit_row(*binding, &row.issued)?;
             }
-            for (binding, row) in &prior.rows {
+            for (binding, row) in &prior.selected {
                 inherit_row(*binding, row)?;
             }
         }
         Some(CertifiedNativeGroupBaseline::InitialRequest(request)) => {
-            for (binding, row) in &request.groups.rows {
+            for (binding, row) in &request.groups.selected {
                 inherit_row(*binding, row)?;
             }
         }
@@ -20643,17 +20458,11 @@ fn certify_artifact_view_groups(
         }
         None => {}
     }
-    let keyed_current = selected_bindings
+    // Never substitute another scope's physical issuer when validating
+    // ordered links. A new alias earns its own row from authenticated facts.
+    let keyed_current = shared_rows
         .iter()
-        .filter_map(|binding| {
-            let key = NativeGroupKey {
-                artifact: binding.binding.artifact(),
-                original_ordinal: binding.original_ordinal,
-            };
-            current_positions
-                .get(&key)
-                .map(|index| (*binding, &current[*index]))
-        })
+        .map(|(binding, row)| (*binding, row.product().as_ref()))
         .collect::<BTreeMap<_, _>>();
     let mut group_validation = crate::certified_products::OriginalValidationInventory::selected(
         &available,
@@ -20668,101 +20477,17 @@ fn certify_artifact_view_groups(
             Some(&shared_rows),
         )
         .map_err(compiler_evidence_failure)?;
-    let rows = certification.rows;
-    let check_links = |binding, prior: &[crate::certified_products::SelectedNativeImport]| {
-        if baseline_scope == NativeGroupBaselineScope::SelectedBindings
-            && !selected.contains(&binding)
-        {
-            return Ok(());
-        }
-        if rows.get(&binding).map(|row| row.imports()) != Some(prior) {
-            return Err(failure(
-                "artifact view changed an issued native import destination",
-            ));
-        }
-        Ok(())
-    };
-    match bound_baseline {
-        Some(CertifiedNativeGroupBaseline::Demand(groups)) => {
-            for (binding, row) in groups.selected_rows() {
-                check_links(*binding, row.imports())?;
-            }
-        }
-        Some(CertifiedNativeGroupBaseline::Target(groups)) => {
-            for (binding, entry) in &groups.selected {
-                check_links(*binding, &entry.imports)?;
-            }
-        }
-        Some(CertifiedNativeGroupBaseline::WorldPrefix { stage, prior }) => {
-            for (binding, row) in stage.selected_rows() {
-                check_links(*binding, row.imports())?;
-            }
-            for (binding, entry) in &prior.selected {
-                check_links(*binding, &entry.imports)?;
-            }
-        }
-        Some(CertifiedNativeGroupBaseline::InitialRequest(request)) => {
-            for (binding, entry) in &request.groups.selected {
-                check_links(*binding, &entry.imports)?;
-            }
-        }
-        Some(CertifiedNativeGroupBaseline::Rows(rows)) => {
-            for (binding, row) in rows.iter() {
-                check_links(*binding, row.imports())?;
-            }
-        }
-        None => {}
-    }
-    for (binding, row) in &rows {
-        let binding = *binding;
-        let group = row.product().as_ref();
-        let key = NativeGroupKey {
-            artifact: binding.binding.artifact(),
-            original_ordinal: binding.original_ordinal,
-        };
-        if let Some(index) = current_positions.get(&key) {
-            let previous = &current[*index];
-            if previous.group() != group.group()
-                || previous.imports() != group.imports()
-                || previous.owner() != group.owner()
-            {
-                return Err(failure(
-                    "scoped groups disagree on their immutable physical row",
-                ));
-            }
-        } else {
-            current_positions.insert(key, current.len());
-            current.push(group.clone());
-        }
-    }
-    let selected = selected_bindings
-        .into_iter()
-        .map(|binding| {
-            let key = crate::artifact_inventory::NativeGroupKey {
-                artifact: binding.binding.artifact(),
-                original_ordinal: binding.original_ordinal,
-            };
-            let index = current_positions.get(&key).copied().ok_or_else(|| {
-                failure("selected native binding lacks its certified physical group")
-            })?;
-            let row = rows
-                .get(&binding)
-                .ok_or_else(|| failure("selected binding lacks its issued materialization row"))?;
-            Ok((
-                binding,
-                CertifiedGroupBindingEntry {
-                    physical_index: index,
-                    imports: Arc::clone(row.shared_imports()),
-                },
-            ))
-        })
-        .collect::<Result<_, CompileError>>()?;
-    Ok(CertifiedArtifactGroupBindings {
-        view: view_stamp,
-        rows,
-        groups: current.into(),
-        selected,
-    })
+    validation
+        .inventory
+        .reserve::<(NativeGroupKey, PendingCertifiedGroup, [usize; 4])>(
+            metadata.selected_native_groups.len(),
+        )
+        .map_err(|error| compiler_evidence_failure(error.into()))?;
+    CertifiedArtifactGroupBindings::from_selection(
+        view_stamp,
+        selected_bindings,
+        certification.rows,
+    )
 }
 
 #[tracing::instrument(
@@ -31668,22 +31393,49 @@ mod tests {
             vec![first_owner.clone(), second_owner.clone()],
             vec![second_owner.clone(), first_owner.clone()],
         ] {
-            let error = context
+            let expected = RetainedArtifactMaterialization::selected_group_refs(
+                parents.iter().map(AsRef::as_ref),
+                &aliases,
+            )
+            .unwrap();
+            let materialized = context
                 .materialize_retained_artifacts(
                     &joined,
                     &joined_metadata,
-                    parents,
+                    parents.clone(),
                     tempfile::tempdir().unwrap(),
                     &RequestInputTransport::OwnedArena,
                     None,
                 )
-                .err()
-                .expect("independent physical issuers cannot become one native row");
-            assert!(matches!(error, CompileError::ExtractFailed(detail)
-                if detail == "exact declaration context: scoped aliases have competing physical row issuers"));
+                .unwrap();
+            let rows =
+                RetainedArtifactMaterialization::selected_group_refs([&materialized], &aliases)
+                    .unwrap();
+            let shared = CertifiedArtifactGroupBindings::from_issued_rows(&joined, &rows).unwrap();
+            let repeated = certify_selected_artifact_view_groups_with_validation(
+                &joined,
+                Some(&shared),
+                &mut PackageInterfaceValidation::default(),
+            )
+            .unwrap();
+            for groups in [&shared, &repeated] {
+                assert_eq!(groups.groups().len(), 1);
+                assert_eq!(groups.selected.len(), 2);
+                for (binding, row) in &expected {
+                    assert!(Arc::ptr_eq(row, groups.issued_row(*binding).unwrap()));
+                    assert!(std::ptr::eq(
+                        row.product().as_ref(),
+                        groups.get(*binding).unwrap()
+                    ));
+                    assert!(Arc::ptr_eq(
+                        row.shared_imports(),
+                        groups.shared_imports(*binding).unwrap()
+                    ));
+                }
+            }
         }
-        // One actual issuer may supply both scoped aliases after their exact
-        // outgoing imports are checked by the materialization owner.
+        // A fresh scoped alias can also be certified from the original facts
+        // when only one side already owns an issued row.
         let shared_owner = Arc::new(
             context
                 .materialize_retained_artifacts(
@@ -31720,9 +31472,7 @@ mod tests {
                 "new aliases own distinct selected rows"
             );
             let original = first_rows.values().next().unwrap().product();
-            assert!(shared_rows
-                .values()
-                .all(|row| original.same_issuance(row.product())));
+            assert!(shared_rows.values().all(|row| original == row.product()));
             let shared =
                 CertifiedArtifactGroupBindings::from_issued_rows(&joined, &shared_rows).unwrap();
             assert_eq!(shared.groups().len(), 1);
@@ -31736,7 +31486,7 @@ mod tests {
                 subset, selected_only,
                 "custody does not enter selected equality"
             );
-            assert_eq!(subset.rows.len(), shared_rows.len());
+            assert_eq!(subset.rows().count(), shared_rows.len());
             assert_eq!(subset.selected.len(), first_bindings.len());
             for binding in aliases.difference(&first_bindings) {
                 assert!(subset.issued_row(*binding).is_some());
@@ -31751,7 +31501,9 @@ mod tests {
             )
             .unwrap();
             for binding in &aliases {
-                assert!(original.same_issuance(rebound.get(*binding).unwrap()));
+                assert!(shared_rows[binding]
+                    .product()
+                    .same_issuance(rebound.get(*binding).unwrap()));
             }
         }
         for parents in [
@@ -31801,7 +31553,7 @@ mod tests {
             .iter()
             .map(|binding| detached.get(*binding).unwrap())
             .collect::<Vec<_>>();
-        assert!(std::ptr::eq(rows[0], rows[1]));
+        assert_eq!(rows[0], rows[1]);
         let mut missing = detached_rows;
         missing.remove(aliases.first().unwrap());
         assert!(CertifiedArtifactGroupBindings::from_issued_rows(&joined, &missing).is_err());

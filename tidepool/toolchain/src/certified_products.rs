@@ -2656,8 +2656,14 @@ impl PendingCertifiedGroup {
     fn same_authenticated_group(&self, original: &AuthenticatedOriginalGroup) -> bool {
         self.origin == original.origin
             && self.owner == original.owner
-            && Arc::ptr_eq(&self.group, &original.group)
             && self.site_metadata == original.site_metadata
+            && (Arc::ptr_eq(&self.group, &original.group) || self.group == original.group)
+    }
+
+    /// Flat source and product censuses may share immutable evidence across
+    /// occurrences. This comparison cannot authorize exchanging issued rows.
+    pub(crate) fn same_immutable_product(&self, other: &Self) -> bool {
+        self.same_issuance(other) || self == other
     }
 
     pub(crate) fn same_issuance(&self, other: &Self) -> bool {
@@ -8796,10 +8802,9 @@ impl AvailableOriginalSources {
             (crate::artifact_inventory::ArtifactId, u32),
             &PendingCertifiedGroup,
         > = BTreeMap::new();
-        for row in selected.issued_rows() {
+        for (binding, issued) in selected.issued_rows() {
             crate::host_work::checkpoint().map_err(CertificationError::Interrupted)?;
             operation.charge(1)?;
-            let (binding, issued) = row?;
             let group = issued.product();
             let artifact = binding.binding.artifact();
             let membership = self
@@ -8820,9 +8825,9 @@ impl AvailableOriginalSources {
             }
             let key = (artifact, binding.original_ordinal);
             if let Some(previous) = physical.get(&key) {
-                if !PendingCertifiedGroup::same_issuance(previous, group) {
+                if !previous.same_immutable_product(group) {
                     return Err(CertificationError::Mismatch(
-                        "competing selected physical issuers",
+                        "competing immutable source groups",
                     ));
                 }
             } else {
@@ -13063,7 +13068,11 @@ impl NativeGroupRowAssembly {
             ));
         }
         let check = |row: &IssuedSelectedNativeGroup| {
-            if !row.product().same_authenticated_group(original)
+            // Revalidating a complete issued occurrence may encounter an
+            // independently decoded copy of the original. A bare current
+            // product cannot displace the issuing allocation by equality.
+            if (issued.is_none() && !Arc::ptr_eq(&row.product().group, &original.group))
+                || !row.product().same_authenticated_group(original)
                 || row.product().imports() != imports.pending.as_ref()
                 || row.imports() != imports.selected.as_ref()
                 || row.original_imports.as_ref() != original.imports()
@@ -21537,6 +21546,35 @@ pub(crate) mod tests {
             ),
             "an uncached current row must pass the same physical-owner check"
         );
+        // A complete inherited occurrence retains its exact issuer across
+        // reacquisition of the immutable original. Its payload alone above
+        // could not establish that permission.
+        assert_eq!(row.product(), foreign[binding].product());
+        assert!(!row.product().same_issuance(foreign[binding].product()));
+        let reacquired = OriginalValidationInventory::selected(&available, &fresh.inventory)
+            .unwrap()
+            .certify_selected_scope(
+                SelectedOriginalGroupScope::selected(&left_view),
+                &current,
+                &mut fresh,
+                Some(&foreign),
+            )
+            .unwrap();
+        assert!(Arc::ptr_eq(&reacquired.rows[binding], &foreign[binding]));
+        let conflict = OriginalValidationInventory::selected(&available, &validation.inventory)
+            .unwrap()
+            .certify_selected_scope(
+                SelectedOriginalGroupScope::selected(&left_view),
+                &current,
+                &mut validation,
+                Some(&foreign),
+            );
+        assert!(matches!(
+            conflict,
+            Err(CertificationError::Mismatch(
+                "native row changed its physical product issuer"
+            ))
+        ));
     }
 
     #[test]
@@ -29547,6 +29585,8 @@ pub(crate) mod tests {
                     vec![helper.clone(), original.clone()],
                 )
                 .unwrap()
+                .select_roots(vec![original.descriptor.id])
+                .unwrap()
         });
         let interfaces = CompilerInputProjection::from_issued_entries(&[
             helper.clone(),
@@ -29622,6 +29662,46 @@ pub(crate) mod tests {
             .collect::<BTreeSet<_>>();
         assert_eq!(expected.len(), 2);
         assert!(!request.compiler_inputs().artifacts().capture_graph_selection().roots.iter().any(|node| matches!(node, InventoryNodeKey::Group(group) if group.binding.artifact() == helper.descriptor.id)));
+        // Both historical roots retain their own issued helper destinations.
+        // Projecting their shared physical source must not choose either as
+        // the current root or replace the other occurrence.
+        let groups = crate::declaration_context::ProductInputGroups::Exact(&request.groups);
+        let helper_bindings = || {
+            groups
+                .issued_rows()
+                .filter(|(binding, _)| binding.binding.artifact() == helper.descriptor.id)
+                .collect::<BTreeMap<_, _>>()
+        };
+        let aliases = helper_bindings();
+        assert_eq!(aliases.keys().copied().collect::<BTreeSet<_>>(), expected);
+        let [left, right]: [&IssuedSelectedNativeGroup; 2] = aliases
+            .values()
+            .copied()
+            .collect::<Vec<_>>()
+            .try_into()
+            .unwrap();
+        assert!(!left.product().same_issuance(right.product()));
+        assert_eq!(left.product(), right.product());
+        let inherited = products
+            .iter()
+            .map(|item| item.product.clone())
+            .collect::<Vec<_>>();
+        let overlay =
+            AvailableOriginalSources::authenticate(&inherited, &offer_validation.inventory)
+                .unwrap()
+                .overlay(groups, &offer_validation.inventory)
+                .unwrap();
+        assert_eq!(
+            overlay
+                .groups
+                .keys()
+                .filter(|key| key.0 == *left.product().owner())
+                .count(),
+            1
+        );
+        for (binding, row) in helper_bindings() {
+            assert!(std::ptr::eq(row, aliases[&binding]));
+        }
         let product = fixture_finalized_product_with_requirements(
             original_groups_fixture_with_interface(
                 "NeedsAmbiguousDependency",
@@ -29679,14 +29759,15 @@ pub(crate) mod tests {
         let bound_error = inventory
             .bind_segment(
                 &output,
-                vec![],
+                vec![entry.clone()],
                 &selection,
                 &mut crate::recovery_artifacts::PackageInterfaceValidation::default(),
             )
             .err()
             .expect("product completion must consume the same unresolved input choice");
         assert!(
-            matches!(bound_error, crate::CompileError::ArtifactInventory(error) if error.failure == ArtifactInventoryFailure::BindingAmbiguity { artifact: helper.descriptor.id })
+            matches!(&bound_error, crate::CompileError::ArtifactInventory(error) if error.failure == ArtifactInventoryFailure::BindingAmbiguity { artifact: helper.descriptor.id }),
+            "unexpected refusal: {bound_error:?}",
         );
         assert_eq!(output.capture_graph_selection(), before);
     }
@@ -42036,8 +42117,7 @@ pub(crate) mod tests {
             .unwrap();
         let rows = ProductInputGroups::Exact(&issued)
             .issued_rows()
-            .collect::<CertResult<Vec<_>>>()
-            .unwrap();
+            .collect::<Vec<_>>();
         assert_eq!(
             rows.len(),
             if mixed_globals { 3 } else { 2 },
