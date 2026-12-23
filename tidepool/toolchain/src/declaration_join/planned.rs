@@ -227,7 +227,7 @@ impl<'a, 'validation> ValidatedAuthoredClosure<'a, 'validation> {
         let directory = Arc::new(tempfile::tempdir()?);
         let materialized = self
             .checked
-            .materialize(
+            .materialize_compiler_inputs(
                 directory.path(),
                 crate::recovery_artifacts::MaterializationMode::Scratch,
             )
@@ -244,7 +244,7 @@ impl<'a, 'validation> ValidatedAuthoredClosure<'a, 'validation> {
                 interface: ExactIfaceArtifact {
                     unit: interface.owner.unit.clone(),
                     module: interface.owner.module.clone(),
-                    path: directory.path().join(&reference.interface().interface_path),
+                    path: directory.path().join(reference.interface_path),
                     sha256: hex(&product.owner().skinny_iface_sha256),
                     requirements: interface
                         .requirements
@@ -746,7 +746,9 @@ mod tests {
         // Held immutable custody survives its original files. A fresh acquisition
         // must still authenticate those files and reject their corruption.
         std::fs::write(
-            durable.path().join(&references[1].product_path),
+            durable
+                .path()
+                .join(references[1].fragment_paths().next().unwrap()),
             b"corrupt native product",
         )
         .unwrap();
@@ -776,7 +778,7 @@ mod tests {
             )
             .unwrap();
         let types = checked
-            .materialize(
+            .materialize_compiler_inputs(
                 scratch.path(),
                 crate::recovery_artifacts::MaterializationMode::Scratch,
             )

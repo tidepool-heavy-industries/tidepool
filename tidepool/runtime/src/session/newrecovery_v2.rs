@@ -181,21 +181,8 @@ impl RecoveryArtifactClosure {
         }
     }
 
-    fn paths(&self) -> (&Path, Option<&Path>) {
-        match self {
-            Self::PackageCode(reference) => (&reference.envelope_path, None),
-            Self::Home(reference) => (
-                &reference.interface().interface_path,
-                Some(&reference.product_path),
-            ),
-            Self::Join(reference) => (&reference.interface_path, None),
-            Self::ModuleInterface(reference) => (&reference.interface.interface_path, None),
-            Self::ValueInterface(reference) => (&reference.interface.interface_path, None),
-        }
-    }
-
-    /// Every durable payload is checked before the toolchain reads it, including
-    /// the canonical interface companion nested in an original native product.
+    /// Paths recorded on disk must be relative to the recovery root. Native
+    /// fragment paths are derived by the toolchain from sealed digests.
     fn component_paths(&self) -> Vec<(RecoveryArtifactComponent, &Path)> {
         use RecoveryArtifactComponent as C;
         fn interface_paths<'a>(reference: &'a RecoveryJoinRef, paths: &mut Vec<(C, &'a Path)>) {
@@ -216,7 +203,6 @@ impl RecoveryArtifactClosure {
         match self {
             Self::Home(reference) => {
                 module_paths(&reference.module_interface, &mut paths);
-                paths.push((C::Product, reference.product_path.as_path()));
                 paths.push((C::Certificate, reference.certification_path.as_path()));
                 if let Some(source) = &reference.execution_source {
                     paths.push((C::ExecutionSource, source.path.as_path()));

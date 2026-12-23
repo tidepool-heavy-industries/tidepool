@@ -19014,9 +19014,8 @@ impl ExactDeclarationContext {
         .map(|(materialized, _)| materialized)
     }
 
-    /// Materialize inspection inputs for the supplied temporary owner. Keep
-    /// that owner alive while using the returned paths; recovery publication
-    /// continues through the durable `materialize` entry point.
+    /// Export complete compiler inputs for a temporary owner. Keep that owner
+    /// alive while using the returned paths. Recovery uses fragment receipts.
     pub fn materialize_scratch(
         &self,
         directory: &tempfile::TempDir,
@@ -19037,7 +19036,7 @@ impl ExactDeclarationContext {
     ) -> Result<
         (
             MaterializedExactDeclarationContext,
-            Vec<RecoveryArtifactRef>,
+            Vec<recovery_artifacts::CompilerProductFiles>,
         ),
         CompileError,
     > {
@@ -19059,7 +19058,7 @@ impl ExactDeclarationContext {
     ) -> Result<
         (
             MaterializedExactDeclarationContext,
-            Vec<RecoveryArtifactRef>,
+            Vec<recovery_artifacts::CompilerProductFiles>,
         ),
         CompileError,
     > {
@@ -19092,14 +19091,14 @@ impl ExactDeclarationContext {
         let references = if products.is_empty() {
             Vec::new()
         } else {
-            recovery_artifacts::materialize_certified_products_with_validation(
-                root,
+            recovery_artifacts::ValidatedCertifiedProducts::admit(
                 self.owner.facts.producer,
                 &products,
                 validation,
-                mode,
             )
+            .and_then(|products| products.materialize_compiler_inputs(root, mode))
             .map_err(materialization_failure)?
+            .products
         };
         let native_owners = products
             .iter()
@@ -19136,22 +19135,22 @@ impl ExactDeclarationContext {
         let mut artifacts = Vec::new();
         for reference in &references {
             crate::host_work::checkpoint()?;
-            let owner = identity(&reference.interface().unit, &reference.interface().module);
+            let owner = identity(&reference.owner.unit, &reference.owner.module);
             artifacts.push(DeclarationArtifact {
                 interface: ExactIfaceArtifact {
-                    unit: reference.interface().unit.clone(),
-                    module: reference.interface().module.clone(),
-                    path: root.join(&reference.interface().interface_path),
-                    sha256: hex(&reference.interface().skinny_iface_sha256),
+                    unit: reference.owner.unit.clone(),
+                    module: reference.owner.module.clone(),
+                    path: root.join(&reference.interface_path),
+                    sha256: hex(&reference.owner.skinny_iface_sha256),
                     requirements: requirements[&owner]
                         .iter()
                         .map(|owner| (owner.unit.clone(), owner.module.clone()))
                         .collect(),
                 },
                 product: Some(ModuleSnapshot {
-                    module: reference.interface().module.clone(),
+                    module: reference.owner.module.clone(),
                     path: root.join(&reference.product_path),
-                    sha256: hex(&reference.product_sha256),
+                    sha256: hex(&reference.owner.product_sha256),
                 }),
             });
         }
@@ -19427,7 +19426,7 @@ impl ExactDeclarationContext {
             .iter()
             .map(|reference| {
                 (
-                    identity(&reference.interface().unit, &reference.interface().module),
+                    identity(&reference.owner.unit, &reference.owner.module),
                     reference,
                 )
             })
@@ -24351,7 +24350,9 @@ mod tests {
         let RecoveryPayloadReference::Original(retained) = &retained[0] else {
             panic!("original payload")
         };
-        let retained_path = scratch.path().join(&retained.product_path);
+        let retained_path = scratch
+            .path()
+            .join(retained.fragment_paths().next().unwrap());
         std::fs::write(&retained_path, b"damaged retained product").unwrap();
         let new_payloads = source
             .materialize_recovery_artifacts(

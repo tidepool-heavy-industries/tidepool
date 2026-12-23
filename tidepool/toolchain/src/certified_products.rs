@@ -17602,7 +17602,7 @@ pub(crate) mod tests {
             .map(|descriptor| descriptor.id)
             .collect::<Vec<_>>();
         // The admission owns authenticated bytes; scoped views need no file reread.
-        std::fs::remove_file(root.path().join(&original.product_path)).unwrap();
+        std::fs::remove_file(root.path().join(original.fragment_paths().next().unwrap())).unwrap();
         let first = inventory
             .context_all_groups(&ids, vec![], &mut offer_validation)
             .unwrap();
@@ -32832,7 +32832,7 @@ pub(crate) mod tests {
             ).is_ok(), "retained package tokens survive selected-origin removal");
             assert_eq!(reference.package_interfaces.len(), 1);
             let paths = [root.path().join(&reference.certification_path),
-                root.path().join(&reference.interface().interface_path), root.path().join(&reference.product_path),
+                root.path().join(&reference.interface().interface_path), root.path().join(reference.fragment_paths().next().unwrap()),
                 root.path().join(&reference.interface().package_imports_path),
                 root.path().join(&reference.package_interfaces[0].path)];
             let originals = paths.iter().map(|path| std::fs::read(path).unwrap()).collect::<Vec<_>>();
