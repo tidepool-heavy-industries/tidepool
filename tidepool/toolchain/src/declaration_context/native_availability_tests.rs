@@ -12802,6 +12802,15 @@ fn candidate_reuse_keeps_full_availability_separate_from_withdrawn_demand() {
         .unwrap();
     for selected in [fixture.own_ordinals.clone(), vec![]] {
         let view = fixture.select_groups(&published, type_baseline.artifacts(), &selected);
+        // The reusable role and the later Full contribution come from the
+        // same physical producer. Retain its checked rows during admission.
+        published
+            .compiler_source_support()
+            .seed_native_group_rows(
+                &view.selected_native_binding_rows().1.into_iter().collect(),
+                &mut offer_validation,
+            )
+            .unwrap();
         let mut projection = type_baseline.projection().clone();
         projection
             .admit_role(
@@ -12995,7 +13004,13 @@ fn candidate_reuse_keeps_full_availability_separate_from_withdrawn_demand() {
                         None,
                         Some(reused),
                     )
-                    .unwrap()
+                    .unwrap_or_else(|error| {
+                        panic!(
+                            "{history}, published={}, selected={}, missing={missing_selected_acquisition}, mixed={mixed_fresh}, completed={histories}: {error:?}",
+                            role.is_published_source_original(),
+                            expected_choices.len(),
+                        )
+                    })
                     .materialize(&mut request_resources)
                     .unwrap();
                 let inputs = request.compiler_inputs();
@@ -13118,15 +13133,25 @@ fn candidate_reuse_keeps_full_availability_separate_from_withdrawn_demand() {
     assert_eq!(histories, 24);
 
     let source = published.compiler_source_support();
-    let unissued_support = recover_fixture_compiler_support(
-        source.projection().clone(),
-        source.artifacts().clone(),
-        source.native_offers().iter().cloned(),
-        &mut offer_validation,
-    )
-    .unwrap()
-    .retain_normalized_availability(source.native_availability())
-    .unwrap();
+    // Withdraw only the decision. Publication still requires the recorded
+    // birth and its independently authenticated availability and offers.
+    let mut records = source.recorded_rows().clone();
+    let Some(crate::exact_context::RecordedCompilerRow::Original { native_choices, .. }) =
+        records.get_mut(&entry.descriptor.owner)
+    else {
+        panic!("the selected publication is an Original");
+    };
+    *native_choices = crate::exact_context::RecordedNativeChoices::Unissued;
+    let facts = source.native_fact_owner();
+    let unissued_support =
+        crate::artifact_inventory::CompilerSourceSupport::authenticate_recorded_rows(
+            source.artifacts().clone(),
+            &records,
+            &facts.offers,
+            &facts.native_availability,
+            &mut PackageInterfaceValidation::default(),
+        )
+        .unwrap();
     let unissued = published
         .clone()
         .rebuild(|facts| facts.compiler_support = unissued_support)
