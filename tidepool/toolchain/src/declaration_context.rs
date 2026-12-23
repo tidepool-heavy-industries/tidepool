@@ -31631,10 +31631,10 @@ mod tests {
 
     #[test]
     fn retained_materialization_survives_request_scratch_and_releases_with_owner() {
-        let (context, producer) = metadata_fixture();
+        let (parent, producer) = metadata_fixture();
         let scratch = tempfile::tempdir().unwrap();
         let mut first_resources = tidepool_extract_cmd::CompilerInputResources::default();
-        let first = context
+        let first = parent
             .prepare_compilation(&scratch.path().join("first"), &producer)
             .unwrap()
             .materialize(&mut first_resources)
@@ -31669,19 +31669,30 @@ mod tests {
             .map(|payload| (payload.allocation(), payload.len(), *payload.sha256()))
             .collect::<Vec<_>>();
         let first_manifest = first.manifest.clone();
+        let manifest_bytes = Arc::clone(&first.encoded_manifest);
         let context = Arc::new(
-            context
+            parent
                 .as_ref()
                 .clone()
                 .extend_issued_compiler_support(first.compiler_inputs().compiler_source_support())
                 .unwrap(),
         );
+        drop(parent);
         drop(first);
         drop(first_resources);
-        assert!(
-            !first_manifest.exists(),
-            "physical request storage closes independently of facts"
-        );
+        match crate::artifacts::compiler_diagnostic_root().unwrap() {
+            Some(root) => {
+                assert!(first_manifest.starts_with(root));
+                assert_eq!(
+                    std::fs::read(first_manifest).unwrap(),
+                    manifest_bytes.as_ref()
+                );
+            }
+            None => assert!(
+                !first_manifest.try_exists().unwrap(),
+                "physical request storage closes independently of facts"
+            ),
+        }
         assert!(paths
             .iter()
             .all(|artifact| artifact.interface.path.is_file()));
@@ -31740,7 +31751,7 @@ mod tests {
         drop(second);
         assert!(weak.upgrade().is_none());
         assert!(
-            !owned_root.exists(),
+            !owned_root.try_exists().unwrap(),
             "last owner release removes private materialization"
         );
     }

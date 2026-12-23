@@ -40,6 +40,8 @@ mod production_entry;
 mod selected_session_values;
 #[cfg(test)]
 mod world_value_selection_tests;
+#[cfg(test)]
+pub(crate) use execution_diagnostics::diagnostic_root as compiler_diagnostic_root;
 pub(crate) use execution_diagnostics::InputArtifactDiagnostics;
 pub use execution_diagnostics::{compiler_scratch_directory, CompilerDiagnosticCapture};
 pub use production_entry::{

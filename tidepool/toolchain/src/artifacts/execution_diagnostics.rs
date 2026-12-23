@@ -216,7 +216,7 @@ pub fn compiler_scratch_directory() -> io::Result<tempfile::TempDir> {
     }
 }
 
-fn diagnostic_root() -> io::Result<Option<PathBuf>> {
+pub(crate) fn diagnostic_root() -> io::Result<Option<PathBuf>> {
     if std::env::var("TIDEPOOL_TEST_DIAGNOSTIC_SCOPE").as_deref() != Ok("1") {
         return Ok(None);
     }
