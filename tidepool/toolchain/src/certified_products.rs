@@ -42259,7 +42259,7 @@ pub(crate) mod tests {
                 .unwrap()
                 .groups
                 .remove(0)
-                .2,
+                .globals,
             site_metadata: group.site_metadata.clone(),
         };
         let mut rows = [MatchedGroup {

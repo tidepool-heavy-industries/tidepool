@@ -79,7 +79,7 @@ impl Delivery {
                 globals: decode_home_witness(self.consumer.certification_bytes())?
                     .groups
                     .remove(0)
-                    .2,
+                    .globals,
                 site_metadata: None,
             }]),
             interface_requirements: canonical.requirements().clone(),

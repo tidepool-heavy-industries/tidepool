@@ -776,10 +776,10 @@ fn assert_actual_selected_native_refusal(
     row.groups = original
         .groups
         .into_iter()
-        .map(|(original_ordinal, _, globals)| AcceptedGroup {
-            original_ordinal,
-            globals,
-            site_metadata: original.site_metadata.get(&original_ordinal).cloned(),
+        .map(|fragment| AcceptedGroup {
+            original_ordinal: fragment.ordinal,
+            globals: fragment.globals,
+            site_metadata: fragment.sites,
         })
         .collect();
     packet.source_recipe =
