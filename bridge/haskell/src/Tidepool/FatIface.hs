@@ -12,7 +12,7 @@ module Tidepool.FatIface
   , OwnerInterfaceSnapshot, mergeOwnerInterfaceSnapshots, freezeOwnerInterfaceCache, thawOwnerInterfaceCache, selectOwnerInterfaceSnapshot, restrictOwnerInterfaceSnapshot, lookupOwnerInterfaceSnapshot
   , FatIfaceLookup(..), FatIfaceMissing(..), lookupFatIfaceExact, lookupFatIfaceBodies
   , FatOriginalVersion, fatOriginalOwner, fatOriginalFingerprints
-  , CoreOutline, CoreComponent, finalizedCoreOutline, coreComponentForName, selectCoreComponents
+  , CoreOutline, CoreComponent, finalizedCoreOutline, coreComponentForName, allCoreComponents, selectCoreComponents
   , FatIfaceComponent, fatComponentVersion, fatComponentOrdinals
   , fatComponentBindings, fatComponentAllBinders, fatComponentOrdinal, fatComponentReservedSpellings
   , FatIfaceSelection, fatSelectionVersion, fatSelectionComponents
@@ -386,6 +386,13 @@ coreComponentForName :: CoreOutline source -> Name -> Maybe (CoreComponent sourc
 coreComponentForName outline name = do
   ordinal <- originalOrdinal outline name
   IntMap.lookup ordinal (outlineComponentOf outline)
+
+-- Every component has exactly one minimum ordinal in the checked graph.
+-- Include components with no external binder, even in an unexported module.
+allCoreComponents :: CoreOutline source -> [CoreComponent source]
+allCoreComponents outline =
+  [component | (ordinal,component) <- IntMap.toAscList (outlineComponentOf outline)
+             , fatComponentOrdinal component == ordinal]
 
 -- Directed demand is smaller than the weak components needed by CorePrep.
 -- Missing roots refuse the complete query, including mixed valid/absent roots.

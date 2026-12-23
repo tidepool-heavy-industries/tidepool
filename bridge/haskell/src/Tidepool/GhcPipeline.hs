@@ -327,7 +327,7 @@ import Tidepool.PreparedRecovery
   ( PackageExpansions, emptyPackageExpansions, PackageExpansionWork, newPackageExpansionWork
   , freezePackageExpansions, rebasePackageExpansions )
 import Tidepool.PreparedStg (PackagePreparationContext, newPackagePreparationContext, packagePreparationEnvironment, samePackagePreparationContext,
-  PreparedBodySnapshot, freezePreparedBodyCache, thawPreparedBodyCache, restrictPreparedBodySnapshot, certifiedBodySnapshot, packagePreparedBodySnapshot, PreparedModule, PreparedModuleTask, pmModule, preparedUsesSiteAuthority, resolvePreparedSiteEnvironment, preparedSiteDependenciesMatch, preparedSiteDependenciesEquivalent, acquirePreparedModuleWithSiteEnvironment, runPreparedModuleTask
+  PreparedBodySnapshot, freezePreparedBodyCache, thawPreparedBodyCache, restrictPreparedBodySnapshot, certifiedBodySnapshot, packagePreparedBodySnapshot, PreparedModule, PreparedModuleTask, pmModule, preparedUsesSiteAuthority, resolvePreparedSiteEnvironment, preparedSiteDependenciesMatch, preparedSiteDependenciesEquivalent, acquirePreparedModuleWithSiteEnvironment, acquireDriverModule, runPreparedModuleTask
   , PrivateDriver, tidyPrivateDriver, privateDriverGuts, privateDriverInstanceOwners, acquirePrivateDriver
   , HomeSharing(..), HomeOffer(..), HomeSupport, HomeSource(..), prepareSourceHome, certifyHomePreparation, pmHasOriginalRoster, pmCoverage, PreparedCoverage(..)
   , ActiveOriginals, newActiveOriginals, OriginalLowering(IndependentOriginal), shareOriginalLowering
@@ -9221,7 +9221,10 @@ runCompileCycle selection cycleState retained incarnation timing requestIdentity
                 liftIO (acquireFrozen siteEnvironment current known loaded)
               acquireFrozen siteEnvironment current known loaded =
                 withFrozenSource current known loaded $ \env location siblings original ->
-                  acquirePreparedModuleWithSiteEnvironment siteEnvironment env location siblings original
+                  let generated = ms_mod (loadedSummary loaded) == targetOwner
+                        && isJust (generatedRecipe (pvPurpose completedVariant))
+                      acquire = if generated then acquireDriverModule else acquirePreparedModuleWithSiteEnvironment
+                  in acquire siteEnvironment env location siblings original
               withFrozenSource :: HscEnv -> Map.Map String Id -> LoadedModule
                 -> (HscEnv -> ModLocation -> Map.Map String Id -> FinalizedModule -> IO a) -> IO a
               withFrozenSource current known loaded use =
