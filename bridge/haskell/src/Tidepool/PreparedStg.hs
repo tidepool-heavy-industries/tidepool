@@ -1157,8 +1157,9 @@ prepareHomeSupport sites env location siblings cache sharing plan selected local
           Nothing -> borrow key part rest
           Just prepared -> do
             current <- admit prepared
-            keep key part current
-            accept (ReboundOriginal token current)
+            unless disabled $ do
+              keep key part current
+              accept (ReboundOriginal token current)
             pure (Just current)
       lookupUnit key part = do
         let here = maybe [] (alternatives part) local
@@ -1185,11 +1186,12 @@ prepareHomeSupport sites env location siblings cache sharing plan selected local
         case hit of
           Just body | not disabled -> pure (PreparedBodyReused,ready body)
           _ -> do
-            task@(PreparedModuleTask resolver _) <- acquireHomeUnit sites env location siblings unit
+            PreparedModuleTask resolver run <- acquireHomeUnit sites env location siblings unit
             let observation = if isJust hit then PreparedBodyDisabled else PreparedBodyMiss
-                lower = do
+                task = PreparedModuleTask resolver $ do
                   emitCount timing "original_home_prepared_core_groups" (fromIntegral (homeUnitGroupCount unit))
-                  case key of
+                  run
+                lower = case key of
                     Nothing -> runPreparedModuleTask task
                     Just version -> do
                       let strategy = if disabled then IndependentOriginal else homeLowering sharing

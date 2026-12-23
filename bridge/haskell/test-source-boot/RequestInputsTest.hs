@@ -6189,6 +6189,9 @@ worldSelectedHomeSupport = withCapturedWorldContext $ \handles work producer pro
                 preparedHits = "original_prepared_cache_hits"
                 rows = "original_module_rows_reused"
                 projected = "original_support_new_groups"
+                prepared = "original_home_prepared_core_groups"
+                selected = "original_home_selected_core_groups"
+                available = "original_home_available_core_groups"
                 encodings = "finalized_package_encoding_attempts"
                 captures = "finalized_module_capture_reuses"
                 roster = "checked_memo_roster_reuses"
@@ -6210,7 +6213,8 @@ worldSelectedHomeSupport = withCapturedWorldContext $ \handles work producer pro
                     (_,PlannedPrologue _):_ -> True
                     _ -> False
               (result,counts,diagnostics) <- captureDiagnosticsWithCounters
-                [(hits,stageCount),(rows,stageCount),(projected,1),(roster,stageCount),(prior,1),(committed,stageCount)
+                [(hits,stageCount),(rows,stageCount),(projected,4),(roster,stageCount),(prior,1),(committed,stageCount)
+                ,(prepared,4),(selected,4),(available,1)
                 ,(encodings,4*stageCount),(captures,4*stageCount),(preparedHits,stageCount)
                 ,(direct,stageCount),(extended,stageCount),(digests,stageCount)
                 ,(resolutions,stageCount),(rebindings,2*stageCount)]
@@ -6247,13 +6251,29 @@ worldSelectedHomeSupport = withCapturedWorldContext $ \handles work producer pro
                 other -> fail ("unexpected checked HOME roster reuse for " ++ label ++ ": " ++ show other)
               -- Replaying the same input shares both support and scaffold
               -- rows. A different expression can still share exact support.
-              unless (stageCounter executableOffset hits == Just expectedHits
+              let totals name = case capturedDiagnosticCounterValues counts name of
+                    Just [] -> Just []
+                    Just values -> Just [sum values]
+                    Nothing -> Nothing
+              -- The independent NOINLINE declarations in Selection each
+              -- require exactly one Core group. Check physical preparation
+              -- separately from retained projection and artifact coverage.
+              let ((coverage,_,groups),_) = result
+                  size name = sum <$> capturedDiagnosticCounterValues counts name
+                  checkWork = case coverage of
+                    CompleteWorldModule -> totals selected == Just [] && totals prepared == Just []
+                    SelectedWorldGroups -> size selected == Just (fromIntegral (length groups))
+                      && size prepared == Just (sum newGroups)
+                      && size available > size selected
+              unless (checkWork && stageCounter executableOffset hits == Just expectedHits
                   && (expectedRows == 0 || stageCounter executableOffset preparedHits == Just 1)
                   && (stageCount > 1 || stageCounter executableOffset rows == Just expectedRows)
                   && (not hasPrologue || capturedDiagnosticCounterValues counts prior == Just [1])
-                  && capturedDiagnosticCounterValues counts projected == Just newGroups) $ do
+                  && totals projected == Just newGroups) $ do
                 hPutStrLn stderr diagnostics
-                fail ("unexpected projection reuse while preparing " ++ label)
+                fail ("unexpected projection reuse while preparing " ++ label
+                  ++ show [(name,capturedDiagnosticCounterValues counts name)
+                    | name <- [hits,preparedHits,rows,projected,prepared,selected,available,prior]])
               pure (fst result)
             inspect issue
             pure results
@@ -6317,13 +6337,13 @@ worldSelectedHomeSupport = withCapturedWorldContext $ \handles work producer pro
   [first,replayed,repeated,joint,otherOnly,expanded,afterComplete] <- runHistoryChecking (const False) checkDiagnostics
     [("first",[entry],0,[2],0),("direct-replay",[entry],1,[0],2),("repeat",[repeatEntry],1,[0],1)
     ,("grow",[both],0,[1],0),("later",[sibling],1,[0],0)
-    ,("complete",[entry,sibling,later],0,[],0),("after-complete",[entry],1,[],1)]
+    ,("complete",[entry,sibling,later],0,[],0),("after-complete",[entry],1,[0],1)]
   [reverseFirst,reverseJoint,reverseOther] <- runHistoryWith (== 1)
     [("reverse",[sibling],0,[1],0),("reverse-grow",[both],0,[2],0),("reverse-later",[entry],1,[0],0)]
   coldProducts <- readUnofferedWorldProducts (work </> "first" </> "stage-0")
   warmProducts <- readUnofferedWorldProducts (work </> "direct-replay" </> "stage-0")
-  -- The full support demand replaced the earlier selection. The original
-  -- scaffold can still hit, and the narrower support must be reissued.
+  -- Full declaration coverage and earlier partial selections have separate
+  -- owners. A subsequent narrow request can still reuse the exact units.
   afterProducts <- readUnofferedWorldProducts (work </> "after-complete" </> "stage-0")
   unless (coldProducts == afterProducts) (fail "narrowing HOME demand changed an earlier cell's rows")
   let dependencies label = BS.readFile (work </> label </> "stage-0" </> "dependencies.cbor")
@@ -6344,12 +6364,25 @@ worldSelectedHomeSupport = withCapturedWorldContext $ \handles work producer pro
       && all (\(coverage,iface,_) -> coverage == SelectedWorldGroups && iface == wholeIface)
         [first,joint,otherOnly,separate])
     (fail "single-stage and multi-stage World products lost their coverage or defining interface")
+  -- Coordinates belong to the particular sealed product. Compare identical
+  -- coordinates and bytes across independent selection histories, then compare
+  -- the complete compiler's bytes after changing only its ordinal field.
+  unless (sort paired == sort (reached ++ other))
+    (fail "HOME selection growth relabeled an existing component")
   let check names actual = do
         let wanted = [row | row@(_,binders,_) <- allRows, any (`elem` names) binders]
-            ordinals = [ordinal | (ordinal,_,_) <- wanted]
-        unless (sort (concat [binders | (_,binders,_) <- wanted]) == sort names
-            && length (nub ordinals) == length names && actual == wanted)
-          (fail ("selected HOME groups differ from complete original ordinals or TPGRP bytes for "
+            ordinals = [ordinal | (ordinal,_,_) <- actual]
+            matches (ordinal,binders,body) = case
+                [bytes | (_,declared,bytes) <- wanted, binders == declared] of
+              [bytes] -> case deserialiseFromBytes decodeTerm (BL.fromStrict bytes) of
+                Right (rest,TList (TString "TPGRP":TInt 2:TInt _:fields)) ->
+                  BL.null rest && body == toStrictByteString (encodeTerm
+                    (TList (TString "TPGRP":TInt 2:TInt ordinal:fields)))
+                _ -> False
+              _ -> False
+        unless (sort (concat [binders | (_,binders,_) <- actual]) == sort names
+            && length (nub ordinals) == length names && all matches actual)
+          (fail ("selected HOME groups differ from complete definitions for "
             ++ show names ++ "; actual=" ++ show [(n,bs) | (n,bs,_) <- actual]
             ++ "; available=" ++ show [(n,bs) | (n,bs,_) <- allRows]))
   check ["supportEntry","supportLeaf"] reached

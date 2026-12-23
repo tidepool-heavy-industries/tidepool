@@ -59,7 +59,6 @@ import Data.Word (Word32, Word64)
 import GHC.Tc.Types (tcg_mod)
 import GHC.Types.Name (Name)
 import GHC.Types.Var (Id)
-import GHC.Unit.Module.ModSummary (ms_location)
 import GHC.Driver.Session (importPaths)
 import GHC.Driver.Env (HscEnv, hsc_dflags, hsc_NC, hsc_all_home_unit_ids, hsc_HPT)
 import GHC.Unit.Home.ModInfo (HomeModInfo(..), lookupHpt)
@@ -84,7 +83,7 @@ import Tidepool.OriginalProductRoots
 import Tidepool.DependencyEvidence
 import qualified Tidepool.WorldSources as WorldSources
 import Tidepool.ExactHydration
-  ( OriginalInterfaceArtifacts, ExactIfaceArtifact(..), sameExactInterfaceIdentity, originalInterfaceBody, originalRetainedInterfaceCaptures, newOriginalInterfaceArtifactsWithReader, newOriginalInterfaceArtifactsWithLookup, exactInterfaceSummary )
+  ( OriginalInterfaceArtifacts, ExactIfaceArtifact(..), sameExactInterfaceIdentity, originalInterfaceBody, originalRetainedInterfaceCaptures, newOriginalInterfaceArtifactsWithReader, newOriginalInterfaceArtifactsWithLookup )
 import Tidepool.ImportAdmission
   ( compilationScope, compilationExactImports, compilationSource
   , ExactCompilationPublication(..), writeCheckedExactCompilationWithOutputsAndPublication
@@ -109,7 +108,8 @@ import Tidepool.ExecutionProjection
   , settleOriginalHomeModuleProducts, settleOriginalHomeModuleProductsWithoutOwners
   , RawModuleProducts, preparedRootIdentity, preparedTargetReferences, extendPrivateHomeIndex
   , PreparedHomeIndex, prepareHomeIndex, indexedHomeNames, indexedHomeModules
-  , indexedOriginalModule, indexedOriginalRaw, indexedOriginalSymbols, assembleOriginalHomeIndex, forceHomeNames
+  , IndexedOriginal, indexedOriginalModule, indexedOriginalRaw, supportSymbols
+  , assembleOriginalProducts, assembleOriginalHomeIndex, forceHomeNames
   , PreparedPackageTarget
   , packageTargetName, packageTargetGroups, packageTargetImports, packageTargetHomeImports, packageTargetPriorHomeImports, packageTargetOriginalImports
   , projectedPackageModule, packageTargetInterfaces
@@ -140,6 +140,7 @@ import Tidepool.GhcPipeline
   , preparedJsonSourceOrigins, pprCanonicalOriginalInputs, pprAcquiredCanonicalOriginals, pprPackageSource, pprPackageImports, pprCandidateAdmissions, pprOriginalBindings, pprOriginalReferences, pprAcceptedCandidates, prHscEnv, prShippedSources, prCanonicalInterfaceAdmissions
   , prInjectedSessionInterfaces, prProducedSessionInterfaces, prTargetTcGblEnv, PreparedModuleObserver(..)
   , PreparedModuleCompletionInputs(..), PreparedSourceRoute(..), preparedSourceRoute
+  , acquireCompiledWorldSourceUnits, compiledWorldHomeSharing
   , acquireCompiledWorldSourceBody, acquireWorldSourceOriginal, worldSourceOriginalFinalization, worldSourceOriginalPackages, capturePreparedSourceOriginals
   , preparedFreshDependencies, preparedExactCompilation
   , preparedCandidateOriginal, preparedCandidateProof, preparedCandidateRoots
@@ -160,15 +161,18 @@ import Tidepool.DependencyPlan
 import Tidepool.WorkerServer (NativeDemandExchange, requireNativeDemandOwner)
 import Tidepool.PreparedStg
   ( PreparedModule, pmModule, pmSitedSiblings, runPreparedModuleTask
+  , prepareSourceHome, resolvePreparedSiteEnvironment
+  , HomeSupport, HomeSharing, HomeWork(..), homeWorkFor, supportPlan, homePlanOwner, homePlanGroupCount
+  , FatPreparationUnit(..), pmHomeUnit, newPreparedCanonicalHome, newPreparedExactHome
   , PreparedBodyCache, OriginalLowering(IndependentOriginal), PreparedBodyReuse(..), newPreparedBodyCache, newPreparedOriginalModuleTaskPreparer, newPreparedCanonicalModuleTaskPreparerWithLookup, acquirePreparedModule )
-import Tidepool.CompilerExecution (CompilerExecutor, withCompilerExecutor, serialCompilerExecutionGrant, runCompilerTasks, runCompilerTasksWithAttempt)
+import Tidepool.CompilerExecution (CompilerExecutor, withCompilerExecutor, serialCompilerExecutionGrant, runCompilerWorklistWithAttempt)
 import Tidepool.HomeProducts
   ( OriginalVersion, CanonicalOriginalInput, CanonicalOriginalInputs, validateCanonicalOriginalInputs, canonicalOriginalInputAdditions, canonicalOriginalInputEntries, canonicalOriginalVersion, lookupCanonicalOriginalInput
   , AdmittedFinalizedOriginal, admittedOriginalModule, admitCompiledCanonicalOriginal, CandidateCoreFailure(..)
-  , admittedOriginalProof, admittedOriginalInterface, originalVersionLookup, originalVersionSeal )
+  , admittedOriginalProof, admittedOriginalInterface, admittedOriginalLocation, originalVersionLookup, originalVersionSeal )
 import Tidepool.FinalizedModule (finalizedHomeModInfo)
 import Tidepool.Timing
-  ( readTimingEnabled, timePhase, timeDetailPhase, timeTaskDetailPhase, TaskOwner(..), TaskComponent(..), emitCount
+  ( readTimingEnabled, timePhase, timeDetailPhase, timeTaskDetailPhase, TaskAttempt, TaskOwner(..), TaskComponent(..), emitCount
   , ReuseContext, ReuseModule(..), ReuseStage(..), ReuseDecision(..), ReuseReason(..)
   , ReuseVersionKind(..), emitReuse, emitReuseComplete
   , ProjectionObservation, OriginalGroupWork(..), emitOriginalGroupWork )
@@ -279,6 +283,7 @@ data StagedProductFailure
   = StagedNameCacheMismatch
   | StagedWorldMismatch
   | CertifiedNameConflict SymbolIdentity SymbolIdentity
+  | OriginalAssemblyFailure !ProjectionError
   deriving Show
 instance Exception StagedProductFailure
 
@@ -1143,43 +1148,40 @@ prepareOriginalProductsWithCacheAndReuse
 prepareOriginalProductsWithCacheAndReuse = prepareOriginalProductsForRoots Nothing
 
 prepareOriginalProductsForRoots
-  :: Maybe TargetOutputRoots -> StageNativeInputBasis -> Maybe ReuseContext -> PreparedBodyCache -> Maybe OriginalProjectionCollector -> CompilerExecutor
+  :: Maybe (TargetOutputRoots,HomeSharing) -> StageNativeInputBasis -> Maybe ReuseContext -> PreparedBodyCache -> Maybe OriginalProjectionCollector -> CompilerExecutor
   -> Maybe WorldStageInputs -> HscEnv -> Maybe ExactScope -> Map.Map ModuleName ModIface -> ProjectionContext
   -> Set.Set SymbolIdentity -> [PreparedModule] -> IO ([PreparedModule],PreparedProductContext)
 prepareOriginalProductsForRoots roots basis reuse cache collector executor sourceInputs =
   prepareOriginalProductsUsingCollectorWithReuse roots basis collector (Just cache) executor reuse sourceInputs
     (case sourceInputs of Just (WorldStageInputs _ _ _ _ _ acquired _) -> acquired; Nothing -> Map.empty)
 
--- Recovery may produce the same finalized representation from distinct
--- owners. Keep the acquisition route until the worklist chooses coverage.
-data SupportSource
-  = DeferredSupport
-  | CanonicalSupport !AdmittedFinalizedOriginal
-  | ExactSupport !AdmittedFinalizedOriginal
+-- Only a closed executable can consume partial coverage. World draws
+-- components from current and canonical HOME sources. Preview draws them
+-- from exact inputs. Other owners retain their complete publication contract.
+data SupportDemand = CompleteSupport | WorldExecutable !HomeSharing | ActivationExecutable !HomeSharing
 
-supportFinalization :: SupportSource -> Maybe AdmittedFinalizedOriginal
-supportFinalization DeferredSupport = Nothing
-supportFinalization (CanonicalSupport original) = Just original
-supportFinalization (ExactSupport original) = Just original
+data BodyPlan
+  = WholeBody !PreparedBodyReuse !(IO (PreparedModule,IO ()))
+  | SelectedBody !HomeSupport
 
--- Only a closed executable can issue support with partial coverage. A World
--- stage and a pure activation renderer have different original issuers.
-data SupportDemand = CompleteSupport | WorldExecutable | ActivationExecutable
-  deriving (Eq)
+-- A deferred source has its own issuer and no recovered admission.
+data AcquiredSupport = AcquiredSupport !(Maybe AdmittedFinalizedOriginal) !BodyPlan
 
-selectableSupport :: SupportDemand -> SupportSource -> Bool
-selectableSupport WorldExecutable DeferredSupport = True
-selectableSupport WorldExecutable CanonicalSupport{} = True
-selectableSupport ActivationExecutable ExactSupport{} = True
-selectableSupport _ _ = False
+-- A component has one task from its first incoming edge until completion.
+-- Later edges extend the pending set or the returned projection directly.
+data UnitDemand
+  = PendingUnit !(Set.Set SymbolIdentity)
+  | ProjectingUnit !PreparedModule !SupportSelection
 
--- The interface map used for acquisition includes newly admitted support.
--- Keep its observation with the selection until the worklist settles.
-data PendingSupport = PendingSupport
-  { pendingBody :: !PreparedModule
-  , pendingVersion :: !(Maybe ReuseModule)
-  , pendingSelection :: !SupportSelection
-  }
+data OwnerDemand
+  = NoSupport
+  | WholeSupport
+  | Selecting !HomeSupport !(Maybe ReuseModule)
+      !(Map.Map SymbolIdentity FatPreparationUnit) !(Map.Map FatPreparationUnit UnitDemand)
+
+data OriginalCompletion
+  = ProjectedOriginal !IndexedOriginal !(IO ())
+  | PreparedSupport !FatPreparationUnit !PreparedModule !SupportSelection
 
 -- The coordinator owns incorporation and demand discovery. Workers publish
 -- only immutable raw leaves through the existing projection cache. This driver
@@ -1230,13 +1232,14 @@ prepareOriginalProductsUsingCollector basis collector stable executor =
   prepareOriginalProductsUsingCollectorWithReuse Nothing basis collector stable executor Nothing Nothing Map.empty
 
 prepareOriginalProductsUsingCollectorWithReuse
-  :: Maybe TargetOutputRoots -> StageNativeInputBasis -> Maybe OriginalProjectionCollector -> Maybe PreparedBodyCache -> CompilerExecutor
+  :: Maybe (TargetOutputRoots,HomeSharing) -> StageNativeInputBasis -> Maybe OriginalProjectionCollector -> Maybe PreparedBodyCache -> CompilerExecutor
   -> Maybe ReuseContext -> Maybe WorldStageInputs
   -> Map.Map Module AdmittedFinalizedOriginal
   -> HscEnv -> Maybe ExactScope -> Map.Map ModuleName ModIface
   -> ProjectionContext -> Set.Set SymbolIdentity -> [PreparedModule]
   -> IO ([PreparedModule],PreparedProductContext)
-prepareOriginalProductsUsingCollectorWithReuse roots basis collector stable executor reuse sourceInputs acquired env exact interfaces context external initial = do
+prepareOriginalProductsUsingCollectorWithReuse request basis collector stable executor reuse sourceInputs acquired env exact interfaces context external initial = do
+  let roots = fst <$> request
   cache <- maybe newPreparedBodyCache pure stable
   completedRaw <- maybe newOriginalProjectionCache pure collector
   siblings <- case sourceInputs of
@@ -1263,12 +1266,13 @@ prepareOriginalProductsUsingCollectorWithReuse roots basis collector stable exec
     Just PrivateCheckedOnlyOutputRoots -> private (const Set.empty)
     _ -> pure (Nothing,initial,Set.fromList . requiredOutputRoots <$> roots)
   demand <- case sourceInputs of
-    Just inputs -> withPreparedWorldStageInputs inputs $ \_ facts _ ->
-      pure (if worldCellSingleExecutableStage facts then WorldExecutable else CompleteSupport)
+    Just inputs@(WorldStageInputs stage _ _ _ _ _ _) -> withPreparedWorldStageInputs inputs $ \_ facts _ ->
+      if worldCellSingleExecutableStage facts then WorldExecutable <$> compiledWorldHomeSharing stage
+        else pure CompleteSupport
     Nothing
-      | Just (ExecutableOutputRoots entry [] _) <- roots
+      | Just (ExecutableOutputRoots entry [] _,sharing) <- request
       , entry == projectionEntry context
-      , Just _ <- exact >>= scopeActivationPreview -> pure ActivationExecutable
+      , Just _ <- exact >>= scopeActivationPreview -> pure (ActivationExecutable sharing)
       | otherwise -> pure CompleteSupport
   worklist <- newOriginalProductWorklist demand basis completedRaw cache executor reuse env exact interfaces context external
     (Set.fromList (map pmModule originals)) siblings sourceInputs acquired
@@ -1286,22 +1290,36 @@ newOriginalProductWorklist demand pipelineBasis completedRaw cache executor reus
   basis <- foldM admitCanonical nativeBasis (maybe [] stageCanonicalInputs sourceInputs)
   timing <- readTimingEnabled
   workRef <- newIORef (0 :: Integer,0 :: Integer)
-  reuseRef <- newIORef (0 :: Integer,0 :: Integer)
+  reuseRef <- newIORef Map.empty
   reportedRef <- newIORef False
   originalPreparerRef <- newIORef Nothing
   modulesRef <- newIORef Map.empty
   admittedRef <- newIORef acquired
-  attemptedRef <- newIORef Set.empty
-  knownRef <- newIORef external
-  -- A preceding prologue has supplied its certified native owners through
-  -- admitPriorNative. All executable roots arrive before settlement.
-  requestedRef <- newIORef Map.empty
+  let extendInterfaces owner original = Map.insertWith (\_ previous -> previous) (moduleName owner)
+        (hm_iface (finalizedHomeModInfo (admittedOriginalModule original)))
+  selectedRef <- newIORef (Map.foldrWithKey extendInterfaces interfaces acquired)
   supportRef <- newIORef Map.empty
+  siblingsRef <- newIORef frozenSiblings
   let lookupCanonical = basisRecoverableCanonicalSource basis
-  canonicalPreparer <- newPreparedCanonicalModuleTaskPreparerWithLookup env cache lookupCanonical $ \receiver version ->
-    case sourceInputs of
-      Nothing -> pure IndependentOriginal
-      Just (WorldStageInputs stage _ _ _ _ _ _) -> inheritCompiledWorldCanonicalRecovery stage receiver version
+      completeCanonical = newPreparedCanonicalModuleTaskPreparerWithLookup env cache lookupCanonical $ \receiver version ->
+        case sourceInputs of
+          Nothing -> pure IndependentOriginal
+          Just (WorldStageInputs stage _ _ _ _ _ _) -> inheritCompiledWorldCanonicalRecovery stage receiver version
+      whole (original,observation,task) = AcquiredSupport (Just original) (WholeBody observation $ do
+        prepared <- runPreparedModuleTask task
+        pure (prepared,pure ()))
+      units (original,support) = AcquiredSupport (Just original) (SelectedBody support)
+      withBodies wrap prepare siblings owner = fmap wrap <$> prepare siblings owner
+  canonicalPreparer <- case demand of
+    WorldExecutable sharing -> do
+      prepare <- newPreparedCanonicalHome env cache sharing lookupCanonical
+      pure $ \siblings owner -> if Map.member owner acquired
+        then completeCanonical >>= \complete -> withBodies whole complete siblings owner
+        else do
+          result <- withBodies units prepare siblings owner
+          forM_ result $ \_ -> emitCount timing "world.cell.canonical_body_acquisitions" 1
+          pure result
+    _ -> withBodies whole <$> completeCanonical
   let canonicalVersion = maybe (const Nothing) originalVersionLookup exact
       ownerVersion selected owner =
         let unit = unitString (moduleUnit owner)
@@ -1314,33 +1332,31 @@ newOriginalProductWorklist demand pipelineBasis completedRaw cache executor reus
             _ -> Nothing
       report stage decision reason owner bytes = forM_ reuse $ \identity ->
         emitReuse timing identity stage decision reason owner 1 bytes
-      -- Leave withheld dependencies unresolved for executable projection.
-      -- Do not mark their owner attempted: a later group of the same owner
-      -- must independently prove its missing symbols were withheld.
-      recoverable
-        | demand == ActivationExecutable = Map.filterWithKey requiresAcquisition
-        | otherwise = id
-      requiresAcquisition owner missing
-        | Just (NativeInventory.ExactNativeModule scope product) <-
+      -- Check withheld inputs on every new demand, even when an earlier
+      -- group from this exact owner was intentionally left unresolved.
+      withheld owner missing
+        | ActivationExecutable{} <- demand
+        , Just (NativeInventory.ExactNativeModule scope product) <-
             Map.lookup owner (NativeInventory.inputBasisImportedModules basis)
-        , scopeWithholdsNativeBinders scope (originalCarrier product) missing = False
-        | otherwise = True
-      acquireOriginal siblings owner producer missing = do
+        = scopeWithholdsNativeBinders scope (originalCarrier product) missing
+        | otherwise = False
+      acquireOriginal owner producer missing = do
         _ <- either throwIO pure (homeModuleProjectionScope basis owner)
         local <- case sourceInputs of
-          Just (WorldStageInputs stage _ _ _ _ _ _) -> acquireCompiledWorldSourceBody stage owner
+          Just (WorldStageInputs stage _ _ _ _ _ _) -> case demand of
+            WorldExecutable sharing | Map.notMember owner acquired ->
+              fmap SelectedBody <$> acquireCompiledWorldSourceUnits stage cache sharing owner
+            _ -> fmap (uncurry WholeBody) <$> acquireCompiledWorldSourceBody stage owner
           Nothing -> pure Nothing
         case local of
-          Just (observation,run) -> do
+          Just body -> do
             emitCount timing "world.cell.deferred_source_acquisitions" 1
-            pure (Just (DeferredSupport,observation,run))
-          Nothing -> case lookupCanonical owner of
-            Just _ -> fmap (supportTask CanonicalSupport) <$> canonicalPreparer siblings owner
-            Nothing -> acquirePrior siblings owner producer missing
-      supportTask source (original,observation,task) =
-        (source original,observation,do
-          prepared <- runPreparedModuleTask task
-          pure (prepared,pure ()))
+            pure (Just (AcquiredSupport Nothing body))
+          Nothing -> do
+            siblings <- readIORef siblingsRef
+            case lookupCanonical owner of
+              Just _ -> canonicalPreparer siblings owner
+              Nothing -> acquirePrior siblings owner producer missing
       acquirePrior siblings owner producer missing = do
         local <- case sourceInputs of
           Nothing -> pure Nothing
@@ -1357,15 +1373,21 @@ newOriginalProductWorklist demand pipelineBasis completedRaw cache executor reus
                   admitCompiledCanonicalOriginal env captured
                     (worldSourceOriginalFinalization original) (worldSourceOriginalPackages original)) acquired
         case local of
-          Nothing -> fmap (supportTask ExactSupport) <$> acquireExact siblings owner producer missing
+          Nothing -> acquireExact siblings owner producer missing
           Just original -> do
             -- This captured source passed the same canonical admission as
             -- current Core. A prior native owner cannot enter acquireOriginal.
-            let (artifact,_,_) = admittedOriginalInterface original
-            task <- acquirePreparedModule env (ms_location (exactInterfaceSummary env artifact))
-              siblings (admittedOriginalModule original)
+            let location = admittedOriginalLocation original
+                source = admittedOriginalModule original
             emitCount timing "world.cell.prior_source_preparations" 1
-            pure (Just (supportTask CanonicalSupport (original,PreparedBodyMiss,task)))
+            case demand of
+              WorldExecutable sharing -> do
+                sites <- resolvePreparedSiteEnvironment env
+                support <- prepareSourceHome sites env location siblings cache sharing source
+                pure (Just (units (original,support)))
+              _ -> do
+                task <- acquirePreparedModule env location siblings source
+                pure (Just (whole (original,PreparedBodyMiss,task)))
       acquireExact siblings owner producer missing = case exact of
         Nothing -> pure Nothing
         Just scope -> do
@@ -1380,179 +1402,232 @@ newOriginalProductWorklist demand pipelineBasis completedRaw cache executor reus
           prepare <- case existing of
             Just ready -> pure ready
             Nothing -> do
-              ready <- newPreparedOriginalModuleTaskPreparer env cache scope
+              ready <- case demand of
+                ActivationExecutable sharing -> withBodies units <$> newPreparedExactHome env cache sharing scope
+                _ -> withBodies whole <$> newPreparedOriginalModuleTaskPreparer env cache scope
               writeIORef originalPreparerRef (Just ready)
               -- Scope admission is real work, shared by every later owner in
               -- this worklist. Already advertised native originals need none.
               report OriginalRecovery ReuseWork Recovery Nothing Nothing
               pure ready
           prepare siblings owner
+      versionStamp (Just (ReuseModule _ _ _ stamp)) = Just stamp
+      versionStamp Nothing = Nothing
       lower selected prepared = do
         let version = ownerVersion selected (pmModule prepared)
-            versionStamp = case version of
-              Just (ReuseModule _ _ _ stamp) -> Just stamp
-              _ -> Nothing
         (hit,result) <- timeTaskDetailPhase timing "prepared_graph" "raw_projection_task_service" reuse Nothing
-          (TaskOwner (pmModule prepared) versionStamp Nothing WholeModuleTask) $
+          (TaskOwner (pmModule prepared) (versionStamp version) Nothing WholeModuleTask) $
           projectCachedOriginalWithTops basis completedRaw env selected context prepared
-        record version hit result
+        observeRow hit result
+        record version hit
         pure result
-      record version hit result = do
+      observeRow hit result = observeRawOriginalGroupWork timing reuse
+        (if hit then RawProjectionReused else RawProjectionAcquired) (indexedOriginalRaw result)
+      record version hit = do
         report RawProjection (if hit then ReuseHit else ReuseMiss)
           (if hit then Matched else Recovery) version (if hit then Just 0 else Nothing)
-        observeRawOriginalGroupWork timing reuse
-          (if hit then RawProjectionReused else RawProjectionAcquired) (indexedOriginalRaw result)
         unless hit (report RawProjection ReuseWork Recovery version Nothing)
         atomicModifyIORef' workRef (\(projected,hits) ->
           (if hit then (projected,hits + 1) else (projected + 1,hits),()))
+      -- Cache counters count owners. A partial hit is work for the owner,
+      -- with finer-grained counts and task timings at the unit boundary.
+      observeBody owner version observation = do
+        let hit = observation == PreparedBodyReused
+        modifyIORef' reuseRef (Map.insertWith (&&) owner hit)
+        report PreparedBody (case observation of
+            PreparedBodyReused -> ReuseHit
+            PreparedBodyDisabled -> ReuseDisabled
+            PreparedBodyMiss -> ReuseMiss)
+          (case observation of
+            PreparedBodyReused -> Matched
+            PreparedBodyDisabled -> CacheDisabled
+            PreparedBodyMiss -> Recovery) version (if hit then Just 0 else Nothing)
+      prepare :: Module -> Maybe ReuseModule -> TaskComponent -> PreparedBodyReuse
+        -> IO result -> TaskAttempt -> IO result
+      prepare owner version component observation task attempt = do
+        result <- timeTaskDetailPhase timing "prepared_graph" "prepared_stg_task_service"
+          reuse (Just attempt) (TaskOwner owner (versionStamp version) Nothing component) task
+        unless (observation == PreparedBodyReused) $
+          report PreparedBody ReuseWork
+            (if observation == PreparedBodyDisabled then CacheDisabled else Recovery) version Nothing
+        pure result
+      wholeJob owner version selected observation task attempt = do
+        (body,remember) <- prepare owner version WholeModuleTask observation task attempt
+        unless (pmModule body == owner) (throwIO WorldCellCorrupt)
+        row <- lower selected body
+        pure (ProjectedOriginal row remember)
+      unitJob owner version selected part observation task attempt = do
+        let component = case part of
+              OriginalComponent anchor -> OriginalComponentTask anchor
+              ConstructorWorkers -> ConstructorWorkersTask
+        body <- prepare owner version component observation (runPreparedModuleTask task) attempt
+        unless (pmModule body == owner && pmHomeUnit body == Just part) (throwIO WorldCellCorrupt)
+        selection <- beginSupportSelection basis completedRaw env selected context body >>= maybe
+          (throwIO (NativeInventoryBackingFailure "HOME support requires its original roster and matching interface")) pure
+        pure (PreparedSupport part body selection)
+      run jobs = do
+        _ <- runCompilerWorklistWithAttempt executor (\attempt job -> job attempt)
+          (const (pure ())) (const incorporate) jobs
+        pure ()
       start roots initial = do
         -- Even a declaration with no runtime exports needs its checking
         -- module until a source can be issued with empty native coverage.
-        forM_ roots (ensure (symbolOwner (projectionEntry context)))
-        _ <- runCompilerTasks executor (lower interfaces) (\_ -> completed) initial
-        pure ()
+        support <- maybe (pure []) (ensure (symbolOwner (projectionEntry context))) roots
+        let source prepared _ = do
+              row <- lower interfaces prepared
+              pure (ProjectedOriginal row (pure ()))
+        run (map source initial ++ support)
       symbolOwner identity = mkModule (stringToUnit (T.unpack (symbolUnit identity)))
         (mkModuleName (T.unpack (symbolModule identity)))
+      addSiblings body = modifyIORef' siblingsRef (\known -> Map.union known (pmSitedSiblings body))
       completed row = do
         let raw = indexedOriginalRaw row
-        modifyIORef' modulesRef (Map.insert (pmModule (indexedOriginalModule row)) row)
-        modifyIORef' knownRef (`Set.union` indexedOriginalSymbols row)
+            body = indexedOriginalModule row
+        modifyIORef' modulesRef (Map.insert (pmModule body) row)
+        addSiblings body
         ensure (rawOriginalProductOwner raw) (rawOriginalProductDemands raw)
-      incorporate (Left row) = completed row
-      incorporate (Right pending) = do
-        let owner = pmModule (pendingBody pending)
-        modifyIORef' supportRef (Map.insert owner pending)
-        requested <- Map.findWithDefault Set.empty owner <$> readIORef requestedRef
-        visit owner requested
-      -- Record expansion before following edges so cycles and requests that
-      -- arrive while a body is in flight both reach the same fixed point.
-      visit owner requested = do
-        selections <- readIORef supportRef
-        forM_ (Map.lookup owner selections) $ \pending -> do
-          let (updated,imports) = extendSupportSelection requested (pendingSelection pending)
-          modifyIORef' supportRef (Map.insert owner pending {pendingSelection=updated})
-          unless (Set.null imports) (ensure owner imports)
+      incorporate (ProjectedOriginal row remember) = remember >> completed row
+      incorporate (PreparedSupport part body selection) = do
+        let owner = pmModule body
+        state <- Map.lookup owner <$> readIORef supportRef
+        case state of
+          Just (Selecting support version tops pending)
+            | Just (PendingUnit wanted) <- Map.lookup part pending -> do
+              -- Private and floated names have no Core lookup entry. Route
+              -- them from this component before following its outgoing edges.
+              let names = Map.fromSet (const part) (supportSymbols selection)
+              unless (Map.disjoint names tops) $
+                throwIO (NativeInventoryBackingFailure "overlapping HOME component binder")
+              when (Map.null tops) (addSiblings body)
+              let (next,imports) = extendSupportSelection wanted selection
+                  units' = Map.insert part (ProjectingUnit body next) pending
+              modifyIORef' supportRef (Map.insert owner (Selecting support version (Map.union names tops) units'))
+              ensure owner imports
+          _ -> throwIO WorldCellCorrupt
+      -- Binding demand, rather than an owner hit, drives reachability.
+      -- Register each unit before returning its task to the executor.
+      visit owner support version tops pending wanted = do
+        let route (current,jobs,edges) symbol = do
+              let arrival = Set.singleton symbol
+                  store part progress = Map.insert part progress current
+                  revisit part (PendingUnit symbols) =
+                    pure (store part (PendingUnit (Set.insert symbol symbols)),jobs,edges)
+                  revisit part (ProjectingUnit body selection) =
+                    let (next,imports) = extendSupportSelection arrival selection
+                    in pure (store part (ProjectingUnit body next),jobs,Set.union edges imports)
+              case Map.lookup symbol tops of
+                Just part -> maybe (throwIO WorldCellCorrupt) (revisit part) (Map.lookup part current)
+                Nothing -> case homeWorkFor support symbol of
+                  -- Missing definitions remain unresolved. Only the actual
+                  -- declaration can establish a component's coordinates.
+                  Nothing -> pure (current,jobs,edges)
+                  Just (HomeWork part size acquire) -> case Map.lookup part current of
+                    Just progress -> revisit part progress
+                    Nothing -> do
+                      (observation,task) <- acquire
+                      observeBody owner version observation
+                      emitCount timing "original_home_selected_core_groups" (fromIntegral size)
+                      when (observation == PreparedBodyReused) $
+                        emitCount timing "original_home_reused_core_groups" (fromIntegral size)
+                      selected <- readIORef selectedRef
+                      let job = unitJob owner version selected part observation task
+                      pure (store part (PendingUnit arrival),job:jobs,edges)
+        (units',jobs,imports) <- foldM route (pending,[],Set.empty) (Set.toAscList wanted)
+        modifyIORef' supportRef (Map.insert owner (Selecting support version tops units'))
+        more <- if Set.null imports then pure [] else ensure owner imports
+        pure (reverse jobs ++ more)
       ensure producer requested = do
-        -- A loaded roster only deduplicates acquisition. It cannot resolve
-        -- competing historical generations for a newly reached binder.
         let reached = Set.difference requested external
+        -- A known roster cannot resolve competing historical generations
+        -- for a newly reached binder.
         forM_ sourceInputs $ \inputs -> withPreparedWorldStageInputs inputs $ \_ facts _ ->
-          forM_ (worldCellDependencyBasis facts) $ \basis ->
-            requireUnambiguousDependencySymbols basis reached
-        when (demand /= CompleteSupport) $ do
-          let byOwner = Map.fromListWith Set.union
-                [(owner,Set.singleton identity) | identity <- Set.toList reached
-                  , let owner = symbolOwner identity
-                  , toUnitId (moduleUnit owner) `Set.member` hsc_all_home_unit_ids env
-                  , owner `Set.notMember` sourceOwners]
-          modifyIORef' requestedRef (Map.unionWith Set.union byOwner)
-          forM_ (Map.toList byOwner) (uncurry visit)
-        modules <- readIORef modulesRef
-        attempted <- readIORef attemptedRef
-        known <- readIORef knownRef
-        let missing = requested `Set.difference` known
-            pending = recoverable $ Map.fromListWith Set.union
-              [(owner,Set.singleton identity) | identity <- Set.toAscList missing
+          forM_ (worldCellDependencyBasis facts) $ \dependencyBasis ->
+            requireUnambiguousDependencySymbols dependencyBasis reached
+        let byOwner = Map.fromListWith Set.union
+              [(owner,Set.singleton identity) | identity <- Set.toList reached
                 , let owner = symbolOwner identity
                 , toUnitId (moduleUnit owner) `Set.member` hsc_all_home_unit_ids env
-                , owner `Set.notMember` sourceOwners
-                , Map.notMember owner modules, owner `Set.notMember` attempted]
-        modifyIORef' attemptedRef (`Set.union` Map.keysSet pending)
-        support <- readIORef supportRef
-        let loaded = Map.union (Map.map indexedOriginalModule modules) (Map.map pendingBody support)
-            siblings = Map.unions (frozenSiblings : map pmSitedSiblings (Map.elems loaded))
-        acquired <- fmap (Map.fromList . mapMaybe id) $ forM (Map.toAscList pending) $ \(owner,binders) -> do
-          original <- acquireOriginal siblings owner producer binders
-          let version = ownerVersion interfaces owner
-          -- A present canonical owner checks the current artifact bytes. A
-          -- prepared hit avoids decoding and lowering, not validation work.
-          case original of
-            Nothing -> report OriginalRecovery ReuseMiss Absent version (Just 0)
-            Just (source,observation,_) -> do
-              let hit = observation == PreparedBodyReused
-                  disabled = observation == PreparedBodyDisabled
-              when (isJust (supportFinalization source)) $ do
-                report OriginalRecovery ReuseWork Recovery version Nothing
-                -- A prepared hit also retained its decoded canonical original.
-                when (hit || disabled) (report OriginalRecovery ReuseHit Matched version Nothing)
-              report PreparedBody (case observation of
-                  PreparedBodyReused -> ReuseHit
-                  PreparedBodyDisabled -> ReuseDisabled
-                  PreparedBodyMiss -> ReuseMiss)
-                (case observation of
-                  PreparedBodyReused -> Matched
-                  PreparedBodyDisabled -> CacheDisabled
-                  PreparedBodyMiss -> Recovery) version (if hit then Just 0 else Nothing)
-          pure (fmap (\value -> (owner,value)) original)
-        admitted <- readIORef admittedRef
-        let originals = Map.mapMaybe (\(source,_,_) -> supportFinalization source) acquired
-            allAdmitted = Map.union admitted originals
-            selected = Map.union interfaces (Map.fromList
-              [(moduleName owner,hm_iface (finalizedHomeModInfo (admittedOriginalModule original)))
-                | (owner,original) <- Map.toAscList allAdmitted])
-        modifyIORef' admittedRef (Map.union originals)
-        let tasks = Map.toAscList acquired
-        modifyIORef' reuseRef (\(hits,lowered) ->
-          (hits + fromIntegral (length [() | (_,PreparedBodyReused,_) <- Map.elems acquired]),
-           lowered + fromIntegral (length [() | (_,observation,_) <- Map.elems acquired, observation /= PreparedBodyReused])))
-        _ <- runCompilerTasksWithAttempt executor
-          (\attempt (owner,(source,observation,task)) -> do
-            let version = ownerVersion selected owner
-                versionStamp = case version of
-                  Just (ReuseModule _ _ _ stamp) -> Just stamp
-                  _ -> Nothing
-            (original,remember) <- timeTaskDetailPhase timing "prepared_graph" "prepared_stg_task_service"
-              reuse (Just attempt) (TaskOwner owner versionStamp Nothing WholeModuleTask)
-              task
-            unless (observation == PreparedBodyReused) $
-              report PreparedBody ReuseWork
-                (if observation == PreparedBodyDisabled then CacheDisabled else Recovery)
-                version Nothing
-            selection <- if selectableSupport demand source && Map.notMember owner admitted
-              then do
-                unless (pmModule original == owner) (throwIO WorldCellCorrupt)
-                beginSupportSelection basis completedRaw env selected context original
-              else pure Nothing
-            row <- case selection of
-              Nothing | demand == ActivationExecutable ->
-                throwIO (NativeInventoryBackingFailure
-                  "activation support requires a complete original roster and matching interface")
-              Nothing -> Left <$> lower selected original
-              Just plan -> pure (Right (PendingSupport original version plan))
-            pure (row,remember))
-          (\_ (row,remember) -> remember >> incorporate row) tasks
-        pure ()
+                , owner `Set.notMember` sourceOwners]
+        fmap concat $ forM (Map.toAscList byOwner) $ \(owner,wanted) ->
+          if withheld owner wanted then pure [] else do
+            current <- Map.lookup owner <$> readIORef supportRef
+            case current of
+              Just NoSupport -> pure []
+              Just WholeSupport -> pure []
+              Just (Selecting support version tops pending) ->
+                visit owner support version tops pending wanted
+              Nothing -> do
+                result <- acquireOriginal owner producer wanted
+                case result of
+                  Nothing -> do
+                    modifyIORef' supportRef (Map.insert owner NoSupport)
+                    report OriginalRecovery ReuseMiss Absent (ownerVersion interfaces owner) (Just 0)
+                    pure []
+                  Just (AcquiredSupport admission plan) -> do
+                    forM_ admission $ \original -> do
+                      modifyIORef' admittedRef (Map.insert owner original)
+                      modifyIORef' selectedRef (extendInterfaces owner original)
+                    selected <- readIORef selectedRef
+                    let version = ownerVersion selected owner
+                    when (isJust admission) (report OriginalRecovery ReuseWork Recovery version Nothing)
+                    case plan of
+                      WholeBody observation task -> do
+                        modifyIORef' supportRef (Map.insert owner WholeSupport)
+                        when (isJust admission && observation /= PreparedBodyMiss) $
+                          report OriginalRecovery ReuseHit Matched version Nothing
+                        observeBody owner version observation
+                        pure [wholeJob owner version selected observation task]
+                      SelectedBody support -> do
+                        unless (homePlanOwner (supportPlan support) == owner) (throwIO WorldCellCorrupt)
+                        emitCount timing "original_home_available_core_groups"
+                          (fromIntegral (homePlanGroupCount (supportPlan support)))
+                        visit owner support version Map.empty Map.empty wanted
       observe prepared = lower interfaces prepared >> pure ()
       complete prepared = do
         captured <- lookupCachedOriginalWithTops basis completedRaw env interfaces context prepared
         raw <- maybe (fail "native completion has no worker-published original projection") pure captured
-        completed raw
+        completed raw >>= run
       finish = do
         completeRows <- readIORef modulesRef
-        supportRows <- readIORef supportRef >>= traverse (\pending -> do
-          (hit,row) <- finishSupportSelection (pendingSelection pending)
-          record (pendingVersion pending) hit row
-          pure row)
-        let rows = Map.elems (Map.union completeRows supportRows)
+        usage <- readIORef reuseRef
+        admissions <- readIORef admittedRef
+        owners <- readIORef supportRef
+        supportRows <- fmap concat $ forM (Map.toAscList owners) $ \(owner,state) -> case state of
+          NoSupport -> pure []
+          WholeSupport | Map.member owner completeRows -> pure []
+                       | otherwise -> throwIO WorldCellCorrupt
+          Selecting _ version _ pending -> do
+            results <- forM (Map.elems pending) $ \unit -> case unit of
+              PendingUnit{} -> throwIO WorldCellCorrupt
+              ProjectingUnit _ selection -> do
+                result@(hit,row) <- finishSupportSelection selection
+                observeRow hit row
+                pure result
+            unless (null results) (record version (all fst results))
+            when (Map.lookup owner usage == Just True && Map.member owner admissions) $ do
+              report OriginalRecovery ReuseHit Matched version Nothing
+              when (isJust (lookupCanonical owner)) $
+                emitCount timing "world.cell.canonical_body_cache_hits" 1
+            pure (map snd results)
+        let rows = Map.elems completeRows ++ supportRows
             (homeIndex,assembled) = assembleOriginalHomeIndex rows
             modules = indexedHomeModules homeIndex
-            raw = map indexedOriginalRaw rows
+        raw <- either (throwIO . OriginalAssemblyFailure) pure (assembleOriginalProducts rows)
         emitCount timing "original_indexed_module_rosters" (fromIntegral assembled)
         unless (sourceOwners `Set.isSubsetOf` Set.fromList (map pmModule modules))
           (fail "original product settlement still has queued source owners")
-        admitted <- readIORef admittedRef
         let (products,_) = settleOriginalHomeModuleProducts env external raw
         (projected,hits) <- readIORef workRef
         emitCount timing "original_raw_projected_modules" projected
         emitCount timing "original_raw_cache_hits" hits
-        (reused,lowered) <- readIORef reuseRef
-        emitCount timing "original_prepared_cache_hits" reused
-        emitCount timing "original_prepared_new_modules" lowered
+        let reused = Map.size (Map.filter id usage)
+        emitCount timing "original_prepared_cache_hits" (fromIntegral reused)
+        emitCount timing "original_prepared_new_modules" (fromIntegral (Map.size usage - reused))
         emitCount timing "original_advertised_native_binders" (fromIntegral (Set.size external))
         reported <- atomicModifyIORef' reportedRef (\previous -> (True,previous))
         unless reported $ forM_ reuse $ \identity ->
           forM_ [OriginalRecovery,PreparedBody,RawProjection] (emitReuseComplete timing identity)
-        pure (modules,PreparedProductContext products basis admitted homeIndex Nothing (Just raw) (Just completedRaw) external Nothing Nothing emptyPreparedPackageOutputs)
+        pure (modules,PreparedProductContext products basis admissions homeIndex Nothing (Just raw) (Just completedRaw) external Nothing Nothing emptyPreparedPackageOutputs)
       samePhysical left right = do
         first <- evaluate left >>= makeStableName
         second <- evaluate right >>= makeStableName

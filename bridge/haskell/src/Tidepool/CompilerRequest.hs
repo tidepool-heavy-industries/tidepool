@@ -627,7 +627,7 @@ prepareOriginals prepared recovery executor worklist prior context roots externa
       modules = pprModules prepared
   case worklist of
     Just completed -> prepareOriginalProductsWithWorklist completed env exact interfaces context external modules
-    Nothing -> prepareOriginalProductsForRoots (Just roots) (pprNativeInputBasis prepared) (Just (pprReuseContext prepared))
+    Nothing -> prepareOriginalProductsForRoots (Just (roots,compilerPreviewSharing recovery)) (pprNativeInputBasis prepared) (Just (pprReuseContext prepared))
       (compilerPreparedBodies recovery) (Just (compilerOriginalProjections recovery)) executor
       prior
       env exact interfaces context external modules
