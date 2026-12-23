@@ -431,41 +431,6 @@ impl<'a> CapturedNativeOutput<'a> {
         }
     }
 
-    pub(crate) fn validate_interfaces(
-        &self,
-        receipt: &certified_products::CertifiedReceipt,
-        validation: &mut crate::recovery_artifacts::PackageInterfaceValidation,
-    ) -> Result<(), CompileError> {
-        if !Arc::ptr_eq(self.operation(), &validation.inventory) {
-            return Err(CompileError::ExtractFailed(
-                "native output has another inventory owner".into(),
-            ));
-        }
-        for witness in receipt.packages.values() {
-            let relative = witness
-                .selected_path
-                .strip_prefix(self.directory())
-                .map_err(|_| {
-                    CompileError::ExtractFailed(format!(
-                        "package interface {} is outside completed output {}",
-                        witness.selected_path.display(),
-                        self.directory().display(),
-                    ))
-                })?;
-            validation
-                .verify_captured_file(
-                    &witness.selected_path,
-                    &self.physical_directory().join(relative),
-                    &witness.sha256,
-                    self.file(relative)?,
-                )
-                .map_err(|error| {
-                    compiler_evidence_failure(certified_products::package_validation_error(error))
-                })?;
-        }
-        Ok(())
-    }
-
     pub(crate) fn held_package_relation(
         &self,
         namespace: &Path,

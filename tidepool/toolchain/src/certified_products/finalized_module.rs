@@ -772,7 +772,6 @@ impl CertifiedModuleInterface {
         crate::recovery_artifacts::validate_package_imports_with_custody(
             obligations,
             self.package_interfaces(),
-            validation,
         )?;
         Ok(())
     }
@@ -1317,16 +1316,10 @@ pub(super) fn issue_interfaces(
         .map_err(package_validation_error)?;
         let selected_packages = package_interfaces.select(
             &obligations
-                .interface_seals(validation)
+                .into_interface_seals(validation)
                 .map_err(package_validation_error)?,
             validation,
         )?;
-        crate::recovery_artifacts::validate_package_imports_with_custody(
-            obligations,
-            &selected_packages,
-            validation,
-        )
-        .map_err(package_validation_error)?;
         let core = module
             .core
             .as_ref()
@@ -1509,16 +1502,10 @@ pub(super) fn recover_interface(
     .map_err(package_validation_error)?;
     let selected_packages = package_interfaces.select(
         &obligations
-            .interface_seals(validation)
+            .into_interface_seals(validation)
             .map_err(package_validation_error)?,
         validation,
     )?;
-    crate::recovery_artifacts::validate_package_imports_with_custody(
-        obligations,
-        &selected_packages,
-        validation,
-    )
-    .map_err(package_validation_error)?;
     let canonical_envelope = FinalizationEnvelope {
         profile: FINALIZATION_ENVELOPE_PROFILE.into(),
         value_interfaces: BTreeMap::new(),
@@ -1634,7 +1621,7 @@ pub(super) fn fixture_interface(
                 owner,
                 PackageInterfaceWitness {
                     selected_path,
-                    sha256: crate::execution_source::parse_digest(&seal).unwrap(),
+                    sha256: seal,
                 },
             )
         })
