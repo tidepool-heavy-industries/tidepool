@@ -3871,21 +3871,19 @@ impl IssuedNativeOffer {
         namespace: &ArtifactView,
         reachable: &imbl::OrdSet<ArtifactBindingNode>,
     ) -> bool {
-        let Some(canonical) = namespace.lease.selection.namespace.get(&canonical) else {
-            return false;
-        };
         self.0.custody.artifact_carriers.iter().any(|carrier| {
             if carrier.artifact != original
                 || !reachable.contains(&ArtifactBindingNode::Artifact(*carrier))
-                || namespace
-                    .lease
-                    .selection
-                    .namespace
-                    .get(&original)
-                    .is_some_and(|selected| selected != carrier)
             {
                 return false;
             }
+            let Some(canonical) = namespace
+                .lease
+                .selection
+                .direct_native_interface(*carrier, canonical)
+            else {
+                return false;
+            };
             let source = ArtifactBindingNode::Artifact(*carrier);
             let proof = self
                 .custody_snapshot()
@@ -3900,7 +3898,7 @@ impl IssuedNativeOffer {
                 .iter()
                 .take_while(|(from, _, _)| *from == source)
                 .any(|(_, target, edge)| {
-                    *target == ArtifactBindingNode::Artifact(*canonical)
+                    *target == ArtifactBindingNode::Artifact(canonical)
                         && *edge == ArtifactDependency::Interface
                         && reachable.contains(target)
                 })

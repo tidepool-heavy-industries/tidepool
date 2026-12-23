@@ -10807,6 +10807,7 @@ fn complete_snapshot_recovery_keeps_proof_only_native_offer_scopes() {
         let bad_scope = ArtifactSelectionId([231; 32]);
         assert!(!malformed.selection().scopes.contains_key(&bad_scope));
         let bad_proof = ScopeProofV3 {
+            kind: Default::default(),
             selection: bad_scope,
             nodes: vec![ArtifactBindingNode::Artifact(ArtifactBinding {
                 artifact: id,

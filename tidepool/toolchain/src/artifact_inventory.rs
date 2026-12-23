@@ -1127,15 +1127,8 @@ impl QualifiedNativeAvailability {
         namespace
             .lease
             .selection
-            .namespace
-            .get(&self.original)
-            .is_none_or(|selected| *selected == self.carrier)
-            && namespace
-                .lease
-                .selection
-                .namespace
-                .get(&self.canonical.artifact)
-                == Some(&self.canonical)
+            .direct_native_interface(self.carrier, self.canonical.artifact)
+            == Some(self.canonical)
     }
 
     pub(crate) fn original(&self) -> ArtifactId {
@@ -1143,6 +1136,28 @@ impl QualifiedNativeAvailability {
     }
     pub(crate) fn groups(&self) -> &BTreeSet<NativeGroupBinding> {
         &self.groups
+    }
+}
+
+impl ExactSelectionSnapshot {
+    /// An explicit Original selects its own carrier. An interface-only owner
+    /// can recognize an existing offer only through its issued attachment.
+    /// Re-anchored TYPE rows supply visibility without that native choice.
+    fn direct_native_interface(
+        &self,
+        carrier: ArtifactBinding,
+        canonical: ArtifactId,
+    ) -> Option<ArtifactBinding> {
+        let interface = *self.namespace.get(&canonical)?;
+        match self.namespace.get(&carrier.artifact) {
+            Some(selected) => (*selected == carrier).then_some(interface),
+            None => (!self
+                .scopes
+                .get(&interface.selection)?
+                .proof()
+                .is_type_import())
+            .then_some(interface),
+        }
     }
 }
 
@@ -1327,12 +1342,8 @@ impl NativeOriginalRequirement {
         if matches!(
             scope,
             NativeAvailabilityQualificationScope::CurrentNamespace
-        ) && (lease
-            .selection
-            .namespace
-            .get(&self.original)
-            .is_some_and(|selected| *selected != carrier)
-            || lease.selection.namespace.get(&canonical).copied() != Some(canonical_binding))
+        ) && lease.selection.direct_native_interface(carrier, canonical)
+            != Some(canonical_binding)
         {
             return Ok(None);
         }
@@ -1743,6 +1754,9 @@ impl<'a> CohortScopes<'a> {
         provisional: ArtifactSelectionId,
         proof: &ScopeProofV3,
     ) -> bool {
+        if proof.is_type_import() {
+            return false;
+        }
         let local = |node: InventoryNodeKey| {
             if node.selection() == proof.selection {
                 node.logical().bind(provisional)
@@ -5841,7 +5855,7 @@ impl ArtifactInventory {
                 return Err(failure("duplicate bound recovery edge"));
             }
         }
-        let witnesses = scope_proof::authenticate(&selection.selections, &plan)?;
+        let witnesses = scope_proof::authenticate(&selection.selections, &plan, &entries)?;
         let mut state = self.0.lock().expect("inventory lock");
         let entries = entries
             .into_iter()
@@ -8764,7 +8778,7 @@ impl ArtifactView {
             .values()
             .map(|proof| Arc::clone(proof.proof()))
             .collect::<Vec<_>>();
-        let authenticated = scope_proof::authenticate_custody(&proofs)?;
+        let authenticated = scope_proof::authenticate_custody(&proofs, &self.lease.payloads)?;
         let mut state = self.lease.inventory.0.lock().expect("inventory lock");
         let additions = scope_proof::prepare_issued_install(
             &state,
@@ -11288,7 +11302,7 @@ mod tests {
                 .proofs()
                 .map(|p| Arc::clone(p.proof()))
                 .collect::<Vec<_>>();
-            scope_proof::authenticate_custody(&proofs).unwrap();
+            scope_proof::authenticate_custody(&proofs, &BTreeMap::new()).unwrap();
             scopes
         };
         let first = issue(2, false);

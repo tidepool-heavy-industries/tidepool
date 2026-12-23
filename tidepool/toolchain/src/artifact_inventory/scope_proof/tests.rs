@@ -72,6 +72,176 @@ fn scope_identity_hashes_only_own_complete_rows_and_typed_references() {
 }
 
 #[test]
+fn type_import_scope_has_no_implicit_native_affinity() {
+    let provisional = ArtifactSelectionId([0; 32]);
+    let row = rows(&[(node(1, 0), vec![])]);
+    let ordinary = ScopeProofV3::issue(&row, provisional).unwrap();
+    let imported = ScopeProofV3::issue_type_import(&row, provisional).unwrap();
+    assert_ne!(ordinary.selection, imported.selection);
+    assert!(!CohortScopes::matches(&row, provisional, &imported));
+    assert!(CohortScopes::matches(&row, provisional, &ordinary));
+    // Fixed pre-import v3 identity and field set.
+    let hex: String = ordinary
+        .selection
+        .0
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    assert_eq!(
+        hex,
+        "3d3c7e437def23fbcc85c88425965a41e1953c5933361c43f90a41e207f8d66a"
+    );
+    let old = serde_json::json!({
+        "selection": ordinary.selection,
+        "nodes": ordinary.nodes,
+        "dependencies": ordinary.dependencies,
+    });
+    assert_eq!(serde_json::to_value(&ordinary).unwrap(), old);
+    assert_eq!(
+        serde_json::from_value::<ScopeProofV3>(old).unwrap(),
+        ordinary
+    );
+    for proof in [ordinary, imported] {
+        let bytes = fvm_ipld_encoding::to_vec(&proof).unwrap();
+        let mut restored: ScopeProofV3 = fvm_ipld_encoding::from_slice(&bytes).unwrap();
+        assert_eq!(proof, restored);
+        restored.authenticated_rows().unwrap();
+        let ArtifactBindingNode::Artifact(interface) = proof.nodes[0] else {
+            unreachable!()
+        };
+        let carrier = ArtifactBinding {
+            artifact: ArtifactId([2; 32]),
+            selection: ArtifactSelectionId([3; 32]),
+        };
+        let mut snapshot = ExactSelectionSnapshot::default();
+        snapshot.scopes.insert(
+            proof.selection,
+            ImmutableScopeProofRef::from_issued(Arc::new(proof.clone())),
+        );
+        snapshot.namespace.insert(interface.artifact, interface);
+        assert_eq!(
+            snapshot.direct_native_interface(carrier, interface.artifact),
+            (!proof.is_type_import()).then_some(interface)
+        );
+        snapshot.namespace.insert(carrier.artifact, carrier);
+        assert_eq!(
+            snapshot.direct_native_interface(carrier, interface.artifact),
+            Some(interface)
+        );
+        let other = ArtifactBinding {
+            selection: ArtifactSelectionId([4; 32]),
+            ..carrier
+        };
+        assert_eq!(
+            snapshot.direct_native_interface(other, interface.artifact),
+            None
+        );
+        restored.kind = if proof.is_type_import() {
+            ScopeKind::Issued
+        } else {
+            ScopeKind::TypeImport
+        };
+        assert!(restored.authenticated_rows().is_err());
+    }
+}
+
+#[test]
+fn type_import_refuses_native_nodes_and_edges_even_with_a_matching_digest() {
+    let provisional = ArtifactSelectionId([0; 32]);
+    let group = ArtifactBindingNode::Group(NativeGroupBinding {
+        binding: NativeGroupIssuer {
+            artifact: ArtifactId([1; 32]),
+            selection: provisional,
+        },
+        original_ordinal: 7,
+    });
+    let source = node(1, 0);
+    for malformed in [
+        rows(&[(group, vec![])]),
+        rows(&[(source, vec![group])]),
+        BindingRows::from([(
+            source,
+            BTreeSet::from([(
+                source,
+                ArtifactDependency::NativeGroup {
+                    dependent_ordinal: 1,
+                    required_ordinal: 7,
+                },
+            )]),
+        )]),
+        BindingRows::from([(
+            source,
+            BTreeSet::from([(
+                source,
+                ArtifactDependency::PackageCodeImport { global_index: 1 },
+            )]),
+        )]),
+    ] {
+        let proof = ScopeProofV3::issue_as(&malformed, provisional, ScopeKind::TypeImport).unwrap();
+        assert!(proof.authenticated_rows().is_err());
+    }
+}
+
+#[test]
+fn type_import_refuses_an_original_with_otherwise_valid_interface_edges() {
+    use crate::certified_products::{fixture_finalized_product, tests::original_groups_fixture};
+    let producer = [2; 32];
+    let product = fixture_finalized_product(
+        original_groups_fixture("ImportCarrier", vec![(7, vec![])], 1, &BTreeMap::new()),
+        producer,
+    );
+    let canonical = Arc::new(ArtifactEntry::canonical(product.module_interface().clone()));
+    let original = Arc::new(ArtifactEntry::original(producer, product).unwrap());
+    let provisional = ArtifactSelectionId([0; 32]);
+    let key = |entry: &ArtifactEntry| {
+        ArtifactBindingNode::Artifact(ArtifactBinding {
+            artifact: entry.descriptor.id,
+            selection: provisional,
+        })
+    };
+    let graph = rows(&[
+        (key(&original), vec![key(&canonical)]),
+        (key(&canonical), vec![]),
+    ]);
+    for kind in [ScopeKind::Issued, ScopeKind::TypeImport] {
+        let proof = ScopeProofV3::issue_as(&graph, provisional, kind).unwrap();
+        let bindings = proof
+            .nodes
+            .iter()
+            .map(|node| {
+                let ArtifactBindingNode::Artifact(binding) = node else {
+                    unreachable!()
+                };
+                *binding
+            })
+            .collect::<Vec<_>>();
+        let edges = proof.dependencies.clone();
+        let selection = ArtifactGraphSelection {
+            selections: vec![Arc::new(proof)],
+            namespace: bindings.clone(),
+            bindings,
+            roots: vec![edges[0].0],
+            native_groups: vec![],
+            custody_roots: vec![],
+        };
+        let inventory = ArtifactInventory::default();
+        let result = inventory.recover_selection(
+            &inventory.empty_view(),
+            vec![original.clone(), canonical.clone()],
+            &selection,
+            &edges,
+        );
+        if kind == ScopeKind::Issued {
+            result.unwrap();
+        } else {
+            assert!(result.is_err());
+            assert_eq!(inventory.node_count(), 0);
+            assert_eq!(inventory.metrics().issued_scope_nodes, 0);
+        }
+    }
+}
+
+#[test]
 fn native_group_issuer_preserves_wire_shape() {
     let wire = serde_json::json!({
         "binding": { "artifact": vec![5u8; 32], "selection": vec![9u8; 32] },
@@ -102,7 +272,7 @@ fn same_scope_cycles_are_valid_and_group_scope_does_not_create_a_carrier() {
     )
     .unwrap();
     let selected = issued.authenticated_rows().unwrap();
-    authenticate(&[Arc::new(issued.clone())], &selected).unwrap();
+    authenticate(&[Arc::new(issued.clone())], &selected, &BTreeMap::new()).unwrap();
     let mut missing_zero = issued.clone();
     missing_zero.nodes.pop();
     assert!(missing_zero.authenticated_rows().is_err());
@@ -121,7 +291,12 @@ fn same_scope_cycles_are_valid_and_group_scope_does_not_create_a_carrier() {
     assert_ne!(group.selection, carrier.selection);
     let mut selected = group.authenticated_rows().unwrap();
     selected.extend(carrier.authenticated_rows().unwrap());
-    authenticate(&[Arc::new(carrier), Arc::new(group)], &selected).unwrap();
+    authenticate(
+        &[Arc::new(carrier), Arc::new(group)],
+        &selected,
+        &BTreeMap::new(),
+    )
+    .unwrap();
 }
 
 #[test]
@@ -247,17 +422,23 @@ fn proof_custody_authentication_keeps_selected_packet_checks_strict() {
     let descendant = Arc::new(
         ScopeProofV3::issue(&rows(&[(node(2, 0), vec![ancestor.nodes[0]])]), provisional).unwrap(),
     );
-    assert!(authenticate_custody(&[ancestor.clone(), descendant.clone()]).is_ok());
     assert!(
-        matches!(authenticate(&[ancestor.clone(), descendant.clone()], &ancestor.authenticated_rows().unwrap()),
+        authenticate_custody(&[ancestor.clone(), descendant.clone()], &BTreeMap::new()).is_ok()
+    );
+    assert!(
+        matches!(authenticate(&[ancestor.clone(), descendant.clone()], &ancestor.authenticated_rows().unwrap(), &BTreeMap::new()),
         Err(CompileError::ExtractFailed(detail)) if detail.contains("unused binding scope proof"))
     );
-    assert!(matches!(authenticate_custody(&[descendant]),
-        Err(CompileError::ExtractFailed(detail)) if detail.contains("binding scope proof target missing from exact ancestor")));
+    assert!(
+        matches!(authenticate_custody(&[descendant], &BTreeMap::new()),
+        Err(CompileError::ExtractFailed(detail)) if detail.contains("binding scope proof target missing from exact ancestor"))
+    );
     let mut malformed = ancestor.as_ref().clone();
     malformed.nodes.push(malformed.nodes[0]);
-    assert!(matches!(authenticate_custody(&[Arc::new(malformed)]),
-        Err(CompileError::ExtractFailed(detail)) if detail.contains("noncanonical binding scope proof sources")));
+    assert!(
+        matches!(authenticate_custody(&[Arc::new(malformed)], &BTreeMap::new()),
+        Err(CompileError::ExtractFailed(detail)) if detail.contains("noncanonical binding scope proof sources"))
+    );
 }
 
 #[test]
@@ -344,16 +525,16 @@ fn authentication_receipt_requires_exact_complete_owner_attachment() {
         ScopeProofV3::issue(&rows(&[(node(1, 0), vec![])]), ArtifactSelectionId([0; 32])).unwrap(),
     );
     let owner = ImmutableScopeProofRef::from_issued(proof.clone());
-    assert!(authenticate_custody(&[proof.clone()])
+    assert!(authenticate_custody(&[proof.clone()], &BTreeMap::new())
         .unwrap()
         .retain_owners([owner.clone()])
         .is_ok());
-    assert!(authenticate_custody(&[proof.clone()])
+    assert!(authenticate_custody(&[proof.clone()], &BTreeMap::new())
         .unwrap()
         .retain_owners([])
         .is_err());
     let unrelated = ImmutableScopeProofRef::from_issued(Arc::new(proof.as_ref().clone()));
-    assert!(authenticate_custody(&[proof])
+    assert!(authenticate_custody(&[proof], &BTreeMap::new())
         .unwrap()
         .retain_owners([unrelated])
         .is_err());

@@ -4020,6 +4020,7 @@ mod projection_tests {
     fn scope_encoding_observation_never_initializes_and_preserves_shared_bytes() {
         // Representation facts only, with no inventory/admission authority.
         let proof = ImmutableScopeProofRef::from_issued(Arc::new(ScopeProofV3 {
+            kind: Default::default(),
             selection: ArtifactSelectionId([0; 32]),
             nodes: vec![],
             dependencies: vec![],
@@ -4070,6 +4071,7 @@ mod projection_tests {
                     id[..8].copy_from_slice(&key.to_le_bytes());
                     let selection = ArtifactSelectionId(id);
                     let proof = ImmutableScopeProofRef::from_issued(Arc::new(ScopeProofV3 {
+                        kind: Default::default(),
                         selection,
                         nodes: (0..128)
                             .map(|n| {
@@ -4354,6 +4356,7 @@ mod projection_tests {
             }));
         }
         let proof = ImmutableScopeProofRef::from_issued(Arc::new(ScopeProofV3 {
+            kind: Default::default(),
             selection: scope,
             nodes,
             dependencies: vec![],

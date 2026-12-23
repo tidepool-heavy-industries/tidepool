@@ -290,6 +290,7 @@ fn shared_scope_snapshots() -> (ImmutableScopeProofRef, Vec<Arc<ExactSelectionSn
         })
         .collect::<Vec<_>>();
     let proof = ImmutableScopeProofRef::from_issued(Arc::new(ScopeProofV3 {
+        kind: Default::default(),
         selection,
         nodes: bindings
             .iter()
@@ -1155,6 +1156,7 @@ fn recorded_publication_full_proof_changes_incremental_row_leaf() {
         }
         // These are contradictory untrusted DATA records, not live issuers.
         let proof = ImmutableScopeProofRef::from_issued(Arc::new(ScopeProofV3 {
+            kind: Default::default(),
             selection: scope,
             nodes,
             dependencies: vec![],
@@ -2346,6 +2348,7 @@ fn scope_leaf_fixture(size: u8) -> ImmutableScopeProofRef {
         .flat_map(|node| labels.iter().map(|label| (*node, foreign, label.clone())))
         .collect();
     ImmutableScopeProofRef::from_issued(Arc::new(ScopeProofV3 {
+        kind: Default::default(),
         selection,
         nodes,
         dependencies,

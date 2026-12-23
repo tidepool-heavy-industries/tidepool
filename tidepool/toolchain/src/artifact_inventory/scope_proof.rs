@@ -3,12 +3,38 @@ use super::*;
 type BindingRows =
     BTreeMap<ArtifactBindingNode, BTreeSet<(ArtifactBindingNode, ArtifactDependency)>>;
 
+/// Re-anchoring TYPE dependencies does not select an issuing native carrier,
+/// even when the resulting rows coincide with a previous physical cohort.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ScopeKind {
+    #[default]
+    #[serde(skip)]
+    Issued,
+    TypeImport,
+}
+
+impl ScopeKind {
+    fn is_issued(&self) -> bool {
+        *self == Self::Issued
+    }
+
+    fn domain(self) -> &'static [u8] {
+        match self {
+            Self::Issued => b"Tidepool immutable binding scope proof v3\0",
+            Self::TypeImport => b"Tidepool imported TYPE scope proof v3\0",
+        }
+    }
+}
+
 /// An immutable cohort's complete outgoing rows, including sources with no
 /// edges. Only sources issued in this scope occur in `nodes`; external targets
 /// name exact earlier scopes. These facts grant no payload or compiler authority.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ScopeProofV3 {
+    #[serde(default, skip_serializing_if = "ScopeKind::is_issued")]
+    pub(crate) kind: ScopeKind,
     pub selection: ArtifactSelectionId,
     pub nodes: Vec<ArtifactBindingNode>,
     pub dependencies: Vec<(ArtifactBindingNode, ArtifactBindingNode, ArtifactDependency)>,
@@ -21,7 +47,7 @@ enum ScopeReference {
     External(ArtifactBindingNode),
 }
 
-fn identity(rows: &BindingRows, own: ArtifactSelectionId) -> ArtifactSelectionId {
+fn identity(rows: &BindingRows, own: ArtifactSelectionId, kind: ScopeKind) -> ArtifactSelectionId {
     let normalize = |node: ArtifactBindingNode| {
         if node.selection() == own {
             ScopeReference::Local(node.logical())
@@ -30,7 +56,7 @@ fn identity(rows: &BindingRows, own: ArtifactSelectionId) -> ArtifactSelectionId
         }
     };
     let mut hash = Sha256::new();
-    hash.update(b"Tidepool immutable binding scope proof v3\0");
+    hash.update(kind.domain());
     for (source, edges) in rows.iter().filter(|(source, _)| source.selection() == own) {
         let edges = edges
             .iter()
@@ -44,6 +70,10 @@ fn identity(rows: &BindingRows, own: ArtifactSelectionId) -> ArtifactSelectionId
 }
 
 impl ScopeProofV3 {
+    pub(super) fn is_type_import(&self) -> bool {
+        self.kind == ScopeKind::TypeImport
+    }
+
     /// Issued rows are sorted by source, target and edge label.
     pub(super) fn outgoing(
         &self,
@@ -73,10 +103,27 @@ impl ScopeProofV3 {
     }
 
     pub(super) fn issue(rows: &BindingRows, provisional: ArtifactSelectionId) -> Option<Self> {
+        Self::issue_as(rows, provisional, ScopeKind::Issued)
+    }
+
+    pub(super) fn issue_type_import(
+        rows: &BindingRows,
+        provisional: ArtifactSelectionId,
+    ) -> Option<Self> {
+        let proof = Self::issue_as(rows, provisional, ScopeKind::TypeImport)?;
+        debug_assert!(proof.has_only_type_edges());
+        Some(proof)
+    }
+
+    fn issue_as(
+        rows: &BindingRows,
+        provisional: ArtifactSelectionId,
+        kind: ScopeKind,
+    ) -> Option<Self> {
         if !rows.keys().any(|source| source.selection() == provisional) {
             return None;
         }
-        let selection = identity(rows, provisional);
+        let selection = identity(rows, provisional, kind);
         let bind = |node: ArtifactBindingNode| {
             if node.selection() == provisional {
                 node.logical().bind(selection)
@@ -98,6 +145,7 @@ impl ScopeProofV3 {
             })
             .collect::<BindingRows>();
         Some(Self {
+            kind,
             selection,
             nodes: own.keys().copied().collect(),
             dependencies: own
@@ -111,6 +159,16 @@ impl ScopeProofV3 {
         })
     }
 
+    fn has_only_type_edges(&self) -> bool {
+        self.nodes
+            .iter()
+            .all(|node| matches!(node, ArtifactBindingNode::Artifact(_)))
+            && self.dependencies.iter().all(|(_, target, label)| {
+                matches!(target, ArtifactBindingNode::Artifact(_))
+                    && *label == ArtifactDependency::Interface
+            })
+    }
+
     fn authenticated_rows(&self) -> Result<BindingRows, CompileError> {
         if self.nodes.is_empty()
             || self.nodes.windows(2).any(|pair| pair[0] >= pair[1])
@@ -121,6 +179,9 @@ impl ScopeProofV3 {
             || self.dependencies.windows(2).any(|pair| pair[0] >= pair[1])
         {
             return Err(failure("noncanonical binding scope proof sources"));
+        }
+        if self.is_type_import() && !self.has_only_type_edges() {
+            return Err(failure("TYPE import scope contains a native group or edge"));
         }
         let mut rows = self
             .nodes
@@ -134,7 +195,7 @@ impl ScopeProofV3 {
                 .ok_or_else(|| failure("binding scope proof source outside own cohort"))?;
             row.insert((*target, label.clone()));
         }
-        if identity(&rows, self.selection) != self.selection {
+        if identity(&rows, self.selection, self.kind) != self.selection {
             return Err(failure(
                 "binding scope proof digest differs from own complete rows",
             ));
@@ -175,10 +236,24 @@ impl AuthenticatedScopeProofs {
 
 pub(super) fn authenticate_custody(
     proofs: &[Arc<ScopeProofV3>],
+    payloads: &impl ArtifactEntryMap<ArtifactId>,
 ) -> Result<AuthenticatedScopeProofs, CompileError> {
     let mut authenticated = BTreeMap::new();
     for proof in proofs {
         let rows = proof.authenticated_rows()?;
+        // A retained ancestor may lack sibling payloads. Every reachable
+        // binding must have its certified payload at selection recovery.
+        if proof.is_type_import()
+            && proof.nodes.iter().any(|node| {
+                payloads
+                    .get(&node.artifact())
+                    .is_some_and(|entry| !entry.is_compiler_interface())
+            })
+        {
+            return Err(failure(
+                "TYPE import scope contains a non-interface artifact",
+            ));
+        }
         if authenticated
             .insert(proof.selection, (Arc::clone(proof), rows))
             .is_some()
@@ -236,8 +311,9 @@ pub(super) fn authenticate_custody(
 pub(super) fn authenticate(
     proofs: &[Arc<ScopeProofV3>],
     selected: &BindingRows,
+    payloads: &impl ArtifactEntryMap<ArtifactId>,
 ) -> Result<BTreeMap<ArtifactSelectionId, (Arc<ScopeProofV3>, BindingRows)>, CompileError> {
-    let authenticated = authenticate_custody(proofs)?.0;
+    let authenticated = authenticate_custody(proofs, payloads)?.0;
     let mut required = BTreeSet::new();
     let mut pending = selected
         .keys()
