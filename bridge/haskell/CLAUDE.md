@@ -406,7 +406,7 @@ cannot become a release event; a scope-release event is not a transport END ack.
 After index retirement, release observations belong inside the same captured
 release action as backing cleanup, so observer cancellation retains that debt.
 
-Exact-scope manifests use strict `TPEXACTSCOPE` version 18 with thirteen fields. The final
+Exact-scope manifests use strict `TPEXACTSCOPE` version 19 with thirteen fields. The final
 fields contain an execution parcel or null, a compiler-purpose authorization
 or null, the exact published source selection roots with their issued dependency originals,
 an input acquisition, authenticated Original-binding resolutions, and historical native group rows.
@@ -431,33 +431,35 @@ Protected checked-value purpose paths may differ from their transported interfac
 paths. Continuation binds them to the same admitted value-role owner and seal,
 sharing captured bytes; it never reacquires a missing original from a path.
 
-Native product rows have ten fields: unit, module, version, interface SHA, native
-SHA, native path, selected ordinals, the logical path/SHA descriptor for the
-existing `TPHOMEOWNERS` version 6 certificate, closed availability, and the issuer-frozen
-`compiler-original` or `private-native` classification. The matched reader rejects old
-versions and unknown classifications. Recipe owners use only compiler originals;
-physical body consumers retain both classes. Empty selected ordinals do not imply
-either class. Scope extensions preserve this distinction from their actual receipt.
-Availability is `["full-carrier"]` or `["issued-groups", ordinals]`; selected
-ordinals must belong to that availability. The Rust issuer grants full availability
-only from an independently qualified complete carrier before custody merging.
-The worker authenticates and indexes the full census against the original owner,
-native bytes and canonical certificate, then retains the issued availability
-through continuation and revalidation. Full availability with zero selected roots
-remains full; a bounded dependency carrier adds no selected roots. Later checked
-demand borrows only available groups from the stored native carrier, without
-promoting that owner's Core or emitting another native product.
+Each native product row has eleven fields. They give the unit, module, version,
+interface SHA, native SHA, native path, selected ordinals, logical path and SHA
+of the `TPHOMEOWNERS` version 8 certificate, availability, classification and
+Original artifact ID. Only `compiler-original` inputs enter source recipes.
+Physical consumers can also use `private-native` inputs. Continuation preserves
+the issuer's classification, even for empty selections.
 
-Rust projects Original-binding resolutions from its issued native group imports.
-Each row retains the source unit/module/version/ordinal and global index, target
-unit/module, both exact artifact/selection pairs, binder, and target version/ordinal.
-Admission requires exact coverage of Original-binding globals in available census
-groups, checks every pair and binder, and verifies the resolved target's exact
-available group membership. Missing, extra or duplicate rows refuse. Only this
-checked association becomes a Source owner for context traversal; module/symbol
-lookup cannot replace it. The projection shares the existing bounded scope envelope
-and grants no new native authority. Stage ownership and emitted wire tables remain
-separate from these dependency observations.
+Keep physical coverage, issued availability and executable selection distinct.
+Only an explicitly complete census permits `["full-carrier"]` availability or
+candidate hydration. `["issued-groups", ordinals]` limits use to those groups.
+Either grant may have zero executable roots. Adding disjoint fragments preserves
+partial coverage. A stage may recover absent groups from the same canonical Core
+while retaining previously issued groups and their edges. An existing group
+withheld from the request cannot be prepared again or borrowed from another
+issuance.
+
+An Original-binding resolution names its source unit, module, version, ordinal,
+global index, target unit and module, both exact artifact/selection pairs,
+binder, target version and ordinal, then the source artifact ID. Check each
+source observation against its own receipt and the target against the named
+artifact. Retain disjoint occurrences and historical issuances through graph
+traversal. Only after validating the reached closure may matching physical
+observations share a stage coordinate. Conflicting witnesses refuse.
+
+For World requests, `TPCWPRIMARY3` distinguishes interface-only inputs, complete
+Original bindings and partial Original bindings. A partial binding carries the
+ordered physical ordinals and their nonempty binder identities. Use those facts
+to select the defining reference for a present symbol. Rust still checks the
+grant at use. Keep current compiler roles separate from historical custody.
 
 Canonical module certificates bind the compiler producer, finalized interface
 and package bytes, original source digest, exact dependency seals, optional
