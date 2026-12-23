@@ -1116,24 +1116,50 @@ impl QualifiedNativeAvailability {
 }
 
 impl ExactSelectionSnapshot {
-    /// An explicit Original selects its own carrier. An interface-only owner
-    /// can recognize an existing offer only through its issued attachment.
-    /// Re-anchored TYPE rows supply visibility without that native choice.
+    /// Re-anchored TYPE rows supply visibility without a native attachment.
+    fn implicit_native_interface(&self, canonical: ArtifactId) -> Option<ArtifactBinding> {
+        let interface = *self.namespace.get(&canonical)?;
+        (!self
+            .scopes
+            .get(&interface.selection)?
+            .proof()
+            .is_type_import())
+        .then_some(interface)
+    }
+
+    /// Observe the physical carrier pair under this snapshot's own namespace.
     fn direct_native_interface(
         &self,
         carrier: ArtifactBinding,
         canonical: ArtifactId,
     ) -> Option<ArtifactBinding> {
-        let interface = *self.namespace.get(&canonical)?;
         match self.namespace.get(&carrier.artifact) {
-            Some(selected) => (*selected == carrier).then_some(interface),
-            None => (!self
-                .scopes
-                .get(&interface.selection)?
-                .proof()
-                .is_type_import())
-            .then_some(interface),
+            Some(selected) if *selected == carrier => self.namespace.get(&canonical).copied(),
+            Some(_) => None,
+            None => self.implicit_native_interface(canonical),
         }
+    }
+}
+
+impl CompilerRoleFacts<'_> {
+    /// Policy narrowing may retain an earlier Original in physical custody.
+    /// Only an effective Original role can nominate it for a re-anchored TYPE.
+    /// The offer must still authenticate its own exact carrier pair.
+    pub(crate) fn matches_native_offer(
+        self,
+        original: ArtifactId,
+        canonical: ArtifactId,
+        namespace: &ArtifactView,
+    ) -> bool {
+        self.interface() == canonical
+            && match self.original() {
+                Some(selected) => selected == original,
+                None => namespace
+                    .lease
+                    .selection
+                    .implicit_native_interface(canonical)
+                    .is_some(),
+            }
     }
 }
 

@@ -5308,32 +5308,28 @@ impl NativeInputSelection {
             let Some(role) = roles.get(owner) else {
                 continue;
             };
-            let direct = match role.original() {
-                Some(original) => original == row.original.descriptor.id,
-                None => {
-                    role.interface() == row.canonical
-                        && (row.contributions.iter().any(|contribution| {
-                            contribution.matches_direct_canonical_binding(
-                                row.original.descriptor.id,
-                                row.canonical,
-                                artifacts,
-                            )
-                        }) || (row.mode == NativeTransportMode::IssuedGroups
-                            && row.issued_ordinals().is_empty()
-                            && offers.iter().any(|offer| {
-                                offer.matches_direct_canonical_binding(
-                                    row.original.descriptor.id,
-                                    row.canonical,
-                                    artifacts,
-                                )
-                            })))
-                }
-            };
+            let original = row.original.descriptor.id;
+            if !role.matches_native_offer(original, row.canonical, artifacts) {
+                continue;
+            }
+            let direct = role.original().is_some()
+                || row.contributions.iter().any(|contribution| {
+                    contribution.matches_direct_canonical_binding(
+                        original,
+                        row.canonical,
+                        artifacts,
+                    )
+                })
+                || (row.mode == NativeTransportMode::IssuedGroups
+                    && row.issued_ordinals().is_empty()
+                    && offers.iter().any(|offer| {
+                        offer.matches_direct_canonical_binding(original, row.canonical, artifacts)
+                    }));
             if direct {
                 candidates
                     .entry(owner.clone())
                     .or_default()
-                    .insert(row.original.descriptor.id);
+                    .insert(original);
             }
         }
         Ok(Self {

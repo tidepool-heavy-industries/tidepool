@@ -4489,7 +4489,7 @@ fn direct_native_advertisement_follows_canonical_binding_and_keeps_historical_pe
 
 #[test]
 fn type_import_reanchoring_preserves_only_the_issued_native_dependency() {
-    use crate::artifact_inventory::NativeOriginalRequirement;
+    use crate::artifact_inventory::{NativeGroupKey, NativeOriginalRequirement};
 
     let producer = CanonicalProducerIdentity::from_producer_bytes(PRODUCER).sha256();
     let child = product("AffinityChild", 71);
@@ -4565,15 +4565,16 @@ fn type_import_reanchoring_preserves_only_the_issued_native_dependency() {
         )
         .unwrap();
     assert!(receiver.world_primary_type_row(owner).is_none());
-    let receiver = ExactDeclarationContext::from_facts(DeclarationContextFacts {
-        producer,
-        compiler_support: receiver,
-        lexical: Default::default(),
-        source_scope: Default::default(),
-        template_imports: None,
-    })
-    .finish()
-    .unwrap();
+    let draft = |compiler_support| {
+        ExactDeclarationContext::from_facts(DeclarationContextFacts {
+            producer,
+            compiler_support,
+            lexical: Default::default(),
+            source_scope: Default::default(),
+            template_imports: None,
+        })
+    };
+    let receiver = draft(receiver).finish().unwrap();
     let other = fixture_compiler_support(
         CompilerInputProjection::from_issued_entries(&[child.clone(), canonical.clone()]).unwrap(),
         inventory
@@ -4668,11 +4669,15 @@ fn type_import_reanchoring_preserves_only_the_issued_native_dependency() {
             direct
         );
         assert_eq!(qualify(&demoted).is_some(), direct);
-        let issuer = fixture_compiler_support(
-            CompilerInputProjection::from_issued_entries(&[child.clone(), hidden.clone()]).unwrap(),
-            explicit,
-            &mut PackageInterfaceValidation::default(),
-        );
+        let issue = |explicit| {
+            fixture_compiler_support(
+                CompilerInputProjection::from_issued_entries(&[child.clone(), hidden.clone()])
+                    .unwrap(),
+                explicit,
+                &mut PackageInterfaceValidation::default(),
+            )
+        };
+        let issuer = issue(explicit);
         let offer = issuer
             .native_offers()
             .iter()
@@ -4689,6 +4694,69 @@ fn type_import_reanchoring_preserves_only_the_issued_native_dependency() {
             offer.matches_direct_canonical_binding(hidden_id, canonical_id, &demoted),
             direct
         );
+        // Withdrawing the source role must have the same effect as retaining
+        // the carrier privately from the start, even before context finalization.
+        let partial = |ordinals: &[u32]| {
+            let groups = ordinals
+                .iter()
+                .map(|&original_ordinal| NativeGroupKey {
+                    artifact: hidden_id,
+                    original_ordinal,
+                })
+                .collect();
+            issue(
+                types
+                    .inventory()
+                    .admit_recovery_selection(types, vec![hidden.clone()], &groups)
+                    .unwrap(),
+            )
+        };
+        use NativeTransportMode::{Full, IssuedGroups};
+        for (source, mode, selected) in [
+            (issuer, Full, &[7, 9001][..]),
+            (partial(&[7]), IssuedGroups, &[7]),
+            (partial(&[]), IssuedGroups, &[]),
+        ] {
+            let before = draft(source.clone())
+                .capture_world_primary_inputs(producer)
+                .unwrap();
+            let before = &before.inputs.native_selection;
+            assert_eq!(
+                before.candidates.require_unique(owner).unwrap(),
+                Some(hidden_id)
+            );
+            let original = before.availability.issued_row(hidden_id).unwrap();
+            assert_eq!(original.mode, mode);
+            assert_eq!(
+                original.issued_ordinals(),
+                selected.iter().copied().collect()
+            );
+
+            let narrowed = source.for_source_owners(&BTreeSet::new()).unwrap();
+            assert_eq!(
+                narrowed.compiler_roles().get(owner).unwrap().original(),
+                None
+            );
+            let narrowed = draft(narrowed);
+            let received = narrowed.capture_world_primary_inputs(producer).unwrap();
+            let finished = narrowed
+                .finish()
+                .unwrap()
+                .capture_world_primary_inputs(producer)
+                .unwrap();
+            let expected_mode = if direct { mode } else { IssuedGroups };
+            for primary in [&received, &finished] {
+                let selection = &primary.inputs.native_selection;
+                let row = selection.availability.issued_row(hidden_id).unwrap();
+                assert_eq!(row.issued_ordinals(), original.issued_ordinals());
+                assert_eq!(row.mode, expected_mode);
+                assert_eq!(
+                    selection.candidates.require_unique(owner).unwrap(),
+                    direct.then_some(hidden_id),
+                    "role demotion must preserve eligibility only for the issued binding {selected:?}"
+                );
+            }
+        }
         let directory = tempfile::tempdir().unwrap();
         let snapshot = encoded_fixture_snapshot(&context);
         let acquired = capture_compiler_inventory(&context, &directory.path().join("products"));

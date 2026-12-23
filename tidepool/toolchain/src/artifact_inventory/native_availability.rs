@@ -3806,11 +3806,7 @@ impl IssuedNativeOffer {
         let NativeOfferBody::Full { qualification, .. } = &self.0.body else {
             return None;
         };
-        let role = role?;
-        (role.interface() == self.0.interface
-            && role
-                .original()
-                .is_none_or(|original| original == self.0.original)
+        (role?.matches_native_offer(self.0.original, self.0.interface, namespace)
             && qualification.matches_namespace(namespace))
         .then_some(qualification)
     }
