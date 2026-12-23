@@ -4770,22 +4770,8 @@ pub(crate) fn world_historical_value_transport_fixture(
         position: None,
     };
     assert_eq!(world.restoration.dependency_rows.len(), 2);
-    assert_live_type_candidate_history(
-        &world,
-        &[first_dependency.entry().clone()],
-        first
-            .type_interfaces()
-            .compiler_source_support()
-            .artifacts(),
-    )?;
-    assert_live_type_candidate_history(
-        &world,
-        &[second_dependency.entry().clone()],
-        second
-            .type_interfaces()
-            .compiler_source_support()
-            .artifacts(),
-    )?;
+    assert_live_type_candidate_history(&world, &[&first])?;
+    assert_live_type_candidate_history(&world, &[&second])?;
     assert!(world
         .restoration
         .dependency_rows
@@ -4823,16 +4809,23 @@ pub(crate) fn world_historical_value_transport_fixture(
 #[cfg(test)]
 fn assert_live_type_candidate_history(
     world: &CompilerWorld,
-    entries: &[Arc<crate::artifact_inventory::ArtifactEntry>],
-    issuance_inputs: &crate::artifact_inventory::ArtifactView,
+    issuers: &[&CheckedValueArtifact],
 ) -> Result<(), CompileError> {
-    use crate::artifact_inventory::{ArtifactInventory, ArtifactPayload};
+    use crate::artifact_inventory::{
+        ArtifactInventory, ArtifactInventoryFailure, ArtifactPayload, JoinedInterfaceRole,
+    };
+    let entries = issuers
+        .iter()
+        .flat_map(|issuer| issuer.type_product().dependencies().values())
+        .filter(|row| matches!(row.entry().payload, ArtifactPayload::Canonical(_)))
+        .map(|row| (row.entry().descriptor.id, row.entry()))
+        .collect::<BTreeMap<_, _>>();
     let empty_primary = crate::artifact_inventory::CompilerSourceSupport::empty();
     let primary = &empty_primary;
     let mut validation = crate::recovery_artifacts::PackageInterfaceValidation::default();
     let entries =
         entries
-            .iter()
+            .into_values()
             .map(|entry| {
                 let ArtifactPayload::Canonical(interface) = &entry.payload else {
                     unreachable!()
@@ -4932,10 +4925,54 @@ fn assert_live_type_candidate_history(
             "same-owner historical TYPE does not anchor a different finalized artifact"
         );
     }
-    // Physical re-admission needs the checked values' exact dependency
-    // custody, independently of the narrow live fallback namespace above.
-    let issuance = retained.retain_custody(issuance_inputs)?;
-    assert_eq!(namespace(&issuance), namespace(&retained));
+    // The fixed output batch retains both issuers' custody even after the
+    // last visible use. It does not extend the World's fallback namespace.
+    let mut issuance = retained.clone();
+    for issuer in issuers {
+        issuance = issuance.retain_custody(
+            issuer
+                .type_interfaces()
+                .compiler_source_support()
+                .artifacts(),
+        )?;
+    }
+    assert_eq!(namespace(&issuance), expected);
+    // An authored declaration can capture a value. Physical issuance must
+    // supply that exact TYPE input independently of SourceOriginal fallback.
+    for issuer in issuers {
+        for (binding, dependency) in issuer.type_product().dependencies() {
+            let entry = dependency.entry();
+            if !matches!(
+                entry.payload,
+                ArtifactPayload::Interface(_, JoinedInterfaceRole::ValueInterface)
+            ) {
+                continue;
+            }
+            let owner = &entry.descriptor.owner;
+            if !entries
+                .iter()
+                .any(|output| output.requirements.contains(owner))
+            {
+                continue;
+            }
+            assert!(
+                matches!(
+                    issuance.inventory().admit_shared(&issuance, entries.clone()),
+                    Err(CompileError::ArtifactInventory(error))
+                        if matches!(&error.failure, ArtifactInventoryFailure::MissingDependency { required, .. } if required == owner)
+                ),
+                "custody alone must not supply a captured TYPE input"
+            );
+            issuance = issuance.retain_type_issuance_candidate(
+                issuer.type_interfaces().compiler_source_support(),
+                owner,
+                *binding,
+                issuer.type_product(),
+            )?;
+            assert!(expected.insert(binding.artifact, *binding).is_none());
+        }
+    }
+    assert_eq!(namespace(&issuance), expected);
     let issued = issuance
         .inventory()
         .admit_shared(&issuance, entries.to_vec())?;
@@ -4943,7 +4980,7 @@ fn assert_live_type_candidate_history(
         assert_eq!(
             namespace(&issued).get(&id),
             Some(&binding),
-            "physical issuance reuses the live canonical binding"
+            "physical issuance reuses the exact selected TYPE binding"
         );
     }
     Ok(())
@@ -5012,36 +5049,8 @@ fn world_value_transport_fixture_rows(
         realization: Arc::new(Mutex::new(None)),
         position: None,
     });
-    let candidate_entries = first
-        .type_product()
-        .dependencies()
-        .values()
-        .chain(second.type_product().dependencies().values())
-        .filter(|row| {
-            matches!(
-                row.entry().payload,
-                crate::artifact_inventory::ArtifactPayload::Canonical(_)
-            )
-        })
-        .map(|row| (row.entry().descriptor.id, row.entry().clone()))
-        .collect::<BTreeMap<_, _>>()
-        .into_values()
-        .collect::<Vec<_>>();
-    // The offered output set is fixed across this visibility history. Its
-    // exact input custody comes from both checked issuers, even after a value
-    // leaves the World; that custody does not make it a live fallback choice.
-    let issuance_inputs = first
-        .type_interfaces()
-        .compiler_source_support()
-        .artifacts()
-        .retain_custody(
-            second
-                .type_interfaces()
-                .compiler_source_support()
-                .artifacts(),
-        )?;
     let assert_census = |world: &Arc<CompilerWorld>| -> Result<(), CompileError> {
-        assert_live_type_candidate_history(world, &candidate_entries, &issuance_inputs)?;
+        assert_live_type_candidate_history(world, &[&first, &second])?;
         let restoration = &world.restoration;
         let mut seen = BTreeSet::new();
         let mut expected = BTreeMap::<ArtifactBinding, u64>::new();
