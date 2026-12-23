@@ -110,18 +110,21 @@ fn restore_fixture_support_in_view(
     issued: &ExactDeclarationContext,
     view: ArtifactView,
 ) -> Result<crate::artifact_inventory::CompilerSourceSupport, CompileError> {
-    let offer_operation = std::sync::Arc::new(
-        tidepool_repr::execution_schema::InventoryOperation::new(Default::default()),
-    );
-    let mut offer_validation =
-        crate::recovery_artifacts::PackageInterfaceValidation::with_inventory(offer_operation);
+    let artifacts = view.retain_custody(issued.artifact_view())?;
+    restore_fixture_support_from_acquisition(issued, artifacts)
+}
+
+fn restore_fixture_support_from_acquisition(
+    issued: &ExactDeclarationContext,
+    artifacts: ArtifactView,
+) -> Result<crate::artifact_inventory::CompilerSourceSupport, CompileError> {
+    let mut offer_validation = PackageInterfaceValidation::default();
     issued
         .compiler_source_support()
         .native_availability()
         .validate_role_coverage(issued.compiler_source_support().compiler_roles())?;
     let decoded = encoded_fixture_snapshot(issued);
     let snapshot = decoded.snapshot();
-    let artifacts = view.retain_custody(issued.artifact_view())?;
     let recovered = crate::artifact_inventory::CompilerSourceSupport::authenticate_recorded_rows(
         artifacts,
         snapshot.recorded_rows(),
@@ -8689,6 +8692,12 @@ fn initial_private_native_offer_reaches_wire_without_lexical_or_instance_authori
     assert_eq!(row[4], text(hex(&native.owner().product_sha256)));
     assert!(row[6].as_array().unwrap().is_empty());
     assert_eq!(row[8], full_mode());
+    let decisions = request
+        .compiler_inputs()
+        .compiler_source_support()
+        .recorded_input_decisions();
+    let pinned = &decisions[&identity("fixture", "HiddenNative")];
+    assert_eq!(pinned.keys().copied().collect::<Vec<_>>(), [7, 9001]);
     assert!(request.groups.is_empty());
     assert_eq!(
         request
@@ -9365,26 +9374,51 @@ fn selected_authored_availability_preserves_exact_native_winner_histories() {
                 .inventory()
                 .admit_shared(&context.owner.facts.compiler_support.artifacts(), entries)
                 .unwrap();
-            let support = recover_fixture_compiler_support(
+            // Restoring the namespace alone would derive choices from the
+            // enlarged execution graph. Its group bindings have a different
+            // issuer even though the physical Original and interface match.
+            let issued = context.compiler_source_support();
+            let reopened = recover_fixture_compiler_support(
                 context.compiler_input_projection().clone(),
-                updated,
-                context
-                    .compiler_source_support()
-                    .native_offers()
-                    .iter()
-                    .cloned(),
+                updated.clone(),
+                issued.native_offers().iter().cloned(),
                 &mut offer_validation,
             )
             .unwrap()
-            .retain_normalized_availability(context.compiler_source_support().native_availability())
+            .retain_normalized_availability(issued.native_availability())
             .unwrap();
-            assert!(
-                same_availability_observations(
-                    support.native_availability(),
-                    context.compiler_source_support().native_availability()
-                ),
-                "recovered graph census must retain the recorded output permission row"
+            let unpinned = context
+                .clone()
+                .rebuild(|facts| facts.compiler_support = reopened);
+            let refusal = crate::artifacts::ModuleCandidateOffer::select_in_context(
+                PRODUCER,
+                &[],
+                &root.path().join("reopened-input"),
+                Arc::new(ExactCompileContext::new(Arc::new(unpinned))),
             );
+            let Err(CompileError::ArtifactInventory(error)) = refusal else {
+                panic!("a different group issuer cannot take the place of the recorded choice");
+            };
+            let Some(crate::artifact_inventory::NativeAdmissionRefusal::RootChoiceUnavailable {
+                chosen,
+            }) = error.native_refusal
+            else {
+                panic!("expected a refusal naming the unavailable choice: {error:?}");
+            };
+            assert_eq!(chosen.binding.artifact(), current_native);
+            assert!(updated.selected_native_binding_rows().1.contains(&chosen));
+            let prior = issued.recorded_input_decisions();
+            let winner = &prior[&identity("main", &module)][&chosen.original_ordinal];
+            assert_ne!(*winner, chosen);
+
+            let updated = updated
+                .retain_issued_offer_custody(issued.native_offers().iter().cloned())
+                .unwrap();
+            let support = restore_fixture_support_from_acquisition(&context, updated).unwrap();
+            assert_eq!(support.recorded_input_decisions(), prior);
+            assert!(support
+                .native_availability()
+                .same_recorded_facts(issued.native_availability()));
             context = context.rebuild(|facts| facts.compiler_support = support);
         }
         context.compiler_metadata_snapshot().unwrap();
@@ -9452,8 +9486,15 @@ fn selected_authored_availability_preserves_exact_native_winner_histories() {
         .unwrap();
         let rows = wire.as_array().unwrap()[6].as_array().unwrap();
         assert_eq!(rows.len(), 1);
+        let row = rows[0].as_array().unwrap();
+        assert_eq!(row[8], full_mode());
+        assert_eq!(row[9], text("compiler-original"));
+        assert!(
+            row[6].as_array().unwrap().is_empty(),
+            "the physical groups belong to a different issuer"
+        );
         assert_eq!(
-            &rows[0].as_array().unwrap()[..5],
+            &row[..5],
             &[
                 text(&current.owner().unit),
                 text(&current.owner().module),

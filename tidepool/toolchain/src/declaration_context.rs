@@ -5469,6 +5469,23 @@ impl NativeCensus {
             if row.mode == NativeTransportMode::Full
                 && selected.groups.len() != row.original.native_group_ordinals.len()
             {
+                if let Some(chosen) = row
+                    .original
+                    .native_group_ordinals
+                    .iter()
+                    .filter(|&ordinal| !selected.groups.contains_key(ordinal))
+                    .find_map(|ordinal| decision.binding(*ordinal))
+                {
+                    return Err(crate::artifact_inventory::native_admission_failure(
+                        NativeGroupKey {
+                            artifact: id,
+                            original_ordinal: chosen.original_ordinal,
+                        },
+                        crate::artifact_inventory::NativeAdmissionRefusal::RootChoiceUnavailable {
+                            chosen,
+                        },
+                    ));
+                }
                 return Err(failure(
                     "Full compiler carrier lacks directly issued groups",
                 ));
