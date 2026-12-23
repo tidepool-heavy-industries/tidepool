@@ -41,6 +41,11 @@ import Tidepool.DependencyEvidence
 import Tidepool.Session (isReservedSessionModuleName)
 import Tidepool.Timing (emitCount, readTimingEnabled)
 
+-- The acquired path of the generated source belongs to the source observation.
+-- The graph keeps the source text and its @generated-source evidence.
+executionSourceVersion :: Word
+executionSourceVersion = 2
+
 -- Match the certified graph inventory bound in tidepool-toolchain. Metadata
 -- and candidate manifests retain their separate four MiB envelopes.
 executionSourceGraphBytesLimit :: Int
@@ -103,7 +108,7 @@ data ExecutionSourceGraph = ExecutionSourceGraph
   , executionGraphProducer :: String
   , executionGraphSemantic :: Maybe String
   , executionGraphIncludes :: [FilePath]
-  , executionGeneratedOrigin :: (FilePath, String)
+  , executionGeneratedSource :: String
   , executionGraphEvidence :: DependencyEvidence
   , executionGraphOwners :: [ExecutionSourceOwner]
   , executionGraphExactImports :: [((String, String), [(String, String)])]
@@ -158,7 +163,7 @@ data ExecutionSourceRecipe = ExecutionSourceRecipe
   { recipeProducer :: String
   , recipeSemantic :: Maybe String
   , recipeIncludes :: [FilePath]
-  , recipeGeneratedOrigin :: (FilePath, String)
+  , recipeGeneratedSource :: String
   , recipeEvidence :: DependencyEvidence
   , recipeOwners :: [ExecutionSourceOwner]
   , recipeExactImports :: [((String, String), [(String, String)])]
@@ -181,7 +186,7 @@ issueExecutionSourceRecipe recipe
   where
     evidence = recipeEvidence recipe
     limit = executionSourceGraphBytesLimit
-    generatedSource = TE.encodeUtf8 (T.pack (snd (recipeGeneratedOrigin recipe)))
+    generatedSource = TE.encodeUtf8 (T.pack (recipeGeneratedSource recipe))
     ownerKeys = map (executionIdentityKey . executionOwnerIdentity) (recipeOwners recipe)
     ownerSet = Set.fromList ownerKeys
     sourceOwners = Set.fromList [(dependencyModuleUnit node,dependencyModuleName node)
@@ -225,11 +230,10 @@ issueExecutionSourceRecipe recipe
       ProductInterfaceOnly -> "interface_only"
       ProductMissingInterface -> "missing_interface"
       ProductProjectionRejected -> "projection_rejected"
-    encoding = encodeListLen 11 <> text' "TPEXECUTIONSOURCE" <> encodeWord 1
+    encoding = encodeListLen 11 <> text' "TPEXECUTIONSOURCE" <> encodeWord executionSourceVersion
       <> text' "tidepool-ghc-pipeline-v1" <> text' (recipeProducer recipe)
       <> optional' text' (recipeSemantic recipe) <> list text' (recipeIncludes recipe)
-      <> (let (path, source) = recipeGeneratedOrigin recipe
-          in encodeListLen 2 <> text' path <> text' source)
+      <> text' (recipeGeneratedSource recipe)
       <> encodeListLen 6 <> encodeBool (dependencyCacheSafe evidence)
       <> encodeBool (dependencySelectionComplete evidence)
       <> list (\source -> encodeListLen 2 <> text' (dependencySourcePath source)
@@ -648,13 +652,11 @@ decodeGraph body = do
   magic <- text
   version <- decodeWord
   profile <- text
-  unless (magic == "TPEXECUTIONSOURCE" && version == 1
+  unless (magic == "TPEXECUTIONSOURCE" && version == executionSourceVersion
       && profile == "tidepool-ghc-pipeline-v1") (fail "unsupported original execution graph")
   producer <- digestField
   semantic <- optional digestField
   includes <- bounded 4096 absolute
-  array 2
-  origin <- absolute
   source <- sourceText
   array 6
   safe <- decodeBool
@@ -711,7 +713,7 @@ decodeGraph body = do
   unless (not (null sources) && not (null modules) && not (null owners))
     (fail "empty original execution source proof")
   let evidence = DependencyEvidence safe complete sources resolutions packages modules
-  pure (ExecutionSourceGraph body producer semantic includes (origin,source) evidence owners exactImports roots)
+  pure (ExecutionSourceGraph body producer semantic includes source evidence owners exactImports roots)
 
 withEdgeBudget :: Int -> Int -> (Int -> Decoder s (a, Int)) -> Decoder s [a]
 withEdgeBudget limit budget item = do

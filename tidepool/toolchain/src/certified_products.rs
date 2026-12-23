@@ -15828,7 +15828,6 @@ fn certify_products_with_support(
                         ),
                     semantic_sha256: exact.map(|admission| admission.product_context_digest()),
                     include,
-                    source_path: fresh_input_path,
                     source: final_target_source,
                     evidence: completed_source
                         .ordinary()
@@ -35675,13 +35674,10 @@ pub(crate) mod tests {
     }
 
     fn cached_dependency_graph(
-        root: &Path,
         evidence: &DependencyEvidence,
         mut owners: Vec<CachedHomeOwner>,
     ) -> Arc<crate::execution_source::CertifiedExecutionSourceGraph> {
         use crate::execution_source::{ExecutionSourceAdmission, ExecutionSourceGraphInput};
-        let source_path = root.join("Target.hs");
-        std::fs::write(&source_path, "target").unwrap();
         owners.push(CachedHomeOwner {
             unit: "main".into(),
             module: "Target".into(),
@@ -35703,7 +35699,6 @@ pub(crate) mod tests {
                 ),
                 semantic_sha256: None,
                 include: &[],
-                source_path: &source_path,
                 source: "target",
                 evidence,
                 exact_imports: &BTreeMap::new(),
@@ -35732,7 +35727,6 @@ pub(crate) mod tests {
         let a_key = ("main".into(), "A".into());
         let b_key = ("main".into(), "B".into());
         let b_graph = cached_dependency_graph(
-            root.path(),
             &candidates.by_owner[&b_key].evidence,
             vec![b.owner().clone()],
         );
@@ -35805,11 +35799,7 @@ pub(crate) mod tests {
         let imports = BTreeMap::from([(identity("A"), vec![identity("B")])]);
         let a_owner = candidates.by_owner[&a_key].owner.clone();
         let a_evidence = candidates.by_owner[&a_key].evidence.clone();
-        let graph = cached_dependency_graph(
-            root.path(),
-            &a_evidence,
-            vec![a_owner.clone(), b.owner().clone()],
-        );
+        let graph = cached_dependency_graph(&a_evidence, vec![a_owner.clone(), b.owner().clone()]);
         assert_ne!(graph.digest(), b_graph.digest());
         candidates
             .by_owner
@@ -35923,8 +35913,7 @@ pub(crate) mod tests {
                 1 => changed.skinny_iface_sha256 = [9; 32],
                 _ => changed.product_sha256 = [9; 32],
             }
-            let graph =
-                cached_dependency_graph(root.path(), &a_evidence, vec![a_owner.clone(), changed]);
+            let graph = cached_dependency_graph(&a_evidence, vec![a_owner.clone(), changed]);
             candidates
                 .by_owner
                 .get_mut(&a_key)
@@ -36198,7 +36187,7 @@ pub(crate) mod tests {
                     crate::execution_source::ExecutionSourceGraphInput {
                         producer: crate::artifact_inventory::CanonicalProducerIdentity::from_producer_bytes(&producer),
                         semantic_sha256: Some(request.semantic_sha256), include: &include,
-                        source_path: &input, source, evidence: &admitted,
+                        source, evidence: &admitted,
                         exact_imports: exact.source().exact_imports(), owners: &owners,
                         fresh_owners: &fresh, retained_sources: &BTreeMap::new(), packages: &BTreeMap::new(),
                     }).unwrap() else { panic!("complete fixture source recipe") };
@@ -36272,12 +36261,14 @@ pub(crate) mod tests {
         );
         assert_eq!(selected.by_owner.len(), 1);
         if recompile_fresh {
-            // A new transaction can produce the exact same native owner. Its
-            // source recipe belongs to that transaction, not the offered record.
+            // Changing the generated target leaves Fresh's native owner unchanged.
+            // Its replay graph must still capture the new target text.
+            let source = "module Target where\nvalue = ()";
             let new_input = root.path().join("TargetAgain.hs");
             std::fs::write(&new_input, source).unwrap();
             let mut new_worker = admitted.clone();
             new_worker.sources[1].path = new_input.clone();
+            new_worker.sources[1].sha256 = hex(&sha(source.as_bytes()));
             let new_evidence_bytes = serde_json::to_vec(&new_worker).unwrap();
             let mut new_receipt = fresh_receipt.clone();
             new_receipt.modules[0].dependency_witness_sha256 = sha(&new_evidence_bytes);
@@ -36305,8 +36296,6 @@ pub(crate) mod tests {
             assert_ne!(graph.digest(), original_graph.digest());
             assert!(graph.required_original_graphs(product.owner()).is_empty());
 
-            let mut incomplete = admitted.clone();
-            incomplete.selection_complete = false;
             new_worker.selection_complete = false;
             let incomplete_bytes = serde_json::to_vec(&new_worker).unwrap();
             new_receipt.modules[0].dependency_witness_sha256 = sha(&incomplete_bytes);
@@ -38402,7 +38391,6 @@ pub(crate) mod tests {
                 producer: CanonicalProducerIdentity::from_producer_bytes(&producer),
                 semantic_sha256: Some(request.semantic_sha256),
                 include: &include,
-                source_path: &input,
                 source,
                 evidence: &admitted,
                 exact_imports: source_admission.exact_imports(),

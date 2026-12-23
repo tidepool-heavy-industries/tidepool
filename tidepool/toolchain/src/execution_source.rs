@@ -25,6 +25,7 @@ pub(crate) const GRAPH_BYTES_LIMIT: usize = 64 << 20;
 pub(crate) const SOURCE_BYTES_LIMIT: usize = 32 << 20;
 const OWNER_LIMIT: usize = 4096;
 const EDGE_LIMIT: usize = 65536;
+const GRAPH_VERSION: u32 = 2;
 const PROFILE: &str = "tidepool-ghc-pipeline-v1";
 
 /// Untrusted canonical source-selection claims carry no native execution owner.
@@ -671,7 +672,6 @@ pub(crate) struct ExecutionSourceGraphInput<'a> {
     pub producer: crate::artifact_inventory::CanonicalProducerIdentity,
     pub semantic_sha256: Option<[u8; 32]>,
     pub include: &'a [PathBuf],
-    pub source_path: &'a Path,
     pub source: &'a str,
     pub evidence: &'a DependencyEvidence,
     pub exact_imports: &'a BTreeMap<ExactModuleIdentity, Vec<ExactModuleIdentity>>,
@@ -802,8 +802,6 @@ fn test_graph_with_interfaces_for_producer(
     producer: crate::artifact_inventory::CanonicalProducerIdentity,
 ) -> (Arc<CertifiedExecutionSourceGraph>, Vec<CachedHomeOwner>) {
     let source = "module Input where\nvalue = 1\n";
-    let input = root.join("Input.hs");
-    std::fs::write(&input, source).unwrap();
     let mut sources = vec![SourceEvidence {
         path: "@generated-source".into(),
         sha256: hex(&Sha256::digest(source.as_bytes()).into()),
@@ -862,7 +860,6 @@ fn test_graph_with_interfaces_for_producer(
         producer,
         semantic_sha256: Some([8; 32]),
         include: &[],
-        source_path: &input,
         source,
         evidence: &evidence,
         exact_imports: &exact,
@@ -887,6 +884,80 @@ fn test_graph_with_interfaces_for_producer(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn replay_graph_distinguishes_authored_sources_from_generated_locations() {
+        let root = tempfile::tempdir().unwrap();
+        let (original, owners) = test_graph(root.path());
+        let wire = GraphWire::decode(original.bytes()).unwrap();
+        let fresh = owners
+            .iter()
+            .map(|owner| ExactModuleIdentity {
+                unit: owner.unit.clone(),
+                module: owner.module.clone(),
+            })
+            .collect();
+        let issue = |generated: &Path, authored: &Path| {
+            std::fs::write(generated, &wire.source).unwrap();
+            let mut worker = wire.evidence.clone();
+            for source in &mut worker.sources {
+                if source.path == Path::new(crate::cache::GENERATED_SOURCE) {
+                    source.path = generated.into();
+                } else if source.path == root.path().join("A.hs") {
+                    source.path = authored.into();
+                }
+            }
+            for module in &mut worker.modules {
+                if module.is_generated_source() {
+                    module.source = generated.into();
+                } else if module.module == "A" {
+                    module.source = authored.into();
+                }
+            }
+            let evidence = DependencyEvidence::from_worker(
+                &serde_json::to_vec(&worker).unwrap(),
+                generated,
+                &wire.source,
+            )
+            .unwrap();
+            let ExecutionSourceAdmission::Available(graph) =
+                CertifiedExecutionSourceGraph::admit(ExecutionSourceGraphInput {
+                    producer:
+                        crate::artifact_inventory::CanonicalProducerIdentity::from_test_sha256(
+                            wire.producer_sha256,
+                        ),
+                    semantic_sha256: wire.semantic_sha256,
+                    include: &wire.include,
+                    source: &wire.source,
+                    evidence: &evidence,
+                    exact_imports: &BTreeMap::new(),
+                    owners: &owners,
+                    fresh_owners: &fresh,
+                    retained_sources: &BTreeMap::new(),
+                    packages: &BTreeMap::new(),
+                })
+                .unwrap()
+            else {
+                panic!("complete source evidence must issue a replay graph");
+            };
+            graph
+        };
+        let scratch = tempfile::tempdir().unwrap();
+        let generated = scratch.path().join("Input.hs");
+        let authored = root.path().join("A.hs");
+        let first = issue(&generated, &authored);
+        drop(scratch);
+        let relocated = root.path().join("a-different-transaction");
+        std::fs::create_dir(&relocated).unwrap();
+        let moved = relocated.join("Input.hs");
+        let second = issue(&moved, &authored);
+        assert_eq!(first.digest(), second.digest());
+        assert_eq!(first.bytes(), second.bytes());
+
+        let changed = relocated.join("A.hs");
+        std::fs::copy(&authored, &changed).unwrap();
+        assert_ne!(first.digest(), issue(&moved, &changed).digest());
+    }
 
     #[test]
     fn issued_recipe_preserves_source_package_closure_and_rejects_native_projection_or_tampering() {
@@ -923,7 +994,6 @@ mod tests {
             ),
             semantic_sha256: wire.semantic_sha256,
             include: &wire.include,
-            source_path: &wire.source_path,
             source: &wire.source,
             evidence: &wire.evidence,
             exact_imports: &imports,
@@ -1183,9 +1253,14 @@ mod tests {
         let mut wire = GraphWire::decode(graph.bytes()).unwrap();
         wire.evidence.cache_safe = false;
         assert!(CertifiedExecutionSourceGraph::recover(wire.encode().unwrap()).is_err());
-        wire.evidence.cache_safe = true;
-        wire.version = 2;
-        assert!(CertifiedExecutionSourceGraph::recover(wire.encode().unwrap()).is_err());
+
+        // Refuse an older version even when all fields still have the current shape.
+        let mut fields: Vec<ciborium::value::Value> =
+            ciborium::de::from_reader(graph.bytes()).unwrap();
+        fields[1] = 1_u32.into();
+        let mut old = Vec::new();
+        ciborium::ser::into_writer(&fields, &mut old).unwrap();
+        assert!(CertifiedExecutionSourceGraph::recover(old).is_err());
         assert!(CertifiedExecutionSourceGraph::recover(b"malformed".to_vec()).is_err());
     }
 
@@ -1268,7 +1343,6 @@ mod tests {
                 ),
                 semantic_sha256: wire.semantic_sha256,
                 include,
-                source_path: &wire.source_path,
                 source: &wire.source,
                 evidence: &wire.evidence,
                 exact_imports: &exact,
@@ -1385,7 +1459,6 @@ mod tests {
                 ),
                 semantic_sha256: wire.semantic_sha256,
                 include: &wire.include,
-                source_path: &wire.source_path,
                 source: &wire.source,
                 evidence: &wire.evidence,
                 exact_imports: &BTreeMap::new(),
@@ -1656,15 +1729,13 @@ pub(crate) struct CertifiedExecutionSourceGraph {
     retained_graphs: BTreeMap<(String, String), (CachedHomeOwner, [u8; 32])>,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug)]
 struct GraphWire {
-    version: u32,
-    profile: String,
     producer_sha256: [u8; 32],
     semantic_sha256: Option<[u8; 32]>,
     include: Vec<PathBuf>,
-    source_path: PathBuf,
+    // Acquisition has already bound the input path to @generated-source.
+    // Authored dependency and search paths stay in the evidence.
     source: String,
     evidence: DependencyEvidence,
     exact_imports: Vec<ExactImportsWire>,
@@ -1842,7 +1913,7 @@ type GraphEncoding = (
     String,
     Option<String>,
     BoundedVec<String, OWNER_LIMIT>,
-    (String, String),
+    String,
     EvidenceEncoding,
     BoundedVec<OwnerEncoding, OWNER_LIMIT>,
     BoundedVec<ExactEncoding, OWNER_LIMIT>,
@@ -1962,15 +2033,15 @@ impl GraphWire {
         }
         let encoding: GraphEncoding = (
             "TPEXECUTIONSOURCE".into(),
-            self.version,
-            self.profile.clone(),
+            GRAPH_VERSION,
+            PROFILE.into(),
             hex(&self.producer_sha256),
             self.semantic_sha256.as_ref().map(hex),
             self.include
                 .iter()
                 .map(|path| path_text(path))
                 .collect::<Result<_, _>>()?,
-            (path_text(&self.source_path)?, self.source.clone()),
+            self.source.clone(),
             (
                 evidence.cache_safe,
                 evidence.selection_complete,
@@ -2074,7 +2145,7 @@ impl GraphWire {
             producer,
             semantic,
             include,
-            (source_path, source),
+            source,
             evidence,
             owners,
             exact,
@@ -2084,17 +2155,17 @@ impl GraphWire {
         if cursor.position() != bytes.len() as u64 || tag != "TPEXECUTIONSOURCE" {
             return Err(failure("encoding or tag"));
         }
+        if version != GRAPH_VERSION || profile != PROFILE {
+            return Err(failure("unsupported graph version or profile"));
+        }
         let (cache_safe, selection_complete, sources, resolutions, modules, package_names) =
             evidence;
         let qualifier =
             |text: String| ImportQualifier::try_from(text).map_err(|_| failure("import qualifier"));
         Ok(Self {
-            version,
-            profile,
             producer_sha256: parse_digest(&producer)?,
             semantic_sha256: semantic.as_deref().map(parse_digest).transpose()?,
             include: include.into_iter().map(PathBuf::from).collect(),
-            source_path: source_path.into(),
             source,
             evidence: DependencyEvidence {
                 version: 4,
@@ -2230,8 +2301,10 @@ impl CertifiedExecutionSourceGraph {
                 ExecutionSourceUnavailable::LimitExceeded,
             ));
         }
-        let paths = std::iter::once(input.source_path)
-            .chain(input.include.iter().map(PathBuf::as_path))
+        let paths = input
+            .include
+            .iter()
+            .map(PathBuf::as_path)
             .chain(
                 input
                     .evidence
@@ -2288,12 +2361,9 @@ impl CertifiedExecutionSourceGraph {
             .collect::<Vec<_>>();
         owners.sort_by(|left, right| (&left.unit, &left.module).cmp(&(&right.unit, &right.module)));
         let wire = GraphWire {
-            version: 1,
-            profile: PROFILE.into(),
             producer_sha256: input.producer.sha256(),
             semantic_sha256: input.semantic_sha256,
             include,
-            source_path: input.source_path.to_path_buf(),
             source: input.source.to_owned(),
             evidence: input.evidence.clone(),
             exact_imports: input
@@ -2365,7 +2435,6 @@ impl CertifiedExecutionSourceGraph {
             || !input.evidence.selection_complete
             || wire.producer_sha256 != input.producer.sha256()
             || wire.semantic_sha256 != input.semantic_sha256
-            || wire.source_path != input.source_path
             || wire.source != input.source
             || crate::module_candidates::context_paths(input.include).as_ref()
                 != Some(&wire.include)
@@ -2705,10 +2774,7 @@ impl GraphWire {
         imports
     }
     fn validate(&self) -> Result<(), CompileError> {
-        if self.version != 1
-            || self.profile != PROFILE
-            || self.producer_sha256 == [0; 32]
-            || !self.source_path.is_absolute()
+        if self.producer_sha256 == [0; 32]
             || self.source.len() > SOURCE_BYTES_LIMIT
             || self.include.len() > OWNER_LIMIT
             || self.include.iter().any(|root| !root.is_absolute())
