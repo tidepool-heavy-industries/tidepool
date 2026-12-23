@@ -268,7 +268,7 @@ pub(super) struct PreparedDeclarationPublication {
     pub(super) generation: Generation,
     pub(super) joined: JoinedDeclaration,
     pub(super) declared_names: Vec<String>,
-    pub(super) source_domain_owners: Vec<tidepool_repr::execution_schema::CachedHomeOwner>,
+    pub(super) source_domain_owners: Vec<tidepool_repr::execution_schema::HomeCodeOwner>,
     native_sources: Vec<Arc<super::resident::AuthoredNativeSource>>,
 }
 
@@ -1593,7 +1593,7 @@ impl AcceptedDeclarationPublication {
             .intent
             .writes()
             .iter()
-            .map(|write| write.evidence.product().owner().clone())
+            .map(|write| write.evidence.product().home_code_owner())
             .collect();
         let native_sources = base
             .intent

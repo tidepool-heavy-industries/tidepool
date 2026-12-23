@@ -2713,7 +2713,10 @@ fn prior_source_home_links_bind_first_packagefree_and_packageful_targets() {
                 ),
                 "both demands must link the actual group issued at item 2"
             );
-            assert_eq!(body.owner(), exact.owner());
+            assert_eq!(exact.owner(), promoted.owner());
+            assert_eq!(acquired.home_code_owner(), Some(body.owner()));
+            assert_eq!(body.owner(), &promoted.home_code_owner());
+            assert_eq!(body.fragment_sha256(), exact.group().fragment_sha256());
             assert_eq!(body.original_ordinal(), exact.group().original_ordinal());
             packages += acquired.imports().filter(|import| matches!(import, AcquiredNativeImport::Code { acquired, .. } if matches!(acquired.code().body(), NativeCodeBody::Package(_)))).count();
         }

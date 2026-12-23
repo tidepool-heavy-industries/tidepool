@@ -334,8 +334,8 @@ mod tests {
     use crate::scope::{ScopeId, ScopeTree};
     use crate::suspension::RealmId;
     use tidepool_repr::execution_schema::{
-        testing, Atom, CachedHomeOwner, CertifiedGroup, ExprFrame, GlobalDecl, GlobalId, Group,
-        HeapBinding, HeapRhs, ImportOwner, ModuleVersion, PackageCodeOwner, PackageGroupCode,
+        testing, Atom, CertifiedGroup, ExprFrame, GlobalDecl, GlobalId, Group, HeapBinding,
+        HeapRhs, HomeCertificate, HomeCodeOwner, ImportOwner, PackageCodeOwner, PackageGroupCode,
         ResultContract, RuntimeRep, SignatureId, TopBinding, UpdatePolicy, ValueId, ValueRef,
         WireProgram,
     };
@@ -385,19 +385,17 @@ mod tests {
         package
     }
 
-    fn home_owner(version: u8) -> CachedHomeOwner {
-        CachedHomeOwner {
+    fn home_owner(certificate: u8) -> HomeCodeOwner {
+        HomeCodeOwner {
             unit: "fixture".into(),
             module: "Fixture".into(),
-            module_version: ModuleVersion([version; 32]),
-            skinny_iface_sha256: [2; 32],
-            product_sha256: [3; 32],
+            certificate: HomeCertificate([certificate; 32]),
         }
     }
 
     fn home_image(
         wire: WireProgram,
-        owner: CachedHomeOwner,
+        owner: HomeCodeOwner,
         ordinal: u32,
     ) -> Arc<PreparedNativeCode> {
         let code = CertifiedGroup::admit(
@@ -510,7 +508,7 @@ mod tests {
         .unwrap()
     }
 
-    fn home_literal(bytes: &[u8], owner: CachedHomeOwner, ordinal: u32) -> Arc<PreparedNativeCode> {
+    fn home_literal(bytes: &[u8], owner: HomeCodeOwner, ordinal: u32) -> Arc<PreparedNativeCode> {
         let mut wire = testing::wire_program();
         let Group::NonRecursive(top) = &mut wire.bindings[0] else {
             unreachable!()
@@ -544,12 +542,12 @@ mod tests {
         else {
             panic!("HOME fixture")
         };
-        let version = source_body.owner().module_version.clone();
+        let certificate = source_body.owner().certificate;
         let code = CertifiedGroup::admit(
             owner,
             testing::projected_group(wire, 8).unwrap(),
             vec![ImportOwner::Source {
-                version: version.clone(),
+                certificate,
                 binder: binder.clone(),
             }],
         )
@@ -558,7 +556,7 @@ mod tests {
         CompiledProgram::prepare_source_group_code(
             &code,
             &[Some(crate::prepared_program::LiteralOwner::Source {
-                version,
+                certificate,
                 binder,
             })],
             &Default::default(),
@@ -1325,6 +1323,86 @@ mod tests {
         machine.unpin(group.program());
         release_scope(&mut table, &mut machine, &mut tree, scope);
         release_scope(&mut table, &mut machine, &mut tree, foreign_scope);
+        machine.collect_major(machine.quiesce().unwrap()).unwrap();
+        assert_eq!(machine.residency().programs, 0);
+    }
+
+    #[test]
+    fn home_literal_slots_require_the_acquired_certificate_and_caller_domain() {
+        let first = home_literal(b"same", home_owner(1), 3);
+        let reissued = home_literal(b"same", home_owner(2), 3);
+        let fragment = |image: &PreparedNativeCode| {
+            let tidepool_repr::native_code::NativeCodeBody::Home(home) = image.code().body() else {
+                panic!("HOME literal")
+            };
+            *home.fragment_sha256()
+        };
+        assert_eq!(fragment(&first), fragment(&reissued));
+        assert_ne!(first.code().id(), reissued.code().id());
+
+        let mut tree = ScopeTree::new();
+        let left = tree.mint_isolated();
+        let right = tree.mint_isolated();
+        let mut table = BindingTable::new();
+        let mut machine = PreparedMachine::empty(PreparedMachineOptions {
+            nursery_bytes: 4096,
+        })
+        .unwrap();
+        // Each coordinate differs from its neighbor by just one fact. Equal
+        // code can share the first image across scopes, never its witnesses.
+        let slots = [(left, &first), (right, &first), (right, &reissued)];
+        let permits = slots.map(|(scope, image)| permit(&mut table, &tree, scope, image, 0));
+        let installed = machine
+            .install_shared_batch(
+                slots
+                    .iter()
+                    .map(|(_, image)| BatchProgram {
+                        image: image.image().clone(),
+                        imports: vec![],
+                    })
+                    .collect(),
+            )
+            .unwrap();
+        for &program in &installed {
+            machine.pin(program).unwrap();
+        }
+        let publication = machine
+            .prepare_world_native_slot_publication(
+                permits
+                    .iter()
+                    .cloned()
+                    .zip(installed.iter().copied().map(GroupInstanceId::from))
+                    .collect(),
+            )
+            .unwrap();
+        for scope in [left, right] {
+            table
+                .register_source_instances_in_domains(&tree, scope, vec![], &machine)
+                .ok()
+                .unwrap();
+        }
+        machine.commit_world_native_slots(publication);
+        for (index, selected) in permits.iter().enumerate() {
+            let witness = machine
+                .lookup_world_native_slot(selected, None)
+                .unwrap()
+                .unwrap();
+            assert_eq!(witness.instance().program(), installed[index]);
+            for (candidate, permit) in permits.iter().enumerate() {
+                assert_eq!(
+                    machine
+                        .world_native_literal_import(&witness, permit)
+                        .is_ok(),
+                    index == candidate
+                );
+            }
+        }
+        for program in installed {
+            assert!(machine.unpin(program));
+        }
+        for scope in [left, right] {
+            release_scope(&mut table, &mut machine, &mut tree, scope);
+        }
         machine.collect_major(machine.quiesce().unwrap()).unwrap();
         assert_eq!(machine.residency().programs, 0);
     }

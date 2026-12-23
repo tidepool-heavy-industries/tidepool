@@ -5,8 +5,8 @@ use super::*;
 use crate::binding_table::cost_tests::measure;
 use std::hint::black_box;
 use tidepool_repr::execution_schema::{
-    link_program, testing, CachedHomeOwner, GlobalDecl, Group, HeapRhs, ImportOwner,
-    MachineImports, ModuleVersion, RuntimeRep, ValueId,
+    link_program, testing, GlobalDecl, Group, HeapRhs, HomeCertificate, HomeCodeOwner, ImportOwner,
+    MachineImports, RuntimeRep, ValueId,
 };
 use tidepool_repr::SessionVarId;
 
@@ -75,12 +75,10 @@ fn certified_group_machine_local_owner_fragmentation_cost_matrix() {
             required_generation: Some(1),
         });
         let group = testing::projected_group(wire, 0).unwrap();
-        let owner = CachedHomeOwner {
+        let owner = HomeCodeOwner {
             unit: "fixture".into(),
             module: "Fixture".into(),
-            module_version: ModuleVersion([21; 32]),
-            skinny_iface_sha256: [22; 32],
-            product_sha256: [23; 32],
+            certificate: HomeCertificate([21; 32]),
         };
         let groups = (0..n)
             .map(|id| {

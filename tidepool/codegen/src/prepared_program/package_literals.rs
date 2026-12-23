@@ -8,7 +8,7 @@ use super::{
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use tidepool_repr::execution_schema::{
-    CachedHomeOwner, CertifiedGroup, CertifiedGroupCode, DefinitionsView, GlobalId, Group, HeapRhs,
+    CertifiedGroup, CertifiedGroupCode, DefinitionsView, GlobalId, Group, HeapRhs, HomeCodeOwner,
     ImportOwner, RuntimeRep, SymbolIdentity, ValueId,
 };
 
@@ -41,8 +41,9 @@ pub struct SourceLiteral {
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub(super) struct SourceLiteralOwner {
-    owner: CachedHomeOwner,
+    owner: HomeCodeOwner,
     original_ordinal: u32,
+    fragment_sha256: [u8; 32],
     binder: SourceBinder,
 }
 
@@ -55,7 +56,7 @@ pub(super) enum ImageOrigin {
         interface_digest: [u8; 32],
     },
     Home {
-        owner: CachedHomeOwner,
+        owner: HomeCodeOwner,
         ordinal: u32,
     },
     HomeBytes {
@@ -77,8 +78,9 @@ impl ImageOrigin {
                     source: Arc::new(SourceLiteralOwner {
                         owner: group.owner().clone(),
                         original_ordinal: group.original_ordinal(),
+                        fragment_sha256: *group.fragment_sha256(),
                         binder: SourceBinder {
-                            version: group.owner().module_version.clone(),
+                            certificate: group.owner().certificate,
                             binder: binder.clone(),
                         },
                     }),
@@ -101,7 +103,7 @@ impl ImageOrigin {
 }
 
 impl CompiledProgram {
-    pub(super) fn certified_source(&self) -> Option<(&CachedHomeOwner, u32)> {
+    pub(super) fn certified_source(&self) -> Option<(&HomeCodeOwner, u32)> {
         match &self.origin {
             ImageOrigin::Home { owner, ordinal } => Some((owner, *ordinal)),
             ImageOrigin::HomeBytes { source, .. } => Some((&source.owner, source.original_ordinal)),
@@ -169,7 +171,7 @@ impl LiteralImport {
 #[derive(Clone, Debug)]
 pub enum LiteralOwner {
     Source {
-        version: tidepool_repr::execution_schema::ModuleVersion,
+        certificate: tidepool_repr::execution_schema::HomeCertificate,
         binder: SymbolIdentity,
     },
     Package {
@@ -183,8 +185,11 @@ pub enum LiteralOwner {
 impl LiteralOwner {
     fn from_import(owner: &ImportOwner) -> Option<Self> {
         match owner {
-            ImportOwner::Source { version, binder } => Some(Self::Source {
-                version: version.clone(),
+            ImportOwner::Source {
+                certificate,
+                binder,
+            } => Some(Self::Source {
+                certificate: *certificate,
                 binder: binder.clone(),
             }),
             ImportOwner::Package {
@@ -253,9 +258,13 @@ impl GroupPackageLiterals {
                     GlobalRefusalPhase::NonReferenceRepresentation,
                 )
             };
-            if let Some(LiteralOwner::Source { version, binder }) = owner {
+            if let Some(LiteralOwner::Source {
+                certificate,
+                binder,
+            }) = owner
+            {
                 let key = SourceBinder {
-                    version: version.clone(),
+                    certificate: *certificate,
                     binder: binder.clone(),
                 };
                 let literal = sources.get(&key).ok_or_else(missing)?;
@@ -264,7 +273,7 @@ impl GroupPackageLiterals {
                     || declaration.required_generation.is_some()
                     || binder != &declaration.identity
                     || literal.source.binder != key
-                    || literal.source.owner.module_version != *version
+                    || literal.source.owner.certificate != *certificate
                     || literal.source.owner.unit != binder.unit
                     || literal.source.owner.module != binder.module
                 {

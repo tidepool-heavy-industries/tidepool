@@ -543,8 +543,7 @@ fn materialization_retraction_attaches_authored_owner_before_publication() {
         .certified_authored_at(generation)
         .unwrap()
         .product()
-        .owner()
-        .clone();
+        .home_code_owner();
     complete_recovery_cell(&mut world, &admission, "let existing = (7 :: Int)");
     complete_recovery_cell(&mut world, &admission, "let answer = (42 :: Int)");
     let previous = world.resident.run_context();

@@ -59,7 +59,7 @@ struct Entries {
 }
 
 /// Distinct content domains share one weak registry and one flight protocol.
-/// A certified group key includes its exact home/version, original ordinal,
+/// A certified group key includes its exact HOME certificate, original ordinal,
 /// neutral definitions and declared import contracts. Machine-local owner
 /// ids and handles are checked at installation and cannot fragment this key.
 #[derive(Clone, Eq, Hash, PartialEq)]
@@ -264,30 +264,19 @@ impl Drop for Observation<'_> {
         if let Some(group) = self.group {
             // Borrow exact source facts from this lookup key. No prepared graph
             // is cloned or serialized to observe the association.
+            use tidepool_repr::native_code::DiagnosticDigest;
             let owner = group.owner();
             tracing::debug!(target: "tidepool_codegen::image_registry",
-                schema = 1, process_id = std::process::id(),
+                schema = 2, process_id = std::process::id(),
                 observation_sequence = self.sequence, image_registry = self.registry.identity,
                 image_entry = self.entry, image_instance = self.image,
                 key_domain = self.domain, disposition = self.disposition.label(), outcome = self.outcome,
                 group_unit = owner.unit, group_module = owner.module,
-                group_module_version = %DiagnosticDigest(&owner.module_version.0),
-                group_iface_sha256 = %DiagnosticDigest(&owner.skinny_iface_sha256),
-                group_product_sha256 = %DiagnosticDigest(&owner.product_sha256),
+                group_certificate_sha256 = %DiagnosticDigest(&owner.certificate.0),
+                group_fragment_sha256 = %DiagnosticDigest(group.fragment_sha256()),
                 original_ordinal = group.original_ordinal(),
                 "native group image association");
         }
-    }
-}
-
-struct DiagnosticDigest<'a>(&'a [u8; 32]);
-
-impl std::fmt::Display for DiagnosticDigest<'_> {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        for byte in self.0 {
-            write!(formatter, "{byte:02x}")?;
-        }
-        Ok(())
     }
 }
 
@@ -1500,15 +1489,13 @@ mod tests {
         };
         use crate::binding_table::BindingPromotionError;
         use crate::suspension::RealmId;
-        use tidepool_repr::execution_schema::{CachedHomeOwner, ModuleVersion, ValueId};
+        use tidepool_repr::execution_schema::{HomeCertificate, HomeCodeOwner, ValueId};
 
-        fn owner(version: u8) -> CachedHomeOwner {
-            CachedHomeOwner {
+        fn owner(version: u8) -> HomeCodeOwner {
+            HomeCodeOwner {
                 unit: "unit".into(),
                 module: "Source".into(),
-                module_version: ModuleVersion([version; 32]),
-                skinny_iface_sha256: [version; 32],
-                product_sha256: [version; 32],
+                certificate: HomeCertificate([version; 32]),
             }
         }
 
@@ -1552,7 +1539,7 @@ mod tests {
             tree: &crate::scope::ScopeTree,
             source: crate::scope::ScopeId,
             target: crate::scope::ScopeId,
-            owner: CachedHomeOwner,
+            owner: HomeCodeOwner,
         ) {
             let mut origin = table
                 .prepare_source_owner_origin_in(tree, source, owner.clone())

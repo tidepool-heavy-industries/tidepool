@@ -1,7 +1,7 @@
 use super::*;
 use proptest::prelude::*;
 use std::collections::{BTreeMap, BTreeSet};
-use tidepool_repr::execution_schema::{CachedHomeOwner, ModuleVersion};
+use tidepool_repr::execution_schema::{HomeCertificate, HomeCodeOwner};
 
 fn without_allocations(install: impl FnOnce()) {
     super::cost_tests::measure(install).1.assert_nonallocating();
@@ -30,13 +30,11 @@ fn visible(table: &BindingTable, tree: &ScopeTree, scope: ScopeId) -> Vec<(Strin
         .collect()
 }
 
-fn declaration_owner(version: u8) -> CachedHomeOwner {
-    CachedHomeOwner {
+fn declaration_owner(certificate: u8) -> HomeCodeOwner {
+    HomeCodeOwner {
         unit: "unit".into(),
         module: "Declaration".into(),
-        module_version: ModuleVersion([version; 32]),
-        skinny_iface_sha256: [version; 32],
-        product_sha256: [version; 32],
+        certificate: HomeCertificate([certificate; 32]),
     }
 }
 
@@ -573,7 +571,7 @@ fn declaration_frozen_support_forks_exact_ids_and_excludes_unaccepted_owners() {
         table: &BindingTable,
         tree: &ScopeTree,
         scope: ScopeId,
-        owner: &tidepool_repr::execution_schema::CachedHomeOwner,
+        owner: &tidepool_repr::execution_schema::HomeCodeOwner,
     ) {
         let native = table.native_domain_selection_in(tree, scope).unwrap();
         let home = table.source_domain_selection_in(tree, scope).unwrap();
@@ -975,12 +973,10 @@ fn declaration_prepare_cancel_and_commit_preserve_exact_observation_history() {
         .bind_alias_in(child, alias_entry(&table, "answer", 3, first), first)
         .unwrap()
         .0;
-    let owner = CachedHomeOwner {
+    let owner = HomeCodeOwner {
         unit: "unit".into(),
         module: "Home".into(),
-        module_version: ModuleVersion([1; 32]),
-        skinny_iface_sha256: [2; 32],
-        product_sha256: [3; 32],
+        certificate: HomeCertificate([1; 32]),
     };
     let before = table.scope_snapshot(&tree, child).unwrap();
     let before_visible = visible(&table, &tree, child);
@@ -1341,12 +1337,10 @@ fn detached_capture_after_adoption_preserves_hidden_dependencies() {
         .0;
     table.seed_detached_scope(&tree, parent, older);
     assert!(table.tips[&older].retained.contains(&dependency));
-    let owner = CachedHomeOwner {
+    let owner = HomeCodeOwner {
         unit: "unit".into(),
         module: "Future".into(),
-        module_version: ModuleVersion([4; 32]),
-        skinny_iface_sha256: [5; 32],
-        product_sha256: [6; 32],
+        certificate: HomeCertificate([4; 32]),
     };
     let before = table.scope_snapshot(&tree, parent).unwrap();
     let counts = [hidden, dependency, observation].map(|id| table.lease_count(id));
@@ -1409,9 +1403,8 @@ proptest! {
             let name = format!("name{slot}");
             let id = table.bind_in(parent, entry(&name, step as u64 + 1)).unwrap();
             ids.push(id);
-            let owner = CachedHomeOwner {
-                unit: "unit".into(), module: format!("Home{step}"), module_version: ModuleVersion([step as u8; 32]),
-                skinny_iface_sha256: [1; 32], product_sha256: [2; 32],
+            let owner = HomeCodeOwner {
+                unit: "unit".into(), module: format!("Home{step}"), certificate: HomeCertificate([step as u8; 32]),
             };
             let child = tree.mint_isolated();
             let origin = table.prepare_source_owner_origin_in(&tree, parent, owner).unwrap();

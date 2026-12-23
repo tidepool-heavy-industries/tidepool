@@ -516,11 +516,11 @@ impl NativeInstantiationPlan {
             match code.body() {
                 NativeCodeBody::Home(body) => {
                     let source = SourceBinder {
-                        version: body.owner().module_version.clone(),
+                        certificate: body.owner().certificate,
                         binder: global.identity.clone(),
                     };
                     owners.push(Some(LiteralOwner::Source {
-                        version: source.version.clone(),
+                        certificate: source.certificate,
                         binder: source.binder.clone(),
                     }));
                     if let Some(image) = literals.get(&code.id()) {
@@ -925,9 +925,9 @@ impl NativeInstantiationPlan {
         selection: &NativeDomainSelection,
     ) -> Result<ScopedNativeSlot, PreparedRuntimeError> {
         let code = acquired.code();
-        let domain = match code.body() {
-            NativeCodeBody::Home(body) => selection.domain_for_owner(caller, body.owner())?,
-            NativeCodeBody::Package(_) => caller,
+        let domain = match acquired.home_code_owner() {
+            Some(owner) => selection.domain_for_owner(caller, owner)?,
+            None => caller,
         };
         Ok(ScopedNativeSlot::Local {
             occurrence: NativeOccurrence {
@@ -1165,7 +1165,7 @@ impl NativeInstantiationPlan {
             }
             native_permits.insert((occurrence, value), permit);
         }
-        Ok(NativeInstantiation {
+        let resolved = NativeInstantiation {
             plan: self.clone(),
             programs,
             anchors,
@@ -1175,7 +1175,11 @@ impl NativeInstantiationPlan {
             target_imports,
             retained_obligations,
             expected_execution: expected_execution.map(|(item, digest)| (item.clone(), digest)),
-        })
+        };
+        if tracing::enabled!(target: "tidepool_runtime::prepared", tracing::Level::DEBUG) {
+            resolved.trace_source_imports();
+        }
+        Ok(resolved)
     }
 }
 
@@ -1203,6 +1207,48 @@ impl RetainedNativeRequirement {
 }
 
 impl NativeInstantiation {
+    fn resolved_slots(&self) -> impl Iterator<Item = &ScopedNativeSlot> {
+        self.fresh
+            .values()
+            .flat_map(|occurrence| &occurrence.imports)
+            .chain(&self.target_imports)
+    }
+
+    /// Observe the actual resolved slots, including hits on a live instance
+    /// where the image registry sees no request. This precedes installation.
+    fn trace_source_imports(&self) {
+        use tidepool_repr::native_code::DiagnosticDigest;
+
+        let target_image_instance = self.plan.target.image_instance_id();
+        let mut source_imports_resolved = 0u64;
+        for slot in self.resolved_slots() {
+            let ScopedNativeSlot::Local {
+                acquired,
+                occurrence,
+                value,
+            } = slot
+            else {
+                continue;
+            };
+            let NativeCodeBody::Home(group) = acquired.code().body() else {
+                continue;
+            };
+            let owner = group.owner();
+            tracing::debug!(target: "tidepool_runtime::prepared",
+                schema = 2, target_image_instance,
+                group_unit = owner.unit, group_module = owner.module,
+                group_certificate_sha256 = %DiagnosticDigest(&owner.certificate.0),
+                group_fragment_sha256 = %DiagnosticDigest(group.fragment_sha256()),
+                original_ordinal = group.original_ordinal(),
+                acquired = ?acquired.occurrence(), domain = ?occurrence.domain, value = value.0,
+                "certified source import resolved");
+            source_imports_resolved += 1;
+        }
+        tracing::debug!(target: "tidepool_runtime::prepared",
+            schema = 2, target_image_instance, source_imports_resolved,
+            "certified source import resolution complete");
+    }
+
     pub(in crate::session) fn plan(&self) -> &NativeInstantiationPlan {
         &self.plan
     }
@@ -1214,10 +1260,7 @@ impl NativeInstantiation {
     pub(in crate::session) fn retained_values(
         &self,
     ) -> impl Iterator<Item = &AuthorizedRetainedValue> {
-        self.fresh
-            .values()
-            .flat_map(|occurrence| &occurrence.imports)
-            .chain(&self.target_imports)
+        self.resolved_slots()
             .filter_map(|slot| match slot {
                 ScopedNativeSlot::Retained(authorized) => Some(authorized),
                 ScopedNativeSlot::Local { .. } => None,
@@ -1304,10 +1347,7 @@ impl PreparedEngine {
             .map(|(index, occurrence)| (*occurrence, index))
             .collect::<BTreeMap<_, _>>();
         let requested = instantiation
-            .fresh
-            .values()
-            .flat_map(|occurrence| &occurrence.imports)
-            .chain(&instantiation.target_imports)
+            .resolved_slots()
             .filter_map(|slot| match slot {
                 ScopedNativeSlot::Local {
                     occurrence, value, ..

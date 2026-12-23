@@ -1203,12 +1203,33 @@ pub struct MachineImports {
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct ModuleVersion(pub [u8; 32]);
 
+/// SHA-256 of the original module certificate. This identifies one immutable
+/// source independently of which native groups were requested from it.
+#[derive(
+    Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, serde::Serialize, serde::Deserialize,
+)]
+#[serde(transparent)]
+pub struct HomeCertificate(pub [u8; 32]);
+
+/// Stable source identity shared by all fragments of one original. Selecting
+/// the original and granting a particular occurrence belong to the toolchain.
+#[derive(
+    Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, serde::Serialize, serde::Deserialize,
+)]
+#[serde(deny_unknown_fields)]
+pub struct HomeCodeOwner {
+    pub unit: String,
+    pub module: String,
+    #[serde(rename = "certificate_sha256")]
+    pub certificate: HomeCertificate,
+}
+
 /// The semantic owner of a projected external value. A spelling and physical
 /// signature can corroborate an owner but cannot select one.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub enum ImportOwner {
     Source {
-        version: ModuleVersion,
+        certificate: HomeCertificate,
         binder: SymbolIdentity,
     },
     Retained {
@@ -1357,7 +1378,7 @@ pub struct CachedHomeOwner {
 /// each global in the group's local declaration order.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub struct CertifiedGroup {
-    owner: Arc<CachedHomeOwner>,
+    owner: Arc<HomeCodeOwner>,
     group: ProjectedGroup,
     imports: Arc<[ImportOwner]>,
 }
@@ -1367,7 +1388,7 @@ pub struct CertifiedGroup {
 /// owners remain in CertifiedGroup and are checked for every installation.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub struct CertifiedGroupCode {
-    owner: Arc<CachedHomeOwner>,
+    owner: Arc<HomeCodeOwner>,
     group: ProjectedGroup,
 }
 
@@ -1467,15 +1488,20 @@ impl CertifiedGroupCode {
         &self.group
     }
     /// Validate immutable source identity without resolving installation imports.
-    pub fn admit(owner: CachedHomeOwner, group: ProjectedGroup) -> Result<Self, ParseError> {
+    pub fn admit(
+        owner: impl Into<Arc<HomeCodeOwner>>,
+        group: ProjectedGroup,
+    ) -> Result<Self, ParseError> {
+        let owner = owner.into();
         group.validate_code_owner(&owner.unit, &owner.module)?;
-        Ok(Self {
-            owner: Arc::new(owner),
-            group,
-        })
+        Ok(Self { owner, group })
     }
 
-    pub fn owner(&self) -> &CachedHomeOwner {
+    pub fn fragment_sha256(&self) -> &[u8; 32] {
+        self.group.fragment_sha256()
+    }
+
+    pub fn owner(&self) -> &HomeCodeOwner {
         &self.owner
     }
     pub fn original_ordinal(&self) -> u32 {
@@ -1494,7 +1520,7 @@ impl CertifiedGroupCode {
 
 impl CertifiedGroup {
     pub fn admit(
-        owner: CachedHomeOwner,
+        owner: HomeCodeOwner,
         group: ProjectedGroup,
         imports: Vec<ImportOwner>,
     ) -> Result<Self, ParseError> {
@@ -1547,7 +1573,7 @@ impl CertifiedGroup {
         }
     }
 
-    pub fn owner(&self) -> &CachedHomeOwner {
+    pub fn owner(&self) -> &HomeCodeOwner {
         &self.owner
     }
     pub fn original_ordinal(&self) -> u32 {
@@ -2459,13 +2485,11 @@ mod certified_exports_tests {
     use std::hint::black_box;
     use std::time::Instant;
 
-    fn owner() -> CachedHomeOwner {
-        CachedHomeOwner {
+    fn owner() -> HomeCodeOwner {
+        HomeCodeOwner {
             unit: "fixture".into(),
             module: "Fixture".into(),
-            module_version: ModuleVersion([1; 32]),
-            skinny_iface_sha256: [2; 32],
-            product_sha256: [3; 32],
+            certificate: HomeCertificate([1; 32]),
         }
     }
 

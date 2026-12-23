@@ -250,10 +250,65 @@ pub(crate) fn assert_actual_target_authentication(
         }
     }
 
-    if first
+    if let Some(selected) = first
         .acquired()
-        .any(|selected| matches!(selected.occurrence(), NativeOccurrenceId::Home(_)))
+        .find(|selected| selected.home_code_owner().is_some())
     {
+        use tidepool_repr::native_code::NativeCodeNominalKey;
+
+        // A warm component cannot hide a wrong certificate or fragment in the
+        // newly supplied record. Recheck with exactly the same physical grant.
+        let location = selected.code().location();
+        let NativeCodeGrant::Home {
+            binding, product, ..
+        } = selected.grant()
+        else {
+            panic!("HOME code selection needs its own grant")
+        };
+        let record = &components[&location.component].nodes[location.member as usize].body;
+        let NativeCodeNominalKey::Home {
+            owner,
+            original_ordinal,
+        } = &record.nominal
+        else {
+            panic!("HOME code selection needs its own component record")
+        };
+        assert_eq!(selected.home_code_owner(), Some(owner));
+        assert_eq!(*original_ordinal, binding.original_ordinal);
+        assert_eq!(
+            &record.definitions_sha256,
+            product.group().fragment_sha256()
+        );
+        for change_certificate in [true, false] {
+            let mut crossed = components.clone();
+            let component = Arc::make_mut(crossed.get_mut(&location.component).unwrap());
+            let body = &mut component.nodes[location.member as usize].body;
+            let NativeCodeNominalKey::Home { owner, .. } = &mut body.nominal else {
+                unreachable!()
+            };
+            if change_certificate {
+                owner.certificate.0[0] ^= 1;
+            } else {
+                body.definitions_sha256[0] ^= 1;
+            }
+            assert!(restore_acquired_native_closures(
+                &crossed,
+                &records,
+                actual.artifacts(),
+                &packages,
+                &mut validation,
+            )
+            .is_err());
+        }
+        let after_refusal = restore(&mut validation);
+        assert!(Arc::ptr_eq(
+            selected.code().component(),
+            after_refusal
+                .get(selected.occurrence())
+                .unwrap()
+                .code()
+                .component(),
+        ));
         for selected in first.acquired() {
             let Some(row) = selected.issued_home_row() else {
                 continue;

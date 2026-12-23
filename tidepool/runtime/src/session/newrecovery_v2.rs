@@ -97,7 +97,7 @@ pub(crate) enum RecoveryNativeBinding {
     Home {
         code_id: [u8; 32],
         original_ordinal: u32,
-        module_version: [u8; 32],
+        certificate: tidepool_repr::execution_schema::HomeCertificate,
         binder: RecoverySourceIdentity,
     },
     Package {

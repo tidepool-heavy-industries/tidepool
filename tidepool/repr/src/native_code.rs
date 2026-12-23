@@ -12,9 +12,21 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::execution_schema::{
-    encoding::hash_package_group, CertifiedGroupCode, DefinitionsView, InventoryOperation,
-    PackageGroupCode, ParseError, SymbolIdentity, ValueId,
+    encoding::hash_package_group, CertifiedGroupCode, DefinitionsView, HomeCodeOwner,
+    InventoryOperation, PackageGroupCode, ParseError, SymbolIdentity, ValueId,
 };
+
+/// Borrow a native digest for hexadecimal rendering in trace events.
+pub struct DiagnosticDigest<'a>(pub &'a [u8; 32]);
+
+impl std::fmt::Display for DiagnosticDigest<'_> {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        for byte in self.0 {
+            write!(formatter, "{byte:02x}")?;
+        }
+        Ok(())
+    }
+}
 
 /// A content observation, never permission to acquire or install code.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
@@ -55,16 +67,10 @@ impl NativeCodeBody {
                 operation.charge(owner.unit.len().saturating_add(owner.module.len()))?;
                 (
                     NativeCodeNominalKey::Home {
-                        owner: NativeHomeOwnerKey {
-                            unit: owner.unit.clone(),
-                            module: owner.module.clone(),
-                            module_version: owner.module_version.0,
-                            skinny_iface_sha256: owner.skinny_iface_sha256,
-                            product_sha256: owner.product_sha256,
-                        },
+                        owner: owner.clone(),
                         original_ordinal: code.original_ordinal(),
                     },
-                    *code.projected_group().fragment_sha256(),
+                    *code.fragment_sha256(),
                 )
             }
             Self::Package(code) => {
@@ -218,7 +224,7 @@ impl Eq for NativeCodeRef {}
 impl NativeCodeRef {
     fn new(component: Arc<NativeCodeComponent>, member: u32) -> Self {
         let mut hash = Sha256::new();
-        hash.update(b"Tidepool linked native member v1\0");
+        hash.update(b"Tidepool linked native member v2\0");
         hash.update(component.identity);
         hash.update(member.to_be_bytes());
         Self {
@@ -276,22 +282,13 @@ pub struct NativeCodeBodyKey {
 #[serde(deny_unknown_fields)]
 pub enum NativeCodeNominalKey {
     Home {
-        owner: NativeHomeOwnerKey,
+        owner: HomeCodeOwner,
         original_ordinal: u32,
     },
     Package {
         owner: NativePackageOwnerKey,
         definitions: Vec<NativeSymbolKey>,
     },
-}
-#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct NativeHomeOwnerKey {
-    pub unit: String,
-    pub module: String,
-    pub module_version: [u8; 32],
-    pub skinny_iface_sha256: [u8; 32],
-    pub product_sha256: [u8; 32],
 }
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -349,6 +346,9 @@ pub struct NativeCodeNodeFacts {
 pub struct NativeCodeComponentFacts {
     pub version: u32,
     pub nodes: Vec<NativeCodeNodeFacts>,
+}
+impl NativeCodeComponentFacts {
+    pub const VERSION: u32 = 2;
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -721,7 +721,7 @@ impl NativeCodeComponent {
                 });
             }
             let facts = NativeCodeComponentFacts {
-                version: 1,
+                version: NativeCodeComponentFacts::VERSION,
                 nodes: records,
             };
             let bytes = encode(&facts, operation)?;
@@ -732,7 +732,7 @@ impl NativeCodeComponent {
             operation.reserve::<NativeCodeComponentFacts>(1)?;
             operation.reserve::<NativeCodeNode>(members.len())?;
             let mut hash = Sha256::new();
-            hash.update(b"Tidepool linked native component v1\0");
+            hash.update(b"Tidepool linked native component v2\0");
             hash.update(&bytes);
             let owner = Arc::new(Self {
                 identity: hash.finalize().into(),
@@ -782,7 +782,10 @@ impl NativeCodeComponent {
         external: &BTreeMap<NativeCodeLocation, NativeCodeRef>,
         operation: &InventoryOperation,
     ) -> Result<Arc<Self>, NativeCodeError> {
-        if facts.version != 1 || facts.nodes.is_empty() || bodies.len() != facts.nodes.len() {
+        if facts.version != NativeCodeComponentFacts::VERSION
+            || facts.nodes.is_empty()
+            || bodies.len() != facts.nodes.len()
+        {
             return Err(NativeCodeError::NoncanonicalComponent);
         }
         for pair in facts.nodes.windows(2) {
@@ -1103,7 +1106,7 @@ mod tests {
         )
         .unwrap();
         let facts = NativeCodeComponentFacts {
-            version: 1,
+            version: NativeCodeComponentFacts::VERSION,
             nodes: disconnected
                 .iter()
                 .map(|code| code.component().facts().nodes[0].clone())

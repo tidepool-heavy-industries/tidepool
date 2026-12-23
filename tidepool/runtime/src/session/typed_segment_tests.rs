@@ -3118,7 +3118,8 @@ fn warm_target_selects_previously_unselected_original_native_groups() {
                 .iter()
                 .find(|carrier| carrier.descriptor.id == binding.binding.artifact())
                 .expect("an acquired probe group must have a retained product");
-            assert_eq!(body.owner(), carrier.product.owner());
+            assert_eq!(body.owner(), &carrier.product.home_code_owner());
+            assert_eq!(acquired.home_code_owner(), Some(body.owner()));
             assert_eq!(body.original_ordinal(), binding.original_ordinal);
             let globals = body.definitions().globals();
             assert_eq!(globals.len(), acquired.imports().len());

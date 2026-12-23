@@ -4,8 +4,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::Arc;
 
 use tidepool_repr::execution_schema::{
-    CachedHomeOwner, CertifiedGroup, CertifiedGroupCode, DefinitionsView, Group, ImportOwner,
-    ModuleVersion, PackageGroupCode, ProjectedGroup, Signature, SymbolIdentity, ValueId,
+    CertifiedGroup, CertifiedGroupCode, DefinitionsView, Group, HomeCertificate, HomeCodeOwner,
+    ImportOwner, PackageGroupCode, ProjectedGroup, Signature, SymbolIdentity, ValueId,
 };
 
 use tidepool_repr::native_code::NativeCodeId;
@@ -13,10 +13,10 @@ use tidepool_repr::native_code::NativeCodeId;
 use super::{CompileError, CompiledProgram, GroupInstanceId, ImageRegistry, PreparedHandle};
 
 /// A source binder names one implementation at one compiler-assigned module
-/// version. Textual identity alone is insufficient when a module changes.
+/// certificate. Textual identity alone is insufficient when a module changes.
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct SourceBinder {
-    pub version: ModuleVersion,
+    pub certificate: HomeCertificate,
     pub binder: SymbolIdentity,
 }
 
@@ -33,7 +33,7 @@ pub struct ScopedNativeExport {
 #[derive(Clone)]
 pub struct NativeDomainSelection {
     current: SourceInstanceDomain,
-    authored: HashMap<SourceInstanceDomain, HashMap<CachedHomeOwner, SourceInstanceDomain>>,
+    authored: HashMap<SourceInstanceDomain, HashMap<HomeCodeOwner, SourceInstanceDomain>>,
     roots: BTreeMap<ScopedNativeExport, NativeInstanceLease>,
 }
 
@@ -87,7 +87,7 @@ impl NativeDomainSelection {
     }
     pub(crate) fn new<'a>(
         current: SourceInstanceDomain,
-        authored: HashMap<SourceInstanceDomain, HashMap<CachedHomeOwner, SourceInstanceDomain>>,
+        authored: HashMap<SourceInstanceDomain, HashMap<HomeCodeOwner, SourceInstanceDomain>>,
         entries: impl IntoIterator<Item = (SourceInstanceDomain, &'a NativeInstanceLease)>,
     ) -> Result<Self, DemandError> {
         let roots = Self::checked_roots(
@@ -114,7 +114,7 @@ impl NativeDomainSelection {
     pub fn domain_for_owner(
         &self,
         caller: SourceInstanceDomain,
-        owner: &CachedHomeOwner,
+        owner: &HomeCodeOwner,
     ) -> Result<SourceInstanceDomain, DemandError> {
         let origins = self
             .authored
@@ -162,9 +162,9 @@ pub struct ScopedSourceBinder {
 #[derive(Clone)]
 pub struct SourceDomainSelection {
     current: SourceInstanceDomain,
-    authored: HashMap<SourceInstanceDomain, HashMap<CachedHomeOwner, SourceInstanceDomain>>,
+    authored: HashMap<SourceInstanceDomain, HashMap<HomeCodeOwner, SourceInstanceDomain>>,
     inherited: BTreeMap<ScopedSourceBinder, SourceInstanceLease>,
-    anchors: HashMap<(SourceInstanceDomain, CachedHomeOwner, u32), SourceInstanceLease>,
+    anchors: HashMap<(SourceInstanceDomain, HomeCodeOwner, u32), SourceInstanceLease>,
 }
 
 impl SourceDomainSelection {
@@ -240,7 +240,7 @@ impl SourceDomainSelection {
 
     pub(crate) fn new(
         current: SourceInstanceDomain,
-        authored: HashMap<SourceInstanceDomain, HashMap<CachedHomeOwner, SourceInstanceDomain>>,
+        authored: HashMap<SourceInstanceDomain, HashMap<HomeCodeOwner, SourceInstanceDomain>>,
         entries: impl IntoIterator<Item = (SourceInstanceDomain, SourceInstanceLease)>,
     ) -> Result<Self, DemandError> {
         Self::validate_domains(
@@ -287,7 +287,7 @@ impl SourceDomainSelection {
     pub fn domain_for_owner(
         &self,
         caller: SourceInstanceDomain,
-        owner: &CachedHomeOwner,
+        owner: &HomeCodeOwner,
     ) -> Result<SourceInstanceDomain, DemandError> {
         let origins = self
             .authored
@@ -303,7 +303,7 @@ impl SourceDomainSelection {
 pub struct ScopedSourceGroupDemand {
     index: usize,
     domain: SourceInstanceDomain,
-    owner: CachedHomeOwner,
+    owner: HomeCodeOwner,
     ordinal: u32,
     imports: BTreeMap<SourceBinder, ScopedSourceBinder>,
 }
@@ -315,7 +315,7 @@ impl ScopedSourceGroupDemand {
     pub fn domain(&self) -> SourceInstanceDomain {
         self.domain
     }
-    pub fn owner(&self) -> &CachedHomeOwner {
+    pub fn owner(&self) -> &HomeCodeOwner {
         &self.owner
     }
     pub fn original_ordinal(&self) -> u32 {
@@ -467,7 +467,7 @@ struct PhysicalInstanceRoot {
 #[derive(Clone, Debug)]
 struct HomeInstanceEvidence {
     binding: NativeCodeId,
-    owner: CachedHomeOwner,
+    owner: HomeCodeOwner,
     original_ordinal: u32,
     binder: SourceBinder,
 }
@@ -476,7 +476,7 @@ impl SourceInstanceLease {
     pub(crate) fn new(
         instance: GroupInstanceId,
         binding: NativeCodeId,
-        owner: CachedHomeOwner,
+        owner: HomeCodeOwner,
         original_ordinal: u32,
         binder: SourceBinder,
         value: ValueId,
@@ -509,7 +509,7 @@ impl SourceInstanceLease {
     }
 
     #[must_use]
-    pub fn owner(&self) -> &CachedHomeOwner {
+    pub fn owner(&self) -> &HomeCodeOwner {
         &self.evidence.owner
     }
 
@@ -643,12 +643,6 @@ pub enum DemandError {
     },
     #[error("exact prepared native image is unavailable")]
     MissingPreparedNativeImage,
-    #[error("source module {unit}:{module} at {version:?} has conflicting product owners")]
-    ConflictingOwner {
-        unit: String,
-        module: String,
-        version: ModuleVersion,
-    },
     #[error("source module {unit}:{module} repeats original group ordinal {ordinal}")]
     DuplicateGroup {
         unit: String,
@@ -673,10 +667,7 @@ pub enum DemandError {
     #[error("source selection domain {0:?} is absent or not closed")]
     MissingDomain(SourceInstanceDomain),
     #[error("domain demand does not match original certified group {owner:?} ordinal {ordinal}")]
-    InvalidScopedGroup {
-        owner: CachedHomeOwner,
-        ordinal: u32,
-    },
+    InvalidScopedGroup { owner: HomeCodeOwner, ordinal: u32 },
     #[error(transparent)]
     Compile(#[from] CompileError),
 }
@@ -685,7 +676,7 @@ pub enum DemandError {
 /// package imports are intentionally absent: they are resolved only if demand
 /// reaches a group that needs a new native instance.
 pub struct SourceGroupOutline {
-    owner: CachedHomeOwner,
+    owner: HomeCodeOwner,
     original_ordinal: u32,
     tops: BTreeMap<SymbolIdentity, ValueId>,
     imports: Vec<SourceBinder>,
@@ -707,7 +698,7 @@ fn observe_outline_row(index: usize) {
 
 impl SourceGroupOutline {
     pub fn from_projected(
-        owner: CachedHomeOwner,
+        owner: HomeCodeOwner,
         group: &ProjectedGroup,
         source_imports: Vec<SourceBinder>,
     ) -> Result<Self, DemandError> {
@@ -728,8 +719,11 @@ impl SourceGroupOutline {
                 #[cfg(test)]
                 observe_outline_row(3);
                 match origin {
-                    ImportOwner::Source { version, binder } => Some(SourceBinder {
-                        version: version.clone(),
+                    ImportOwner::Source {
+                        certificate,
+                        binder,
+                    } => Some(SourceBinder {
+                        certificate: *certificate,
                         binder: binder.clone(),
                     }),
                     ImportOwner::Retained { .. } | ImportOwner::Package { .. } => None,
@@ -752,7 +746,7 @@ impl SourceGroupOutline {
     }
 
     fn from_definitions(
-        owner: CachedHomeOwner,
+        owner: HomeCodeOwner,
         original_ordinal: u32,
         binders: &[SymbolIdentity],
         definitions: DefinitionsView<'_>,
@@ -774,7 +768,7 @@ impl SourceGroupOutline {
         let mut tops = BTreeMap::new();
         for binder in binders {
             let key = SourceBinder {
-                version: owner.module_version.clone(),
+                certificate: owner.certificate,
                 binder: binder.clone(),
             };
             let Some(&value) = all_tops.get(binder) else {
@@ -855,7 +849,7 @@ impl PendingGroupInventory {
         &self,
         roots: impl IntoIterator<Item = SourceBinder>,
         existing: &BTreeMap<SourceBinder, SourceInstanceLease>,
-        anchors: &HashMap<(CachedHomeOwner, u32), SourceInstanceLease>,
+        anchors: &HashMap<(HomeCodeOwner, u32), SourceInstanceLease>,
     ) -> Result<PendingSealedDemand, DemandError> {
         self.index.seal(roots, existing, anchors)
     }
@@ -880,7 +874,7 @@ pub struct SealedDemand<'a> {
 /// installation; no second group image or CAF instance is compiled.
 #[derive(Clone)]
 pub struct InheritedSourceDemand {
-    owner: CachedHomeOwner,
+    owner: HomeCodeOwner,
     original_ordinal: u32,
     binder: SourceBinder,
     value: ValueId,
@@ -892,7 +886,7 @@ impl InheritedSourceDemand {
     pub fn domain(&self) -> SourceInstanceDomain {
         self.domain
     }
-    pub fn owner(&self) -> &CachedHomeOwner {
+    pub fn owner(&self) -> &HomeCodeOwner {
         &self.owner
     }
     pub fn original_ordinal(&self) -> u32 {
@@ -924,8 +918,11 @@ impl ScopedCertifiedGroup {
             .imports()
             .iter()
             .filter_map(|owner| match owner {
-                ImportOwner::Source { version, binder } => Some(SourceBinder {
-                    version: version.clone(),
+                ImportOwner::Source {
+                    certificate,
+                    binder,
+                } => Some(SourceBinder {
+                    certificate: *certificate,
                     binder: binder.clone(),
                 }),
                 _ => None,
@@ -1272,7 +1269,7 @@ impl<'a> GroupInventory<'a> {
         &self,
         roots: impl IntoIterator<Item = SourceBinder>,
         existing: &BTreeMap<SourceBinder, SourceInstanceLease>,
-        anchors: &HashMap<(CachedHomeOwner, u32), SourceInstanceLease>,
+        anchors: &HashMap<(HomeCodeOwner, u32), SourceInstanceLease>,
     ) -> Result<SealedDemand<'a>, DemandError> {
         let selected = self.index.seal(roots, existing, anchors)?;
         Ok(SealedDemand {
@@ -1285,27 +1282,11 @@ impl<'a> GroupInventory<'a> {
 
 impl DemandIndex {
     fn new(groups: Vec<SourceGroupOutline>) -> Result<Self, DemandError> {
-        let mut owners: BTreeMap<(String, String, ModuleVersion), &CachedHomeOwner> =
-            BTreeMap::new();
         let mut ordinals = BTreeSet::new();
         let mut binders = BTreeMap::new();
         for (index, group) in groups.iter().enumerate() {
             let owner = &group.owner;
-            let module = (
-                owner.unit.clone(),
-                owner.module.clone(),
-                owner.module_version.clone(),
-            );
-            if let Some(existing) = owners.insert(module.clone(), owner) {
-                if existing != owner {
-                    return Err(DemandError::ConflictingOwner {
-                        unit: owner.unit.clone(),
-                        module: owner.module.clone(),
-                        version: owner.module_version.clone(),
-                    });
-                }
-            }
-            if !ordinals.insert((module, group.original_ordinal)) {
+            if !ordinals.insert((owner, group.original_ordinal)) {
                 return Err(DemandError::DuplicateGroup {
                     unit: owner.unit.clone(),
                     module: owner.module.clone(),
@@ -1314,7 +1295,7 @@ impl DemandIndex {
             }
             for binder in group.tops.keys() {
                 let key = SourceBinder {
-                    version: owner.module_version.clone(),
+                    certificate: owner.certificate,
                     binder: binder.clone(),
                 };
                 if binders.insert(key.clone(), index).is_some() {
@@ -1378,7 +1359,7 @@ impl DemandIndex {
             {
                 if anchor.owner() != &group.owner
                     || anchor.original_ordinal() != group.original_ordinal
-                    || anchor.binder().version != group.owner.module_version
+                    || anchor.binder().certificate != group.owner.certificate
                     || !group.tops.contains_key(&anchor.binder().binder)
                 {
                     return Err(DemandError::InvalidInheritedInstance(key.source));
@@ -1433,7 +1414,7 @@ impl DemandIndex {
         &self,
         roots: impl IntoIterator<Item = SourceBinder>,
         existing: &BTreeMap<SourceBinder, SourceInstanceLease>,
-        anchors: &HashMap<(CachedHomeOwner, u32), SourceInstanceLease>,
+        anchors: &HashMap<(HomeCodeOwner, u32), SourceInstanceLease>,
     ) -> Result<PendingSealedDemand, DemandError> {
         let domain = SourceInstanceDomain::for_scope(crate::scope::ScopeId::ROOT);
         let selected = SourceDomainSelection {
@@ -1512,18 +1493,16 @@ mod tests {
                     required_generation: None,
                 });
                 ImportOwner::Source {
-                    version: ModuleVersion([1; 32]),
+                    certificate: HomeCertificate([1; 32]),
                     binder,
                 }
             })
             .collect();
         CertifiedGroup::admit(
-            CachedHomeOwner {
+            HomeCodeOwner {
                 unit: "fixture".into(),
                 module: "Fixture".into(),
-                module_version: ModuleVersion([1; 32]),
-                skinny_iface_sha256: [2; 32],
-                product_sha256: [3; 32],
+                certificate: HomeCertificate([1; 32]),
             },
             testing::projected_group(wire, ordinal).unwrap(),
             origins,
@@ -1533,7 +1512,7 @@ mod tests {
 
     pub(super) fn source(name: &str) -> SourceBinder {
         SourceBinder {
-            version: ModuleVersion([1; 32]),
+            certificate: HomeCertificate([1; 32]),
             binder: testing::identity("Fixture", name),
         }
     }
@@ -1546,7 +1525,7 @@ mod tests {
         split_last: bool,
         value_offset: u32,
     ) -> Result<
-        (CachedHomeOwner, ProjectedGroup, Vec<ImportOwner>),
+        (HomeCodeOwner, ProjectedGroup, Vec<ImportOwner>),
         tidepool_repr::execution_schema::ParseError,
     > {
         use tidepool_repr::execution_schema::{
@@ -1602,7 +1581,7 @@ mod tests {
                 });
                 match index % 3 {
                     0 => ImportOwner::Source {
-                        version: ModuleVersion([8; 32]),
+                        certificate: HomeCertificate([8; 32]),
                         binder,
                     },
                     1 => ImportOwner::Package {
@@ -1643,12 +1622,10 @@ mod tests {
         ciborium::ser::into_writer(&value, &mut bytes).unwrap();
         let projected = parse_projected_group(&bytes, &requirements, DecodeLimits::default())?;
         Ok((
-            CachedHomeOwner {
+            HomeCodeOwner {
                 unit: "fixture".into(),
                 module: "Fixture".into(),
-                module_version: ModuleVersion([1; 32]),
-                skinny_iface_sha256: [2; 32],
-                product_sha256: [3; 32],
+                certificate: HomeCertificate([1; 32]),
             },
             projected,
             imports,
@@ -1688,8 +1665,8 @@ mod tests {
                 .iter()
                 .zip(group.imports())
                 .filter_map(|(global, owner)| match owner {
-                    ImportOwner::Source { version, .. } => Some(SourceBinder {
-                        version: version.clone(),
+                    ImportOwner::Source { certificate, .. } => Some(SourceBinder {
+                        certificate: *certificate,
                         binder: global.identity.clone(),
                     }),
                     _ => None,
@@ -1826,13 +1803,10 @@ mod tests {
             GroupInventory::new(&[valid.clone(), valid.clone()]),
             Err(DemandError::DuplicateGroup { .. })
         ));
-        let mut conflicting = owner;
-        conflicting.product_sha256 = [99; 32];
-        let other = CertifiedGroup::admit(conflicting, projected, imports).unwrap();
-        assert!(matches!(
-            GroupInventory::new(&[valid, other]),
-            Err(DemandError::ConflictingOwner { .. })
-        ));
+        let mut reissued = owner;
+        reissued.certificate = HomeCertificate([99; 32]);
+        let other = CertifiedGroup::admit(reissued, projected, imports).unwrap();
+        GroupInventory::new(&[valid, other]).unwrap();
         assert!(matches!(
             GroupInventory::new(&[group("same", 11, &[]), group("same", 12, &[])]),
             Err(DemandError::DuplicateBinder(_))
@@ -2079,12 +2053,10 @@ mod tests {
             required_evaluated: false,
             required_generation: Some(7),
         });
-        let owner = CachedHomeOwner {
+        let owner = HomeCodeOwner {
             unit: "fixture".into(),
             module: "Fixture".into(),
-            module_version: ModuleVersion([1; 32]),
-            skinny_iface_sha256: [2; 32],
-            product_sha256: [3; 32],
+            certificate: HomeCertificate([1; 32]),
         };
         let projected = testing::projected_group(wire, 9).unwrap();
         let code = tidepool_repr::execution_schema::CertifiedGroupCode::admit(
@@ -2227,7 +2199,7 @@ mod selection_tests {
     // and shared compatibility predicates. The incoming row owns a conflict's label.
     fn row_oracle(
         current: SourceInstanceDomain,
-        authored: &HashMap<SourceInstanceDomain, HashMap<CachedHomeOwner, SourceInstanceDomain>>,
+        authored: &HashMap<SourceInstanceDomain, HashMap<HomeCodeOwner, SourceInstanceDomain>>,
         rows: &[(SourceInstanceDomain, SourceInstanceLease)],
     ) -> Result<(), Refusal> {
         if !authored.contains_key(&current)
@@ -2261,7 +2233,7 @@ mod selection_tests {
 
     fn compare(
         current: SourceInstanceDomain,
-        authored: &HashMap<SourceInstanceDomain, HashMap<CachedHomeOwner, SourceInstanceDomain>>,
+        authored: &HashMap<SourceInstanceDomain, HashMap<HomeCodeOwner, SourceInstanceDomain>>,
         rows: &[(SourceInstanceDomain, SourceInstanceLease)],
     ) -> Result<(), Refusal> {
         let expected = row_oracle(current, authored, rows);

@@ -15,7 +15,7 @@ use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io::{BufRead, Seek};
 use std::path::Path;
-use tidepool_repr::execution_schema::{CachedHomeOwner, InventoryDecodeLimits};
+use tidepool_repr::execution_schema::{HomeCodeOwner, InventoryDecodeLimits};
 
 const PROBE: &str = "Project.OrdinaryDemandProbe";
 
@@ -23,10 +23,8 @@ const PROBE: &str = "Project.OrdinaryDemandProbe";
 struct ExpectedOriginal {
     unit: String,
     module: String,
-    module_version: String,
-    interface: String,
-    product: String,
-    available: BTreeSet<u32>,
+    certificate: String,
+    available: BTreeMap<u32, String>,
     entry: u32,
     later: u32,
 }
@@ -36,7 +34,7 @@ fn digest(bytes: &[u8]) -> String {
 }
 
 impl ExpectedOriginal {
-    fn from_product(owner: &CachedHomeOwner, bytes: &[u8]) -> Self {
+    fn from_product(owner: &HomeCodeOwner, bytes: &[u8]) -> Self {
         let products = tidepool_repr::execution_schema::parse_module_products(
             bytes,
             &tidepool_toolchain::prepared_artifact::production_requirements().unwrap(),
@@ -72,13 +70,11 @@ impl ExpectedOriginal {
         let result = Self {
             unit: owner.unit.clone(),
             module: owner.module.clone(),
-            module_version: digest(&owner.module_version.0),
-            interface: digest(&owner.skinny_iface_sha256),
-            product: digest(&owner.product_sha256),
+            certificate: digest(&owner.certificate.0),
             available: product
                 .groups
                 .iter()
-                .map(|group| group.original_ordinal())
+                .map(|group| (group.original_ordinal(), digest(group.fragment_sha256())))
                 .collect(),
             entry: ordinal("ordinaryEntry"),
             later: ordinal("ordinaryLater"),
@@ -88,11 +84,11 @@ impl ExpectedOriginal {
     }
 
     fn matches(&self, fields: &Value, ordinal: u32) -> bool {
-        fields["group_unit"] == self.unit
+        fields["schema"] == 2
+            && fields["group_unit"] == self.unit
             && fields["group_module"] == self.module
-            && fields["group_module_version"] == self.module_version
-            && fields["group_iface_sha256"] == self.interface
-            && fields["group_product_sha256"] == self.product
+            && fields["group_certificate_sha256"] == self.certificate
+            && fields["group_fragment_sha256"] == self.available[&ordinal]
             && fields["original_ordinal"].as_u64() == Some(ordinal as u64)
     }
 }
@@ -506,7 +502,7 @@ async fn prepared_actor_entry_late_binding_and_warm_repeat_observe_actual_work()
             .filter(|product| product.owner().unit == "main" && product.owner().module == PROBE)
             .collect::<Vec<_>>();
         assert_eq!(products.len(), 1, "one exact Probe original in the installed prepared deployment");
-        let expected = ExpectedOriginal::from_product(products[0].owner(), products[0].product_bytes());
+        let expected = ExpectedOriginal::from_product(&products[0].home_code_owner(), products[0].product_bytes());
         record_phase(&phases, json!({"phase":"installed-original", "expected":expected,
             "host_trace":host_trace, "compiler_trace":compiler_trace,
             "encoding_counts_are_demands_not_evaluations":true}));

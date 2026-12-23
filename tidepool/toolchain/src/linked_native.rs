@@ -25,12 +25,28 @@ pub(crate) use occurrence::{NativeAcquiredOccurrence, NativeOccurrencePlan, Nati
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use tidepool_repr::{
-    execution_schema::{CertifiedGroupCode, InventoryOperation, PreparedProgram, ValueId},
+    execution_schema::{
+        CertifiedGroupCode, HomeCertificate, HomeCodeOwner, InventoryOperation, PreparedProgram,
+        ValueId,
+    },
     native_code::{
         NativeCodeBody, NativeCodeImport, NativeCodeLocation, NativeCodeRef,
         NativeRetainedRequirement,
     },
 };
+
+impl crate::recovery_artifacts::CertifiedRecoveryProduct {
+    /// Canonical source identity survives projection, extension and recovery.
+    /// It never selects an occurrence or grants a right to execute one.
+    pub fn home_code_owner(&self) -> HomeCodeOwner {
+        let original = self.module_interface();
+        HomeCodeOwner {
+            unit: original.unit().to_owned(),
+            module: original.module().to_owned(),
+            certificate: HomeCertificate(original.certificate_sha256()),
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1068,6 +1084,12 @@ impl AcquiredNativeCode {
     }
     pub fn grant(&self) -> NativeCodeGrant<'_> {
         self.node().grant()
+    }
+
+    /// Resolve an authored domain using this occurrence's acquired original.
+    /// A shared component alone has no authority to select a caller's domain.
+    pub fn home_code_owner(&self) -> Option<&HomeCodeOwner> {
+        self.node().home_code_owner()
     }
 
     pub fn imports(&self) -> impl ExactSizeIterator<Item = AcquiredNativeImport> + '_ {

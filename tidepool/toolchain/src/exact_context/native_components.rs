@@ -172,8 +172,9 @@ impl<K> SnapshotValueCodec<K, ImmutableNativeComponentRecordRef> for NativeCompo
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
+    use tidepool_repr::execution_schema::{HomeCertificate, HomeCodeOwner};
     use tidepool_repr::native_code::{
-        NativeCodeBodyKey, NativeCodeNodeFacts, NativeCodeNominalKey, NativeHomeOwnerKey,
+        NativeCodeBodyKey, NativeCodeNodeFacts, NativeCodeNominalKey,
     };
 
     pub(crate) fn assert_linked_snapshot_recovery(
@@ -673,16 +674,14 @@ pub(super) mod tests {
         let mut definitions_sha256 = [0; 32];
         definitions_sha256[..8].copy_from_slice(&index.to_be_bytes());
         let facts = Arc::new(NativeCodeComponentFacts {
-            version: 1,
+            version: NativeCodeComponentFacts::VERSION,
             nodes: vec![NativeCodeNodeFacts {
                 body: NativeCodeBodyKey {
                     nominal: NativeCodeNominalKey::Home {
-                        owner: NativeHomeOwnerKey {
+                        owner: HomeCodeOwner {
                             unit: "storage-data".into(),
                             module: format!("{index}{}", "x".repeat(2048)),
-                            module_version: definitions_sha256,
-                            skinny_iface_sha256: [0; 32],
-                            product_sha256: definitions_sha256,
+                            certificate: HomeCertificate(definitions_sha256),
                         },
                         original_ordinal: 0,
                     },

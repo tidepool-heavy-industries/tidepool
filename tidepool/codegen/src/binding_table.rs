@@ -163,7 +163,7 @@ struct BindingPromotionPlan {
     writes: Vec<(BindingName, SessionVarId)>,
     retained: HashSet<SessionVarId>,
     source_instances: HashSet<SourceLeaseKey>,
-    source_origins: HashMap<tidepool_repr::execution_schema::CachedHomeOwner, AuthoredSourceOrigin>,
+    source_origins: HashMap<tidepool_repr::execution_schema::HomeCodeOwner, AuthoredSourceOrigin>,
     source_domains: HashMap<crate::prepared_program::SourceInstanceDomain, SourceDomainRecord>,
     next_tip: Option<u64>,
 }
@@ -259,7 +259,7 @@ impl<'a> PreparedPromotionProjection<'a> {
 
 pub struct PreparedSourceOwnerOrigin {
     scope: ScopeId,
-    owner: tidepool_repr::execution_schema::CachedHomeOwner,
+    owner: tidepool_repr::execution_schema::HomeCodeOwner,
     selection: SourceSelectionView,
     baseline: BindingPreparationBaseline,
 }
@@ -414,8 +414,7 @@ struct PreparedMembership {
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct SourceDomainRecord {
     selected: HashTrieSetSync<SourceLeaseKey>,
-    authored:
-        HashTrieMapSync<tidepool_repr::execution_schema::CachedHomeOwner, AuthoredSourceOrigin>,
+    authored: HashTrieMapSync<tidepool_repr::execution_schema::HomeCodeOwner, AuthoredSourceOrigin>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1049,7 +1048,7 @@ pub struct BindingTable {
 mod source_selection_delta_tests {
     use super::*;
     use crate::prepared_program::{GroupInstanceId, SourceInstanceDomain};
-    use tidepool_repr::execution_schema::{CachedHomeOwner, ModuleVersion, ValueId};
+    use tidepool_repr::execution_schema::{HomeCertificate, HomeCodeOwner, ValueId};
 
     fn domain(slot: u64) -> SourceInstanceDomain {
         SourceInstanceDomain::in_view(BindingTipId(1), slot)
@@ -1062,20 +1061,18 @@ mod source_selection_delta_tests {
         }
     }
 
-    fn owner(raw: u8) -> CachedHomeOwner {
-        CachedHomeOwner {
+    fn owner(raw: u8) -> HomeCodeOwner {
+        HomeCodeOwner {
             unit: "unit".into(),
             module: "Source".into(),
-            module_version: ModuleVersion([raw; 32]),
-            skinny_iface_sha256: [raw; 32],
-            product_sha256: [raw; 32],
+            certificate: HomeCertificate([raw; 32]),
         }
     }
 
     fn view(
         current: SourceInstanceDomain,
         selected: &[(SourceInstanceDomain, &[SourceLeaseKey])],
-        authored: &[(SourceInstanceDomain, CachedHomeOwner, SourceInstanceDomain)],
+        authored: &[(SourceInstanceDomain, HomeCodeOwner, SourceInstanceDomain)],
     ) -> SourceSelectionView {
         let mut domains = HashTrieMapSync::new_sync();
         for (domain, keys) in selected {
@@ -2981,7 +2978,7 @@ impl BindingTable {
         &mut self,
         tree: &ScopeTree,
         scope: ScopeId,
-        owner: tidepool_repr::execution_schema::CachedHomeOwner,
+        owner: tidepool_repr::execution_schema::HomeCodeOwner,
     ) -> Result<PreparedSourceOwnerOrigin, BindingPromotionError> {
         if self.scope_witness(tree, scope).is_none() {
             return Err(BindingPromotionError::UnverifiableSourceSelection);
@@ -3863,7 +3860,7 @@ impl BindingTable {
         target: ScopeId,
         ids: &[SessionVarId],
         instances: &[SourceLeaseKey],
-        accepted_owners: &[tidepool_repr::execution_schema::CachedHomeOwner],
+        accepted_owners: &[tidepool_repr::execution_schema::HomeCodeOwner],
     ) -> Result<PreparedBindingPromotion, BindingPromotionError> {
         let mut prepared = self.exact_publication_plan(tree, source, target, ids, instances)?;
         let reachable = self.scope_dependency_ids(tree, source);

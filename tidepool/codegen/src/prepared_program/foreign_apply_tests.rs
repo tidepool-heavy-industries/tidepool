@@ -185,12 +185,10 @@ fn token_decl(name: &str, id: u64) -> ConstructorDecl {
 
 fn source_owner(wire: WireProgram) -> CertifiedGroupCode {
     CertifiedGroupCode::admit(
-        CachedHomeOwner {
+        HomeCodeOwner {
             unit: "fixture".into(),
             module: "ForeignApply".into(),
-            module_version: ModuleVersion([1; 32]),
-            skinny_iface_sha256: [2; 32],
-            product_sha256: [3; 32],
+            certificate: HomeCertificate([1; 32]),
         },
         testing::projected_group(wire, 0).unwrap(),
     )

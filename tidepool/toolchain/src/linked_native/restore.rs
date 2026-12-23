@@ -41,9 +41,13 @@ pub(crate) fn restore_acquired_native_closures(
                 _ => None,
             })
             .collect::<BTreeSet<_>>();
-        let home = crate::certified_products::acquire_linked_home_grants(
+        let mut grants = crate::certified_products::acquire_linked_home_grants(
             artifacts, &bindings, validation,
         )?;
+        operation
+            .reserve::<(NativeGroupBinding, occurrence::HomeSelection, [usize; 3])>(grants.len())
+            .map_err(|error| CompileError::CompilerEvidence(Box::new(error.into())))?;
+        let mut home = BTreeMap::new();
         let selected_occurrences = facts
             .occurrences
             .iter()
@@ -97,13 +101,13 @@ pub(crate) fn restore_acquired_native_closures(
                 .map_err(|error| CompileError::CompilerEvidence(Box::new(error.into())))?;
             let body = match row.occurrence {
                 NativeOccurrenceId::Home(binding) => {
-                    let grant = home
-                        .get(&binding)
+                    let grant = grants
+                        .remove(&binding)
                         .ok_or_else(|| refusal("recorded HOME grant is absent"))?;
-                    NativeCodeBody::Home(CertifiedGroupCode::admit(
-                        grant.product().owner().clone(),
-                        grant.product().group().clone(),
-                    )?)
+                    let selected = occurrence::HomeSelection::acquire(grant, &operation)?;
+                    let body = selected.body()?;
+                    home.insert(binding, selected);
+                    body
                 }
                 NativeOccurrenceId::Package {
                     stage_id,
@@ -253,7 +257,7 @@ pub(crate) fn restore_acquired_native_closures(
         return Err(refusal("cycles between recorded native components"));
     }
     let mut result = Vec::new();
-    for (identity, facts, home, receipts) in prepared {
+    for (identity, facts, mut home, receipts) in prepared {
         operation
             .reserve::<(NativeOccurrenceId, NativeCodeRef)>(facts.occurrences.len())
             .map_err(|error| CompileError::CompilerEvidence(Box::new(error.into())))?;
@@ -272,8 +276,7 @@ pub(crate) fn restore_acquired_native_closures(
         for row in &facts.occurrences {
             let plan = match row.occurrence {
                 NativeOccurrenceId::Home(binding) => NativeOccurrencePlan::restore_home(
-                    home.get(&binding)
-                        .cloned()
+                    home.remove(&binding)
                         .ok_or_else(|| refusal("actual HOME acquisition is absent"))?,
                     &row.imports,
                     &receipts,

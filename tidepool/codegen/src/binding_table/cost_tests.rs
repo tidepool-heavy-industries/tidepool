@@ -15,8 +15,8 @@ use std::hint::black_box;
 use std::sync::Arc;
 use std::time::Instant;
 use tidepool_repr::execution_schema::{
-    testing, CachedHomeOwner, CertifiedGroup, CheckedLayout, ConstructorDecl, ConstructorId,
-    ExprFrame, Group, HeapRhs, ModuleVersion, ResultContract, RuntimeRep, SignatureId,
+    testing, CertifiedGroup, CheckedLayout, ConstructorDecl, ConstructorId, ExprFrame, Group,
+    HeapRhs, HomeCertificate, HomeCodeOwner, ResultContract, RuntimeRep, SignatureId,
     SymbolIdentity, UpdatePolicy,
 };
 use tidepool_repr::Generation;
@@ -243,16 +243,14 @@ fn source_image() -> (DemandedImage, SourceBinder) {
         body: 0,
     };
     let binder = SourceBinder {
-        version: ModuleVersion([91; 32]),
+        certificate: HomeCertificate([91; 32]),
         binder: top.identity.clone(),
     };
     let group = CertifiedGroup::admit(
-        CachedHomeOwner {
+        HomeCodeOwner {
             unit: "fixture".into(),
             module: "CostFixture".into(),
-            module_version: binder.version.clone(),
-            skinny_iface_sha256: [92; 32],
-            product_sha256: [93; 32],
+            certificate: binder.certificate,
         },
         testing::projected_group(wire, 0).unwrap(),
         vec![],
@@ -1068,12 +1066,10 @@ fn declarations_and_captures_share_exact_native_handles_through_last_release() {
     let (image, binder) = source_image();
     let mut scenario = Scenario::new(3, 0, &image, &binder);
     let parent = scenario.parent;
-    let owner = CachedHomeOwner {
+    let owner = HomeCodeOwner {
         unit: "fixture".into(),
         module: "Future".into(),
-        module_version: ModuleVersion([4; 32]),
-        skinny_iface_sha256: [5; 32],
-        product_sha256: [6; 32],
+        certificate: HomeCertificate([4; 32]),
     };
     let keys = scenario
         .table

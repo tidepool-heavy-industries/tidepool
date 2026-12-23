@@ -197,7 +197,8 @@ fn declarations_precede_first_native_demands_and_display_without_replaying_effec
                         if product.owner().module != "SegmentProbeSupport" {
                             continue;
                         }
-                        assert_eq!(product.owner(), available.owner());
+                        assert_eq!(product.owner(), &available.home_code_owner());
+                        assert_eq!(acquired.home_code_owner(), Some(product.owner()));
                         for (binder, _) in product.exported_values() {
                             if matches!(
                                 binder.occurrence.as_str(),
@@ -353,7 +354,8 @@ fn first_carrier_demand_after_reopen(imports: &SourceImports) {
                     matches!(acquired.code().body(), NativeCodeBody::Home(body)
                     if body.owner().unit == "main"
                         && body.owner().module == "SegmentProbeSupport"
-                        && body.owner().skinny_iface_sha256 == interface
+                        && matches!(acquired.grant(), tidepool_toolchain::linked_native::NativeCodeGrant::Home { product, .. }
+                            if product.owner().skinny_iface_sha256 == interface)
                         && body.exported_values().any(|(binder, _)|
                             binder.occurrence == "lateCarrierTextLength"))
                 }),

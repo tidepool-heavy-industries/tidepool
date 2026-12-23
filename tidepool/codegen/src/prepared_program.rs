@@ -165,7 +165,7 @@ pub struct GlobalRefusal {
     pub phase: GlobalRefusalPhase,
     pub declaration: Option<tidepool_repr::execution_schema::GlobalDecl>,
     pub entry_signature: Option<Signature>,
-    pub source_group: Option<(tidepool_repr::execution_schema::CachedHomeOwner, u32)>,
+    pub source_group: Option<(tidepool_repr::execution_schema::HomeCodeOwner, u32)>,
 }
 
 fn unsupported_global(
@@ -804,7 +804,7 @@ impl CompiledProgram {
 
     /// Specialize target imports only with storage from actual compiled original
     /// singleton Bytes groups. The target's resolved owners bind each literal's
-    /// original binder and version; machine batch admission rechecks its producer.
+    /// original binder and certificate; machine batch admission rechecks its producer.
     pub fn compile_prepared_with_source_literals(
         prepared: &PreparedProgram,
         owners: &[tidepool_repr::execution_schema::ImportOwner],

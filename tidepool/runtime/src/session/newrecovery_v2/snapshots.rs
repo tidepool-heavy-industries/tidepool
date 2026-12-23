@@ -2212,7 +2212,7 @@ mod tests {
             binding: RecoveryNativeBinding::Home {
                 code_id: [254; 32],
                 original_ordinal: u32::MAX,
-                module_version: [255; 32],
+                certificate: tidepool_repr::execution_schema::HomeCertificate([255; 32]),
                 binder: RecoverySourceIdentity {
                     unit: "main".into(),
                     module: "Own".into(),
@@ -2381,7 +2381,7 @@ mod tests {
             RecoveryNativeBinding::Home {
                 code_id: [identity as u8; 32],
                 original_ordinal: u32::MAX,
-                module_version: [identity as u8; 32],
+                certificate: tidepool_repr::execution_schema::HomeCertificate([identity as u8; 32]),
                 binder,
             }
         } else {

@@ -5539,10 +5539,10 @@ pub(super) mod tests {
         #![proptest_config(proptest::test_runner::Config::with_cases(16))]
         #[test]
         fn native_code_custody_is_independent_of_retained_binding_ids(ids in proptest::collection::vec(1u64..10000, 1..8), generation in 1u64..128) {
-            use tidepool_repr::execution_schema::{testing, CertifiedGroupCode, GlobalDecl, ModuleVersion};
+            use tidepool_repr::execution_schema::{testing, CertifiedGroupCode, GlobalDecl, HomeCertificate, HomeCodeOwner};
             let mut wire = testing::wire_program();
             wire.globals.push(GlobalDecl { identity: testing::identity("Fixture", "retained"), rep: RuntimeRep::LiftedRef, entry_signature: None, required_evaluated: false, required_generation: Some(generation) });
-            let owner = CachedHomeOwner { unit: "fixture".into(), module: "Fixture".into(), module_version: ModuleVersion([1; 32]), skinny_iface_sha256: [2; 32], product_sha256: [3; 32] };
+            let owner = HomeCodeOwner { unit: "fixture".into(), module: "Fixture".into(), certificate: HomeCertificate([1; 32]) };
             let group = testing::projected_group(wire, 9).unwrap();
             let code = CertifiedGroupCode::admit(owner.clone(), group.clone()).unwrap();
             let registry = ImageRegistry::new();
@@ -5880,7 +5880,9 @@ pub(super) mod tests {
             .1
     }
 
-    pub(in crate::session) fn authored_domain_owner(module: &str) -> CachedHomeOwner {
+    pub(in crate::session) fn authored_domain_owner(
+        module: &str,
+    ) -> tidepool_repr::execution_schema::HomeCodeOwner {
         let compiled = super::super::turn::CompiledTurn::from_runtime_target(
             authored_domain_fixture(),
             "eLater",
@@ -5890,14 +5892,8 @@ pub(super) mod tests {
         let target = code.certification().unwrap().linked_target().unwrap();
         let owners = target
             .acquired()
-            .filter_map(|acquired| match acquired.code().body() {
-                tidepool_repr::native_code::NativeCodeBody::Home(body)
-                    if body.owner().module == module =>
-                {
-                    Some(body.owner().clone())
-                }
-                _ => None,
-            })
+            .filter_map(|acquired| acquired.home_code_owner().cloned())
+            .filter(|owner| owner.module == module)
             .collect::<Vec<_>>();
         let owner = owners
             .first()
@@ -6271,7 +6267,7 @@ pub(super) mod tests {
             let super::super::recovery::RecoveryNativeBinding::Home {
                 code_id,
                 original_ordinal,
-                module_version,
+                certificate,
                 binder,
             } = &source.binding
             else {
@@ -6279,7 +6275,7 @@ pub(super) mod tests {
             };
             assert_eq!(code_id, lease.binding().as_bytes());
             assert_eq!(*original_ordinal, lease.original_ordinal());
-            assert_eq!(*module_version, lease.binder().version.0);
+            assert_eq!(*certificate, lease.binder().certificate);
             assert_eq!(binder.unit, lease.binder().binder.unit);
             assert_eq!(binder.module, lease.binder().binder.module);
             assert_eq!(binder.namespace, lease.binder().binder.namespace);

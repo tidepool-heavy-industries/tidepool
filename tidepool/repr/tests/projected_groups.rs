@@ -351,19 +351,17 @@ fn entry_free_group_preserves_ordinal_without_executable_admission() {
 #[test]
 fn certified_group_requires_exact_binder_owner_and_aligned_imports() {
     let group = testing::projected_group(testing::wire_program(), 3).unwrap();
-    let owner = CachedHomeOwner {
+    let owner = HomeCodeOwner {
         unit: "fixture".into(),
         module: "Fixture".into(),
-        module_version: ModuleVersion([1; 32]),
-        skinny_iface_sha256: [2; 32],
-        product_sha256: [3; 32],
+        certificate: HomeCertificate([1; 32]),
     };
     let certified = CertifiedGroup::admit(owner.clone(), group.clone(), vec![]).unwrap();
     assert_eq!(certified.original_ordinal(), 3);
     assert_eq!(certified.binders(), group.binders());
     assert_eq!(certified.definitions().bindings().len(), 1);
     assert!(CertifiedGroup::admit(
-        CachedHomeOwner {
+        HomeCodeOwner {
             module: "Other".into(),
             ..owner.clone()
         },
@@ -375,7 +373,7 @@ fn certified_group_requires_exact_binder_owner_and_aligned_imports() {
         owner.clone(),
         group.clone(),
         vec![ImportOwner::Source {
-            version: ModuleVersion([4; 32]),
+            certificate: HomeCertificate([4; 32]),
             binder: testing::identity("Fixture", "entry"),
         }],
     )
@@ -396,12 +394,10 @@ fn native_code_identity_excludes_live_owners_and_preserves_definition_contracts(
         required_generation: Some(1),
     });
     let group = testing::projected_group(wire.clone(), 3).unwrap();
-    let owner = CachedHomeOwner {
+    let owner = HomeCodeOwner {
         unit: "fixture".into(),
         module: "Fixture".into(),
-        module_version: ModuleVersion([1; 32]),
-        skinny_iface_sha256: [2; 32],
-        product_sha256: [3; 32],
+        certificate: HomeCertificate([1; 32]),
     };
     let retained = |id| {
         vec![ImportOwner::Retained {
@@ -414,7 +410,7 @@ fn native_code_identity_excludes_live_owners_and_preserves_definition_contracts(
     assert_ne!(first, later);
     assert_eq!(first.code_identity(), later.code_identity());
     let mut foreign = owner.clone();
-    foreign.product_sha256[0] ^= 1;
+    foreign.certificate.0[0] ^= 1;
     let different = CertifiedGroup::admit(foreign, group.clone(), retained(1)).unwrap();
     assert_ne!(first.code_identity(), different.code_identity());
     let ordinal = CertifiedGroup::admit(

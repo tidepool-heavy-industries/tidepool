@@ -68,9 +68,58 @@ impl CheckedNativeSlot {
     }
 }
 
+/// Only the exact acquired carrier supplies the original certificate. Its
+/// coverage may differ from another acquisition of the same immutable code.
+#[derive(Clone, Debug)]
+pub(super) struct HomeSelection {
+    grant: AcquiredHomeCodeGrant,
+    original: Arc<HomeCodeOwner>,
+}
+impl HomeSelection {
+    pub(super) fn acquire(
+        grant: AcquiredHomeCodeGrant,
+        operation: &InventoryOperation,
+    ) -> Result<Self, CompileError> {
+        let binding = grant.binding();
+        let row = grant
+            .artifacts()
+            .observed_payload(&binding.binding.artifact())
+            .ok_or_else(|| refusal("HOME grant lacks its exact original payload"))?;
+        let crate::artifact_inventory::ArtifactPayload::Original(product) = &row.payload else {
+            return Err(refusal("HOME grant artifact is not an original"));
+        };
+        let group = grant.product().group();
+        if product.owner() != grant.product().owner()
+            || group.original_ordinal() != binding.original_ordinal
+            || product
+                .original_native()
+                .group(binding.original_ordinal)
+                .is_none_or(|issued| issued.group() != group)
+        {
+            return Err(refusal("HOME grant differs from its acquired fragment"));
+        }
+        let owner = product.module_interface();
+        operation
+            .reserve::<(HomeCodeOwner, [usize; 2])>(1)
+            .and_then(|()| {
+                operation.charge(owner.unit().len().saturating_add(owner.module().len()))
+            })
+            .map_err(|error| CompileError::CompilerEvidence(Box::new(error.into())))?;
+        let original = Arc::new(product.home_code_owner());
+        Ok(Self { grant, original })
+    }
+
+    pub(super) fn body(&self) -> Result<NativeCodeBody, CompileError> {
+        Ok(NativeCodeBody::Home(CertifiedGroupCode::admit(
+            Arc::clone(&self.original),
+            self.grant.product().group().clone(),
+        )?))
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct HomeOccurrence {
-    grant: AcquiredHomeCodeGrant,
+    selection: HomeSelection,
     code: NativeCodeRef,
     slots: Arc<[CheckedNativeSlot]>,
 }
@@ -96,7 +145,7 @@ impl NativeAcquiredOccurrence {
     }
     pub(crate) fn occurrence(&self) -> NativeOccurrenceId {
         match self {
-            Self::Home(node) => NativeOccurrenceId::Home(node.grant.binding()),
+            Self::Home(node) => NativeOccurrenceId::Home(node.selection.grant.binding()),
             Self::Package(node) => node.grant.occurrence(),
         }
     }
@@ -144,7 +193,13 @@ impl NativeAcquiredOccurrence {
     }
     pub(super) fn home_grant(&self) -> Option<&AcquiredHomeCodeGrant> {
         match self {
-            Self::Home(node) => Some(&node.grant),
+            Self::Home(node) => Some(&node.selection.grant),
+            Self::Package(_) => None,
+        }
+    }
+    pub(super) fn home_code_owner(&self) -> Option<&HomeCodeOwner> {
+        match self {
+            Self::Home(node) => Some(&node.selection.original),
             Self::Package(_) => None,
         }
     }
@@ -157,8 +212,8 @@ impl NativeAcquiredOccurrence {
     pub(super) fn grant(&self) -> NativeCodeGrant<'_> {
         match self {
             Self::Home(node) => NativeCodeGrant::Home {
-                binding: node.grant.binding(),
-                product: node.grant.product(),
+                binding: node.selection.grant.binding(),
+                product: node.selection.grant.product(),
             },
             Self::Package(node) => NativeCodeGrant::Package {
                 product: node.grant.product(),
@@ -225,7 +280,7 @@ pub(super) fn assert_held_linkage(
             .values()
             .map(|node| match node.occurrence() {
                 NativeOccurrenceId::Home(_) => NativeOccurrencePlan::restore_home(
-                    node.home_grant().unwrap().clone(),
+                    HomeSelection::acquire(node.home_grant().unwrap().clone(), &operation).unwrap(),
                     &node.selectors(),
                     &receipts,
                     &operation,
@@ -468,7 +523,7 @@ pub(crate) enum NativePackageChoice {
     Held(AcquiredNativeCode),
 }
 enum PlannedGrant {
-    Home(AcquiredHomeCodeGrant),
+    Home(HomeSelection),
     Package(AcquiredPackageOccurrence),
 }
 enum PlannedSlot {
@@ -542,9 +597,22 @@ pub(crate) struct NativeOccurrencePlan {
 impl NativeOccurrencePlan {
     pub(crate) fn home(
         grant: AcquiredHomeCodeGrant,
+        packages: BTreeMap<usize, NativePackageChoice>,
+        operation: &InventoryOperation,
+    ) -> Result<Self, CompileError> {
+        Self::home_selected(
+            HomeSelection::acquire(grant, operation)?,
+            packages,
+            operation,
+        )
+    }
+
+    fn home_selected(
+        selected: HomeSelection,
         mut packages: BTreeMap<usize, NativePackageChoice>,
         operation: &InventoryOperation,
     ) -> Result<Self, CompileError> {
+        let grant = &selected.grant;
         let definitions = grant.product().group().definitions();
         if definitions.globals().len() != grant.imports().len() {
             return Err(refusal(
@@ -620,7 +688,7 @@ impl NativeOccurrencePlan {
             return Err(refusal("HOME has package choices outside its issued slots"));
         }
         Ok(Self {
-            grant: PlannedGrant::Home(grant),
+            grant: PlannedGrant::Home(selected),
             slots,
         })
     }
@@ -652,16 +720,13 @@ impl NativeOccurrencePlan {
 
     fn occurrence(&self) -> NativeOccurrenceId {
         match &self.grant {
-            PlannedGrant::Home(grant) => NativeOccurrenceId::Home(grant.binding()),
+            PlannedGrant::Home(home) => NativeOccurrenceId::Home(home.grant.binding()),
             PlannedGrant::Package(grant) => grant.occurrence(),
         }
     }
     fn body(&self) -> Result<NativeCodeBody, CompileError> {
         Ok(match &self.grant {
-            PlannedGrant::Home(grant) => NativeCodeBody::Home(CertifiedGroupCode::admit(
-                grant.product().owner().clone(),
-                grant.product().group().clone(),
-            )?),
+            PlannedGrant::Home(home) => home.body()?,
             PlannedGrant::Package(grant) => NativeCodeBody::Package(grant.product().code().clone()),
         })
     }
@@ -675,9 +740,11 @@ impl NativeOccurrencePlan {
             .map_err(|error| CompileError::CompilerEvidence(Box::new(error.into())))?;
         let slots = self.slots.iter().map(PlannedSlot::checked).collect();
         Ok(match self.grant {
-            PlannedGrant::Home(grant) => {
-                NativeAcquiredOccurrence::Home(HomeOccurrence { grant, code, slots })
-            }
+            PlannedGrant::Home(selection) => NativeAcquiredOccurrence::Home(HomeOccurrence {
+                selection,
+                code,
+                slots,
+            }),
             PlannedGrant::Package(grant) => NativeAcquiredOccurrence::Package(PackageOccurrence {
                 grant: grant.into_grant(),
                 code,
@@ -726,10 +793,12 @@ impl NativeOccurrencePlan {
                 .ok_or_else(|| refusal("selected occurrence child is absent"))?];
             let agrees = match (&plan.grant, old) {
                 (PlannedGrant::Home(home), NativeAcquiredOccurrence::Home(prior)) => {
-                    home.binding() == prior.grant.binding()
+                    home.grant.binding() == prior.selection.grant.binding()
+                        && home.original == prior.selection.original
                         && home
+                            .grant
                             .issued_row()
-                            .same_selected_issuance(prior.grant.issued_row())
+                            .same_selected_issuance(prior.selection.grant.issued_row())
                 }
                 (PlannedGrant::Package(package), NativeAcquiredOccurrence::Package(prior)) => {
                     package.product().code() == prior.grant.product().code()
@@ -883,11 +952,12 @@ impl NativeOccurrencePlan {
     /// Recorded selectors are DATA. Reconstruct owner-derived slots, then check
     /// their exact code projection before issuing the same closed live variants.
     pub(super) fn restore_home(
-        grant: AcquiredHomeCodeGrant,
+        selected: HomeSelection,
         selectors: &[NativeGrantSelector],
         receipts: &BTreeMap<[u8; 32], Arc<NativePackageReceipt>>,
         operation: &InventoryOperation,
     ) -> Result<Self, CompileError> {
+        let grant = &selected.grant;
         if selectors.len() != grant.imports().len() {
             return Err(refusal("recorded HOME slot count differs"));
         }
@@ -911,7 +981,7 @@ impl NativeOccurrencePlan {
                 packages.insert(slot, NativePackageChoice::Receipt(package));
             }
         }
-        Self::home(grant, packages, operation)
+        Self::home_selected(selected, packages, operation)
     }
 
     pub(super) fn restore(

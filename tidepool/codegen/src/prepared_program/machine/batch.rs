@@ -7,7 +7,7 @@ use super::super::{
     PreparedNativeCode, SourceBinder, SourceInstanceLease,
 };
 use super::*;
-use tidepool_repr::execution_schema::{CachedHomeOwner, Signature};
+use tidepool_repr::execution_schema::{HomeCodeOwner, Signature};
 use tidepool_repr::native_code::{NativeCodeBody, NativeCodeId};
 
 /// One import slot's already admitted owner. `Source` selects a top in this
@@ -182,7 +182,7 @@ pub(super) enum LeaseRequestEvidence {
     Home {
         key: NativeCodeId,
         original_ordinal: u32,
-        owner: CachedHomeOwner,
+        owner: HomeCodeOwner,
         binder: SourceBinder,
     },
     Package {
@@ -226,7 +226,7 @@ impl NativeExportRequest {
                         original_ordinal: body.original_ordinal(),
                         owner: body.owner().clone(),
                         binder: SourceBinder {
-                            version: body.owner().module_version.clone(),
+                            certificate: body.owner().certificate,
                             binder: export.identity.clone(),
                         },
                     }
@@ -276,7 +276,7 @@ impl NativeExportRequest {
                 binder,
             } => {
                 image.certified_source() == Some((owner, *original_ordinal))
-                    && binder.version == owner.module_version
+                    && binder.certificate == owner.certificate
                     && binder.binder == export.identity
             }
             LeaseRequestEvidence::Package { image: package, .. } => {
@@ -588,7 +588,7 @@ impl<'code> PreparedMachine<'code> {
         let mismatch = || ExecutionError::BatchSourceContract(Box::new(binder.binder.clone()));
         if anchor.owner() != requested.owner()
             || anchor.original_ordinal() != requested.original_ordinal()
-            || binder.version != requested.owner().module_version
+            || binder.certificate != requested.owner().certificate
         {
             return Err(mismatch());
         }
@@ -694,7 +694,7 @@ impl<'code> PreparedMachine<'code> {
         match lease {
             NativeInstanceLease::Home(home) => {
                 if image.certified_source() != Some((home.owner(), home.original_ordinal()))
-                    || home.binder().version != home.owner().module_version
+                    || home.binder().certificate != home.owner().certificate
                 {
                     return Err(mismatch());
                 }
@@ -773,7 +773,7 @@ impl<'code> PreparedMachine<'code> {
                 } => {
                     candidate.image.certified_source() == Some((owner, *original_ordinal))
                         && export.identity == binder.binder
-                        && binder.version == owner.module_version
+                        && binder.certificate == owner.certificate
                         && binder.binder.unit == owner.unit
                         && binder.binder.module == owner.module
                 }
@@ -1419,9 +1419,9 @@ mod tests {
     use crate::prepared_program::{DemandedHomeImage, DemandedImage};
     use crate::prepared_program::{GroupInventory, ImageRegistry};
     use tidepool_repr::execution_schema::{
-        testing, Atom, CachedHomeOwner, CertifiedGroup, CheckedLayout, ConstructorDecl,
-        ConstructorId, ExprFrame, FieldLayout, GlobalDecl, GlobalId, Group, HeapBinding, HeapRhs,
-        ImportOwner, ModuleVersion, Signature, SignatureId, TopBinding, UpdatePolicy, ValueRef,
+        testing, Atom, CertifiedGroup, CheckedLayout, ConstructorDecl, ConstructorId, ExprFrame,
+        FieldLayout, GlobalDecl, GlobalId, Group, HeapBinding, HeapRhs, HomeCertificate,
+        HomeCodeOwner, ImportOwner, Signature, SignatureId, TopBinding, UpdatePolicy, ValueRef,
     };
 
     // Independent worklist oracle used only by bounded test graphs.
@@ -1523,18 +1523,16 @@ mod tests {
                     required_generation: None,
                 });
                 ImportOwner::Source {
-                    version: ModuleVersion([1; 32]),
+                    certificate: HomeCertificate([1; 32]),
                     binder: imported,
                 }
             })
             .collect();
         let group = CertifiedGroup::admit(
-            CachedHomeOwner {
+            HomeCodeOwner {
                 unit: "fixture".into(),
                 module: "Fixture".into(),
-                module_version: ModuleVersion([1; 32]),
-                skinny_iface_sha256: [2; 32],
-                product_sha256: [3; 32],
+                certificate: HomeCertificate([1; 32]),
             },
             testing::projected_group(wire, ordinal).unwrap(),
             imports,
@@ -1583,16 +1581,14 @@ mod tests {
             required_generation: None,
         });
         let certified = CertifiedGroup::admit(
-            CachedHomeOwner {
+            HomeCodeOwner {
                 unit: "fixture".into(),
                 module: "Fixture".into(),
-                module_version: ModuleVersion([1; 32]),
-                skinny_iface_sha256: [2; 32],
-                product_sha256: [3; 32],
+                certificate: HomeCertificate([1; 32]),
             },
             testing::projected_group(wire, ordinal).unwrap(),
             vec![ImportOwner::Source {
-                version: ModuleVersion([1; 32]),
+                certificate: HomeCertificate([1; 32]),
                 binder: imported,
             }],
         )
@@ -1629,12 +1625,10 @@ mod tests {
         }
         wire.expressions.nodes.clear();
         let group = CertifiedGroup::admit(
-            CachedHomeOwner {
+            HomeCodeOwner {
                 unit: "fixture".into(),
                 module: "Fixture".into(),
-                module_version: ModuleVersion([1; 32]),
-                skinny_iface_sha256: [2; 32],
-                product_sha256: [3; 32],
+                certificate: HomeCertificate([1; 32]),
             },
             testing::projected_group(wire, 11).unwrap(),
             vec![],
@@ -1682,12 +1676,10 @@ mod tests {
             };
         }
         CertifiedGroup::admit(
-            CachedHomeOwner {
+            HomeCodeOwner {
                 unit: "fixture".into(),
                 module: "Fixture".into(),
-                module_version: ModuleVersion([1; 32]),
-                skinny_iface_sha256: [2; 32],
-                product_sha256: [3; 32],
+                certificate: HomeCertificate([1; 32]),
             },
             testing::projected_group(wire, 12).unwrap(),
             vec![],
@@ -2506,7 +2498,7 @@ mod tests {
     fn target_and_reachable_source_group_share_one_atomic_install() {
         let groups = [certified_caf_group()];
         let binder = SourceBinder {
-            version: ModuleVersion([1; 32]),
+            certificate: HomeCertificate([1; 32]),
             binder: testing::identity("Fixture", "caf"),
         };
         let demand = GroupInventory::new(&groups)
@@ -2610,12 +2602,10 @@ mod tests {
         wire.expressions.nodes = vec![wire.expressions.nodes[0].clone(); expected.len()];
         wire.bindings = vec![Group::Recursive(tops)];
         let group = CertifiedGroup::admit(
-            CachedHomeOwner {
+            HomeCodeOwner {
                 unit: "fixture".into(),
                 module: "Fixture".into(),
-                module_version: ModuleVersion([1; 32]),
-                skinny_iface_sha256: [2; 32],
-                product_sha256: [3; 32],
+                certificate: HomeCertificate([1; 32]),
             },
             testing::projected_group(wire, 9).unwrap(),
             vec![],
@@ -2674,7 +2664,7 @@ mod tests {
     fn neutral_home_image_installs_exact_root_and_executes_without_live_import_ids() {
         let groups = [certified_caf_group()];
         let binder = SourceBinder {
-            version: ModuleVersion([1; 32]),
+            certificate: HomeCertificate([1; 32]),
             binder: testing::identity("Fixture", "caf"),
         };
         let registry = ImageRegistry::new();
@@ -3077,7 +3067,7 @@ mod tests {
         let demand = GroupInventory::new(&groups)
             .unwrap()
             .seal([SourceBinder {
-                version: ModuleVersion([1; 32]),
+                certificate: HomeCertificate([1; 32]),
                 binder: testing::identity("Fixture", "caf"),
             }])
             .unwrap();
@@ -3256,7 +3246,7 @@ mod tests {
         let LeaseRequestEvidence::Home { owner, .. } = &mut mislabeled.export.evidence else {
             panic!("HOME fixture");
         };
-        owner.product_sha256 = [9; 32];
+        owner.certificate = HomeCertificate([9; 32]);
         assert!(matches!(
             machine.install_shared_batch_with_leases(batch(), vec![mislabeled]),
             Err(ExecutionError::BatchSourceContract(_))

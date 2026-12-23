@@ -154,12 +154,12 @@ impl super::recovery::RecoveryNativeBinding {
                 Self::Home {
                     code_id,
                     original_ordinal,
-                    module_version,
+                    certificate,
                     binder,
                 },
                 NativeInstanceLease::Home(home),
             ) if *original_ordinal == home.original_ordinal()
-                && *module_version == home.binder().version.0 =>
+                && *certificate == home.binder().certificate =>
             {
                 (code_id, binder)
             }
@@ -191,7 +191,7 @@ impl super::recovery::RecoveryNativeBinding {
             NativeInstanceLease::Home(home) => Self::Home {
                 code_id,
                 original_ordinal: home.original_ordinal(),
-                module_version: home.binder().version.0,
+                certificate: home.binder().certificate,
                 binder,
             },
             NativeInstanceLease::Package(_) => Self::Package { code_id, binder },
@@ -2770,7 +2770,7 @@ impl PersistentSession {
                     self.bindings.prepare_source_owner_origin_in(
                         &self.scopes,
                         scope,
-                        certificate.evidence.product().owner().clone(),
+                        certificate.evidence.product().home_code_owner(),
                     )
                 })
                 .transpose()
@@ -5712,7 +5712,7 @@ mod staged_interface_tests {
 #[cfg(test)]
 pub(super) mod checkpoint_scope_tests {
     use super::*;
-    use tidepool_repr::execution_schema::CachedHomeOwner;
+    use tidepool_repr::execution_schema::HomeCodeOwner;
 
     #[test]
     fn scoped_prepared_inventory_keeps_historical_roots_and_excludes_sibling_instances() {
@@ -6743,18 +6743,14 @@ pub(super) mod checkpoint_scope_tests {
             .collect()
     }
 
-    fn mint_fixture_origin(
-        session: &mut PersistentSession,
-        scope: ScopeId,
-        owner: CachedHomeOwner,
-    ) {
+    fn mint_fixture_origin(session: &mut PersistentSession, scope: ScopeId, owner: HomeCodeOwner) {
         mint_fixture_origin_with_custody(session, scope, owner, &[]);
     }
 
     fn mint_fixture_origin_with_custody(
         session: &mut PersistentSession,
         scope: ScopeId,
-        owner: CachedHomeOwner,
+        owner: HomeCodeOwner,
         retained: &[SessionVarId],
     ) {
         let mut origin = session
@@ -7730,12 +7726,7 @@ pub(super) mod checkpoint_scope_tests {
                         .linked_target()
                         .unwrap()
                         .acquired()
-                        .find_map(|code| match code.code().body() {
-                            tidepool_repr::native_code::NativeCodeBody::Home(body) => {
-                                Some(body.owner().clone())
-                            }
-                            tidepool_repr::native_code::NativeCodeBody::Package(_) => None,
-                        })
+                        .find_map(|acquired| acquired.home_code_owner().cloned())
                         .expect("actual producer selects a HOME group");
                     mint_fixture_origin(&mut session, scope, owner);
                     let after = session.public_visibility_snapshot_in(scope).unwrap();

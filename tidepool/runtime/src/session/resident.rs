@@ -16184,15 +16184,12 @@ mod authored_publication_tests {
 
     #[test]
     fn certified_authored_capture_freeze_join_preserves_original_domains() {
-        use tidepool_codegen::prepared_program::{
-            PendingGroupInventory, SourceBinder, SourceGroupOutline,
-        };
+        use tidepool_codegen::prepared_program::{NativeInstanceLease, ScopedNativeExport};
         use tidepool_toolchain::artifacts::PhysicalNativeGroup;
         use tidepool_toolchain::certified_products::{
             certify_inherited_products, CertificationError, InheritedProductInput,
-            InputDecisionRefusal, PendingImportOwner,
+            InputDecisionRefusal,
         };
-        use tidepool_toolchain::linked_native::NativeCodeGrant;
         use tidepool_toolchain::recovery_artifacts::{
             materialize_certified_products, verify_materialized_ref,
         };
@@ -16230,13 +16227,13 @@ mod authored_publication_tests {
             .log
             .certified_authored_arc_at(d_generation)
             .unwrap();
-        let d_owner = original_d.product().owner().clone();
+        let d_owner = original_d.product().home_code_owner();
         publish_recovery_world(&mut world, &d, owner.clone());
         let public_before = world
             .resident
             .state
             .bindings()
-            .source_domain_selection_in(world.resident.state.scope_tree(), public)
+            .native_domain_selection_in(world.resident.state.scope_tree(), public)
             .unwrap();
         let public_d = public_before
             .domain_for_owner(public_before.current(), &d_owner)
@@ -16246,10 +16243,10 @@ mod authored_publication_tests {
             .resident
             .state
             .bindings()
-            .source_domain_selection_in(world.resident.state.scope_tree(), e.private_scope())
+            .native_domain_selection_in(world.resident.state.scope_tree(), e.private_scope())
             .unwrap();
         assert!(
-            captured.inherited().is_empty(),
+            captured.roots().is_empty(),
             "D has no native instance at capture"
         );
         assert!(world.resident.state.prepared().is_none());
@@ -16278,11 +16275,11 @@ mod authored_publication_tests {
             .log
             .certified_authored_arc_at(e_generation)
             .unwrap();
-        let e_owner = original_e.product().owner().clone();
+        let e_owner = original_e.product().home_code_owner();
         let captured_d = original_e
             .recovery_products()
             .into_iter()
-            .find(|p| p.owner() == &d_owner)
+            .find(|p| p.home_code_owner() == d_owner)
             .unwrap();
         assert_eq!(
             captured_d,
@@ -16296,7 +16293,7 @@ mod authored_publication_tests {
         let selection = session
             .state
             .bindings()
-            .source_domain_selection_in(session.state.scope_tree(), public)
+            .native_domain_selection_in(session.state.scope_tree(), public)
             .unwrap();
         assert_eq!(
             selection
@@ -16312,7 +16309,7 @@ mod authored_publication_tests {
             nested_d, public_d,
             "E retains its captured D domain after both origins retire"
         );
-        assert!(selection.inherited().is_empty());
+        assert!(selection.roots().is_empty());
 
         // Verified bytes prove custody. They cannot select a continuation's
         // exact OriginalBinding on behalf of the next checked cell.
@@ -16344,21 +16341,13 @@ mod authored_publication_tests {
             })
         ));
 
-        // Ask the actual continuation to select both originals before any
-        // native installation. Check each physical grant against its issuer.
+        // Exercise the checked cell and observe its actual mutable instances.
+        // D must be reached both directly and through E's captured environment.
+        assert!(session.residency().is_none());
         let late = begin_recovery_execution(&mut world);
-        let admission = super::world_cell_test_support::plan_fixture_cell_for(
-            &mut world.resident,
-            &world.recipe,
-            "let late = d (e (1 :: Int))",
-            late.clone(),
-        )
-        .unwrap();
-        let (_, checked) = tidepool_testing::with_settlement(|report| {
-            crate::session::turn::compile_cell_program_admitted(admission, report)
-        })
-        .unwrap();
-        let [item] = checked.program().items() else {
+        let (_, _, prefix) =
+            complete_recovery_cell(&mut world, &late, "let late = d (e (1 :: Int))");
+        let [item] = prefix.cell_program().items() else {
             panic!("one checked binding must select both originals");
         };
         let selected = item
@@ -16369,15 +16358,19 @@ mod authored_publication_tests {
         let linked = selected.linked_native_target().unwrap();
         let d_source = original_d.native_source_selection().unwrap();
         let e_source = original_e.native_source_selection().unwrap();
-        let mut groups = Vec::new();
-        for acquired in linked.acquired() {
-            let NativeCodeGrant::Home { product, .. } = acquired.grant() else {
-                continue;
-            };
-            let expected = if product.owner() == &d_owner {
-                &d_source
-            } else if product.owner() == &e_owner {
-                &e_source
+        let session = &mut world.resident;
+        let installed = session
+            .state
+            .bindings()
+            .native_domain_selection_in(session.state.scope_tree(), late.private_scope())
+            .unwrap();
+        let mut seen = std::collections::BTreeSet::new();
+        for (_, acquired) in linked.acquired_homes() {
+            let owner = acquired.home_code_owner().unwrap();
+            let (expected, name, domains) = if owner == &d_owner {
+                (&d_source, "d", &[public_d, nested_d][..])
+            } else if owner == &e_owner {
+                (&e_source, "e", &[public_e][..])
             } else {
                 continue;
             };
@@ -16387,67 +16380,47 @@ mod authored_publication_tests {
                 panic!("a continuation must retain the published physical group");
             };
             assert!(expected.admits(&group));
-            groups.push(Arc::clone(product));
-        }
-        let session = &mut world.resident;
-        assert!(session.residency().is_none());
-        let binder = |owner: &tidepool_repr::execution_schema::CachedHomeOwner,
-                      occurrence: &str| {
-            let identity = groups
-                .iter()
-                .filter(|g| g.owner() == owner)
-                .flat_map(|g| g.group().binders())
-                .find(|b| b.occurrence == occurrence)
-                .unwrap()
-                .clone();
-            SourceBinder {
-                version: owner.module_version.clone(),
-                binder: identity,
+            for (symbol, value) in acquired.code().body().exported_values() {
+                if symbol.occurrence != name {
+                    continue;
+                }
+                seen.insert(name);
+                let mut instances = std::collections::BTreeSet::new();
+                for &domain in domains {
+                    let key = ScopedNativeExport {
+                        domain,
+                        binding: acquired.code().id(),
+                        value,
+                    };
+                    let NativeInstanceLease::Home(lease) = &installed.roots()[&key] else {
+                        panic!("authored export must be a HOME instance")
+                    };
+                    assert_eq!(lease.owner(), owner);
+                    assert_eq!(&lease.binder().binder, symbol);
+                    assert!(
+                        instances.insert(lease.instance()),
+                        "domains shared a mutable instance for {name}"
+                    );
+                }
             }
-        };
-        let d_root = binder(&d_owner, "d");
-        let e_root = binder(&e_owner, "e");
-        let outlines = groups
-            .iter()
-            .map(|g| {
-                let imports = g
-                    .imports()
-                    .iter()
-                    .filter_map(|i| match i {
-                        PendingImportOwner::Source { owner, binder, .. } => Some(SourceBinder {
-                            version: owner.module_version.clone(),
-                            binder: binder.clone(),
-                        }),
-                        _ => None,
-                    })
-                    .collect();
-                SourceGroupOutline::from_projected(g.owner().clone(), g.group(), imports).unwrap()
-            })
-            .collect();
-        let (demanded, inherited, roots) = PendingGroupInventory::new(outlines)
-            .unwrap()
-            .seal_in_domains([d_root.clone(), e_root.clone()], &selection)
-            .unwrap()
-            .into_parts();
-        assert!(inherited.is_empty());
-        assert_eq!(roots[&d_root].domain, public_d);
-        assert_eq!(roots[&e_root].domain, public_e);
-        let d_demands = demanded
-            .iter()
-            .filter(|g| g.owner() == &d_owner)
-            .collect::<Vec<_>>();
-        assert!(d_demands.iter().any(|g| g.domain() == public_d));
-        assert!(
-            d_demands.iter().any(|g| g.domain() == nested_d),
-            "late E demand traverses its captured D, not ambient public D; demanded={:?}; E imports={:?}",
-            demanded.iter().map(|g| (&g.owner().module, g.original_ordinal(), g.domain())).collect::<Vec<_>>(),
-            groups.iter().filter(|g| g.owner() == &e_owner).map(|g| (g.group().binders(), g.imports())).collect::<Vec<_>>()
+        }
+        assert_eq!(seen, std::collections::BTreeSet::from(["d", "e"]));
+        drop(prefix);
+        let roots = session.persistent_roots_count();
+        let retired = session.retire_scope(late.private_scope());
+        assert_eq!(retired.bindings_retired, 1);
+        assert_eq!(
+            retired.roots_released,
+            roots - session.persistent_roots_count()
         );
-        drop(checked);
-        session.retire_scope(late.private_scope());
         session.retire_scope(public);
-        assert_eq!(session.persistent_roots_count(), 0);
-        assert!(session.residency().is_none());
+        let engine = session.state.require_prepared().unwrap();
+        engine.quiesce_and_collect_now().unwrap();
+        for lease in installed.roots().values() {
+            assert_eq!(engine.prepared_handle_of(lease.handle().raw()), None);
+        }
+        assert_eq!(engine.handle_count(), 0);
+        super::super::prepared::tests::assert_only_engine_support_remains(engine);
     }
 
     #[test]

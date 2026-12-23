@@ -5880,7 +5880,12 @@ fn check_world_preview_history(first: FirstStepDemand) {
             let tidepool_repr::native_code::NativeCodeBody::Home(body) = grant.code().body() else {
                 unreachable!("HOME grant must have a HOME body")
             };
-            let owner = body.owner();
+            let tidepool_toolchain::linked_native::NativeCodeGrant::Home { product, .. } =
+                grant.grant()
+            else {
+                unreachable!("HOME grants must have a HOME product")
+            };
+            let owner = product.owner();
             if owner.unit == interface.owner.unit && owner.module == interface.owner.module {
                 assert_eq!(owner.skinny_iface_sha256, interface.interface_sha256);
                 for (id, _) in body.exported_values() {
@@ -6905,8 +6910,7 @@ fn durable_activation_binding_retains_private_authored_source_after_retirement_a
         .planned_declaration()
         .unwrap()
         .product()
-        .owner()
-        .clone();
+        .home_code_owner();
     assert_eq!(private_owner.module, private_declaration);
     assert!(before_selection
         .inherited()

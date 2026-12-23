@@ -2,6 +2,7 @@
 //! These fixtures issue no acquired grants or runtime installation authority.
 
 use super::*;
+use crate::execution_schema::{HomeCertificate, ProjectedGroup};
 use proptest::prelude::*;
 use proptest::test_runner::FileFailurePersistence;
 
@@ -22,7 +23,32 @@ fn reachable(edges: &[Vec<usize>], root: usize) -> BTreeSet<usize> {
     }
 }
 
-fn plans(edges: &[Vec<usize>], values: &[i64; 4], order: &[usize]) -> Vec<NativeCodePlan> {
+fn home_body(module: &str, certificate: u8, group: ProjectedGroup) -> NativeCodeBody {
+    NativeCodeBody::Home(
+        CertifiedGroupCode::admit(
+            HomeCodeOwner {
+                unit: "fixture".into(),
+                module: module.into(),
+                certificate: HomeCertificate([certificate; 32]),
+            },
+            group,
+        )
+        .unwrap(),
+    )
+}
+
+#[derive(Clone, Copy)]
+enum Source {
+    Home,
+    Package,
+}
+
+fn plans(
+    source: Source,
+    edges: &[Vec<usize>],
+    values: &[i64; 4],
+    order: &[usize],
+) -> Vec<NativeCodePlan> {
     let positions = order
         .iter()
         .enumerate()
@@ -35,12 +61,28 @@ fn plans(edges: &[Vec<usize>], values: &[i64; 4], order: &[usize]) -> Vec<Native
                 .iter()
                 .map(|child| (NAMES[*child], positions[child]))
                 .collect::<Vec<_>>();
-            plan(NAMES[*node], &children, values[*node])
+            let mut candidate = plan(NAMES[*node], &children, values[*node]);
+            if let Source::Home = source {
+                let NativeCodeBody::Package(template) = &candidate.body else {
+                    unreachable!()
+                };
+                candidate.body = home_body(NAMES[*node], 1, template.projected_group().clone());
+            }
+            candidate
         })
         .collect()
 }
 
 fn check_model(edges: &[Vec<usize>], values: [i64; 4], changed_node: usize) {
+    for source in [Source::Home, Source::Package] {
+        check_source(source, edges, values, changed_node);
+    }
+}
+
+fn check_source(kind: Source, edges: &[Vec<usize>], values: [i64; 4], changed_node: usize) {
+    let plans = |edges: &[Vec<usize>], values: &[i64; 4], order: &[usize]| {
+        plans(kind, edges, values, order)
+    };
     let roots = [0, 1, 2, 3];
     let source = plans(edges, &values, &roots);
     let all = NativeCodeComponent::link(&source, &roots, &operation()).unwrap();
@@ -106,6 +148,20 @@ fn check_model(edges: &[Vec<usize>], values: [i64; 4], changed_node: usize) {
             closures[root].contains(&changed_node),
             "only ancestors of a changed body, including its SCC, change code identity"
         );
+    }
+
+    if let NativeCodeBody::Home(body) = &source[changed_node].body {
+        let mut reissued = source.clone();
+        reissued[changed_node].body =
+            home_body(NAMES[changed_node], 2, body.projected_group().clone());
+        let next = NativeCodeComponent::link(&reissued, &roots, &operation()).unwrap();
+        for root in roots {
+            assert_eq!(
+                all[root].id() != next[root].id(),
+                closures[root].contains(&changed_node),
+                "a new original certificate with unchanged bytes affects exactly its ancestors"
+            );
+        }
     }
 
     if let Some(node) = roots
@@ -327,7 +383,6 @@ fn exact_retained_requirements_change_code_and_keep_symbol_generation_and_type()
         let identity = testing::identity("Captured", "value");
         NativeCodePlan {
             body: {
-                use crate::execution_schema::{CachedHomeOwner, ModuleVersion};
                 let mut wire = testing::wire_program();
                 let Group::NonRecursive(top) = &mut wire.bindings[0] else {
                     unreachable!()
@@ -344,12 +399,10 @@ fn exact_retained_requirements_change_code_and_keep_symbol_generation_and_type()
                 // groups must remain independent of machine-local generations.
                 NativeCodeBody::Home(
                     CertifiedGroupCode::admit(
-                        CachedHomeOwner {
+                        HomeCodeOwner {
                             unit: "fixture".into(),
                             module: "Held".into(),
-                            module_version: ModuleVersion([1; 32]),
-                            skinny_iface_sha256: [2; 32],
-                            product_sha256: [3; 32],
+                            certificate: HomeCertificate([1; 32]),
                         },
                         testing::projected_group(wire, 7).unwrap(),
                     )
@@ -377,5 +430,71 @@ fn exact_retained_requirements_change_code_and_keep_symbol_generation_and_type()
         );
         assert_eq!(requirement.generation(), generation);
         assert_eq!(requirement.type_artifact().copied(), type_artifact);
+    }
+}
+
+#[test]
+fn home_components_bind_exact_bytes_and_original_but_exclude_other_selected_groups() {
+    use crate::execution_schema::{
+        encoding::encode_projected_group, parse_projected_group, DecodeLimits, ProgramRequirements,
+    };
+    let group = testing::projected_group(testing::wire_program(), 7).unwrap();
+    let mut other = testing::wire_program();
+    let Group::NonRecursive(top) = &mut other.bindings[0] else {
+        unreachable!()
+    };
+    top.identity = testing::identity("Fixture", "sibling");
+    let sibling = testing::projected_group(other, 9).unwrap();
+    let home = |certificate, group| NativeCodePlan {
+        body: home_body("Fixture", certificate, group),
+        imports: vec![],
+    };
+    let selected = home(1, group.clone());
+    let original =
+        NativeCodeComponent::link(std::slice::from_ref(&selected), &[0], &operation()).unwrap();
+    let expanded =
+        NativeCodeComponent::link(&[home(1, sibling), selected], &[0, 1], &operation()).unwrap();
+    assert_eq!(original[0].id(), expanded[1].id());
+    assert_ne!(original[0].id(), expanded[0].id());
+    let component = original[0].component();
+    let facts = component.facts();
+    assert_eq!(
+        &facts.nodes[0].body.definitions_sha256,
+        group.fragment_sha256()
+    );
+    let restore = |facts, body| {
+        NativeCodeComponent::restore(facts, vec![body], &BTreeMap::new(), &operation())
+    };
+    let restored = restore(facts, expanded[1].body().clone()).unwrap();
+    assert_eq!(restored.identity(), component.identity());
+    let mut stale = facts.clone();
+    stale.version = 1;
+    assert!(matches!(
+        restore(&stale, original[0].body().clone()),
+        Err(NativeCodeError::NoncanonicalComponent)
+    ));
+
+    let canonical = encode_projected_group(&group);
+    let mut widened = vec![0x98, 19];
+    widened.extend_from_slice(&canonical[1..]);
+    let envelope = testing::envelope();
+    let requirements = ProgramRequirements {
+        schema_version: envelope.schema_version,
+        projection_profile: envelope.projection_profile,
+        toolchain: envelope.toolchain,
+        execution_abi_version: envelope.execution_abi_version,
+        target: envelope.target,
+    };
+    let equivalent =
+        parse_projected_group(&widened, &requirements, DecodeLimits::default()).unwrap();
+    assert_eq!(encode_projected_group(&equivalent), canonical);
+    for changed in [home(1, equivalent), home(2, group)] {
+        let next =
+            NativeCodeComponent::link(std::slice::from_ref(&changed), &[0], &operation()).unwrap();
+        assert_ne!(original[0].id(), next[0].id());
+        assert!(matches!(
+            restore(facts, changed.body),
+            Err(NativeCodeError::CommitmentCollision)
+        ));
     }
 }

@@ -5,9 +5,9 @@ use crate::prepared_program::{
 };
 use crate::suspension::RealmId;
 use tidepool_repr::execution_schema::{
-    testing, Atom, CachedHomeOwner, CheckedLayout, ConstructorDecl, ConstructorId, ExprFrame,
-    FieldLayout, GlobalDecl, Group, HeapBinding, HeapRhs, ModuleVersion, ResultContract, Signature,
-    SignatureId, TopBinding, ValueId, ValueRef, WireProgram,
+    testing, Atom, CheckedLayout, ConstructorDecl, ConstructorId, ExprFrame, FieldLayout,
+    GlobalDecl, Group, HeapBinding, HeapRhs, HomeCertificate, HomeCodeOwner, ResultContract,
+    Signature, SignatureId, TopBinding, ValueId, ValueRef, WireProgram,
 };
 
 const DIGEST: [u8; 32] = [7; 32];
@@ -76,12 +76,10 @@ fn group_wire(captured: bool, evaluated: bool) -> WireProgram {
 
 fn certify(wire: WireProgram, owner: ImportOwner) -> CertifiedGroup {
     CertifiedGroup::admit(
-        CachedHomeOwner {
+        HomeCodeOwner {
             unit: "fixture".into(),
             module: "Fixture".into(),
-            module_version: ModuleVersion([1; 32]),
-            skinny_iface_sha256: [2; 32],
-            product_sha256: [3; 32],
+            certificate: HomeCertificate([1; 32]),
         },
         testing::projected_group(wire, 183).unwrap(),
         vec![owner],
@@ -96,7 +94,7 @@ fn package_literal_source_addresses_and_generic_global_captures_stay_refused() {
     let source = certify(
         group_wire(false, true),
         ImportOwner::Source {
-            version: ModuleVersion([4; 32]),
+            certificate: HomeCertificate([4; 32]),
             binder: identity(),
         },
     );
@@ -110,7 +108,7 @@ fn package_literal_source_addresses_and_generic_global_captures_stay_refused() {
     let source = certify(
         wire,
         ImportOwner::Source {
-            version: ModuleVersion([4; 32]),
+            certificate: HomeCertificate([4; 32]),
             binder: identity(),
         },
     );
@@ -635,7 +633,7 @@ fn mixed_imports_share_bytes_but_only_trace_and_transfer_the_managed_slot() {
             }),
             None,
             Some(LiteralOwner::Source {
-                version: literal_owner().module_version,
+                certificate: literal_owner().certificate,
                 binder: binder.clone(),
             }),
         ],
@@ -733,13 +731,11 @@ fn mixed_imports_share_bytes_but_only_trace_and_transfer_the_managed_slot() {
     assert!(receiver.unpin(caller));
 }
 
-fn literal_owner() -> CachedHomeOwner {
-    CachedHomeOwner {
+fn literal_owner() -> HomeCodeOwner {
+    HomeCodeOwner {
         unit: "main".into(),
         module: "Tidepool.Duration".into(),
-        module_version: ModuleVersion([4; 32]),
-        skinny_iface_sha256: [5; 32],
-        product_sha256: [6; 32],
+        certificate: HomeCertificate([4; 32]),
     }
 }
 
@@ -750,7 +746,7 @@ fn source_literal_identity() -> SymbolIdentity {
 }
 
 fn source_literal_producer(
-    owner: CachedHomeOwner,
+    owner: HomeCodeOwner,
     ordinal: u32,
     bytes: &[u8],
     registry: &ImageRegistry,
@@ -773,13 +769,13 @@ fn source_literal_producer(
     DemandedImage::compile(group, registry).unwrap()
 }
 
-fn source_literal_consumer(captured: bool, version: ModuleVersion) -> CertifiedGroup {
+fn source_literal_consumer(captured: bool, certificate: HomeCertificate) -> CertifiedGroup {
     let mut wire = group_wire(captured, true);
     wire.globals[0].identity = source_literal_identity();
     certify(
         wire,
         ImportOwner::Source {
-            version,
+            certificate,
             binder: source_literal_identity(),
         },
     )
@@ -820,7 +816,7 @@ fn literal_source_host_entry_modes_never_share_a_native_key() {
     assert!(!Arc::ptr_eq(source_producer.image(), producer.image()));
     let literals = source_producer.source_literals();
     assert_eq!(literals, producer.source_literals());
-    let group = source_literal_consumer(false, literal_owner().module_version);
+    let group = source_literal_consumer(false, literal_owner().certificate);
     let source = DemandedImage::compile_source_with_literals(
         group.clone(),
         &registry,
@@ -864,13 +860,13 @@ fn source_literal_original_group_executes_without_a_managed_address_handle() {
     let producer = source_literal_producer(literal_owner(), 1, BYTES, &registry);
     let supplied = producer.source_literals();
     let key = SourceBinder {
-        version: literal_owner().module_version,
+        certificate: literal_owner().certificate,
         binder: source_literal_identity(),
     };
     assert_eq!(supplied.len(), 1);
     for captured in [false, true] {
         let consumer = DemandedImage::compile_with_literals(
-            source_literal_consumer(captured, key.version.clone()),
+            source_literal_consumer(captured, key.certificate),
             &registry,
             &BTreeMap::new(),
             &supplied,
@@ -910,12 +906,12 @@ fn source_literal_missing_or_wrong_version_evidence_stays_refused() {
     let producer = source_literal_producer(literal_owner(), 1, BYTES, &registry);
     let registry_counts = (registry.hits(), registry.misses());
     for supplied in [BTreeMap::new(), producer.source_literals()] {
-        let version = if supplied.is_empty() {
-            ModuleVersion([4; 32])
+        let certificate = if supplied.is_empty() {
+            HomeCertificate([4; 32])
         } else {
-            ModuleVersion([9; 32])
+            HomeCertificate([9; 32])
         };
-        let group = source_literal_consumer(false, version);
+        let group = source_literal_consumer(false, certificate);
         let owner = (group.owner().clone(), group.original_ordinal());
         let declaration = group.definitions().globals()[0].clone();
         let error = match DemandedImage::compile_with_literals(
@@ -924,7 +920,7 @@ fn source_literal_missing_or_wrong_version_evidence_stays_refused() {
             &BTreeMap::new(),
             &supplied,
         ) {
-            Ok(_) => panic!("absent or wrong-version literal proof admitted"),
+            Ok(_) => panic!("absent or wrong-certificate literal proof admitted"),
             Err(error) => error,
         };
         let DemandError::Compile(CompileError::Unsupported(super::super::Unsupported::Global(
@@ -949,19 +945,17 @@ fn source_literal_batch_refuses_equal_bytes_from_another_original_producer() {
     let registry = ImageRegistry::new();
     let producer = source_literal_producer(literal_owner(), 1, BYTES, &registry);
     let consumer = DemandedImage::compile_with_literals(
-        source_literal_consumer(false, literal_owner().module_version),
+        source_literal_consumer(false, literal_owner().certificate),
         &registry,
         &BTreeMap::new(),
         &producer.source_literals(),
     )
     .unwrap();
-    for difference in 0..4 {
+    for difference in 0..2 {
         let mut owner = literal_owner();
         let mut ordinal = 1;
         match difference {
-            0 => owner.product_sha256 = [7; 32],
-            1 => owner.skinny_iface_sha256 = [7; 32],
-            2 => owner.module_version = ModuleVersion([7; 32]),
+            0 => owner.certificate = HomeCertificate([7; 32]),
             _ => ordinal = 2,
         }
         let wrong = source_literal_producer(owner, ordinal, BYTES, &registry);
@@ -983,7 +977,7 @@ fn source_literal_registry_keys_keep_exact_producer_and_bytes() {
     let registry = ImageRegistry::new();
     let compile = |producer: &DemandedImage| {
         DemandedImage::compile_with_literals(
-            source_literal_consumer(false, literal_owner().module_version),
+            source_literal_consumer(false, producer.group().owner().certificate),
             &registry,
             &BTreeMap::new(),
             &producer.source_literals(),
@@ -1000,7 +994,7 @@ fn source_literal_registry_keys_keep_exact_producer_and_bytes() {
         compile(&different_bytes).image()
     ));
     let mut owner = literal_owner();
-    owner.product_sha256 = [7; 32];
+    owner.certificate = HomeCertificate([7; 32]);
     let different_owner = source_literal_producer(owner, 1, BYTES, &registry);
     assert!(!Arc::ptr_eq(
         first.image(),
@@ -1024,7 +1018,7 @@ fn source_literal_inventory_excludes_mixed_original_groups() {
     // This schema shape is valid but cannot recover literal storage by replaying
     // an original group that also owns callable or mutable state.
     let mixed = CertifiedGroup::admit(
-        CachedHomeOwner {
+        HomeCodeOwner {
             unit: "fixture".into(),
             module: "Fixture".into(),
             ..literal_owner()
@@ -1043,7 +1037,7 @@ fn source_literal_batch_refuses_a_mixed_producer_with_matching_bytes_and_owner()
     let registry = ImageRegistry::new();
     let producer = source_literal_producer(literal_owner(), 1, BYTES, &registry);
     let consumer = DemandedImage::compile_with_literals(
-        source_literal_consumer(false, literal_owner().module_version),
+        source_literal_consumer(false, literal_owner().certificate),
         &registry,
         &BTreeMap::new(),
         &producer.source_literals(),
@@ -1097,14 +1091,14 @@ fn source_literal_target_executes_with_exact_batch_producer_and_no_managed_addre
     let registry = ImageRegistry::new();
     let producer = source_literal_producer(literal_owner(), 1, BYTES, &registry);
     let key = SourceBinder {
-        version: literal_owner().module_version,
+        certificate: literal_owner().certificate,
         binder: source_literal_identity(),
     };
     for captured in [false, true] {
         let target = CompiledProgram::compile_prepared_with_source_literals(
             &source_literal_target(captured),
             &[ImportOwner::Source {
-                version: key.version.clone(),
+                certificate: key.certificate,
                 binder: key.binder.clone(),
             }],
             &producer.source_literals(),
@@ -1128,13 +1122,11 @@ fn source_literal_target_executes_with_exact_batch_producer_and_no_managed_addre
             ])
         };
         // Equal bytes do not substitute another original producer.
-        for difference in 0..4 {
+        for difference in 0..2 {
             let mut owner = literal_owner();
             let mut ordinal = 1;
             match difference {
-                0 => owner.product_sha256 = [7; 32],
-                1 => owner.skinny_iface_sha256 = [7; 32],
-                2 => owner.module_version = ModuleVersion([7; 32]),
+                0 => owner.certificate = HomeCertificate([7; 32]),
                 _ => ordinal = 2,
             }
             let wrong = source_literal_producer(owner, ordinal, BYTES, &registry);
@@ -1165,17 +1157,17 @@ fn source_literal_target_refuses_missing_version_owner_and_count_before_cache_lo
     let producer = source_literal_producer(literal_owner(), 1, BYTES, &registry);
     let prepared = source_literal_target(false);
     let owners = vec![ImportOwner::Source {
-        version: literal_owner().module_version,
+        certificate: literal_owner().certificate,
         binder: source_literal_identity(),
     }];
     let counts = (registry.hits(), registry.misses());
     for supplied in [BTreeMap::new(), producer.source_literals()] {
         let mut requested = owners.clone();
         if !supplied.is_empty() {
-            let ImportOwner::Source { version, .. } = &mut requested[0] else {
+            let ImportOwner::Source { certificate, .. } = &mut requested[0] else {
                 unreachable!()
             };
-            *version = ModuleVersion([9; 32]);
+            *certificate = HomeCertificate([9; 32]);
         }
         assert!(matches!(
             CompiledProgram::compile_prepared_with_source_literals(
@@ -1217,7 +1209,7 @@ fn source_literal_target_registry_keys_keep_exact_producer_ordinal_version_and_b
         CompiledProgram::compile_prepared_with_source_literals(
             &prepared,
             &[ImportOwner::Source {
-                version: producer.group().owner().module_version.clone(),
+                certificate: producer.group().owner().certificate,
                 binder: source_literal_identity(),
             }],
             &producer.source_literals(),
@@ -1232,7 +1224,7 @@ fn source_literal_target_registry_keys_keep_exact_producer_ordinal_version_and_b
         CompiledProgram::lookup_prepared_with_source_literals(
             &prepared,
             &[ImportOwner::Source {
-                version: producer.group().owner().module_version.clone(),
+                certificate: producer.group().owner().certificate,
                 binder: source_literal_identity(),
             }],
             &producer.source_literals(),
@@ -1241,22 +1233,20 @@ fn source_literal_target_registry_keys_keep_exact_producer_ordinal_version_and_b
         .unwrap()
     };
     assert!(Arc::ptr_eq(&first, &lookup(&producer).unwrap()));
-    for difference in 0..5 {
+    for difference in 0..3 {
         let mut owner = literal_owner();
         let mut ordinal = 1;
         let mut bytes = BYTES;
         match difference {
-            0 => owner.product_sha256 = [7; 32],
-            1 => owner.skinny_iface_sha256 = [7; 32],
-            2 => owner.module_version = ModuleVersion([7; 32]),
-            3 => ordinal = 2,
+            0 => owner.certificate = HomeCertificate([7; 32]),
+            1 => ordinal = 2,
             _ => bytes = b"False",
         }
         let different = source_literal_producer(owner, ordinal, bytes, &registry);
         let before = CompiledProgram::successful_image_compilations();
         assert!(
             lookup(&different).is_none(),
-            "lookup uses exact owner/version/ordinal/bytes identity"
+            "lookup uses exact owner/certificate/ordinal/bytes identity"
         );
         assert_eq!(CompiledProgram::successful_image_compilations(), before);
         assert!(!Arc::ptr_eq(&first, &compile(&different)));
@@ -1300,7 +1290,7 @@ fn code_only_literal_preparation_matches_scoped_native_keys() {
         assert!(Arc::ptr_eq(&native, producer.image()));
         let prepared = source_literal_target(false);
         let owners = [ImportOwner::Source {
-            version: code.owner().module_version.clone(),
+            certificate: code.owner().certificate,
             binder: source_literal_identity(),
         }];
         let literals = native.source_literals();
@@ -1311,7 +1301,7 @@ fn code_only_literal_preparation_matches_scoped_native_keys() {
         let offline = CompiledProgram::prepare_target_code(
             &prepared,
             &[Some(super::LiteralOwner::Source {
-                version: code.owner().module_version.clone(),
+                certificate: code.owner().certificate,
                 binder: source_literal_identity(),
             })],
             &BTreeMap::new(),
@@ -1414,12 +1404,10 @@ fn neutral_home_image_preserves_literal_contracts_without_runtime_import_owners(
     let producer = compile_target(BYTES);
     let registry = ImageRegistry::new();
     let code = tidepool_repr::execution_schema::CertifiedGroupCode::admit(
-        CachedHomeOwner {
+        HomeCodeOwner {
             unit: "fixture".into(),
             module: "Fixture".into(),
-            module_version: ModuleVersion([1; 32]),
-            skinny_iface_sha256: [2; 32],
-            product_sha256: [3; 32],
+            certificate: HomeCertificate([1; 32]),
         },
         testing::projected_group(group_wire(false, true), 183).unwrap(),
     )
