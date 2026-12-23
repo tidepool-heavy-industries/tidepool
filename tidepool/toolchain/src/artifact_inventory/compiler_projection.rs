@@ -1581,7 +1581,6 @@ pub(crate) struct CompilerSourceSupport {
     native_fact_owner: Arc<crate::exact_context::PublicationNativeFacts>,
     native_offers: Arc<[IssuedNativeOffer]>,
     native_closures: AcquiredNativeClosures,
-    native_offer_facts: imbl::OrdMap<[u8; 32], crate::exact_context::NativeOfferSnapshotFacts>,
     native_availability: crate::declaration_context::RequestNativeAvailability,
     selected: Arc<SelectedCompilerRows>,
 }
@@ -1665,17 +1664,7 @@ impl SupportDraft {
             .native_availability
             .for_compiler_roles(self.selected.admitted_roles(), &original.artifacts)?;
         timing.advance("collect_offers");
-        let mut offers = Vec::new();
-        for row in availability.rows() {
-            for offer in row.offers() {
-                if !offers
-                    .iter()
-                    .any(|prior: &IssuedNativeOffer| prior.same_issuance(offer))
-                {
-                    offers.push(offer.clone());
-                }
-            }
-        }
+        let offers = CompilerSourceSupport::project_offers(&self.selected, &availability, None)?;
         timing.advance("retain_offer_custody");
         let retained = self
             .artifacts
@@ -1744,7 +1733,7 @@ impl SupportDraft {
                     native_fact_owner.as_ref(),
                     crate::exact_context::PublicationNativeMaps {
                         roles: selected.recorded().clone(),
-                        offers: native_offer_facts.clone(),
+                        offers: native_offer_facts,
                         native_availability: native_availability.persistent_facts().clone(),
                     },
                     donor,
@@ -1761,7 +1750,6 @@ impl SupportDraft {
                 native_fact_owner,
                 native_offers,
                 native_closures,
-                native_offer_facts,
                 native_availability,
                 selected,
             })
@@ -2077,7 +2065,6 @@ impl CompilerSourceSupport {
         self.artifacts == other.artifacts
             && self.native_fact_owner == other.native_fact_owner
             && self.native_closures == other.native_closures
-            && self.native_offer_facts == other.native_offer_facts
             && self
                 .native_availability
                 .same_recorded_facts(&other.native_availability)
@@ -2417,7 +2404,7 @@ impl ResolvedCompilerRole {
                 (
                     InputNativeDecision::IssuedChoices(left),
                     InputNativeDecision::IssuedChoices(right),
-                ) => left.bindings().eq(right.bindings()),
+                ) => left.recorded() == right.recorded(),
                 _ => false,
             }
             && match (self.publication(), other.publication()) {
@@ -4019,17 +4006,7 @@ impl CompilerSourceSupport {
         let availability = crate::declaration_context::RequestNativeAvailability::from_issued_rows(
             selection.issued_native_availability().cloned(),
         )?;
-        let mut offers = Vec::new();
-        for row in availability.rows() {
-            for offer in row.offers() {
-                if !offers
-                    .iter()
-                    .any(|prior: &IssuedNativeOffer| prior.same_issuance(offer))
-                {
-                    offers.push(offer.clone());
-                }
-            }
-        }
+        let offers = Self::project_offers(&selected, &availability, None)?;
         for (_, row) in selected.iter() {
             let role = row.assembly_role();
             if role.original().is_some_and(|original| {
@@ -4248,10 +4225,33 @@ impl CompilerSourceSupport {
             native_fact_owner: Some(Arc::clone(&self.native_fact_owner)),
             native_offers: Arc::clone(&self.native_offers),
             native_closures: self.native_closures.clone(),
-            native_offer_facts: self.native_offer_facts.clone(),
+            native_offer_facts: self.native_fact_owner.offers.clone(),
             native_availability: self.native_availability.clone(),
             selected: Arc::clone(&self.selected),
         }
+    }
+
+    /// A projected support needs the exact issuers of both its selected groups
+    /// and its available contributions. Only the snapshot map can share facts.
+    fn project_offers(
+        selected: &SelectedCompilerRows,
+        availability: &crate::declaration_context::RequestNativeAvailability,
+        operation: Option<&tidepool_repr::execution_schema::InventoryOperation>,
+    ) -> Result<Vec<IssuedNativeOffer>, CompileError> {
+        let mut offers = native_availability::LiveNativeOffers::default();
+        for (_, row) in selected.iter() {
+            if let InputNativeDecision::IssuedChoices(choices) = row.native_decision() {
+                for (_, group) in choices.iter() {
+                    if let Some(choice) = group.acquired() {
+                        offers.retain(choice.offer(), operation)?;
+                    }
+                }
+            }
+        }
+        for offer in availability.rows().flat_map(|row| row.offers()) {
+            offers.retain(offer, operation)?;
+        }
+        Ok(offers.into_offers())
     }
 
     pub(crate) fn native_fact_owner(&self) -> &Arc<crate::exact_context::PublicationNativeFacts> {
@@ -4285,14 +4285,14 @@ impl CompilerSourceSupport {
             offers: BTreeSet::new(),
             native_availability: BTreeSet::new(),
         };
-        let mut offers = BTreeMap::new();
+        let mut offers = native_availability::LiveNativeOffers::default();
         let mut retain_offer = |offer: &IssuedNativeOffer| -> Result<(), CompileError> {
-            let id = offer.snapshot_identity()?;
-            if let std::collections::btree_map::Entry::Vacant(slot) = offers.entry(id) {
-                charge(operation.reserve::<([u8; 32], IssuedNativeOffer, [usize; 4])>(1))?;
-                charge(operation.reserve::<([u8; 32], [usize; 4])>(1))?;
-                keys.offers.insert(id);
-                slot.insert(offer.clone());
+            if offers.retain(offer, Some(operation))? {
+                let id = offer.snapshot_identity()?;
+                if !keys.offers.contains(&id) {
+                    charge(operation.reserve::<([u8; 32], [usize; 4])>(1))?;
+                    keys.offers.insert(id);
+                }
             }
             Ok(())
         };
@@ -4425,11 +4425,12 @@ impl CompilerSourceSupport {
             groups.bound_rows().map(|(binding, _)| binding),
             operation,
         )?;
+        let offers = offers.into_offers();
         charge(operation.reserve::<IssuedNativeOffer>(offers.len()))?;
         timing.advance("assemble");
         let draft = SupportDraft {
             artifacts,
-            native_offers: offers.into_values().collect::<Vec<_>>().into(),
+            native_offers: offers.into(),
             native_availability: availability.clone(),
             native_offer_facts: facts.offers.clone(),
             native_closures: self.native_closures.clone(),
@@ -5305,7 +5306,7 @@ impl CompilerSourceSupport {
             },
         )?;
         let mut offers = self.native_offers.to_vec();
-        let mut native_offer_facts = self.native_offer_facts.clone();
+        let mut native_offer_facts = self.native_fact_owner.offers.clone();
         let mut new_offers = Vec::new();
         for offer in incoming.native_offers.iter() {
             let id = offer.snapshot_identity()?;
@@ -6213,15 +6214,11 @@ impl CompilerSourceSupport {
         {
             return Err(failure("program support depends on its generated scaffold"));
         }
-        let mut offers = Vec::new();
-        let mut native_offer_facts = imbl::OrdMap::new();
-        for offer in native_availability.rows().flat_map(|row| row.offers()) {
-            let identity = offer.snapshot_identity()?;
-            if !native_offer_facts.contains_key(&identity) {
-                native_offer_facts.insert(identity, offer.snapshot_facts());
-                offers.push(offer.clone());
-            }
-        }
+        let offers = Self::project_offers(&selected, &native_availability, Some(operation))?;
+        let native_offer_facts = offers
+            .iter()
+            .map(|offer| Ok((offer.snapshot_identity()?, offer.snapshot_facts())))
+            .collect::<Result<_, CompileError>>()?;
         // Artifacts and completion owners come from the same closed support.
         // Selecting compiler roles does not narrow its physical custody.
         SupportDraft {
@@ -6298,7 +6295,7 @@ impl CompilerSourceSupport {
             artifacts,
             native_offers: Arc::clone(&self.native_offers),
             native_fact_owner: Some(Arc::clone(&self.native_fact_owner)),
-            native_offer_facts: self.native_offer_facts.clone(),
+            native_offer_facts: self.native_fact_owner.offers.clone(),
             native_closures: self.native_closures.clone(),
             native_availability: self.native_availability.clone(),
             selected: Arc::clone(&self.selected),
@@ -6320,7 +6317,7 @@ impl CompilerSourceSupport {
             // retained order. No new acquisition or seed is being attached.
             return Ok(self.clone());
         }
-        let mut native_offer_facts = self.native_offer_facts.clone();
+        let mut native_offer_facts = self.native_fact_owner.offers.clone();
         for offer in &incoming {
             let identity = offer.snapshot_identity()?;
             if !native_offer_facts.contains_key(&identity) {
@@ -10189,6 +10186,19 @@ mod tests {
         assert_eq!(format!("{actual:?}"), format!("{expected:?}"));
     }
 
+    fn recompute_offer_facts(
+        support: &CompilerSourceSupport,
+    ) -> imbl::OrdMap<[u8; 32], crate::exact_context::NativeOfferSnapshotFacts> {
+        support
+            .native_offers()
+            .iter()
+            .map(|offer| {
+                let facts = offer.snapshot_facts();
+                (facts.identity().unwrap(), facts)
+            })
+            .collect()
+    }
+
     #[test]
     fn native_offer_facts_equality_survives_reversed_live_order() {
         let source = SupportFixture::affinity().support;
@@ -10205,7 +10215,10 @@ mod tests {
             .iter()
             .zip(reversed.native_offers.iter())
             .all(|(left, right)| left.same_issuance(right)));
-        assert_eq!(source.native_offer_facts, reversed.native_offer_facts);
+        assert_eq!(
+            source.native_fact_owner.offers,
+            reversed.native_fact_owner.offers
+        );
         assert_eq!(source.projection(), reversed.projection());
         assert_eq!(source.artifacts, reversed.artifacts);
         assert!(source
@@ -10258,7 +10271,7 @@ mod tests {
             None,
             crate::exact_context::PublicationNativeMaps {
                 roles: rebuilt.selected.recorded().clone(),
-                offers: rebuilt.native_offer_facts.clone(),
+                offers: recompute_offer_facts(&rebuilt),
                 native_availability: rebuilt.native_availability.persistent_facts().clone(),
             },
         )
@@ -10330,7 +10343,7 @@ mod tests {
             None,
             PublicationNativeMaps {
                 roles: retained.selected.recorded().clone(),
-                offers: retained.native_offer_facts.clone(),
+                offers: recompute_offer_facts(&retained),
                 native_availability: retained.native_availability.persistent_facts().clone(),
             },
         )
@@ -10387,7 +10400,7 @@ mod tests {
             None,
             PublicationNativeMaps {
                 roles: narrowed.selected.recorded().clone(),
-                offers: narrowed.native_offer_facts.clone(),
+                offers: recompute_offer_facts(&narrowed),
                 native_availability: narrowed.native_availability.persistent_facts().clone(),
             },
         )
@@ -10552,7 +10565,7 @@ mod tests {
                         None,
                         PublicationNativeMaps {
                             roles: actual.selected.recorded().clone(),
-                            offers: actual.native_offer_facts.clone(),
+                            offers: recompute_offer_facts(&actual),
                             native_availability: actual
                                 .native_availability
                                 .persistent_facts()
@@ -10820,7 +10833,10 @@ mod tests {
                     .collect::<Vec<_>>()
             );
             assert_eq!(changed.projection(), expected.projection());
-            assert_eq!(changed.native_offer_facts, expected.native_offer_facts);
+            assert_eq!(
+                changed.native_fact_owner.offers,
+                expected.native_fact_owner.offers
+            );
             assert!(changed
                 .native_availability
                 .same_recorded_facts(&expected.native_availability));
@@ -11401,7 +11417,10 @@ mod tests {
             }
             observed = Some(logical_work);
             assert!(Arc::ptr_eq(&source.native_offers, &changed.native_offers));
-            assert_eq!(source.native_offer_facts, changed.native_offer_facts);
+            assert_eq!(
+                source.native_fact_owner.offers,
+                changed.native_fact_owner.offers
+            );
             assert!(source
                 .native_availability
                 .same_recorded_facts(&changed.native_availability));
@@ -12458,6 +12477,9 @@ mod tests {
         let issuer_a = selected(&a);
         let issuer_b = selected(&b);
         assert!(!issuer_a.same_issuance(&issuer_b));
+        let unsupported = a.fixture_without_selected_offer(owner, group);
+        assert!(!a.selected[owner].same_recorded_facts(&unsupported.selected[owner]));
+        assert!(a.selected[owner].same_recorded_facts(&b.selected[owner]));
         for (receiving, incoming) in [(&a, &b), (&b, &a)] {
             let expected = selected(receiving);
             let merged = receiving.merge(incoming).unwrap();

@@ -27303,8 +27303,14 @@ mod tests {
                 );
             }
         }
+        demand_fixture_request(support)
+    }
+
+    fn demand_fixture_request(
+        support: crate::artifact_inventory::CompilerSourceSupport,
+    ) -> Arc<RequestCompilerInputs> {
         let context = ExactDeclarationContext::retained_execution_support_fixture(
-            producer,
+            program_test_producer_sha256(),
             support,
             vec![
                 ExactLexicalNode {
@@ -28206,6 +28212,74 @@ mod tests {
             assert!(current_product_owners(&receipt, &products).is_err());
             receipt.modules.clear();
             assert!(current_product_owners(&receipt, &products).is_err());
+        }
+    }
+
+    #[test]
+    fn demanded_inputs_keep_independent_issuances_of_the_same_recorded_offer() {
+        let root = identity("fixture", "DemandParent");
+        let roots = BTreeSet::from([root.clone()]);
+        let operation =
+            tidepool_repr::execution_schema::InventoryOperation::new(Default::default());
+        let mut validation = PackageInterfaceValidation::default();
+        let first = demanded_native_fixture(
+            0,
+            crate::artifact_inventory::NativeArtifactDemand::AllGroups,
+            false,
+        );
+        let first = first.compiler_source_support();
+        let facts = first.native_fact_owner();
+        let second = crate::artifact_inventory::CompilerSourceSupport::authenticate_recorded_rows(
+            first.artifacts().clone(),
+            first.recorded_rows(),
+            &facts.offers,
+            &facts.native_availability,
+            &mut PackageInterfaceValidation::default(),
+        )
+        .unwrap();
+        assert!(first.same_recorded_facts(&second));
+        let merged = first.merge(&second).unwrap();
+        let cold = demand_fixture_request(merged);
+        let offers = cold.compiler_source_support().native_offers();
+        assert_eq!(offers.len(), first.native_offers().len() * 2);
+        let demand = cold
+            .demanded_compiler_projection(&roots, &operation)
+            .unwrap();
+        let selected = cold
+            .demanded_native_inputs(demand, &roots, &operation)
+            .unwrap();
+        let receipt = demand_group_receipt_fixture(&cold, &root);
+        let groups = selected
+            .certify_receipt_groups(
+                &receipt_input_demand_fixture(&receipt),
+                &[],
+                &mut validation,
+            )
+            .unwrap();
+        let projected = selected
+            .semantic_source_support(&groups, &operation)
+            .unwrap();
+        let narrowed = projected.source_support(&roots).unwrap();
+        let parent = cold.projection().snapshot_roles()[&root]
+            .original()
+            .unwrap();
+        // The child's own offer is outside the demand. Both parent issuances
+        // survive and share one durable reference, including after narrowing.
+        let expected = offers
+            .iter()
+            .filter(|offer| offer.original() == parent)
+            .collect::<Vec<_>>();
+        assert_eq!(expected.len(), 2);
+        assert!(!expected[0].same_issuance(expected[1]));
+        for support in [projected.as_ref(), &narrowed] {
+            assert_eq!(support.native_offers().len(), expected.len());
+            assert_eq!(support.native_fact_owner().offers.len(), 1);
+            for offer in &expected {
+                assert!(support
+                    .native_offers()
+                    .iter()
+                    .any(|live| live.same_issuance(offer)));
+            }
         }
     }
 

@@ -2299,6 +2299,40 @@ impl std::fmt::Debug for NativeOfferCustody {
 #[derive(Clone, Debug)]
 pub(crate) struct IssuedNativeOffer(Arc<NativeOfferFacts>);
 
+/// First-seen order for a live projection. Independent issuers can have the
+/// same durable facts. Keep each allocation alive for the entire lookup so
+/// pointer equality here has exactly the semantics of same_issuance().
+#[derive(Default)]
+pub(super) struct LiveNativeOffers {
+    issuances: std::collections::HashSet<*const NativeOfferFacts>,
+    offers: Vec<IssuedNativeOffer>,
+}
+
+impl LiveNativeOffers {
+    pub(super) fn retain(
+        &mut self,
+        offer: &IssuedNativeOffer,
+        operation: Option<&tidepool_repr::execution_schema::InventoryOperation>,
+    ) -> Result<bool, CompileError> {
+        let issuer = Arc::as_ptr(&offer.0);
+        if self.issuances.contains(&issuer) {
+            return Ok(false);
+        }
+        if let Some(operation) = operation {
+            operation
+                .reserve::<(IssuedNativeOffer, *const NativeOfferFacts, [usize; 2])>(1)
+                .map_err(|error| CompileError::CompilerEvidence(Box::new(error.into())))?;
+        }
+        self.issuances.insert(issuer);
+        self.offers.push(offer.clone());
+        Ok(true)
+    }
+
+    pub(super) fn into_offers(self) -> Vec<IssuedNativeOffer> {
+        self.offers
+    }
+}
+
 impl IssuedNativeOffer {
     pub(crate) fn seed_native_group_rows(
         &self,
