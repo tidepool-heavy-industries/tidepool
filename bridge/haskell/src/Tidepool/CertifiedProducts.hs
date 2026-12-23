@@ -73,7 +73,7 @@ import Tidepool.ExecutionProjection
   , packageTargetProgram, packageTargetProgramDigest, packageTargetImports
   , packageTargetOriginalImports, packageTargetPriorHomeImports, packageTargetHistoricalHomeImports, packageTargetLocalHomeBindings )
 import Tidepool.ExactScope
-  ( ExactInputOwner, reuseSupportEncoding, ExactScope, scopeAvailableNativeGroupObservations, scopeHistoricalNativeGroups, scopeHistoricalSourceRequirements, originalCarrier, scopeNativeOriginalResolution, scopeInterfaces, ExactProduct(..), ExactOriginalGroup(..), scopeValueInterfaces
+  ( ExactInputOwner, reuseSupportEncoding, ExactScope, scopeAvailableNativeGroupObservations, scopeHistoricalNativeGroups, scopeNativeSourceRequirements, originalCarrier, scopeNativeOriginalResolution, scopeInterfaces, ExactProduct(..), ExactOriginalGroup(..), scopeValueInterfaces
   , WorldOriginalReference, worldOriginalReferenceOwner, worldOriginalReferenceBindings
   , CanonicalInterfaceProof, canonicalCertificateSha256, canonicalSourceSha256, originalGroupFromProjected
   , canonicalInterfaceInput, canonicalProofOriginalBody
@@ -1358,7 +1358,7 @@ encodeCertifiedOriginalProductsWithCapture packageSource issuer offered outputRo
                   let census = admittedCandidateNativeCensus admission in
                   Native.nativeCensusSourceRequirements census (Native.nativeCensusGroupObservations census)
                     >>= validateSourceBacking context
-                forM_ exact $ \scope -> scopeHistoricalSourceRequirements scope >>= validateSourceBacking context
+                forM_ exact (validateSourceBacking context . scopeNativeSourceRequirements)
                 let retainedNames = Set.fromList (map packageTargetName validationTargets)
                     requiredNames = Set.unions
                       [Map.keysSet (packageLinkIndexTargetRoots packageLinks)

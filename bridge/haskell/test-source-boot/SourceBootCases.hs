@@ -289,7 +289,7 @@ import Tidepool.ImportAdmission
 import Tidepool.ExactScope
   ( ExactScope, scopeManifestPath, scopeRequestSha256, scopeProducerSha256
   , scopeLexical, scopeSourceSelectedOwners, scopeProducts, scopeRecipeOriginals, scopeExecutionGraphs, scopeExecutionOwners, scopePurpose, scopeRequestTypes
-  , scopeInterfaces, scopeInterfaceEvidence, scopeAvailableOriginalProducts, scopeWithheldNativeBinders, scopeAvailableNativeGroupObservations, scopeHistoricalNativeGroups, scopeHistoricalSourceRequirements, originalCarrier, scopeNativeOriginalResolution, scopeOriginalBytes, extendExactScopeInputs, extendExactScopeGeneration, ExactScopePurpose(..), ExactScopeOriginal(..), ExactProduct(..), ExactOriginalGroup(..)
+  , scopeInterfaces, scopeInterfaceEvidence, scopeAvailableOriginalProducts, scopeWithheldNativeBinders, scopeAvailableNativeGroupObservations, scopeHistoricalNativeGroups, scopeNativeSourceRequirements, originalCarrier, scopeNativeOriginalResolution, scopeOriginalBytes, extendExactScopeInputs, extendExactScopeGeneration, ExactScopePurpose(..), ExactScopeOriginal(..), ExactProduct(..), ExactOriginalGroup(..)
   , scopeValueInterfaces, scopeIncludePaths, readExactScope, revalidateExactScope, scopeInterfaceBytes, readScopedInterfaceClosure, validateExactScopeEnvironment
   , ExactScopeRequestFailure(..)
   , CanonicalOrigin(..), canonicalOrigin, isSourceOriginal
@@ -4167,18 +4167,23 @@ nativeOriginalResolutionScopeAdmission = withScratch $ \work -> do
     refused ("index-overflow-" ++ show position) "index exceeds u32" (row (change position (TInteger 4294967296)))
   refused "old-scope-version" "unsupported exact scope"
     (replaceScopeCodecField ScopeCodecVersion (TString "18") fixture)
-  let withGroups owner ordinals = case scopeCodecField ScopeCodecNativeProducts fixture of
+  let withGroups owner ordinals = withGroupsIn owner ordinals fixture
+      withGroupsIn owner ordinals base = case scopeCodecField ScopeCodecNativeProducts base of
         TList entries -> replaceScopeCodecField ScopeCodecNativeProducts (TList
           [case entry of
             TList values@(TString u:TString m:_) | (T.unpack u,T.unpack m) == owner -> TList
               [case i of 6 -> TList []; 8 -> TList [TString "issued-groups",TList (map TInt ordinals)]; _ -> value
                 | (i,value) <- zip [0::Int ..] values]
-            _ -> entry | entry <- entries]) fixture
-        _ -> fixture
-  refused "unavailable-target" "exact available group binder" (withGroups (unit,name) [])
+            _ -> entry | entry <- entries]) base
+        _ -> base
+  -- Availability, not execution, defines the edges to check. The parent
+  -- still needs both children even with an empty executable selection.
+  refused "unavailable-target" "exact available group binder" (withGroupsIn (unit,name) [11] zeroRoots)
+  refused "unavailable-source-target" "sealed destination group" (withGroupsIn (unit,name) [7] zeroRoots)
   let unavailableParent = replaceScopeCodecField ScopeCodecOriginalResolutions (TList [])
         (withGroups (originalUnit parent,originalModule parent) [])
-  narrowed <- readChanged "unavailable-source" unavailableParent >>= either fail pure
+  -- The identical parent bytes with no grant contribute no edges.
+  narrowed <- readChanged "unavailable-source" (withGroupsIn (unit,name) [] unavailableParent) >>= either fail pure
   narrowedGroups <- either fail pure (scopeAvailableNativeGroupObservations narrowed)
   unless (all (\(product,groups) -> originalModule product /= originalModule parent || null groups) narrowedGroups) $
     fail "unavailable source retained native dependency observations"
@@ -4188,6 +4193,12 @@ nativeOriginalResolutionScopeAdmission = withScratch $ \work -> do
   (child,childGroups) <- case filter ((== name) . originalModule . fst) observations of
     [observed] -> pure observed
     _ -> fail "issued Original fixture lacks its child census"
+  let rawChildImports = [(originalCarrier child,Native.nativeGroupOrdinal entry,binder)
+        | entry <- childGroups, Native.nativeGroupOrdinal entry == 11, binder <- Native.nativeGroupBinders entry]
+      directSources = scopeNativeSourceRequirements noRoots
+      withheldSources = scopeNativeSourceRequirements narrowed
+  unless (not (null rawChildImports) && directSources == rawChildImports && null withheldSources) $
+    fail "direct Source requirements did not follow exact availability"
   let isChild (TList (TString u:TString m:_)) = (T.unpack u,T.unpack m) == (unit,name)
       isChild _ = False
       withoutChild role base = case scopeCodecField role base of
@@ -4224,10 +4235,7 @@ nativeOriginalResolutionScopeAdmission = withScratch $ \work -> do
       resolved <- either fail pure
         (scopeNativeOriginalResolution selected (originalCarrier parent) (Native.nativeGroupOrdinal group) index global)
       let typeOwners = [(exactUnit iface,exactModule iface) | (iface,_,_) <- scopeInterfaces selected]
-      sources <- either fail pure (scopeHistoricalSourceRequirements selected)
-      let rawChildImports = [(originalCarrier child,Native.nativeGroupOrdinal entry,binder)
-            | entry <- childGroups, Native.nativeGroupOrdinal entry == 11, binder <- Native.nativeGroupBinders entry]
-      unless (not (null rawChildImports) && sources == rawChildImports) $
+      unless (scopeNativeSourceRequirements selected == directSources) $
         fail "historical projection lost the parent-issued physical Source dependency"
       unless (resolved == target && scopeHistoricalNativeGroups selected == [(originalCarrier child,childGroups)]
           && direct == filter ((/= name) . originalModule . fst) noRootObservations
@@ -4311,8 +4319,8 @@ historicalOriginalResolutionAlternatives work = do
       && rowA !! 9 == rowB !! 9 && rowA !! 8 /= rowB !! 8) $
     fail "historical inputs must have one binder and interface, with two physical bodies and Original bindings"
   scope <- admit "valid-historical-originals.cbor" [rowA,rowB] >>= either fail pure
-  sources <- either fail pure (scopeHistoricalSourceRequirements scope)
-  let admitted = [(owner,Native.nativeGroupOrdinal group,binder)
+  let sources = scopeNativeSourceRequirements scope
+      admitted = [(owner,Native.nativeGroupOrdinal group,binder)
         | (owner,groups) <- scopeHistoricalNativeGroups scope, group <- groups
         , binder <- Native.nativeGroupBinders group]
   unless (length admitted == 2 && Set.fromList sources == Set.fromList admitted

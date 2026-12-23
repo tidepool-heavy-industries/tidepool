@@ -91,7 +91,7 @@ import Tidepool.ImportAdmission
 import Tidepool.ExactScope
   ( NativeCoverage(CompleteNative), nativeFragments, extendNativeCoverage, nativeFragmentGroups, WorldOriginalReference, WorldInputFacts, worldInputsProducer, worldInputsProfile, ExactScope , scopeProducerSha256, scopeSemanticSha256, scopeProducts, scopeRecipeOriginals, scopeExecutionOwners, scopeInterfaces, ExactScopeOriginal(..), ExactProduct(..), ExactOriginalGroup(..), scopeValueInterfaces
   , ExactScopeValidationReason(..), revalidateExactScopesAtWithOutputs
-  , originalCarrier, scopeHistoricalSourceRequirements, scopeAvailableNativeGroupObservations, scopeActivationPreview, scopeWithheldNativeBinders
+  , originalCarrier, scopeNativeSourceRequirements, scopeAvailableNativeGroupObservations, scopeActivationPreview, scopeWithheldNativeBinders
   , acquireWorldPackageRelation, chargeHeldProducts, FreshOutputSeals, freshOutputSealsFromWrites, freshOutputSealFacts, appendFreshOutputSeals, reuseWorldDependencyEncoding, writeWorldSourceSelection
   , ShippedSources, scopeInterfaceToken, canonicalProofInterfaceBody, canonicalProofOriginalBody, CanonicalInterfaceProof, CanonicalInterfaceAdmission(..), captureRecompiledMetadata, originalGroupFromProjected, ExactInterfaceEvidence(..), sameCanonicalCertificate)
 import Tidepool.ExecutionEncode
@@ -927,7 +927,7 @@ sealAdmittedNativeInventory prepared context finalized homeIndex products = do
     candidateSources <- backingResult $ fmap concat $ forM candidates $ \admission ->
       let census = NativeInventory.admittedCandidateNativeCensus admission
       in Native.nativeCensusSourceRequirements census (Native.nativeCensusGroupObservations census)
-    exactSources <- backingResult $ concat <$> traverse (scopeHistoricalSourceRequirements . snd) scopes
+    let exactSources = concatMap (scopeNativeSourceRequirements . snd) scopes
     forM_ (candidateSources ++ exactSources) $ \((unit,name,version,iface,native),ordinal,binder) -> do
       key <- nativeKey (T.pack unit,T.pack name,Just (T.pack version),ordinal)
       expected <- borrowedIdentity key (T.pack iface) (T.pack native)
