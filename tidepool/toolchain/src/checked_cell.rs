@@ -6579,9 +6579,18 @@ mod tests {
             let issued_offers = source.native_offer_observations().unwrap();
             assert!(!issued_offers.is_empty());
             assert!(source.native_offers().iter().any(|offer| offer.is_full()));
+            // Dropping a compiler role preserves historical executable roots.
+            // Start with exact type roots so the retained offers are unselected.
+            let roots = source
+                .projection()
+                .roles()
+                .into_iter()
+                .map(|role| role.interface())
+                .filter(|id| *id != value_id)
+                .collect();
             let support = source
-                .without_value_roots(&BTreeSet::from([value_id]))
-                .map_err(|error| format!("remove captured value premise: {error}"))?
+                .select_support_roots(roots)
+                .map_err(|error| format!("interface root premise: {error}"))?
                 .for_source_owners(&BTreeSet::new())
                 .map_err(|error| format!("type-only source premise: {error}"))?
                 .finalize_namespace()
@@ -6676,9 +6685,13 @@ mod tests {
                     .collect::<BTreeSet<_>>(),
                 BTreeSet::from([ArtifactBindingNode::Artifact(value_binding)])
             );
-            assert_eq!(admitted.lexical_graph().len(), 1);
-            assert_eq!(admitted.lexical_graph()[0].owner, value_owner);
-            assert!(admitted.lexical_graph()[0].imports.is_empty());
+            assert_eq!(admitted.lexical_graph(), context.lexical_graph());
+            let types = admitted
+                .compiler_source_support()
+                .selected_interfaces()
+                .unwrap();
+            let value = types.get(&value_owner).expect("admitted value TYPE row");
+            assert_eq!(value.requirements, captured.2.requirements());
             assert_eq!(context.artifact_view().capture_graph_selection(), before);
             assert_eq!(source.native_offer_observations().unwrap(), issued_offers);
             Ok(())
