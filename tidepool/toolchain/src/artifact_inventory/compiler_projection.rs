@@ -2031,9 +2031,16 @@ impl CheckedProgramExtension<'_> {
         } = self;
         crate::host_work::checkpoint()?;
         let artifacts = receiving.artifacts.append_admitted_custody(
-            incoming.selected.iter().flat_map(|(_, row)| {
-                row.bindings()
-                    .map(|(binding, entry)| (incoming.artifacts.lease.as_ref(), *binding, entry))
+            incoming.selected.iter().flat_map(|(owner, row)| {
+                let elected = selected.changed_owners.contains(owner);
+                row.bindings().map(move |(binding, entry)| {
+                    let claim = if elected {
+                        PayloadClaim::Selected(entry)
+                    } else {
+                        PayloadClaim::Custody(entry)
+                    };
+                    (incoming.artifacts.lease.as_ref(), *binding, claim)
+                })
             }),
             &new_offers,
             Default::default(),
@@ -2123,25 +2130,6 @@ impl DemandCompilerProjection {
 }
 
 impl CompilerSourceSupport {
-    pub(crate) fn preserves_selected_rows_from(
-        &self,
-        baseline: &Self,
-    ) -> Result<bool, CompileError> {
-        for (owner, previous) in baseline.projection.snapshot_roles() {
-            let Some(role) = self.projection.roles.get(owner) else {
-                return Ok(false);
-            };
-            if matches!(
-                CompilerInputProjection::choose_role(owner, previous, role)?,
-                CompilerRoleIssuer::Receiving
-            ) && !baseline.selected[owner].same_selected_acquisition(&self.selected[owner])
-            {
-                return Ok(false);
-            }
-        }
-        Ok(true)
-    }
-
     pub(crate) fn same_selected_acquisitions(&self, other: &Self) -> bool {
         self.selected.rows.len() == other.selected.rows.len()
             && self.selected.rows.iter().all(|(owner, row)| {
@@ -2604,7 +2592,6 @@ impl ResolvedCompilerInputs {
             }
         }
         timing.advance("resolve_namespace_and_native_choices");
-        let namespace = selected.compiler_namespace();
         let groups = selected.execution_groups(
             [
                 (&self.artifacts, CompilerRoleIssuer::Receiving),
@@ -2621,7 +2608,7 @@ impl ResolvedCompilerInputs {
         timing.advance("retain_issued_views");
         let artifacts = self.artifacts.merge_compiler_views(
             &incoming.artifacts,
-            namespace,
+            selected.values().flat_map(ResolvedCompilerRole::bindings),
             groups,
             &mut timing,
         )?;
@@ -3247,7 +3234,7 @@ impl<'a> CheckedTypeImport<'a> {
             (!changes.contains_key(&binding.artifact)).then_some((
                 source.lease.as_ref(),
                 *binding,
-                entry,
+                PayloadClaim::Selected(entry),
             ))
         });
         let parent = receiver
@@ -3663,7 +3650,7 @@ impl ArtifactView {
             [(
                 narrowed.artifacts.lease.as_ref(),
                 binding,
-                &row.interface().1,
+                PayloadClaim::Selected(&row.interface().1),
             )],
             &[],
             std::iter::once(physical).collect(),
@@ -3680,7 +3667,11 @@ impl ArtifactView {
         let fixed = Self::type_custody(additions.iter().copied())?;
         self.append_admitted_custody(
             additions.into_iter().map(|(source, row)| {
-                (source.lease.as_ref(), row.interface().0, &row.interface().1)
+                (
+                    source.lease.as_ref(),
+                    row.interface().0,
+                    PayloadClaim::Selected(&row.interface().1),
+                )
             }),
             &[],
             fixed,
@@ -3722,7 +3713,7 @@ impl ArtifactView {
     /// executable roots remain with the issuing offers.
     fn append_admitted_custody<'a>(
         &self,
-        bindings: impl IntoIterator<Item = (&'a ViewLease, ArtifactBinding, &'a Arc<ArtifactEntry>)>,
+        bindings: impl IntoIterator<Item = (&'a ViewLease, ArtifactBinding, PayloadClaim<'a>)>,
         offers: &[IssuedNativeOffer],
         fixed: imbl::Vector<Arc<crate::declaration_context::RetainedArtifactMaterialization>>,
     ) -> Result<Self, CompileError> {
@@ -3734,11 +3725,8 @@ impl ArtifactView {
         let mut introduced = Vec::new();
         let mut materialization_sources = self.lease.materialization_sources.clone();
         let mut materialization_parents = BTreeSet::from([self.lease.materialization.id()]);
-        let mut retain_payload = |binding: ArtifactBinding, entry: &Arc<ArtifactEntry>| {
-            let retained = match payloads.get(&binding.artifact) {
-                Some(previous) => ArtifactEntry::retain_identical(previous, entry)?,
-                None => Arc::clone(entry),
-            };
+        let mut retain_payload = |binding: ArtifactBinding, claim: PayloadClaim<'_>| {
+            let retained = claim.retain(payloads.get(&binding.artifact))?;
             if payloads
                 .get(&binding.artifact)
                 .is_none_or(|prior| !Arc::ptr_eq(prior, &retained))
@@ -3753,7 +3741,7 @@ impl ArtifactView {
             }
             Ok::<_, CompileError>(())
         };
-        for (source, binding, entry) in bindings {
+        for (source, binding, claim) in bindings {
             if selection
                 .namespace
                 .get(&binding.artifact)
@@ -3769,7 +3757,7 @@ impl ArtifactView {
             selection
                 .roots
                 .insert(InventoryNodeKey::Artifact(binding), ());
-            retain_payload(binding, entry)?;
+            retain_payload(binding, claim)?;
             pending_scopes.push((binding.selection, source));
         }
         for offer in offers {
@@ -3779,7 +3767,7 @@ impl ArtifactView {
                     .payloads
                     .get(&carrier.artifact)
                     .ok_or_else(|| failure("issued native carrier lacks its acquired payload"))?;
-                retain_payload(*carrier, entry)?;
+                retain_payload(*carrier, PayloadClaim::Custody(entry))?;
                 selection
                     .custody_roots
                     .insert(InventoryNodeKey::Artifact(*carrier), ());
@@ -12521,6 +12509,139 @@ mod tests {
                     if artifact == entry.descriptor.id)),
             "a same-payload root from another actual carrier cannot issue this Original's policy"
         );
+    }
+
+    #[track_caller]
+    fn assert_composed_row(
+        support: &CompilerSourceSupport,
+        owner: &ExactModuleIdentity,
+        winner: &CompilerSourceSupport,
+    ) {
+        let row = &support.selected[owner];
+        let expected = &winner.selected[owner];
+        assert!(row.same_selected_acquisition(expected));
+        assert_eq!(row.recorded_row(), expected.recorded_row());
+        for (binding, entry) in row.bindings() {
+            assert_eq!(
+                support.artifacts.lease.selection.namespace[&binding.artifact],
+                *binding
+            );
+            let retained = support
+                .artifacts
+                .observed_payload(&binding.artifact)
+                .unwrap();
+            assert!(
+                entry.same_issued_facts(retained),
+                "split selected and retained facts for {owner:?} {binding:?}"
+            );
+        }
+        let selected = support.selected_interfaces().unwrap();
+        selected.support_for_owners(vec![owner.clone()]).unwrap();
+        selected
+            .type_interfaces_for_owners(vec![owner.clone()])
+            .unwrap();
+    }
+
+    #[test]
+    fn composing_issued_compiler_rows_retains_the_selected_fact_owner() {
+        for relation in [
+            FixtureRelation::IndependentEqualRecords,
+            FixtureRelation::EquivalentOuterWrapper,
+            FixtureRelation::SameIssuance,
+        ] {
+            let (a, b) = SupportFixture::related_affinity(relation);
+            let owner = &a.entries[0].descriptor.owner;
+            let only_type = a
+                .support
+                .selected_interfaces()
+                .unwrap()
+                .type_interfaces_for_owners(vec![owner.clone()])
+                .unwrap();
+            let original = b
+                .support
+                .source_support(&BTreeSet::from([owner.clone()]))
+                .unwrap();
+            let dormant = CompilerSourceSupport::empty()
+                .retain_custody(a.support.artifacts())
+                .unwrap();
+            assert_eq!(
+                only_type.selected[owner].interface().0,
+                original.selected[owner].interface().0
+            );
+            assert!(only_type.selected[owner].original().is_none());
+            assert!(original.selected[owner].original().is_some());
+            for (left, right) in [
+                (&only_type, &original),
+                (&original, &only_type),
+                (&dormant, &original),
+                (&original, &dormant),
+            ] {
+                assert_composed_row(&left.merge(right).unwrap(), owner, &original);
+                assert_composed_row(
+                    &left.merge_output_fragments(right).unwrap(),
+                    owner,
+                    &original,
+                );
+                let extension = left
+                    .checked_program_extension(right)
+                    .unwrap()
+                    .apply()
+                    .unwrap();
+                assert_composed_row(&extension.support, owner, &original);
+            }
+        }
+    }
+
+    #[test]
+    fn retaining_issued_type_rows_preserves_canonical_and_joined_fact_owners() {
+        let (a, b) = SupportFixture::related_affinity(FixtureRelation::IndependentEqualRecords);
+        let owner = &a.entries[0].descriptor.owner;
+        let types = |s: &CompilerSourceSupport| {
+            s.selected_interfaces()
+                .unwrap()
+                .type_interfaces_for_owners(vec![owner.clone()])
+                .unwrap()
+        };
+        let value = || {
+            CompilerSourceSupport::empty()
+                .admit_value_interfaces(&[value_certificate("Val", vec![])])
+                .unwrap()
+        };
+        for (left, right) in [(types(&a.support), types(&b.support)), (value(), value())] {
+            let owner = left.selected.rows.keys().next().unwrap();
+            let (binding, entry) = left.selected[owner].interface();
+            let (other, independent) = right.selected[owner].interface();
+            assert_eq!(binding, other);
+            assert!(!entry.same_issued_facts(independent));
+            let held = CompilerSourceSupport::empty()
+                .retain_custody(left.artifacts())
+                .unwrap();
+            for (receiver, winner) in [(&held, &right), (&left, &left)] {
+                let retained = receiver
+                    .retain_exact_type_interfaces(&[&right], [2; 32])
+                    .unwrap()
+                    .0;
+                assert_composed_row(&retained, owner, winner);
+                assert_composed_row(&receiver.merge(&right).unwrap(), owner, winner);
+                assert_composed_row(
+                    &receiver.merge_output_fragments(&right).unwrap(),
+                    owner,
+                    winner,
+                );
+                let signature =
+                    crate::declaration_context::SelectedTypeInterfaces::from_type_roots(
+                        &right,
+                        [2; 32],
+                        vec![owner.clone()],
+                    )
+                    .unwrap();
+                let imported = receiver
+                    .import_type_interfaces([&signature], [2; 32])
+                    .unwrap()
+                    .0;
+                assert_composed_row(&imported, owner, winner);
+            }
+        }
     }
 
     #[test]

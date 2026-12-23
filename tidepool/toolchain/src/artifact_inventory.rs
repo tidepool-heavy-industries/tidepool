@@ -2719,6 +2719,29 @@ impl PartialEq for ArtifactEntry {
 }
 impl Eq for ArtifactEntry {}
 
+/// A compiler selection fixes immutable facts. Extra custody can extend the
+/// retained graph but cannot replace those facts or a physical producer.
+enum PayloadClaim<'a> {
+    Selected(&'a Arc<ArtifactEntry>),
+    Custody(&'a Arc<ArtifactEntry>),
+}
+
+impl PayloadClaim<'_> {
+    fn retain(self, held: Option<&Arc<ArtifactEntry>>) -> Result<Arc<ArtifactEntry>, CompileError> {
+        let (Self::Selected(incoming) | Self::Custody(incoming)) = self;
+        let Some(held) = held else {
+            return Ok(Arc::clone(incoming));
+        };
+        let retained = ArtifactEntry::retain_identical(held, incoming)?;
+        if matches!(self, Self::Selected(_)) && !retained.same_issued_facts(incoming) {
+            // Keep file and source authority at their own acquiring sites.
+            // Only the shared, equal immutable facts follow the elected row.
+            return Ok(Arc::new(retained.adopt_facts(incoming.facts.clone())));
+        }
+        Ok(retained)
+    }
+}
+
 /// Requirements borrow the issuing witness; nominal references never enter Source adjacency.
 #[derive(Clone, Copy)]
 enum NativeRequirementRef<'a> {
@@ -10087,17 +10110,35 @@ impl ArtifactView {
         }))
     }
 
-    fn merge_compiler_views(
+    fn merge_compiler_views<'a>(
         &self,
         other: &Self,
-        namespace: BTreeMap<ArtifactId, ArtifactBinding>,
+        bindings: impl Iterator<Item = &'a (ArtifactBinding, Arc<ArtifactEntry>)>,
         groups: BTreeMap<NativeGroupKey, NativeGroupBinding>,
         timing: &mut crate::timing::InvocationTiming,
     ) -> Result<Self, CompileError> {
         timing.advance("validate_issued_merge");
         self.validate_issued_merge(other)?;
         timing.advance("merge_namespace");
-        let issuing_payloads = self.merge_payload_custody(other, &namespace)?;
+        let mut namespace = BTreeMap::new();
+        let mut issuing_payloads = BTreeMap::new();
+        for (binding, selected) in bindings {
+            let id = binding.artifact;
+            let held = self
+                .lease
+                .payloads
+                .get(&id)
+                .or_else(|| other.lease.payloads.get(&id))
+                .ok_or_else(|| failure("selected compiler binding lacks acquired custody"))?;
+            if !Arc::ptr_eq(held, selected) {
+                let retained = PayloadClaim::Selected(selected).retain(Some(held))?;
+                if !Arc::ptr_eq(held, &retained) {
+                    issuing_payloads.insert(id, retained);
+                }
+            }
+            namespace.insert(id, *binding);
+        }
+        self.validate_merged_custody(other, &namespace)?;
         timing.advance("select_roots_and_custody");
         let roots = namespace
             .values()
@@ -10350,7 +10391,7 @@ impl ArtifactView {
         other: &Self,
         namespace: BTreeMap<ArtifactId, ArtifactBinding>,
     ) -> Result<Self, CompileError> {
-        let issuing_payloads = self.merge_payload_custody(other, &namespace)?;
+        self.validate_merged_custody(other, &namespace)?;
         let state = self.lease.inventory.0.lock().expect("inventory lock");
         let parents = vec![Arc::clone(&self.lease), Arc::clone(&other.lease)];
         let selection = selection_snapshot_for_lease(&state, &namespace, &[], &[], &parents);
@@ -10359,42 +10400,36 @@ impl ArtifactView {
             selection,
             inventory: self.lease.inventory.clone(),
             parents,
-            issuing_payloads,
+            issuing_payloads: BTreeMap::new(),
             materialization_parents: vec![],
             materialization: Mutex::new(BTreeMap::new()),
         }))
     }
 
-    /// Merge actual acquisitions before checking the selected namespace. Equal
+    /// Check overlapping acquisitions, including those outside the namespace. Equal
     /// payload IDs can carry independent file owners, including in hidden custody.
-    fn merge_payload_custody(
+    fn validate_merged_custody(
         &self,
         other: &Self,
         namespace: &BTreeMap<ArtifactId, ArtifactBinding>,
-    ) -> Result<BTreeMap<ArtifactId, Arc<ArtifactEntry>>, CompileError> {
+    ) -> Result<(), CompileError> {
         let state = self.lease.inventory.0.lock().expect("inventory lock");
-        let mut issuing_payloads = BTreeMap::new();
         for (id, incoming) in &other.lease.payloads {
             if let Some(previous) = self.lease.payloads.get(id) {
-                let merged =
-                    ArtifactEntry::retain_identical(previous, incoming).map_err(|mut error| {
-                        if let CompileError::ArtifactInventory(inventory) = &mut error {
-                            if let Some(ArtifactOwnerConflictEvidence::Metadata {
-                                selected, ..
-                            }) = &mut inventory.owner_conflict
-                            {
-                                *selected = Some((
-                                    self.contains_namespace_artifact(*id),
-                                    other.contains_namespace_artifact(*id),
-                                    namespace.contains_key(id),
-                                ));
-                            }
+                ArtifactEntry::retain_identical(previous, incoming).map_err(|mut error| {
+                    if let CompileError::ArtifactInventory(inventory) = &mut error {
+                        if let Some(ArtifactOwnerConflictEvidence::Metadata { selected, .. }) =
+                            &mut inventory.owner_conflict
+                        {
+                            *selected = Some((
+                                self.contains_namespace_artifact(*id),
+                                other.contains_namespace_artifact(*id),
+                                namespace.contains_key(id),
+                            ));
                         }
-                        error
-                    })?;
-                if !Arc::ptr_eq(previous, &merged) {
-                    issuing_payloads.insert(*id, merged);
-                }
+                    }
+                    error
+                })?;
             }
         }
         let entries = namespace
@@ -10403,9 +10438,9 @@ impl ArtifactView {
                 (
                     *id,
                     Arc::clone(
-                        issuing_payloads
+                        self.lease
+                            .payloads
                             .get(id)
-                            .or_else(|| self.lease.payloads.get(id))
                             .or_else(|| other.lease.payloads.get(id))
                             .expect("selected payload owner"),
                     ),
@@ -10413,7 +10448,7 @@ impl ArtifactView {
             })
             .collect();
         SelectedInterfaces::new(&state, &entries, &BTreeSet::new())?;
-        Ok(issuing_payloads)
+        Ok(())
     }
 
     /// Publish the final compiler selection directly from its issued operands.
