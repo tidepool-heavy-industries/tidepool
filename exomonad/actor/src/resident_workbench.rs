@@ -25295,17 +25295,17 @@ let private = Arc::new(private);
                 crate::resident_actor::WorkbenchPublicOwner::issue(&context, &descriptor, None)
                     .expect("fixture has an ephemeral public owner");
             let frontend = self.with_compilation_authority(authority);
-            let observation = activation.map(|input| {
-                frontend
-                    .capture_activation_observation_scaffold(&context, input)
-                    .unwrap()
-            });
+            let observation = match activation {
+                Some(input) => frontend.capture_activation_observation_scaffold(&context, input),
+                None => frontend.capture_observation_scaffold(&context).await,
+            }
+            .unwrap();
             let (private, _private_cleanup) = workbench_runner_for_test(&frontend)
                 .begin_activation_private_execution(
                     context.clone(),
                     owner,
                     tidepool_runtime::session::PublicationDecision::new(),
-                    observation,
+                    Some(observation),
                     crate::RetainedActorExit::new(),
                 )
                 .await
@@ -37329,6 +37329,7 @@ let execution = Arc::new(execution);
             }
             let reply = reply.presentation().to_owned();
             let frontend = runner.workbench(ResponseExpectation::new(&reply), request, evidence);
+            let pending = frontend.shared_view();
             let (frontend, private, _frontend_cleanup) = frontend
                 .admit_private_source_for_test(
                     public.clone(),
@@ -37364,7 +37365,15 @@ let execution = Arc::new(execution);
             drop(prepared);
             drop(frontend);
 
-            let (consumer, context, _consumer_cleanup) = private_cell().await;
+            // An outstanding request gets a fresh reply helper. Its signature
+            // requires Token even before term demand reveals sessionInput.
+            let (consumer, context, _consumer_cleanup) = pending
+                .admit_private_cell_with_source_for_test(
+                    public.clone(),
+                    captured.clone(),
+                    source_owner.clone(),
+                )
+                .await;
             consumer
                 .execute_cell_for_test_observing(
                     context.clone(),
@@ -37399,6 +37408,8 @@ let execution = Arc::new(execution);
                 .await
                 .unwrap();
             drop(consumer);
+            // Ordinary work no longer has the request helper. The published
+            // value must supply its own exact dependency bindings.
             let (reader, context, _reader_cleanup) = private_cell().await;
             reader
                 .execute_cell_for_test(
