@@ -76,7 +76,7 @@ async fn retirement_releases_inherited_capture_while_metadata_remains() {
     let source = session.mint_isolated_scope();
     let capture = session.retain_lexical_scope(source).unwrap();
     let captured_scope = capture.scope();
-    let child = session.mint_scope_from_lease(&capture).unwrap();
+    let child = session.fork_scope_from_lease(&capture).unwrap();
     let child_lease = session.retain_lexical_scope(child).unwrap();
     let imports = crate::ActorSourceImports::from_inherited_scope(capture);
     let active_reader = imports.inherited_scope().unwrap().unwrap();
@@ -102,11 +102,11 @@ async fn retirement_releases_inherited_capture_while_metadata_remains() {
         context_observation.source_imports.inherited_scope(),
         Err(crate::ActorCompileViewError::ReleasedInheritedScope)
     ));
-    assert!(session.scope_tree().is_live(captured_scope));
+    assert!(session.bindings().is_live(captured_scope));
     drop(active_reader);
-    let next_child = session.mint_scope_from_lease(&child_lease).unwrap();
-    assert!(!session.scope_tree().is_live(captured_scope));
-    assert!(session.scope_tree().is_live(next_child));
+    let next_child = session.fork_scope_from_lease(&child_lease).unwrap();
+    assert!(!session.bindings().is_live(captured_scope));
+    assert!(session.bindings().is_live(next_child));
     assert!(forest.environment.actors.lock()[&actor.identity()]
         .lifecycle
         .retained_terminal()
@@ -117,7 +117,7 @@ async fn retirement_releases_inherited_capture_while_metadata_remains() {
     session.retire_scope(source);
     session.retire_scope(child);
     session.retire_scope(next_child);
-    assert_eq!(session.scope_tree().len(), 1);
+    assert_eq!(session.bindings().scope_count(), 1);
     forest.shutdown().await;
 }
 
@@ -440,7 +440,7 @@ async fn commit_error_fences_provider_and_sibling_owners_with_source() {
     let mut receipt = machines.checkout_run(session).unwrap().detach();
     let resident = receipt.machine();
     let sibling_scope = resident
-        .mint_scope(context.placement.lexical_scope)
+        .fork_scope(context.placement.lexical_scope)
         .unwrap();
     let sibling_owner =
         RecoveryPublicOwner::new(&crate::ActorPath::parse("root/sibling").unwrap(), 1).unwrap();

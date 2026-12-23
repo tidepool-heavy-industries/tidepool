@@ -246,11 +246,10 @@ impl SourceSelections {
 impl BindingTable {
     pub fn native_slot_permit_in(
         &mut self,
-        tree: &ScopeTree,
         scope: ScopeId,
         request: &NativeExportRequest,
     ) -> Result<WorldNativeSlotPermit, BindingPromotionError> {
-        if !tree.is_live(scope) {
+        if !self.is_live(scope) {
             return Err(BindingPromotionError::UnverifiableSourceSelection);
         }
         let view = self.source_selection.materialize_scope(scope);
@@ -273,11 +272,10 @@ impl BindingTable {
 
     pub fn validate_native_slot_permit(
         &self,
-        tree: &ScopeTree,
         scope: ScopeId,
         permit: &WorldNativeSlotPermit,
     ) -> bool {
-        tree.is_live(scope)
+        self.is_live(scope)
             && permit.scope == scope
             && permit
                 .table

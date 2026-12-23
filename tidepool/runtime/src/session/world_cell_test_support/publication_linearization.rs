@@ -309,7 +309,7 @@ fn actual_binding_publication_keeps_winner(persistence: Persistence, first: Firs
     drop(intent);
     drop(admission);
     resident.state.reap_admission_leases();
-    assert!(!resident.state.scope_tree().is_live(private));
+    assert!(!resident.state.bindings().is_live(private));
     resident
         .state
         .prepared_mut()

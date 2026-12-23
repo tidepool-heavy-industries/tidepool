@@ -779,7 +779,7 @@ impl PersistentSession {
         scope: ScopeId,
         binding: &str,
     ) -> Result<(), SessionError> {
-        if !self.scope_tree().is_live(scope) {
+        if !self.bindings().is_live(scope) {
             return Err(SessionError::DeadScope(scope));
         }
         if self.resolve_in(scope, binding).is_some()
@@ -874,7 +874,7 @@ impl PersistentSession {
         target: BindingInterfaceTarget,
     ) -> Result<Arc<RuntimeBindingInterfaceReservation>, SessionError> {
         let scope = target.scope();
-        if !self.scope_tree().is_live(scope) {
+        if !self.bindings().is_live(scope) {
             return Err(SessionError::DeadScope(scope));
         }
         self.admit_source_work_in(scope)?;
@@ -1283,7 +1283,7 @@ impl PendingHostValueWrite {
             || !Arc::ptr_eq(&self.owner, &execution.owner)
             || self.owner_epoch != execution.owner_epoch
             || self.scope != execution.private_scope()
-            || session.scope_tree().is_live(self.scope)
+            || session.bindings().is_live(self.scope)
             || session
                 .bindings()
                 .get(self.id)
@@ -5741,9 +5741,7 @@ impl PersistentSession {
         &mut self,
         source: ScopeId,
     ) -> Result<Arc<RuntimeLexicalScopeLease>, SessionError> {
-        let scope = self
-            .mint_detached_scope(source)
-            .ok_or(SessionError::DeadScope(source))?;
+        let scope = self.fork_scope(source)?;
         self.prepared_lexical_scope_lease(scope)
     }
 
@@ -5770,7 +5768,7 @@ impl PersistentSession {
         scope: ScopeId,
         prerequisite: Option<Arc<RuntimeLexicalScopeLease>>,
     ) -> Result<Arc<RuntimeLexicalScopeLease>, SessionError> {
-        if !self.scope_tree().is_live(scope) {
+        if !self.bindings().is_live(scope) {
             return Err(SessionError::DeadScope(scope));
         }
         if let Some(prerequisite) = &prerequisite {
@@ -5887,7 +5885,7 @@ impl PersistentSession {
         &self,
         scope: ScopeId,
     ) -> Result<Arc<RuntimeLexicalScopeLease>, super::SourceAdmissionError> {
-        if !self.scope_tree().is_live(scope) {
+        if !self.bindings().is_live(scope) {
             return Err(super::SourceAdmissionError::MissingTargetLease { scope });
         }
         self.admission_owner()
@@ -5969,7 +5967,7 @@ impl PersistentSession {
                                     && record.lease.is_none()
                                     && record.source_admission.same_owner(&gate)
                             });
-                            if !current || !self.scope_tree().is_live(scope) {
+                            if !current || !self.bindings().is_live(scope) {
                                 return Err(super::SourceAdmissionError::StaleSourceLease);
                             }
                             scopes.remove(&scope);
@@ -6120,7 +6118,7 @@ impl PersistentSession {
         {
             return Err(SessionError::StaleStagedDeclaration);
         }
-        if !self.scope_tree().is_live(scope) {
+        if !self.bindings().is_live(scope) {
             return Err(SessionError::DeadScope(scope));
         }
         lease.validate_lexical_issuer()?;
@@ -6239,16 +6237,11 @@ impl PersistentSession {
             let issuance = owner.source_issuance.read();
             let epoch = owner.epoch();
             let source = self.checkpoint_snapshot_source(parent, epoch)?;
-            let scope = self
-                .mint_detached_scope(parent)
-                .ok_or(SessionError::DeadScope(parent))?;
+            let scope = self.fork_scope(parent)?;
             token_root = Some(scope);
-            // Both roots capture the same frozen declaration/source/binding
-            // environment under this checkout. Sibling topology makes capsule
-            // admission independent of the disposable token root's lifetime.
-            let capsule = self
-                .mint_detached_scope(parent)
-                .ok_or(SessionError::DeadScope(parent))?;
+            // Both captures freeze the same view under one checkout. The
+            // capsule owns its leases independently of the disposable token.
+            let capsule = self.fork_scope(parent)?;
             capsule_root = Some(capsule);
             drop(issuance);
             // Lease preparation validates its whole prerequisite DAG and may
@@ -6315,7 +6308,7 @@ impl PersistentSession {
             if let Some(receipt) = disposal.retired {
                 return Ok(receipt);
             }
-            if !self.scope_tree().is_live(disposal.scope) {
+            if !self.bindings().is_live(disposal.scope) {
                 return Err(SessionError::DeadScope(disposal.scope));
             }
             // Only this owner can construct disposal, together with a fresh
@@ -6330,14 +6323,13 @@ impl PersistentSession {
         })
     }
 
-    pub fn mint_scope_from_lease(
+    pub fn fork_scope_from_lease(
         &mut self,
         lease: &RuntimeLexicalScopeLease,
     ) -> Result<ScopeId, SessionError> {
         self.reap_admission_leases();
         self.validate_lexical_scope_lease(lease.scope, lease)?;
-        self.mint_detached_scope(lease.scope)
-            .ok_or(SessionError::DeadScope(lease.scope))
+        self.fork_scope(lease.scope)
     }
 
     /// Check the first child bootstrap before that child can advance its own
@@ -6350,7 +6342,7 @@ impl PersistentSession {
         target: ScopeId,
     ) -> Result<(), SessionError> {
         self.validate_lexical_scope_lease(lease.scope, lease)?;
-        if !self.scope_tree().is_live(target) {
+        if !self.bindings().is_live(target) {
             return Err(SessionError::DeadScope(target));
         }
         let captured = self
@@ -6699,7 +6691,7 @@ impl PersistentSession {
             original.validate_local_source_issuer()?;
             execution.scope_lease.validate_local_source_issuer()?;
             if execution.owner_epoch != owner.epoch()
-                || !self.scope_tree().is_live(execution.private_scope())
+                || !self.bindings().is_live(execution.private_scope())
                 || execution.private_scope().is_root()
             {
                 return Err(super::SessionTransitionReason::OwnerChanged.into());
@@ -7187,7 +7179,7 @@ impl PersistentSession {
             .map_err(|error| SessionError::RecoveryStore(Box::new(error)))?;
         self.lib_mut().seed_scope(public_scope, public_tip);
         let private_scope =
-            self.mint_world_execution_scope(public_scope, &world.admitted.source_selection)?;
+            self.fork_world_execution_scope(public_scope, &world.admitted.source_selection)?;
         let result = (|| {
             // The exact newly minted scope has not escaped. The canonical lease
             // queues release on unwind; ordinary refusal retires it below after
@@ -7207,7 +7199,7 @@ impl PersistentSession {
             };
             let binding_tip = self
                 .binding_tip_id(private_scope)
-                .expect("detached scope captures a binding tip");
+                .expect("a World fork always captures a binding tip");
             let frontier = compiler_basis.published.world.private_frontier();
             let prepared = PrivateExecutionAdmission {
                 library: self.lib().compile_view_identity,
@@ -7275,11 +7267,9 @@ impl PersistentSession {
                                         scope: private_scope,
                                         key,
                                         binding_snapshot: Arc::new(
-                                            self.bindings()
-                                                .scope_snapshot(self.scope_tree(), private_scope)
-                                                .map_err(
-                                                    SessionError::InvalidPublicBindingPromotion,
-                                                )?,
+                                            self.bindings().scope_snapshot(private_scope).map_err(
+                                                SessionError::InvalidPublicBindingPromotion,
+                                            )?,
                                         ),
                                         owner: prepared.owner.clone(),
                                         epoch: prepared.owner_epoch,
@@ -7497,7 +7487,7 @@ impl PersistentSession {
             return Err(SessionError::StaleStagedDeclaration);
         }
         use tidepool_toolchain::cell_plan::ParsedCellPlanKind as Kind;
-        if !self.scope_tree().is_live(scope) {
+        if !self.bindings().is_live(scope) {
             return Err(SessionError::DeadScope(scope));
         }
         let shape_refusal = plan
@@ -7884,7 +7874,7 @@ mod tests {
         use tidepool_toolchain::timing::{HostWorkCounter as Counter, HostWorkObservation};
         let mut session = PersistentSession::new(None, 1024);
         let root = session.mint_notebook_scope_with_lease(None).unwrap();
-        let child_scope = session.mint_scope(root.scope()).unwrap();
+        let child_scope = session.fork_scope(root.scope()).unwrap();
         let child = session.adopt_initial_notebook_scope(child_scope).unwrap();
         assert!(root.source_admission().same_owner(child.source_admission()));
         let observation = HostWorkObservation::new();
@@ -7924,7 +7914,7 @@ mod tests {
         assert!(roots > 0);
         drop(lease);
         session.reap_admission_leases();
-        assert!(!session.scope_tree().is_live(scope));
+        assert!(!session.bindings().is_live(scope));
         assert!(session.bindings().get(id).is_none());
         assert!(session
             .prepared()
@@ -7995,10 +7985,12 @@ mod tests {
     }
 
     #[test]
-    fn automatic_ancestor_reap_invalidates_child_target_but_keeps_its_source() {
+    fn reaping_issuer_preserves_fork_until_its_own_lexical_release() {
         let mut session = PersistentSession::new(None, 1024);
+        // Fork before either source is attached. The two targets have no
+        // admission dependency that could explain coupled retirement.
         let parent = session.mint_isolated_scope();
-        let child = session.mint_scope(parent).unwrap();
+        let child = session.fork_scope(parent).unwrap();
         let child_lease = session.adopt_initial_notebook_scope(child).unwrap();
         assert!(child_lease.prerequisites().is_empty());
         let child_source = child_lease.original_source().clone();
@@ -8007,8 +7999,13 @@ mod tests {
         child_source.with_open_target(&child_lease, || ()).unwrap();
         drop(parent_lease);
         session.reap_admission_leases();
-        assert!(!session.scope_tree().is_live(parent));
-        assert!(!session.scope_tree().is_live(child));
+        assert!(!session.bindings().is_live(parent));
+        assert!(session.bindings().is_live(child));
+        child_lease.validate_lexical_issuer().unwrap();
+        child_source.with_open_target(&child_lease, || ()).unwrap();
+        let released = session.release_lexical_scope_resources(child);
+        assert_eq!(released.scopes_retired, 1);
+        assert!(!session.bindings().is_live(child));
         assert!(child_lease.validate_lexical_issuer().is_err());
         assert!(child_source.with_open_target(&child_lease, || ()).is_err());
         child_source.with_open_target(&target, || ()).unwrap();
@@ -8047,7 +8044,7 @@ mod tests {
             .any(|source| Arc::ptr_eq(source, &original)));
         drop(original_lease);
         session.reap_admission_leases();
-        assert!(!session.scope_tree().is_live(original_scope));
+        assert!(!session.bindings().is_live(original_scope));
         target.validate_lexical_issuer().unwrap();
         target.with_open_source_admission(|| ()).unwrap();
         let fence = original.source_admission().fence().unwrap();
@@ -8069,7 +8066,7 @@ mod tests {
         let target_observation = Arc::downgrade(&target);
         drop(original_lease);
         session.reap_admission_leases();
-        assert!(!session.scope_tree().is_live(original_scope));
+        assert!(!session.bindings().is_live(original_scope));
         let close = std::cell::Cell::new(None);
         let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let _ = original.with_source_compiler_transaction(
@@ -8093,8 +8090,8 @@ mod tests {
         session.reap_admission_leases();
         let source = source_observation.upgrade().unwrap();
         let retained_target = target_observation.upgrade().unwrap();
-        assert!(!session.scope_tree().is_live(original_scope));
-        assert!(session.scope_tree().is_live(target_scope));
+        assert!(!session.bindings().is_live(original_scope));
+        assert!(session.bindings().is_live(target_scope));
         assert!(matches!(
             source.with_open_target(&retained_target, || ()),
             Err(super::super::SourceAdmissionError::Unconfirmed { .. })
@@ -8111,7 +8108,7 @@ mod tests {
     fn retired_inherited_source_cannot_reappear_through_its_open_shared_gate() {
         let mut session = PersistentSession::new(None, 1024);
         let parent = session.mint_notebook_scope_with_lease(None).unwrap();
-        let child_scope = session.mint_scope(parent.scope()).unwrap();
+        let child_scope = session.fork_scope(parent.scope()).unwrap();
         let child = session.adopt_initial_notebook_scope(child_scope).unwrap();
         let source = child.original_source().clone();
         let target = session.mint_isolated_scope_with_lease().unwrap();
@@ -8145,7 +8142,7 @@ mod tests {
         let scope_b = session.mint_isolated_scope();
         let source_b = session.adopt_initial_notebook_scope(scope_b).unwrap();
         let reference = super::super::GenerationArtifactReference::capture(b"unopened".to_vec());
-        let scope_count = session.scope_tree().len();
+        let scope_count = session.bindings().scope_count();
         let settled = session
             .with_source_compiler_transaction(
                 source_b.original_source().clone(),
@@ -8180,7 +8177,7 @@ mod tests {
             matches!(settled.action.1, Err(SessionError::MissingPublishedCompilerWorld(scope))
             if scope == scope_b)
         );
-        assert_eq!(session.scope_tree().len(), scope_count);
+        assert_eq!(session.bindings().scope_count(), scope_count);
     }
 
     #[test]
@@ -8492,7 +8489,7 @@ mod tests {
             SessionLib::open(SessionId(994), root.path(), ModuleEnv::standalone_default()).unwrap();
         let mut session = PersistentSession::new(Some(lib), 1024 * 1024);
         let public = session.mint_isolated_scope_with_lease().unwrap();
-        let private_scope = session.mint_detached_scope(public.scope()).unwrap();
+        let private_scope = session.fork_scope(public.scope()).unwrap();
         let private = session.prepared_lexical_scope_lease(private_scope).unwrap();
         let sibling = session.mint_isolated_scope_with_lease().unwrap();
         let (_, foreign_module) = bind_uncertified_value(&mut session, &sibling, "foreign", 918);
@@ -8595,7 +8592,7 @@ mod tests {
         tidepool_testing::with_settlement(|settlement| recovery.attach_root(&mut lib, settlement))
             .unwrap();
         let mut session = PersistentSession::new(Some(lib), 1024 * 1024);
-        let public = session.mint_scope(ScopeId::ROOT).unwrap();
+        let public = session.fork_scope(ScopeId::ROOT).unwrap();
         let owner = RecoveryPublicOwner::new(
             &tidepool_repr::ActorPath::parse("root/owner-transfer").unwrap(),
             1,
@@ -8650,7 +8647,7 @@ mod tests {
             crate::session::PublicationAttempt::Settled(PublicManifestCommit::Refused { .. })
         ));
         assert_eq!(decision.phase(), PublicationPhase::Running);
-        assert!(session.scope_tree().is_live(private.private_scope()));
+        assert!(session.bindings().is_live(private.private_scope()));
         let fresh_source = session.retain_lexical_scope(public).unwrap();
         let fresh = crate::session::world_cell_test_support::begin_state_fixture_execution(
             &mut session,
@@ -8670,7 +8667,7 @@ mod tests {
         drop(cell);
         drop(private);
         session.reap_admission_leases();
-        assert!(!session.scope_tree().is_live(old_scope));
+        assert!(!session.bindings().is_live(old_scope));
     }
 
     #[test]
@@ -8745,22 +8742,22 @@ mod tests {
                     older_reader = latest.clone();
                 }
                 session.reap_admission_leases();
-                assert!(session.scope_tree().len() <= 4);
+                assert!(session.bindings().scope_count() <= 4);
                 assert!(session.bindings().lease_count(ids[0]) <= 2);
             }
             // An outstanding old compilation/cancellation owner retains only
             // its exact snapshot. Dropping it releases that share normally.
             drop(older_reader);
             session.reap_admission_leases();
-            assert_eq!(session.scope_tree().len(), 3);
+            assert_eq!(session.bindings().scope_count(), 3);
             assert_eq!(session.bindings().lease_count(ids[0]), 1);
             let latest = latest.unwrap();
-            let child = session.mint_scope_from_lease(&latest).unwrap();
+            let child = session.fork_scope_from_lease(&latest).unwrap();
             session.retire_scope(source.scope());
             // A borrowed capture keeps its roots but cannot issue another
             // child once the source it depends on has retired.
             assert!(matches!(
-                session.mint_scope_from_lease(&latest),
+                session.fork_scope_from_lease(&latest),
                 Err(SessionError::SourceAdmission(
                     super::super::SourceAdmissionError::StaleSourceLease
                 ))
@@ -8775,7 +8772,7 @@ mod tests {
             }
             session.retire_scope(child);
             assert!(session.bindings().is_empty());
-            assert_eq!(session.scope_tree().len(), 1);
+            assert_eq!(session.bindings().scope_count(), 1);
             eprintln!("prefix lexical owners items={count} steady_scopes=3 max_scopes=4 final_scopes=1 final_live_bindings=0");
         }
     }
@@ -8796,13 +8793,13 @@ mod tests {
         session.retire_scope(source.scope());
         session.retire_checkpoint_scope(&mut disposal).unwrap();
         session.reap_admission_leases();
-        assert!(session.scope_tree().is_live(admitted.scope()));
-        let child = session.mint_scope_from_lease(&admitted).unwrap();
+        assert!(session.bindings().is_live(admitted.scope()));
+        let child = session.fork_scope_from_lease(&admitted).unwrap();
         assert_eq!(session.resolve_in(child, "capturedRoot").unwrap().id, id);
         let retained = admitted.scope();
         drop(admitted);
         session.reap_admission_leases();
-        assert!(!session.scope_tree().is_live(retained));
+        assert!(!session.bindings().is_live(retained));
         assert_eq!(session.resolve_in(child, "capturedRoot").unwrap().id, id);
         session.retire_scope(child);
         assert!(session.bindings().get(id).is_none());
@@ -8844,15 +8841,15 @@ mod tests {
             first.validate_lexical_scope_lease(lease.scope(), &lease),
             Err(SessionError::StaleStagedDeclaration)
         ));
-        let scopes_before = first.scope_tree().len();
+        let scopes_before = first.bindings().scope_count();
         assert!(matches!(
-            first.mint_scope_from_lease(&lease),
+            first.fork_scope_from_lease(&lease),
             Err(SessionError::StaleStagedDeclaration)
         ));
-        assert_eq!(first.scope_tree().len(), scopes_before);
+        assert_eq!(first.bindings().scope_count(), scopes_before);
         // The old scope still holds its values, but a new capture cannot
         // refresh a prerequisite issued before the owner transfer.
-        assert!(first.scope_tree().is_live(lease.scope()));
+        assert!(first.bindings().is_live(lease.scope()));
         assert!(matches!(
             first.retain_lexical_scope(lease.scope()),
             Err(SessionError::SourceAdmission(
@@ -8860,7 +8857,7 @@ mod tests {
             ))
         ));
         first.reap_admission_leases();
-        assert_eq!(first.scope_tree().len(), scopes_before);
+        assert_eq!(first.bindings().scope_count(), scopes_before);
         let fresh = first.mint_isolated_scope_with_lease().unwrap();
         first
             .validate_lexical_scope_lease(fresh.scope(), &fresh)
@@ -8920,11 +8917,11 @@ mod checkpoint_capture_lock_tests {
     #[test]
     fn checkpoint_snapshot_survives_parent_retirement_and_preserves_external_refusal() {
         let mut session = PersistentSession::new(None, 1024);
-        let external_scope = session.mint_detached_scope(ScopeId::ROOT).unwrap();
+        let external_scope = session.fork_scope(ScopeId::ROOT).unwrap();
         let external = session
             .prepared_lexical_scope_lease(external_scope)
             .unwrap();
-        let parent_scope = session.mint_detached_scope(ScopeId::ROOT).unwrap();
+        let parent_scope = session.fork_scope(ScopeId::ROOT).unwrap();
         let parent = session
             .prepared_lexical_scope_lease_with_source(parent_scope, Some(external.clone()))
             .unwrap();
@@ -8941,14 +8938,14 @@ mod checkpoint_capture_lock_tests {
         session.retire_scope(parent_scope);
         capsule.validate_lexical_issuer().unwrap();
         capsule.original_source().validate_source_issuer().unwrap();
-        let child = session.mint_scope_from_lease(&capsule).unwrap();
-        assert!(session.scope_tree().is_live(child));
+        let child = session.fork_scope_from_lease(&capsule).unwrap();
+        assert!(session.bindings().is_live(child));
         let mut disposal = captured.into_disposal();
         session.retire_checkpoint_scope(&mut disposal).unwrap();
         session.retire_scope(external_scope);
         assert!(capsule.validate_lexical_issuer().is_err());
         assert!(capsule.original_source().validate_source_issuer().is_err());
-        assert!(session.mint_scope_from_lease(&capsule).is_err());
+        assert!(session.fork_scope_from_lease(&capsule).is_err());
         session.retire_scope(child);
         drop(capsule);
         drop(parent);
@@ -8961,11 +8958,11 @@ mod checkpoint_capture_lock_tests {
         let mut session = PersistentSession::new(None, 1024);
         let captured = session.capture_checkpoint_scope(ScopeId::ROOT).unwrap();
         let capsule = captured.retained_capsule().clone();
-        let child = session.mint_scope_from_lease(&capsule).unwrap();
+        let child = session.fork_scope_from_lease(&capsule).unwrap();
         let owner = session.admission_owner().clone();
         let gate = owner.lexical_leases.lock()[&child].source_admission.clone();
         session.invalidate_execution_admissions_after_owner_transfer(1);
-        assert!(session.scope_tree().is_live(child));
+        assert!(session.bindings().is_live(child));
         assert!(matches!(
             session.adopt_initial_notebook_scope_with_source(child, None),
             Err(SessionError::SourceAdmission(
@@ -8979,7 +8976,7 @@ mod checkpoint_capture_lock_tests {
             assert!(record.lease.is_none());
             assert!(record.source_admission.same_owner(&gate));
         }
-        let fresh = session.mint_detached_scope(ScopeId::ROOT).unwrap();
+        let fresh = session.fork_scope(ScopeId::ROOT).unwrap();
         let adopted = session
             .adopt_initial_notebook_scope_with_source(fresh, None)
             .unwrap();
@@ -8995,11 +8992,11 @@ mod checkpoint_capture_lock_tests {
     #[test]
     fn checkpoint_snapshot_refuses_closed_original_only_external_source() {
         let mut session = PersistentSession::new(None, 1024);
-        let external_scope = session.mint_detached_scope(ScopeId::ROOT).unwrap();
+        let external_scope = session.fork_scope(ScopeId::ROOT).unwrap();
         let external = session
             .prepared_lexical_scope_lease(external_scope)
             .unwrap();
-        let parent_scope = session.mint_detached_scope(ScopeId::ROOT).unwrap();
+        let parent_scope = session.fork_scope(ScopeId::ROOT).unwrap();
         let parent = session
             .with_source_compiler_transaction(
                 external.original_source().clone(),
@@ -9027,15 +9024,15 @@ mod checkpoint_capture_lock_tests {
             .unwrap()
             .retire(super::super::NotebookGenerationId::INITIAL.next().unwrap())
             .unwrap_or_else(|(_, error)| panic!("{error:?}"));
-        let before = session.scope_tree().len();
+        let before = session.bindings().scope_count();
         assert!(matches!(
             session.capture_checkpoint_scope(parent_scope),
             Err(SessionError::SourceAdmission(
                 super::super::SourceAdmissionError::Closed { .. }
             ))
         ));
-        assert_eq!(session.scope_tree().len(), before);
-        assert!(session.scope_tree().is_live(parent_scope));
+        assert_eq!(session.bindings().scope_count(), before);
+        assert!(session.bindings().is_live(parent_scope));
         session.retire_scope(parent_scope);
         session.retire_scope(external_scope);
     }
@@ -9043,7 +9040,7 @@ mod checkpoint_capture_lock_tests {
     #[test]
     fn checkpoint_snapshot_refuses_retired_parent_source_without_new_custody() {
         let mut session = PersistentSession::new(None, 1024);
-        let parent_scope = session.mint_detached_scope(ScopeId::ROOT).unwrap();
+        let parent_scope = session.fork_scope(ScopeId::ROOT).unwrap();
         let parent = session.prepared_lexical_scope_lease(parent_scope).unwrap();
         let _proof = parent
             .source_admission()
@@ -9051,15 +9048,15 @@ mod checkpoint_capture_lock_tests {
             .unwrap()
             .retire(super::super::NotebookGenerationId::INITIAL.next().unwrap())
             .unwrap_or_else(|(_, error)| panic!("{error:?}"));
-        let before = session.scope_tree().len();
+        let before = session.bindings().scope_count();
         assert!(matches!(
             session.capture_checkpoint_scope(parent_scope),
             Err(SessionError::SourceAdmission(
                 super::super::SourceAdmissionError::Closed { .. }
             ))
         ));
-        assert_eq!(session.scope_tree().len(), before);
-        assert!(session.scope_tree().is_live(parent_scope));
+        assert_eq!(session.bindings().scope_count(), before);
+        assert!(session.bindings().is_live(parent_scope));
         session.retire_scope(parent_scope);
     }
 

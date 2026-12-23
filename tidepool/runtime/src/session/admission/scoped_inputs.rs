@@ -280,7 +280,7 @@ impl ScopedResolvedInputs {
         }
         let reachable = session
             .bindings()
-            .scope_reachable_binding_ids(session.scope_tree(), self.scope.scope())
+            .scope_reachable_binding_ids(self.scope.scope())
             .into_iter()
             .collect();
         for authorized in values {
@@ -313,7 +313,7 @@ impl ScopedResolvedInputs {
         }
         let reachable = session
             .bindings()
-            .scope_reachable_binding_ids(session.scope_tree(), self.scope.scope())
+            .scope_reachable_binding_ids(self.scope.scope())
             .into_iter()
             .collect();
         for selected in stage {

@@ -26,7 +26,7 @@ use tidepool_codegen::prepared_program::SourceInstanceLease;
 use tidepool_codegen::prepared_program::{
     ImageRegistry, NativeInstanceLease, Parcel, ProgramId, ResidencyCounts,
 };
-use tidepool_codegen::scope::{ScopeId, ScopeTree};
+use tidepool_codegen::scope::ScopeId;
 use tidepool_codegen::suspension::{ContinuationId, RealmId, ValueHandle};
 use tidepool_effect::{EffectRunPolicy, LivePayloadPolicy};
 use tidepool_repr::{BindingName, DataCon, DataConTable, Generation, SessionModule, SessionVarId};
@@ -339,7 +339,7 @@ impl PersistentSession {
         scope: ScopeId,
     ) -> impl Iterator<Item = (&BindingName, &BindingEntry)> {
         self.bindings
-            .iter_current_in(&self.scopes, scope)
+            .iter_current_in(scope)
             .into_iter()
             .filter(|(_, entry)| !self.is_hidden_host_binding(entry.id))
     }
@@ -525,13 +525,8 @@ pub struct PersistentSession {
     /// Sessions without a library keep a local counter; library-backed sessions
     /// use SessionLib's counter and reservation owner exclusively.
     val_gen: Generation,
-    /// The scope forest — one per session, shared by BOTH
-    /// stores. The binding store hangs [`BindingTable`] frames off these ids and
-    /// the persistent declaration environment keys its per-scope tips off the SAME ids, which is why
-    /// neither owns a forest of its own: two forests would be two answers to "is
-    /// this scope live", and a scoped decl and a scoped binding would drift.
-    /// [`ScopeId::ROOT`] is the flat session every pre-C2 caller lives in.
-    scopes: ScopeTree,
+    #[cfg(test)]
+    next_world_visibility_budget: Option<u64>,
     /// How requests interact with the handlers installed for this checkout.
     effect_policy: EffectRunPolicy,
     /// Live-value crossing policy paired with the current effect stack.
@@ -876,7 +871,8 @@ impl PersistentSession {
             compile_view_bytes_hashed: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             binding_index: BindingIndex::new(),
             val_gen: Generation(0),
-            scopes: ScopeTree::new(),
+            #[cfg(test)]
+            next_world_visibility_budget: None,
             effect_policy: EffectRunPolicy::HandleOrSuspend,
             live_payload: LivePayloadPolicy::HASKELL_EFFECT_VALUE,
             nursery_size,
@@ -1093,10 +1089,7 @@ impl PersistentSession {
         scope: ScopeId,
     ) -> HashMap<(&SymbolIdentity, SessionModule), &BindingEntry> {
         let mut entries = HashMap::new();
-        for id in self
-            .bindings
-            .scope_reachable_binding_ids(&self.scopes, scope)
-        {
+        for id in self.bindings.scope_reachable_binding_ids(scope) {
             if let Some(entry) = self.bindings.get(id) {
                 entries
                     .entry((&entry.value.identity, entry.module))
@@ -1145,7 +1138,7 @@ impl PersistentSession {
         code: &super::turn::TurnCode<'_>,
         plan: Arc<super::prepared::NativeInstantiationPlan>,
     ) -> Result<ResolvedNativeTurn, PreparedRuntimeError> {
-        if !self.scopes.is_live(scope) || !plan.matches_code(code) {
+        if !self.bindings.is_live(scope) || !plan.matches_code(code) {
             return Err(PreparedRuntimeError::SourceScopeAdmission);
         }
         let certification = code
@@ -1158,11 +1151,11 @@ impl PersistentSession {
         let sources = super::prepared::NativeInstallationSources::current(&plan, &current)?;
         let selection = self
             .bindings
-            .native_domain_selection_in(&self.scopes, scope)
+            .native_domain_selection_in(scope)
             .map_err(|_| PreparedRuntimeError::SourceScopeAdmission)?;
         let snapshot = self
             .bindings
-            .scope_snapshot(&self.scopes, scope)
+            .scope_snapshot(scope)
             .map_err(|_| PreparedRuntimeError::SourceScopeAdmission)?;
         let super::turn::TurnPurpose::Execution { execution, prefix } = certification.purpose()
         else {
@@ -1207,10 +1200,7 @@ impl PersistentSession {
             -> Result<super::admission::AuthorizedRetainedValue, PreparedRuntimeError>,
     ) -> Result<super::prepared::NativeInstantiation, PreparedRuntimeError> {
         let Self {
-            bindings,
-            scopes,
-            machine,
-            ..
+            bindings, machine, ..
         } = self;
         Self::settle_native_domain_retirements(bindings, machine.as_mut());
         plan.instantiate(
@@ -1218,7 +1208,7 @@ impl PersistentSession {
             selection,
             |request, selected| {
                 let permit = bindings
-                    .native_slot_permit_in(scopes, scope, request)
+                    .native_slot_permit_in(scope, request)
                     .map_err(|_| PreparedRuntimeError::SourceScopeAdmission)?;
                 let witness = match machine.as_mut() {
                     Some(engine) => engine.lookup_world_native_slot(&permit, selected)?,
@@ -1249,10 +1239,10 @@ impl PersistentSession {
     ) -> Result<InstalledCertifiedTurn, PreparedRuntimeError> {
         self.admit_source_work_in(scope)
             .map_err(PreparedRuntimeError::SourceAdmission)?;
-        if !self.scopes.is_live(scope)
+        if !self.bindings.is_live(scope)
             || self
                 .bindings
-                .scope_snapshot(&self.scopes, scope)
+                .scope_snapshot(scope)
                 .map_err(|_| PreparedRuntimeError::SourceScopeAdmission)?
                 != resolved.snapshot
         {
@@ -1308,7 +1298,6 @@ impl PersistentSession {
             &resolved.instantiation,
             &resolved.sources,
             &self.bindings,
-            &self.scopes,
             scope,
         )?;
         self.finish_certified_turn_in(
@@ -1351,7 +1340,7 @@ impl PersistentSession {
         plan: &super::prepared::ClosedInstantiationPlan,
         origin: &super::resident::CapturedSourceOrigin,
     ) -> Result<ResolvedNativeTurn, PreparedRuntimeError> {
-        if !self.scopes.is_live(scope) {
+        if !self.bindings.is_live(scope) {
             return Err(PreparedRuntimeError::SourceScopeAdmission);
         }
         let transaction = self
@@ -1364,11 +1353,11 @@ impl PersistentSession {
         origin.admit_install(transaction, target)?;
         let selection = self
             .bindings
-            .native_domain_selection_in(&self.scopes, scope)
+            .native_domain_selection_in(scope)
             .map_err(|_| PreparedRuntimeError::SourceScopeAdmission)?;
         let snapshot = self
             .bindings
-            .scope_snapshot(&self.scopes, scope)
+            .scope_snapshot(scope)
             .map_err(|_| PreparedRuntimeError::SourceScopeAdmission)?;
         let instantiation =
             self.instantiate_native_plan_in(scope, plan.native(), None, selection, |_| {
@@ -1406,8 +1395,7 @@ impl PersistentSession {
             .or(self.machine.as_mut())
             .expect("staged machine remains installed");
         let native_sources = staged.native_sources().clone();
-        let (target, keys) =
-            engine.commit_certified_turn(&mut self.bindings, &self.scopes, scope, staged)?;
+        let (target, keys) = engine.commit_certified_turn(&mut self.bindings, scope, staged)?;
         let binding_snapshot = Arc::new(keys.scope_snapshot_after_registration(scope, snapshot));
         self.session_table = admitted_metadata;
         if let Some(engine) = bootstrap {
@@ -1588,7 +1576,7 @@ impl PersistentSession {
         let next_epoch = self.prepare_public_visibility_advance(scope)?;
         let (retired, snapshot) = self
             .bindings
-            .retire_owner_with_scope_snapshot(&self.scopes, scope, id)
+            .retire_owner_with_scope_snapshot(scope, id)
             .map_err(SessionError::InvalidPublicBindingPromotion)?;
         self.finish_binding_retirement(retired);
         self.commit_public_visibility_advance(scope, next_epoch);
@@ -2065,7 +2053,7 @@ impl PersistentSession {
         actor: Option<&super::InspectionActorObservation>,
         label: super::NameScope,
     ) -> Result<super::inspection::InspectionScopeSnapshot, SessionError> {
-        if !self.scopes.is_live(scope) {
+        if !self.bindings.is_live(scope) {
             return Err(SessionError::DeadScope(scope));
         }
         let base = self
@@ -2208,7 +2196,7 @@ impl PersistentSession {
                 key,
                 binding_snapshot: Arc::new(
                     self.bindings
-                        .scope_snapshot(self.scope_tree(), scope)
+                        .scope_snapshot(scope)
                         .map_err(SessionError::InvalidPublicBindingPromotion)?,
                 ),
                 owner: self.admission_owner().clone(),
@@ -2425,7 +2413,7 @@ impl PersistentSession {
             1,
         );
         let lib = self.lib.as_ref()?;
-        let bindings = self.bindings.scope_witness(&self.scopes, scope)?;
+        let bindings = self.bindings.scope_witness(scope)?;
         Some(self.live_scopes.lock().entry(scope).or_default().observe(
             lib.compile_view_identity,
             lib.scope_tip(scope),
@@ -2454,7 +2442,7 @@ impl PersistentSession {
     }
 
     pub(super) fn scoped_compile_view_in(&self, scope: ScopeId) -> Option<Arc<CachedCompileView>> {
-        if !self.scopes.is_live(scope) {
+        if !self.bindings.is_live(scope) {
             return None;
         }
         let lib = self.lib.as_ref()?;
@@ -2503,7 +2491,7 @@ impl PersistentSession {
         let visible_value_names = grouped.into_iter().collect::<Vec<_>>();
         let reachable_values = self
             .bindings
-            .scope_reachable_modules(&self.scopes, scope)
+            .scope_reachable_modules(scope)
             .filter(|module| !self.is_stub_module(*module))
             .collect();
         let mut shadowing = lib
@@ -2559,7 +2547,7 @@ impl PersistentSession {
         scope: ScopeId,
         heads: &[&str],
     ) -> Result<ExactExportSurface, ExactExportError> {
-        if !self.scopes.is_live(scope) {
+        if !self.bindings.is_live(scope) {
             return Err(ExactExportError::DeadScope(scope));
         }
         let lib = self
@@ -2575,7 +2563,7 @@ impl PersistentSession {
         namespace: tidepool_toolchain::declaration_join::ExportNamespace,
         heads: &[&str],
     ) -> Result<ExactExportSurface, ExactExportError> {
-        if !self.scopes.is_live(scope) {
+        if !self.bindings.is_live(scope) {
             return Err(ExactExportError::DeadScope(scope));
         }
         let lib = self
@@ -2681,7 +2669,7 @@ impl PersistentSession {
         external: &SourceImports,
     ) -> Result<DeclarationCandidateRender, SessionError> {
         self.admit_source_work_in(scope)?;
-        if !self.scopes.is_live(scope) {
+        if !self.bindings.is_live(scope) {
             return Err(SessionError::DeadScope(scope));
         }
         let imports = self.declaration_imports_in(scope, external);
@@ -2741,7 +2729,7 @@ impl PersistentSession {
                 }
                 let projected = session
                     .bindings
-                    .prepared_declaration_projection(&session.scopes, origin, changes)
+                    .prepared_declaration_projection(origin, changes)
                     .map_err(SessionError::InvalidPublicBindingPromotion)?;
                 let delta = projected
                     .visible_changes()
@@ -2817,7 +2805,7 @@ impl PersistentSession {
         let result = (|| {
             let scope = staged.scope();
             self.admit_source_work_in(scope)?;
-            if !self.scopes.is_live(scope) {
+            if !self.bindings.is_live(scope) {
                 return Err(SessionError::DeadScope(scope));
             }
             let next_epoch = self.prepare_public_visibility_advance(scope)?;
@@ -2831,7 +2819,6 @@ impl PersistentSession {
                 .as_ref()
                 .map(|certificate| {
                     self.bindings.prepare_source_owner_origin_in(
-                        &self.scopes,
                         scope,
                         certificate.evidence.product().home_code_owner(),
                     )
@@ -2856,15 +2843,14 @@ impl PersistentSession {
                 Some(origin) => self
                     .bindings
                     .prepare_declaration_binding_changes_with_custody_in(
-                        &self.scopes,
                         scope,
                         origin,
                         &replaced_names,
                         retained_ids,
                     ),
-                None if retained_ids.is_empty() => Ok(self
+                None if retained_ids.is_empty() => self
                     .bindings
-                    .prepare_declaration_binding_changes_in(scope, &replaced_names)),
+                    .prepare_declaration_binding_changes_in(scope, &replaced_names),
                 None => return Err(SessionError::StaleStagedDeclaration),
             }
             .map_err(SessionError::InvalidPublicBindingPromotion)?;
@@ -2885,7 +2871,7 @@ impl PersistentSession {
             timing.advance("admit_declaration");
             let reservation = self
                 .bindings
-                .reserve_declaration(&self.scopes, source_origin, binding_changes)
+                .reserve_declaration(source_origin, binding_changes)
                 .map_err(SessionError::InvalidPublicBindingPromotion)?;
             let machine = &mut self.machine;
             let versions = self.live_scopes.get_mut();
@@ -2981,7 +2967,7 @@ impl PersistentSession {
     ) -> Result<(), SessionError> {
         self.admit_source_work_in(scope)?;
 
-        if !self.scopes.is_live(scope) {
+        if !self.bindings.is_live(scope) {
             return Err(SessionError::DeadScope(scope));
         }
         let Some(lib) = self.lib.as_mut() else {
@@ -2996,79 +2982,46 @@ impl PersistentSession {
 
     // -- scopes --------------------------------------------------------------
 
-    /// Mint a fresh child scope of `parent`. `None` if `parent` is not live
-    /// (never minted, or already retired) — a scope is never born under a dead
-    /// ancestor.
-    ///
-    /// This is also where both stores freeze the new scope's inherited
-    /// environment. The persistent declaration environment captures its parent's generation;
-    /// the binding store captures an immutable name-to-value tip with root
-    /// leases. Capturing both here prevents parent or sibling progress between
-    /// mint and first use from leaking into the child.
-    pub fn mint_scope(&mut self, parent: ScopeId) -> Option<ScopeId> {
-        let child = self.scopes.mint_child(parent)?;
-        self.inherit_source_admission(parent, child);
-        if let Some(lib) = self.lib.as_mut() {
-            let inherited = lib.scope_tip(parent);
-            lib.seed_scope(child, inherited);
-            lib.inherit_source_context(parent, child);
-        }
-        self.bindings.seed_scope(&self.scopes, parent, child);
-        Some(child)
+    /// Capture the live source's declaration and binding views in a new,
+    /// independently owned scope. Later changes or retirement of the source
+    /// leave its captures untouched.
+    pub fn fork_scope(&mut self, parent: ScopeId) -> Result<ScopeId, SessionError> {
+        let scope = self.bindings.fork_scope(parent)?;
+        self.inherit_fork_context(parent, scope);
+        Ok(scope)
     }
 
-    /// Capture the exact declaration and value environment in an independent
-    /// lexical root. It may outlive the actor whose scope supplied the view.
-    /// Value leases include shadowed ancestor generations used by inherited
-    /// declaration modules; no heap objects are copied or forced.
-    pub fn mint_detached_scope(&mut self, parent: ScopeId) -> Option<ScopeId> {
-        self.mint_detached_scope_with_selection(parent, None).ok()
-    }
-
-    pub(super) fn mint_world_execution_scope(
+    pub(super) fn fork_world_execution_scope(
         &mut self,
         parent: ScopeId,
         admitted: &tidepool_codegen::binding_table::BindingScopeSnapshot,
     ) -> Result<ScopeId, SessionError> {
-        self.mint_detached_scope_with_selection(parent, Some(admitted))
+        let scope = self.bindings.fork_world_execution_scope(parent, admitted)?;
+        self.inherit_fork_context(parent, scope);
+        #[cfg(test)]
+        if let Some(remaining) = self.next_world_visibility_budget.take() {
+            assert!(self
+                .live_scopes
+                .get_mut()
+                .insert(scope, LiveScope::Unobserved(u64::MAX - remaining))
+                .is_none());
+        }
+        Ok(scope)
     }
 
-    fn mint_detached_scope_with_selection(
-        &mut self,
-        parent: ScopeId,
-        admitted: Option<&tidepool_codegen::binding_table::BindingScopeSnapshot>,
-    ) -> Result<ScopeId, SessionError> {
-        if !self.scopes.is_live(parent) {
-            return Err(SessionError::DeadScope(parent));
-        }
-        let root = self.scopes.mint_isolated();
-        self.inherit_source_admission(parent, root);
+    fn inherit_fork_context(&mut self, parent: ScopeId, scope: ScopeId) {
+        self.inherit_source_admission(parent, scope);
         if let Some(lib) = self.lib.as_mut() {
             let inherited = lib.scope_tip(parent);
-            lib.seed_scope(root, inherited);
-            lib.inherit_source_context(parent, root);
+            lib.seed_scope(scope, inherited);
+            lib.inherit_source_context(parent, scope);
         }
-        let seeded = match admitted {
-            Some(admitted) => {
-                self.bindings
-                    .seed_world_execution_scope(&self.scopes, parent, root, admitted)
-            }
-            None => Ok(self
-                .bindings
-                .seed_detached_scope(&self.scopes, parent, root)),
-        };
-        if let Err(error) = seeded {
-            self.retire_scope(root);
-            return Err(SessionError::InvalidPublicBindingPromotion(error));
-        }
-        Ok(root)
     }
 
     /// Keep closure dependencies from an explicitly imported authored entry
     /// while its branch runs in another captured environment.
     pub fn retain_scope_dependencies(&mut self, source: ScopeId, target: ScopeId) -> bool {
-        self.bindings
-            .retain_scope_dependencies(&self.scopes, source, target)
+        self.bindings.retain_scope_dependencies(source, target)
     }
 
     /// The immutable inherited value-binding tip captured for `scope`.
@@ -3079,12 +3032,9 @@ impl PersistentSession {
 
     /// Mint a fresh lexical root with an empty declaration and value view.
     ///
-    /// This is the fresh-actor boundary: unlike [`Self::mint_scope`], it does
-    /// not seed a declaration tip from another scope and its binding lookup
-    /// chain never reaches [`ScopeId::ROOT`]. Exact program-image facades are
-    /// added later as explicit source imports rather than ambient ancestry.
+    /// Fresh actors see program-image facades only through explicit imports.
     pub fn mint_isolated_scope(&mut self) -> ScopeId {
-        let scope = self.scopes.mint_isolated();
+        let scope = self.bindings.mint_isolated();
         if let Some(lib) = self.lib.as_mut() {
             // A durable first declaration needs a live destination even when
             // the notebook starts with no inherited declarations or facades.
@@ -3150,7 +3100,7 @@ impl PersistentSession {
         scope: ScopeId,
         projections: Vec<Arc<super::CertifiedDeclarationProjection>>,
     ) -> Result<(), SessionError> {
-        if !self.scopes.is_live(scope) {
+        if !self.bindings.is_live(scope) {
             return Err(SessionError::DeadScope(scope));
         }
         if scope == ScopeId::ROOT {
@@ -3205,29 +3155,14 @@ impl PersistentSession {
         Ok(())
     }
 
-    /// The session's one scope forest — read by both stores for their lookup
-    /// walks. There is no `_mut` sibling on purpose: minting and retiring are
-    /// the only writes, and both go through this type so the binding store's
-    /// frames and roots are released in the same step as the tree edge.
-    pub fn scope_tree(&self) -> &ScopeTree {
-        &self.scopes
-    }
-
+    /// Configure the next actual private World fork before its admission
+    /// snapshot is taken. Failed forks consume neither a scope nor the fixture.
     #[cfg(test)]
-    pub(super) fn exhaust_next_scope_public_visibility_budget(
-        &mut self,
-        remaining: u64,
-    ) -> ScopeId {
-        // Predict only an unissued numeric ID. The real issuer must mint this
-        // exact scope next; no live key or authority may be refreshed here.
-        let anticipated = self.scopes.clone().mint_isolated();
-        assert!(!self.scopes.is_live(anticipated));
-        assert!(!self.live_scopes.get_mut().contains_key(&anticipated));
-        self.live_scopes.get_mut().insert(
-            anticipated,
-            LiveScope::Unobserved(u64::MAX.checked_sub(remaining).unwrap()),
-        );
-        anticipated
+    pub(super) fn set_next_world_visibility_budget(&mut self, remaining: u64) {
+        assert!(self
+            .next_world_visibility_budget
+            .replace(remaining)
+            .is_none());
     }
 
     pub(super) fn advance_public_visibility(&mut self, scope: ScopeId) {
@@ -3290,18 +3225,18 @@ impl PersistentSession {
         &self,
         scope: ScopeId,
     ) -> Option<super::PublicVisibilitySnapshot> {
-        if !self.scopes.is_live(scope) {
+        if !self.bindings.is_live(scope) {
             return None;
         }
         let lib = self.lib.as_ref()?;
-        let source_selection = self.bindings.scope_snapshot(&self.scopes, scope).ok()?;
+        let source_selection = self.bindings.scope_snapshot(scope).ok()?;
         let bindings = self
             .bindings
-            .iter_current_in(&self.scopes, scope)
+            .iter_current_in(scope)
             .into_iter()
             .map(|(name, entry)| (name.0.clone(), entry.id))
             .collect();
-        let source_instances = self.bindings.source_instance_keys_in(&self.scopes, scope);
+        let source_instances = self.bindings.source_instance_keys_in(scope);
         #[cfg(test)]
         VISIBILITY_SNAPSHOTS.set(VISIBILITY_SNAPSHOTS.get() + 1);
         Some(super::PublicVisibilitySnapshot {
@@ -3386,14 +3321,14 @@ impl PersistentSession {
     }
 
     /// Admit one exact actor incarnation as the durable public owner of a
-    /// minted lexical scope. The scope forest is the liveness authority;
+    /// minted lexical scope. The binding table owns liveness;
     /// SessionLib only records the checked owner-to-scope association.
     pub fn bind_durable_public_scope(
         &mut self,
         owner: RecoveryPublicOwner,
         scope: ScopeId,
     ) -> Result<(), SessionError> {
-        if !self.scopes.is_live(scope) {
+        if !self.bindings.is_live(scope) {
             return Err(SessionError::DeadScope(scope));
         }
         self.lib
@@ -3529,7 +3464,7 @@ impl PersistentSession {
                 reason: Failure::ExistingPublicOwner,
             });
         }
-        let sources = self.bindings.source_instances_in(&self.scopes, scope);
+        let sources = self.bindings.source_instances_in(scope);
         self.validate_recovery_native_dependencies(scope, &sources)?;
         if self.recovery_initialization.is_some() {
             return self.validate_recovery_initialization(&snapshot);
@@ -3552,7 +3487,7 @@ impl PersistentSession {
         use super::RecoveryInitializationFailure as Failure;
         let retained_values = self
             .bindings
-            .scope_reachable_binding_ids(&self.scopes, snapshot.scope)
+            .scope_reachable_binding_ids(snapshot.scope)
             .len();
         let reason = if snapshot.scope == ScopeId::ROOT {
             Some(Failure::RootScope)
@@ -3624,9 +3559,7 @@ impl PersistentSession {
         {
             return Err(fail(Failure::ForeignSeal));
         }
-        let sources = self
-            .bindings
-            .source_instances_in(&self.scopes, snapshot.scope);
+        let sources = self.bindings.source_instances_in(snapshot.scope);
         if sources.len() != initialization.sources.len()
             || sources
                 .iter()
@@ -3848,7 +3781,7 @@ impl PersistentSession {
         target: ScopeId,
         authority: Arc<dyn super::RecoverySuccessorAuthority>,
     ) -> Result<super::DurablePublicOwnerPublication, SessionError> {
-        if !self.scopes.is_live(target) {
+        if !self.bindings.is_live(target) {
             return Err(SessionError::DeadScope(target));
         }
         let snapshot = self
@@ -4251,20 +4184,14 @@ impl PersistentSession {
     ) -> Result<PublicManifestBase, SessionError> {
         use tidepool_codegen::binding_table::BindingPromotionError;
 
-        if !self.scopes.is_live(public_scope) {
+        if !self.bindings.is_live(public_scope) {
             return Err(SessionError::DeadScope(public_scope));
         }
-        if !self.scopes.is_live(private_scope) {
+        if !self.bindings.is_live(private_scope) {
             return Err(SessionError::DeadScope(private_scope));
         }
         self.bindings
-            .validate_exact_publication_in(
-                &self.scopes,
-                private_scope,
-                public_scope,
-                &write_ids,
-                &source_keys,
-            )
+            .validate_exact_publication_in(private_scope, public_scope, &write_ids, &source_keys)
             .map_err(SessionError::InvalidPublicBindingPromotion)?;
         let expected_public = self
             .public_visibility_snapshot_in(public_scope)
@@ -4392,8 +4319,8 @@ impl PersistentSession {
     ) -> Result<super::PublicationAttempt, SessionError> {
         let old = certified.base();
         if !old.owner_stamp.matches(self.admission_owner())
-            || !self.scopes.is_live(old.public_scope)
-            || !self.scopes.is_live(old.private_scope)
+            || !self.bindings.is_live(old.public_scope)
+            || !self.bindings.is_live(old.private_scope)
             || self
                 .lib
                 .as_ref()
@@ -4465,8 +4392,8 @@ impl PersistentSession {
         if !intent.owner_matches(self.admission_owner()) {
             return Err(super::SessionTransitionReason::OwnerChanged.into());
         }
-        if !self.scopes.is_live(intent.admitted_scope())
-            || !self.scopes.is_live(intent.private_scope())
+        if !self.bindings.is_live(intent.admitted_scope())
+            || !self.bindings.is_live(intent.private_scope())
         {
             return Err(super::SessionTransitionReason::ScopeRevoked.into());
         }
@@ -4549,8 +4476,8 @@ impl PersistentSession {
     ) -> Result<super::PublicationAttempt, SessionError> {
         let ticket = staged.base();
         if !ticket.owner_stamp.matches(self.admission_owner())
-            || !self.scopes.is_live(ticket.public_scope)
-            || !self.scopes.is_live(ticket.private_scope)
+            || !self.bindings.is_live(ticket.public_scope)
+            || !self.bindings.is_live(ticket.private_scope)
             || self
                 .lib
                 .as_ref()
@@ -4674,7 +4601,6 @@ impl PersistentSession {
         let next_epoch = self.prepare_public_visibility_advance(ticket.public_scope)?;
         let prepared = if let Some(declaration) = &publication {
             self.bindings.prepare_authored_source_publication_in(
-                &self.scopes,
                 ticket.private_scope,
                 ticket.public_scope,
                 &ticket.write_ids,
@@ -4683,7 +4609,6 @@ impl PersistentSession {
             )
         } else {
             self.bindings.prepare_exact_publication_in(
-                &self.scopes,
                 ticket.private_scope,
                 ticket.public_scope,
                 &ticket.write_ids,
@@ -4695,7 +4620,6 @@ impl PersistentSession {
             super::PublicationIntent::Final(intent) => self
                 .bindings
                 .prepare_world_execution_selection(
-                    &self.scopes,
                     ticket.private_scope,
                     ticket.public_scope,
                     &intent.world().selection,
@@ -4716,7 +4640,7 @@ impl PersistentSession {
         // from the exact prepared promotion that can commit.
         let projection = self
             .bindings
-            .prepared_promotion_projection(self.scope_tree(), &prepared)
+            .prepared_promotion_projection(&prepared)
             .map_err(SessionError::InvalidPublicBindingPromotion)?;
         for entry in projection.retained_bindings() {
             let entry = entry.map_err(SessionError::InvalidPublicBindingPromotion)?;
@@ -4859,7 +4783,7 @@ impl PersistentSession {
         }
         let reservation = self
             .bindings
-            .reserve_promotion(&self.scopes, prepared)
+            .reserve_promotion(prepared)
             .map_err(SessionError::InvalidPublicBindingPromotion)?;
         let Some(claim) = claim() else {
             return Ok(super::PublicationAttempt::Settled(
@@ -4971,7 +4895,7 @@ impl PersistentSession {
     ) -> Result<(), SessionError> {
         self.admit_source_work_in(scope)?;
 
-        if !self.scopes.is_live(scope) {
+        if !self.bindings.is_live(scope) {
             return Err(SessionError::DeadScope(scope));
         }
         self.bindings.validate_bind_in(scope, &entry)?;
@@ -5007,24 +4931,14 @@ impl PersistentSession {
         }
         self.ensure_public_visibility_capacity(scope, 2)?;
         self.admit_source_work_in(scope)?;
-        if !self.scopes.is_live(scope) {
+        if !self.bindings.is_live(scope) {
             return Err(SessionError::DeadScope(scope));
         }
         let next_epoch = self.prepare_public_visibility_advance(scope)?;
         let rollback_epoch = self.checked_public_visibility_after(scope, 2)?;
         let binding = entry.id;
         let record = BindRecord::of(&entry);
-        let (_, snapshot) = self
-            .bindings
-            .bind_in_with_scope_snapshot(&self.scopes, scope, entry)
-            .map_err(|error| match error {
-                tidepool_codegen::binding_table::BindingScopeMutationError::Identity(error) => {
-                    SessionError::InvalidBindingIdentity(error)
-                }
-                tidepool_codegen::binding_table::BindingScopeMutationError::Selection(error) => {
-                    SessionError::InvalidPublicBindingPromotion(error)
-                }
-            })?;
+        let (_, snapshot) = self.bindings.bind_in_with_scope_snapshot(scope, entry)?;
         self.binding_index
             .on_bind_with_visibility(&record, visibility);
         self.commit_public_visibility_advance(scope, next_epoch);
@@ -5139,7 +5053,7 @@ impl PersistentSession {
             })
         });
         let generation = Generation(ticket.execution().value_generation()?);
-        if !self.scopes.is_live(scope)
+        if !self.bindings.is_live(scope)
             || !handles_match
             || entries.len() != expected.len()
             || entries.iter().zip(expected).any(|(entry, (name, id))| {
@@ -5206,7 +5120,7 @@ impl PersistentSession {
         scope: ScopeId,
         entries: &[BindingEntry],
     ) -> Result<(), SessionError> {
-        if !self.scopes.is_live(scope) {
+        if !self.bindings.is_live(scope) {
             return Err(SessionError::DeadScope(scope));
         }
         let mut ids = std::collections::HashSet::new();
@@ -5289,7 +5203,7 @@ impl PersistentSession {
     ) -> Result<DeclarationPlaneCommit, SessionError> {
         self.admit_source_work_in(scope)?;
 
-        if !self.scopes.is_live(scope) {
+        if !self.bindings.is_live(scope) {
             return Err(SessionError::DeadScope(scope));
         }
         #[allow(clippy::expect_used, reason = "decl plane present")]
@@ -5316,7 +5230,7 @@ impl PersistentSession {
         settlement: &mut dyn FnMut(crate::CompilerTransactionClose),
     ) -> Result<DeclarationPlaneCommit, SessionError> {
         self.admit_source_work_in(scope)?;
-        if !self.scopes.is_live(scope) {
+        if !self.bindings.is_live(scope) {
             return Err(SessionError::DeadScope(scope));
         }
         if self.lib().durable_graph.is_some() {
@@ -5335,10 +5249,11 @@ impl PersistentSession {
         // A failed definition drops the reservation without changing any frame.
         let changes = self
             .bindings
-            .prepare_declaration_binding_changes_in(scope, &replaced_names);
+            .prepare_declaration_binding_changes_in(scope, &replaced_names)
+            .map_err(SessionError::InvalidPublicBindingPromotion)?;
         let reservation = self
             .bindings
-            .reserve_declaration(&self.scopes, None, changes)
+            .reserve_declaration(None, changes)
             .map_err(SessionError::InvalidPublicBindingPromotion)?;
         #[allow(clippy::expect_used, reason = "decl plane present")]
         let generation = self
@@ -5377,7 +5292,7 @@ impl PersistentSession {
     /// Resolve `name` as seen FROM `scope`: local frame first, then each
     /// ancestor up to its lexical root.
     pub fn resolve_in(&self, scope: ScopeId, name: &str) -> Option<&BindingEntry> {
-        self.bindings.resolve_in(&self.scopes, scope, name)
+        self.bindings.resolve_in(scope, name)
     }
 
     /// Scoped [`Self::current_val_modules`]: the `Val.G<g>` module per name
@@ -5436,25 +5351,9 @@ impl PersistentSession {
             .map_or(0, PreparedEngine::parked_count)
     }
 
-    /// Retire `scope` and its whole subtree: drop each scope's binding-store
-    /// frame and RELEASE the GC roots those bindings solely owned.
-    ///
-    /// Walks [`ScopeTree::retire`]'s deepest-first order so a child's frames
-    /// are gone before its parent's, drains each frame
-    /// ([`BindingTable::drain_scope`]), and for every drained entry applies the
-    /// **sole-ownership rule**: its root is deregistered
-    /// ([`PreparedEngine::retire_scope_root`]) only when no OTHER live
-    /// `BindingEntry` — in any scope, including the not-yet-drained ancestors
-    /// of this same retirement — holds the same slot address, and no live
-    /// `ValueHandle` still does.
-    ///
-    /// That rule is what makes the escaped-closure case safe: a value produced
-    /// in a child and mounted into a PARENT-scope binding is still owned by
-    /// that surviving entry when the child retires, so its root stays
-    /// registered and its captured heap subgraph stays traced transitively.
-    ///
-    /// Retiring ROOT, or a scope that is already retired, is a no-op returning
-    /// an all-zero receipt.
+    /// Retire one scope and release roots that lose their last owner.
+    /// Independent captures and surviving handles keep their roots traced.
+    /// ROOT and previously retired scopes return an empty receipt.
     ///
     /// # What this reclaims
     /// Releasing each solely-owned root invokes the machine's quiescent
@@ -5492,39 +5391,31 @@ impl PersistentSession {
         let retire_source =
             retirement == super::admission::ScopeSourceRetirement::RetireSourceAdmission;
         let roots_before = self.persistent_roots_count();
-        let doomed = self.scopes.retire(scope);
-        // Lexical abandonment may already have released the scope while actual
-        // installed code still retains its original-source token.
-        if doomed.is_empty() {
+        let Some(drained) = self.bindings.retire_scope(scope) else {
+            // Lexical abandonment may already have released the scope while
+            // installed code still retains its original-source token.
             if retire_source && !scope.is_root() {
                 self.retire_source_admission(scope);
             }
             return ScopeRetirement::default();
-        }
+        };
         let mut receipt = ScopeRetirement {
-            scopes_retired: doomed.len(),
+            scopes_retired: 1,
             bindings_retired: 0,
             roots_released: 0,
         };
-        let mut retired = Vec::new();
-        let mut source_instances = Vec::new();
-        for dead in &doomed {
-            if retire_source {
-                self.retire_source_admission(*dead);
-            } else {
-                self.invalidate_lexical_scope_custody(*dead);
-                self.release_unheld_original_source_record(*dead);
-            }
-            if let Some(lib) = self.lib.as_mut() {
-                lib.tips.remove(dead);
-            }
-            // Scope ids are never reused. No future reader can observe an
-            // epoch for a dead scope, including during deferred cleanup.
-            self.live_scopes.get_mut().remove(dead);
-            let drained = self.bindings.drain_scope_with_sources(*dead);
-            retired.extend(drained.bindings);
-            source_instances.extend(drained.source_instances);
+        if retire_source {
+            self.retire_source_admission(scope);
+        } else {
+            self.invalidate_lexical_scope_custody(scope);
+            self.release_unheld_original_source_record(scope);
         }
+        if let Some(lib) = self.lib.as_mut() {
+            lib.tips.remove(&scope);
+        }
+        self.live_scopes.get_mut().remove(&scope);
+        let retired = drained.bindings;
+        let source_instances = drained.source_instances;
         Self::settle_native_domain_retirements(&mut self.bindings, self.machine.as_mut());
         receipt.bindings_retired = retired.len();
         receipt.roots_released = self.release_binding_roots(retired)
@@ -5610,11 +5501,9 @@ impl Drop for MachineLease<'_> {
 /// releasing its root.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub struct ScopeRetirement {
-    /// Scopes removed from the tree — the retired scope plus every live
-    /// descendant.
+    /// One on the first retirement of a live, non-ROOT scope, zero otherwise.
     pub scopes_retired: usize,
-    /// `live` entries evicted across all of those scopes' frames, shadowed
-    /// older gens included.
+    /// Binding entries evicted, including shadowed generations.
     pub bindings_retired: usize,
     /// Persistent GC roots deregistered from bindings and source instances.
     pub roots_released: usize,
@@ -5742,7 +5631,7 @@ pub(super) mod checkpoint_scope_tests {
             session.bind_in(public, original).unwrap();
             identity
         });
-        let private = session.mint_detached_scope(public).unwrap();
+        let private = session.fork_scope(public).unwrap();
         let private_source = session.prepared_lexical_scope_lease(private).unwrap();
         source_action(&mut session, &public_source, |session| {
             let replacement =
@@ -5770,9 +5659,10 @@ pub(super) mod checkpoint_scope_tests {
             assert_eq!(entry.map(|entry| entry.id.raw()), expected);
             assert_eq!(
                 entry.map(|entry| entry.id),
-                session.bindings().resolve_exact_prepared_in(
-                    session.scope_tree(), private, &identity, generation,
-                ).map(|entry| entry.id),
+                session
+                    .bindings()
+                    .resolve_exact_prepared_in(private, &identity, generation,)
+                    .map(|entry| entry.id),
             );
         }
         let own = inventory
@@ -6050,7 +5940,7 @@ pub(super) mod checkpoint_scope_tests {
         let bound = session.scope_version(scope).unwrap();
         assert!(bound != initial);
         assert_eq!(session.lib().scope_tip(scope), tip);
-        let child = session.mint_scope(scope).unwrap();
+        let child = session.fork_scope(scope).unwrap();
         let inherited = session.scope_version(child).unwrap();
         let settled = session
             .with_source_compiler_transaction(
@@ -6132,7 +6022,7 @@ pub(super) mod checkpoint_scope_tests {
                 crate::session::recovery_test_fixture::RecoveryFixture::create(dir.path());
             let mut session = publication_session(&recovery, dir.path(), 410);
             let public = session.mint_isolated_scope();
-            let scope = session.mint_detached_scope(public).unwrap();
+            let scope = session.fork_scope(public).unwrap();
             let source = session.adopt_initial_notebook_scope(scope).unwrap();
             source_action(&mut session, &source, |session| {
                 for index in 0..count {
@@ -6220,7 +6110,7 @@ pub(super) mod checkpoint_scope_tests {
         let recovery = crate::session::recovery_test_fixture::RecoveryFixture::create(dir.path());
         let mut session = publication_session(&recovery, dir.path(), 411);
         let public = session.mint_isolated_scope();
-        let private = session.mint_detached_scope(public).unwrap();
+        let private = session.fork_scope(public).unwrap();
         let cached = session.scoped_compile_view_in(private).unwrap();
         let initial = session.compile_view_in(private).unwrap();
         let sibling = session.mint_isolated_scope();
@@ -6741,7 +6631,7 @@ pub(super) mod checkpoint_scope_tests {
     fn selected_sources(session: &PersistentSession, scope: ScopeId) -> Vec<SourceInstanceLease> {
         session
             .bindings
-            .selected_source_instances_in(&session.scopes, scope)
+            .selected_source_instances_in(scope)
             .into_iter()
             .map(|lease| match lease {
                 NativeInstanceLease::Home(home) => home,
@@ -6762,21 +6652,15 @@ pub(super) mod checkpoint_scope_tests {
     ) {
         let mut origin = session
             .bindings
-            .prepare_source_owner_origin_in(&session.scopes, scope, owner)
+            .prepare_source_owner_origin_in(scope, owner)
             .unwrap();
         let changes = session
             .bindings
-            .prepare_declaration_binding_changes_with_custody_in(
-                &session.scopes,
-                scope,
-                &mut origin,
-                &[],
-                retained,
-            )
+            .prepare_declaration_binding_changes_with_custody_in(scope, &mut origin, &[], retained)
             .unwrap();
         session
             .bindings
-            .reserve_declaration(&session.scopes, Some(origin), changes)
+            .reserve_declaration(Some(origin), changes)
             .unwrap()
             .commit();
     }
@@ -6788,7 +6672,7 @@ pub(super) mod checkpoint_scope_tests {
         use std::collections::BTreeSet;
         let before = session
             .bindings()
-            .source_instances_in(session.scope_tree(), scope)
+            .source_instances_in(scope)
             .into_iter()
             .map(|lease| (lease.instance(), lease.value()))
             .collect::<BTreeSet<_>>();
@@ -6808,7 +6692,7 @@ pub(super) mod checkpoint_scope_tests {
         assert!(session.prepared_mut().unwrap().unpin(program));
         let after = session
             .bindings()
-            .source_instances_in(session.scope_tree(), scope)
+            .source_instances_in(scope)
             .into_iter()
             .map(|lease| (lease.instance(), lease.value()))
             .collect::<BTreeSet<_>>();
@@ -6827,9 +6711,9 @@ pub(super) mod checkpoint_scope_tests {
         let root = tempfile::tempdir().unwrap();
         let recovery = crate::session::recovery_test_fixture::RecoveryFixture::create(root.path());
         let mut session = publication_session(&recovery, root.path(), 821);
-        let public = session.mint_scope(ScopeId::ROOT).unwrap();
-        let a = session.mint_detached_scope(public).unwrap();
-        let b = session.mint_detached_scope(public).unwrap();
+        let public = session.fork_scope(ScopeId::ROOT).unwrap();
+        let a = session.fork_scope(public).unwrap();
+        let b = session.fork_scope(public).unwrap();
         let owner = public_owner("root/source-selection");
         session
             .bind_durable_public_scope(owner.clone(), public)
@@ -6841,21 +6725,18 @@ pub(super) mod checkpoint_scope_tests {
         assert_eq!(keys_b.len(), keys_a.len());
         let combined = keys_a.len() + keys_b.len();
         assert_ne!(keys_a[0].instance, keys_b[0].instance);
-        let external = session.mint_detached_scope(ScopeId::ROOT).unwrap();
+        let external = session.fork_scope(ScopeId::ROOT).unwrap();
         assert!(session.retain_scope_dependencies(a, external));
         assert!(session.retain_scope_dependencies(b, external));
         assert_eq!(
-            session
-                .bindings
-                .source_instances_in(&session.scopes, external)
-                .len(),
+            session.bindings.source_instances_in(external).len(),
             combined
         );
         assert!(selected_sources(&session, external).is_empty());
         let _external_placement = assert_unrelated_certified_turn_admitted(&mut session, external);
         assert_eq!(session.retire_scope(external).roots_released, 0);
-        let capture_a = session.mint_detached_scope(a).unwrap();
-        let capture_b = session.mint_detached_scope(b).unwrap();
+        let capture_a = session.fork_scope(a).unwrap();
+        let capture_b = session.fork_scope(b).unwrap();
         // A detached view inherits the donor's source admission. The two
         // captures that will execute after retirement need independent issuers
         // while both donors are still live.
@@ -6865,7 +6746,7 @@ pub(super) mod checkpoint_scope_tests {
         let _issuer_b = session
             .adopt_initial_notebook_scope_with_source(capture_b, None)
             .unwrap();
-        let borrowed = session.mint_detached_scope(a).unwrap();
+        let borrowed = session.fork_scope(a).unwrap();
         let borrowed_lease = session.prepared_lexical_scope_lease(borrowed).unwrap();
         for (scope, capture, keys) in [(a, capture_a, &keys_a), (b, capture_b, &keys_b)] {
             let frozen = session.public_visibility_snapshot_in(capture).unwrap();
@@ -6890,13 +6771,7 @@ pub(super) mod checkpoint_scope_tests {
                 &*current.source_instances
             ));
         }
-        assert_eq!(
-            session
-                .bindings
-                .source_instances_in(&session.scopes, public)
-                .len(),
-            combined
-        );
+        assert_eq!(session.bindings.source_instances_in(public).len(), combined);
         assert!(selected_sources(&session, public).is_empty());
         let prior = session
             .lib()
@@ -6991,7 +6866,7 @@ pub(super) mod checkpoint_scope_tests {
                     .any(|key| key.instance == lease.instance() && key.value == lease.value())));
             assert!(session.prepared_mut().unwrap().unpin(reused));
         }
-        let fresh = session.mint_detached_scope(public).unwrap();
+        let fresh = session.fork_scope(public).unwrap();
         let (fresh_target, fresh_keys, _placement_fresh) = install(&mut session, fresh);
         let fresh_keys = fresh_keys.selected_keys();
         assert_eq!(fresh_keys.len(), keys_a.len());
@@ -7024,9 +6899,9 @@ pub(super) mod checkpoint_scope_tests {
         let root = tempfile::tempdir().unwrap();
         let recovery = crate::session::recovery_test_fixture::RecoveryFixture::create(root.path());
         let mut session = publication_session(&recovery, root.path(), 822);
-        let public = session.mint_scope(ScopeId::ROOT).unwrap();
-        let authored = session.mint_detached_scope(public).unwrap();
-        let unrelated = session.mint_detached_scope(public).unwrap();
+        let public = session.fork_scope(ScopeId::ROOT).unwrap();
+        let authored = session.fork_scope(public).unwrap();
+        let unrelated = session.fork_scope(public).unwrap();
         let (target_a, keys_a, _placement_a) =
             install_runtime_fixture_in(&mut session, authored, targets, "dFirst");
         let (target_b, keys_b, _placement_b) =
@@ -7045,7 +6920,6 @@ pub(super) mod checkpoint_scope_tests {
         let authored_promotion = session
             .bindings
             .prepare_authored_source_publication_in(
-                &session.scopes,
                 authored,
                 public,
                 &[],
@@ -7055,27 +6929,24 @@ pub(super) mod checkpoint_scope_tests {
             .unwrap();
         session
             .bindings
-            .reserve_promotion(&session.scopes, authored_promotion)
+            .reserve_promotion(authored_promotion)
             .unwrap()
             .commit();
         let custody = session
             .bindings
-            .prepare_exact_publication_in(&session.scopes, unrelated, public, &[], &keys_b)
+            .prepare_exact_publication_in(unrelated, public, &[], &keys_b)
             .unwrap();
         session
             .bindings
-            .reserve_promotion(&session.scopes, custody)
+            .reserve_promotion(custody)
             .unwrap()
             .commit();
         assert_eq!(
-            session
-                .bindings
-                .source_instances_in(&session.scopes, public)
-                .len(),
+            session.bindings.source_instances_in(public).len(),
             keys_a.len() + keys_b.len()
         );
         assert_eq!(selected_sources(&session, public).len(), keys_a.len());
-        let later = session.mint_detached_scope(public).unwrap();
+        let later = session.fork_scope(public).unwrap();
         let (late_target, late_keys, _placement_late) =
             install_runtime_fixture_in(&mut session, later, targets, "dLater");
         let late_keys = late_keys.selected_keys();
@@ -7115,7 +6986,7 @@ pub(super) mod checkpoint_scope_tests {
         );
         let mut selected: Vec<_> = session
             .bindings
-            .selected_source_instances_in(&session.scopes, later)
+            .selected_source_instances_in(later)
             .iter()
             .map(SourceLeaseKey::of)
             .collect();
@@ -7143,9 +7014,9 @@ pub(super) mod checkpoint_scope_tests {
         let root = tempfile::tempdir().unwrap();
         let recovery = crate::session::recovery_test_fixture::RecoveryFixture::create(root.path());
         let mut session = publication_session(&recovery, root.path(), 823);
-        let public = session.mint_scope(ScopeId::ROOT).unwrap();
-        let a = session.mint_detached_scope(public).unwrap();
-        let b = session.mint_detached_scope(public).unwrap();
+        let public = session.fork_scope(ScopeId::ROOT).unwrap();
+        let a = session.fork_scope(public).unwrap();
+        let b = session.fork_scope(public).unwrap();
         let (target_a, keys_a, _placement_a) = install_source_publication_fixture(&mut session, a);
         let (target_b, keys_b, _placement_b) = install_source_publication_fixture(&mut session, b);
         let owner = selected_sources(&session, a)[0].owner().clone();
@@ -7155,7 +7026,6 @@ pub(super) mod checkpoint_scope_tests {
         let accepted = session
             .bindings
             .prepare_authored_source_publication_in(
-                &session.scopes,
                 a,
                 public,
                 &[],
@@ -7165,14 +7035,13 @@ pub(super) mod checkpoint_scope_tests {
             .unwrap();
         session
             .bindings
-            .reserve_promotion(&session.scopes, accepted)
+            .reserve_promotion(accepted)
             .unwrap()
             .commit();
         let before = session.residency().unwrap();
         let revision = session.bindings.mutation_revision();
         assert!(matches!(
             session.bindings.prepare_authored_source_publication_in(
-                &session.scopes,
                 b,
                 public,
                 &[],
@@ -7206,9 +7075,9 @@ pub(super) mod checkpoint_scope_tests {
         let root = tempfile::tempdir().unwrap();
         let recovery = crate::session::recovery_test_fixture::RecoveryFixture::create(root.path());
         let mut session = publication_session(&recovery, root.path(), 825);
-        let public = session.mint_scope(ScopeId::ROOT).unwrap();
-        let private = session.mint_detached_scope(public).unwrap();
-        let sibling = session.mint_detached_scope(public).unwrap();
+        let public = session.fork_scope(ScopeId::ROOT).unwrap();
+        let private = session.fork_scope(public).unwrap();
+        let sibling = session.fork_scope(public).unwrap();
         let (target, keys, placement) = install_source_publication_fixture(&mut session, private);
         let private_source = placement.expect("private placement");
         let sibling_source = session.prepared_lexical_scope_lease(sibling).unwrap();
@@ -7265,13 +7134,12 @@ pub(super) mod checkpoint_scope_tests {
         ));
         let mut foreign_origin = session
             .bindings
-            .prepare_source_owner_origin_in(&session.scopes, private, owner.clone())
+            .prepare_source_owner_origin_in(private, owner.clone())
             .unwrap();
         assert!(matches!(
             session
                 .bindings
                 .prepare_declaration_binding_changes_with_custody_in(
-                    &session.scopes,
                     private,
                     &mut foreign_origin,
                     &[],
@@ -7289,7 +7157,6 @@ pub(super) mod checkpoint_scope_tests {
         let prepared = session
             .bindings
             .prepare_authored_source_publication_in(
-                &session.scopes,
                 private,
                 public,
                 &[shadow_id],
@@ -7300,21 +7167,14 @@ pub(super) mod checkpoint_scope_tests {
         assert_eq!(session.bindings.mutation_revision(), publication_revision);
         session
             .bindings
-            .reserve_promotion(&session.scopes, prepared)
+            .reserve_promotion(prepared)
             .unwrap()
             .commit();
         assert_eq!(
-            session
-                .bindings
-                .resolve_in(&session.scopes, public, "captured")
-                .unwrap()
-                .id,
+            session.bindings.resolve_in(public, "captured").unwrap().id,
             shadow_id
         );
-        assert!(session
-            .bindings
-            .resolve_in(&session.scopes, public, "unused")
-            .is_none());
+        assert!(session.bindings.resolve_in(public, "unused").is_none());
         assert!(session.prepared_mut().unwrap().unpin(target));
         session.retire_scope(private);
         assert!(session.bindings.get(unrelated_id).is_none());
@@ -7346,10 +7206,7 @@ pub(super) mod checkpoint_scope_tests {
                 .prepared_handle_of(old_handle.raw()),
             None
         );
-        assert!(session
-            .bindings
-            .source_instances_in(&session.scopes, public)
-            .is_empty());
+        assert!(session.bindings.source_instances_in(public).is_empty());
     }
 
     #[test]
@@ -7361,9 +7218,9 @@ pub(super) mod checkpoint_scope_tests {
         let root = tempfile::tempdir().unwrap();
         let recovery = crate::session::recovery_test_fixture::RecoveryFixture::create(root.path());
         let mut session = publication_session(&recovery, root.path(), 824);
-        let public = session.mint_scope(ScopeId::ROOT).unwrap();
-        let d = session.mint_detached_scope(public).unwrap();
-        let e = session.mint_detached_scope(public).unwrap();
+        let public = session.fork_scope(ScopeId::ROOT).unwrap();
+        let d = session.fork_scope(public).unwrap();
+        let e = session.fork_scope(public).unwrap();
         let (target_d, keys_d, _placement_d) =
             super::super::prepared::tests::install_runtime_fixture_in(
                 &mut session,
@@ -7396,7 +7253,6 @@ pub(super) mod checkpoint_scope_tests {
             let publication = session
                 .bindings
                 .prepare_authored_source_publication_in(
-                    &session.scopes,
                     scope,
                     public,
                     &[],
@@ -7406,11 +7262,11 @@ pub(super) mod checkpoint_scope_tests {
                 .unwrap();
             session
                 .bindings
-                .reserve_promotion(&session.scopes, publication)
+                .reserve_promotion(publication)
                 .unwrap()
                 .commit();
         }
-        let later = session.mint_detached_scope(public).unwrap();
+        let later = session.fork_scope(public).unwrap();
         let (target_late, _, _placement_late) =
             super::super::prepared::tests::install_runtime_fixture_in(
                 &mut session,
@@ -7450,10 +7306,10 @@ pub(super) mod checkpoint_scope_tests {
             let recovery =
                 crate::session::recovery_test_fixture::RecoveryFixture::create(root.path());
             let mut session = publication_session(&recovery, root.path(), 825);
-            let public = session.mint_scope(ScopeId::ROOT).unwrap();
-            let d = session.mint_detached_scope(public).unwrap();
+            let public = session.fork_scope(ScopeId::ROOT).unwrap();
+            let d = session.fork_scope(public).unwrap();
             mint_fixture_origin(&mut session, d, d_owner.clone());
-            let e = session.mint_detached_scope(d).unwrap();
+            let e = session.fork_scope(d).unwrap();
             assert!(
                 selected_sources(&session, e).is_empty(),
                 "D is unmaterialized at capture"
@@ -7481,7 +7337,6 @@ pub(super) mod checkpoint_scope_tests {
                 let prepared = session
                     .bindings
                     .prepare_authored_source_publication_in(
-                        &session.scopes,
                         scope,
                         public,
                         &[],
@@ -7491,7 +7346,7 @@ pub(super) mod checkpoint_scope_tests {
                     .unwrap();
                 session
                     .bindings
-                    .reserve_promotion(&session.scopes, prepared)
+                    .reserve_promotion(prepared)
                     .unwrap()
                     .commit();
             }
@@ -7500,15 +7355,12 @@ pub(super) mod checkpoint_scope_tests {
             }
             session.retire_scope(d);
             session.retire_scope(e);
-            let later = session.mint_detached_scope(public).unwrap();
+            let later = session.fork_scope(public).unwrap();
             let (late_d, _, _placement_late_d) =
                 install_runtime_fixture_in(&mut session, later, targets, "dLater");
             let (late_e, _, _placement_late_e) =
                 install_runtime_fixture_in(&mut session, later, targets, "eLater");
-            let selected = session
-                .bindings
-                .native_domain_selection_in(&session.scopes, later)
-                .unwrap();
+            let selected = session.bindings.native_domain_selection_in(later).unwrap();
             let d_domain = selected
                 .domain_for_owner(selected.current(), &d_owner)
                 .unwrap();
@@ -7562,7 +7414,7 @@ pub(super) mod checkpoint_scope_tests {
         let root = tempfile::tempdir().unwrap();
         let recovery = crate::session::recovery_test_fixture::RecoveryFixture::create(root.path());
         let mut session = publication_session(&recovery, root.path(), 828);
-        let scope = session.mint_detached_scope(ScopeId::ROOT).unwrap();
+        let scope = session.fork_scope(ScopeId::ROOT).unwrap();
         let plan = Arc::new(
             super::super::prepared::NativeInstantiationPlan::prepare_code(
                 &code,
@@ -7596,10 +7448,7 @@ pub(super) mod checkpoint_scope_tests {
                         )
                         .unwrap();
                     let admitted = session.public_visibility_snapshot_in(scope).unwrap();
-                    let cache = session
-                        .bindings()
-                        .scope_witness(session.scope_tree(), scope)
-                        .unwrap();
+                    let cache = session.bindings().scope_witness(scope).unwrap();
                     let sibling = session.mint_isolated_scope();
                     let _sibling_placement = session.prepared_lexical_scope_lease(sibling).unwrap();
                     let sibling_observation =
@@ -7616,13 +7465,7 @@ pub(super) mod checkpoint_scope_tests {
                     assert!(session.bindings().get(sibling_id).is_some());
                     assert_eq!(session.settle_binding_leases([lease]), 1);
                     assert!(session.bindings().get(sibling_id).is_none());
-                    assert_eq!(
-                        session
-                            .bindings()
-                            .scope_witness(session.scope_tree(), scope)
-                            .unwrap(),
-                        cache
-                    );
+                    assert_eq!(session.bindings().scope_witness(scope).unwrap(), cache);
                     assert_eq!(
                         session.public_visibility_snapshot_in(scope).unwrap(),
                         admitted
@@ -7632,10 +7475,7 @@ pub(super) mod checkpoint_scope_tests {
                         .unwrap();
                     assert_eq!(
                         installed.binding_snapshot.as_ref(),
-                        &session
-                            .bindings()
-                            .scope_snapshot(session.scope_tree(), scope)
-                            .unwrap(),
+                        &session.bindings().scope_snapshot(scope).unwrap(),
                         "actual native registration agrees with its projected owner proof",
                     );
                     let (program, _, _) = installed.into_parts();
@@ -7660,7 +7500,7 @@ pub(super) mod checkpoint_scope_tests {
         let root = tempfile::tempdir().unwrap();
         let recovery = crate::session::recovery_test_fixture::RecoveryFixture::create(root.path());
         let mut session = publication_session(&recovery, root.path(), 826);
-        let scope = session.mint_detached_scope(ScopeId::ROOT).unwrap();
+        let scope = session.fork_scope(ScopeId::ROOT).unwrap();
         let plan = Arc::new(
             super::super::prepared::NativeInstantiationPlan::prepare_code(
                 &code,
@@ -7731,16 +7571,16 @@ pub(super) mod checkpoint_scope_tests {
         let root = tempfile::tempdir().unwrap();
         let recovery = crate::session::recovery_test_fixture::RecoveryFixture::create(root.path());
         let mut session = publication_session(&recovery, root.path(), 827);
-        let a = session.mint_detached_scope(ScopeId::ROOT).unwrap();
+        let a = session.fork_scope(ScopeId::ROOT).unwrap();
         let (ta, _, _placement_a) = install_runtime_fixture_in(&mut session, a, targets, "first");
-        let b = session.mint_detached_scope(a).unwrap();
+        let b = session.fork_scope(a).unwrap();
         let (tb, _, _placement_a_second) =
             install_runtime_fixture_in(&mut session, a, targets, "second");
         let original_b = selected_sources(&session, a)
             .into_iter()
             .find(|lease| lease.binder().binder.occurrence == "second")
             .unwrap();
-        let before_custody = session.bindings.source_instance_keys_in(&session.scopes, b);
+        let before_custody = session.bindings.source_instance_keys_in(b);
         let before_selection = selected_sources(&session, b);
         let (failed, delta, _placement_b) =
             install_runtime_fixture_in(&mut session, b, targets, "second");
@@ -7754,10 +7594,7 @@ pub(super) mod checkpoint_scope_tests {
             !session.retire_failed_turn_source_instances(b, &delta),
             "admission delta rolls back once"
         );
-        assert_eq!(
-            session.bindings.source_instance_keys_in(&session.scopes, b),
-            before_custody
-        );
+        assert_eq!(session.bindings.source_instance_keys_in(b), before_custody);
         assert_eq!(selected_sources(&session, b).len(), before_selection.len());
         assert!(selected_sources(&session, a)
             .iter()
@@ -7791,15 +7628,12 @@ pub(super) mod checkpoint_scope_tests {
         let a = source.scope();
         let (first, _, _first_placement) =
             install_runtime_fixture_in(&mut session, a, targets, "first");
-        let b = session.mint_detached_scope(a).unwrap();
+        let b = session.fork_scope(a).unwrap();
         let b_placement = session.prepared_lexical_scope_lease(b).unwrap();
-        let before = session.bindings.source_instance_keys_in(&session.scopes, b);
+        let before = session.bindings.source_instance_keys_in(b);
         let (second, delta, _second_placement) =
             install_runtime_fixture_in(&mut session, a, targets, "second");
-        let selected = session
-            .bindings
-            .native_domain_selection_in(&session.scopes, b)
-            .unwrap();
+        let selected = session.bindings.native_domain_selection_in(b).unwrap();
         let anchor = selected
             .roots()
             .values()
@@ -7807,7 +7641,7 @@ pub(super) mod checkpoint_scope_tests {
             .expect("real recursive first export is held by capture");
         let stale = session
             .bindings
-            .source_instances_in(&session.scopes, a)
+            .source_instances_in(a)
             .into_iter()
             .find(|lease| lease.export().occurrence == "second")
             .expect("real sibling was installed");
@@ -7852,7 +7686,6 @@ pub(super) mod checkpoint_scope_tests {
                             &resolved.instantiation,
                             &resolved.sources,
                             &session.bindings,
-                            &session.scopes,
                             b,
                         )
                         .unwrap();
@@ -7867,7 +7700,7 @@ pub(super) mod checkpoint_scope_tests {
                     assert!(session.retire_failed_turn_source_instances(a, &delta));
                     assert!(!session.prepared_mut().unwrap().release(stale.handle()));
                     let revision = session.bindings.mutation_revision();
-                    let snapshot = session.bindings.scope_snapshot(&session.scopes, b).unwrap();
+                    let snapshot = session.bindings.scope_snapshot(b).unwrap();
                     let metadata = session.session_table().clone();
                     assert!(matches!(
                         session.finish_certified_turn_in(
@@ -7880,19 +7713,13 @@ pub(super) mod checkpoint_scope_tests {
                         Err(PreparedRuntimeError::SourceScopeAdmission)
                     ));
                     assert_eq!(session.bindings.mutation_revision(), revision);
-                    assert_eq!(
-                        session.bindings.scope_snapshot(&session.scopes, b).unwrap(),
-                        snapshot
-                    );
+                    assert_eq!(session.bindings.scope_snapshot(b).unwrap(), snapshot);
                     assert_eq!(session.session_table(), &metadata);
-                    assert_eq!(
-                        session.bindings.source_instance_keys_in(&session.scopes, b),
-                        before
-                    );
+                    assert_eq!(session.bindings.source_instance_keys_in(b), before);
                     assert!(
                         !session
                             .bindings
-                            .source_instances_in(&session.scopes, a)
+                            .source_instances_in(a)
                             .iter()
                             .any(|lease| lease.handle() == stale.handle()),
                         "released descriptor is absent from actual source custody"
@@ -7911,7 +7738,7 @@ pub(super) mod checkpoint_scope_tests {
         let (fresh, _fresh_placement) = outcome.action.unwrap();
         let live = session
             .bindings
-            .source_instances_in(&session.scopes, b)
+            .source_instances_in(b)
             .into_iter()
             .find(|lease| lease.export().occurrence == "second")
             .unwrap();
@@ -7944,10 +7771,10 @@ pub(super) mod checkpoint_scope_tests {
         let dir = tempfile::tempdir().unwrap();
         let recovery = crate::session::recovery_test_fixture::RecoveryFixture::create(dir.path());
         let mut session = publication_session(&recovery, dir.path(), 72);
-        let public_a = session.mint_scope(ScopeId::ROOT).unwrap();
-        let public_b = session.mint_scope(ScopeId::ROOT).unwrap();
-        let private_a = session.mint_detached_scope(public_a).unwrap();
-        let private_b = session.mint_detached_scope(public_b).unwrap();
+        let public_a = session.fork_scope(ScopeId::ROOT).unwrap();
+        let public_b = session.fork_scope(ScopeId::ROOT).unwrap();
+        let private_a = session.fork_scope(public_a).unwrap();
+        let private_b = session.fork_scope(public_b).unwrap();
         let actor_a = public_owner("root/a");
         let actor_b = public_owner("root/b");
         session
@@ -8055,7 +7882,7 @@ pub(super) mod checkpoint_scope_tests {
         let recovery = crate::session::recovery_test_fixture::RecoveryFixture::create(dir.path());
         let mut session = publication_session(&recovery, dir.path(), 72);
         let public = ScopeId::ROOT;
-        let private = session.mint_detached_scope(public).unwrap();
+        let private = session.fork_scope(public).unwrap();
         let owner = public_owner("root");
         session
             .bind_durable_public_scope(owner.clone(), public)
@@ -8110,7 +7937,7 @@ pub(super) mod checkpoint_scope_tests {
         let recovery = crate::session::recovery_test_fixture::RecoveryFixture::create(dir.path());
         let mut session = publication_session(&recovery, dir.path(), 72);
         let public = ScopeId::ROOT;
-        let private = session.mint_detached_scope(public).unwrap();
+        let private = session.fork_scope(public).unwrap();
         let owner = public_owner("root");
         session
             .bind_durable_public_scope(owner.clone(), public)
@@ -8152,7 +7979,7 @@ pub(super) mod checkpoint_scope_tests {
         let recovery = crate::session::recovery_test_fixture::RecoveryFixture::create(dir.path());
         let mut session = publication_session(&recovery, dir.path(), 72);
         let public = ScopeId::ROOT;
-        let private = session.mint_detached_scope(public).unwrap();
+        let private = session.fork_scope(public).unwrap();
         let owner = public_owner("root");
         session
             .bind_durable_public_scope(owner.clone(), public)
@@ -8184,7 +8011,7 @@ pub(super) mod checkpoint_scope_tests {
         let dir = tempfile::tempdir().unwrap();
         let recovery = crate::session::recovery_test_fixture::RecoveryFixture::create(dir.path());
         let mut session = publication_session(&recovery, dir.path(), 72);
-        let private = session.mint_detached_scope(ScopeId::ROOT).unwrap();
+        let private = session.fork_scope(ScopeId::ROOT).unwrap();
         let owner = public_owner("root");
         session
             .bind_durable_public_scope(owner.clone(), ScopeId::ROOT)
@@ -8218,7 +8045,7 @@ pub(super) mod checkpoint_scope_tests {
         let recovery = crate::session::recovery_test_fixture::RecoveryFixture::create(dir.path());
         let mut session = publication_session(&recovery, dir.path(), 72);
         let public = ScopeId::ROOT;
-        let private = session.mint_detached_scope(public).unwrap();
+        let private = session.fork_scope(public).unwrap();
         let owner = public_owner("root");
         session
             .bind_durable_public_scope(owner.clone(), public)
@@ -8283,8 +8110,8 @@ pub(super) mod checkpoint_scope_tests {
         let recovery = crate::session::recovery_test_fixture::RecoveryFixture::create(dir.path());
         let mut first = publication_session(&recovery, dir.path(), 72);
         let mut second = publication_session(&recovery, dir.path(), 73);
-        let public = first.mint_scope(ScopeId::ROOT).unwrap();
-        let private = first.mint_detached_scope(public).unwrap();
+        let public = first.fork_scope(ScopeId::ROOT).unwrap();
+        let private = first.fork_scope(public).unwrap();
         let owner = public_owner("root/a");
         first
             .bind_durable_public_scope(owner.clone(), public)
@@ -8344,9 +8171,9 @@ pub(super) mod checkpoint_scope_tests {
         let dir = tempfile::tempdir().unwrap();
         let recovery = crate::session::recovery_test_fixture::RecoveryFixture::create(dir.path());
         let mut session = publication_session(&recovery, dir.path(), 72);
-        let public_a = session.mint_scope(ScopeId::ROOT).unwrap();
-        let public_b = session.mint_scope(ScopeId::ROOT).unwrap();
-        let private_a = session.mint_detached_scope(public_a).unwrap();
+        let public_a = session.fork_scope(ScopeId::ROOT).unwrap();
+        let public_b = session.fork_scope(ScopeId::ROOT).unwrap();
+        let private_a = session.fork_scope(public_a).unwrap();
         let actor_a = public_owner("root/a");
         let actor_b = public_owner("root/b");
         session
@@ -8398,7 +8225,7 @@ pub(super) mod checkpoint_scope_tests {
         let cancelled_recovery =
             crate::session::recovery_test_fixture::RecoveryFixture::create(cancelled_dir.path());
         let mut cancelled = publication_session(&cancelled_recovery, cancelled_dir.path(), 72);
-        let private = cancelled.mint_detached_scope(ScopeId::ROOT).unwrap();
+        let private = cancelled.fork_scope(ScopeId::ROOT).unwrap();
         let owner = public_owner("root");
         cancelled
             .bind_durable_public_scope(owner.clone(), ScopeId::ROOT)
@@ -8425,7 +8252,7 @@ pub(super) mod checkpoint_scope_tests {
         let failed_recovery =
             crate::session::recovery_test_fixture::RecoveryFixture::create(failed_dir.path());
         let mut failed = publication_session(&failed_recovery, failed_dir.path(), 73);
-        let private = failed.mint_detached_scope(ScopeId::ROOT).unwrap();
+        let private = failed.fork_scope(ScopeId::ROOT).unwrap();
         failed
             .bind_durable_public_scope(owner.clone(), ScopeId::ROOT)
             .unwrap();
@@ -8465,7 +8292,7 @@ pub(super) mod checkpoint_scope_tests {
         let recovery = crate::session::recovery_test_fixture::RecoveryFixture::create(root.path());
         let owner_authority = Arc::clone(&recovery.owner);
         let mut session = publication_session(&recovery, root.path(), 74);
-        let private = session.mint_detached_scope(ScopeId::ROOT).unwrap();
+        let private = session.fork_scope(ScopeId::ROOT).unwrap();
         let owner = public_owner("root/uncertain");
         session
             .bind_durable_public_scope(owner.clone(), ScopeId::ROOT)
@@ -8542,8 +8369,8 @@ pub(super) mod checkpoint_scope_tests {
         tidepool_testing::with_settlement(|settlement| recovery.attach_root(&mut lib, settlement))
             .unwrap();
         let mut session = PersistentSession::new(Some(lib), 1024);
-        let first = session.mint_scope(ScopeId::ROOT).unwrap();
-        let second = session.mint_scope(ScopeId::ROOT).unwrap();
+        let first = session.fork_scope(ScopeId::ROOT).unwrap();
+        let second = session.fork_scope(ScopeId::ROOT).unwrap();
         let actor = |path: &str| {
             RecoveryPublicOwner::new(&tidepool_repr::ActorPath::parse(path).unwrap(), 1).unwrap()
         };
@@ -8572,19 +8399,59 @@ pub(super) mod checkpoint_scope_tests {
     }
 
     #[test]
-    fn detached_capture_survives_issuer_retirement_and_can_seed_later_child() {
-        let mut session = PersistentSession::new(None, 1024);
-        let issuer = session.mint_isolated_scope();
-        let capture = session.mint_detached_scope(issuer).unwrap();
-        assert_eq!(session.scope_tree().parent_of(capture), None);
-        session.retire_scope(issuer);
-        assert!(session.scope_tree().is_live(capture));
-        let deferred = session.mint_detached_scope(capture).unwrap();
-        assert_eq!(session.scope_tree().parent_of(deferred), None);
-        session.retire_scope(capture);
-        assert!(session.scope_tree().is_live(deferred));
-        session.retire_scope(deferred);
+    fn frozen_binding_survives_two_successive_issuer_retirements() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = SessionLib::open(
+            tidepool_repr::SessionId(73),
+            dir.path(),
+            super::super::ModuleEnv::standalone_default(),
+        )
+        .unwrap();
+        let mut session = PersistentSession::new(Some(lib), 1024 * 1024);
+        let lease = session.mint_isolated_scope_with_lease().unwrap();
+        let issuer = lease.scope();
+        let id = source_action(&mut session, &lease, |session| {
+            let entry = super::super::prepared::tests::rooted_publication_fixture(
+                session,
+                "frozenName",
+                407,
+            );
+            let id = entry.id;
+            session.bind_in(issuer, entry).unwrap();
+            id
+        });
+        let capture = session.fork_scope(issuer).unwrap();
+        let capture_tip = session.binding_tip_id(capture).unwrap();
+        let assert_surviving = |session: &PersistentSession, scope| {
+            assert!(session.bindings().is_live(scope));
+            assert_eq!(
+                session.bindings().scope_reachable_binding_ids(scope),
+                vec![id]
+            );
+            assert_eq!(
+                session
+                    .bindings()
+                    .resolve_in(scope, "frozenName")
+                    .unwrap()
+                    .id,
+                id
+            );
+        };
+        assert_eq!(session.retire_scope(issuer).scopes_retired, 1);
+        assert_surviving(&session, capture);
+        assert!(
+            matches!(session.fork_scope(issuer), Err(SessionError::DeadScope(dead)) if dead == issuer)
+        );
+        assert_eq!(session.bindings().scope_count(), 2);
+        let deferred = session.fork_scope(capture).unwrap();
+        assert_ne!(session.binding_tip_id(deferred).unwrap(), capture_tip);
+        assert_eq!(session.retire_scope(capture).scopes_retired, 1);
+        assert_surviving(&session, deferred);
+        assert_eq!(session.retire_scope(deferred).scopes_retired, 1);
+        assert_eq!(session.bindings().scope_count(), 1);
+        assert!(session.bindings().get(id).is_none());
     }
+
     use crate::session::{DurablePublicOwnerPublication, RecoveryDomainId, StoreDisposition};
 
     fn generation_refs(marker: u8) -> super::super::DurableGenerationReferences {
@@ -8623,6 +8490,20 @@ pub(super) mod checkpoint_scope_tests {
             .unwrap()
             .unwrap();
         let b = session.mint_isolated_scope();
+        // Both views are empty. Only the isolated one may replace a notebook.
+        let capture = session.fork_scope(b).unwrap();
+        assert!(session.binding_tip_id(capture).is_some());
+        assert!(matches!(
+            session.prepare_notebook_generation(
+                capture,
+                &owner,
+                Some(head_a.clone()),
+                generation_refs(2),
+                None
+            ),
+            Err(SessionError::WrongPublicManifestTicket)
+        ));
+        session.retire_scope(capture);
         let prepared = session
             .prepare_notebook_generation(b, &owner, Some(head_a.clone()), generation_refs(2), None)
             .unwrap();
@@ -8710,7 +8591,7 @@ pub(super) mod checkpoint_scope_tests {
             .active_notebook_generation(RecoveryDomainId::Root, &owner)
             .unwrap()
             .unwrap();
-        let inherited = session.mint_scope(a).unwrap();
+        let inherited = session.fork_scope(a).unwrap();
         assert!(session
             .prepare_notebook_generation(
                 inherited,
@@ -9117,7 +8998,7 @@ pub(super) mod checkpoint_scope_tests {
         assert!(tip.initial_facades.is_none());
         drop(lease);
         session.reap_admission_leases();
-        assert!(!session.scope_tree().is_live(scope));
+        assert!(!session.bindings().is_live(scope));
         assert!(!session.lib().tips.contains_key(&scope));
     }
 
@@ -9130,10 +9011,10 @@ pub(super) mod checkpoint_scope_tests {
         assert!(Arc::ptr_eq(&first, &second));
         drop(first);
         session.reap_admission_leases();
-        assert!(session.scope_tree().is_live(scope));
+        assert!(session.bindings().is_live(scope));
         drop(second);
         session.reap_admission_leases();
-        assert!(!session.scope_tree().is_live(scope));
+        assert!(!session.bindings().is_live(scope));
         assert!(
             matches!(session.adopt_initial_notebook_scope(scope), Err(SessionError::DeadScope(id)) if id == scope)
         );
@@ -9566,7 +9447,7 @@ mod maintained_binding_lifetime_properties {
         }
 
         fn fork(&mut self, state: &mut PersistentSession, from: Frame, to: Frame) {
-            let child = state.mint_detached_scope(self.scopes[&from]).unwrap();
+            let child = state.fork_scope(self.scopes[&from]).unwrap();
             assert!(!self.scopes.values().any(|&scope| scope == child));
             assert!(self.scopes.insert(to, child).is_none());
             if to == Frame::Branch {
@@ -9624,7 +9505,7 @@ mod maintained_binding_lifetime_properties {
             }
             for (&frame, &scope) in &self.scopes {
                 let expected = model.views.get(&frame);
-                assert_eq!(state.scope_tree().is_live(scope), expected.is_some());
+                assert_eq!(state.bindings().is_live(scope), expected.is_some());
                 let empty = View::default();
                 let expected = expected.unwrap_or(&empty);
                 let mut names = state
@@ -9648,7 +9529,7 @@ mod maintained_binding_lifetime_properties {
                 let mut ids: Vec<_> = expected.exact.iter().map(|b| b.id()).collect();
                 ids.sort_by_key(|id| id.raw());
                 assert_eq!(
-                    table.scope_reachable_binding_ids(state.scope_tree(), scope),
+                    table.scope_reachable_binding_ids(scope),
                     ids,
                     "exact membership {frame:?}"
                 );
@@ -9792,7 +9673,7 @@ mod maintained_binding_lifetime_properties {
                         .get(&owner)
                         .is_some_and(|v| v.exact.contains(&binding));
                     let scope = fixture.scopes[&owner];
-                    let witness = state.bindings().scope_witness(state.scope_tree(), scope);
+                    let witness = state.bindings().scope_witness(scope);
                     assert_eq!(
                         state.retire_binding_owner(binding.id()),
                         owned.then_some(scope),
@@ -9829,10 +9710,7 @@ mod maintained_binding_lifetime_properties {
                             _ => {}
                         }
                     } else {
-                        assert_eq!(
-                            state.bindings().scope_witness(state.scope_tree(), scope),
-                            witness
-                        );
+                        assert_eq!(state.bindings().scope_witness(scope), witness);
                         coverage.redundant_withdrawals += 1;
                     }
                 }
@@ -10103,7 +9981,7 @@ impl PersistentSession {
             return Err(SessionError::WrongPublicManifestTicket);
         }
         if expected.is_some()
-            && (self.scope_tree().parent_of(scope).is_some()
+            && (self.binding_tip_id(scope).is_some()
                 || snapshot.declaration_tip.0 != 0
                 || !snapshot.bindings.is_empty()
                 || !snapshot.source_instances.is_empty()

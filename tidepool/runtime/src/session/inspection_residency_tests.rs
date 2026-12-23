@@ -250,12 +250,12 @@ fn assert_borrowed_scope_requires_its_own_world(
     ));
     drop(admitted);
 
-    let before = session.scope_tree().len();
+    let before = session.bindings().scope_count();
     assert!(matches!(
         session.begin_private_execution(child.scope()),
         Err(SessionError::MissingPublishedCompilerWorld(scope)) if scope == child.scope()
     ));
-    assert_eq!(session.scope_tree().len(), before);
+    assert_eq!(session.bindings().scope_count(), before);
 
     let entry =
         crate::session::prepared::tests::rooted_publication_fixture(session, "childOnly", 1409);
@@ -361,8 +361,8 @@ fn completed_world_holds_exact_source_custody_until_install_and_abandonment() {
     drop(original);
     drop(target);
     session.reap_admission_leases();
-    assert!(session.scope_tree().is_live(original_scope));
-    assert!(session.scope_tree().is_live(target_scope));
+    assert!(session.bindings().is_live(original_scope));
+    assert!(session.bindings().is_live(target_scope));
     assert!(session.install_compiler_world_association_if_current(
         &completed.association,
         &completed.custody,
@@ -415,8 +415,8 @@ fn completed_world_holds_exact_source_custody_until_install_and_abandonment() {
         .is_some());
     drop(completed);
     session.reap_admission_leases();
-    assert!(!session.scope_tree().is_live(target_scope));
-    assert!(!session.scope_tree().is_live(original_scope));
+    assert!(!session.bindings().is_live(target_scope));
+    assert!(!session.bindings().is_live(original_scope));
     assert!(session.bindings().get(id).is_none());
     assert!(session
         .prepared()
@@ -569,7 +569,7 @@ fn work_capture_and_reservation_refuse_a_real_foreign_session_lease() {
             resident.state.val_gen(),
             resident.state.lib().log.generation(),
             resident.state.public_visibility_snapshot_in(scope),
-            resident.state.scope_tree().len(),
+            resident.state.bindings().scope_count(),
         )
     };
     let before_capture = facts(&resident, scope.scope());

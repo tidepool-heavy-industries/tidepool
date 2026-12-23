@@ -2093,7 +2093,7 @@ mod selection_tests {
     use crate::prepared_program::{
         BatchLeaseRequest, BatchProgram, PreparedMachine, PreparedMachineOptions,
     };
-    use crate::scope::{ScopeId, ScopeTree};
+    use crate::scope::ScopeId;
     use proptest::prelude::*;
     use proptest::test_runner::{Config, TestRunner};
     use std::cell::Cell;
@@ -2219,11 +2219,11 @@ mod selection_tests {
         let extra_handle = machine
             .retain_top(leases[0].instance().program(), leases[0].value())
             .unwrap();
-        let mut tree = ScopeTree::new();
+        let mut table = BindingTable::new();
         let domains = [
             SourceInstanceDomain::single(),
-            SourceInstanceDomain::for_scope(tree.mint_isolated()),
-            SourceInstanceDomain::for_scope(tree.mint_isolated()),
+            SourceInstanceDomain::for_scope(table.mint_isolated()),
+            SourceInstanceDomain::for_scope(table.mint_isolated()),
         ];
         let closed: HashMap<_, _> = domains
             .iter()
@@ -2405,10 +2405,9 @@ mod selection_tests {
         let (mut machine, leases) = installed_leases_with_ordinals([4, 5]);
         assert_eq!(leases[0].binder(), leases[1].binder());
         assert_ne!(leases[0].binding(), leases[1].binding());
-        let tree = ScopeTree::new();
         let mut table = BindingTable::new();
         let domain = table
-            .native_domain_selection_in(&tree, ScopeId::ROOT)
+            .native_domain_selection_in(ScopeId::ROOT)
             .unwrap()
             .current();
         let incoming = leases
@@ -2418,12 +2417,10 @@ mod selection_tests {
             })
             .collect();
         let admission = table
-            .register_source_instances_in_domains(&tree, ScopeId::ROOT, incoming, &machine)
+            .register_source_instances_in_domains(ScopeId::ROOT, incoming, &machine)
             .ok()
             .unwrap();
-        let selected = table
-            .native_domain_selection_in(&tree, ScopeId::ROOT)
-            .unwrap();
+        let selected = table.native_domain_selection_in(ScopeId::ROOT).unwrap();
         assert_eq!(selected.roots().len(), 2);
         for lease in selected.roots().values() {
             let NativeInstanceLease::Home(home) = lease else {
@@ -2445,9 +2442,7 @@ mod selection_tests {
             2
         );
         assert!(
-            table
-                .source_domain_selection_in(&tree, ScopeId::ROOT)
-                .is_err(),
+            table.source_domain_selection_in(ScopeId::ROOT).is_err(),
             "legacy binder-only selection cannot choose either exact history"
         );
         for lease in table
@@ -2457,7 +2452,7 @@ mod selection_tests {
             assert!(machine.release(lease.handle()));
         }
         assert!(table
-            .native_domain_selection_in(&tree, ScopeId::ROOT)
+            .native_domain_selection_in(ScopeId::ROOT)
             .unwrap()
             .roots()
             .is_empty());
@@ -2466,7 +2461,6 @@ mod selection_tests {
     #[test]
     fn source_admission_rollback_requires_its_issuing_table() {
         let (mut machine, leases) = installed_leases();
-        let tree = ScopeTree::new();
         let scope = ScopeId::ROOT;
         // Two bookkeeping tables observe the very same physical root. Both
         // lexical selections and revisions agree, only the issuing table differs.
@@ -2477,25 +2471,32 @@ mod selection_tests {
                 NativeInstanceLease::Home(leases[0].clone()),
             );
             let admission = table
-                .register_source_instances_in_domains(&tree, scope, vec![attachment], &machine)
+                .register_source_instances_in_domains(scope, vec![attachment], &machine)
                 .ok()
                 .unwrap();
             (table, admission)
         };
         let (mut issuer, admission) = register();
         let (mut other, control) = register();
-        let current = other.scope_snapshot(&tree, scope).unwrap();
+        let current = other.scope_snapshot(scope).unwrap();
         let revision = other.mutation_revision();
-        assert_eq!(issuer.scope_snapshot(&tree, scope).unwrap(), current);
+        assert_ne!(issuer.scope_snapshot(scope).unwrap(), current);
+        let issuer_view = issuer.native_domain_selection_in(scope).unwrap();
+        let other_view = other.native_domain_selection_in(scope).unwrap();
+        assert_eq!(issuer_view.current(), other_view.current());
+        assert_eq!(issuer_view.roots().len(), 1);
+        assert_eq!(other_view.roots().len(), 1);
+        let (key, root) = issuer_view.roots().iter().next().unwrap();
+        assert_eq!(root.handle(), other_view.roots()[key].handle());
         assert_eq!(issuer.mutation_revision(), revision);
         assert!(other.rollback_source_admission(scope, &admission).is_none());
-        assert_eq!(other.scope_snapshot(&tree, scope).unwrap(), current);
+        assert_eq!(other.scope_snapshot(scope).unwrap(), current);
         assert_eq!(other.mutation_revision(), revision);
         for (table, receipt) in [(&mut issuer, &admission), (&mut other, &control)] {
             let released = table.rollback_source_admission(scope, receipt).unwrap();
             assert_eq!(released.len(), 1);
             assert_eq!(released[0].handle(), leases[0].handle());
-            assert!(table.source_instances_in(&tree, scope).is_empty());
+            assert!(table.source_instances_in(scope).is_empty());
             assert!(table.rollback_source_admission(scope, receipt).is_none());
         }
         // The two test views share one set of machine pins.
@@ -2507,24 +2508,22 @@ mod selection_tests {
     #[test]
     fn domain_registration_requires_live_scope_even_for_empty_batches() {
         let (machine, leases) = installed_leases();
-        let mut tree = ScopeTree::new();
-        let live = tree.mint_isolated();
-        let retired = tree.mint_isolated();
-        tree.retire(retired);
         let mut table = BindingTable::new();
-        let before = table.scope_snapshot(&tree, ScopeId::ROOT).unwrap();
+        let live = table.mint_isolated();
+        let retired = table.mint_isolated();
+        table.retire_scope(retired).unwrap();
+        let before = table.scope_snapshot(ScopeId::ROOT).unwrap();
         let revision = table.mutation_revision();
         assert!(
             table
-                .register_source_instances_in_domains(&tree, retired, vec![], &machine)
+                .register_source_instances_in_domains(retired, vec![], &machine)
                 .is_err(),
             "an empty batch cannot issue an admission for a retired scope"
         );
         assert_eq!(table.mutation_revision(), revision);
-        assert_eq!(table.scope_snapshot(&tree, ScopeId::ROOT).unwrap(), before);
+        assert_eq!(table.scope_snapshot(ScopeId::ROOT).unwrap(), before);
         let rejected = table
             .register_source_instances_in_domains(
-                &tree,
                 retired,
                 vec![NativeInstanceAttachment::installed(
                     SourceInstanceDomain::for_scope(retired),
@@ -2535,24 +2534,21 @@ mod selection_tests {
             .unwrap_err();
         assert_eq!(rejected.len(), 1);
         assert_eq!(table.mutation_revision(), revision);
-        assert_eq!(table.scope_snapshot(&tree, ScopeId::ROOT).unwrap(), before);
-        assert!(table.source_instances_in(&tree, retired).is_empty());
-        assert!(table
-            .selected_source_instances_in(&tree, retired)
-            .is_empty());
+        assert_eq!(table.scope_snapshot(ScopeId::ROOT).unwrap(), before);
+        assert!(table.source_instances_in(retired).is_empty());
+        assert!(table.selected_source_instances_in(retired).is_empty());
         machine.validate_source_attachment(&rejected[0]).unwrap();
 
         let empty = table
-            .register_source_instances_in_domains(&tree, live, vec![], &machine)
+            .register_source_instances_in_domains(live, vec![], &machine)
             .ok()
             .expect("a live scope admits an empty batch");
         assert!(empty.is_empty());
         assert_ne!(table.mutation_revision(), revision);
-        assert!(table.source_instances_in(&tree, live).is_empty());
-        assert!(table.selected_source_instances_in(&tree, live).is_empty());
+        assert!(table.source_instances_in(live).is_empty());
+        assert!(table.selected_source_instances_in(live).is_empty());
         let admitted = table
             .register_source_instances_in_domains(
-                &tree,
                 live,
                 vec![NativeInstanceAttachment::installed(
                     SourceInstanceDomain::for_scope(live),
@@ -2563,20 +2559,26 @@ mod selection_tests {
             .ok()
             .expect("a live scope admits the genuine source root");
         assert_eq!(admitted.selected_keys().len(), 1);
-        assert_eq!(table.selected_source_instances_in(&tree, live).len(), 1);
-        assert_eq!(table.source_instances_in(&tree, live).len(), 1);
+        assert_eq!(table.selected_source_instances_in(live).len(), 1);
+        assert_eq!(table.source_instances_in(live).len(), 1);
+        let drained = table.retire_scope(live).unwrap();
+        assert_eq!(drained.source_instances.len(), 1);
+        let retired_revision = table.mutation_revision();
+        for receipt in [&empty, &admitted] {
+            assert!(table.rollback_source_admission(live, receipt).is_none());
+            assert_eq!(table.mutation_revision(), retired_revision);
+        }
     }
 
     #[test]
     fn late_domain_registration_conflict_preserves_snapshot_and_custody() {
         let (machine, leases) = installed_leases();
-        let tree = ScopeTree::new();
         let mut table = BindingTable::new();
         let scope = ScopeId::ROOT;
-        let before = table.scope_snapshot(&tree, scope).unwrap();
+        let before = table.scope_snapshot(scope).unwrap();
         let revision = table.mutation_revision();
-        let custody = table.source_instances_in(&tree, scope);
-        let selected = table.selected_source_instances_in(&tree, scope);
+        let custody = table.source_instances_in(scope);
+        let selected = table.selected_source_instances_in(scope);
         let incoming = leases
             .into_iter()
             .map(|lease| {
@@ -2587,14 +2589,14 @@ mod selection_tests {
             })
             .collect();
         let refused = table
-            .register_source_instances_in_domains(&tree, scope, incoming, &machine)
+            .register_source_instances_in_domains(scope, incoming, &machine)
             .unwrap_err();
         assert_eq!(refused.len(), 2);
-        assert_eq!(table.scope_snapshot(&tree, scope).unwrap(), before);
+        assert_eq!(table.scope_snapshot(scope).unwrap(), before);
         assert_eq!(table.mutation_revision(), revision);
-        assert_eq!(table.source_instances_in(&tree, scope).len(), custody.len());
+        assert_eq!(table.source_instances_in(scope).len(), custody.len());
         assert_eq!(
-            table.selected_source_instances_in(&tree, scope).len(),
+            table.selected_source_instances_in(scope).len(),
             selected.len()
         );
         // Both genuine roots remain usable after refusal; no partial admission.

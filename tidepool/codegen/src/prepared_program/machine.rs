@@ -13398,12 +13398,10 @@ mod tests {
     #[test]
     fn second_detached_capture_keeps_shadowed_first_source_binding_alive() {
         use crate::binding_table::BindingTable;
-        use crate::scope::ScopeTree;
         use tidepool_repr::{SessionModule, SessionVarId};
 
-        let mut scopes = ScopeTree::new();
-        let original = scopes.mint_isolated();
         let mut bindings = BindingTable::new();
+        let original = bindings.mint_isolated();
         let old = SessionVarId::from_extract(1);
         bindings
             .bind_in(original, captured_binding("value", 1))
@@ -13412,12 +13410,9 @@ mod tests {
             .bind_in(original, captured_binding("value", 2))
             .expect("fresh immutable binding");
 
-        let first = scopes.mint_isolated();
-        bindings.seed_detached_scope(&scopes, original, first);
+        let first = bindings.fork_scope(original).unwrap();
         assert_eq!(
-            bindings
-                .resolve_in(&scopes, first, "value")
-                .map(|entry| entry.id),
+            bindings.resolve_in(first, "value").map(|entry| entry.id),
             Some(SessionVarId::from_extract(2))
         );
         assert_eq!(
@@ -13426,29 +13421,25 @@ mod tests {
             "the first capture retains its hidden source dependency"
         );
 
-        let second = scopes.mint_isolated();
-        bindings.seed_detached_scope(&scopes, first, second);
+        let second = bindings.fork_scope(first).unwrap();
         assert_eq!(
             bindings.lease_count(old),
             1,
             "the second capture shares the inherited physical lease"
         );
-        for scope in scopes.retire(original) {
-            bindings.drain_scope(scope);
-        }
-        for scope in scopes.retire(first) {
-            bindings.drain_scope(scope);
-        }
+
+        bindings.retire_scope(original).unwrap();
+
+        bindings.retire_scope(first).unwrap();
         assert!(
             bindings.get(old).is_some(),
             "the second detached capture still needs this source binding"
         );
         assert!(bindings
-            .scope_reachable_modules(&scopes, second)
+            .scope_reachable_modules(second)
             .any(|module| module == SessionModule::val(tidepool_repr::Generation(1))));
-        for scope in scopes.retire(second) {
-            bindings.drain_scope(scope);
-        }
+
+        bindings.retire_scope(second).unwrap();
         assert!(
             bindings.get(old).is_none(),
             "the final capture released its dependency"
@@ -13458,12 +13449,10 @@ mod tests {
     #[test]
     fn importing_detached_source_retains_its_inherited_hidden_dependency() {
         use crate::binding_table::BindingTable;
-        use crate::scope::ScopeTree;
         use tidepool_repr::SessionVarId;
 
-        let mut scopes = ScopeTree::new();
-        let original = scopes.mint_isolated();
         let mut bindings = BindingTable::new();
+        let original = bindings.mint_isolated();
         let old = SessionVarId::from_extract(11);
         bindings
             .bind_in(original, captured_binding("value", 11))
@@ -13472,60 +13461,50 @@ mod tests {
             .bind_in(original, captured_binding("value", 12))
             .expect("fresh immutable binding");
 
-        let source = scopes.mint_isolated();
-        bindings.seed_detached_scope(&scopes, original, source);
-        let receiver = scopes.mint_isolated();
-        let receiver_base = scopes.mint_isolated();
-        bindings.seed_detached_scope(&scopes, receiver_base, receiver);
-        assert!(bindings.retain_scope_dependencies(&scopes, source, receiver));
+        let source = bindings.fork_scope(original).unwrap();
+        let receiver_base = bindings.mint_isolated();
+        let receiver = bindings.fork_scope(receiver_base).unwrap();
+        assert!(bindings.retain_scope_dependencies(source, receiver));
         assert_eq!(
             bindings.lease_count(old),
             2,
             "the receiver must retain the source's hidden dependency"
         );
-        assert!(bindings.retain_scope_dependencies(&scopes, source, receiver));
+        assert!(bindings.retain_scope_dependencies(source, receiver));
         assert_eq!(
             bindings.lease_count(old),
             2,
             "repeated import must not acquire a second receiver lease"
         );
 
-        for scope in scopes.retire(original) {
-            bindings.drain_scope(scope);
-        }
-        for scope in scopes.retire(source) {
-            bindings.drain_scope(scope);
-        }
+        bindings.retire_scope(original).unwrap();
+
+        bindings.retire_scope(source).unwrap();
         assert!(bindings.get(old).is_some());
-        for scope in scopes.retire(receiver) {
-            bindings.drain_scope(scope);
-        }
+
+        bindings.retire_scope(receiver).unwrap();
         assert!(bindings.get(old).is_none());
     }
 
     #[test]
     fn checkpoint_import_leases_only_new_ids_even_with_a_shared_handle() {
         use crate::binding_table::BindingTable;
-        use crate::scope::ScopeTree;
         use tidepool_repr::SessionVarId;
 
-        let mut scopes = ScopeTree::new();
-        let original = scopes.mint_isolated();
         let mut bindings = BindingTable::new();
+        let original = bindings.mint_isolated();
         let value = SessionVarId::from_extract(21);
         let peer = SessionVarId::from_extract(22);
         bindings
             .bind_in(original, captured_binding("value", 21))
             .expect("fresh immutable binding");
 
-        let receiver = scopes.mint_isolated();
-        bindings.seed_detached_scope(&scopes, original, receiver);
+        let receiver = bindings.fork_scope(original).unwrap();
         assert_eq!(bindings.lease_count(value), 1);
         let mut second = captured_binding("peer", 22);
         second.value.handle = bindings.get(value).unwrap().value.handle;
         bindings.bind_in(original, second).unwrap();
-        let source = scopes.mint_isolated();
-        bindings.seed_detached_scope(&scopes, original, source);
+        let source = bindings.fork_scope(original).unwrap();
         assert_eq!(
             bindings.lease_count(value),
             1,
@@ -13533,36 +13512,32 @@ mod tests {
         );
         assert_eq!(bindings.lease_count(peer), 1);
 
-        assert!(bindings.retain_scope_dependencies(&scopes, source, receiver));
+        assert!(bindings.retain_scope_dependencies(source, receiver));
         assert_eq!(
             bindings.lease_count(value),
             1,
             "receiver already retains the original identity"
         );
         assert_eq!(bindings.lease_count(peer), 2);
-        assert!(bindings.retain_scope_dependencies(&scopes, source, receiver));
+        assert!(bindings.retain_scope_dependencies(source, receiver));
         assert_eq!(
             bindings.lease_count(value),
             1,
             "repeat import keeps the shared value lease balanced"
         );
         assert_eq!(bindings.lease_count(peer), 2);
-        assert!(bindings.resolve_in(&scopes, receiver, "peer").is_none());
+        assert!(bindings.resolve_in(receiver, "peer").is_none());
         assert_eq!(
-            bindings.scope_reachable_binding_ids(&scopes, receiver),
+            bindings.scope_reachable_binding_ids(receiver),
             vec![value, peer]
         );
 
-        for scope in scopes.retire(original) {
-            bindings.drain_scope(scope);
-        }
-        for scope in scopes.retire(source) {
-            bindings.drain_scope(scope);
-        }
+        bindings.retire_scope(original).unwrap();
+
+        bindings.retire_scope(source).unwrap();
         assert!(bindings.get(value).is_some());
-        for scope in scopes.retire(receiver) {
-            bindings.drain_scope(scope);
-        }
+
+        bindings.retire_scope(receiver).unwrap();
         assert!(
             bindings.get(value).is_none(),
             "final target release frees the source root"

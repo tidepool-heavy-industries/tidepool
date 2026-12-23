@@ -93,11 +93,11 @@ fn released_capture_preserves_two_admissions_until_last_lexical_share() {
     ));
     let first_child = runtime
         .session
-        .mint_scope_from_lease(first.capsule())
+        .fork_scope_from_lease(first.capsule())
         .unwrap();
     let second_child = runtime
         .session
-        .mint_scope_from_lease(second.capsule())
+        .fork_scope_from_lease(second.capsule())
         .unwrap();
     drop(first);
     runtime.session.outstanding_custody();
@@ -147,6 +147,6 @@ fn retained_checkpoint_scope_refuses_another_runtime_owner() {
     let mut foreign = RuntimeCheckpointFixture::new(SessionId(7));
     assert!(foreign
         .session
-        .mint_scope_from_lease(admitted.capsule())
+        .fork_scope_from_lease(admitted.capsule())
         .is_err());
 }

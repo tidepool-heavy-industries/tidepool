@@ -14132,12 +14132,9 @@ where
         self.access
             .with_machine(context, move |session, context, _| {
                 session
-                    .mint_detached_scope(context.placement.lexical_scope)
-                    .ok_or_else(|| {
-                        ResidentActorWorkbenchError::ActorProtocol(
-                            "checkpoint source scope was retired".into(),
-                        )
-                    })
+                    .fork_scope(context.placement.lexical_scope)
+                    .map_err(ResidentError::Session)
+                    .map_err(ResidentActorWorkbenchError::Resident)
             })
             .await
     }
@@ -14266,7 +14263,7 @@ where
             .with_machine(context, move |session, _, _| {
                 // The runtime validates the capsule's owner before creating any
                 // child scope. Opaque scope IDs alone carry no ownership.
-                let scope = session.mint_scope_from_lease(&checkpoint)?;
+                let scope = session.fork_scope_from_lease(&checkpoint)?;
                 if !session.retain_scope_dependencies(source_scope, scope) {
                     session.retire_scope(scope);
                     return Err(ResidentActorWorkbenchError::ActorProtocol(
@@ -24059,7 +24056,7 @@ pub(crate) mod request_tests {
             workbench.access.with_machine(history_context, move |session, context, source| {
                 check_observation.scope(|| {
                     let mut calibration = context.clone();
-                    calibration.placement.lexical_scope = session.mint_scope(context.placement.lexical_scope).unwrap();
+                    calibration.placement.lexical_scope = session.fork_scope(context.placement.lexical_scope).unwrap();
                     let view = actor_compile_view(session, &calibration, source)?;
                     source.inspection_provenance(session, context, tidepool_runtime::session::NameScope::Current)?;
                     session.capture_inspection_inputs(view.session_view())
@@ -25559,7 +25556,7 @@ pub(crate) mod request_tests {
                         .adopt_final_scope(session, sibling.placement.lexical_scope)?;
                     let mut child = context.clone();
                     child.placement.lexical_scope = session
-                        .mint_scope(context.placement.lexical_scope)
+                        .fork_scope(context.placement.lexical_scope)
                         .expect("fork scope");
                     child.source_dependency =
                         crate::ActorDescriptor::new("race child", child.placement)

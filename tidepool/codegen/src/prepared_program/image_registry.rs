@@ -1149,51 +1149,31 @@ mod tests {
             nursery_bytes: 4096,
         })
         .unwrap();
-        let mut tree = crate::scope::ScopeTree::new();
-        let public = tree.mint_isolated();
-        let private = tree.mint_isolated();
-        let capture = tree.mint_isolated();
-        let parked = tree.mint_isolated();
-        let later = tree.mint_isolated();
-        let merged_private = tree.mint_isolated();
         let mut table = crate::binding_table::BindingTable::new();
-        let admitted = table.scope_snapshot(&tree, public).unwrap();
-        let domain = table
-            .native_domain_selection_in(&tree, public)
-            .unwrap()
-            .current();
-        table
-            .seed_world_execution_scope(&tree, public, private, &admitted)
-            .unwrap();
-        table.seed_detached_scope(&tree, public, capture);
+        let public = table.mint_isolated();
+        let admitted = table.scope_snapshot(public).unwrap();
+        let domain = table.native_domain_selection_in(public).unwrap().current();
+        let private = table.fork_world_execution_scope(public, &admitted).unwrap();
+        let capture = table.fork_scope(public).unwrap();
         assert_eq!(
-            table
-                .native_domain_selection_in(&tree, private)
-                .unwrap()
-                .current(),
+            table.native_domain_selection_in(private).unwrap().current(),
             domain
         );
         assert_ne!(
-            table
-                .native_domain_selection_in(&tree, capture)
-                .unwrap()
-                .current(),
+            table.native_domain_selection_in(capture).unwrap().current(),
             domain,
             "ordinary captures keep their independent domain labels"
         );
-        let stale_private = table.scope_snapshot(&tree, private).unwrap();
-        let capture_before = table.scope_snapshot(&tree, capture).unwrap();
+        let stale_private = table.scope_snapshot(private).unwrap();
+        let capture_before = table.scope_snapshot(capture).unwrap();
         let stale_delta = table
-            .prepare_world_execution_selection_delta(&tree, private, &stale_private)
+            .prepare_world_execution_selection_delta(private, &stale_private)
             .unwrap();
         assert!(matches!(
-            table.seed_world_execution_scope(&tree, public, capture, &admitted,),
+            table.fork_world_execution_scope(public, &capture_before),
             Err(BindingPromotionError::UnverifiableSourceSelection)
         ));
-        assert_eq!(
-            table.scope_snapshot(&tree, capture).unwrap(),
-            capture_before
-        );
+        assert_eq!(table.scope_snapshot(capture).unwrap(), capture_before);
         let installed = machine
             .install_shared_batch_with_leases(
                 vec![BatchProgram::Linked {
@@ -1208,28 +1188,22 @@ mod tests {
             .unwrap();
         let actual = installed.leases[0].clone();
         let owned = table
-            .register_source_instances_in_domains(
-                &tree,
-                private,
-                installed.source_attachments,
-                &machine,
-            )
+            .register_source_instances_in_domains(private, installed.source_attachments, &machine)
             .ok()
             .unwrap()
             .selected_keys();
-        let completed = table.scope_snapshot(&tree, private).unwrap();
-        let before = table.scope_snapshot(&tree, public).unwrap();
+        let completed = table.scope_snapshot(private).unwrap();
+        let before = table.scope_snapshot(public).unwrap();
         assert!(matches!(
-            table.prepare_world_execution_selection_delta(&tree, private, &stale_private),
+            table.prepare_world_execution_selection_delta(private, &stale_private),
             Err(BindingPromotionError::ConflictingSourceOrigin)
         ));
-        assert_eq!(table.scope_snapshot(&tree, public).unwrap(), before);
+        assert_eq!(table.scope_snapshot(public).unwrap(), before);
         let stale_publication = table
-            .prepare_exact_publication_in(&tree, private, public, &[], &owned)
+            .prepare_exact_publication_in(private, public, &[], &owned)
             .unwrap();
         assert!(matches!(
             table.prepare_world_execution_selection(
-                &tree,
                 private,
                 public,
                 &stale_delta,
@@ -1237,62 +1211,50 @@ mod tests {
             ),
             Err(BindingPromotionError::ConflictingSourceOrigin)
         ));
-        assert_eq!(table.scope_snapshot(&tree, public).unwrap(), before);
+        assert_eq!(table.scope_snapshot(public).unwrap(), before);
         let private_selection = table
-            .prepare_world_execution_selection_delta(&tree, private, &completed)
+            .prepare_world_execution_selection_delta(private, &completed)
             .unwrap();
         let missing = table
-            .prepare_exact_publication_in(&tree, private, public, &[], &[])
+            .prepare_exact_publication_in(private, public, &[], &[])
             .unwrap();
         assert!(matches!(
-            table.prepare_world_execution_selection(
-                &tree,
-                private,
-                public,
-                &private_selection,
-                missing,
-            ),
+            table.prepare_world_execution_selection(private, public, &private_selection, missing,),
             Err(BindingPromotionError::MissingOrForeignSourceInstance)
         ));
-        assert_eq!(table.scope_snapshot(&tree, public).unwrap(), before);
+        assert_eq!(table.scope_snapshot(public).unwrap(), before);
         let custody = table
-            .prepare_exact_publication_in(&tree, private, public, &[], &owned)
+            .prepare_exact_publication_in(private, public, &[], &owned)
             .unwrap();
-        table.reserve_promotion(&tree, custody).unwrap().commit();
+        table.reserve_promotion(custody).unwrap().commit();
         assert!(
             table
-                .native_domain_selection_in(&tree, public)
+                .native_domain_selection_in(public)
                 .unwrap()
                 .roots()
                 .is_empty(),
             "generic custody publication does not select a package instance"
         );
         let prepared = table
-            .prepare_exact_publication_in(&tree, private, public, &[], &owned)
+            .prepare_exact_publication_in(private, public, &[], &owned)
             .unwrap();
         assert!(matches!(
-            table.prepare_world_execution_selection(
-                &tree,
-                capture,
-                public,
-                &private_selection,
-                prepared,
-            ),
+            table.prepare_world_execution_selection(capture, public, &private_selection, prepared,),
             Err(BindingPromotionError::ConflictingSourceOrigin)
         ));
         assert!(table
-            .native_domain_selection_in(&tree, public)
+            .native_domain_selection_in(public)
             .unwrap()
             .roots()
             .is_empty());
         let prepared = table
-            .prepare_exact_publication_in(&tree, private, public, &[], &owned)
+            .prepare_exact_publication_in(private, public, &[], &owned)
             .unwrap();
         let prepared = table
-            .prepare_world_execution_selection(&tree, private, public, &private_selection, prepared)
+            .prepare_world_execution_selection(private, public, &private_selection, prepared)
             .unwrap();
-        table.reserve_promotion(&tree, prepared).unwrap().commit();
-        let selected = table.native_domain_selection_in(&tree, public).unwrap();
+        table.reserve_promotion(prepared).unwrap().commit();
+        let selected = table.native_domain_selection_in(public).unwrap();
         assert_eq!(selected.current(), domain);
         assert_eq!(
             selected.roots().len(),
@@ -1304,34 +1266,34 @@ mod tests {
         assert_eq!(held.handle(), actual.handle());
         assert!(
             table
-                .native_domain_selection_in(&tree, capture)
+                .native_domain_selection_in(capture)
                 .unwrap()
                 .roots()
                 .is_empty(),
             "the preexisting capture retains its immutable empty selection"
         );
         drop(selected);
-        let published = table.scope_snapshot(&tree, public).unwrap();
+        let published = table.scope_snapshot(public).unwrap();
         let stale = table
-            .prepare_exact_publication_in(&tree, private, public, &[], &owned)
+            .prepare_exact_publication_in(private, public, &[], &owned)
             .unwrap();
         let repeated = table
-            .prepare_world_execution_selection(&tree, private, public, &private_selection, stale)
+            .prepare_world_execution_selection(private, public, &private_selection, stale)
             .unwrap();
         drop(repeated);
-        assert_eq!(table.scope_snapshot(&tree, public).unwrap(), published);
+        assert_eq!(table.scope_snapshot(public).unwrap(), published);
 
-        table
-            .seed_world_execution_scope(&tree, public, parked, &published)
+        let parked = table
+            .fork_world_execution_scope(public, &published)
             .unwrap();
-        table
-            .seed_world_execution_scope(&tree, public, later, &published)
+        let later = table
+            .fork_world_execution_scope(public, &published)
             .unwrap();
-        table
-            .seed_world_execution_scope(&tree, public, merged_private, &published)
+        let merged_private = table
+            .fork_world_execution_scope(public, &published)
             .unwrap();
         let merged_domain = table
-            .native_domain_selection_in(&tree, merged_private)
+            .native_domain_selection_in(merged_private)
             .unwrap()
             .current();
         let merged_install = machine
@@ -1349,7 +1311,6 @@ mod tests {
         let merged_actual = merged_install.leases[0].clone();
         let merged_owned = table
             .register_source_instances_in_domains(
-                &tree,
                 merged_private,
                 merged_install.source_attachments,
                 &machine,
@@ -1357,14 +1318,11 @@ mod tests {
             .ok()
             .unwrap()
             .selected_keys();
-        let merged_completed = table.scope_snapshot(&tree, merged_private).unwrap();
+        let merged_completed = table.scope_snapshot(merged_private).unwrap();
         let merged_delta = table
-            .prepare_world_execution_selection_delta(&tree, merged_private, &merged_completed)
+            .prepare_world_execution_selection_delta(merged_private, &merged_completed)
             .unwrap();
-        let later_domain = table
-            .native_domain_selection_in(&tree, later)
-            .unwrap()
-            .current();
+        let later_domain = table.native_domain_selection_in(later).unwrap().current();
         let later_install = machine
             .install_shared_batch_with_leases(
                 vec![BatchProgram::Linked {
@@ -1379,48 +1337,36 @@ mod tests {
             .unwrap();
         let later_actual = later_install.leases[0].clone();
         let later_owned = table
-            .register_source_instances_in_domains(
-                &tree,
-                later,
-                later_install.source_attachments,
-                &machine,
-            )
+            .register_source_instances_in_domains(later, later_install.source_attachments, &machine)
             .ok()
             .unwrap()
             .selected_keys();
-        let later_completed = table.scope_snapshot(&tree, later).unwrap();
+        let later_completed = table.scope_snapshot(later).unwrap();
         let later_delta = table
-            .prepare_world_execution_selection_delta(&tree, later, &later_completed)
+            .prepare_world_execution_selection_delta(later, &later_completed)
             .unwrap();
         let later_prepared = table
-            .prepare_exact_publication_in(&tree, later, public, &[], &later_owned)
+            .prepare_exact_publication_in(later, public, &[], &later_owned)
             .unwrap();
         let later_prepared = table
-            .prepare_world_execution_selection(&tree, later, public, &later_delta, later_prepared)
+            .prepare_world_execution_selection(later, public, &later_delta, later_prepared)
             .unwrap();
-        table
-            .reserve_promotion(&tree, later_prepared)
-            .unwrap()
-            .commit();
+        table.reserve_promotion(later_prepared).unwrap().commit();
         let merged_prepared = table
-            .prepare_exact_publication_in(&tree, merged_private, public, &[], &merged_owned)
+            .prepare_exact_publication_in(merged_private, public, &[], &merged_owned)
             .unwrap();
         let merged_prepared = table
             .prepare_world_execution_selection(
-                &tree,
                 merged_private,
                 public,
                 &merged_delta,
                 merged_prepared,
             )
             .unwrap();
-        table
-            .reserve_promotion(&tree, merged_prepared)
-            .unwrap()
-            .commit();
-        let latest = table.scope_snapshot(&tree, public).unwrap();
+        table.reserve_promotion(merged_prepared).unwrap().commit();
+        let latest = table.scope_snapshot(public).unwrap();
         let latest_roots = table
-            .native_domain_selection_in(&tree, public)
+            .native_domain_selection_in(public)
             .unwrap()
             .roots()
             .clone();
@@ -1432,20 +1378,20 @@ mod tests {
             .values()
             .any(|lease| lease.handle() == merged_actual.handle()));
 
-        let parked_completed = table.scope_snapshot(&tree, parked).unwrap();
+        let parked_completed = table.scope_snapshot(parked).unwrap();
         let parked_delta = table
-            .prepare_world_execution_selection_delta(&tree, parked, &parked_completed)
+            .prepare_world_execution_selection_delta(parked, &parked_completed)
             .unwrap();
         let unchanged = table
-            .prepare_exact_publication_in(&tree, parked, public, &[], &[])
+            .prepare_exact_publication_in(parked, public, &[], &[])
             .unwrap();
         let unchanged = table
-            .prepare_world_execution_selection(&tree, parked, public, &parked_delta, unchanged)
+            .prepare_world_execution_selection(parked, public, &parked_delta, unchanged)
             .unwrap();
-        table.reserve_promotion(&tree, unchanged).unwrap().commit();
-        assert_eq!(table.scope_snapshot(&tree, public).unwrap(), latest);
+        table.reserve_promotion(unchanged).unwrap().commit();
+        assert_eq!(table.scope_snapshot(public).unwrap(), latest);
         let after_roots = table
-            .native_domain_selection_in(&tree, public)
+            .native_domain_selection_in(public)
             .unwrap()
             .roots()
             .clone();
@@ -1459,15 +1405,16 @@ mod tests {
         }
 
         for scope in [parked, later, merged_private] {
-            for lease in table.drain_scope_with_sources(scope).source_instances {
+            for lease in table.retire_scope(scope).unwrap().source_instances {
                 assert!(machine.release(lease.handle()));
             }
         }
         assert!(table
-            .drain_scope_with_sources(private)
+            .retire_scope(private)
+            .unwrap()
             .source_instances
             .is_empty());
-        for lease in table.drain_scope_with_sources(public).source_instances {
+        for lease in table.retire_scope(public).unwrap().source_instances {
             assert!(machine.release(lease.handle()));
         }
         machine.collect_major(machine.quiesce().unwrap()).unwrap();
@@ -1494,14 +1441,10 @@ mod tests {
         fn install(
             machine: &mut PreparedMachine<'_>,
             table: &mut crate::binding_table::BindingTable,
-            tree: &crate::scope::ScopeTree,
             scope: crate::scope::ScopeId,
             package: &Arc<PreparedNativeCode>,
         ) -> super::super::NativeInstanceLease {
-            let domain = table
-                .native_domain_selection_in(tree, scope)
-                .unwrap()
-                .current();
+            let domain = table.native_domain_selection_in(scope).unwrap().current();
             let receipt = machine
                 .install_shared_batch_with_leases(
                     vec![BatchProgram::Linked {
@@ -1515,12 +1458,7 @@ mod tests {
                 )
                 .unwrap();
             table
-                .register_source_instances_in_domains(
-                    tree,
-                    scope,
-                    receipt.source_attachments,
-                    machine,
-                )
+                .register_source_instances_in_domains(scope, receipt.source_attachments, machine)
                 .ok()
                 .unwrap();
             receipt.leases[0].clone()
@@ -1528,31 +1466,24 @@ mod tests {
 
         fn publish_selected(
             table: &mut crate::binding_table::BindingTable,
-            tree: &crate::scope::ScopeTree,
             source: crate::scope::ScopeId,
             target: crate::scope::ScopeId,
             owner: HomeCodeOwner,
         ) {
             let mut origin = table
-                .prepare_source_owner_origin_in(tree, source, owner.clone())
+                .prepare_source_owner_origin_in(source, owner.clone())
                 .unwrap();
             let changes = table
-                .prepare_declaration_binding_changes_with_custody_in(
-                    tree,
-                    source,
-                    &mut origin,
-                    &[],
-                    &[],
-                )
+                .prepare_declaration_binding_changes_with_custody_in(source, &mut origin, &[], &[])
                 .unwrap();
             table
-                .reserve_declaration(tree, Some(origin), changes)
+                .reserve_declaration(Some(origin), changes)
                 .unwrap()
                 .commit();
             let prepared = table
-                .prepare_authored_source_publication_in(tree, source, target, &[], &[], &[owner])
+                .prepare_authored_source_publication_in(source, target, &[], &[], &[owner])
                 .unwrap();
-            table.reserve_promotion(tree, prepared).unwrap().commit();
+            table.reserve_promotion(prepared).unwrap().commit();
         }
 
         let registry = ImageRegistry::new();
@@ -1560,46 +1491,40 @@ mod tests {
             nursery_bytes: 4096,
         })
         .unwrap();
-        let mut tree = crate::scope::ScopeTree::new();
-        let public = tree.mint_isolated();
-        let seed = tree.mint_isolated();
-        let later = tree.mint_isolated();
-        let private = tree.mint_isolated();
         let mut table = crate::binding_table::BindingTable::new();
+        let public = table.mint_isolated();
+        let seed = table.mint_isolated();
+        let later = table.mint_isolated();
 
         let seed_lease = install(
             &mut machine,
             &mut table,
-            &tree,
             seed,
             &closed_package(1, &registry),
         );
-        publish_selected(&mut table, &tree, seed, public, owner(3));
-        let original = table.scope_snapshot(&tree, public).unwrap();
+        publish_selected(&mut table, seed, public, owner(3));
+        let original = table.scope_snapshot(public).unwrap();
         assert!(table
-            .native_domain_selection_in(&tree, public)
+            .native_domain_selection_in(public)
             .unwrap()
             .roots()
             .values()
             .any(|lease| lease.handle() == seed_lease.handle()));
 
-        table
-            .seed_world_execution_scope(&tree, public, private, &original)
-            .unwrap();
+        let private = table.fork_world_execution_scope(public, &original).unwrap();
 
         let later_lease = install(
             &mut machine,
             &mut table,
-            &tree,
             later,
             &closed_package(3, &registry),
         );
-        publish_selected(&mut table, &tree, later, public, owner(5));
-        let completed = table.scope_snapshot(&tree, private).unwrap();
+        publish_selected(&mut table, later, public, owner(5));
+        let completed = table.scope_snapshot(private).unwrap();
         let private_selection = table
-            .prepare_world_execution_selection_delta(&tree, private, &completed)
+            .prepare_world_execution_selection_delta(private, &completed)
             .unwrap();
-        let selected = table.native_domain_selection_in(&tree, public).unwrap();
+        let selected = table.native_domain_selection_in(public).unwrap();
         assert_eq!(selected.roots().len(), 2);
         assert!(selected
             .roots()
@@ -1608,14 +1533,14 @@ mod tests {
         drop(selected);
 
         let prepared = table
-            .prepare_exact_publication_in(&tree, private, public, &[], &[])
+            .prepare_exact_publication_in(private, public, &[], &[])
             .unwrap();
         let prepared = table
-            .prepare_world_execution_selection(&tree, private, public, &private_selection, prepared)
+            .prepare_world_execution_selection(private, public, &private_selection, prepared)
             .unwrap();
-        table.reserve_promotion(&tree, prepared).unwrap().commit();
-        assert!(table.drain_scope_with_sources(private).bindings.is_empty());
-        let selected = table.native_domain_selection_in(&tree, public).unwrap();
+        table.reserve_promotion(prepared).unwrap().commit();
+        assert!(table.retire_scope(private).unwrap().bindings.is_empty());
+        let selected = table.native_domain_selection_in(public).unwrap();
         assert_eq!(selected.roots().len(), 2);
         let held = selected
             .roots()
@@ -1629,99 +1554,80 @@ mod tests {
         drop(selected);
 
         for scope in [seed, later] {
-            for lease in table.drain_scope_with_sources(scope).source_instances {
+            for lease in table.retire_scope(scope).unwrap().source_instances {
                 assert!(machine.release(lease.handle()));
             }
         }
-        for lease in table.drain_scope_with_sources(public).source_instances {
+        for lease in table.retire_scope(public).unwrap().source_instances {
             assert!(machine.release(lease.handle()));
         }
 
-        let disjoint_public = tree.mint_isolated();
-        let disjoint_seed = tree.mint_isolated();
-        let disjoint_private = tree.mint_isolated();
-        let disjoint_later = tree.mint_isolated();
+        let disjoint_public = table.mint_isolated();
+        let disjoint_seed = table.mint_isolated();
         install(
             &mut machine,
             &mut table,
-            &tree,
             disjoint_seed,
             &closed_package(21, &registry),
         );
-        publish_selected(&mut table, &tree, disjoint_seed, disjoint_public, owner(23));
-        let original = table.scope_snapshot(&tree, disjoint_public).unwrap();
-        table
-            .seed_world_execution_scope(&tree, disjoint_public, disjoint_private, &original)
+        publish_selected(&mut table, disjoint_seed, disjoint_public, owner(23));
+        let original = table.scope_snapshot(disjoint_public).unwrap();
+        let disjoint_private = table
+            .fork_world_execution_scope(disjoint_public, &original)
             .unwrap();
-        table
-            .seed_world_execution_scope(&tree, disjoint_public, disjoint_later, &original)
+        let disjoint_later = table
+            .fork_world_execution_scope(disjoint_public, &original)
             .unwrap();
         install(
             &mut machine,
             &mut table,
-            &tree,
             disjoint_private,
             &closed_package(24, &registry),
         );
         install(
             &mut machine,
             &mut table,
-            &tree,
             disjoint_later,
             &closed_package(26, &registry),
         );
-        let later_completed = table.scope_snapshot(&tree, disjoint_later).unwrap();
+        let later_completed = table.scope_snapshot(disjoint_later).unwrap();
         let later_selection = table
-            .prepare_world_execution_selection_delta(&tree, disjoint_later, &later_completed)
+            .prepare_world_execution_selection_delta(disjoint_later, &later_completed)
             .unwrap();
-        let later_keys = table.source_instance_keys_in(&tree, disjoint_later);
+        let later_keys = table.source_instance_keys_in(disjoint_later);
         let later_prepared = table
-            .prepare_exact_publication_in(&tree, disjoint_later, disjoint_public, &[], &later_keys)
+            .prepare_exact_publication_in(disjoint_later, disjoint_public, &[], &later_keys)
             .unwrap();
         let later_prepared = table
             .prepare_world_execution_selection(
-                &tree,
                 disjoint_later,
                 disjoint_public,
                 &later_selection,
                 later_prepared,
             )
             .unwrap();
-        table
-            .reserve_promotion(&tree, later_prepared)
-            .unwrap()
-            .commit();
+        table.reserve_promotion(later_prepared).unwrap().commit();
 
-        let private_completed = table.scope_snapshot(&tree, disjoint_private).unwrap();
+        let private_completed = table.scope_snapshot(disjoint_private).unwrap();
         let private_selection = table
-            .prepare_world_execution_selection_delta(&tree, disjoint_private, &private_completed)
+            .prepare_world_execution_selection_delta(disjoint_private, &private_completed)
             .unwrap();
-        let private_keys = table.source_instance_keys_in(&tree, disjoint_private);
+        let private_keys = table.source_instance_keys_in(disjoint_private);
         let private_prepared = table
-            .prepare_exact_publication_in(
-                &tree,
-                disjoint_private,
-                disjoint_public,
-                &[],
-                &private_keys,
-            )
+            .prepare_exact_publication_in(disjoint_private, disjoint_public, &[], &private_keys)
             .unwrap();
         let private_prepared = table
             .prepare_world_execution_selection(
-                &tree,
                 disjoint_private,
                 disjoint_public,
                 &private_selection,
                 private_prepared,
             )
             .unwrap();
-        table
-            .reserve_promotion(&tree, private_prepared)
-            .unwrap()
-            .commit();
+        table.reserve_promotion(private_prepared).unwrap().commit();
         assert_eq!(
             table
-                .native_domain_selection_in(&tree, disjoint_public)
+                .native_domain_selection_in(disjoint_public)
                 .unwrap()
                 .roots()
                 .len(),
@@ -1729,96 +1635,81 @@ mod tests {
             "seed, public B, and disjoint private A all remain selected"
         );
         for scope in [disjoint_seed, disjoint_private, disjoint_later] {
-            for lease in table.drain_scope_with_sources(scope).source_instances {
+            for lease in table.retire_scope(scope).unwrap().source_instances {
                 assert!(machine.release(lease.handle()));
             }
         }
         for lease in table
-            .drain_scope_with_sources(disjoint_public)
+            .retire_scope(disjoint_public)
+            .unwrap()
             .source_instances
         {
             assert!(machine.release(lease.handle()));
         }
 
-        let conflict_public = tree.mint_isolated();
-        let conflict_seed = tree.mint_isolated();
-        let conflict_private = tree.mint_isolated();
-        let conflict_later = tree.mint_isolated();
         let mut table = crate::binding_table::BindingTable::new();
+        let conflict_public = table.mint_isolated();
+        let conflict_seed = table.mint_isolated();
         install(
             &mut machine,
             &mut table,
-            &tree,
             conflict_seed,
             &closed_package(6, &registry),
         );
-        publish_selected(&mut table, &tree, conflict_seed, conflict_public, owner(8));
-        let original = table.scope_snapshot(&tree, conflict_public).unwrap();
-        table
-            .seed_world_execution_scope(&tree, conflict_public, conflict_private, &original)
+        publish_selected(&mut table, conflict_seed, conflict_public, owner(8));
+        let original = table.scope_snapshot(conflict_public).unwrap();
+        let conflict_private = table
+            .fork_world_execution_scope(conflict_public, &original)
             .unwrap();
-        table
-            .seed_world_execution_scope(&tree, conflict_public, conflict_later, &original)
+        let conflict_later = table
+            .fork_world_execution_scope(conflict_public, &original)
             .unwrap();
 
         let private_lease = install(
             &mut machine,
             &mut table,
-            &tree,
             conflict_private,
             &closed_package(9, &registry),
         );
         install(
             &mut machine,
             &mut table,
-            &tree,
             conflict_later,
             &closed_package(9, &registry),
         );
-        let completed = table.scope_snapshot(&tree, conflict_private).unwrap();
-        let completed_later = table.scope_snapshot(&tree, conflict_later).unwrap();
+        let completed = table.scope_snapshot(conflict_private).unwrap();
+        let completed_later = table.scope_snapshot(conflict_later).unwrap();
         let later_selection = table
-            .prepare_world_execution_selection_delta(&tree, conflict_later, &completed_later)
+            .prepare_world_execution_selection_delta(conflict_later, &completed_later)
             .unwrap();
-        let later_keys = table.source_instance_keys_in(&tree, conflict_later);
+        let later_keys = table.source_instance_keys_in(conflict_later);
         let public_prepared = table
-            .prepare_exact_publication_in(&tree, conflict_later, conflict_public, &[], &later_keys)
+            .prepare_exact_publication_in(conflict_later, conflict_public, &[], &later_keys)
             .unwrap();
         let public_prepared = table
             .prepare_world_execution_selection(
-                &tree,
                 conflict_later,
                 conflict_public,
                 &later_selection,
                 public_prepared,
             )
             .unwrap();
-        table
-            .reserve_promotion(&tree, public_prepared)
-            .unwrap()
-            .commit();
+        table.reserve_promotion(public_prepared).unwrap().commit();
         let before = table
-            .native_domain_selection_in(&tree, conflict_public)
+            .native_domain_selection_in(conflict_public)
             .unwrap()
             .roots()
             .len();
         assert!(before >= 2);
-        let private_keys = table.source_instance_keys_in(&tree, conflict_private);
+        let private_keys = table.source_instance_keys_in(conflict_private);
         let prepared = table
-            .prepare_exact_publication_in(
-                &tree,
-                conflict_private,
-                conflict_public,
-                &[],
-                &private_keys,
-            )
+            .prepare_exact_publication_in(conflict_private, conflict_public, &[], &private_keys)
             .unwrap();
         let private_selection = table
-            .prepare_world_execution_selection_delta(&tree, conflict_private, &completed)
+            .prepare_world_execution_selection_delta(conflict_private, &completed)
             .unwrap();
         assert!(matches!(
             table.prepare_world_execution_selection(
-                &tree,
                 conflict_private,
                 conflict_public,
                 &private_selection,
@@ -1828,15 +1719,13 @@ mod tests {
         ));
         assert_eq!(
             table
-                .native_domain_selection_in(&tree, conflict_public)
+                .native_domain_selection_in(conflict_public)
                 .unwrap()
                 .roots()
                 .len(),
             before
         );
-        let selected = table
-            .native_domain_selection_in(&tree, conflict_public)
-            .unwrap();
+        let selected = table.native_domain_selection_in(conflict_public).unwrap();
         assert!(!selected
             .roots()
             .values()
@@ -1844,12 +1733,13 @@ mod tests {
         drop(selected);
 
         for scope in [conflict_seed, conflict_private, conflict_later] {
-            for lease in table.drain_scope_with_sources(scope).source_instances {
+            for lease in table.retire_scope(scope).unwrap().source_instances {
                 assert!(machine.release(lease.handle()));
             }
         }
         for lease in table
-            .drain_scope_with_sources(conflict_public)
+            .retire_scope(conflict_public)
+            .unwrap()
             .source_instances
         {
             assert!(machine.release(lease.handle()));
@@ -1907,9 +1797,8 @@ mod tests {
         let package = prepare_closed(NativeCodeBody::Package(code), &registry);
         assert_ne!(package.code().id(), foreign_package.code().id());
         let image = Arc::clone(package.image());
-        let mut tree = crate::scope::ScopeTree::new();
-        let scopes = [tree.mint_isolated(), tree.mint_isolated()];
         let mut table = crate::binding_table::BindingTable::new();
+        let scopes = [table.mint_isolated(), table.mint_isolated()];
         let mut consumer = testing::wire_program();
         consumer.signatures[0].results = ResultContract::Returns(vec![RuntimeRep::LiftedRef]);
         consumer.signatures.push(consumer.signatures[0].clone());
@@ -1957,12 +1846,8 @@ mod tests {
                 )
                 .unwrap()
         };
-        let domains = scopes.map(|scope| {
-            table
-                .native_domain_selection_in(&tree, scope)
-                .unwrap()
-                .current()
-        });
+        let domains =
+            scopes.map(|scope| table.native_domain_selection_in(scope).unwrap().current());
         let first_receipt = install(&mut machine, domains[0]);
         let second_receipt = install(&mut machine, domains[1]);
         let left = first_receipt.leases[0].handle();
@@ -1970,7 +1855,6 @@ mod tests {
         let anchor = first_receipt.leases[0].clone();
         let first_admission = table
             .register_source_instances_in_domains(
-                &tree,
                 scopes[0],
                 first_receipt.source_attachments,
                 &machine,
@@ -1979,7 +1863,6 @@ mod tests {
             .unwrap();
         let second_admission = table
             .register_source_instances_in_domains(
-                &tree,
                 scopes[1],
                 second_receipt.source_attachments,
                 &machine,
@@ -1990,7 +1873,7 @@ mod tests {
         let second = second_receipt.programs;
         assert_eq!(
             table
-                .native_domain_selection_in(&tree, scopes[0])
+                .native_domain_selection_in(scopes[0])
                 .unwrap()
                 .roots()
                 .len(),
@@ -1998,7 +1881,7 @@ mod tests {
         );
         assert!(
             table
-                .source_domain_selection_in(&tree, scopes[0])
+                .source_domain_selection_in(scopes[0])
                 .unwrap()
                 .inherited()
                 .is_empty(),
@@ -2006,7 +1889,7 @@ mod tests {
         );
         let foreign_request = foreign_package.request(domains[0], ValueId(1)).unwrap();
         let foreign_permit = table
-            .native_slot_permit_in(&tree, scopes[0], &foreign_request)
+            .native_slot_permit_in(scopes[0], &foreign_request)
             .unwrap();
         assert!(machine
             .lookup_world_native_slot(&foreign_permit, Some(&anchor))
@@ -2027,9 +1910,7 @@ mod tests {
             "closed code cannot acquire a live root"
         );
         let request = package.request(domains[0], ValueId(1)).unwrap();
-        let permit = table
-            .native_slot_permit_in(&tree, scopes[0], &request)
-            .unwrap();
+        let permit = table.native_slot_permit_in(scopes[0], &request).unwrap();
         let witness = machine
             .lookup_world_native_slot(&permit, Some(&anchor))
             .unwrap()
@@ -2043,7 +1924,7 @@ mod tests {
         assert_eq!(sibling.lease().instance(), anchor.instance());
         let sibling_handle = sibling.lease().handle();
         let sibling_admission = slots
-            .admit(&mut table, &tree, scopes[0], vec![sibling])
+            .admit(&mut table, scopes[0], vec![sibling])
             .ok()
             .unwrap();
         let reused = table
@@ -2051,7 +1932,7 @@ mod tests {
             .unwrap();
         assert_eq!(reused.lease().handle(), sibling_handle);
         let repeated = table
-            .register_source_instances_in_domains(&tree, scopes[0], vec![reused], &machine)
+            .register_source_instances_in_domains(scopes[0], vec![reused], &machine)
             .ok()
             .unwrap();
         assert!(repeated.is_empty());
@@ -2103,11 +1984,10 @@ mod tests {
         for root in target_roots {
             assert!(machine.release(root));
         }
-        let capture = tree.mint_child(scopes[0]).unwrap();
-        table.seed_scope(&tree, scopes[0], capture);
+        let capture = table.fork_scope(scopes[0]).unwrap();
         assert_eq!(
             table
-                .native_domain_selection_in(&tree, capture)
+                .native_domain_selection_in(capture)
                 .unwrap()
                 .roots()
                 .len(),
@@ -2126,7 +2006,7 @@ mod tests {
             machine.handle_is_evaluated(left).unwrap(),
             "captured package root survives original admission rollback"
         );
-        let released = table.drain_scope_with_sources(capture);
+        let released = table.retire_scope(capture).unwrap();
         assert_eq!(released.source_instances.len(), 2);
         assert!(
             released.bindings.is_empty(),
@@ -2256,10 +2136,9 @@ mod tests {
                     .unwrap(),
             )
         };
-        let tree = crate::scope::ScopeTree::new();
         let mut table = crate::binding_table::BindingTable::new();
         let domain = table
-            .native_domain_selection_in(&tree, crate::scope::ScopeId::ROOT)
+            .native_domain_selection_in(crate::scope::ScopeId::ROOT)
             .unwrap()
             .current();
         let mut machine = PreparedMachine::empty(PreparedMachineOptions {
@@ -2296,7 +2175,6 @@ mod tests {
             .unwrap();
         let initial_admission = table
             .register_source_instances_in_domains(
-                &tree,
                 crate::scope::ScopeId::ROOT,
                 receipt.source_attachments,
                 &machine,
@@ -2340,7 +2218,7 @@ mod tests {
         );
         let request = package.request(domain, ValueId(1)).unwrap();
         let permit = table
-            .native_slot_permit_in(&tree, crate::scope::ScopeId::ROOT, &request)
+            .native_slot_permit_in(crate::scope::ScopeId::ROOT, &request)
             .unwrap();
         let witness = machine
             .lookup_world_native_slot(&permit, Some(anchor))
@@ -2356,12 +2234,7 @@ mod tests {
         let sibling_signature = sibling.lease().entry_signature().cloned();
         assert_eq!(sibling.lease().instance(), anchor.instance());
         let sibling_admission = slots
-            .admit(
-                &mut table,
-                &tree,
-                crate::scope::ScopeId::ROOT,
-                vec![sibling],
-            )
+            .admit(&mut table, crate::scope::ScopeId::ROOT, vec![sibling])
             .ok()
             .unwrap();
         let sibling_consumer = machine

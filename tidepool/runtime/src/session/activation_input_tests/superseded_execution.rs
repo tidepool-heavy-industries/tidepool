@@ -84,10 +84,7 @@ fn retired_source_settles_only_its_exact_empty_execution_once() {
     assert!(resident
         .settle_superseded_private_execution(&execution, &foreign_proof)
         .is_err());
-    assert!(resident
-        .state
-        .scope_tree()
-        .is_live(execution.private_scope()));
+    assert!(resident.state.bindings().is_live(execution.private_scope()));
     let proof = retire(&resident);
     let roots_before = resident.state.persistent_roots_count();
     let outcome = resident
@@ -102,10 +99,7 @@ fn retired_source_settles_only_its_exact_empty_execution_once() {
         retirement.roots_released
     );
     assert_eq!(retirement.bindings_retired, 0);
-    assert!(!resident
-        .state
-        .scope_tree()
-        .is_live(execution.private_scope()));
+    assert!(!resident.state.bindings().is_live(execution.private_scope()));
     assert_eq!(
         resident.public_visibility_snapshot_in(resident.public_scope()),
         before
@@ -285,10 +279,7 @@ fn retired_source_refuses_active_execution_without_mutation() {
         );
         assert!(Arc::ptr_eq(&snapshot, &checked.prefix.snapshot()));
         assert!(execution.frozen_intent().is_none());
-        assert!(resident
-            .state
-            .scope_tree()
-            .is_live(execution.private_scope()));
+        assert!(resident.state.bindings().is_live(execution.private_scope()));
         assert_eq!(
             execution.checked_progress(),
             PrivateCheckedItemProgress::Started
@@ -312,10 +303,7 @@ fn retired_source_refuses_active_execution_without_mutation() {
         assert!(!writes.declarations);
         assert_eq!(writes.accepted_host_mounts, 0);
         assert_eq!(retirement.scopes_retired, 1);
-        assert!(!resident
-            .state
-            .scope_tree()
-            .is_live(execution.private_scope()));
+        assert!(!resident.state.bindings().is_live(execution.private_scope()));
         assert!(execution.frozen_intent().is_none());
         assert_eq!(
             execution.checked_progress(),
@@ -436,10 +424,7 @@ fn retired_source_refuses_pending_hosts_and_discards_accepted_hosts_without_reco
                 resident.public_visibility_snapshot_in(execution.private_scope()),
                 private_before
             );
-            assert!(resident
-                .state
-                .scope_tree()
-                .is_live(execution.private_scope()));
+            assert!(resident.state.bindings().is_live(execution.private_scope()));
         }
         assert_eq!(
             resident.public_visibility_snapshot_in(other_public.scope()),
@@ -476,10 +461,7 @@ fn retired_source_refuses_stale_epoch_without_mutation() {
         resident.public_visibility_snapshot_in(execution.private_scope()),
         before
     );
-    assert!(resident
-        .state
-        .scope_tree()
-        .is_live(execution.private_scope()));
+    assert!(resident.state.bindings().is_live(execution.private_scope()));
     assert!(execution.frozen_intent().is_none());
 }
 
@@ -912,10 +894,7 @@ fn completed_observations_without_authored_writes() {
         PrivateCheckedItemProgress::Completed
     );
     assert!(execution.completed_values.lock().is_empty());
-    assert!(!resident
-        .state
-        .scope_tree()
-        .is_live(execution.private_scope()));
+    assert!(!resident.state.bindings().is_live(execution.private_scope()));
     assert_eq!(
         resident.public_visibility_snapshot_in(resident.public_scope()),
         before
@@ -1019,10 +998,7 @@ fn completed_prefix_before_retired_return(unrun_tail: bool, capture_prior: bool)
         );
     }
     assert!(execution.completed_values.lock().is_empty());
-    assert!(!resident
-        .state
-        .scope_tree()
-        .is_live(execution.private_scope()));
+    assert!(!resident.state.bindings().is_live(execution.private_scope()));
     assert_eq!(
         resident.public_visibility_snapshot_in(resident.public_scope()),
         before
@@ -2198,15 +2174,9 @@ fn retired_source_host_cleanup_requires_exact_execution_and_reaps_unwind_drops()
 fn private_host_epoch_budget_preserves_native_and_binding_rollback() {
     for remaining in [1, 2, 3] {
         let (_root, recipe, mut resident) = session(1900 + remaining);
-        let anticipated = resident
-            .state
-            .exhaust_next_scope_public_visibility_budget(remaining);
+        resident.state.set_next_world_visibility_budget(remaining);
         let execution = begin_fixture_execution(&mut resident);
         let scope = execution.private_scope();
-        assert_eq!(
-            scope, anticipated,
-            "budget premise must precede real issuance"
-        );
         resident
             .set_run_context(SessionRunContext {
                 lexical_scope: scope,
@@ -2222,7 +2192,7 @@ fn private_host_epoch_budget_preserves_native_and_binding_rollback() {
             resident
                 .state
                 .bindings()
-                .selected_source_instances_in(resident.state.scope_tree(), scope)
+                .selected_source_instances_in(scope)
                 .into_iter()
                 .map(|lease| (lease.instance(), lease.value()))
                 .collect::<Vec<_>>()

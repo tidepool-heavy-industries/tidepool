@@ -31,7 +31,7 @@ impl Fixture {
         let mut checkout = machines.checkout_run(context.placement.session).unwrap();
         let lexical_scope = checkout
             .machine()
-            .mint_scope(context.placement.lexical_scope)
+            .fork_scope(context.placement.lexical_scope)
             .unwrap();
         let holes = checkout
             .machine()

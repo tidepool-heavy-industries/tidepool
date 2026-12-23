@@ -5343,7 +5343,7 @@ mod tests {
             .unwrap()
             .with_validation_include(effects.include_paths().to_vec());
             let mut state = PersistentSession::new(Some(lib), 1024 * 1024);
-            let public = state.mint_scope(ScopeId::ROOT).unwrap();
+            let public = state.fork_scope(ScopeId::ROOT).unwrap();
             let source = state.adopt_initial_notebook_scope(public).unwrap();
             let mut include = effects.include_paths().to_vec();
             include.insert(0, root.path().to_owned());
@@ -7620,7 +7620,7 @@ prepare_cell_program_admitted(owner, admission, report)
             let mut session =
                 PersistentSession::with_image_registry(Some(lib), 1024 * 1024, images.clone());
             let public = session
-                .mint_scope(tidepool_codegen::scope::ScopeId::ROOT)
+                .fork_scope(tidepool_codegen::scope::ScopeId::ROOT)
                 .unwrap();
             let _public_source = session.adopt_initial_notebook_scope(public).unwrap();
             let mut resident =
@@ -7834,10 +7834,10 @@ prepare_cell_program_admitted(owner, admission, report)
             drop(execution);
             session.reap_admission_leases();
             assert!(
-                session.scope_tree().is_live(public),
+                session.bindings().is_live(public),
                 "the executable World retains its actual public target lease"
             );
-            assert!(session.scope_tree().is_live(scope));
+            assert!(session.bindings().is_live(scope));
             assert_eq!(session.public_visibility_snapshot_in(scope), Some(original));
             let commit = crate::session::world_cell_test_support::state_source_action(
                 &mut session,
@@ -7867,8 +7867,8 @@ prepare_cell_program_admitted(owner, admission, report)
             drop(prefix);
             drop(admission);
             session.reap_admission_leases();
-            assert!(!session.scope_tree().is_live(scope));
-            assert!(!session.scope_tree().is_live(public));
+            assert!(!session.bindings().is_live(scope));
+            assert!(!session.bindings().is_live(public));
         }
     }
 

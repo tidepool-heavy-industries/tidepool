@@ -74,10 +74,7 @@ fn capture_refusal_retains_actual_output_without_publishing_values() {
             })
             .unwrap();
         bootstrap_world_for(&mut resident, &recipe, &public);
-        // Establish the resource limit before the real issuer creates the scope.
-        let anticipated = resident
-            .state
-            .exhaust_next_scope_public_visibility_budget(budget);
+        resident.state.set_next_world_visibility_budget(budget);
         let original = public.original_source().clone();
         let execution = Arc::new(
             source_action_with_original(&mut resident, original.clone(), |resident, _| {
@@ -85,8 +82,11 @@ fn capture_refusal_retains_actual_output_without_publishing_values() {
             })
             .unwrap(),
         );
-        assert_eq!(execution.private_scope(), anticipated);
-        let initial = resident.public_visibility_snapshot_in(anticipated).unwrap();
+        let private_scope = execution.private_scope();
+        let initial = resident
+            .public_visibility_snapshot_in(private_scope)
+            .unwrap();
+        assert_eq!(initial.epoch, u64::MAX - budget);
         let public_before = resident
             .public_visibility_snapshot_in(public.scope())
             .unwrap();
@@ -126,7 +126,7 @@ fn capture_refusal_retains_actual_output_without_publishing_values() {
         assert_eq!(bound.len(), 1);
         resident
             .set_run_context(SessionRunContext {
-                lexical_scope: anticipated,
+                lexical_scope: private_scope,
                 ..SessionRunContext::ROOT
             })
             .unwrap();
@@ -180,7 +180,7 @@ fn capture_refusal_retains_actual_output_without_publishing_values() {
             assert!(resident.freeze_private_execution(&execution).is_err());
             assert_eq!(
                 resident
-                    .public_visibility_snapshot_in(anticipated)
+                    .public_visibility_snapshot_in(private_scope)
                     .unwrap()
                     .bindings,
                 initial.bindings
@@ -200,7 +200,7 @@ fn capture_refusal_retains_actual_output_without_publishing_values() {
             assert_eq!(prefix.snapshot().compiler_prefix().next_item(), 1);
             assert!(resident.freeze_private_execution(&execution).is_ok());
             let consumed = resident
-                .public_visibility_snapshot_in(anticipated)
+                .public_visibility_snapshot_in(private_scope)
                 .unwrap()
                 .epoch
                 - initial.epoch;

@@ -577,7 +577,7 @@ fn public_owner(path: &str) -> RecoveryPublicOwner {
 fn capture_for_recovery(resident: &mut TestSession, path: &str) -> RecoveryPublicOwner {
     let owner = public_owner(path);
     let public = resident.public_scope();
-    let captured = resident.mint_detached_scope(public).unwrap();
+    let captured = resident.fork_scope(public).unwrap();
     assert!(matches!(
         resident
             .initialize_durable_public_scope(owner.clone(), captured)

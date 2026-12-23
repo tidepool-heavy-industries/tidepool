@@ -27,7 +27,7 @@ fn selected_package_roots(
     let selection = resident
         .state
         .bindings()
-        .native_domain_selection_in(resident.state.scope_tree(), scope)
+        .native_domain_selection_in(scope)
         .expect("the actual source owner issues its selected native domain");
     let domain = selection.current();
     let mut roots = BTreeMap::<NativeCodeId, NativeInstanceLease>::new();
@@ -367,7 +367,7 @@ fn finite_source_original_feeds_public_world_cells_after_prior_cutoff() {
         !resident
             .state
             .bindings()
-            .native_domain_selection_in(resident.state.scope_tree(), captured_a.scope())
+            .native_domain_selection_in(captured_a.scope())
             .unwrap()
             .roots()
             .is_empty(),
@@ -408,7 +408,7 @@ fn finite_source_original_feeds_public_world_cells_after_prior_cutoff() {
             unreachable!()
         };
         let domains = resident.state.bindings().native_domain_selection_in(
-            resident.state.scope_tree(), public_b,
+            public_b,
         ).unwrap();
         let observed = domains.roots().iter().filter_map(|(key, lease)| {
             let NativeInstanceLease::Package(package) = lease else { return None; };

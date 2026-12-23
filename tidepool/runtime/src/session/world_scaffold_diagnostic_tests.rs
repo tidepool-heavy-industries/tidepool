@@ -18,7 +18,7 @@ fn prepare(
     .unwrap()
     .with_validation_include(recipe.include.clone());
     let mut state = PersistentSession::new(Some(lib), 1024 * 1024);
-    let public = state.mint_scope(ScopeId::ROOT).unwrap();
+    let public = state.fork_scope(ScopeId::ROOT).unwrap();
     let source = state.adopt_initial_notebook_scope(public).unwrap();
     let execution = begin_state_fixture_execution(&mut state, &source, recipe);
     let admission = plan_state_fixture_specification_for(&mut state, execution, specification)

@@ -1358,9 +1358,9 @@ mod tests {
         for compiler in [false, true] {
             let mut session = PersistentSession::new(None, 1024);
             let parent = session.mint_notebook_scope_with_lease(None).unwrap();
-            let first_scope = session.mint_scope(parent.scope()).unwrap();
+            let first_scope = session.fork_scope(parent.scope()).unwrap();
             let first = session.adopt_initial_notebook_scope(first_scope).unwrap();
-            let second_scope = session.mint_scope(parent.scope()).unwrap();
+            let second_scope = session.fork_scope(parent.scope()).unwrap();
             let second = session.adopt_initial_notebook_scope(second_scope).unwrap();
             assert!(!Arc::ptr_eq(
                 first.original_source(),
@@ -2145,7 +2145,7 @@ mod tests {
         assert!(session.resolve_in(scope.scope(), "before").is_some());
         assert!(session.resolve_in(scope.scope(), "late").is_none());
         assert_eq!(session.value_handle_count() + 1, before_handles);
-        assert!(session.scope_tree().is_live(scope.scope()));
+        assert!(session.bindings().is_live(scope.scope()));
         fence.reopen(scope.original_source()).unwrap();
         scope.source_admission().admit().unwrap();
     }
@@ -2282,7 +2282,7 @@ mod tests {
         let mut session = PersistentSession::new(None, 1024);
         let parent = session.mint_isolated_scope_with_lease().unwrap();
         let retained = session.retain_lexical_scope(parent.scope()).unwrap();
-        let inherited = session.mint_scope_from_lease(&retained).unwrap();
+        let inherited = session.fork_scope_from_lease(&retained).unwrap();
         let child = session
             .adopt_initial_notebook_scope_with_source(inherited, Some(parent.clone()))
             .unwrap();

@@ -562,7 +562,7 @@ fn declaration_rejection_baseline_refuses_retired_public_owner() {
         crate::session::DeclarationPublicationRejection::Rejected { .. }
     ));
     resident.retire_scope(public);
-    assert!(resident.state.scope_tree().is_live(private));
+    assert!(resident.state.bindings().is_live(private));
     assert!(matches!(
         resident.revalidate_declaration_rejection(&rejected),
         Err(crate::session::SessionError::StaleStagedDeclaration)

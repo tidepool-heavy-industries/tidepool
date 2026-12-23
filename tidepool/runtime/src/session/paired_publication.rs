@@ -659,7 +659,7 @@ impl PersistentSession {
         {
             return Err(super::SessionTransitionReason::OwnerChanged.into());
         }
-        if !self.scope_tree().is_live(admission.private_scope()) {
+        if !self.bindings().is_live(admission.private_scope()) {
             return Err(super::SessionTransitionReason::ScopeRevoked.into());
         }
         let transition = admission.begin_freeze()?;
@@ -755,7 +755,7 @@ impl PersistentSession {
             }
             FrozenBindingSelection::ActivationInput(input) => {
                 if input.mounted_scope() != private_scope
-                    || !self.scope_tree().is_live(input.source_lease().scope())
+                    || !self.bindings().is_live(input.source_lease().scope())
                 {
                     return Err(super::SessionTransitionReason::ScopeRevoked.into());
                 }
@@ -781,7 +781,6 @@ impl PersistentSession {
         let world_selection = self
             .bindings()
             .prepare_world_execution_selection_delta(
-                self.scope_tree(),
                 private_scope,
                 &private_visibility.source_selection,
             )
@@ -798,7 +797,7 @@ impl PersistentSession {
         let admitted = &facts.admitted;
         let admitted_context = facts.admitted_context;
         let durable_owner = admission.durable_owner.clone();
-        if private_scope == admitted.scope || !self.scope_tree().is_live(private_scope) {
+        if private_scope == admitted.scope || !self.bindings().is_live(private_scope) {
             return Err(SessionError::DeadScope(private_scope));
         }
         let private = private_visibility;
@@ -904,7 +903,6 @@ impl PersistentSession {
             .collect();
         self.bindings()
             .validate_exact_publication_in(
-                self.scope_tree(),
                 private_scope,
                 admitted.scope,
                 &write_ids,
@@ -1104,8 +1102,8 @@ impl PersistentSession {
         base: &PublicManifestBase,
     ) -> Result<bool, SessionError> {
         if !base.owner_stamp.matches(self.admission_owner())
-            || !self.scope_tree().is_live(base.public_scope)
-            || !self.scope_tree().is_live(base.private_scope)
+            || !self.bindings().is_live(base.public_scope)
+            || !self.bindings().is_live(base.private_scope)
         {
             return Err(SessionError::StaleStagedDeclaration);
         }

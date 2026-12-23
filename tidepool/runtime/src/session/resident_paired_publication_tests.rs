@@ -4130,7 +4130,7 @@ fn public_scoped_declarations_reuse_selected_originals_without_lexical_names() {
         .state
         .initialize_durable_public_scope(super::exact_recovery_acceptance_tests::owner(1), public)
         .unwrap();
-    let private = resident.state.mint_detached_scope(public).unwrap();
+    let private = resident.state.fork_scope(public).unwrap();
     let source = resident
         .adopt_initial_notebook_scope_with_source(private, Some(public_lease))
         .unwrap();

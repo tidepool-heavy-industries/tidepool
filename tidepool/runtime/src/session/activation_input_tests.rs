@@ -81,7 +81,7 @@ fn retired_observer_panic_preserves_resuspended_frame_for_explicit_abort() {
             "resident_frames": resident.parked.len(),
             "successor_registered": registered.is_some(),
             "lexical_strong_count": retained.strong_count(),
-            "lexical_scope_live": resident.state.scope_tree().is_live(scope),
+            "lexical_scope_live": resident.state.bindings().is_live(scope),
         })
     );
     let successor_name = registered
@@ -89,7 +89,7 @@ fn retired_observer_panic_preserves_resuspended_frame_for_explicit_abort() {
         .name
         .clone();
     assert_eq!(retained.strong_count(), 1);
-    assert!(resident.state.scope_tree().is_live(scope));
+    assert!(resident.state.bindings().is_live(scope));
 
     // Recovery uses the existing registered name and public abort operation;
     // it neither invents a hole nor silently resumes after a failed observer.
@@ -97,7 +97,7 @@ fn retired_observer_panic_preserves_resuspended_frame_for_explicit_abort() {
     assert!(!resident.state.parked_ids().contains(&successor));
     assert!(!resident.parked.iter().any(|entry| entry.id == successor));
     assert_eq!(retained.strong_count(), 0);
-    assert!(!resident.state.scope_tree().is_live(scope));
+    assert!(!resident.state.bindings().is_live(scope));
     assert!(resident.state.parked_ids().contains(&unrelated_id));
     assert!(resident.parked.iter().any(|entry| entry.id == unrelated_id));
     assert_eq!(
@@ -225,8 +225,8 @@ fn abort_reaps_the_lexical_owner_released_by_its_parked_frame_before_return() {
     assert!(resident.state.parked_ids().contains(&unrelated_frame_id));
     assert_eq!(dropped.strong_count(), 1);
     assert_eq!(retained.strong_count(), 1);
-    assert!(resident.state.scope_tree().is_live(scope));
-    assert!(resident.state.scope_tree().is_live(unrelated_scope));
+    assert!(resident.state.bindings().is_live(scope));
+    assert!(resident.state.bindings().is_live(unrelated_scope));
 
     assert!(resident.abort_continuation(hole.cont_id()).is_ok());
     // These observations do not enter checkout, count handles, or drain any
@@ -244,8 +244,8 @@ fn abort_reaps_the_lexical_owner_released_by_its_parked_frame_before_return() {
         .any(|entry| entry.name == unrelated.cont_id()));
     assert_eq!(dropped.strong_count(), 0);
     assert_eq!(retained.strong_count(), 1);
-    assert!(resident.state.scope_tree().is_live(unrelated_scope));
-    let live_on_return = resident.state.scope_tree().is_live(scope);
+    assert!(resident.state.bindings().is_live(unrelated_scope));
+    let live_on_return = resident.state.bindings().is_live(scope);
     assert!(matches!(
         resident.abort_continuation(hole.cont_id()),
         Err(ResidentError::WrongContinuation { attempted, pending })
@@ -258,8 +258,8 @@ fn abort_reaps_the_lexical_owner_released_by_its_parked_frame_before_return() {
         .iter()
         .any(|entry| entry.name == unrelated.cont_id()));
     assert_eq!(retained.strong_count(), 1);
-    assert!(resident.state.scope_tree().is_live(unrelated_scope));
-    assert_eq!(resident.state.scope_tree().is_live(scope), live_on_return);
+    assert!(resident.state.bindings().is_live(unrelated_scope));
+    assert_eq!(resident.state.bindings().is_live(scope), live_on_return);
     eprintln!(
         "PROMPT_REAP_BASELINE {}",
         serde_json::json!({
@@ -267,7 +267,7 @@ fn abort_reaps_the_lexical_owner_released_by_its_parked_frame_before_return() {
             "aborted_scope_live_on_return": live_on_return,
             "aborted_lexical_strong_count": dropped.strong_count(),
             "unrelated_scope": unrelated_scope.0,
-            "unrelated_scope_live": resident.state.scope_tree().is_live(unrelated_scope),
+            "unrelated_scope_live": resident.state.bindings().is_live(unrelated_scope),
             "unrelated_lexical_strong_count": retained.strong_count(),
         })
     );
@@ -1077,14 +1077,14 @@ fn notebook_private_close_without_holes_preserves_observation_but_refuses_instal
     drop(execution);
     drop(terminal);
     resident.settle_dropped_custody();
-    assert!(resident.state.scope_tree().is_live(private));
+    assert!(resident.state.bindings().is_live(private));
     // A source observer is a real lexical holder even after execution dies.
     assert!(!lexical
         .with_compiler_world_admission(&world, CompilerWorldAdmission::Observe, |install| install)
         .unwrap());
     drop(lexical);
     resident.settle_dropped_custody();
-    assert!(!resident.state.scope_tree().is_live(private));
+    assert!(!resident.state.bindings().is_live(private));
 }
 
 #[test]
@@ -1270,7 +1270,7 @@ fn notebook_private_birth_retires_exact_scope_on_each_native_settlement_failure(
             .initialize_durable_public_scope(owner.clone(), public)
             .unwrap();
         resident.bootstrap_world(&recipe);
-        let scopes = resident.state.scope_tree().len();
+        let scopes = resident.state.bindings().scope_count();
         let roots = resident.state.persistent_roots_count();
         let original = resident.public_source.original_source().clone();
         recovery
@@ -1290,9 +1290,9 @@ fn notebook_private_birth_retires_exact_scope_on_each_native_settlement_failure(
         ));
         // Observe immediately: no unrelated checkout/reaper may establish the
         // rollback on behalf of the private birth issuer.
-        assert_eq!(resident.state.scope_tree().len(), scopes);
+        assert_eq!(resident.state.bindings().scope_count(), scopes);
         assert_eq!(resident.state.persistent_roots_count(), roots);
-        assert!(resident.state.scope_tree().is_live(public));
+        assert!(resident.state.bindings().is_live(public));
         assert!(Arc::ptr_eq(
             resident.public_source.original_source(),
             &original
@@ -6828,7 +6828,7 @@ fn durable_activation_binding_retains_private_authored_source_after_retirement_a
     let parent_selection = resident
         .state
         .bindings()
-        .native_domain_selection_in(resident.state.scope_tree(), resident.public_source.scope())
+        .native_domain_selection_in(resident.public_source.scope())
         .unwrap();
     assert_eq!(resident.state.lib().scope_tip(ScopeId::ROOT), Generation(0));
     let durable_ceiling = recovery.state().allocation_ceiling;
@@ -6839,7 +6839,7 @@ fn durable_activation_binding_retains_private_authored_source_after_retirement_a
     assert!(durable_ceiling >= resident.state.lib().generation());
     let public = resident
         .resident
-        .mint_scope(resident.public_source.scope())
+        .fork_scope(resident.public_source.scope())
         .unwrap();
     let public_source = resident.adopt_initial_notebook_scope(public).unwrap();
     resident.public_source = public_source;
@@ -6871,11 +6871,11 @@ fn durable_activation_binding_retains_private_authored_source_after_retirement_a
     let before_binding_ids = resident
         .state
         .bindings()
-        .scope_reachable_binding_ids(resident.state.scope_tree(), public);
+        .scope_reachable_binding_ids(public);
     let before_selection = resident
         .state
         .bindings()
-        .native_domain_selection_in(resident.state.scope_tree(), public)
+        .native_domain_selection_in(public)
         .unwrap();
     let physical_sources = |selection: &NativeDomainSelection| {
         let mut rows = selected_sources(selection)
@@ -7021,7 +7021,7 @@ fn durable_activation_binding_retains_private_authored_source_after_retirement_a
     assert_ne!(preview.source_lease().scope(), preview.mounted_scope());
     assert!(resident
         .state
-        .scope_tree()
+        .bindings()
         .is_live(preview.source_lease().scope()));
     assert!(matches!(
         resident.snapshot_activation_publication(&foreign_execution, &preview),
@@ -7063,7 +7063,7 @@ fn durable_activation_binding_retains_private_authored_source_after_retirement_a
         resident
             .state
             .bindings()
-            .scope_reachable_binding_ids(resident.state.scope_tree(), public),
+            .scope_reachable_binding_ids(public),
         expected_binding_ids
     );
     let mut expected_bindings = before.bindings.clone();
@@ -7075,7 +7075,7 @@ fn durable_activation_binding_retains_private_authored_source_after_retirement_a
     let selection = resident
         .state
         .bindings()
-        .native_domain_selection_in(resident.state.scope_tree(), public)
+        .native_domain_selection_in(public)
         .unwrap();
     assert_eq!(selection.current(), before_selection.current());
     assert_eq!(
@@ -8594,7 +8594,7 @@ fn checked_binding_survives_export_and_executes_in_later_cell() {
         resident
             .state
             .bindings()
-            .native_domain_selection_in(resident.state.scope_tree(), scope)
+            .native_domain_selection_in(scope)
             .unwrap()
             .roots()
             .iter()
@@ -8792,7 +8792,7 @@ fn checked_binding_survives_export_and_executes_in_later_cell() {
     let before_b = resident
         .state
         .bindings()
-        .native_domain_selection_in(resident.state.scope_tree(), b.private_scope())
+        .native_domain_selection_in(b.private_scope())
         .unwrap();
     assert!(
         !before_b
@@ -10093,8 +10093,8 @@ fn frozen_activation_replays_same_input_and_refuses_second_private_input() {
     assert_eq!(resident.run_context(), caller);
     drop(producer_lease);
     resident.settle_dropped_custody();
-    assert!(!resident.state.scope_tree().is_live(producer_scope));
-    assert!(resident.state.scope_tree().is_live(caller.lexical_scope));
+    assert!(!resident.state.bindings().is_live(producer_scope));
+    assert!(resident.state.bindings().is_live(caller.lexical_scope));
     let engine = resident.state.prepared_mut().unwrap();
     let captured_owners = captured
         .iter()
@@ -10153,7 +10153,7 @@ fn frozen_activation_replays_same_input_and_refuses_second_private_input() {
     assert_ne!(preview.source_lease().scope(), preview.mounted_scope());
     assert!(resident
         .state
-        .scope_tree()
+        .bindings()
         .is_live(preview.source_lease().scope()));
     assert!(matches!(
         resident.snapshot_activation_publication(&foreign_execution, &preview),
@@ -10210,11 +10210,8 @@ fn frozen_activation_replays_same_input_and_refuses_second_private_input() {
     );
     let detached_scope = preview.source_lease().scope();
     resident.retire_scope(detached_scope);
-    assert!(!resident.state.scope_tree().is_live(detached_scope));
-    assert!(resident
-        .state
-        .scope_tree()
-        .is_live(execution.private_scope()));
+    assert!(!resident.state.bindings().is_live(detached_scope));
+    assert!(resident.state.bindings().is_live(execution.private_scope()));
     assert!(matches!(
         resident.snapshot_activation_publication(&execution, &preview),
         Err(ResidentError::Session(SessionError::TransitionRefused(
@@ -10342,6 +10339,14 @@ mod admission_pair_tests {
     fn declaration_only_capture_holds_the_exact_existing_input_until_prefix_release() {
         use tidepool_toolchain::compiler_world::WorldCellInputOrigin;
         let (mut resident, recipe, execution, _root) = private_input_fixture();
+        let (other, _) = run_checked_binding(
+            &mut resident,
+            &recipe,
+            execution.clone(),
+            "notUsed <- pure (17 :: Int)",
+            None,
+        );
+        let other = tidepool_repr::SessionVarId::from_extract(other.var_id);
         let (binder, _) = run_checked_binding(
             &mut resident,
             &recipe,
@@ -10374,8 +10379,10 @@ mod admission_pair_tests {
         );
         resident.settle_dropped_custody();
         let before = resident.state.bindings().lease_count(id);
+        let unrelated = resident.state.bindings().lease_count(other);
         let prefix = resident.begin_cell_program(program).unwrap().unwrap();
         assert_eq!(resident.state.bindings().lease_count(id), before + 1);
+        assert_eq!(resident.state.bindings().lease_count(other), unrelated);
         assert_eq!(
             prefix.snapshot().actual_retained_imports().count(),
             0,
@@ -10385,6 +10392,7 @@ mod admission_pair_tests {
         drop(prefix);
         resident.settle_dropped_custody();
         assert_eq!(resident.state.bindings().lease_count(id), before);
+        assert_eq!(resident.state.bindings().lease_count(other), unrelated);
         assert!(resident
             .current_binding_in(execution.private_scope(), "supplied")
             .is_some());
@@ -10470,6 +10478,13 @@ mod admission_pair_tests {
         assert!(matches!(outcome, ResidentOutcome::Completed { .. }));
         assert!(resident.state.bindings().get(future).is_some());
         assert_eq!(resident.state.bindings().lease_count(future), 1);
+        let held = cell.prefix.snapshot();
+        drop((reservation, compiled, cell));
+        resident.settle_dropped_custody();
+        assert_eq!(resident.state.bindings().lease_count(future), 1);
+        drop(held);
+        resident.settle_dropped_custody();
+        assert_eq!(resident.state.bindings().lease_count(future), 0);
     }
 
     fn mount_hidden_input(
@@ -10573,7 +10588,7 @@ mod admission_pair_tests {
         assert!(resident.current_binding_in(scope, "retireFirst").is_none());
         assert!(bindings.get(earlier).is_some());
         assert!(resident.state.is_hidden_host_binding(earlier));
-        let reachable = bindings.scope_reachable_binding_ids(resident.state.scope_tree(), scope);
+        let reachable = bindings.scope_reachable_binding_ids(scope);
         assert!(reachable.contains(&later));
         assert!(!reachable.contains(&earlier));
         let association = resident.state.lib().tips[&scope]

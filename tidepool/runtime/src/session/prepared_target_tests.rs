@@ -27,7 +27,7 @@ fn prepared_target_source() -> (
     tidepool_testing::with_settlement(|report| recovery.attach_root(&mut lib, report)).unwrap();
     let mut state = session::PersistentSession::new(Some(lib), DEFAULT_NURSERY_SIZE);
     let scope = state
-        .mint_detached_scope(tidepool_codegen::scope::ScopeId::ROOT)
+        .fork_scope(tidepool_codegen::scope::ScopeId::ROOT)
         .unwrap();
     let source = state.adopt_initial_notebook_scope(scope).unwrap();
     let seeded = state

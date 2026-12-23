@@ -556,12 +556,7 @@ pub enum SessionError {
     /// skewed extract/stdlib pair. Never caused by the user's declaration.
     #[error("toolchain: {0}")]
     Toolchain(#[from] crate::toolchain::ToolchainError),
-    /// A scope-taking mutation (a mount, a scoped define/retract, a scope
-    /// assignment) targeted a [`ScopeId`] that is not live — never minted, or
-    /// already retired. A dead scope's lookup chain is empty, so anything
-    /// written under it would be permanently unreachable and, for a mounted
-    /// root, a permanent GC root by construction. Never the user's
-    /// declaration — a stale or forged `ScopeId`.
+    /// A scoped mutation targeted an unissued or retired scope.
     #[error("scope {0:?} is not live (never minted, or already retired)")]
     DeadScope(ScopeId),
     #[error("host binding {binding} conflicts with a visible value in scope {scope:?}")]
@@ -648,6 +643,27 @@ pub enum SessionError {
         path: PathBuf,
         cause: tidepool_toolchain::recovery_artifacts::RecoveryAdmissionFailure,
     },
+}
+
+impl From<tidepool_codegen::binding_table::BindingPromotionError> for SessionError {
+    fn from(error: tidepool_codegen::binding_table::BindingPromotionError) -> Self {
+        match error {
+            tidepool_codegen::binding_table::BindingPromotionError::DeadScope(scope) => {
+                Self::DeadScope(scope)
+            }
+            error => Self::InvalidPublicBindingPromotion(error),
+        }
+    }
+}
+
+impl From<tidepool_codegen::binding_table::BindingScopeMutationError> for SessionError {
+    fn from(error: tidepool_codegen::binding_table::BindingScopeMutationError) -> Self {
+        use tidepool_codegen::binding_table::BindingScopeMutationError;
+        match error {
+            BindingScopeMutationError::Identity(error) => Self::InvalidBindingIdentity(error),
+            BindingScopeMutationError::Selection(error) => error.into(),
+        }
+    }
 }
 
 #[derive(thiserror::Error, Debug, Clone, Copy, PartialEq, Eq)]
@@ -1187,24 +1203,10 @@ pub struct SessionLib {
     /// the import. Empty by default (the pure `standalone_default` surface needs
     /// only the stdlib). Set via [`with_validation_include`](Self::with_validation_include).
     extra_include: Vec<PathBuf>,
-    /// Each scope's current persistent declaration environment tip: the generation a new turn in that
-    /// scope chains its [`DeclTurn::parent`] from. `SessionLib`
-    /// does not own the [`tidepool_codegen::scope::ScopeTree`] itself (that
-    /// lives on `PersistentSession`) — it only keys this map by whatever
-    /// [`ScopeId`] a caller passes to an `_in` method.
-    ///
-    /// ROOT is seeded at [`Self::open`] and every other scope is seeded from
-    /// its PARENT's tip at mint time ([`Self::seed_scope`], called by
-    /// `PersistentSession::mint_scope`, which owns the tree). That seeding is
-    /// load-bearing, not bookkeeping: a scope absent from this map resolves to
-    /// `Generation(0)` — the empty environment — and NEVER to the log's global
-    /// tip. Falling back to the global tip would hand a scope whatever turn
-    /// happened to be pushed last in ANY scope, so a sibling defining between
-    /// a scope's mint and its first use would leak into it, and a child
-    /// defining before its parent's next turn would leak UPWARD. Both would
-    /// violate the rule that a scope's lookups are visible only to itself and
-    /// its descendants, never sideways or upward; the regression is pinned by
-    /// `session_decl_scope_tree.rs`.
+    /// Declaration tip frozen on each fork and advanced by that scope's own
+    /// turns. An absent entry resolves to the empty environment, never to the
+    /// log's global tip, which could belong to an unrelated scope.
+    /// The binding table owns issuance and liveness of the scope IDs.
     tips: HashMap<ScopeId, ScopeDeclarationState>,
     durable_graph: Option<DurableDeclarationGraph>,
     /// Actor incarnations in one session have distinct process-local lexical
@@ -2074,13 +2076,8 @@ impl SessionLib {
         self.log.generation()
     }
 
-    /// The generation `scope`'s persistent declaration environment currently stands at — the
-    /// [`DeclTurn::parent`] a new turn in `scope` chains from. `Generation(0)`
-    /// means `scope` has never had a turn pushed (nor inherited one): the same
-    /// meaning as an empty session at ROOT. There is NO fallback to the log's
-    /// global tip — see the `tips` field docs for why that is load-bearing, and
-    /// why a scope minted outside `PersistentSession::mint_scope` therefore
-    /// starts empty rather than inheriting anything.
+    /// Declaration tip for this scope. An isolated or absent scope always
+    /// starts at the empty generation, regardless of other scopes' progress.
     #[must_use]
     pub fn scope_tip(&self, scope: ScopeId) -> Generation {
         self.tips
@@ -2088,10 +2085,8 @@ impl SessionLib {
             .map_or(Generation(0), |state| state.tip)
     }
 
-    /// Seed `scope`'s decl tip with the generation it INHERITS — its parent's
-    /// tip at mint time. Called by `PersistentSession::mint_scope`, which owns
-    /// the [`ScopeTree`](tidepool_codegen::scope::ScopeTree) and is therefore
-    /// the only place that knows a scope's parent.
+    /// Freeze the source's declaration tip on fork or start an isolated scope
+    /// at the empty generation.
     ///
     /// A no-op once `scope` has a tip of its own: seeding must never rewind a
     /// scope that has already pushed turns, and re-seeding a live scope would
@@ -3673,13 +3668,6 @@ mod tests {
         assert!(lib.import_line().is_none());
     }
 
-    /// An unseeded scope resolves to the EMPTY environment, never to the
-    /// log's global tip. The global-tip fallback is the leak forbidden in
-    /// both directions: a sibling pushing a turn between a scope's mint and
-    /// its first use would leak into that scope, and a child defining before
-    /// its parent's next turn would leak upward
-    /// into the parent. (The GHC-validated end-to-end form of this lives in
-    /// `tests/session_decl_scope_tree.rs`; this pins the pure tip algebra.)
     #[test]
     fn an_unseeded_scope_is_empty_not_the_global_tip() {
         let dir = tempfile::tempdir().unwrap();

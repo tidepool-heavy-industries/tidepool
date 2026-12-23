@@ -485,7 +485,7 @@ mod tests {
             .unwrap();
         let mut session = PersistentSession::new(Some(lib), crate::DEFAULT_NURSERY_SIZE);
         let expected_context = session.lib().current_exact_context_in(ScopeId::ROOT);
-        let scope = session.mint_detached_scope(ScopeId::ROOT).unwrap();
+        let scope = session.fork_scope(ScopeId::ROOT).unwrap();
         let scope_lease = session.adopt_initial_notebook_scope(scope).unwrap();
         assert_eq!(
             session.lib().scope_tip(scope),
@@ -1104,7 +1104,7 @@ mod tests {
                     .unwrap(),
             )
             .is_ok());
-        assert!(session.scope_tree().is_live(scope));
+        assert!(session.bindings().is_live(scope));
         source_action(&mut session, &scope_lease, |session, _| {
             let native_ends = std::cell::Cell::new(0);
             let mut observe = |_| native_ends.set(native_ends.get() + 1);
@@ -1202,7 +1202,7 @@ mod tests {
         .unwrap();
         let mut session =
             crate::session::PersistentSession::new(Some(lib), crate::DEFAULT_NURSERY_SIZE);
-        let scope = session.mint_detached_scope(ScopeId::ROOT).unwrap();
+        let scope = session.fork_scope(ScopeId::ROOT).unwrap();
         let source = session.adopt_initial_notebook_scope(scope).unwrap();
         let view = session.compile_view_in(scope).unwrap();
         let surface = ExactExportSurface::legacy(

@@ -425,7 +425,7 @@ impl ActorDescriptor {
     /// an eligible `SelectedContext` launch whose entry crosses to a fresh
     /// child session (`crate::resident_actor`'s `try_start_child`, once
     /// `ResidentActorRunner::provision_child_session` has built it): the
-    /// scope minted at capture time belonged to the PARENT's scope forest,
+    /// scope minted at capture time belonged to the parent's binding table,
     /// never valid on the child's own session, so the child's actual
     /// lexical scope (minted on the child, once it exists) replaces it here
     /// before the actor admits. Every other placement field is unaffected.

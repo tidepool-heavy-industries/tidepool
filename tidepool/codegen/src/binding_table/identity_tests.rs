@@ -40,10 +40,7 @@ fn assert_indexes(table: &BindingTable) {
                 table.lease_count(entry.id) > 0,
                 "detached storage still needs a reader"
             );
-            assert!(table
-                .current
-                .get(&entry.scope)
-                .is_none_or(|frame| frame.get(&entry.name) != Some(&entry.id)));
+            assert_ne!(table.local_winner(entry.scope, &entry.name), Some(entry.id));
         }
         *modules.entry(entry.module).or_default() += 1;
     }
@@ -61,9 +58,8 @@ fn assert_indexes(table: &BindingTable) {
 
 #[test]
 fn reservations_deduplicate_exact_ids_without_retaining_handle_peers() {
-    let mut tree = ScopeTree::new();
-    let scope = tree.mint_isolated();
     let mut table = BindingTable::new();
+    let scope = table.mint_isolated();
     let first = table.bind_in(scope, entry("first", 1)).unwrap();
     let mut peer = entry("peer", 2);
     peer.value.handle = table.get(first).unwrap().value.handle;
@@ -77,7 +73,7 @@ fn reservations_deduplicate_exact_ids_without_retaining_handle_peers() {
     assert!(table.remove_live(future).is_none());
     assert_eq!(table.remove_live(first).unwrap().evicted.unwrap().id, first);
     assert!(table.retire_owner(future).unwrap().evicted.is_none());
-    assert!(table.scope_reachable_binding_ids(&tree, scope).is_empty());
+    assert!(table.scope_reachable_binding_ids(scope).is_empty());
     assert!(table.get(future).is_some());
     let released = table.release_leases(reservation).unwrap();
     assert_eq!(released.len(), 1);
@@ -89,79 +85,72 @@ fn reservations_deduplicate_exact_ids_without_retaining_handle_peers() {
 
 #[test]
 fn host_owner_commit_snapshots_follow_leased_and_retired_bindings() {
-    let mut tree = ScopeTree::new();
-    let scope = tree.mint_isolated();
     let mut table = BindingTable::new();
+    let scope = table.mint_isolated();
     let (first, bound) = table
-        .bind_in_with_scope_snapshot(&tree, scope, entry("first", 1))
+        .bind_in_with_scope_snapshot(scope, entry("first", 1))
         .unwrap();
-    assert_eq!(*bound, table.scope_snapshot(&tree, scope).unwrap());
-    let retained = tree.mint_isolated();
-    table.seed_detached_scope(&tree, scope, retained);
+    assert_eq!(*bound, table.scope_snapshot(scope).unwrap());
+    let retained = table.fork_scope(scope).unwrap();
     assert_eq!(table.lease_count(first), 1);
     let (cleanup, leased) = table
-        .retire_owner_with_scope_snapshot(&tree, scope, first)
+        .retire_owner_with_scope_snapshot(scope, first)
         .unwrap();
     assert_eq!(cleanup.scope, scope);
     assert!(cleanup.evicted.is_none());
     assert!(table.get(first).is_some());
-    assert_eq!(*leased, table.scope_snapshot(&tree, scope).unwrap());
+    assert_eq!(*leased, table.scope_snapshot(scope).unwrap());
     assert!(leased.dependencies.is_empty());
-    let after = tree.mint_isolated();
-    table.seed_detached_scope(&tree, scope, after);
+    let after = table.fork_scope(scope).unwrap();
     let identity = &table.get(first).unwrap().value.identity;
     for reader in [scope, after] {
-        assert!(table.scope_reachable_binding_ids(&tree, reader).is_empty());
+        assert!(table.scope_reachable_binding_ids(reader).is_empty());
+        assert!(table.scope_reachable_modules(reader).next().is_none());
         assert!(table
-            .scope_reachable_modules(&tree, reader)
-            .next()
-            .is_none());
-        assert!(table
-            .resolve_exact_prepared_in(&tree, reader, identity, 1)
+            .resolve_exact_prepared_in(reader, identity, 1)
             .is_none());
     }
     assert_eq!(
         table
-            .resolve_exact_prepared_in(&tree, retained, identity, 1)
+            .resolve_exact_prepared_in(retained, identity, 1)
             .unwrap()
             .id,
         first
     );
     assert_eq!(table.lease_count(first), 1);
-    let witness = table.scope_witness(&tree, scope);
+    let witness = table.scope_witness(scope);
     let revision = table.mutation_revision();
     assert!(table.retire_owner(first).is_none());
     assert_eq!(table.mutation_revision(), revision);
-    tree.retire(retained);
-    let evicted = table.drain_scope(retained);
+
+    let evicted = table.retire_scope(retained).unwrap().bindings;
     assert_eq!(evicted.len(), 1);
     assert_eq!(evicted[0].id, first);
-    assert_eq!(table.scope_witness(&tree, scope), witness);
-    assert_eq!(*leased, table.scope_snapshot(&tree, scope).unwrap());
+    assert_eq!(table.scope_witness(scope), witness);
+    assert_eq!(*leased, table.scope_snapshot(scope).unwrap());
 
     let second = table.bind_in(scope, entry("second", 2)).unwrap();
     table.bind_in(scope, entry("observer", 3)).unwrap();
     let (cleanup, observed) = table
-        .retire_owner_with_scope_snapshot(&tree, scope, second)
+        .retire_owner_with_scope_snapshot(scope, second)
         .unwrap();
     assert_eq!(cleanup.evicted.unwrap().id, second);
     assert!(table.get(second).is_none());
-    assert_eq!(*observed, table.scope_snapshot(&tree, scope).unwrap());
+    assert_eq!(*observed, table.scope_snapshot(scope).unwrap());
     assert_indexes(&table);
 }
 
 #[test]
 fn release_requires_the_original_table_and_preserves_a_frozen_readers_hold() {
-    let mut scopes = ScopeTree::new();
-    let scope = scopes.mint_isolated();
     let mut table = BindingTable::new();
     let mut foreign = BindingTable::new();
+    let scope = table.mint_isolated();
+    assert_eq!(foreign.mint_isolated(), scope);
     let id = table.bind_in(scope, entry("x", 42)).unwrap();
     assert_eq!(foreign.bind_in(scope, entry("x", 42)).unwrap(), id);
     let hold = table.acquire_leases([id, id]);
     let other = foreign.acquire_leases([id]);
-    let reader = scopes.mint_isolated();
-    table.seed_detached_scope(&scopes, scope, reader);
+    let reader = table.fork_scope(scope).unwrap();
     assert!(table.retire_owner(id).unwrap().evicted.is_none());
     let Err(hold) = foreign.release_leases(hold) else {
         panic!("a different table accepted the receipt");
@@ -170,8 +159,8 @@ fn release_requires_the_original_table_and_preserves_a_frozen_readers_hold() {
     assert_eq!(table.lease_count(id), 2);
     assert!(table.release_leases(hold).unwrap().is_empty());
     assert_eq!(table.lease_count(id), 1);
-    assert_eq!(table.resolve_in(&scopes, reader, "x").unwrap().id, id);
-    let evicted = table.drain_scope(reader);
+    assert_eq!(table.resolve_in(reader, "x").unwrap().id, id);
+    let evicted = table.retire_scope(reader).unwrap().bindings;
     assert_eq!(evicted.len(), 1);
     assert_eq!(evicted[0].id, id);
     assert!(foreign.release_leases(other).unwrap().is_empty());
@@ -191,9 +180,8 @@ proptest::proptest! {
             Release(SessionVarId, BindingRetention),
             Capture,
         }
-        let mut tree = ScopeTree::new();
-        let scope = tree.mint_isolated();
         let mut table = BindingTable::new();
+        let scope = table.mint_isolated();
         let mut events = Vec::new();
         let mut readers = Vec::new();
         let mut owners = HashSet::new();
@@ -214,7 +202,7 @@ proptest::proptest! {
         let mut reservations = owners.clone();
         let mut live = owners.clone();
         for (_, action) in events {
-            let before = table.scope_witness(&tree, scope);
+            let before = table.scope_witness(scope);
             let evicted = match action {
                 Action::Withdraw(id) => {
                     owners.remove(&id);
@@ -226,22 +214,21 @@ proptest::proptest! {
                 Action::Release(id, receipt) => {
                     reservations.remove(&id);
                     let evicted = table.release_leases(receipt).unwrap();
-                    assert_eq!(table.scope_witness(&tree, scope), before);
+                    assert_eq!(table.scope_witness(scope), before);
                     evicted
                 }
                 Action::Capture => {
-                    let child = tree.mint_isolated();
-                    table.seed_detached_scope(&tree, scope, child);
+                    let child = table.fork_scope(scope).unwrap();
                     readers.push((child, owners.clone()));
                     vec![]
                 }
             };
-            let snapshot = table.scope_snapshot(&tree, scope).unwrap();
+            let snapshot = table.scope_snapshot(scope).unwrap();
             assert_eq!(snapshot.dependencies.iter().copied().collect::<HashSet<_>>(), owners);
-            assert_eq!(table.scope_reachable_binding_ids(&tree, scope).into_iter().collect::<HashSet<_>>(), owners);
+            assert_eq!(table.scope_reachable_binding_ids(scope).into_iter().collect::<HashSet<_>>(), owners);
             let mut next: HashSet<_> = owners.union(&reservations).copied().collect();
             for (reader, frozen) in &readers {
-                assert_eq!(&table.scope_reachable_binding_ids(&tree, *reader).into_iter().collect::<HashSet<_>>(), frozen);
+                assert_eq!(&table.scope_reachable_binding_ids(*reader).into_iter().collect::<HashSet<_>>(), frozen);
                 next.extend(frozen.iter().copied());
             }
             let expected: HashSet<_> = live.difference(&next).copied().collect();
@@ -255,8 +242,8 @@ proptest::proptest! {
             readers.reverse();
         }
         while let Some((reader, _)) = readers.pop() {
-            tree.retire(reader);
-            for entry in table.drain_scope(reader) {
+
+            for entry in table.retire_scope(reader).unwrap().bindings {
                 assert!(live.remove(&entry.id));
             }
             let remaining = readers.iter().flat_map(|(_, frozen)| frozen.iter().copied()).collect::<HashSet<_>>();
@@ -269,48 +256,44 @@ proptest::proptest! {
 
 #[test]
 fn host_owner_counter_refusal_preserves_binding_and_snapshot() {
-    let mut tree = ScopeTree::new();
-    let scope = tree.mint_isolated();
     let mut table = BindingTable::new();
+    let scope = table.mint_isolated();
     let existing = table.bind_in(scope, entry("existing", 1)).unwrap();
     table.revision = u64::MAX;
-    let before = table.scope_snapshot(&tree, scope).unwrap();
-    let witness = table.scope_witness(&tree, scope);
+    let before = table.scope_snapshot(scope).unwrap();
+    let witness = table.scope_witness(scope);
     assert!(matches!(
-        table.bind_in_with_scope_snapshot(&tree, scope, entry("refused", 3)),
+        table.bind_in_with_scope_snapshot(scope, entry("refused", 3)),
         Err(BindingScopeMutationError::Selection(
             BindingPromotionError::MutationWitnessExhausted { advances: 2, .. }
         ))
     ));
     assert!(table.get(SessionVarId::from_extract(3)).is_none());
     assert!(matches!(
-        table.retire_owner_with_scope_snapshot(&tree, scope, existing),
+        table.retire_owner_with_scope_snapshot(scope, existing),
         Err(BindingPromotionError::MutationWitnessExhausted { advances: 1, .. })
     ));
     assert!(table.get(existing).is_some());
-    assert_eq!(table.scope_witness(&tree, scope), witness);
-    assert_eq!(table.scope_snapshot(&tree, scope).unwrap(), before);
+    assert_eq!(table.scope_witness(scope), witness);
+    assert_eq!(table.scope_snapshot(scope).unwrap(), before);
     assert_indexes(&table);
 }
 
 #[test]
 fn persistent_membership_roots_share_append_and_unchanged_capture_custody() {
-    let mut tree = ScopeTree::new();
-    let owner = tree.mint_isolated();
     let mut table = BindingTable::new();
+    let owner = table.mint_isolated();
     let first = table.bind_in(owner, entry("first", 1)).unwrap();
-    let old = tree.mint_isolated();
-    table.seed_detached_scope(&tree, owner, old);
+    let old = table.fork_scope(owner).unwrap();
     assert!(table.tips[&old]
         .retained
         .ptr_eq(&table.capturable_membership[&owner].retained));
     assert_eq!(table.lease_count(first), 1);
     let second = table.bind_in(owner, entry("second", 2)).unwrap();
-    let latest = tree.mint_isolated();
-    table.seed_detached_scope(&tree, owner, latest);
-    assert_eq!(table.scope_reachable_binding_ids(&tree, old), vec![first]);
+    let latest = table.fork_scope(owner).unwrap();
+    assert_eq!(table.scope_reachable_binding_ids(old), vec![first]);
     assert_eq!(
-        table.scope_reachable_binding_ids(&tree, latest),
+        table.scope_reachable_binding_ids(latest),
         vec![first, second]
     );
     assert_eq!(
@@ -319,8 +302,7 @@ fn persistent_membership_roots_share_append_and_unchanged_capture_custody() {
         "append reuses exact existing physical custody"
     );
     assert_eq!(table.lease_count(second), 1);
-    let unchanged = tree.mint_isolated();
-    table.seed_detached_scope(&tree, owner, unchanged);
+    let unchanged = table.fork_scope(owner).unwrap();
     assert!(table.tips[&unchanged]
         .retained
         .ptr_eq(&table.tips[&latest].retained));
@@ -331,39 +313,33 @@ fn persistent_membership_roots_share_append_and_unchanged_capture_custody() {
         &table.tips[&unchanged].leases,
         &table.tips[&latest].leases
     ));
-    let grandchild = tree.mint_isolated();
-    table.seed_detached_scope(&tree, old, grandchild);
+    let grandchild = table.fork_scope(old).unwrap();
     assert!(table.tips[&grandchild]
         .retained
         .ptr_eq(&table.tips[&old].retained));
-    assert_eq!(
-        table.scope_reachable_binding_ids(&tree, grandchild),
-        vec![first]
-    );
-    tree.retire(owner);
-    assert!(table.drain_scope(owner).is_empty());
+    assert_eq!(table.scope_reachable_binding_ids(grandchild), vec![first]);
+
+    assert!(table.retire_scope(owner).unwrap().bindings.is_empty());
     for scope in [old, grandchild, latest] {
-        tree.retire(scope);
-        assert!(table.drain_scope(scope).is_empty());
+        assert!(table.retire_scope(scope).unwrap().bindings.is_empty());
     }
-    tree.retire(unchanged);
-    assert_eq!(table.drain_scope(unchanged).len(), 2);
+
+    assert_eq!(table.retire_scope(unchanged).unwrap().bindings.len(), 2);
     assert!(table.capturable_membership.is_empty());
     assert_indexes(&table);
 }
 
 #[test]
 fn immutable_identity_reinsertion_is_idempotent_and_conflicts_are_atomic() {
-    let mut tree = ScopeTree::new();
-    let scope = tree.mint_isolated();
-    let foreign = tree.mint_isolated();
     let mut table = BindingTable::new();
+    let scope = table.mint_isolated();
+    let foreign = table.mint_isolated();
     let id = table.bind_in(scope, entry("answer", 1)).unwrap();
     let revision = table.mutation_revision();
-    let witness = table.scope_witness(&tree, scope);
+    let witness = table.scope_witness(scope);
     assert_eq!(table.bind_in(scope, entry("answer", 1)), Ok(id));
     assert_eq!(table.mutation_revision(), revision);
-    assert_eq!(table.scope_witness(&tree, scope), witness);
+    assert_eq!(table.scope_witness(scope), witness);
     for change in 0..8 {
         let mut changed = entry("answer", 1);
         let changed_scope = if change == 0 { foreign } else { scope };
@@ -381,56 +357,56 @@ fn immutable_identity_reinsertion_is_idempotent_and_conflicts_are_atomic() {
         }
         assert_eq!(
             table.bind_in(changed_scope, changed),
-            Err(BindingIdentityError { id })
+            Err(BindingScopeMutationError::Identity(BindingIdentityError {
+                id
+            }))
         );
         assert_eq!(table.mutation_revision(), revision);
-        assert_eq!(table.scope_witness(&tree, scope), witness);
-        assert_eq!(table.resolve_in(&tree, scope, "answer").unwrap().id, id);
-        assert!(table.resolve_in(&tree, foreign, "answer").is_none());
+        assert_eq!(table.scope_witness(scope), witness);
+        assert_eq!(table.resolve_in(scope, "answer").unwrap().id, id);
+        assert!(table.resolve_in(foreign, "answer").is_none());
         assert_indexes(&table);
     }
     table.remove_current_in(scope, "answer");
     let hidden_revision = table.mutation_revision();
     table.bind_in(scope, entry("answer", 1)).unwrap();
-    assert!(table.resolve_in(&tree, scope, "answer").is_none());
+    assert!(table.resolve_in(scope, "answer").is_none());
     assert_eq!(table.mutation_revision(), hidden_revision);
 }
 
 #[test]
 fn witnesses_follow_owner_mutations_without_invalidating_frozen_siblings() {
-    let mut tree = ScopeTree::new();
-    let parent = tree.mint_isolated();
-    let child = tree.mint_isolated();
-    let sibling = tree.mint_isolated();
     let mut table = BindingTable::new();
+    let parent = table.mint_isolated();
+    let sibling = table.mint_isolated();
     let first = table.bind_in(parent, entry("answer", 1)).unwrap();
-    table.seed_detached_scope(&tree, parent, child);
-    let frozen = table.scope_witness(&tree, child);
-    let parent_before = table.scope_witness(&tree, parent);
+    let child = table.fork_scope(parent).unwrap();
+    let frozen = table.scope_witness(child);
+    let parent_before = table.scope_witness(parent);
     table.bind_in(parent, entry("answer", 2)).unwrap();
-    assert_ne!(table.scope_witness(&tree, parent), parent_before);
-    assert_eq!(table.scope_witness(&tree, child), frozen);
+    assert_ne!(table.scope_witness(parent), parent_before);
+    assert_eq!(table.scope_witness(child), frozen);
     table.bind_in(sibling, entry("answer", 3)).unwrap();
-    assert_eq!(table.scope_witness(&tree, child), frozen);
+    assert_eq!(table.scope_witness(child), frozen);
     let leased_revision = table.mutation_revision();
     let shares = table.acquire_leases([first]);
     assert!(table.release_leases(shares).unwrap().is_empty());
     assert_eq!(table.mutation_revision(), leased_revision);
-    let child_before = table.scope_witness(&tree, child);
+    let child_before = table.scope_witness(child);
     table.remove_current_in(child, "answer");
-    assert_ne!(table.scope_witness(&tree, child), child_before);
-    let hidden = table.scope_witness(&tree, child);
+    assert_ne!(table.scope_witness(child), child_before);
+    let hidden = table.scope_witness(child);
     table.remove_current_in(child, "answer");
-    assert_eq!(table.scope_witness(&tree, child), hidden);
-    let dependency_before = table.scope_witness(&tree, child);
-    assert!(table.retain_scope_dependencies(&tree, parent, child));
-    assert_ne!(table.scope_witness(&tree, child), dependency_before);
-    let before_retirement = table.scope_witness(&tree, child);
-    table.drain_scope(parent);
-    assert_eq!(table.scope_witness(&tree, child), before_retirement);
+    assert_eq!(table.scope_witness(child), hidden);
+    let dependency_before = table.scope_witness(child);
+    assert!(table.retain_scope_dependencies(parent, child));
+    assert_ne!(table.scope_witness(child), dependency_before);
+    let before_retirement = table.scope_witness(child);
+    table.retire_scope(parent).unwrap();
+    assert_eq!(table.scope_witness(child), before_retirement);
     assert!(table.get(first).is_some());
     assert_indexes(&table);
-    table.drain_scope(child);
+    table.retire_scope(child).unwrap();
     assert!(table.get(first).is_none());
     assert_indexes(&table);
 }
@@ -438,10 +414,9 @@ fn witnesses_follow_owner_mutations_without_invalidating_frozen_siblings() {
 #[test]
 fn publication_validates_the_same_first_invalid_head_at_preflight_and_install() {
     use BindingPromotionError::{DuplicateName, MissingOrForeignBinding, NotCurrentInSource};
-    let mut tree = ScopeTree::new();
-    let source = tree.mint_isolated();
-    let target = tree.mint_isolated();
     let mut table = BindingTable::new();
+    let source = table.mint_isolated();
+    let target = table.mint_isolated();
     let hidden = table.bind_in(source, entry("x", 1)).unwrap();
     let x = table.bind_in(source, entry("x", 2)).unwrap();
     let y = table.bind_in(source, entry("y", 3)).unwrap();
@@ -471,34 +446,33 @@ fn publication_validates_the_same_first_invalid_head_at_preflight_and_install() 
                 }
             });
             assert_eq!(
-                table.validate_exact_publication_in(&tree, source, target, &ids, &[]),
+                table.validate_exact_publication_in(source, target, &ids, &[]),
                 expected,
                 "{ids:?}"
             );
             assert_eq!(
                 table
-                    .prepare_exact_publication_in(&tree, source, target, &ids, &[])
+                    .prepare_exact_publication_in(source, target, &ids, &[])
                     .map(drop),
                 expected,
                 "{ids:?}"
             );
         }
     }
-    tree.retire(target);
+    table.retire_scope(target).unwrap();
     assert_eq!(
-        table.validate_exact_publication_in(&tree, source, target, &[x], &[]),
+        table.validate_exact_publication_in(source, target, &[x], &[]),
         Err(MissingOrForeignBinding)
     );
 }
 
 #[test]
 fn promotion_and_final_release_keep_witnesses_and_indexes_complete() {
-    let mut tree = ScopeTree::new();
-    let scope = tree.mint_isolated();
-    let target = tree.mint_isolated();
     let mut table = BindingTable::new();
+    let scope = table.mint_isolated();
+    let target = table.mint_isolated();
     let id = table.bind_in(scope, entry("source", 1)).unwrap();
-    let before = table.scope_witness(&tree, target);
+    let before = table.scope_witness(target);
     let revision = table.mutation_revision();
     assert!(table
         .promote_exact_bindings_in(scope, target, &[SessionVarId::from_extract(99)])
@@ -507,24 +481,23 @@ fn promotion_and_final_release_keep_witnesses_and_indexes_complete() {
     table
         .promote_exact_bindings_in(scope, target, &[id])
         .unwrap();
-    assert_ne!(table.scope_witness(&tree, target), before);
-    table.drain_scope(scope);
+    assert_ne!(table.scope_witness(target), before);
+    table.retire_scope(scope).unwrap();
     assert!(table.get(id).is_some());
     assert_indexes(&table);
-    table.drain_scope(target);
+    table.retire_scope(target).unwrap();
     assert!(table.get(id).is_none());
     assert_indexes(&table);
 }
 
 #[test]
 fn exhausted_revisions_disable_witnesses_without_reusing_an_identity() {
-    let mut tree = ScopeTree::new();
-    let scope = tree.mint_isolated();
     let mut table = BindingTable::new();
+    let scope = table.mint_isolated();
     table.revision = u64::MAX;
     let id = table.bind_in(scope, entry("answer", 1)).unwrap();
     assert_eq!(table.mutation_revision(), None);
-    assert_eq!(table.scope_witness(&tree, scope), None);
+    assert_eq!(table.scope_witness(scope), None);
     assert_eq!(table.bind_in(scope, entry("answer", 1)), Ok(id));
     assert_eq!(table.mutation_revision(), None);
     assert_indexes(&table);
@@ -532,25 +505,20 @@ fn exhausted_revisions_disable_witnesses_without_reusing_an_identity() {
 
 #[test]
 fn frozen_exact_ids_exclude_later_ancestor_and_sibling_bindings() {
-    let mut tree = ScopeTree::new();
-    let parent = tree.mint_isolated();
-    let child = tree.mint_isolated();
-    let sibling = tree.mint_isolated();
     let mut table = BindingTable::new();
+    let parent = table.mint_isolated();
+    let sibling = table.mint_isolated();
     let parent_id = table.bind_in(parent, entry("parent", 1)).unwrap();
     let sibling_entry = entry("sibling", 2);
     let sibling_id = sibling_entry.id;
     let sibling_identity = sibling_entry.value.identity.clone();
     table.bind_in(sibling, sibling_entry).unwrap();
-    table.seed_detached_scope(&tree, parent, child);
-    let witness = table.scope_witness(&tree, child);
-    assert_eq!(table.scope_witness(&tree, child), witness);
-    assert_eq!(
-        table.scope_reachable_binding_ids(&tree, child),
-        vec![parent_id]
-    );
+    let child = table.fork_scope(parent).unwrap();
+    let witness = table.scope_witness(child);
+    assert_eq!(table.scope_witness(child), witness);
+    assert_eq!(table.scope_reachable_binding_ids(child), vec![parent_id]);
     assert!(!table
-        .scope_reachable_binding_ids(&tree, parent)
+        .scope_reachable_binding_ids(parent)
         .contains(&sibling_id));
     let mut foreign = entry("foreign", 3);
     foreign.module = SessionModule::val(Generation(1));
@@ -558,230 +526,356 @@ fn frozen_exact_ids_exclude_later_ancestor_and_sibling_bindings() {
     table.bind_in(sibling, foreign).unwrap();
     table.bind_in(parent, entry("later", 4)).unwrap();
     assert!(table
-        .resolve_exact_prepared_in(&tree, child, &sibling_identity, 1)
+        .resolve_exact_prepared_in(child, &sibling_identity, 1)
         .is_none());
-    assert_eq!(table.scope_witness(&tree, child), witness);
-    let grandchild = tree.mint_isolated();
-    table.seed_detached_scope(&tree, child, grandchild);
+    assert_eq!(table.scope_witness(child), witness);
+    let grandchild = table.fork_scope(child).unwrap();
     assert_eq!(
-        table.scope_reachable_binding_ids(&tree, grandchild),
+        table.scope_reachable_binding_ids(grandchild),
         vec![parent_id]
     );
-    let target = tree.mint_isolated();
-    let empty_parent = tree.mint_isolated();
-    table.seed_detached_scope(&tree, empty_parent, target);
-    assert!(table.retain_scope_dependencies(&tree, child, target));
-    assert_eq!(
-        table.scope_reachable_binding_ids(&tree, target),
-        vec![parent_id]
-    );
+    let empty_parent = table.mint_isolated();
+    let target = table.fork_scope(empty_parent).unwrap();
+    assert!(table.retain_scope_dependencies(child, target));
+    assert_eq!(table.scope_reachable_binding_ids(target), vec![parent_id]);
 }
 
 #[test]
-fn unseeded_witness_tracks_ancestor_frames_and_last_removal() {
-    let mut tree = ScopeTree::new();
-    let parent = tree.mint_isolated();
-    let child = tree.mint_child(parent).unwrap();
+fn fork_refuses_dead_stale_foreign_and_exhausted_before_issuance() {
     let mut table = BindingTable::new();
-    let before = table.scope_witness(&tree, child);
-    let id = table.bind_in(parent, entry("parent", 1)).unwrap();
-    let named = table.scope_witness(&tree, child);
-    assert_ne!(named, before);
-    table.remove_live(id).unwrap();
-    assert_ne!(table.scope_witness(&tree, child), named);
-    assert_indexes(&table);
-}
+    let parent = table.mint_isolated();
+    let mut other = BindingTable::new();
+    assert_eq!(other.mint_isolated(), parent);
+    let foreign = other.scope_snapshot(parent).unwrap();
+    let before = table.scope_snapshot(parent).unwrap();
+    assert_eq!(
+        table.fork_world_execution_scope(parent, &foreign),
+        Err(BindingPromotionError::UnverifiableSourceSelection)
+    );
+    let first = table.bind_in(parent, entry("first", 1)).unwrap();
+    let reader = table.fork_scope(parent).unwrap();
+    assert_eq!(reader, ScopeId(parent.0 + 1));
+    let second = table.bind_in(parent, entry("second", 2)).unwrap();
+    let next_tip = table.next_tip;
+    let revision = table.mutation_revision();
+    assert_eq!(
+        table.fork_world_execution_scope(parent, &before),
+        Err(BindingPromotionError::UnverifiableSourceSelection)
+    );
+    table.leases.insert(second, NonZeroUsize::MAX);
+    assert_eq!(
+        table.fork_scope(parent),
+        Err(BindingPromotionError::LeaseCountExhausted)
+    );
+    table.leases.remove(&second);
+    assert_eq!(table.scope_count(), 3);
+    assert_eq!(table.next_tip, next_tip);
+    assert_eq!(table.mutation_revision(), revision);
+    assert_eq!(table.lease_count(first), 1);
+    let retry = table.fork_scope(parent).unwrap();
+    assert_eq!(retry, ScopeId(reader.0 + 1));
+    assert_eq!(table.lease_count(first), 1);
+    assert_eq!(
+        table.lease_count(second),
+        1,
+        "refusal preserves the pending delta"
+    );
+    let current = table.scope_snapshot(parent).unwrap();
+    let drained = table.retire_scope(parent).unwrap();
+    assert!(table.resolve_in(parent, "second").is_none());
+    assert_eq!(
+        table.fork_scope(parent),
+        Err(BindingPromotionError::DeadScope(parent))
+    );
+    assert_eq!(
+        table.fork_world_execution_scope(parent, &current),
+        Err(BindingPromotionError::DeadScope(parent))
+    );
+    assert!(drained.bindings.is_empty());
+    assert!(table.is_live(reader));
+    assert!(table.resolve_in(reader, "second").is_none());
+    assert_eq!(table.resolve_in(retry, "second").unwrap().id, second);
 
-fn assert_projected_names(table: &BindingTable, tree: &ScopeTree, scope: ScopeId) {
-    let expected = table
-        .iter_current_in(tree, scope)
-        .into_iter()
-        .map(|(name, entry)| (name.clone(), entry.id))
-        .collect::<HashMap<_, _>>();
-    let actual = table
-        .capturable_names
-        .get(&scope)
-        .into_iter()
-        .flat_map(|names| names.iter())
-        .map(|(name, id)| (name.clone(), *id))
-        .collect::<HashMap<_, _>>();
-    assert_eq!(actual, expected);
+    assert!(table.retire_scope(reader).unwrap().bindings.is_empty());
+
+    assert_eq!(table.retire_scope(retry).unwrap().bindings.len(), 2);
+    assert!(table.is_empty());
 }
 
 #[test]
 fn persistent_name_roots_keep_hiding_and_reader_winners_exact() {
-    let mut tree = ScopeTree::new();
-    let parent = tree.mint_isolated();
-    let child = tree.mint_isolated();
     let mut table = BindingTable::new();
+    let parent = table.mint_isolated();
     let original = table.bind_in(parent, entry("answer", 1)).unwrap();
-    table.seed_detached_scope(&tree, parent, child);
+    let child = table.fork_scope(parent).unwrap();
     assert!(table.tips[&child]
-        .visible
-        .ptr_eq(&table.capturable_names[&parent]));
-    let unchanged = tree.mint_isolated();
-    table.seed_detached_scope(&tree, child, unchanged);
+        .inherited_names
+        .ptr_eq(&table.scopes[&parent].names));
+    let unchanged = table.fork_scope(child).unwrap();
     assert!(table.tips[&unchanged]
-        .visible
-        .ptr_eq(&table.tips[&child].visible));
+        .inherited_names
+        .ptr_eq(&table.tips[&child].inherited_names));
 
     let local = table.bind_in(child, entry("answer", 4)).unwrap();
-    assert_projected_names(&table, &tree, child);
-    let shadowed = tree.mint_isolated();
-    table.seed_detached_scope(&tree, child, shadowed);
-    assert_eq!(
-        table.resolve_in(&tree, shadowed, "answer").unwrap().id,
-        local
-    );
-    assert_eq!(
-        table.resolve_in(&tree, unchanged, "answer").unwrap().id,
-        original
-    );
+
+    let shadowed = table.fork_scope(child).unwrap();
+    assert_eq!(table.resolve_in(shadowed, "answer").unwrap().id, local);
+    assert_eq!(table.resolve_in(unchanged, "answer").unwrap().id, original);
 
     table.remove_current_in(child, "answer");
-    assert!(table.resolve_in(&tree, child, "answer").is_none());
-    assert_projected_names(&table, &tree, child);
-    let hidden = tree.mint_isolated();
-    table.seed_detached_scope(&tree, child, hidden);
-    assert!(table.resolve_in(&tree, hidden, "answer").is_none());
+    assert!(table.resolve_in(child, "answer").is_none());
+
+    let hidden = table.fork_scope(child).unwrap();
+    assert!(table.resolve_in(hidden, "answer").is_none());
     let newer = table.bind_in(child, entry("answer", 5)).unwrap();
-    assert_projected_names(&table, &tree, child);
-    let latest = tree.mint_isolated();
-    table.seed_detached_scope(&tree, child, latest);
-    assert_eq!(table.resolve_in(&tree, latest, "answer").unwrap().id, newer);
-    assert_eq!(
-        table.resolve_in(&tree, shadowed, "answer").unwrap().id,
-        local
-    );
-    assert!(table.resolve_in(&tree, hidden, "answer").is_none());
+
+    let latest = table.fork_scope(child).unwrap();
+    assert_eq!(table.resolve_in(latest, "answer").unwrap().id, newer);
+    assert_eq!(table.resolve_in(shadowed, "answer").unwrap().id, local);
+    assert!(table.resolve_in(hidden, "answer").is_none());
     assert!(
         table.retire_owner(newer).unwrap().evicted.is_none(),
         "latest reader keeps its exact owner"
     );
-    assert_projected_names(&table, &tree, child);
-    let restored = tree.mint_isolated();
-    table.seed_detached_scope(&tree, child, restored);
-    assert_eq!(
-        table.resolve_in(&tree, restored, "answer").unwrap().id,
-        original
-    );
-    assert_eq!(table.resolve_in(&tree, latest, "answer").unwrap().id, newer);
+
+    let restored = table.fork_scope(child).unwrap();
+    assert_eq!(table.resolve_in(restored, "answer").unwrap().id, original);
+    assert_eq!(table.resolve_in(latest, "answer").unwrap().id, newer);
     for scope in [parent, child, unchanged, shadowed, hidden, latest, restored] {
-        tree.retire(scope);
-        table.drain_scope(scope);
+        table.retire_scope(scope).unwrap();
     }
     assert!(table.is_empty());
-    assert!(table.capturable_names.is_empty());
+    assert_eq!(table.scope_count(), 1);
 }
 
 #[test]
-fn persistent_names_follow_promotion_and_legacy_ancestry() {
-    let mut tree = ScopeTree::new();
-    let parent = tree.mint_isolated();
-    let legacy = tree.mint_child(parent).unwrap();
-    let target = tree.mint_isolated();
-    let source = tree.mint_isolated();
+fn persistent_names_freeze_siblings_before_and_after_changes() {
     let mut table = BindingTable::new();
-    table.bind_in(parent, entry("answer", 10)).unwrap();
-    let legacy_id = table.bind_in(legacy, entry("answer", 2)).unwrap();
-    let before = tree.mint_isolated();
-    let preexisting = table.bind_in(before, entry("before_seed", 12)).unwrap();
-    table.seed_detached_scope(&tree, legacy, before);
-    assert_eq!(
-        table.resolve_in(&tree, before, "answer").unwrap().id,
-        legacy_id
-    );
-    assert_eq!(
-        table.resolve_in(&tree, before, "before_seed").unwrap().id,
-        preexisting
-    );
-    assert_projected_names(&table, &tree, before);
-    let extra = table
-        .bind_in(parent, entry("ancestor_progress", 11))
-        .unwrap();
-    let after = tree.mint_isolated();
-    table.seed_detached_scope(&tree, legacy, after);
-    assert!(table
-        .resolve_in(&tree, before, "ancestor_progress")
-        .is_none());
-    assert_eq!(
-        table
-            .resolve_in(&tree, after, "ancestor_progress")
-            .unwrap()
-            .id,
-        extra
-    );
-    assert_eq!(
-        table.resolve_in(&tree, after, "answer").unwrap().id,
-        legacy_id
-    );
-
-    table.seed_detached_scope(&tree, parent, target);
+    let parent = table.mint_isolated();
+    let source = table.mint_isolated();
+    let inherited = table.bind_in(parent, entry("answer", 10)).unwrap();
+    let before = table.fork_scope(parent).unwrap();
+    let before_witness = table.scope_witness(before).unwrap();
+    let extra = table.bind_in(parent, entry("progress", 11)).unwrap();
+    let target = table.fork_scope(parent).unwrap();
+    assert_eq!(table.scope_witness(before), Some(before_witness));
+    assert!(table.resolve_in(before, "progress").is_none());
+    assert_eq!(table.resolve_in(target, "progress").unwrap().id, extra);
+    assert_eq!(table.resolve_in(target, "answer").unwrap().id, inherited);
     let newer = table.bind_in(target, entry("answer", 99)).unwrap();
-    let old_reader = tree.mint_isolated();
-    table.seed_detached_scope(&tree, target, old_reader);
+    let old_reader = table.fork_scope(target).unwrap();
     let promoted = table.bind_in(source, entry("answer", 5)).unwrap();
     table
         .promote_exact_bindings_in(source, target, &[promoted])
         .unwrap();
-    assert_projected_names(&table, &tree, target);
-    let promoted_reader = tree.mint_isolated();
-    table.seed_detached_scope(&tree, target, promoted_reader);
+
+    let promoted_reader = table.fork_scope(target).unwrap();
+    assert_eq!(table.resolve_in(old_reader, "answer").unwrap().id, newer);
     assert_eq!(
-        table.resolve_in(&tree, old_reader, "answer").unwrap().id,
-        newer
-    );
-    assert_eq!(
-        table
-            .resolve_in(&tree, promoted_reader, "answer")
-            .unwrap()
-            .id,
+        table.resolve_in(promoted_reader, "answer").unwrap().id,
         promoted
     );
 
-    for scope in [
-        legacy,
-        parent,
-        target,
-        source,
-        before,
-        after,
-        old_reader,
-        promoted_reader,
-    ] {
-        tree.retire(scope);
-        table.drain_scope(scope);
+    for scope in [parent, target, source, before, old_reader, promoted_reader] {
+        table.retire_scope(scope).unwrap();
     }
     assert!(table.is_empty());
-    assert!(table.capturable_names.is_empty());
+    assert_eq!(table.scope_count(), 1);
 }
 
 #[test]
 fn local_witness_changes_for_removed_and_hidden_names_with_retained_roots() {
     for inherited in [false, true] {
-        let mut tree = ScopeTree::new();
-        let parent = tree.mint_isolated();
-        let scope = tree.mint_isolated();
         let mut table = BindingTable::new();
-        let owner = if inherited { parent } else { scope };
-        let retained = table.bind_in(owner, entry("retained", 211)).unwrap();
-        if inherited {
-            table.seed_detached_scope(&tree, parent, scope);
-        }
+        let parent = table.mint_isolated();
+        let retained = table.bind_in(parent, entry("retained", 211)).unwrap();
+        let scope = if inherited {
+            table.fork_scope(parent).unwrap()
+        } else {
+            parent
+        };
         table.bind_in(scope, entry("observation", 212)).unwrap();
-        let issued = table.scope_snapshot(&tree, scope).unwrap();
-        let cache = table.scope_witness(&tree, scope).unwrap();
-        assert_eq!(
-            table.resolve_in(&tree, scope, "retained").unwrap().id,
-            retained
-        );
+        let issued = table.scope_snapshot(scope).unwrap();
+        let cache = table.scope_witness(scope).unwrap();
+        assert_eq!(table.resolve_in(scope, "retained").unwrap().id, retained);
         table.remove_current_in(scope, "retained");
-        assert!(table.resolve_in(&tree, scope, "retained").is_none());
-        let observed = table.scope_snapshot(&tree, scope).unwrap();
+        assert!(table.resolve_in(scope, "retained").is_none());
+        let observed = table.scope_snapshot(scope).unwrap();
         assert_eq!(
             issued, observed,
             "name visibility is separate from retained roots"
         );
-        assert_ne!(cache, table.scope_witness(&tree, scope).unwrap());
+        assert_ne!(cache, table.scope_witness(scope).unwrap());
     }
+}
+
+#[test]
+fn promoted_names_are_local_for_generation_order_until_forked() {
+    let mut table = BindingTable::new();
+    let base = table.bind(entry("x", 100)).unwrap();
+    let source = table.fork_scope(ScopeId::ROOT).unwrap();
+    let target = table.fork_scope(ScopeId::ROOT).unwrap();
+    let sibling = table.fork_scope(target).unwrap();
+
+    // A new local name outranks any inherited generation.
+    let promoted = table.bind_in(source, entry("x", 80)).unwrap();
+    let prepared = table
+        .prepare_exact_publication_in(source, target, &[promoted], &[])
+        .unwrap();
+    let projected = prepared.names.after.clone();
+    let projection = table.prepared_promotion_projection(&prepared).unwrap();
+    let selected = projection
+        .visible_changes()
+        .map(|(_, winner)| {
+            let winner = winner.unwrap();
+            (winner.id, winner.scope)
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(selected, [(promoted, source)]);
+    assert_eq!(table.scope_binding_count(target), 0);
+    table.reserve_promotion(prepared).unwrap().commit();
+    assert!(projected.ptr_eq(&table.scopes[&target].names));
+    assert_eq!(table.scope_binding_count(target), 1);
+
+    // An older resumed bind loses to a promotion in this receiving scope.
+    // The same promotion is inherited by its reader, so a lower generation
+    // there can still shadow it.
+    let older = table.bind_in(target, entry("x", 70)).unwrap();
+    assert_eq!(table.resolve_in(target, "x").unwrap().id, promoted);
+    assert_eq!(
+        table.validate_exact_publication_in(target, sibling, &[older], &[]),
+        Err(BindingPromotionError::NotCurrentInSource)
+    );
+    assert_eq!(
+        table.validate_exact_publication_in(target, sibling, &[promoted], &[]),
+        Err(BindingPromotionError::MissingOrForeignBinding)
+    );
+    let reader = table.fork_scope(target).unwrap();
+    assert_eq!(table.scope_binding_count(reader), 0);
+    let local = table.bind_in(reader, entry("x", 30)).unwrap();
+    assert_eq!(table.resolve_in(reader, "x").unwrap().id, local);
+    let latest = table.bind_in(reader, entry("x", 31)).unwrap();
+    assert_eq!(table.resolve_in(reader, "x").unwrap().id, latest);
+    assert_eq!(table.scope_binding_count(reader), 1);
+    table.retire_owner(latest).unwrap();
+    assert_eq!(table.scope_binding_count(reader), 0);
+    assert_eq!(table.resolve_in(reader, "x").unwrap().id, promoted);
+    assert!(table.scope_reachable_binding_ids(reader).contains(&local));
+
+    table.remove_current_in(target, "x");
+    table.retire_owner(older).unwrap();
+    assert!(table.resolve_in(target, "x").is_none());
+    let fresh = table.fork_scope(target).unwrap();
+    assert!(table.resolve_in(fresh, "x").is_none());
+    assert_eq!(table.resolve_in(sibling, "x").unwrap().id, base);
+    assert_eq!(table.resolve_in(reader, "x").unwrap().id, promoted);
+    for scope in [target, source, sibling, reader, fresh] {
+        table.retire_scope(scope).unwrap();
+    }
+    assert_eq!(table.resolve("x").unwrap().id, base);
+    assert_eq!(table.len(), 1);
+}
+
+#[test]
+fn only_issued_scopes_can_bind_prepare_or_publish_even_when_empty() {
+    let mut table = BindingTable::new();
+    let root = ScopeId::ROOT;
+    let value = table.bind(entry("x", 1)).unwrap();
+    let root_view = table.scope_snapshot(root).unwrap();
+    let root_witness = table.scope_witness(root);
+    let unissued = ScopeId(table.next_scope);
+    let initial_revision = table.mutation_revision();
+    assert_eq!(table.scope_count(), 1);
+    assert!(table.is_live(root));
+    assert!(table.retire_scope(root).is_none());
+    assert!(table.retire_scope(unissued).is_none());
+    assert_eq!(table.mutation_revision(), initial_revision);
+    assert_eq!(table.resolve("x").unwrap().id, value);
+
+    fn assert_dead(table: &mut BindingTable, scope: ScopeId, value: SessionVarId) {
+        let revision = table.mutation_revision();
+        let count = table.scope_count();
+        let dead = BindingPromotionError::DeadScope(scope);
+        assert!(!table.is_live(scope));
+        assert!(table.scope_witness(scope).is_none());
+        assert!(table.scope_snapshot(scope).is_err());
+        assert!(table.resolve_in(scope, "x").is_none());
+        assert!(table.iter_current_in(scope).is_empty());
+        assert!(table.scope_reachable_binding_ids(scope).is_empty());
+        assert_eq!(table.fork_scope(scope), Err(dead));
+        assert_eq!(
+            table.bind_in(scope, entry("x", 2)),
+            Err(BindingScopeMutationError::Selection(dead))
+        );
+        assert_eq!(
+            table.bind_in_with_scope_snapshot(scope, entry("x", 3)),
+            Err(BindingScopeMutationError::Selection(dead))
+        );
+        assert_eq!(
+            table
+                .prepare_declaration_binding_changes_in(scope, &[])
+                .map(drop),
+            Err(dead)
+        );
+        for (source, target) in [(scope, ScopeId::ROOT), (ScopeId::ROOT, scope)] {
+            assert_eq!(
+                table
+                    .prepare_exact_publication_in(source, target, &[], &[])
+                    .map(drop),
+                Err(BindingPromotionError::MissingOrForeignBinding)
+            );
+        }
+        assert_eq!(
+            table
+                .prepare_exact_publication_in(ScopeId::ROOT, scope, &[value], &[])
+                .map(drop),
+            Err(BindingPromotionError::MissingOrForeignBinding)
+        );
+        assert_eq!(table.scope_count(), count);
+        assert_eq!(table.mutation_revision(), revision);
+        assert_eq!(table.len(), 1);
+    }
+
+    assert_dead(&mut table, unissued, value);
+    let scope = table.mint_isolated();
+    assert_eq!(scope, unissued);
+    assert_eq!(table.scope_count(), 2);
+    assert!(table.is_live(scope));
+    assert!(table.scope_snapshot(scope).unwrap().dependencies.is_empty());
+    assert!(table.resolve_in(scope, "x").is_none());
+    let promotion = table
+        .prepare_exact_publication_in(root, scope, &[value], &[])
+        .unwrap();
+    let declaration = table
+        .prepare_declaration_binding_changes_in(scope, &[])
+        .unwrap();
+    let empty = table.retire_scope(scope).unwrap();
+    assert!(empty.bindings.is_empty() && empty.source_instances.is_empty());
+    let retired_revision = table.mutation_revision();
+    assert!(table.retire_scope(scope).is_none());
+    assert!(matches!(
+        table.prepared_promotion_projection(&promotion),
+        Err(BindingPromotionError::StaleOrForeignPromotion)
+    ));
+    assert!(matches!(
+        table.reserve_promotion(promotion),
+        Err(BindingPromotionError::StaleOrForeignPromotion)
+    ));
+    assert!(matches!(
+        table.reserve_declaration(None, declaration),
+        Err(BindingPromotionError::UnverifiableSourceSelection)
+    ));
+    assert_eq!(table.mutation_revision(), retired_revision);
+    assert_eq!(table.lease_count(value), 0);
+    assert_dead(&mut table, scope, value);
+    let fresh = table.fork_scope(root).unwrap();
+    assert!(fresh > scope);
+    assert!(!table.is_live(scope));
+    assert_eq!(table.resolve_in(fresh, "x").unwrap().id, value);
+    assert_eq!(table.scope_snapshot(root).unwrap(), root_view);
+    assert_eq!(table.scope_witness(root), root_witness);
+    assert_eq!(table.scope_count(), 2);
+    assert!(table.retire_scope(fresh).unwrap().bindings.is_empty());
+    assert_eq!(table.scope_count(), 1);
+    assert_eq!(table.lease_count(value), 0);
 }

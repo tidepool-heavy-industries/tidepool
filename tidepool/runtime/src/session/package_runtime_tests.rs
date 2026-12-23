@@ -91,8 +91,7 @@ fn staged_program_facts_survive_support_race_and_refused_publication() {
     let plan =
         ClosedInstantiationPlan::prepare(&compiled, &session.certified_image_registry()).unwrap();
     let origin = super::super::resident::CapturedSourceOrigin::from_runtime_targets(&targets);
-    let scopes =
-        std::array::from_fn::<_, 3, _>(|_| session.mint_detached_scope(ScopeId::ROOT).unwrap());
+    let scopes = std::array::from_fn::<_, 3, _>(|_| session.fork_scope(ScopeId::ROOT).unwrap());
     let leases = scopes.map(|scope| session.prepared_lexical_scope_lease(scope).unwrap());
     let settled = session
         .with_source_compiler_transaction(
@@ -131,7 +130,6 @@ fn staged_program_facts_survive_support_race_and_refused_publication() {
                             &resolved.instantiation,
                             &resolved.sources,
                             &session.bindings,
-                            &session.scopes,
                             scope,
                         )
                         .unwrap();
@@ -172,10 +170,7 @@ fn staged_program_facts_survive_support_race_and_refused_publication() {
                 );
                 session.retire_scope(refused.scope);
                 let before_metadata = session.session_table().clone();
-                let before_first = session
-                    .bindings
-                    .scope_snapshot(&session.scopes, first.scope)
-                    .unwrap();
+                let before_first = session.bindings.scope_snapshot(first.scope).unwrap();
                 let refusal = match session.finish_certified_turn_in(
                     refused.scope,
                     None,
@@ -195,10 +190,7 @@ fn staged_program_facts_survive_support_race_and_refused_publication() {
                 );
                 assert_eq!(session.session_table(), &before_metadata);
                 assert_eq!(
-                    session
-                        .bindings
-                        .scope_snapshot(&session.scopes, first.scope)
-                        .unwrap(),
+                    session.bindings.scope_snapshot(first.scope).unwrap(),
                     before_first
                 );
                 for program in refused_programs {
@@ -255,7 +247,7 @@ fn staged_program_facts_survive_support_race_and_refused_publication() {
                 }
                 let source_handles = [first.scope, second.scope]
                     .into_iter()
-                    .flat_map(|scope| session.bindings.source_instances_in(&session.scopes, scope))
+                    .flat_map(|scope| session.bindings.source_instances_in(scope))
                     .map(|lease| lease.handle())
                     .collect::<Vec<_>>();
                 assert!(!source_handles.is_empty());
@@ -318,17 +310,14 @@ fn sibling_native_slot_install_refuses_recorded_vacancy_then_reuses_live_group()
     );
     let plan = super::super::prepared::ClosedInstantiationPlan::restrict(plan).unwrap();
     let origin = super::super::resident::CapturedSourceOrigin::from_runtime_targets(&targets);
-    let admitted = session
-        .bindings
-        .scope_snapshot(&session.scopes, ScopeId::ROOT)
-        .unwrap();
+    let admitted = session.bindings.scope_snapshot(ScopeId::ROOT).unwrap();
     let a = session
-        .mint_world_execution_scope(ScopeId::ROOT, &admitted)
+        .fork_world_execution_scope(ScopeId::ROOT, &admitted)
         .unwrap();
     let b = session
-        .mint_world_execution_scope(ScopeId::ROOT, &admitted)
+        .fork_world_execution_scope(ScopeId::ROOT, &admitted)
         .unwrap();
-    let isolated = session.mint_detached_scope(ScopeId::ROOT).unwrap();
+    let isolated = session.fork_scope(ScopeId::ROOT).unwrap();
     let a_lease = session.prepared_lexical_scope_lease(a).unwrap();
     let b_lease = session.prepared_lexical_scope_lease(b).unwrap();
     let isolated_lease = session.prepared_lexical_scope_lease(isolated).unwrap();
@@ -344,17 +333,14 @@ fn sibling_native_slot_install_refuses_recorded_vacancy_then_reuses_live_group()
                 session.admit_source_lease(b_lease.clone()).unwrap();
                 session.admit_source_lease(isolated_lease.clone()).unwrap();
                 let stale = session.resolve_closed_turn_in(a, &plan, &origin).unwrap();
-                let before_a = session.bindings.scope_snapshot(&session.scopes, a).unwrap();
+                let before_a = session.bindings.scope_snapshot(a).unwrap();
                 let (b_program, _, _) = session
                     .install_closed_turn_in(b, compiled.table(), &plan, &origin)
                     .unwrap()
                     .into_parts();
                 let native_groups = |session: &PersistentSession, scope| {
                     let mut groups = BTreeMap::new();
-                    for lease in session
-                        .bindings
-                        .selected_source_instances_in(&session.scopes, scope)
-                    {
+                    for lease in session.bindings.selected_source_instances_in(scope) {
                         let old = groups.insert(lease.binding_key(), lease.instance());
                         assert!(
                             old.is_none_or(|old| old == lease.instance()),
@@ -406,10 +392,7 @@ fn sibling_native_slot_install_refuses_recorded_vacancy_then_reuses_live_group()
                     residency,
                     "stale vacancy refuses before batch staging"
                 );
-                assert_eq!(
-                    session.bindings.scope_snapshot(&session.scopes, a).unwrap(),
-                    before_a
-                );
+                assert_eq!(session.bindings.scope_snapshot(a).unwrap(), before_a);
                 assert_eq!(session.persistent_roots_count(), roots);
                 assert_eq!(session.session_table(), &table);
                 let (a_program, _, _) = session
@@ -430,13 +413,13 @@ fn sibling_native_slot_install_refuses_recorded_vacancy_then_reuses_live_group()
                         "fresh resolution must select the exact live sibling group"
                     );
                 }
-                let captured = session.mint_detached_scope(b).unwrap();
+                let captured = session.fork_scope(b).unwrap();
                 let captured_lease = session.prepared_lexical_scope_lease(captured).unwrap();
                 session.admit_source_lease(captured_lease.clone()).unwrap();
                 let current = |session: &PersistentSession, scope| {
                     session
                         .bindings
-                        .native_domain_selection_in(&session.scopes, scope)
+                        .native_domain_selection_in(scope)
                         .unwrap()
                         .current()
                 };
@@ -493,7 +476,7 @@ fn sibling_native_slot_install_refuses_recorded_vacancy_then_reuses_live_group()
     );
     let retained = session
         .bindings
-        .selected_source_instances_in(&session.scopes, captured)
+        .selected_source_instances_in(captured)
         .into_iter()
         .map(|lease| (lease.binding_key(), lease.instance()))
         .collect::<BTreeMap<_, _>>();

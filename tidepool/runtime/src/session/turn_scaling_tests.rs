@@ -2721,7 +2721,7 @@ fn growing_prefix_with_publication(prefix: usize, baseline: usize, durable: bool
     };
     let mut persistent =
         PersistentSession::with_image_registry(Some(lib), 1024 * 1024, images.clone());
-    let public = persistent.mint_scope(ScopeId::ROOT).unwrap();
+    let public = persistent.fork_scope(ScopeId::ROOT).unwrap();
     let _public_source = persistent.adopt_initial_notebook_scope(public).unwrap();
     let mut resident =
         ResidentSession::from_persistent_for_test(frunk::HNil, QuietOutput, persistent);
@@ -2887,7 +2887,7 @@ fn guarded_integer_capture_rejects_wrong_native_result() {
     .with_validation_include(effects.include_paths().to_vec());
     let mut persistent =
         PersistentSession::with_image_registry(Some(lib), 1024 * 1024, images.clone());
-    let public = persistent.mint_scope(ScopeId::ROOT).unwrap();
+    let public = persistent.fork_scope(ScopeId::ROOT).unwrap();
     let _public_source = persistent.adopt_initial_notebook_scope(public).unwrap();
     let mut resident =
         ResidentSession::from_persistent_for_test(frunk::HNil, QuietOutput, persistent);
@@ -3039,7 +3039,7 @@ fn resident_capture_cells(
     };
     let mut persistent =
         PersistentSession::with_image_registry(Some(lib), 1024 * 1024, images.clone());
-    let public = persistent.mint_scope(ScopeId::ROOT).unwrap();
+    let public = persistent.fork_scope(ScopeId::ROOT).unwrap();
     let _public_source = persistent.adopt_initial_notebook_scope(public).unwrap();
     let mut resident =
         ResidentSession::from_persistent_for_test(frunk::HNil, QuietOutput, persistent);
@@ -3202,7 +3202,7 @@ fn simple_cell_vertical(
     .with_validation_include(effects.include_paths().to_vec());
     let mut persistent =
         PersistentSession::with_image_registry(Some(lib), 1024 * 1024, images.clone());
-    let public = persistent.mint_scope(ScopeId::ROOT).unwrap();
+    let public = persistent.fork_scope(ScopeId::ROOT).unwrap();
     let _public_source = persistent.adopt_initial_notebook_scope(public).unwrap();
     let mut resident =
         ResidentSession::from_persistent_for_test(frunk::HNil, QuietOutput, persistent);
@@ -3257,7 +3257,7 @@ fn generic_program_admission_preserves_delayed_capture_prefix() {
     .with_validation_include(effects.include_paths().to_vec());
     let mut persistent =
         PersistentSession::with_image_registry(Some(lib), 1024 * 1024, images.clone());
-    let public = persistent.mint_scope(ScopeId::ROOT).unwrap();
+    let public = persistent.fork_scope(ScopeId::ROOT).unwrap();
     let _public_source = persistent.adopt_initial_notebook_scope(public).unwrap();
     let mut resident =
         ResidentSession::from_persistent_for_test(frunk::HNil, QuietOutput, persistent);
@@ -3387,7 +3387,7 @@ fn following_declaration_retains_original_native_binding_inventory() {
     .with_validation_include(effects.include_paths().to_vec());
     let mut persistent =
         PersistentSession::with_image_registry(Some(lib), 1024 * 1024, images.clone());
-    let public = persistent.mint_scope(ScopeId::ROOT).unwrap();
+    let public = persistent.fork_scope(ScopeId::ROOT).unwrap();
     let _public_source = persistent.adopt_initial_notebook_scope(public).unwrap();
     let mut resident =
         ResidentSession::from_persistent_for_test(frunk::HNil, QuietOutput, persistent);
@@ -3519,7 +3519,7 @@ fn following_declaration_publishes_current_source_selected_originals() {
     .with_validation_include(effects.include_paths().to_vec());
     let mut persistent =
         PersistentSession::with_image_registry(Some(lib), 1024 * 1024, images.clone());
-    let public = persistent.mint_scope(ScopeId::ROOT).unwrap();
+    let public = persistent.fork_scope(ScopeId::ROOT).unwrap();
     let _public_source = persistent.adopt_initial_notebook_scope(public).unwrap();
     let mut resident =
         ResidentSession::from_persistent_for_test(frunk::HNil, QuietOutput, persistent);
@@ -3626,7 +3626,7 @@ fn same_cell_authored_import_retains_completed_quasiquote_support() {
     .with_validation_include(effects.include_paths().to_vec());
     let mut persistent =
         PersistentSession::with_image_registry(Some(lib), 1024 * 1024, images.clone());
-    let public = persistent.mint_scope(ScopeId::ROOT).unwrap();
+    let public = persistent.fork_scope(ScopeId::ROOT).unwrap();
     let _public_source = persistent.adopt_initial_notebook_scope(public).unwrap();
     let mut resident =
         ResidentSession::from_persistent_for_test(frunk::HNil, QuietOutput, persistent);
@@ -3711,7 +3711,7 @@ fn following_cells_reprove_template_imports_of_retained_rich_originals() {
     .with_validation_include(effects.include_paths().to_vec());
     let mut persistent =
         PersistentSession::with_image_registry(Some(lib), 1024 * 1024, images.clone());
-    let public = persistent.mint_scope(ScopeId::ROOT).unwrap();
+    let public = persistent.fork_scope(ScopeId::ROOT).unwrap();
     let _public_source = persistent.adopt_initial_notebook_scope(public).unwrap();
     let mut resident =
         ResidentSession::from_persistent_for_test(frunk::HNil, QuietOutput, persistent);
@@ -3791,7 +3791,7 @@ fn same_cell_private_support_survives_late_type_error_retry() {
     .with_validation_include(effects.include_paths().to_vec());
     let mut persistent =
         PersistentSession::with_image_registry(Some(lib), 1024 * 1024, images.clone());
-    let public = persistent.mint_scope(ScopeId::ROOT).unwrap();
+    let public = persistent.fork_scope(ScopeId::ROOT).unwrap();
     let _public_source = persistent.adopt_initial_notebook_scope(public).unwrap();
     let mut resident =
         ResidentSession::from_persistent_for_test(frunk::HNil, QuietOutput, persistent);
@@ -3866,7 +3866,7 @@ fn following_cells_preserve_quoted_template_original_without_lexical_promotion()
     .with_validation_include(effects.include_paths().to_vec());
     let mut persistent =
         PersistentSession::with_image_registry(Some(lib), 1024 * 1024, images.clone());
-    let public = persistent.mint_scope(ScopeId::ROOT).unwrap();
+    let public = persistent.fork_scope(ScopeId::ROOT).unwrap();
     let _public_source = persistent.adopt_initial_notebook_scope(public).unwrap();
     let mut resident =
         ResidentSession::from_persistent_for_test(frunk::HNil, QuietOutput, persistent);
@@ -4091,7 +4091,7 @@ fn private_authored_projection_retains_exact_live_binding_before_publication() {
         .unwrap();
     let mut persistent =
         PersistentSession::with_image_registry(Some(lib), 1024 * 1024, images.clone());
-    let public = persistent.mint_scope(ScopeId::ROOT).unwrap();
+    let public = persistent.fork_scope(ScopeId::ROOT).unwrap();
     let _public_source = persistent.adopt_initial_notebook_scope(public).unwrap();
     let mut resident =
         ResidentSession::from_persistent_for_test(frunk::HNil, QuietOutput, persistent);
@@ -4157,7 +4157,7 @@ fn ordinary_exact_scope_retains_transitive_original_binding_capture() {
         .unwrap();
     let mut persistent =
         PersistentSession::with_image_registry(Some(lib), 1024 * 1024, images.clone());
-    let public = persistent.mint_scope(ScopeId::ROOT).unwrap();
+    let public = persistent.fork_scope(ScopeId::ROOT).unwrap();
     let _public_source = persistent.adopt_initial_notebook_scope(public).unwrap();
     let mut resident =
         ResidentSession::from_persistent_for_test(frunk::HNil, QuietOutput, persistent);
@@ -4553,7 +4553,7 @@ fn checked_cell_retained_policy_reuses_finalized_dependencies() {
     .with_validation_include(effects.include_paths().to_vec());
     let mut persistent =
         PersistentSession::with_image_registry(Some(lib), 1024 * 1024, images.clone());
-    let public = persistent.mint_scope(ScopeId::ROOT).unwrap();
+    let public = persistent.fork_scope(ScopeId::ROOT).unwrap();
     let _public_source = persistent.adopt_initial_notebook_scope(public).unwrap();
     let mut resident =
         ResidentSession::from_persistent_for_test(frunk::HNil, QuietOutput, persistent);
@@ -4699,7 +4699,7 @@ fn checked_cell_retained_imports_preserve_value_callable_and_generation() {
     .with_validation_include(effects.include_paths().to_vec());
     let mut persistent =
         PersistentSession::with_image_registry(Some(lib), 1024 * 1024, images.clone());
-    let public = persistent.mint_scope(ScopeId::ROOT).unwrap();
+    let public = persistent.fork_scope(ScopeId::ROOT).unwrap();
     let _public_source = persistent.adopt_initial_notebook_scope(public).unwrap();
     let mut resident =
         ResidentSession::from_persistent_for_test(frunk::HNil, QuietOutput, persistent);
@@ -4909,7 +4909,7 @@ fn later_cells_retain_more_than_128_distinct_value_owners() {
     .with_validation_include(effects.include_paths().to_vec());
     let mut persistent =
         PersistentSession::with_image_registry(Some(lib), 1024 * 1024, images.clone());
-    let public = persistent.mint_scope(ScopeId::ROOT).unwrap();
+    let public = persistent.fork_scope(ScopeId::ROOT).unwrap();
     let _public_source = persistent.adopt_initial_notebook_scope(public).unwrap();
     let mut resident =
         ResidentSession::from_persistent_for_test(frunk::HNil, QuietOutput, persistent);
@@ -5093,7 +5093,7 @@ mod durable_measurements {
         let public = if child_root.is_some() {
             persistent.recover_public_scope(&owner).unwrap()
         } else {
-            persistent.mint_scope(ScopeId::ROOT).unwrap()
+            persistent.fork_scope(ScopeId::ROOT).unwrap()
         };
         let _public_source = persistent.adopt_initial_notebook_scope(public).unwrap();
         let mut resident =

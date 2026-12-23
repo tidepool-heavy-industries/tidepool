@@ -1,50 +1,19 @@
-//! Session binding table — the bridge GHC already uses, made concrete.
+//! A session binding has two halves keyed by a [`SessionVarId`]. GHC emits
+//! its type into a generation-specific `Tidepool.Session.Val.G<g>` interface.
+//! The resident machine supplies the rooted [`BoundValue`] for the same id.
 //!
-//! GHCi splits a binding's identity into a *type* half (`ic_tythings`) and a
-//! *value* half (the linker's `closure_env`), keyed by one `Name`. Our
-//! [`BindingTable`] is exactly that bridge: keyed by one [`SessionVarId`], the
-//! type half is the thin `Tidepool.Session.Val.G<g>` interface on disk (GHC's generated module)
-//! and the value half is the live, GC-rooted [`BoundValue`] in the resident
-//! machine's heap (the JIT's managed storage).
+//! Each scope reads one persistent name map. A fork shares its parent's
+//! effective map as the new scope's immutable base. Local writes and
+//! declaration masks change only the receiving scope's map. Promotion places
+//! a binding in the receiving scope without changing its defining owner.
 //!
-//! ## The two-layer shape (domain model §4)
+//! Exact membership includes shadowed generations. Compiled fragments keep
+//! resolving their original ids across name changes, and readers, reservations
+//! and promotions lease storage independently. Sharing a machine handle never
+//! widens another scope's membership.
 //!
-//! A mutable `name → SessionVarId` map (`current`) over a retained set of
-//! `SessionVarId → BindingEntry` (`live`). Rebinding a name mints a *fresh*
-//! `SessionVarId` (a new `Val.G<g'>` module → a new `stableVarId`) and repoints
-//! only `current`, so old roots stay reachable from captures in
-//! already-compiled fragments and the `DataConTable::insert_checked` collision
-//! guard is structurally never tripped: the gen-versioned module name yields a
-//! fresh, collision-free `0xFE` external id per (re)bind, and the structured
-//! type lives in the `.hi`, not a string. The `var_id` is minted by the
-//! Haskell extract (`Translate.stableVarId`) and stored here verbatim (see
-//! [`SessionVarId`]).
-//!
-//! A binding has one direct owner. Frozen readers, explicit reservations and
-//! promotions lease exact identities independently. Sharing a machine handle
-//! never widens another scope's binding membership.
-//!
-//! ## Scope frames and immutable tips
-//!
-//! The shadowing layer is one frame PER SCOPE ([`ScopeId`]), not one map for
-//! the session: `current: ScopeId → (name → newest id)`. `live` stays FLAT and
-//! globally keyed by [`SessionVarId`] — ids are globally unique, and every
-//! id-keyed read ([`BindingTable::get`], [`BindingTable::seed_external_env`],
-//! [`BindingTable::live_modules`]) therefore resolves a scoped binding with no
-//! change at all.
-//!
-//! A newly minted inheriting scope captures a flattened immutable tip of the
-//! values visible from its parent. Later parent rebindings cannot leak into
-//! the child. The child retains those entries through root leases and writes
-//! new bindings only to its own mutable frame.
-//!
-//! Every no-arg method means [`ScopeId::ROOT`], the flat session, and keeps its
-//! exact pre-C2 behavior: `bind(e) == bind_in(ROOT, e)`, `resolve(n) ==
-//! resolve_in(_, ROOT, n)`, and `iter_current()` is the ROOT frame. The scoped
-//! siblings take the [`ScopeTree`] as a PARAMETER rather than owning one: the
-//! persistent declaration environment keys off the same [`ScopeId`]s, so exactly one tree exists per
-//! session (`PersistentSession::scopes`). This table stores handle identities;
-//! their owning machine resolves them when a program imports or evaluates a value.
+//! The table owns scope identity, liveness and retirement. No-argument
+//! methods refer to the permanent [`ScopeId::ROOT`].
 
 use std::collections::{HashMap, HashSet};
 use std::num::NonZeroUsize;
@@ -55,7 +24,7 @@ use rpds::{HashTrieMapSync, HashTrieSetSync};
 use tidepool_repr::{BindingName, SessionModule, SessionVarId};
 
 use crate::prepared_program::{GroupInstanceId, NativeInstanceLease};
-use crate::scope::{ScopeId, ScopeTree};
+use crate::scope::ScopeId;
 
 /// Identity of one immutable value-binding view captured for a child scope.
 ///
@@ -64,21 +33,43 @@ use crate::scope::{ScopeId, ScopeTree};
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct BindingTipId(pub u64);
 
-/// A scope observes its mutable lookup frames and its immutable inherited tip.
+/// A fork's inherited tip is fixed, so only its own revision can change.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BindingScopeWitness {
-    inherited: Option<BindingTipId>,
-    frames: Vec<(ScopeId, u64)>,
+    scope: ScopeId,
+    revision: u64,
 }
+
+#[derive(Clone, Debug)]
+struct SnapshotOrigin {
+    table: Weak<()>,
+    scope: ScopeId,
+}
+
+impl PartialEq for SnapshotOrigin {
+    fn eq(&self, other: &Self) -> bool {
+        self.scope == other.scope && self.table.ptr_eq(&other.table)
+    }
+}
+
+impl Eq for SnapshotOrigin {}
 
 /// Selection and custody are local to a root or captured frame. Replacing
 /// its revision discards validation. No snapshot or lease is retained.
+#[derive(Default)]
 struct ScopeRevision {
     number: u64,
     checked_after_removal: AtomicU64,
 }
 
-#[derive(Debug)]
+/// One record per live scope, even when no names are visible.
+#[derive(Default)]
+struct ScopeState {
+    names: ScopeNames,
+    revision: ScopeRevision,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BindingScopeMutationError {
     Identity(BindingIdentityError),
     Selection(BindingPromotionError),
@@ -100,6 +91,7 @@ impl From<BindingPromotionError> for BindingScopeMutationError {
 /// publication. Cache revisions do not participate in this proof.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BindingScopeSnapshot {
+    origin: SnapshotOrigin,
     inherited: Option<BindingTipId>,
     dependencies: HashTrieSetSync<SessionVarId>,
     selection: SourceSelectionView,
@@ -113,6 +105,7 @@ pub struct BindingIdentityError {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BindingPromotionError {
+    DeadScope(ScopeId),
     MissingOrForeignBinding,
     NotCurrentInSource,
     DuplicateName,
@@ -175,12 +168,10 @@ impl PreparedBindingPromotion {
     }
 }
 
-/// Borrowed projection of only names touched by this exact prepared commit.
-/// Each selection is the actual post-removal visible owner, including lexical
-/// fallback. Definition scope remains on the entry; target scope is separate.
+/// Borrowed view of the prepared root for the touched names. Each entry
+/// retains its definition scope even when placed in another scope.
 pub struct PreparedPromotionProjection<'a> {
     table: &'a BindingTable,
-    tree: &'a ScopeTree,
     prepared: &'a PreparedBindingPromotion,
     witness: BindingScopeWitness,
 }
@@ -193,7 +184,7 @@ impl<'a> PreparedPromotionProjection<'a> {
     pub fn visible_changes(
         &self,
     ) -> impl Iterator<Item = (&'a BindingName, Option<&'a BindingEntry>)> + '_ {
-        self.prepared.names.visible_changes(self.table, self.tree)
+        self.prepared.names.visible_changes(self.table)
     }
 
     /// Exact custody selected by this prepared promotion, including hidden
@@ -215,10 +206,8 @@ impl<'a> PreparedPromotionProjection<'a> {
         self,
     ) -> Result<(BindingScopeWitness, BindingScopeSnapshot), BindingPromotionError> {
         let scope = self.target_scope();
-        self.table
-            .validate_source_domain_selection_in(self.tree, scope)?;
+        self.table.validate_source_domain_selection_in(scope)?;
         let snapshot = self.table.build_scope_snapshot(
-            self.tree,
             scope,
             Some(&self.prepared.custody),
             self.prepared.selection.clone(),
@@ -253,7 +242,6 @@ struct BindingPreparationBaseline {
 /// origin followed by this declaration delta. No binding inventory is captured.
 pub struct PreparedDeclarationProjection<'a> {
     table: &'a BindingTable,
-    tree: &'a ScopeTree,
     changes: &'a PreparedDeclarationBindingChanges,
     origin: Option<&'a PreparedSourceOwnerOrigin>,
     witness: BindingScopeWitness,
@@ -274,7 +262,6 @@ impl<'a> PreparedDeclarationProjection<'a> {
         self,
     ) -> Result<(BindingScopeWitness, BindingScopeSnapshot), BindingPromotionError> {
         let snapshot = self.table.prepared_scope_snapshot_in(
-            self.tree,
             self.target_scope(),
             self.origin,
             Some(self.changes),
@@ -285,7 +272,7 @@ impl<'a> PreparedDeclarationProjection<'a> {
     pub fn visible_changes(
         &self,
     ) -> impl Iterator<Item = (&'a BindingName, Option<&'a BindingEntry>)> + '_ {
-        self.changes.names.visible_changes(self.table, self.tree)
+        self.changes.names.visible_changes(self.table)
     }
 }
 
@@ -345,36 +332,52 @@ impl<'a> ReservedDeclaration<'a> {
     }
 }
 
+/// The scope that installed a name controls generation comparisons. The
+/// defining scope on `BindingEntry` instead identifies the original owner.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct NamePlacement {
+    placed_in: ScopeId,
+    binding: SessionVarId,
+}
+
+type ScopeNames = HashTrieMapSync<BindingName, NamePlacement>;
+
 struct PreparedNameChanges {
     scope: ScopeId,
-    writes: Vec<(BindingName, SessionVarId)>,
-    removals: Vec<BindingName>,
-    removal_set: HashSet<BindingName>,
-    hidden_additions: Vec<BindingName>,
-    new_current: Option<HashMap<BindingName, SessionVarId>>,
-    new_hidden: Option<HashSet<BindingName>>,
-    projection: Option<HashTrieMapSync<BindingName, SessionVarId>>,
+    after: ScopeNames,
+    touched: Vec<BindingName>,
     changes: usize,
 }
 
 impl PreparedNameChanges {
+    /// Declaration masks win over writes to the same name. Report every
+    /// touched name once, including a mask that found no visible value.
+    fn mask(&mut self, removed: &[String]) {
+        if removed.is_empty() {
+            return;
+        }
+        let mut masks: HashSet<_> = removed.iter().map(String::as_str).collect();
+        self.touched.retain(|name| !masks.contains(name.0.as_str()));
+        for name in removed {
+            if masks.remove(name.as_str()) {
+                let key = BindingName(name.clone());
+                self.changes += usize::from(self.after.remove_mut(&key));
+                self.touched.push(key);
+            }
+        }
+    }
+
     fn visible_changes<'a>(
         &'a self,
         table: &'a BindingTable,
-        tree: &'a ScopeTree,
     ) -> impl Iterator<Item = (&'a BindingName, Option<&'a BindingEntry>)> + 'a {
-        self.writes
-            .iter()
-            .filter(|(name, _)| !self.removal_set.contains(name))
-            .map(|(name, id)| (name, table.live.get(id)))
-            .chain(self.removals.iter().map(move |name| {
-                let selected = if table.tips.contains_key(&self.scope) {
-                    None
-                } else {
-                    table.resolve_frame_name_in(tree, self.scope, name, false)
-                };
-                (name, selected)
-            }))
+        self.touched.iter().map(|name| {
+            let winner = self
+                .after
+                .get(name)
+                .map(|placement| &table.live[&placement.binding]);
+            (name, winner)
+        })
     }
 }
 
@@ -495,9 +498,10 @@ pub(crate) mod source_selections;
 use source_selections::{PreparedSourceSelectionReplacement, SourceSelections};
 pub use source_selections::{WorldNativeDomainRetirement, WorldNativeSlotPermit};
 
+#[derive(Clone, Copy)]
 enum SourceSelectionSeed<'a> {
     Fork,
-    WorldContinuation(&'a SourceSelectionView),
+    WorldContinuation(&'a BindingScopeSnapshot),
 }
 
 impl SourceSelectionView {
@@ -795,7 +799,7 @@ pub struct ScopeDrain {
 #[derive(Debug)]
 struct BindingTip {
     id: BindingTipId,
-    visible: HashTrieMapSync<BindingName, SessionVarId>,
+    inherited_names: ScopeNames,
     /// Frozen exact ancestor values, including shadowed generations needed by
     /// inherited declaration code.
     retained: HashTrieSetSync<SessionVarId>,
@@ -885,33 +889,6 @@ impl std::ops::Deref for SourceMembership {
     }
 }
 
-/// Scopes with a captured tip can share the projection directly. A dynamic
-/// descendant also observes changes in its ancestors' mutable frames.
-enum ScopedBindings<'a> {
-    Projected(&'a HashTrieSetSync<SessionVarId>),
-    Recomputed(HashSet<SessionVarId>),
-}
-
-impl<'a> ScopedBindings<'a> {
-    fn contains(&self, id: &SessionVarId) -> bool {
-        match self {
-            Self::Projected(ids) => ids.contains(id),
-            Self::Recomputed(ids) => ids.contains(id),
-        }
-    }
-
-    fn into_ids(self) -> impl Iterator<Item = SessionVarId> + 'a {
-        let (projected, recomputed) = match self {
-            Self::Projected(ids) => (Some(ids), None),
-            Self::Recomputed(ids) => (None, Some(ids)),
-        };
-        projected
-            .into_iter()
-            .flat_map(|ids| ids.iter().copied())
-            .chain(recomputed.into_iter().flatten())
-    }
-}
-
 /// Exact capture projection maintained by each membership change.
 struct CapturableMembership {
     retained: HashTrieSetSync<SessionVarId>,
@@ -919,14 +896,6 @@ struct CapturableMembership {
     // Nonzero epochs prove that every mutation since the latest capture only
     // added exact membership. Removing a member breaks this proof.
     append_epoch: u64,
-    added_bindings: HashSet<SessionVarId>,
-    added_sources: HashSet<SourceLeaseKey>,
-}
-
-struct CaptureMembership {
-    retained: HashTrieSetSync<SessionVarId>,
-    source_instances: SourceMembership,
-    append_epoch: Option<u64>,
     added_bindings: HashSet<SessionVarId>,
     added_sources: HashSet<SourceLeaseKey>,
 }
@@ -973,35 +942,17 @@ pub struct BindingEntry {
     /// `:program` can re-emit the session as a replayable notebook. `None` for
     /// bindings minted outside a normal bind turn (tests).
     pub defining_expr: Option<String>,
-    /// The scope frame this binding was born in — [`ScopeId::ROOT`] for every
-    /// flat-session bind. Set by [`BindingTable::bind_in`] from its `scope`
-    /// argument (a literal's value here is overwritten at bind time, so a
-    /// construction site cannot desync the entry from its frame), and read by
-    /// [`BindingTable::drain_scope`] to find exactly the entries a retiring
-    /// scope owns.
+    /// The defining scope, set by [`BindingTable::bind_in`]. A promotion
+    /// changes where the name appears without changing this field.
     pub scope: ScopeId,
 }
 
-/// The `name → (SessionVarId, PreparedHandle, SessionModule)` bridge (domain §4).
-///
-/// `current` maps a name to its newest binding's id (shadowing: latest-wins);
-/// `live` retains EVERY still-rooted binding, including shadowed older ones, so
-/// fragments compiled against an old generation keep resolving. Owner withdrawal
-/// and final lease release return unreferenced entries to the session.
-///
-/// `current` is keyed by [`ScopeId`] FIRST: one shadowing frame per scope, so
-/// two sibling scopes can each bind `helper` without either seeing the other
-/// and without the parent gaining the name. `live` is deliberately NOT keyed
-/// by scope — a `SessionVarId` is globally unique, and an already-compiled
-/// fragment resolves by id regardless of which frame minted it.
+/// Scope-local name resolution and exact, machine-wide binding storage.
 pub struct BindingTable {
     preparation_owner: Arc<()>,
-    /// Shadowing layer, one frame per scope: scope → (name → newest gen's id).
-    /// A scope with no bindings has no frame (absent, not empty).
-    current: HashMap<ScopeId, HashMap<BindingName, SessionVarId>>,
-    /// The exact name projection this frame passes to a new child. Seeded
-    /// frames start at their inherited root; mutation changes only trie paths.
-    capturable_names: HashMap<ScopeId, HashTrieMapSync<BindingName, SessionVarId>>,
+    /// Issuance and retirement are the only operations that change this set.
+    scopes: HashMap<ScopeId, ScopeState>,
+    next_scope: u64,
     capturable_membership: HashMap<ScopeId, CapturableMembership>,
     /// Append-only-by-id store of every live binding (old gens retained),
     /// flat and globally keyed across every scope.
@@ -1011,13 +962,10 @@ pub struct BindingTable {
     owned: HashMap<ScopeId, HashSet<SessionVarId>>,
     modules: HashMap<SessionModule, usize>,
     revision: u64,
-    scope_revisions: HashMap<ScopeId, ScopeRevision>,
     last_source_removal: u64,
     /// Immutable, flattened inherited view captured when a scope is minted.
     tips: HashMap<ScopeId, BindingTip>,
     capture_history: HashMap<ScopeId, CaptureLeaseHistory>,
-    /// Names deliberately hidden by this scope's persistent declaration environment.
-    hidden: HashMap<ScopeId, HashSet<BindingName>>,
     /// Prepared work can retain an identity before it is materialized.
     leases: HashMap<SessionVarId, NonZeroUsize>,
     next_tip: u64,
@@ -1248,46 +1196,36 @@ mod source_selection_delta_tests {
 
     #[test]
     fn unchanged_world_publication_reuses_latest_selection_root() {
-        let mut tree = ScopeTree::new();
-        let public = tree.mint_isolated();
-        let private = tree.mint_isolated();
         let mut table = BindingTable::new();
-        let admitted = table.scope_snapshot(&tree, public).unwrap();
-        table
-            .seed_world_execution_scope(&tree, public, private, &admitted)
-            .unwrap();
-        let completed = table.scope_snapshot(&tree, private).unwrap();
+        let public = table.mint_isolated();
+        let admitted = table.scope_snapshot(public).unwrap();
+        let private = table.fork_world_execution_scope(public, &admitted).unwrap();
+        let completed = table.scope_snapshot(private).unwrap();
         let delta = table
-            .prepare_world_execution_selection_delta(&tree, private, &completed)
+            .prepare_world_execution_selection_delta(private, &completed)
             .unwrap();
 
         let mut origin = table
-            .prepare_source_owner_origin_in(&tree, public, owner(1))
+            .prepare_source_owner_origin_in(public, owner(1))
             .unwrap();
         let changes = table
-            .prepare_declaration_binding_changes_with_custody_in(
-                &tree,
-                public,
-                &mut origin,
-                &[],
-                &[],
-            )
+            .prepare_declaration_binding_changes_with_custody_in(public, &mut origin, &[], &[])
             .unwrap();
         table
-            .reserve_declaration(&tree, Some(origin), changes)
+            .reserve_declaration(Some(origin), changes)
             .unwrap()
             .commit();
-        let latest = table.scope_snapshot(&tree, public).unwrap();
+        let latest = table.scope_snapshot(public).unwrap();
         assert_ne!(latest.selection, admitted.selection);
 
         let plan = table
-            .prepare_exact_publication_in(&tree, private, public, &[], &[])
+            .prepare_exact_publication_in(private, public, &[], &[])
             .unwrap();
         let prepared = table
-            .prepare_world_execution_selection(&tree, private, public, &delta, plan)
+            .prepare_world_execution_selection(private, public, &delta, plan)
             .unwrap();
-        table.reserve_promotion(&tree, prepared).unwrap().commit();
-        let published = table.scope_snapshot(&tree, public).unwrap();
+        table.reserve_promotion(prepared).unwrap().commit();
+        let published = table.scope_snapshot(public).unwrap();
         assert_eq!(published, latest);
         assert!(published
             .selection
@@ -1358,10 +1296,9 @@ mod promotion_tests {
 
     #[test]
     fn promoted_private_identity_wins_by_completion_and_survives_source_retirement() {
-        let mut tree = ScopeTree::new();
-        let source = tree.mint_isolated();
-        let public = tree.mint_isolated();
         let mut table = BindingTable::new();
+        let source = table.mint_isolated();
+        let public = table.mint_isolated();
 
         let old = entry("answer", 9);
         let newer_completion = entry("answer", 3);
@@ -1375,24 +1312,18 @@ mod promotion_tests {
         table
             .promote_exact_bindings_in(source, public, &[private_id])
             .expect("exact private write publishes");
-        assert_eq!(
-            table.resolve_in(&tree, public, "answer").unwrap().id,
-            private_id
-        );
+        assert_eq!(table.resolve_in(public, "answer").unwrap().id, private_id);
         assert_eq!(table.lease_count(private_id), 1);
         table
             .promote_exact_bindings_in(source, public, &[private_id])
             .expect("same exact promotion is idempotent");
         assert_eq!(table.lease_count(private_id), 1);
-        assert!(table.drain_scope(source).is_empty());
-        assert_eq!(
-            table.resolve_in(&tree, public, "answer").unwrap().id,
-            private_id
-        );
+        assert!(table.retire_scope(source).unwrap().bindings.is_empty());
+        assert_eq!(table.resolve_in(public, "answer").unwrap().id, private_id);
         assert!(table
-            .scope_reachable_modules(&tree, public)
+            .scope_reachable_modules(public)
             .any(|module| module == SessionModule::val(Generation(3))));
-        let released = table.drain_scope(public);
+        let released = table.retire_scope(public).unwrap().bindings;
         assert_eq!(released.len(), 2);
         assert!(released.iter().any(|entry| entry.id == old_id));
         assert!(released.iter().any(|entry| entry.id == private_id));
@@ -1400,10 +1331,9 @@ mod promotion_tests {
 
     #[test]
     fn same_handle_promotion_is_exact_and_invalid_batch_changes_nothing() {
-        let mut tree = ScopeTree::new();
-        let source = tree.mint_isolated();
-        let public = tree.mint_isolated();
         let mut table = BindingTable::new();
+        let source = table.mint_isolated();
+        let public = table.mint_isolated();
 
         let root = entry("root", 4);
         let root_id = root.id;
@@ -1420,25 +1350,19 @@ mod promotion_tests {
         );
         assert_eq!(table.lease_count(second_id), 0);
         assert_eq!(table.lease_count(root_id), 0);
-        assert!(table.resolve_in(&tree, public, "second").is_none());
+        assert!(table.resolve_in(public, "second").is_none());
 
         table
             .promote_exact_bindings_in(source, public, &[second_id])
             .unwrap();
         assert_eq!(table.lease_count(second_id), 1);
         assert_eq!(table.lease_count(root_id), 0);
-        let evicted = table.drain_scope(source);
+        let evicted = table.retire_scope(source).unwrap().bindings;
         assert_eq!(evicted.len(), 1);
         assert_eq!(evicted[0].id, root_id);
-        assert_eq!(
-            table.resolve_in(&tree, public, "second").unwrap().id,
-            second_id
-        );
-        assert_eq!(
-            table.scope_reachable_binding_ids(&tree, public),
-            vec![second_id]
-        );
-        let released = table.drain_scope(public);
+        assert_eq!(table.resolve_in(public, "second").unwrap().id, second_id);
+        assert_eq!(table.scope_reachable_binding_ids(public), vec![second_id]);
+        let released = table.retire_scope(public).unwrap().bindings;
         assert_eq!(released.len(), 1);
         assert_eq!(released[0].id, second_id);
         assert!(table.is_empty());
@@ -1446,7 +1370,6 @@ mod promotion_tests {
 
     #[test]
     fn exact_retained_import_uses_frozen_scope_not_global_newest() {
-        let mut tree = ScopeTree::new();
         let mut table = BindingTable::new();
 
         let first = entry("answer", 4);
@@ -1460,17 +1383,15 @@ mod promotion_tests {
             .bind_in(ScopeId::ROOT, entry("answer", 6))
             .expect("fresh immutable binding");
 
-        let captured = tree.mint_child(ScopeId::ROOT).expect("live root");
-        table.seed_scope(&tree, ScopeId::ROOT, captured);
+        let captured = table.fork_scope(ScopeId::ROOT).unwrap();
 
         let later = entry("later", 7);
         let later_identity = later.value.identity.clone();
         table
             .bind_in(ScopeId::ROOT, later)
             .expect("fresh immutable binding");
-        let descendant = tree.mint_child(captured).expect("captured scope lives");
-        table.seed_scope(&tree, captured, descendant);
-        let sibling = tree.mint_isolated();
+        let descendant = table.fork_scope(captured).unwrap();
+        let sibling = table.mint_isolated();
 
         let newer = entry("answer", 5);
         let newer_identity = newer.value.identity.clone();
@@ -1480,35 +1401,35 @@ mod promotion_tests {
 
         assert_eq!(
             table
-                .resolve_exact_prepared_in(&tree, captured, &first_identity, 4)
+                .resolve_exact_prepared_in(captured, &first_identity, 4)
                 .map(|entry| entry.id),
             Some(first_id)
         );
         assert!(table
-            .resolve_exact_prepared_in(&tree, captured, &newer_identity, 5)
+            .resolve_exact_prepared_in(captured, &newer_identity, 5)
             .is_none());
         assert!(table
-            .resolve_exact_prepared_in(&tree, captured, &later_identity, 7)
+            .resolve_exact_prepared_in(captured, &later_identity, 7)
             .is_none());
         assert_eq!(
             table
-                .resolve_exact_prepared_in(&tree, descendant, &first_identity, 4)
+                .resolve_exact_prepared_in(descendant, &first_identity, 4)
                 .map(|entry| entry.id),
             Some(first_id)
         );
         assert!(table
-            .resolve_exact_prepared_in(&tree, descendant, &later_identity, 7)
+            .resolve_exact_prepared_in(descendant, &later_identity, 7)
             .is_none());
         assert!(table
-            .resolve_exact_prepared_in(&tree, sibling, &first_identity, 4)
+            .resolve_exact_prepared_in(sibling, &first_identity, 4)
             .is_none());
 
         assert!(table.lease_count(first_id) >= 1);
         assert!(table
-            .resolve_exact_prepared_in(&tree, descendant, &first_identity, 4)
+            .resolve_exact_prepared_in(descendant, &first_identity, 4)
             .is_some());
-        assert!(table.drain_scope(descendant).is_empty());
-        assert!(table.drain_scope(captured).is_empty());
+        assert!(table.retire_scope(descendant).unwrap().bindings.is_empty());
+        assert!(table.retire_scope(captured).unwrap().bindings.is_empty());
     }
 }
 
@@ -1552,18 +1473,16 @@ impl Default for BindingTable {
     fn default() -> Self {
         Self {
             preparation_owner: Arc::new(()),
-            current: HashMap::new(),
-            capturable_names: HashMap::new(),
+            scopes: HashMap::from([(ScopeId::ROOT, ScopeState::default())]),
+            next_scope: 1,
             capturable_membership: HashMap::new(),
             live: HashMap::new(),
             owned: HashMap::new(),
             modules: HashMap::new(),
             revision: 1,
-            scope_revisions: HashMap::new(),
             last_source_removal: 1,
             tips: HashMap::new(),
             capture_history: HashMap::new(),
-            hidden: HashMap::new(),
             leases: HashMap::new(),
             next_tip: 1,
             promoted: HashMap::new(),
@@ -1605,6 +1524,9 @@ impl BindingTable {
         origin: Option<&PreparedSourceOwnerOrigin>,
         changes: Option<&PreparedDeclarationBindingChanges>,
     ) -> Result<(), BindingPromotionError> {
+        if !self.is_live(scope) {
+            return Err(BindingPromotionError::UnverifiableSourceSelection);
+        }
         if origin.is_some_and(|origin| {
             origin.scope != scope || !self.matches_preparation(&origin.baseline)
         }) || changes.is_some_and(|changes| {
@@ -1640,15 +1562,11 @@ impl BindingTable {
     /// Validate the pair and reserve the final domain changes before COMMIT.
     pub fn reserve_declaration<'a>(
         &'a mut self,
-        tree: &'a ScopeTree,
         origin: Option<PreparedSourceOwnerOrigin>,
         changes: PreparedDeclarationBindingChanges,
     ) -> Result<ReservedDeclaration<'a>, BindingPromotionError> {
         let scope = changes.names.scope;
         self.validate_declaration_preparation(scope, origin.as_ref(), Some(&changes))?;
-        if !tree.is_live(scope) {
-            return Err(BindingPromotionError::UnverifiableSourceSelection);
-        }
         let revision = self.declaration_revision(origin.as_ref(), &changes)?;
         if let Some(custody) = &changes.custody {
             self.reserve_custody(custody.added.iter(), custody.added_sources.iter())?;
@@ -1670,7 +1588,6 @@ impl BindingTable {
     /// already carry their exact support independently of the owning frame.
     pub fn prepared_declaration_projection<'a>(
         &'a self,
-        tree: &'a ScopeTree,
         origin: Option<&'a PreparedSourceOwnerOrigin>,
         changes: &'a PreparedDeclarationBindingChanges,
     ) -> Result<PreparedDeclarationProjection<'a>, BindingPromotionError> {
@@ -1678,26 +1595,13 @@ impl BindingTable {
         self.validate_declaration_preparation(scope, origin, Some(changes))?;
         let final_revision = self.declaration_revision(origin, changes)?;
         let mut witness = self
-            .scope_witness(tree, scope)
+            .scope_witness(scope)
             .ok_or(BindingPromotionError::UnverifiableSourceSelection)?;
         if final_revision != self.revision {
-            let slot = witness
-                .frames
-                .iter_mut()
-                .find(|(owner, _)| *owner == scope)
-                .ok_or(BindingPromotionError::UnverifiableSourceSelection)?;
-            slot.1 = if self.has_revision_scope(scope)
-                || origin.is_some()
-                || changes.custody.is_some()
-            {
-                final_revision
-            } else {
-                0
-            };
+            witness.revision = final_revision;
         }
         Ok(PreparedDeclarationProjection {
             table: self,
-            tree,
             changes,
             origin,
             witness,
@@ -1712,54 +1616,26 @@ impl BindingTable {
     }
 
     #[must_use]
-    pub fn scope_witness(&self, tree: &ScopeTree, scope: ScopeId) -> Option<BindingScopeWitness> {
-        if !tree.is_live(scope) || self.mutation_revision().is_none() {
-            return None;
-        }
-        let inherited = self.tip_id(scope);
-        let owners = if inherited.is_some() {
-            vec![scope]
-        } else {
-            tree.lookup_chain(scope)
-        };
+    pub fn scope_witness(&self, scope: ScopeId) -> Option<BindingScopeWitness> {
+        self.mutation_revision()?;
         Some(BindingScopeWitness {
-            inherited,
-            frames: owners
-                .into_iter()
-                .map(|owner| {
-                    (
-                        owner,
-                        self.scope_revisions
-                            .get(&owner)
-                            .map_or(0, |slot| slot.number),
-                    )
-                })
-                .collect(),
+            scope,
+            revision: self.scopes.get(&scope)?.revision.number,
         })
     }
 
     pub fn prepared_promotion_projection<'a>(
         &'a self,
-        tree: &'a ScopeTree,
         prepared: &'a PreparedBindingPromotion,
     ) -> Result<PreparedPromotionProjection<'a>, BindingPromotionError> {
         let scope = prepared.plan.target;
         let revision = self.promotion_revision(prepared)?;
-        if !tree.is_live(prepared.plan.source) {
-            return Err(BindingPromotionError::MissingOrForeignBinding);
-        }
         let mut witness = self
-            .scope_witness(tree, scope)
+            .scope_witness(scope)
             .ok_or(BindingPromotionError::UnverifiableSourceSelection)?;
-        let (_, target_revision) = witness
-            .frames
-            .iter_mut()
-            .find(|(owner, _)| *owner == scope)
-            .ok_or(BindingPromotionError::UnverifiableSourceSelection)?;
-        *target_revision = revision;
+        witness.revision = revision;
         Ok(PreparedPromotionProjection {
             table: self,
-            tree,
             prepared,
             witness,
         })
@@ -1768,17 +1644,15 @@ impl BindingTable {
     /// Freeze exact binding and source membership without acquiring leases.
     pub fn scope_snapshot(
         &self,
-        tree: &ScopeTree,
         scope: ScopeId,
     ) -> Result<BindingScopeSnapshot, BindingPromotionError> {
-        self.prepared_scope_snapshot_in(tree, scope, None, None)
+        self.prepared_scope_snapshot_in(scope, None, None)
     }
 
     /// Semantic view used to prepare the durable prefix without publishing the
     /// staged declaration's names or source origin.
     fn prepared_scope_snapshot_in(
         &self,
-        tree: &ScopeTree,
         scope: ScopeId,
         origin: Option<&PreparedSourceOwnerOrigin>,
         changes: Option<&PreparedDeclarationBindingChanges>,
@@ -1786,45 +1660,32 @@ impl BindingTable {
         self.validate_declaration_preparation(scope, origin, changes)?;
         // The existing selection owner validates every selected lease and
         // authored domain before its metadata can authorize publication.
-        self.validate_source_domain_selection_in(tree, scope)?;
+        self.validate_source_domain_selection_in(scope)?;
         let selection = origin.map(|p| p.selection.clone()).unwrap_or_else(|| {
             self.source_selection
                 .get(&scope)
                 .cloned()
                 .unwrap_or_else(|| SourceSelectionView::for_scope(scope))
         });
-        Ok(self.build_scope_snapshot(
-            tree,
-            scope,
-            changes.and_then(|p| p.custody.as_ref()),
-            selection,
-        ))
+        Ok(self.build_scope_snapshot(scope, changes.and_then(|p| p.custody.as_ref()), selection))
     }
 
     fn build_scope_snapshot(
         &self,
-        tree: &ScopeTree,
         scope: ScopeId,
         custody: Option<&PreparedBindingCustody>,
         selection: SourceSelectionView,
     ) -> BindingScopeSnapshot {
-        // Seeded scopes and roots use the same persistent membership for
-        // capture, lookup and admission. The prepared root already includes
-        // every binding to be installed. Dynamic descendants additionally
-        // observe mutable ancestor frames.
-        let dependencies = match self.scoped_ids(tree, scope) {
-            ScopedBindings::Projected(ids) => custody
-                .map(|prepared| &prepared.membership.retained)
-                .unwrap_or(ids)
-                .clone(),
-            ScopedBindings::Recomputed(mut ids) => {
-                if let Some(prepared) = custody {
-                    ids.extend(prepared.added.iter().copied());
-                }
-                ids.into_iter().collect()
-            }
-        };
+        let dependencies = custody
+            .map(|prepared| &prepared.membership.retained)
+            .or_else(|| self.scoped_ids(scope))
+            .cloned()
+            .unwrap_or_default();
         BindingScopeSnapshot {
+            origin: SnapshotOrigin {
+                table: Arc::downgrade(&self.preparation_owner),
+                scope,
+            },
             inherited: self.tip_id(scope),
             dependencies,
             selection,
@@ -1835,12 +1696,11 @@ impl BindingTable {
     /// All fallible selection, identity and counter checks precede the mutation.
     pub fn bind_in_with_scope_snapshot(
         &mut self,
-        tree: &ScopeTree,
         scope: ScopeId,
         entry: BindingEntry,
     ) -> Result<(SessionVarId, Arc<BindingScopeSnapshot>), BindingScopeMutationError> {
         self.validate_bind_in(scope, &entry)?;
-        self.validate_source_domain_selection_in(tree, scope)?;
+        self.validate_source_domain_selection_in(scope)?;
         // A fresh HOST bind may be immediately rolled back in this checkout.
         // This local budget is not a reservation for arbitrary future disposal.
         self.validate_capture_capacity(if self.live.contains_key(&entry.id) {
@@ -1856,7 +1716,7 @@ impl BindingTable {
         let id = self.bind_in(scope, entry)?;
         Ok((
             id,
-            Arc::new(self.build_scope_snapshot(tree, scope, None, selection)),
+            Arc::new(self.build_scope_snapshot(scope, None, selection)),
         ))
     }
 
@@ -1864,14 +1724,13 @@ impl BindingTable {
     /// A retained value without that owner is ineligible for a second write.
     pub fn retire_owner_with_scope_snapshot(
         &mut self,
-        tree: &ScopeTree,
         scope: ScopeId,
         id: SessionVarId,
     ) -> Result<(BindingRetirement, Arc<BindingScopeSnapshot>), BindingPromotionError> {
         if self.owning_scope(id) != Some(scope) {
             return Err(BindingPromotionError::MissingOrForeignBinding);
         }
-        self.validate_source_domain_selection_in(tree, scope)?;
+        self.validate_source_domain_selection_in(scope)?;
         self.checked_revision_after(1)?;
         let selection = self
             .source_selection
@@ -1881,7 +1740,7 @@ impl BindingTable {
         let retired = self.withdraw_owner(id, scope);
         Ok((
             retired,
-            Arc::new(self.build_scope_snapshot(tree, scope, None, selection)),
+            Arc::new(self.build_scope_snapshot(scope, None, selection)),
         ))
     }
 
@@ -1912,29 +1771,12 @@ impl BindingTable {
 
     fn install_revision(&mut self, scope: ScopeId, revision: u64) {
         self.revision = revision;
-        if self.has_revision_scope(scope) {
-            let revision = ScopeRevision {
-                number: self.revision,
+        if let Some(state) = self.scopes.get_mut(&scope) {
+            state.revision = ScopeRevision {
+                number: revision,
                 checked_after_removal: AtomicU64::new(0),
             };
-            if let Some(slot) = self.scope_revisions.get_mut(&scope) {
-                *slot = revision;
-            } else {
-                self.scope_revisions.insert(scope, revision);
-            }
-        } else {
-            self.scope_revisions.remove(&scope);
         }
-    }
-
-    fn has_revision_scope(&self, scope: ScopeId) -> bool {
-        self.current.contains_key(&scope)
-            || self.tips.contains_key(&scope)
-            || self.owned.contains_key(&scope)
-            || self.source_owned.contains_key(&scope)
-            || self.promoted.contains_key(&scope)
-            || self.promoted_source_instances.contains_key(&scope)
-            || self.source_selection.contains_key(&scope)
     }
 
     fn membership_mut(&mut self, scope: ScopeId) -> &mut CapturableMembership {
@@ -2012,75 +1854,9 @@ impl BindingTable {
         }
     }
 
-    fn capture_membership(&mut self, tree: &ScopeTree, scope: ScopeId) -> CaptureMembership {
-        if !tree.is_live(scope) {
-            return CaptureMembership {
-                retained: HashTrieSetSync::new_sync(),
-                source_instances: SourceMembership::default(),
-                append_epoch: None,
-                added_bindings: HashSet::new(),
-                added_sources: HashSet::new(),
-            };
-        }
-        if !self.has_local_membership(tree, scope) {
-            // Unseeded scopes also observe changes in mutable ancestors.
-            return CaptureMembership {
-                retained: self
-                    .scope_dependency_ids_slow(tree, scope)
-                    .into_iter()
-                    .collect(),
-                source_instances: self.source_membership_in(tree, scope),
-                append_epoch: None,
-                added_bindings: HashSet::new(),
-                added_sources: HashSet::new(),
-            };
-        }
-        let projected = self.membership_mut(scope);
-        CaptureMembership {
-            retained: projected.retained.clone(),
-            source_instances: projected.source_instances.clone(),
-            append_epoch: (projected.append_epoch != 0).then_some(projected.append_epoch),
-            added_bindings: std::mem::take(&mut projected.added_bindings),
-            added_sources: std::mem::take(&mut projected.added_sources),
-        }
-    }
-
-    /// Project one mutated local name over its immutable inherited winner.
-    fn refresh_capturable_name(&mut self, scope: ScopeId, name: &BindingName) {
-        let current = self.current.get(&scope).and_then(|frame| frame.get(name));
-        let selected = if let Some(id) = current {
-            Some(*id)
-        } else if self
-            .hidden
-            .get(&scope)
-            .is_some_and(|hidden| hidden.contains(name))
-        {
-            None
-        } else {
-            self.tips
-                .get(&scope)
-                .and_then(|tip| tip.visible.get(name))
-                .copied()
-                .filter(|id| self.live.contains_key(id))
-        };
-        match selected {
-            Some(id) => {
-                let projected = self.capturable_names.entry(scope).or_default();
-                if projected.get(name) != Some(&id) {
-                    projected.insert_mut(name.clone(), id);
-                }
-            }
-            None => {
-                if let Some(projected) = self.capturable_names.get_mut(&scope) {
-                    if projected.contains_key(name) {
-                        projected.remove_mut(name);
-                    }
-                    if projected.is_empty() && !self.tips.contains_key(&scope) {
-                        self.capturable_names.remove(&scope);
-                    }
-                }
-            }
-        }
+    fn local_winner(&self, scope: ScopeId, name: &BindingName) -> Option<SessionVarId> {
+        let selected = self.scopes.get(&scope)?.names.get(name)?;
+        (selected.placed_in == scope).then_some(selected.binding)
     }
 
     fn owning_scope(&self, id: SessionVarId) -> Option<ScopeId> {
@@ -2126,7 +1902,8 @@ impl BindingTable {
         &self,
         scope: ScopeId,
         entry: &BindingEntry,
-    ) -> Result<(), BindingIdentityError> {
+    ) -> Result<(), BindingScopeMutationError> {
+        self.require_live(scope)?;
         if let Some(existing) = self.live.get(&entry.id) {
             if existing.scope != scope
                 || existing.name != entry.name
@@ -2136,7 +1913,7 @@ impl BindingTable {
                 || existing.type_display != entry.type_display
                 || existing.defining_expr != entry.defining_expr
             {
-                return Err(BindingIdentityError { id: entry.id });
+                return Err(BindingIdentityError { id: entry.id }.into());
             }
         }
         Ok(())
@@ -2162,13 +1939,55 @@ impl BindingTable {
         Self::default()
     }
 
+    /// Scope ids increase monotonically for the lifetime of this table.
+    /// ROOT is permanently live and participates in the scope count.
+    #[must_use]
+    pub fn scope_count(&self) -> usize {
+        self.scopes.len()
+    }
+
+    #[must_use]
+    pub fn is_live(&self, scope: ScopeId) -> bool {
+        self.scopes.contains_key(&scope)
+    }
+
+    fn require_live(&self, scope: ScopeId) -> Result<(), BindingPromotionError> {
+        if self.is_live(scope) {
+            Ok(())
+        } else {
+            Err(BindingPromotionError::DeadScope(scope))
+        }
+    }
+
+    /// Start a scope without inherited names or source choices.
+    #[must_use]
+    pub fn mint_isolated(&mut self) -> ScopeId {
+        self.mint_scope(ScopeNames::default())
+    }
+
+    fn mint_scope(&mut self, names: ScopeNames) -> ScopeId {
+        let scope = ScopeId(self.next_scope);
+        self.next_scope = self
+            .next_scope
+            .checked_add(1)
+            .expect("scope identity exhausted");
+        let previous = self.scopes.insert(
+            scope,
+            ScopeState {
+                names,
+                revision: ScopeRevision::default(),
+            },
+        );
+        debug_assert!(previous.is_none());
+        scope
+    }
+
     /// Admit the one machine root for a newly materialized source binder.
     /// A second lexical installation has a different GroupInstanceId even if
     /// its immutable code key and source binder are identical.
     #[cfg(test)]
     fn register_source_instance_in(
         &mut self,
-        tree: &ScopeTree,
         scope: ScopeId,
         token: NativeInstanceLease,
     ) -> Result<SourceLeaseKey, NativeInstanceLease> {
@@ -2177,17 +1996,16 @@ impl BindingTable {
             .get(&scope)
             .map(|view| view.current)
             .unwrap_or_else(|| crate::prepared_program::SourceInstanceDomain::for_scope(scope));
-        self.register_source_instance_in_domain(tree, scope, domain, token)
+        self.register_source_instance_in_domain(scope, domain, token)
     }
 
     fn register_source_instance_in_domain(
         &mut self,
-        tree: &ScopeTree,
         scope: ScopeId,
         domain: crate::prepared_program::SourceInstanceDomain,
         token: NativeInstanceLease,
     ) -> Result<SourceLeaseKey, NativeInstanceLease> {
-        if !tree.is_live(scope) {
+        if !self.is_live(scope) {
             return Err(token);
         }
         let key = SourceLeaseKey::of(&token);
@@ -2218,12 +2036,11 @@ impl BindingTable {
     /// must be new; independent mutable roots are never chosen by code identity.
     pub(crate) fn register_source_instances_in_domains(
         &mut self,
-        tree: &ScopeTree,
         scope: ScopeId,
         tokens: Vec<crate::prepared_program::NativeInstanceAttachment>,
         machine: &crate::prepared_program::PreparedMachine<'_>,
     ) -> Result<SourceScopeAdmission, Vec<crate::prepared_program::NativeInstanceAttachment>> {
-        if !tree.is_live(scope) {
+        if !self.is_live(scope) {
             return Err(tokens);
         }
         let empty = SourceSelectionView::for_scope(scope);
@@ -2250,7 +2067,7 @@ impl BindingTable {
             }
             let key = SourceLeaseKey::of(token);
             if let Some((permit, _)) = attachment.native_slot() {
-                if !self.validate_native_slot_permit(tree, scope, permit) {
+                if !self.validate_native_slot_permit(scope, permit) {
                     return Err(tokens);
                 }
                 if !self.source_instances.contains_key(&key) && !installs.insert(key.clone()) {
@@ -2292,7 +2109,7 @@ impl BindingTable {
             shares: HashSet::new(),
             rolled_back: false.into(),
         };
-        let custody = self.source_membership_in(tree, scope);
+        let custody = self.source_membership_in(scope);
         let mut attached = HashSet::new();
         for attachment in tokens {
             let (domain, token) = attachment.into_parts();
@@ -2318,7 +2135,7 @@ impl BindingTable {
                 self.source_selection.select(scope, domain, key);
             } else {
                 admission.owned.push(
-                    self.register_source_instance_in_domain(tree, scope, domain, token)
+                    self.register_source_instance_in_domain(scope, domain, token)
                         .expect("qualified batch prevalidated"),
                 );
             }
@@ -2333,7 +2150,8 @@ impl BindingTable {
         admission: &SourceScopeAdmission,
     ) -> Option<Vec<NativeInstanceLease>> {
         let owner = &admission.owner;
-        if !Arc::ptr_eq(&owner.table, &self.preparation_owner)
+        if !self.is_live(scope)
+            || !Arc::ptr_eq(&owner.table, &self.preparation_owner)
             || owner.scope != scope
             || admission
                 .rolled_back
@@ -2436,12 +2254,8 @@ impl BindingTable {
     /// of independently published values. This is custody, not lexical selection.
     /// Returned descriptors share machine handles; callers never release them.
     #[must_use]
-    pub fn source_instances_in(
-        &self,
-        tree: &ScopeTree,
-        scope: ScopeId,
-    ) -> Vec<NativeInstanceLease> {
-        self.source_instance_keys_in(tree, scope)
+    pub fn source_instances_in(&self, scope: ScopeId) -> Vec<NativeInstanceLease> {
+        self.source_instance_keys_in(scope)
             .iter()
             .map(|key| {
                 self.source_instances
@@ -2457,13 +2271,9 @@ impl BindingTable {
     /// Published value dependencies remain rooted separately and cannot choose a
     /// mutable instance for an unrelated execution's source imports.
     #[must_use]
-    pub fn selected_source_instances_in(
-        &self,
-        tree: &ScopeTree,
-        scope: ScopeId,
-    ) -> Vec<NativeInstanceLease> {
+    pub fn selected_source_instances_in(&self, scope: ScopeId) -> Vec<NativeInstanceLease> {
         let mut keys: Vec<_> = self
-            .selected_source_keys_in(tree, scope)
+            .selected_source_keys_in(scope)
             .iter()
             .cloned()
             .collect();
@@ -2479,28 +2289,15 @@ impl BindingTable {
             .collect()
     }
 
-    fn selected_source_keys_in(
-        &self,
-        tree: &ScopeTree,
-        scope: ScopeId,
-    ) -> HashTrieSetSync<SourceLeaseKey> {
-        if !tree.is_live(scope) {
+    fn selected_source_keys_in(&self, scope: ScopeId) -> HashTrieSetSync<SourceLeaseKey> {
+        if !self.is_live(scope) {
             return HashTrieSetSync::new_sync();
         }
-        let owners = if self.has_local_membership(tree, scope) {
-            vec![scope]
-        } else {
-            tree.lookup_chain(scope)
-        };
-        owners
+        self.source_selection
+            .get(&scope)
             .into_iter()
-            .flat_map(|owner| {
-                self.source_selection
-                    .get(&owner)
-                    .into_iter()
-                    .flat_map(|view| view.domains.values())
-                    .flat_map(|record| record.selected.iter().cloned())
-            })
+            .flat_map(|view| view.domains.values())
+            .flat_map(|record| record.selected.iter().cloned())
             .collect()
     }
 
@@ -2510,48 +2307,35 @@ impl BindingTable {
         self.source_instances.get(key).map(|record| &record.token)
     }
 
-    // Dynamic descendants still see changes to mutable ancestors.
-    fn has_local_membership(&self, tree: &ScopeTree, scope: ScopeId) -> bool {
-        self.tips.contains_key(&scope) || tree.parent_of(scope).is_none()
-    }
-
-    fn selection_revision(
-        &self,
-        tree: &ScopeTree,
-        scope: ScopeId,
-    ) -> Result<Option<&ScopeRevision>, BindingPromotionError> {
-        if !tree.is_live(scope) || self.mutation_revision().is_none() {
+    fn selection_revision(&self, scope: ScopeId) -> Result<&ScopeRevision, BindingPromotionError> {
+        if self.mutation_revision().is_none() {
             return Err(BindingPromotionError::UnverifiableSourceSelection);
         }
-        Ok(if self.has_local_membership(tree, scope) {
-            self.scope_revisions.get(&scope)
-        } else {
-            None
-        })
+        self.scopes
+            .get(&scope)
+            .map(|state| &state.revision)
+            .ok_or(BindingPromotionError::UnverifiableSourceSelection)
     }
 
-    fn record_selection_check(&self, revision: Option<&ScopeRevision>) {
-        if let Some(revision) = revision {
-            // Concurrent readers see the same immutable table. A missing
-            // observation can only cause another check. Mutators require &mut.
-            revision
-                .checked_after_removal
-                .store(self.last_source_removal, Ordering::Relaxed);
-        }
+    fn record_selection_check(&self, revision: &ScopeRevision) {
+        // Concurrent readers see the same immutable table. A missing
+        // observation can only cause another check. Mutators require &mut.
+        revision
+            .checked_after_removal
+            .store(self.last_source_removal, Ordering::Relaxed);
     }
 
     pub fn native_domain_selection_in(
         &self,
-        tree: &ScopeTree,
         scope: ScopeId,
     ) -> Result<crate::prepared_program::NativeDomainSelection, BindingPromotionError> {
-        let revision = self.selection_revision(tree, scope)?;
+        let revision = self.selection_revision(scope)?;
         let view = self
             .source_selection
             .get(&scope)
             .cloned()
             .unwrap_or_else(|| SourceSelectionView::for_scope(scope));
-        let entries = self.source_domain_entries_in(tree, scope, &view)?;
+        let entries = self.source_domain_entries_in(scope, &view)?;
         let selection = crate::prepared_program::NativeDomainSelection::new(
             view.current,
             view.domains
@@ -2579,15 +2363,14 @@ impl BindingTable {
     #[cfg(test)]
     pub(crate) fn source_domain_selection_in(
         &self,
-        tree: &ScopeTree,
         scope: ScopeId,
     ) -> Result<crate::prepared_program::SourceDomainSelection, BindingPromotionError> {
-        if self.scope_witness(tree, scope).is_none() {
+        if self.scope_witness(scope).is_none() {
             return Err(BindingPromotionError::UnverifiableSourceSelection);
         }
         let empty = SourceSelectionView::for_scope(scope);
         let view = self.source_selection.get(&scope).unwrap_or(&empty);
-        let entries = self.source_domain_entries_in(tree, scope, view)?;
+        let entries = self.source_domain_entries_in(scope, view)?;
         crate::prepared_program::SourceDomainSelection::new(
             view.current,
             view.domains
@@ -2615,20 +2398,17 @@ impl BindingTable {
 
     fn validate_source_domain_selection_in(
         &self,
-        tree: &ScopeTree,
         scope: ScopeId,
     ) -> Result<(), BindingPromotionError> {
-        let revision = self.selection_revision(tree, scope)?;
-        if revision.is_some_and(|slot| {
-            slot.checked_after_removal.load(Ordering::Relaxed) == self.last_source_removal
-        }) {
+        let revision = self.selection_revision(scope)?;
+        if revision.checked_after_removal.load(Ordering::Relaxed) == self.last_source_removal {
             return Ok(());
         }
         let Some(view) = self.source_selection.get(&scope) else {
             // An implicit empty domain has no authored or physical edges.
             return Ok(());
         };
-        let entries = self.source_domain_entries_in(tree, scope, view)?;
+        let entries = self.source_domain_entries_in(scope, view)?;
         crate::prepared_program::NativeDomainSelection::validate(
             view.current,
             |domain| view.domains.contains_key(domain),
@@ -2648,7 +2428,6 @@ impl BindingTable {
 
     fn source_domain_entries_in<'a>(
         &'a self,
-        tree: &ScopeTree,
         scope: ScopeId,
         view: &SourceSelectionView,
     ) -> Result<
@@ -2658,7 +2437,7 @@ impl BindingTable {
         )>,
         BindingPromotionError,
     > {
-        let custody = self.source_membership_in(tree, scope);
+        let custody = self.source_membership_in(scope);
         let mut entries = Vec::new();
         for (domain, record) in view.domains.iter() {
             for key in record.selected.iter() {
@@ -2677,11 +2456,10 @@ impl BindingTable {
 
     pub fn prepare_source_owner_origin_in(
         &mut self,
-        tree: &ScopeTree,
         scope: ScopeId,
         owner: tidepool_repr::execution_schema::HomeCodeOwner,
     ) -> Result<PreparedSourceOwnerOrigin, BindingPromotionError> {
-        if self.scope_witness(tree, scope).is_none() {
+        if self.scope_witness(scope).is_none() {
             return Err(BindingPromotionError::UnverifiableSourceSelection);
         }
         let empty = SourceSelectionView::for_scope(scope);
@@ -2712,7 +2490,6 @@ impl BindingTable {
             );
         }
         selection.domains.insert_mut(selection.current, record);
-        self.scope_revisions.reserve(1);
         Ok(PreparedSourceOwnerOrigin {
             scope,
             owner,
@@ -2723,56 +2500,16 @@ impl BindingTable {
 
     /// Exact custody in canonical order for publication and checked prefixes.
     /// Holding these coordinates grants no selection or physical lease.
-    pub fn source_instance_keys_in(&self, tree: &ScopeTree, scope: ScopeId) -> SourceLeaseKeys {
-        self.source_membership_in(tree, scope).ordered()
+    pub fn source_instance_keys_in(&self, scope: ScopeId) -> SourceLeaseKeys {
+        self.source_membership_in(scope).ordered()
     }
 
-    fn source_membership_in(&self, tree: &ScopeTree, scope: ScopeId) -> SourceMembership {
-        if tree.is_live(scope) && self.has_local_membership(tree, scope) {
-            if let Some(projected) = self.capturable_membership.get(&scope) {
-                return projected.source_instances.clone();
-            }
-        }
-        // Unseeded descendants can observe mutable ancestors, so a local
-        // projection alone cannot describe their current frame.
-        SourceMembership::from_keys(
-            self.source_instance_keys_in_slow(tree, scope)
-                .cloned()
-                .collect(),
-        )
-    }
-
-    fn source_instance_keys_in_slow(
-        &self,
-        tree: &ScopeTree,
-        scope: ScopeId,
-    ) -> impl Iterator<Item = &SourceLeaseKey> {
-        let tip = self.tips.get(&scope).filter(|_| tree.is_live(scope));
-        let owners = if tip.is_some() {
-            vec![scope]
-        } else {
-            tree.lookup_chain(scope)
-        };
-        tip.into_iter()
-            .flat_map(|tip| tip.source_instances.iter())
-            .chain(owners.into_iter().flat_map(move |owner| {
-                let owned =
-                    self.source_owned
-                        .get(&owner)
-                        .into_iter()
-                        .flatten()
-                        .filter(move |key| {
-                            self.source_instances
-                                .get(*key)
-                                .is_some_and(|lease| !lease.owner_retired)
-                        });
-                let promoted = self
-                    .promoted_source_instances
-                    .get(&owner)
-                    .into_iter()
-                    .flatten();
-                owned.chain(promoted)
-            }))
+    fn source_membership_in(&self, scope: ScopeId) -> SourceMembership {
+        self.capturable_membership
+            .get(&scope)
+            .filter(|_| self.is_live(scope))
+            .map(|membership| membership.source_instances.clone())
+            .unwrap_or_default()
     }
 
     fn acquire_source_shares(&mut self, keys: &HashSet<SourceLeaseKey>) {
@@ -2810,116 +2547,81 @@ impl BindingTable {
         }
     }
 
-    /// Record a (re)bind. Repoints `current[name]` to the fresh id and inserts
-    /// the entry into `live`; any prior entry for the same name stays in `live`
-    /// under its own (older) id. Returns the bound id.
-    ///
-    pub fn bind(&mut self, entry: BindingEntry) -> Result<SessionVarId, BindingIdentityError> {
+    /// Bind in the root scope and retain earlier generations by exact id.
+    pub fn bind(&mut self, entry: BindingEntry) -> Result<SessionVarId, BindingScopeMutationError> {
         self.bind_in(ScopeId::ROOT, entry)
     }
 
-    /// Scoped [`Self::bind`]: write ONLY `scope`'s frame. `bind(e) ==
-    /// bind_in(ScopeId::ROOT, e)`.
-    ///
-    /// Nothing walks downward, so a child bind is invisible to the parent
-    /// (the parent never gains child declarations by name — this holds by
-    /// representation, not by a check), and sibling frames are disjoint
-    /// maps, so two siblings binding the same name never collide.
-    ///
+    /// Materialize a value in its defining scope.
     pub fn bind_in(
         &mut self,
         scope: ScopeId,
         mut entry: BindingEntry,
-    ) -> Result<SessionVarId, BindingIdentityError> {
+    ) -> Result<SessionVarId, BindingScopeMutationError> {
         self.validate_bind_in(scope, &entry)?;
         if self.live.contains_key(&entry.id) {
             return Ok(entry.id);
         }
         entry.scope = scope;
         let id = entry.id;
-        let name = entry.name.clone();
-        // NEWEST GEN WINS BY COMPARISON, not by insertion order: with
-        // With any-order resume, a bind minted at gen 6 can
-        // MATERIALIZE after a same-name bind minted at gen 7 — arrival order
-        // no longer implies gen order. `current` must track the highest-gen
-        // binding for the name; an out-of-order older materialization stays
-        // `live` (fragments compiled against it still resolve) but never
-        // shadows a newer one. Unchanged by C2 — it now applies WITHIN a
-        // frame, comparing only against this scope's own current binding.
-        let newer_current_exists = self
-            .current
-            .get(&scope)
-            .and_then(|frame| frame.get(&entry.name))
-            .and_then(|cur_id| self.live.get(cur_id))
-            .is_some_and(|cur| cur.module.gen().0 > entry.module.gen().0);
-        if !newer_current_exists {
-            if let Some(hidden) = self.hidden.get_mut(&scope) {
-                hidden.remove(&entry.name);
-            }
-            self.current
-                .entry(scope)
-                .or_default()
-                .insert(entry.name.clone(), id);
+        // A suspended bind can resume after a newer generation. Only an
+        // existing local placement outranks an older local materialization.
+        let shadowed = self
+            .local_winner(scope, &entry.name)
+            .is_some_and(|current| self.live[&current].module.gen().0 > entry.module.gen().0);
+        if !shadowed {
+            self.scopes
+                .get_mut(&scope)
+                .expect("binding scope was checked")
+                .names
+                .insert_mut(
+                    entry.name.clone(),
+                    NamePlacement {
+                        placed_in: scope,
+                        binding: id,
+                    },
+                );
         }
         self.owned.entry(scope).or_default().insert(id);
         self.add_capturable_bindings(scope, [id]);
         *self.modules.entry(entry.module).or_default() += 1;
         self.live.insert(id, entry);
-        self.refresh_capturable_name(scope, &name);
         self.changed(scope);
         Ok(id)
     }
 
-    /// Make exact completed private bindings visible in `target` without
-    /// cloning roots or selecting winners by compile-generation order. The
-    /// caller validates both live scopes and declaration compatibility before
-    /// this infallible visibility change. Every requested name is validated
-    /// first, so an invalid batch leaves the target frame untouched.
-    pub fn promote_exact_bindings_in(
+    #[cfg(test)]
+    fn promote_exact_bindings_in(
         &mut self,
         source: ScopeId,
         target: ScopeId,
         ids: &[SessionVarId],
     ) -> Result<(), BindingPromotionError> {
-        let prepared = self.prepare_exact_binding_promotion_in(source, target, ids)?;
-        self.reserve_promotion_install(prepared)?.commit();
+        let prepared = self.prepare_exact_publication_in(source, target, ids, &[])?;
+        self.reserve_promotion(prepared)?.commit();
         Ok(())
-    }
-
-    pub fn prepare_exact_binding_promotion_in(
-        &mut self,
-        source: ScopeId,
-        target: ScopeId,
-        ids: &[SessionVarId],
-    ) -> Result<PreparedBindingPromotion, BindingPromotionError> {
-        let mut writes = Vec::with_capacity(ids.len());
-        self.check_binding_writes(source, ids, |name, id| writes.push((name.clone(), id)))?;
-        let plan = self.binding_promotion_plan(source, target, writes);
-        self.prepare_promotion_install(plan)
     }
 
     /// Read-only admission preflight. The publisher prepares reserved install
     /// slots separately while holding the final exclusive checkout.
     pub fn validate_exact_publication_in(
         &self,
-        tree: &ScopeTree,
         source: ScopeId,
         target: ScopeId,
         ids: &[SessionVarId],
         instances: &[SourceLeaseKey],
     ) -> Result<(), BindingPromotionError> {
-        self.check_publication_inputs(tree, source, target, ids, instances, |_, _| {})
+        self.check_publication_inputs(source, target, ids, instances, |_, _| {})
     }
 
     pub fn prepare_exact_publication_in(
         &mut self,
-        tree: &ScopeTree,
         source: ScopeId,
         target: ScopeId,
         ids: &[SessionVarId],
         instances: &[SourceLeaseKey],
     ) -> Result<PreparedBindingPromotion, BindingPromotionError> {
-        let plan = self.exact_publication_plan(tree, source, target, ids, instances)?;
+        let plan = self.exact_publication_plan(source, target, ids, instances)?;
         self.prepare_promotion_install(plan)
     }
 
@@ -2930,13 +2632,7 @@ impl BindingTable {
         removed_names: &[String],
     ) -> Result<PreparedBindingPromotion, BindingPromotionError> {
         self.validate_promotion(&prepared)?;
-        if !removed_names.is_empty() {
-            prepared.names = self.prepare_name_changes(
-                prepared.plan.target,
-                prepared.names.writes,
-                removed_names,
-            );
-        }
+        prepared.names.mask(removed_names);
         Ok(prepared)
     }
 
@@ -2967,11 +2663,10 @@ impl BindingTable {
     /// publication witness.
     pub fn prepare_world_execution_selection_delta(
         &self,
-        tree: &ScopeTree,
         source: ScopeId,
         completed: &BindingScopeSnapshot,
     ) -> Result<PreparedWorldExecutionSelection, BindingPromotionError> {
-        let observed = self.scope_snapshot(tree, source)?;
+        let observed = self.scope_snapshot(source)?;
         if observed != *completed {
             tracing::warn!(target: "tidepool_codegen::source_selection", reason = "freeze_snapshot_changed", ?source, expected_tip = ?completed.inherited, observed_tip = ?observed.inherited, expected_current = ?completed.selection.current, observed_current = ?observed.selection.current, dependencies_match = (observed.dependencies == completed.dependencies), selection_match = (observed.selection == completed.selection), "World source selection refused");
             return Err(BindingPromotionError::ConflictingSourceOrigin);
@@ -2992,7 +2687,6 @@ impl BindingTable {
     /// execution. Custody-only publication does not select its retained inputs.
     pub fn prepare_world_execution_selection(
         &mut self,
-        tree: &ScopeTree,
         source: ScopeId,
         target: ScopeId,
         private: &PreparedWorldExecutionSelection,
@@ -3005,7 +2699,7 @@ impl BindingTable {
             tracing::warn!(target: "tidepool_codegen::source_selection", reason = "publication_target_changed", ?source, ?target, prepared_target = ?prepared.plan.target, "World source selection refused");
             return Err(BindingPromotionError::ConflictingSourceOrigin);
         }
-        let observed = self.scope_snapshot(tree, source)?;
+        let observed = self.scope_snapshot(source)?;
         if observed != private.completed {
             tracing::warn!(target: "tidepool_codegen::source_selection", reason = "publication_snapshot_changed", ?source, ?target, prepared_target = ?prepared.plan.target, expected_tip = ?private.completed.inherited, observed_tip = ?observed.inherited, expected_current = ?private.completed.selection.current, observed_current = ?observed.selection.current, dependencies_match = (observed.dependencies == private.completed.dependencies), selection_match = (observed.selection == private.completed.selection), "World source selection refused");
             return Err(BindingPromotionError::ConflictingSourceOrigin);
@@ -3020,8 +2714,8 @@ impl BindingTable {
         // Accepted authored publication has already issued its frozen domain
         // additions. Compose those same facts over the completed execution.
         let selection = Self::selection_for_promotion(&prepared.plan, &selection)?;
-        let source_custody = self.source_membership_in(tree, source);
-        let target_custody = self.source_membership_in(tree, target);
+        let source_custody = self.source_membership_in(source);
+        let target_custody = self.source_membership_in(target);
         // Only selections that arrived independently in public can sit
         // outside the private scope's physical custody.
         let public_selected = std::cell::LazyCell::new(|| {
@@ -3190,137 +2884,47 @@ impl BindingTable {
         writes: Vec<(BindingName, SessionVarId)>,
         removed_names: &[String],
     ) -> PreparedNameChanges {
-        let frame = self.current.get(&scope);
-        let hidden = self.hidden.get(&scope);
-        let tip = self.tips.get(&scope);
-        let mut projection = self
-            .capturable_names
-            .get(&scope)
-            .cloned()
-            .unwrap_or_default();
-        let written: HashMap<_, _> = writes.iter().cloned().collect();
-        for (name, id) in &writes {
-            projection.insert_mut(name.clone(), *id);
-        }
-        let mut removals = Vec::with_capacity(removed_names.len());
-        let mut hidden_additions = Vec::new();
-        let mut seen = HashSet::new();
-        let mut changes = 0;
-        for name in removed_names {
-            let name = BindingName(name.clone());
-            if !seen.insert(name.clone()) {
-                continue;
-            }
-            let removed =
-                written.contains_key(&name) || frame.is_some_and(|f| f.contains_key(&name));
-            let hide = tip.is_some_and(|t| t.visible.contains_key(&name));
-            let newly_hidden =
-                hide && (written.contains_key(&name) || !hidden.is_some_and(|h| h.contains(&name)));
-            if newly_hidden {
-                hidden_additions.push(name.clone());
-            }
-            if removed || newly_hidden {
-                changes += 1;
-                projection.remove_mut(&name);
-            }
-            removals.push(name);
-        }
-        let new_current = if frame.is_none() && !writes.is_empty() {
-            let mut new: HashMap<_, _> = writes.iter().cloned().collect();
-            for name in &removals {
-                new.remove(name);
-            }
-            Some(new)
-        } else {
-            None
-        };
-        let new_hidden = if hidden.is_none() && !hidden_additions.is_empty() {
-            Some(hidden_additions.iter().cloned().collect())
-        } else {
-            None
-        };
-        let has_tip = tip.is_some();
-        if let Some(frame) = self.current.get_mut(&scope) {
-            frame.reserve(writes.len());
-        }
-        if let Some(hidden) = self.hidden.get_mut(&scope) {
-            hidden.reserve(hidden_additions.len());
-        }
-        self.current.reserve(1);
-        self.hidden.reserve(1);
-        self.capturable_names.reserve(1);
-        self.scope_revisions.reserve(1);
-        PreparedNameChanges {
+        let mut prepared = PreparedNameChanges {
             scope,
-            writes,
-            removals,
-            removal_set: seen,
-            hidden_additions,
-            new_current,
-            new_hidden,
-            projection: (!projection.is_empty() || has_tip).then_some(projection),
-            changes,
+            after: self.scopes[&scope].names.clone(),
+            touched: Vec::with_capacity(writes.len() + removed_names.len()),
+            changes: 0,
+        };
+        for (name, binding) in writes {
+            prepared.after.insert_mut(
+                name.clone(),
+                NamePlacement {
+                    placed_in: scope,
+                    binding,
+                },
+            );
+            prepared.touched.push(name);
         }
+        prepared.mask(removed_names);
+        prepared
     }
 
     fn install_name_changes(&mut self, prepared: PreparedNameChanges) {
-        let PreparedNameChanges {
-            scope,
-            writes,
-            removals,
-            removal_set: _,
-            hidden_additions,
-            new_current,
-            new_hidden,
-            projection,
-            changes: _,
-        } = prepared;
-        if let Some(new) = new_current {
-            self.current.insert(scope, new);
-            if let Some(hidden) = self.hidden.get_mut(&scope) {
-                for (name, _) in &writes {
-                    hidden.remove(name);
-                }
-            }
-        } else if let Some(frame) = self.current.get_mut(&scope) {
-            for (name, id) in writes {
-                if let Some(hidden) = self.hidden.get_mut(&scope) {
-                    hidden.remove(&name);
-                }
-                frame.insert(name, id);
-            }
-            for name in &removals {
-                frame.remove(name);
-            }
-        }
-        if let Some(new) = new_hidden {
-            self.hidden.insert(scope, new);
-        } else if let Some(hidden) = self.hidden.get_mut(&scope) {
-            hidden.extend(hidden_additions);
-        }
-        match projection {
-            Some(root) => {
-                self.capturable_names.insert(scope, root);
-            }
-            None => {
-                self.capturable_names.remove(&scope);
-            }
-        }
+        let PreparedNameChanges { scope, after, .. } = prepared;
+        self.scopes
+            .get_mut(&scope)
+            .expect("reserved live scope")
+            .names = after;
     }
 
     pub fn prepare_declaration_binding_changes_in(
         &mut self,
         scope: ScopeId,
         removed_names: &[String],
-    ) -> PreparedDeclarationBindingChanges {
-        self.scope_revisions.reserve(1);
+    ) -> Result<PreparedDeclarationBindingChanges, BindingPromotionError> {
+        self.require_live(scope)?;
         let names = self.prepare_name_changes(scope, Vec::new(), removed_names);
-        PreparedDeclarationBindingChanges {
+        Ok(PreparedDeclarationBindingChanges {
             names,
             baseline: self.preparation_baseline(),
             custody: None,
             support: None,
-        }
+        })
     }
 
     /// Retain the declaration's exact runtime dependencies without publishing
@@ -3330,7 +2934,6 @@ impl BindingTable {
     /// retraction alone does not release an already retained native dependency.
     pub fn prepare_declaration_binding_changes_with_custody_in(
         &mut self,
-        tree: &ScopeTree,
         scope: ScopeId,
         origin: &mut PreparedSourceOwnerOrigin,
         removed_names: &[String],
@@ -3339,15 +2942,14 @@ impl BindingTable {
         if origin.scope != scope || !self.matches_preparation(&origin.baseline) {
             return Err(BindingPromotionError::StaleOrForeignDeclarationPreparation);
         }
-        if !tree.is_live(scope) {
+        if !self.is_live(scope) {
             return Err(BindingPromotionError::MissingOrForeignBinding);
         }
         if !retained_ids.is_empty() {
-            let reachable = self.scoped_ids(tree, scope);
-            if retained_ids
-                .iter()
-                .any(|id| !reachable.contains(id) || !self.live.contains_key(id))
-            {
+            let reachable = self.scoped_ids(scope);
+            if retained_ids.iter().any(|id| {
+                !reachable.is_some_and(|ids| ids.contains(id)) || !self.live.contains_key(id)
+            }) {
                 return Err(BindingPromotionError::MissingOrForeignBinding);
             }
         }
@@ -3367,7 +2969,7 @@ impl BindingTable {
             self.check_binding_lease_capacity(added.iter())?;
             Some(self.prepare_binding_custody(scope, added, Vec::new()))
         };
-        let mut changes = self.prepare_declaration_binding_changes_in(scope, removed_names);
+        let mut changes = self.prepare_declaration_binding_changes_in(scope, removed_names)?;
         changes.custody = custody;
         changes.support = Some(support.clone());
         // Publish the local prepared meaning only after every fallible check.
@@ -3397,12 +2999,7 @@ impl BindingTable {
                 .get(&id)
                 .filter(|entry| entry.scope == source)
                 .ok_or(BindingPromotionError::MissingOrForeignBinding)?;
-            if self
-                .current
-                .get(&source)
-                .and_then(|frame| frame.get(&entry.name))
-                != Some(&id)
-            {
+            if self.local_winner(source, &entry.name) != Some(id) {
                 return Err(BindingPromotionError::NotCurrentInSource);
             }
             if ids.len() > 1 && !names.insert(&entry.name) {
@@ -3434,19 +3031,18 @@ impl BindingTable {
 
     fn check_publication_inputs(
         &self,
-        tree: &ScopeTree,
         source: ScopeId,
         target: ScopeId,
         ids: &[SessionVarId],
         instances: &[SourceLeaseKey],
         write: impl FnMut(&BindingName, SessionVarId),
     ) -> Result<(), BindingPromotionError> {
-        if !tree.is_live(source) || !tree.is_live(target) {
+        if !self.is_live(source) || !self.is_live(target) {
             return Err(BindingPromotionError::MissingOrForeignBinding);
         }
         self.check_binding_writes(source, ids, write)?;
         if !instances.is_empty() {
-            let custody = self.source_membership_in(tree, source);
+            let custody = self.source_membership_in(source);
             if custody.missing(instances).next().is_some() {
                 return Err(BindingPromotionError::MissingOrForeignSourceInstance);
             }
@@ -3456,19 +3052,18 @@ impl BindingTable {
 
     fn exact_publication_plan(
         &self,
-        tree: &ScopeTree,
         source: ScopeId,
         target: ScopeId,
         ids: &[SessionVarId],
         instances: &[SourceLeaseKey],
     ) -> Result<BindingPromotionPlan, BindingPromotionError> {
         let mut writes = Vec::with_capacity(ids.len());
-        self.check_publication_inputs(tree, source, target, ids, instances, |name, id| {
+        self.check_publication_inputs(source, target, ids, instances, |name, id| {
             writes.push((name.clone(), id))
         })?;
         let mut prepared = self.binding_promotion_plan(source, target, writes);
         if !instances.is_empty() {
-            let custody = self.source_membership_in(tree, target);
+            let custody = self.source_membership_in(target);
             prepared
                 .source_instances
                 .extend(custody.missing(instances).cloned());
@@ -3482,15 +3077,14 @@ impl BindingTable {
     /// conflicting selected domains rather than choosing a mutable instance.
     pub fn prepare_authored_source_publication_in(
         &mut self,
-        tree: &ScopeTree,
         source: ScopeId,
         target: ScopeId,
         ids: &[SessionVarId],
         instances: &[SourceLeaseKey],
         accepted_owners: &[tidepool_repr::execution_schema::HomeCodeOwner],
     ) -> Result<PreparedBindingPromotion, BindingPromotionError> {
-        let mut prepared = self.exact_publication_plan(tree, source, target, ids, instances)?;
-        let reachable = self.scoped_ids(tree, source);
+        let mut prepared = self.exact_publication_plan(source, target, ids, instances)?;
+        let reachable = self.scoped_ids(source);
         let source_view = self
             .source_selection
             .get(&source)
@@ -3519,7 +3113,7 @@ impl BindingTable {
         }
         if frozen_bindings
             .iter()
-            .any(|id| !reachable.contains(id) || !self.live.contains_key(id))
+            .any(|id| !reachable.is_some_and(|ids| ids.contains(id)) || !self.live.contains_key(id))
         {
             return Err(BindingPromotionError::MissingOrForeignBinding);
         }
@@ -3539,8 +3133,8 @@ impl BindingTable {
             .checked_add(1)
             .ok_or(BindingPromotionError::UnverifiableSourceSelection)?;
         let (remap, records) = source_view.fork(BindingTipId(self.next_tip), roots)?;
-        let custody = self.source_membership_in(tree, source);
-        let target_custody = self.source_membership_in(tree, target);
+        let custody = self.source_membership_in(source);
+        let target_custody = self.source_membership_in(target);
         for record in records.values() {
             for key in record.selected.iter() {
                 if !custody.contains(key) || !self.source_instances.contains_key(key) {
@@ -3564,19 +3158,8 @@ impl BindingTable {
     /// Only a current plan can cross into the infallible publication stage.
     pub fn reserve_promotion<'a>(
         &'a mut self,
-        tree: &'a ScopeTree,
         prepared: PreparedBindingPromotion,
     ) -> Result<ReservedPromotion<'a>, BindingPromotionError> {
-        if !tree.is_live(prepared.plan.source) || !tree.is_live(prepared.plan.target) {
-            return Err(BindingPromotionError::MissingOrForeignBinding);
-        }
-        self.reserve_promotion_install(prepared)
-    }
-
-    fn reserve_promotion_install(
-        &mut self,
-        prepared: PreparedBindingPromotion,
-    ) -> Result<ReservedPromotion<'_>, BindingPromotionError> {
         self.promotion_revision(&prepared)?;
         self.reserve_custody(
             prepared.custody.added.iter(),
@@ -3606,7 +3189,10 @@ impl BindingTable {
         &self,
         prepared: &PreparedBindingPromotion,
     ) -> Result<(), BindingPromotionError> {
-        if !self.matches_preparation(&prepared.baseline) {
+        if !self.matches_preparation(&prepared.baseline)
+            || !self.is_live(prepared.plan.source)
+            || !self.is_live(prepared.plan.target)
+        {
             return Err(BindingPromotionError::StaleOrForeignPromotion);
         }
         Ok(())
@@ -3697,35 +3283,12 @@ impl BindingTable {
         }
     }
 
-    /// Drop `name` from the ROOT frame so `iter_current`/`resolve` no longer
-    /// see it (its `live` entry + root are retained for fragments compiled
-    /// against the old gen). Used when a pure decl of the same name supersedes
-    /// a materialized value binding (cross-store shadow, GHCi-environment
-    /// model). No-op if `name` isn't current.
-    pub fn remove_current(&mut self, name: &str) {
-        self.remove_current_in(ScopeId::ROOT, name);
-    }
-
-    /// Scoped [`Self::remove_current`]: remove `name` from this scope's frame
-    /// only.  A declaration committed in a child scope must not make an
-    /// ancestor's materialized binding disappear from the ancestor's view.
-    pub fn remove_current_in(&mut self, scope: ScopeId, name: &str) {
-        let name = BindingName(name.to_string());
-        let mut changed = false;
-        if let Some(frame) = self.current.get_mut(&scope) {
-            changed |= frame.remove(&name).is_some();
-        }
-        if self
-            .tips
-            .get(&scope)
-            .is_some_and(|tip| tip.visible.contains_key(&name))
-        {
-            changed |= self.hidden.entry(scope).or_default().insert(name.clone());
-        }
-        if changed {
-            self.refresh_capturable_name(scope, &name);
-            self.changed(scope);
-        }
+    #[cfg(test)]
+    fn remove_current_in(&mut self, scope: ScopeId, name: &str) {
+        let changes = self
+            .prepare_declaration_binding_changes_in(scope, &[name.to_owned()])
+            .unwrap();
+        self.reserve_declaration(None, changes).unwrap().commit();
     }
 
     /// Rollback requires sole ownership. A leased value remains owned.
@@ -3744,10 +3307,26 @@ impl BindingTable {
     }
 
     fn withdraw_owner(&mut self, id: SessionVarId, scope: ScopeId) -> BindingRetirement {
-        let name = self.live[&id].name.clone();
-        if let Some(frame) = self.current.get_mut(&scope) {
-            if frame.get(&name) == Some(&id) {
-                frame.remove(&name);
+        let name = &self.live[&id].name;
+        if self.local_winner(scope, name) == Some(id) {
+            // Withdrawing a winning value restores only the frozen base.
+            // Earlier local generations remain accessible solely by exact id.
+            let inherited = self
+                .tips
+                .get(&scope)
+                .and_then(|tip| tip.inherited_names.get(name));
+            let names = &mut self
+                .scopes
+                .get_mut(&scope)
+                .expect("local name placement")
+                .names;
+            match inherited {
+                Some(placement) => {
+                    names.insert_mut(name.clone(), *placement);
+                }
+                None => {
+                    names.remove_mut(name);
+                }
             }
         }
         let owned = self
@@ -3760,7 +3339,6 @@ impl BindingTable {
             self.owned.remove(&scope);
         }
         self.remove_capturable_binding(scope, id);
-        self.refresh_capturable_name(scope, &name);
         self.changed(scope);
         BindingRetirement {
             scope,
@@ -3768,33 +3346,15 @@ impl BindingTable {
         }
     }
 
-    /// Evict every binding born in `scope`'s OWN frame (shadowed older gens
-    /// included) and drop the frame itself. Returns the evicted entries, in
-    /// ascending id order for determinism.
-    ///
-    /// Retirement is BY SCOPE, never by shadowing: this drains one frame
-    /// wholesale and leaves every other frame — parent, sibling, child —
-    /// untouched. Descendant frames are the caller's job, in the deepest-first
-    /// order [`ScopeTree::retire`] hands back.
-    pub fn drain_scope(&mut self, scope: ScopeId) -> Vec<BindingEntry> {
-        assert!(
-            self.source_owned.get(&scope).is_none_or(HashSet::is_empty)
-                && self
-                    .tips
-                    .get(&scope)
-                    .is_none_or(|tip| tip.source_instances.is_empty())
-                && self
-                    .promoted_source_instances
-                    .get(&scope)
-                    .is_none_or(HashSet::is_empty),
-            "source roots require drain_scope_with_sources"
-        );
-        self.drain_scope_with_sources(scope).bindings
-    }
-
-    /// Retire one scope's binding and materialized source ownership together.
-    /// The session owner releases returned machine handles under checkout.
-    pub fn drain_scope_with_sources(&mut self, scope: ScopeId) -> ScopeDrain {
+    /// Retire the scope and return its unleased machine roots. ROOT, an
+    /// unissued id and a repeated retirement leave the table unchanged.
+    /// Captures retain their own independently releasable views.
+    #[must_use]
+    pub fn retire_scope(&mut self, scope: ScopeId) -> Option<ScopeDrain> {
+        if scope.is_root() {
+            return None;
+        }
+        self.scopes.remove(&scope)?;
         self.capture_history.remove(&scope);
         self.source_selection.remove(&scope);
         self.world_execution_admissions.remove(&scope);
@@ -3814,9 +3374,6 @@ impl BindingTable {
             .copied()
             .collect();
         ids.sort_by_key(|id| id.raw());
-        self.current.remove(&scope);
-        self.capturable_names.remove(&scope);
-        self.hidden.remove(&scope);
         self.changed(scope);
         for &id in &ids {
             released.extend(self.withdraw_owner(id, scope).evicted);
@@ -3848,218 +3405,112 @@ impl BindingTable {
                 .cmp(&right.instance())
                 .then_with(|| left.value().cmp(&right.value()))
         });
-        ScopeDrain {
+        Some(ScopeDrain {
             bindings: released,
             source_instances,
-        }
+        })
     }
 
-    /// Freeze the value bindings visible from `parent` as `child`'s immutable
-    /// inherited view. Immutable chunks share existing physical custody;
-    /// each newly captured exact root receives one lease in the new delta.
-    pub fn seed_scope(
-        &mut self,
-        tree: &ScopeTree,
-        parent: ScopeId,
-        child: ScopeId,
-    ) -> BindingTipId {
-        self.seed_scope_with_selection(tree, parent, child, SourceSelectionSeed::Fork)
+    /// Capture the parent's bindings and fork its source namespaces.
+    pub fn fork_scope(&mut self, parent: ScopeId) -> Result<ScopeId, BindingPromotionError> {
+        self.fork_with_selection(parent, SourceSelectionSeed::Fork)
     }
 
     /// A private transaction continues the admitted World's exact native
     /// environment while capturing a fresh value tip and its physical custody.
-    pub fn seed_world_execution_scope(
+    pub fn fork_world_execution_scope(
         &mut self,
-        tree: &ScopeTree,
         parent: ScopeId,
-        child: ScopeId,
         admitted: &BindingScopeSnapshot,
-    ) -> Result<BindingTipId, BindingPromotionError> {
-        if !tree.is_live(child)
-            || child == parent
-            || self.has_revision_scope(child)
-            || self.hidden.contains_key(&child)
-            || self.scope_snapshot(tree, parent)? != *admitted
-        {
-            return Err(BindingPromotionError::UnverifiableSourceSelection);
-        }
-        self.source_selection.materialize_scope(parent);
-        let tip = self.seed_scope_with_selection(
-            tree,
-            parent,
-            child,
-            SourceSelectionSeed::WorldContinuation(&admitted.selection),
-        );
-        match self.world_execution_admissions.get(&child) {
-            Some(existing) if existing != admitted => {
-                return Err(BindingPromotionError::UnverifiableSourceSelection);
-            }
-            Some(_) => {}
-            None => {
-                self.world_execution_admissions
-                    .insert(child, admitted.clone());
-            }
-        }
-        Ok(tip)
+    ) -> Result<ScopeId, BindingPromotionError> {
+        self.fork_with_selection(parent, SourceSelectionSeed::WorldContinuation(admitted))
     }
 
-    fn seed_scope_with_selection(
+    fn fork_with_selection(
         &mut self,
-        tree: &ScopeTree,
         parent: ScopeId,
-        child: ScopeId,
         native: SourceSelectionSeed<'_>,
-    ) -> BindingTipId {
-        if let Some(tip) = self.tips.get(&child) {
-            return tip.id;
-        }
-        if tree.is_live(parent) {
-            self.source_selection.materialize_scope(parent);
-        }
+    ) -> Result<ScopeId, BindingPromotionError> {
+        self.require_live(parent)?;
+        let revision = self.checked_revision_after(1)?;
         let id = BindingTipId(self.next_tip);
         let next_tip = self
             .next_tip
             .checked_add(1)
-            .expect("binding tip identity exhausted");
-        let visible = if !tree.is_live(parent) {
-            HashTrieMapSync::new_sync()
-        } else if self.tips.contains_key(&parent) || tree.parent_of(parent).is_none() {
-            self.capturable_names
-                .get(&parent)
-                .cloned()
-                .unwrap_or_default()
-        } else {
-            // Unseeded legacy children still read mutable ancestor frames.
-            // Their exact current view cannot reuse an owner-local projection.
-            self.iter_current_in(tree, parent)
-                .into_iter()
-                .map(|(name, entry)| (name.clone(), entry.id))
-                .collect()
-        };
-        let parent_view = self
-            .source_selection
-            .get(&parent)
-            .cloned()
-            .unwrap_or_else(|| SourceSelectionView::for_scope(parent));
-        let mut selected = match native {
+            .ok_or(BindingPromotionError::UnverifiableSourceSelection)?;
+        let captured = self.scope_snapshot(parent)?;
+        let selected = match native {
             SourceSelectionSeed::Fork => {
-                let (remap, records) = parent_view
-                    .fork(id, [parent_view.current])
-                    .expect("captured source domain graph is closed");
+                let view = &captured.selection;
+                let (remap, records) = view.fork(id, [view.current])?;
                 SourceSelectionView {
-                    current: remap[&parent_view.current],
+                    current: remap[&view.current],
                     domains: records.into_iter().collect(),
                 }
             }
-            SourceSelectionSeed::WorldContinuation(admitted) => admitted.clone(),
+            SourceSelectionSeed::WorldContinuation(admitted) => {
+                if &captured != admitted {
+                    return Err(BindingPromotionError::UnverifiableSourceSelection);
+                }
+                admitted.selection.clone()
+            }
         };
-        if let Some(previous) = self.source_selection.get(&child).cloned() {
-            let mut record = selected
-                .domains
-                .get(&selected.current)
-                .cloned()
-                .expect("captured current domain exists");
-            let previous_current = previous
-                .domains
-                .get(&previous.current)
-                .expect("preseed current domain exists");
-            for key in previous_current.selected.iter() {
-                record.selected.insert_mut(key.clone());
-            }
-            for (owner, origin) in previous_current.authored.iter() {
-                record.authored.insert_mut(owner.clone(), origin.clone());
-            }
-            for (domain, record) in previous.domains.iter() {
-                selected.domains.insert_mut(*domain, record.clone());
-            }
-            selected.domains.insert_mut(selected.current, record);
+
+        let inherited_names = self.scopes[&parent].names.clone();
+        let retained = captured.dependencies;
+        let source_instances = self.source_membership_in(parent);
+        let leases = self.capture_leases(parent, &retained, &source_instances.keys)?;
+
+        // Issue the destination only after validating the selection and
+        // reserving all physical custody. No existing frame can be reseeded.
+        let child = self.mint_scope(inherited_names.clone());
+        if let SourceSelectionSeed::WorldContinuation(admitted) = native {
+            self.source_selection.materialize_scope(parent);
+            self.world_execution_admissions
+                .insert(child, admitted.clone());
         }
         self.source_selection.replace(child, selected);
-        let mut membership = self.capture_membership(tree, parent);
-        let leases = self.capture_leases(parent, &mut membership);
-        let CaptureMembership {
-            retained,
-            source_instances,
-            ..
-        } = membership;
         self.next_tip = next_tip;
-        self.capturable_names.insert(child, visible.clone());
         self.tips.insert(
             child,
             BindingTip {
                 id,
-                visible,
-                retained,
+                inherited_names,
+                retained: retained.clone(),
                 source_instances: source_instances.keys.clone(),
                 leases,
             },
         );
-        // Normally a fresh scope has no own entries. Preserve the supported
-        // pre-seed owner case without widening its new frozen inheritance.
-        let mut child_membership = CapturableMembership {
-            retained: self.tips[&child].retained.clone(),
-            source_instances,
-            append_epoch: 1,
-            added_bindings: HashSet::new(),
-            added_sources: HashSet::new(),
-        };
-        if let Some(previous) = self.capturable_membership.remove(&child) {
-            for id in previous.retained.iter() {
-                child_membership.retained.insert_mut(*id);
-            }
-            for key in previous.source_instances.iter() {
-                child_membership.source_instances.insert_new(key);
-            }
-        }
-        self.capturable_membership.insert(child, child_membership);
-        self.capture_history.remove(&child);
-        let local_names = self
-            .current
-            .get(&child)
-            .into_iter()
-            .flat_map(HashMap::keys)
-            .cloned()
-            .collect::<Vec<_>>();
-        for name in local_names {
-            self.refresh_capturable_name(child, &name);
-        }
-        self.changed(child);
-        id
-    }
-
-    /// Freeze an environment that can outlive `parent` and every ancestor.
-    /// Inherited declaration modules may refer to older shadowed value
-    /// generations, so retain the ancestors' complete live value set and
-    /// transitive tip dependencies as well as the ordinary visible names.
-    pub fn seed_detached_scope(
-        &mut self,
-        tree: &ScopeTree,
-        parent: ScopeId,
-        child: ScopeId,
-    ) -> BindingTipId {
-        self.seed_scope(tree, parent, child)
+        self.capturable_membership.insert(
+            child,
+            CapturableMembership {
+                retained,
+                source_instances,
+                append_epoch: 1,
+                added_bindings: HashSet::new(),
+                added_sources: HashSet::new(),
+            },
+        );
+        self.install_revision(child, revision);
+        Ok(child)
     }
 
     /// Retain all value generations an exact external facade from `source`
     /// could import, including dependencies its own inherited tip retains,
     /// without making its names visible in `target`.
-    pub fn retain_scope_dependencies(
-        &mut self,
-        tree: &ScopeTree,
-        source: ScopeId,
-        target: ScopeId,
-    ) -> bool {
-        if !tree.is_live(source) || !tree.is_live(target) || !self.tips.contains_key(&target) {
+    pub fn retain_scope_dependencies(&mut self, source: ScopeId, target: ScopeId) -> bool {
+        if !self.is_live(source) || !self.is_live(target) || !self.tips.contains_key(&target) {
             return false;
         }
         let already = &self.tips[&target].retained;
         let retained: HashSet<_> = self
-            .scoped_ids(tree, source)
-            .into_ids()
+            .scoped_ids(source)
+            .into_iter()
+            .flat_map(|ids| ids.iter().copied())
             .filter(|id| !already.contains(id))
             .collect();
-        let source_keys = self.source_membership_in(tree, source);
-        let already_source = self.source_membership_in(tree, target);
+        let source_keys = self.source_membership_in(source);
+        let already_source = self.source_membership_in(target);
         let additional_source: HashSet<_> = source_keys
             .iter()
             .filter(|key| !already_source.contains(*key))
@@ -4105,10 +3556,13 @@ impl BindingTable {
     fn capture_leases(
         &mut self,
         parent: ScopeId,
-        membership: &mut CaptureMembership,
-    ) -> Arc<BindingLeaseChunk> {
-        let retained = &membership.retained;
-        let source_instances = &membership.source_instances.keys;
+        retained: &HashTrieSetSync<SessionVarId>,
+        source_instances: &HashTrieSetSync<SourceLeaseKey>,
+    ) -> Result<Arc<BindingLeaseChunk>, BindingPromotionError> {
+        let membership = self.capturable_membership.get(&parent);
+        let append_epoch = membership
+            .map(|m| m.append_epoch)
+            .filter(|epoch| *epoch != 0);
         let previous = self.capture_history.get(&parent).and_then(|history| {
             history.chunk.upgrade().map(|chunk| {
                 (
@@ -4135,9 +3589,9 @@ impl BindingTable {
             // Equal nonzero epochs are issued only by the owning append-only
             // mutation paths. Weak upgrade supplies physical custody, never
             // membership authority. The exact accumulated additions suffice.
-            let append_only = epoch.is_some() && epoch == membership.append_epoch;
-            let bindings = if append_only {
-                std::mem::take(&mut membership.added_bindings)
+            let additions = membership.filter(|_| epoch.is_some() && epoch == append_epoch);
+            let bindings = if let Some(delta) = additions {
+                delta.added_bindings.clone()
             } else if retained.ptr_eq(&covered) {
                 HashSet::new()
             } else {
@@ -4147,8 +3601,8 @@ impl BindingTable {
                     .copied()
                     .collect()
             };
-            let sources = if append_only {
-                std::mem::take(&mut membership.added_sources)
+            let sources = if let Some(delta) = additions {
+                delta.added_sources.clone()
             } else if source_instances.ptr_eq(&covered_source) {
                 HashSet::new()
             } else {
@@ -4158,7 +3612,7 @@ impl BindingTable {
                     .cloned()
                     .collect()
             };
-            if append_only
+            if additions.is_some()
                 || (retained.size() - bindings.len() == covered.size()
                     && source_instances.size() - sources.len() == covered_source.size())
             {
@@ -4172,24 +3626,28 @@ impl BindingTable {
         let chunk = match selected {
             Some((chunk, bindings, sources)) if bindings.is_empty() && sources.is_empty() => chunk,
             Some((parent, bindings, sources)) => {
-                self.acquire_chunk(vec![parent], bindings, sources)
+                self.acquire_chunk(vec![parent], bindings, sources)?
             }
             None => self.acquire_chunk(
                 Vec::new(),
                 retained.iter().copied().collect(),
                 source_instances.iter().cloned().collect(),
-            ),
+            )?,
         };
+        if let Some(membership) = self.capturable_membership.get_mut(&parent) {
+            membership.added_bindings = HashSet::new();
+            membership.added_sources = HashSet::new();
+        }
         self.capture_history.insert(
             parent,
             CaptureLeaseHistory {
                 chunk: Arc::downgrade(&chunk),
                 retained: retained.clone(),
                 source_instances: source_instances.clone(),
-                append_epoch: membership.append_epoch,
+                append_epoch,
             },
         );
-        chunk
+        Ok(chunk)
     }
 
     fn acquire_chunk(
@@ -4197,16 +3655,15 @@ impl BindingTable {
         parents: Vec<Arc<BindingLeaseChunk>>,
         bindings: HashSet<SessionVarId>,
         source_instances: HashSet<SourceLeaseKey>,
-    ) -> Arc<BindingLeaseChunk> {
-        self.reserve_custody(bindings.iter(), source_instances.iter())
-            .expect("capture custody counts and source slots admitted");
+    ) -> Result<Arc<BindingLeaseChunk>, BindingPromotionError> {
+        self.reserve_custody(bindings.iter(), source_instances.iter())?;
         self.lease_exact_ids(&bindings);
         self.acquire_source_shares(&source_instances);
-        Arc::new(BindingLeaseChunk {
+        Ok(Arc::new(BindingLeaseChunk {
             parents,
             bindings,
             source_instances,
-        })
+        }))
     }
 
     fn release_chunks(
@@ -4280,70 +3737,21 @@ impl BindingTable {
         self.leases.get(&id).copied().map_or(0, NonZeroUsize::get)
     }
 
-    /// Resolve a name to its CURRENT binding (newest gen) in the ROOT frame,
-    /// or `None` if the name is not session-bound (the caller then falls
-    /// through to normal Var resolution / the unresolved-var trap).
+    /// Resolve a visible root name.
     #[must_use]
     pub fn resolve(&self, name: &str) -> Option<&BindingEntry> {
-        let id = self
-            .current
-            .get(&ScopeId::ROOT)?
-            .get(&BindingName(name.to_string()))?;
-        self.live.get(id)
+        self.resolve_in(ScopeId::ROOT, name)
     }
 
-    /// Scoped [`Self::resolve`]. A seeded scope reads its own mutable frame,
-    /// then the immutable inherited tip captured at mint time. Unseeded
-    /// scopes retain the legacy upward walk for low-level callers; production
-    /// scope minting always seeds a tip.
-    ///
-    /// `None` for a retired or never-minted `scope` (its lookup chain is
-    /// empty) — a stale scope reference resolves nothing rather than silently
-    /// falling back to ROOT.
+    /// Resolve a local or captured binding. A dead scope sees no bindings.
     #[must_use]
-    pub fn resolve_in(
-        &self,
-        tree: &ScopeTree,
-        scope: ScopeId,
-        name: &str,
-    ) -> Option<&BindingEntry> {
-        let key = BindingName(name.to_string());
-        if self.tips.contains_key(&scope) {
-            if let Some(id) = self.current.get(&scope).and_then(|frame| frame.get(&key)) {
-                return self.live.get(id);
-            }
-            if self
-                .hidden
-                .get(&scope)
-                .is_some_and(|hidden| hidden.contains(&key))
-            {
-                return None;
-            }
-            return self
-                .tips
-                .get(&scope)
-                .and_then(|tip| tip.visible.get(&key))
-                .and_then(|id| self.live.get(id));
-        }
-        self.resolve_frame_name_in(tree, scope, &key, true)
-    }
-
-    fn resolve_frame_name_in(
-        &self,
-        tree: &ScopeTree,
-        scope: ScopeId,
-        key: &BindingName,
-        include_local: bool,
-    ) -> Option<&BindingEntry> {
-        for s in tree.lookup_chain(scope) {
-            if !include_local && s == scope {
-                continue;
-            }
-            if let Some(id) = self.current.get(&s).and_then(|frame| frame.get(key)) {
-                return self.live.get(id);
-            }
-        }
-        None
+    pub fn resolve_in(&self, scope: ScopeId, name: &str) -> Option<&BindingEntry> {
+        let winner = self
+            .scopes
+            .get(&scope)?
+            .names
+            .get(&BindingName(name.to_owned()))?;
+        self.live.get(&winner.binding)
     }
 
     /// Test one exact binding's source visibility without enumerating names.
@@ -4351,11 +3759,10 @@ impl BindingTable {
     /// a differently named binding always has a distinct identity.
     pub fn is_binding_visible_in(
         &self,
-        tree: &ScopeTree,
         scope: ScopeId,
         id: SessionVarId,
     ) -> Result<bool, BindingPromotionError> {
-        if !tree.is_live(scope) {
+        if !self.is_live(scope) {
             return Err(BindingPromotionError::UnverifiableSourceSelection);
         }
         let entry = self
@@ -4363,7 +3770,7 @@ impl BindingTable {
             .get(&id)
             .ok_or(BindingPromotionError::MissingOrForeignBinding)?;
         Ok(self
-            .resolve_in(tree, scope, &entry.name.0)
+            .resolve_in(scope, &entry.name.0)
             .is_some_and(|visible| visible.id == id))
     }
 
@@ -4380,16 +3787,15 @@ impl BindingTable {
     #[must_use]
     pub fn resolve_exact_prepared_in(
         &self,
-        tree: &ScopeTree,
         scope: ScopeId,
         identity: &tidepool_repr::execution_schema::SymbolIdentity,
         generation: u64,
     ) -> Option<&BindingEntry> {
-        if !tree.is_live(scope) {
+        if !self.is_live(scope) {
             return None;
         }
         let module = SessionModule::val(tidepool_repr::Generation(generation));
-        self.scope_reachable_bindings(tree, scope)
+        self.scope_reachable_bindings(scope)
             .filter(|entry| entry.module == module && entry.value.identity == *identity)
             .min_by_key(|entry| entry.id.raw())
     }
@@ -4399,88 +3805,37 @@ impl BindingTable {
         self.live.values()
     }
 
-    /// The current (newest) ROOT-frame bindings, as `(name, entry)` pairs —
-    /// the `:bindings` view (shadowed older gens are excluded, and so is every
-    /// non-ROOT scope: a child's names are not the flat session's).
+    /// Visible names of the root scope.
     pub fn iter_current(&self) -> impl Iterator<Item = (&BindingName, &BindingEntry)> {
-        self.current
-            .get(&ScopeId::ROOT)
-            .into_iter()
-            .flat_map(move |frame| {
-                frame
-                    .iter()
-                    .filter_map(|(name, id)| self.live.get(id).map(|e| (name, e)))
-            })
+        self.visible_names(ScopeId::ROOT)
     }
 
-    /// The visible environment at `scope`: its local mutable frame over its
-    /// immutable inherited tip. Unseeded scopes use the legacy upward walk.
-    /// `iter_current_in(tree, ScopeId::ROOT)` is exactly
-    /// [`Self::iter_current`]'s set.
-    ///
-    /// A `Vec` rather than an iterator because the shadowing dedup is stateful;
-    /// the result is sorted by name so callers get a deterministic order out of
-    /// `HashMap` iteration.
+    fn visible_names(&self, scope: ScopeId) -> impl Iterator<Item = (&BindingName, &BindingEntry)> {
+        self.scopes
+            .get(&scope)
+            .into_iter()
+            .flat_map(|state| state.names.iter())
+            .map(move |(name, winner)| (name, &self.live[&winner.binding]))
+    }
+
+    /// The effective names in a live scope, in deterministic name order.
     #[must_use]
-    pub fn iter_current_in(
-        &self,
-        tree: &ScopeTree,
-        scope: ScopeId,
-    ) -> Vec<(&BindingName, &BindingEntry)> {
-        if !tree.is_live(scope) {
-            return Vec::new();
-        }
-        if let Some(tip) = self.tips.get(&scope) {
-            let hidden = self.hidden.get(&scope);
-            let mut seen: Vec<(&BindingName, &BindingEntry)> = self
-                .current
-                .get(&scope)
-                .into_iter()
-                .flat_map(|frame| frame.iter())
-                .filter_map(|(name, id)| self.live.get(id).map(|entry| (name, entry)))
-                .collect();
-            let mut names: HashSet<_> = seen.iter().map(|(name, _)| *name).collect();
-            for (name, id) in tip.visible.iter() {
-                if names.contains(name) || hidden.is_some_and(|hidden| hidden.contains(name)) {
-                    continue;
-                }
-                if let Some(entry) = self.live.get(id) {
-                    names.insert(name);
-                    seen.push((name, entry));
-                }
-            }
-            seen.sort_by(|a, b| a.0 .0.cmp(&b.0 .0));
-            return seen;
-        }
-        let mut seen: Vec<(&BindingName, &BindingEntry)> = Vec::new();
-        let mut names = HashSet::new();
-        for s in tree.lookup_chain(scope) {
-            let Some(frame) = self.current.get(&s) else {
-                continue;
-            };
-            for (name, id) in frame {
-                // Nearest frame wins: a name already taken from a DEEPER frame
-                // shadows this one.
-                if names.contains(name) {
-                    continue;
-                }
-                if let Some(e) = self.live.get(id) {
-                    names.insert(name);
-                    seen.push((name, e));
-                }
-            }
-        }
+    pub fn iter_current_in(&self, scope: ScopeId) -> Vec<(&BindingName, &BindingEntry)> {
+        let mut seen: Vec<_> = self.visible_names(scope).collect();
         seen.sort_by(|a, b| a.0 .0.cmp(&b.0 .0));
         seen
     }
 
-    /// How many names `scope`'s OWN frame currently binds — the persistent-binding-store
-    /// accounting class per scope, the scoped mirror of `iter_current().count()`
-    /// (which is the ROOT frame). Shadowed older gens are not counted, exactly
-    /// as they are not counted at ROOT; a scope with no frame answers 0.
+    /// Count only effective names placed by this scope, including promotions.
     #[must_use]
     pub fn scope_binding_count(&self, scope: ScopeId) -> usize {
-        self.current.get(&scope).map_or(0, HashMap::len)
+        self.scopes.get(&scope).map_or(0, |state| {
+            state
+                .names
+                .values()
+                .filter(|winner| winner.placed_in == scope)
+                .count()
+        })
     }
 
     /// The set of live `Val.G<g>` modules to inject (`SessionScope.ssValIfaces`)
@@ -4494,75 +3849,40 @@ impl BindingTable {
     /// All exact-id and module views traverse the same membership.
     pub fn scope_reachable_bindings<'a>(
         &'a self,
-        tree: &ScopeTree,
         scope: ScopeId,
     ) -> impl Iterator<Item = &'a BindingEntry> {
-        self.scoped_ids(tree, scope)
-            .into_ids()
+        self.scoped_ids(scope)
+            .into_iter()
+            .flat_map(|ids| ids.iter().copied())
             .filter_map(|id| self.live.get(&id))
     }
 
     /// Exact scoped modules, including shadowed and retained generations.
     pub fn scope_reachable_modules(
         &self,
-        tree: &ScopeTree,
         scope: ScopeId,
     ) -> impl Iterator<Item = SessionModule> + '_ {
-        self.scope_reachable_bindings(tree, scope)
+        self.scope_reachable_bindings(scope)
             .map(|entry| entry.module)
     }
 
     /// Exact live identities available to this scope, including shadowed
     /// owners, inherited bindings and promoted support.
     /// This does not grant another scope's same-module bindings.
-    pub fn scope_reachable_binding_ids(
-        &self,
-        tree: &ScopeTree,
-        scope: ScopeId,
-    ) -> Vec<SessionVarId> {
+    pub fn scope_reachable_binding_ids(&self, scope: ScopeId) -> Vec<SessionVarId> {
         let mut ids = self
-            .scope_reachable_bindings(tree, scope)
+            .scope_reachable_bindings(scope)
             .map(|entry| entry.id)
             .collect::<Vec<_>>();
         ids.sort_by_key(|id| id.raw());
         ids
     }
 
-    fn scoped_ids(&self, tree: &ScopeTree, scope: ScopeId) -> ScopedBindings<'_> {
-        if let Some(projected) = self
-            .capturable_membership
+    fn scoped_ids(&self, scope: ScopeId) -> Option<&HashTrieSetSync<SessionVarId>> {
+        self.capturable_membership
             .get(&scope)
-            .filter(|_| tree.is_live(scope) && self.has_local_membership(tree, scope))
-        {
-            ScopedBindings::Projected(&projected.retained)
-        } else {
-            ScopedBindings::Recomputed(self.scope_dependency_ids_slow(tree, scope))
-        }
-    }
-
-    fn scope_dependency_ids_slow(&self, tree: &ScopeTree, scope: ScopeId) -> HashSet<SessionVarId> {
-        if !tree.is_live(scope) {
-            return HashSet::new();
-        }
-        let tip = self.tips.get(&scope);
-        let owners = if tip.is_some() {
-            vec![scope]
-        } else {
-            tree.lookup_chain(scope)
-        };
-        let own = owners
-            .iter()
-            .flat_map(|owner| self.owned.get(owner).into_iter().flat_map(HashSet::iter))
-            .copied();
-        let inherited = tip
-            .into_iter()
-            .flat_map(|tip| tip.visible.values().chain(tip.retained.iter()))
-            .copied();
-        let promoted = owners
-            .iter()
-            .flat_map(|owner| self.promoted.get(owner).into_iter().flat_map(HashSet::iter))
-            .copied();
-        own.chain(inherited).chain(promoted).collect()
+            .filter(|_| self.is_live(scope))
+            .map(|membership| &membership.retained)
     }
 
     /// Number of live bindings.

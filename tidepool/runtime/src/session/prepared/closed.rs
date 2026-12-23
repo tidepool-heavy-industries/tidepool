@@ -1185,7 +1185,6 @@ impl PreparedEngine {
         instantiation: &NativeInstantiation,
         sources: &NativeInstallationSources,
         bindings: &BindingTable,
-        scopes: &tidepool_codegen::scope::ScopeTree,
         scope: tidepool_codegen::scope::ScopeId,
     ) -> Result<CertifiedTurnInstall, PreparedRuntimeError> {
         let plan = &instantiation.plan;
@@ -1231,7 +1230,7 @@ impl PreparedEngine {
         // them under the final source/snapshot admission before staging a batch;
         // a caller cannot turn an intervening sibling install into a duplicate.
         for ((occurrence, _), permit) in &instantiation.native_permits {
-            if !bindings.validate_native_slot_permit(scopes, scope, permit) {
+            if !bindings.validate_native_slot_permit(scope, permit) {
                 return Err(PreparedRuntimeError::SourceScopeAdmission);
             }
             let observed = self

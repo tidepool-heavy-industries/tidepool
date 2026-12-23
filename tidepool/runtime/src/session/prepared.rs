@@ -3539,19 +3539,13 @@ impl PreparedEngine {
     fn admit_source_instances(
         &mut self,
         bindings: &mut BindingTable,
-        scopes: &tidepool_codegen::scope::ScopeTree,
         scope: tidepool_codegen::scope::ScopeId,
         staged: &mut CertifiedTurnInstall,
     ) -> Result<tidepool_codegen::binding_table::SourceScopeAdmission, PreparedRuntimeError> {
         self.machine
             .prepare_world_native_slot_publication(std::mem::take(&mut staged.native_slots))
             .map_err(PreparedRuntimeError::Install)?
-            .admit(
-                bindings,
-                scopes,
-                scope,
-                std::mem::take(&mut staged.domain_leases),
-            )
+            .admit(bindings, scope, std::mem::take(&mut staged.domain_leases))
             .map_err(|_| PreparedRuntimeError::SourceScopeAdmission)
     }
 
@@ -3581,7 +3575,6 @@ impl PreparedEngine {
     pub(in crate::session) fn commit_certified_turn(
         &mut self,
         bindings: &mut BindingTable,
-        scopes: &tidepool_codegen::scope::ScopeTree,
         scope: tidepool_codegen::scope::ScopeId,
         mut staged: CertifiedTurnInstall,
     ) -> Result<
@@ -3591,7 +3584,7 @@ impl PreparedEngine {
         ),
         PreparedRuntimeError,
     > {
-        let keys = match self.admit_source_instances(bindings, scopes, scope, &mut staged) {
+        let keys = match self.admit_source_instances(bindings, scope, &mut staged) {
             Ok(keys) => keys,
             Err(primary) => {
                 return Err(primary.after_install_abort(self.abort_certified_turn(staged)))
@@ -5771,9 +5764,7 @@ pub(super) mod tests {
         let source = session.mint_isolated_scope_with_lease().unwrap();
         let scope = source.scope();
         let (program, keys, _placement) = install_source_publication_fixture(&mut session, scope);
-        let original = session
-            .bindings()
-            .source_instances_in(session.scope_tree(), scope);
+        let original = session.bindings().source_instances_in(scope);
         let installed = keys.selected_keys();
         assert_eq!(original.len(), installed.len());
         let engine = session.prepared_mut().unwrap();
@@ -5800,9 +5791,7 @@ pub(super) mod tests {
         let (reused, added, _reused_placement) =
             install_runtime_fixture_in(&mut session, scope, targets, "result");
         assert!(added.is_empty());
-        let after = session
-            .bindings()
-            .source_instances_in(session.scope_tree(), scope);
+        let after = session.bindings().source_instances_in(scope);
         assert_eq!(after.len(), original.len());
         for lease in &original {
             assert!(after
@@ -5811,15 +5800,11 @@ pub(super) mod tests {
                     && other.value() == lease.value()
                     && other.handle() == lease.handle()));
         }
-        let capture = session.mint_detached_scope(scope).unwrap();
+        let capture = session.fork_scope(scope).unwrap();
         let _capture_placement = session.prepared_lexical_scope_lease(capture).unwrap();
         assert_eq!(
-            session
-                .bindings()
-                .source_instance_keys_in(session.scope_tree(), capture),
-            session
-                .bindings()
-                .source_instance_keys_in(session.scope_tree(), scope)
+            session.bindings().source_instance_keys_in(capture),
+            session.bindings().source_instance_keys_in(scope)
         );
         assert!(session.prepared_mut().unwrap().unpin(program));
         assert!(session.prepared_mut().unwrap().unpin(reused));
@@ -6132,7 +6117,7 @@ pub(super) mod tests {
             crate::CompilerTransactionCancellation::new(), None, |_| {},
             |session, _| {
                 let (installed, source_keys, _placement) = install_source_publication_fixture(session, scope);
-                assert_eq!(session.bindings().source_instances_in(session.scope_tree(), scope).len(),
+                assert_eq!(session.bindings().source_instances_in(scope).len(),
                     source_keys.selected_keys().len());
                 let before = session.residency().unwrap();
                 let invalid = session.resolve_closed_turn_in(scope,
@@ -6143,15 +6128,15 @@ pub(super) mod tests {
                     Err(PreparedRuntimeError::SourceAdmission(
                         super::super::SourceAdmissionError::MissingTargetLease { scope }
                     )) if scope == invalid_scope));
-                assert_ne!(session.bindings().scope_snapshot(session.scope_tree(), foreign_scope).unwrap(),
-                    session.bindings().scope_snapshot(session.scope_tree(), scope).unwrap());
+                assert_ne!(session.bindings().scope_snapshot(foreign_scope).unwrap(),
+                    session.bindings().scope_snapshot(scope).unwrap());
                 let crossed = session.resolve_closed_turn_in(scope,
                     &ClosedInstantiationPlan::restrict(plan.clone()).unwrap(),
                     &super::super::resident::CapturedSourceOrigin::from_runtime_targets(targets)).unwrap();
                 assert!(matches!(session.install_native_turn_in(foreign_scope, compiled.table(), crossed),
                     Err(PreparedRuntimeError::SourceScopeAdmission)));
                 assert_eq!(session.residency().unwrap(), before);
-                let newly_rooted = session.bindings().source_instances_in(session.scope_tree(), scope);
+                let newly_rooted = session.bindings().source_instances_in(scope);
                 let (repeated, added, _) = session.install_closed_turn_in(scope, compiled.table(),
                     &ClosedInstantiationPlan::restrict(plan).unwrap(),
                     &super::super::resident::CapturedSourceOrigin::from_runtime_targets(targets)
@@ -6159,7 +6144,7 @@ pub(super) mod tests {
                 assert!(added.is_empty(), "the independent registry must reuse each selected root");
                 assert!(session.prepared_mut().unwrap().unpin(repeated));
                 assert!(session.retire_failed_turn_source_instances(scope, &source_keys));
-                assert!(session.bindings().source_instances_in(session.scope_tree(), scope).is_empty());
+                assert!(session.bindings().source_instances_in(scope).is_empty());
                 assert!(session.prepared_mut().unwrap().unpin(installed));
                 session.prepared_mut().unwrap().quiesce_and_collect_now().unwrap();
                 assert_eq!(session.residency().unwrap().programs, 0);
@@ -6194,9 +6179,9 @@ pub(super) mod tests {
         tidepool_testing::with_settlement(|settlement| recovery.attach_root(&mut lib, settlement))
             .unwrap();
         let mut session = PersistentSession::new(Some(lib), 1024 * 1024);
-        let public = session.mint_scope(ScopeId::ROOT).unwrap();
-        let private = session.mint_detached_scope(public).unwrap();
-        let foreign = session.mint_detached_scope(public).unwrap();
+        let public = session.fork_scope(ScopeId::ROOT).unwrap();
+        let private = session.fork_scope(public).unwrap();
+        let foreign = session.fork_scope(public).unwrap();
         let owner =
             RecoveryPublicOwner::new(&tidepool_repr::ActorPath::parse("root/source").unwrap(), 1)
                 .unwrap();
@@ -6347,14 +6332,14 @@ pub(super) mod tests {
             install_runtime_fixture_in(&mut session, scope, targets, "first");
         let first_lease = session
             .bindings()
-            .source_instances_in(session.scope_tree(), scope)
+            .source_instances_in(scope)
             .into_iter()
             .find(|lease| lease.export().occurrence == "first")
             .expect("actual producer must expose first native export");
         assert!(
             !session
                 .bindings()
-                .source_instances_in(session.scope_tree(), scope)
+                .source_instances_in(scope)
                 .iter()
                 .any(|lease| lease.export().occurrence == "second"),
             "first target must not request its recursive sibling export"
@@ -6364,7 +6349,7 @@ pub(super) mod tests {
             install_runtime_fixture_in(&mut session, scope, targets, "second");
         let sibling = session
             .bindings()
-            .source_instances_in(session.scope_tree(), scope)
+            .source_instances_in(scope)
             .into_iter()
             .find(|lease| lease.export().occurrence == "second")
             .expect("actual producer must expose second native export");
@@ -7063,7 +7048,7 @@ pub(super) mod tests {
                     (original_id, handle, distinct)
                 },
             );
-            let capture = state.mint_detached_scope(original_scope).unwrap();
+            let capture = state.fork_scope(original_scope).unwrap();
             let roots = state.persistent_roots_count();
             assert_eq!(state.value_handle_count(), 2);
             assert_eq!(state.retire_scope(original_scope).roots_released, 0);
@@ -10688,8 +10673,8 @@ pub(super) mod tests {
         tidepool_testing::with_settlement(|settlement| recovery.attach_root(&mut lib, settlement))
             .unwrap();
         let mut state = super::super::PersistentSession::new(Some(lib), 1024);
-        let public_a = state.mint_scope(ScopeId::ROOT).unwrap();
-        let public_b = state.mint_scope(ScopeId::ROOT).unwrap();
+        let public_a = state.fork_scope(ScopeId::ROOT).unwrap();
+        let public_b = state.fork_scope(ScopeId::ROOT).unwrap();
         let source_a = state.prepared_lexical_scope_lease(public_a).unwrap();
         let _source_b = state.prepared_lexical_scope_lease(public_b).unwrap();
         let producer = producer_program();
@@ -10713,8 +10698,8 @@ pub(super) mod tests {
                 RealmId::ROOT,
             )
             .unwrap();
-        let private_a = state.mint_detached_scope(public_a).unwrap();
-        let private_b = state.mint_detached_scope(public_b).unwrap();
+        let private_a = state.fork_scope(public_a).unwrap();
+        let private_b = state.fork_scope(public_b).unwrap();
         let lease_a = state.prepared_lexical_scope_lease(private_a).unwrap();
         let lease_b = state.prepared_lexical_scope_lease(private_b).unwrap();
         let actor_a = super::super::RecoveryPublicOwner::new(

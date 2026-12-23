@@ -2863,10 +2863,7 @@ fn compiler_issued_binding_survives_capture_and_releases_interface_and_root() {
 
     // This retained lexical tip, rather than a new certificate or copied value,
     // owns the original root while its issuer's scope is retired.
-    let consumer = session
-        .resident
-        .mint_detached_scope(session.public)
-        .unwrap();
+    let consumer = session.resident.fork_scope(session.public).unwrap();
     let retired = session.resident.retire_scope(session.public);
     assert_eq!(retired.bindings_retired, 0);
     assert_eq!(retired.roots_released, 0);
@@ -3615,7 +3612,7 @@ mod world_component_controls {
             .with_validation_include(effects.include_paths().to_vec());
             let mut persistent =
                 PersistentSession::with_image_registry(Some(lib), 1024 * 1024, images.clone());
-            let public = persistent.mint_scope(ScopeId::ROOT).unwrap();
+            let public = persistent.fork_scope(ScopeId::ROOT).unwrap();
             let public_source = persistent.adopt_initial_notebook_scope(public).unwrap();
             let trace = Arc::new(CaptureMutex::new(Vec::new()));
             let compiler_counts = Arc::new(CaptureMutex::new(Vec::new()));

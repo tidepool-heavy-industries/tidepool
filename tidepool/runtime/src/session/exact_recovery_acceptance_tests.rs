@@ -375,7 +375,7 @@ fn recovered_owner_validation_checks_the_current_domain_without_minting_scopes()
     session
         .initialize_durable_public_scope(owner(1), public)
         .unwrap();
-    let before_scope_count = session.scope_tree().len();
+    let before_scope_count = session.bindings().scope_count();
     let before_visibility = session.public_visibility_snapshot_in(public);
     let before_domain = domain_state(session.lib());
     assert!(session
@@ -383,7 +383,7 @@ fn recovered_owner_validation_checks_the_current_domain_without_minting_scopes()
         .validate_recovered_public_owner(&owner(1))
         .unwrap());
     assert!(!session.validate_recovered_public_owner(&owner(2)).unwrap());
-    assert_eq!(session.scope_tree().len(), before_scope_count);
+    assert_eq!(session.bindings().scope_count(), before_scope_count);
     assert_eq!(
         session.public_visibility_snapshot_in(public),
         before_visibility
@@ -393,7 +393,7 @@ fn recovered_owner_validation_checks_the_current_domain_without_minting_scopes()
     let mut sibling = library(4412, &recovery, &[]);
     sibling.reserve_join_generation_durable().unwrap();
     assert!(session.validate_recovered_public_owner(&owner(1)).is_err());
-    assert_eq!(session.scope_tree().len(), before_scope_count);
+    assert_eq!(session.bindings().scope_count(), before_scope_count);
 }
 
 #[test]
@@ -570,7 +570,7 @@ fn materialization_retraction_attaches_authored_owner_before_publication() {
     let session = &mut world.resident.state;
     let selection = session
         .bindings()
-        .native_domain_selection_in(session.scope_tree(), private)
+        .native_domain_selection_in(private)
         .unwrap();
     assert_eq!(
         selection
@@ -614,7 +614,7 @@ fn capture_earned_context(
         .expect("the actual authored declaration issued a compiler context");
     assert!(!original.compiler_input_roles().is_empty());
     let selection = original.snapshot().graph_selection().unwrap();
-    let child = producer.mint_detached_scope(source).unwrap();
+    let child = producer.fork_scope(source).unwrap();
     let before = producer.public_visibility_snapshot_in(child).unwrap();
     let (outcome, work) = crate::session::recovery::observe_context_materialization(|| {
         producer.initialize_durable_public_scope(public_owner.clone(), child)
@@ -741,7 +741,7 @@ fn exact_publication_recovery_in_fresh_worker_preserves_originals_checked_shadow
         root_a_again, root_a,
         "a historical child retains A after parent B"
     );
-    let refused_child = producer.mint_detached_scope(retained_a).unwrap();
+    let refused_child = producer.fork_scope(retained_a).unwrap();
     let before_refusal = producer
         .public_visibility_snapshot_in(refused_child)
         .unwrap();
@@ -833,7 +833,7 @@ fn exact_publication_recovery_in_fresh_worker_preserves_originals_checked_shadow
         3,
     )
     .unwrap();
-    let child = producer.mint_detached_scope(public).unwrap();
+    let child = producer.fork_scope(public).unwrap();
     let parent_surface = recovery
         .store
         .read_public_owner(RecoveryDomainId::Root, &owner(1))
@@ -867,7 +867,7 @@ fn exact_publication_recovery_in_fresh_worker_preserves_originals_checked_shadow
         4,
     )
     .unwrap();
-    let additional_child = producer.mint_detached_scope(public).unwrap();
+    let additional_child = producer.fork_scope(public).unwrap();
     assert!(matches!(
         producer
             .initialize_durable_public_scope(additional_owner.clone(), additional_child)
@@ -1024,7 +1024,7 @@ fn execute_recovery_child(spec: RecoveryChildSpec) {
     assert_eq!(consumer.lib().scope_tip(ScopeId::ROOT), Generation(0));
     // Ordinary minting creates an explicit G0 tip: successor transfer must
     // replace it with the recovered tip, not use inheritance-only seeding.
-    let public = consumer.mint_scope(ScopeId::ROOT).unwrap();
+    let public = consumer.fork_scope(ScopeId::ROOT).unwrap();
     assert_same_content(&recovery, &before);
     let other = consumer.mint_isolated_scope();
     for (session, target) in [(SessionId(4404), public), (SessionId(4403), other)] {
@@ -1541,7 +1541,7 @@ fn durable_child_initializer_preserves_parent_and_refuses_a_local_only_owner() {
         .read_public_owner(RecoveryDomainId::Root, &owner(1))
         .unwrap()
         .unwrap();
-    let child = session.mint_detached_scope(parent).unwrap();
+    let child = session.fork_scope(parent).unwrap();
     let child_owner = RecoveryPublicOwner::new(
         &tidepool_repr::ActorPath::parse("root/exact-recovery/child").unwrap(),
         3,
@@ -1615,7 +1615,7 @@ fn durable_child_commit_error_requires_reopen_without_reinitializing_or_reexecut
     let parent = world.source.scope();
     let session = &mut world.resident.state;
     let parent_before = session.public_visibility_snapshot_in(parent).unwrap();
-    let child = session.mint_detached_scope(parent).unwrap();
+    let child = session.fork_scope(parent).unwrap();
     let child_before = session.public_visibility_snapshot_in(child).unwrap();
     let child_owner =
         RecoveryPublicOwner::new(&ActorPath::parse("root/exact-recovery/child").unwrap(), 3)

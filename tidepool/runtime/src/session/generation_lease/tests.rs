@@ -331,7 +331,7 @@ fn shared_ceiling_max_refuses_value_overflow_before_views_or_writes() {
     let mut restored = crate::session::PersistentSession::new(Some(run.root()), 1024);
     let public = restored.mint_notebook_scope_with_lease(None).unwrap();
     bootstrap_state_world_for(&mut restored, &recipe, &public);
-    let scopes = restored.scope_tree().len();
+    let scopes = restored.bindings().scope_count();
     let work = run.store.work().unwrap();
     assert!(restored.compile_view_in(ScopeId::ROOT).is_none());
     assert!(restored.compile_view_in(public.scope()).is_none());
@@ -341,7 +341,7 @@ fn shared_ceiling_max_refuses_value_overflow_before_views_or_writes() {
         }),
         Err(crate::session::SessionError::GenerationExhausted(_))
     ));
-    assert_eq!(restored.scope_tree().len(), scopes);
+    assert_eq!(restored.bindings().scope_count(), scopes);
     assert_eq!(run.store.work().unwrap(), work);
 }
 
@@ -651,7 +651,7 @@ fn fenced_run_refuses_value_only_cell_and_private_scope_activation() {
     .unwrap();
     let plan = parse_private_fixture_cell(&original, preparation, specification).unwrap();
     let value_generation = session.val_gen();
-    let scopes = session.scope_tree().len();
+    let scopes = session.bindings().scope_count();
     run.store.inject_fault(StoreFault::CommitError);
     assert!(sibling.reserve_declaration_generation_durable().is_err());
     assert!(
@@ -660,14 +660,14 @@ fn fenced_run_refuses_value_only_cell_and_private_scope_activation() {
         .is_err()
     );
     assert_eq!(session.val_gen(), value_generation);
-    assert_eq!(session.scope_tree().len(), scopes);
+    assert_eq!(session.bindings().scope_count(), scopes);
     assert!(matches!(
         state_source_action(&mut session, public.original_source().clone(), |session| {
             session.begin_private_execution(public.scope())
         }),
         Err(crate::session::SessionError::RecoveryStore(_))
     ));
-    assert_eq!(session.scope_tree().len(), scopes);
+    assert_eq!(session.bindings().scope_count(), scopes);
     assert_eq!(session.lib().generation(), Generation(0));
     assert!(accepted.world_reservation().items().len() == 1);
 }
@@ -691,7 +691,7 @@ fn fenced_run_refuses_prepared_item_admission_and_native_start() {
             .root()
             .with_validation_include(effects.include_paths().to_vec());
         let mut session = crate::session::PersistentSession::new(Some(lib), 1024 * 1024);
-        let public = session.mint_scope(ScopeId::ROOT).unwrap();
+        let public = session.fork_scope(ScopeId::ROOT).unwrap();
         let recipe = crate::session::world_cell_test_support::InputRecipe::capture(
             effects.preamble().to_owned(),
             effects.row().to_owned(),
@@ -720,7 +720,7 @@ fn fenced_run_refuses_prepared_item_admission_and_native_start() {
         let item = item.checked_item().clone();
         let prefix = session.begin_cell_program(program).unwrap().unwrap();
         let mut unrelated = crate::session::PersistentSession::new(None, 1024 * 1024);
-        let unrelated_scopes = unrelated.scope_tree().len();
+        let unrelated_scopes = unrelated.bindings().scope_count();
         assert!(matches!(
             unrelated.admit_checked_item(prefix.clone(), item.clone()),
             Err(crate::session::SessionError::StaleStagedDeclaration)
@@ -731,7 +731,7 @@ fn fenced_run_refuses_prepared_item_admission_and_native_start() {
                 crate::session::SourceAdmissionError::MissingTransaction
             ))
         ));
-        assert_eq!(unrelated.scope_tree().len(), unrelated_scopes);
+        assert_eq!(unrelated.bindings().scope_count(), unrelated_scopes);
         let generation = if native_start {
             Generation(0)
         } else {
@@ -751,7 +751,7 @@ fn fenced_run_refuses_prepared_item_admission_and_native_start() {
             assert!(session.lib().log.is_reserved(generation));
             None
         };
-        let scopes = session.scope_tree().len();
+        let scopes = session.bindings().scope_count();
         run.store.inject_fault(StoreFault::CommitError);
         assert!(sibling.reserve_declaration_generation_durable().is_err());
         if native_start {
@@ -774,7 +774,7 @@ fn fenced_run_refuses_prepared_item_admission_and_native_start() {
             ));
         }
         assert_eq!(prefix.snapshot().compiler_prefix().next_item(), 0);
-        assert_eq!(session.scope_tree().len(), scopes);
+        assert_eq!(session.bindings().scope_count(), scopes);
         assert_eq!(session.lib().generation(), generation);
 
         // Only a current owner with the right source can reach the library check.
@@ -806,7 +806,7 @@ fn fenced_run_refuses_prepared_item_admission_and_native_start() {
                 ));
             },
         );
-        assert_eq!(session.scope_tree().len(), scopes);
+        assert_eq!(session.bindings().scope_count(), scopes);
     }
 }
 
@@ -824,7 +824,7 @@ fn checked_declaration_refusal_preserves_prefix_then_installs_prepared_successor
         .root()
         .with_validation_include(effects.include_paths().to_vec());
     let mut session = crate::session::PersistentSession::new(Some(lib), 1024 * 1024);
-    let public = session.mint_scope(ScopeId::ROOT).unwrap();
+    let public = session.fork_scope(ScopeId::ROOT).unwrap();
     let path = tidepool_repr::ActorPath::parse("root/checked-lease").unwrap();
     let owner = crate::session::RecoveryPublicOwner::new(&path, 1).unwrap();
     session
@@ -877,7 +877,7 @@ fn checked_declaration_refusal_preserves_prefix_then_installs_prepared_successor
     let original = prefix.snapshot();
     let visible = session.public_visibility_snapshot_in(private).unwrap();
     let stored = store_state(session.lib());
-    let scopes = session.scope_tree().len();
+    let scopes = session.bindings().scope_count();
 
     run.store.inject_fault(StoreFault::BeforeCommit);
     assert!(matches!(
@@ -899,7 +899,7 @@ fn checked_declaration_refusal_preserves_prefix_then_installs_prepared_successor
     assert!(run.store.ensure_ready().is_ok());
     session.reap_admission_leases();
     assert_eq!(
-        session.scope_tree().len(),
+        session.bindings().scope_count(),
         scopes,
         "refused future capture is retired"
     );

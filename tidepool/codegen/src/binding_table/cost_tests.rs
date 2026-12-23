@@ -112,10 +112,9 @@ static ALLOCATOR: CountingAllocator = CountingAllocator;
 fn prepared_declaration_projection_cost_depends_on_delta_not_binding_inventory() {
     let mut costs = Vec::new();
     for unrelated_count in [0, 2048] {
-        let mut tree = ScopeTree::new();
-        let target = tree.mint_isolated();
-        let unrelated_scope = tree.mint_isolated();
         let mut table = BindingTable::new();
+        let target = table.mint_isolated();
+        let unrelated_scope = table.mint_isolated();
         for generation in 0..unrelated_count {
             table
                 .bind_in(
@@ -133,10 +132,12 @@ fn prepared_declaration_projection_cost_depends_on_delta_not_binding_inventory()
         table
             .bind_in(target, super::promotion_tests::entry("remaining", 2))
             .unwrap();
-        let changes = table.prepare_declaration_binding_changes_in(target, &["removed".into()]);
+        let changes = table
+            .prepare_declaration_binding_changes_in(target, &["removed".into()])
+            .unwrap();
         let (_, counts) = measure(|| {
             let projection = table
-                .prepared_declaration_projection(&tree, None, &changes)
+                .prepared_declaration_projection(None, &changes)
                 .unwrap();
             black_box(projection.scope_witness());
             assert_eq!(black_box(projection.visible_changes().count()), 1);
@@ -266,7 +267,6 @@ fn source_image() -> (DemandedImage, SourceBinder) {
 
 struct Scenario {
     table: BindingTable,
-    tree: ScopeTree,
     machine: PreparedMachine<'static>,
     parent: ScopeId,
     unrelated: ScopeId,
@@ -310,13 +310,12 @@ impl Scenario {
     }
 
     fn empty() -> Self {
-        let mut tree = ScopeTree::new();
-        let parent = tree.mint_isolated();
-        let unrelated = tree.mint_isolated();
-        let child = tree.mint_isolated();
+        let mut table = BindingTable::new();
+        let parent = table.mint_isolated();
+        let unrelated = table.mint_isolated();
+        let child = ScopeId::ROOT;
         Self {
-            table: BindingTable::new(),
-            tree,
+            table,
             machine: PreparedMachine::empty(PreparedMachineOptions {
                 nursery_bytes: 1 << 20,
             })
@@ -333,7 +332,7 @@ impl Scenario {
 
     fn new(n: usize, baseline: usize, image: &DemandedImage, binder: &SourceBinder) -> Self {
         let mut scenario = Self::empty();
-        let (parent, unrelated, child) = (scenario.parent, scenario.unrelated, scenario.child);
+        let (parent, unrelated) = (scenario.parent, scenario.unrelated);
         for index in 0..n {
             let id = scenario.bind(parent, format!("value_{index:03}"));
             if index == 0 {
@@ -368,22 +367,23 @@ impl Scenario {
                 .handle_is_evaluated(lease.handle())
                 .unwrap());
             let scope = if index < n { parent } else { unrelated };
-            scenario
-                .table
-                .register_source_instance_in(&scenario.tree, scope, lease)
-                .unwrap();
+            // The same export can have many physical installations in
+            // custody but only one selected instance per domain.
+            if index == 0 || index == n {
+                scenario
+                    .table
+                    .register_source_instance_in(scope, lease)
+                    .unwrap();
+            } else {
+                scenario.promote_source_custody(scope, lease);
+            }
         }
         assert_eq!(instances.len(), count);
         assert_eq!(scenario.machine.handle_count(), count);
-        scenario
-            .table
-            .seed_detached_scope(&scenario.tree, parent, child);
+        let child = scenario.table.fork_scope(parent).unwrap();
+        scenario.child = child;
         assert_eq!(
-            scenario
-                .table
-                .resolve_in(&scenario.tree, child, "value_000")
-                .unwrap()
-                .id,
+            scenario.table.resolve_in(child, "value_000").unwrap().id,
             scenario.shadow
         );
         for index in 0..n {
@@ -440,19 +440,52 @@ impl Scenario {
     }
 
     fn checked_source_keys(&self, scope: ScopeId) -> SourceLeaseKeys {
-        if self.tree.is_live(scope) {
-            self.table.scope_snapshot(&self.tree, scope).unwrap();
+        if self.table.is_live(scope) {
+            self.table.scope_snapshot(scope).unwrap();
         }
-        let observed = self.table.source_instance_keys_in(&self.tree, scope);
-        let mut expected: Vec<_> = self
-            .table
-            .source_instance_keys_in_slow(&self.tree, scope)
-            .cloned()
-            .collect();
+        let observed = self.table.source_instance_keys_in(scope);
+        // Independently enumerate the three sources of exact custody.
+        let mut expected = Vec::new();
+        if self.table.is_live(scope) {
+            if let Some(tip) = self.table.tips.get(&scope) {
+                expected.extend(tip.source_instances.iter().cloned());
+            }
+            if let Some(owned) = self.table.source_owned.get(&scope) {
+                expected.extend(
+                    owned
+                        .iter()
+                        .filter(|key| !self.table.source_instances[*key].owner_retired)
+                        .cloned(),
+                );
+            }
+            if let Some(promoted) = self.table.promoted_source_instances.get(&scope) {
+                expected.extend(promoted.iter().cloned());
+            }
+        }
         expected.sort();
         expected.dedup();
         assert_eq!(&*observed, expected);
         observed
+    }
+
+    fn promote_source_custody(&mut self, target: ScopeId, token: NativeInstanceLease) {
+        let owner = self.table.mint_isolated();
+        let key = self
+            .table
+            .register_source_instance_in(owner, token)
+            .unwrap();
+        let publish = self
+            .table
+            .prepare_exact_publication_in(owner, target, &[], &[key])
+            .unwrap();
+        self.table.reserve_promotion(publish).unwrap().commit();
+
+        assert!(self
+            .table
+            .retire_scope(owner)
+            .unwrap()
+            .source_instances
+            .is_empty());
     }
 
     fn with_source_custody(count: usize, image: &DemandedImage, binder: &SourceBinder) -> Self {
@@ -464,35 +497,14 @@ impl Scenario {
         // Install independent copies of the same native export in distinct
         // domains. Publication transfers custody without selecting any copy.
         for token in scenario.install_sources(count, image, binder) {
-            let owner = scenario.tree.mint_isolated();
-            let key = scenario
-                .table
-                .register_source_instance_in(&scenario.tree, owner, token)
-                .unwrap();
-            let publish = scenario
-                .table
-                .prepare_exact_publication_in(&scenario.tree, owner, public, &[], &[key])
-                .unwrap();
-            scenario
-                .table
-                .reserve_promotion(&scenario.tree, publish)
-                .unwrap()
-                .commit();
-            scenario.tree.retire(owner);
-            assert!(scenario
-                .table
-                .drain_scope_with_sources(owner)
-                .source_instances
-                .is_empty());
+            scenario.promote_source_custody(public, token);
         }
         assert_eq!(scenario.machine.handle_count(), count);
         assert!(scenario
             .table
-            .selected_source_instances_in(&scenario.tree, public)
+            .selected_source_instances_in(public)
             .is_empty());
-        scenario
-            .table
-            .seed_detached_scope(&scenario.tree, public, scenario.child);
+        scenario.child = scenario.table.fork_scope(public).unwrap();
         scenario
     }
 }
@@ -507,22 +519,13 @@ fn binding_scope_cost_matrix_preserves_shadowed_and_native_lifetimes() {
         for baseline in [0, 100] {
             let mut scenario = Scenario::new(n, baseline, &image, &binder);
             for (scope, phase) in [(scenario.parent, "parent"), (scenario.child, "captured")] {
-                assert_eq!(
-                    scenario.table.iter_current_in(&scenario.tree, scope).len(),
-                    n
-                );
+                assert_eq!(scenario.table.iter_current_in(scope).len(), n);
                 let modules = scenario
                     .table
-                    .scope_reachable_modules(&scenario.tree, scope)
+                    .scope_reachable_modules(scope)
                     .collect::<Vec<_>>();
                 assert!(!modules.is_empty());
-                assert_eq!(
-                    scenario
-                        .table
-                        .source_instance_keys_in(&scenario.tree, scope)
-                        .len(),
-                    n
-                );
+                assert_eq!(scenario.table.source_instance_keys_in(scope).len(), n);
                 emit(
                     n,
                     baseline,
@@ -530,7 +533,7 @@ fn binding_scope_cost_matrix_preserves_shadowed_and_native_lifetimes() {
                     REPETITIONS,
                     measure(|| {
                         for _ in 0..REPETITIONS {
-                            black_box(scenario.table.iter_current_in(&scenario.tree, scope));
+                            black_box(scenario.table.iter_current_in(scope));
                         }
                     }),
                 );
@@ -544,7 +547,7 @@ fn binding_scope_cost_matrix_preserves_shadowed_and_native_lifetimes() {
                             black_box(
                                 scenario
                                     .table
-                                    .scope_reachable_modules(&scenario.tree, scope)
+                                    .scope_reachable_modules(scope)
                                     .collect::<Vec<_>>(),
                             );
                         }
@@ -557,52 +560,31 @@ fn binding_scope_cost_matrix_preserves_shadowed_and_native_lifetimes() {
                     REPETITIONS,
                     measure(|| {
                         for _ in 0..REPETITIONS {
-                            black_box(
-                                scenario
-                                    .table
-                                    .source_instance_keys_in(&scenario.tree, scope),
-                            );
+                            black_box(scenario.table.source_instance_keys_in(scope));
                         }
                     }),
                 );
             }
-            let grandchild = scenario.tree.mint_isolated();
-            emit(
-                n,
-                baseline,
-                "seed_detached_scope",
-                1,
-                measure(|| {
-                    black_box(scenario.table.seed_detached_scope(
-                        &scenario.tree,
-                        scenario.child,
-                        grandchild,
-                    ));
-                }),
-            );
+            let mut grandchild = None;
+            let measured = measure(|| {
+                grandchild = Some(scenario.table.fork_scope(scenario.child).unwrap());
+            });
+            emit(n, baseline, "fork_scope", 1, measured);
+            let grandchild = grandchild.unwrap();
             assert!(scenario.table.lease_count(scenario.old) >= 1);
-            assert_eq!(
-                scenario
-                    .table
-                    .source_instance_keys_in(&scenario.tree, grandchild)
-                    .len(),
-                n
-            );
+            assert_eq!(scenario.table.source_instance_keys_in(grandchild).len(), n);
             assert_eq!(
                 scenario.machine.handle_count(),
                 n + baseline,
                 "tip shares create no native handles"
             );
-            assert_eq!(
-                scenario.tree.retire(scenario.unrelated),
-                vec![scenario.unrelated]
-            );
-            let unrelated = scenario.table.drain_scope_with_sources(scenario.unrelated);
+
+            let unrelated = scenario.table.retire_scope(scenario.unrelated).unwrap();
             assert_eq!(unrelated.bindings.len(), baseline);
             assert_eq!(unrelated.source_instances.len(), baseline);
             scenario.release_sources(unrelated.source_instances);
-            assert_eq!(scenario.tree.retire(scenario.parent), vec![scenario.parent]);
-            let parent = scenario.table.drain_scope_with_sources(scenario.parent);
+
+            let parent = scenario.table.retire_scope(scenario.parent).unwrap();
             assert!(
                 parent.bindings.is_empty(),
                 "an inherited reader retains the shadowed generation"
@@ -610,27 +592,21 @@ fn binding_scope_cost_matrix_preserves_shadowed_and_native_lifetimes() {
             assert!(parent.source_instances.is_empty());
             assert!(scenario.table.get(scenario.old).is_some());
             assert_eq!(scenario.machine.handle_count(), n);
-            assert_eq!(scenario.tree.retire(scenario.child), vec![scenario.child]);
-            let child = scenario.table.drain_scope_with_sources(scenario.child);
+
+            let child = scenario.table.retire_scope(scenario.child).unwrap();
             assert!(child.bindings.is_empty());
             assert!(child.source_instances.is_empty());
             assert!(scenario.table.lease_count(scenario.old) >= 1);
-            assert_eq!(
-                scenario
-                    .table
-                    .iter_current_in(&scenario.tree, grandchild)
-                    .len(),
-                n
-            );
+            assert_eq!(scenario.table.iter_current_in(grandchild).len(), n);
             let mut last = None;
-            assert_eq!(scenario.tree.retire(grandchild), vec![grandchild]);
+
             emit(
                 n,
                 baseline,
                 "drain_last_detached_scope",
                 1,
                 measure(|| {
-                    last = Some(scenario.table.drain_scope_with_sources(grandchild));
+                    last = Some(scenario.table.retire_scope(grandchild).unwrap());
                 }),
             );
             let last = last.unwrap();
@@ -676,12 +652,11 @@ fn growing_prefix_captures_measure_physical_lease_work_and_independent_readers()
                     .values()
                     .map(|lease| lease.shares)
                     .sum::<usize>();
-                let snapshot = scenario.tree.mint_isolated();
+                let mut snapshot = None;
                 let measured = measure(|| {
-                    scenario
-                        .table
-                        .seed_detached_scope(&scenario.tree, scenario.child, snapshot);
+                    snapshot = Some(scenario.table.fork_scope(scenario.child).unwrap());
                 });
+                let snapshot = snapshot.unwrap();
                 // Read actual owner counters before releasing the preceding
                 // capture; these differences count production acquisitions.
                 physical_bindings += scenario
@@ -711,8 +686,7 @@ fn growing_prefix_captures_measure_physical_lease_work_and_independent_readers()
                 }
                 if let Some(old) = latest.replace(snapshot) {
                     if Some(old) != reader {
-                        scenario.tree.retire(old);
-                        let drained = scenario.table.drain_scope_with_sources(old);
+                        let drained = scenario.table.retire_scope(old).unwrap();
                         assert!(drained.bindings.is_empty());
                         assert!(drained.source_instances.is_empty());
                     }
@@ -736,36 +710,25 @@ fn growing_prefix_captures_measure_physical_lease_work_and_independent_readers()
             );
             let latest = latest.unwrap();
             let reader = reader.unwrap();
-            assert!(scenario
-                .table
-                .resolve_in(&scenario.tree, reader, "step_000")
-                .is_some());
+            assert!(scenario.table.resolve_in(reader, "step_000").is_some());
             if n > 1 {
-                assert!(scenario
-                    .table
-                    .resolve_in(&scenario.tree, reader, "step_001")
-                    .is_none());
-                assert!(scenario
-                    .table
-                    .resolve_in(&scenario.tree, latest, "step_001")
-                    .is_some());
+                assert!(scenario.table.resolve_in(reader, "step_001").is_none());
+                assert!(scenario.table.resolve_in(latest, "step_001").is_some());
             }
             for scope in [scenario.unrelated, scenario.parent, scenario.child] {
-                scenario.tree.retire(scope);
-                let drained = scenario.table.drain_scope_with_sources(scope);
+                let drained = scenario.table.retire_scope(scope).unwrap();
                 scenario.release_sources(drained.source_instances);
             }
             if latest != reader {
-                scenario.tree.retire(latest);
-                let drained = scenario.table.drain_scope_with_sources(latest);
+                let drained = scenario.table.retire_scope(latest).unwrap();
                 assert!(
                     drained.source_instances.is_empty(),
                     "earlier reader retains native baseline"
                 );
             }
             assert_eq!(scenario.machine.handle_count(), n);
-            scenario.tree.retire(reader);
-            let drained = scenario.table.drain_scope_with_sources(reader);
+
+            let drained = scenario.table.retire_scope(reader).unwrap();
             assert_eq!(drained.source_instances.len(), n);
             scenario.release_sources(drained.source_instances);
             assert!(scenario.table.is_empty());
@@ -784,12 +747,9 @@ fn native_retraction_does_not_extend_last_owner_through_new_captures() {
     let token = scenario.install_sources(1, &image, &binder).pop().unwrap();
     let key = scenario
         .table
-        .register_source_instance_in(&scenario.tree, scenario.child, token)
+        .register_source_instance_in(scenario.child, token)
         .unwrap();
-    let older = scenario.tree.mint_isolated();
-    scenario
-        .table
-        .seed_detached_scope(&scenario.tree, scenario.child, older);
+    let older = scenario.table.fork_scope(scenario.child).unwrap();
     let held = scenario.checked_source_keys(older);
     let projection = Arc::downgrade(&held.0);
     assert!(held.contains(&key));
@@ -802,16 +762,13 @@ fn native_retraction_does_not_extend_last_owner_through_new_captures() {
         .retire_source_instances_in(scenario.child, &[key.clone()])
         .unwrap()
         .is_empty());
-    let newer = scenario.tree.mint_isolated();
-    scenario
-        .table
-        .seed_detached_scope(&scenario.tree, scenario.child, newer);
+    let newer = scenario.table.fork_scope(scenario.child).unwrap();
     assert!(!scenario.checked_source_keys(newer).contains(&key));
     assert!(scenario.checked_source_keys(older).contains(&key));
     assert_eq!(scenario.machine.handle_count(), 2);
-    scenario.tree.retire(older);
+
+    let drained = scenario.table.retire_scope(older).unwrap();
     assert!(scenario.checked_source_keys(older).is_empty());
-    let drained = scenario.table.drain_scope_with_sources(older);
     assert_eq!(
         drained.source_instances.len(),
         1,
@@ -826,8 +783,7 @@ fn native_retraction_does_not_extend_last_owner_through_new_captures() {
         "no newer frame pins the prior observation"
     );
     for scope in [scenario.parent, scenario.child, scenario.unrelated, newer] {
-        scenario.tree.retire(scope);
-        let drained = scenario.table.drain_scope_with_sources(scope);
+        let drained = scenario.table.retire_scope(scope).unwrap();
         scenario.release_sources(drained.source_instances);
     }
     assert!(scenario.table.is_empty());
@@ -846,14 +802,13 @@ fn publication_checks_one_winner_without_copying_shadowed_generations() {
     }
     let head = scenario.bind(source, "value".into());
     let table = &mut scenario.table;
-    let tree = &scenario.tree;
     let (_, cost) = measure(|| {
         table
-            .validate_exact_publication_in(tree, source, target, &[head], &[])
+            .validate_exact_publication_in(source, target, &[head], &[])
             .unwrap();
     });
     let prepared = table
-        .prepare_exact_publication_in(tree, source, target, &[head], &[])
+        .prepare_exact_publication_in(source, target, &[head], &[])
         .unwrap();
     assert_eq!(prepared.plan.retained, HashSet::from([head]));
     assert_eq!(
@@ -872,24 +827,16 @@ fn source_publication_preflight_reuses_frozen_membership() {
         let mut scenario = Scenario::with_source_custody(count, &image, &binder);
         let public = scenario.parent;
         let source = scenario.child;
-        assert_eq!(
-            scenario.table.iter_current_in(&scenario.tree, source).len(),
-            4
-        );
+        assert_eq!(scenario.table.iter_current_in(source).len(), 4);
         let keys = scenario.checked_source_keys(public);
-        scenario
-            .table
-            .scope_snapshot(&scenario.tree, source)
-            .unwrap();
+        scenario.table.scope_snapshot(source).unwrap();
         assert_eq!(keys.len(), count);
         let (_, cost) = measure(|| {
-            let captured = scenario
-                .table
-                .source_instance_keys_in(&scenario.tree, source);
+            let captured = scenario.table.source_instance_keys_in(source);
             assert!(Arc::ptr_eq(&keys.0, &captured.0));
             scenario
                 .table
-                .validate_exact_publication_in(&scenario.tree, source, public, &[], &captured)
+                .validate_exact_publication_in(source, public, &[], &captured)
                 .unwrap();
         });
         assert_eq!(
@@ -898,8 +845,7 @@ fn source_publication_preflight_reuses_frozen_membership() {
             "unchanged native custody expanded {count} keys: {cost:?}"
         );
         for scope in [public, source, scenario.unrelated] {
-            scenario.tree.retire(scope);
-            let drained = scenario.table.drain_scope_with_sources(scope);
+            let drained = scenario.table.retire_scope(scope).unwrap();
             scenario.release_sources(drained.source_instances);
         }
         assert_eq!(scenario.machine.handle_count(), 0);
@@ -912,11 +858,8 @@ fn overlapping_source_captures_diverge_on_addition_and_refuse_foreign_keys() {
     let mut scenario = Scenario::with_source_custody(4, &image, &binder);
     let public = scenario.parent;
     let left = scenario.child;
-    let right = scenario.tree.mint_isolated();
     let common = scenario.checked_source_keys(public);
-    scenario
-        .table
-        .seed_detached_scope(&scenario.tree, public, right);
+    let right = scenario.table.fork_scope(public).unwrap();
     for (scope, lease) in [left, right]
         .into_iter()
         .zip(scenario.install_sources(2, &image, &binder))
@@ -927,7 +870,7 @@ fn overlapping_source_captures_diverge_on_addition_and_refuse_foreign_keys() {
         ));
         scenario
             .table
-            .register_source_instance_in(&scenario.tree, scope, lease)
+            .register_source_instance_in(scope, lease)
             .unwrap();
         let extended = scenario.checked_source_keys(scope);
         assert_eq!(extended.len(), common.len() + 1);
@@ -940,25 +883,24 @@ fn overlapping_source_captures_diverge_on_addition_and_refuse_foreign_keys() {
     let a = scenario.checked_source_keys(left);
     let b = scenario.checked_source_keys(right);
     assert_ne!(a, b);
-    // A local frame alone is insufficient for an unseeded descendant.
-    let dynamic = scenario.tree.mint_child(public).unwrap();
+    let frozen = scenario.table.fork_scope(public).unwrap();
     let own = scenario.install_sources(1, &image, &binder).pop().unwrap();
     let local = scenario
         .table
-        .register_source_instance_in(&scenario.tree, dynamic, own)
+        .register_source_instance_in(frozen, own)
         .unwrap();
-    let before = scenario.checked_source_keys(dynamic);
+    let before = scenario.checked_source_keys(frozen);
     assert_eq!(before.len(), common.len() + 1);
     assert!(before.contains(&local));
     assert_eq!(
         scenario
             .table
-            .validate_exact_publication_in(&scenario.tree, left, public, &[], &b),
+            .validate_exact_publication_in(left, public, &[], &b),
         Err(BindingPromotionError::MissingOrForeignSourceInstance)
     );
     let install = scenario
         .table
-        .prepare_exact_publication_in(&scenario.tree, left, public, &[], &a)
+        .prepare_exact_publication_in(left, public, &[], &a)
         .unwrap();
     assert!(Arc::ptr_eq(
         &common.0,
@@ -966,24 +908,19 @@ fn overlapping_source_captures_diverge_on_addition_and_refuse_foreign_keys() {
     ));
     let prior_projection = Arc::downgrade(&common.0);
     drop(common);
-    scenario
-        .table
-        .reserve_promotion(&scenario.tree, install)
-        .unwrap()
-        .commit();
+    scenario.table.reserve_promotion(install).unwrap().commit();
     assert!(
         prior_projection.upgrade().is_none(),
         "frozen lease tips need no prior ordered observation"
     );
     assert_eq!(scenario.checked_source_keys(public), a);
     assert!(Arc::ptr_eq(&b.0, &scenario.checked_source_keys(right).0));
-    let after = scenario.checked_source_keys(dynamic);
-    assert_eq!(after.len(), a.len() + 1);
-    assert!(after.contains(&local));
-    assert!(a.iter().all(|key| after.contains(key)));
-    for scope in [left, right, dynamic, public, scenario.unrelated] {
-        scenario.tree.retire(scope);
-        let drained = scenario.table.drain_scope_with_sources(scope);
+    assert_eq!(scenario.checked_source_keys(frozen), before);
+    let fresh = scenario.table.fork_scope(public).unwrap();
+    assert_eq!(scenario.checked_source_keys(fresh), a);
+    assert!(!scenario.checked_source_keys(fresh).contains(&local));
+    for scope in [left, right, frozen, fresh, public, scenario.unrelated] {
+        let drained = scenario.table.retire_scope(scope).unwrap();
         scenario.release_sources(drained.source_instances);
     }
     assert_eq!(scenario.machine.handle_count(), 0);
@@ -995,56 +932,31 @@ fn prepared_source_promotion_installs_native_custody_without_allocation() {
     let mut scenario = Scenario::new(3, 0, &image, &binder);
     let source = scenario.parent;
     let target = scenario.unrelated;
-    let keys = scenario
-        .table
-        .source_instance_keys_in(&scenario.tree, source);
-    let before = scenario
-        .table
-        .scope_snapshot(&scenario.tree, target)
-        .unwrap();
+    let keys = scenario.table.source_instance_keys_in(source);
+    let before = scenario.table.scope_snapshot(target).unwrap();
     let prepared = scenario
         .table
-        .prepare_exact_publication_in(&scenario.tree, source, target, &[], &keys)
+        .prepare_exact_publication_in(source, target, &[], &keys)
         .unwrap();
-    assert_eq!(
-        before,
-        scenario
-            .table
-            .scope_snapshot(&scenario.tree, target)
-            .unwrap()
-    );
+    assert_eq!(before, scenario.table.scope_snapshot(target).unwrap());
     drop(prepared);
     for _ in 0..2 {
         let prepared = scenario
             .table
-            .prepare_exact_publication_in(&scenario.tree, source, target, &[], &keys)
+            .prepare_exact_publication_in(source, target, &[], &keys)
             .unwrap();
-        let ready = scenario
-            .table
-            .reserve_promotion(&scenario.tree, prepared)
-            .unwrap();
+        let ready = scenario.table.reserve_promotion(prepared).unwrap();
         measure(|| {
             ready.commit();
         })
         .1
         .assert_nonallocating();
     }
-    assert_eq!(
-        scenario
-            .table
-            .source_instance_keys_in(&scenario.tree, target),
-        keys
-    );
-    let drained = scenario.table.drain_scope_with_sources(source);
+    assert_eq!(scenario.table.source_instance_keys_in(target), keys);
+    let drained = scenario.table.retire_scope(source).unwrap();
     scenario.release_sources(drained.source_instances);
-    assert_eq!(
-        scenario
-            .table
-            .source_instance_keys_in(&scenario.tree, target)
-            .len(),
-        3
-    );
-    let drained = scenario.table.drain_scope_with_sources(target);
+    assert_eq!(scenario.table.source_instance_keys_in(target).len(), 3);
+    let drained = scenario.table.retire_scope(target).unwrap();
     scenario.release_sources(drained.source_instances);
 }
 
@@ -1058,54 +970,42 @@ fn declarations_and_captures_share_exact_native_handles_through_last_release() {
         module: "Future".into(),
         certificate: HomeCertificate([4; 32]),
     };
-    let keys = scenario
-        .table
-        .source_instance_keys_in(&scenario.tree, parent);
+    let keys = scenario.table.source_instance_keys_in(parent);
     let before_shares: Vec<_> = keys
         .iter()
         .map(|key| (key.clone(), scenario.table.source_instances[key].shares))
         .collect();
     let origin = scenario
         .table
-        .prepare_source_owner_origin_in(&scenario.tree, parent, owner)
+        .prepare_source_owner_origin_in(parent, owner)
         .unwrap();
     let changes = scenario
         .table
-        .prepare_declaration_binding_changes_in(parent, &["value_000".into()]);
+        .prepare_declaration_binding_changes_in(parent, &["value_000".into()])
+        .unwrap();
     for (key, count) in &before_shares {
         assert_eq!(scenario.table.source_instances[key].shares, *count);
     }
     assert_eq!(scenario.machine.handle_count(), 3);
-    let child = scenario.tree.mint_isolated();
     let ready = scenario
         .table
-        .reserve_declaration(&scenario.tree, Some(origin), changes)
+        .reserve_declaration(Some(origin), changes)
         .unwrap();
     measure(|| {
         ready.commit();
     })
     .1
     .assert_nonallocating();
-    scenario
-        .table
-        .seed_detached_scope(&scenario.tree, parent, child);
-    assert_eq!(
-        scenario
-            .table
-            .source_instance_keys_in(&scenario.tree, child),
-        keys
-    );
-    assert!(scenario
-        .table
-        .resolve_in(&scenario.tree, child, "value_000")
-        .is_none());
+    let child = scenario.table.fork_scope(parent).unwrap();
+    assert_eq!(scenario.table.source_instance_keys_in(child), keys);
+    assert!(scenario.table.resolve_in(child, "value_000").is_none());
     for scope in [scenario.parent, scenario.child] {
-        let drained = scenario.table.drain_scope_with_sources(scope);
+        let drained = scenario.table.retire_scope(scope).unwrap();
         assert!(drained.source_instances.is_empty());
         scenario.release_sources(drained.source_instances);
     }
     assert_eq!(scenario.machine.handle_count(), 3);
-    let drained = scenario.table.drain_scope_with_sources(child);
+    let drained = scenario.table.retire_scope(child).unwrap();
     assert_eq!(drained.source_instances.len(), 3);
     scenario.release_sources(drained.source_instances);
     assert_eq!(scenario.machine.handle_count(), 0);
@@ -1117,24 +1017,22 @@ fn promotion_install_reservation_refuses_changed_custody() {
     let (image, binder) = source_image();
     let mut scenario = Scenario::new(1, 1, &image, &binder);
     let parent = scenario.unrelated;
-    let target = scenario.tree.mint_isolated();
-    let child = scenario.tree.mint_isolated();
-    let tree = &scenario.tree;
+    let target = scenario.table.mint_isolated();
     let table = &mut scenario.table;
-    let keys = table.source_instance_keys_in(tree, parent);
+    let keys = table.source_instance_keys_in(parent);
     let stale = table
-        .prepare_exact_publication_in(tree, parent, target, &[], &keys)
+        .prepare_exact_publication_in(parent, target, &[], &keys)
         .unwrap();
-    table.seed_detached_scope(tree, parent, child);
+    let child = table.fork_scope(parent).unwrap();
     assert!(matches!(
-        table.reserve_promotion(tree, stale),
+        table.reserve_promotion(stale),
         Err(BindingPromotionError::StaleOrForeignPromotion)
     ));
-    assert!(table.source_instance_keys_in(tree, target).is_empty());
+    assert!(table.source_instance_keys_in(target).is_empty());
     let fresh = table
-        .prepare_exact_publication_in(tree, parent, target, &[], &keys)
+        .prepare_exact_publication_in(parent, target, &[], &keys)
         .unwrap();
-    let ready = table.reserve_promotion(tree, fresh).unwrap();
+    let ready = table.reserve_promotion(fresh).unwrap();
     measure(|| {
         ready.commit();
     })
@@ -1144,13 +1042,13 @@ fn promotion_install_reservation_refuses_changed_custody() {
         .retire_source_instances_in(parent, &keys)
         .unwrap()
         .is_empty());
-    let first = table.drain_scope_with_sources(target);
+    let first = table.retire_scope(target).unwrap();
     assert!(
         first.source_instances.is_empty(),
         "stale lease count lost sibling source"
     );
     for scope in [child, parent, scenario.child, scenario.parent] {
-        let drained = scenario.table.drain_scope_with_sources(scope);
+        let drained = scenario.table.retire_scope(scope).unwrap();
         scenario.release_sources(drained.source_instances);
     }
     assert_eq!(scenario.machine.handle_count(), 0);
@@ -1165,57 +1063,48 @@ fn selection_validation_follows_the_issuing_scope_revision() {
     let (image, binder) = source_image();
     let mut scenario = Scenario::new(1, 0, &image, &binder);
     let scope = scenario.parent;
-    let tree = &scenario.tree;
     let table = &scenario.table;
-    let expected = table.native_domain_selection_in(tree, scope).unwrap();
+    let expected = table.native_domain_selection_in(scope).unwrap();
     assert!(!expected.roots().is_empty());
     let (_, validated) = measure(|| {
-        table
-            .validate_source_domain_selection_in(tree, scope)
-            .unwrap();
+        table.validate_source_domain_selection_in(scope).unwrap();
     });
     validated.assert_nonallocating();
-    let first = table.scope_snapshot(tree, scope).unwrap();
+    let first = table.scope_snapshot(scope).unwrap();
     scenario.bind(scenario.unrelated, "elsewhere".into());
-    assert_eq!(
-        scenario
-            .table
-            .scope_snapshot(&scenario.tree, scope)
-            .unwrap(),
-        first
-    );
+    assert_eq!(scenario.table.scope_snapshot(scope).unwrap(), first);
     let conflicting = scenario.install_sources(1, &image, &binder).pop().unwrap();
     let key = scenario
         .table
-        .register_source_instance_in(&scenario.tree, scope, conflicting)
+        .register_source_instance_in(scope, conflicting)
         .unwrap();
+    let before_fork = scenario.table.scope_count();
     for _ in 0..2 {
         assert_eq!(
-            scenario.table.scope_snapshot(&scenario.tree, scope),
+            scenario.table.scope_snapshot(scope),
             Err(BindingPromotionError::ConflictingSourceOrigin),
         );
+        assert_eq!(
+            scenario.table.fork_scope(scope),
+            Err(BindingPromotionError::ConflictingSourceOrigin),
+        );
+        assert_eq!(scenario.table.scope_count(), before_fork);
     }
     let freed = scenario
         .table
         .retire_source_instances_in(scope, &[key])
         .unwrap();
     scenario.release_sources(freed);
+    assert_eq!(scenario.table.scope_snapshot(scope).unwrap(), first);
+    // Retirement invalidates the scope while captures retain their own views.
+    let released = scenario.table.retire_scope(scope).unwrap();
+    assert!(released.source_instances.is_empty());
     assert_eq!(
-        scenario
-            .table
-            .scope_snapshot(&scenario.tree, scope)
-            .unwrap(),
-        first
-    );
-    // Retirement of a scope invalidates its witness immediately, even before
-    // the binding table has drained the physical records.
-    assert_eq!(scenario.tree.retire(scope), vec![scope]);
-    assert_eq!(
-        scenario.table.scope_snapshot(&scenario.tree, scope),
+        scenario.table.scope_snapshot(scope),
         Err(BindingPromotionError::UnverifiableSourceSelection),
     );
-    for scope in [scenario.parent, scenario.child, scenario.unrelated] {
-        let drained = scenario.table.drain_scope_with_sources(scope);
+    for scope in [scenario.child, scenario.unrelated] {
+        let drained = scenario.table.retire_scope(scope).unwrap();
         scenario.release_sources(drained.source_instances);
     }
     assert_eq!(scenario.machine.handle_count(), 0);
@@ -1226,39 +1115,38 @@ fn selection_proof_never_authorizes_a_missing_physical_instance() {
     let (image, binder) = source_image();
     let mut scenario = Scenario::new(1, 0, &image, &binder);
     let table = &mut scenario.table;
-    let tree = &scenario.tree;
     let child = scenario.child;
-    let keys = table.source_instance_keys_in(tree, child);
+    let keys = table.source_instance_keys_in(child);
     assert_eq!(keys.len(), 1);
-    let captured = table.scope_snapshot(tree, child).unwrap();
+    let captured = table.scope_snapshot(child).unwrap();
     assert!(table
         .retire_source_instances_in(scenario.parent, &keys)
         .unwrap()
         .is_empty());
-    assert_eq!(table.scope_snapshot(tree, child).unwrap(), captured);
-    let witness = table.scope_witness(tree, child);
+    assert_eq!(table.scope_snapshot(child).unwrap(), captured);
+    let witness = table.scope_witness(child);
 
     // Inject loss at the physical removal boundary while keeping the
     // lexical frame unchanged. A lexical proof alone would miss this.
     let lease = table.remove_source(&keys[0]).unwrap();
-    assert_eq!(table.scope_witness(tree, child), witness);
+    assert_eq!(table.scope_witness(child), witness);
     assert_eq!(
-        table.scope_snapshot(tree, child),
+        table.scope_snapshot(child),
         Err(BindingPromotionError::MissingOrForeignSourceInstance)
     );
     assert!(table
         .source_instances
         .insert(keys[0].clone(), lease)
         .is_none());
-    assert_eq!(table.scope_snapshot(tree, child).unwrap(), captured);
+    assert_eq!(table.scope_snapshot(child).unwrap(), captured);
 
     table.revision = 0;
     assert_eq!(
-        table.scope_snapshot(tree, child),
+        table.scope_snapshot(child),
         Err(BindingPromotionError::UnverifiableSourceSelection)
     );
     for scope in [child, scenario.parent, scenario.unrelated] {
-        let drained = scenario.table.drain_scope_with_sources(scope);
+        let drained = scenario.table.retire_scope(scope).unwrap();
         scenario.release_sources(drained.source_instances);
     }
     assert_eq!(scenario.machine.handle_count(), 0);
