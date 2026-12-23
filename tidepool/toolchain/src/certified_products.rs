@@ -11649,17 +11649,6 @@ fn decode_owned_home_witness(
     Ok(witness)
 }
 
-fn verify_home_witness_with_custody(
-    bytes: &[u8],
-    owner: &CachedHomeOwner,
-    custody: &PackageInterfaceCustody,
-    validation: &mut PackageInterfaceValidation,
-) -> CertResult<HomeCertification> {
-    let witness = decode_owned_home_witness(bytes, owner, validation)?;
-    custody.check_seals(&witness.packages)?;
-    Ok(witness)
-}
-
 #[cfg(test)]
 pub(crate) fn bind_home_execution_source(
     bytes: &[u8],
@@ -13529,102 +13518,79 @@ pub(crate) fn certify_original_draft_with_validation(
     )
 }
 
-/// The candidate loader owns decoded TPMOD bytes. This issuer authenticates
-/// their native witnesses under the unchanged original owner and canonical seal.
-pub(crate) struct OriginalNativeCandidate {
-    pub(crate) owner: CachedHomeOwner,
-    pub(crate) product: crate::module_candidates::CandidateProduct,
-    pub(crate) certification_bytes: Vec<u8>,
-    pub(crate) module_interface: CertifiedModuleInterface,
-    pub(crate) package_interfaces: PackageInterfaceCustody,
-    pub(crate) execution_source:
-        Option<Arc<crate::execution_source::CertifiedExecutionSourceGraph>>,
+/// The complete singleton and the HOME fragments checked against that very
+/// decode. Only a verified, bound pair can be offered to the compiler.
+/// Receiving a cache hit still requires the current source and import checks.
+#[derive(Debug)]
+pub(crate) struct VerifiedCandidateProduct {
+    payload: crate::module_candidates::CandidateProduct,
+    census: Arc<[u8]>,
+    owner: CachedHomeOwner,
+    choices: Vec<AcceptedGroup>,
 }
 
-pub(crate) fn certify_candidate_original_with_validation(
-    candidate: OriginalNativeCandidate,
-    validation: &mut PackageInterfaceValidation,
-) -> CertResult<crate::recovery_artifacts::CertifiedRecoveryProduct> {
-    let OriginalNativeCandidate {
-        owner,
-        product,
-        certification_bytes,
-        module_interface,
-        package_interfaces: custody,
-        execution_source,
-    } = candidate;
-    let (product_bytes, raw) = product.into_parts();
-    if sha(&product_bytes) != owner.product_sha256
-        || raw.unit != owner.unit
-        || raw.module != owner.module
-        || raw.interface != module_interface.interface_bytes()
-        || sha(&raw.interface) != owner.skinny_iface_sha256
-    {
-        return Err(CertificationError::Mismatch("candidate original bytes"));
+impl From<HomeFragment> for AcceptedGroup {
+    fn from(group: HomeFragment) -> Self {
+        Self {
+            original_ordinal: group.ordinal,
+            globals: group.globals,
+            site_metadata: group.sites,
+        }
     }
-    let (certification_bytes, witness, custody) =
-        ParsedHomeCertification::parse(certification_bytes, &owner, validation)?
-            .authenticate_with_custody(custody)?
-            .into_parts();
-    if witness.execution_source_sha256 != execution_source.as_ref().map(|graph| graph.digest())
-        || execution_source
-            .as_ref()
-            .is_some_and(|graph| graph.producer_sha256() != module_interface.producer_sha256())
-    {
-        return Err(CertificationError::Mismatch(
-            "candidate original execution source",
-        ));
-    }
-    check_direct_package_roots(
-        module_interface.package_imports_bytes(),
-        &owner,
-        &custody,
-        module_interface.package_interfaces(),
-        validation,
-    )?;
-    let binding = validate_module_binding(
-        &witness,
-        &module_interface,
-        &raw.interface,
-        module_interface.package_imports_bytes(),
-        None,
-    )?;
-    validate_inherited_group_headers(&raw, &witness)?;
-    let imports = authenticate_original_imports(&raw, &witness, &custody, validation)?;
-    let groups = raw
-        .groups
-        .iter()
-        .cloned()
-        .zip(imports)
-        .map(|(group, imports)| {
-            Arc::new(AuthenticatedOriginalGroup {
-                site_metadata: None,
-                origin: ProductOrigin::Cached,
-                owner: owner.clone(),
-                group: Arc::new(group),
-                imports: imports.into(),
-            })
+}
+
+impl VerifiedCandidateProduct {
+    pub(crate) fn admit(
+        artifact: crate::recovery_artifacts::VerifiedRecoveryArtifact,
+        requirements: &tidepool_repr::execution_schema::ProgramRequirements,
+        validation: &mut PackageInterfaceValidation,
+    ) -> CertResult<Self> {
+        let (original, witness, custody) = artifact.into_original()?;
+        let [_, bytes, _, census] = original.original_byte_anchors();
+        let payload = crate::module_candidates::CandidateProduct::decode_with_operation(
+            Arc::clone(bytes),
+            requirements,
+            &validation.inventory,
+        )?
+        .ok_or(CertificationError::Mismatch("incomplete candidate product"))?;
+        if witness.coverage != ModuleProductCoverage::Complete
+            || payload.unit != witness.owner.unit
+            || payload.module != witness.owner.module
+            || payload.interface.is_empty()
+            || payload.interface != original.interface_bytes()
+        {
+            return Err(CertificationError::Mismatch("candidate original bytes"));
+        }
+        validate_inherited_group_headers(&payload, &witness)?;
+        validate_original_imports(&payload, &witness, &custody, validation)?;
+        Ok(Self {
+            payload,
+            census: Arc::clone(census),
+            owner: witness.owner,
+            // The product now owns the binder and body checks. Retain just
+            // the ordered choices that must agree with a future cache hit.
+            choices: witness
+                .groups
+                .into_iter()
+                .map(AcceptedGroup::from)
+                .collect(),
         })
-        .collect();
-    let mut product = crate::recovery_artifacts::OriginalDraft::from_finalized_certification(
-        owner,
-        product_bytes,
-        certification_bytes,
-        binding,
-    );
-    if let Some(graph) = execution_source {
-        product = product
-            .with_execution_source(graph)
-            .map_err(|_| CertificationError::Mismatch("candidate execution source owner"))?;
     }
-    retain_authenticated_original_native(
-        ModuleProductCoverage::Complete,
-        product,
-        groups,
-        witness,
-        &custody,
-        validation,
-    )
+
+    pub(crate) fn owner(&self) -> &CachedHomeOwner {
+        &self.owner
+    }
+
+    pub(crate) fn census_bytes(&self) -> &Arc<[u8]> {
+        &self.census
+    }
+}
+
+impl std::ops::Deref for VerifiedCandidateProduct {
+    type Target = crate::module_candidates::CandidateProduct;
+    fn deref(&self) -> &Self::Target {
+        &self.payload
+    }
 }
 
 fn authenticate_original_imports(
@@ -13633,14 +13599,34 @@ fn authenticate_original_imports(
     custody: &PackageInterfaceCustody,
     validation: &mut PackageInterfaceValidation,
 ) -> CertResult<Vec<Vec<ReceiptImportOwner>>> {
+    validate_original_imports(product, witness, custody, validation)?;
+    Ok(witness
+        .groups
+        .iter()
+        .map(|group| {
+            group
+                .globals
+                .iter()
+                .map(|global| global.owner.clone())
+                .collect()
+        })
+        .collect())
+}
+
+/// A candidate only needs the proof. Cold recovery additionally exports the
+/// chosen import rows for its receiving graph.
+fn validate_original_imports(
+    product: &RawModuleProduct,
+    witness: &HomeCertification,
+    custody: &PackageInterfaceCustody,
+    validation: &mut PackageInterfaceValidation,
+) -> CertResult<()> {
     let scoped_owners = std::iter::once(&witness.owner)
         .chain(witness.sources.values())
         .map(|owner| (&owner.unit, &owner.module))
         .collect::<BTreeSet<_>>();
     let index = RecoveryModuleGroups::index(product, &validation.inventory)?;
-    let mut group_imports = Vec::with_capacity(product.groups.len());
     for (group, HomeFragment { globals, .. }) in product.groups.iter().zip(&witness.groups) {
-        let mut imports = Vec::with_capacity(globals.len());
         for (declaration, selected) in group.globals().iter().zip(globals) {
             if let ReceiptImportOwner::Package { unit, module, .. } = &selected.owner {
                 if scoped_owners.contains(&(unit, module)) {
@@ -13651,7 +13637,7 @@ fn authenticate_original_imports(
             }
             let import =
                 validate_global_witness(declaration, group.definitions().signatures(), selected)?;
-            match import.clone() {
+            match import {
                 // This body authenticates nominal metadata. Exact pair custody
                 // and membership are checked by the owning acquired graph; an
                 // executable binding is required only for selected groups.
@@ -13669,11 +13655,9 @@ fn authenticate_original_imports(
                     )?;
                 }
             }
-            imports.push(import);
         }
-        group_imports.push(imports);
     }
-    Ok(group_imports)
+    Ok(())
 }
 
 fn validate_inherited_group_headers(
@@ -14279,7 +14263,7 @@ fn validate_exact_cached_closure_with_validation<'a>(
             ));
         }
         if let Some(product) =
-            cached_original(originals, &bundle.owner, &bundle.native_census.bytes)
+            cached_original(originals, &bundle.owner, bundle.product.census_bytes())
         {
             if !matches_cached_original_reoffer(
                 product,
@@ -15041,29 +15025,15 @@ fn certify_products_with_support(
                 let bundle = candidates
                     .and_then(|set| set.by_owner.get(&key))
                     .ok_or(CertificationError::Mismatch("selected candidate"))?;
-                let original = verify_home_witness_with_custody(
-                    &bundle.native_census.bytes,
-                    &bundle.owner,
-                    &bundle.native_census.package_interfaces,
-                    validation,
-                )?;
+                let original = &bundle.product;
                 // Cached globals come from the admitted census in wire order.
                 // Compare the issuing choices before receiver-side resolution
                 // can normalize an import against a different source graph.
-                if original.groups.len() != accepted.groups.len()
-                    || accepted
-                        .groups
-                        .iter()
-                        .zip(&original.groups)
-                        .any(|(selected, stored)| {
-                            selected.original_ordinal != stored.ordinal
-                                || selected.globals != stored.globals
-                                || selected.site_metadata != stored.sites
-                        })
-                {
+                if original.choices.as_slice() != accepted.groups.as_ref() {
                     return Err(CertificationError::Mismatch("cached group witness"));
                 }
-                if accepted.module_version.as_ref() != Some(&bundle.owner.module_version)
+                if original.owner() != &bundle.owner
+                    || accepted.module_version.as_ref() != Some(&bundle.owner.module_version)
                     || bundle.owner.skinny_iface_sha256 != accepted.skinny_iface_sha256
                     || bundle.owner.product_sha256 != accepted.product_sha256
                     || bundle.source_sha256 != hex(&accepted.source_sha256)
@@ -15138,15 +15108,14 @@ fn certify_products_with_support(
                         return Err(CertificationError::Mismatch("candidate direct imports"));
                     }
                 }
-                // The candidate carrier owns the original bounded decode and its bytes.
-                let product_digest = sha(bundle.product.bytes());
+                // Storage verified both seals before the one complete candidate decode.
                 (
-                    bundle.product.decoded(),
+                    original.decoded(),
                     ModuleProductCoverage::Complete,
-                    product_digest,
-                    sha(&bundle.product.decoded().interface),
-                    product_digest,
-                    bundle.product.bytes(),
+                    original.owner.product_sha256,
+                    original.owner.skinny_iface_sha256,
+                    original.owner.product_sha256,
+                    original.bytes(),
                     bundle.package_imports_bytes.as_slice(),
                     bundle
                         .evidence
@@ -32618,7 +32587,97 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn candidate_original_issuer_matches_cold_recovery_and_refuses_seal_drift() {
+    fn ordinary_candidates_bind_each_home_fragment_to_its_product() {
+        use crate::module_candidates::tests::select_recovered_fixture;
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let source = sha(b"module CatalogNative where\n");
+        let producer =
+            crate::artifact_inventory::CanonicalProducerIdentity::from_producer_bytes(b"endpoint")
+                .sha256();
+        let package_path = root.join("External.hi");
+        std::fs::write(&package_path, b"package").unwrap();
+        let interface_digest = sha(b"package");
+        let import = |name| {
+            let binder = testing::identity("External", name);
+            PendingImportOwner::Package {
+                unit: binder.unit.clone(),
+                module: binder.module.clone(),
+                binder,
+                interface_digest,
+            }
+        };
+        let external = testing::identity("External", "first");
+        let packages = BTreeMap::from([(
+            (external.unit, external.module),
+            PackageInterfaceWitness {
+                selected_path: package_path,
+                sha256: interface_digest,
+            },
+        )]);
+        let draft = original_groups_fixture_in_unit_with_sites(
+            "u",
+            "CatalogNative",
+            vec![(7, vec![import("first"), import("second")]), (9001, vec![])],
+            23,
+            &packages,
+            b"u:CatalogNative".to_vec(),
+            &BTreeMap::new(),
+            &[],
+        );
+        let mut witness = decode_home_witness(draft.certification_bytes()).unwrap();
+        witness.owner.module_version = crate::module_candidates::module_version_for_product(
+            b"endpoint",
+            &[root.canonicalize().unwrap()],
+            &hex(&source),
+            draft.interface_bytes(),
+            draft.product_bytes(),
+            draft.package_imports_bytes(),
+        );
+        let mut candidate = crate::recovery_artifacts::OriginalDraft::from_certification(
+            witness.owner.clone(),
+            draft.interface_bytes().to_vec(),
+            draft.product_bytes().to_vec(),
+            draft.package_imports_bytes().to_vec(),
+            encode_home_witness(&witness).unwrap(),
+        );
+        candidate.fixture_inputs = packages;
+        let original = fixture_finalized_product_with_source(candidate, producer, source);
+        let valid = select_recovered_fixture(root, &original, original.certification_bytes())
+            .expect("the complete ordinary product is eligible");
+        assert_eq!(valid.owner, *original.owner());
+        assert_eq!(valid.product.bytes(), original.product_bytes());
+
+        let refused = |reason: &str, edit: fn(&mut HomeFragment)| {
+            let mut changed = decode_home_witness(original.certification_bytes()).unwrap();
+            edit(&mut changed.groups[0]);
+            let replacement = encode_home_witness(&changed).unwrap();
+            assert!(
+                select_recovered_fixture(root, &original, &replacement).is_none(),
+                "a canonical HOME leaf with different {reason} cannot describe this TPGRP"
+            );
+        };
+        refused("ordinal", |group| group.ordinal += 1);
+        refused("binder", |group| group.binders[0].occurrence.push('X'));
+        refused("ordered globals", |group| group.globals.swap(0, 1));
+        refused("evaluation", |group| {
+            group.globals[0].required_evaluated ^= true
+        });
+        refused("sites", |group| {
+            group.sites = Some(typed_site_companion_fixture(
+                17,
+                "CatalogNative.first",
+                true,
+            ))
+        });
+    }
+
+    #[test]
+    fn verified_candidate_matches_cold_recovery_and_refuses_seal_drift() {
+        use crate::recovery_artifacts::{
+            materialize_certified_products, materialize_module_interface, verify_materialized_ref,
+            MaterializationMode,
+        };
         let fixture = fixture_finalized_product(
             original_groups_fixture(
                 "CatalogNative",
@@ -32631,32 +32690,23 @@ pub(crate) mod tests {
         let cold = recovered_witness_fixtures(std::slice::from_ref(&fixture))
             .remove(0)
             .product;
-        let candidate = |owner: CachedHomeOwner,
-                         certification_bytes: Vec<u8>,
-                         module_interface: CertifiedModuleInterface| {
-            OriginalNativeCandidate {
-                owner,
-                product: crate::module_candidates::CandidateProduct::decode(
-                    fixture.product_bytes().to_vec(),
-                )
-                .unwrap(),
-                certification_bytes,
-                module_interface,
-                package_interfaces: fixture.original_native().package_interfaces().clone(),
-                execution_source: None,
-            }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let reference =
+            materialize_certified_products(root, [5; 32], std::slice::from_ref(&fixture))
+                .unwrap()
+                .pop()
+                .unwrap();
+        let candidate = |reference: &crate::recovery_artifacts::RecoveryArtifactRef| {
+            VerifiedCandidateProduct::admit(
+                verify_materialized_ref(root, reference).map_err(package_validation_error)?,
+                &crate::prepared_artifact::production_requirements()?,
+                &mut PackageInterfaceValidation::default(),
+            )
         };
         let decoded_before = ORIGINAL_PRODUCT_DECODES.with(std::cell::Cell::get);
         let home_before = HOME_CERTIFICATION_DECODES.with(std::cell::Cell::get);
-        let carried = certify_candidate_original_with_validation(
-            candidate(
-                fixture.owner().clone(),
-                fixture.certification_bytes().to_vec(),
-                fixture.module_interface().clone(),
-            ),
-            &mut PackageInterfaceValidation::default(),
-        )
-        .unwrap();
+        let carried = candidate(&reference).unwrap();
         assert_eq!(
             ORIGINAL_PRODUCT_DECODES.with(std::cell::Cell::get),
             decoded_before
@@ -32665,60 +32715,37 @@ pub(crate) mod tests {
             HOME_CERTIFICATION_DECODES.with(std::cell::Cell::get) - home_before,
             1
         );
-        assert_eq!(carried.certification_bytes(), fixture.certification_bytes());
-        assert!(carried.same_durable_artifact(&cold));
-        assert_eq!(
-            carried.original_native().groups,
-            cold.original_native().groups
-        );
-        assert_eq!(
-            original_native_requirements(&carried).unwrap(),
-            original_native_requirements(&cold).unwrap()
-        );
-        let mut wrong_owner = fixture.owner().clone();
-        wrong_owner.module_version = ModuleVersion([24; 32]);
-        assert!(certify_candidate_original_with_validation(
-            candidate(
-                wrong_owner,
-                fixture.certification_bytes().to_vec(),
-                fixture.module_interface().clone()
-            ),
-            &mut PackageInterfaceValidation::default(),
-        )
-        .is_err());
+        assert_eq!(carried.census_bytes().as_ref(), cold.certification_bytes());
+        assert_eq!(carried.bytes(), cold.product_bytes());
+        assert_eq!(carried.owner(), cold.owner());
+        assert!(carried.decoded().groups.iter().eq(cold
+            .original_native()
+            .groups
+            .iter()
+            .map(|group| group.group())));
+        let mut wrong = reference.clone();
+        wrong.module_version = [24; 32];
+        assert!(candidate(&wrong).is_err());
         let changed_core = fixture_module_core(fixture.module_interface(), b"other-core".to_vec());
         assert_eq!(changed_core.interface_bytes(), fixture.interface_bytes());
-        assert!(certify_candidate_original_with_validation(
-            candidate(
-                fixture.owner().clone(),
-                fixture.certification_bytes().to_vec(),
-                changed_core
-            ),
+        let mut wrong = reference.clone();
+        wrong.module_interface = materialize_module_interface(
+            root,
+            &changed_core,
             &mut PackageInterfaceValidation::default(),
+            MaterializationMode::Scratch,
         )
-        .is_err());
+        .unwrap();
+        assert!(candidate(&wrong).is_err());
         let mut missing_graph = decode_home_witness(fixture.certification_bytes()).unwrap();
         missing_graph.execution_source_sha256 = Some([31; 32]);
-        assert!(certify_candidate_original_with_validation(
-            candidate(
-                fixture.owner().clone(),
-                encode_home_witness(&missing_graph).unwrap(),
-                fixture.module_interface().clone()
-            ),
-            &mut PackageInterfaceValidation::default(),
-        )
-        .is_err());
-        let mut changed_seal = fixture.certification_bytes().to_vec();
-        changed_seal.push(0);
-        assert!(certify_candidate_original_with_validation(
-            candidate(
-                fixture.owner().clone(),
-                changed_seal,
-                fixture.module_interface().clone()
-            ),
-            &mut PackageInterfaceValidation::default(),
-        )
-        .is_err());
+        let mut wrong = reference.clone();
+        wrong.replace_certificate_fixture(root, &encode_home_witness(&missing_graph).unwrap());
+        assert!(candidate(&wrong).is_err());
+        let mut wrong = reference.clone();
+        wrong.certification_sha256[0] ^= 1;
+        assert!(candidate(&wrong).is_err());
+        assert!(candidate(&reference).is_ok());
     }
 
     #[test]
@@ -35201,6 +35228,28 @@ pub(crate) mod tests {
         cached_candidate_fixture(root, module, [3; 32], Vec::new(), &BTreeMap::new())
     }
 
+    fn candidate_product_from_disk(
+        original: &CertifiedRecoveryProduct,
+    ) -> VerifiedCandidateProduct {
+        let root = tempfile::tempdir().unwrap();
+        let reference = crate::recovery_artifacts::materialize_certified_products(
+            root.path(),
+            original.module_interface().producer_sha256(),
+            std::slice::from_ref(original),
+        )
+        .unwrap()
+        .pop()
+        .unwrap();
+        let artifact =
+            crate::recovery_artifacts::verify_materialized_ref(root.path(), &reference).unwrap();
+        VerifiedCandidateProduct::admit(
+            artifact,
+            &crate::prepared_artifact::production_requirements().unwrap(),
+            &mut PackageInterfaceValidation::default(),
+        )
+        .unwrap()
+    }
+
     fn cached_candidate_fixture(
         root: &Path,
         module: &str,
@@ -35232,7 +35281,6 @@ pub(crate) mod tests {
         );
         let owner = recovery.owner().clone();
         let package_bytes = recovery.package_imports_bytes().to_vec();
-        let product_bytes = recovery.product_bytes().to_vec();
         let census = decode_home_witness(recovery.certification_bytes()).unwrap();
         let mut evidence = evidence("target");
         evidence.modules[0].module = "Target".into();
@@ -35262,24 +35310,12 @@ pub(crate) mod tests {
             source_sha256: sha(source_text.as_bytes()),
             dependency_witness_sha256: sha(&serde_json::to_vec(&evidence).unwrap()),
             interface_requirements: BTreeMap::new(),
-            groups: census
-                .groups
-                .into_iter()
-                .map(|group| AcceptedGroup {
-                    original_ordinal: group.ordinal,
-                    globals: group.globals,
-                    site_metadata: group.sites,
-                })
-                .collect(),
+            groups: census.groups.into_iter().map(AcceptedGroup::from).collect(),
         };
         (
             crate::module_candidates::CandidateBundle {
                 owner,
-                product: crate::module_candidates::CandidateProduct::decode(product_bytes).unwrap(),
-                native_census: crate::module_candidates::CandidateNativeCensus {
-                    bytes: Arc::clone(recovery.original_byte_anchors()[3]),
-                    package_interfaces: recovery.original_native().package_interfaces().clone(),
-                },
+                product: candidate_product_from_disk(&recovery),
                 source,
                 source_sha256: hex(&accepted.source_sha256),
                 iface_path: interface_path,
@@ -35375,6 +35411,14 @@ pub(crate) mod tests {
             valid.data().recovery_products[0].certification_bytes(),
             original.certification_bytes()
         );
+
+        let mut changed_site = receipt.clone();
+        Arc::make_mut(&mut changed_site.modules[0].groups)[0].site_metadata =
+            Some(typed_site_companion_fixture(19, "Fresh.other", false));
+        assert!(matches!(
+            certify(&changed_site),
+            Err(CertificationError::Mismatch("cached group witness"))
+        ));
 
         // Relocating unchanged package bytes preserves the import.
         receipt
@@ -35863,12 +35907,7 @@ pub(crate) mod tests {
                 "cached candidate overlaps exact owner"
             ))
         ));
-        candidates
-            .by_owner
-            .get_mut(&b_key)
-            .unwrap()
-            .native_census
-            .bytes = b.certification_bytes().into();
+        candidates.by_owner.get_mut(&b_key).unwrap().product = candidate_product_from_disk(&b);
         let refused = validate_exact_cached_closure(
             Some(&candidates),
             &receipt,
@@ -36278,9 +36317,15 @@ pub(crate) mod tests {
         .unwrap();
         publish_prepared(publication).unwrap();
         let scratch = root.path().join("offer");
+        let before_selection = HOME_CERTIFICATION_DECODES.with(std::cell::Cell::get);
         let selected = select_configured(&producer, &include, &scratch)
             .unwrap()
             .unwrap();
+        assert_eq!(
+            HOME_CERTIFICATION_DECODES.with(std::cell::Cell::get) - before_selection,
+            1,
+            "selection decodes the one offered HOME census once",
+        );
         let bundle = selected
             .by_owner
             .get(&(accepted.unit.clone(), accepted.module.clone()))
@@ -36440,7 +36485,13 @@ pub(crate) mod tests {
                 None,
             )
         };
+        let before_match = HOME_CERTIFICATION_DECODES.with(std::cell::Cell::get);
         let cached = certify_cached(&cached_receipt).unwrap();
+        assert_eq!(
+            HOME_CERTIFICATION_DECODES.with(std::cell::Cell::get),
+            before_match,
+            "cached receipt matching borrows the selected HOME proof",
+        );
         // Fresh publication validation must observe drift after candidate
         // acquisition, independently of its retained package witness bytes.
         std::fs::write(&bundle.package_imports_path, b"changed package witness").unwrap();

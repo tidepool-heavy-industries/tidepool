@@ -225,8 +225,8 @@ fn native_census_transport_preserves_issued_bytes_after_scratch_removal() {
         assert_eq!(<[u8; 32]>::from(Sha256::digest(&actual)), expected_sha);
         assert_eq!(
             selected.by_owner[&("u".into(), "Library".into())]
-                .native_census
-                .bytes
+                .product
+                .census_bytes()
                 .as_ref(),
             expected
         );

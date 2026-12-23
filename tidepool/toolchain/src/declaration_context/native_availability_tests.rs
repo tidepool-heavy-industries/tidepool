@@ -8641,10 +8641,7 @@ fn selected_authored_availability_preserves_exact_native_winner_histories() {
 #[test]
 fn availability_refuses_wrong_external_group_before_advertising_binders() {
     use crate::artifact_inventory::NativeRequirementRoot;
-    use crate::certified_products::{
-        certify_candidate_original_with_validation, CertificationError, OriginalNativeCandidate,
-        PendingImportOwner,
-    };
+    use crate::certified_products::{CertificationError, PendingImportOwner};
     let required = product("RequiredNative", 30);
     let wrong = fixture_finalized_product(
         original_groups_fixture_with_interface(
@@ -8666,21 +8663,7 @@ fn availability_refuses_wrong_external_group_before_advertising_binders() {
         ),
         CanonicalProducerIdentity::from_producer_bytes(PRODUCER).sha256(),
     );
-    let wrong = certify_candidate_original_with_validation(
-        OriginalNativeCandidate {
-            owner: wrong.owner().clone(),
-            product: crate::module_candidates::CandidateProduct::decode(
-                wrong.product_bytes().to_vec(),
-            )
-            .unwrap(),
-            certification_bytes: wrong.certification_bytes().to_vec(),
-            module_interface: wrong.module_interface().clone(),
-            package_interfaces: wrong.original_native().package_interfaces().clone(),
-            execution_source: None,
-        },
-        &mut PackageInterfaceValidation::default(),
-    )
-    .unwrap();
+    let wrong = recovered_witness_fixtures(&[wrong]).remove(0).product;
     let context = native_context(&required);
     let inputs = ProtectedScaffoldRequirements::default()
         .compiler_inputs(&context, None)
