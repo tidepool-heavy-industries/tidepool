@@ -10052,11 +10052,7 @@ mod module_product_tests {
     #[test]
     #[serial_test::serial]
     fn retained_complete_entries_load_original_quotations_without_compiler_or_source_replay() {
-        use crate::artifact_inventory::ArtifactDescriptor;
-        use crate::declaration_context::{RecoveredArtifactAcquisition, RecoveryPayloadReference};
-        use crate::exact_context::{hydrate_context, Materializer};
         use crate::toolchain::CompilerDeploymentConfiguration;
-        use fvm_ipld_blockstore::{Blockstore, MemoryBlockstore};
         let root = test_support::compiler_input_directory().unwrap();
         let authored = root.path().join("sources");
         std::fs::create_dir(&authored).unwrap();
@@ -10184,57 +10180,10 @@ mod module_product_tests {
             std::env::set_var("TIDEPOOL_EXTRACT", root.path().join("unavailable-compiler"));
             std::env::remove_var(tidepool_extract_cmd::DAEMON_SOCKET_ENV);
         }
-        let snapshot = original.context().snapshot();
-        let store = MemoryBlockstore::new();
-        let mut materializer = Materializer::new(&store);
-        let published = materializer.materialize_context(None, &snapshot).unwrap();
-        for (cid, bytes) in materializer.finish().unwrap().into_blocks() {
-            store.put_keyed(&cid, &bytes).unwrap();
-        }
-        let restored = hydrate_context(&store, published.root()).unwrap();
-        let graph = restored.snapshot().graph_selection().unwrap();
-        let mut artifacts = graph
-            .bindings
-            .iter()
-            .map(|binding| binding.artifact)
-            .collect::<BTreeSet<_>>();
-        artifacts.extend(snapshot.native_package_artifacts_introduced(None));
-        let recovery = root.path().join("recovered-original");
-        std::fs::create_dir(&recovery).unwrap();
-        let references = original
-            .context()
-            .materialize_recovery_artifacts(&recovery, &artifacts)
-            .unwrap();
-        let descriptors = references
-            .iter()
-            .map(|reference| match reference {
-                RecoveryPayloadReference::Original(reference) => {
-                    ArtifactDescriptor::from_recovery_product(reference)
-                }
-                RecoveryPayloadReference::Canonical(reference) => {
-                    ArtifactDescriptor::from_recovery_module_interface(reference)
-                }
-                RecoveryPayloadReference::Join(reference) => {
-                    ArtifactDescriptor::from_recovery_join(reference)
-                }
-                RecoveryPayloadReference::Value(reference) => {
-                    ArtifactDescriptor::from_recovery_value_interface(reference)
-                }
-                RecoveryPayloadReference::PackageCode(reference) => {
-                    ArtifactDescriptor::from_recovery_package_code(reference)
-                }
-            })
-            .collect::<Vec<_>>();
-        let recovered = RecoveredArtifactAcquisition::new(&recovery)
-            .capture_payloads_bound(
-                &references,
-                &descriptors,
-                &graph.bindings,
-                &restored.snapshot().binding_dependencies().unwrap(),
-            )
-            .unwrap()
-            .context_for_expected_snapshot(published.root(), &restored)
-            .unwrap();
+        let recovered = test_support::restore_context(
+            original.context(),
+            &root.path().join("recovered-original"),
+        );
         assert_eq!(
             recovered.lexical_graph(),
             original.context().lexical_graph()
@@ -11993,6 +11942,67 @@ pub(crate) mod test_support {
     pub(crate) use super::world_value_selection_tests::prepare_checked_value_dependency_pair_fixture;
     pub(crate) use super::world_value_selection_tests::prepare_checked_value_fixture;
     pub(crate) use super::world_value_selection_tests::prepare_checked_value_historical_pair_fixture;
+
+    /// Round-trip both the selection graph and the independently stored
+    /// immutable products through their production readers.
+    pub(super) fn restore_context(
+        context: &crate::declaration_context::ExactDeclarationContext,
+        recovery: &Path,
+    ) -> crate::declaration_context::ExactDeclarationContext {
+        use crate::artifact_inventory::ArtifactDescriptor;
+        use crate::declaration_context::{RecoveredArtifactAcquisition, RecoveryPayloadReference};
+        use crate::exact_context::{hydrate_context, Materializer};
+        use fvm_ipld_blockstore::{Blockstore, MemoryBlockstore};
+        std::fs::create_dir(recovery).unwrap();
+        let snapshot = context.snapshot();
+        let store = MemoryBlockstore::new();
+        let mut materializer = Materializer::new(&store);
+        let published = materializer.materialize_context(None, &snapshot).unwrap();
+        for (cid, bytes) in materializer.finish().unwrap().into_blocks() {
+            store.put_keyed(&cid, &bytes).unwrap();
+        }
+        let restored = hydrate_context(&store, published.root()).unwrap();
+        let graph = restored.snapshot().graph_selection().unwrap();
+        let mut artifacts = graph
+            .bindings
+            .iter()
+            .map(|binding| binding.artifact)
+            .collect::<BTreeSet<_>>();
+        artifacts.extend(snapshot.native_package_artifacts_introduced(None));
+        let references = context
+            .materialize_recovery_artifacts(recovery, &artifacts)
+            .unwrap();
+        let descriptors = references
+            .iter()
+            .map(|reference| match reference {
+                RecoveryPayloadReference::Original(reference) => {
+                    ArtifactDescriptor::from_recovery_product(reference)
+                }
+                RecoveryPayloadReference::Canonical(reference) => {
+                    ArtifactDescriptor::from_recovery_module_interface(reference)
+                }
+                RecoveryPayloadReference::Join(reference) => {
+                    ArtifactDescriptor::from_recovery_join(reference)
+                }
+                RecoveryPayloadReference::Value(reference) => {
+                    ArtifactDescriptor::from_recovery_value_interface(reference)
+                }
+                RecoveryPayloadReference::PackageCode(reference) => {
+                    ArtifactDescriptor::from_recovery_package_code(reference)
+                }
+            })
+            .collect::<Vec<_>>();
+        RecoveredArtifactAcquisition::new(recovery)
+            .capture_payloads_bound(
+                &references,
+                &descriptors,
+                &graph.bindings,
+                &restored.snapshot().binding_dependencies().unwrap(),
+            )
+            .unwrap()
+            .context_for_expected_snapshot(published.root(), &restored)
+            .unwrap()
+    }
 
     // The generated pattern failure arm needs the same MonadFail surface
     // as authored action binds, even for an irrefutable variable pattern.
