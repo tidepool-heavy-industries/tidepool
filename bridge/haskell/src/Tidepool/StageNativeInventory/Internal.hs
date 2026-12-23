@@ -6,6 +6,7 @@ import qualified Data.Map.Strict as Map
 import qualified Data.Set as Set
 import qualified Data.Text as T
 import qualified Data.ByteString as BS
+import Data.Word (Word32)
 import GHC.Types.Name (Name)
 import GHC.Unit.Module (Module)
 import GHC.Unit.Module.ModSummary (ModSummary)
@@ -17,7 +18,7 @@ import Tidepool.FinalizedModuleArtifacts (FinalizedModuleArtifacts)
 import Tidepool.Timing (ProjectionObservation)
 import Tidepool.ExactScope
   ( ExactScope, ExactProduct, ExactOriginalGroup, CanonicalInterfaceProof
-  , WorldOriginalReference )
+  , WorldOriginalReference, NativeCoverage )
 import Tidepool.HomeProducts (CanonicalOriginalInput)
 import Tidepool.ModuleCandidates (ModuleCandidate, CandidateGroup)
 import Tidepool.NativeOriginalCensus (OriginalNativeCensus, NativeGroupObservation)
@@ -51,7 +52,7 @@ data CertifiedStageNativeStore = CertifiedStageNativeStore
   , certifiedNativeGroups :: !(Map.Map NativeGroupCoordinate CertifiedNativeGroup)
   , certifiedNativeReferences :: !(Map.Map SymbolIdentity WorldOriginalReference)
   , certifiedNativeSourceSeals :: !(Map.Map (T.Text,T.Text,Maybe T.Text) (T.Text,T.Text,T.Text))
-  , certifiedNativeModuleOwners :: !(Set.Set (T.Text,T.Text))
+  , certifiedNativeCoverage :: !(Map.Map (T.Text,T.Text) NativeCoverage)
   }
 
 -- Witness rows and their physical carrier are issued together by successful
@@ -65,7 +66,7 @@ data AdmittedNativeModule
   = CandidateNativeModule !AdmittedSourceCandidate
   | ExactNativeModule !ExactScope !ExactProduct
   | WorldOriginalNativeModule !WorldOriginalReference
-  | PriorNativeModule !CertifiedStageNativeStore
+  | PriorNativeModule !NativeCoverage
 
 data StageNativeInputBasis = StageNativeInputBasis
   { inputBasisBindings :: !(Map.Map Name (SymbolIdentity, AdmittedNativeInput))
@@ -74,7 +75,9 @@ data StageNativeInputBasis = StageNativeInputBasis
   }
 
 data HomeModuleProjectionScope = HomeModuleProjectionScope
-  !StageNativeInputBasis !Module
+  !StageNativeInputBasis !Module !HomeProjection
+
+data HomeProjection = InitialHome | ExtendHome !(Map.Map Word32 [SymbolIdentity]) deriving (Eq)
 
 data EmittedModuleOrigin = CurrentHomeModule | RecoveredHomeModule
   deriving (Eq, Ord, Show)
@@ -155,6 +158,7 @@ data StageNativeInventory = StageNativeInventory
   , inventoryCurrentNames :: !(Map.Map Name SymbolIdentity)
   , inventoryHomeUnits :: !(Set.Set T.Text)
   , inventoryNativeModules :: !(Set.Set ModuleOwnerKey)
+  , inventoryNativeCoverage :: !(Map.Map (T.Text,T.Text) NativeCoverage)
   , inventoryEmittedModules :: ![AdmittedEmittedModule]
   , inventoryFinalized :: !FinalizedModuleArtifacts
   }

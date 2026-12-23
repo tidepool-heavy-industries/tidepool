@@ -48,7 +48,7 @@ module Tidepool.ExactScope
   , worldCellOperandExposure, worldCellOperandBinding, worldCellOperandInterface
   , worldCellOperandBody, worldCellOperandPackages, worldCellOperandTypes, worldCellOperandCapturedInputs
   , worldInputsIdentity, worldInputsIdentityBytes, worldInputsCompilerIdentity, worldInputsCompilerIdentityBytes, worldInputsProducer, worldInputsProfile, worldInputsSources
-  , WorldOriginalReference, worldOriginalReferenceFor, worldOriginalReferenceOwner, worldOriginalReferenceBindings
+  , NativeCoverage(..), WorldOriginalReference, worldOriginalReferenceFor, worldOriginalReferenceOwner, worldOriginalReferenceBindings
   , worldInputsSourceModuleHints, worldInputsSamePrimary, worldInputsRetainedCharge, worldInputCharges, WorldInputCharges(..), worldInputsPrimaryIsEmpty
   , WorldLexicalSurface, WorldDeclarationSurface, worldInputsLexicalSurface
   , WorldObservationProfile(..), WorldObservationScaffold, worldLexicalObservation
@@ -514,6 +514,13 @@ data ScopeInterfaceInput = ScopeInterfaceInput InterfaceRow !ExactInterfaceEvide
   deriving (Eq, Show)
 -- Native availability is an immutable projection of the original receipt. It
 -- adds no selected executable groups to the scope.
+-- Physical coverage constrains extension, independently of which groups
+-- the issuer grants to an execution. No number of fragments proves completeness.
+data NativeCoverage
+  = CompleteNative
+  | NativeFragments !(Map.Map Word32 [SymbolIdentity])
+  deriving (Eq, Show)
+
 data NativeAvailability = FullCarrier | IssuedGroups [ExactOriginalGroup]
   deriving (Eq, Show)
 data AdmittedOriginalCensus = AdmittedOriginalCensus

@@ -52,8 +52,8 @@ module Tidepool.GhcPipeline
   , PendingRecoveryPublication, ClaimedRecoveryPublication, completedCompilerPublication
   , claimRecoveryTerminal
   , claimRecoveryPublication, publishRecoveryPublication, publishCompilerOnlyRecovery, publishCompilerOnlyPreparation
-  , completedCompilerWorldCompletion, completedCompilerWorldStage, CompiledWorldStage, acquireCompiledWorldSourceBody, acquireCompiledWorldSourceUnits, compiledWorldFinalizations, withCompiledWorldStage, withCompiledWorldStageRecovery, withCompiledWorldInputs, withCompiledWorldNativeCoordinates, inheritCompiledWorldCanonicalRecovery, compiledWorldHomeSharing, compiledWorldOriginal, requireSameCompiledWorldStage, finishCompiledWorldStage, compiledWorldStageCompletion, WorldCompilerCompletion, worldCompilerCompletionInputs, worldCompilerCompletionDependencies, worldCompilerCompletionPlannedDeclaration, requireWorldProductPredecessor, requireWorldProductInputs
-  , WorldCellInputs, worldCellSingleExecutableStage, worldCellDependencyBasis, worldCellRetainedGenerations, worldCellCompilerInputReferences, worldCellSourceSnapshot, worldCellSourceLength, worldCellResidentSource, worldCellSourceImportRoles, worldCellExactImports, worldCellSourceSelection, worldCellSources, worldCellTypeInterfaces, worldCellSelectedInterfaces
+  , completedCompilerWorldCompletion, completedCompilerWorldStage, CompiledWorldStage, acquireCompiledWorldSourceUnits, compiledWorldFinalizations, withCompiledWorldStage, withCompiledWorldStageRecovery, withCompiledWorldInputs, withCompiledWorldNativeCoordinates, compiledWorldHomeSharing, compiledWorldOriginal, requireSameCompiledWorldStage, finishCompiledWorldStage, compiledWorldStageCompletion, WorldCompilerCompletion, worldCompilerCompletionInputs, worldCompilerCompletionDependencies, worldCompilerCompletionPlannedDeclaration, requireWorldProductPredecessor, requireWorldProductInputs
+  , WorldCellInputs, worldCellDependencyBasis, worldCellRetainedGenerations, worldCellCompilerInputReferences, worldCellSourceSnapshot, worldCellSourceLength, worldCellResidentSource, worldCellSourceImportRoles, worldCellExactImports, worldCellSourceSelection, worldCellSources, worldCellTypeInterfaces, worldCellSelectedInterfaces
   , WorldCellInputReference, encodeWorldCellInputReference, worldCellInputReferenceBinding, selectWorldCellExecutionInputReferences
   , PendingWorldDependencies
   , CompilerScopeRunner, withResidentCompilerScopes, withConcurrentCompilerScopes
@@ -329,7 +329,7 @@ import Tidepool.PreparedRecovery
 import Tidepool.PreparedStg (PackagePreparationContext, newPackagePreparationContext, packagePreparationEnvironment, samePackagePreparationContext,
   PreparedBodySnapshot, freezePreparedBodyCache, thawPreparedBodyCache, restrictPreparedBodySnapshot, certifiedBodySnapshot, packagePreparedBodySnapshot, PreparedModule, PreparedModuleTask, pmModule, preparedUsesSiteAuthority, resolvePreparedSiteEnvironment, preparedSiteDependenciesMatch, preparedSiteDependenciesEquivalent, acquirePreparedModuleWithSiteEnvironment, acquireDriverModule, runPreparedModuleTask
   , PrivateDriver, tidyPrivateDriver, privateDriverGuts, privateDriverInstanceOwners, acquirePrivateDriver
-  , HomeSharing(..), HomeOffer(..), HomeSupport, HomeSource(..), prepareSourceHome, certifyHomePreparation, pmHasOriginalRoster, pmCoverage, PreparedCoverage(..)
+  , HomeSharing(..), HomeOffer(..), HomeSupport, HomeSource(..), prepareSourceHome, certifyHomePreparation
   , ActiveOriginals, newActiveOriginals, OriginalLowering(IndependentOriginal), shareOriginalLowering
   , newPreparedCanonicalModuleTaskPreparer, PreparedBodyReuse(..), PreparedBodyCache, newPreparedBodyCache, mergePreparedBodySnapshots, inheritPreparedBodyOwner, OriginalReceiver, ReboundOriginal, OriginalInheritance(..), inheritOriginalVersion, evictPreparedBodyMatching)
 import Tidepool.FatIface
@@ -4396,7 +4396,7 @@ runHeldWorldSource guard producer universe baseEnv timing attempt
         pure (pending,recovery,selected,sourceImports)
   endResourceTiming setupObservation "world_stage_setup" "before_compile_cycle"
   case operation of
-    WorldCellSource question _ _ stage selection _ -> do
+    WorldCellSource _ _ _ _ selection _ -> do
       traceStage "compiler-stage-started" []
       result <- runStage selection
       traceStage "compiler-stage-completed" []
@@ -4425,20 +4425,10 @@ runHeldWorldSource guard producer universe baseEnv timing attempt
           frozenDependencies <- liftIO $ measureCompilerTimingPhase completionTiming CompletionEvidence
             (timeDetailPhase timing "world_completion" "dependency_basis_freeze"
               (traverse freezeDependencyBasis dependencyBasis))
-          let slots = worldCellPrepareSlots question
-              -- The admitted prologue contributes no executable roots. A
-              -- declaration or another executable stage requires full support.
-              singleExecutable = isJust (heldWorldCellStageTypedSource stage)
-                && offset + length (heldWorldCellStageItems stage) == length slots
-                && case take offset slots of
-                  [] -> True
-                  [(0,PlannedPrologue _)] -> True
-                  _ -> False
           pure (CompletedWorldCompilerResult result recovery guard
             (WorldCompilerCompletion
               WorldCellInputs
-                { worldCellSingleExecutableStage=singleExecutable
-                , worldCellResidentSource=capturedResidentBody capturedSource
+                { worldCellResidentSource=capturedResidentBody capturedSource
                 , worldCellRetainedGenerations=worldResolvedGenerations resolved
                 , worldCellCompilerInputReferences=worldResolvedReferences resolved
                 , worldCellImportCompletion=sourceImports,worldCellExactImports=imports
@@ -9630,8 +9620,8 @@ runCompileCycle selection cycleState retained incarnation timing requestIdentity
                       let summary = observationSummary observation
                           owner = ms_mod summary
                           name = ms_mod_name summary
-                          deferred loaded validity whole =
-                            DeferredSourceBody validity whole $ \cache sharing receipt ->
+                          deferred loaded validity =
+                            DeferredSourceBody validity $ \cache sharing receipt ->
                               withFrozenSource frozen siblings loaded $ \env location imported original -> do
                                 source <- case receipt of
                                   Nothing -> pure (FreshSource original)
@@ -9639,19 +9629,12 @@ runCompileCycle selection cycleState retained incarnation timing requestIdentity
                                     pure (PublishedSource live)
                                   _ -> throwIO WorldCellCorrupt
                                 prepareSourceHome siteEnvironment env location imported cache sharing source
-                          fresh loaded = deferred loaded (memoValidity summary (loadedFinalized loaded)) $
-                            PrepareSourceBody
-                            (if bodyReuseDisabled && name `Set.member` normalReusableOwners then PreparedBodyDisabled else PreparedBodyMiss)
-                            (acquireFrozen siteEnvironment frozen siblings loaded)
                       when (name `Set.member` reachableMods || Just (moduleNameString name) == forceValidationOnly) Nothing
                       body <- case observation of
-                        LoadedObservation loaded -> Just (fresh loaded)
-                        CachedObservation _ entry
-                          | name `Set.member` reusableOwners
-                          , Just product' <- payloadProduct (gmePayload entry) ->
-                              Just (deferred (payloadLoaded summary (gmePayload entry)) (gmeValidity entry)
-                                (ReusableSourceBody (productPrepared product')))
-                          | otherwise -> Just (fresh (payloadLoaded summary (gmePayload entry)))
+                        LoadedObservation loaded ->
+                          Just (deferred loaded (memoValidity summary (loadedFinalized loaded)))
+                        CachedObservation _ entry ->
+                          Just (deferred (payloadLoaded summary (gmePayload entry)) (gmeValidity entry))
                         HydratedObservation{} -> Nothing
                         CanonicalObservation{} -> Nothing
                       pure (owner,body)
@@ -11101,8 +11084,7 @@ type ResidentCompiler = forall result.
 -- Issued by the same guarded operation that completes the actual compiler result.
 -- Recovery references belong to that selection, independent of later operations.
 data WorldCellInputs = WorldCellInputs
-  { worldCellSingleExecutableStage :: !Bool
-  , worldCellResidentSource :: !(Maybe ArtifactBytes)
+  { worldCellResidentSource :: !(Maybe ArtifactBytes)
   , worldCellRetainedGenerations :: Map.Map SymbolIdentity Word64
   , worldCellCompilerInputReferences :: [WorldCellInputReference]
   , worldCellImportCompletion :: CompletedWorldImportAdmission
@@ -11243,62 +11225,28 @@ issueWorldProductIdentity facts question stage completion = do
 
 -- Recipes share the same frozen site and sibling evidence as the scaffold.
 -- Only the issuing stage may acquire one, before dispatch to a lowering worker.
-data DeferredSourceBody = DeferredSourceBody !MemoValidity !WholeSourceBody
+data DeferredSourceBody = DeferredSourceBody !MemoValidity
   (PreparedBodyCache -> HomeSharing -> Maybe LiveOriginal -> IO HomeSupport)
-
-data WholeSourceBody
-  = ReusableSourceBody PreparedModule
-  | PrepareSourceBody PreparedBodyReuse (IO PreparedModuleTask)
 
 -- Reopening a source to extend its units refreshes only the owner's recovery
 -- slice. Partial coverage never turns a validation-only memo into a product.
 acquireCompiledWorldSourceUnits :: CompiledWorldStage -> PreparedBodyCache -> HomeSharing
   -> Module -> IO (Maybe HomeSupport)
 acquireCompiledWorldSourceUnits stage cache sharing owner = withCompiledWorldStage stage $ \prepared completion ->
-  forM (Map.lookup owner (ownedPprDeferredSources prepared)) $ \(DeferredSourceBody validity _ acquire) -> do
-    receipt <- stageSourceVersion completion owner validity id
+  forM (Map.lookup owner (ownedPprDeferredSources prepared)) $ \(DeferredSourceBody validity acquire) -> do
+    receipt <- stageSourceVersion completion owner validity
     acquire cache sharing receipt
 
-acquireCompiledWorldSourceBody :: CompiledWorldStage -> Module
-  -> IO (Maybe (PreparedBodyReuse, IO (PreparedModule, IO ())))
-acquireCompiledWorldSourceBody stage owner = withCompiledWorldStage stage $ \prepared completion ->
-  forM (Map.lookup owner (ownedPprDeferredSources prepared)) $ \(DeferredSourceBody validity whole _) -> case whole of
-    ReusableSourceBody value -> pure (PreparedBodyReused,pure (value,remember completion validity value))
-    PrepareSourceBody reuse acquire -> do
-      task <- acquire
-      pure (reuse,do
-        value <- runPreparedModuleTask task
-        pure (value,remember completion validity value))
-  where
-    remember completion validity value = withCompiledWorldStage stage $ \_ _ -> do
-      unless (pmModule value == owner && pmHasOriginalRoster value && pmCoverage value == CompleteSourceModule)
-        (throwIO WorldCellCorrupt)
-      allocation <- evaluate value >>= makeStableName
-      let promote node = case gmePayload (completedModuleEntry node) of
-            ValidationOnly facts output acquisition ->
-              let product' = ModuleProduct facts output value allocation acquisition
-                  entry = (completedModuleEntry node) {gmePayload=ExecutableProduct product'}
-              in node {completedModuleEntry=entry,completedModuleProducts=[product']}
-            ExecutableProduct{} -> node
-      void (stageSourceVersion completion owner validity promote)
-
-stageSourceVersion :: WorldCompilerCompletion -> Module -> MemoValidity
-  -> (CompletedModuleVersion -> CompletedModuleVersion) -> IO (Maybe LiveOriginal)
-stageSourceVersion completion owner validity update = do
+stageSourceVersion :: WorldCompilerCompletion -> Module -> MemoValidity -> IO (Maybe LiveOriginal)
+stageSourceVersion completion owner validity = do
   let PendingWorldDependencies _ _ _ _ _ _ _ pending = worldCompilerCompletionDependencies completion
   staged <- pendingWorldVersions pending
-  let selection = memoSelectionKey validity
-      sources = stagedSourceVersions staged
-      cached = Map.lookup owner (reusedSourceVersions staged)
-      promoted = case cached of
-        Just node | gmeValidity (completedModuleEntry node) == validity ->
-          Map.insert owner (singleModuleVersion (update node)) sources
-        _ -> Map.adjust (Map.adjust (Map.adjust update validity) selection) owner sources
-  writeIORef pending (Just staged {stagedSourceVersions=promoted})
-  pure $ do
-    node <- cached
-    guard (gmeValidity (completedModuleEntry node) == validity)
-    completedModuleCapture node >>= sourceOriginal
+  case Map.lookup owner (reusedSourceVersions staged) of
+    Just node | gmeValidity (completedModuleEntry node) == validity -> do
+      writeIORef pending (Just staged {stagedSourceVersions =
+        Map.insert owner (singleModuleVersion node) (stagedSourceVersions staged)})
+      pure (completedModuleCapture node >>= sourceOriginal)
+    _ -> pure Nothing
 
 withCompiledWorldStage :: CompiledWorldStage -> (PreparedPipelineResult -> WorldCompilerCompletion -> IO a) -> IO a
 withCompiledWorldStage (CompiledWorldStage prepared completion _ _ _ guard _) use = guard >> use prepared completion
@@ -11317,12 +11265,6 @@ withCompiledWorldNativeCoordinates :: CompiledWorldStage
   -> (BS.ByteString -> BS.ByteString -> BS.ByteString -> Word64 -> IO a) -> IO a
 withCompiledWorldNativeCoordinates (CompiledWorldStage _ _ _ (WorldNativeCoordinates admission world inputs stage _) _ guard _) use =
   guard >> use admission world inputs stage
-
-inheritCompiledWorldCanonicalRecovery :: CompiledWorldStage -> OriginalReceiver -> OriginalVersion -> IO OriginalLowering
-inheritCompiledWorldCanonicalRecovery (CompiledWorldStage _ completion _ _ recovery guard _) receiver version = do
-  cache <- universeWorlds <$> guard
-  let PendingWorldDependencies _ _ reference policy roots _ _ _ = worldCompilerCompletionDependencies completion
-  inheritWorldCanonicalRecovery cache policy reference roots receiver recovery version
 
 requireSameCompiledWorldStage :: CompiledWorldStage -> CompiledWorldStage -> IO ()
 requireSameCompiledWorldStage first second = withCompiledWorldStage first $ \_ actual ->

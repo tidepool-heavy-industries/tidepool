@@ -94,7 +94,7 @@ import Tidepool.PreparedBuiltins
 import Tidepool.ExactScope (ExactInputOwner, WorldOriginalReference, lookupModuleRowDonor, publishModuleRowDonor, moduleRowRetention)
 import Tidepool.StageNativeInventory
   ( StageNativeInputBasis, HomeModuleProjectionScope, NativeInventoryError(..), basisOriginalBindings
-  , homeModuleProjectionScope, homeProjectionKeepsGroup
+  , homeModuleProjectionScope, homeProjectionKeepsGroup, HomeProjection(..), homeProjectionMode
   , TargetProjectionScope, privateTargetEntries, targetLocalBinders, targetOriginalBindings
   , OriginalDemandSeed(..), OriginalExternalDemand, originalExternalHomeGroups, originalExternalHomeImports
   , originalExternalPriorHomeGroups, originalExternalHistoricalHomeImports )
@@ -465,7 +465,7 @@ observeRawOriginalGroupWork True context stage raw = case rawOriginalProductGrou
 -- neither a nominal owner nor a request identifier admits a hit.
 data OriginalProjectionEntry
   = OriginalProjectionEntry !(StableName PreparedModule) !OriginalStructure
-      ProjectionContext (Set UnitId) Bool (Either NativeInventoryError ()) OriginalProjectionResult
+      ProjectionContext (Set UnitId) Bool (Either NativeInventoryError HomeProjection) OriginalProjectionResult
   | ReboundStructure !(StableName PreparedModule) !OriginalStructure
 
 entryStructure :: OriginalProjectionEntry -> (StableName PreparedModule, OriginalStructure)
@@ -643,9 +643,9 @@ inheritReboundOriginalProjections (OriginalProjectionCache _ target) (OriginalPr
   identity <- evaluate prepared >>= makeStableName
   let offers =
         [singletonOriginalProjection (OriginalProjectionEntry identity structure context homes True
-            (Right ()) (SiblingProjection checked))
+            (Right projection) (SiblingProjection checked))
         | null (pmPreparedSites prepared)
-        , OriginalProjectionEntry _ structure context homes True (Right ()) result <- donors
+        , OriginalProjectionEntry _ structure context homes True (Right projection) result <- donors
         , let checked = Map.fromList (mapMaybe group (donorGroups result)), not (Map.null checked)]
   case offers of
     [] -> do
@@ -757,7 +757,7 @@ lookupOriginalProjection basis (OriginalProjectionCache _ entries) env interface
       hit = listToMaybe
         [result | OriginalProjectionEntry _ _ oldContext oldHomes oldInterface oldEligibility result <- candidates
           , homes == oldHomes, hasInterface == oldInterface
-          , (() <$ homeModuleProjectionScope basis owner) == oldEligibility, normalized == oldContext]
+          , (homeProjectionMode <$> homeModuleProjectionScope basis owner) == oldEligibility, normalized == oldContext]
   enabled <- readTimingEnabled
   when enabled $ do
     emitCount enabled (if isNothing donor then "original_structure_misses" else "original_structure_hits") 1
@@ -802,7 +802,7 @@ projectCachedOriginalWithTops basis cache@(OriginalProjectionCache _ entries) en
     when (isNothing (pmHomeUnit prepared)) $
       modifyMVar_ entries (evaluate . Map.insertWith mergeOriginalProjectionAlternatives owner
         (singletonOriginalProjection (OriginalProjectionEntry identity structure normalized homes hasInterface
-          (() <$ homeModuleProjectionScope basis owner) (CompleteProjection raw))))
+          (homeProjectionMode <$> homeModuleProjectionScope basis owner) (CompleteProjection raw))))
     pure (False,indexedOriginal prepared raw structure)
 
 originalProjectionBasis :: StageNativeInputBasis -> ProjectionContext -> PreparedModule
@@ -835,6 +835,8 @@ projectOriginalHomeModuleInputs :: StageNativeInputBasis -> HscEnv -> Map Module
 projectOriginalHomeModuleInputs basis env interfaces context prepared inputs request = case request of
   WholeModuleProjection reusable -> RawModuleProducts (case requireWholeOwner prepared >> original of
     Left reason -> RejectedOriginalModule owner reason
+    Right (Just (OriginalHomeProduct scope _)) | ExtendHome{} <- homeProjectionMode scope ->
+      RejectedOriginalModule owner (NativeInventoryProjectionError (ImportedModuleCannotEmitHome owner))
     Right (Just purpose) -> OriginalModuleSemantics WholeOriginal owner (lower purpose reusable Nothing)
     Right Nothing -> ExecutableModuleSemantics owner executable) Nothing
   SupportRoster -> case original of
@@ -854,7 +856,6 @@ projectOriginalHomeModuleInputs basis env interfaces context prepared inputs req
     owner = pmModule prepared
     isHome modul = toUnitId (moduleUnit modul) `Set.member` hsc_all_home_unit_ids env
     original = do
-      -- Imported owners cannot emit even when the supplied view is empty.
       let originalInterface = case pmCoverage prepared of
             ExactBodySubset -> Nothing
             CompleteSourceModule -> declared
@@ -1055,7 +1056,7 @@ beginSupportSelection basis cache@(OriginalProjectionCache _ entries) env interf
                 [(ordinal,(binders,evidence)) | (ordinal,binders,Right evidence) <- Map.elems added])
           modifyMVar_ entries (evaluate . Map.insertWith mergeOriginalProjectionAlternatives owner
             (singletonOriginalProjection (OriginalProjectionEntry identity structure normalized homes True
-              (Right ()) (SupportProjection available))))
+              (homeProjectionMode <$> homeModuleProjectionScope basis owner) (SupportProjection available))))
         let token = if Map.size groups == Map.size added then observation else Nothing
         pure (hit,indexedOriginal prepared (raw groups token) structure)
   case previous of
@@ -1432,12 +1433,14 @@ projectGroups strategy purpose context inherited identities codeOrdinal prepared
       [item@(binding,_)]
         | maybe True (Set.member ordinal) selection
         , not (null (topBinders binding))
-        , keep binding -> Just (ordinal,item,onlyGroup)
+        , keep ordinal item -> Just (ordinal,item,onlyGroup)
       _ -> Nothing
-    keep binding = case purpose of
+    keep ordinal item@(binding,_) = case purpose of
       ExecutableTarget -> keepPreparedTop context binding
-      OriginalHomeProduct scope _ -> either (const True) id (homeProjectionKeepsGroup scope
-        [(varName binder, retainedGenerationOf context binder) | binder <- topBinders binding])
+      OriginalHomeProduct scope _ -> either (const True) id (eligible scope ordinal item)
+    eligible scope ordinal item@(binding,_) = homeProjectionKeepsGroup scope ordinal
+      [(varName binder, retainedGenerationOf context binder) | binder <- topBinders binding]
+      (groupBinderSymbols item)
     groupBinderSymbols (binding, _) =
       mapMaybe (lookupVarEnv identities) (topBinders binding)
     owner = (Text.pack (unitString (moduleUnit (pmModule prepared))),
@@ -1450,12 +1453,11 @@ projectGroups strategy purpose context inherited identities codeOrdinal prepared
           then Set.singleton owner else Set.empty)
         (projectionFormattingAuthority context) (projectionTimeAuthority context)
         (projectionJsonAuthority context) (projectionTextUnit context) scope purpose FinalEntryContracts [] []
-    projectOne recipes ordinal (binding, _) onlyGroup = do
+    projectOne recipes ordinal item@(binding, _) onlyGroup = do
       case purpose of
         ExecutableTarget -> pure ()
         OriginalHomeProduct scope _ -> either (Left . NativeInventoryProjectionError) (const (Right ()))
-          (homeProjectionKeepsGroup scope
-            [(varName binder, retainedGenerationOf context binder) | binder <- topBinders binding])
+          (eligible scope ordinal item)
       refuseUnelaboratedIntrinsics [prepared] [onlyGroup]
       case [ srMessage rejection
            | rejection <- selectOwnedEvidence (topBinders binding)

@@ -279,9 +279,6 @@ targetBinderOwners = certifiedNativeBinderOwners . targetNativeStore
 targetOriginalReferences :: TargetCertificationContext -> Map.Map SymbolIdentity WorldOriginalReference
 targetOriginalReferences = certifiedNativeReferences . targetNativeStore
 
-targetNativeOwners :: TargetCertificationContext -> Set.Set (T.Text,T.Text)
-targetNativeOwners = certifiedNativeModuleOwners . targetNativeStore
-
 targetGroupWitnesses :: TargetCertificationContext -> Map.Map BinderOwner (CertifiedGroupFor WorldOriginalReference)
 targetGroupWitnesses = Map.map certifiedNativeGroupEvidence . certifiedNativeGroups . targetNativeStore
 
@@ -724,7 +721,6 @@ data OriginalInventoryRefusal
   | PriorBinderOwnerConflict SymbolIdentity BinderOwner BinderOwner
   | PriorOriginalReferenceConflict SymbolIdentity WorldOriginalReference WorldOriginalReference
   | OriginalBinderReferenceConflict SymbolIdentity BinderOwner WorldOriginalReference
-  | PriorNativeOwnerConflict (T.Text,T.Text) (Maybe BinderOwner) (Maybe BinderOwner)
 
 nativeOwnerConflicts :: Map.Map SymbolIdentity BinderOwner
   -> Map.Map SymbolIdentity WorldOriginalReference -> Map.Map SymbolIdentity BinderOwner
@@ -768,10 +764,6 @@ renderOriginalInventoryRefusal refusal = limitInventoryDiagnostic inventoryDiagn
   OriginalBinderReferenceConflict binder owner reference ->
     "current original binder collides with an original reference: binder=" ++ renderBinder binder
       ++ "; owner=" ++ renderCoordinate owner ++ "; reference=" ++ renderReference reference
-  PriorNativeOwnerConflict owner expected observed ->
-    "native original owner was already certified by a prior stage: owner=" ++ renderOwner owner
-      ++ "; prior group=" ++ maybe "Nothing" renderCoordinate expected
-      ++ "; current group=" ++ maybe "Nothing" renderCoordinate observed
   where
     component :: Show a => a -> String
     component = limitInventoryDiagnostic inventoryDiagnosticComponentCharacters . show
@@ -1087,7 +1079,9 @@ encodeCertifiedOriginalProductsWithCapture packageSource issuer offered outputRo
       priorOwners = maybe Map.empty targetBinderOwners prior
       ownerMap = Map.union freshOwnerMap priorOwners
       emittedOwners = Set.fromList [(productUnit product,productModule product) | product <- freshProducts]
-      nativeOwners = Set.fromList [(productUnit product,productModule product) | product <- products]
+      nativeCoverage = case validation of
+        DataOnlyTargets{} -> Map.empty
+        NativeTargets _ _ current -> maybe Map.empty Inventory.inventoryNativeCoverage current
       homeModules = Set.union (maybe Set.empty targetHomeModules prior) $ Set.fromList (
         [ (T.pack (dependencyModuleUnit node), T.pack (dependencyModuleName node))
         | node <- dependencyModules evidence, not (dependencyModuleBoot node) ]
@@ -1109,16 +1103,6 @@ encodeCertifiedOriginalProductsWithCapture packageSource issuer offered outputRo
         ++ [reason | length binders /= Map.size freshOwnerMap
            , Just reason <- [duplicateOriginalBinder binders]]
         ++ nativeOwnerConflicts freshOwnerMap currentReferences priorOwners previousReferences
-        ++ [PriorNativeOwnerConflict owner
-              (find (\(unit,name,_,_) -> (unit,name) == owner)
-                (Map.keys (maybe Map.empty (certifiedNativeGroups . targetNativeStore) prior)))
-              (case productGroups product of
-                group : _ -> Just (productUnit product,productModule product,
-                  productVersion product,productGroupOrdinal group)
-                [] -> Nothing)
-           | product <- products
-           , let owner = (productUnit product,productModule product)
-           , owner `Set.member` maybe Set.empty targetNativeOwners prior]
   case [reason | Left reason <- sealedProducts]
       ++ [reason | Left reason <- [nativeObservations]]
       ++ ["native census binder disagrees with its admitted exact coordinate: " ++ show (binder,coordinate)
@@ -1368,7 +1352,7 @@ encodeCertifiedOriginalProductsWithCapture packageSource issuer offered outputRo
                 [( (unit,name),sha) | product <- products, (unit,name,sha) <- productInterfaces product]
               makeContext completeGroups sourceSeals = TargetCertificationContext
                 (CertifiedStageNativeStore ownerMap completeGroups originalReferences sourceSeals
-                  (Set.union nativeOwners (maybe Set.empty targetNativeOwners prior)))
+                  nativeCoverage)
                 (hsc_all_home_unit_ids env) homeModules
                 (Map.union currentPackages priorPackages)
                 (Set.union (maybe Set.empty targetHeldPackagePaths prior)
