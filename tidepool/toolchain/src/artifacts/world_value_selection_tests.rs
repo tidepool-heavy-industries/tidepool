@@ -988,7 +988,7 @@ fn assert_private_future_dependency(
     ActualItemProofObservation::capture().assert_issued_after(&before_segment);
     let segment = pending.segment();
     let stage = segment.originals.captured_stage();
-    let stage_packages = segment.originals.package_witnesses();
+    let stage_packages = segment.originals.package_availability().clone();
     assert!(!Arc::ptr_eq(foreign_operation, &validation.inventory));
     let mut future_edges = BTreeSet::new();
     for availability in stage.source_selection().issued_native_availability() {
@@ -1081,11 +1081,11 @@ fn assert_private_future_dependency(
             )
             .map_err(compiler_evidence_failure)?;
         before_item.assert_item_reuses_segment(&segment.originals, &certified);
-        assert_eq!(segment.originals.package_witnesses(), stage_packages);
+        assert_eq!(segment.originals.package_availability(), &stage_packages);
         for (owner, witness) in &receipt.packages {
             assert_eq!(
-                stage_packages.get(owner),
-                Some(witness),
+                stage_packages.get(owner).map(|token| token.sha256()),
+                Some(&witness.sha256),
                 "this actual workload observes packages already owned by its segment"
             );
         }
@@ -1162,7 +1162,7 @@ fn assert_private_future_dependency(
                 before_refused_scopes
             );
 
-            let (unused_owner, unused_witness) = stage_packages
+            let (unused_owner, unused_token) = stage_packages
                 .iter()
                 .find(|(owner, _)| {
                     !receipt.globals.iter().any(|global| {
@@ -1190,9 +1190,16 @@ fn assert_private_future_dependency(
                 .expect("the actual segment owns a package unused by its first target");
             assert!(!receipt.packages.contains_key(unused_owner));
             let mut unused_package = receipt.clone();
-            unused_package
-                .packages
-                .insert(unused_owner.clone(), unused_witness.clone());
+            let directory = tempfile::tempdir().unwrap();
+            let selected_path = directory.path().join("unused.hi");
+            std::fs::write(&selected_path, unused_token.bytes().as_ref()).unwrap();
+            unused_package.packages.insert(
+                unused_owner.clone(),
+                certified_products::PackageInterfaceWitness {
+                    selected_path,
+                    sha256: *unused_token.sha256(),
+                },
+            );
             let unused_item = segment.originals.select_item(
                 &mut refusal_cursor,
                 unused_package,
@@ -1211,7 +1218,7 @@ fn assert_private_future_dependency(
                 inventory.metrics().issued_scope_nodes,
                 before_refused_scopes
             );
-            assert_eq!(segment.originals.package_witnesses(), stage_packages);
+            assert_eq!(segment.originals.package_availability(), &stage_packages);
 
             // Both refusals leave the same actual prefix ready for this item.
             let before_retry = ActualItemProofObservation::capture();
