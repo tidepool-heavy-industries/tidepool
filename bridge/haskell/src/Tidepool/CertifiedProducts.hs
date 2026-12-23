@@ -51,7 +51,7 @@ import System.Mem.StableName (makeStableName)
 import System.Directory (createDirectoryIfMissing)
 import System.FilePath ((</>))
 
-import Tidepool.StageNativeInventory (NativeInventoryError(..))
+import Tidepool.StageNativeInventory (NativeInventoryError(..), basisWorldOriginalReferences)
 import qualified Tidepool.StageNativeInventory.Internal as Inventory
 import Tidepool.StageNativeInventory.Internal
   ( CertifiedStageNativeStore(..), CertifiedNativeGroup(..), BorrowedBackingIdentity(..), StageNativeInputBasis(..), AdmittedNativeModule(..)
@@ -306,10 +306,9 @@ validatePriorNativeInputs prior basis = fmap (either (Left . PriorNativeInputCon
       binderRows = [(binder,coordinate) | (coordinate,group,_) <- candidateRows,binder <- Native.nativeGroupBinders group]
         ++ [(binder,coordinate) | (coordinate,group) <- exactRows,binder <- originalBinders group]
       owners = Map.fromList binderRows
-      references = Map.fromList [(symbol,reference)
-        | (symbol,WorldOriginalNativeInput reference) <- Map.elems (inputBasisBindings basis)]
+      references = basisWorldOriginalReferences basis
       worldOwners = Map.fromList [(worldOriginalReferenceOwner reference,reference)
-        | WorldOriginalNativeModule reference <- modules]
+        | WorldOriginalNativeModule reference _ <- modules]
       priorOwners = targetBinderOwners prior
       priorReferences = targetOriginalReferences prior
       conflicts = maybe [] pure (duplicateOriginalBinder binderRows)

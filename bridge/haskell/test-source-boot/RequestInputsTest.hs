@@ -240,7 +240,7 @@ import SourceBootCases (admitInspectionScope, counterValues)
 import CodecFixtureSupport
   ( CodecImportOwner(..), CertificateCodecFacts(..), readCertificateCodecFacts
   , WorldProductCoverage(..), readUnofferedWorldProducts
-  , readCodecTerm, readFragmentBodies, readUnofferedModuleProducts, readScopeCodecFixture, scopeCodecField, scopeCodecAcquisition
+  , readCodecTerm, readFragmentBodies, readScopeCodecFixture, scopeCodecField, scopeCodecAcquisition
   , ScopeCodecField(..), ScopeCodecAcquisition(..), replaceScopeCodecAcquisition, scopeCodecTerm )
 import SourceBootFixtureSupport (withScratch, withTiming, digest, capturePreparedFixture, captureDiagnostics, captureDiagnosticsWithCounters, capturedDiagnosticCounterValues
   , CapturedDiagnosticCounters, DiagnosticCounterCaptureFailure(..), requireUserError
@@ -6193,10 +6193,12 @@ worldSelectedHomeSupport = withCapturedWorldContext $ \handles work producer pro
   -- A source-only dependency gives the checked phase two consecutive
   -- memo hits without adding an executable edge to the selected groups.
   let support = BS8.unlines
-        ["{-# OPTIONS_GHC -Wno-orphans #-}","module Selection where","import SelectionEvidence ()"
+        ["{-# OPTIONS_GHC -Wno-orphans #-}"
+        ,"module Selection (supportEntry, independent, laterOnly, viaLeaf) where","import SelectionEvidence ()"
         ,"{-# NOINLINE supportLeaf #-}", "supportLeaf :: Bool -> Bool", "supportLeaf x = not x"
         ,"{-# NOINLINE independent #-}", "independent :: Bool -> Bool", "independent x = x"
         ,"{-# NOINLINE laterOnly #-}", "laterOnly :: Bool -> Bool -> Bool", "laterOnly x y = if x then y else x"
+        ,"{-# NOINLINE viaLeaf #-}", "viaLeaf :: Bool -> Bool", "viaLeaf x = supportLeaf x"
         ,"{-# NOINLINE supportEntry #-}", "supportEntry :: Bool -> Bool"
         ,"supportEntry x = supportLeaf (supportLeaf x)"]
       -- Selection imports these instances transitively. Preview must keep
@@ -6420,7 +6422,7 @@ worldSelectedHomeSupport = withCapturedWorldContext $ \handles work producer pro
   let checkStaged issue = do
         let label = "staged-extensions"
             marker = ("data Separator = Separator", PlannedDeclaration 42)
-            another = ("let newer = Selection.supportEntry (Selection.independent False)",PlannedBind 43)
+            another = ("let newer = Selection.supportEntry (Selection.viaLeaf False)",PlannedBind 43)
             groups stage = do
               products <- readUnofferedWorldProducts (work </> label </> ("stage-" ++ show stage))
               forM [(coverage,body)
@@ -6432,17 +6434,18 @@ worldSelectedHomeSupport = withCapturedWorldContext $ \handles work producer pro
         history@(initial:_) <- traverse groups [0..2 :: Int]
         let demand = map (sort . concatMap (\(_,_,names) -> names)) history
             ordinals = [ordinal | (_,ordinal,_) <- concat history]
-        unless (demand == [["supportEntry","supportLeaf"],[],["independent"]]
+        unless (demand == [["supportEntry","supportLeaf"],[],["viaLeaf"]]
             && all (\(coverage,_,_) -> coverage == SelectedWorldGroups) (concat history)
             && length (nub ordinals) == 3) $
           fail ("staged HOME emission differs from first demand: " ++ show history)
         let receipts = work </> label </> "observations"
         createDirectory receipts
         observed <- readCertificateCodecFacts receipts (work </> label </> "stage-2" </> "certified-products.cbor")
-        unless (or [symbolOccurrence binder == "supportEntry" && fromIntegral ordinal == previous
-          | CodecSourceOwner "main" "Selection" _ ordinal binder <- codecCertificateOwners observed
-          , (_,previous,["supportEntry"]) <- initial]) $
-            fail "second stage did not retain the preceding group coordinate"
+        forM_ ["supportEntry","supportLeaf"] $ \name ->
+          unless (or [symbolOccurrence binder == name && fromIntegral ordinal == previous
+            | CodecSourceOwner "main" "Selection" _ ordinal binder <- codecCertificateOwners observed
+            , (_,previous,[issued]) <- initial, issued == name]) $
+              fail ("later stage lost an inherited group coordinate for " ++ T.unpack name)
   [] <- runHistoryChecking (const False) checkStaged []
   [beforeLater] <- runHistory [("trailing",[entry,sibling,later],0,[4],0)]
   [separate] <- runHistory [("disjoint-items",[entry,sibling],0,[3],0)]

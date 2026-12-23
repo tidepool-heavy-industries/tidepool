@@ -465,7 +465,7 @@ observeRawOriginalGroupWork True context stage raw = case rawOriginalProductGrou
 -- neither a nominal owner nor a request identifier admits a hit.
 data OriginalProjectionEntry
   = OriginalProjectionEntry !(StableName PreparedModule) !OriginalStructure
-      ProjectionContext (Set UnitId) Bool (Either NativeInventoryError HomeProjection) OriginalProjectionResult
+      ProjectionContext (Set UnitId) Bool !(Either NativeInventoryError HomeProjection) OriginalProjectionResult
   | ReboundStructure !(StableName PreparedModule) !OriginalStructure
 
 entryStructure :: OriginalProjectionEntry -> (StableName PreparedModule, OriginalStructure)
@@ -740,6 +740,19 @@ indexedOriginal :: PreparedModule -> RawModuleProducts -> OriginalStructure -> I
 indexedOriginal prepared raw structure =
   IndexedOriginal prepared raw (structureTops structure) (structureIndex structure)
 
+-- A component can only consult its own ordinals. Capture just those
+-- reservations in the projection cache, so disjoint stage growth neither
+-- retains the input basis nor invalidates another component's evidence.
+projectionCoverage :: StageNativeInputBasis -> PreparedModule -> Either NativeInventoryError HomeProjection
+projectionCoverage basis prepared = do
+  scope <- homeModuleProjectionScope basis (pmModule prepared)
+  let !coverage = case homeProjectionMode scope of
+        ExtendHome held | Just _ <- pmHomeUnit prepared ->
+          let ordinals = Set.fromList (map fst (preparedBindingsWithOrdinals prepared))
+          in ExtendHome (Map.restrictKeys held ordinals)
+        mode -> mode
+  pure coverage
+
 lookupOriginalProjection :: StageNativeInputBasis -> OriginalProjectionCache -> HscEnv
   -> Map ModuleName ModIface -> ProjectionContext -> PreparedModule
   -> IO (Maybe OriginalProjectionResult, OriginalStructure)
@@ -754,10 +767,11 @@ lookupOriginalProjection basis (OriginalProjectionCache _ entries) env interface
       donor = listToMaybe candidates
       structure = maybe (originalStructure prepared) (snd . entryStructure) donor
       normalized = normalizeStructure structure context
+      eligibility = projectionCoverage basis prepared
       hit = listToMaybe
         [result | OriginalProjectionEntry _ _ oldContext oldHomes oldInterface oldEligibility result <- candidates
           , homes == oldHomes, hasInterface == oldInterface
-          , (homeProjectionMode <$> homeModuleProjectionScope basis owner) == oldEligibility, normalized == oldContext]
+          , eligibility == oldEligibility, normalized == oldContext]
   enabled <- readTimingEnabled
   when enabled $ do
     emitCount enabled (if isNothing donor then "original_structure_misses" else "original_structure_hits") 1
@@ -802,7 +816,7 @@ projectCachedOriginalWithTops basis cache@(OriginalProjectionCache _ entries) en
     when (isNothing (pmHomeUnit prepared)) $
       modifyMVar_ entries (evaluate . Map.insertWith mergeOriginalProjectionAlternatives owner
         (singletonOriginalProjection (OriginalProjectionEntry identity structure normalized homes hasInterface
-          (homeProjectionMode <$> homeModuleProjectionScope basis owner) (CompleteProjection raw))))
+          (projectionCoverage basis prepared) (CompleteProjection raw))))
     pure (False,indexedOriginal prepared raw structure)
 
 originalProjectionBasis :: StageNativeInputBasis -> ProjectionContext -> PreparedModule
@@ -1056,7 +1070,7 @@ beginSupportSelection basis cache@(OriginalProjectionCache _ entries) env interf
                 [(ordinal,(binders,evidence)) | (ordinal,binders,Right evidence) <- Map.elems added])
           modifyMVar_ entries (evaluate . Map.insertWith mergeOriginalProjectionAlternatives owner
             (singletonOriginalProjection (OriginalProjectionEntry identity structure normalized homes True
-              (homeProjectionMode <$> homeModuleProjectionScope basis owner) (SupportProjection available))))
+              (projectionCoverage basis prepared) (SupportProjection available))))
         let token = if Map.size groups == Map.size added then observation else Nothing
         pure (hit,indexedOriginal prepared (raw groups token) structure)
   case previous of

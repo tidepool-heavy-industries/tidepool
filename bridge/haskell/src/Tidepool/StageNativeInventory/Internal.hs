@@ -62,7 +62,7 @@ data CertifiedNativeGroup = CertifiedNativeGroup
 data AdmittedNativeModule
   = CandidateNativeModule !AdmittedSourceCandidate
   | ExactNativeModule !ExactScope !ExactProduct
-  | WorldOriginalNativeModule !WorldOriginalReference
+  | WorldOriginalNativeModule !WorldOriginalReference !NativeCoverage
 
 data StageNativeInputBasis = StageNativeInputBasis
   { inputBasisBindings :: !(Map.Map Name (SymbolIdentity, AdmittedNativeInput))

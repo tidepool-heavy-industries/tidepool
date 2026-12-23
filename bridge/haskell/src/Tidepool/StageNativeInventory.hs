@@ -76,12 +76,21 @@ basisOriginalBindings :: StageNativeInputBasis -> Map.Map Name SymbolIdentity
 basisOriginalBindings = Map.map fst . inputBasisBindings
 
 basisOriginalBinders :: StageNativeInputBasis -> Set.Set SymbolIdentity
-basisOriginalBinders = Set.fromList . Map.elems . basisOriginalBindings
+basisOriginalBinders basis = Set.union (Set.fromList (Map.elems (basisOriginalBindings basis)))
+  (Map.keysSet (basisWorldOriginalReferences basis))
 
 basisWorldOriginalReferences :: StageNativeInputBasis
   -> Map.Map SymbolIdentity WorldOriginalReference
-basisWorldOriginalReferences basis = Map.fromList
-  [(symbol, reference) | (symbol, WorldOriginalNativeInput reference) <- Map.elems (inputBasisBindings basis)]
+basisWorldOriginalReferences basis = Map.fromList (visible ++ private)
+  where
+    visible = [(symbol,reference)
+      | (symbol,WorldOriginalNativeInput reference) <- Map.elems (inputBasisBindings basis)]
+    -- A recovered component can refer to a private helper of its defining
+    -- module, absent from GHC's public Names. Use the supplied physical
+    -- roster for that input, never the union with later stage extensions.
+    private = [(symbol,reference)
+      | WorldOriginalNativeModule reference coverage <- Map.elems (inputBasisImportedModules basis)
+      , Just groups <- [nativeFragmentGroups coverage], binders <- Map.elems groups, symbol <- binders]
 
 -- A physical fragment reserves its complete coordinate, including private
 -- binders that are absent from GHC's interface. The canonical owner can still

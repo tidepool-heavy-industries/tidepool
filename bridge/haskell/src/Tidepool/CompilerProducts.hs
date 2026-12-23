@@ -1656,8 +1656,8 @@ newOriginalProductWorklist demand pipelineBasis completedRaw cache executor reus
               coverage <- foldM reserve (NativeInventory.inputBasisCoverage selected)
                 (Map.toAscList (NativeInventory.certifiedNativeCoverage store))
               pure selected {NativeInventory.inputBasisBindings = Map.union
-                (Map.map (\identity -> (identity,NativeInventory.PriorNativeInput store)) names)
                 (NativeInventory.inputBasisBindings selected)
+                (Map.map (\identity -> (identity,NativeInventory.PriorNativeInput store)) names)
                 , NativeInventory.inputBasisCoverage = coverage}
       where
         reserve known ((unit,name),previous) = do

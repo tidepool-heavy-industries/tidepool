@@ -8676,7 +8676,7 @@ runCompileCycle selection cycleState retained incarnation timing requestIdentity
                 ++ [(mkModule (stringToUnit (originalUnit original)) (mkModuleName (originalModule original)),
                     (ExactNativeModule scope original,coverage))
                   | (scope,original,coverage) <- nativeInputs]
-                ++ [(owner, (WorldOriginalNativeModule reference,coverage))
+                ++ [(owner, (WorldOriginalNativeModule reference coverage,coverage))
                   | (owner,(reference,coverage)) <- Map.toAscList nativeOriginalInputs]
           moduleOwners <- foldM (\known (owner,backing) -> do
             when (Map.member owner known || owner `Set.member` sourceOwners)
