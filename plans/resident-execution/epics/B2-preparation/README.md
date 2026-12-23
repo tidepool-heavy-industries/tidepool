@@ -1,64 +1,84 @@
-# B2 · Prepare only demanded HOME components
+# Demand-driven HOME preparation
 
-Own `FatIface`, `PreparedStg` and component preparation tests under
-`bridge/haskell`. Work from finalized originals independently of the B1
-scheduler. The integrator owns `GhcPipeline` and wiring into its completion
-observer. Coordinate any change to group coordinates with B1 and B3.
+A single executable World stage (including an import or pragma prologue) and
+an authorized activation preview can request individual HOME bindings.
+Declarations, complete module certification and multi-stage publication retain
+their whole-module obligations. The package path has its own issuer.
 
-## First check
+## Follow one request
+
+1. [The compiler](../../../../bridge/haskell/src/Tidepool/GhcPipeline.hs) checks
+   the complete source or admits a retained interface, Core and package witness.
+   GHC still needs the source graph, type environment and instance visibility.
+2. [The worklist](../../../../bridge/haskell/src/Tidepool/CompilerProducts.hs)
+   follows globals from the actual executable roots. For each missing HOME
+   symbol it asks the defining original for a unit. Subsequent edges can add
+   roots to an outstanding unit or reopen its projection.
+3. [The outline](../../../../bridge/haskell/src/Tidepool/FatIface.hs) keeps
+   recursive binding groups intact and joins groups connected through private
+   names. [Preparation](../../../../bridge/haskell/src/Tidepool/PreparedStg.hs)
+   runs CorePrep and STG lowering for the requested units. Constructor workers
+   have an independent unit. A unit can produce several STG groups.
+4. [Projection](../../../../bridge/haskell/src/Tidepool/ExecutionProjection.hs)
+   emits only reached groups and reports further dependencies to the worklist.
+   The complete interface, entry checks, site evidence and package requirements
+   still govern each use. Rust receives the issued selection and executes it
+   through Cranelift.
+
+## Identity and lifetime
+
+The original's complete Core binding list fixes the coordinate system. Let
+`N` be its group count. The worker slot is zero. Each other slot is one plus
+the component's anchor in that list. For a zero-based ordinal `i` in the
+unit's full STG roster the group coordinate is `slot + (N + 1) * i`.
+The issuer checks the 32-bit wire bound before narrowing. Private spellings
+use the component anchor and the original name census. Changing selection
+order or unrelated demand leaves previously issued coordinates alone.
+
+A selected group can have a different ordinal and private spellings from
+whole-module lowering. Certificates still bind the actual emitted bytes.
+Old cells retain their own exact native edges. The typed-site identity
+`tidepool-typed-site/v3` uses the declaring symbol, its binder kind, site
+ordinal, verb, delivery and type syntax. A GHC Unique can change on decode.
+Use matched producers and consumers and regenerate prepared fixtures.
+
+A fresh finalization first owns its local units. Only a matching finalized
+capture and source certificate can give those units a reusable identity.
+The source domain, compiler and lowering profile, original version and site
+dependencies constrain reuse. A receiver admits the original in its own
+scope and rebinds compiler-local facts before use. A preview can borrow
+prepared units without inheriting a World projection or a value.
+
+Each private stage keeps the exact source versions its imports used, even
+on a cache hit. The committed memo can supply missing versions. It cannot
+replace a private issuer. Only completed, selected alternatives and their
+live projections enter recovery. A restarted process recovers Core from
+admitted evidence and prepares the units it needs. The prepared cache has
+no durable format.
+
+## Regression checks
+
+The source-boot cases use genuine World packets. They cover both demand
+orders, a recompiled import, disjoint donors, overlapping publication,
+eviction and an independent cold receiver.
 
 ```sh
-swarm-build --disk-growth-gib 3 -- just --set native_profile production test-native //bridge/haskell:prepared_stg_pipeline_test --pattern '/site private components preserve completed units/ || /projection interning and constructor conflicts/'
+swarm-build --disk-growth-gib 7 -- just test-native //bridge/haskell:source_boot_product_reuse_test --pattern '/World selects transitive HOME groups/ || /candidate request site siblings/ || /World interface-only canonical body/'
+swarm-build --disk-growth-gib 7 -- just test-native //bridge/haskell:prepared_stg_pipeline_test --pattern '/site private components/ || /original product catalogue/'
+swarm-build --disk-growth-gib 12 -- just test-native //tidepool/runtime:tidepool_runtime_owned_tests --exact session::resident::activation_input_tests::world_and_preview_share_exact_home_helpers_without_replaying_actions --exact session::resident::activation_input_tests::preview_first_home_demand_is_followed_by_the_same_world --expected-count 2
 ```
 
-The HOME fixture now checks A and B separately, both growth orders and
-fresh joint preparation. It compares qualified references, shared workers,
-site evidence and constructor layouts. Renumbering the later component
-after filtering the earlier one must fail the coordinate comparison.
+The Rust pair uses one Haskell module and two different first demands.
+With full compiler traces, follow the same worker through World, preview,
+then World. Inspect `original_home_selected_core_groups`,
+`original_home_prepared_core_groups` and `original_home_reused_core_groups`
+beside `activation.world_component_hits` and `world.cell.preview_component_hits`.
+A deferred source acquisition can succeed entirely from retained units.
+Constructor workers have their own task and contribute zero Core groups.
+Concurrent joins can share physical preparation. Use an isolated history
+when accounting for prepared and reused work per request.
 
-**Open identity decision.** Four selected Core groups produced eleven STG
-groups on the pinned compiler. The two growth orders matched fresh joint
-component preparation. The eager comparison had six different names,
-`privateA`, `privateB` and four `sat` spellings. Component preparation
-issued `$tp.package.27.*` and `$tp.package.28.*` for those internal tops.
-The fixture now anchors private names by following ordered STG references
-and projected slots from public binders. Some arguments disappear from
-the projection. Matching only the surviving slots misses those anchors.
-Local constructor and type tables also differ in order. Compare the
-fixture's carrier bodies under one-to-one mappings, preserving every
-ordered edge and external root. Demands in different orders must still
-give identical component output. The fixture does not prove this
-correspondence for arbitrary programs.
-
-## Make identity independent of demand
-
-1. Finalized and decoded Core now share the original outline and the
-   private-reference partition. Three requested roots of the generated
-   Effects.Core fixture select three of 10,302 Core groups and agree with
-   eager projection for those roots. Repeat with transitive demand and
-   real publication roots before drawing conclusions about linked size.
-2. Retain complete recovery evidence and validate the declaring context,
-   sibling sites, constructor workers and package environment. A checked
-   carry can cross requests. A pending task that consumed site evidence
-   must complete under the preparer that checked it.
-3. Prove the mapping from original Core groups to emitted STG groups.
-   `preparedBindingGroups` enumerates the supplied STG list, and lowering may
-   create extra tops. Assign stable generated identities within the canonical
-   component, checking collisions against the full roster as in
-   `issueComponentSpellings`. Never renumber a selected subsequence or
-   assume one STG group per Core binding. Escalate unstable identities to
-   the schema owner before issuing durable coordinates.
-4. Give [B1](../B1-demand/) one lookup from owner and binder to component,
-   and one completion yielding prepared groups with stable identities and
-   discovered references. Replace unconditional task creation at
-   `GhcPipeline.acquireFinalized` and canonical recovery together. Retain
-   finalization, exact interface and site checks on hits.
-
-## Exit
-
-Measure outline work, demanded groups, components prepared, groups lowered,
-cache hits, allocation and retained memory separately. Growing unrelated
-components must add zero preparation tasks for fixed demand. If one private
-component contains most of an owner, report its membership and the edges
-forcing it before changing the partition. Compare actual Rust evaluation
-with the GHC oracle and run the affected fixture corpus before cutover.
+The [next fragment work](../B3-fragments/) concerns native product identity
+and cross-process transfer. Prepared-unit reuse is process-local. Cold
+packaging of prechecked libraries would also need to preserve import choices,
+source overrides and transitive invalidation.

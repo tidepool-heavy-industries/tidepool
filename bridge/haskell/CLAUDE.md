@@ -309,6 +309,14 @@ physical file checked against its issued snapshot at completion.
 Ordinary and exact compilation retain their physical `dependencies.json`.
 Exact source selections still embed physical evidence and recheck earlier
 filesystem candidates.
+
+For [demand-driven HOME preparation](../../plans/resident-execution/epics/B2-preparation/),
+preserve the source issuer separately from cache additions. A stage that
+reuses an import must pass its exact capture to the next stage. Equal memo
+inputs can come from distinct GHC finalizations. Reuse raw projections only
+for live prepared allocations. Check both a warm import and a forced source
+recompile over an existing memo when changing this boundary.
+
 The matched `TPCWORLD` version 6 carrier exports three compiler roots:
 selected primary rows, occurrences and lexical surface. Its `TPCWREST` version 6
 commitment binds these roots, the captured source seal, producer, profile and

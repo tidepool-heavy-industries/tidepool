@@ -54,14 +54,17 @@ whole-product assumptions these changes must retire together.
 For a single executable stage the [World worklist](../../bridge/haskell/src/Tidepool/CompilerProducts.hs)
 follows lowered globals from all item roots and certifies only the reached
 groups of fresh or canonical support. The [wire contract](../../docs/compiler-work-map.md)
-preserves that coverage through transfer and recovery. GHC still prepares
-the STG roster for each reached owner. Selected bytes still contribute to
-the module seal, so overlapping selections can have different certificates.
-B2 moves demand ahead of whole-module preparation. B3 and C1 must support
-adding groups under a stable original without changing earlier references.
-A checked import or pragma prologue can precede the executable stage.
-Prefixes with declarations, multiple executable stages and prior-stage
-or exact-input recovery still exercise the whole-owner path.
+preserves that coverage through transfer and recovery.
+[HOME preparation](epics/B2-preparation/) follows this demand into the
+original Core graph. A checked import or pragma prologue can precede the
+executable. Authorized activation previews can reuse units of the same
+original in either direction. Declarations and multi-stage publication
+still require whole products. A process restart rebuilds missing units
+from admitted Core.
+
+Selected bytes still contribute to the module seal, so overlapping
+selections can have different certificates. B3 and C1 address adding
+groups under a stable original without changing earlier references.
 
 The smallest useful deployment is one matched compiler and host passing a
 cold declaration, two disjoint first demands, cancellation and recovery.
