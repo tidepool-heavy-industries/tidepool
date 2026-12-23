@@ -3857,15 +3857,37 @@ fn binding_row_metadata_bound(
 // arrays. Reserve its key, both acquired bindings and the complete private
 // HAMT path before staging any association or copying semantic row fields.
 fn primary_association_metadata_bound(
+    coverage: &PrimaryNative<'_>,
     unit: &str,
     module: &str,
     requires: &[crate::declaration_join::ExactModuleIdentity],
 ) -> Result<u64, CompileError> {
     let binding = 9 + 2 * (9 + 9 + 32 * 9);
     let routing = 52 * ((9 + 9 + 4 + 9) + (9 + 9 + 39));
-    binding_row_metadata_bound(unit, module, requires)?
+    let base = binding_row_metadata_bound(unit, module, requires)?
         .checked_add(routing + 5 * 9 + 3 * binding + 9 + 20 + 1)
-        .ok_or_else(source_size_failure)
+        .ok_or_else(source_size_failure)?;
+    let PrimaryNative::Fragments(_, native) = coverage else {
+        return Ok(base);
+    };
+    // Header, one [ordinal, binders] per group and three fields per binder.
+    // Use maximal CBOR heads before copying any symbol strings.
+    let mut size = base.checked_add(9).ok_or_else(source_size_failure)?;
+    for (_, binders) in native.group_binders() {
+        crate::host_work::checkpoint()?;
+        size = size.checked_add(3 * 9).ok_or_else(source_size_failure)?;
+        for binder in binders {
+            size = size
+                .checked_add(4 * 9)
+                .and_then(|n| n.checked_add(binder.namespace.len() as u64))
+                .and_then(|n| n.checked_add(binder.occurrence.len() as u64))
+                .and_then(|n| {
+                    n.checked_add(binder.record_parent.as_ref().map_or(0, String::len) as u64)
+                })
+                .ok_or_else(source_size_failure)?;
+        }
+    }
+    Ok(size)
 }
 
 // Dependency custody is indexed independently of visible module owners: different
@@ -4337,28 +4359,94 @@ fn world_semantic_row(
     ]))
 }
 
+/// Partial originals describe all physically present groups, even when the
+/// current grant withholds some. Only absent definitions may be prepared
+/// from retained Core.
+enum PrimaryNative<'a> {
+    InterfaceOnly,
+    Complete(ArtifactBinding),
+    Fragments(
+        ArtifactBinding,
+        &'a crate::certified_products::OriginalNativeWitness,
+    ),
+}
+
+impl<'a> PrimaryNative<'a> {
+    fn from_selection(
+        selected: &crate::artifact_inventory::CompilerPrimaryInput<'a>,
+    ) -> Result<Self, CompileError> {
+        let Some(binding) = selected.original() else {
+            return Ok(Self::InterfaceOnly);
+        };
+        let crate::artifact_inventory::ArtifactPayload::Original(product) =
+            &selected.entry().payload
+        else {
+            return Err(source_failure(
+                "primary original is missing its native product",
+            ));
+        };
+        let native = product.original_native();
+        if native.descriptor().id != binding.artifact {
+            return Err(source_failure("primary original has another issuer"));
+        }
+        Ok(if native.is_complete() {
+            Self::Complete(binding)
+        } else {
+            Self::Fragments(binding, native)
+        })
+    }
+
+    fn encode(self, interface: ArtifactBinding) -> Result<ciborium::value::Value, CompileError> {
+        let interface = world_artifact_binding(interface)?;
+        Ok(match self {
+            Self::InterfaceOnly => world_array(vec![0u64.into(), interface]),
+            Self::Complete(original) => world_array(vec![
+                1u64.into(),
+                interface,
+                world_artifact_binding(original)?,
+            ]),
+
+            Self::Fragments(original, native) => {
+                let mut groups = Vec::with_capacity(native.group_binders().len());
+                for (ordinal, binders) in native.group_binders() {
+                    crate::host_work::checkpoint()?;
+                    let symbols = binders
+                        .iter()
+                        .map(|binder| {
+                            world_array(vec![
+                                world_text(&binder.namespace),
+                                world_text(&binder.occurrence),
+                                binder
+                                    .record_parent
+                                    .as_deref()
+                                    .map(world_text)
+                                    .unwrap_or(ciborium::value::Value::Null),
+                            ])
+                        })
+                        .collect();
+                    groups.push(world_array(vec![ordinal.into(), world_array(symbols)]));
+                }
+                world_array(vec![
+                    2u64.into(),
+                    interface,
+                    world_artifact_binding(original)?,
+                    world_array(groups),
+                ])
+            }
+        })
+    }
+}
+
 fn materialize_primary_association<BS: fvm_ipld_blockstore::Blockstore>(
     materializer: &mut Materializer<'_, BS>,
-    selected: &crate::artifact_inventory::CompilerPrimaryInput<'_>,
+    interface: ArtifactBinding,
+    coverage: PrimaryNative<'_>,
     semantic: &ciborium::value::Value,
 ) -> Result<cid::Cid, CompileError> {
-    let binding = match selected.original() {
-        None => world_array(vec![
-            0u64.into(),
-            ciborium::value::Value::serialized(&selected.interface())
-                .map_err(|error| source_failure(error.to_string()))?,
-        ]),
-        Some(original) => world_array(vec![
-            1u64.into(),
-            ciborium::value::Value::serialized(&selected.interface())
-                .map_err(|error| source_failure(error.to_string()))?,
-            ciborium::value::Value::serialized(&original)
-                .map_err(|error| source_failure(error.to_string()))?,
-        ]),
-    };
+    let binding = coverage.encode(interface)?;
     materializer
         .materialize_value(&world_array(vec![
-            world_text("TPCWPRIMARY2"),
+            world_text("TPCWPRIMARY3"),
             binding,
             semantic.clone(),
         ]))
@@ -4382,7 +4470,9 @@ fn materialize_primary_type_row<BS: fvm_ipld_blockstore::Blockstore>(
         return Err(source_failure("primary acquired row has another owner"));
     }
     crate::host_work::checkpoint()?;
+    let coverage = PrimaryNative::from_selection(selected)?;
     let estimate = primary_association_metadata_bound(
+        &coverage,
         &entry.descriptor.owner.unit,
         &entry.descriptor.owner.module,
         &entry.requirements,
@@ -4435,7 +4525,8 @@ fn materialize_primary_type_row<BS: fvm_ipld_blockstore::Blockstore>(
         .collect::<Result<Vec<_>, CompileError>>()?;
     let row = rows.row(entry, parts)?.0;
     let semantic = world_semantic_row(&row, producer)?;
-    let fact = materialize_primary_association(materializer, selected, &semantic)?;
+    let fact =
+        materialize_primary_association(materializer, selected.interface(), coverage, &semantic)?;
     Ok((row, fact))
 }
 

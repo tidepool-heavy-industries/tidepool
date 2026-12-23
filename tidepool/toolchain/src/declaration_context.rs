@@ -5116,12 +5116,19 @@ struct NativeInputSelection {
     candidates: NativeOwnerCandidates,
 }
 
-impl NativeInputSelection {
+impl SelectedNativeInputs {
+    fn original_row(&self, id: ArtifactId) -> Result<&NativeTransportAvailability, CompileError> {
+        self.historical
+            .issued_row(id)
+            .or_else(|| self.availability.issued_row(id))
+            .map(AsRef::as_ref)
+            .ok_or_else(|| failure("transported census original lacks its availability"))
+    }
+
     /// Project only the correspondence already certified by each native offer.
     /// Availability is independent of executable demand, including Full with no roots.
     fn original_census_resolutions(
         &self,
-        physical: &SelectedNativeInputs,
         metadata: &CompilerArtifactMetadata,
         operation: &tidepool_repr::execution_schema::InventoryOperation,
     ) -> Result<Value, CompileError> {
@@ -5131,19 +5138,16 @@ impl NativeInputSelection {
         let direct = metadata.entries.values().filter_map(|entry| {
             matches!(&entry.payload, ArtifactPayload::Original(_)).then_some(&entry.descriptor.id)
         });
-        for id in direct.chain(physical.historical.0.keys()) {
-            let availability = physical
-                .historical
-                .issued_row(*id)
-                .or_else(|| physical.availability.issued_row(*id))
-                .ok_or_else(|| failure("transported census original lacks its availability"))?;
+        for id in direct.chain(self.historical.0.keys()) {
+            let availability = self.original_row(*id)?;
             // Normalized availability already owns complete Full coverage or
             // exact IssuedGroups membership. Borrow those rows without reselecting.
             for contribution in availability.contributions.iter() {
                 for binding in contribution.original_groups(availability.original_artifact_id()) {
                     budget.checkpoint()?;
                     let issued = contribution.issued_group(binding)?;
-                    if issued.owner() != availability.original_owner()
+                    if binding.binding.artifact() != *id
+                        || issued.owner() != availability.original_owner()
                         || issued.group().original_ordinal() != binding.original_ordinal
                     {
                         return Err(failure("census row differs from its physical original"));
@@ -5177,24 +5181,12 @@ impl NativeInputSelection {
                                 "census Original resolution changed its owner or binder",
                             ));
                         }
-                        let required = identity(unit, module);
-                        let historical_binding = physical
-                            .historical
-                            .issued_row(original.artifact)
-                            .is_some_and(|row| {
-                                row.original_owner() == owner && row.permits(*original_ordinal)
-                            });
-                        if !historical_binding
-                            && self
-                                .candidates
-                                .0
-                                .get(&required)
-                                .is_some_and(|rows| rows.len() > 1)
-                        {
-                            // Only a versioned, independently issued dependency can
-                            // satisfy this exact pair outside the nominal selection.
-                            return Err(admission_failure(
-                                ArtifactInventoryFailure::NativeOwnerAmbiguity { owner: required },
+                        // The reference names its target artifact. Other versions in
+                        // cold custody have no bearing on this exact edge.
+                        let target = self.original_row(original.artifact)?;
+                        if target.original_owner() != owner || !target.permits(*original_ordinal) {
+                            return Err(failure(
+                                "census Original is outside its issued target groups",
                             ));
                         }
                         let source = issued.owner();
@@ -5205,6 +5197,7 @@ impl NativeInputSelection {
                             source.module_version.0,
                             binding.original_ordinal,
                             index,
+                            *id,
                         );
                         budget.checkpoint()?;
                         if !resolutions.contains_key(&key) {
@@ -5214,14 +5207,15 @@ impl NativeInputSelection {
                                     resolutions.len() + 1, EXACT_SCOPE_ORIGINAL_RESOLUTIONS_LIMIT,
                                 )));
                             }
-                            budget
-                                .reserve::<((&str, &str, [u8; 32], u32, u32), Value, [usize; 4])>(
-                                    1,
-                                )?;
+                            budget.reserve::<(
+                                (&str, &str, [u8; 32], u32, u32, ArtifactId),
+                                Value,
+                                [usize; 4],
+                            )>(1)?;
                         }
                         // Reserve every array slot and owned string/byte copy before
                         // rendering. Keys borrow the immutable physical issuer.
-                        budget.reserve::<Value>(12 + 4 + 5)?;
+                        budget.reserve::<Value>(13 + 4 + 5)?;
                         for text in [
                             source.unit.as_str(),
                             source.module.as_str(),
@@ -5235,7 +5229,7 @@ impl NativeInputSelection {
                             budget.strings(text.len())?;
                         }
                         budget.strings(binder.record_parent.as_ref().map_or(0, String::len))?;
-                        budget.strings(2 * 64 + 4 * 32)?;
+                        budget.strings(2 * 64 + 5 * 32)?;
                         let pair = |binding: &ArtifactBinding| {
                             Value::Array(vec![
                                 Value::Bytes(binding.artifact.0.to_vec()),
@@ -5255,6 +5249,7 @@ impl NativeInputSelection {
                             symbol_value(binder),
                             text(hex(&owner.module_version.0)),
                             Value::Integer((*original_ordinal).into()),
+                            Value::Bytes(id.0.to_vec()),
                         ]);
                         if let Some(previous) = resolutions.get(&key) {
                             if previous != &row {
@@ -5272,7 +5267,9 @@ impl NativeInputSelection {
         budget.reserve::<Value>(resolutions.len())?;
         Ok(Value::Array(resolutions.into_values().collect()))
     }
+}
 
+impl NativeInputSelection {
     /// TYPE additions leave existing exact bindings and closed permissions
     /// unchanged. A newly visible native child's owner can become a direct
     /// candidate without requalifying its retained graph.
@@ -6641,7 +6638,7 @@ impl From<Arc<ExactDeclarationContext>> for ExactCompileContext {
 const EXACT_SCOPE_BYTES_LIMIT: usize = 4 << 20;
 // Wire row-count limit shared with the ExactScope decoder.
 const EXACT_SCOPE_ORIGINAL_RESOLUTIONS_LIMIT: usize = 65536;
-const EXACT_SCOPE_SCHEMA_VERSION: &str = "18";
+const EXACT_SCOPE_SCHEMA_VERSION: &str = "19";
 const EXACT_SCOPE_SCHEMA_FIELDS: usize = 13;
 const EXACT_SCOPE_GRAPHS_LIMIT: usize = 4096;
 
@@ -19875,6 +19872,7 @@ impl PreparedNativeCompilerTransport {
                             return Err(failure("original product anchor is missing"));
                         };
                         let availability = &selected_native.availability.0[&entry.descriptor.id];
+                        NativeDemandBudget(Some(&operation)).reserve::<(Value, [u8; 32])>(1)?;
                         let mode = match &availability.mode {
                             NativeTransportMode::Full => Value::Array(vec![text("full-carrier")]),
                             NativeTransportMode::IssuedGroups => Value::Array(vec![
@@ -19910,6 +19908,7 @@ impl PreparedNativeCompilerTransport {
                                 NativeInputClassification::CompilerRole => "compiler-original",
                                 NativeInputClassification::PrivateInput => "private-native",
                             }),
+                            Value::Bytes(entry.descriptor.id.0.to_vec()),
                         ]))
                     })
                     .collect::<Result<Vec<_>, CompileError>>()?,
@@ -19984,11 +19983,8 @@ impl PreparedNativeCompilerTransport {
             }
         };
         let published = context.published_scope_value()?;
-        let original_resolutions = compiler.native_selection.original_census_resolutions(
-            &selected_native,
-            metadata,
-            &operation,
-        )?;
+        let original_resolutions =
+            selected_native.original_census_resolutions(metadata, &operation)?;
         let generated_scaffold_imports = inputs
             .protected_scaffold
             .native

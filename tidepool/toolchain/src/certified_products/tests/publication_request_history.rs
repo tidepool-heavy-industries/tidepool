@@ -804,7 +804,7 @@ fn generated_publication_support_and_recovery_preserve_issuer_selection() {
             let scope = scope.as_array().unwrap();
             prop_assert_eq!(scope.len(), 13);
             prop_assert_eq!(&scope[0], &Value::Text("TPEXACTSCOPE".into()));
-            prop_assert_eq!(&scope[1], &Value::Text("18".into()));
+            prop_assert_eq!(&scope[1], &Value::Text("19".into()));
             prop_assert_eq!(&scope[12], &Value::Array(vec![]));
             let Value::Array(rows) = &scope[9] else { unreachable!() };
             let Value::Array(row) = &rows[0] else {
@@ -969,7 +969,7 @@ fn finite_transport_follows_only_the_selected_original_binding_branch() {
                             .unwrap();
                     let fields = manifest.as_array().unwrap();
                     assert_eq!(fields.len(), 13);
-                    assert_eq!(fields[1], value_text("18"));
+                    assert_eq!(fields[1], value_text("19"));
                     let direct = fields[6].as_array().unwrap();
                     assert_eq!(direct.len(), 1);
                     assert_eq!(direct[0].as_array().unwrap()[1], value_text("FiniteParent"));
@@ -1167,5 +1167,10 @@ fn issue_branch_product(
                 .compiler_source_support(),
         )
         .unwrap();
+    for edge in &mut wire_edges {
+        edge.as_array_mut()
+            .unwrap()
+            .push(Value::Bytes(entry.descriptor.id.0.to_vec()));
+    }
     (context, entry, wire_edges)
 }

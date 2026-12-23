@@ -2874,6 +2874,14 @@ impl OriginalNativeWitness {
         &self.inventory
     }
 
+    /// Physical membership, independently of the groups authorized by a given
+    /// request. The compiler needs this distinction to recognize missing code.
+    pub(crate) fn group_binders(&self) -> impl ExactSizeIterator<Item = (u32, &[SymbolIdentity])> {
+        self.group_positions
+            .iter()
+            .map(|(&ordinal, &position)| (ordinal, self.groups[position].group().binders()))
+    }
+
     pub(crate) fn group(&self, original_ordinal: u32) -> Option<&AuthenticatedOriginalGroup> {
         self.group_positions
             .get(&original_ordinal)
@@ -24715,10 +24723,10 @@ pub(crate) mod tests {
                             let scope = scope.as_array().unwrap();
                             assert_eq!(scope.len(), 13);
                             assert_eq!(scope[0], Value::Text("TPEXACTSCOPE".into()));
-                            assert_eq!(scope[1], Value::Text("18".into()));
+                            assert_eq!(scope[1], Value::Text("19".into()));
                             let mut wire_rows = BTreeMap::new();
                             for value in scope[6].as_array().unwrap() {
-                                let [unit, module, _, _, _, _, ordinals, _, mode, _] =
+                                let [unit, module, _, _, _, _, ordinals, _, mode, _, _] =
                                     value.as_array().unwrap().as_slice()
                                 else {
                                     panic!("native row has ten fields")
@@ -29418,13 +29426,13 @@ pub(crate) mod tests {
         let fields = wire.as_array().unwrap();
         assert_eq!(fields.len(), 13);
         assert_eq!(fields[0], Value::Text("TPEXACTSCOPE".into()));
-        assert_eq!(fields[1], Value::Text("18".into()));
+        assert_eq!(fields[1], Value::Text("19".into()));
         let rows = fields[6]
             .as_array()
             .unwrap()
             .iter()
             .map(|row| {
-                let [unit, module, _, _, _, _, ordinals, _, mode, _] =
+                let [unit, module, _, _, _, _, ordinals, _, mode, _, _] =
                     row.as_array().unwrap().as_slice()
                 else {
                     panic!("native physical row has ten fields")
@@ -41976,11 +41984,15 @@ pub(crate) mod tests {
             ciborium::de::from_reader(std::fs::File::open(&next.manifest).unwrap()).unwrap();
         let fields = wire.as_array().unwrap();
         assert_eq!(fields.len(), 13);
-        assert_eq!(fields[1], Value::Text("18".into()));
+        assert_eq!(fields[1], Value::Text("19".into()));
         let resolutions = fields[11].as_array().unwrap();
         assert_eq!(resolutions.len(), 1);
         let row = resolutions[0].as_array().unwrap();
-        assert_eq!(row.len(), 12);
+        assert_eq!(row.len(), 13);
+        assert_eq!(
+            row[12],
+            Value::Bytes(parent.original_native().descriptor().id.0.to_vec())
+        );
         assert_eq!(row[0], value_text(&parent.owner().unit));
         assert_eq!(row[1], value_text(&parent.owner().module));
         assert_eq!(row[2], value_text(hex(&parent.owner().module_version.0)));

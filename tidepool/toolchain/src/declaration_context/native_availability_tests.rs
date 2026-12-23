@@ -203,7 +203,7 @@ fn scope(request: &ExactCompilationRequest) -> Vec<Value> {
     };
     assert_eq!(fields.len(), 13);
     assert_eq!(fields[0], text("TPEXACTSCOPE"));
-    assert_eq!(fields[1], text("18"));
+    assert_eq!(fields[1], text("19"));
     fields
 }
 
@@ -221,13 +221,8 @@ fn census_transport_charges_projection_and_preflights_encoding() {
     let operation = InventoryOperation::new(Default::default());
     assert_eq!(
         request
-            .compiler_inputs()
-            .native_selection
-            .original_census_resolutions(
-                &request.selected_native,
-                &request.transport_metadata,
-                &operation
-            )
+            .selected_native
+            .original_census_resolutions(&request.transport_metadata, &operation)
             .unwrap(),
         Value::Array(vec![])
     );
@@ -240,13 +235,8 @@ fn census_transport_charges_projection_and_preflights_encoding() {
         ..Default::default()
     });
     assert!(request
-        .compiler_inputs()
-        .native_selection
-        .original_census_resolutions(
-            &request.selected_native,
-            &request.transport_metadata,
-            &exhausted
-        )
+        .selected_native
+        .original_census_resolutions(&request.transport_metadata, &exhausted)
         .is_err());
     let fields = scope(&request);
     let encode = |resolution, operation: &InventoryOperation| {
@@ -403,6 +393,7 @@ fn partial_context(
 }
 
 struct NativeWireRow {
+    artifact: ArtifactId,
     selected_ordinals: Vec<u32>,
     availability: Value,
     classification: Value,
@@ -414,10 +405,10 @@ fn native_wire_rows(
     let fields = scope(request);
     let mut rows = BTreeMap::new();
     for row in fields[6].as_array().expect("native rows") {
-        let [unit, module, _, _, _, _, selected, _, availability, classification] =
+        let [unit, module, _, _, _, _, selected, _, availability, classification, artifact] =
             row.as_array().expect("native row").as_slice()
         else {
-            panic!("native row has ten fields");
+            panic!("native row has eleven fields");
         };
         let key = (
             unit.as_text().expect("native unit").to_owned(),
@@ -450,6 +441,9 @@ fn native_wire_rows(
             rows.insert(
                 key,
                 NativeWireRow {
+                    artifact: ArtifactId(
+                        artifact.as_bytes().unwrap().as_slice().try_into().unwrap()
+                    ),
                     selected_ordinals,
                     availability: availability.clone(),
                     classification: classification.clone(),
@@ -11001,6 +10995,7 @@ fn compiler_wire_groups_follow_the_selected_certificate_when_native_bytes_repeat
                 .materialize(&mut resources)
                 .unwrap();
             let wire = wire_row(&request, module);
+            assert_eq!(wire.artifact, current_key.artifact);
             assert_eq!(wire.classification, text("compiler-original"));
             assert_eq!(wire.availability, issued_mode(&[selected]));
             assert_eq!(wire.selected_ordinals, vec![selected]);

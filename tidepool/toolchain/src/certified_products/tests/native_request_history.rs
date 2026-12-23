@@ -70,10 +70,10 @@ fn wire_rows(request: &ExactCompilationRequest) -> BTreeMap<String, (Vec<u32>, V
     let fields = value.as_array().unwrap();
     assert_eq!(fields.len(), 13);
     assert_eq!(fields[0], Value::Text("TPEXACTSCOPE".into()));
-    assert_eq!(fields[1], Value::Text("18".into()));
+    assert_eq!(fields[1], Value::Text("19".into()));
     let mut rows = BTreeMap::new();
     for row in fields[6].as_array().unwrap() {
-        let [_, module, _, _, _, _, ordinals, _, mode, _] = row.as_array().unwrap().as_slice()
+        let [_, module, _, _, _, _, ordinals, _, mode, _, _] = row.as_array().unwrap().as_slice()
         else {
             panic!("native row has ten fields")
         };
