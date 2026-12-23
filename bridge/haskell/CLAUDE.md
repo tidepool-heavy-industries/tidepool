@@ -433,7 +433,7 @@ sharing captured bytes; it never reacquires a missing original from a path.
 
 Each native product row has eleven fields. They give the unit, module, version,
 interface SHA, native SHA, native path, selected ordinals, logical path and SHA
-of the `TPHOMEOWNERS` version 8 certificate, availability, classification and
+of the `TPHOMEOWNERS` version 9 certificate, availability, classification and
 Original artifact ID. Only `compiler-original` inputs enter source recipes.
 Physical consumers can also use `private-native` inputs. Continuation preserves
 the issuer's classification, even for empty selections.
@@ -849,14 +849,13 @@ single frontend issuer. Unavailable reasons are `no-fresh-originals`,
 
 Native product origins are `fresh`, `cached`, or `retained-core`. Retained
 Core is prepared from the original admitted canonical interface/Core pair.
-For one executable stage, with or without a leading checked prologue,
-include every executable item root in the worklist. The reader checks
-the prologue identity and all stage reservations and item proofs.
-Prefixes containing declarations, multiple executable stages and prior-stage
-recovery require whole products. Exact-input recovery requires whole products
-except for retained support of a pure activation renderer. The ordinary and activation
-archive format `TPFRAGARCH` v1 contains the same manifest and one full
-pack. Portable archives require all rows to be complete. A preview archive
+Each World stage includes every executable item root in its worklist.
+The reader checks the prologue identity, stage reservations and item proofs.
+Stages after a declaration or an earlier executable stage can select just
+the support groups they need and reuse certified prior groups. Exact-input
+recovery requires whole products except for retained support of a pure
+activation renderer. The ordinary and activation archive format `TPFRAGARCH`
+v1 contains the same manifest and one full pack. Portable archives require all rows to be complete. A preview archive
 with selected support also requires a complete generated driver.
 The retained owner keeps its original certificate, source identity, package
 imports and dependency seals. It grants neither current source selection nor
@@ -878,13 +877,17 @@ self usages are excluded. Every seal must match a fresh same-transaction
 interface or the admitted exact interface closure. Authored import adjacency
 and executable group/global requirements remain separate evidence.
 
-The durable `TPHOMEOWNERS` version 5 preserves those interface seals and an
-explicit optional execution-source digest. Inventory admission checks the
-required interface bytes and compiler producer before adding retention edges.
-Native witness reuse retains this same proof; cold recovery must preserve every
-certified interface edge. Earlier product and Home certificate versions are
-rejected. Deploy the matched worker and frontend and regenerate artifacts
-through their owning producers.
+The durable `TPHOMEOWNERS` version 9 preserves those interface seals and an
+explicit optional execution-source digest. Its package rows are sorted, unique
+`[unit, module, SHA-256 text]` triples. The defining owner and digest must
+match every package edge. The selected path belongs to the current `TPCERT`
+package witness or recovered package selection. Temporary output directories
+cannot change the identity of a HOME certificate.
+
+Inventory admission checks the required interface bytes and compiler producer
+before adding retention edges. Cold recovery preserves every certified
+interface edge. Earlier HOME certificates are rejected. Deploy the matched
+worker and frontend and regenerate artifacts through their owning producers.
 
 ## Native constructor replies
 

@@ -1,7 +1,7 @@
 {-# LANGUAGE OverloadedStrings #-}
 {-# LANGUAGE RankNTypes #-}
 
--- | Read-only projection of an already-issued TPHOMEOWNERS v8 certificate.
+-- | Read-only projection of an already-issued TPHOMEOWNERS v9 certificate.
 -- The constructor is private so callers cannot mint or alter native evidence.
 module Tidepool.NativeOriginalCensus
   ( OriginalNativeCensus, HomeOwner
@@ -42,7 +42,7 @@ data OriginalNativeCensus = OriginalNativeCensus
   { censusOwner :: !(String, String, String, String, String)
   , censusGroups :: ![NativeGroupObservation]
   , censusObservedGroups :: !(Map.Map Word NativeGroupObservation)
-  , censusRequirements :: !(Map.Map (String, String) String)
+  , censusRequirements :: !InterfaceSeals
   , censusCanonicalCertificate :: !(Maybe String)
   , censusCoverage :: !Coverage
   , censusSourceOwners :: ![HomeOwner]
@@ -159,7 +159,7 @@ nativeCensusGroupSiteMetadata :: OriginalNativeCensus -> Word -> Maybe BS.ByteSt
 nativeCensusGroupSiteMetadata census ordinal = nativeCensusGroupAt census ordinal >>= groupSites
 
 type HomeOwner = (String, String, String, String, String)
-type Package = ((String, String), (FilePath, String))
+type InterfaceSeals = Map.Map (String, String) String
 
 data NativeGlobal = NativeGlobal
   { nativeIdentity :: !SymbolIdentity
@@ -181,9 +181,9 @@ data ParsedCensus = ParsedCensus
   , parsedOwner :: !HomeOwner
   , parsedGroups :: ![NativeGroupObservation]
   , parsedSources :: ![HomeOwner]
-  , parsedPackages :: ![Package]
+  , parsedPackages :: !InterfaceSeals
   , parsedExecutionSource :: !(Maybe String)
-  , parsedRequirements :: ![((String, String), String)]
+  , parsedRequirements :: !InterfaceSeals
   , parsedCanonicalCertificate :: !(Maybe String)
   }
 
@@ -213,12 +213,15 @@ decodeOriginalNativeCensusBody expectedSha body = do
 censusByteLimit :: Int
 censusByteLimit = 32 * 1024 * 1024
 
+censusVersion :: Word
+censusVersion = 9
+
 decodeCensus :: Decoder s ParsedCensus
 decodeCensus = do
   array 4
   magic <- text
   version <- decodeWord
-  unless (magic == "TPHOMEOWNERS" && version == 8) (fail "unsupported TPHOMEOWNERS certificate")
+  unless (magic == "TPHOMEOWNERS" && version == censusVersion) (fail "unsupported TPHOMEOWNERS certificate")
   header <- decodeBytes
   leaves <- vector 65536 decodeBytes
   nested (decodeHeader leaves) header
@@ -239,16 +242,15 @@ decodeHeader leaves = do
     "selected" | not (null leaves) -> pure Selected
     _ -> fail "invalid HOME coverage"
   sources <- vector 65536 homeOwner
-  packages <- vector 4096 package
+  packages <- interfaceSeals 4096
   executionSource <- optional nonzeroDigest
-  requirements <- vector 65536 interfaceRequirement
+  requirements <- interfaceSeals 65536
   canonical <- optional nonzeroDigest
   edges <- vector 65536 (array 2 >> ((,) <$> decodeU32 <*> vector 65536 decodeImportOwner))
   unless (length leaves == length edges) (fail "native fragment roster")
   groups <- zipWithM (\edge -> nested (nativeGroup edge)) edges leaves
   validateParsed owner groups sources packages requirements
   pure (ParsedCensus coverage owner groups sources packages executionSource requirements canonical)
-
 
 nativeGroup :: (Word,[ImportOwner]) -> Decoder s NativeGroupObservation
 nativeGroup (selected, imports) = do
@@ -305,26 +307,22 @@ homeOwner = do
   unless (not (null unit) && not (null moduleName)) (fail "empty native owner identity")
   pure (unit, moduleName, version, interfaceSha, productSha)
 
-package :: Decoder s Package
-package = do
-  array 4
-  unit <- text
-  moduleName <- text
-  path <- text
-  sha <- digest
-  unless (not (null unit) && not (null moduleName) && isAbsolute path)
-    (fail "invalid native package witness")
-  pure ((unit, moduleName), (path, sha))
+-- A package's selected path is a request-time acquisition witness. Both
+-- durable inventories retain only the defining owner and interface digest.
+interfaceSeals :: Int -> Decoder s InterfaceSeals
+interfaceSeals limit = do
+  rows <- vector limit $ do
+    array 3
+    unit <- text
+    moduleName <- text
+    when (null unit || null moduleName) (fail "empty native interface owner")
+    sha <- nonzeroDigest
+    pure ((unit,moduleName),sha)
+  unless (strictlyIncreasing (map fst rows)) (fail "native interface owners are not canonical and unique")
+  pure (Map.fromDistinctAscList rows)
 
-interfaceRequirement :: Decoder s ((String, String), String)
-interfaceRequirement = do
-  array 3
-  unit <- text
-  moduleName <- text
-  sha <- digest
-  unless (not (null unit) && not (null moduleName) && sha /= zeroDigest)
-    (fail "invalid native interface requirement")
-  pure ((unit, moduleName), sha)
+strictlyIncreasing :: Ord a => [a] -> Bool
+strictlyIncreasing values = and (zipWith (<) values (drop 1 values))
 
 identity :: Decoder s SymbolIdentity
 identity = do
@@ -361,21 +359,17 @@ decodeSignature = do
     _ -> fail "invalid native signature result contract"
   pure (Signature arguments contract)
 
-validateParsed :: HomeOwner -> [NativeGroupObservation] -> [HomeOwner] -> [Package]
-  -> [((String, String), String)] -> Decoder s ()
+validateParsed :: HomeOwner -> [NativeGroupObservation] -> [HomeOwner] -> InterfaceSeals
+  -> InterfaceSeals -> Decoder s ()
 validateParsed owner groups sources packages requirements = do
   let ownerKey (unit, moduleName, _, _, _) = (unit, moduleName)
       sourceKey (unit, moduleName, version, _, _) = (unit, moduleName, version)
       ordinals = map nativeGroupOrdinal groups
       binders = concatMap nativeGroupBinders groups
       sourceKeys = map sourceKey sources
-      packageKeys = map fst packages
-      requirementKeys = map fst requirements
       ownerBinders = Set.fromList binders
-      sourceMap = Map.fromList [(sourceKey source, source) | source <- sources]
-      packageMap = Map.fromList packages
+      sourceMap = Map.fromDistinctAscList (zip sourceKeys sources)
       (ownerUnit, ownerModule, _, _, _) = owner
-      isSorted values = and (zipWith (<) values (drop 1 values))
   unless (length ordinals == Set.size (Set.fromList ordinals))
     (fail "duplicate native group ordinal")
   unless (all (not . null . nativeGroupBinders) groups
@@ -383,24 +377,19 @@ validateParsed owner groups sources packages requirements = do
       symbolUnit binder == T.pack ownerUnit && symbolModule binder == T.pack ownerModule) binders
       && length binders == Set.size ownerBinders)
     (fail "native group binders are empty, foreign, or duplicated")
-  unless (isSorted sourceKeys && length sourceKeys == Set.size (Set.fromList sourceKeys))
-    (fail "native source owners are not canonical and unique")
-  unless (isSorted packageKeys && length packageKeys == Set.size (Set.fromList packageKeys))
-    (fail "native package owners are not canonical and unique")
-  unless (isSorted requirementKeys && length requirementKeys == Set.size (Set.fromList requirementKeys)
-      && all (/= ownerKey owner) requirementKeys)
-    (fail "native interface requirements are not canonical")
+  unless (strictlyIncreasing sourceKeys) (fail "native source owners are not canonical and unique")
+  when (Map.member (ownerKey owner) requirements) (fail "native interface requires itself")
   let globals = concatMap nativeGroupGlobals groups
       sourceUses = Set.fromList [ (unit, moduleName, version)
         | NativeGlobal{nativeImportOwner = SourceImport unit moduleName version _ _} <- globals ]
       packageUses = Set.fromList [ (unit, moduleName)
         | NativeGlobal{nativeImportOwner = PackageImport unit moduleName _ _} <- globals ]
-  unless (sourceUses == Map.keysSet sourceMap && packageUses == Map.keysSet packageMap)
+  unless (sourceUses == Map.keysSet sourceMap && packageUses == Map.keysSet packages)
     (fail "unused or missing native source/package owner witness")
-  mapM_ (validateGlobal sourceMap packageMap) globals
+  mapM_ (validateGlobal sourceMap packages) globals
 
 validateGlobal :: Map.Map (String, String, String) HomeOwner
-  -> Map.Map (String, String) (FilePath, String) -> NativeGlobal -> Decoder s ()
+  -> InterfaceSeals -> NativeGlobal -> Decoder s ()
 validateGlobal sources packages global = case nativeImportOwner global of
   SourceImport unit moduleName version _ binder ->
     case Map.lookup (unit, moduleName, version) sources of
@@ -419,7 +408,7 @@ validateGlobal sources packages global = case nativeImportOwner global of
     (fail "native original binding global disagrees with its owner")
   where
     validatePackage unit moduleName sha binder = case Map.lookup (unit, moduleName) packages of
-      Just (_, packageSha) -> unless (sha == packageSha && binder == nativeIdentity global
+      Just packageSha -> unless (sha == packageSha && binder == nativeIdentity global
           && symbolUnit binder == T.pack unit && symbolModule binder == T.pack moduleName)
         (fail "native package global disagrees with its owner")
       Nothing -> fail "native package global lacks its owner declaration"
@@ -432,7 +421,7 @@ project parsed =
   , censusOwner = parsedOwner parsed
   , censusGroups = groups
   , censusObservedGroups = Map.fromList [(nativeGroupOrdinal group,group) | group <- groups]
-  , censusRequirements = Map.fromList (parsedRequirements parsed)
+  , censusRequirements = parsedRequirements parsed
   , censusCanonicalCertificate = parsedCanonicalCertificate parsed
   , censusSourceOwners = parsedSources parsed
   }
@@ -446,7 +435,7 @@ requiresDefinition global = case nativeImportOwner global of
 
 encodeCensus :: ParsedCensus -> BS.ByteString
 encodeCensus parsed = toStrictByteString $ encodeListLen 4
-  <> encodeString "TPHOMEOWNERS" <> encodeWord 8
+  <> encodeString "TPHOMEOWNERS" <> encodeWord censusVersion
   <> encodeBytes (toStrictByteString header)
   <> encodeList (map (encodeBytes . toStrictByteString . encodeFragment) (parsedGroups parsed))
   where
@@ -456,9 +445,9 @@ encodeCensus parsed = toStrictByteString $ encodeListLen 4
            Complete -> "complete"
            Selected -> "selected")
       <> encodeList (map encodeHome (parsedSources parsed))
-      <> encodeList (map encodePackage (parsedPackages parsed))
+      <> encodeInterfaceSeals (parsedPackages parsed)
       <> encodeMaybe encodeText (parsedExecutionSource parsed)
-      <> encodeList (map encodeRequirement (parsedRequirements parsed))
+      <> encodeInterfaceSeals (parsedRequirements parsed)
       <> encodeMaybe encodeText (parsedCanonicalCertificate parsed)
       <> encodeList (map encodeEdges (parsedGroups parsed))
     encodeEdges group = encodeListLen 2 <> encodeWord (nativeGroupOrdinal group)
@@ -492,13 +481,10 @@ encodeHome (unit, moduleName, version, interfaceSha, productSha) = encodeListLen
   <> encodeText unit <> encodeText moduleName <> encodeText version
   <> encodeText interfaceSha <> encodeText productSha
 
-encodePackage :: Package -> Encoding
-encodePackage ((unit, moduleName), (path, sha)) = encodeListLen 4
-  <> encodeText unit <> encodeText moduleName <> encodeText path <> encodeText sha
-
-encodeRequirement :: ((String, String), String) -> Encoding
-encodeRequirement ((unit, moduleName), sha) = encodeListLen 3
-  <> encodeText unit <> encodeText moduleName <> encodeText sha
+encodeInterfaceSeals :: InterfaceSeals -> Encoding
+encodeInterfaceSeals seals = encodeListLen (fromIntegral (Map.size seals)) <> Map.foldMapWithKey encode seals
+  where
+    encode (unit,moduleName) sha = encodeListLen 3 <> encodeText unit <> encodeText moduleName <> encodeText sha
 
 encodeIdentity :: SymbolIdentity -> Encoding
 encodeIdentity identityValue = encodeListLen 5

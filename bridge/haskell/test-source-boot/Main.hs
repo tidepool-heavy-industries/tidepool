@@ -117,6 +117,7 @@ tests = testGroup "source-boot"
   , testCase "original constructor metadata closure" $ withEffects originalConstructorMetadataClosure
   , testCase "original package projection" $ originalPackageProjection
   , testCase "original product projection" $ originalProjectionProducts
+  , testCase "native package census follows sealed defining interfaces" nativePackageCensusDecoding
   , testCase "native Original binding census decoding" nativeOriginalBindingCensusDecoding
   , testCase "authenticated Original resolution scope admission" nativeOriginalResolutionScopeAdmission
   , testCase "GHC Make joins a blocked module on logger failure" makeLoggerFailure
