@@ -11383,7 +11383,7 @@ where
         let prototype = match retained {
             Some(prototype) => prototype,
             None => {
-                self.prepare_json_input(context.clone(), None)
+                self.prepare_json_input(context.clone(), JsonCarrierRequest::Discover(None))
                     .await?
                     .prototype
             }
@@ -11398,11 +11398,23 @@ where
         let Some(input) = &self.json_input else {
             return Ok(None);
         };
+        let prototype = self
+            .private_execution
+            .as_ref()
+            .and_then(|execution| execution.json_prototype.clone())
+            .ok_or_else(|| {
+                ResidentActorWorkbenchError::ActorProtocol(
+                    "request input requires the JSON constructor observed at private admission"
+                        .into(),
+                )
+            })?;
         let PreparedJsonInput {
             carrier,
             dependencies,
             ..
-        } = self.prepare_json_input(context.clone(), None).await?;
+        } = self
+            .prepare_json_input(context.clone(), JsonCarrierRequest::Observed(prototype))
+            .await?;
         let input = self
             .mount_prepared_json_input(context.clone(), carrier, input.clone(), true)
             .await?;
@@ -11516,16 +11528,16 @@ where
     async fn prepare_json_input(
         &self,
         context: crate::ActorSessionContext,
-        binding: Option<String>,
+        request: JsonCarrierRequest,
     ) -> Result<PreparedJsonInput, ResidentActorWorkbenchError> {
         let authority = self.compilation_authority.clone().ok_or_else(|| {
             ResidentActorWorkbenchError::ActorProtocol(
                 "host input requires its admitted source authority".into(),
             )
         })?;
-        let binding = match binding {
-            Some(binding) => binding,
-            None => {
+        let binding = match &request {
+            JsonCarrierRequest::Discover(Some(binding)) => binding.clone(),
+            _ => {
                 self.access
                     .with_machine(context.clone(), move |session, context, _| {
                         let scope = context.placement.lexical_scope;
@@ -11545,22 +11557,23 @@ where
         }
         let reuse_binding = binding.clone();
         let authority_digest = authority.authority_digest();
-        let private_execution = self.private_execution.clone();
+        let private_execution = self
+            .private_execution
+            .as_ref()
+            .map(|execution| execution.admission.clone());
         let (operation, reused) = self
             .access
             .with_compiler_machine(context.clone(), move |session, context, _, _| {
                 let residency = session.acquire_session_residency();
-                let prototype = private_execution
-                    .as_ref()
-                    .and_then(|execution| execution.json_prototype.clone())
-                    .or_else(|| {
-                        session
-                            .host_binding_prototype(HostBindingType::JSON_VALUE, authority_digest)
-                    });
+                let prototype = match request {
+                    JsonCarrierRequest::Observed(prototype) => Some(prototype),
+                    JsonCarrierRequest::Discover(_) => session
+                        .host_binding_prototype(HostBindingType::JSON_VALUE, authority_digest),
+                };
                 let private_carrier = private_execution
                     .map(|execution| {
                         session.prepare_private_host_carrier(
-                            execution.admission.clone(),
+                            execution,
                             authority_digest,
                             prototype.clone(),
                         )
@@ -17840,6 +17853,13 @@ where
         .with_workbench_imports(&source.workbench_imports))
 }
 
+/// Only a new host operation may select from the machine cache. A request
+/// operand always mounts from the constructor that supplied its observation.
+enum JsonCarrierRequest {
+    Discover(Option<String>),
+    Observed(Arc<HostBindingPrototype>),
+}
+
 struct PreparedJsonInput {
     carrier: HostCarrier,
     dependencies: CellPreparationLease,
@@ -18940,7 +18960,7 @@ pub(crate) mod request_tests {
                     let (workbench, context, _workbench_cleanup) = residency_frontend(&fixture,
                         !matches!(branch, HostResidencyBranch::ColdOrdinary)).await;
                     if matches!(branch, HostResidencyBranch::Reused) {
-                        drop(workbench.prepare_json_input(context.clone(), Some("residencyWarmup".into())).await.unwrap());
+                        drop(workbench.prepare_json_input(context.clone(), JsonCarrierRequest::Discover(Some("residencyWarmup".into()))).await.unwrap());
                     }
                     let baseline = observed_external_work(&fixture, &context);
                     assert_eq!(baseline, 0, "the fixture and retained prototypes own no external work");
@@ -18950,7 +18970,7 @@ pub(crate) mod request_tests {
                     let operation_probe = probe.clone();
                     let operation = tokio::spawn(async move {
                         scope.scope(PROBE.scope(operation_probe, async move {
-                            workbench.prepare_json_input(operation_context, Some("residencyCarrier".into())).await
+                            workbench.prepare_json_input(operation_context, JsonCarrierRequest::Discover(Some("residencyCarrier".into()))).await
                         })).await
                     });
                     residency_probe_reached(&probe).await;
@@ -19074,7 +19094,7 @@ pub(crate) mod request_tests {
                                     workbench.compilation_authority.clone().unwrap(),
                                     workbench.private_execution.clone().unwrap(), None).await
                                     .map(|(check, prepared)| ResidencyPrepared::Private(check, prepared)),
-                                None => workbench.prepare_json_input(operation_context, Some("gapCarrier".into())).await
+                                None => workbench.prepare_json_input(operation_context, JsonCarrierRequest::Discover(Some("gapCarrier".into()))).await
                                     .map(|prepared| ResidencyPrepared::Host(prepared.carrier, prepared.dependencies)),
                             }
                         })).await
@@ -19229,7 +19249,10 @@ pub(crate) mod request_tests {
                     dependencies,
                     ..
                 } = workbench
-                    .prepare_json_input(context.clone(), Some(name.into()))
+                    .prepare_json_input(
+                        context.clone(),
+                        JsonCarrierRequest::Discover(Some(name.into())),
+                    )
                     .await
                     .expect("checked JSON carrier compiles off-checkout");
                 assert_eq!(carrier.checked_binding().is_ok(), cold);
@@ -19306,7 +19329,10 @@ pub(crate) mod request_tests {
                 dependencies,
                 ..
             } = workbench
-                .prepare_json_input(context.clone(), Some("text_binding".into()))
+                .prepare_json_input(
+                    context.clone(),
+                    JsonCarrierRequest::Discover(Some("text_binding".into())),
+                )
                 .await
                 .expect("checked JSON carrier compiles off-checkout");
             workbench
@@ -19340,7 +19366,10 @@ pub(crate) mod request_tests {
                 dependencies,
                 ..
             } = workbench
-                .prepare_json_input(context.clone(), Some("text_binding2".into()))
+                .prepare_json_input(
+                    context.clone(),
+                    JsonCarrierRequest::Discover(Some("text_binding2".into())),
+                )
                 .await
                 .expect("fresh checked carrier preparation succeeds");
             let mut mounted = workbench
@@ -19936,7 +19965,7 @@ pub(crate) mod request_tests {
                     haskell_effects_alias: dispatcher_context.haskell_effects_alias.clone(),
                     ..context.clone()
                 },
-                None,
+                JsonCarrierRequest::Discover(None),
             )
             .await
             .expect("retained context still admits the original checked JSON type");
@@ -20337,7 +20366,7 @@ pub(crate) mod request_tests {
                 dependencies,
                 ..
             } = workbench
-                .prepare_json_input(private.clone(), None)
+                .prepare_json_input(private.clone(), JsonCarrierRequest::Discover(None))
                 .await
                 .expect("prepare the hidden private JSON carrier");
             let hidden = workbench
@@ -20511,7 +20540,7 @@ pub(crate) mod request_tests {
             dependencies: hidden_dependencies,
             ..
         } = workbench
-            .prepare_json_input(private.clone(), None)
+            .prepare_json_input(private.clone(), JsonCarrierRequest::Discover(None))
             .await
             .expect("prepare the hidden operand carrier");
         let hidden = workbench
@@ -22161,11 +22190,25 @@ pub(crate) mod request_tests {
                 })
                 .await
                 .unwrap();
-            // Supply the operand only after private admission. Its JSON TYPE
-            // closure must come from the operand, never from the observation.
-            let frontend = frontend
-                .with_json_input(Some(serde_json::json!({"greeting": "operand only"})));
-            let input = frontend.lease_cell_input(&context).await.unwrap().unwrap();
+            // A separate host operation can supply an operand to an unannotated
+            // World. Its cache entry cannot retroactively add a request input.
+            let PreparedJsonInput { carrier, dependencies, .. } = frontend
+                .prepare_json_input(context.clone(), JsonCarrierRequest::Discover(None))
+                .await
+                .unwrap();
+            let payload = serde_json::json!({"greeting": "operand only"});
+            let late = frontend.shared_view().with_json_input(Some(payload.clone()));
+            let before = tidepool_toolchain::artifacts::host_binding_interface_request_count();
+            assert!(matches!(
+                late.lease_cell_input(&context).await,
+                Err(ResidentActorWorkbenchError::ActorProtocol(_))
+            ), "an unannotated admission cannot borrow a later JSON prototype");
+            assert_eq!(before, tidepool_toolchain::artifacts::host_binding_interface_request_count());
+            let input = frontend
+                .mount_prepared_json_input(context.clone(), carrier, payload, true)
+                .await
+                .unwrap();
+            drop(dependencies);
             let name = input.mounted_input().name.clone();
             let (plan, input) = plan_actual_world_input(
                 &frontend,
@@ -24916,7 +24959,9 @@ pub(crate) mod request_tests {
                 carrier,
                 dependencies,
                 ..
-            } = self.prepare_json_input(context.clone(), binding).await?;
+            } = self
+                .prepare_json_input(context.clone(), JsonCarrierRequest::Discover(binding))
+                .await?;
             let mounted = self
                 .mount_prepared_json_input(context, carrier, value, false)
                 .await?;
@@ -35254,7 +35299,7 @@ pub(crate) mod request_tests {
             dependencies: host_dependencies,
             ..
         } = workbench
-            .prepare_json_input(context.clone(), None)
+            .prepare_json_input(context.clone(), JsonCarrierRequest::Discover(None))
             .await
             .expect("host JSON has its original checked interface");
         assert_eq!(
@@ -35431,7 +35476,7 @@ pub(crate) mod request_tests {
             dependencies: host_dependencies,
             ..
         } = workbench
-            .prepare_json_input(context.clone(), None)
+            .prepare_json_input(context.clone(), JsonCarrierRequest::Discover(None))
             .await
             .expect("second JSON mount authenticates retained Value and Scientific owners");
         let binder = carrier.binding().unwrap();
