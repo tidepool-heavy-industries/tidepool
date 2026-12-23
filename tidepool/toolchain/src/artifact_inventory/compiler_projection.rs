@@ -4463,16 +4463,19 @@ impl CompilerSourceSupport {
             for offer in self.native_offers.iter() {
                 let facts = offer.snapshot_facts();
                 if &facts.owner != owner
-                    || facts.interface != current.interface()
-                    || match current.original() {
-                        Some(chosen) => chosen != facts.original,
-                        None => !context
-                            .native_availability()
-                            .issued_row(facts.original)
-                            .is_some_and(|row| {
-                                row.offers().any(|granted| granted.same_issuance(offer))
-                            }),
-                    }
+                    || !current.matches_native_offer(
+                        facts.original,
+                        facts.interface,
+                        context.artifacts(),
+                    )
+                {
+                    continue;
+                }
+                if current.original().is_none()
+                    && !context
+                        .native_availability()
+                        .issued_row(facts.original)
+                        .is_some_and(|row| row.offers().any(|granted| granted.same_issuance(offer)))
                 {
                     continue;
                 }

@@ -4489,28 +4489,67 @@ fn direct_native_advertisement_follows_canonical_binding_and_keeps_historical_pe
 
 #[test]
 fn type_import_reanchoring_preserves_only_the_issued_native_dependency() {
-    use crate::artifact_inventory::{NativeGroupKey, NativeOriginalRequirement};
-
     let producer = CanonicalProducerIdentity::from_producer_bytes(PRODUCER).sha256();
     let child = product("AffinityChild", 71);
-    let hidden = crate::certified_products::fixture_finalized_product_with_requirements(
-        original_groups_fixture_with_interface(
-            "AffinityHidden",
-            vec![(7, vec![]), (9001, vec![])],
-            72,
+    let generation = tidepool_repr::Generation(1);
+    let module = tidepool_repr::SessionModule::lib(generation).module_name();
+    let draft = |module: &str, version, groups| {
+        crate::certified_products::tests::original_groups_fixture_in_unit_with_sites(
+            "main",
+            module,
+            groups,
+            version,
             &BTreeMap::new(),
-            b"AffinityHidden".to_vec(),
-        ),
+            module.as_bytes().to_vec(),
+            &BTreeMap::new(),
+            &[],
+        )
+    };
+    let source = crate::certified_products::fixture_finalized_product_with_requirements(
+        draft(&module, 72, vec![(7, vec![]), (9001, vec![])]),
         producer,
         Some(BTreeMap::from([(
             (child.owner().unit.clone(), child.owner().module.clone()),
             child.module_interface().interface_sha256(),
         )])),
     );
-    let root = dependent_product(
-        "AffinityRoot",
-        73,
-        vec![(3, vec![source_import(&hidden, 7)])],
+    // Keep module spelling, group bytes and the TYPE edge identical. Only the
+    // canonical origin distinguishes the declaration eligible for fallback.
+    let authored = crate::certified_products::fixture_native_declaration_product(
+        crate::recovery_artifacts::OriginalDraft::from_certification(
+            source.owner().clone(),
+            source.interface_bytes().to_vec(),
+            source.product_bytes().to_vec(),
+            source.package_imports_bytes().to_vec(),
+            source.certification_bytes().to_vec(),
+        ),
+        producer,
+        generation.0,
+    );
+    for hidden in [source, authored] {
+        let root = fixture_finalized_product(
+            draft(
+                "AffinityRoot",
+                73,
+                vec![(3, vec![source_import(&hidden, 7)])],
+            ),
+            producer,
+        );
+        assert_imported_type_native_affinity(producer, child.clone(), hidden, root);
+    }
+}
+
+fn assert_imported_type_native_affinity(
+    producer: [u8; 32],
+    child: CertifiedRecoveryProduct,
+    hidden: CertifiedRecoveryProduct,
+    root: CertifiedRecoveryProduct,
+) {
+    use crate::artifact_inventory::{NativeGroupKey, NativeOriginalRequirement};
+
+    let authored = matches!(
+        hidden.module_interface().origin(),
+        crate::certified_products::CanonicalOrigin::NativeAuthoredDeclaration { .. }
     );
     let witnesses = recovered_witness_fixtures(&[child, hidden, root]);
     let [child, hidden, root] = witnesses.as_slice() else {
@@ -4737,6 +4776,28 @@ fn type_import_reanchoring_preserves_only_the_issued_native_dependency() {
                 narrowed.compiler_roles().get(owner).unwrap().original(),
                 None
             );
+            if authored {
+                // An explicit issuer can still select its own acquisition even
+                // when the receiving TYPE cannot implicitly promote the offer.
+                let owners = BTreeSet::from([owner.clone()]);
+                let explicit = narrowed
+                    .source_support(&owners)
+                    .unwrap()
+                    .promote_issued_authored_originals(&source, &owners)
+                    .unwrap();
+                let offer = source
+                    .native_offers()
+                    .iter()
+                    .find(|offer| offer.original() == hidden_id)
+                    .unwrap();
+                assert!(Arc::ptr_eq(
+                    explicit
+                        .compiler_roles()
+                        .original_acquisition(owner)
+                        .unwrap(),
+                    offer.original_acquisition(),
+                ));
+            }
             let narrowed = draft(narrowed);
             let received = narrowed.capture_world_primary_inputs(producer).unwrap();
             let finished = narrowed
@@ -4746,6 +4807,17 @@ fn type_import_reanchoring_preserves_only_the_issued_native_dependency() {
                 .unwrap();
             let expected_mode = if direct { mode } else { IssuedGroups };
             for primary in [&received, &finished] {
+                let role = primary
+                    .inputs
+                    .compiler_source_support()
+                    .compiler_roles()
+                    .get(owner)
+                    .unwrap();
+                assert_eq!(
+                    role.original(),
+                    (direct && authored && original.has_own_offer()).then_some(hidden_id),
+                    "authored promotion must respect the active TYPE binding {direct} {selected:?}"
+                );
                 let selection = &primary.inputs.native_selection;
                 let row = selection.availability.issued_row(hidden_id).unwrap();
                 assert_eq!(row.issued_ordinals(), original.issued_ordinals());
