@@ -1790,6 +1790,7 @@ impl std::ops::Deref for FramedModuleProduct {
 }
 
 mod world_modules;
+pub use wire::ModuleFramingWriter;
 pub use world_modules::{
     ModuleOfferEligibility, ModuleProductBodyCache, ModuleProductOffer, WorldModuleProducts,
 };

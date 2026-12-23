@@ -812,3 +812,67 @@ fn sparse_transfer_obeys_the_full_canonical_pack_byte_ceiling() {
         }
     }
 }
+
+#[test]
+fn retained_fragments_reconstruct_bounded_singletons_without_reencoding() {
+    use tidepool_repr::execution_schema::ModuleProductCoverage::{Complete, Selected};
+    let interface = vec![1; 256];
+    let groups = vec![vec![2; 23], vec![3; 24], vec![4; 65536]];
+    for (coverage, tag) in [(Complete, "TPMOD"), (Selected, "TPSLICE")] {
+        let expected = packet(tag, vec![row("u", "M", &interface, &groups)]);
+        let op = operation(limits(expected.len(), expected.len()));
+        let borrowed = op.framing_groups(&expected).unwrap();
+        let mut out = op
+            .framing_writer(coverage, "u", "M", &interface, borrowed.len())
+            .unwrap();
+        for (bytes, group) in borrowed.iter().zip(&groups) {
+            assert_eq!(*bytes, group);
+            assert!(expected.as_ptr_range().contains(&bytes.as_ptr()));
+            out.append(bytes).unwrap();
+        }
+        assert!(out.append(&[7]).is_err());
+        assert_eq!(out.finish().unwrap(), expected);
+        assert!(op
+            .framing_writer(coverage, "u", "M", &interface, 1)
+            .unwrap()
+            .finish()
+            .is_err());
+        let small = operation(limits(expected.len(), expected.len() - 1));
+        assert!(matches!(
+            small.framing_groups(&expected),
+            Err(ParseError::ModuleByteLimit { .. })
+        ));
+        let mut out = small
+            .framing_writer(coverage, "u", "M", &interface, 3)
+            .unwrap();
+        out.append(&groups[0]).unwrap();
+        out.append(&groups[1]).unwrap();
+        assert!(matches!(
+            out.append(&groups[2]),
+            Err(ParseError::ModuleByteLimit { .. })
+        ));
+        let mut noncanonical = expected.clone();
+        noncanonical.splice(0..1, [0x98, 3]);
+        let full = operation(InventoryDecodeLimits::default());
+        assert!(full.framing_groups(&noncanonical).is_err());
+        assert!(full
+            .framing_groups(&expected[..expected.len() - 1])
+            .is_err());
+        assert_eq!(
+            full.framing_groups(&[expected.as_slice(), &[0]].concat())
+                .unwrap_err(),
+            ParseError::TrailingBytes
+        );
+    }
+    let op = operation(InventoryDecodeLimits::default());
+    assert!(op
+        .framing_writer(Selected, "u", "M", &interface, 0)
+        .is_err());
+    assert_eq!(
+        op.framing_writer(Complete, "u", "M", &interface, 0)
+            .unwrap()
+            .finish()
+            .unwrap(),
+        inventory(vec![row("u", "M", &interface, &[])])
+    );
+}
