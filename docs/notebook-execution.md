@@ -13,6 +13,30 @@ published names. No one of these facts establishes either of the others.
 | What happens next? | Actor `WorkbenchRunAdvance` | A complete response or the state needed to resume a unit, fragment or hook |
 | What becomes visible? | Session publication owner | Certified binding updates together with any accepted declarations |
 
+## Following a name through the session
+
+1. [ScopeVersion](../tidepool/runtime/src/session/persistent.rs) identifies
+   one issued revision. Two proposed changes can have the same epoch.
+   [PrivateExecutionAdmission](../tidepool/runtime/src/session/admission.rs)
+   keeps the public basis and the private scope together for the execution.
+2. The [binding table](../tidepool/codegen/src/binding_table.rs) records
+   which binding wins each name. An older binding can still supply a captured
+   closure after a newer binding wins. An immutable snapshot describes this
+   selection. The scope and its leases keep the selected values alive.
+3. The compiler checks the cell as a whole. The runtime reserves one item at
+   a time against its `RuntimeCheckedPrefix`. Completing a binding advances
+   that prefix so a later item in the same cell can use the value. A mounted
+   request input has its own owner and lifetime.
+4. [FrozenWorldExecution](../tidepool/runtime/src/session/paired_publication.rs)
+   fixes the completed writes. If another cell publishes first, a retry can
+   recheck the merge against the new public state. It cannot rerun effects
+   or substitute a different private selection.
+5. On restart, a lost heap value still [shadows older definitions](../tidepool/runtime/src/session/lexical_projection.rs).
+   For example, if a notebook bound `id`, an unqualified reference cannot
+   silently fall back to Prelude after recovery. Generated helpers must use
+   closed terms or their own qualified imports. A later published definition
+   can take over the name.
+
 ## Where to change behavior
 
 **Add a notebook form** at the Haskell classification and World boundary.
