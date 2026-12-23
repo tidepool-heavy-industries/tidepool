@@ -178,7 +178,12 @@ fn fixture() -> WireProgram {
 fn compacts_actual_bodies_and_preserves_exact_imports_and_constructor() {
     let wire = fixture();
     let source = testing::prepare(wire.clone()).unwrap();
-    let compact = source.extract_apply_support().unwrap().unwrap();
+    let (compact, slots) = source
+        .extract_apply_support()
+        .unwrap()
+        .unwrap()
+        .into_parts();
+    assert_eq!(&*slots, &[GlobalId(1), GlobalId(2)]);
     assert_eq!(compact.bindings().len(), 3);
     assert_eq!(compact.globals().len(), 2);
     assert_eq!(compact.constructors(), &wire.constructors[1..]);
@@ -212,7 +217,13 @@ fn compacts_actual_bodies_and_preserves_exact_imports_and_constructor() {
         parse_program(&encoded, &requirements, DecodeLimits::default()).unwrap(),
         compact
     );
-    assert_eq!(compact.extract_apply_support().unwrap().unwrap(), compact);
+    let (again, slots) = compact
+        .extract_apply_support()
+        .unwrap()
+        .unwrap()
+        .into_parts();
+    assert_eq!(&*slots, &[GlobalId(0), GlobalId(1)]);
+    assert_eq!(again, compact);
 }
 
 #[test]
@@ -399,7 +410,8 @@ fn remaps_nested_function_captures_and_join_signatures() {
             .unwrap()
             .extract_apply_support()
             .unwrap()
-            .unwrap();
+            .unwrap()
+            .program;
         assert_eq!(compact.signatures().len(), 4);
         let nested_signature = compact
             .expressions()
@@ -536,7 +548,8 @@ fn preserves_only_actual_resume_settled_declarations_when_present() {
         .unwrap()
         .extract_apply_support()
         .unwrap()
-        .unwrap();
+        .unwrap()
+        .program;
     assert_eq!(&compact.constructors()[1..], settled.as_slice());
     let mut competing = wire.clone();
     let mut alternate = competing.constructors[2].clone();

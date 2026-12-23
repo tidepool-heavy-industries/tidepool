@@ -227,7 +227,9 @@ fn allowed_constructor(declaration: &ConstructorDecl, resume_unit: &str, word_wi
     wired_int || settled
 }
 
-pub(super) fn extract(program: &PreparedProgram) -> Result<Option<PreparedProgram>, ParseError> {
+pub(super) fn extract(
+    program: &PreparedProgram,
+) -> Result<Option<PreparedApplySupport>, ParseError> {
     let source = program.wire.as_ref();
     let owner = &tops(&source.bindings)
         .find(|top| top.binding.id == source.entry)
@@ -380,15 +382,16 @@ pub(super) fn extract(program: &PreparedProgram) -> Result<Option<PreparedProgra
         tables.heap(&mut top.binding.rhs, false)?;
         top.binding.rhs = top.binding.rhs.clone().map_body(|old| expression_ids[&old]);
     }
-    let globals = tables
+    budget.reserve::<GlobalId>(tables.globals.len())?;
+    let (target_globals, globals): (Vec<_>, _) = tables
         .globals
-        .keys()
+        .into_keys()
         .map(|id| {
             let mut global = source.globals[id.0 as usize].clone();
             global.entry_signature = global.entry_signature.map(|id| tables.signatures[&id]);
-            global
+            (id, global)
         })
-        .collect();
+        .unzip();
     let wire = WireProgram {
         envelope: source.envelope.clone(),
         signatures: tables
@@ -419,7 +422,10 @@ pub(super) fn extract(program: &PreparedProgram) -> Result<Option<PreparedProgra
         target: source.envelope.target.clone(),
     };
     validation::validate_program_with_budget(&wire, &requirements, limits, &mut budget)?;
-    Ok(Some(super::prepared_from_validated(wire)))
+    Ok(Some(PreparedApplySupport {
+        program: super::prepared_from_validated(wire),
+        target_globals: target_globals.into_boxed_slice(),
+    }))
 }
 
 #[cfg(test)]

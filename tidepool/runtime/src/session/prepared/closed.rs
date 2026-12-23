@@ -7,6 +7,7 @@ use tidepool_codegen::prepared_program::{
     NativeDomainSelection, NativeExportRequest, PreparedNativeCode, ScopedNativeExport,
     SourceInstanceDomain, WorldNativeInstanceWitness,
 };
+use tidepool_repr::execution_schema::GlobalId;
 use tidepool_repr::native_code::{
     NativeCodeBody, NativeCodeId, NativeCodeImport, NativeCodeRef, NativeRetainedRequirement,
 };
@@ -116,7 +117,7 @@ impl ApplySupport {
 struct ApplySupportPlan {
     image: Arc<CompiledProgram>,
     entry: ValueId,
-    target_globals: Vec<usize>,
+    target_globals: Box<[GlobalId]>,
 }
 
 pub(in crate::session) struct ClosedInstantiationPlan {
@@ -239,7 +240,7 @@ impl NativeInstantiationPlan {
         }
         let target = CompiledProgram::prepare_linked_target(
             linked.prepared(),
-            Self::target_imports(linked),
+            linked.imports().iter().map(Self::target_import),
             &programs,
             registry,
         )
@@ -252,7 +253,7 @@ impl NativeInstantiationPlan {
                 apply_pinned
             }
         };
-        let apply_support = Self::prepare_apply_support(linked, &programs, registry, pinned)?;
+        let apply_support = Self::prepare_apply_support(linked, registry, pinned)?;
         Ok(Self {
             linked: Arc::clone(linked),
             programs: Arc::new(programs),
@@ -344,37 +345,21 @@ impl NativeInstantiationPlan {
 
     fn prepare_apply_support(
         linked: &LinkedNativeTarget,
-        programs: &DependencyImages,
         registry: &ImageRegistry,
         pinned: bool,
     ) -> Result<ApplySupport, PreparedRuntimeError> {
-        let Some(prepared) = linked.prepared().extract_apply_support()? else {
+        let Some(support) = linked.prepared().extract_apply_support()? else {
             return Ok(ApplySupport::Absent);
         };
-        let target_globals = prepared
-            .globals()
-            .iter()
-            .map(|global| {
-                linked
-                    .prepared()
-                    .globals()
-                    .iter()
-                    .position(|original| original.identity == global.identity)
-                    .ok_or_else(PreparedRuntimeError::certified_target_owners)
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        let mut imports = Vec::with_capacity(target_globals.len());
-        let mut pending = Vec::new();
-        for index in &target_globals {
-            let LinkedNativeTargetImport::Code { acquired, value } = &linked.imports()[*index]
+        let (prepared, target_globals) = support.into_parts();
+        let mut pending = Vec::with_capacity(target_globals.len());
+        for global in &target_globals {
+            let LinkedNativeTargetImport::Code { acquired, .. } =
+                &linked.imports()[global.0 as usize]
             else {
                 return Err(PreparedRuntimeError::certified_target_owners());
             };
             pending.push(acquired.clone());
-            imports.push(NativeCodeImport::Code {
-                code: acquired.code().clone(),
-                value: *value,
-            });
         }
         // A package spelling alone cannot authorize a permanent root. Check
         // the actual closed package graph selected by the installing target.
@@ -413,13 +398,13 @@ impl NativeInstantiationPlan {
             record_host_work(HostWorkCounter::NativeApplySupportPinned, 1);
             return Ok(ApplySupport::Pinned);
         }
-        let image = CompiledProgram::prepare_linked_target(
-            &prepared,
-            imports.into_iter(),
-            programs,
-            registry,
-        )
-        .map_err(PreparedRuntimeError::Compile)?;
+        // Helper extraction admits only lifted resume imports. Their concrete
+        // destinations stay with the target and enter the installation batch.
+        let image = registry
+            .get_or_compile_prepared(&prepared, || {
+                CompiledProgram::compile_prepared_definitions(&prepared).map(Arc::new)
+            })
+            .map_err(PreparedRuntimeError::Compile)?;
         record_host_work(HostWorkCounter::NativeApplySupportPrepared, 1);
         Ok(ApplySupport::Prepared(ApplySupportPlan {
             image,
@@ -427,10 +412,8 @@ impl NativeInstantiationPlan {
             target_globals,
         }))
     }
-    fn target_imports(
-        linked: &LinkedNativeTarget,
-    ) -> impl ExactSizeIterator<Item = NativeCodeImport> + '_ {
-        linked.imports().iter().map(|import| match import {
+    fn target_import(import: &LinkedNativeTargetImport) -> NativeCodeImport {
+        match import {
             LinkedNativeTargetImport::Code { acquired, value } => NativeCodeImport::Code {
                 code: acquired.code().clone(),
                 value: *value,
@@ -438,7 +421,7 @@ impl NativeInstantiationPlan {
             LinkedNativeTargetImport::RetainedCapture(requirement) => {
                 NativeCodeImport::Retained(requirement.requirement().clone())
             }
-        })
+        }
     }
     pub(super) fn is_checked(&self) -> bool {
         matches!(self.preparation, ImagePreparation::Checked { .. })
@@ -485,21 +468,14 @@ impl NativeInstantiationPlan {
             .enumerate()
             .map(|(index, id)| (*id, index))
             .collect::<BTreeMap<_, _>>();
-        let imports = |edges: Vec<NativeCodeImport>| {
-            edges
-                .into_iter()
-                .map(|edge| match edge {
-                    NativeCodeImport::Code { code, value } => Ok(BatchImport::Source {
-                        group: *indices
-                            .get(&code.id())
-                            .ok_or_else(|| PreparedRuntimeError::certified_target_owners())?,
-                        binding: value,
-                    }),
-                    NativeCodeImport::Retained(_) => {
-                        Err(PreparedRuntimeError::certified_target_owners())
-                    }
-                })
-                .collect::<Result<Vec<_>, _>>()
+        let import = |edge| match edge {
+            NativeCodeImport::Code { code, value } => Ok(BatchImport::Source {
+                group: *indices
+                    .get(&code.id())
+                    .ok_or_else(PreparedRuntimeError::certified_target_owners)?,
+                binding: value,
+            }),
+            NativeCodeImport::Retained(_) => Err(PreparedRuntimeError::certified_target_owners()),
         };
         let mut batch = self
             .programs
@@ -507,25 +483,33 @@ impl NativeInstantiationPlan {
             .map(|program| {
                 Ok(BatchProgram {
                     image: program.image().clone(),
-                    imports: imports(program.code().imports().collect())?,
+                    imports: program
+                        .code()
+                        .imports()
+                        .map(&import)
+                        .collect::<Result<_, _>>()?,
                 })
             })
             .collect::<Result<Vec<_>, PreparedRuntimeError>>()?;
         batch.push(BatchProgram {
             image: self.target.clone(),
-            imports: imports(Self::target_imports(&self.linked).collect())?,
+            imports: self
+                .linked
+                .imports()
+                .iter()
+                .map(Self::target_import)
+                .map(&import)
+                .collect::<Result<_, _>>()?,
         });
         if let Some(support) = self.apply_support.prepared() {
-            let target_imports = Self::target_imports(&self.linked).collect::<Vec<_>>();
             batch.push(BatchProgram {
                 image: Arc::clone(&support.image),
-                imports: imports(
-                    support
-                        .target_globals
-                        .iter()
-                        .map(|index| target_imports[*index].clone())
-                        .collect(),
-                )?,
+                imports: support
+                    .target_globals
+                    .iter()
+                    .map(|global| Self::target_import(&self.linked.imports()[global.0 as usize]))
+                    .map(import)
+                    .collect::<Result<_, _>>()?,
             });
         }
         Ok(batch)
@@ -1267,15 +1251,6 @@ impl PreparedEngine {
             .enumerate()
             .map(|(index, occurrence)| (*occurrence, index))
             .collect::<BTreeMap<_, _>>();
-        let requested = instantiation
-            .resolved_slots()
-            .filter_map(|slot| match slot {
-                ScopedNativeSlot::Local {
-                    occurrence, value, ..
-                } => Some((*occurrence, *value)),
-                ScopedNativeSlot::Retained(_) => None,
-            })
-            .collect::<BTreeSet<_>>();
         // Resolve historical source custody before acquiring any mutable native
         // resources. A retained code row cannot become current merely because
         // this target installs equal code. Anchored occurrences are absent from
@@ -1327,15 +1302,11 @@ impl PreparedEngine {
             let mut attachments = Vec::new();
             let mut existing = BTreeMap::new();
             let mut requests = Vec::new();
-            for (occurrence, value) in requested {
+            for (&(occurrence, value), permit) in &instantiation.native_permits {
                 let program = &instantiation.programs[&occurrence.program];
                 let contract = program
                     .image()
                     .export_contract(value)
-                    .ok_or_else(|| PreparedRuntimeError::certified_target_owners())?;
-                let permit = instantiation
-                    .native_permits
-                    .get(&(occurrence, value))
                     .ok_or_else(|| PreparedRuntimeError::certified_target_owners())?;
                 if let Some(witness) = instantiation.native_anchors.get(&occurrence) {
                     let held = self
@@ -1377,61 +1348,63 @@ impl PreparedEngine {
                     ));
                 }
             }
-            let imports = |slots: &[ScopedNativeSlot]| -> Result<Vec<_>, PreparedRuntimeError> {
-                slots
-                    .iter()
-                    .map(|slot| match slot {
-                        ScopedNativeSlot::Local {
-                            occurrence, value, ..
-                        } => {
-                            if let Some(lease) = existing.get(&(*occurrence, *value)) {
-                                Ok(BatchImport::Existing {
-                                    handle: lease.handle(),
-                                    entry_signature: lease.entry_signature().cloned(),
-                                })
-                            } else if let Some(witness) =
-                                instantiation.native_anchors.get(occurrence)
-                            {
-                                let permit = instantiation
+            let import = |slot: &ScopedNativeSlot| -> Result<BatchImport, PreparedRuntimeError> {
+                match slot {
+                    ScopedNativeSlot::Local {
+                        occurrence, value, ..
+                    } => {
+                        if let Some(lease) = existing.get(&(*occurrence, *value)) {
+                            Ok(BatchImport::Existing {
+                                handle: lease.handle(),
+                                entry_signature: lease.entry_signature().cloned(),
+                            })
+                        } else if let Some(witness) = instantiation.native_anchors.get(occurrence) {
+                            let permit =
+                                instantiation
                                     .native_permits
                                     .get(&(*occurrence, *value))
-                                    .ok_or_else(|| {
-                                        PreparedRuntimeError::certified_target_owners()
-                                    })?;
-                                self.machine
-                                    .world_native_literal_import(witness, permit)
-                                    .map_err(PreparedRuntimeError::Install)
-                            } else {
-                                Ok(BatchImport::Source {
-                                    group: *remapped.get(occurrence).ok_or_else(|| {
-                                        PreparedRuntimeError::certified_target_owners()
-                                    })?,
-                                    binding: *value,
-                                })
-                            }
-                        }
-                        ScopedNativeSlot::Retained(authorized) => {
-                            let capture = authorized.value();
-                            Ok(BatchImport::Existing {
-                                handle: capture.handle,
-                                entry_signature: None,
+                                    .ok_or_else(PreparedRuntimeError::certified_target_owners)?;
+                            self.machine
+                                .world_native_literal_import(witness, permit)
+                                .map_err(PreparedRuntimeError::Install)
+                        } else {
+                            Ok(BatchImport::Source {
+                                group: *remapped
+                                    .get(occurrence)
+                                    .ok_or_else(PreparedRuntimeError::certified_target_owners)?,
+                                binding: *value,
                             })
                         }
-                    })
-                    .collect()
+                    }
+                    ScopedNativeSlot::Retained(authorized) => {
+                        let capture = authorized.value();
+                        Ok(BatchImport::Existing {
+                            handle: capture.handle,
+                            entry_signature: None,
+                        })
+                    }
+                }
             };
             let mut batch = fresh
                 .iter()
                 .map(|occurrence| {
                     Ok(BatchProgram {
                         image: Arc::clone(instantiation.programs[&occurrence.program].image()),
-                        imports: imports(&instantiation.fresh[occurrence].imports)?,
+                        imports: instantiation.fresh[occurrence]
+                            .imports
+                            .iter()
+                            .map(&import)
+                            .collect::<Result<_, _>>()?,
                     })
                 })
                 .collect::<Result<Vec<_>, PreparedRuntimeError>>()?;
             batch.push(BatchProgram {
                 image: Arc::clone(&plan.target),
-                imports: imports(&instantiation.target_imports)?,
+                imports: instantiation
+                    .target_imports
+                    .iter()
+                    .map(&import)
+                    .collect::<Result<_, _>>()?,
             });
             let support = self
                 .apply_host
@@ -1442,13 +1415,8 @@ impl PreparedEngine {
                 let slots = support
                     .target_globals
                     .iter()
-                    .map(|index| {
-                        imports(std::slice::from_ref(&instantiation.target_imports[*index]))
-                    })
-                    .collect::<Result<Vec<_>, _>>()?
-                    .into_iter()
-                    .flatten()
-                    .collect();
+                    .map(|global| import(&instantiation.target_imports[global.0 as usize]))
+                    .collect::<Result<_, _>>()?;
                 batch.push(BatchProgram {
                     image: Arc::clone(&support.image),
                     imports: slots,

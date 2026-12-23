@@ -1107,11 +1107,26 @@ pub struct PreparedProgram {
     wire: SharedContent<WireProgram>,
 }
 
+/// Validated resume/apply definitions and the issuing target's global IDs in
+/// compact slot order. No symbol lookup or source authority is needed to map
+/// the compact table back to its selected package inputs.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PreparedApplySupport {
+    program: PreparedProgram,
+    target_globals: Box<[GlobalId]>,
+}
+
+impl PreparedApplySupport {
+    pub fn into_parts(self) -> (PreparedProgram, Box<[GlobalId]>) {
+        (self.program, self.target_globals)
+    }
+}
+
 impl PreparedProgram {
     /// Keep only this entry owner's compiler-emitted resume and generic apply
     /// helpers. The result carries code and exact package-reference identities,
     /// without the original program's user metadata or linking authority.
-    pub fn extract_apply_support(&self) -> Result<Option<Self>, ParseError> {
+    pub fn extract_apply_support(&self) -> Result<Option<PreparedApplySupport>, ParseError> {
         apply_support::extract(self)
     }
 
