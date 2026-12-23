@@ -6,7 +6,7 @@ module Tidepool.HomeProducts
   , CandidateCoreFailure(..), validateCandidateInterfaceRequirements
   , validateCandidateCompilerViewProfile, materializeCandidateCompilerView, materializeAdmittedCompilerView
   , admittedCompilerInterface, validateAdmittedInterfaceRequirements
-  , CanonicalOriginalInputs, captureCanonicalOriginalInputs, validateCanonicalOriginalInputs, canonicalOriginalInputAdditions, lookupCanonicalOriginalInput, canonicalOriginalInputEntries
+  , CanonicalOriginalInputs, CanonicalOriginalBatch(..), captureCanonicalOriginalInputs, validateCanonicalOriginalInputs, canonicalOriginalInputAdditions, lookupCanonicalOriginalInput, canonicalOriginalInputEntries
   , CanonicalOriginalInput, canonicalOriginalOwner
   , canonicalOriginalVersion, canonicalOriginalHome, canonicalOriginalProof, canonicalOriginalPackages
   , materializeCanonicalOriginalView
@@ -158,9 +158,9 @@ canonicalOriginalPackages (CanonicalOriginalInput _ _ packages _) = packages
 canonicalOriginalVersion :: CanonicalOriginalInput -> Maybe OriginalVersion
 canonicalOriginalVersion (CanonicalOriginalInput _ _ _ version) = version
 
--- Only the existing canonical source qualification passes its actual
--- closure homes here. Consumers receive one opaque selected basis, not a
--- loose interface census from which to infer original availability.
+-- A physical source selection and a carried lexical import retain their
+-- own checked TYPE closures. A recovering consumer sees only the selected
+-- originals once each closure has checked its own evidence.
 newtype CanonicalOriginalInputs = CanonicalOriginalInputs (Map.Map Module CanonicalOriginalInput)
 
 lookupCanonicalOriginalInput :: CanonicalOriginalInputs -> Module -> Maybe CanonicalOriginalInput
@@ -193,16 +193,25 @@ canonicalOriginalInputAdditions previous (Just (CanonicalOriginalInputs inputs))
   let additions = Map.filterWithKey (\owner _ -> case previous owner of Nothing -> True; Just _ -> False) inputs
   in if Map.null additions then Nothing else Just (CanonicalOriginalInputs additions)
 
-captureCanonicalOriginalInputs :: String
-  -> HydratedExactInterfaces
-  -> [(CanonicalInterfaceProof,PackageImportEvidence)] -> IO CanonicalOriginalInputs
-captureCanonicalOriginalInputs producer closure sources = do
+data CanonicalOriginalBatch = CanonicalOriginalBatch
+  !HydratedExactInterfaces ![(CanonicalInterfaceProof,PackageImportEvidence)]
+
+captureCanonicalOriginalInputs :: String -> [CanonicalOriginalBatch] -> IO (Maybe CanonicalOriginalInputs)
+captureCanonicalOriginalInputs producer batches = do
+  inputs <- concat <$> mapM (captureOriginalBatch producer) batches
+  let issued = Map.fromList inputs
+  unless (Map.size issued == length inputs) (throwIO CandidateOriginalOwnerMismatch)
+  pure (if Map.null issued then Nothing else Just (CanonicalOriginalInputs issued))
+
+captureOriginalBatch :: String -> CanonicalOriginalBatch -> IO [(Module,CanonicalOriginalInput)]
+captureOriginalBatch _ (CanonicalOriginalBatch _ []) = pure []
+captureOriginalBatch producer (CanonicalOriginalBatch closure sources) = do
   let homes = hydratedExactInterfaces closure
       selected = Map.fromList
         [((exactUnit artifact,exactModule artifact),(artifact,home)) | (artifact,home) <- homes]
       seals = Map.map (exactSha256 . fst) selected
   unless (Map.size selected == length homes) (throwIO CandidateOriginalOwnerMismatch)
-  inputs <- forM sources $ \(proof,packages) -> do
+  forM sources $ \(proof,packages) -> do
     metadata <- captureCanonicalMetadata Nothing proof
     let captured = capturedCanonicalMetadataProof metadata
         (artifact,path,packageSha) = canonicalInterfaceInput captured
@@ -223,9 +232,6 @@ captureCanonicalOriginalInputs producer closure sources = do
       (throwIO CandidateOriginalPackagesMismatch)
     let version = certifiedOriginalVersion producer owner captured
     pure (owner,CanonicalOriginalInput metadata home packages version)
-  let issued = Map.fromList inputs
-  unless (Map.size issued == length inputs) (throwIO CandidateOriginalOwnerMismatch)
-  pure (CanonicalOriginalInputs issued)
 
 recoverCanonicalOriginalWithPrevious :: HscEnv -> CanonicalOriginalInput
   -> Maybe (OriginalVersion,FinalizedModule) -> IO (Maybe (OriginalVersion,AdmittedFinalizedOriginal))

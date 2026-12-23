@@ -1305,19 +1305,24 @@ newOriginalProductWorklist demand pipelineBasis completedRaw cache executor reus
                     (worldSourceOriginalFinalization source) (worldSourceOriginalPackages source)
                   emitCount timing "world.cell.prior_source_preparations" 1
                   liveSupport siblings admitted
-      pure $ \siblings owner -> case Map.lookup owner acquired of
-        Just original -> Just <$> liveSupport siblings original
-        Nothing -> do
-          local <- acquireCompiledWorldSourceUnits stage cache sharing owner
-          case local of
-            Just support -> do
-              emitCount timing "world.cell.deferred_source_acquisitions" 1
-              pure (Just (AcquiredSupport Nothing (SelectedBody support)))
-            Nothing | isJust (lookupCanonical owner) -> do
-              result <- withBodies units prepare siblings owner
-              forM_ result $ \_ -> emitCount timing "world.cell.canonical_body_acquisitions" 1
-              pure result
-            Nothing -> priorSupport siblings owner
+          canonicalSupport siblings owner = do
+            result <- withBodies units prepare siblings owner
+            forM_ result $ \_ -> emitCount timing "world.cell.canonical_body_acquisitions" 1
+            pure result
+          select siblings owner
+            -- An explicit Original binds missing groups to that exact Core,
+            -- even when no body is available. A nominal prior is no witness.
+            | Just NativeInventory.WorldOriginalNativeModule{} <-
+                Map.lookup owner (NativeInventory.inputBasisImportedModules basis) =
+                canonicalSupport siblings owner
+            | Just original <- Map.lookup owner acquired = Just <$> liveSupport siblings original
+            | otherwise = acquireCompiledWorldSourceUnits stage cache sharing owner >>= \case
+                Just support -> do
+                  emitCount timing "world.cell.deferred_source_acquisitions" 1
+                  pure (Just (AcquiredSupport Nothing (SelectedBody support)))
+                Nothing | isJust (lookupCanonical owner) -> canonicalSupport siblings owner
+                Nothing -> priorSupport siblings owner
+      pure select
     _ -> case exact of
       Nothing -> pure (\_ _ -> pure Nothing)
       Just scope -> do

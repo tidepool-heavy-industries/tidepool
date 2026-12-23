@@ -7,7 +7,7 @@ module RequestInputsTest (unusedArgumentBoundaries, unusedPackageEvidence, world
 import Tidepool.Logging (withCompilerDiagnostics, captureDiagnosticScope, diagnosticSink)
 import Tidepool.GhcPipeline (withConcurrentCompilerScopes, WorldCellStageIdentity(..), encodeWorldCellStageIdentity, PhasePreparationWork(..), pprNativeInputBasis, pprAcceptedCandidates, scopedParserFlags)
 import Tidepool.RequestCompletion (finishCompletion, captureCompletion, completionResult, completionFailures, completionAsync, BodyOutcome(..), CleanupStage(CompilerScopeRestore), cleanupStage, cleanupException)
-import Tidepool.WorkerServer (runWorkerLoop, WorkerResponse(..), requireNativeDemandOwner)
+import Tidepool.WorkerServer (runWorkerLoop, WorkerResponse(..), NativeDemandExchange, NativeDemandReply(..), requireNativeDemandOwner)
 import Tidepool.DependencyPlan (newCompilerDependencyBasis, captureSourceDependencies, freezeDependencyBasis, frozenDependencyGenerations, NativePreparationFailure(..))
 import Tidepool.WorldImportBasis
   ( SourcelessDemandScope(..), PhysicalSourceDemandScope(..), WorldImportCandidate(..), WorldImportPath(..)
@@ -123,7 +123,7 @@ import Tidepool.DeclarationJoin (DeclarationExport(..), ExportIdentity(..), inte
 import Tidepool.ExactScope
   ( ExactScope, SourceSelectedOriginals(..), revalidateSourceSelectedOriginals, scopeManifestPath, scopeRequestSha256
   , encodeSourceSelectedOriginals, writeWorldSourceSelection
-  , scopeInterfaces, scopeModuleInterfaceProofs, scopeProducerSha256, scopeProducts, ExactProduct(..)
+  , scopeInterfaces, scopeModuleInterfaceProofs, scopeProducerSha256, scopeProducts, scopeAvailableOriginalProducts, ExactProduct(..), ExactOriginalGroup(..)
   , canonicalCertificatePath, canonicalCertificateSha256, canonicalCoreArtifact, canonicalInterfaceInput, canonicalSourceImports, canonicalSourceSha256
   , CanonicalInterfaceProof, bindCanonicalProofInputs, captureCanonicalProofs, CanonicalInterfaceUse(..)
   , canonicalCorePath, canonicalCoreSha256, readExactScope, revalidateExactScope
@@ -137,13 +137,13 @@ import Tidepool.ExactScope
   , WorldObservationProfile(..), worldLexicalObservation, worldObservationProfile
   , worldObservationFragment, worldObservationImports, worldObservationRequestTypes, worldObservationInputType
   , worldInputsSources, worldSourceDomainSha256
-  , worldSourceRoots, worldSourceFiles, worldOriginalReferenceFor
+  , worldSourceRoots, worldSourceFiles, worldOriginalReferenceFor, worldOriginalReferenceBindings
   , readWorldSuccessorWithOwner, worldSuccessorFacts, worldSuccessorChangedAliases, worldInputsPayload
   , readWorldBindingInputs, worldBindingSymbol, worldBindingRow, worldBindingRowFactCID, worldBindingRowInterface
   , worldCellOperandIdentity, WorldCellOperandExposure(..), readWorldCellOperandWithOwner, worldCellOperandInterface, worldCellOperandTypes, worldCellOperandBinding, mergeWorldTypeInputs
   , readWorldInputsWithOwner, readWorldStringMap, WorldInputFacts, worldInputsIdentity, worldInputsIdentityBytes, worldInputsCompilerIdentity, worldInputsCompilerIdentityBytes, worldInputsBindings, worldInputsBindingScope, worldInputsRetainedCharge, worldInputsPrimaryIsEmpty, worldHasSelectedPrimary, worldHasSelectedSource, worldPrimaryKeysCoveredBy, readWorldTypeInputs, worldTypeEntryArtifact, worldTypeEntryInterface, worldTypeEntryPackages, worldTypeEntryEvidence, ExactInterfaceEvidence(..), canonicalOrigin, isSourceOriginal, WorldDeclarationBasis(..), hydrateWorldDeclarationInputs, verifiedWorldDeclarationInterface, verifiedWorldDeclarationExports, verifiedWorldDeclarationTypeInputs, WorldInputsFailure(..), WorldInputsFailureCause(..) )
 import Tidepool.FatIface (readPackageInterface)
-import Tidepool.CompilerRequest (withBoundCompilerRequest, runBoundWorldQuery, runBoundWorldCellPlan, boundWorldCellPreparation
+import Tidepool.CompilerRequest (withBoundCompilerRequest, withBoundCompilerRequestWithNativeDemand, runBoundWorldQuery, runBoundWorldCellPlan, boundWorldCellPreparation
   , prepareWorldCell, commitPreparedWorldDependencies, preparedCompilationPhasePreparationWork, preparedCompilationWarnings
   , preparedCompilationWorldInputs)
 import Tidepool.WorkerDiagnostics (sourceFailureDiagnostics)
@@ -4440,6 +4440,10 @@ worldCarriedImportFixture fixtureCase = withTiming $ withScratch $ \work ->
         inspect completed
         pure completed
 
+data CanonicalSetup
+  = PhysicalCanonical Int (Maybe NativeDemandExchange)
+  | CarriedCanonical NativeDemandExchange
+
 -- The partial match embeds its defining source location in finalized Core.
 -- The consuming World selects InterfaceOnly metadata, so new body demand must
 -- use that exact Core owner. This is distinct from reusing issued native code.
@@ -4563,6 +4567,87 @@ worldCanonicalOriginalReuse = withTiming $ withScratch $ \work ->
     (partialIdentity,partialPath) <- siblingWorld 5
     rooted <- canonicalizePath rootB
     withRootedCompilerEnvironment rooted $ do
+      let checkPartial = do
+            -- Keep the issued TYPE/Core owner and all prior native groups except
+            -- usePartial. The missing body itself depends on a held private relay.
+            let ownerName = "CanonicalPartialConsumer"
+                binder symbol = TList [TString (symbolNamespace symbol),TString (symbolOccurrence symbol)
+                  ,maybe TNull TString (symbolRecordParent symbol)]
+                held = [(originalOrdinal group,originalBinders group)
+                  | available <- scopeAvailableOriginalProducts scope, originalModule available == T.unpack ownerName
+                  , group <- originalGroups available, all ((/= "usePartial") . symbolOccurrence) (originalBinders group)]
+                records = TList [TList [TInt (fromIntegral ordinal),TList (map binder binders)] | (ordinal,binders) <- sortOn fst held]
+                imports = ["import qualified CanonicalPartialConsumer"]
+            TList [context,TBytes primary,rows,durable,TList blocks,TBytes lexical] <- decode nativeParcel
+            let pairs = [(a,b) | TList [TBytes a,TBytes b] <- blocks]
+            indexed <- worldFixtureHamtRows pairs primary
+            [cid] <- fmap concat $ forM indexed $ \(key,reference) -> do
+              name <- worldFixtureField "module" key
+              if name == TString ownerName then (:[]) <$> worldFixtureLink reference else pure []
+            TList [TString "TPCWPRIMARY3",TList [TInt 1,iface,originalBinding],semantics] <- worldFixtureBlock pairs cid
+            let modified = TList [TString "TPCWPRIMARY3",TList [TInt 2,iface,originalBinding,records],semantics]
+            ([next,unchanged],changed) <- rewriteWorldFixtureBlock cid modified [primary,lexical] pairs
+            let surface = encode (TList [TString "TPCWLEX2",TList (map (TString . T.pack) imports),TNull,TNull])
+            surfaceCid <- worldFixtureCID surface
+            let checkDirect label setup selectedSources membership selectedLexical = do
+                  let directory = work </> label
+                      parcel = encode (TList [context,TBytes next,rows,durable,TList
+                        [TList [TBytes key,TBytes body] | (key,body) <- membership],TBytes selectedLexical])
+                  createDirectory directory
+                  (path,_) <- writeWorldCellAdmissionPacketWithSources handles directory producer profile parcel selectedSources
+                  publisher <- newExactInputOwner
+                  selectedFacts <- readWorldInputsWithOwner publisher path
+                  let world = worldInputsIdentity selectedFacts
+                      binding (artifact,selection) = TList [TBytes artifact,TBytes selection]
+                      respond denyRelay query = do
+                        TList [TString "TPDEPENDENCYQUERY1",TInt origin,TList uses] <- pure query
+                        occurrences <- forM uses $ \case
+                          TList [TString "main",TString name,interface,native,TList [TString "main",TString owner,_,TString occurrence,_]] -> do
+                            Just ref <- pure (worldOriginalReferenceFor selectedFacts (mkModule (stringToUnit "main") (mkModuleName (T.unpack name))))
+                            let (actualInterface,actualNative) = worldOriginalReferenceBindings ref
+                            unless (name == owner && interface == binding actualInterface && native == binding actualNative)
+                              (fail "direct Original demand used a different owner or selection")
+                            pure (name,occurrence)
+                          _ -> fail "direct Original demand lost its defining coordinates"
+                        let response
+                              | denyRelay && (ownerName,"relay") `elem` occurrences = NativeRefused $
+                                  encode (TList [TString "TPNATIVEREFUSAL1",TInt 2,TString "held relay withheld"])
+                              | otherwise = NativeResolved $ encode (TList [TString "TPDEPENDENCYREPLY1",TInt origin,TList
+                                  [TList [coordinate,TList [],TList []] | coordinate <- uses]])
+                        pure (response,[(origin,name,occurrence) | (name,occurrence) <- occurrences])
+                  withQuietStdout $ withResidentCompilerScopes [] $ \runScope -> runScope (pure ()) $ \compiler -> do
+                    reference <- scopedEnsureWorld compiler (ExactInputsRequest world (CompleteExactInputs path)) >>= requireReady
+                    let run generation which expression denyRelay =
+                          withWorldDependencyPeer selectedFacts (BS.replicate 32 29) (respond denyRelay) $ \native ->
+                            issueCanonicalWith (setup native) compiler world reference (directory </> which)
+                              generation imports ("let answer = " ++ expression) [(0,PlannedBind generation)] $ \issued -> do
+                                products <- readUnofferedWorldProducts (issued </> "stage-0")
+                                let support = [(mode,row) | (mode,_,row@(TList [_,TString name,_,_])) <- products
+                                      , T.unpack name `elem` names]
+                                unless (all ((== SelectedWorldGroups) . fst) support)
+                                  (fail "partial Original extension widened to a complete product")
+                                selectedRows names (map snd support)
+                        mixed = "CanonicalPartialConsumer.independent 5 (CanonicalPartialConsumer.usePartial 7)"
+                        old = [(0,ownerName,"independent"),(1,ownerName,"independent")]
+                    (Right inherited,seen) <- run 211 "held" "CanonicalPartialConsumer.independent 5 9" False
+                    unless (Map.null inherited && sort (concat seen) == old)
+                      (fail "existing direct Original was re-prepared or lost native demand")
+                    (issued,queries) <- run 212 "mixed" mixed False
+                    requireProducts (Map.restrictKeys expected (Set.singleton (T.unpack ownerName))) issued
+                    unless (sort (concat queries) == sort ((1,ownerName,"relay"):(1,"CanonicalPartial","partial"):old)
+                        && case issued of
+                          Right additions -> case Map.elems additions of
+                            [[TList [_,_,_,TList [_]]]] -> True
+                            _ -> False
+                          _ -> False)
+                      (fail "mixed demand substituted a prior binder or reissued held groups")
+                    try (run 213 "withheld" mixed True) >>= \case
+                      Left (NativeDemandRejected _ "held relay withheld") -> pure ()
+                      Left other -> fail ("private relay refusal lost its cause: " ++ show other)
+                      Right _ -> fail "held private binder was silently rebuilt after refusal"
+            checkDirect "direct-physical" (PhysicalCanonical 2 . Just) admittedSources changed unchanged
+            checkDirect "direct-carried" CarriedCanonical [] ((surfaceCid,surface):changed) surfaceCid
+      checkPartial
       -- The packet keeps the same genuine A proof while changing only source
       -- bytes. A new source-domain identity does not endorse that old proof.
       let changedSources = [(name,if name == "CanonicalPartial.hs" then bytes <> "\n-- changed\n" else bytes)
@@ -4705,7 +4790,7 @@ worldCanonicalOriginalReuse = withTiming $ withScratch $ \work ->
             >>= requireReady
           let roots = "world.cell.canonical_recovery_roots"
           (partial,evidence,diagnostics) <- captureDiagnosticsWithCounters [(roots,4)] $
-            issueCanonicalWith 1 compiler partialIdentity reference (rootB </> "native-partial") 126
+            issueCanonicalWith (PhysicalCanonical 1 Nothing) compiler partialIdentity reference (rootB </> "native-partial") 126
               ["import qualified CanonicalPartial"] "answer :: Int\nanswer = CanonicalPartial.partial (Just 7)"
               [(0,PlannedDeclaration 126)] (const (pure ()))
           either (fail . show) pure partial `onException` hPutStrLn stderr diagnostics
@@ -4947,7 +5032,7 @@ worldCanonicalOriginalReuse = withTiming $ withScratch $ \work ->
               inMemory = "world.cell.resident_driver_summaries"
           (resident,evidence,diagnostics) <- captureDiagnosticsWithCounters
             [(driver,1),(shared,1),(direct,1),(inMemory,1)] $
-            issueCanonicalRecipe 2 compiler identity reference (rootB </> "slice-resident") 154
+            issueCanonicalRecipe (PhysicalCanonical 2 Nothing) compiler identity reference (rootB </> "slice-resident") 154
               imports recipe [(0,PlannedBind 154)] $ \directory -> do
                 TList (TString "TPCWPRIVATE1":_) <- readCodecTerm (directory </> "item-0" </> "world-item.cbor")
                 -- This callback is after preparation and before publication.
@@ -5290,8 +5375,8 @@ worldCanonicalOriginalReuse = withTiming $ withScratch $ \work ->
             (fail "staged canonical support was widened to a complete carrier")
           selectedRows names (map snd support)
         pure (Map.unionsWith (++) rows)
-    issueCanonical compiler = issueCanonicalWith 2 compiler
-    issueCanonicalWith canonicalCount compiler identity reference directory generation imports source slots readProducts = do
+    issueCanonical compiler = issueCanonicalWith (PhysicalCanonical 2 Nothing) compiler
+    issueCanonicalWith setup compiler identity reference directory generation imports source slots readProducts = do
       let template = unlines $
             ["{-# LANGUAGE DataKinds, FlexibleContexts, FlexibleInstances, UndecidableInstances, GADTs, StandaloneDeriving #-}"
             ,"{{CELL_PRAGMAS}}","module CellCheck where","import Prelude"
@@ -5300,18 +5385,21 @@ worldCanonicalOriginalReuse = withTiming $ withScratch $ \work ->
             ,"__tidepoolInEffectRow = id","{{CELL_DECLS}}"
             ,"__tidepool_cell_check :: Eff '[] ()"
             ,"__tidepool_cell_check = do { {{CELL_BODY}} ; pure () }"]
-      issueCanonicalRecipe canonicalCount compiler identity reference directory generation imports
+      issueCanonicalRecipe setup compiler identity reference directory generation imports
         (WorldCellRecipe source template) slots readProducts
-    issueCanonicalRecipe canonicalCount compiler identity reference directory generation imports recipe slots readProducts = do
+    issueCanonicalRecipe setup compiler identity reference directory generation imports recipe slots readProducts = do
       root <- rawWorldHex identity
       let planRequest = WorldCellPlanRequest root (WorldCellSyntax [] Nothing) recipe Nothing (directory </> "plan.cbor")
       createDirectory directory
       planArgs <- decodeWorldArgs [WorldCellPlan planRequest]
       plan <- (withBoundCompilerRequest (const (pure ())) compiler (admitFixtureRequest planArgs) >=> finishCompletion) runBoundWorldCellPlan
-      let question = WorldCellPrepareRequest identity reference recipe Nothing plan (BS.replicate 32 29)
+      let (canonicalCount,makeCount,native) = case setup of
+            PhysicalCanonical count exchange -> (count,0,exchange)
+            CarriedCanonical exchange -> (0,1,Just exchange)
+          question = WorldCellPrepareRequest identity reference recipe Nothing plan (BS.replicate 32 29)
             generation slots directory (directory </> "prepared.cbor") [] []
       args <- decodeWorldArgs [WorldCellPrepare question]
-      (withBoundCompilerRequest (const (pure ())) compiler (admitFixtureRequest args) >=> finishCompletion) $ \request -> do
+      (withBoundCompilerRequestWithNativeDemand (const (pure ())) native compiler (admitFixtureRequest args) >=> finishCompletion) $ \request -> do
         completions <- prepareWorldCell request
         case completions of
           Left refusal -> pure (Left refusal)
@@ -5321,7 +5409,7 @@ worldCanonicalOriginalReuse = withTiming $ withScratch $ \work ->
                 expected = case (slots,imports) of
                   ([_],[_]) -> work == [PhasePreparationWork
                     { passiveCandidateObservations=0, passiveCanonicalObservations=canonicalCount
-                    , checkedPhasePreparations=1, makePhasePreparations=0, passivePhasePreparations=0 }]
+                    , checkedPhasePreparations=1, makePhasePreparations=makeCount, passivePhasePreparations=0 }]
                   _ -> sum (map passiveCanonicalObservations work) > 0
                     && all ((== 0) . passivePhasePreparations) work
                     && sum (map checkedPhasePreparations work) > 0
@@ -5351,34 +5439,7 @@ sourceBasisConcurrency facts environment = do
       symbolTerm (SymbolIdentity unit owner namespace occurrence parent) = TList
         [TString unit,TString owner,TString namespace,TString occurrence,maybe TNull TString parent]
       generations = [(symbolTerm symbol,generation) | (symbol,generation) <- Map.toList expected]
-      header = "TPNDX001" <> BS.replicate 32 1 <> BS.replicate 32 2
-        <> worldInputsIdentityBytes facts <> worldInputsCompilerIdentityBytes facts <> little 8 (999999999999999999 :: Integer)
-      little :: Integral value => Int -> value -> BS.ByteString
-      little count value = BS.pack [fromIntegral (value `div` (256 ^ power)) | power <- [0..count-1 :: Int]]
-      frame bytes = little 4 (BS.length bytes) <> bytes
-      exact handle count = do
-        bytes <- BS.hGet handle count
-        unless (BS.length bytes == count) (fail "truncated SOURCE concurrency frame")
-        pure bytes
-      readFrame handle = do
-        bytes <- exact handle 4
-        let count = sum [fromIntegral byte * 256 ^ power | (power,byte) <- zip [0..3 :: Int] (BS.unpack bytes)]
-        unless (count <= 16777216) (fail "unbounded SOURCE concurrency frame")
-        exact handle count
-      encode = toStrictByteString . encodeTerm
-      peer input output = do
-        BS.hPut input (BS.singleton 1)
-        hFlush input
-        ack <- exact output 1
-        unless (ack == BS.singleton 1) (fail "SOURCE concurrency lost BEGIN")
-        BS.hPut input (BS.singleton 6 <> header <> frame "." <> little 4 (0 :: Int))
-        hFlush input
-        observed <- forM [1,2 :: Int] $ \number -> do
-          event <- exact output 161
-          unless (event == BS.singleton 4 <> header <> little 8 (0 :: Int) <> little 8 number)
-            (fail "SOURCE concurrency lost serialized request/stage/sequence")
-          payload <- readFrame output
-          query <- worldFixtureTerm payload
+      respond query = do
           (coordinate,identity,binding) <- case query of
             TList [TString "TPDEPENDENCYQUERY1",TInt 0,TList [coordinate@(TList [_,_,_,binding,identity])]] ->
               pure (coordinate,identity,binding)
@@ -5390,42 +5451,90 @@ sourceBasisConcurrency facts environment = do
                 TList [artifact,scope] -> TList [TList [artifact,scope,TInt 0],TInt 0,binding,identity,TInt (fromIntegral generation)]
                 _ -> error "SOURCE concurrency lost the actual binding shape"
               reply = encode (TList [TString "TPDEPENDENCYREPLY1",TInt 0,TList [TList [coordinate,TList [],TList [terminal]]]])
-          BS.hPut input (BS.singleton 5 <> BS.drop 1 event <> BS.singleton 0 <> frame reply)
-          hFlush input
-          pure identity
-        unless (sort observed == sort (map fst generations))
-          (fail "SOURCE basis lost a distinct row or queried one duplicate twice")
-        terminalTag <- exact output 1
-        code <- exact output 4
-        report <- readFrame output
-        diagnostic <- readFrame output
-        unless (terminalTag == BS.singleton 0 && code == little 4 (0 :: Int)
-            && "success" `BS.isInfixOf` report && BS.null diagnostic)
-          (fail "SOURCE concurrency did not complete its actual handler")
-        BS.hPut input (BS.singleton 0)
+          pure (NativeResolved reply,identity)
+      encode = toStrictByteString . encodeTerm
+  ((),observed) <- withWorldDependencyPeer facts (BS.replicate 32 2) respond $ \exchange -> do
+    basis <- newCompilerDependencyBasis exchange 0
+    start <- newEmptyMVar
+    let selected = [head uses,last uses,head uses]
+        launch use = do
+          done <- newEmptyMVar
+          thread <- forkFinally (readMVar start >> captureSourceDependencies basis [use]) (putMVar done)
+          pure (thread,done)
+    bracket (mapM launch selected) (mapM_ (killThread . fst)) $ \tasks -> do
+      putMVar start ()
+      forM_ tasks $ \(_,done) -> takeMVar done >>= either throwIO pure
+    frozen <- freezeDependencyBasis basis
+    actual <- frozenDependencyGenerations frozen
+    unless (actual == expected) (fail "concurrent SOURCE basis lost its issued row union")
+    -- Duplicates after freeze stay memo hits and must not emit frame3.
+    captureSourceDependencies basis uses
+  unless (sort observed == sort (map fst generations))
+    (fail "SOURCE basis lost a distinct row or queried one duplicate twice")
+
+-- One actual worker transaction. Check every frame's stage and sequence
+-- independently of which SOURCE or native evidence its peer supplies.
+withWorldDependencyPeer :: WorldInputFacts -> BS.ByteString
+  -> (Term -> IO (NativeDemandReply,observation))
+  -> (NativeDemandExchange -> IO a) -> IO (a,[observation])
+withWorldDependencyPeer facts admission respond use = do
+  answer <- newEmptyMVar
+  let header = "TPNDX001" <> BS.replicate 32 1 <> admission
+        <> worldInputsIdentityBytes facts <> worldInputsCompilerIdentityBytes facts <> little 8 (999999999999999999 :: Integer)
+      little :: Integral value => Int -> value -> BS.ByteString
+      little count value = BS.pack [fromIntegral (value `div` (256 ^ power)) | power <- [0..count-1 :: Int]]
+      frame bytes = little 4 (BS.length bytes) <> bytes
+      exact handle count = do
+        bytes <- BS.hGet handle count
+        unless (BS.length bytes == count) (fail "truncated World peer frame")
+        pure bytes
+      readFrame handle = do
+        bytes <- exact handle 4
+        let count = sum [fromIntegral byte * 256 ^ power | (power,byte) <- zip [0..3 :: Int] (BS.unpack bytes)]
+        unless (count <= 16777216) (fail "unbounded World peer frame")
+        exact handle count
+      peer input output = do
+        BS.hPut input (BS.singleton 1)
         hFlush input
-        ended <- exact output 1
-        unless (ended == BS.singleton 1) (fail "SOURCE concurrency lost END")
-        hClose input
+        ack <- exact output 1
+        unless (ack == BS.singleton 1) (fail "World peer lost BEGIN")
+        BS.hPut input (BS.singleton 6 <> header <> frame "." <> little 4 (0 :: Int))
+        hFlush input
+        let loop number observations = do
+              terminalTag <- exact output 1
+              if terminalTag == BS.singleton 4 then do
+                event <- exact output 160
+                unless (event == header <> little 8 (0 :: Int) <> little 8 (number :: Int))
+                  (fail "lost serialized request/stage/sequence")
+                (reply,observation) <- readFrame output >>= worldFixtureTerm >>= respond
+                let response = case reply of
+                      NativeResolved bytes -> BS.singleton 0 <> frame bytes
+                      NativeRefused bytes -> BS.singleton 1 <> frame bytes
+                BS.hPut input (BS.singleton 5 <> event <> response)
+                hFlush input
+                loop (number+1) (observation:observations)
+              else do
+                code <- exact output 4
+                report <- readFrame output
+                diagnostic <- readFrame output
+                outcome <- readMVar answer
+                let matches = case outcome of
+                      Left _ -> code /= little 4 (0 :: Int)
+                      Right _ -> code == little 4 (0 :: Int) && "success" `BS.isInfixOf` report && BS.null diagnostic
+                unless (terminalTag == BS.singleton 0 && matches)
+                  (fail "World peer terminal differs from the handler's actual outcome")
+                BS.hPut input (BS.singleton 0)
+                hFlush input
+                ended <- exact output 1
+                unless (ended == BS.singleton 1) (fail "World peer lost END")
+                pure (reverse observations)
+        loop 1 []
       handler _ native _ _ = captureCompletion $ do
-        exchange <- maybe (fail "SOURCE concurrency lost its active exchange") pure native
-        requireNativeDemandOwner exchange (BS.replicate 32 2) (worldInputsIdentityBytes facts) (worldInputsCompilerIdentityBytes facts)
-        basis <- newCompilerDependencyBasis exchange 0
-        start <- newEmptyMVar
-        let selected = [head uses,last uses,head uses]
-            launch use = do
-              done <- newEmptyMVar
-              thread <- forkFinally (readMVar start >> captureSourceDependencies basis [use]) (putMVar done)
-              pure (thread,done)
-        bracket (mapM launch selected) (mapM_ (killThread . fst)) $ \tasks -> do
-          putMVar start ()
-          forM_ tasks $ \(_,done) -> takeMVar done >>= either throwIO pure
-        frozen <- freezeDependencyBasis basis
-        actual <- frozenDependencyGenerations frozen
-        unless (actual == expected) (fail "concurrent SOURCE basis lost its issued row union")
-        -- Duplicates after freeze stay memo hits and must not emit frame3.
-        captureSourceDependencies basis uses
-        pure (DiagnosticResponse [])
+        exchange <- maybe (fail "lost active World exchange") pure native
+        requireNativeDemandOwner exchange admission (worldInputsIdentityBytes facts) (worldInputsCompilerIdentityBytes facts)
+        (result,_,_) <- captureDiagnosticsWithCounters [] (try (use exchange))
+        putMVar answer result
+        either throwIO (const (pure (DiagnosticResponse []))) result
       close handle = void (try (hClose handle) :: IO (Either IOException ()))
       closeRaw descriptor = void (try (closeFd descriptor) :: IO (Either IOException ()))
       pipeHandles = mask $ \_ -> do
@@ -5449,10 +5558,12 @@ sourceBasisConcurrency facts environment = do
         hDuplicateTo workerInput stdin
         hDuplicateTo workerOutput stdout
         done <- newEmptyMVar
-        bracket (forkFinally (peer peerInput peerOutput) (putMVar done)) killThread $ \_ -> do
+        bracket (forkFinally (peer peerInput peerOutput `finally` close peerInput) (putMVar done)) killThread $ \_ -> do
           runWorkerLoop (\transaction -> transaction handler)
           takeMVar done >>= either throwIO pure
-  unless (completed == Just ()) (fail "SOURCE basis concurrency exceeded its control safeguard")
+  observations <- maybe (fail "World peer exceeded its control safeguard") pure completed
+  result <- takeMVar answer >>= either (\ex -> throwIO (ex :: SomeException)) pure
+  pure (result,observations)
 
 diagnosticCounterCapture :: IO ()
 diagnosticCounterCapture = do

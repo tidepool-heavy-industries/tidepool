@@ -253,7 +253,7 @@ import Tidepool.ExactHydration (captureGeneratedScaffoldSource, parseCapturedGen
 import Tidepool.ImportSyntax (captureImportSyntax, matchDriverImports, beginImportRefinement)
 import Tidepool.ExactHydration (newPackageFinderFacts, forkExactContextWithPackageFacts, retainClosedHomeContext, serializeOriginalInterface, ExactContextForkFailure(..))
 import Tidepool.ExtractUtil (getLibdir)
-import Tidepool.HomeProducts (hydrateCandidateHomeProducts, admittedOriginalProof, admittedOriginalInterface, admittedOriginalModule, lookupCanonicalOriginalInput, captureCanonicalOriginalInputs)
+import Tidepool.HomeProducts (hydrateCandidateHomeProducts, admittedOriginalProof, admittedOriginalInterface, admittedOriginalModule, lookupCanonicalOriginalInput, CanonicalOriginalBatch(..), captureCanonicalOriginalInputs)
 import Tidepool.GhcPipeline
   ( PipelineSelection(..), PreparedPipelineResult, pprPipelineResult, pprModules, pprFrozenSiblings, pprProductInterfaces
   , pprFinalizedModules, pprPackageImports, pprCandidateAdmissions, pprOriginalBindings, pprAcceptedCandidates
@@ -5152,7 +5152,8 @@ candidateRequestSitedSiblingsAt work = do
     packageBytes <- scopeOriginalBytes fullScope path seal
     packages <- either fail pure (decodeCapturedPackageImports iface packageBytes)
     pure (proof,packages)
-  canonical <- captureCanonicalOriginalInputs (scopeProducerSha256 fullScope) installed proofs
+  Just canonical <- captureCanonicalOriginalInputs (scopeProducerSha256 fullScope)
+    [CanonicalOriginalBatch installed proofs]
   -- Both receivers finish independent admission before either task runs.
   -- A task may join only while the producer is actually lowering. The timer
   -- guards against deadlock, thread state establishes the order.

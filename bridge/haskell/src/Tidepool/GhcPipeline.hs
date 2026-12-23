@@ -270,7 +270,7 @@ import Tidepool.HomeProducts.Internal
   ( CycleInterfaceViews, withCompilerInterfaceViews, compilerInterfaceDirectory
   , materializeCapturedInterfaceView, backedInterfaceLocation, registerBackedInterface )
 import Tidepool.HomeProducts
-  ( CandidateCoreFailure(..), CanonicalOriginalInputs, CanonicalOriginalInput, captureCanonicalOriginalInputs
+  ( CandidateCoreFailure(..), CanonicalOriginalInputs, CanonicalOriginalInput, CanonicalOriginalBatch(..), captureCanonicalOriginalInputs
   , lookupCanonicalOriginalInput, canonicalOriginalHome, canonicalOriginalProof
   , canonicalOriginalPackages, OriginalVersion, originalVersionOwner, SourceReceipt, sourceCapture, sourceOriginal, matchSourceReceipt
   , LiveOriginal, admittedLiveOriginal, liveOriginalVersion, liveFinalization, AdmittedFinalizedOriginal
@@ -407,7 +407,7 @@ import Tidepool.ExactScope
   , worldLexicalObservation, WorldObservationScaffold, worldObservationRequestTypes, worldObservationInputType
   , worldObservationFragment, worldObservationImports
   , worldBindingSymbol, worldBindingSessionVar, worldBindingScope, worldBindingGeneration, worldBindingRow, worldBindingRowFactCID
-  , WorldOriginalReference, worldOriginalReferenceFor, worldOriginalInputFor, NativeCoverage(CompleteNative), nativeCoverageContains
+  , WorldOriginalReference, worldOriginalReferenceFor, worldOriginalInputFor, NativeCoverage(CompleteNative), nativeCoverageContains, nativeFragmentGroups
   , worldBindingInterfaceArtifact, readWorldBindingInputs, worldInputsPrimaryIsEmpty, worldHasSelectedSource, worldHasSelectedPrimary, worldPrimaryKeysCoveredBy
   , WorldCellOperandInputs, readWorldCellOperandWithOwner, worldCellOperandExposure, WorldCellOperandExposure(..)
   , worldCellOperandBinding, worldCellOperandInterface, worldCellOperandBody, worldCellOperandPackages, worldCellOperandTypes, worldCellOperandCapturedInputs
@@ -420,7 +420,7 @@ import Tidepool.ExactScope
   ( ShippedSources(..), CanonicalInterfaceProof, CanonicalInterfaceAdmission(..), captureSourceOriginals, canonicalInterfaceInput, scopeCanonicalInterfaces
   , scopeSourceOriginalInterfaces, admittedInterfaceRequirements
   , validateCandidateCanonicalInterfaceProof, validateCandidateNativeCensus, captureCanonicalProofs, CanonicalInterfaceUse(..), canonicalProofInterfaceBytes, revalidateCanonicalProofInputs
-  , canonicalCertificateSha256, scopeModuleInterfaceProofs, canonicalSourceSha256, canonicalSourceImports, isSourceOriginal )
+  , canonicalCertificateSha256, scopeModuleInterfaceProofs, canonicalCoreArtifact, canonicalSourceSha256, canonicalSourceImports, isSourceOriginal )
 import Tidepool.ExecutionSource
   ( ExecutionSourceGraph(..), executionGraphSha256, ExecutionSourceIdentity(..)
   , ExecutionSourceFailure(..), ExecutionSourceValidationStage(..), ExecutionSourceInterfaceReason(..)
@@ -7758,10 +7758,10 @@ runCompileCycle selection cycleState retained incarnation timing requestIdentity
     let sourceOrder = [summary
           | ModuleNode _ summary <- flattenSCCs (topSortModuleGraph True modGraphRaw Nothing)
           , ms_hsc_src summary == HsSrcFile]
-    worldSources <- timeDetailPhase timing "ghc_setup" "world_source_selection" $ forM (pvWorldSources completedVariant) $ \(WorldSourceInputBasis {wsibSourceHeaders=headers,wsibFacts=facts,wsibAccumulated=privateInputs,wsibImports=imports,wsibPrefix=prefixImports}) -> do
+    worldSources <- timeDetailPhase timing "ghc_setup" "world_source_selection" $ forM (pvWorldSources completedVariant) $ \world -> do
       when (isJust (pvExactScope completedVariant)) (liftIO (throwIO WorldCellCorrupt))
       withHeldWorldSourceRefusal $
-        captureHeldWorldSourceSelection headers (not sourceReuseDisabled) facts privateInputs imports prefixImports
+        captureHeldWorldSourceSelection (not sourceReuseDisabled) world
           (matchedImportDriver matchedImports0) sourceObservation
     sourceSelection <- timeDetailPhase timing "ghc_setup" "exact_source_selection" $ case pvExactScope completedVariant of
       Nothing -> pure Nothing
@@ -13108,11 +13108,12 @@ verifyWorldSelection sources selected@(SourceSelectedOriginals _ evidence) =
     Left _ -> throwIO WorldCellUnavailable
     Right () -> pure (WorldSourceBasis sources (Just selected))
 
-captureHeldWorldSourceSelection :: WorldSourceHeaders -> Bool -> WorldInputFacts -> IORef HydratedInterfaceClosure
-  -> WorldImportBasis -> WorldPrefixLexicalOwners -> ParsedModule -> SourceGraphObservation
+captureHeldWorldSourceSelection :: Bool -> WorldSourceInputBasis -> ParsedModule -> SourceGraphObservation
   -> Ghc WorldSourceSelection
-captureHeldWorldSourceSelection headers reuse facts accumulated imported (WorldPrefixLexicalOwners prefixOwners) driverRoot
-    observation@(SourceGraphObservation graph _ _) = do
+captureHeldWorldSourceSelection reuse
+    WorldSourceInputBasis {wsibSourceHeaders=headers,wsibFacts=facts,wsibAccumulated=accumulated
+      ,wsibImports=imported,wsibPrefix=WorldPrefixLexicalOwners prefixOwners,wsibHydratedImports=hydrated}
+    driverRoot observation@(SourceGraphObservation graph _ _) = do
   environment <- getSession
   let ownerKey owner = (unitString (moduleUnit owner),moduleNameString (moduleName owner))
       home = unitString (homeUnitId (hsc_home_unit environment))
@@ -13136,10 +13137,32 @@ captureHeldWorldSourceSelection headers reuse facts accumulated imported (WorldP
       ("selected primary owners lack admitted source associations (first 16): " ++ show (take 16 unsupported))
     throwIO WorldCellUnsupported
   carriedOwners <- liftIO (mergeWorldLexicalOwners [importedOwners,prefixOwners])
-  if Set.null demanded then pure (WorldSourceSelection (WorldSourceBasis (worldNamespace headers) Nothing)
-      (snd (sourceEvidenceGraphFor carriedOwners carriedOwners graph)) imported Map.empty Nothing) else do
-    let typeEntries = worldImportTypeInputs imported
-        proofs = Map.mapMaybeWithKey (\key candidate -> case candidate of
+  -- A carried Original with partial native coverage can extend its own
+  -- roster from its admitted Core. Only actual lexical reach grants that
+  -- role. Do not add a source claim or borrow a physical source's closure.
+  let typeEntries = worldImportTypeInputs imported
+      typeEntry key = maybe (liftIO (throwIO (WorldInputsFailure WorldInputsCorrupt
+        "selected Original lost its exact TYPE owner"))) pure (Map.lookup key typeEntries)
+      lexical = reachedOwners (worldImportReach (worldImportSelection imported))
+      carried = [(key,artifact,proof)
+        | (key,AdmittedSourcelessOriginal _ artifact proof _) <- Map.toAscList
+            (Map.restrictKeys (worldImportCandidates imported) lexical)
+        , isJust (canonicalCoreArtifact proof)]
+  originals <- fmap catMaybes $ forM carried $ \(key,artifact,proof) -> do
+    entry <- typeEntry key
+    unless (worldTypeEntryArtifact entry == artifact) (liftIO (throwIO WorldCellCorrupt))
+    pure $ do
+      (_,coverage) <- worldOriginalInputFor facts (mi_module (worldTypeEntryInterface entry))
+      _ <- nativeFragmentGroups coverage
+      pure (proof,worldTypeEntryPackages entry)
+  let recover physical = liftIO $ captureCanonicalOriginalInputs (hexBytes (worldInputsProducer facts))
+        (CanonicalOriginalBatch hydrated originals : physical)
+  if Set.null demanded then do
+    canonical <- recover []
+    pure (WorldSourceSelection (WorldSourceBasis (worldNamespace headers) Nothing)
+      (snd (sourceEvidenceGraphFor carriedOwners carriedOwners graph)) imported Map.empty canonical)
+  else do
+    let proofs = Map.mapMaybeWithKey (\key candidate -> case candidate of
           PhysicalWorldImportCandidate _ _ proof (QualifiedWorldSource _) _ | key `Set.member` demanded -> Just proof
           _ -> Nothing) (worldImportCandidates imported)
     unless (demanded `Set.isSubsetOf` Map.keysSet proofs) $ liftIO $ do
@@ -13202,8 +13225,7 @@ captureHeldWorldSourceSelection headers reuse facts accumulated imported (WorldP
         unless complete (liftIO (throwIO WorldCellUnavailable))
         pure rows
     selectedPhysical <- forM (Map.toAscList (Map.restrictKeys proofs selectedKeys)) $ \(key,proof) -> do
-      entry <- maybe (liftIO (throwIO (WorldInputsFailure WorldInputsCorrupt
-        "validated physical source lost its exact TYPE owner"))) pure (Map.lookup key typeEntries)
+      entry <- typeEntry key
       pure (key,proof,entry)
     let evidence = current
           {dependencyCacheSafe=True,dependencySelectionComplete=True,dependencySources=sources,dependencyModules=modules
@@ -13226,10 +13248,9 @@ captureHeldWorldSourceSelection headers reuse facts accumulated imported (WorldP
       timing <- readTimingEnabled
       emitCount timing "world.cell.reused_source_qualifications" (toInteger (Set.size demanded))
     liftIO (accumulateHydratedInterfaces accumulated (hydratedExactInputs closure))
-    canonical <- liftIO $ captureCanonicalOriginalInputs (hexBytes (worldInputsProducer facts)) closure
-      [(proof,worldTypeEntryPackages entry) | (_,proof,entry) <- selectedPhysical]
-    pure (WorldSourceSelection sourceBasis imports
-      imported selectedProofs (Just canonical))
+    canonical <- recover [CanonicalOriginalBatch closure
+      [(proof,worldTypeEntryPackages entry) | (_,proof,entry) <- selectedPhysical]]
+    pure (WorldSourceSelection sourceBasis imports imported selectedProofs canonical)
 
 -- The logical module path and its canonical byte observation are paired at
 -- validation; their spellings need not coincide when a source path is aliased.
