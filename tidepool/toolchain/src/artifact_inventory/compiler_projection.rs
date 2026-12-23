@@ -1675,7 +1675,7 @@ impl SupportDraft {
             selected,
         } = self.compiler_inputs().merge(other.compiler_inputs())?;
         timing.advance("validate_carried_associations");
-        projection.validate_requirements(
+        validate_requirements(
             selected
                 .values()
                 .flat_map(|row| row.bindings().map(|(_, entry)| entry.as_ref())),
@@ -2018,9 +2018,7 @@ pub(crate) struct ProgramSupportDelta {
 pub(crate) struct CheckedProgramExtension<'a> {
     receiving: &'a CompilerSourceSupport,
     incoming: &'a CompilerSourceSupport,
-    projection: CompilerInputProjection,
-    selected: SelectedCompilerRows,
-    changed_owners: Vec<ExactModuleIdentity>,
+    elected: BTreeMap<&'a ExactModuleIdentity, &'a ResolvedCompilerRole>,
     promotion: bool,
     offers: Vec<IssuedNativeOffer>,
     new_offers: Vec<IssuedNativeOffer>,
@@ -2034,9 +2032,7 @@ impl CheckedProgramExtension<'_> {
         let Self {
             receiving,
             incoming,
-            projection,
-            selected,
-            changed_owners,
+            elected,
             promotion,
             offers,
             new_offers,
@@ -2047,7 +2043,7 @@ impl CheckedProgramExtension<'_> {
         crate::host_work::checkpoint()?;
         let artifacts = receiving.artifacts.append_admitted_custody(
             incoming.selected.iter().flat_map(|(owner, row)| {
-                let elected = selected.changed_owners.contains(owner);
+                let elected = elected.contains_key(owner);
                 row.bindings().map(move |(binding, entry)| {
                     let claim = if elected {
                         PayloadClaim::Selected(entry)
@@ -2075,13 +2071,19 @@ impl CheckedProgramExtension<'_> {
                 },
             )?
             .finish()?;
+        let mut selected = receiving.selected.as_ref().clone();
+        let mut changed_owners = Vec::with_capacity(elected.len());
+        for (owner, row) in elected {
+            selected.insert_incoming(owner.clone(), row.clone());
+            changed_owners.push(owner.clone());
+        }
         if promotion {
             native_availability =
                 native_availability.for_compiler_roles(selected.admitted_roles(), &artifacts)?;
         }
         Ok(ProgramSupportDelta {
             support: SupportDraft {
-                projection,
+                projection: receiving.projection.clone(),
                 artifacts,
                 native_fact_owner: Some(Arc::clone(&receiving.native_fact_owner)),
                 native_offers: offers.into(),
@@ -2667,8 +2669,10 @@ impl SelectedCompilerRows {
                         failure("native merge root lacks authenticated carrier facts")
                     })?;
                 let owner = &entry.descriptor.owner;
-                if let Some(row) = self.get(owner).filter(|row| row.original().is_some()) {
-                    let original = row.original().expect("selected Original").0;
+                if let Some((row, original)) = self
+                    .get(owner)
+                    .and_then(|row| row.original().map(|(binding, _)| (row, *binding)))
+                {
                     if issuer(owner) != origin || original.artifact != carrier.artifact {
                         continue;
                     }
@@ -3085,6 +3089,39 @@ impl SelectedCompilerRows {
     }
 }
 
+/// Check each edge against the interface actually selected for its target.
+/// Acquired rows and raw projection admission provide their own lookup.
+fn validate_requirements<'a>(
+    entries: impl IntoIterator<Item = &'a ArtifactEntry>,
+    interface: impl Fn(&ExactModuleIdentity) -> Option<&'a ArtifactEntry>,
+) -> Result<(), CompileError> {
+    for entry in entries {
+        for required in &entry.requirements {
+            let target = interface(required).ok_or_else(|| {
+                admission_failure(ArtifactInventoryFailure::MissingDependency {
+                    artifact: entry.descriptor.id,
+                    dependent: entry.descriptor.owner.clone(),
+                    required: required.clone(),
+                    dependency: ArtifactDependency::Interface,
+                })
+            })?;
+            if entry
+                .interface_seals
+                .get(required)
+                .is_some_and(|seal| target.descriptor.interface_sha256 != *seal)
+            {
+                return Err(admission_failure(
+                    ArtifactInventoryFailure::InterfaceSealMismatch {
+                        dependent: entry.descriptor.owner.clone(),
+                        required: required.clone(),
+                    },
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 impl SelectedCompilerRows {
     pub(super) fn get(&self, owner: &ExactModuleIdentity) -> Option<&ResolvedCompilerRole> {
         #[cfg(test)]
@@ -3120,11 +3157,8 @@ impl SelectedCompilerRows {
         }
     }
 
-    fn validate_dependencies(
-        &self,
-        projection: &CompilerInputProjection,
-    ) -> Result<(), CompileError> {
-        projection.validate_requirements(
+    fn validate_dependencies(&self) -> Result<(), CompileError> {
+        validate_requirements(
             self.compiler_entries().map(|(_, entry)| entry.as_ref()),
             |owner| self.get(owner).map(|row| row.interface().1.as_ref()),
         )
@@ -4016,7 +4050,7 @@ impl crate::declaration_context::RequestCompilerInputs {
             crate::host_work::checkpoint()?;
             // Canonical requirements remain obligations even when this owner's
             // selected Original has a different interface-use census.
-            projection.validate_requirements(
+            validate_requirements(
                 row.bindings().map(|(_, entry)| entry.as_ref()),
                 |required| reached.get(required).map(|row| row.interface().1.as_ref()),
             )?;
@@ -4148,7 +4182,7 @@ impl CompilerSourceSupport {
                     (canonical.binding, Arc::clone(&canonical.entry)),
                     Some((original.binding, Arc::clone(offer.original_acquisition()))),
                 )
-                .with_issued_roots(&offer)?
+                .with_issued_roots(offer)?
             } else {
                 ResolvedCompilerRole::from_issued_bindings(
                     (canonical.binding, Arc::clone(&canonical.entry)),
@@ -4201,7 +4235,7 @@ impl CompilerSourceSupport {
     }
 
     pub(crate) fn validate_dependencies(&self) -> Result<(), CompileError> {
-        self.selected.validate_dependencies(&self.projection)
+        self.selected.validate_dependencies()
     }
 
     /// A completed output authenticates each selected row here. Required TYPE
@@ -5167,8 +5201,8 @@ impl CompilerSourceSupport {
                 }
             }
         }
-        projection.validate_selected_requirements(&selected)?;
         let selected = SelectedCompilerRows::from_admitted(selected);
+        selected.validate_dependencies()?;
         let offered = offers.into_iter().collect::<Vec<_>>();
         let (offers, native_availability) = self.native_availability.for_support_roles(
             &offered,
@@ -5516,7 +5550,7 @@ impl CompilerSourceSupport {
         // those obligations against the exact combined rows; never census the
         // receiver's untouched roles or executable dependency graph.
         for support in incoming {
-            projection.validate_requirements(
+            validate_requirements(
                 support
                     .selected
                     .iter()
@@ -5572,15 +5606,12 @@ impl CompilerSourceSupport {
         &'a self,
         incoming: &'a Self,
     ) -> Result<CheckedProgramExtension<'a>, CompileError> {
-        let mut projection = self.projection.clone();
-        let mut selected = self.selected.as_ref().clone();
-        let mut home_units = self.selected.home_units.as_ref().clone();
-        let mut changed = BTreeSet::new();
+        let mut elected = BTreeMap::new();
         let mut promotion = false;
         for (owner, row) in incoming.selected.iter() {
             crate::host_work::checkpoint()?;
             let role = &incoming.projection.roles[owner];
-            if let Some(previous) = selected.get(owner) {
+            if let Some(previous) = self.selected.get(owner) {
                 promotion |= previous.original().is_none() && row.original().is_some();
                 if previous.interface().0.artifact != row.interface().0.artifact {
                     return Err(admission_failure(
@@ -5618,31 +5649,26 @@ impl CompilerSourceSupport {
                     }
                 }
             }
-            let issuer = match projection.roles.get(owner) {
+            let issuer = match self.projection.roles.get(owner) {
                 Some(previous) => CompilerInputProjection::choose_role(owner, previous, role)?,
                 None => CompilerRoleIssuer::Incoming,
             };
-            if matches!(issuer, CompilerRoleIssuer::Receiving) {
-                continue;
+            if matches!(issuer, CompilerRoleIssuer::Incoming) {
+                elected.insert(owner, row);
             }
-            projection.retain_role_selection(&SelectedCompilerRole {
-                owner,
-                role,
-                issuer,
-            });
-            if let ArtifactPayload::Canonical(interface) = &row.interface().1.payload {
-                home_units.extend(interface.home_units().iter().cloned());
-            }
-            selected.changed_owners.insert(owner.clone());
-            selected.rows.insert(owner.clone(), row.clone());
-            changed.insert(owner.clone());
         }
-        projection.validate_requirements(
+        validate_requirements(
             incoming
                 .selected
                 .iter()
                 .flat_map(|(_, row)| row.bindings().map(|(_, entry)| entry.as_ref())),
-            |owner| selected.get(owner).map(|row| row.interface().1.as_ref()),
+            |owner| {
+                elected
+                    .get(owner)
+                    .copied()
+                    .or_else(|| self.selected.get(owner))
+                    .map(|row| row.interface().1.as_ref())
+            },
         )?;
         let mut offers = self.native_offers.to_vec();
         let mut native_offer_facts = self.native_offer_facts.clone();
@@ -5669,13 +5695,10 @@ impl CompilerSourceSupport {
             | crate::declaration_context::NativeAvailabilityMerge::Changed(rows) => rows,
         };
         let native_closures = self.native_closures.append(&incoming.native_closures)?;
-        selected.home_units = Arc::new(home_units);
         Ok(CheckedProgramExtension {
             receiving: self,
             incoming,
-            projection,
-            selected,
-            changed_owners: changed.into_iter().collect(),
+            elected,
             promotion,
             offers,
             new_offers,
@@ -6436,14 +6459,7 @@ impl CompilerSourceSupport {
         output: &crate::declaration_context::OriginalCompilerInputs,
     ) -> Result<Self, CompileError> {
         let support = output.compiler_source_support();
-        support.projection.validate_selected_requirements(
-            &support
-                .selected
-                .rows
-                .iter()
-                .map(|(owner, row)| (owner.clone(), row.clone()))
-                .collect(),
-        )?;
+        support.validate_dependencies()?;
         Ok(support.clone())
     }
 
@@ -6563,7 +6579,7 @@ impl CompilerSourceSupport {
                 Ok((owner.clone(), row.with_issued_provenance(role)?))
             })
             .collect::<Result<BTreeMap<_, _>, CompileError>>()?;
-        projection.validate_requirements(
+        validate_requirements(
             selected
                 .values()
                 .flat_map(|row| row.bindings().map(|(_, entry)| entry.as_ref())),
@@ -6613,7 +6629,7 @@ impl CompilerSourceSupport {
         dependencies: &crate::declaration_context::CompilerDependencies,
     ) -> Result<FiniteSourceExtension, CompileError> {
         let supplied = Self::project_completed_output_visibility(selection, issued)?;
-        supplied.validate_dependencies(issued)?;
+        supplied.validate_dependencies()?;
         let incoming = issued.for_source_owners(&dependencies.owners());
         let selected = Self::source_import_rows(&supplied, &incoming)?;
         let availability = crate::declaration_context::RequestNativeAvailability::from_issued_rows(
@@ -7865,59 +7881,12 @@ impl CompilerInputProjection {
         artifacts: CompilerRolePayloads<'_>,
     ) -> Result<BTreeMap<ExactModuleIdentity, Arc<ArtifactEntry>>, CompileError> {
         let selected = self.associated_entries(&artifacts)?;
-        self.validate_requirements(selected.values().map(Arc::as_ref), |owner| {
+        validate_requirements(selected.values().map(Arc::as_ref), |owner| {
             artifacts
-                .get(&self.roles[owner].interface())
+                .get(&self.roles.get(owner)?.interface())
                 .map(Arc::as_ref)
         })?;
         Ok(selected)
-    }
-    fn validate_requirements<'a>(
-        &self,
-        entries: impl IntoIterator<Item = &'a ArtifactEntry>,
-        interface: impl Fn(&ExactModuleIdentity) -> Option<&'a ArtifactEntry>,
-    ) -> Result<(), CompileError> {
-        for entry in entries {
-            for required in &entry.requirements {
-                self.roles.get(required).ok_or_else(|| {
-                    admission_failure(ArtifactInventoryFailure::MissingDependency {
-                        artifact: entry.descriptor.id,
-                        dependent: entry.descriptor.owner.clone(),
-                        required: required.clone(),
-                        dependency: ArtifactDependency::Interface,
-                    })
-                })?;
-                if entry.interface_seals.get(required).is_some_and(|seal| {
-                    interface(required)
-                        .expect("associated canonical interface")
-                        .descriptor
-                        .interface_sha256
-                        != *seal
-                }) {
-                    return Err(admission_failure(
-                        ArtifactInventoryFailure::InterfaceSealMismatch {
-                            dependent: entry.descriptor.owner.clone(),
-                            required: required.clone(),
-                        },
-                    ));
-                }
-            }
-        }
-        Ok(())
-    }
-
-    /// Acquired rows retain their authentication when chosen whole. Only the
-    /// dependency relationship can change when independently admitted sets join.
-    fn validate_selected_requirements(
-        &self,
-        selected: &BTreeMap<ExactModuleIdentity, ResolvedCompilerRole>,
-    ) -> Result<(), CompileError> {
-        self.validate_requirements(
-            selected
-                .values()
-                .map(|row| row.compiler_binding().1.as_ref()),
-            |owner| selected.get(owner).map(|row| row.interface().1.as_ref()),
-        )
     }
 
     pub(crate) fn validate_associations(&self, view: &ArtifactView) -> Result<(), CompileError> {
@@ -8135,7 +8104,7 @@ impl CompilerSourceSupport {
         right: &CompilerSourceSupport,
     ) -> Result<CompilerSourceSupport, CompileError> {
         let inputs = left.compiler_inputs().merge(right.compiler_inputs())?;
-        inputs.projection.validate_requirements(
+        validate_requirements(
             inputs
                 .selected
                 .values()
@@ -12534,8 +12503,14 @@ mod tests {
             &mut validation,
         )
         .unwrap();
+        type_query_work::take();
         let actual =
             CompilerSourceSupport::close_complete_output(completed.compiler_inputs()).unwrap();
+        assert_eq!(
+            type_query_work::take().cloned_rows,
+            0,
+            "validate the acquired rows in place"
+        );
         assert!(actual.artifacts.selected_native_groups().is_empty());
         assert_eq!(
             actual.recorded_input_decisions()[owner]
