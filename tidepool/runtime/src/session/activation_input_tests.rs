@@ -6786,27 +6786,29 @@ fn durable_activation_binding_retains_private_authored_source_after_retirement_a
         2,
         Some(protocol_original.clone()),
     );
-    let selected_sources =
-        |selection: &tidepool_codegen::prepared_program::SourceDomainSelection| {
-            selection
-                .inherited()
-                .iter()
-                .map(|(binder, lease)| {
-                    (
-                        binder.clone(),
-                        tidepool_codegen::binding_table::SourceLeaseKey {
-                            instance: lease.instance(),
-                            value: lease.value(),
-                        },
-                        lease.handle(),
-                    )
-                })
-                .collect::<Vec<_>>()
-        };
+    use tidepool_codegen::prepared_program::{
+        NativeDomainSelection, NativeInstanceLease, ScopedNativeExport, SourceInstanceLease,
+    };
+    fn selected_home_sources(
+        selection: &NativeDomainSelection,
+    ) -> impl Iterator<Item = (&ScopedNativeExport, &SourceInstanceLease)> {
+        selection
+            .roots()
+            .iter()
+            .filter_map(|(slot, lease)| match lease {
+                NativeInstanceLease::Home(home) => Some((slot, home)),
+                NativeInstanceLease::Package(_) => None,
+            })
+    }
+    let selected_sources = |selection: &NativeDomainSelection| {
+        selected_home_sources(selection)
+            .map(|(slot, home)| (*slot, home.binder().clone(), home.instance(), home.handle()))
+            .collect::<Vec<_>>()
+    };
     let parent_selection = resident
         .state
         .bindings()
-        .source_domain_selection_in(resident.state.scope_tree(), resident.public_source.scope())
+        .native_domain_selection_in(resident.state.scope_tree(), resident.public_source.scope())
         .unwrap();
     assert_eq!(resident.state.lib().scope_tip(ScopeId::ROOT), Generation(0));
     let durable_ceiling = recovery.state().allocation_ceiling;
@@ -6853,24 +6855,25 @@ fn durable_activation_binding_retains_private_authored_source_after_retirement_a
     let before_selection = resident
         .state
         .bindings()
-        .source_domain_selection_in(resident.state.scope_tree(), public)
+        .native_domain_selection_in(resident.state.scope_tree(), public)
         .unwrap();
-    let physical_sources =
-        |selection: &tidepool_codegen::prepared_program::SourceDomainSelection| {
-            let mut rows = selected_sources(selection)
-                .into_iter()
-                .map(|(binder, key, handle)| (binder.source, key, handle))
-                .collect::<Vec<_>>();
-            rows.sort_by(|left, right| (&left.0, &left.1).cmp(&(&right.0, &right.1)));
-            rows
-        };
+    let physical_sources = |selection: &NativeDomainSelection| {
+        let mut rows = selected_sources(selection)
+            .into_iter()
+            .map(|(slot, binder, instance, handle)| {
+                ((slot.binding, slot.value, binder), instance, handle)
+            })
+            .collect::<Vec<_>>();
+        rows.sort_by(|left, right| (&left.0, &left.1).cmp(&(&right.0, &right.1)));
+        rows
+    };
     assert_eq!(
         physical_sources(&before_selection),
         physical_sources(&parent_selection)
     );
-    for (binder, lease) in before_selection.inherited() {
+    for (slot, lease) in selected_home_sources(&before_selection) {
         assert_eq!(
-            binder.domain,
+            slot.domain,
             before_selection
                 .domain_for_owner(before_selection.current(), lease.owner())
                 .unwrap()
@@ -6912,10 +6915,9 @@ fn durable_activation_binding_retains_private_authored_source_after_retirement_a
         .product()
         .home_code_owner();
     assert_eq!(private_owner.module, private_declaration);
-    assert!(before_selection
-        .inherited()
-        .values()
-        .all(|lease| lease.owner() != &private_owner));
+    assert!(
+        selected_home_sources(&before_selection).all(|(_, lease)| lease.owner() != &private_owner)
+    );
     assert_eq!(
         before_selection
             .domain_for_owner(before_selection.current(), &private_owner)
@@ -7060,7 +7062,7 @@ fn durable_activation_binding_retains_private_authored_source_after_retirement_a
     let selection = resident
         .state
         .bindings()
-        .source_domain_selection_in(resident.state.scope_tree(), public)
+        .native_domain_selection_in(resident.state.scope_tree(), public)
         .unwrap();
     assert_eq!(selection.current(), before_selection.current());
     assert_eq!(

@@ -851,14 +851,58 @@ mod tests {
 
     #[test]
     fn linked_dependencies_select_instances_while_unrelated_roots_preserve_reuse() {
+        check_linked_dependencies(
+            package_bytes(b"first-dependency", [3; 32]),
+            package_bytes(b"changed-dependency", [3; 32]),
+            |wire| {
+                tidepool_repr::native_code::NativeCodeBody::Package(
+                    PackageGroupCode::admit(
+                        PackageCodeOwner {
+                            unit: "fixture".into(),
+                            module: "LinkedConsumer".into(),
+                            compiler_sha256: [1; 32],
+                            profile_sha256: [2; 32],
+                            interface_sha256: [3; 32],
+                            defining_version_sha256: [4; 32],
+                        },
+                        testing::projected_group(wire, 1).unwrap(),
+                    )
+                    .unwrap(),
+                )
+            },
+        );
+    }
+
+    #[test]
+    fn equal_home_fragments_keep_both_certificate_choices_in_one_graph_and_domain() {
+        use tidepool_repr::execution_schema::CertifiedGroupCode;
+        use tidepool_repr::native_code::NativeCodeBody;
+
+        // Only the child's original certificate differs. The consumer and
+        // both byte-identical producers have the same binder and ordinal as
+        // their respective counterparts.
+        let provider = |certificate| home_image(fixture_wire(b"same"), home_owner(certificate), 3);
+        check_linked_dependencies(provider(1), provider(2), |wire| {
+            let mut owner = home_owner(3);
+            owner.module = "LinkedConsumer".into();
+            NativeCodeBody::Home(
+                CertifiedGroupCode::admit(owner, testing::projected_group(wire, 1).unwrap())
+                    .unwrap(),
+            )
+        });
+    }
+
+    fn check_linked_dependencies(
+        first_provider: Arc<PreparedNativeCode>,
+        next_provider: Arc<PreparedNativeCode>,
+        consumer: impl FnOnce(WireProgram) -> tidepool_repr::native_code::NativeCodeBody,
+    ) {
         use tidepool_repr::execution_schema::InventoryOperation;
         use tidepool_repr::native_code::{
-            NativeCodeBody, NativeCodeComponent, NativeCodePlan, NativeCodePlanImport,
+            NativeCodeComponent, NativeCodePlan, NativeCodePlanImport,
         };
 
-        let first_provider = fixture_bytes(b"first-dependency").0;
-        let next_provider = fixture_bytes(b"changed-dependency").0;
-        let unrelated = fixture_bytes(b"unrelated-acquisition").0;
+        let unrelated = package_bytes(b"unrelated-acquisition", [3; 32]);
         let mut wire = testing::wire_program();
         let Group::NonRecursive(top) = &mut wire.bindings[0] else {
             unreachable!()
@@ -876,52 +920,41 @@ mod tests {
             callee: Atom::Ref(ValueRef::Global(GlobalId(0))),
             signature: SignatureId(0),
         };
-        let body = NativeCodeBody::Package(
-            PackageGroupCode::admit(
-                PackageCodeOwner {
-                    unit: "fixture".into(),
-                    module: "LinkedConsumer".into(),
-                    compiler_sha256: [1; 32],
-                    profile_sha256: [2; 32],
-                    interface_sha256: [3; 32],
-                    defining_version_sha256: [4; 32],
-                },
-                testing::projected_group(wire, 1).unwrap(),
-            )
-            .unwrap(),
-        );
+        let body = consumer(wire);
         let registry = ImageRegistry::new();
-        let prepare = |provider: &Arc<PreparedNativeCode>, with_unrelated: bool| {
-            let mut plans = vec![NativeCodePlan {
-                body: body.clone(),
-                imports: vec![NativeCodePlanImport::External {
-                    code: provider.code().clone(),
-                    value: ValueId(0),
-                }],
-            }];
-            let roots = if with_unrelated {
-                plans.push(NativeCodePlan {
+        let plan = |provider: &PreparedNativeCode| NativeCodePlan {
+            body: body.clone(),
+            imports: vec![NativeCodePlanImport::External {
+                code: provider.code().clone(),
+                value: ValueId(0),
+            }],
+        };
+        let prepare = |plans: &[NativeCodePlan], roots: &[usize]| {
+            NativeCodeComponent::link(plans, roots, &InventoryOperation::new(Default::default()))
+                .unwrap()
+                .into_iter()
+                .map(|linked| {
+                    registry
+                        .prepare_without_literal_imports(&linked)
+                        .unwrap()
+                        .unwrap()
+                })
+                .collect::<Vec<_>>()
+        };
+        let first = prepare(&[plan(&first_provider)], &[0]).remove(0);
+        let [changed, _, repeated] = prepare(
+            &[
+                plan(&first_provider),
+                plan(&next_provider),
+                NativeCodePlan {
                     body: unrelated.code().body().clone(),
                     imports: vec![],
-                });
-                vec![1, 0]
-            } else {
-                vec![0]
-            };
-            let mut linked = NativeCodeComponent::link(
-                &plans,
-                &roots,
-                &InventoryOperation::new(Default::default()),
-            )
-            .unwrap();
-            registry
-                .prepare_without_literal_imports(&linked.pop().unwrap())
-                .unwrap()
-                .unwrap()
-        };
-        let first = prepare(&first_provider, false);
-        let repeated = prepare(&first_provider, true);
-        let changed = prepare(&next_provider, false);
+                },
+            ],
+            &[1, 2, 0],
+        )
+        .try_into()
+        .unwrap_or_else(|_| panic!("the three requested roots"));
         assert!(Arc::ptr_eq(&first, &repeated));
         assert!(!Arc::ptr_eq(&first, &changed));
         // Dependency images expose definitions, not host invocation entries.
@@ -1052,6 +1085,17 @@ mod tests {
                 .instance(),
             next.leases[0].instance()
         );
+        let observed = table.native_domain_selection_in(&tree, scope).unwrap();
+        assert_eq!(observed.roots().len(), 2);
+        for (code, expected) in [(&first, instance), (&changed, next.leases[0].instance())] {
+            let export = crate::prepared_program::ScopedNativeExport {
+                domain: observed.current(),
+                binding: code.code().id(),
+                value: ValueId(0),
+            };
+            assert_eq!(observed.roots()[&export].instance(), expected);
+        }
+        drop(observed);
         for programs in [&installed.programs, &next.programs] {
             let returned = machine
                 .run_entry_retained(

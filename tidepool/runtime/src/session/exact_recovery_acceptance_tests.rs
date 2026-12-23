@@ -570,7 +570,7 @@ fn materialization_retraction_attaches_authored_owner_before_publication() {
     let session = &mut world.resident.state;
     let selection = session
         .bindings()
-        .source_domain_selection_in(session.scope_tree(), private)
+        .native_domain_selection_in(session.scope_tree(), private)
         .unwrap();
     assert_eq!(
         selection
