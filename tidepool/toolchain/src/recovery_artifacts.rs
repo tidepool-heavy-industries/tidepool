@@ -3466,7 +3466,11 @@ impl<'a, 'validation> ValidatedCertifiedProducts<'a, 'validation> {
                 (validation.hash_bytes - before.hash_bytes) as usize,
                 (validation.written_bytes - before.written_bytes) as usize,
             );
-            let certification_sha256 = validation.digest(product.certification_bytes());
+            let certification_sha256 = product
+                .original_native()
+                .descriptor()
+                .certification_sha256
+                .ok_or(RecoveryArtifactError::InvalidReference)?;
             let certification_path = certified_owners_path(&certification_sha256);
             materialize_copy_with_validation(
                 &root.join(&certification_path),
@@ -3516,7 +3520,11 @@ impl<'a, 'validation> ValidatedCertifiedProducts<'a, 'validation> {
         let mut refs = Vec::with_capacity(self.products.len());
         for (product, interface) in self.products.iter().zip(&self.interfaces) {
             let owner = &product.owner;
-            let certification_sha256 = validation.digest(product.certification_bytes());
+            let certification_sha256 = product
+                .original_native()
+                .descriptor()
+                .certification_sha256
+                .ok_or(RecoveryArtifactError::InvalidReference)?;
             let parts = crate::certified_products::split_fragment_receipt(
                 product.certification_bytes(),
                 &validation.inventory,
