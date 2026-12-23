@@ -3796,7 +3796,7 @@ mod world_component_controls {
         // can legitimately need a fresh selection from the same module.
         session.execute(
             "world_warm_emission",
-            "segmentRecord (plannedCall 1)",
+            "say (tshow (plannedCall 1))",
             CellDeclarationExpectation::Total(0),
             AuthorityChecks::NativeEmissionOwnersAbsent(&old_owners),
             &imports,
