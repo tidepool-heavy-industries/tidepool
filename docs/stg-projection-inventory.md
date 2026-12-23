@@ -421,11 +421,14 @@ relocatable labels, and rejects primitive/foreign calls without a wire/native
 contract. Validated projection can therefore be broader than connected native
 execution. Haskell projects `RaiseOp` as `NoSuccess`, and uses demand evidence
 with the actual prepared entry arity to mark only saturated bottoming calls.
-The focused prepared-STG test checks named bottoming callees with exact
-`[Int64, Float64]` tuple, unary `Int64`, and `Void` entry/call signatures. Its
-partial-call assertion uses a test-local prepared-STG variant because CorePrep
-eta-expands the source PAP; it does not claim a source-retained partial
-`StgApp` or synthetic `LFUnknown` negative coverage. See
+The prepared-STG test checks saturated calls with a unary `LiftedRef`, an
+unboxed `[Int64, Float64]` tuple and a `Void` argument. In
+[`RaiseContract.hs`](../bridge/haskell/test-prepared-stg/RaiseContract.hs), a
+`case` returns either an unknown function or a partial application of
+`bottomingBinary`. GHC keeps the one-argument `StgApp` in the second branch.
+Projection must return a lifted value there and preserve `NoSuccess` at
+saturation. Substituting that thunk for a unary function of the same Haskell
+type must fail the declaring interface's entry check. See
 [`ExecutionProjection.hs`](../bridge/haskell/src/Tidepool/ExecutionProjection.hs) and
 [`RecoveredBodyTest.hs`](../bridge/haskell/test-prepared-stg/RecoveredBodyTest.hs).
 

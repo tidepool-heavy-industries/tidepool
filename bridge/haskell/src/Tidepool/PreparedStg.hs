@@ -615,10 +615,10 @@ acquireTypedBindings entries workers defining selected preparation env owner loc
   acquireBindingsWithScope resolver timing entries env owner location dataTyCons
     rewritten preparation ownedSiblings sites preparedSites graph rejections carrier dependencies census
 
--- | An exact subset can reference other external tops in its defining module.
--- Admit only those free Ids to GHC's preparation scope; they remain dependency
--- edges for recovery, not supplied definitions. Complete source modules never
--- use this scope extension, so missing source definitions still fail lint.
+-- | Each HOME component can reference other external tops in its defining
+-- module, even when all components are requested. Admit only those free Ids
+-- to GHC's preparation scope. They remain dependency edges. Direct drivers
+-- keep their original scope so missing definitions still fail lint.
 recoveredSubsetScope :: Module -> [CoreBind] -> [Id]
 recoveredSubsetScope owner bindings =
   filter (not . (`elemVarSet` supplied))
