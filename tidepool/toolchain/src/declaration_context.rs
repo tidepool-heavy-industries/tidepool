@@ -19908,18 +19908,17 @@ pub(crate) fn certified_product_artifact_entries(
     let mut reused_originals = 0;
     let original_entry_work_start = validation.inventory.work_usage().ok().map(|work| work.0);
     for product in products {
-        let entry =
-            match view.retained_original_entry_with_validation(producer, product, validation)? {
-                Some(entry) => {
-                    reused_originals += 1;
-                    entry
-                }
-                None => Arc::new(ArtifactEntry::original_with_validation(
-                    producer,
-                    product.clone(),
-                    validation,
-                )?),
-            };
+        let entry = match view.retained_original_entry(producer, product)? {
+            Some(entry) => {
+                reused_originals += 1;
+                entry
+            }
+            None => Arc::new(ArtifactEntry::original_with_validation(
+                producer,
+                product.clone(),
+                validation,
+            )?),
+        };
         entries.push(entry);
     }
     if let (Some(before), Ok((after, _))) =
@@ -38941,7 +38940,7 @@ let selection = crate::certified_products::CertifiedSourceSelection::from_compil
                 packages,
                 seal,
             )
-            .with_execution_source_with_validation(graph, &mut validation)
+            .with_execution_source(graph)
             .unwrap(),
             producer,
         );
@@ -41376,7 +41375,7 @@ let selection = crate::certified_products::CertifiedSourceSelection::from_compil
         )
         .with_module_interface(product.module_interface().clone())
         .unwrap()
-        .with_execution_source_with_validation(graph.clone(), &mut validation)
+        .with_execution_source(graph.clone())
         .unwrap();
         let product = crate::certified_products::certify_original_draft_with_validation(
             product,

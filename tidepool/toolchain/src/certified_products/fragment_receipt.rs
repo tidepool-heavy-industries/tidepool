@@ -4,7 +4,7 @@
 
 use super::*;
 
-const VERSION: u64 = 8;
+const VERSION: u64 = 9;
 const TAG: &str = "TPHOMEOWNERS";
 
 pub(crate) struct FragmentReceiptParts {

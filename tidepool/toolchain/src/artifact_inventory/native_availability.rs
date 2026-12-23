@@ -2988,10 +2988,6 @@ impl UnissuedNativeOffer {
                 let ArtifactPayload::Original(product) = &entry.payload else {
                     return Err(failure("offer row payload is not an Original"));
                 };
-                product
-                    .original_native()
-                    .validate_package_interfaces(validation)
-                    .map_err(|error| CompileError::CompilerEvidence(Box::new(error)))?;
                 available.insert(*id, product);
             }
             let mut inventory = crate::certified_products::OriginalValidationInventory::selected(
@@ -3071,10 +3067,6 @@ impl CheckedNativeAvailability {
                             [usize; 4],
                         )>(1)
                         .map_err(|error| evidence(error.into()))?;
-                    product
-                        .original_native()
-                        .validate_package_interfaces(validation)
-                        .map_err(evidence)?;
                     available.insert(*id, product);
                 }
             }

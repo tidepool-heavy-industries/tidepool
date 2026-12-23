@@ -2704,7 +2704,7 @@ fn direct_partial_original_and_new_retained_group_link_in_one_target() {
     };
     let (_, physical, _) = run(&primary, "Module.hs", 154);
     let (retained, issued, published) = run(&primary, "Other.hs", 155);
-    assert_eq!(physical.owner(), issued.owner());
+    assert_eq!(physical.artifact_id(), issued.artifact_id());
     let scratch = test_support::compiler_input_directory().unwrap();
     let restored = Arc::new(test_support::restore_context(
         &retained,
@@ -2723,7 +2723,7 @@ fn direct_partial_original_and_new_retained_group_link_in_one_target() {
     assert!(issued.is_retained_by(restored.artifact_view()));
     for (ctx, generation) in [(&restored, 156), (&retained, 157), (&published, 158)] {
         let (_, repeated, _) = run(ctx, "Other.hs", generation);
-        assert_eq!(issued.owner(), repeated.owner());
+        assert_eq!(issued.artifact_id(), repeated.artifact_id());
     }
 }
 

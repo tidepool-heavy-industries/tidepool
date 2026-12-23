@@ -417,11 +417,37 @@ impl PackageInterfaceCustody {
         })
     }
 
+    /// Verify a complete native delivery. Direct import roots are authenticated
+    /// separately and can name different modules (for example a reexport).
+    pub(super) fn check_seals(
+        &self,
+        expected: &BTreeMap<(String, String), [u8; 32]>,
+    ) -> CertResult<()> {
+        if self.interfaces.len() != expected.len() {
+            return Err(CertificationError::Mismatch(
+                "package interface custody roster",
+            ));
+        }
+        for ((owner, token), (key, digest)) in self.interfaces.iter().zip(expected) {
+            crate::host_work::checkpoint().map_err(CertificationError::Interrupted)?;
+            if owner != key || token.sha256() != digest {
+                return Err(CertificationError::Mismatch(
+                    "package interface witness custody",
+                ));
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn select(
         &self,
         expected: &BTreeMap<(String, String), [u8; 32]>,
         validation: &mut PackageInterfaceValidation,
     ) -> CertResult<Self> {
+        if self.interfaces.len() == expected.len() {
+            self.check_seals(expected)?;
+            return Ok(self.clone());
+        }
         let mut interfaces = BTreeMap::new();
         for (owner, seal) in expected {
             crate::host_work::checkpoint().map_err(CertificationError::Interrupted)?;

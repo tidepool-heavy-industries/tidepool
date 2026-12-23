@@ -2027,8 +2027,7 @@ impl Record {
         verified
             .certification()
             .check_candidate_packages(&packages)?;
-        let package_interfaces = verified.package_interfaces().clone();
-        let (original, _) = verified.into_original()?;
+        let (original, _, package_interfaces) = verified.into_original()?;
         if !self.matches(
             original.owner(),
             &canonical,
@@ -3391,12 +3390,14 @@ pub(crate) mod tests {
         }
 
         pub(super) fn original(&self) -> CertifiedRecoveryProduct {
-            let (draft, _) = self.verified().into_original().unwrap();
-            crate::certified_products::certify_original_draft_with_validation(
-                draft,
+            crate::certified_products::certify_recovery_products_with_validation(
+                vec![self.verified()],
                 &mut PackageInterfaceValidation::default(),
             )
             .unwrap()
+            .pop()
+            .unwrap()
+            .product
         }
 
         pub(super) fn with_original_at(

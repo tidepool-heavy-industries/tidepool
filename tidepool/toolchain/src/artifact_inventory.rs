@@ -11021,11 +11021,10 @@ impl ArtifactView {
     }
     /// Reuse only this view's exact completed native carrier. Demand and graph
     /// closure remain the admission owner's responsibility for each consumer.
-    pub(crate) fn retained_original_entry_with_validation(
+    pub(crate) fn retained_original_entry(
         &self,
         producer: [u8; 32],
         product: &CertifiedRecoveryProduct,
-        validation: &mut crate::recovery_artifacts::PackageInterfaceValidation,
     ) -> Result<Option<Arc<ArtifactEntry>>, CompileError> {
         let native = product.original_native();
         if !native.matches_original(product) {
@@ -11070,10 +11069,6 @@ impl ArtifactView {
         if product.module_interface().producer_sha256() != producer {
             return Err(failure("native product has another canonical producer"));
         }
-        crate::certified_products::original_execution_source_digest_with_validation(
-            product, validation,
-        )
-        .map_err(|error| CompileError::CompilerEvidence(Box::new(error)))?;
         Ok(Some(existing))
     }
 

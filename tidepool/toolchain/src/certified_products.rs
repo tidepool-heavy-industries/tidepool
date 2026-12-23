@@ -2579,7 +2579,6 @@ pub(crate) struct OriginalNativeWitness {
     group_positions: BTreeMap<u32, usize>,
     sources: Vec<CachedHomeOwner>,
     interface_requirements: BTreeMap<(String, String), [u8; 32]>,
-    packages: BTreeMap<(String, String), PackageInterfaceWitness>,
     package_interfaces: PackageInterfaceCustody,
     native_requirements: CertifiedNativeRequirements,
     inventory: crate::artifact_inventory::NativeInventoryFacts,
@@ -2603,13 +2602,6 @@ impl OriginalNativeWitness {
 
     pub(crate) fn package_interfaces(&self) -> &PackageInterfaceCustody {
         &self.package_interfaces
-    }
-    pub(crate) fn validate_package_interfaces(
-        &self,
-        validation: &mut PackageInterfaceValidation,
-    ) -> CertResult<()> {
-        self.package_interfaces
-            .bind_witnesses(&self.packages, validation)
     }
     pub(crate) fn inventory_facts(&self) -> &crate::artifact_inventory::NativeInventoryFacts {
         &self.inventory
@@ -2848,20 +2840,7 @@ fn retain_authenticated_original_native(
         native_owners,
         native_group_ordinals: native_requirements.group_ordinals.clone(),
     };
-    validation
-        .inventory
-        .reserve::<((String, String), [u8; 32])>(witness.packages.len())?;
-    for owner in witness.packages.keys() {
-        validation
-            .inventory
-            .charge(owner.0.len().saturating_add(owner.1.len()))?;
-    }
-    let expected = witness
-        .packages
-        .iter()
-        .map(|(owner, witness)| (owner.clone(), witness.sha256))
-        .collect();
-    let package_interfaces = interfaces.select(&expected, validation)?;
+    let package_interfaces = interfaces.select(&witness.packages, validation)?;
     let canonical = product
         .module_interface()
         .ok_or(CertificationError::Mismatch("original canonical companion"))?;
@@ -2880,7 +2859,6 @@ fn retain_authenticated_original_native(
         group_positions,
         sources: witness.sources.into_values().collect(),
         interface_requirements: witness.interface_requirements,
-        packages: witness.packages,
         package_interfaces,
         native_requirements,
         inventory,
@@ -10217,63 +10195,10 @@ fn package_owner_witness<'a>(
     Ok(witness)
 }
 
-#[cfg(test)]
-fn check_direct_package_agreement(
-    sidecar: &[u8],
-    owner: &CachedHomeOwner,
-    packages: &BTreeMap<(String, String), PackageInterfaceWitness>,
-) -> CertResult<()> {
-    check_direct_package_agreement_with_validation(
-        sidecar,
-        owner,
-        packages,
-        &mut PackageInterfaceValidation::default(),
-    )
-}
-
-fn check_direct_package_agreement_with_validation(
-    sidecar: &[u8],
-    owner: &CachedHomeOwner,
-    packages: &BTreeMap<(String, String), PackageInterfaceWitness>,
-    validation: &mut PackageInterfaceValidation,
-) -> CertResult<()> {
-    let roots = crate::recovery_artifacts::validate_package_imports_with_validation(
-        sidecar,
-        &owner.unit,
-        &owner.module,
-        &owner.skinny_iface_sha256,
-        Path::new("module-package-imports.cbor"),
-        validation,
-    )
-    .map_err(|_| CertificationError::Mismatch("direct package import witness"))?;
-    for (key, (path, digest)) in roots {
-        if let Some(witness) = packages.get(&key) {
-            if witness.selected_path != path || hex(&witness.sha256) != digest {
-                return Err(CertificationError::Mismatch(
-                    "direct package/receipt selection",
-                ));
-            }
-        }
-    }
-    Ok(())
-}
-
-fn check_direct_package_agreement_with_custody(
-    sidecar: &[u8],
-    owner: &CachedHomeOwner,
-    packages: &BTreeMap<(String, String), PackageInterfaceWitness>,
-    custody: &PackageInterfaceCustody,
-    sidecar_custody: &PackageInterfaceCustody,
-    validation: &mut PackageInterfaceValidation,
-) -> CertResult<()> {
-    custody.bind_witnesses(packages, validation)?;
-    check_direct_package_roots(sidecar, owner, packages, sidecar_custody, validation)
-}
-
 fn check_direct_package_roots(
     sidecar: &[u8],
     owner: &CachedHomeOwner,
-    packages: &BTreeMap<(String, String), PackageInterfaceWitness>,
+    packages: &impl PackageInterfaceLookup,
     sidecar_custody: &PackageInterfaceCustody,
     validation: &mut PackageInterfaceValidation,
 ) -> CertResult<()> {
@@ -10297,12 +10222,12 @@ fn check_direct_package_roots(
 
 fn check_package_selection_agreement(
     roots: &crate::recovery_artifacts::ValidatedPackageImports,
-    packages: &BTreeMap<(String, String), PackageInterfaceWitness>,
+    packages: &impl PackageInterfaceLookup,
 ) -> CertResult<()> {
     for (key, (_, digest)) in roots.roots() {
         if packages
-            .get(key)
-            .is_some_and(|witness| &hex(&witness.sha256) != digest)
+            .lookup(key)
+            .is_some_and(|witness| &hex(witness.sha256()) != digest)
         {
             return Err(CertificationError::Mismatch(
                 "direct package/receipt selection",
@@ -10429,7 +10354,9 @@ pub(crate) struct HomeCertification {
     groups: Vec<HomeFragment>,
     sources: BTreeMap<(String, String, ModuleVersion), CachedHomeOwner>,
     interface_requirements: BTreeMap<(String, String), [u8; 32]>,
-    packages: BTreeMap<(String, String), PackageInterfaceWitness>,
+    // A compiler's output path expires with the request. The owner and
+    // digest specify exactly which immutable interface each fragment needs.
+    packages: BTreeMap<(String, String), [u8; 32]>,
 }
 
 impl HomeCertification {
@@ -10756,17 +10683,11 @@ fn encode_home_witness_with_operation(
                 .ok_or(CertificationError::Receipt("home size"))?,
         )?;
     }
-    for ((unit, module), package) in &witness.packages {
-        operation.reserve::<Value>(8)?;
-        operation.charge(
-            unit.len()
-                .checked_add(module.len())
-                .and_then(|size| size.checked_add(package.selected_path.as_os_str().len()))
-                .and_then(|size| size.checked_add(64))
-                .ok_or(CertificationError::Receipt("package size"))?,
-        )?;
-    }
-    for (unit, module) in witness.interface_requirements.keys() {
+    for (unit, module) in witness
+        .packages
+        .keys()
+        .chain(witness.interface_requirements.keys())
+    {
         operation.reserve::<Value>(8)?;
         operation.charge(
             unit.len()
@@ -10782,26 +10703,7 @@ fn encode_home_witness_with_operation(
             ModuleProductCoverage::Selected => "selected",
         }),
         value_array(witness.sources.values().map(value_home)),
-        value_array(
-            witness
-                .packages
-                .iter()
-                .map(|((unit, module), package)| {
-                    Ok(value_array([
-                        value_text(unit),
-                        value_text(module),
-                        value_text(
-                            package
-                                .selected_path
-                                .to_str()
-                                .ok_or(CertificationError::Mismatch("package witness path"))?
-                                .to_owned(),
-                        ),
-                        value_text(hex(&package.sha256)),
-                    ]))
-                })
-                .collect::<CertResult<Vec<_>>>()?,
-        ),
+        encode_interface_requirements(&witness.packages),
     ];
     fields.push(
         witness
@@ -10909,33 +10811,10 @@ fn decode_home_witness_with_operation(
             return Err(CertificationError::Receipt("duplicate source owner"));
         }
     }
-    let mut packages = BTreeMap::new();
     if array(&row[3])?.len() > PACKAGE_LIMIT {
         return Err(CertificationError::Receipt("package count"));
     }
-    for package in array(&row[3])? {
-        let fields = sized(package, 4)?;
-        let key = (
-            string(&fields[0])?.to_owned(),
-            string(&fields[1])?.to_owned(),
-        );
-        let selected_path = PathBuf::from(string(&fields[2])?);
-        if key.0.is_empty()
-            || key.1.is_empty()
-            || !selected_path.is_absolute()
-            || packages
-                .insert(
-                    key,
-                    PackageInterfaceWitness {
-                        selected_path,
-                        sha256: digest(&fields[3])?,
-                    },
-                )
-                .is_some()
-        {
-            return Err(CertificationError::Receipt("package witness"));
-        }
-    }
+    let packages = decode_interface_requirements(&row[3])?;
     let witness = HomeCertification {
         coverage,
         owner,
@@ -10997,8 +10876,8 @@ fn validate_home_witness_structure(witness: &HomeCertification) -> CertResult<()
     if witness.packages.len() > PACKAGE_LIMIT {
         return Err(CertificationError::Receipt("package count"));
     }
-    for ((unit, module), package) in &witness.packages {
-        if unit.is_empty() || module.is_empty() || !package.selected_path.is_absolute() {
+    for ((unit, module), digest) in &witness.packages {
+        if unit.is_empty() || module.is_empty() || *digest == [0; 32] {
             return Err(CertificationError::Receipt("package witness"));
         }
     }
@@ -11049,8 +10928,7 @@ fn validate_home_witness_structure(witness: &HomeCertification) -> CertResult<()
                     binder,
                 } => {
                     let key = (unit.clone(), module.clone());
-                    if witness.packages.get(&key).map(|witness| witness.sha256)
-                        != Some(*interface_digest)
+                    if witness.packages.get(&key) != Some(interface_digest)
                         || binder != &global.identity
                         || binder.unit != *unit
                         || binder.module != *module
@@ -11090,8 +10968,10 @@ fn validate_home_witness_structure(witness: &HomeCertification) -> CertResult<()
     Ok(())
 }
 
-/// Called by the recovery owner before retaining or materializing a seal.
-pub fn validate_home_certification(bytes: &[u8], owner: &CachedHomeOwner) -> CertResult<()> {
+/// Check the receipt structure and expected owner. Authenticating package
+/// bytes is a separate obligation of the acquiring transaction.
+#[cfg(test)]
+pub(crate) fn validate_home_certification(bytes: &[u8], owner: &CachedHomeOwner) -> CertResult<()> {
     validate_home_certification_with_validation(
         bytes,
         owner,
@@ -11099,12 +10979,13 @@ pub fn validate_home_certification(bytes: &[u8], owner: &CachedHomeOwner) -> Cer
     )
 }
 
+#[cfg(test)]
 pub(crate) fn validate_home_certification_with_validation(
     bytes: &[u8],
     owner: &CachedHomeOwner,
     validation: &mut PackageInterfaceValidation,
 ) -> CertResult<()> {
-    verify_home_witness_with_validation(bytes, owner, validation).map(|_| ())
+    decode_owned_home_witness(bytes, owner, validation).map(|_| ())
 }
 
 #[cfg(test)]
@@ -11116,15 +10997,6 @@ pub(crate) fn certified_home_requirements(
         .sources
         .into_values()
         .collect())
-}
-
-pub(crate) fn original_home_requirements_with_validation(
-    product: &crate::recovery_artifacts::CertifiedRecoveryProduct,
-    validation: &mut PackageInterfaceValidation,
-) -> CertResult<Vec<CachedHomeOwner>> {
-    let witness = product.original_native();
-    witness.validate_package_interfaces(validation)?;
-    Ok(witness.sources.clone())
 }
 
 /// Private construction proves a native issuer selected this same canonical
@@ -11360,12 +11232,13 @@ fn fixture_finalized_product_inner(
             .map(|admission| admission.source_sha256()),
     )
     .unwrap();
-    let finalized = crate::recovery_artifacts::OriginalDraft::from_finalized_certification(
+    let mut finalized = crate::recovery_artifacts::OriginalDraft::from_finalized_certification(
         product.owner().clone(),
         product.product_bytes().to_vec(),
         encode_home_witness(&witness).unwrap(),
         binding,
     );
+    finalized.fixture_inputs = product.fixture_inputs.clone();
     let finalized = match product.execution_source() {
         Some(graph) => finalized.with_execution_source(Arc::clone(graph)).unwrap(),
         None => finalized,
@@ -11509,15 +11382,6 @@ fn validate_module_binding(
         ));
     }
     Ok(ValidatedModuleBinding(interface.clone()))
-}
-
-pub(crate) fn original_execution_source_digest_with_validation(
-    product: &crate::recovery_artifacts::CertifiedRecoveryProduct,
-    validation: &mut PackageInterfaceValidation,
-) -> CertResult<Option<[u8; 32]>> {
-    let witness = product.original_native();
-    witness.validate_package_interfaces(validation)?;
-    Ok(witness.execution_source_sha256)
 }
 
 pub(crate) fn recover_module_interface(
@@ -11783,21 +11647,16 @@ fn native_adjacency(witness: &HomeCertification) -> CertResult<NativeAdjacency> 
 
 #[cfg(test)]
 fn verify_home_witness(bytes: &[u8], owner: &CachedHomeOwner) -> CertResult<HomeCertification> {
-    verify_home_witness_with_validation(bytes, owner, &mut PackageInterfaceValidation::default())
+    decode_owned_home_witness(bytes, owner, &mut PackageInterfaceValidation::default())
 }
 
-enum HomePackageAuthentication<'a> {
-    FreshObservation,
-    HeldCustody(&'a PackageInterfaceCustody),
-}
-
-fn authenticate_home_witness(
-    witness: &HomeCertification,
+fn decode_owned_home_witness(
+    bytes: &[u8],
     owner: &CachedHomeOwner,
-    packages: HomePackageAuthentication<'_>,
     validation: &mut PackageInterfaceValidation,
-) -> CertResult<()> {
+) -> CertResult<HomeCertification> {
     crate::host_work::checkpoint().map_err(CertificationError::Interrupted)?;
+    let witness = decode_home_witness_with_operation(bytes, &validation.inventory)?;
     if &witness.owner != owner {
         return Err(CertificationError::Mismatch("home certification owner"));
     }
@@ -11805,31 +11664,6 @@ fn authenticate_home_witness(
     {
         validation.home_witness_validations += 1;
     }
-    match packages {
-        HomePackageAuthentication::FreshObservation => {
-            for package in witness.packages.values() {
-                verify_package_interface(validation, package)?;
-            }
-            Ok(())
-        }
-        HomePackageAuthentication::HeldCustody(custody) => {
-            custody.bind_witnesses(&witness.packages, validation)
-        }
-    }
-}
-
-fn verify_home_witness_with_validation(
-    bytes: &[u8],
-    owner: &CachedHomeOwner,
-    validation: &mut PackageInterfaceValidation,
-) -> CertResult<HomeCertification> {
-    let witness = decode_home_witness_with_operation(bytes, &validation.inventory)?;
-    authenticate_home_witness(
-        &witness,
-        owner,
-        HomePackageAuthentication::FreshObservation,
-        validation,
-    )?;
     Ok(witness)
 }
 
@@ -11839,13 +11673,8 @@ fn verify_home_witness_with_custody(
     custody: &PackageInterfaceCustody,
     validation: &mut PackageInterfaceValidation,
 ) -> CertResult<HomeCertification> {
-    let witness = decode_home_witness_with_operation(bytes, &validation.inventory)?;
-    authenticate_home_witness(
-        &witness,
-        owner,
-        HomePackageAuthentication::HeldCustody(custody),
-        validation,
-    )?;
+    let witness = decode_owned_home_witness(bytes, owner, validation)?;
+    custody.check_seals(&witness.packages)?;
     Ok(witness)
 }
 
@@ -11856,7 +11685,7 @@ pub(crate) fn bind_home_execution_source(
     source_digest: [u8; 32],
     validation: &mut PackageInterfaceValidation,
 ) -> CertResult<Vec<u8>> {
-    let mut witness = verify_home_witness_with_validation(bytes, owner, validation)?;
+    let mut witness = decode_owned_home_witness(bytes, owner, validation)?;
     if source_digest == [0; 32]
         || witness
             .execution_source_sha256
@@ -11882,58 +11711,34 @@ impl ParsedHomeCertification {
         owner: &CachedHomeOwner,
         validation: &mut PackageInterfaceValidation,
     ) -> CertResult<Self> {
-        let witness = decode_home_witness_with_operation(&bytes, &validation.inventory)?;
-        if &witness.owner != owner {
-            return Err(CertificationError::Mismatch("home certification owner"));
-        }
+        let witness = decode_owned_home_witness(&bytes, owner, validation)?;
         Ok(Self { bytes, witness })
     }
 
-    pub(crate) fn package_interface_seals(
-        &self,
-        validation: &mut PackageInterfaceValidation,
-    ) -> CertResult<BTreeMap<(String, String), [u8; 32]>> {
-        validation
-            .inventory
-            .reserve::<((String, String), [u8; 32])>(self.witness.packages.len())?;
-        for key in self.witness.packages.keys() {
-            validation
-                .inventory
-                .charge(key.0.len().saturating_add(key.1.len()))?;
-        }
-        Ok(self
-            .witness
-            .packages
-            .iter()
-            .map(|(key, witness)| (key.clone(), witness.sha256))
-            .collect())
+    pub(crate) fn package_interface_seals(&self) -> &BTreeMap<(String, String), [u8; 32]> {
+        &self.witness.packages
     }
 
     pub(crate) fn authenticate_with_custody(
         self,
-        owner: &CachedHomeOwner,
-        custody: &PackageInterfaceCustody,
-        validation: &mut PackageInterfaceValidation,
+        custody: PackageInterfaceCustody,
     ) -> CertResult<VerifiedHomeCertification> {
-        authenticate_home_witness(
-            &self.witness,
-            owner,
-            HomePackageAuthentication::HeldCustody(custody),
-            validation,
-        )?;
+        custody.check_seals(self.package_interface_seals())?;
         Ok(VerifiedHomeCertification {
             bytes: self.bytes,
             witness: self.witness,
+            custody,
         })
     }
 }
 
 /// The exact logical receipt and the decoded facts admitted from it.
-/// Fresh external package observations remain the consuming operation's work.
+/// Its package interfaces were acquired against this receipt's exact seals.
 #[derive(Debug)]
 pub struct VerifiedHomeCertification {
     bytes: Vec<u8>,
     witness: HomeCertification,
+    custody: PackageInterfaceCustody,
 }
 
 /// Borrowed view of a fragment and the edges in its particular delivery.
@@ -11963,25 +11768,11 @@ impl VerifiedHomeCertification {
         &self,
         direct: &crate::recovery_artifacts::ValidatedPackageImports,
     ) -> CertResult<()> {
-        check_package_selection_agreement(direct, &self.witness.packages)
+        check_package_selection_agreement(direct, &self.custody)
     }
 
-    pub(crate) fn capture_with_custody(
-        bytes: Vec<u8>,
-        owner: &CachedHomeOwner,
-        custody: &PackageInterfaceCustody,
-        validation: &mut PackageInterfaceValidation,
-    ) -> CertResult<Self> {
-        ParsedHomeCertification::parse(bytes, owner, validation)?
-            .authenticate_with_custody(owner, custody, validation)
-    }
-    pub(crate) fn capture(
-        bytes: Vec<u8>,
-        owner: &CachedHomeOwner,
-        validation: &mut PackageInterfaceValidation,
-    ) -> CertResult<Self> {
-        let witness = verify_home_witness_with_validation(&bytes, owner, validation)?;
-        Ok(Self { bytes, witness })
+    pub(crate) fn package_interfaces(&self) -> &PackageInterfaceCustody {
+        &self.custody
     }
 
     pub(crate) fn bytes(&self) -> &[u8] {
@@ -12015,17 +11806,18 @@ impl VerifiedHomeCertification {
         )
     }
 
-    pub(crate) fn into_parts(self) -> (Vec<u8>, HomeCertification) {
-        (self.bytes, self.witness)
+    pub(crate) fn into_parts(self) -> (Vec<u8>, HomeCertification, PackageInterfaceCustody) {
+        (self.bytes, self.witness, self.custody)
     }
 }
 
+#[cfg(test)]
 pub(crate) fn home_execution_source_digest_with_validation(
     bytes: &[u8],
     owner: &CachedHomeOwner,
     validation: &mut PackageInterfaceValidation,
 ) -> CertResult<Option<[u8; 32]>> {
-    Ok(verify_home_witness_with_validation(bytes, owner, validation)?.execution_source_sha256)
+    Ok(decode_owned_home_witness(bytes, owner, validation)?.execution_source_sha256)
 }
 
 /// Exact nominal members already authenticated by receipt normalization or an
@@ -12255,7 +12047,7 @@ fn issue_home_certification_with_validation(
     owner: &CachedHomeOwner,
     groups: &[Arc<AuthenticatedOriginalGroup>],
     sources: &HomeSourceMetadata,
-    packages: &BTreeMap<(String, String), PackageInterfaceWitness>,
+    packages: &impl PackageInterfaceLookup,
     interface_requirements: &BTreeMap<(String, String), [u8; 32]>,
     execution_source_sha256: Option<[u8; 32]>,
     finalized_module_sha256: Option<[u8; 32]>,
@@ -12313,13 +12105,15 @@ fn issue_home_certification_with_validation(
                 }
                 ReceiptImportOwner::Package { unit, module, .. } => {
                     let key = (unit.clone(), module.clone());
-                    witness.packages.insert(
-                        key.clone(),
-                        packages
-                            .get(&key)
-                            .ok_or(CertificationError::Mismatch("package interface witness"))?
-                            .clone(),
-                    );
+                    if let std::collections::btree_map::Entry::Vacant(vacant) =
+                        witness.packages.entry(key)
+                    {
+                        let evidence = packages
+                            .lookup(vacant.key())
+                            .ok_or(CertificationError::Mismatch("package interface witness"))?;
+                        evidence.verify(vacant.key(), validation)?;
+                        vacant.insert(*evidence.sha256());
+                    }
                 }
                 ReceiptImportOwner::OriginalBinding { .. }
                 | ReceiptImportOwner::Retained { .. } => {}
@@ -12349,9 +12143,6 @@ fn issue_home_certification_with_validation(
         });
     }
     validate_home_witness_structure(&witness)?;
-    for package in witness.packages.values() {
-        verify_package_interface(validation, package)?;
-    }
     Ok(witness)
 }
 
@@ -12397,14 +12188,11 @@ fn capture_inherited_product_with_validation<'a>(
     validation: &mut PackageInterfaceValidation,
 ) -> CertResult<(
     RawModuleProduct,
-    &'a HomeCertification,
+    &'a VerifiedHomeCertification,
     ModuleProductCoverage,
 )> {
     let artifact = input.artifact;
     let witness = &artifact.certification().witness;
-    artifact
-        .package_interfaces()
-        .bind_witnesses(&witness.packages, validation)?;
     let requirements = crate::prepared_artifact::production_requirements()
         .map_err(|_| CertificationError::Mismatch("production requirements"))?;
     let (product, coverage) = capture_original_product_bytes_with_validation(
@@ -12414,10 +12202,9 @@ fn capture_inherited_product_with_validation<'a>(
         &requirements,
         validation,
     )?;
-    check_direct_package_agreement_with_custody(
+    check_direct_package_roots(
         artifact.package_imports_bytes(),
         &witness.owner,
-        &witness.packages,
         artifact.package_interfaces(),
         artifact.module_interface().package_interfaces(),
         validation,
@@ -12433,7 +12220,7 @@ fn capture_inherited_product_with_validation<'a>(
             "recovered World support origin",
         ));
     }
-    Ok((product, witness, coverage))
+    Ok((product, artifact.certification(), coverage))
 }
 
 /// Scratch materialization writes already-owned certified bytes. Reuse those
@@ -13565,43 +13352,6 @@ impl<'a> OriginalValidationInventory<'a> {
     }
 }
 
-fn capture_original_product_with_validation(
-    owner: &CachedHomeOwner,
-    interface_bytes: &[u8],
-    product_bytes: &[u8],
-    package_imports_bytes: &[u8],
-    certification_bytes: &[u8],
-    sidecar_custody: &PackageInterfaceCustody,
-    requirements: &tidepool_repr::execution_schema::ProgramRequirements,
-    validation: &mut PackageInterfaceValidation,
-) -> CertResult<(RawModuleProduct, HomeCertification, PackageInterfaceCustody)> {
-    let (product, ModuleProductCoverage::Complete) =
-        capture_original_product_bytes_with_validation(
-            owner,
-            interface_bytes,
-            product_bytes,
-            requirements,
-            validation,
-        )?
-    else {
-        return Err(CertificationError::Mismatch(
-            "selected World support is not a complete original",
-        ));
-    };
-    let witness = verify_home_witness_with_validation(certification_bytes, owner, validation)?;
-    let custody =
-        PackageInterfaceCustody::capture_verified_packages(&witness.packages, validation)?;
-    check_direct_package_agreement_with_custody(
-        package_imports_bytes,
-        owner,
-        &witness.packages,
-        &custody,
-        sidecar_custody,
-        validation,
-    )?;
-    Ok((product, witness, custody))
-}
-
 fn capture_original_product_bytes_with_validation(
     owner: &CachedHomeOwner,
     interface_bytes: &[u8],
@@ -13667,12 +13417,14 @@ pub(crate) fn certify_recovery_products_with_validation(
             )
         })
         .collect::<CertResult<Vec<_>>>()?;
-    for (product, witness, _) in &parsed {
-        validate_inherited_group_headers(product, witness)?;
+    for (product, verified, _) in &parsed {
+        validate_inherited_group_headers(product, &verified.witness)?;
     }
     let resolved = parsed
         .iter()
-        .map(|(product, witness, _)| authenticate_original_imports(product, witness, validation))
+        .map(|(product, verified, _)| {
+            authenticate_original_imports(product, &verified.witness, &verified.custody, validation)
+        })
         .collect::<CertResult<Vec<_>>>()?;
     let raw_products = parsed
         .into_iter()
@@ -13684,8 +13436,7 @@ pub(crate) fn certify_recovery_products_with_validation(
         .zip(resolved)
         .map(|((artifact, (raw, coverage)), imports)| {
             let producer_sha256 = artifact.reference().interface().toolchain_identity_sha256;
-            let custody = artifact.package_interfaces().clone();
-            let (product, witness) = artifact.into_original()?;
+            let (product, witness, custody) = artifact.into_original()?;
             let requirements = RecoveryOriginalRequirements {
                 owner: witness.owner.clone(),
                 sources: witness.sources.values().cloned().collect(),
@@ -13726,7 +13477,8 @@ pub(crate) fn certify_recovery_products_with_validation(
         .collect()
 }
 
-/// Authenticate pending construction before exposing a complete original.
+/// Recheck a synthetic compiler output through the same native issuer.
+#[cfg(test)]
 pub(crate) fn certify_original_draft_with_validation(
     product: crate::recovery_artifacts::OriginalDraft,
     validation: &mut PackageInterfaceValidation,
@@ -13745,21 +13497,32 @@ pub(crate) fn certify_original_draft_with_validation(
         &validation.inventory,
     )?;
     let requirements = crate::prepared_artifact::production_requirements()?;
-    let (raw, witness, custody) = capture_original_product_with_validation(
+    let (raw, ModuleProductCoverage::Complete) = capture_original_product_bytes_with_validation(
         product.owner(),
         product.interface_bytes(),
         product.product_bytes(),
-        product.package_imports_bytes(),
-        product.certification_bytes(),
-        product
-            .module_interface()
-            .ok_or(CertificationError::Mismatch("original canonical companion"))?
-            .package_interfaces(),
         &requirements,
+        validation,
+    )?
+    else {
+        return Err(CertificationError::Mismatch(
+            "selected World support is not a complete original",
+        ));
+    };
+    let witness =
+        decode_owned_home_witness(product.certification_bytes(), product.owner(), validation)?;
+    let custody =
+        PackageInterfaceCustody::capture_verified_packages(&product.fixture_inputs, validation)?
+            .select(&witness.packages, validation)?;
+    check_direct_package_roots(
+        product.package_imports_bytes(),
+        product.owner(),
+        &custody,
+        canonical.package_interfaces(),
         validation,
     )?;
     validate_inherited_group_headers(&raw, &witness)?;
-    let imports = authenticate_original_imports(&raw, &witness, validation)?;
+    let imports = authenticate_original_imports(&raw, &witness, &custody, validation)?;
     let groups = raw
         .groups
         .into_iter()
@@ -13817,13 +13580,10 @@ pub(crate) fn certify_candidate_original_with_validation(
     {
         return Err(CertificationError::Mismatch("candidate original bytes"));
     }
-    let (certification_bytes, witness) = VerifiedHomeCertification::capture_with_custody(
-        certification_bytes,
-        &owner,
-        &custody,
-        validation,
-    )?
-    .into_parts();
+    let (certification_bytes, witness, custody) =
+        ParsedHomeCertification::parse(certification_bytes, &owner, validation)?
+            .authenticate_with_custody(custody)?
+            .into_parts();
     if witness.execution_source_sha256 != execution_source.as_ref().map(|graph| graph.digest())
         || execution_source
             .as_ref()
@@ -13833,10 +13593,9 @@ pub(crate) fn certify_candidate_original_with_validation(
             "candidate original execution source",
         ));
     }
-    check_direct_package_agreement_with_custody(
+    check_direct_package_roots(
         module_interface.package_imports_bytes(),
         &owner,
-        &witness.packages,
         &custody,
         module_interface.package_interfaces(),
         validation,
@@ -13849,7 +13608,7 @@ pub(crate) fn certify_candidate_original_with_validation(
         None,
     )?;
     validate_inherited_group_headers(&raw, &witness)?;
-    let imports = authenticate_original_imports(&raw, &witness, validation)?;
+    let imports = authenticate_original_imports(&raw, &witness, &custody, validation)?;
     let groups = raw
         .groups
         .iter()
@@ -13873,7 +13632,7 @@ pub(crate) fn certify_candidate_original_with_validation(
     );
     if let Some(graph) = execution_source {
         product = product
-            .with_execution_source_with_validation(graph, validation)
+            .with_execution_source(graph)
             .map_err(|_| CertificationError::Mismatch("candidate execution source owner"))?;
     }
     retain_authenticated_original_native(
@@ -13889,6 +13648,7 @@ pub(crate) fn certify_candidate_original_with_validation(
 fn authenticate_original_imports(
     product: &RawModuleProduct,
     witness: &HomeCertification,
+    custody: &PackageInterfaceCustody,
     validation: &mut PackageInterfaceValidation,
 ) -> CertResult<Vec<Vec<ReceiptImportOwner>>> {
     let scoped_owners = std::iter::once(&witness.owner)
@@ -13922,7 +13682,7 @@ fn authenticate_original_imports(
                         other,
                         &SourceGroupMap::new(),
                         None,
-                        &witness.packages,
+                        custody,
                         validation,
                     )?;
                 }
@@ -13974,7 +13734,7 @@ fn validate_inherited_group_headers(
 
 #[cfg(test)]
 fn certify_inherited_inventory(
-    parsed: Vec<(RawModuleProduct, HomeCertification)>,
+    parsed: Vec<(RawModuleProduct, VerifiedHomeCertification)>,
     current_groups: &[PendingCertifiedGroup],
 ) -> CertResult<Vec<PendingCertifiedGroup>> {
     certify_inherited_inventory_with_validation(
@@ -13984,7 +13744,7 @@ fn certify_inherited_inventory(
     )
 }
 
-fn certify_inherited_inventory_with_validation<W: Borrow<HomeCertification>>(
+fn certify_inherited_inventory_with_validation<W: Borrow<VerifiedHomeCertification>>(
     parsed: Vec<(RawModuleProduct, W)>,
     current_groups: &[PendingCertifiedGroup],
     validation: &mut PackageInterfaceValidation,
@@ -14005,7 +13765,8 @@ fn certify_inherited_inventory_with_validation<W: Borrow<HomeCertification>>(
         }
     }
     for (product, witness) in &parsed {
-        let witness: &HomeCertification = witness.borrow();
+        let verified: &VerifiedHomeCertification = witness.borrow();
+        let witness = &verified.witness;
         let owner = &witness.owner;
         let key = (owner.unit.clone(), owner.module.clone());
         if !inherited_seen.insert(key.clone()) {
@@ -14061,7 +13822,8 @@ fn certify_inherited_inventory_with_validation<W: Borrow<HomeCertification>>(
     }
     let mut result = Vec::new();
     for (product, witness) in parsed {
-        let witness: &HomeCertification = witness.borrow();
+        let verified: &VerifiedHomeCertification = witness.borrow();
+        let witness = &verified.witness;
         for source in witness.sources.values() {
             if homes.get(&(source.unit.clone(), source.module.clone())) != Some(source) {
                 return Err(CertificationError::Mismatch(
@@ -14123,7 +13885,7 @@ fn certify_inherited_inventory_with_validation<W: Borrow<HomeCertification>>(
                             other,
                             &sources,
                             None,
-                            &witness.packages,
+                            &verified.custody,
                             validation,
                         ),
                     }
@@ -15827,11 +15589,9 @@ fn certify_products_with_support(
             &module_interfaces,
             &completed_source,
             SupportCarriers {
-                validation,
                 owners: rows.iter().map(|row| &row.owner).collect(),
                 sources: &source_groups,
                 packages: package_interfaces,
-                witnesses: &receipt.packages,
             },
         )? {
             validation.inventory.charge(generation.work.total())?;
@@ -16168,11 +15928,9 @@ fn certify_products_with_support(
                         &groups,
                         &inherited_module_interfaces,
                         SupportCarriers {
-                            validation,
                             owners: indices.iter().map(|&i| &authenticated[i].0.owner).collect(),
                             sources: &source_groups,
                             packages: package_interfaces,
-                            witnesses: &receipt.packages,
                         },
                     )? {
                         support_encoding = Some(Arc::clone(&generation.encoding));
@@ -16254,7 +16012,7 @@ fn certify_products_with_support(
                     &owner,
                     &original,
                     &source_metadata,
-                    &receipt.packages,
+                    package_interfaces,
                     &accepted.interface_requirements,
                     execution_source.map(|graph| graph.digest()),
                     Some(canonical_interface.certificate_sha256()),
@@ -16279,7 +16037,7 @@ fn certify_products_with_support(
                     None => product,
                 };
                 let product = match execution_source {
-                    Some(graph) => product.with_execution_source_with_validation(Arc::clone(graph), validation).map_err(|_| CertificationError::Mismatch("execution source owner"))?,
+                    Some(graph) => product.with_execution_source(Arc::clone(graph)).map_err(|_| CertificationError::Mismatch("execution source owner"))?,
                     None => product,
                 };
                 let issued = retain_authenticated_original_native(coverage, product, original, witness, package_interfaces, validation)?;
@@ -16618,11 +16376,9 @@ impl SupportFacts {
 /// Exact current closure for replaying immutable HOME witnesses. The
 /// acquisition still supplies its own canonical carrier and source authority.
 struct SupportCarriers<'a> {
-    validation: &'a PackageInterfaceValidation,
     owners: BTreeSet<&'a CachedHomeOwner>,
     sources: &'a SourceGroupMap,
     packages: &'a PackageInterfaceCustody,
-    witnesses: &'a BTreeMap<(String, String), PackageInterfaceWitness>,
 }
 
 impl SupportCarriers<'_> {
@@ -16639,21 +16395,8 @@ impl SupportCarriers<'_> {
                 .iter()
                 .all(|child| self.owners.contains(child))
             && native.package_interfaces.iter().all(|(key, previous)| {
-                // HOME encodes the original issuer's witness path. Current
-                // custody authenticates the bytes after relocation. A different
-                // encoded length needs a fresh size check and work charge.
                 !self.sources.contains_module(&key.0, &key.1)
                     && self.packages.get(key) == Some(previous)
-                    && self.validation.can_register_package_interface(
-                        &native.packages[key].selected_path,
-                        previous,
-                    )
-                    && self.witnesses.get(key).is_some_and(|current| {
-                        current.sha256 == *previous.sha256()
-                            && current.selected_path.to_str().is_some_and(|path| {
-                                path.len() == native.packages[key].selected_path.as_os_str().len()
-                            })
-                    })
             })
     }
 }
@@ -17077,13 +16820,13 @@ pub(crate) mod tests {
         let Value::Array(fields) = &mut value else {
             unreachable!()
         };
-        for obsolete in [6u64, 7] {
+        for obsolete in [6u64, 7, 8] {
             fields[1] = Value::Integer(obsolete.into());
             let mut old = Vec::new();
             ciborium::ser::into_writer(&Value::Array(fields.clone()), &mut old).unwrap();
             assert!(
                 matches!(decode_home_witness(&old), Err(CertificationError::UnsupportedVersion {
-                format: CertificationFormat::HomeOwners, found, expected: 8,
+                format: CertificationFormat::HomeOwners, found, expected: 9,
             }) if found == obsolete)
             );
         }
@@ -18088,7 +17831,13 @@ pub(crate) mod tests {
                     )
                     .unwrap();
                     let witness = decode_home_witness(&certification).unwrap();
-                    assert_eq!(witness.packages, packages);
+                    assert_eq!(
+                        witness.packages,
+                        packages
+                            .iter()
+                            .map(|(key, input)| (key.clone(), input.sha256))
+                            .collect()
+                    );
                     assert_eq!(witness.groups.len(), 1);
                     assert_eq!(witness.groups[0].globals.len(), 1);
                     crate::recovery_artifacts::OriginalDraft::from_certification(
@@ -18100,7 +17849,8 @@ pub(crate) mod tests {
                     )
                     .with_module_interface(interface)
                     .map_err(CertificationError::CapturedModulePayload)
-                    .and_then(|draft| {
+                    .and_then(|mut draft| {
+                        draft.fixture_inputs = packages.clone();
                         certify_original_draft_with_validation(
                             draft,
                             &mut PackageInterfaceValidation::default(),
@@ -18619,8 +18369,14 @@ pub(crate) mod tests {
     fn inherited_parsed(
         group: &PendingCertifiedGroup,
         packages: &BTreeMap<(String, String), PackageInterfaceWitness>,
-    ) -> (RawModuleProduct, HomeCertification) {
+    ) -> (RawModuleProduct, VerifiedHomeCertification) {
         let bytes = encode_home_certification(group.owner(), std::slice::from_ref(group), packages)
+            .unwrap();
+        let mut validation = PackageInterfaceValidation::default();
+        let parsed = ParsedHomeCertification::parse(bytes, group.owner(), &mut validation).unwrap();
+        let custody = PackageInterfaceCustody::capture_verified_packages(packages, &mut validation)
+            .unwrap()
+            .select(parsed.package_interface_seals(), &mut validation)
             .unwrap();
         (
             RawModuleProduct {
@@ -18629,7 +18385,7 @@ pub(crate) mod tests {
                 interface: vec![0x42],
                 groups: vec![group.group.as_ref().clone()],
             },
-            decode_home_witness(&bytes).unwrap(),
+            parsed.authenticate_with_custody(custody).unwrap(),
         )
     }
 
@@ -18856,13 +18612,15 @@ pub(crate) mod tests {
             &interface,
             Vec::new(),
         );
-        crate::recovery_artifacts::OriginalDraft::from_certification(
+        let mut draft = crate::recovery_artifacts::OriginalDraft::from_certification(
             owner,
             interface,
             product_bytes,
             package_bytes,
             seal,
-        )
+        );
+        draft.fixture_inputs = packages.clone();
+        draft
     }
 
     fn selected_singleton(bytes: &[u8]) -> Vec<u8> {
@@ -32991,14 +32749,7 @@ pub(crate) mod tests {
             .collect::<Vec<_>>();
         let certificate_decodes = HOME_CERTIFICATION_DECODES.with(std::cell::Cell::get);
         for (product, (sources, native)) in products.iter().zip(&expected) {
-            assert_eq!(
-                &original_home_requirements_with_validation(
-                    product,
-                    &mut PackageInterfaceValidation::default()
-                )
-                .unwrap(),
-                sources
-            );
+            assert_eq!(&product.original_native().sources, sources);
             assert_eq!(&original_native_requirements(product).unwrap(), native);
             let entry =
                 crate::artifact_inventory::ArtifactEntry::original([1; 32], (*product).clone())
@@ -34146,11 +33897,7 @@ pub(crate) mod tests {
             },
             interface_digest: sha(&[0x43]),
         };
-        let expected_digest = original_execution_source_digest_with_validation(
-            consumer,
-            &mut PackageInterfaceValidation::default(),
-        )
-        .unwrap();
+        let expected_digest = consumer.execution_source().map(|graph| graph.digest());
         let raw = crate::recovery_artifacts::OriginalDraft::from_certification(
             consumer.owner().clone(),
             consumer.interface_bytes().to_vec(),
@@ -34171,26 +33918,18 @@ pub(crate) mod tests {
                 .get(&(external_unit.into(), "External".into()))
                 .unwrap();
             assert_eq!(token.bytes().as_ref(), &[0x43]);
-            assert!(original_home_requirements_with_validation(
-                consumer,
-                &mut PackageInterfaceValidation::default(),
-            )
-            .unwrap()
-            .is_empty());
+            assert!(consumer.original_native().sources.is_empty());
             assert_eq!(
-                original_execution_source_digest_with_validation(
-                    consumer,
+                home_execution_source_digest_with_validation(
+                    consumer.certification_bytes(),
+                    consumer.owner(),
                     &mut PackageInterfaceValidation::default(),
                 )
                 .unwrap(),
                 expected_digest
             );
             let reused = view
-                .retained_original_entry_with_validation(
-                    [1; 32],
-                    consumer,
-                    &mut PackageInterfaceValidation::default(),
-                )
+                .retained_original_entry([1; 32], consumer)
                 .unwrap()
                 .expect("same admitted entry keeps its captured package bytes");
             assert!(Arc::ptr_eq(&reused, &entry));
@@ -34222,17 +33961,19 @@ pub(crate) mod tests {
             assert_eq!(binding.binding.artifact(), entry.descriptor.id);
             assert_eq!(binding.original_ordinal, 7);
             assert_eq!(group.product().imports(), &[expected_import.clone()]);
+            let mut current = raw
+                .clone()
+                .with_module_interface(consumer.module_interface().clone())
+                .unwrap();
+            current.fixture_inputs = packages.clone();
             for error in [
                 PackageInterfaceCustody::capture_verified_packages(
-                    &decode_home_witness(raw.certification_bytes())
-                        .unwrap()
-                        .packages,
+                    &packages,
                     &mut PackageInterfaceValidation::default(),
                 )
                 .unwrap_err(),
-                home_execution_source_digest_with_validation(
-                    consumer.certification_bytes(),
-                    consumer.owner(),
+                certify_original_draft_with_validation(
+                    current,
                     &mut PackageInterfaceValidation::default(),
                 )
                 .unwrap_err(),
@@ -34266,7 +34007,7 @@ pub(crate) mod tests {
         wrong_seal
             .packages
             .values_mut()
-            .for_each(|witness| witness.sha256 = wrong_digest);
+            .for_each(|digest| *digest = wrong_digest);
         for HomeFragment { globals, .. } in &mut wrong_seal.groups {
             for global in globals {
                 if let ReceiptImportOwner::Package {
@@ -34278,11 +34019,19 @@ pub(crate) mod tests {
             }
         }
         let wrong_seal = encode_home_witness(&wrong_seal).unwrap();
-        assert!(matches!(home_execution_source_digest_with_validation(
-            &wrong_seal, consumer.owner(), &mut PackageInterfaceValidation::default(),
-        ), Err(CertificationError::CapturedModulePayload(
-            crate::recovery_artifacts::RecoveryArtifactError::DigestMismatch(path),
-        )) if path == package_path));
+        let parsed = ParsedHomeCertification::parse(
+            wrong_seal,
+            consumer.owner(),
+            &mut PackageInterfaceValidation::default(),
+        )
+        .unwrap();
+        assert!(matches!(
+            parsed
+                .authenticate_with_custody(consumer.original_native().package_interfaces().clone()),
+            Err(CertificationError::Mismatch(
+                "package interface witness custody"
+            ))
+        ));
     }
 
     #[test]
@@ -34514,6 +34263,7 @@ pub(crate) mod tests {
         );
         let (product, mut witness) = inherited_parsed(&ga, &packages);
         witness
+            .witness
             .sources
             .get_mut(&(b.unit.clone(), b.module.clone(), b.module_version.clone()))
             .unwrap()
@@ -34530,7 +34280,7 @@ pub(crate) mod tests {
         let (product, mut witness) = inherited_parsed(&ga, &packages);
         if let ReceiptImportOwner::Source {
             original_ordinal, ..
-        } = &mut witness.groups[0].globals[0].owner
+        } = &mut witness.witness.groups[0].globals[0].owner
         {
             *original_ordinal = 8;
         }
@@ -34542,7 +34292,7 @@ pub(crate) mod tests {
             Err(CertificationError::Mismatch("source binder/group closure"))
         ));
         let (product, mut witness) = inherited_parsed(&ga, &packages);
-        witness.groups[0].binders[0].occurrence = "rebound".into();
+        witness.witness.groups[0].binders[0].occurrence = "rebound".into();
         assert!(matches!(
             certify_inherited_inventory(
                 vec![(product, witness), inherited_parsed(&gb, &packages)],
@@ -35041,7 +34791,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn direct_package_root_and_receipt_must_select_same_path() {
+    fn direct_package_root_and_receipt_must_select_same_bytes() {
         let root = tempfile::tempdir().unwrap();
         let selected = root.path().join("selected.hi");
         let substituted = root.path().join("substituted.hi");
@@ -35080,8 +34830,29 @@ pub(crate) mod tests {
                 sha256: digest,
             },
         )]);
+        let roots = crate::recovery_artifacts::validate_package_import_evidence_with_validation(
+            &bytes,
+            &owner.unit,
+            &owner.module,
+            &owner.skinny_iface_sha256,
+            Path::new("module-package-imports.cbor"),
+            &mut PackageInterfaceValidation::default(),
+        )
+        .unwrap();
+        let acquire = |packages: &BTreeMap<_, _>| {
+            PackageInterfaceCustody::capture_verified_packages(
+                packages,
+                &mut PackageInterfaceValidation::default(),
+            )
+            .unwrap()
+        };
+        check_package_selection_agreement(&roots, &acquire(&packages)).unwrap();
+        let mut changed = packages;
+        let alternative = changed.values_mut().next().unwrap();
+        std::fs::write(&alternative.selected_path, b"different").unwrap();
+        alternative.sha256 = sha(b"different");
         assert!(matches!(
-            check_direct_package_agreement(&bytes, &owner, &packages),
+            check_package_selection_agreement(&roots, &acquire(&changed)),
             Err(CertificationError::Mismatch(
                 "direct package/receipt selection"
             ))
@@ -35181,11 +34952,9 @@ pub(crate) mod tests {
                     std::slice::from_ref(product.module_interface()),
                     &current,
                     SupportCarriers {
-                        validation: &PackageInterfaceValidation::default(),
                         owners: BTreeSet::from([&row.owner]),
                         sources: &SourceGroupMap::new(),
                         packages: product.original_native().package_interfaces(),
-                        witnesses: &product.original_native().packages,
                     },
                 )
                 .unwrap()
@@ -35573,8 +35342,14 @@ pub(crate) mod tests {
         // Relocating unchanged package bytes preserves the import.
         receipt
             .packages
-            .insert(key.clone(), package("offered.hi", b"first"));
-        certify(&receipt).expect("the import binds the package digest independently of its path");
+            .insert(key.clone(), package("relocated-package-file.hi", b"first"));
+        let relocated = certify(&receipt).unwrap();
+        let restored = &relocated.data().recovery_products[0];
+        assert_eq!(
+            restored.certification_bytes(),
+            original.certification_bytes()
+        );
+        assert_eq!(restored.artifact_id(), original.artifact_id());
 
         // Both the package file and its current witness agree. Only the
         // selected import differs from the native census of this cache hit.

@@ -349,6 +349,13 @@ enum OriginalAdmission {
 #[derive(Clone, Debug)]
 pub(crate) struct OriginalDraft {
     bytes: Arc<OriginalBytes>,
+    // Synthetic compiler inputs have the same separate acquisition step
+    // as real outputs. They never form part of the serialized HOME receipt.
+    #[cfg(test)]
+    pub(crate) fixture_inputs: std::collections::BTreeMap<
+        (String, String),
+        crate::certified_products::PackageInterfaceWitness,
+    >,
     source_admission: Option<crate::certified_products::OriginalSourceAdmission>,
     module_interface: Option<crate::certified_products::CertifiedModuleInterface>,
 }
@@ -601,6 +608,7 @@ impl OriginalBytes {
 }
 
 impl OriginalDraft {
+    #[cfg(test)]
     pub(crate) fn from_certification(
         owner: CachedHomeOwner,
         interface_bytes: Vec<u8>,
@@ -609,6 +617,8 @@ impl OriginalDraft {
         certification_bytes: Vec<u8>,
     ) -> Self {
         Self {
+            #[cfg(test)]
+            fixture_inputs: Default::default(),
             bytes: Arc::new(OriginalBytes {
                 owner,
                 interface_bytes: interface_bytes.into(),
@@ -629,6 +639,8 @@ impl OriginalDraft {
     ) -> Self {
         let interface = binding.into_interface();
         Self {
+            #[cfg(test)]
+            fixture_inputs: Default::default(),
             bytes: Arc::new(OriginalBytes {
                 owner,
                 interface_bytes: interface.interface_anchor(),
@@ -728,35 +740,15 @@ impl OriginalDraft {
         self.module_interface = Some(interface);
         Ok(self)
     }
-    #[cfg(test)]
     pub(crate) fn with_execution_source(
-        self,
-        graph: Arc<crate::execution_source::CertifiedExecutionSourceGraph>,
-    ) -> Result<Self, RecoveryArtifactError> {
-        self.with_execution_source_with_validation(
-            graph,
-            &mut PackageInterfaceValidation::default(),
-        )
-    }
-    pub(crate) fn with_execution_source_with_validation(
         mut self,
         graph: Arc<crate::execution_source::CertifiedExecutionSourceGraph>,
-        validation: &mut PackageInterfaceValidation,
     ) -> Result<Self, RecoveryArtifactError> {
         if !graph.eligible_source_replay_root(&self.owner) {
             return Err(RecoveryArtifactError::InvalidReference);
         }
-        let sealed = crate::certified_products::home_execution_source_digest_with_validation(
-            self.certification_bytes(),
-            self.owner(),
-            validation,
-        )
-        .map_err(|error| {
-            recovery_validation_error(error, RecoveryArtifactError::InvalidReference)
-        })?;
-        if sealed != Some(graph.digest()) {
-            return Err(RecoveryArtifactError::InvalidReference);
-        }
+        // The original cannot be admitted until finish checks the exact graph
+        // digest against its authenticated receipt and byte anchors.
         Arc::make_mut(&mut self.bytes).execution_source = Some(graph);
         Ok(self)
     }
@@ -1091,7 +1083,6 @@ pub struct VerifiedRecoveryArtifact {
     product_bytes: Vec<u8>,
     module_interface: crate::certified_products::CertifiedModuleInterface,
     execution_source: Option<Arc<crate::execution_source::CertifiedExecutionSourceGraph>>,
-    package_interfaces: crate::certified_products::PackageInterfaceCustody,
 }
 
 impl VerifiedRecoveryArtifact {
@@ -1099,7 +1090,7 @@ impl VerifiedRecoveryArtifact {
         &self.module_interface
     }
     pub(crate) fn package_interfaces(&self) -> &crate::certified_products::PackageInterfaceCustody {
-        &self.package_interfaces
+        self.certification.package_interfaces()
     }
     pub fn interface_path(&self) -> &Path {
         &self.interface_path
@@ -1136,7 +1127,11 @@ impl VerifiedRecoveryArtifact {
     pub(crate) fn into_original(
         self,
     ) -> Result<
-        (OriginalDraft, crate::certified_products::HomeCertification),
+        (
+            OriginalDraft,
+            crate::certified_products::HomeCertification,
+            crate::certified_products::PackageInterfaceCustody,
+        ),
         crate::certified_products::CertificationError,
     > {
         let owner = self.certification.owner().clone();
@@ -1154,7 +1149,7 @@ impl VerifiedRecoveryArtifact {
                 ));
             }
         }
-        let (certificate_bytes, witness) = self.certification.into_parts();
+        let (certificate_bytes, witness, custody) = self.certification.into_parts();
         let mut product = OriginalDraft::from_finalized_certification(
             owner,
             self.product_bytes,
@@ -1164,7 +1159,7 @@ impl VerifiedRecoveryArtifact {
         if let Some(graph) = self.execution_source {
             Arc::make_mut(&mut product.bytes).execution_source = Some(graph);
         }
-        Ok((product, witness))
+        Ok((product, witness, custody))
     }
 }
 
@@ -2113,12 +2108,13 @@ fn ref_owner(reference: &RecoveryArtifactRef) -> CachedHomeOwner {
     }
 }
 
+#[cfg(test)]
 fn read_certification(
     path: &Path,
     expected_sha256: Option<&[u8; 32]>,
     owner: &CachedHomeOwner,
     validation: &mut PackageInterfaceValidation,
-) -> Result<crate::certified_products::VerifiedHomeCertification, RecoveryArtifactError> {
+) -> Result<crate::certified_products::ParsedHomeCertification, RecoveryArtifactError> {
     let metadata = fs::metadata(path).map_err(|error| {
         if error.kind() == io::ErrorKind::NotFound {
             RecoveryArtifactError::CertifiedOwnersUnavailable(path.to_path_buf())
@@ -2147,7 +2143,7 @@ fn read_certification(
     if let Some(expected) = expected_sha256 {
         validation.record_observed(path, *expected, bytes.len() as u64, true)?;
     }
-    crate::certified_products::VerifiedHomeCertification::capture(bytes, owner, validation).map_err(
+    crate::certified_products::ParsedHomeCertification::parse(bytes, owner, validation).map_err(
         |error| {
             recovery_validation_error(
                 error,
@@ -3405,15 +3401,6 @@ impl<'a, 'validation> ValidatedCertifiedProducts<'a, 'validation> {
             }
             let interface_path = canonical_interface_path(&owner.skinny_iface_sha256);
             let package_imports_path = package_sidecar_path(&interface_path);
-            product
-                .original_native()
-                .validate_package_interfaces(validation)
-                .map_err(|error| {
-                    recovery_validation_error(
-                        error,
-                        RecoveryArtifactError::InvalidPackageImports(package_imports_path.clone()),
-                    )
-                })?;
             if product.package_imports_bytes.len() as u64 > PACKAGE_IMPORTS_LIMIT {
                 return Err(RecoveryArtifactError::InvalidPackageImports(
                     package_imports_path,
@@ -3719,24 +3706,15 @@ pub(crate) fn verify_materialized_ref_with_module_interface(
             RecoveryArtifactError::InvalidCertifiedOwners(certification_path.clone()),
         )
     })?;
-    let expected = parsed
-        .package_interface_seals(validation)
-        .map_err(|error| {
-            recovery_validation_error(
-                error,
-                RecoveryArtifactError::InvalidCertifiedOwners(certification_path.clone()),
-            )
-        })?;
     let package_interfaces = crate::certified_products::PackageInterfaceCustody::restore(
         recovery_root,
         &reference.package_interfaces,
-        &expected,
+        parsed.package_interface_seals(),
         validation,
     )
     .map_err(|error| recovery_validation_error(error, RecoveryArtifactError::InvalidReference))?;
-    drop(expected);
     let certification = parsed
-        .authenticate_with_custody(&owner, &package_interfaces, validation)
+        .authenticate_with_custody(package_interfaces)
         .map_err(|error| {
             recovery_validation_error(
                 error,
@@ -3794,7 +3772,6 @@ pub(crate) fn verify_materialized_ref_with_module_interface(
         certification,
         product_bytes,
         execution_source,
-        package_interfaces,
     })
 }
 

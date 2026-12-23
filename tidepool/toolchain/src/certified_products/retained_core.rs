@@ -114,8 +114,8 @@ pub(super) fn matches_groups(
         {
             return Ok(false);
         }
-        // A source coordinate omits the interface and native seals. A package
-        // coordinate omits the captured path. Compare their complete owners.
+        // A source coordinate omits the interface and native seals. Package
+        // identity is the selected owner and digest, independent of location.
         for import in &current.imports {
             match import {
                 ReceiptImportOwner::Source {
@@ -142,7 +142,11 @@ pub(super) fn matches_groups(
                     let witness = packages
                         .get(&key)
                         .ok_or(CertificationError::Mismatch("package interface witness"))?;
-                    if original.packages.get(&key) != Some(witness) {
+                    if original
+                        .package_interfaces
+                        .get(&key)
+                        .is_none_or(|token| token.sha256() != &witness.sha256)
+                    {
                         return Ok(false);
                     }
                 }
