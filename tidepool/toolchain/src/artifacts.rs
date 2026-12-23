@@ -7231,6 +7231,8 @@ mod module_product_tests {
     #[test]
     #[ignore = "requires the declared rooted compiler service"]
     fn activation_renderer_preserves_ordinary_input_group_issuers() {
+        use crate::activation_preview::ActivationPreviewDisposition::{Opaque, Rendered};
+
         struct ConflictTrace;
         impl tracing::Subscriber for ConflictTrace {
             fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
@@ -7285,29 +7287,39 @@ mod module_product_tests {
             &directory.path().join("entry"),
         )
         .expect("ordinary source issues actual request input type and native support");
-        let witness = entry
-            .yield_sites()
-            .iter()
-            .find_map(|site| site.request_input_layout().ok())
-            .expect("ordinary request owns its canonical input witness")
-            .input()
-            .clone();
         let execution = entry.products().original_execution_evidence().unwrap();
-        let interfaces = Arc::new(
-            execution
-                .context()
-                .select_original_type_interfaces(&[&witness], &[])
-                .unwrap(),
-        );
-        let prototype = crate::checked_cell::ExactHostBindingPrototype::from_original_input(
-            witness, interfaces,
-        )
-        .unwrap();
-        let display = crate::activation_preview::OriginalDisplayContext::issue(
-            &prototype,
-            execution.completed().unwrap(),
-        )
-        .unwrap();
+        let renderer = |occurrence: &str| {
+            let mut inputs = entry
+                .yield_sites()
+                .iter()
+                .filter_map(|site| site.request_input_layout().ok())
+                .map(|layout| layout.input())
+                .filter(|input| {
+                    input.signature().names().iter().any(|name| {
+                        name.module() == "ActivationIssuer" && name.occurrence() == occurrence
+                    })
+                });
+            let witness = inputs.next().expect("fixture request input").clone();
+            assert!(inputs.next().is_none(), "duplicate input {occurrence}");
+            let interfaces = Arc::new(
+                execution
+                    .context()
+                    .select_original_type_interfaces(&[&witness], &[])
+                    .unwrap(),
+            );
+            let prototype = crate::checked_cell::ExactHostBindingPrototype::from_original_input(
+                witness, interfaces,
+            )
+            .unwrap();
+            let display = crate::activation_preview::OriginalDisplayContext::issue(
+                &prototype,
+                execution.completed().unwrap(),
+            )
+            .unwrap();
+            (display, prototype)
+        };
+        let explicit = renderer("Payload");
+        let conditional = renderer("Conditional");
         let template = include_str!("../tests/fixtures/activation-issuer/Renderer.hs");
         let mut first_request: Option<(
             crate::activation_preview::SealedPreviewNativeAuthority,
@@ -7316,7 +7328,11 @@ mod module_product_tests {
         )> = None;
         // Repeated consumers prepare their own exact request and run output
         // target certification; a linked worker output alone is insufficient.
-        for consumer in ["cold", "warm"] {
+        for (consumer, expected, (display, prototype)) in [
+            ("cold", Rendered, &explicit),
+            ("warm", Rendered, &explicit),
+            ("unsatisfied", Opaque, &conditional),
+        ] {
             let scratch = directory.path().join(consumer);
             std::fs::create_dir(&scratch).unwrap();
             let input = scratch.join("Input.hs");
@@ -7377,16 +7393,16 @@ mod module_product_tests {
                 else {
                     panic!("renderer must retain its checked activation proof")
                 };
+                assert_eq!(preview.disposition(), expected);
+                assert!(display.same_authenticated_display(preview.original_display_context()));
+                assert!(preview.matches_target(&native.target_owned()));
                 assert_eq!(
-                    preview.disposition(),
-                    crate::activation_preview::ActivationPreviewDisposition::Rendered
-                );
-                assert!(
                     products
                         .certified_groups
                         .iter()
                         .any(|group| group.owner().module == "ActivationIssuer"),
-                    "renderer executes the original source-defined display instance"
+                    expected == Rendered,
+                    "only a successful display uses its original dictionary"
                 );
                 let SealedOriginalEvidence::Exact { output, .. } = &products.original else {
                     panic!("renderer must preserve its actual request selection")
@@ -7403,6 +7419,13 @@ mod module_product_tests {
                     native.source(),
                     &native.target_owned(),
                 )?;
+                let observations = exact.validate_outputs(completed.directory())?;
+                assert_eq!(observations.len(), 2, "checked probe and prepared renderer");
+                assert_ne!(
+                    observations[0].generated_source_owner(),
+                    observations[1].generated_source_owner(),
+                    "the probe must have a distinct owner even for an opaque renderer"
+                );
                 let module = extract_module_name(native.source()).unwrap();
                 let generated = exact
                     .admit_source_receipt_with_validation(

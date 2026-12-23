@@ -211,6 +211,10 @@ dispatch timing bound = case boundAdmittedOperation bound of
   AdmittedTurn request -> runTurnMode bound request
   AdmittedSource request -> timePhase timing "total" (processFile bound timing request)
 
+-- A checked probe reports an interface. The final renderer reports a
+-- prepared product, even when both use the same opaque expression.
+data ActivationPreviewPass = CheckDisplayConstraint | RenderDisplay | RenderOpaque
+
 -- Compile a pure function over an already mounted input. No value interface
 -- or authored completion is issued by either the opaque probe or final pass.
 runActivationPreviewMode :: BoundCompilerRequest -> TurnRequest -> IO [Diag]
@@ -235,23 +239,27 @@ runActivationPreviewMode bound request = do
     let outDir = fromMaybe (takeDirectory path </> takeBaseName path ++ "_cbor") (turnOutputDirectory request)
         opaque = "(TidepoolScaffoldText.pack \"<opaque value>\\nUse the input type to select fields or apply sessionInput.\", False)"
         basePurpose = HostActivationPreviewCompile (previewInputSignature admission)
-        render body = do
+        rendererDomain = "activation-renderer-scaffold-v1"
+        render pass = do
+          let (domain,body) = case pass of
+                CheckDisplayConstraint -> ("activation-constraint-probe-v1", opaque)
+                RenderOpaque -> (rendererDomain, opaque)
+                RenderDisplay -> (rendererDomain, "TidepoolInspection.workbenchActivationDisplay "
+                  ++ show (previewBudget admission) ++ " __activationInput")
           source <- either fail pure (replaceTemplateMarker "{{ACTIVATION_PREVIEW}}" body original)
           let owner = generatedScaffoldModuleName
-                ["activation-renderer-scaffold-v1", previewOriginalContextDigest admission, source]
+                [domain, previewOriginalContextDigest admission, source]
           protected <- either fail pure (renameScaffoldModuleHeader selectedFlags owner original)
           named <- either fail pure (replaceTemplateMarker "{{ACTIVATION_PREVIEW}}" body protected)
           (_, moduleName', modulePath) <- writeSplicedModule selectedFlags outDir lastAttempt named
           recipe <- generatedActivationPreviewRecipe parserFlags (previewOriginalInterfaces admission)
             (previewOriginalTarget admission) protected named modulePath moduleName' >>= either fail pure
           pure (named, modulePath, GeneratedScaffoldCompile recipe basePurpose)
-    (_, probePath, probePurpose) <- render opaque
+    (_, probePath, probePurpose) <- render CheckDisplayConstraint
     probe <- compileCheckedRequest bound CheckedCompilationEnvironment Set.empty probePurpose (Just (scopeFromWorkerRequest args))
       probePath
     rendered <- satisfiesCheckedActivationConstraint probe
-    (source, modulePath, purpose) <- render (if rendered
-      then "TidepoolInspection.workbenchActivationDisplay " ++ show (previewBudget admission) ++ " __activationInput"
-      else opaque)
+    (source, modulePath, purpose) <- render (if rendered then RenderDisplay else RenderOpaque)
     completion <- compilePreparedRequest bound (PreparedCompilationProducts (optionModuleCandidates args)) Set.empty purpose
       (Just (scopeFromWorkerRequest args)) modulePath
     originalInterfaces <- newPreparedCompilationInterfaceArtifacts completion outDir
