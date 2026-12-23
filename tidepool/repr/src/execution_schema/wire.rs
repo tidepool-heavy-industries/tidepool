@@ -611,3 +611,207 @@ pub(super) fn normalized_module_bytes(
     }
     Ok(bytes)
 }
+
+use super::{InventoryDecodeLimits, InventoryOperation, ModuleProductCoverage};
+use ciborium_ll::{Encoder, Header};
+
+fn frame_error() -> ParseError {
+    ParseError::Malformed("invalid singleton module framing".into())
+}
+
+fn check_frame_size(actual: usize, limits: InventoryDecodeLimits) -> Result<(), ParseError> {
+    if actual > limits.max_module_bytes {
+        return Err(ParseError::ModuleByteLimit {
+            limit: limits.max_module_bytes,
+            actual,
+        });
+    }
+    if actual > limits.max_bytes {
+        return Err(ParseError::InventoryByteLimit {
+            limit: limits.max_bytes,
+            actual,
+        });
+    }
+    Ok(())
+}
+
+fn check_header(
+    coverage: ModuleProductCoverage,
+    unit: &str,
+    module: &str,
+    interface_size: usize,
+    count: usize,
+    limits: InventoryDecodeLimits,
+) -> Result<(), ParseError> {
+    if unit.is_empty()
+        || module.is_empty()
+        || unit.len() > limits.program.max_string_bytes
+        || module.len() > limits.program.max_string_bytes
+        || interface_size == 0
+        || (count == 0 && coverage == ModuleProductCoverage::Selected)
+    {
+        return Err(frame_error());
+    }
+    Ok(())
+}
+
+pub(super) fn frame_header_len(
+    coverage: ModuleProductCoverage,
+    unit: &str,
+    module: &str,
+    interface_size: usize,
+    count: usize,
+) -> Result<usize, ParseError> {
+    // Array(3), tag, version, Array(1), Array(4), unit, module, interface, Array(count).
+    let fixed =
+        3 + canonical_head_len(super::MODULE_PRODUCTS_VERSION) + canonical_head_len(count as u64);
+    [
+        coverage.tag().len(),
+        unit.len(),
+        module.len(),
+        interface_size,
+    ]
+    .into_iter()
+    .try_fold(fixed, |len, n| {
+        len.checked_add(ModulePack::inline_len(n)?)
+            .ok_or(ParseError::LimitExceeded("module bytes"))
+    })
+}
+
+pub(super) fn write_frame_header(
+    bytes: &mut Vec<u8>,
+    coverage: ModuleProductCoverage,
+    unit: &str,
+    module: &str,
+    interface: &[u8],
+    count: usize,
+) {
+    let mut out = Encoder::from(bytes);
+    out.push(Header::Array(Some(3))).unwrap();
+    out.text(coverage.tag(), None).unwrap();
+    out.push(Header::Positive(super::MODULE_PRODUCTS_VERSION))
+        .unwrap();
+    out.push(Header::Array(Some(1))).unwrap();
+    out.push(Header::Array(Some(4))).unwrap();
+    out.text(unit, None).unwrap();
+    out.text(module, None).unwrap();
+    out.bytes(interface, None).unwrap();
+    out.push(Header::Array(Some(count))).unwrap();
+}
+
+pub(super) fn write_frame_group(bytes: &mut Vec<u8>, group: &[u8]) {
+    Encoder::from(bytes).bytes(group, None).unwrap();
+}
+
+/// Streaming reconstruction of a singleton from separately retained fragments.
+/// This only frames bytes. The caller must verify their identities against the
+/// issuing certificate before using the result.
+pub struct ModuleFramingWriter<'a> {
+    operation: &'a InventoryOperation,
+    bytes: Vec<u8>,
+    remaining: usize,
+}
+
+impl ModuleFramingWriter<'_> {
+    pub fn append(&mut self, body: &[u8]) -> Result<(), ParseError> {
+        if self.remaining == 0 || body.is_empty() {
+            return Err(frame_error());
+        }
+        let len = ModulePack::inline_len(body.len())?;
+        check_frame_size(
+            self.bytes.len().saturating_add(len),
+            self.operation.limits(),
+        )?;
+        self.operation.charge(len)?;
+        write_frame_group(&mut self.bytes, body);
+        self.remaining -= 1;
+        Ok(())
+    }
+
+    pub fn finish(self) -> Result<Vec<u8>, ParseError> {
+        if self.remaining != 0 {
+            return Err(frame_error());
+        }
+        Ok(self.bytes)
+    }
+}
+
+impl InventoryOperation {
+    /// Borrow the exact projected-group payloads from already authenticated
+    /// singleton bytes. The structural check does not certify their contents.
+    pub fn framing_groups<'a>(&self, mut input: &'a [u8]) -> Result<Vec<&'a [u8]>, ParseError> {
+        let limits = self.limits();
+        check_frame_size(input.len(), limits)?;
+        self.with_budget(|budget| {
+            budget.charge(10)?;
+            if take_head(&mut input, 4)? != 3 {
+                return Err(frame_error());
+            }
+            let coverage = match take_payload(&mut input, 3)? {
+                b"TPMOD" => ModuleProductCoverage::Complete,
+                b"TPSLICE" => ModuleProductCoverage::Selected,
+                _ => return Err(frame_error()),
+            };
+            if take_head(&mut input, 0)? != super::MODULE_PRODUCTS_VERSION
+                || take_head(&mut input, 4)? != 1
+                || take_head(&mut input, 4)? != 4
+            {
+                return Err(frame_error());
+            }
+            let unit = take_payload(&mut input, 3)?;
+            let module = take_payload(&mut input, 3)?;
+            budget.charge(unit.len() + module.len())?;
+            let interface = take_payload(&mut input, 2)?;
+            let count = usize_arg(take_head(&mut input, 4)?)?;
+            check_header(
+                coverage,
+                std::str::from_utf8(unit).map_err(|_| frame_error())?,
+                std::str::from_utf8(module).map_err(|_| frame_error())?,
+                interface.len(),
+                count,
+                limits,
+            )?;
+            if count > input.len() / 2 {
+                return Err(ParseError::Truncated);
+            }
+            budget.reserve::<&[u8]>(count)?;
+            let mut groups = Vec::with_capacity(count);
+            for _ in 0..count {
+                let group = take_payload(&mut input, 2)?;
+                if group.is_empty() {
+                    return Err(frame_error());
+                }
+                groups.push(group);
+            }
+            if !input.is_empty() {
+                return Err(ParseError::TrailingBytes);
+            }
+            Ok(groups)
+        })
+    }
+
+    /// Reserve and write the canonical header. Each projected group can then
+    /// be read, appended and released independently.
+    pub fn framing_writer(
+        &self,
+        coverage: ModuleProductCoverage,
+        unit: &str,
+        module: &str,
+        interface: &[u8],
+        group_count: usize,
+    ) -> Result<ModuleFramingWriter<'_>, ParseError> {
+        let limits = self.limits();
+        check_header(coverage, unit, module, interface.len(), group_count, limits)?;
+        let len = frame_header_len(coverage, unit, module, interface.len(), group_count)?;
+        check_frame_size(len.saturating_add(group_count.saturating_mul(2)), limits)?;
+        self.charge(len)?;
+        let mut bytes = Vec::with_capacity(len);
+        write_frame_header(&mut bytes, coverage, unit, module, interface, group_count);
+        debug_assert_eq!(bytes.len(), len);
+        Ok(ModuleFramingWriter {
+            operation: self,
+            bytes,
+            remaining: group_count,
+        })
+    }
+}
