@@ -72,9 +72,9 @@ impl Fixture {
     }
 }
 
-// This is the old per-source validator: independently collect each forward
-// closure, construct its selected owner maps and recompute the certified row.
-// It deliberately uses none of the direct-row or reverse-search helpers.
+// Independently collect each forward closure, then recompute its source
+// row from the reachable interfaces and actual group occurrences. This
+// deliberately uses none of the direct-row or reverse-search helpers.
 fn transitive_oracle(
     entries: &BTreeMap<ArtifactId, Arc<ArtifactEntry>>,
     rows: &BindingRows,
@@ -104,7 +104,7 @@ fn transitive_oracle(
                     .ok_or_else(|| failure("oracle payload absent"))
             })
             .collect::<Result<BTreeMap<_, _>, _>>()?;
-        let owners = SelectedOwners::new(&state, &selected, &BTreeSet::new())?;
+        let owners = SelectedInterfaces::new(&state, &selected, &BTreeSet::new())?;
         let expected = match source {
             ArtifactBindingNode::Artifact(binding) => owners
                 .dependencies(&state, &entries[&binding.artifact], &selected)?
@@ -112,24 +112,60 @@ fn transitive_oracle(
                 .map(|(id, label)| (LogicalNodeKey::Artifact(id), label))
                 .collect::<BTreeSet<_>>(),
             ArtifactBindingNode::Group(group) => {
-                let key = NativeGroupKey {
-                    artifact: group.binding.artifact(),
-                    original_ordinal: group.original_ordinal,
-                };
-                owners
-                    .planned_edges(
-                        &state,
-                        &selected,
-                        &selected,
-                        &BTreeSet::from([PlannedTarget::NewGroup(key)]),
-                        NativeClosureStage::ColdValidation,
-                        &BTreeMap::new(),
-                        &BTreeMap::new(),
-                    )?
-                    .0[&LogicalNodeKey::Group(key)]
-                    .iter()
-                    .map(|(target, edge)| (target.logical(), edge.clone()))
-                    .collect()
+                let id = group.binding.artifact();
+                let ordinal = group.original_ordinal;
+                let entry = &entries[&id];
+                if !entry.native_group_ordinals.contains(&ordinal) {
+                    return Err(failure("oracle requested an absent group"));
+                }
+                let mut groups = BTreeMap::new();
+                for node in &reachable {
+                    let ArtifactBindingNode::Group(occurrence) = node else {
+                        continue;
+                    };
+                    let ArtifactPayload::Original(product) = &entries[&node.artifact()].payload
+                    else {
+                        return Err(failure("oracle group has a non-native carrier"));
+                    };
+                    let slot = (
+                        NativeOwnerKey::from_owner(product.owner()),
+                        occurrence.original_ordinal,
+                    );
+                    if groups
+                        .insert(slot, node.logical())
+                        .is_some_and(|other| other != node.logical())
+                    {
+                        return Err(failure(
+                            "oracle found competing certifications of one group",
+                        ));
+                    }
+                }
+                let mut expected =
+                    BTreeSet::from([(LogicalNodeKey::Artifact(id), ArtifactDependency::Interface)]);
+                for requirement @ (owner, dependency) in entry.native_requirements_for(ordinal) {
+                    let target = match dependency {
+                        ArtifactDependency::NativeGroup {
+                            required_ordinal, ..
+                        } => {
+                            let physical = entry
+                                .native_owners
+                                .get(requirement)
+                                .ok_or_else(|| failure("oracle missing physical requirement"))?;
+                            *groups
+                                .get(&(physical.clone(), *required_ordinal))
+                                .ok_or_else(|| failure("oracle missing required group"))?
+                        }
+                        ArtifactDependency::NativeBinding { .. } => LogicalNodeKey::Artifact(
+                            *owners
+                                .interfaces
+                                .get(owner)
+                                .ok_or_else(|| failure("oracle missing value interface"))?,
+                        ),
+                        _ => return Err(failure("oracle unknown group requirement")),
+                    };
+                    expected.insert((target, dependency.clone()));
+                }
+                expected
             }
         };
         let actual = rows[source]
@@ -426,6 +462,50 @@ fn crossed_group_carrier_and_native_labels_are_authenticated() {
     fixture.edge(parent_group, wrong_group, label);
     fixture.agrees();
     assert!(fixture.result().is_err());
+}
+
+#[test]
+fn disjoint_ordinals_can_retain_different_certifications_of_one_body() {
+    let [first_child, second_child] =
+        [1, 2].map(|version| native("Child", vec![(7, vec![])], version));
+    let [left, right] = [&first_child, &second_child].map(|child| {
+        native(
+            "Parent",
+            vec![(11, vec![source_import(child, 7)]), (13, vec![])],
+            1,
+        )
+    });
+    assert_ne!(left.descriptor.id, right.descriptor.id);
+    let root = native(
+        "Root",
+        vec![(7, vec![source_import(&left, 11), source_import(&right, 13)])],
+        1,
+    );
+    let mut fixture = Fixture::default();
+    let child = fixture.add_original(first_child, 1);
+    let child_group = fixture.group(child, 1, 7);
+    let left = fixture.add_original(left, 2);
+    let left_group = fixture.group(left, 2, 11);
+    let right = fixture.add_original(right, 3);
+    let right_group = fixture.group(right, 3, 13);
+    let root = fixture.add_original(root, 4);
+    let root_group = fixture.group(root, 4, 7);
+    for (from, to, dependent_ordinal, required_ordinal) in [
+        (root_group, left_group, 7, 11),
+        (root_group, right_group, 7, 13),
+        (left_group, child_group, 11, 7),
+    ] {
+        fixture.edge(
+            from,
+            to,
+            ArtifactDependency::NativeGroup {
+                dependent_ordinal,
+                required_ordinal,
+            },
+        );
+    }
+    fixture.agrees();
+    fixture.result().unwrap();
 }
 
 #[test]

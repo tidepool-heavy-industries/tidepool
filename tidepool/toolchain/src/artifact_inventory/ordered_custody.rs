@@ -135,7 +135,7 @@ impl OrderedCustodyAssembly {
                 .0
                 .lock()
                 .expect("inventory lock");
-            SelectedOwners::new(&state, &namespace_entries, &BTreeSet::new())?;
+            SelectedInterfaces::new(&state, &namespace_entries, &BTreeSet::new())?;
         }
 
         let first = self.prefix.is_none();

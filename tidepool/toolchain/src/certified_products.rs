@@ -3061,25 +3061,16 @@ fn retain_authenticated_original_native(
             Ok(group)
         })
         .collect::<CertResult<Vec<_>>>()?;
-    let native_requirements = native_requirements_from_witness(&witness);
+    let NativeAdjacency {
+        requirements: native_requirements,
+        native_owners,
+    } = native_adjacency(&witness)?;
     let inventory = crate::artifact_inventory::NativeInventoryFacts {
         native_requirements: crate::artifact_inventory::index_native_requirements(
             native_requirements.artifact_edges.clone(),
         )
         .map_err(|_| CertificationError::Mismatch("native inventory adjacency"))?,
-        native_owners: witness
-            .sources
-            .values()
-            .map(|owner| {
-                (
-                    crate::declaration_join::ExactModuleIdentity {
-                        unit: owner.unit.clone(),
-                        module: owner.module.clone(),
-                    },
-                    crate::artifact_inventory::NativeOwnerKey::from_owner(owner),
-                )
-            })
-            .collect(),
+        native_owners,
         native_group_ordinals: native_requirements.group_ordinals.clone(),
     };
     validation
@@ -7680,12 +7671,14 @@ impl CertifiedSourceSelection {
             .any(|native| matches!(native.state, ReceiptNativeState::PendingCurrent { .. }))
     }
 
-    pub(crate) fn complete_native_entries(
+    fn pending_native_rows(
         &self,
-        artifacts: &crate::artifact_inventory::ArtifactView,
-        operation: &InventoryOperation,
-    ) -> CertResult<Vec<Arc<crate::artifact_inventory::ArtifactEntry>>> {
-        let metadata = artifacts.metadata_snapshot();
+    ) -> impl Iterator<
+        Item = (
+            crate::artifact_inventory::ArtifactId,
+            &ReceiptNativeSelection,
+        ),
+    > {
         self.visible_modules()
             .filter_map(|(_, selected)| match selected {
                 ReceiptSourceSelection::Native { interface, native }
@@ -7695,6 +7688,24 @@ impl CertifiedSourceSelection {
                 }
                 _ => None,
             })
+    }
+
+    /// Retained Core can produce private code without selecting an Original
+    /// compiler role. Only the producing receipt identifies those carriers.
+    pub(crate) fn pending_native_ids(
+        &self,
+    ) -> impl Iterator<Item = CertResult<crate::artifact_inventory::ArtifactId>> + '_ {
+        self.pending_native_rows()
+            .map(|(_, native)| native.original_artifact_id())
+    }
+
+    pub(crate) fn complete_native_entries(
+        &self,
+        artifacts: &crate::artifact_inventory::ArtifactView,
+        operation: &InventoryOperation,
+    ) -> CertResult<Vec<Arc<crate::artifact_inventory::ArtifactEntry>>> {
+        let metadata = artifacts.metadata_snapshot();
+        self.pending_native_rows()
             .map(|(interface, native)| {
                 operation.reserve::<Arc<crate::artifact_inventory::ArtifactEntry>>(1)?;
                 native.original_entry(interface, &metadata)
@@ -10366,13 +10377,7 @@ fn resolve_cold_recovery_source(
             "expected recovery source owner",
         ));
     };
-    let version = module_version
-        .as_ref()
-        .ok_or(CertificationError::Mismatch("source module version"))?;
-    let owner = witness
-        .sources
-        .get(&(unit.clone(), module.clone(), version.clone()))
-        .ok_or(CertificationError::Mismatch("home source witness"))?;
+    let (_, owner) = witness.source(&unit, &module, module_version.as_ref())?;
     if owner == &witness.owner
         && !groups
             .by_ordinal
@@ -10644,6 +10649,22 @@ pub(crate) struct HomeCertification {
     sources: BTreeMap<(String, String, ModuleVersion), CachedHomeOwner>,
     interface_requirements: BTreeMap<(String, String), [u8; 32]>,
     packages: BTreeMap<(String, String), PackageInterfaceWitness>,
+}
+
+impl HomeCertification {
+    /// This resolves a physical edge. The exact artifact and its selected
+    /// occurrence still come from the consuming scope.
+    fn source(
+        &self,
+        unit: &str,
+        module: &str,
+        version: Option<&ModuleVersion>,
+    ) -> CertResult<(&(String, String, ModuleVersion), &CachedHomeOwner)> {
+        let version = version.ok_or(CertificationError::Mismatch("home source version"))?;
+        self.sources
+            .get_key_value(&(unit.into(), module.into(), version.clone()))
+            .ok_or(CertificationError::Mismatch("home source witness"))
+    }
 }
 
 fn decode_interface_requirements(
@@ -11227,19 +11248,14 @@ fn validate_home_witness_structure(witness: &HomeCertification) -> CertResult<()
                     binder,
                     ..
                 } => {
-                    let key = (
-                        unit.clone(),
-                        module.clone(),
-                        module_version
-                            .clone()
-                            .ok_or(CertificationError::Mismatch("home source version"))?,
-                    );
-                    let source = witness
-                        .sources
-                        .get(&key)
-                        .ok_or(CertificationError::Mismatch("home source witness"))?;
-                    if module_version.as_ref() != Some(&source.module_version)
-                        || binder != &global.identity
+                    let (key, source) = witness.source(unit, module, module_version.as_ref())?;
+                    if binder != &global.identity
+                        || binder.unit != *unit
+                        || binder.module != *module
+                        || (source.unit == witness.owner.unit
+                            && source.module == witness.owner.module
+                            && source.module_version == witness.owner.module_version
+                            && source != &witness.owner)
                     {
                         return Err(CertificationError::Mismatch("home source witness"));
                     }
@@ -11894,10 +11910,24 @@ fn certified_native_requirements_with_operation(
     if &witness.owner != owner {
         return Err(CertificationError::Mismatch("native requirements owner"));
     }
-    Ok(native_requirements_from_witness(&witness))
+    Ok(native_adjacency(&witness)?.requirements)
 }
 
-fn native_requirements_from_witness(witness: &HomeCertification) -> CertifiedNativeRequirements {
+/// Index an exact payload for every Source edge. An Original binding has
+/// its own scoped resolution and never becomes nominal Source adjacency.
+struct NativeAdjacency {
+    requirements: CertifiedNativeRequirements,
+    native_owners: BTreeMap<
+        (
+            crate::declaration_join::ExactModuleIdentity,
+            crate::artifact_inventory::ArtifactDependency,
+        ),
+        crate::artifact_inventory::NativeOwnerKey,
+    >,
+}
+
+fn native_adjacency(witness: &HomeCertification) -> CertResult<NativeAdjacency> {
+    let mut native_owners = BTreeMap::new();
     use crate::artifact_inventory::ArtifactDependency;
     let mut requirements = Vec::new();
     for HomeFragment {
@@ -11907,22 +11937,34 @@ fn native_requirements_from_witness(witness: &HomeCertification) -> CertifiedNat
     } in &witness.groups
     {
         for global in globals {
-            let (owner, dependency) = match &global.owner {
+            let edge = match &global.owner {
                 ReceiptImportOwner::Source {
                     unit,
                     module,
+                    module_version,
                     original_ordinal,
                     ..
-                } => (
-                    crate::declaration_join::ExactModuleIdentity {
-                        unit: unit.clone(),
-                        module: module.clone(),
-                    },
-                    ArtifactDependency::NativeGroup {
-                        dependent_ordinal: *dependent_ordinal,
-                        required_ordinal: *original_ordinal,
-                    },
-                ),
+                } => {
+                    let (_, target) = witness.source(unit, module, module_version.as_ref())?;
+                    let physical = crate::artifact_inventory::NativeOwnerKey::from_owner(target);
+                    let edge = (
+                        crate::declaration_join::ExactModuleIdentity {
+                            unit: unit.clone(),
+                            module: module.clone(),
+                        },
+                        ArtifactDependency::NativeGroup {
+                            dependent_ordinal: *dependent_ordinal,
+                            required_ordinal: *original_ordinal,
+                        },
+                    );
+                    if native_owners
+                        .insert(edge.clone(), physical.clone())
+                        .is_some_and(|old| old != physical)
+                    {
+                        return Err(CertificationError::Mismatch("competing native source edge"));
+                    }
+                    edge
+                }
                 ReceiptImportOwner::Retained {
                     identity,
                     generation,
@@ -11944,15 +11986,18 @@ fn native_requirements_from_witness(witness: &HomeCertification) -> CertifiedNat
                 ReceiptImportOwner::OriginalBinding { .. } => continue,
                 ReceiptImportOwner::Package { .. } => continue,
             };
-            requirements.push((owner, dependency));
+            requirements.push(edge);
         }
     }
     requirements.sort();
     requirements.dedup();
-    CertifiedNativeRequirements {
-        group_ordinals: witness.groups.iter().map(|group| group.ordinal).collect(),
-        artifact_edges: requirements,
-    }
+    Ok(NativeAdjacency {
+        native_owners,
+        requirements: CertifiedNativeRequirements {
+            group_ordinals: witness.groups.iter().map(|group| group.ordinal).collect(),
+            artifact_edges: requirements,
+        },
+    })
 }
 
 #[cfg(test)]
@@ -42315,7 +42360,9 @@ pub(crate) mod tests {
             original_fixture_with_receipts(producer, draft, group_references, &source_metadata);
         let parent_entry = Arc::new(ArtifactEntry::original(producer, parent.clone()).unwrap());
         if fixture_root.is_none() {
-            assert!(native_requirements_from_witness(&witness)
+            assert!(native_adjacency(&witness)
+                .unwrap()
+                .requirements
                 .artifact_edges
                 .is_empty());
         }
@@ -42788,7 +42835,9 @@ pub(crate) mod tests {
         let bytes = encode_home_witness(&witness).unwrap();
         let cold = decode_home_witness(&bytes).unwrap();
         assert_eq!(cold.groups[0].globals[0].owner, reference);
-        assert!(native_requirements_from_witness(&cold)
+        assert!(native_adjacency(&cold)
+            .unwrap()
+            .requirements
             .artifact_edges
             .is_empty());
         let nominal = crate::recovery_artifacts::OriginalDraft::from_certification(
@@ -42951,7 +43000,9 @@ pub(crate) mod tests {
         let cold = decode_home_witness(&encoded).unwrap();
         assert_eq!(cold.interface_requirements, requirements);
         assert!(cold.sources.is_empty());
-        assert!(native_requirements_from_witness(&cold)
+        assert!(native_adjacency(&cold)
+            .unwrap()
+            .requirements
             .artifact_edges
             .is_empty());
         let product = crate::recovery_artifacts::OriginalDraft::from_certification(

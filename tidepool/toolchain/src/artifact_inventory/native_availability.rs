@@ -9,6 +9,7 @@ impl<'a> NativeDependencyCatalog<'a> {
         Ok(Self(source))
     }
 
+    #[cfg(test)]
     fn selected_support(
         &self,
         owner: &ExactModuleIdentity,
@@ -29,10 +30,12 @@ impl<'a> NativeDependencyCatalog<'a> {
         }))
     }
 
+    #[cfg(test)]
     pub(crate) fn decision<'b>(&'b self, owner: &ExactModuleIdentity) -> InputNativeDecision<'b> {
         self.0.compiler_roles().native_decision(owner)
     }
 
+    #[cfg(test)]
     fn group_supports(
         &self,
         key: NativeGroupKey,
@@ -69,11 +72,88 @@ impl<'a> NativeDependencyCatalog<'a> {
 
 /// One operation's chosen exact bindings and their inseparable acquisition.
 /// Payload and file custody are staged until the receiving admission succeeds.
+#[derive(Default)]
 pub(super) struct CertifiedNativeDemandAcquisition {
     pub(super) entries: BTreeMap<ArtifactId, Arc<ArtifactEntry>>,
     pub(super) bindings: BTreeMap<NativeGroupKey, VerifiedNativeBinding>,
     pub(super) offers: Vec<IssuedNativeOffer>,
     pub(super) sources: NativeSourceReceipts,
+}
+
+/// Unbound fixtures describe a single explicit input set. Ambiguous
+/// dependencies fail closed and cannot issue source receipts.
+#[cfg(test)]
+pub(super) fn fixture_native_plan(
+    entries: &BTreeMap<ArtifactId, Arc<ArtifactEntry>>,
+    groups: &BTreeSet<NativeGroupKey>,
+) -> Result<NativePlan, CompileError> {
+    let mut rows = BTreeMap::new();
+    if groups.is_empty() {
+        return Ok(NativePlan::UnboundFixture(rows));
+    }
+    let mut candidates = BTreeMap::<NativeOwnerKey, Vec<ArtifactId>>::new();
+    for (id, entry) in entries {
+        if let ArtifactPayload::Original(product) = &entry.payload {
+            candidates
+                .entry(NativeOwnerKey::from_owner(product.owner()))
+                .or_default()
+                .push(*id);
+        }
+    }
+    let mut pending = groups.iter().copied().collect::<Vec<_>>();
+    while let Some(key) = pending.pop() {
+        if rows.contains_key(&key) {
+            continue;
+        }
+        let entry = entries.get(&key.artifact).ok_or_else(|| {
+            admission_failure(ArtifactInventoryFailure::NativeRootOutsideView {
+                artifact: key.artifact,
+            })
+        })?;
+        let mut dependencies = Vec::new();
+        for requirement @ (owner, dependency) in entry.native_requirements_for(key.original_ordinal)
+        {
+            let ArtifactDependency::NativeGroup {
+                dependent_ordinal,
+                required_ordinal,
+            } = dependency
+            else {
+                continue;
+            };
+            let available = entry
+                .native_owners
+                .get(requirement)
+                .and_then(|source| candidates.get(source))
+                .ok_or_else(|| {
+                    admission_failure(ArtifactInventoryFailure::MissingDependency {
+                        artifact: key.artifact,
+                        dependent: entry.descriptor.owner.clone(),
+                        required: owner.clone(),
+                        dependency: dependency.clone(),
+                    })
+                })?;
+            let [artifact] = available.as_slice() else {
+                return Err(admission_failure(ArtifactInventoryFailure::OwnerConflict {
+                    owner: owner.clone(),
+                }));
+            };
+            let child = NativeGroupKey {
+                artifact: *artifact,
+                original_ordinal: *required_ordinal,
+            };
+            dependencies.push(ResolvedNativeDependency {
+                required_owner: owner.clone(),
+                edge: NativeGroupEdge {
+                    dependent_ordinal: *dependent_ordinal,
+                    required_ordinal: *required_ordinal,
+                },
+                target: NativeGroupTarget::NewGroup(child),
+            });
+            pending.push(child);
+        }
+        rows.insert(key, dependencies);
+    }
+    Ok(NativePlan::UnboundFixture(rows))
 }
 
 /// An issued binding retains its exact carrier pair and acquisition closure.
@@ -474,11 +554,11 @@ impl ResolvedNativeDependency {
     }
 }
 
-enum CohortNativeRequirement {
+enum CohortNativeRequirement<Child = NativeGroupKey> {
     Local {
         owner: ExactModuleIdentity,
         edge: NativeGroupEdge,
-        child: NativeGroupKey,
+        child: Child,
     },
     External {
         owner: ExactModuleIdentity,
@@ -756,6 +836,121 @@ impl crate::certified_products::LocalSupportClassification {
     }
 }
 
+/// Both availability classification and actual demand read the same nominal
+/// imports through their producer. Only same-cohort children can remain local.
+fn product_requirements<'a, Child>(
+    current: crate::certified_products::CurrentProductRef<'a>,
+    entries: &'a impl ArtifactEntryMap<ArtifactId>,
+    operation: &tidepool_repr::execution_schema::InventoryOperation,
+    mut local: impl FnMut(
+        crate::certified_products::CurrentProductRef<'a>,
+    ) -> Result<Child, CompileError>,
+) -> Result<Vec<CohortNativeRequirement<Child>>, CompileError> {
+    use crate::certified_products::{
+        CurrentSourceDependency, ExternalSourceDependencyOrigin, ReceiptImportOwner,
+    };
+    let evidence = |error| CompileError::CompilerEvidence(Box::new(error));
+    let ordinal = current.key().original_ordinal;
+    let imports = current.nominal_imports().map_err(evidence)?;
+    operation
+        .reserve::<CohortNativeRequirement<Child>>(imports.len())
+        .map_err(|error| evidence(error.into()))?;
+    let mut requirements = Vec::new();
+    for import in imports {
+        crate::host_work::checkpoint()?;
+        operation
+            .charge(1)
+            .map_err(|error| evidence(error.into()))?;
+        let reference = import.reference();
+        let (unit, module) = match reference {
+            ReceiptImportOwner::Source { unit, module, .. }
+            | ReceiptImportOwner::OriginalBinding { unit, module, .. } => (unit, module),
+            _ => continue,
+        };
+        operation
+            .charge(unit.len() + module.len())
+            .map_err(|error| evidence(error.into()))?;
+        let owner = ExactModuleIdentity {
+            unit: unit.clone(),
+            module: module.clone(),
+        };
+        let edge = |required_ordinal| NativeGroupEdge {
+            dependent_ordinal: ordinal,
+            required_ordinal,
+        };
+        let external = match reference {
+            ReceiptImportOwner::Source {
+                original_ordinal, ..
+            } => {
+                let source = import.available_source_dependency(entries, operation)?;
+                // First resolve the producer's choice. Physical evidence can
+                // check that choice, never pick between sibling certificates.
+                let selected = match &source {
+                    CurrentSourceDependency::Local(child) => {
+                        let ArtifactPayload::Original(product) = &child.entry().payload else {
+                            return Err(failure("current native child is not an Original"));
+                        };
+                        Some(product.owner())
+                    }
+                    CurrentSourceDependency::External { support, .. } => {
+                        Some(support.issued_group()?.product().owner())
+                    }
+                    CurrentSourceDependency::Unavailable => None,
+                };
+                if let Some(selected) = selected {
+                    let requirement = (
+                        owner.clone(),
+                        ArtifactDependency::NativeGroup {
+                            dependent_ordinal: ordinal,
+                            required_ordinal: *original_ordinal,
+                        },
+                    );
+                    if current.entry().native_owners.get(&requirement)
+                        != Some(&NativeOwnerKey::from_owner(selected))
+                    {
+                        return Err(admission_failure(
+                            ArtifactInventoryFailure::MissingDependency {
+                                artifact: current.key().artifact,
+                                dependent: current.entry().descriptor.owner.clone(),
+                                required: requirement.0,
+                                dependency: requirement.1,
+                            },
+                        ));
+                    }
+                }
+                match source {
+                    CurrentSourceDependency::Local(child) => {
+                        requirements.push(CohortNativeRequirement::Local {
+                            owner,
+                            edge: edge(child.key().original_ordinal),
+                            child: local(child)?,
+                        });
+                        continue;
+                    }
+                    CurrentSourceDependency::External { origin, support } => {
+                        Some((origin, support))
+                    }
+                    CurrentSourceDependency::Unavailable => None,
+                }
+            }
+            ReceiptImportOwner::OriginalBinding { .. } => current
+                .available_original_group(reference, operation)?
+                .map(|support| (ExternalSourceDependencyOrigin::HistoricalInput, support)),
+            _ => unreachable!("native nominal requirement classified above"),
+        };
+        requirements.push(match external {
+            Some((origin, support)) => CohortNativeRequirement::External {
+                owner,
+                edge: edge(support.binding().original_ordinal),
+                origin,
+                support,
+            },
+            None => CohortNativeRequirement::Unavailable,
+        });
+    }
+    Ok(requirements)
+}
+
 impl ClassifiedNativeCohort {
     pub(super) fn classify(
         physical: &ArtifactView,
@@ -763,7 +958,6 @@ impl ClassifiedNativeCohort {
         entries: &[Arc<ArtifactEntry>],
         operation: &Arc<tidepool_repr::execution_schema::InventoryOperation>,
     ) -> Result<Self, CompileError> {
-        use crate::certified_products::{CurrentSourceDependency, ReceiptImportOwner};
         let evidence = |error| CompileError::CompilerEvidence(Box::new(error));
         let metadata = physical.metadata_snapshot();
         let mut requirements = BTreeMap::new();
@@ -817,88 +1011,22 @@ impl ClassifiedNativeCohort {
                     .ok_or_else(|| {
                         failure("cohort requirement lacks its actual current product")
                     })?;
-                let imports = current.nominal_imports().map_err(evidence)?;
-                operation
-                    .reserve::<CohortNativeRequirement>(imports.len())
-                    .map_err(|error| evidence(error.into()))?;
-                let mut obligations = Vec::new();
-                for import in imports {
-                    let reference = import.reference();
-                    crate::host_work::checkpoint()?;
-                    operation
-                        .charge(1)
-                        .map_err(|error| evidence(error.into()))?;
-                    let (unit, module) = match reference {
-                        ReceiptImportOwner::Source { unit, module, .. }
-                        | ReceiptImportOwner::OriginalBinding { unit, module, .. } => {
-                            (unit, module)
-                        }
-                        _ => continue,
-                    };
-                    operation
-                        .charge(unit.len() + module.len())
-                        .map_err(|error| evidence(error.into()))?;
-                    let owner = ExactModuleIdentity {
-                        unit: unit.clone(),
-                        module: module.clone(),
-                    };
-                    let requirement = match reference {
-                        ReceiptImportOwner::Source { .. } => match import
-                            .available_source_dependency(&metadata.artifacts, operation)?
-                        {
-                            CurrentSourceDependency::Local(child) => {
-                                let child = child.key();
-                                operation
-                                    .reserve::<(NativeGroupKey, [usize; 4])>(2)
-                                    .map_err(|error| evidence(error.into()))?;
-                                reverse.entry(child).or_default().insert(key);
-                                CohortNativeRequirement::Local {
-                                    owner,
-                                    edge: NativeGroupEdge {
-                                        dependent_ordinal: ordinal,
-                                        required_ordinal: child.original_ordinal,
-                                    },
-                                    child,
-                                }
-                            }
-                            CurrentSourceDependency::External { origin, support } => {
-                                CohortNativeRequirement::External {
-                                    origin,
-                                    owner,
-                                    edge: NativeGroupEdge {
-                                        dependent_ordinal: ordinal,
-                                        required_ordinal: support.binding().original_ordinal,
-                                    },
-                                    support,
-                                }
-                            }
-                            CurrentSourceDependency::Unavailable => {
-                                CohortNativeRequirement::Unavailable
-                            }
-                        },
-                        ReceiptImportOwner::OriginalBinding { .. } => {
-                            match current.available_original_group(reference, operation)? {
-                                Some(support) => CohortNativeRequirement::External {
-                                    origin: crate::certified_products::ExternalSourceDependencyOrigin::HistoricalInput,
-                                    owner,
-                                    edge: NativeGroupEdge {
-                                        dependent_ordinal: ordinal,
-                                        required_ordinal: support.binding().original_ordinal,
-                                    },
-                                    support,
-                                },
-                                None => CohortNativeRequirement::Unavailable,
-                            }
-                        }
-                        _ => unreachable!("native nominal requirement classified above"),
-                    };
-                    if matches!(requirement, CohortNativeRequirement::Unavailable) {
+                let obligations =
+                    product_requirements(current, &metadata.artifacts, operation, |child| {
                         operation
-                            .reserve::<(NativeGroupKey, [usize; 4])>(1)
+                            .reserve::<(NativeGroupKey, [usize; 4])>(2)
                             .map_err(|error| evidence(error.into()))?;
-                        blocked.insert(key);
-                    }
-                    obligations.push(requirement);
+                        reverse.entry(child.key()).or_default().insert(key);
+                        Ok(child.key())
+                    })?;
+                if obligations
+                    .iter()
+                    .any(|edge| matches!(edge, CohortNativeRequirement::Unavailable))
+                {
+                    operation
+                        .reserve::<(NativeGroupKey, [usize; 4])>(1)
+                        .map_err(|error| evidence(error.into()))?;
+                    blocked.insert(key);
                 }
                 operation
                     .reserve::<(NativeGroupKey, Vec<CohortNativeRequirement>, [usize; 4])>(1)
@@ -1098,12 +1226,7 @@ pub(super) fn bind_classified_cohort(
     entries: &impl ArtifactEntryMap<ArtifactId>,
     cohort: &ClassifiedNativeCohort,
 ) -> Result<CertifiedNativeDemandAcquisition, CompileError> {
-    let mut acquisition = CertifiedNativeDemandAcquisition {
-        entries: BTreeMap::new(),
-        bindings: BTreeMap::new(),
-        offers: Vec::new(),
-        sources: NativeSourceReceipts::default(),
-    };
+    let mut acquisition = CertifiedNativeDemandAcquisition::default();
     if let Some(graph) = &cohort.graph {
         cohort
             .operation
@@ -1164,31 +1287,9 @@ pub(super) fn bind_classified_cohort(
                     origin,
                     support,
                 } => {
-                    let binding = support.binding();
-                    let native = NativeSupportRef::checked(
-                        state,
-                        parent,
-                        binding,
-                        crate::certified_products::CertifiedNativeGroupSupport::Issued(
-                            support.contribution().offer(),
-                        ),
-                    )?;
-                    let issued = native.describe(binding, match origin {
-                        crate::certified_products::ExternalSourceDependencyOrigin::PriorProgramStage => IssuedBindingOrigin::PriorProgramStage,
-                        crate::certified_products::ExternalSourceDependencyOrigin::HistoricalInput => IssuedBindingOrigin::HistoricalOffer,
-                    })?;
-                    if matches!(origin, crate::certified_products::ExternalSourceDependencyOrigin::PriorProgramStage) {
-                        copy_solved_offer_sources(support.contribution().offer(), &issued.closure, CellStageReuse::PriorProgramStage, &mut acquisition.sources)?;
-                    }
-                    native.acquire(state, entries, &mut acquisition.entries, &issued)?;
-                    acquisition
-                        .offers
-                        .push(support.contribution().offer().clone());
-                    (
-                        owner.clone(),
-                        *edge,
-                        NativeGroupTarget::ExactGroup(Arc::new(issued)),
-                    )
+                    let target = acquisition
+                        .acquire_external(state, parent, entries, *origin, support, None)?;
+                    (owner.clone(), *edge, target)
                 }
                 CohortNativeRequirement::Unavailable => {
                     return Err(failure(
@@ -1411,180 +1512,126 @@ pub(super) fn verified_current_product(
     Ok(Some(chosen))
 }
 
-/// Resolve one physical product against its captured input owner and output
-/// cohort. New cohort targets stay symbolic until cohort issuance completes.
-fn current_product_dependencies(
-    state: &mut InventoryState,
-    parent: &ArtifactView,
-    entries: &impl ArtifactEntryMap<ArtifactId>,
-    incoming: &mut BTreeMap<ArtifactId, Arc<ArtifactEntry>>,
-    offers: &mut Vec<IssuedNativeOffer>,
-    current: &crate::certified_products::CurrentProductRef<'_>,
-) -> Result<Vec<ResolvedNativeDependency>, CompileError> {
-    let group = current.key();
-    let entry = current.entry();
-    let mut dependencies = Vec::new();
-    for (required_owner, dependency) in entry.native_requirements_for(group.original_ordinal) {
-        let ArtifactDependency::NativeGroup {
-            dependent_ordinal,
-            required_ordinal,
-        } = dependency
-        else {
-            continue;
+impl CertifiedNativeDemandAcquisition {
+    fn acquire_external(
+        &mut self,
+        state: &mut InventoryState,
+        parent: &ArtifactView,
+        entries: &impl ArtifactEntryMap<ArtifactId>,
+        origin: crate::certified_products::ExternalSourceDependencyOrigin,
+        support: &crate::declaration_context::ChosenNativeGroupSupport,
+        selected: Option<&SelectedNativeSupport>,
+    ) -> Result<NativeGroupTarget, CompileError> {
+        use crate::certified_products::{
+            CertifiedNativeGroupSupport, ExternalSourceDependencyOrigin,
         };
-        let edge = NativeGroupEdge {
-            dependent_ordinal: *dependent_ordinal,
-            required_ordinal: *required_ordinal,
-        };
-        let wanted = entry
-            .native_owners
-            .get(required_owner)
-            .ok_or_else(|| failure("current native requirement lacks exact owner"))?;
-        let missing = || {
-            admission_failure(ArtifactInventoryFailure::MissingDependency {
-                artifact: group.artifact,
-                dependent: entry.descriptor.owner.clone(),
-                required: required_owner.clone(),
-                dependency: dependency.clone(),
-            })
-        };
-        let mut current_child: Option<(NativeGroupKey, Arc<ArtifactEntry>)> = None;
-        let mut known_payload = None;
-        for candidate in entries.values().chain(incoming.values()) {
-            let ArtifactPayload::Original(product) = &candidate.payload else {
-                continue;
-            };
-            if NativeOwnerKey::from_owner(product.owner()) != *wanted {
-                continue;
-            }
-            // Bytes can identify a missing grant for diagnostics; they cannot
-            // authorize this dependency or substitute an input owner below.
-            known_payload = Some(candidate.descriptor.id);
-            let key = NativeGroupKey {
-                artifact: candidate.descriptor.id,
-                original_ordinal: *required_ordinal,
-            };
-            if current
-                .dependency_product(key, candidate)
-                .map_err(|error| CompileError::CompilerEvidence(Box::new(error)))?
-                .is_none()
-            {
-                continue;
-            }
-            if current_child
-                .as_ref()
-                .is_some_and(|(previous, _)| *previous != key)
-            {
-                return Err(admission_failure(
-                    ArtifactInventoryFailure::BindingAmbiguity {
-                        artifact: key.artifact,
-                    },
-                ));
-            }
-            current_child = Some((key, Arc::clone(candidate)));
-        }
-        if let Some((key, candidate)) = current_child {
-            let child = current
-                .dependency_product(key, &candidate)
-                .map_err(|error| CompileError::CompilerEvidence(Box::new(error)))?
-                .expect("same cohort checked above");
-            if let Some(binding) = verified_current_product(&child)? {
-                let support = child
-                    .own_group_support(binding)
-                    .ok_or_else(|| failure("current child lost its own issued support"))?;
-                let support = NativeSupportRef::checked(state, parent, binding, support)?;
-                let issued = support.describe(binding, IssuedBindingOrigin::CurrentStage)?;
-                support.acquire(state, entries, incoming, &issued)?;
-                if let Some(offer) = support.offer {
-                    offers.push(offer.clone());
-                }
-                dependencies.push(ResolvedNativeDependency {
-                    required_owner: required_owner.clone(),
-                    edge,
-                    target: NativeGroupTarget::CurrentIssued(Arc::new(issued)),
-                });
-            } else {
-                dependencies.push(ResolvedNativeDependency {
-                    required_owner: required_owner.clone(),
-                    edge,
-                    target: NativeGroupTarget::NewGroup(key),
-                });
-            }
-            continue;
-        }
-        let unavailable = || match known_payload {
-            Some(artifact) => admission_failure(ArtifactInventoryFailure::NativeGroupUnavailable {
-                artifact,
-                original_ordinal: *required_ordinal,
-            }),
-            None => missing(),
-        };
-        let source = current.request_inputs().ok_or_else(unavailable)?;
-        let catalog = NativeDependencyCatalog::from_source(source)?;
-        let mut row: Option<&Arc<crate::declaration_context::NativeTransportAvailability>> = None;
-        for candidate in source.native_availability().rows() {
-            if NativeOwnerKey::from_owner(candidate.original_owner()) != *wanted {
-                continue;
-            }
-            if row.is_some_and(|previous| {
-                previous.original_artifact_id() != candidate.original_artifact_id()
-            }) {
-                return Err(admission_failure(
-                    ArtifactInventoryFailure::BindingAmbiguity {
-                        artifact: candidate.original_artifact_id(),
-                    },
-                ));
-            }
-            row = Some(candidate);
-        }
-        let row = row.ok_or_else(unavailable)?;
-        let key = NativeGroupKey {
-            artifact: row.original_artifact_id(),
-            original_ordinal: *required_ordinal,
-        };
-        let supports = catalog.group_supports(key, row.original_owner());
-        let choice = match catalog.decision(required_owner) {
-            InputNativeDecision::IssuedChoices(choices) => choices.get(required_ordinal).copied(),
-            InputNativeDecision::UnissuedPolicy => None,
-        };
-        let mut supports = supports
-            .into_iter()
-            .filter(|(binding, _)| choice.is_none_or(|chosen| chosen == *binding));
-        let Some((binding, offer)) = supports.next() else {
-            return Err(admission_failure(
-                ArtifactInventoryFailure::NativeGroupUnavailable {
-                    artifact: key.artifact,
-                    original_ordinal: key.original_ordinal,
-                },
-            ));
-        };
-        if supports.next().is_some() {
-            return Err(admission_failure(
-                ArtifactInventoryFailure::BindingAmbiguity {
-                    artifact: key.artifact,
-                },
-            ));
-        }
-        let support = NativeSupportRef::checked(
+        let binding = support.binding();
+        let offer = support.contribution().offer();
+        let native = NativeSupportRef::checked(
             state,
             parent,
             binding,
-            crate::certified_products::CertifiedNativeGroupSupport::Issued(offer),
+            CertifiedNativeGroupSupport::Issued(offer),
         )?;
-        let origin = match catalog.selected_support(required_owner, binding) {
-            Some(selected) => IssuedBindingOrigin::HistoricalSelected(selected.clone()),
-            None => IssuedBindingOrigin::HistoricalOffer,
+        let issuer = match origin {
+            ExternalSourceDependencyOrigin::PriorProgramStage => {
+                IssuedBindingOrigin::PriorProgramStage
+            }
+            ExternalSourceDependencyOrigin::HistoricalInput => selected.cloned().map_or(
+                IssuedBindingOrigin::HistoricalOffer,
+                IssuedBindingOrigin::HistoricalSelected,
+            ),
         };
-        let issued = support.describe(binding, origin)?;
-        support.acquire(state, entries, incoming, &issued)?;
-        offers.push(offer.clone());
-        dependencies.push(ResolvedNativeDependency {
-            required_owner: required_owner.clone(),
-            edge,
-            target: NativeGroupTarget::ExactGroup(Arc::new(issued)),
-        });
+        let issued = native.describe(binding, issuer)?;
+        if matches!(origin, ExternalSourceDependencyOrigin::PriorProgramStage) {
+            copy_solved_offer_sources(
+                offer,
+                &issued.closure,
+                CellStageReuse::PriorProgramStage,
+                &mut self.sources,
+            )?;
+        }
+        native.acquire(state, entries, &mut self.entries, &issued)?;
+        self.offers.push(offer.clone());
+        Ok(NativeGroupTarget::ExactGroup(Arc::new(issued)))
     }
-    Ok(dependencies)
+
+    /// Direct demand must satisfy every obligation. The cohort classifier
+    /// can instead leave a group unavailable until an actual use requires it.
+    fn current_product_dependencies<'a>(
+        &mut self,
+        state: &mut InventoryState,
+        parent: &ArtifactView,
+        entries: &'a impl ArtifactEntryMap<ArtifactId>,
+        current: crate::certified_products::CurrentProductRef<'a>,
+    ) -> Result<Vec<ResolvedNativeDependency>, CompileError> {
+        let fallback;
+        let operation = match current.operation() {
+            Some(operation) => operation,
+            None => {
+                fallback =
+                    tidepool_repr::execution_schema::InventoryOperation::new(Default::default());
+                &fallback
+            }
+        };
+        let requirements = product_requirements(current, entries, operation, Ok)?;
+        operation
+            .reserve::<ResolvedNativeDependency>(requirements.len())
+            .map_err(|error| CompileError::CompilerEvidence(Box::new(error.into())))?;
+        let mut dependencies = Vec::with_capacity(requirements.len());
+        for requirement in requirements {
+            let (required_owner, edge, target) = match requirement {
+                CohortNativeRequirement::Local { owner, edge, child } => {
+                    let target = if let Some(binding) = verified_current_product(&child)? {
+                        let support = child
+                            .own_group_support(binding)
+                            .ok_or_else(|| failure("current child lost its own issued support"))?;
+                        let support = NativeSupportRef::checked(state, parent, binding, support)?;
+                        let issued =
+                            support.describe(binding, IssuedBindingOrigin::CurrentStage)?;
+                        support.acquire(state, entries, &mut self.entries, &issued)?;
+                        if let Some(offer) = support.offer {
+                            self.offers.push(offer.clone());
+                        }
+                        NativeGroupTarget::CurrentIssued(Arc::new(issued))
+                    } else {
+                        NativeGroupTarget::NewGroup(child.key())
+                    };
+                    (owner, edge, target)
+                }
+                CohortNativeRequirement::External {
+                    owner,
+                    edge,
+                    origin,
+                    support,
+                } => {
+                    let selected = current.request_inputs().and_then(|inputs| {
+                        inputs
+                            .compiler_roles()
+                            .selected_native_support(&owner, support.binding())
+                    });
+                    let target =
+                        self.acquire_external(state, parent, entries, origin, &support, selected)?;
+                    (owner, edge, target)
+                }
+                CohortNativeRequirement::Unavailable => {
+                    let key = current.key();
+                    return Err(admission_failure(
+                        ArtifactInventoryFailure::NativeGroupUnavailable {
+                            artifact: key.artifact,
+                            original_ordinal: key.original_ordinal,
+                        },
+                    ));
+                }
+            };
+            dependencies.push(ResolvedNativeDependency {
+                required_owner,
+                edge,
+                target,
+            });
+        }
+        Ok(dependencies)
+    }
 }
 
 /// One exact group's authenticated acquisition owner. Immutable graph facts
@@ -1859,7 +1906,7 @@ pub(super) fn bind_certified_input_demand(
     state: &mut InventoryState,
     parent: &ArtifactView,
     entries: &impl ArtifactEntryMap<ArtifactId>,
-    mut incoming: BTreeMap<ArtifactId, Arc<ArtifactEntry>>,
+    incoming: BTreeMap<ArtifactId, Arc<ArtifactEntry>>,
     demanded: &BTreeSet<NativeGroupKey>,
     selection: &crate::certified_products::CertifiedSourceSelection,
 ) -> Result<CertifiedNativeDemandAcquisition, CompileError> {
@@ -1868,15 +1915,18 @@ pub(super) fn bind_certified_input_demand(
         Current,
     }
     let namespace = parent.namespace();
-    let mut retained_offers = Vec::new();
-    let mut prebound = BTreeMap::new();
+    let mut acquired = CertifiedNativeDemandAcquisition {
+        entries: incoming,
+        ..Default::default()
+    };
     let mut pending = demanded.iter().copied().collect::<Vec<_>>();
     while let Some(key) = pending.pop() {
-        if prebound.contains_key(&key) {
+        if acquired.bindings.contains_key(&key) {
             continue;
         }
         let key = &key;
-        let entry = incoming
+        let entry = acquired
+            .entries
             .get(&key.artifact)
             .or_else(|| entries.get(&key.artifact))
             .ok_or_else(|| {
@@ -1949,14 +1999,8 @@ pub(super) fn bind_certified_input_demand(
                     &current, entries,
                 )?;
                 let Some(chosen) = verified_current_product(&current)? else {
-                    let dependencies = current_product_dependencies(
-                        state,
-                        parent,
-                        entries,
-                        &mut incoming,
-                        &mut retained_offers,
-                        &current,
-                    )?;
+                    let dependencies =
+                        acquired.current_product_dependencies(state, parent, entries, current)?;
                     pending.extend(dependencies.iter().filter_map(|dependency| {
                         match dependency.target() {
                             NativeGroupTarget::NewGroup(group) => Some(*group),
@@ -1964,7 +2008,9 @@ pub(super) fn bind_certified_input_demand(
                             | NativeGroupTarget::CurrentIssued(_) => None,
                         }
                     }));
-                    prebound.insert(*key, VerifiedNativeBinding::NewCurrent { dependencies });
+                    acquired
+                        .bindings
+                        .insert(*key, VerifiedNativeBinding::NewCurrent { dependencies });
                     continue;
                 };
                 let support = current.own_group_support(chosen).ok_or_else(|| {
@@ -2015,11 +2061,11 @@ pub(super) fn bind_certified_input_demand(
                 },
             ));
         }
-        support.acquire(state, entries, &mut incoming, &issued)?;
+        support.acquire(state, entries, &mut acquired.entries, &issued)?;
         if let Some(offer) = support.offer {
-            retained_offers.push(offer.clone());
+            acquired.offers.push(offer.clone());
         }
-        prebound.insert(
+        acquired.bindings.insert(
             *key,
             match issuer {
                 RootIssuer::Historical(_) => VerifiedNativeBinding::Issued(issued),
@@ -2027,12 +2073,7 @@ pub(super) fn bind_certified_input_demand(
             },
         );
     }
-    Ok(CertifiedNativeDemandAcquisition {
-        entries: incoming,
-        bindings: prebound,
-        offers: retained_offers,
-        sources: NativeSourceReceipts::default(),
-    })
+    Ok(acquired)
 }
 
 /// Carried source inputs cannot issue a fresh physical product. New bodies
@@ -4346,7 +4387,17 @@ pub(super) fn assert_actual_emitted_dependency_policy(
     };
     assert_eq!(expected_group.binding.artifact(), key.artifact);
     assert_eq!(
-        parent.native_owners.get(&helper.descriptor.owner),
+        parent
+            .native_owners
+            .iter()
+            .find_map(|((owner, edge), physical)| {
+                (owner == &helper.descriptor.owner
+                    && matches!(edge,
+                        ArtifactDependency::NativeGroup { required_ordinal, .. }
+                            if *required_ordinal == expected_group.original_ordinal
+                    ))
+                .then_some(physical)
+            }),
         Some(&NativeOwnerKey::from_owner(product.owner())),
         "the emitted edge names this actual dependency's native owner"
     );

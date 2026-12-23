@@ -2728,7 +2728,9 @@ pub(crate) struct ArtifactEntry {
 #[derive(Debug, Default)]
 pub(crate) struct NativeInventoryFacts {
     pub(crate) native_requirements: BTreeMap<u32, Vec<(ExactModuleIdentity, ArtifactDependency)>>,
-    pub(crate) native_owners: BTreeMap<ExactModuleIdentity, NativeOwnerKey>,
+    /// Physical evidence authenticates a selected Source edge. One owner
+    /// name can have different physical versions across ordinal pairs.
+    pub(crate) native_owners: BTreeMap<(ExactModuleIdentity, ArtifactDependency), NativeOwnerKey>,
     pub(crate) native_group_ordinals: BTreeSet<u32>,
 }
 impl std::ops::Deref for ArtifactEntry {
@@ -3522,7 +3524,7 @@ fn trace_selected_native_dependency_custody(
     stage: &'static str,
     groups: &BTreeSet<NativeGroupKey>,
     selected: &BTreeMap<ArtifactId, Arc<ArtifactEntry>>,
-    namespace: Option<&BTreeSet<ArtifactId>>,
+    namespace: &BTreeSet<ArtifactId>,
     intent: &ArtifactRootIntent<'_>,
 ) {
     if !tracing::enabled!(target: "tidepool::artifact_inventory::ambiguity_trace", tracing::Level::DEBUG)
@@ -3536,7 +3538,9 @@ fn trace_selected_native_dependency_custody(
         let Some(entry) = selected.get(&group.artifact) else {
             continue;
         };
-        for (owner, dependency) in entry.native_requirements_for(group.original_ordinal) {
+        for requirement @ (owner, dependency) in
+            entry.native_requirements_for(group.original_ordinal)
+        {
             let ArtifactDependency::NativeGroup {
                 required_ordinal, ..
             } = dependency
@@ -3547,7 +3551,7 @@ fn trace_selected_native_dependency_custody(
             if total > ROW_LIMIT {
                 continue;
             }
-            let wanted = entry.native_owners.get(owner);
+            let wanted = entry.native_owners.get(requirement);
             let matching = || {
                 selected.values().filter(|candidate| {
                     let ArtifactPayload::Original(product) = &candidate.payload else {
@@ -3565,7 +3569,7 @@ fn trace_selected_native_dependency_custody(
                     (
                         candidate.descriptor.id,
                         candidate.native_group_ordinals.contains(required_ordinal),
-                        namespace.is_some_and(|ids| ids.contains(&candidate.descriptor.id)),
+                        namespace.contains(&candidate.descriptor.id),
                     )
                 })
                 .collect::<Vec<_>>();
@@ -3620,11 +3624,11 @@ fn trace_selected_native_dependency_custody(
         "native dependency custody observation coverage");
 }
 
-/// Owner selection belongs to one sealed reachable closure, not the inventory.
+/// A request has one compiler interface per module. Native code is acquired
+/// independently by exact certificate and scoped group, including private code.
 #[derive(Default)]
-struct SelectedOwners {
+struct SelectedInterfaces {
     interfaces: BTreeMap<ExactModuleIdentity, ArtifactId>,
-    native: BTreeMap<NativeOwnerKey, ArtifactId>,
 }
 
 /// A value extension may append new interface rows without revisiting existing
@@ -3770,14 +3774,7 @@ impl CheckedValueInterfaceAppend {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
-enum NativeClosureStage {
-    Admission,
-    #[cfg(test)]
-    ColdValidation,
-}
-
-impl SelectedOwners {
+impl SelectedInterfaces {
     #[track_caller]
     fn new(
         state: &InventoryState,
@@ -3789,17 +3786,12 @@ impl SelectedOwners {
             state
                 .admission_owner_lookups
                 .fetch_add(1, Ordering::Relaxed);
-            let previous = if let ArtifactPayload::Original(product) = &entry.payload {
-                selected
-                    .native
-                    .insert(NativeOwnerKey::from_owner(product.owner()), *id)
-            } else if matches!(entry.payload, ArtifactPayload::PackageCode(_)) {
+            if !entry.is_compiler_interface() {
                 continue;
-            } else {
-                selected
-                    .interfaces
-                    .insert(entry.descriptor.owner.clone(), *id)
-            };
+            }
+            let previous = selected
+                .interfaces
+                .insert(entry.descriptor.owner.clone(), *id);
             if let Some(previous) = previous.filter(|previous| previous != id) {
                 let (existing, incoming) =
                     if parent_ids.contains(id) && !parent_ids.contains(&previous) {
@@ -3852,12 +3844,8 @@ impl SelectedOwners {
         entries: &impl ArtifactEntryMap<ArtifactId>,
         acquired_entries: &impl ArtifactEntryMap<ArtifactId>,
         groups: &BTreeSet<PlannedTarget>,
-        stage: NativeClosureStage,
         namespace_bindings: &BTreeMap<ArtifactId, ArtifactBinding>,
-        current_dependencies: &BTreeMap<
-            NativeGroupKey,
-            Vec<native_availability::ResolvedNativeDependency>,
-        >,
+        native: &NativePlan,
     ) -> Result<
         (
             BTreeMap<LogicalNodeKey, BTreeSet<(PlannedTarget, ArtifactDependency)>>,
@@ -3914,77 +3902,55 @@ impl SelectedOwners {
                 PlannedTarget::Artifact(key.artifact),
                 ArtifactDependency::Interface,
             )]);
-            if let Some(resolved) = current_dependencies.get(&key) {
-                for dependency in resolved {
-                    let target_key = dependency.target_key();
-                    // Exact historical dependencies keep their issuing custody
-                    // even when absent from this request's compiler namespace.
-                    // Checking their payload must not add them as planning roots.
-                    let child = acquired_entries
-                        .get(&target_key.artifact)
-                        .ok_or_else(|| failure("carried native dependency lost exact payload"))?;
-                    let (target, label) = dependency.planned_edge(key, child)?;
-                    pending.push(target);
-                    edges.insert((target, label));
-                }
+            // Only the issuing request can name a native child. Reusing
+            // its exact scope leaves the child's original edges untouched.
+            for dependency in native.dependencies(key)?.iter() {
+                #[cfg(test)]
+                state
+                    .native_requirement_rows_examined
+                    .fetch_add(1, Ordering::Relaxed);
+                let child = acquired_entries
+                    .get(&dependency.target_key().artifact)
+                    .ok_or_else(|| failure("carried native dependency lost exact payload"))?;
+                let (target, label) = dependency.planned_edge(key, child)?;
+                pending.push(target);
+                edges.insert((target, label));
             }
             for (owner, dependency) in entry.native_requirements_for(key.original_ordinal) {
-                if current_dependencies.contains_key(&key)
-                    && matches!(dependency, ArtifactDependency::NativeGroup { .. })
-                {
+                if !matches!(dependency, ArtifactDependency::NativeBinding { .. }) {
                     continue;
                 }
                 #[cfg(test)]
                 state
                     .native_requirement_rows_examined
                     .fetch_add(1, Ordering::Relaxed);
-                state
-                    .admission_owner_lookups
-                    .fetch_add(1, Ordering::Relaxed);
-                let id = match dependency {
-                    ArtifactDependency::NativeGroup { .. } => entry
-                        .native_owners
-                        .get(owner)
-                        .and_then(|owner| self.native.get(owner)),
-                    _ => self.interfaces.get(owner),
-                }
-                .copied()
-                .ok_or_else(|| {
-                    if tracing::enabled!(target: "tidepool::certified_products::source_closure_trace", tracing::Level::DEBUG) {
-                        let wanted = entry.native_owners.get(owner);
-                        let matching = self.native.iter().filter(|(key, _)| key.owner == *owner);
-                        let candidate_count = matching.clone().count();
-                        let candidates = matching.take(16).collect::<Vec<_>>();
-                        tracing::debug!(target: "tidepool::certified_products::source_closure_trace", ?stage, ?key, ?owner, ?dependency, ?wanted, ?candidates, candidate_count,
-                            "native dependency owner index refused");
-                    }
-                    admission_failure(ArtifactInventoryFailure::MissingDependency {
-                        artifact: key.artifact,
-                        dependent: entry.descriptor.owner.clone(),
-                        required: owner.clone(),
-                        dependency: dependency.clone(),
-                    })
-                })?;
-                let target = match dependency {
-                    ArtifactDependency::NativeGroup {
-                        required_ordinal, ..
-                    } => {
-                        let required = NativeGroupKey {
-                            artifact: id,
-                            original_ordinal: *required_ordinal,
-                        };
-                        let target = PlannedTarget::NewGroup(required);
-                        pending.push(target);
-                        target
-                    }
-                    _ => PlannedTarget::Artifact(id),
-                };
-                edges.insert((target, dependency.clone()));
+                let id = self.resolve(state, entry, owner, dependency)?;
+                edges.insert((PlannedTarget::Artifact(id), dependency.clone()));
             }
             planned.insert(node, edges);
         }
         Ok((planned, closed_groups, exact_groups))
     }
+    fn resolve(
+        &self,
+        state: &InventoryState,
+        entry: &ArtifactEntry,
+        owner: &ExactModuleIdentity,
+        dependency: &ArtifactDependency,
+    ) -> Result<ArtifactId, CompileError> {
+        state
+            .admission_owner_lookups
+            .fetch_add(1, Ordering::Relaxed);
+        self.interfaces.get(owner).copied().ok_or_else(|| {
+            admission_failure(ArtifactInventoryFailure::MissingDependency {
+                artifact: entry.descriptor.id,
+                dependent: entry.descriptor.owner.clone(),
+                required: owner.clone(),
+                dependency: dependency.clone(),
+            })
+        })
+    }
+
     fn dependencies(
         &self,
         state: &InventoryState,
@@ -4019,29 +3985,9 @@ impl SelectedOwners {
                 ));
             }
         }
-        let resolve = |owner: &ExactModuleIdentity, dependency: &ArtifactDependency| {
-            state
-                .admission_owner_lookups
-                .fetch_add(1, Ordering::Relaxed);
-            let id = if matches!(dependency, ArtifactDependency::NativeGroup { .. }) {
-                entry
-                    .native_owners
-                    .get(owner)
-                    .and_then(|key| self.native.get(key))
-            } else {
-                self.interfaces.get(owner)
-            };
-            id.copied().ok_or_else(|| {
-                admission_failure(ArtifactInventoryFailure::MissingDependency {
-                    artifact: entry.descriptor.id,
-                    dependent: entry.descriptor.owner.clone(),
-                    required: owner.clone(),
-                    dependency: dependency.clone(),
-                })
-            })
-        };
+        let resolve = |owner| self.resolve(state, entry, owner, &ArtifactDependency::Interface);
         for owner in entry.interface_seals.keys() {
-            let id = resolve(owner, &ArtifactDependency::Interface)?;
+            let id = resolve(owner)?;
             entry.validate_interface_seal(
                 owner,
                 entries.get(&id).expect("selected artifact payload"),
@@ -4049,14 +3995,14 @@ impl SelectedOwners {
         }
         let mut edges = BTreeSet::new();
         for owner in &entry.requirements {
-            let id = resolve(owner, &ArtifactDependency::Interface)?;
+            let id = resolve(owner)?;
             if entry.is_compiler_interface() {
                 edges.insert((id, ArtifactDependency::Interface));
             }
         }
         if let ArtifactPayload::Original(product) = &entry.payload {
             let carrier = ArtifactEntry::canonical(product.module_interface().clone());
-            let id = resolve(&entry.descriptor.owner, &ArtifactDependency::Interface)?;
+            let id = resolve(&entry.descriptor.owner)?;
             if id != carrier.descriptor.id {
                 return Err(ArtifactInventoryError {
                     failure: ArtifactInventoryFailure::OwnerConflict {
@@ -4136,6 +4082,68 @@ pub(crate) struct BoundArtifactSelection {
     produced_prefix: Option<crate::checked_cell::ProducedValueTypeInterfaces>,
 }
 
+/// Each demanded group has one authenticated outcome. An issued terminal
+/// cannot acquire a new row, even when its payload appears in the current input.
+enum NativePlan {
+    Acquired(BTreeMap<NativeGroupKey, native_availability::VerifiedNativeBinding>),
+    #[cfg(test)]
+    UnboundFixture(BTreeMap<NativeGroupKey, Vec<native_availability::ResolvedNativeDependency>>),
+}
+
+impl NativePlan {
+    fn unavailable(key: NativeGroupKey) -> CompileError {
+        admission_failure(ArtifactInventoryFailure::NativeGroupUnavailable {
+            artifact: key.artifact,
+            original_ordinal: key.original_ordinal,
+        })
+    }
+
+    fn target(&self, key: NativeGroupKey) -> Result<PlannedTarget, CompileError> {
+        match self {
+            Self::Acquired(bindings) => {
+                let verified = bindings.get(&key).ok_or_else(|| Self::unavailable(key))?;
+                Ok(match verified.binding() {
+                    Some(binding) => PlannedTarget::ExactGroup(binding),
+                    None => PlannedTarget::NewGroup(key),
+                })
+            }
+            #[cfg(test)]
+            Self::UnboundFixture(_) => Ok(PlannedTarget::NewGroup(key)),
+        }
+    }
+
+    fn dependencies(
+        &self,
+        key: NativeGroupKey,
+    ) -> Result<&[native_availability::ResolvedNativeDependency], CompileError> {
+        match self {
+            Self::Acquired(bindings) => match bindings.get(&key) {
+                Some(native_availability::VerifiedNativeBinding::NewCurrent { dependencies }) => {
+                    Ok(dependencies)
+                }
+                Some(_) => Err(failure("issued native group cannot be planned as current")),
+                None => Err(Self::unavailable(key)),
+            },
+            #[cfg(test)]
+            Self::UnboundFixture(rows) => rows
+                .get(&key)
+                .map(Vec::as_slice)
+                .ok_or_else(|| Self::unavailable(key)),
+        }
+    }
+
+    fn acquisitions(
+        &self,
+    ) -> impl Iterator<Item = (&NativeGroupKey, &native_availability::VerifiedNativeBinding)> {
+        let rows = match self {
+            Self::Acquired(rows) => Some(rows),
+            #[cfg(test)]
+            Self::UnboundFixture(_) => None,
+        };
+        rows.into_iter().flatten()
+    }
+}
+
 /// Both native planners preserve an already-issued exact target separately
 /// from a group that this physical output cohort has yet to issue.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
@@ -4154,11 +4162,20 @@ impl PlannedTarget {
         }
     }
 
-    fn exact(self) -> Option<InventoryNodeKey> {
-        match self {
-            Self::ExactGroup(binding) => Some(InventoryNodeKey::Group(binding)),
-            _ => None,
+    /// Preserve exact external targets while comparing a candidate's whole
+    /// outgoing row. Distinct occurrences may share a logical key and label.
+    fn observed(
+        target: InventoryNodeKey,
+        label: &ArtifactDependency,
+        planned: &BTreeSet<(Self, ArtifactDependency)>,
+    ) -> Self {
+        if let InventoryNodeKey::Group(binding) = target {
+            let exact = Self::ExactGroup(binding);
+            if planned.contains(&(exact, label.clone())) {
+                return exact;
+            }
         }
+        target.logical().into()
     }
 }
 
@@ -4283,6 +4300,7 @@ impl ArtifactInventory {
             materialization: Mutex::new(BTreeMap::new()),
         })
     }
+    #[cfg(test)]
     pub(crate) fn admit(
         &self,
         parent: &ArtifactView,
@@ -4300,7 +4318,8 @@ impl ArtifactInventory {
         self.admit_shared(parent, entries)
     }
 
-    /// Ordinary whole-product consumers demand the complete certified census.
+    /// Whole-product fixtures demand the complete certified census.
+    #[cfg(test)]
     pub(crate) fn admit_shared(
         &self,
         parent: &ArtifactView,
@@ -5104,7 +5123,9 @@ impl ArtifactInventory {
         };
         self.admit_selected(parent, entries, groups, false, intent)
     }
-    /// Persisted keys are checked against full certified bytes and exact closure.
+    /// Unbound fixture keys must describe their complete certified closure.
+    /// Persistent recovery instead restores issued occurrences directly.
+    #[cfg(test)]
     pub(crate) fn admit_recovery_selection(
         &self,
         parent: &ArtifactView,
@@ -5170,7 +5191,6 @@ impl ArtifactInventory {
             });
         }
         let materialization_parents = Vec::new();
-        let retained_roots: Option<Vec<InventoryNodeKey>> = None;
         let mut custody_roots = Vec::<ArtifactBindingNode>::new();
         let mut expanded = entries;
         let mut implicit = Vec::new();
@@ -5244,11 +5264,9 @@ impl ArtifactInventory {
             ArtifactRootIntent::Certified(issued)
             | ArtifactRootIntent::CurrentCohort {
                 selection: issued, ..
-            } => Some(
-                issued
-                    .artifact_ids_from_entries(&selected)
-                    .map_err(|error| CompileError::CompilerEvidence(Box::new(error)))?,
-            ),
+            } => issued
+                .artifact_ids_from_entries(&selected)
+                .map_err(|error| CompileError::CompilerEvidence(Box::new(error)))?,
             ArtifactRootIntent::Projected(projection, _)
             | ArtifactRootIntent::Offered(projection, _, _)
             | ArtifactRootIntent::PrivateAvailability { projection, .. } => {
@@ -5268,15 +5286,22 @@ impl ArtifactInventory {
                 if ids.iter().any(|id| !selected.contains_key(id)) {
                     return Err(failure("projected namespace lacks authenticated artifact"));
                 }
-                Some(ids)
+                ids
             }
-            ArtifactRootIntent::SuppliedArtifacts => None,
+            ArtifactRootIntent::SuppliedArtifacts => parent
+                .lease
+                .selection
+                .namespace
+                .keys()
+                .chain(supplied.keys())
+                .copied()
+                .collect(),
         };
         trace_selected_native_dependency_custody(
             "selected_custody_before_acquisition",
             &groups,
             &selected,
-            namespace_ids.as_ref(),
+            &namespace_ids,
             &root_intent,
         );
         let mut namespace_bindings = BTreeMap::new();
@@ -5293,9 +5318,7 @@ impl ArtifactInventory {
                 ));
             }
             for binding in [carrier, canonical] {
-                if namespace_ids
-                    .as_ref()
-                    .is_some_and(|ids| ids.contains(&binding.artifact))
+                if namespace_ids.contains(&binding.artifact)
                     && namespace_bindings
                         .insert(binding.artifact, binding)
                         .is_some_and(|previous| previous != binding)
@@ -5323,10 +5346,7 @@ impl ArtifactInventory {
                     },
                 ));
             }
-            if !namespace_ids
-                .as_ref()
-                .is_some_and(|ids| ids.contains(&requirement.original))
-            {
+            if !namespace_ids.contains(&requirement.original) {
                 continue;
             }
             let entry = &selected[&requirement.original];
@@ -5343,41 +5363,34 @@ impl ArtifactInventory {
                 })?;
             retain_namespace_pair(carrier, canonical)?;
         }
-        if let Some(ids) = &namespace_ids {
-            for id in ids {
-                let entry = &selected[id];
-                if !entry.is_native() {
-                    continue;
-                }
-                let pair = match root_intent {
-                    ArtifactRootIntent::Certified(selection)
-                    | ArtifactRootIntent::CurrentCohort { selection, .. } => selection
-                        .continuation_input(&entry.descriptor.owner)
-                        .map_err(|error| CompileError::CompilerEvidence(Box::new(error)))?
-                        .and_then(|(source, _)| {
-                            source.world_primary_type_row(&entry.descriptor.owner)
-                        })
-                        .and_then(|row| {
-                            row.original_binding
-                                .map(|original| (*original, *row.interface_binding))
-                        }),
-                    _ => match root_intent.input_constraints() {
-                        Some((_, catalog)) => {
-                            catalog.original_namespace_pair(&entry.descriptor.owner)?
-                        }
-                        None => None,
-                    },
-                };
-                if let Some((carrier, canonical)) = pair {
-                    retain_namespace_pair(carrier, canonical)?;
-                }
+        for id in &namespace_ids {
+            let entry = &selected[id];
+            if !entry.is_native() {
+                continue;
+            }
+            let pair = match root_intent {
+                ArtifactRootIntent::Certified(selection)
+                | ArtifactRootIntent::CurrentCohort { selection, .. } => selection
+                    .continuation_input(&entry.descriptor.owner)
+                    .map_err(|error| CompileError::CompilerEvidence(Box::new(error)))?
+                    .and_then(|(source, _)| source.world_primary_type_row(&entry.descriptor.owner))
+                    .and_then(|row| {
+                        row.original_binding
+                            .map(|original| (*original, *row.interface_binding))
+                    }),
+                _ => match root_intent.input_constraints() {
+                    Some((_, catalog)) => {
+                        catalog.original_namespace_pair(&entry.descriptor.owner)?
+                    }
+                    None => None,
+                },
+            };
+            if let Some((carrier, canonical)) = pair {
+                retain_namespace_pair(carrier, canonical)?;
             }
         }
         let mut source_receipts = NativeSourceReceipts::default();
-        let mut issued_causes = BTreeMap::new();
         let mut demanded_offers = Vec::new();
-        let mut resolved_targets = BTreeMap::new();
-        let mut current_dependencies = BTreeMap::new();
         let mut acquired_payload_ids = BTreeSet::new();
         let acquisition = match root_intent {
             ArtifactRootIntent::CurrentCohort { classified, .. } => {
@@ -5409,7 +5422,7 @@ impl ArtifactInventory {
             }
             _ => None,
         };
-        if let Some(native_availability::CertifiedNativeDemandAcquisition {
+        let native = if let Some(native_availability::CertifiedNativeDemandAcquisition {
             entries,
             bindings,
             offers,
@@ -5422,15 +5435,9 @@ impl ArtifactInventory {
             selected.extend(entries);
             demanded_offers = offers;
             source_receipts.merge(&sources)?;
-            for (key, verified) in bindings {
-                if let Some(binding) = verified.binding() {
-                    issued_causes.insert(key, (binding, verified.source_cause()));
-                }
+            for (key, verified) in &bindings {
                 if let Some((carrier, canonical)) = verified.carrier_pair() {
-                    if namespace_ids
-                        .as_ref()
-                        .is_some_and(|ids| ids.contains(&key.artifact))
-                    {
+                    if namespace_ids.contains(&key.artifact) {
                         for binding in [carrier, canonical] {
                             if namespace_bindings
                                 .insert(binding.artifact, binding)
@@ -5445,47 +5452,39 @@ impl ArtifactInventory {
                         }
                     }
                 }
-                let target = match verified {
-                    native_availability::VerifiedNativeBinding::NewCurrent { dependencies } => {
-                        current_dependencies.insert(key, dependencies);
-                        PlannedTarget::NewGroup(key)
-                    }
-                    issued => PlannedTarget::ExactGroup(
-                        issued.binding().expect("issued variant has exact binding"),
-                    ),
-                };
-                resolved_targets.insert(key, target);
             }
-        }
+            NativePlan::Acquired(bindings)
+        } else {
+            NativePlan::Acquired(BTreeMap::new())
+        };
         trace_selected_native_dependency_custody(
             "selected_custody_after_role_filter",
             &groups,
             &selected,
-            namespace_ids.as_ref(),
+            &namespace_ids,
             &root_intent,
         );
         // Supplied carrier bytes do not grant group demand. Current native
         // rows are included by their acquisition, independently of byte reuse.
-        let current_artifacts = current_dependencies
-            .keys()
-            .map(|key| key.artifact)
-            .collect::<BTreeSet<_>>();
-        let planning_entries = selected
-            .iter()
-            .filter(|(id, entry)| {
-                if matches!(entry.payload, ArtifactPayload::PackageCode(_)) {
-                    return supplied.contains_key(id) && !parent_ids.contains(id);
-                }
-                namespace_ids.as_ref().is_none_or(|ids| {
-                    ids.contains(id)
-                        || current_artifacts.contains(id)
-                        || (supplied.contains_key(id)
-                            && matches!(&entry.payload, ArtifactPayload::Original(product)
-                            if ids.contains(&ArtifactEntry::canonical_artifact_id(product.module_interface()))))
-                })
+        let current_artifacts = match root_intent {
+            ArtifactRootIntent::Certified(selection)
+            | ArtifactRootIntent::CurrentCohort { selection, .. } => selection
+                .pending_native_ids()
+                .collect::<Result<BTreeSet<_>, _>>()
+                .map_err(|error| CompileError::CompilerEvidence(Box::new(error)))?,
+            _ => BTreeSet::new(),
+        };
+        let planning_entries = namespace_ids
+            .union(&current_artifacts)
+            .map(|id| {
+                let entry = selected.get(id).ok_or_else(|| {
+                    admission_failure(ArtifactInventoryFailure::NativeRootOutsideView {
+                        artifact: *id,
+                    })
+                })?;
+                Ok((*id, Arc::clone(entry)))
             })
-            .map(|(id, entry)| (*id, Arc::clone(entry)))
-            .collect::<BTreeMap<_, _>>();
+            .collect::<Result<BTreeMap<_, _>, CompileError>>()?;
         for (id, entry) in &supplied {
             if entry.is_native() && !planning_entries.contains_key(id) && !parent_ids.contains(id) {
                 return Err(failure(
@@ -5493,56 +5492,41 @@ impl ArtifactInventory {
                 ));
             }
         }
-        let owners = SelectedOwners::new(&state, &planning_entries, &parent_ids)?;
-        let requested_target = |group: NativeGroupKey| match resolved_targets.get(&group).copied() {
-            Some(target) => Ok(target),
-            None if matches!(
-                root_intent,
-                ArtifactRootIntent::Certified(_)
-                    | ArtifactRootIntent::PrivateAvailability { .. }
-                    | ArtifactRootIntent::CurrentCohort { .. }
-            ) =>
-            {
-                Err(admission_failure(
-                    ArtifactInventoryFailure::NativeGroupUnavailable {
-                        artifact: group.artifact,
-                        original_ordinal: group.original_ordinal,
-                    },
-                ))
-            }
-            None => Ok(PlannedTarget::NewGroup(group)),
+        let owners = SelectedInterfaces::new(&state, &planning_entries, &parent_ids)?;
+        // Unbound fixture products have no compiler selection. The fixture
+        // constructor must supply an explicit edge for every requested group.
+        #[cfg(test)]
+        let native = if matches!(
+            root_intent,
+            ArtifactRootIntent::SuppliedArtifacts | ArtifactRootIntent::Projected(..)
+        ) {
+            native_availability::fixture_native_plan(&planning_entries, &groups)?
+        } else {
+            native
         };
-        let mut selected_targets = groups
+        let selected_targets = groups
             .iter()
             .copied()
-            .map(requested_target)
+            .map(|key| native.target(key))
             .collect::<Result<BTreeSet<_>, _>>()?;
-        if namespace_ids.is_none() {
-            selected_targets.extend(
-                native_groups(parent_nodes)
-                    .into_iter()
-                    .map(PlannedTarget::NewGroup),
-            );
-        }
         let (planned, closed_groups, exact_groups) = owners.planned_edges(
             &state,
             &planning_entries,
             &selected,
             &selected_targets,
-            NativeClosureStage::Admission,
             &namespace_bindings,
-            &current_dependencies,
+            &native,
         )?;
-        if exact
-            && closed_groups
-                != groups
-                    .union(&native_groups(parent_nodes))
-                    .copied()
-                    .collect()
-        {
-            return Err(failure(
-                "recovered native group closure differs from certified demand",
-            ));
+        if exact {
+            let previous = native_groups(parent_nodes);
+            if closed_groups
+                .difference(&previous)
+                .ne(groups.difference(&previous))
+            {
+                return Err(failure(
+                    "recovered native group closure differs from certified demand",
+                ));
+            }
         }
         // Exact terminals own immutable scoped rows. They never enter the
         // logical namespace planner, including descendants with a current key.
@@ -5589,16 +5573,19 @@ impl ArtifactInventory {
                     continue;
                 }
             }
-            let actual = state
+            let expected = &planned[&key];
+            let mut actual = state
                 .outgoing(*candidate)
-                .map(|(target, label)| (target.logical(), label.clone()))
-                .collect::<BTreeSet<_>>();
-            if actual
-                == planned[&key]
-                    .iter()
-                    .map(|(target, edge)| (target.logical(), edge.clone()))
-                    .collect::<BTreeSet<_>>()
-            {
+                .map(|(target, label)| {
+                    (
+                        PlannedTarget::observed(target, label, expected),
+                        label.clone(),
+                    )
+                })
+                .collect::<Vec<_>>();
+            // A set here would erase competing occurrences of one local target.
+            actual.sort_unstable();
+            if actual.iter().eq(expected) {
                 matching.insert(*candidate);
             }
         }
@@ -5607,19 +5594,9 @@ impl ArtifactInventory {
             for (key, matching) in &candidates {
                 for candidate in matching {
                     if state.outgoing(*candidate).any(|(target, label)| {
-                        let expected = planned[key]
-                            .iter()
-                            .find(|(expected, edge)| {
-                                expected.logical() == target.logical() && edge == label
-                            })
-                            .map(|(expected, _)| *expected);
-                        if let Some(exact) = expected.and_then(PlannedTarget::exact) {
-                            return exact != target;
-                        }
-                        match expected {
-                            Some(PlannedTarget::Artifact(id))
-                                if namespace_bindings.contains_key(&id) =>
-                            {
+                        match PlannedTarget::observed(target, label, &planned[key]) {
+                            PlannedTarget::ExactGroup(_) => false,
+                            PlannedTarget::Artifact(id) if namespace_bindings.contains_key(&id) => {
                                 InventoryNodeKey::Artifact(namespace_bindings[&id]) != target
                             }
                             _ => !candidates
@@ -5840,10 +5817,8 @@ impl ArtifactInventory {
                 total, emitted = total.min(ROW_LIMIT), omitted = total.saturating_sub(ROW_LIMIT),
                 complete = total <= ROW_LIMIT, "compiler TYPE physical issuance observation coverage");
         }
-        let namespace = selected
-            .keys()
-            .filter(|id| !matches!(selected[*id].payload, ArtifactPayload::PackageCode(_)))
-            .filter(|id| namespace_ids.as_ref().is_none_or(|ids| ids.contains(id)))
+        let namespace = namespace_ids
+            .iter()
             .map(|id| {
                 let InventoryNodeKey::Artifact(binding) =
                     resolve_row(LogicalNodeKey::Artifact(*id))?
@@ -5853,17 +5828,15 @@ impl ArtifactInventory {
                 Ok((*id, binding))
             })
             .collect::<Result<BTreeMap<_, _>, CompileError>>()?;
-        for (id, entry) in &planning_entries {
-            if matches!(entry.payload, ArtifactPayload::PackageCode(_)) {
-                custody_roots.push(resolve_row(LogicalNodeKey::Artifact(*id))?);
-            }
-        }
-        for (key, (binding, cause)) in issued_causes {
-            if resolve_target(requested_target(key)?)? == InventoryNodeKey::Group(binding) {
-                source_receipts.insert(NativeSourceUse::Root(binding), cause);
-            }
-        }
-        for (parent, dependencies) in &current_dependencies {
+        for (parent, verified) in native.acquisitions() {
+            let native_availability::VerifiedNativeBinding::NewCurrent { dependencies } = verified
+            else {
+                let binding = verified
+                    .binding()
+                    .expect("issued group has an exact binding");
+                source_receipts.insert(NativeSourceUse::Root(binding), verified.source_cause());
+                continue;
+            };
             let InventoryNodeKey::Group(parent_binding) =
                 resolve_row(LogicalNodeKey::Group(*parent))?
             else {
@@ -5889,39 +5862,34 @@ impl ArtifactInventory {
             }
         }
         let source_receipt = IssuedNativeSourceReceipt::Solved(Arc::new(source_receipts));
-        let roots = match retained_roots {
-            Some(roots) => roots,
-            None => {
-                let mut roots = supplied
-                    .keys()
-                    .filter(|id| !matches!(selected[*id].payload, ArtifactPayload::PackageCode(_)))
-                    .filter(|id| planning_entries.contains_key(id))
-                    .map(|id| resolve_row(LogicalNodeKey::Artifact(*id)))
-                    .collect::<Result<BTreeSet<_>, _>>()?;
-                roots.extend(
-                    groups
-                        .iter()
-                        .copied()
-                        .map(|group| resolve_target(requested_target(group)?))
-                        .collect::<Result<BTreeSet<_>, _>>()?,
-                );
-                if namespace_ids.is_none() {
-                    roots.extend(
-                        parent
-                            .roots()
-                            .iter()
-                            .filter(|node| planned.contains_key(&node.logical()))
-                            .map(|node| resolve_row(node.logical()))
-                            .collect::<Result<Vec<_>, _>>()?,
-                    );
-                }
-                roots.retain(|node| {
-                    matches!(node, InventoryNodeKey::Group(_))
-                        || parent.roots().binary_search(node).is_err()
-                });
-                roots.into_iter().collect()
+        // The parent snapshot already retains every exact prior root.
+        // Replanning those groups could rebind published edges to this cohort.
+        let mut roots = supplied
+            .keys()
+            .filter(|id| !matches!(selected[*id].payload, ArtifactPayload::PackageCode(_)))
+            .filter(|id| planning_entries.contains_key(id))
+            .map(|id| resolve_row(LogicalNodeKey::Artifact(*id)))
+            .collect::<Result<BTreeSet<_>, _>>()?;
+        roots.extend(
+            selected_targets
+                .into_iter()
+                .map(resolve_target)
+                .collect::<Result<Vec<_>, _>>()?,
+        );
+        roots.retain(|node| {
+            matches!(node, InventoryNodeKey::Group(_))
+                || parent.roots().binary_search(node).is_err()
+        });
+        // Rebinding an existing interface to a changed child can issue a
+        // new namespace row without supplying fresh payload bytes. Preserve
+        // the new row for recovery without adding it to executable demand.
+        for binding in namespace.values() {
+            let node = InventoryNodeKey::Artifact(*binding);
+            if !parent_nodes.contains(&node) && !roots.contains(&node) {
+                custody_roots.push(node);
             }
-        };
+        }
+        let roots = roots.into_iter().collect::<Vec<_>>();
         // The prior selected closure stays immutable and independently owned.
         // Incoming shared carriers use the newly issued namespace binding.
         let supplied = supplied
@@ -6099,7 +6067,7 @@ impl ArtifactInventory {
             .keys()
             .map(|id| (*id, Arc::clone(&entries[id])))
             .collect();
-        SelectedOwners::new(&state, &namespace_entries, &BTreeSet::new())?;
+        SelectedInterfaces::new(&state, &namespace_entries, &BTreeSet::new())?;
         let roots = selection.roots.clone();
         if roots.iter().copied().collect::<BTreeSet<_>>().len() != roots.len()
             || selection
@@ -7944,14 +7912,16 @@ struct NativeMetadata<'a> {
     view: &'a ArtifactView,
     state: &'a InventoryState,
     owned: &'a imbl::OrdSet<InventoryNodeKey>,
-    native_owners: BTreeMap<NativeOwnerKey, Vec<InventoryNodeKey>>,
+    /// Nominal Source metadata can require retaining every matching carrier,
+    /// even for unrequested ordinals. This index supplies no executable choice.
+    carriers: BTreeMap<NativeOwnerKey, Vec<InventoryNodeKey>>,
     edges: BTreeMap<ArtifactId, BTreeSet<InventoryNodeKey>>,
 }
 
 impl<'a> NativeMetadata<'a> {
     fn new(view: &'a ArtifactView, state: &'a InventoryState) -> Self {
         let owned = &view.read_projection(state).nodes;
-        let mut native_owners = BTreeMap::<NativeOwnerKey, Vec<InventoryNodeKey>>::new();
+        let mut carriers = BTreeMap::<NativeOwnerKey, Vec<InventoryNodeKey>>::new();
         for node in owned {
             let InventoryNodeKey::Artifact(binding) = node else {
                 continue;
@@ -7961,7 +7931,7 @@ impl<'a> NativeMetadata<'a> {
             else {
                 continue;
             };
-            native_owners
+            carriers
                 .entry(NativeOwnerKey::from_owner(product.owner()))
                 .or_default()
                 .push(*node);
@@ -7970,7 +7940,7 @@ impl<'a> NativeMetadata<'a> {
             view,
             state,
             owned,
-            native_owners,
+            carriers,
             edges: BTreeMap::new(),
         }
     }
@@ -8058,7 +8028,7 @@ impl<'a> NativeMetadata<'a> {
             }
         }
         for required in entry.native_owners.values() {
-            for &required_node in self.native_owners.get(required).into_iter().flatten() {
+            for &required_node in self.carriers.get(required).into_iter().flatten() {
                 children.insert(required_node);
             }
         }
@@ -10097,7 +10067,7 @@ impl ArtifactView {
             .keys()
             .map(|id| (*id, Arc::clone(&self.lease.payloads[id])))
             .collect();
-        SelectedOwners::new(&state, &entries, &BTreeSet::new())?;
+        SelectedInterfaces::new(&state, &entries, &BTreeSet::new())?;
         let parents = vec![Arc::clone(&self.lease)];
         let selection = selection_snapshot_for_lease(&state, &namespace, &[], &[], &parents);
         drop(state);
@@ -10891,7 +10861,7 @@ impl ArtifactView {
                 )
             })
             .collect();
-        SelectedOwners::new(&state, &entries, &BTreeSet::new())?;
+        SelectedInterfaces::new(&state, &entries, &BTreeSet::new())?;
         Ok(issuing_payloads)
     }
 
@@ -15871,6 +15841,195 @@ mod tests {
     }
 
     #[test]
+    fn equal_native_bodies_keep_distinct_issued_dependency_histories() {
+        use crate::certified_products::{
+            fixture_finalized_product, tests::original_groups_fixture, AuthenticatedTargetImports,
+        };
+
+        // The globals on the wire name the same symbol. Only the receipt
+        // records which version of its supplier the compiler actually saw.
+        let [(old, old_child), (new, new_child)] = [1, 2].map(|version| {
+            let child = Arc::new(
+                ArtifactEntry::original(
+                    [2; 32],
+                    fixture_finalized_product(
+                        original_groups_fixture(
+                            "Child",
+                            vec![(7, vec![])],
+                            version,
+                            &BTreeMap::new(),
+                        ),
+                        [2; 32],
+                    ),
+                )
+                .unwrap(),
+            );
+            let body = Arc::new(issued_native_groups(
+                "SharedBody",
+                vec![(7, vec![issued_source(&child, 7)])],
+                &[&child],
+                &BTreeMap::new(),
+            ));
+            (body, child)
+        });
+        let [ArtifactPayload::Original(left), ArtifactPayload::Original(right)] =
+            [&old.payload, &new.payload]
+        else {
+            unreachable!()
+        };
+        assert_eq!(left.owner(), right.owner());
+        assert_eq!(left.module_interface(), right.module_interface());
+        assert_ne!(old.descriptor.id, new.descriptor.id);
+
+        let inventory = ArtifactInventory::default();
+        let prior = inventory
+            .admit_shared(
+                &inventory.empty_view(),
+                vec![old.clone(), old_child.clone()],
+            )
+            .unwrap();
+        let previous = prior.capture_graph_selection();
+        let crossed = vec![old.clone(), new_child.clone()];
+        let mixed = inventory
+            .admit_shared_with_demand(
+                &inventory.empty_view(),
+                crossed.clone(),
+                NativeArtifactDemand::ScopeInterfaces,
+            )
+            .unwrap();
+        let invalid = bound_selection_for_entries(&mixed, &crossed);
+        let outcome = inventory.bind_segment(
+            &prior,
+            crossed,
+            &invalid,
+            &mut crate::recovery_artifacts::PackageInterfaceValidation::default(),
+        );
+        assert!(
+            matches!(outcome, Err(CompileError::CompilerEvidence(error))
+            if matches!(&*error, crate::certified_products::CertificationError::SourceOutsideCompilerSelection { owner, .. }
+                    if owner == &old_child.descriptor.owner)),
+            "the current issuer cannot bind a different child version from ambient custody"
+        );
+        assert_eq!(prior.capture_graph_selection(), previous);
+
+        let other_body = Arc::new(
+            ArtifactEntry::original(
+                [2; 32],
+                fixture_finalized_product(
+                    crate::certified_products::tests::original_groups_fixture_in_unit_with_sites(
+                        "fixture",
+                        "Child",
+                        vec![(7, vec![])],
+                        1,
+                        &BTreeMap::new(),
+                        vec![0x42],
+                        &BTreeMap::new(),
+                        b"other body, same version and binder",
+                    ),
+                    [2; 32],
+                ),
+            )
+            .unwrap(),
+        );
+        let crossed = vec![old.clone(), other_body];
+        let mixed = inventory
+            .admit_shared_with_demand(
+                &inventory.empty_view(),
+                crossed.clone(),
+                NativeArtifactDemand::ScopeInterfaces,
+            )
+            .unwrap();
+        let invalid = bound_selection_for_entries(&mixed, &crossed);
+        let outcome = inventory.bind_segment(
+            &prior,
+            crossed,
+            &invalid,
+            &mut crate::recovery_artifacts::PackageInterfaceValidation::default(),
+        );
+        assert!(
+            matches!(outcome, Err(CompileError::ArtifactInventory(error))
+            if matches!(&error.failure, ArtifactInventoryFailure::MissingDependency { required, .. }
+                    if required == &old_child.descriptor.owner)),
+            "matching module version and binder do not substitute a different physical product"
+        );
+        assert_eq!(prior.capture_graph_selection(), previous);
+
+        let current = vec![new.clone(), new_child.clone()];
+        let inputs = inventory
+            .admit_shared_with_demand(
+                &inventory.empty_view(),
+                current.clone(),
+                NativeArtifactDemand::ScopeInterfaces,
+            )
+            .unwrap();
+        let selection = bound_selection_for_entries(&inputs, &current);
+        let mut validation = crate::recovery_artifacts::PackageInterfaceValidation::default();
+        let stage = inventory
+            .bind_segment(
+                &prior,
+                vec![old.clone(), new.clone(), new_child.clone()],
+                &selection,
+                &mut validation,
+            )
+            .unwrap();
+        let physical = stage.captured_stage().issued_artifacts();
+        assert!(physical.contains_namespace_artifact(new.descriptor.id));
+        assert!(!physical.contains_namespace_artifact(old.descriptor.id));
+        let (prepared, imports) = source_target_data(&[(&new, 7)]);
+        let observed =
+            AuthenticatedTargetImports::issue(&prepared, &imports, &validation.inventory).unwrap();
+        let admitted = inventory
+            .select_native_target(
+                stage.captured_stage().physical_cohort(),
+                observed,
+                None,
+                None,
+                &[],
+                &BTreeMap::new(),
+                &mut validation,
+            )
+            .unwrap();
+        let target = admitted.artifacts();
+        assert_eq!(
+            target.selected_native_groups(),
+            [new, new_child]
+                .map(|entry| NativeGroupKey {
+                    artifact: entry.descriptor.id,
+                    original_ordinal: 7,
+                })
+                .into_iter()
+                .collect(),
+        );
+        assert_eq!(prior.capture_graph_selection(), previous);
+        let graph = physical.capture_graph_selection();
+        for binding in &previous.native_groups {
+            assert!(graph.native_groups.contains(binding));
+        }
+        let cold = ArtifactInventory::default();
+        let recovered = cold
+            .recover_selection(
+                &cold.empty_view(),
+                physical.entries(),
+                &graph,
+                &physical.binding_dependencies(),
+            )
+            .unwrap();
+        assert_eq!(recovered.capture_graph_selection(), graph);
+        let appended = cold
+            .admit_shared_with_demand(
+                &recovered,
+                vec![Arc::new(entry("Unrelated", &[]))],
+                NativeArtifactDemand::ScopeInterfaces,
+            )
+            .unwrap();
+        assert!(!appended.contains_namespace_artifact(old.descriptor.id));
+        assert_eq!(
+            appended.capture_graph_selection().native_groups,
+            graph.native_groups
+        );
+    }
+
+    #[test]
     fn physical_cohort_issues_once_and_target_selection_reuses_exact_groups() {
         for count in [2, 32, 128] {
             let inventory = ArtifactInventory::default();
@@ -18277,13 +18436,38 @@ mod tests {
             Arc::new(next_child.clone()),
         ])
         .unwrap();
-        let new = inventory
+        let types = inventory
             .admit_projected_with_native_requirements(
                 &old,
                 vec![Arc::new(next_child)],
                 &projection,
                 &[],
             )
+            .unwrap();
+        assert_eq!(
+            types.capture_graph_selection().native_groups,
+            vec![old_group],
+            "a compiler interface update cannot reissue executable demand"
+        );
+        let cold = ArtifactInventory::default();
+        let graph = types.capture_graph_selection();
+        let restored = cold
+            .recover_selection(
+                &cold.empty_view(),
+                types.entries(),
+                &graph,
+                &types.binding_dependencies(),
+            )
+            .unwrap();
+        assert_eq!(restored.capture_graph_selection(), graph);
+        let new = inventory
+            .admit_shared_with_intent(
+                &types,
+                vec![Arc::new(native.clone())],
+                NativeArtifactDemand::AllGroups,
+                ArtifactRootIntent::Projected(&projection, &[]),
+            )
+            .map(|admitted| admitted.artifacts)
             .unwrap();
         let new_group = new
             .capture_graph_selection()
@@ -24698,12 +24882,11 @@ mod tests {
             ),
         ));
         let entries = BTreeMap::from([(selected.descriptor.id, Arc::clone(&selected))]);
-        let owners = SelectedOwners {
+        let owners = SelectedInterfaces {
             interfaces: BTreeMap::from([(
                 selected.descriptor.owner.clone(),
                 selected.descriptor.id,
             )]),
-            native: BTreeMap::new(),
         };
         let inventory = ArtifactInventory::default();
         let state = inventory.0.lock().unwrap();

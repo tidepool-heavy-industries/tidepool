@@ -305,6 +305,7 @@ fn validate_group_row(
             carrier_seen = true;
             continue;
         }
+        let source_key = (required.descriptor.owner.clone(), label.clone());
         let source_kind_matches = match (target, label, &required.payload) {
             (
                 ArtifactBindingNode::Group(group),
@@ -317,7 +318,7 @@ fn validate_group_row(
                 *dependent_ordinal == ordinal
                     && group.original_ordinal == *required_ordinal
                     && required.native_group_ordinals.contains(required_ordinal)
-                    && entry.native_owners.get(&required.descriptor.owner)
+                    && entry.native_owners.get(&source_key)
                         == Some(&NativeOwnerKey::from_owner(product.owner()))
             }
             (
@@ -329,7 +330,6 @@ fn validate_group_row(
             ) => *dependent_ordinal == ordinal && required.is_compiler_interface(),
             _ => false,
         };
-        let source_key = (required.descriptor.owner.clone(), label.clone());
         let source_matches = source_kind_matches && all_requirements.contains(&source_key);
         if source_matches && !requirements.remove(&source_key) {
             return Err(row_failure());
@@ -375,7 +375,7 @@ fn validate_group_row(
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
 enum ConflictOwner {
     Interface(ExactModuleIdentity),
-    Native(NativeOwnerKey),
+    NativeGroup(NativeOwnerKey, u32),
 }
 
 fn validate_transitive_conflicts(
@@ -389,7 +389,15 @@ fn validate_transitive_conflicts(
         let entry = &entries[&node.artifact()];
         let owner = match &entry.payload {
             ArtifactPayload::Original(product) => {
-                ConflictOwner::Native(NativeOwnerKey::from_owner(product.owner()))
+                // Carriers can own different issued subsets of one physical
+                // body. Competition requires a common actual group occurrence.
+                let ArtifactBindingNode::Group(group) = node else {
+                    continue;
+                };
+                ConflictOwner::NativeGroup(
+                    NativeOwnerKey::from_owner(product.owner()),
+                    group.original_ordinal,
+                )
             }
             ArtifactPayload::PackageCode(_) => continue,
             ArtifactPayload::Canonical(_) | ArtifactPayload::Interface(_, _) => {
@@ -431,7 +439,7 @@ fn validate_transitive_conflicts(
                     if previous != payload {
                         let owner = match owner {
                             ConflictOwner::Interface(owner) => owner,
-                            ConflictOwner::Native(owner) => owner.owner,
+                            ConflictOwner::NativeGroup(owner, _) => owner.owner,
                         };
                         return Err(admission_failure(ArtifactInventoryFailure::OwnerConflict {
                             owner,
