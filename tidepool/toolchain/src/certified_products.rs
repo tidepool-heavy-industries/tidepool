@@ -3354,7 +3354,7 @@ pub enum CertificationError {
     SourceOutsideCompilerSelection {
         owner: crate::declaration_join::ExactModuleIdentity,
         requested_version: ModuleVersion,
-        original_ordinal: Option<u32>,
+        original_ordinal: u32,
     },
     #[error("compiler product certificate disagrees with retained core replaces native owner")]
     RetainedCoreReplacesNativeOwner { owner: CachedHomeOwner },
@@ -8281,7 +8281,6 @@ impl CertifiedSourceSelection {
     fn select_exact_source(
         &self,
         query: SourceReceiptQuery<'_>,
-        demand: SourceDemandPolicy,
     ) -> CertResult<ResolvedSourceOwner<'_>> {
         if let Some(selected) = self
             .modules
@@ -8311,8 +8310,7 @@ impl CertifiedSourceSelection {
                     module: query.module.to_owned(),
                 },
                 requested_version: version.clone(),
-                original_ordinal: (demand == SourceDemandPolicy::ExecutableGroupDemand)
-                    .then_some(query.ordinal),
+                original_ordinal: query.ordinal,
             })?;
         Ok(ResolvedSourceOwner::Advertised(original))
     }
@@ -8322,7 +8320,7 @@ impl CertifiedSourceSelection {
         query: SourceReceiptQuery<'_>,
         demand: SourceDemandPolicy,
     ) -> CertResult<ResolvedSourceOwner<'_>> {
-        let resolved = self.select_exact_source(query, demand)?;
+        let resolved = self.select_exact_source(query)?;
         resolved.require_demand(query, demand)?;
         Ok(resolved)
     }
@@ -8345,7 +8343,7 @@ impl CertifiedSourceSelection {
         query: SourceReceiptQuery<'_>,
         demand: SourceDemandPolicy,
     ) -> CertResult<ResolvedSourceOwner<'_>> {
-        let resolved = self.select_exact_source(query, demand)?;
+        let resolved = self.select_exact_source(query)?;
         if let ResolvedSourceOwner::Selected(selected) = &resolved {
             match selected.version() {
                 ReceiptSourceVersion::Original if query.version.is_none() => {
@@ -23855,7 +23853,7 @@ pub(crate) mod tests {
             Err(CertificationError::SourceOutsideCompilerSelection {
                 owner,
                 requested_version,
-                original_ordinal: Some(3),
+                original_ordinal: 3,
             }) if owner.unit == original.owner().unit
                 && owner.module == original.owner().module
                 && requested_version == original.owner().module_version
@@ -27813,7 +27811,7 @@ pub(crate) mod tests {
                 &mut validation
             ),
             Err(CertificationError::SourceOutsideCompilerSelection {
-                owner, requested_version, original_ordinal: Some(3),
+                owner, requested_version, original_ordinal: 3,
             }) if owner.unit == "fixture" && owner.module == "Shared"
                 && requested_version == old.owner().module_version
         ));
@@ -28309,7 +28307,7 @@ pub(crate) mod tests {
                 &receiving
             ),
             Err(CertificationError::SourceOutsideCompilerSelection {
-                owner, requested_version, original_ordinal: None,
+                owner, requested_version, original_ordinal: 3,
             }) if owner.unit == old.owner().unit
                 && owner.module == old.owner().module
                 && requested_version == old.owner().module_version
@@ -28822,8 +28820,8 @@ pub(crate) mod tests {
                         &outcome,
                         Err(crate::CompileError::CompilerEvidence(error))
                             if matches!(error.as_ref(), CertificationError::SourceOutsideCompilerSelection {
-                                owner, requested_version, original_ordinal: None,
-                            } if owner == &entry.descriptor.owner
+                                owner, requested_version, original_ordinal,
+                            } if *original_ordinal == ordinal && owner == &entry.descriptor.owner
                                 && requested_version == &product.owner().module_version)
                     ));
                     let error = outcome.as_ref().unwrap_err();
@@ -31974,7 +31972,7 @@ pub(crate) mod tests {
                 &missing_error,
                 crate::CompileError::CompilerEvidence(error)
                     if matches!(error.as_ref(), CertificationError::SourceOutsideCompilerSelection {
-                        owner, requested_version, original_ordinal: None,
+                        owner, requested_version, original_ordinal: 9,
                     } if owner.unit == dependency.owner().unit
                         && owner.module == dependency.owner().module
                         && requested_version == &dependency.owner().module_version)
@@ -32077,14 +32075,16 @@ pub(crate) mod tests {
             if later_group == 202 {
                 assert!(
                     matches!(
-                        completed,
-                        Err(crate::CompileError::ArtifactInventory(error))
-                            if matches!(error.failure,
-                                crate::artifact_inventory::ArtifactInventoryFailure::MissingDependency {
-                                    dependency: crate::artifact_inventory::ArtifactDependency::NativeGroup { dependent_ordinal: 202, required_ordinal: 26 }, ..
-                                })
+                        &completed,
+                        Err(crate::CompileError::CompilerEvidence(error))
+                            if matches!(error.as_ref(), CertificationError::SourceOutsideCompilerSelection {
+                                owner, requested_version, original_ordinal: 26,
+                            } if owner.unit == scientific.owner().unit
+                                && owner.module == scientific.owner().module
+                                && requested_version == &scientific.owner().module_version)
                     ),
-                    "whole physical completion requires the later Scientific body"
+                    "missing Scientific Source must fail at owner selection: {:?}",
+                    completed.err()
                 );
                 assert!(available.selected_native_groups().is_empty());
                 continue;
@@ -38253,7 +38253,7 @@ pub(crate) mod tests {
         assert!(
             matches!(stale_fresh, Err(crate::CompileError::CompilerEvidence(error))
             if matches!(error.as_ref(), CertificationError::SourceOutsideCompilerSelection {
-                owner, requested_version, original_ordinal: None,
+                owner, requested_version, original_ordinal: 7,
             } if owner.unit == child.owner().unit && owner.module == child.owner().module
                 && requested_version == &child.owner().module_version)),
             "a new Fresh import cannot bypass the current compiler-selected version"
@@ -42736,7 +42736,7 @@ pub(crate) mod tests {
             };
             assert!(matches!(
                 selection.target_source_entry(&direct),
-                Err(CertificationError::SourceOutsideCompilerSelection { owner, requested_version, original_ordinal: None })
+                Err(CertificationError::SourceOutsideCompilerSelection { owner, requested_version, original_ordinal: 7 })
                     if owner == child.descriptor.owner && requested_version == physical.module_version
             ));
         }

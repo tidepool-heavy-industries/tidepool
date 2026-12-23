@@ -3856,7 +3856,7 @@ fn interface_only_full_availability_requires_explicit_original_acquisition() {
                     assert!(
                         matches!(&result, Err(CompileError::CompilerEvidence(error))
                         if matches!(error.as_ref(), crate::certified_products::CertificationError::SourceOutsideCompilerSelection {
-                            owner, requested_version, original_ordinal: None,
+                            owner, requested_version, original_ordinal: 9001,
                         } if owner == &entry.descriptor.owner
                             && requested_version == &tidepool_repr::execution_schema::ModuleVersion([255; 32]))),
                         "wrong version must retain the requested identity: {result:?}"
@@ -5541,7 +5541,7 @@ fn assert_preview_preserves_parent_source_dependency(select_alternative: bool) {
     );
     assert!(matches!(
         selection.target_source_entry(edge),
-        Err(CertificationError::SourceOutsideCompilerSelection { owner, requested_version, original_ordinal: None })
+        Err(CertificationError::SourceOutsideCompilerSelection { owner, requested_version, original_ordinal: 9 })
             if owner == child_owner && &requested_version == version
     ));
 }
@@ -9643,7 +9643,7 @@ fn request_subset_and_empty_availability_cannot_borrow_custody_during_target_adm
         assert!(
             matches!(&denied, Err(CompileError::CompilerEvidence(error))
             if matches!(error.as_ref(), crate::certified_products::CertificationError::SourceOutsideCompilerSelection {
-                owner, requested_version, original_ordinal: None,
+                owner, requested_version, original_ordinal: 7,
             } if owner.unit == unrelated.owner().unit
                 && owner.module == unrelated.owner().module
                 && requested_version == &unrelated.owner().module_version)),

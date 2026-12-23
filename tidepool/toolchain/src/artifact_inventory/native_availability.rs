@@ -5972,7 +5972,7 @@ mod normalized_dependency_tests {
         assert!(
             matches!(&error, CompileError::CompilerEvidence(error)
             if matches!(error.as_ref(), crate::certified_products::CertificationError::SourceOutsideCompilerSelection {
-                owner, requested_version, original_ordinal: None,
+                owner, requested_version, original_ordinal: 7,
             } if owner == &hidden_owner && requested_version == &products[0].owner().module_version)),
             "the receiving TYPE issuer cannot select the historical parent's Original: {error:?}"
         );

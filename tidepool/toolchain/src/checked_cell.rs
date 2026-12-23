@@ -5556,12 +5556,12 @@ mod tests {
             let refused = match mutation {
                 1 => matches!(&denied, Err(CompileError::CompilerEvidence(error))
                     if matches!(error.as_ref(), certified_products::CertificationError::SourceOutsideCompilerSelection {
-                        owner, requested_version, original_ordinal: None,
+                        owner, requested_version, original_ordinal: 8,
                     } if owner.unit == "fixture" && owner.module == "WrongOwner"
                         && requested_version == &products[1].owner().module_version)),
                 0 => matches!(&denied, Err(CompileError::CompilerEvidence(error))
                     if matches!(error.as_ref(), certified_products::CertificationError::SourceOutsideCompilerSelection {
-                        owner, requested_version, original_ordinal: None,
+                        owner, requested_version, original_ordinal: 8,
                     } if owner.unit == "fixture" && owner.module == "Wrapper"
                         && requested_version == &ModuleVersion([9; 32]))),
                 2 => matches!(&denied, Err(CompileError::CompilerEvidence(error))
@@ -5616,7 +5616,7 @@ mod tests {
         assert!(
             matches!(&missing_admission, Err(CompileError::CompilerEvidence(error))
                 if matches!(error.as_ref(), certified_products::CertificationError::SourceOutsideCompilerSelection {
-                    owner, requested_version, original_ordinal: None,
+                    owner, requested_version, original_ordinal: 8,
                 } if owner.unit == products[1].owner().unit
                     && owner.module == products[1].owner().module
                     && requested_version == &products[1].owner().module_version)),

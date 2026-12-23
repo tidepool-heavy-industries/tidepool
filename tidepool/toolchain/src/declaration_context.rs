@@ -32989,7 +32989,7 @@ mod tests {
                         &refused,
                         Err(CompileError::CompilerEvidence(error)) if matches!(error.as_ref(),
                             crate::certified_products::CertificationError::SourceOutsideCompilerSelection {
-                                owner, requested_version, original_ordinal: None,
+                                owner, requested_version, original_ordinal: 7,
                             } if owner == &identity(&expected.owner().unit, module)
                                 && requested_version == &expected.owner().module_version)
                     ),

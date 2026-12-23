@@ -976,7 +976,7 @@ fn exact_group_availability_survives_projection_clone_and_cross_inventory_merge(
             assert!(
                 matches!(&refused, Err(crate::CompileError::CompilerEvidence(error))
                 if matches!(error.as_ref(), crate::certified_products::CertificationError::SourceOutsideCompilerSelection {
-                    owner: refused_owner, requested_version, original_ordinal: None,
+                    owner: refused_owner, requested_version, original_ordinal: 11,
                 } if refused_owner == &owner(0)
                     && requested_version == &requested_product.owner().module_version)),
                 "a different Original version must refuse at Source owner validation: {refused:?}",
