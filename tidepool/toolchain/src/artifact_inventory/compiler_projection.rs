@@ -3228,11 +3228,30 @@ impl SelectedCompilerInterfaces<'_> {
             ));
         }
         let producer = value.interface().toolchain_identity_sha256();
-        if producer == [0; 32] {
-            return Err(failure("checked value TYPE closure lacks its producer"));
+        if producer == [0; 32] || root.1.descriptor.producer_sha256 != producer {
+            return Err(failure(
+                "checked value TYPE closure differs from its producer",
+            ));
         }
+        let rows = self.checked_type_rows(vec![root.0])?;
+        let support = self
+            .project_rows(&rows, InterfaceProjectionPurpose::TypeNames)?
+            .close()?;
+        Ok(ExpectedCheckedValueClosure {
+            leaf: root.0,
+            entries: rows,
+            support,
+            producer,
+        })
+    }
+
+    /// A name locates a root. Its issuing proof fixes every subsequent edge.
+    /// The receiving namespace cannot substitute a different historical child.
+    fn checked_type_rows(
+        &self,
+        mut pending: Vec<ArtifactBinding>,
+    ) -> Result<imbl::OrdMap<ArtifactBinding, Arc<ArtifactEntry>>, CompileError> {
         let mut rows = imbl::OrdMap::new();
-        let mut pending = vec![root.0];
         while let Some(binding) = pending.pop() {
             crate::host_work::checkpoint()?;
             if rows.contains_key(&binding) {
@@ -3243,7 +3262,7 @@ impl SelectedCompilerInterfaces<'_> {
                 .lease
                 .payloads
                 .get(&binding.artifact)
-                .ok_or_else(|| failure("checked value TYPE dependency lacks custody"))?;
+                .ok_or_else(|| failure("TYPE dependency lacks custody"))?;
             let namespace = self
                 .artifacts
                 .lease
@@ -3263,7 +3282,7 @@ impl SelectedCompilerInterfaces<'_> {
             let selected = self
                 .selected
                 .get(&entry.descriptor.owner)
-                .ok_or_else(|| failure("checked value TYPE dependency lacks a selected row"))?
+                .ok_or_else(|| failure("TYPE dependency lacks a selected row"))?
                 .interface();
             if selected.0 != binding {
                 return Err(admission_failure(
@@ -3274,8 +3293,11 @@ impl SelectedCompilerInterfaces<'_> {
                     },
                 ));
             }
-            if !selected.1.same_issued_facts(entry)
-                || entry.descriptor.producer_sha256 != producer
+            #[cfg(test)]
+            type_query_work::canonical_check();
+            if entry.descriptor.id != binding.artifact
+                || !selected.1.same_issued_facts(entry)
+                || entry.descriptor.producer_sha256 == [0; 32]
                 || !matches!(
                     &entry.payload,
                     ArtifactPayload::Canonical(_)
@@ -3286,7 +3308,7 @@ impl SelectedCompilerInterfaces<'_> {
                 )
             {
                 return Err(failure(
-                    "checked value TYPE dependency differs from its selected interface",
+                    "TYPE dependency differs from its selected interface",
                 ));
             }
             rows.insert(binding, entry.clone());
@@ -3297,71 +3319,43 @@ impl SelectedCompilerInterfaces<'_> {
                 .selection
                 .scopes
                 .get(&binding.selection)
-                .ok_or_else(|| failure("checked value TYPE dependency lacks its issuing scope"))?
+                .ok_or_else(|| failure("TYPE dependency lacks its issuing scope"))?
                 .proof();
             if proof.nodes.binary_search(&node).is_err() {
-                return Err(failure(
-                    "checked value TYPE dependency is outside its issuing scope",
-                ));
+                return Err(failure("TYPE dependency is outside its issuing scope"));
             }
             let mut required = BTreeMap::new();
             for (target, label) in proof.outgoing(node) {
                 crate::host_work::checkpoint()?;
                 if !matches!(label, ArtifactDependency::Interface) {
-                    continue;
+                    return Err(failure("TYPE row carries a non-interface edge"));
                 }
                 let InventoryNodeKey::Artifact(child) = target else {
-                    return Err(failure("checked value TYPE edge targets a native group"));
+                    return Err(failure("TYPE edge targets a native group"));
                 };
                 let child_entry = self
                     .artifacts
                     .lease
                     .payloads
                     .get(&child.artifact)
-                    .ok_or_else(|| failure("checked value TYPE edge lacks custody"))?;
+                    .ok_or_else(|| failure("TYPE edge lacks custody"))?;
                 if required
                     .insert(child_entry.descriptor.owner.clone(), child)
                     .is_some()
                 {
-                    return Err(failure("checked value TYPE edge repeats an owner"));
+                    return Err(failure("TYPE edge repeats an owner"));
                 }
-                if entry
-                    .interface_seals
-                    .get(&child_entry.descriptor.owner)
-                    .is_some_and(|seal| *seal != child_entry.descriptor.interface_sha256)
-                {
-                    return Err(failure(
-                        "checked value TYPE edge has another interface seal",
-                    ));
+                if child_entry.descriptor.producer_sha256 != entry.descriptor.producer_sha256 {
+                    return Err(failure("TYPE dependency belongs to another producer"));
                 }
+                entry.validate_interface_seal(&child_entry.descriptor.owner, child_entry)?;
                 pending.push(child);
             }
             if required.keys().ne(entry.requirements.iter()) {
-                return Err(failure(
-                    "checked value TYPE edges differ from its exact requirements",
-                ));
+                return Err(failure("TYPE edges differ from its exact requirements"));
             }
         }
-        let support = self.type_interfaces_for_owners(
-            rows.values()
-                .map(|entry| entry.descriptor.owner.clone())
-                .collect(),
-        )?;
-        if support.selected.rows.len() != rows.len()
-            || support.selected.iter().any(|(_, row)| {
-                let (binding, entry) = row.interface();
-                rows.get(binding)
-                    .is_none_or(|expected| !expected.same_issued_facts(entry))
-            })
-        {
-            return Err(failure("demoted checked value TYPE projection differs from its exact expected binding closure"));
-        }
-        Ok(ExpectedCheckedValueClosure {
-            leaf: root.0,
-            entries: rows,
-            support,
-            producer,
-        })
+        Ok(rows)
     }
 
     pub(crate) fn get(&self, owner: &ExactModuleIdentity) -> Option<&Arc<ArtifactEntry>> {
@@ -3411,39 +3405,38 @@ impl SelectedCompilerInterfaces<'_> {
         owners: Vec<ExactModuleIdentity>,
         purpose: InterfaceProjectionPurpose,
     ) -> Result<SupportDraft, CompileError> {
-        let mut projection = CompilerInputProjection::default();
-        let mut pending = owners;
-        while let Some(owner) = pending.pop() {
-            if projection.roles.contains_key(&owner) {
-                continue;
-            }
-            let entry = self
-                .get(&owner)
-                .ok_or_else(|| failure("selected interface dependency lacks its issued role"))?;
-            pending.extend(entry.requirements.iter().cloned());
-            projection.admit_role(
-                owner,
-                CompilerInputRole::InterfaceOnly {
-                    interface: entry.descriptor.id,
-                },
-            )?;
-        }
-        let selected = projection
-            .roles
-            .keys()
+        let roots = owners
+            .into_iter()
             .map(|owner| {
-                let mut row = self.selected[owner].clone();
-                row.select_type_only();
-                (owner.clone(), row)
+                self.selected
+                    .get(&owner)
+                    .map(|row| row.interface().0)
+                    .ok_or_else(|| failure("selected interface dependency lacks its issued role"))
             })
-            .collect::<BTreeMap<_, _>>();
-        // The rows retain their issuer's exact bindings. Demotion still checks
-        // the canonical interface's own dependency closure and seals.
-        let entries = selected
-            .values()
-            .map(|row| (row.interface().0.artifact, Arc::clone(&row.interface().1)))
-            .collect();
-        projection.entries_from_artifacts(&entries)?;
+            .collect::<Result<Vec<_>, _>>()?;
+        let rows = self.checked_type_rows(roots)?;
+        self.project_rows(&rows, purpose)
+    }
+
+    fn project_rows(
+        &self,
+        rows: &imbl::OrdMap<ArtifactBinding, Arc<ArtifactEntry>>,
+        purpose: InterfaceProjectionPurpose,
+    ) -> Result<SupportDraft, CompileError> {
+        let mut projection = CompilerInputProjection::default();
+        let mut selected = BTreeMap::new();
+        for (&binding, entry) in rows {
+            let owner = &entry.descriptor.owner;
+            let role = CompilerInputRole::InterfaceOnly {
+                interface: binding.artifact,
+            };
+            CompilerInputProjection::validate_role_payload(owner, &role, entry, |_| None)?;
+            projection.admit_role(owner.clone(), role)?;
+            selected.insert(
+                owner.clone(),
+                ResolvedCompilerRole::from_issued_bindings((binding, Arc::clone(entry)), None),
+            );
+        }
         let artifacts = match purpose {
             InterfaceProjectionPurpose::PreserveCustody => {
                 self.select_owners(projection.roles.keys().cloned().collect())?
@@ -9882,8 +9875,17 @@ mod tests {
         namespace.insert(selected_binding.artifact, selected_binding);
         crossed.artifacts.replace_namespace(&namespace);
         let selected = crossed.selected_interfaces().unwrap();
-        assert!(selected.type_interfaces_for_owners(vec![ExactModuleIdentity { unit: "unit".into(), module: "TypeRoot".into() }]).is_ok(),
-            "the owner-only projection accepts both valid scopes; it does not correlate the parent's exact edge");
+        let selected_types = selected.type_interfaces_for_owners(vec![ExactModuleIdentity {
+            unit: "unit".into(),
+            module: "TypeRoot".into(),
+        }]);
+        assert!(
+            matches!(selected_types, Err(CompileError::ArtifactInventory(error))
+            if error.failure == ArtifactInventoryFailure::SelectedTypeBindingMismatch {
+                owner: owner.clone(), expected: expected_binding, selected: Some(selected_binding),
+            }),
+            "a signature must follow the same exact dependency as a checked value"
+        );
         let error = selected
             .checked_value_type_closure(&certificate)
             .err()
