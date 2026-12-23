@@ -5273,12 +5273,12 @@ impl<'a> AdvertisedGroup<'a> {
     }
 }
 
-/// A wire key is (Original artifact, ordinal). Execution demand selects
-/// one exact binding. An unselected offer may have multiple candidates.
+/// A pinned binding fixes which offer resolves a direct use. It can be
+/// dormant when the request has no execution demand for that binding.
 #[derive(Debug)]
 enum DirectNativeGroup {
     Offered(Vec<ChosenNativeGroupSupport>),
-    Selected(ChosenNativeGroupSupport),
+    Pinned(ChosenNativeGroupSupport),
 }
 
 impl Default for DirectNativeGroup {
@@ -5304,7 +5304,7 @@ impl DirectNativeGroup {
     fn issuers(&self) -> &[ChosenNativeGroupSupport] {
         match self {
             Self::Offered(offers) => offers,
-            Self::Selected(root) => std::slice::from_ref(root),
+            Self::Pinned(root) => std::slice::from_ref(root),
         }
     }
 }
@@ -5326,7 +5326,7 @@ impl NativeCensusGroup {
 }
 
 enum CensusUse {
-    Selected,
+    Pinned,
     Offered,
     Dependency,
 }
@@ -5338,9 +5338,18 @@ struct NativeCensusRow {
 }
 
 impl NativeCensusRow {
-    fn selected_ordinals(&self) -> impl Iterator<Item = u32> + '_ {
-        self.groups.iter().filter_map(|(&ordinal, group)| {
-            matches!(group.direct, DirectNativeGroup::Selected(_)).then_some(ordinal)
+    fn selected_ordinals<'a>(
+        &'a self,
+        demand: &'a CertifiedArtifactGroupBindings,
+    ) -> impl Iterator<Item = u32> + 'a {
+        self.groups.iter().filter_map(move |(&ordinal, group)| {
+            let DirectNativeGroup::Pinned(root) = &group.direct else {
+                return None;
+            };
+            demand
+                .selected
+                .contains_key(&root.binding())
+                .then_some(ordinal)
         })
     }
 
@@ -5395,11 +5404,11 @@ impl NativeCensusRow {
                 };
                 offers.push(support);
             }
-            CensusUse::Selected => {
+            CensusUse::Pinned => {
                 if !group.historical() {
                     return Err(failure("compiler group has competing direct choices"));
                 }
-                group.direct = DirectNativeGroup::Selected(support);
+                group.direct = DirectNativeGroup::Pinned(support);
             }
         }
         Ok(())
@@ -5441,7 +5450,7 @@ impl NativeCensus {
                         // The wire records the chosen scope. Executing it still
                         // requires the live acquisition at root admission.
                         let usage = match decision.binding(binding.original_ordinal) {
-                            Some(chosen) if binding == chosen => CensusUse::Selected,
+                            Some(chosen) if binding == chosen => CensusUse::Pinned,
                             Some(_) => continue,
                             None => CensusUse::Offered,
                         };
@@ -20182,7 +20191,7 @@ impl PreparedNativeCompilerTransport {
                             path_value(&artifact.path)?,
                             Value::Array(
                                 census
-                                    .selected_ordinals()
+                                    .selected_ordinals(&groups)
                                     .map(|ordinal| Value::Integer(ordinal.into()))
                                     .collect(),
                             ),
