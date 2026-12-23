@@ -4028,7 +4028,8 @@ mod authored_tests {
         let mut offer_validation =
             crate::recovery_artifacts::PackageInterfaceValidation::with_inventory(offer_operation);
         use crate::artifact_inventory::{
-            ArtifactDependency, ArtifactEntry, ArtifactInventory, CompilerInputProjection,
+            ArtifactBindingNode, ArtifactDependency, ArtifactEntry, ArtifactInventory,
+            CompilerInputProjection, CompilerSourceSupport,
         };
         use crate::exact_context::{hydrate_context, Materializer};
         use fvm_ipld_blockstore::{Blockstore, MemoryBlockstore};
@@ -4062,6 +4063,70 @@ mod authored_tests {
             }],
         )
         .unwrap();
+        // The compiler sees the same input interfaces in both branches. The
+        // accepted output must bind to the actual selection of each invocation.
+        fn check_join_edges(
+            joined: &AcceptedJoin,
+        ) -> BTreeSet<crate::artifact_inventory::ArtifactId> {
+            let input = joined.context().compiler_source_support();
+            let output = joined.compiler_source_support();
+            let owner = ExactModuleIdentity {
+                unit: joined.reserved().unit.clone(),
+                module: joined.reserved().module.clone(),
+            };
+            let from = output
+                .compiler_primary_input(&owner)
+                .unwrap()
+                .unwrap()
+                .interface();
+            assert_eq!(from.artifact, joined.artifact_id());
+            let targets = joined
+                .input()
+                .artifacts
+                .iter()
+                .map(|artifact| {
+                    let owner = ExactModuleIdentity {
+                        unit: artifact.interface.unit.clone(),
+                        module: artifact.interface.module.clone(),
+                    };
+                    let target = input
+                        .compiler_primary_input(&owner)
+                        .unwrap()
+                        .unwrap()
+                        .interface();
+                    assert_eq!(
+                        output
+                            .compiler_primary_input(&owner)
+                            .unwrap()
+                            .unwrap()
+                            .interface(),
+                        target
+                    );
+                    target
+                })
+                .collect::<BTreeSet<_>>();
+            assert_eq!(targets.len(), joined.input().artifacts.len());
+            let expected = targets
+                .iter()
+                .map(|target| {
+                    (
+                        ArtifactBindingNode::Artifact(from),
+                        ArtifactBindingNode::Artifact(*target),
+                        ArtifactDependency::Interface,
+                    )
+                })
+                .collect::<BTreeSet<_>>();
+            assert_eq!(
+                output
+                    .artifacts()
+                    .binding_dependencies()
+                    .into_iter()
+                    .filter(|(source, _, _)| *source == ArtifactBindingNode::Artifact(from))
+                    .collect::<BTreeSet<_>>(),
+                expected
+            );
+            targets.into_iter().map(|target| target.artifact).collect()
+        }
         let producer = context.toolchain_identity_sha256();
         // Independent issuances can have the same GHC interface observation
         // while retaining different exact native carrier and Group bindings.
@@ -4327,6 +4392,7 @@ mod authored_tests {
         // Both accepted owners stay live: issuing the second cannot replace
         // the first one's equal-payload carrier or exact native Group choices.
         for (joined, (carrier, groups)) in branch_joins.iter().zip(&branch_groups) {
+            check_join_edges(joined);
             let retained = joined.context().artifact_view().capture_graph_selection();
             assert!(retained.namespace.contains(carrier));
             assert_eq!(
@@ -4378,25 +4444,22 @@ mod authored_tests {
             )
             .unwrap();
         let original_graph = context.artifact_view().capture_graph_selection();
-        let original_group_roots = original_graph
-            .roots
-            .iter()
-            .filter(|node| {
-                matches!(
-                    node,
-                    crate::artifact_inventory::ArtifactBindingNode::Group(_)
-                )
-            })
-            .copied()
-            .collect::<BTreeSet<_>>();
-        assert!(
-            !original_group_roots.is_empty(),
-            "fixture must exercise native demand"
-        );
-        assert!(
-            !original_graph.native_groups.is_empty(),
-            "fixture must retain native bindings"
-        );
+        // Publication records what could satisfy a later demand. Unlike the
+        // explicit requests above, this join itself only consumes interfaces.
+        let choices = |support: &CompilerSourceSupport| {
+            assert!(support.artifacts().selected_native_groups().is_empty());
+            let Some(crate::exact_context::RecordedNativeChoices::Issued { groups }) =
+                support.recorded_rows()[&owner].native_choices()
+            else {
+                panic!("authored declaration must retain its certified choices")
+            };
+            assert!(!groups.is_empty());
+            groups.clone()
+        };
+        let original_choices = choices(context.compiler_source_support());
+        assert!(original_choices
+            .values()
+            .all(|group| original_graph.native_groups.contains(group)));
         let original_offers = context
             .compiler_source_support()
             .native_offer_observations()
@@ -4453,17 +4516,6 @@ mod authored_tests {
             expected_exports: certificate.lexical_exports().to_vec(),
             expected_instances: certificate.instances().clone(),
         };
-        let expected_targets = input
-            .artifacts
-            .iter()
-            .map(|artifact| {
-                context.compiler_input_projection().snapshot_roles()[&ExactModuleIdentity {
-                    unit: artifact.interface.unit.clone(),
-                    module: artifact.interface.module.clone(),
-                }]
-                    .interface()
-            })
-            .collect::<BTreeSet<_>>();
         let CertifiedDeclarationJoin::Accepted(accepted) =
             crate::artifacts::test_support::with_settlement(|settlement| {
                 certify_declaration_join(
@@ -4482,18 +4534,7 @@ mod authored_tests {
         let accepted_support = accepted.compiler_source_support();
         let accepted_graph = accepted_support.artifacts().capture_graph_selection();
         assert_eq!(accepted_graph.native_groups, original_graph.native_groups);
-        assert_eq!(
-            accepted_graph
-                .roots
-                .iter()
-                .filter(|node| matches!(
-                    node,
-                    crate::artifact_inventory::ArtifactBindingNode::Group(_)
-                ))
-                .copied()
-                .collect::<BTreeSet<_>>(),
-            original_group_roots
-        );
+        assert_eq!(choices(accepted_support), original_choices);
         assert!(original_graph
             .selections
             .iter()
@@ -4513,35 +4554,7 @@ mod authored_tests {
         {
             assert!(Arc::ptr_eq(offer.custody_snapshot(), snapshot));
         }
-        let joined_binding = *accepted_graph
-            .namespace
-            .iter()
-            .find(|binding| binding.artifact == joined_id)
-            .unwrap();
-        let expected_bound_edges = original_graph
-            .namespace
-            .iter()
-            .filter(|binding| expected_targets.contains(&binding.artifact))
-            .map(|binding| {
-                (
-                    crate::artifact_inventory::ArtifactBindingNode::Artifact(joined_binding),
-                    crate::artifact_inventory::ArtifactBindingNode::Artifact(*binding),
-                    ArtifactDependency::Interface,
-                )
-            })
-            .collect::<BTreeSet<_>>();
-        assert_eq!(expected_bound_edges.len(), expected_targets.len());
-        assert_eq!(
-            accepted_support
-                .artifacts()
-                .binding_dependencies()
-                .into_iter()
-                .filter(|(from, _, _)| *from
-                    == crate::artifact_inventory::ArtifactBindingNode::Artifact(joined_binding))
-                .collect::<BTreeSet<_>>(),
-            expected_bound_edges
-        );
-
+        let expected_targets = check_join_edges(&accepted);
         let lexical = vec![
             ExactLexicalNode {
                 owner: owner.clone(),
@@ -4552,7 +4565,7 @@ mod authored_tests {
                     unit: "main".into(),
                     module: "SelectedInputJoin".into(),
                 },
-                imports: vec![owner],
+                imports: vec![owner.clone()],
             },
         ];
         let live =
@@ -4578,18 +4591,7 @@ mod authored_tests {
         assert!(live_edges.iter().all(
             |(_, to, kind)| !hidden_ids.contains(to) && *kind == ArtifactDependency::Interface
         ));
-        for root in original_graph.roots.iter().filter(|node| {
-            matches!(
-                node,
-                crate::artifact_inventory::ArtifactBindingNode::Group(_)
-            )
-        }) {
-            assert!(live
-                .artifact_view()
-                .capture_graph_selection()
-                .roots
-                .contains(root));
-        }
+        assert_eq!(choices(live.compiler_source_support()), original_choices);
         let durable = tempfile::tempdir().unwrap();
         let stored = accepted.materialize(durable.path()).unwrap();
         let durable_edges = stored
@@ -4647,6 +4649,10 @@ mod authored_tests {
                 .native_offer_observations()
                 .unwrap(),
             original_offers
+        );
+        assert_eq!(
+            choices(recovered.compiler_source_support()),
+            original_choices
         );
         assert_eq!(recovered.semantic_sha256(), live.semantic_sha256());
     }
