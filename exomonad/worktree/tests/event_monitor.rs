@@ -438,7 +438,7 @@ fn fresh_subscription_sees_none_of_the_prior_rows() {
     let w = repo.writer();
     w.commit_file("a.txt", "one", "first").expect("commit");
 
-    let (mut monitor, journal_path, _tmp) = open_monitor();
+    let (mut monitor, _, _tmp) = open_monitor();
     let _tmp_anchor = DirectoryAnchor::open_existing(_tmp.path()).unwrap();
     let id = wt("w1");
     monitor
@@ -663,7 +663,7 @@ fn reconcile_returned_event_id_matches_the_journalled_event_id_for_that_pass() {
     let w = repo.writer();
     w.commit_file("a.txt", "one", "first").expect("commit");
 
-    let (mut monitor, journal_path, _tmp) = open_monitor();
+    let (mut monitor, _, _tmp) = open_monitor();
     let _tmp_anchor = DirectoryAnchor::open_existing(_tmp.path()).unwrap();
     let id = wt("w1");
     monitor
@@ -773,7 +773,7 @@ fn reconciliation_batch_survives_restart_with_one_shared_event_id() {
     let repo = TestRepo::init().expect("init");
     let w = repo.writer();
     w.commit_file("a.txt", "one", "first").expect("commit");
-    let (mut monitor, journal_path, _tmp) = open_monitor();
+    let (mut monitor, _, _tmp) = open_monitor();
     let _tmp_anchor = DirectoryAnchor::open_existing(_tmp.path()).unwrap();
     let id = wt("w1");
     monitor
@@ -809,7 +809,7 @@ fn detached_baseline_survives_restart_and_reports_reattachment() {
         .unwrap()
         .trimmed()
         .to_string();
-    let (mut monitor, journal_path, _scratch) = open_monitor();
+    let (mut monitor, _, _scratch) = open_monitor();
     let _scratch_anchor = DirectoryAnchor::open_existing(_scratch.path()).unwrap();
     let id = wt("detached");
     monitor

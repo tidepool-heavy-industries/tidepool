@@ -22,11 +22,8 @@ fn runtime_outputs_keep_current_checkout_clean_but_authored_inputs_do_not() {
     }
     git.ensure_exomonad_local_exclude(repo.path()).unwrap();
     fs::create_dir_all(repo.path().join(".exomonad/logs")).unwrap();
-    fs::write(
-        repo.path().join(".exomonad/logs/runtime.log"),
-        "runtime output\n",
-    )
-    .unwrap();
+    let log = repo.path().join(".exomonad/logs/runtime.log");
+    fs::write(&log, "runtime output\n").unwrap();
     assert_eq!(
         git.try_read(repo.path(), &["check-ignore", ".exomonad/logs/runtime.log"])
             .unwrap()
@@ -76,10 +73,7 @@ fn runtime_outputs_keep_current_checkout_clean_but_authored_inputs_do_not() {
         manager.create(&WorktreeSpec::from_current_repository("untracked-child")),
         Err(WorktreeError::SourceDirty(_))
     ));
-    assert_eq!(
-        fs::read_to_string(pointer).unwrap(),
-        "generated local deployment pointer\n"
-    );
+    assert_eq!(fs::read_to_string(log).unwrap(), "runtime output\n");
 }
 
 #[test]
