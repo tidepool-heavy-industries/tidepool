@@ -5208,6 +5208,11 @@ impl CompilerSourceSupport {
         for (owner, role) in projection.snapshot_roles() {
             if let Some(original) = role.original() {
                 let proof = NativeOriginalRequirement::from_selected_view(original, &artifacts)?;
+                // This proof is about to become a compiler decision. Check only
+                // its direct roots, before interpreting them as a single carrier.
+                if let Some(proof) = &proof {
+                    proof.require_unique_input_roots()?;
+                }
                 let input = CompilerPrimaryInput::Original(CompilerPrimaryRow {
                     owner,
                     row: &selected[owner],

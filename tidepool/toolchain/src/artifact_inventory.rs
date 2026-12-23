@@ -1406,29 +1406,23 @@ impl NativeOriginalRequirement {
                 "native original requirement is outside issuer custody",
             ));
         }
-        // Each selected ordinal has one issuing root. Broader custody can
-        // contain other issuances, but a direct input cannot choose both.
-        let mut roots = BTreeMap::new();
-        for &node in view.roots() {
-            let InventoryNodeKey::Group(group) = node else {
-                continue;
-            };
-            if group.binding.artifact() == original
-                && roots
-                    .insert(group.original_ordinal, node)
-                    .is_some_and(|prior| prior != node)
-            {
-                return Err(admission_failure(
-                    ArtifactInventoryFailure::BindingAmbiguity { artifact: original },
-                ));
-            }
-        }
+        // A proof may retain competing roots. Only assigning a compiler
+        // input requires choosing a unique issuer for each direct ordinal.
+        let roots = view
+            .roots()
+            .iter()
+            .copied()
+            .filter(|node| {
+                matches!(node, InventoryNodeKey::Group(group)
+                if group.binding.artifact() == original)
+            })
+            .collect::<Vec<_>>();
         if roots.is_empty() {
             return Ok(None);
         }
         drop(state);
         let mut selected = view.retain_projected_materializations(view.inventory().retain(
-            roots.into_values().collect(),
+            roots,
             Vec::new(),
             Vec::new(),
             Vec::new(),
@@ -1438,6 +1432,24 @@ impl NativeOriginalRequirement {
             original,
             selection: ExactArtifactSelection::capture(&selected),
         }))
+    }
+
+    fn require_unique_input_roots(&self) -> Result<(), CompileError> {
+        let mut ordinals = BTreeSet::new();
+        for root in self.selection.snapshot().roots.keys() {
+            let InventoryNodeKey::Group(group) = root else {
+                continue;
+            };
+            if group.binding.artifact() == self.original && !ordinals.insert(group.original_ordinal)
+            {
+                return Err(admission_failure(
+                    ArtifactInventoryFailure::BindingAmbiguity {
+                        artifact: self.original,
+                    },
+                ));
+            }
+        }
+        Ok(())
     }
 
     /// Qualify private availability from an already issued complete group
