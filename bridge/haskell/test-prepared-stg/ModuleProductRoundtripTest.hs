@@ -6,12 +6,13 @@ module ModuleProductRoundtripTest
 
 import Tidepool.GhcPipeline (pprNativeInputBasis)
 import Tidepool.PreparedStg.Internal (PreparedModule(..))
-import Control.Exception (try)
+import Control.Exception (bracket, try)
 import Control.Monad ((>=>), forM_, unless)
 import Control.Monad.IO.Class (liftIO)
 import Crypto.Hash.SHA256 qualified as SHA256
 import Data.ByteString qualified as BS
 import Data.Map.Strict qualified as Map
+import Data.Maybe (isJust, isNothing)
 import Data.Set qualified as Set
 import Data.Text qualified as T
 import Data.Word (Word32)
@@ -41,6 +42,7 @@ import GHC.Unit.Module.ModIface (mi_extra_decls, mi_final_exts, mi_flag_hash, mi
 import GHC.Unit.Types (moduleName, unitString, GenWithIsBoot(..))
 import Language.Haskell.Syntax.ImpExp (IsBootInterface(..))
 import System.Directory (copyFile, createDirectoryIfMissing, getFileSize, renameFile)
+import System.Environment (lookupEnv, setEnv, unsetEnv)
 import System.FilePath ((</>), takeDirectory)
 import Numeric (showHex)
 import Tidepool.CompilerExecution (withCompilerExecutor, serialCompilerExecutionGrant)
@@ -54,6 +56,8 @@ import Tidepool.ExecutionProjection
   , prepareHomeIndex, preparedModuleReachFacts, preparedRootIdentity, projectedGroupWire
   , indexedHomeNames, preparedTopIdentityBindings, preparedSeedUniques
   , projectCachedOriginalWithTops, assembleOriginalHomeIndex, extendPrivateHomeIndex
+  , freezeOriginalProjectionCache, thawOriginalProjectionCache, mergeOriginalProjectionSnapshots
+  , rawProjectionObservation
   , beginSupportSelection, extendSupportSelection, finishSupportSelection
   , indexedOriginalRaw, settleOriginalHomeModuleProducts
   , prepareHomeSelection, prepareTargetHomeSelection, homeRecoveryBasis
@@ -68,7 +72,7 @@ import Tidepool.GhcPipeline
   ( prHscEnv, PipelineSelection(..), pprPipelineResult, pprModules, pprProductInterfaces, pprFinalizedModules
   , pprAcceptedCandidates, runPipelineSelected )
 import Tidepool.PreparedSites (SiteRejection(..))
-import Tidepool.PreparedStg (pmModule, pmBindings, pmSiteRejections, preparedBindingGroups, filterPreparedBindings, newPreparedBodyCache)
+import Tidepool.PreparedStg (pmModule, pmBindings, pmSiteRejections, preparedBindingGroups, filterPreparedBindings, newPreparedBodyCache, freezePreparedBodyCache)
 import Tidepool.RetainedUnfoldings (scopeRetainedSummaryHscEnv)
 import Tidepool.ModuleCandidates (candidateModule)
 import Tidepool.Test.GenuineCandidate
@@ -653,8 +657,8 @@ verifyOriginalProductCatalogue work = do
         let close demanded current =
               let (next,imports) = extendSupportSelection demanded current
               in if Set.null imports then next else close imports next
-        (_,row) <- finishSupportSelection (close (Set.singleton root) plan)
-        pure (\available -> settleOriginalHomeModuleProducts env available [indexedOriginalRaw row])
+        finishSupportSelection (close (Set.singleton root) plan)
+      settle row available = settleOriginalHomeModuleProducts env available [indexedOriginalRaw row]
       expectedSupport root = Map.filterWithKey
         (\(_,name,_) _ -> name == moduleNameString (moduleName (pmModule moduleB)))
         (baseline [root])
@@ -675,9 +679,9 @@ verifyOriginalProductCatalogue work = do
     checkExecutable <- executable root
     requirePreviewProjection (checkExecutable (Set.singleton safe))
     forM_ [coldSupport,collector] $ \cache -> do
-      settle <- selectSupport cache root
-      checkAvailable root (settle (Set.singleton safe))
-      let unavailable@(withdrawn,missingImports) = settle Set.empty
+      (_,row) <- selectSupport cache root
+      checkAvailable root (settle row (Set.singleton safe))
+      let unavailable@(withdrawn,missingImports) = settle row Set.empty
       case checkExecutable Set.empty of
         Right () | root == independent -> checkAvailable root unavailable
         Left failure@(UnavailableOriginalHomeDependencies [symbol])
@@ -688,6 +692,36 @@ verifyOriginalProductCatalogue work = do
                 :: IO (Either PreviewOriginalDependenciesUnavailable ())
               either (const (pure ())) (const (fail "missing executable dependency was accepted")) outcome
         _ -> fail ("support availability disagrees with the projected executable " ++ show (root,missingImports))
+  -- Independent requests can grow the same physical allocation in either
+  -- order. A hit must return just the current roots, even after merging.
+  let branch root = do
+        fork <- Products.newOriginalProjectionCollector
+        (hit,row) <- selectSupport fork root
+        unless (not hit) (fail "a private projection branch reported a cold hit")
+        checkAvailable root (settle row (Set.singleton safe))
+        freezeOriginalProjectionCache fork
+  left <- branch indirect
+  right <- branch independent
+  bodies <- freezePreparedBodyCache cache
+  forM_ [(left,right),(right,left)] $ \(old,new) -> do
+    merged <- thawOriginalProjectionCache (mergeOriginalProjectionSnapshots bodies old new)
+    forM_ [independent,entry,indirect] $ \root -> do
+      (hit,row) <- selectSupport merged root
+      unless hit (fail "a merged support projection lost reached groups")
+      checkAvailable root (settle row (Set.singleton safe))
+  -- A diagnostic token names one exact outcome set. Projecting fewer
+  -- groups from a complete donor must not report that token for the subset.
+  bracket (lookupEnv "TIDEPOOL_TIMING")
+    (maybe (unsetEnv "TIDEPOOL_TIMING") (setEnv "TIDEPOOL_TIMING")) $ \_ -> do
+      setEnv "TIDEPOOL_TIMING" "1"
+      observed <- Products.newOriginalProjectionCollector
+      (_,complete) <- projectCachedOriginalWithTops (pprNativeInputBasis result)
+        observed env (pprProductInterfaces result) targetContext moduleB
+      (hit,row) <- selectSupport observed entry
+      checkAvailable entry (settle row (Set.singleton safe))
+      unless (hit && isJust (rawProjectionObservation (indexedOriginalRaw complete))
+          && isNothing (rawProjectionObservation (indexedOriginalRaw row))) $
+        fail "selected groups claimed the diagnostic identity of a complete projection"
   -- Auxiliary roots carry their answer types. Equal coordinates alone do
   -- not authorize reuse across a change of role, even for a known helper.
   unless (together == jointRows && changed together combined == Set.toAscList

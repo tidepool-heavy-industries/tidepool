@@ -85,7 +85,7 @@ import Data.IntMap.Strict qualified as IntMap
 import Data.IntMap.Lazy qualified as LazyIntMap
 import Data.List.NonEmpty qualified as NE
 import Data.List (mapAccumL)
-import Data.Foldable (toList)
+import Data.Foldable (find, toList)
 import Data.Sequence (Seq, (|>))
 import Data.Sequence qualified as Seq
 import Data.Maybe (fromMaybe, isJust, isNothing, listToMaybe, mapMaybe)
@@ -178,9 +178,6 @@ import Tidepool.PreparedStg
 import Tidepool.PreparedStg.Internal (PackageGroupDonor(..), PackageAuthorities(..), PackageSymbolUse(..))
 import Tidepool.PreparedSites (SiteRejection(..))
 import Tidepool.PreparedSites (PreparedSite(..), requestReplyIndex)
-import Tidepool.PreparedSites
-  ( OrderedAlternatives, emptyOrderedAlternatives, singletonOrderedAlternative
-  , orderedAlternatives, orderedAlternativeCandidates, orderedAlternativeCount, mergeOrderedAlternatives )
 import Tidepool.EffectSchema qualified as Effect
 import Tidepool.TypePolicy qualified as TypePolicy
 import Tidepool.PreparedFormatting
@@ -488,7 +485,17 @@ data OriginalProjectionResult
   | SiblingProjection !ReboundGroups
   | SupportProjection !ReboundGroups
 
-type OriginalProjectionAlternatives = OrderedAlternatives Int OriginalProjectionEntry
+-- There is no preference between different allocations. Preserve the order
+-- of evidence for one allocation without walking every other component of
+-- the owner when replacing a row. A hash never establishes identity.
+type ProjectionBucket = Seq OriginalProjectionEntry
+type OriginalProjectionAlternatives = IntMap.IntMap ProjectionBucket
+
+projectionCandidates :: StableName PreparedModule -> OriginalProjectionAlternatives
+  -> [OriginalProjectionEntry]
+projectionCandidates token entries =
+  [entry | entry <- toList (IntMap.findWithDefault Seq.empty (hashStableName token) entries)
+         , fst (entryStructure entry) == token]
 
 sameOriginalProjectionKey :: OriginalProjectionEntry -> OriginalProjectionEntry -> Bool
 sameOriginalProjectionKey
@@ -509,12 +516,19 @@ singletonOriginalProjection entry = case entry of
       projectionCurrentOriginals context `seq` projectionRetainedGenerations context `seq`
       length (projectionAuxiliaryRoots context) `seq` singleton
   where
-    singleton = singletonOrderedAlternative (Just (hashStableName (fst (entryStructure entry)))) entry
+    singleton = IntMap.singleton (hashStableName (fst (entryStructure entry))) (Seq.singleton entry)
+
+preferProjectionBucket :: ProjectionBucket -> ProjectionBucket -> ProjectionBucket
+preferProjectionBucket earlier later =
+  earlier Seq.>< Seq.filter (\row -> not (any (sameOriginalProjectionKey row) earlier)) later
 
 mergeOriginalProjectionAlternatives :: OriginalProjectionAlternatives
   -> OriginalProjectionAlternatives -> OriginalProjectionAlternatives
-mergeOriginalProjectionAlternatives earlier later =
-  fst (mergeOrderedAlternatives sameOriginalProjectionKey earlier later)
+mergeOriginalProjectionAlternatives = IntMap.unionWith preferProjectionBucket
+
+nonemptyBucket :: ProjectionBucket -> Maybe ProjectionBucket
+nonemptyBucket entries | Seq.null entries = Nothing
+                       | otherwise = Just entries
 
 -- Only the compiler universe may offer retention. A standalone projection
 -- without that owner encodes literally. Snapshots share the owner's bounded
@@ -547,12 +561,10 @@ restrictOriginalProjectionSnapshot owners (OriginalProjectionSnapshot store entr
     -- Other contexts may have offered groups that the receiver never looked
     -- up. Only its own completed alternatives belong in a retained HOME slice.
     completed known
-      | all issued alternatives = Just known
-      | otherwise = case filter issued alternatives of
-          [] -> Nothing
-          local -> Just (foldr mergeOriginalProjectionAlternatives emptyOrderedAlternatives
-            (map singletonOriginalProjection local))
-      where alternatives = orderedAlternatives known
+      | all (all issued) known = Just known
+      | otherwise = case IntMap.mapMaybe (nonemptyBucket . Seq.filter issued) known of
+          local | IntMap.null local -> Nothing
+                | otherwise -> Just local
     issued = not . isReboundOffer
 
 -- Only already issued rows reach this join. A support projection is a
@@ -566,30 +578,34 @@ mergeOriginalProjectionSnapshots bodies (OriginalProjectionSnapshot store known)
   OriginalProjectionSnapshot store (Map.foldlWithKey' add known incoming)
   where
     add retained owner rows =
-      let live = preparedOriginalAllocations bodies owner
-          existing = Map.findWithDefault emptyOrderedAlternatives owner retained
-          survives row = null live || fst (entryStructure row) `elem` live
-          grow row@(OriginalProjectionEntry token structure context homes iface eligibility result) =
-            case [other | other <- orderedAlternativeCandidates (hashStableName token) rows,
-                  sameOriginalProjectionKey row other] of
-              OriginalProjectionEntry _ _ _ _ _ _ incomingResult : _ ->
-                let !grown = combine result incomingResult
-                in OriginalProjectionEntry token structure context homes iface eligibility grown
-              _ -> row
-          grow row = row
-          selected = map grow (filter survives (orderedAlternatives existing))
-            ++ filter survives (orderedAlternatives rows)
-          extend acc row = mergeOriginalProjectionAlternatives acc (singletonOriginalProjection row)
-      in case selected of
-        [] -> Map.delete owner retained
-        _ -> Map.insert owner (foldl' extend emptyOrderedAlternatives selected) retained
+      let live = IntMap.fromListWith (++) [(hashStableName token,[token])
+            | token <- preparedOriginalAllocations bodies owner]
+          existing = Map.findWithDefault IntMap.empty owner retained
+          keep key bucket = case IntMap.lookup key live of
+            Nothing -> Nothing
+            Just tokens -> nonemptyBucket (Seq.filter (\row -> fst (entryStructure row) `elem` tokens) bucket)
+          merged = IntMap.unionWith combineRows existing rows
+          selected | IntMap.null live = merged
+                   | otherwise = IntMap.mapMaybeWithKey keep merged
+      in if IntMap.null selected then Map.delete owner retained
+           else Map.insert owner selected retained
+    combineRows earlier later = preferProjectionBucket (foldl' append Seq.empty earlier) later
+      where
+        append acc row = let !issued = grow row in acc |> issued
+        grow row@(OriginalProjectionEntry token structure context homes iface eligibility result) =
+          case find (sameOriginalProjectionKey row) later of
+            Just (OriginalProjectionEntry _ _ _ _ _ _ incomingResult) ->
+              let !grown = combine result incomingResult
+              in OriginalProjectionEntry token structure context homes iface eligibility grown
+            _ -> row
+        grow row = row
     combine (SupportProjection old) (SupportProjection new) = SupportProjection $! Map.union old new
     combine old@CompleteProjection{} _ = old
     combine _ current = current
 
 inheritOriginalProjectionSnapshot :: OriginalProjectionCache -> OriginalProjectionSnapshot -> Module -> IO Int
 inheritOriginalProjectionSnapshot (OriginalProjectionCache _ target) (OriginalProjectionSnapshot _ entries) owner =
-  inheritProjectionAlternatives target owner (Map.findWithDefault emptyOrderedAlternatives owner entries)
+  inheritProjectionAlternatives target owner (Map.findWithDefault IntMap.empty owner entries)
 
 -- A new resolver means a new prepared object. Only the exact verified
 -- transfer may reissue evidence for its immutable encoded groups. The ordinary
@@ -599,7 +615,7 @@ inheritReboundOriginalProjections :: OriginalProjectionCache -> OriginalProjecti
 inheritReboundOriginalProjections (OriginalProjectionCache _ target) (OriginalProjectionSnapshot _ entries) rebound = do
   let (source,prepared) = reboundOriginalBodies rebound
       owner = pmModule prepared
-      known = Map.findWithDefault emptyOrderedAlternatives owner entries
+      known = Map.findWithDefault IntMap.empty owner entries
       resolver = pmIdentityResolver prepared
       sameType (OriginalTypeUse tc expected) = resolveTypeIdentity resolver tc == Right expected
       reissue old = case issueConstructor resolver (issuedDataCon old) of
@@ -622,9 +638,7 @@ inheritReboundOriginalProjections (OriginalProjectionCache _ target) (OriginalPr
         | issued == owner = groups
       donorGroups (SupportProjection saved) = availableGroups saved
       donorGroups _ = []
-      donors =
-        [entry | entry <- orderedAlternativeCandidates (hashStableName source) known
-        , fst (entryStructure entry) == source, not (isReboundOffer entry)]
+      donors = filter (not . isReboundOffer) (projectionCandidates source known)
   identity <- evaluate prepared >>= makeStableName
   let offers =
         [singletonOriginalProjection (OriginalProjectionEntry identity structure context homes True
@@ -643,16 +657,17 @@ inheritReboundOriginalProjections (OriginalProjectionCache _ target) (OriginalPr
         pure ()
       pure 0
     _ -> inheritProjectionAlternatives target owner
-      (foldr mergeOriginalProjectionAlternatives emptyOrderedAlternatives offers)
+      (foldr mergeOriginalProjectionAlternatives IntMap.empty offers)
 
 inheritProjectionAlternatives :: MVar (Map Module OriginalProjectionAlternatives) -> Module
   -> OriginalProjectionAlternatives -> IO Int
 inheritProjectionAlternatives target owner incoming = do
-  _ <- evaluate (orderedAlternativeCount incoming)
+  _ <- evaluate (IntMap.size incoming)
   modifyMVar target $ \current -> do
-    let existing = Map.findWithDefault emptyOrderedAlternatives owner current
+    let existing = Map.findWithDefault IntMap.empty owner current
         combined = mergeOriginalProjectionAlternatives existing incoming
-        added = orderedAlternativeCount combined - orderedAlternativeCount existing
+        size bucket key = Seq.length (IntMap.findWithDefault Seq.empty key bucket)
+        added = IntMap.foldlWithKey' (\n key _ -> n + size combined key - size existing key) 0 incoming
     added `seq` pure (if added == 0 then current else Map.insert owner combined current, added)
 
 evictOriginalProjectionMatching :: OriginalProjectionCache -> (Module -> Bool) -> IO ()
@@ -733,9 +748,8 @@ lookupOriginalProjection basis (OriginalProjectionCache _ entries) env interface
       homes = hsc_all_home_unit_ids env
       hasInterface = maybe False ((== owner) . mi_module) (Map.lookup (moduleName owner) interfaces)
       context = targetContext {projectionCurrentOriginals = basisOriginalBindings basis}
-  known <- Map.findWithDefault emptyOrderedAlternatives owner <$> readMVar entries
-  let candidates = [entry | entry <- orderedAlternativeCandidates (hashStableName identity) known
-                          , fst (entryStructure entry) == identity]
+  known <- Map.findWithDefault IntMap.empty owner <$> readMVar entries
+  let candidates = projectionCandidates identity known
       donor = listToMaybe candidates
       structure = maybe (originalStructure prepared) (snd . entryStructure) donor
       normalized = normalizeStructure structure context
@@ -1035,9 +1049,13 @@ beginSupportSelection basis cache@(OriginalProjectionCache _ entries) env interf
     Just (CompleteProjection raw) -> pure $ do
       groups <- rawOriginalProductGroups raw
       let complete = Map.fromDistinctAscList [(ordinal,group) | group@(ordinal,_,_) <- groups]
-          select reached = pure (True,indexedOriginal prepared
-            (RawModuleProducts (OriginalModuleSemantics SelectedOriginal owner (Map.elems reached))
-              (rawProjectionObservation raw)) structure)
+          -- A raw diagnostic token names the entire observed outcome set.
+          -- Selecting fewer groups does not re-emit that observation.
+          select reached =
+            let token | Map.size reached == Map.size complete = rawProjectionObservation raw
+                      | otherwise = Nothing
+            in pure (True,indexedOriginal prepared
+              (RawModuleProducts (OriginalModuleSemantics SelectedOriginal owner (Map.elems reached)) token) structure)
       pure (SupportSelection (resolve (`Map.lookup` complete)) Map.empty select)
     _ -> pure $ do
       groups <- projectOriginalHomeModuleInputs basis env interfaces normalized prepared structure SupportRoster
