@@ -1952,7 +1952,7 @@ async fn production_cold_successor_executes_retained_original_declaration_in_fre
         .iter()
         .find_map(|id| match published.artifact(*id).unwrap() {
             Some(RecoveryArtifactClosure::Home(reference))
-                if reference.unit == *unit && reference.module == *module =>
+                if reference.interface().unit == *unit && reference.interface().module == *module =>
             {
                 Some(reference)
             }

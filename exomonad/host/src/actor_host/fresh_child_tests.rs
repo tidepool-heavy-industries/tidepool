@@ -638,7 +638,7 @@ async fn fresh_context_child_owns_and_retires_its_machine() {
         .find(|export| export.identity.occurrence == "FreshChildNominal").unwrap().identity;
     assert_eq!(identity.module, tidepool_repr::SessionModule::lib(generation).module_name());
     let native = authored.artifact_refs.iter().find_map(|id| match child_domain.artifact(*id).unwrap() {
-        Some(RecoveryArtifactClosure::Home(reference)) if reference.unit == identity.unit && reference.module == identity.module => Some(reference),
+        Some(RecoveryArtifactClosure::Home(reference)) if reference.interface().unit == identity.unit && reference.interface().module == identity.module => Some(reference),
         _ => None,
     }).expect("the authored child retains its exact original native product");
     tidepool_toolchain::recovery_artifacts::verify_materialized_ref(&child_root, &native).unwrap();
