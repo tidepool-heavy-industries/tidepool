@@ -4252,9 +4252,13 @@ nativeOriginalResolutionScopeAdmission = withScratch $ \work -> do
   let another = BS.map (`xor` 1) childArtifact
   refused "historical-alternate-withheld" "exact available group binder"
     (withArtifact another childDescriptor [7,11] (withGroups childOwner []))
-  let alias id_ = TList (childDescriptor ++ [TList [TInt 7,TInt 11],TBytes id_])
-  refused "historical-unreached-alias" "exceed the reached"
-    (replaceScopeCodecField ScopeCodecHistoricalGroups (TList [alias childArtifact,alias another]) offered)
+  let alias id_ ordinals = TList (childDescriptor ++ [TList (map TInt ordinals),TBytes id_])
+      alternatives ordinal = replaceScopeCodecField ScopeCodecHistoricalGroups (TList
+        [alias childArtifact [7,11],alias another [ordinal]]) offered
+  -- The issued Original edge chooses 7 by artifact. The separate Source
+  -- edge only names physical group 11 and cannot settle competing grants.
+  refused "historical-unreached-alias" "exceed the reached" (alternatives 7)
+  refused "historical-ambiguous-source" "ambiguous destination artifacts" (alternatives 11)
   refused "historical-overlap" "historical native groups overlap the direct selection"
     (withHistorical childDescriptor [11] zeroRoots)
   refused "historical-missing-source" "sealed destination group" (historical childDescriptor [7] fixture)
