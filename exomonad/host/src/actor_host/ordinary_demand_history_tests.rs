@@ -15,6 +15,7 @@ use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io::{BufRead, Seek};
 use std::path::Path;
+use tidepool_extract_cmd::CompilerRequestMode;
 use tidepool_repr::execution_schema::{HomeCodeOwner, InventoryDecodeLimits};
 
 const PROBE: &str = "Project.OrdinaryDemandProbe";
@@ -217,10 +218,21 @@ fn flattened(row: &Value) -> Value {
         .chain(std::iter::once(&row["fields"]))
     {
         if let Some(object) = source.as_object() {
+            if let (Some(prior), Some(mode)) =
+                (fields.get("request_mode"), object.get("request_mode"))
+            {
+                assert_eq!(prior, mode, "conflicting physical modes in one trace row");
+            }
             fields.extend(object.clone());
         }
     }
     Value::Object(fields)
+}
+
+fn physical_mode(row: &Value) -> CompilerRequestMode {
+    let mode = &row["request_mode"];
+    assert!(mode.is_string(), "typed physical request mode");
+    serde_json::from_value(mode.clone()).expect("admitted physical request mode")
 }
 
 fn daemon_work(rows: &[Value], requests: &[Value], unrelated: &[Value]) -> Vec<Value> {
@@ -284,9 +296,9 @@ fn daemon_work(rows: &[Value], requests: &[Value], unrelated: &[Value]) -> Vec<V
             let processed = observed
                 .iter()
                 .filter(|row| row["message"] == "compiler diagnostics processed")
-                .count();
+                .collect::<Vec<_>>();
             assert_eq!(
-                (started.len(), finished.len(), processed),
+                (started.len(), finished.len(), processed.len()),
                 (1, 1, 1),
                 "attribution UNKNOWN: exact completed physical request and consumed worker diagnostics"
             );
@@ -295,24 +307,14 @@ fn daemon_work(rows: &[Value], requests: &[Value], unrelated: &[Value]) -> Vec<V
             if *related {
                 assert_eq!(exit_code, 0);
             }
-            let mode = started[0]["request_mode"]
-                .as_str()
-                .expect("typed physical request mode");
-            assert!(
-                matches!(
-                    mode,
-                    "cell_plan"
-                        | "cell_program"
-                        | "declaration_interface"
-                        | "check_source"
-                        | "classify"
-                        | "inspection"
-                        | "turn"
-                        | "source"
-                        | "activation_preview"
-                ),
-                "unknown request mode {mode}"
-            );
+            let mode = physical_mode(started[0]);
+            assert_eq!(physical_mode(finished[0]), mode);
+            assert_eq!(physical_mode(processed[0]), mode);
+            for row in &observed {
+                if let Some(label) = row.get("request_mode") {
+                    assert_eq!(label, &started[0]["request_mode"], "physical mode changed");
+                }
+            }
             let work = observed
                 .iter()
                 .filter_map(|row| row["line"].as_str())
@@ -642,6 +644,37 @@ fn completed_request_census_preserves_absent_groups_and_refuses_missing_identifi
     assert_eq!(work[0]["mode"], "cell_plan");
     assert_eq!(work[0]["group_observation_status"], "not_emitted");
     assert_eq!(work[0]["work"], json!([]));
+    let census = |rows: &[Value]| daemon_work(rows, std::slice::from_ref(&request), &[]);
+    let lifecycle = |mode: Value| {
+        rows.clone().map(|mut row| {
+            row["fields"]["request_mode"] = mode.clone();
+            row
+        })
+    };
+    for mode in [
+        CompilerRequestMode::WorldCellPlan,
+        CompilerRequestMode::WorldCellPrepare,
+        CompilerRequestMode::WorldQuery,
+        CompilerRequestMode::EnsureExactInputs,
+    ] {
+        let label = json!(mode.to_string());
+        assert_eq!(census(&lifecycle(label.clone()))[0]["mode"], label);
+    }
+    for malformed in [
+        json!("unknown"),
+        json!("cell_program"),
+        json!(CompilerRequestMode::Invalid.to_string()),
+        json!({"world_cell_plan": null}),
+        Value::Null,
+    ] {
+        assert!(std::panic::catch_unwind(|| census(&lifecycle(malformed))).is_err());
+    }
+    let mut changed = rows.clone();
+    changed[2]["fields"]["request_mode"] = json!("world_cell_prepare");
+    assert!(std::panic::catch_unwind(|| census(&changed)).is_err());
+    let mut masked = rows.clone();
+    masked[0]["span"]["request_mode"] = json!("unknown");
+    assert!(std::panic::catch_unwind(|| census(&masked)).is_err());
     assert!(daemon_work(&[], &[], &[]).is_empty());
     let admission_only = [json!({"fields":{"message":"compiler job dequeued",
         "daemon_epoch":"a".repeat(64), "admission_id":1}})];

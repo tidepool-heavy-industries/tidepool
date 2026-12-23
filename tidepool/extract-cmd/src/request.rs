@@ -770,8 +770,12 @@ pub struct ExtractRequest {
     execution_grant: ExecutionGrant,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum RequestMode {
+/// The diagnostic mode of a physical compiler request. Completed requests
+/// must have an admitted mode. The invalid sentinel is trace-only.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RequestMode {
+    #[serde(skip_deserializing)]
     Invalid,
     EnsureExactInputs,
     WorldQuery,
@@ -3607,6 +3611,8 @@ mod tests {
             assert_eq!(request.encode(), bytes);
             assert_eq!(ExtractRequest::decode(&bytes).unwrap().encode(), bytes);
             assert_eq!(request.admitted_mode().unwrap(), mode);
+            let label = serde_json::Value::String(request.mode().to_string());
+            assert_eq!(serde_json::from_value::<RequestMode>(label).unwrap(), mode);
             for end in 0..bytes.len() {
                 assert!(ExtractRequest::decode(&bytes[..end]).is_err());
             }

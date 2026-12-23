@@ -71,10 +71,10 @@ use exec_check::is_readable_executable_file;
 pub use request::{
     CompileWorkload, EnsureExactInputsOutcome, ExactInputsAcquisition, ExactInputsRejection,
     ExactInputsRequest, ExtractRequest, InspectionNamespace, InspectionScope, PlannedCellSlot,
-    ProtocolError, StructuredInspection, SymbolIdentity, WorldAcquisitionMiss,
-    WorldCellEnvironment, WorldCellOperandRequest, WorldCellPlanRequest, WorldCellPrepareRequest,
-    WorldCellRecipe, WorldNonRetentionReason, WorldQueryQuestion, WorldQueryRequest,
-    WorldRealizationRef, WorldResidency,
+    ProtocolError, RequestMode as CompilerRequestMode, StructuredInspection, SymbolIdentity,
+    WorldAcquisitionMiss, WorldCellEnvironment, WorldCellOperandRequest, WorldCellPlanRequest,
+    WorldCellPrepareRequest, WorldCellRecipe, WorldNonRetentionReason, WorldQueryQuestion,
+    WorldQueryRequest, WorldRealizationRef, WorldResidency,
 };
 pub use service::{
     read_owned_compiler_service_report, request_owned_compiler_service_stop,
