@@ -6388,6 +6388,35 @@ worldSelectedHomeSupport = withCapturedWorldContext $ \handles work producer pro
       imported = [("import qualified Selection as Prior",PlannedPrologue 40)
         ,("let answer = Prior.supportEntry True",PlannedBind 41)
         ,("let otherAnswer = Prior.independent False",PlannedBind 42)]
+  -- The same source is reached through a new group and a prior group
+  -- after a declaration boundary. Only the new group belongs in the pack.
+  let checkStaged issue = do
+        let label = "staged-extensions"
+            marker = ("data Separator = Separator", PlannedDeclaration 42)
+            another = ("let newer = Selection.supportEntry (Selection.independent False)",PlannedBind 43)
+            groups stage = do
+              products <- readUnofferedWorldProducts (work </> label </> ("stage-" ++ show stage))
+              forM [(coverage,body)
+                  | (coverage,_,TList [TString "main",TString "Selection",_,TList issued]) <- products
+                  , body <- issued] $ \(coverage,body) -> do
+                (ordinal,binders,_) <- readGroup body
+                pure (coverage,ordinal,binders)
+        _ <- issue False 0 label [entry,marker,another] 3 0
+        history <- traverse groups [0..2 :: Int]
+        let demand = map (sort . concatMap (\(_,_,names) -> names)) history
+            ordinals = [ordinal | (_,ordinal,_) <- concat history]
+        unless (demand == [["supportEntry","supportLeaf"],[],["independent"]]
+            && all (\(coverage,_,_) -> coverage == SelectedWorldGroups) (concat history)
+            && length (nub ordinals) == 3) $
+          fail ("staged HOME emission differs from first demand: " ++ show history)
+        let receipts = work </> label </> "observations"
+        createDirectory receipts
+        observed <- readCertificateCodecFacts receipts (work </> label </> "stage-2" </> "certified-products.cbor")
+        unless (or [symbolOccurrence binder == "supportEntry" && fromIntegral ordinal == previous
+          | CodecSourceOwner "main" "Selection" _ ordinal binder <- codecCertificateOwners observed
+          , (_,previous,["supportEntry"]) <- head history]) $
+            fail "second stage did not retain the preceding group coordinate"
+  [] <- runHistoryChecking (const False) checkStaged []
   -- Compute the oracle in a separate compiler to avoid sharing any of
   -- the selected evidence with the eager projection under comparison.
   [complete@(_,wholeIface,allRows)] <- runHistory [("oracle",[entry,sibling,later],0,[],0)]
