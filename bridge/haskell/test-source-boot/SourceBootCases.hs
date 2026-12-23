@@ -172,7 +172,7 @@ import Tidepool.FinalizedModuleArtifacts
   , localFinalizedCore, localFinalizedSourceSha256, revalidateLocalFinalizedAdmissionWith, encodeFinalizedModuleArtifacts )
 import Tidepool.BoundedRead (withFileObservations, observeFile)
 import Tidepool.FinalizedModule (finalizedHomeModInfo, homeInterfaceUsageOwners, finalizedInterfaceNameCache, sameFinalizedInterfaceOwner)
-import Tidepool.ExecutionEncode (encodeModuleProducts, encodeProjectedGroup, moduleProductInput, moduleProductBytes, moduleProductDigest, projectedGroupEncodingInput, projectedGroupEncodingBytes)
+import Tidepool.ExecutionEncode (prepareModuleProductEncoding, encodeModuleProducts, encodeProjectedGroup, moduleProductInput, moduleProductBytes, moduleProductDigest, projectedGroupEncodingInput, projectedGroupEncodingBytes)
 
 import Tidepool.ExecutionProjection
   ( ProjectionContext(..), ProjectionError(..), projectPreparedModuleGroups, projectPreparedModuleGroupsSelected
@@ -2949,7 +2949,7 @@ originalConstructorMetadataClosure effects = withTiming $ withScratch $ \work ->
     let (_,_,body,groups) = moduleProductInput held
         (_,_,_,originalGroups) = moduleProductInput old
     unless (body == artifactBytes expected && groups == originalGroups
-        && moduleProductBytes held == encodeModuleProducts [moduleProductInput held]
+        && moduleProductBytes held == moduleProductBytes (prepareModuleProductEncoding (moduleProductInput held))
         && moduleProductDigest held == SHA.hash (moduleProductBytes held)) $
       fail "eviction changed a previously issued branch's semantic groups, interface or bytes"
   commitWorldInputRetention inputOwner emptyWorldPayloads 0 (pure ())
@@ -4671,8 +4671,8 @@ originalProjectionProductsWithRequest compiler work request = do
   rejectPrior "reordered direct package imports" reversedPackagefulGroups
   rows <- readUnofferedModuleProducts segmentDirectory
   let manifestPath = segmentDirectory </> "module-product-manifest.cbor"
-      sharedBytes = toStrictByteString (encodeTerm (TList [TString "TPMOD",TInt 1,TList (map snd rows)]))
-  unless (sharedBytes == emittedInventory) $
+  archiveRows <- readPortableRows (captureDirectory </> "module-products.cbor")
+  unless (map snd rows == archiveRows) $
     fail "segment original issuance changed the certified native inventory"
   manifestBytes <- BS.readFile manifestPath
   let receiptDirectory = work </> ".exact-compilations"
@@ -4742,7 +4742,8 @@ originalProjectionProductsWithRequest compiler work request = do
   unless (codecCertificateModules sharedFacts == codecCertificateModules ordinaryFacts
       && null (codecCertificateTargets sharedFacts)) $
     fail "completed staged segment changed original certification facts"
-  case map fst rows of
+  fragments <- readFragmentBodies segmentDirectory
+  case fragments of
     first:second:rest -> do
       let offer body = (SHA.hash body,fromIntegral (BS.length body))
           (otherDigest,otherLength) = offer second
@@ -4753,7 +4754,7 @@ originalProjectionProductsWithRequest compiler work request = do
       offeredManifest <- BS.readFile (offeredDirectory </> "module-product-manifest.cbor")
       offeredPack <- readCodecTerm (offeredDirectory </> "module-product-pack.cbor")
       unless (offeredManifest == manifestBytes
-          && offeredPack == TList [TString "TPMODPACK",TInt 1,TList (map TBytes (second:rest))]) $
+          && offeredPack == TList [TString "TPFRAGPACK",TInt 1,TList (map TBytes (second:rest))]) $
         fail "row transport changed the semantic manifest or withheld a row without its exact offered length and digest"
     _ -> fail "partial-offer control needs two distinct issued module products"
   let packetDirectory = captureDirectory </> "projected-packet"

@@ -1,10 +1,11 @@
-//! A World preparation supplies a full manifest and only the singleton bodies
-//! the issuing operation did not offer. These rows carry neutral definitions.
-//! Selection, certification, and publication still belong to the caller.
+//! A manifest issues ordered module owners and exact fragment references.
+//! Physical delivery carries just the missing content in first-reference
+//! order. Neither a cached body nor an offer establishes source selection.
 
 use super::{
-    parse_framed_singleton, wire, FramedModuleProduct, InventoryDecodeLimits, InventoryOperation,
-    OperationBudget, ParseError, ProgramRequirements,
+    parse_projected_group_with_budget, wire, FramedModuleProduct, FramedProductData,
+    InventoryDecodeLimits, InventoryOperation, ModuleProductCoverage, OperationBudget, ParseError,
+    ProgramRequirements, ProjectedGroup, RawModuleProduct,
 };
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
@@ -16,16 +17,26 @@ const MAX_RETAINED_MODULE_WORK: usize = 256 << 20;
 type DigestBytes = [u8; 32];
 
 #[derive(Clone)]
-struct Row {
-    product: FramedModuleProduct,
-    validation_work: usize,
+struct DecodedGroup {
+    group: ProjectedGroup,
+    work: usize,
+}
+
+#[derive(Clone)]
+struct Fragment {
+    bytes: Arc<[u8]>,
+    // Interfaces are opaque. Bytes first encountered as an interface must
+    // still pass the TPGRP decoder before use as a projected group.
+    decoded: Option<DecodedGroup>,
 }
 
 struct Generation {
     requirements: ProgramRequirements,
     limits: InventoryDecodeLimits,
     remaining: usize,
-    rows: BTreeMap<DigestBytes, Row>,
+    fragments: BTreeMap<DigestBytes, Fragment>,
+    // Pin a whole row only when its *exact* manifest entry is selected.
+    rows: BTreeMap<DigestBytes, FramedModuleProduct>,
 }
 
 /// Only the terminal stage of an admitted cell can supply the next request's offer.
@@ -35,61 +46,18 @@ pub enum ModuleOfferEligibility {
     FinalStage,
 }
 
-/// The optional index has its own retention allowance. Reaching that limit
-/// discards the partial candidate while mandatory stage validation continues.
-struct CandidateRows {
-    rows: BTreeMap<DigestBytes, Row>,
-    remaining: usize,
-}
-
-impl CandidateRows {
-    fn new(
-        eligibility: ModuleOfferEligibility,
-        requirements: &ProgramRequirements,
-        row_count: usize,
-        limit: usize,
-    ) -> Option<Self> {
-        if eligibility == ModuleOfferEligibility::IntermediateStage || row_count == 0 {
-            return None;
-        }
-        let index_bytes =
-            row_count.checked_mul(std::mem::size_of::<(DigestBytes, Row, [usize; 4])>())?;
-        let remaining = limit
-            .checked_sub(retention_policy_bytes(requirements))?
-            .checked_sub(index_bytes)?;
-        Some(Self {
-            rows: BTreeMap::new(),
-            remaining,
-        })
-    }
-
-    fn try_insert(&mut self, digest: DigestBytes, row: &Row) -> bool {
-        // Hash, canonical size and equality each charge a pass over existing
-        // bytes without retaining another copy.
-        let resident_work = row
-            .validation_work
-            .saturating_sub(row.product.framing().len().saturating_mul(3));
-        let Some(remaining) = self.remaining.checked_sub(resident_work) else {
-            return false;
-        };
-        self.remaining = remaining;
-        self.rows.insert(digest, row.clone());
-        true
-    }
-}
-
-/// An immutable pin on the exact bodies advertised by one request.
+/// An immutable pin on the exact fragments advertised by one request.
 #[derive(Clone, Default)]
 pub struct ModuleProductOffer(Option<Arc<Generation>>);
 
 impl ModuleProductOffer {
-    pub fn offered_rows(&self) -> impl ExactSizeIterator<Item = (DigestBytes, u64)> + '_ {
-        static EMPTY: BTreeMap<DigestBytes, Row> = BTreeMap::new();
+    pub fn offered_fragments(&self) -> impl ExactSizeIterator<Item = (DigestBytes, u64)> + '_ {
+        static EMPTY: BTreeMap<DigestBytes, Fragment> = BTreeMap::new();
         self.0
             .as_ref()
-            .map_or(&EMPTY, |generation| &generation.rows)
+            .map_or(&EMPTY, |generation| &generation.fragments)
             .iter()
-            .map(|(digest, row)| (*digest, row.product.framing().len() as u64))
+            .map(|(digest, row)| (*digest, row.bytes.len() as u64))
     }
 
     pub fn resolve(
@@ -133,188 +101,494 @@ impl ModuleProductOffer {
                 "module offer belongs to a different decode policy",
             ));
         }
-        check_inventory_bytes(manifest.len().saturating_add(pack.len()), limits.max_bytes)?;
         budget.charge(manifest.len())?;
-        let manifest_sha256 = Sha256::digest(manifest).into();
-        let mut entries = manifest_rows(manifest, limits, budget)?;
-        let mut bodies = wire::ModulePack::read(pack, budget)?;
-        let received_rows = bodies.len();
-        let mut full_pack_len = bodies.header_len_for(entries.len());
-        if received_rows > entries.len() {
-            return Err(malformed("extra module pack bodies"));
-        }
-        budget.reserve::<FramedModuleProduct>(entries.len())?;
-        budget.reserve_index::<DigestBytes>(entries.len())?;
-        let mut digests = BTreeSet::new();
-        let mut candidate =
-            CandidateRows::new(eligibility, requirements, entries.len(), retention_limit);
-        budget.reserve_index::<(&str, &str)>(entries.len())?;
-        let mut owners = BTreeSet::new();
-        let mut products = Vec::with_capacity(entries.len());
-        let mut expanded_len = 0usize;
-        let mut reused_groups = 0usize;
-        while let Some(entry) = entries.next(budget)? {
-            let entry = ManifestRow::read(entry, limits, budget)?;
-            expanded_len = expanded_len
-                .checked_add(entry.len)
-                .ok_or(ParseError::LimitExceeded("inventory bytes"))?;
-            check_inventory_bytes(expanded_len, limits.max_bytes)?;
-            full_pack_len = full_pack_len
-                .checked_add(wire::ModulePack::inline_len(entry.len)?)
-                .ok_or(ParseError::LimitExceeded("inventory bytes"))?;
-            check_inventory_bytes(
-                manifest.len().saturating_add(full_pack_len),
-                limits.max_bytes,
-            )?;
-            if !owners.insert((entry.unit, entry.module)) {
-                return Err(ParseError::DuplicateDefinition(format!(
-                    "module {}:{}",
-                    entry.unit, entry.module
-                )));
-            }
-            if !digests.insert(entry.digest) {
-                return Err(malformed("duplicate module manifest digest"));
-            }
-            budget.charge(1)?; // one logical pack position, including hits
-            let known = self.0.as_ref().and_then(|g| g.rows.get(&entry.digest));
-            let row = if let Some(known) = known {
-                if known.product.framing().len() != entry.len {
-                    return Err(malformed("offered module length differs from manifest"));
-                }
-                let resolved = if known.validation_work <= budget.remaining() {
-                    budget.charge(known.validation_work)?;
-                    known.clone()
-                } else {
-                    // Reproduce the cold decoder's partial charges and first
-                    // refusal on a nearly exhausted receiving operation.
-                    decode_row(
-                        known.product.framing(),
-                        &entry,
-                        requirements,
-                        limits,
-                        budget,
-                    )?
-                };
-                reused_groups += resolved.product.groups.len();
-                resolved
-            } else {
-                let body = bodies.take_inline()?;
-                decode_row(body, &entry, requirements, limits, budget)?
-            };
-            if row.product.unit != entry.unit || row.product.module != entry.module {
-                return Err(malformed("module body owner differs from manifest"));
-            }
-            if let Some(pending) = &mut candidate {
-                if !pending.try_insert(entry.digest, &row) {
-                    candidate = None;
-                }
-            }
-            products.push(row.product);
-        }
-        bodies.finish()?;
-        let next = Mutex::new(
-            (eligibility == ModuleOfferEligibility::FinalStage).then(|| {
-                ModuleProductOffer(candidate.map(|candidate| {
-                    Arc::new(Generation {
-                        requirements: requirements.clone(),
-                        limits,
-                        remaining: candidate.remaining,
-                        rows: candidate.rows,
-                    })
-                }))
-            }),
-        );
+        let final_stage = eligibility == ModuleOfferEligibility::FinalStage;
+        let decoded = decode_inventory(
+            manifest,
+            pack,
+            requirements,
+            limits,
+            budget,
+            self.0.as_deref(),
+            final_stage.then_some(retention_limit),
+        )?;
         Ok(WorldModuleProducts {
-            products,
+            products: decoded.products,
             operation: Arc::clone(operation),
-            manifest_sha256,
-            expanded_len,
-            full_pack_len,
-            reused_groups,
-            received_rows,
-            next,
+            manifest_sha256: Sha256::digest(manifest).into(),
+            expanded_len: decoded.expanded_len,
+            full_pack_len: decoded.full_pack_len,
+            reused_groups: decoded.reused_groups,
+            received_fragments: decoded.received_fragments,
+            fragment_count: decoded.fragment_count,
+            next: Mutex::new(final_stage.then_some(ModuleProductOffer(decoded.generation))),
         })
     }
 }
 
+#[derive(Clone, Copy)]
+struct Reference {
+    digest: DigestBytes,
+    len: usize,
+}
+
+impl Reference {
+    fn read(input: &mut &[u8]) -> Result<Self, ParseError> {
+        let len = usize::try_from(wire::take_head(input, 0)?).map_err(|_| row_error())?;
+        let digest = wire::take_payload(input, 2)?
+            .try_into()
+            .map_err(|_| row_error())?;
+        if len == 0 {
+            return Err(row_error());
+        }
+        Ok(Self { digest, len })
+    }
+}
+
 fn row_error() -> ParseError {
-    malformed("invalid module manifest row")
+    malformed("invalid fragment manifest row")
 }
 
 struct ManifestRow<'a> {
     unit: &'a str,
     module: &'a str,
-    len: usize,
-    digest: DigestBytes,
+    coverage: ModuleProductCoverage,
+    interface: Reference,
+    groups: Vec<(u32, Reference)>,
+    framed_len: usize,
+    stamp: DigestBytes,
 }
 
 impl<'a> ManifestRow<'a> {
     fn read(
-        item: wire::Item<'a>,
+        input: &mut &'a [u8],
         limits: InventoryDecodeLimits,
         budget: &mut OperationBudget,
     ) -> Result<Self, ParseError> {
-        let fields = item.record(budget)?.ok_or_else(row_error)?;
-        if fields.len() != 4 {
+        let before = *input;
+        budget.charge(8)?;
+        if wire::take_head(input, 4)? != 5 {
             return Err(row_error());
         }
-        let name = |field: wire::Item<'a>| {
-            field
-                .text()
-                .filter(|s| !s.is_empty() && s.len() <= limits.program.max_string_bytes)
-                .ok_or_else(row_error)
+        let text = |input: &mut &'a [u8]| {
+            std::str::from_utf8(wire::take_payload(input, 3)?).map_err(|_| row_error())
         };
-        let unit = name(fields[0])?;
-        let module = name(fields[1])?;
-        let len = fields[2]
-            .unsigned()
-            .and_then(|n| usize::try_from(n).ok())
-            .filter(|&n| n != 0)
-            .ok_or_else(row_error)?;
-        if len > limits.max_module_bytes {
-            return Err(ParseError::ModuleByteLimit {
-                limit: limits.max_module_bytes,
-                actual: len,
-            });
+        let unit = text(input)?;
+        let module = text(input)?;
+        let coverage = match wire::take_payload(input, 3)? {
+            b"complete" => ModuleProductCoverage::Complete,
+            b"selected" => ModuleProductCoverage::Selected,
+            _ => return Err(row_error()),
+        };
+        if wire::take_head(input, 4)? != 2 {
+            return Err(row_error());
         }
-        let digest = fields[3]
-            .bytes()
-            .and_then(|bytes| bytes.try_into().ok())
-            .ok_or_else(row_error)?;
+        let interface = Reference::read(input)?;
+        let count = usize::try_from(wire::take_head(input, 4)?).map_err(|_| row_error())?;
+        wire::check_header(coverage, unit, module, interface.len, count, limits)?;
+        let mut framed_len = wire::frame_header_len(coverage, unit, module, interface.len, count)?;
+        let check_len = |actual| {
+            if actual > limits.max_module_bytes {
+                Err(ParseError::ModuleByteLimit {
+                    limit: limits.max_module_bytes,
+                    actual,
+                })
+            } else {
+                Ok(())
+            }
+        };
+        check_len(framed_len)?;
+        // An ordinal, length, 32-byte digest and array head occupy at least
+        // 37 bytes. Never allocate by an unverified declared array length.
+        if count > input.len() / 37 {
+            return Err(ParseError::Truncated);
+        }
+        budget.reserve::<(u32, Reference)>(count)?;
+        budget.reserve_index::<u32>(count)?;
+        let mut groups = Vec::with_capacity(count);
+        let mut seen = BTreeSet::new();
+        for _ in 0..count {
+            budget.charge(4)?;
+            if wire::take_head(input, 4)? != 3 {
+                return Err(row_error());
+            }
+            let ordinal = u32::try_from(wire::take_head(input, 0)?).map_err(|_| row_error())?;
+            if !seen.insert(ordinal) {
+                return Err(ParseError::DuplicateDefinition(
+                    "original group ordinal".into(),
+                ));
+            }
+            let reference = Reference::read(input)?;
+            framed_len = add_size(framed_len, wire::ModulePack::inline_len(reference.len)?)?;
+            check_len(framed_len)?;
+            groups.push((ordinal, reference));
+        }
+        let bytes = &before[..before.len() - input.len()];
+        budget.charge(bytes.len())?;
         Ok(Self {
             unit,
             module,
-            len,
-            digest,
+            coverage,
+            interface,
+            groups,
+            framed_len,
+            stamp: Sha256::digest(bytes).into(),
         })
     }
 }
 
-fn decode_row(
-    body: &[u8],
-    entry: &ManifestRow<'_>,
+fn add_size(left: usize, right: usize) -> Result<usize, ParseError> {
+    left.checked_add(right)
+        .ok_or(ParseError::LimitExceeded("inventory bytes"))
+}
+
+struct Delivery<'a> {
+    offered: Option<&'a Generation>,
+    bodies: wire::ModulePack<'a>,
+    fragments: BTreeMap<DigestBytes, Fragment>,
+    full_body_bytes: usize,
+    reused_groups: usize,
+}
+
+impl Delivery<'_> {
+    /// The first occurrence consumes exactly one inline body unless the
+    /// current request offered it. Every subsequent use still checks length.
+    fn fragment(
+        &mut self,
+        reference: Reference,
+        budget: &mut OperationBudget,
+    ) -> Result<&mut Fragment, ParseError> {
+        use std::collections::btree_map::Entry;
+        budget.charge(1)?;
+        let Reference { len, digest } = reference;
+        let fragment = match self.fragments.entry(digest) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(slot) => {
+                budget.reserve_index::<(DigestBytes, Fragment)>(1)?;
+                budget.reserve::<[usize; 2]>(1)?;
+                budget.charge(len)?;
+                self.full_body_bytes =
+                    add_size(self.full_body_bytes, wire::ModulePack::inline_len(len)?)?;
+                let bytes =
+                    if let Some(offered) = self.offered.and_then(|g| g.fragments.get(&digest)) {
+                        Arc::clone(&offered.bytes)
+                    } else {
+                        let inline = self.bodies.take_inline()?;
+                        if inline.len() != len {
+                            return Err(malformed("inline fragment length differs from manifest"));
+                        }
+                        Arc::from(inline)
+                    };
+                slot.insert(Fragment {
+                    bytes,
+                    decoded: None,
+                })
+            }
+        };
+        if fragment.bytes.len() != len {
+            return Err(malformed("conflicting fragment length"));
+        }
+        Ok(fragment)
+    }
+
+    fn interface(
+        &mut self,
+        reference: Reference,
+        budget: &mut OperationBudget,
+    ) -> Result<Arc<[u8]>, ParseError> {
+        let known = self.fragments.contains_key(&reference.digest)
+            || self
+                .offered
+                .is_some_and(|g| g.fragments.contains_key(&reference.digest));
+        let fragment = self.fragment(reference, budget)?;
+        budget.charge(reference.len)?;
+        if !known && DigestBytes::from(Sha256::digest(&fragment.bytes)) != reference.digest {
+            return Err(malformed("interface digest differs from manifest"));
+        }
+        Ok(Arc::clone(&fragment.bytes))
+    }
+
+    fn group(
+        &mut self,
+        reference: Reference,
+        requirements: &ProgramRequirements,
+        limits: InventoryDecodeLimits,
+        budget: &mut OperationBudget,
+    ) -> Result<(ProjectedGroup, Arc<[u8]>), ParseError> {
+        let known = self
+            .offered
+            .and_then(|g| g.fragments.get(&reference.digest))
+            .and_then(|f| f.decoded.as_ref())
+            .cloned();
+        let fragment = self.fragment(reference, budget)?;
+        let bytes = Arc::clone(&fragment.bytes);
+        let before = budget.remaining();
+        // With insufficient remaining work, replay the decoder's partial
+        // charges so hits observe the same first refusal as a cold read.
+        let (group, reused) = if let Some(known) = known.filter(|g| g.work <= before) {
+            budget.charge(known.work)?;
+            (known.group, true)
+        } else {
+            let group =
+                parse_projected_group_with_budget(&bytes, requirements, limits.program, budget)?;
+            if *group.fragment_sha256() != reference.digest {
+                return Err(malformed("projected group digest differs from manifest"));
+            }
+            (group, false)
+        };
+        fragment.decoded = Some(DecodedGroup {
+            group: group.clone(),
+            work: before - budget.remaining(),
+        });
+        self.reused_groups += usize::from(reused);
+        Ok((group, bytes))
+    }
+    fn resolve_product(
+        &mut self,
+        row: ManifestRow<'_>,
+        requirements: &ProgramRequirements,
+        limits: InventoryDecodeLimits,
+        budget: &mut OperationBudget,
+    ) -> Result<FramedModuleProduct, ParseError> {
+        let ManifestRow {
+            unit,
+            module,
+            coverage,
+            interface,
+            groups,
+            framed_len,
+            stamp,
+        } = row;
+        let iface = self.interface(interface, budget)?;
+        budget.charge(unit.len() + module.len() + interface.len)?;
+        budget.reserve::<(FramedProductData, [usize; 2])>(1)?;
+        budget.reserve::<(ProjectedGroup, Arc<[u8]>)>(groups.len())?;
+        budget.charge(framed_len)?;
+        let cached = self.offered.and_then(|g| g.rows.get(&stamp));
+        enum Assembly<'a> {
+            Shared(&'a FramedModuleProduct),
+            Fresh {
+                groups: Vec<ProjectedGroup>,
+                fragments: Vec<Arc<[u8]>>,
+            },
+        }
+        let mut assembly = match cached {
+            Some(product) => Assembly::Shared(product),
+            None => Assembly::Fresh {
+                groups: Vec::with_capacity(groups.len()),
+                fragments: Vec::with_capacity(groups.len()),
+            },
+        };
+        for (ordinal, reference) in groups {
+            let (group, bytes) = self.group(reference, requirements, limits, budget)?;
+            if group.original_ordinal() != ordinal {
+                return Err(malformed("projected group ordinal differs from manifest"));
+            }
+            if let Assembly::Fresh {
+                groups: projected,
+                fragments,
+            } = &mut assembly
+            {
+                projected.push(group);
+                fragments.push(bytes);
+            }
+        }
+        let product = match assembly {
+            Assembly::Shared(product) => product.clone(),
+            Assembly::Fresh { groups, fragments } => {
+                FramedModuleProduct(Arc::new(FramedProductData {
+                    coverage,
+                    product: RawModuleProduct {
+                        unit: unit.to_owned(),
+                        module: module.to_owned(),
+                        interface: iface.to_vec(),
+                        groups,
+                    },
+                    fragments,
+                    framing_len: framed_len,
+                    framing: Default::default(),
+                    framing_digest: Default::default(),
+                    interface_digest: interface.digest.into(),
+                }))
+            }
+        };
+        // Neither an offered TPGRP nor a matching hash authorizes a binder
+        // under a different owner. Check every logical association.
+        super::validate_module_binders(&product.groups, unit, module, budget)?;
+        Ok(product)
+    }
+}
+
+struct DecodedInventory {
+    products: Vec<FramedModuleProduct>,
+    expanded_len: usize,
+    full_pack_len: usize,
+    reused_groups: usize,
+    received_fragments: usize,
+    fragment_count: usize,
+    generation: Option<Arc<Generation>>,
+}
+
+fn decode_inventory(
+    manifest: &[u8],
+    pack: &[u8],
     requirements: &ProgramRequirements,
     limits: InventoryDecodeLimits,
     budget: &mut OperationBudget,
-) -> Result<Row, ParseError> {
-    let before = budget.remaining();
-    if body.len() != entry.len {
-        return Err(malformed("module body length differs from manifest"));
+    offered: Option<&Generation>,
+    retention_limit: Option<usize>,
+) -> Result<DecodedInventory, ParseError> {
+    check_inventory_bytes(add_size(manifest.len(), pack.len())?, limits.max_bytes)?;
+    let initial = budget.remaining();
+    budget.charge(4)?;
+    let mut input = manifest;
+    if wire::take_head(&mut input, 4)? != 3
+        || wire::take_payload(&mut input, 3)? != b"TPFRAGMAN"
+        || wire::take_head(&mut input, 0)? != 1
+    {
+        return Err(malformed("unsupported fragment manifest"));
     }
-    budget.charge(body.len())?;
-    if DigestBytes::from(Sha256::digest(body)) != entry.digest {
-        return Err(malformed("module body digest differs from manifest"));
+    let count = usize::try_from(wire::take_head(&mut input, 4)?).map_err(|_| row_error())?;
+    if count > input.len() / 37 {
+        return Err(ParseError::Truncated);
     }
-    let product = parse_framed_singleton(body, requirements, limits, budget)?;
-    product
-        .0
-        .framing_digest
-        .set(entry.digest)
-        .expect("newly decoded singleton digest");
-    Ok(Row {
-        product,
-        validation_work: before - budget.remaining(),
+    let bodies = wire::ModulePack::read(pack, budget)?;
+    let received_fragments = bodies.len();
+    let mut delivery = Delivery {
+        offered,
+        bodies,
+        fragments: BTreeMap::new(),
+        full_body_bytes: 0,
+        reused_groups: 0,
+    };
+    budget.reserve::<FramedModuleProduct>(count)?;
+    budget.reserve_index::<(&str, &str)>(count)?;
+    let mut owners = BTreeSet::new();
+    let mut products = Vec::with_capacity(count);
+    let retention_limit = retention_limit.filter(|_| count != 0).and_then(|limit| {
+        let index = count.checked_mul(std::mem::size_of::<(
+            DigestBytes,
+            FramedModuleProduct,
+            [usize; 4],
+        )>())?;
+        limit
+            .checked_sub(index)?
+            .checked_sub(retention_policy_bytes(requirements))
+    });
+    let mut rows = BTreeMap::new();
+    let mut expanded_len = 0;
+    let mut logical_bodies = 0;
+    let mut logical_bytes = 0;
+    for _ in 0..count {
+        let row = ManifestRow::read(&mut input, limits, budget)?;
+        if !owners.insert((row.unit, row.module)) {
+            return Err(ParseError::DuplicateDefinition(format!(
+                "module {}:{}",
+                row.unit, row.module
+            )));
+        }
+        expanded_len = add_size(expanded_len, row.framed_len)?;
+        check_inventory_bytes(expanded_len, limits.max_bytes)?;
+        // Charge every logical reference, including duplicate interfaces and
+        // omissions. Physical delivery is bounded independently at entry.
+        logical_bodies = add_size(logical_bodies, 1 + row.groups.len())?;
+        logical_bytes = add_size(
+            logical_bytes,
+            wire::ModulePack::inline_len(row.interface.len)?,
+        )?;
+        for (_, reference) in &row.groups {
+            logical_bytes = add_size(logical_bytes, wire::ModulePack::inline_len(reference.len)?)?;
+        }
+        let logical = add_size(
+            logical_bytes,
+            delivery.bodies.header_len_for(logical_bodies),
+        )?;
+        check_inventory_bytes(add_size(manifest.len(), logical)?, limits.max_bytes)?;
+        let stamp = row.stamp;
+        let product = delivery.resolve_product(row, requirements, limits, budget)?;
+        if retention_limit.is_some() {
+            rows.insert(stamp, product.clone());
+        }
+        products.push(product);
+    }
+    if !input.is_empty() {
+        return Err(ParseError::TrailingBytes);
+    }
+    let fragment_count = delivery.fragments.len();
+    let full_pack_len = add_size(
+        delivery.bodies.header_len_for(fragment_count),
+        delivery.full_body_bytes,
+    )?;
+    delivery.bodies.finish()?;
+    // Retaining validated fragments is optional. Include all charged
+    // validation work conservatively, including future singleton materialization.
+    let generation = retention_limit
+        .and_then(|limit| limit.checked_sub(initial - budget.remaining()))
+        .map(|remaining| {
+            Arc::new(Generation {
+                requirements: requirements.clone(),
+                limits,
+                remaining,
+                fragments: delivery.fragments,
+                rows,
+            })
+        });
+    Ok(DecodedInventory {
+        products,
+        expanded_len,
+        full_pack_len,
+        reused_groups: delivery.reused_groups,
+        received_fragments,
+        fragment_count,
+        generation,
     })
+}
+
+/// A portable product may enter ordinary admission. Preview support can
+/// describe a selection, and still needs a separately certified driver.
+pub(super) fn decode_archive(
+    mut bytes: &[u8],
+    requirements: &ProgramRequirements,
+    limits: InventoryDecodeLimits,
+    budget: &mut OperationBudget,
+) -> Result<super::ActivationPreviewProducts, ParseError> {
+    use super::ActivationPreviewProducts::{CompleteInventory, ExecutionArchive};
+    if wire::take_head(&mut bytes, 4)? != 3
+        || wire::take_payload(&mut bytes, 3)? != b"TPFRAGARCH"
+        || wire::take_head(&mut bytes, 0)? != 1
+        || wire::take_head(&mut bytes, 4)? != 3
+    {
+        return Err(malformed("invalid fragment archive header"));
+    }
+    enum Mode {
+        Portable,
+        Preview,
+    }
+    let mode = match wire::take_payload(&mut bytes, 3)? {
+        b"portable" => Mode::Portable,
+        b"preview" => Mode::Preview,
+        _ => return Err(malformed("unknown fragment archive mode")),
+    };
+    let manifest = wire::take_payload(&mut bytes, 2)?;
+    let pack = wire::take_payload(&mut bytes, 2)?;
+    if !bytes.is_empty() {
+        return Err(ParseError::TrailingBytes);
+    }
+    let products =
+        decode_inventory(manifest, pack, requirements, limits, budget, None, None)?.products;
+    let has = |coverage| products.iter().any(|p| p.coverage() == coverage);
+    match mode {
+        Mode::Portable if !has(ModuleProductCoverage::Selected) => Ok(CompleteInventory(products)),
+        Mode::Preview
+            if has(ModuleProductCoverage::Selected) && has(ModuleProductCoverage::Complete) =>
+        {
+            Ok(ExecutionArchive(products))
+        }
+        Mode::Portable => Err(malformed("portable archive includes selected groups")),
+        Mode::Preview => Err(malformed(
+            "preview archive requires complete and selected modules",
+        )),
+    }
 }
 
 fn retention_policy_bytes(req: &ProgramRequirements) -> usize {
@@ -328,25 +602,6 @@ fn retention_policy_bytes(req: &ProgramRequirements) -> usize {
                 .saturating_add(feature.len())
         },
     )
-}
-
-fn manifest_rows<'a>(
-    bytes: &'a [u8],
-    limits: InventoryDecodeLimits,
-    budget: &mut OperationBudget,
-) -> Result<wire::Array<'a>, ParseError> {
-    let envelope = wire::preflight(bytes, limits.max_bytes, budget)?
-        .record(budget)?
-        .ok_or_else(|| malformed("module envelope requires an array"))?;
-    if envelope.len() != 3
-        || envelope[0].text() != Some("TPMODMAN")
-        || envelope[1].unsigned() != Some(1)
-    {
-        return Err(malformed("unsupported module envelope"));
-    }
-    envelope[2]
-        .array()
-        .ok_or_else(|| malformed("module envelope requires rows"))
 }
 
 fn check_inventory_bytes(actual: usize, limit: usize) -> Result<(), ParseError> {
@@ -401,7 +656,7 @@ impl<Files: Clone + Default> ModuleProductBodyCache<Files> {
             Some(g)
                 if g.requirements == *requirements
                     && g.limits == limits
-                    && g.rows.len() <= max_rows =>
+                    && g.fragments.len() <= max_rows =>
             {
                 (rows.clone(), files.clone())
             }
@@ -450,7 +705,8 @@ pub struct WorldModuleProducts {
     expanded_len: usize,
     full_pack_len: usize,
     reused_groups: usize,
-    received_rows: usize,
+    received_fragments: usize,
+    fragment_count: usize,
     next: Mutex<Option<ModuleProductOffer>>,
 }
 
@@ -478,13 +734,16 @@ impl WorldModuleProducts {
     pub fn expanded_len(&self) -> usize {
         self.expanded_len
     }
-    /// Size of the canonical TPMODPACK with every manifest row included.
+    /// Size of the canonical TPFRAGPACK containing every distinct referenced body.
     pub fn full_pack_len(&self) -> usize {
         self.full_pack_len
     }
 
-    pub fn received_rows(&self) -> usize {
-        self.received_rows
+    pub fn fragment_count(&self) -> usize {
+        self.fragment_count
+    }
+    pub fn received_fragments(&self) -> usize {
+        self.received_fragments
     }
     pub fn reused_groups(&self) -> usize {
         self.reused_groups
@@ -502,18 +761,16 @@ fn replacing_a_generation_releases_unselected_rows_and_bounds_policy_retention()
         bytes
     }
     fn row(name: &str) -> (Value, Value) {
-        let row = Value::Array(vec![
-            "unit".into(),
-            name.into(),
-            Value::Bytes(vec![42]),
-            Value::Array(Vec::new()),
-        ]);
-        let body = packet("TPMOD", vec![row]);
+        let body = name.as_bytes().to_vec();
         let entry = Value::Array(vec![
             "unit".into(),
             name.into(),
-            (body.len() as u64).into(),
-            Value::Bytes(Sha256::digest(&body).to_vec()),
+            "complete".into(),
+            Value::Array(vec![
+                (body.len() as u64).into(),
+                Value::Bytes(Sha256::digest(&body).to_vec()),
+            ]),
+            Value::Array(Vec::new()),
         ]);
         (entry, Value::Bytes(body))
     }
@@ -534,8 +791,8 @@ fn replacing_a_generation_releases_unselected_rows_and_bounds_policy_retention()
     let (b, b_body) = row("B");
     let both = cold
         .resolve(
-            &packet("TPMODMAN", vec![a.clone(), b]),
-            &packet("TPMODPACK", vec![a_body.clone(), b_body]),
+            &packet("TPFRAGMAN", vec![a.clone(), b]),
+            &packet("TPFRAGPACK", vec![a_body.clone(), b_body]),
             &req,
             operation(),
             ModuleOfferEligibility::FinalStage,
@@ -553,18 +810,22 @@ fn replacing_a_generation_releases_unselected_rows_and_bounds_policy_retention()
     assert_eq!(files.as_slice(), &[1]);
     let (too_small, absent) = cache.offer_with_files(&req, limits, 1).unwrap();
     assert!(absent.is_empty());
-    assert_eq!(too_small.offered_rows().len(), 0);
-    let manifest = packet("TPMODMAN", vec![a]);
+    assert_eq!(too_small.offered_fragments().len(), 0);
+    let manifest = packet("TPFRAGMAN", vec![a]);
     let historical_generation = Arc::downgrade(pinned.0.as_ref().unwrap());
     let intermediate = pinned
         .resolve(
             &manifest,
-            &packet("TPMODPACK", vec![]),
+            &packet("TPFRAGPACK", vec![]),
             &req,
             operation(),
             ModuleOfferEligibility::IntermediateStage,
         )
         .unwrap();
+    let reused = &intermediate.products()[0];
+    assert_eq!(reused.framing_len(), both.products()[0].framing_len());
+    assert_eq!(reused.framing_sha256(), both.products()[0].framing_sha256());
+    assert!(reused.0.framing.get().is_none());
     assert_eq!(
         intermediate.products()[0].framing(),
         both.products()[0].framing()
@@ -574,13 +835,13 @@ fn replacing_a_generation_releases_unselected_rows_and_bounds_policy_retention()
         .publish_with_files(&intermediate, |_| panic!("intermediate file pin"))
         .unwrap();
     let (current, companion) = cache.offer_with_files(&req, limits, 2).unwrap();
-    assert_eq!(current.offered_rows().len(), 2);
+    assert_eq!(current.offered_fragments().len(), 2);
     assert!(Arc::ptr_eq(&files, &companion));
     drop((current, companion));
     let one = pinned
         .resolve(
             &manifest,
-            &packet("TPMODPACK", vec![]),
+            &packet("TPFRAGPACK", vec![]),
             &req,
             operation(),
             ModuleOfferEligibility::FinalStage,
@@ -600,7 +861,7 @@ fn replacing_a_generation_releases_unselected_rows_and_bounds_policy_retention()
         .publish_with_files(&both, |_| panic!("repeated file pin"))
         .unwrap();
     let (current, companion) = cache.offer_with_files(&req, limits, 2).unwrap();
-    assert_eq!(current.offered_rows().len(), 1);
+    assert_eq!(current.offered_fragments().len(), 1);
     assert_eq!(companion.as_slice(), &[2]);
     assert_eq!(both.products()[1].module, "B");
     drop(both);
@@ -614,7 +875,7 @@ fn replacing_a_generation_releases_unselected_rows_and_bounds_policy_retention()
         .with_budget(|budget| {
             cold.resolve_rows(
                 &manifest,
-                &packet("TPMODPACK", vec![a_body]),
+                &packet("TPFRAGPACK", vec![a_body]),
                 &req,
                 &op,
                 budget,
@@ -628,6 +889,6 @@ fn replacing_a_generation_releases_unselected_rows_and_bounds_policy_retention()
         .publish_with_files(&large_policy, |_| panic!("pin exceeds policy"))
         .unwrap();
     let (current, companion) = cache.offer_with_files(&req, limits, 10).unwrap();
-    assert_eq!(current.offered_rows().len(), 0);
+    assert_eq!(current.offered_fragments().len(), 0);
     assert!(companion.is_empty());
 }

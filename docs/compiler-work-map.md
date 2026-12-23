@@ -50,16 +50,15 @@ is SHA-256 of stable producer bytes, distinct from endpoint identity. The curren
 matched readers accept TPCERT versions 13, 14, 16 and 17 and TPHOMEOWNERS versions 6
 and 7. Live World preparation uses TPCWSOURCE8 and TPCWPREP12 over
 [worker request v35](../tidepool/extract-cmd/src/request.rs). The ordered stage
-manifest identifies every selected module singleton. The request pins which
-bodies the host can supply. The compiler writes the remaining bodies into a
-separately authenticated pack. A second offer pins finalized outputs, package
+manifest identifies each interface and projected group independently. The
+request pins the bytes the host can supply. The compiler writes each missing
+body once, in first-reference order, into a separately authenticated pack. A second offer pins finalized outputs, package
 payloads, support tables and source evidence by digest and size. A common
 output receipt identifies physical files
 by path and digest, adding the offered length when the receiver supplies the
 bytes. Both routes charge the logical file size and enter the same artifact
 validation. Only a fully admitted cell's final stage can
-supply a subsequent offer. Ordinary archives retain their self-contained
-TPMOD1 inventory. [World row resolution](../tidepool/repr/src/execution_schema/world_modules.rs)
+supply a subsequent offer. Ordinary archives contain the same manifest and a full pack. [World row resolution](../tidepool/repr/src/execution_schema/world_modules.rs)
 owns transfer validation and accounting.
 
 Planning takes the logical World digest, ordered lexical imports and optional
@@ -282,19 +281,23 @@ request still enumerates the original roster and projects missing groups.
 This cache affects compilation cost only. Each cell certifies its own
 selection and each live closure keeps its issued references.
 
-The matched worker and host use **TPSLICE 1** for a selected support
-singleton. It has the TPMOD 1 row layout with a distinct header and a
-nonempty ordered list of TPGRP 2 bodies. The manifest digest covers that
-header. Even on an offered body hit the reader requires a single executable
-stage and a support owner distinct from its root. Fresh rows require unique
-source evidence. Retained Core requires the inherited canonical certificate,
-producer, package imports and dependency seals. A selected row can grant
-individual groups through a checked closure. It cannot establish complete
-coverage, even after recovery or when it lists every available group.
-Ordinary inventories and candidate admission continue to require TPMOD.
-Existing TPMOD products keep their meaning. Older readers reject TPSLICE,
-so publish the compiler and host together under the matching producer.
-A later selection has its own seal.
+The compiler issues `["TPFRAGMAN", 1, rows]`. Each row contains the
+unit, module, coverage (`complete` or `selected`), an interface reference
+`[length, sha256]` and ordered `[originalOrdinal, length, sha256]`
+references to exact TPGRP 2 payloads. A selected row must be nonempty.
+The receiver checks each ordinal and binder against the current owner.
+`["TPFRAGPACK", 1, bodies]` contains the distinct missing byte strings
+in first-reference order, starting with each row's interface. An offered
+body can satisfy a different selection. Its presence never changes the
+coverage or authorizes the source. The receiving operation charges the
+expanded inventory even when every byte is held.
+
+The normalized singletons **TPMOD 1** and **TPSLICE 1** keep their
+distinct commitments for complete and selected coverage. Assembling a
+subset or collecting all its payloads cannot turn a selected receipt into
+a complete one. Fresh rows require unique source evidence. Retained Core
+requires the inherited canonical certificate, producer, package imports
+and dependency seals. Candidate admission requires a complete singleton.
 
 An activation preview uses the same support worklist as a single executable
 World stage. The generated renderer is complete. Starting at its lowered
@@ -305,13 +308,14 @@ Only the executable projection can tell whether a withheld dependency
 prevents rendering. An invalid census or a failed lookup of issued code
 remains a compiler error.
 
-When any support row is selected, **TPEXECMOD 1** frames the ordered
-singleton bytes (TPMOD or TPSLICE) in one archive. A sealed preview
-request admits exactly one fresh, complete renderer at the generated
+The archive format is `["TPFRAGARCH", 1, [mode, manifestBytes, packBytes]]`.
+Both modes require a full pack. `portable` permits only complete rows.
+`preview` requires both selected support and a complete row. A sealed
+preview request admits exactly one fresh, complete renderer at the generated
 source owner. All other rows require retained Core evidence. Ordinary
-publication rejects these archives. Complete inventories still use TPMOD.
-The reader keeps the digest and length of the original encoding alongside
-the parsed rows. Re-encoding the rows would lose the wire identity.
+publication rejects preview archives. Deploy the matched compiler and host
+together. Earlier live manifests, packs and mixed preview envelopes are
+incompatible. Durable normalized singleton identities and TPGRP 2 stay stable.
 
 A World stage can separate a closed set of fresh support modules from its
 single fresh target. TPCERT16 names a digest and size for a support file in

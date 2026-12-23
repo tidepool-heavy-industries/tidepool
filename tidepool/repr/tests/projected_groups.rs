@@ -47,8 +47,38 @@ fn activation_preview_archive_preserves_distinct_singleton_coverage_and_one_budg
         ciborium::ser::into_writer(&(tag, 1u64, rows), &mut bytes).unwrap();
         bytes
     };
-    let archive =
-        |rows: Vec<Vec<u8>>| packet("TPEXECMOD", rows.into_iter().map(Value::Bytes).collect());
+    use sha2::{Digest, Sha256};
+    let hash = |bytes: &[u8]| Value::Bytes(Sha256::digest(bytes).to_vec());
+    let descriptor = |row: &Value, coverage: &str| {
+        let fields = row.as_array().unwrap();
+        let iface = fields[2].as_bytes().unwrap();
+        let groups = fields[3]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|group| {
+                let bytes = group.as_bytes().unwrap();
+                Value::Array(vec![7.into(), (bytes.len() as u64).into(), hash(bytes)])
+            })
+            .collect();
+        Value::Array(vec![
+            fields[0].clone(),
+            fields[1].clone(),
+            coverage.into(),
+            Value::Array(vec![(iface.len() as u64).into(), hash(iface)]),
+            Value::Array(groups),
+        ])
+    };
+    let archive = |mode: &str, rows: Vec<Value>, pack: &[u8]| {
+        packet(
+            "TPFRAGARCH",
+            vec![
+                mode.into(),
+                Value::Bytes(packet("TPFRAGMAN", rows)),
+                Value::Bytes(pack.to_vec()),
+            ],
+        )
+    };
     let root = Value::Array(vec![
         Value::Text(entry.unit.clone()),
         Value::Text("PreviewDriver".into()),
@@ -59,12 +89,20 @@ fn activation_preview_archive_preserves_distinct_singleton_coverage_and_one_budg
         Value::Text(entry.unit),
         Value::Text(entry.module),
         Value::Bytes(vec![2]),
-        Value::Array(vec![Value::Bytes(group)]),
+        Value::Array(vec![Value::Bytes(group.clone())]),
     ]);
     let driver = packet("TPMOD", vec![root.clone()]);
-    let complete = packet("TPMOD", vec![support.clone()]);
+    let full = descriptor(&support, "complete");
+    let partial = descriptor(&support, "selected");
+    let entry = descriptor(&root, "complete");
+    let contents = vec![
+        Value::Bytes(vec![2]),
+        Value::Bytes(group),
+        Value::Bytes(vec![1]),
+    ];
+    let pack = packet("TPFRAGPACK", contents.clone());
     let slice = packet("TPSLICE", vec![support.clone()]);
-    let bytes = archive(vec![slice.clone(), driver.clone()]);
+    let bytes = archive("preview", vec![partial.clone(), entry.clone()], &pack);
     let limits = InventoryDecodeLimits::default();
     let operation = InventoryOperation::new(limits);
     let ActivationPreviewProducts::ExecutionArchive(rows) = operation
@@ -115,25 +153,59 @@ fn activation_preview_archive_preserves_distinct_singleton_coverage_and_one_budg
         .parse_activation_preview_products(&bytes, &required),
         Err(ParseError::ModuleByteLimit { .. })
     ));
+    let portable = archive("portable", vec![full.clone(), entry.clone()], &pack);
+    let complete = operation
+        .parse_module_products_with_framing(&portable, &required)
+        .unwrap();
+    assert_eq!(
+        complete[0].framing(),
+        packet("TPMOD", vec![support.clone()])
+    );
+    assert_eq!(complete[1].framing(), driver);
+    assert_eq!(
+        operation
+            .parse_module_products(&portable, &required)
+            .unwrap(),
+        complete
+            .iter()
+            .map(|p| p.product().clone())
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(
+        operation
+            .parse_activation_preview_products(&portable, &required)
+            .unwrap(),
+        ActivationPreviewProducts::CompleteInventory(complete)
+    );
     assert!(matches!(
         operation.parse_activation_preview_products(
-            &archive(vec![driver.clone(), slice.clone(), complete.clone()]),
+            &archive(
+                "preview",
+                vec![partial.clone(), entry.clone(), full.clone()],
+                &pack
+            ),
             &required
         ),
         Err(ParseError::DuplicateDefinition(_))
     ));
-
     let mut widened = vec![0x98, 3];
-    widened.extend_from_slice(&slice[1..]);
+    widened.extend_from_slice(&pack[1..]);
+    let selected_only = archive(
+        "preview",
+        vec![partial.clone()],
+        &packet("TPFRAGPACK", contents[..2].to_vec()),
+    );
+    let rows = vec![partial.clone(), entry.clone()];
     for invalid in [
-        slice.clone(),
-        archive(vec![slice.clone()]),
-        archive(vec![driver.clone(), complete]),
-        archive(vec![driver.clone(), widened]),
-        archive(vec![driver.clone(), bytes]),
-        archive(vec![driver, packet("TPSLICE", vec![root.clone()])]),
-        archive(vec![slice, packet("TPMOD", vec![root, support])]),
-        packet("TPEXECMOD", vec![Value::Null]),
+        slice,
+        selected_only,
+        archive("preview", vec![full.clone(), entry.clone()], &pack),
+        archive("portable", rows.clone(), &pack),
+        archive("preview", rows.clone(), &widened),
+        archive("preview", rows.clone(), &packet("TPFRAGPACK", Vec::new())),
+        archive("preview", rows.clone(), &bytes),
+        archive("unknown", rows, &pack),
+        packet("TPFRAGARCH", vec![Value::Null]),
     ] {
         assert!(operation
             .parse_activation_preview_products(&invalid, &required)

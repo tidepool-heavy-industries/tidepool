@@ -6,7 +6,7 @@
 module Tidepool.ExecutionEncode
   ( encodeSymbol, encodeTypeIdentity, encodeConstructorIdentity, encodeWireProgram, encodeProjectedGroup, encodeModuleProducts
   , ModuleProductEncoding, prepareModuleProductEncoding
-  , moduleProductInput, moduleProductGroups, moduleProductBytes, moduleProductDigest, moduleProductSize, encodeModuleProductInventory
+  , moduleProductInput, moduleProductGroups, moduleProductBytes, moduleProductDigest, moduleProductSize, encodeModuleProductInventory, moduleProductArchive
   , ModuleProductDonor, retainModuleProductDonor, reuseModuleProductDonor, moduleProductDonorOwner, moduleProductDonorCharge
   , ProjectedGroupEncoding, prepareProjectedGroupEncoding, ModuleProductGroups(..), prepareModuleProductEncodingFromGroups
   , projectedGroupEncodingInput, projectedGroupEncodingBytes, projectedGroupEncodingDigest, encodePackageGroup
@@ -174,7 +174,7 @@ prepareModuleProductEncodingFromGroups unit owner interface selected =
     singleton (SHA256.hash singleton) size selected
   where
     (frame,groups) = framedGroups selected
-    singleton = toStrictByteString (moduleProductPrefix frame 1 <> array
+    singleton = toStrictByteString (moduleProductPrefix frame <> array
       [encodeString unit, encodeString owner, encodeBytes interface,
        list (encodeBytes . projectedGroupEncodingBytes) groups])
 
@@ -326,31 +326,35 @@ moduleFragments offered rows = ModuleFragments manifest (reverse reversed) bytes
       | otherwise = (Set.insert key seen,body:bodies,size + bodySize (snd key),n+1)
       where key = fragmentKey fragment
 
--- | A complete inventory shares one TPMOD header. Executables with selected
--- support keep each singleton intact so the receiver authenticates the same
--- coverage and bytes that the compiler used to identify its dependencies.
-encodeModuleProductInventory :: [ModuleProductEncoding] -> ByteString
-encodeModuleProductInventory [product'] = moduleProductBytes product'
-encodeModuleProductInventory modules = case traverse completeRow modules of
-  Just rows -> BS.concat
-    (toStrictByteString (moduleProductPrefix CompleteModuleFrame (length rows)) : rows)
-  Nothing -> toStrictByteString $ array
-    [encodeString "TPEXECMOD", encodeWord64 1, list (encodeBytes . moduleProductBytes) modules]
+-- Portable archives and activation previews use the World grammar with
+-- no offers. The mode is an assertion checked against every issuance.
+moduleProductArchive :: [ModuleProductEncoding] -> (Integer, ByteString)
+moduleProductArchive rows = (size,body)
   where
-    completeRow (ModuleProductEncoding _ bytes _ _ selected) = case fst (framedGroups selected) of
-      CompleteModuleFrame -> Just (BS.drop (singletonPrefixLength CompleteModuleFrame) bytes)
-      SelectedModuleFrame -> Nothing
+    fragments = moduleFragments Set.empty rows
+    manifest = fragmentManifest fragments
+    (packSize,pack) = fragmentPack fragments
+    mode | any selected rows = "preview"
+         | otherwise = "portable"
+    selected row = case moduleProductGroups row of
+      CompleteModuleGroups _ -> False
+      SelectedModuleGroups _ -> True
+    prefix = encodeListLen 3 <> encodeString "TPFRAGARCH" <> encodeWord 1 <> encodeListLen 3 <> encodeString mode
+    size = encodedLength prefix + bodySize (fromIntegral (BS.length manifest)) + cborWidth packSize + packSize
+    body = toStrictByteString (prefix <> encodeBytes manifest <> encodeBytes (toStrictByteString pack))
 
-moduleProductPrefix :: ModuleProductFrame -> Int -> Encoding
-moduleProductPrefix frame count = encodeListLen 3 <> encodeString magic <> encodeWord64 1
-  <> encodeListLen (fromIntegral count)
+encodeModuleProductInventory :: [ModuleProductEncoding] -> ByteString
+encodeModuleProductInventory = snd . moduleProductArchive
+
+moduleProductPrefix :: ModuleProductFrame -> Encoding
+moduleProductPrefix frame = encodeListLen 3 <> encodeString magic <> encodeWord64 1 <> encodeListLen 1
   where
     magic = case frame of
       CompleteModuleFrame -> "TPMOD"
       SelectedModuleFrame -> "TPSLICE"
 
 singletonPrefixLength :: ModuleProductFrame -> Int
-singletonPrefixLength frame = BS.length (toStrictByteString (moduleProductPrefix frame 1))
+singletonPrefixLength frame = BS.length (toStrictByteString (moduleProductPrefix frame))
 
 array :: [Encoding] -> Encoding
 array fields = encodeListLen (fromIntegral (length fields)) <> fold fields

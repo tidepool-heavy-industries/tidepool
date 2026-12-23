@@ -70,6 +70,38 @@ def stage(directory, split, transfer=False, source=A):
 
 
 class ExecutionDemandTests(unittest.TestCase):
+    def test_fragment_report_checks_references_before_reusing_bytes(self):
+        symbol = ("u", "A", "value", "x", (0,))
+        group = cbor(("TPGRP", 2, 7, (symbol,), *((),) * 11, (2, (), ()), (), (), ()))
+        iface = b"iface"
+        ref = len(iface), sha256(iface).digest()
+        coordinate = 7, len(group), sha256(group).digest()
+        row = "u", "A", "selected", ref, (coordinate,)
+        with tempfile.TemporaryDirectory() as temp:
+            directory = Path(temp)
+            pack = directory / "module-product-pack.cbor"
+
+            def inspect(blobs, entry=row, backing=None):
+                pack.write_bytes(support.commitment_cbor(("TPFRAGPACK", 1, blobs)))
+                return support.inspect_fragments(directory, [entry], {} if backing is None else backing)
+
+            held = {}
+            commitments, products, _ = inspect((iface, group), backing=held)
+            self.assertEqual(products[("u", "A")].tag, "TPSLICE")
+            self.assertEqual(inspect((), backing=held)[0], commitments)
+            self.assertEqual(inspect((group,), backing=held)[2]["received_fragments"], 1)
+            full = ("u", "A", "complete", ref, (coordinate,))
+            self.assertNotEqual(inspect((), full, held)[0], commitments)
+            for invalid in [(), (iface,), (iface, group, group), (group, iface), (iface, b"other")]:
+                with self.assertRaises(ValueError):
+                    inspect(invalid)
+            for invalid in [
+                    (*row[:4], ()), (*row[:4], ((8, *coordinate[1:]),)),
+                    (*row[:4], (coordinate, coordinate)), (*row[:3], (3, ref[1]), row[4]),
+                    ("u", "B", *row[2:])]:
+                with self.assertRaises(ValueError):
+                    inspect((iface, group), invalid)
+
     def test_package_relation_cold_and_held_grants_are_stage_specific(self):
         rows = ((0, b"x", "p", "X", b"h", b"v", (("local", 1), ("local", 1))),
                 (1, b"y", "p", "Y", b"h", b"v", ()))
@@ -81,14 +113,18 @@ class ExecutionDemandTests(unittest.TestCase):
         support_body = cbor(((module("A", (None, None), ()),), (), ()))
         support_ref = sha256(support_body).digest(), len(support_body)
 
-        def singleton(owner):
+        def fragment(owner):
             name = ("u", owner, "value", "x", (0,))
-            group = cbor(("TPGRP", 2, 0, (name,), *((),) * 11, (2, (), ()), (), (), ()))
-            return cbor(("TPMOD", 1, (("u", owner, b"iface", (group,)),)))
+            return cbor(("TPGRP", 2, 0, (name,), *((),) * 11, (2, (), ()), (), (), ()))
 
-        bodies = {name: singleton(name) for name in ("A", "B")}
-        manifest = cbor(("TPMODMAN", 1, tuple(
-            ("u", name, len(body), sha256(body).digest()) for name, body in bodies.items())))
+        bodies = {name: fragment(name) for name in ("A", "B")}
+        shared = len(b"iface"), sha256(b"iface").digest()
+        manifest = support.commitment_cbor(("TPFRAGMAN", 1, tuple(
+            ("u", name, "complete", shared, ((0, len(body), sha256(body).digest()),))
+            for name, body in bodies.items())))
+        # Independent canonical single-row commitment for the linked grant.
+        row_b = (bytes.fromhex("836554504d4f44018184617561424569666163658158")
+                 + bytes([len(bodies["B"])]) + bodies["B"])
         seals = sha256(manifest).hexdigest(), sha256(b"{}").hexdigest()
         symbol = ("u", "B", "value", "x", (0,))
         bindings = ((0, (symbol, (0, ()))),)
@@ -113,8 +149,8 @@ class ExecutionDemandTests(unittest.TestCase):
                           (module("B", seals, ()),), (), (),
                           ("tidepool-ghc-finalized-module-v2", (), (), ()), (), (), links, support_ref)
                 (path / "module-product-manifest.cbor").write_bytes(manifest)
-                (path / "module-product-pack.cbor").write_bytes(cbor(
-                    ("TPMODPACK", 1, tuple(bodies.values()) if cold else ())))
+                (path / "module-product-pack.cbor").write_bytes(support.commitment_cbor(
+                    ("TPFRAGPACK", 1, (b"iface", *bodies.values()) if cold else ())))
                 (path / "module-package-imports.cbor").write_bytes(cbor(
                     ("TPPKGBUNDLES", 1, (("u", "A", b"a"), ("u", "B", b"b")))))
                 (path / "dependencies.cbor").write_bytes(b"{}")
@@ -124,13 +160,17 @@ class ExecutionDemandTests(unittest.TestCase):
                 (item / "certified-products.cbor").write_bytes(cbor(
                     ("TPCERT", 14, ("segment-item", (), (), selection))))
                 grants.append("resident-integer-grants " + json.dumps({
-                    "home": [["u", "B", 0, True, list(sha256(bodies["B"]).digest())]],
+                    "home": [["u", "B", 0, True, list(sha256(row_b).digest())]],
                     "packages": [[list(stage_id), i] for i in range(2)],
                 }) + "\n")
             trace = Path(temp) / "stderr"
             trace.write_text("".join(grants))
             cold, warm = support.report(paths, linked_trace=trace)["stages"]
             self.assertEqual([s["package_relation_file_bytes"] for s in (cold, warm)], [len(relation), 0])
+            self.assertEqual(cold["logical_fragments"], 4)
+            self.assertEqual(cold["distinct_fragments"], 3)
+            self.assertEqual(cold["logical_fragment_bytes"] - cold["received_fragment_bytes"], 5)
+            self.assertEqual(warm["received_fragments"], 0)
             self.assertEqual(warm["execution_demand"]["linked_package"], 2)
             self.assertEqual(warm["execution_demand"]["predicted_package_occurrences"], [0, 1])
             # Rebind the prior relation to a receipt with both HOME rows inline.

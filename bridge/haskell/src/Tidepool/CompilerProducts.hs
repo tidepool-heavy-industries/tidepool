@@ -42,7 +42,7 @@ import qualified Tidepool.EffectSchema as Effect
 
 import Codec.CBOR.Encoding
 import Codec.CBOR.Write (toStrictByteString)
-import Tidepool.WorldRowInventory (validateWorldRowSizes, writeWorldRowInventory)
+import Tidepool.WorldRowInventory (validateWorldRowSizes, encodeValidatedArchive, writeWorldRowInventory)
 import Control.Applicative ((<|>))
 import Control.Exception (Exception, throwIO, evaluate)
 import Control.Monad ((>=>), foldM, forM, forM_, unless, when)
@@ -95,8 +95,7 @@ import Tidepool.ExactScope
   , acquireWorldPackageRelation, chargeHeldProducts, FreshOutputSeals, freshOutputSealsFromWrites, freshOutputSealFacts, appendFreshOutputSeals, reuseWorldDependencyEncoding, writeWorldSourceSelection
   , ShippedSources, scopeInterfaceToken, canonicalProofInterfaceBody, canonicalProofOriginalBody, CanonicalInterfaceProof, CanonicalInterfaceAdmission(..), captureRecompiledMetadata, originalGroupFromProjected, ExactInterfaceEvidence(..), sameCanonicalCertificate)
 import Tidepool.ExecutionEncode
-  ( ModuleProductEncoding, ModuleProductGroups(..), moduleProductGroups, moduleProductInput, moduleProductBytes, moduleProductDigest
-  , encodeModuleProductInventory )
+  ( ModuleProductEncoding, ModuleProductGroups(..), moduleProductGroups, moduleProductInput, moduleProductBytes, moduleProductDigest )
 import Tidepool.ExecutionProjection
   ( ProjectionContext(..), ProjectionError(..), PreparedModuleProducts, OriginalGroupOmission(..)
   , preparedModuleProductGroupMetadata, SettledModuleGroups, settledModuleProductRows, encodeSettledModuleProduct, preparedModuleProductOmissions, resolveTextPackageUnit
@@ -809,8 +808,7 @@ admitCurrentOriginalProducts originalInterfaces outDir prepared productContext =
       (availability,admittedRows,publishRowDonors) <- admitModuleProducts originalInterfaces admittedContext
         (finalizedLocalAdmissions finalized) (pprProductInterfaces prepared) (pprPackageImports prepared)
       let (products,selectedGroups) = unzip admittedRows
-      when (isJust (preparedStageInputs admittedContext)) $
-        validateWorldRowSizes (map originalProductEncoding products)
+      validateWorldRowSizes (map originalProductEncoding products)
       reconciled <- either (ioError . userError) pure (reconcileOriginalProducts
         (compilationScope <$> preparedExactCompilation prepared)
         [(T.unpack unit, T.unpack name, map originalGroupFromProjected groups)
@@ -2161,7 +2159,7 @@ writeProductInventory delivery outDir products packageBundles = do
   let writeInventory :: ProductInventory a -> IO (FilePath,ArtifactBytes,Integer,a)
       writeInventory ArchiveInventory = do
         let path = outDir </> "module-products.cbor"
-            body = captureArtifactBytes (encodeModuleProductInventory encodings)
+        body <- encodeValidatedArchive encodings
         BS.writeFile path (artifactBytes body)
         pure (path,body,toInteger (BS.length (artifactBytes body)),())
       writeInventory (WorldRowInventory offered _) = writeWorldRowInventory timing outDir offered encodings

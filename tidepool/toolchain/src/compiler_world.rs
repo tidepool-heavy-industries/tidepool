@@ -8215,7 +8215,7 @@ fn world_native_request(
         .module_bodies
         .offer_with_files(&requirements, operation.limits(), max_rows)
         .map_err(|error| CompileError::CompilerEvidence(Box::new(error.into())))?;
-    if file_offer.0.len() > max_rows - row_offer.offered_rows().len() {
+    if file_offer.0.len() > max_rows - row_offer.offered_fragments().len() {
         file_offer = WorldFileOffer::default();
     }
     let request = tidepool_extract_cmd::WorldCellPrepareRequest {
@@ -8229,7 +8229,7 @@ fn world_native_request(
         slots: world_cell_slots(reservation),
         directory: directory.path().to_path_buf(),
         output: output.clone(),
-        row_offer: row_offer.offered_rows().collect(),
+        row_offer: row_offer.offered_fragments().collect(),
         file_offer: file_offer
             .0
             .iter()
@@ -9515,7 +9515,7 @@ fn admit_world_preparation_response(
                 eligibility,
             )?;
             crate::host_work::checkpoint()?;
-            let received_rows = products.received_rows();
+            let received_fragments = products.received_fragments();
             crate::host_work::record_host_work(
                 crate::host_work::HostWorkCounter::WorldProjectedGroupReuse,
                 products.reused_groups() as u64,
@@ -9528,8 +9528,8 @@ fn admit_world_preparation_response(
                 pack_bytes,
                 expanded_bytes = products.expanded_len(),
                 manifest_rows = products.products().len(),
-                received_rows,
-                reused_rows = products.products().len() - received_rows,
+                received_fragments,
+                reused_fragments = products.fragment_count() - received_fragments,
                 reused_groups = products.reused_groups(),
                 "World stage module product handoff resolved"
             );
@@ -10684,16 +10684,14 @@ mod answer_tests {
         eprintln!("actual stage decoder/link controls: 1 baseline, 16 output and 5 prior-input typed refusals");
     }
     #[derive(Debug, Eq, Ord, PartialEq, PartialOrd)]
-    struct ObservedModuleRow {
-        unit: String,
-        module: String,
+    struct ObservedFragment {
         bytes: usize,
         sha256: [u8; 32],
     }
 
     struct ObservedStageRows {
-        manifest: Vec<ObservedModuleRow>,
-        transferred: Vec<ObservedModuleRow>,
+        manifest: Vec<ObservedFragment>,
+        transferred: Vec<ObservedFragment>,
     }
 
     // Read the producer's manifest and pack independently of the admission decoder.
@@ -10752,45 +10750,59 @@ mod answer_tests {
                     };
                     rows
                 };
-                let manifest: Vec<_> = members(1, "module-product-manifest.cbor", "TPMODMAN")
-                    .iter()
-                    .map(|row| {
-                        let row = row.as_array().unwrap();
-                        assert_eq!(row.len(), 4);
-                        ObservedModuleRow {
-                            unit: row[0].as_text().unwrap().to_owned(),
-                            module: row[1].as_text().unwrap().to_owned(),
-                            bytes: usize::try_from(answer_u64(&row[2]).unwrap()).unwrap(),
-                            sha256: answer_hash(&row[3]).unwrap(),
-                        }
-                    })
-                    .collect();
+                use tidepool_repr::execution_schema::ModuleProductCoverage;
+                let rows = members(1, "module-product-manifest.cbor", "TPFRAGMAN");
                 let resolved = admitted.module_products();
-                assert_eq!(manifest.len(), resolved.products().len());
-                for (row, product) in manifest.iter().zip(resolved.products()) {
-                    assert_eq!((&row.unit, &row.module), (&product.unit, &product.module));
-                    assert_eq!(row.bytes, product.framing().len());
-                    assert_eq!(row.sha256, world_digest(product.framing()));
+                assert_eq!(rows.len(), resolved.products().len());
+                let mut seen = std::collections::BTreeSet::new();
+                let mut manifest = Vec::new();
+                let mut observe = |fields: &[Value], body: &[u8]| {
+                    assert_eq!(fields.len(), 2);
+                    let reference = ObservedFragment {
+                        bytes: usize::try_from(answer_u64(&fields[0]).unwrap()).unwrap(),
+                        sha256: answer_hash(&fields[1]).unwrap(),
+                    };
+                    assert_eq!(reference.bytes, body.len());
+                    assert_eq!(reference.sha256, world_digest(body));
+                    if seen.insert(reference.sha256) {
+                        manifest.push(reference);
+                    }
+                };
+                for (row, product) in rows.iter().zip(resolved.products()) {
+                    let fields = answer_array(row, 5).unwrap();
+                    assert_eq!(fields[0].as_text(), Some(product.unit.as_str()));
+                    assert_eq!(fields[1].as_text(), Some(product.module.as_str()));
+                    let coverage = match product.coverage() {
+                        ModuleProductCoverage::Complete => "complete",
+                        ModuleProductCoverage::Selected => "selected",
+                    };
+                    assert_eq!(fields[2].as_text(), Some(coverage));
+                    observe(fields[3].as_array().unwrap(), &product.interface);
+                    let groups = fields[4].as_array().unwrap();
+                    assert_eq!(groups.len(), product.groups.len());
+                    for (index, entry) in groups.iter().enumerate() {
+                        let fields = answer_array(entry, 3).unwrap();
+                        let (group, bytes, digest) = product.group_fragment(index).unwrap();
+                        assert_eq!(
+                            answer_u64(&fields[0]).unwrap(),
+                            u64::from(group.original_ordinal())
+                        );
+                        assert_eq!(answer_hash(&fields[2]).unwrap(), *digest);
+                        observe(&fields[1..], bytes);
+                    }
                 }
-                let transferred: Vec<_> = members(3, "module-product-pack.cbor", "TPMODPACK")
+                assert_eq!(manifest.len(), resolved.fragment_count());
+                let transferred: Vec<_> = members(3, "module-product-pack.cbor", "TPFRAGPACK")
                     .iter()
-                    .map(|row| {
-                        let bytes = row.as_bytes().unwrap();
-                        let packet = answer_cbor(bytes).unwrap();
-                        let fields = answer_array(&packet, 3).unwrap();
-                        assert_eq!(fields[0].as_text(), Some("TPMOD"));
-                        assert_eq!(answer_u64(&fields[1]).unwrap(), 1);
-                        let singleton = answer_array(&fields[2], 1).unwrap();
-                        let body = answer_array(&singleton[0], 4).unwrap();
-                        ObservedModuleRow {
-                            unit: body[0].as_text().unwrap().to_owned(),
-                            module: body[1].as_text().unwrap().to_owned(),
+                    .map(|value| {
+                        let bytes = value.as_bytes().unwrap();
+                        ObservedFragment {
                             bytes: bytes.len(),
                             sha256: world_digest(bytes),
                         }
                     })
                     .collect();
-                assert_eq!(resolved.received_rows(), transferred.len());
+                assert_eq!(resolved.received_fragments(), transferred.len());
                 ObservedStageRows {
                     manifest,
                     transferred,
@@ -10819,18 +10831,18 @@ mod answer_tests {
             .join(format!("stage-{}", stage.ordinals()[0]));
         let manifest = std::fs::read(directory.join("module-product-manifest.cbor")).unwrap();
         let pack = std::fs::read(directory.join("module-product-pack.cbor")).unwrap();
-        let slice = |bytes: &[u8], first: bool| {
+        let slice = |bytes: &[u8], count: usize, first: bool| {
             let Value::Array(mut packet) = answer_cbor(bytes).unwrap() else {
                 panic!("expected envelope")
             };
             let Value::Array(rows) = &mut packet[2] else {
                 panic!("expected rows")
             };
-            assert!(rows.len() > 1);
+            assert!(rows.len() > count);
             if first {
-                rows.truncate(1);
+                rows.truncate(count);
             } else {
-                rows.remove(0);
+                rows.drain(..count);
             }
             let mut encoded = Vec::new();
             ciborium::ser::into_writer(&Value::Array(packet), &mut encoded).unwrap();
@@ -10848,18 +10860,19 @@ mod answer_tests {
             )
         };
         let empty = ModuleProductOffer::default();
+        let first_count = 1 + stage.module_products().products()[0].groups.len();
         let seed = resolve(
             &empty,
-            &slice(&manifest, true),
-            &slice(&pack, true),
+            &slice(&manifest, 1, true),
+            &slice(&pack, first_count, true),
             ModuleOfferEligibility::FinalStage,
         )
         .unwrap();
         let cache = ModuleProductBodyCache::default();
         cache.publish(&seed).unwrap();
-        let pin = cache.offer(&requirements, limits, 1).unwrap();
-        assert_eq!(pin.offered_rows().len(), 1);
-        let partial_pack = slice(&pack, false);
+        let pin = cache.offer(&requirements, limits, first_count).unwrap();
+        assert_eq!(pin.offered_fragments().len(), first_count);
+        let partial_pack = slice(&pack, first_count, false);
         let partial = resolve(
             &pin,
             &manifest,
@@ -10868,8 +10881,8 @@ mod answer_tests {
         )
         .unwrap();
         assert_eq!(
-            partial.received_rows() + 1,
-            stage.module_products().products().len()
+            partial.received_fragments() + first_count,
+            stage.module_products().fragment_count()
         );
         assert_eq!(partial.products(), stage.module_products().products());
         assert!(
@@ -10974,7 +10987,7 @@ mod answer_tests {
                     )
                     .unwrap();
                 assert_eq!(products.products(), original.module_products().products());
-                assert_eq!(products.received_rows(), products.products().len());
+                assert_eq!(products.received_fragments(), products.fragment_count());
                 admit_world_stage_inputs(
                     original.private(),
                     stage,
@@ -11039,7 +11052,7 @@ mod answer_tests {
                     usize::MAX,
                 )
                 .unwrap();
-            assert_eq!(rows.offered_rows().len(), 0);
+            assert_eq!(rows.offered_fragments().len(), 0);
             assert!(files.0.is_empty());
         }
 
@@ -11059,7 +11072,7 @@ mod answer_tests {
                     isolated
                         .offer(&requirements, limits, usize::MAX)
                         .unwrap()
-                        .offered_rows()
+                        .offered_fragments()
                         .len(),
                     0,
                     "intermediate stages cannot fund a future request"
@@ -14192,7 +14205,7 @@ mod answer_tests {
             let cache = ModuleProductBodyCache::default();
             cache.publish(&previous).unwrap();
             let pin = cache.offer(&req, limits, 2).unwrap();
-            assert_eq!(pin.offered_rows().len(), count);
+            assert_eq!(pin.offered_fragments().len(), count);
             pin
         };
         let cases = [(offer(0), &full), (offer(1), &partial), (offer(2), &empty)];
@@ -14233,7 +14246,7 @@ mod answer_tests {
             )?;
             assert_eq!(physical_bytes, wire.len());
             assert_eq!(rows.full_pack_len(), full.len());
-            assert_eq!(rows.received_rows() + pin.offered_rows().len(), 2);
+            assert_eq!(rows.received_fragments() + pin.offered_fragments().len(), 2);
             assert!(Arc::ptr_eq(rows.operation(), &operation));
             let usage = available - operation.work_usage()?.1;
             let paired = crate::module_candidates::split_package_imports_with_operation(

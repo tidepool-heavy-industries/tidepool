@@ -1675,6 +1675,17 @@ pub enum ActivationPreviewProducts {
     ExecutionArchive(Vec<FramedModuleProduct>),
 }
 
+impl ActivationPreviewProducts {
+    fn into_complete(self) -> Result<Vec<FramedModuleProduct>, ParseError> {
+        match self {
+            Self::CompleteInventory(products) => Ok(products),
+            Self::ExecutionArchive(_) => Err(ParseError::Malformed(
+                "preview archive is not a complete module inventory".into(),
+            )),
+        }
+    }
+}
+
 enum ModuleEnvelope {
     CompleteInventory,
     Singleton,
@@ -1689,14 +1700,18 @@ pub struct FramedModuleProduct(Arc<FramedProductData>);
 struct FramedProductData {
     coverage: ModuleProductCoverage,
     product: RawModuleProduct,
-    framing: Vec<u8>,
+    fragments: Vec<Arc<[u8]>>,
+    framing_len: usize,
+    framing: std::sync::OnceLock<Vec<u8>>,
     framing_digest: std::sync::OnceLock<[u8; 32]>,
     interface_digest: std::sync::OnceLock<[u8; 32]>,
 }
 
 impl PartialEq for FramedProductData {
     fn eq(&self, other: &Self) -> bool {
-        self.product == other.product && self.framing == other.framing
+        self.coverage == other.coverage
+            && self.product == other.product
+            && self.fragments == other.fragments
     }
 }
 impl Eq for FramedProductData {}
@@ -1719,15 +1734,33 @@ impl FramedModuleProduct {
         &self.0.product
     }
 
+    /// Exact authenticated TPGRP input at this position in issuance order.
+    /// The original group ordinal lives on the group, independently of position.
+    pub fn group_fragment(&self, index: usize) -> Option<(&ProjectedGroup, &[u8], &[u8; 32])> {
+        let group = self.0.product.groups.get(index)?;
+        Some((group, &self.0.fragments[index], group.fragment_sha256()))
+    }
+
+    pub fn framing_len(&self) -> usize {
+        self.0.framing_len
+    }
+
+    /// Legacy durable owners still request a contiguous singleton. Transport
+    /// and fragment consumers only retain the independently shared leaves.
     pub fn framing(&self) -> &[u8] {
-        &self.0.framing
+        self.0.framing.get_or_init(|| self.0.encode_frame())
     }
 
     pub fn framing_sha256(&self) -> &[u8; 32] {
         use sha2::{Digest, Sha256};
-        self.0
-            .framing_digest
-            .get_or_init(|| Sha256::digest(self.framing()).into())
+        self.0.framing_digest.get_or_init(|| {
+            if let Some(bytes) = self.0.framing.get() {
+                return Sha256::digest(bytes).into();
+            }
+            let mut digest = Sha256::new();
+            self.0.write_frame(&mut digest);
+            digest.finalize().into()
+        })
     }
 
     pub fn interface_sha256(&self) -> &[u8; 32] {
@@ -1757,19 +1790,51 @@ impl FramedModuleProduct {
     ) -> Result<(RawModuleProduct, Vec<u8>), ParseError> {
         self.require_complete()?;
         match Arc::try_unwrap(self.0) {
-            Ok(data) => Ok((data.product, data.framing)),
+            Ok(mut data) => {
+                let bytes = data.framing.take().unwrap_or_else(|| data.encode_frame());
+                Ok((data.product, bytes))
+            }
             Err(shared) => {
                 operation.with_budget(|budget| {
                     shared.charge_product_copy(budget)?;
-                    budget.charge(shared.framing.len())
+                    budget.charge(shared.framing_len)
                 })?;
-                Ok((shared.product.clone(), shared.framing.clone()))
+                Ok((
+                    shared.product.clone(),
+                    shared
+                        .framing
+                        .get()
+                        .cloned()
+                        .unwrap_or_else(|| shared.encode_frame()),
+                ))
             }
         }
     }
 }
 
 impl FramedProductData {
+    fn write_frame(&self, out: &mut impl std::io::Write) {
+        let product = &self.product;
+        wire::write_frame_header(
+            out,
+            self.coverage,
+            &product.unit,
+            &product.module,
+            &product.interface,
+            self.fragments.len(),
+        );
+        for group in &self.fragments {
+            wire::write_frame_group(out, group);
+        }
+    }
+
+    fn encode_frame(&self) -> Vec<u8> {
+        let mut bytes = Vec::with_capacity(self.framing_len);
+        self.write_frame(&mut bytes);
+        debug_assert_eq!(bytes.len(), self.framing_len);
+        bytes
+    }
+
     fn charge_product_copy(&self, budget: &mut OperationBudget) -> Result<(), ParseError> {
         budget.charge(self.product.unit.len())?;
         budget.charge(self.product.module.len())?;
@@ -1803,10 +1868,23 @@ fn frame_module_product(
     budget: &mut OperationBudget,
 ) -> Result<FramedModuleProduct, ParseError> {
     budget.reserve::<(FramedProductData, [usize; 2])>(1)?;
+    let mut groups = row.record(budget)?.expect("checked module row")[3]
+        .array()
+        .expect("checked groups");
+    budget.reserve::<(Arc<[u8]>, [usize; 2])>(groups.len())?;
+    let mut fragments = Vec::with_capacity(groups.len());
+    while let Some(item) = groups.next(budget)? {
+        let group = item.bytes().expect("checked group payload");
+        budget.charge(group.len())?;
+        fragments.push(Arc::from(group));
+    }
+    budget.charge(size)?;
     Ok(FramedModuleProduct(Arc::new(FramedProductData {
         product,
         coverage,
-        framing: wire::normalized_module_bytes(coverage, row, size, budget)?,
+        fragments,
+        framing_len: size,
+        framing: Default::default(),
         framing_digest: Default::default(),
         interface_digest: Default::default(),
     })))
@@ -1991,8 +2069,25 @@ impl InventoryOperation {
         requirements: &ProgramRequirements,
     ) -> Result<Vec<RawModuleProduct>, ParseError> {
         self.with_budget(|budget| {
+            let header = module_header(bytes, self.limits, budget)?;
+            if header.tag == "TPFRAGARCH" {
+                let products =
+                    world_modules::decode_archive(bytes, requirements, self.limits, budget)?
+                        .into_complete()?;
+                budget.reserve::<RawModuleProduct>(products.len())?;
+                return products
+                    .into_iter()
+                    .map(|p| {
+                        // A standalone archive has no retained generation or
+                        // other owner of the freshly assembled row.
+                        Arc::try_unwrap(p.0)
+                            .map(|data| data.product)
+                            .map_err(|_| ParseError::Malformed("shared archive row".into()))
+                    })
+                    .collect();
+            }
             parse_module_rows(
-                module_header(bytes, self.limits, budget)?,
+                header,
                 requirements,
                 self.limits,
                 budget,
@@ -2037,20 +2132,12 @@ impl InventoryOperation {
         bytes: &[u8],
         requirements: &ProgramRequirements,
     ) -> Result<Vec<FramedModuleProduct>, ParseError> {
-        self.with_budget(|budget| {
-            parse_module_rows(
-                module_header(bytes, self.limits, budget)?,
-                requirements,
-                self.limits,
-                budget,
-                ModuleEnvelope::CompleteInventory,
-                frame_module_product,
-            )
-        })
+        self.parse_activation_preview_products(bytes, requirements)?
+            .into_complete()
     }
 
     /// An activation preview may use ordinary complete inventory or a mix
-    /// of canonical complete and selected singletons. The caller certifies
+    /// of complete and selected fragment references. The caller certifies
     /// the complete driver and each selected support owner's provenance.
     pub fn parse_activation_preview_products(
         &self,
@@ -2059,87 +2146,20 @@ impl InventoryOperation {
     ) -> Result<ActivationPreviewProducts, ParseError> {
         self.with_budget(|budget| {
             let header = module_header(bytes, self.limits, budget)?;
-            if header.tag != "TPEXECMOD" {
-                return parse_module_rows(
-                    header,
-                    requirements,
-                    self.limits,
-                    budget,
-                    ModuleEnvelope::CompleteInventory,
-                    frame_module_product,
-                )
-                .map(ActivationPreviewProducts::CompleteInventory);
+            if header.tag == "TPFRAGARCH" {
+                return world_modules::decode_archive(bytes, requirements, self.limits, budget);
             }
-            let mut members = header.rows;
-            budget.reserve::<FramedModuleProduct>(members.len())?;
-            let mut products = Vec::with_capacity(members.len());
-            while let Some(member) = members.next(budget)? {
-                let body = member.bytes().ok_or_else(|| {
-                    ParseError::Malformed("preview module requires singleton bytes".into())
-                })?;
-                products.push(parse_framed_singleton(
-                    body,
-                    requirements,
-                    self.limits,
-                    budget,
-                )?);
-            }
-
-            let mut owners = std::collections::BTreeSet::new();
-            let mut selected = false;
-            let mut complete = false;
-            for product in &products {
-                budget.reserve_index::<(&str, &str)>(1)?;
-                let owner = (product.unit.as_str(), product.module.as_str());
-                if !owners.insert(owner) {
-                    return Err(ParseError::DuplicateDefinition(format!(
-                        "module {}:{}",
-                        owner.0, owner.1
-                    )));
-                }
-                match product.coverage() {
-                    ModuleProductCoverage::Complete => complete = true,
-                    ModuleProductCoverage::Selected => selected = true,
-                }
-            }
-            if !selected || !complete {
-                return Err(ParseError::Malformed(
-                    "preview archive requires complete and selected modules".into(),
-                ));
-            }
-            Ok(ActivationPreviewProducts::ExecutionArchive(products))
+            parse_module_rows(
+                header,
+                requirements,
+                self.limits,
+                budget,
+                ModuleEnvelope::CompleteInventory,
+                frame_module_product,
+            )
+            .map(ActivationPreviewProducts::CompleteInventory)
         })
     }
-}
-
-fn parse_framed_singleton(
-    body: &[u8],
-    requirements: &ProgramRequirements,
-    limits: InventoryDecodeLimits,
-    budget: &mut OperationBudget,
-) -> Result<FramedModuleProduct, ParseError> {
-    if body.len() > limits.max_module_bytes {
-        return Err(ParseError::ModuleByteLimit {
-            limit: limits.max_module_bytes,
-            actual: body.len(),
-        });
-    }
-    let mut products = parse_module_rows(
-        module_header(body, limits, budget)?,
-        requirements,
-        limits,
-        budget,
-        ModuleEnvelope::Singleton,
-        frame_module_product,
-    )?;
-    let product = products.pop().expect("checked singleton count");
-    budget.charge(body.len())?;
-    if product.framing() != body {
-        return Err(ParseError::Malformed(
-            "noncanonical singleton module framing".into(),
-        ));
-    }
-    Ok(product)
 }
 
 struct ModuleHeader<'a> {
@@ -2274,7 +2294,6 @@ fn decode_module_groups(
 ) -> Result<Vec<ProjectedGroup>, ParseError> {
     budget.reserve::<ProjectedGroup>(groups.len())?;
     let mut seen_ordinals = std::collections::BTreeSet::new();
-    let mut seen_binders = std::collections::BTreeSet::new();
     let mut projected = Vec::with_capacity(groups.len());
     while let Some(group) = groups.next(budget)? {
         let group_bytes = group
@@ -2287,19 +2306,30 @@ fn decode_module_groups(
                 "original group ordinal".into(),
             ));
         }
-        for binder in parsed.binders() {
-            budget.reserve_index::<SymbolIdentity>(1)?;
-            budget.charge_symbol_copy(binder)?;
-            if binder.unit != unit || binder.module != name || !seen_binders.insert(binder.clone())
-            {
+        projected.push(parsed);
+    }
+    validate_module_binders(&projected, unit, name, budget)?;
+    Ok(projected)
+}
+
+fn validate_module_binders(
+    groups: &[ProjectedGroup],
+    unit: &str,
+    name: &str,
+    budget: &mut OperationBudget,
+) -> Result<(), ParseError> {
+    let mut seen_binders = std::collections::BTreeSet::new();
+    for group in groups {
+        for binder in group.binders() {
+            budget.reserve_index::<&SymbolIdentity>(1)?;
+            if binder.unit != unit || binder.module != name || !seen_binders.insert(binder) {
                 return Err(ParseError::InvalidReference(format!(
                     "invalid product binder {binder:?}"
                 )));
             }
         }
-        projected.push(parsed);
     }
-    Ok(projected)
+    Ok(())
 }
 
 /// Producer and target facts accepted by this execution consumer.

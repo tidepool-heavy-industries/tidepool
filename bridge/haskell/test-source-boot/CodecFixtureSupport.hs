@@ -9,13 +9,13 @@ module CodecFixtureSupport
   , ScopeCodecFixture, ScopeCodecField(..), ScopeCodecAcquisition(..), readScopeCodecFixture
   , scopeCodecField, replaceScopeCodecField, scopeCodecAcquisition
   , replaceScopeCodecAcquisition, scopeCodecTerm
-  , readCodecTerm, readUnofferedModuleProducts, WorldProductCoverage(..), readUnofferedWorldProducts
+  , readCodecTerm, readFragmentBodies, readPortableRows, readUnofferedModuleProducts, WorldProductCoverage(..), readUnofferedWorldProducts
   ) where
 
 import Codec.CBOR.Read (deserialiseFromBytes)
 import Codec.CBOR.Term (Term(..), decodeTerm, encodeTerm)
 import Codec.CBOR.Write (toStrictByteString)
-import Control.Monad (unless, zipWithM)
+import Control.Monad (unless)
 import Crypto.Hash.SHA256 qualified as SHA
 import Data.ByteString qualified as BS
 import Data.ByteString.Lazy qualified as BSL
@@ -264,26 +264,78 @@ readUnofferedModuleProducts directory = readUnofferedWorldProducts directory >>=
     complete (CompleteWorldModule,body,row) = pure (body,row)
     complete (SelectedWorldGroups,_,_) = fail "selected World groups cannot stand in for a complete module"
 
--- Correlate every unoffered singleton with its manifest and embedded owner.
+-- Independent observer of the sparse manifest. Rebuild the canonical
+-- singleton only where a test compares compiler-issued product seals.
 readUnofferedWorldProducts :: FilePath -> IO [(WorldProductCoverage, BS.ByteString, Term)]
 readUnofferedWorldProducts directory = do
   manifest <- readCodecTerm (directory </> "module-product-manifest.cbor")
-  pack <- readCodecTerm (directory </> "module-product-pack.cbor")
-  case (manifest,pack) of
-    (TList [TString "TPMODMAN",TInt 1,TList entries],TList [TString "TPMODPACK",TInt 1,TList bodies])
-      | length entries == length bodies -> zipWithM readRow entries bodies
-    _ -> fail "unoffered stage needs its complete ordered module-product pack"
+  bodies <- readFragmentBodies directory
+  readFragmentInventory manifest bodies
+
+readPortableRows :: FilePath -> IO [Term]
+readPortableRows path = do
+  archive <- readCodecTerm path
+  case archive of
+    TList [TString "TPFRAGARCH",TInt 1,TList [TString "portable",TBytes manifest,TBytes pack]] -> do
+      entries <- unpack manifest
+      bodies <- unpack pack >>= fragmentBodies
+      readFragmentInventory entries bodies >>= mapM complete
+    _ -> fail "expected a portable fragment archive"
   where
-    readRow (TList [TString unit,TString name,TInt size,TBytes digest]) (TBytes body)
-      | BS.length body == size && SHA.hash body == digest =
-          case deserialiseFromBytes decodeTerm (BSL.fromStrict body) of
-            Right (rest,TList [TString tag,TInt 1,TList [row@(TList [TString u,TString n,TBytes _,TList _])]])
-              | BSL.null rest, (unit,name) == (u,n) -> case tag of
-                  "TPMOD" -> pure (CompleteWorldModule,body,row)
-                  "TPSLICE" -> pure (SelectedWorldGroups,body,row)
-                  _ -> fail "unknown module-product coverage"
-            _ -> fail "module-product singleton differs from its issued owner"
-    readRow _ _ = fail "module-product singleton differs from its ordered length or digest"
+    unpack bytes = case deserialiseFromBytes decodeTerm (BSL.fromStrict bytes) of
+      Right (remaining,term) | BSL.null remaining -> pure term
+      _ -> fail "malformed archive member"
+    complete (CompleteWorldModule,_,row) = pure row
+    complete _ = fail "portable archive included selected support"
+
+readFragmentInventory :: Term -> [BS.ByteString] -> IO [(WorldProductCoverage,BS.ByteString,Term)]
+readFragmentInventory manifest bodies = do
+  let index = Map.fromList [(SHA.hash body,body) | body <- bodies]
+  unless (Map.size index == length bodies) (fail "duplicate fragment pack body")
+  case manifest of
+    TList [TString "TPFRAGMAN",TInt 1,TList entries] -> do
+      pairs <- mapM (readRow index) entries
+      let firstRefs _ [] = []
+          firstRefs seen (x:xs)
+            | Set.member x seen = firstRefs seen xs
+            | otherwise = x:firstRefs (Set.insert x seen) xs
+      unless (map SHA.hash bodies == firstRefs Set.empty (concatMap snd pairs))
+        (fail "unoffered pack differs from first-reference order")
+      pure (map fst pairs)
+    _ -> fail "unoffered stage needs a fragment manifest"
+  where
+    readRow index (TList [TString unit,TString name,TString coverage,TList [TInt size,TBytes digest],TList refs]) = do
+      (kind,tag) <- case coverage of
+        "complete" -> pure (CompleteWorldModule,"TPMOD")
+        "selected" | not (null refs) -> pure (SelectedWorldGroups,"TPSLICE")
+        _ -> fail "invalid fragment coverage"
+      iface <- readBody index size digest
+      groups <- mapM (readGroup index) refs
+      let row = TList [TString unit,TString name,TBytes iface,TList (map (TBytes . fst) groups)]
+          body = toStrictByteString (encodeTerm (TList [TString tag,TInt 1,TList [row]]))
+      pure ((kind,body,row),digest:map snd groups)
+    readRow _ _ = fail "malformed fragment manifest row"
+    readGroup index (TList [TInt ordinal,TInt size,TBytes digest]) = do
+      body <- readBody index size digest
+      case deserialiseFromBytes decodeTerm (BSL.fromStrict body) of
+        Right (rest,TList (TString "TPGRP":TInt 2:TInt issued:_))
+          | BSL.null rest, issued == ordinal -> pure (body,digest)
+        _ -> fail "projected group differs from manifest ordinal"
+    readGroup _ _ = fail "invalid projected group reference"
+    readBody index size digest = case Map.lookup digest index of
+      Just body | BS.length body == size -> pure body
+      _ -> fail "missing fragment or wrong body length"
+
+readFragmentBodies :: FilePath -> IO [BS.ByteString]
+readFragmentBodies directory = readCodecTerm (directory </> "module-product-pack.cbor") >>= fragmentBodies
+
+fragmentBodies :: Term -> IO [BS.ByteString]
+fragmentBodies pack = case pack of
+    TList [TString "TPFRAGPACK",TInt 1,TList bodies] -> mapM body bodies
+    _ -> fail "expected fragment pack"
+  where
+    body (TBytes bytes) = pure bytes
+    body _ = fail "invalid pack body"
 
 text :: String -> Term
 text = TString . T.pack
