@@ -8,7 +8,10 @@
 module Tidepool.PreparedStg
   ( PreparedModule, PreparedCoverage(..)
   , pmModule, pmIdentityResolver, pmCoverage, pmHasOriginalRoster, pmBindings, pmOriginalTopNames, pmStableTopSpellings, pmTagSigs, pmSitedSiblings, pmYieldSites, pmPreparedSites, pmTypeGraph, pmSiteRejections, pmRequestSiteTyCon
-  , preparedBindingGroups, filterPreparedBindings, emptyPreparedBindingView, preparedRejectsIntrinsic, preparedUsesSiteAuthority, preparedExpectedEntry
+  , preparedBindingsWithOrdinals, preparedBindingGroups, filterPreparedBindings, emptyPreparedBindingView, preparedRejectsIntrinsic, preparedUsesSiteAuthority, preparedExpectedEntry
+  , HomePlan, homePlan, homePlanOwner, homePlanOriginal, homePlanGroupCount
+  , HomeUnit, homeUnitFor, homeUnitForName, homeConstructorWorkers, homeUnitKey, homeUnitGroupCount
+  , HomeUnitFailure(..), acquireHomeUnit, pmHomeUnit, validateHomeUnits
   , prepareModule, PreparedModuleTask, acquirePreparedModule, runPreparedModuleTask
   , PreparedSiteEnvironment, resolvePreparedSiteEnvironment, preparedSiteDependenciesMatch, preparedSiteDependenciesEquivalent
   , acquirePreparedModuleWithSiteEnvironment, prepareModuleWithSiteEnvironment
@@ -41,6 +44,7 @@ import Control.Exception
 import Control.Monad (unless, when, forM, forM_, foldM)
 import Control.Concurrent.MVar (MVar, modifyMVar, modifyMVar_, newMVar, readMVar)
 import Data.List (foldl', sortOn)
+import Data.List.NonEmpty (NonEmpty(..))
 import Data.Maybe (fromMaybe, listToMaybe, isJust)
 import Data.IntMap.Strict qualified as IntMap
 import Data.Map.Strict (Map)
@@ -54,6 +58,7 @@ import System.Mem.StableName (StableName, makeStableName)
 import System.Environment (lookupEnv)
 import GHC.Core.Lint (displayLintResults)
 import GHC.Core (CoreBind, Bind(..), bindersOfBinds)
+import GHC.Core.DataCon (dataConWorkId)
 import GHC.Core.FVs (exprSomeFreeVars)
 import GHC.Core.InstEnv (instEnvElts)
 import GHC.Core.Lint.Interactive (interactiveInScope)
@@ -65,7 +70,7 @@ import GHC.Types.Id
   , setIdArity, setIdDmdSig, setIdCprSig )
 import GHC.StgToCmm.Closure (importedIdLFInfo)
 import GHC.StgToCmm.Types (LambdaFormInfo(..))
-import GHC.Core.TyCon (TyCon, isDataTyCon)
+import GHC.Core.TyCon (TyCon, isDataTyCon, tyConDataCons)
 import GHC.CoreToStg (coreToStg)
 import GHC.CoreToStg.Prep (corePrepPgm)
 import GHC.Driver.Config.Core.Lint (lintCoreBindings)
@@ -74,7 +79,7 @@ import GHC.Driver.Config.CoreToStg.Prep
   (initCorePrepConfig, initCorePrepPgmConfig)
 import GHC.Driver.Config.Stg.Pipeline (initStgPipelineOpts)
 import GHC.Driver.Main (hscTidy)
-import GHC.Driver.Env (HscEnv(..), hsc_home_unit, hsc_HPT)
+import GHC.Driver.Env (HscEnv(..), hsc_home_unit, hsc_HPT, hsc_all_home_unit_ids)
 import GHC.Unit.Home.ModInfo (eltsHpt)
 import GHC.Unit.Home (isHomeUnit)
 import GHC.Driver.Session
@@ -90,17 +95,19 @@ import GHC.Types.Var (Id, isId, varName, varUnique)
 import GHC.Types.Name (Name, isExternalName, nameModule_maybe, wiredInNameTyThing_maybe)
 import GHC.Types.TyThing (TyThing(..))
 import GHC.Types.Name.Env (plusNameEnv, emptyNameEnv, disjointNameEnv)
-import GHC.Unit.Types (Module, moduleUnit)
+import GHC.Unit.Types (Module, moduleUnit, toUnitId)
 import GHC.Unit.Module.Location
   ( ModLocation, pattern ModLocation
   , ml_hs_file, ml_hi_file, ml_dyn_hi_file, ml_obj_file, ml_dyn_obj_file, ml_hie_file )
-import GHC.Unit.Module.ModIface (ModIface)
+import GHC.Unit.Module.ModIface (ModIface, mi_module)
 import GHC.Unit.Module.Deps (dep_orphs, dep_finsts)
 import GHC.Unit.Module.ModDetails (md_types, md_insts, md_fam_insts, md_rules)
 import GHC.Unit.Module.ModGuts (CgGuts(..), ModGuts(..))
-import GHC.Types.TypeEnv (typeEnvTyCons, typeEnvIds, typeEnvElts)
+import GHC.Types.TypeEnv (typeEnvTyCons, typeEnvIds, typeEnvElts, lookupTypeEnv)
 import GHC.Utils.Outputable (ppr, showSDocUnsafe, text)
 import Tidepool.NameCacheIdentity (nameCacheIdentity)
+import Tidepool.ExecutionSchema (SymbolIdentity)
+import Tidepool.Identity (nameSymbolIdentity)
 import Tidepool.EffectSchema (YieldSite)
 import Tidepool.ArtifactBytes (ArtifactBytes, artifactDigestBytes)
 import qualified Data.ByteString as BS
@@ -113,9 +120,11 @@ import Tidepool.PreparedSites qualified as Sites
 import Tidepool.TypeSyntaxIdentity (encodeTypeSyntaxIdentity)
 import Tidepool.PreparedFacts (PreparedReferenceGroups, preparedReferenceGroups)
 import Tidepool.PreparedStg.Internal
-import Tidepool.FinalizedModule (FinalizedModule, finalizedTidyGuts, finalizedHomeModInfo)
+import Tidepool.FinalizedModule
+  ( FinalizedModule, finalizedTidyGuts, finalizedHomeModInfo
+  , finalizedInterfaceNameCache, sameFinalizedInterfaceOwner )
 import Tidepool.ConstructorIdentity (IdentityResolver, captureIdentityResolver)
-import GHC.Unit.Home.ModInfo (hm_iface)
+import GHC.Unit.Home.ModInfo (hm_iface, hm_details)
 import Tidepool.ExactScope (ExactScope)
 import Tidepool.HomeProducts
   ( CanonicalOriginalInput, CanonicalOriginalInputs, lookupCanonicalOriginalInput, canonicalOriginalVersion, recoverCanonicalOriginalWithPrevious
@@ -127,7 +136,8 @@ import Tidepool.Timing (readTimingEnabled, timePhase, timeModuleDetailPhase, emi
 import Tidepool.TypePolicy (TypeGraph, emptyTypeGraph)
 import Tidepool.FatIface
   ( ExactInterfaceFailure(..), readHomeInterface, readCapturedDefiningInterface
-  , FatOriginalVersion, fatOriginalOwner, fatOriginalFingerprints, FatIfaceComponent, fatComponentVersion
+  , CoreOutline, CoreComponent, finalizedCoreOutline, selectCoreComponents
+  , FatOriginalVersion, fatOriginalOwner, fatOriginalFingerprints, fatComponentVersion
   , fatComponentOrdinals, fatComponentOrdinal, fatComponentBindings, fatComponentReservedSpellings
   , FatIfaceSelection, fatSelectionVersion, fatSelectionComponents
   , fatSelectionDemandedGroupCount, fatSelectionPreparedGroupCount
@@ -178,38 +188,55 @@ pmRequestSiteTyCon = preparedRequestSiteTyCon
 
 -- | Projection can select existing groups; it cannot introduce bodies or sites.
 filterPreparedBindings :: ((CgStgTopBinding, IdSet) -> Bool) -> PreparedModule -> PreparedModule
-filterPreparedBindings keep prepared = bindingView prepared (filter keep (preparedBindings prepared))
+filterPreparedBindings keep prepared =
+  bindingView prepared (filter (keep . snd) (preparedBindingsWithOrdinals prepared))
 
 emptyPreparedBindingView :: PreparedModule -> PreparedModule
 emptyPreparedBindingView prepared = bindingView prepared []
 
-bindingView :: PreparedModule -> [(CgStgTopBinding, IdSet)] -> PreparedModule
-bindingView prepared items = prepared { preparedRoster = BindingView, preparedBindings = items }
+bindingView :: PreparedModule -> [(Word32, (CgStgTopBinding, IdSet))] -> PreparedModule
+bindingView prepared items = prepared
+  { preparedRoster = BindingView (map fst items), preparedBindings = map snd items }
 
 pmOriginalTopNames :: PreparedModule -> Set.Set Name
 pmOriginalTopNames = preparedOriginalTopNames
 
--- | Original-order views of this owner's existing groups. Each view retains
--- every module, tag, sibling and typed-site fact; no caller supplies a body.
--- Identity assignment must still use the complete module before selection.
+-- HOME coordinates interleave the complete STG rosters of canonical units.
+-- A component may float several new STG tops per original Core group.
+-- The issuing task checks the last coordinate before releasing a body.
+preparedBindingsWithOrdinals :: PreparedModule -> [(Word32, (CgStgTopBinding, IdSet))]
+preparedBindingsWithOrdinals prepared = zip coordinates (pmBindings prepared)
+  where
+    coordinates = case preparedRoster prepared of
+      BindingView indices -> indices
+      OriginalRoster -> case pmCoverage prepared of
+        HomeComponent (HomeCoordinates unit width) ->
+          [fromIntegral (homeUnitSlot unit + i * width) | i <- [0..]]
+        _ -> [0..]
+
+-- | Each view retains its original position and typed-site facts.
 preparedBindingGroups :: PreparedModule -> [(Word32, PreparedModule)]
 preparedBindingGroups prepared =
-  [ (fromIntegral ordinal, bindingView prepared [item])
-  | (ordinal, item) <- zip [0 :: Int ..] (preparedBindings prepared) ]
+  [ (ordinal, bindingView prepared [item])
+  | item@(ordinal, _) <- preparedBindingsWithOrdinals prepared ]
 
 -- | Intrinsics use original GHC Names, independently of their diagnostic text.
 preparedRejectsIntrinsic :: PreparedModule -> Id -> Bool
 preparedRejectsIntrinsic prepared identifier =
   varName identifier `Set.member` preparedIntrinsicNames prepared
 
--- | A package definition's expected entry comes from its exact declaring
--- interface. Provisional subsets may acquire stricter STG shapes as recovery
--- admits missing siblings; only final selected emission checks this contract.
+-- | Expected entries come from the exact declaring interface. Local tops
+-- introduced by CorePrep do not acquire declarations through their spelling.
 preparedExpectedEntry :: PreparedModule -> Id -> Maybe Id
-preparedExpectedEntry prepared identifier =
-  Map.lookup (varName identifier) $ case preparedExpectedEntries prepared of
-    ProvisionalEntries entries -> entries
-    DeclaringEntries context -> ownerInterfaceEntries context
+preparedExpectedEntry prepared = expectedEntry (preparedExpectedEntries prepared) . varName
+
+expectedEntry :: PreparedEntryContext -> Name -> Maybe Id
+expectedEntry entries name = case entries of
+  ProvisionalEntries supplied -> Map.lookup name supplied
+  DeclaringEntries context -> Map.lookup name (ownerInterfaceEntries context)
+  HomeEntries original -> case lookupTypeEnv (md_types (hm_details (finalizedHomeModInfo original))) name of
+    Just (AnId binder) | isExternalName name && varName binder == name -> Just binder
+    _ -> Nothing
 
 -- | The typed census, not an empty site list, determines authority dependence.
 preparedUsesSiteAuthority :: PreparedModule -> Bool
@@ -266,26 +293,19 @@ data PreparedModuleTask = PreparedModuleTask IdentityResolver (IO PreparedModule
 runPreparedModuleTask :: PreparedModuleTask -> IO PreparedModule
 runPreparedModuleTask (PreparedModuleTask _ action) = action
 
-withPreparedEntries :: PreparedEntryContext -> PreparedModuleTask -> PreparedModuleTask
-withPreparedEntries entries (PreparedModuleTask resolver run) =
-  PreparedModuleTask resolver $ do
-    prepared <- run
-    pure prepared {preparedExpectedEntries=entries}
-
 acquirePreparedModule :: HscEnv -> ModLocation -> Map String Id -> FinalizedModule
   -> IO PreparedModuleTask
-acquirePreparedModule env location siblings finalized = do
-  let guts = finalizedTidyGuts finalized
-  acquireTypedBindings (Just (hm_iface (finalizedHomeModInfo finalized))) CompleteSourceModule
-    env (cg_module guts) location (cg_tycons guts) siblings (cg_binds guts)
+acquirePreparedModule = acquireFinalizedModule Nothing
 
 acquirePreparedModuleWithSiteEnvironment :: PreparedSiteEnvironment -> HscEnv -> ModLocation
   -> Map String Id -> FinalizedModule -> IO PreparedModuleTask
-acquirePreparedModuleWithSiteEnvironment environment env location siblings finalized = do
-  let guts = finalizedTidyGuts finalized
-  acquireTypedBindingsWithSiteEnvironment (Just (hm_iface (finalizedHomeModInfo finalized)))
-    (Just environment) CompleteSourceModule env (cg_module guts) location
-    (cg_tycons guts) siblings (cg_binds guts)
+acquirePreparedModuleWithSiteEnvironment = acquireFinalizedModule . Just
+
+acquireFinalizedModule :: Maybe PreparedSiteEnvironment -> HscEnv -> ModLocation
+  -> Map String Id -> FinalizedModule -> IO PreparedModuleTask
+acquireFinalizedModule environment env location siblings finalized =
+  acquireCompleteBindings (Just (hm_iface (finalizedHomeModInfo finalized)))
+    environment env location siblings (finalizedTidyGuts finalized)
 
 -- A private expression cannot be imported. Keep GHC's tidied binding identities
 -- and the same ordered instance closure mkPartialIface would copy from mg_deps.
@@ -323,8 +343,14 @@ tidyPrivateDriver owner env simplified = do
 acquirePrivateDriver :: PreparedSiteEnvironment -> HscEnv -> ModLocation
   -> Map String Id -> PrivateDriver -> IO PreparedModuleTask
 acquirePrivateDriver environment env location siblings (PrivateDriver guts _ _) =
-  acquireTypedBindingsWithSiteEnvironment Nothing (Just environment) CompleteSourceModule
-    env (cg_module guts) location [] siblings (cg_binds guts)
+  acquireCompleteBindings Nothing (Just environment) env location siblings guts
+
+acquireCompleteBindings :: Maybe ModIface -> Maybe PreparedSiteEnvironment -> HscEnv
+  -> ModLocation -> Map String Id -> CgGuts -> IO PreparedModuleTask
+acquireCompleteBindings defining environment env location siblings guts =
+  acquireTypedBindings (ProvisionalEntries Map.empty) IncludeConstructorWorkers
+    defining environment CompleteSourceModule env (cg_module guts) location
+    (cg_tycons guts) (resolvePreparedSiblings (cg_binds guts)) siblings (cg_binds guts)
 
 -- | Exact optimized bindings retain their defining module and interface
 -- context. No fabricated ModSummary or cross-module Core grouping is needed:
@@ -366,27 +392,23 @@ acquireRecoveredModule = acquireRecoveredModuleUsingSiteEnvironment Nothing
 
 acquireRecoveredModuleUsingSiteEnvironment :: Maybe PreparedSiteEnvironment
   -> HscEnv -> RecoveredModuleInput -> IO PreparedModuleTask
-acquireRecoveredModuleUsingSiteEnvironment = acquireRecoveredModuleWithWorkers Nothing IncludeConstructorWorkers
-
-acquireRecoveredModuleWithWorkers :: Maybe ModIface -> ConstructorWorkerPolicy -> Maybe PreparedSiteEnvironment
-  -> HscEnv -> RecoveredModuleInput -> IO PreparedModuleTask
-acquireRecoveredModuleWithWorkers defining workers environment hscEnv input = do
-  let entries = recoveredEntries input
-  bindings <- mapM (restoreRecoveredEntries entries) (recoveredBindings input)
-  task <- acquireTypedBindingsWithEntryScope entries workers defining environment ExactBodySubset
-    hscEnv (recoveredModule input) (recoveredLocation input)
-    (recoveredTyCons input) Map.empty bindings
-  pure (withPreparedEntries (ProvisionalEntries entries) task)
+acquireRecoveredModuleUsingSiteEnvironment environment env input =
+  acquireTypedBindings (ProvisionalEntries (recoveredEntries input)) IncludeConstructorWorkers
+    Nothing environment ExactBodySubset env (recoveredModule input) (recoveredLocation input)
+    (recoveredTyCons input) (resolvePreparedSiblings (recoveredBindings input)) Map.empty
+    (recoveredBindings input)
 
 -- Fat Core's local IdInfo is not the executable interface contract. Restore
 -- only entry-relevant fields; occurrence analyses and unfoldings still belong
 -- to the recovered body. Source arity counts Core arguments, not LF registers.
-restoreRecoveredEntries :: Map Name Id -> CoreBind -> IO CoreBind
+restoreRecoveredEntries :: PreparedEntryContext -> CoreBind -> IO CoreBind
 restoreRecoveredEntries entries binding = case binding of
   NonRec binder body -> uncurry NonRec <$> restore (binder, body)
   Rec pairs -> Rec <$> mapM restore pairs
   where
-    restore pair@(binder, body) = case Map.lookup (varName binder) entries of
+    restore pair@(binder, body) = case expectedEntry entries (varName binder) of
+      Nothing | HomeEntries original <- entries, isExternalName (varName binder) ->
+        throwIO (AbsentHomeEntry (cg_module (finalizedTidyGuts original)) (varName binder))
       Nothing -> pure pair
       Just original -> do
         unless (eqType (idType binder) (idType original)) $
@@ -397,16 +419,6 @@ restoreRecoveredEntries entries binding = case binding of
             metadata = setIdCprSig (setIdDmdSig (setIdArity binder arity)
               (idDmdSig original)) (idCprSig original)
         pure (metadata, etaExpand arity body)
-
--- Both complete modules and recovered subsets elaborate before CorePrep erases types.
-acquireTypedBindings :: Maybe ModIface -> PreparedCoverage -> HscEnv -> Module -> ModLocation
-  -> [TyCon] -> Map String Id -> [CoreBind] -> IO PreparedModuleTask
-acquireTypedBindings defining coverage env owner location tycons imported bindings =
-  acquireTypedBindingsWithSiteEnvironment defining Nothing coverage env owner location tycons imported bindings
-
-acquireTypedBindingsWithSiteEnvironment :: Maybe ModIface -> Maybe PreparedSiteEnvironment -> PreparedCoverage
-  -> HscEnv -> Module -> ModLocation -> [TyCon] -> Map String Id -> [CoreBind] -> IO PreparedModuleTask
-acquireTypedBindingsWithSiteEnvironment defining = acquireTypedBindingsWithWorkers IncludeConstructorWorkers defining
 
 -- Canonical components own original groups; the defining constructor workers
 -- are prepared once as a separate unit, rather than injected in every subset.
@@ -419,21 +431,131 @@ workerTyCons :: ConstructorWorkerPolicy -> [TyCon] -> [TyCon]
 workerTyCons IncludeConstructorWorkers = filter isDataTyCon
 workerTyCons OmitConstructorWorkers = const []
 
-data FatPreparationUnit = OriginalComponent Int | ConstructorWorkers
-  deriving (Eq, Ord)
+-- One immutable index for a finalized original, whether it came from the
+-- frontend or retained Core. Only selecting a binding forces the private graph.
+data HomePlan = HomePlan
+  { homePlanOriginal :: !FinalizedModule
+  , homePlanGroupCount :: !Int
+  , homeCore :: CoreOutline FinalizedModule
+  , homeWorkers :: Set.Set Name
+  , homeSymbols :: Map SymbolIdentity [Name]
+  , homeSiblings :: Map String Id
+  }
 
-acquireTypedBindingsWithWorkers :: ConstructorWorkerPolicy -> Maybe ModIface -> Maybe PreparedSiteEnvironment -> PreparedCoverage
-  -> HscEnv -> Module -> ModLocation -> [TyCon] -> Map String Id -> [CoreBind] -> IO PreparedModuleTask
-acquireTypedBindingsWithWorkers = acquireTypedBindingsWithEntryScope Map.empty
+homePlan :: FinalizedModule -> HomePlan
+homePlan original = HomePlan original (length bindings) (finalizedCoreOutline original)
+  workers symbols (resolvePreparedSiblings bindings)
+  where
+    guts = finalizedTidyGuts original
+    bindings = cg_binds guts
+    -- These are precisely the definitions CorePrep's mkDataConWorkers adds.
+    workers = Set.fromList
+      [varName (dataConWorkId constructor)
+      | tycon <- workerTyCons IncludeConstructorWorkers (cg_tycons guts)
+      , constructor <- tyConDataCons tycon]
+    symbols = Map.fromListWith (++)
+      [(identity,[name]) | name <- map varName (bindersOfBinds bindings) ++ Set.toList workers
+        , isExternalName name, Just identity <- [nameSymbolIdentity "value" name]]
 
-acquireTypedBindingsWithEntryScope :: Map Name Id -> ConstructorWorkerPolicy
+homePlanOwner :: HomePlan -> Module
+homePlanOwner = cg_module . finalizedTidyGuts . homePlanOriginal
+
+-- A caller cannot pair an arbitrary subset with a HOME component anchor.
+data HomeUnit = HomeBindings !HomePlan !(CoreComponent FinalizedModule) | HomeWorkers !HomePlan
+
+homeUnitFor :: HomePlan -> SymbolIdentity -> Maybe HomeUnit
+homeUnitFor plan symbol = do
+  [name] <- Map.lookup symbol (homeSymbols plan)
+  homeUnitForName plan name
+
+homeUnitForName :: HomePlan -> Name -> Maybe HomeUnit
+homeUnitForName plan name
+  | Set.member name (homeWorkers plan) = Just (HomeWorkers plan)
+  | otherwise = do
+      (_, [component]) <- selectCoreComponents (homeCore plan) [name]
+      pure (HomeBindings plan component)
+
+homeConstructorWorkers :: HomePlan -> Maybe HomeUnit
+homeConstructorWorkers plan
+  | Set.null (homeWorkers plan) = Nothing
+  | otherwise = Just (HomeWorkers plan)
+
+homeUnitKey :: HomeUnit -> FatPreparationUnit
+homeUnitKey (HomeBindings _ component) = OriginalComponent (fatComponentOrdinal component)
+homeUnitKey (HomeWorkers _) = ConstructorWorkers
+
+homeUnitGroupCount :: HomeUnit -> Int
+homeUnitGroupCount (HomeBindings _ component) = IntMap.size (fatComponentBindings component)
+homeUnitGroupCount (HomeWorkers _) = 0
+
+homeUnitSlot :: FatPreparationUnit -> Word64
+homeUnitSlot (OriginalComponent anchor) = fromIntegral anchor + 1
+homeUnitSlot ConstructorWorkers = 0
+
+pmHomeUnit :: PreparedModule -> Maybe FatPreparationUnit
+pmHomeUnit prepared = case pmCoverage prepared of
+  HomeComponent (HomeCoordinates unit _) -> Just unit
+  _ -> Nothing
+
+data HomeUnitFailure
+  = HomeUnitOwnerMismatch !Module
+  | AbsentHomeEntry !Module !Name
+  | HomeGroupOrdinalOverflow !Module !FatPreparationUnit !Integer
+  deriving (Eq)
+
+instance Exception HomeUnitFailure
+
+instance Show HomeUnitFailure where
+  show failure = case failure of
+    HomeUnitOwnerMismatch owner -> "incompatible HOME component issuer for " ++ showSDocUnsafe (ppr owner)
+    AbsentHomeEntry owner name -> "missing declaring entry in " ++ showSDocUnsafe (ppr owner)
+      ++ " for " ++ showSDocUnsafe (ppr name)
+    HomeGroupOrdinalOverflow owner unit ordinal -> "HOME group ordinal for " ++ showSDocUnsafe (ppr owner)
+      ++ " " ++ show unit ++ " exceeds " ++ show (maxBound :: Word32) ++ ": " ++ show ordinal
+
+acquireHomeUnit :: PreparedSiteEnvironment -> HscEnv -> ModLocation -> Map String Id
+  -> HomeUnit -> IO PreparedModuleTask
+acquireHomeUnit sites env location imported unit = case unit of
+  HomeWorkers plan -> acquire plan IncludeConstructorWorkers [] id
+  HomeBindings plan component -> acquire plan OmitConstructorWorkers
+    (IntMap.elems (fatComponentBindings component)) (issueComponentSpellings "$tp.home." component)
+  where
+    acquire plan workers bindings spellings = do
+      let original = homePlanOriginal plan
+          owner = homePlanOwner plan
+          defining = hm_iface (finalizedHomeModInfo original)
+          key = homeUnitKey unit
+          width = fromIntegral (homePlanGroupCount plan) + 1
+          coverage = HomeComponent (HomeCoordinates key width)
+      unless (mi_module defining == owner
+          && toUnitId (moduleUnit owner) `Set.member` hsc_all_home_unit_ids env
+          && finalizedInterfaceNameCache original == nameCacheIdentity (hsc_NC env))
+        (throwIO (HomeUnitOwnerMismatch owner))
+      PreparedModuleTask resolver lower <- acquireTypedBindings (HomeEntries original) workers
+        (Just defining) (Just sites) coverage env owner location (cg_tycons (finalizedTidyGuts original))
+        (homeSiblings plan) imported bindings
+      pure $ PreparedModuleTask resolver $ do
+        prepared <- lower
+        -- Check before narrowing, including every generated top. The first
+        -- slot is fixed by the complete private component, never its rank.
+        let count = length (pmBindings prepared)
+            highest = toInteger (homeUnitSlot key) + toInteger width * toInteger (count - 1)
+        when (count > 0 && highest > toInteger (maxBound :: Word32))
+          (throwIO (HomeGroupOrdinalOverflow owner key highest))
+        evaluate (spellings prepared)
+
+-- All sources elaborate while Core still retains its types. The declaring
+-- interface supplies entry facts before lowering and in the final projection.
+acquireTypedBindings :: PreparedEntryContext -> ConstructorWorkerPolicy
   -> Maybe ModIface -> Maybe PreparedSiteEnvironment -> PreparedCoverage -> HscEnv -> Module -> ModLocation
-  -> [TyCon] -> Map String Id -> [CoreBind] -> IO PreparedModuleTask
-acquireTypedBindingsWithEntryScope entries workers defining selected coverage env owner location tycons imported bindings = do
+  -> [TyCon] -> Map String Id -> Map String Id -> [CoreBind] -> IO PreparedModuleTask
+acquireTypedBindings entries workers defining selected coverage env owner location tycons ownedSiblings imported input = do
   timing <- readTimingEnabled
+  bindings <- case coverage of
+    CompleteSourceModule -> pure input
+    _ -> mapM (restoreRecoveredEntries entries) input
   let dataTyCons = workerTyCons workers tycons
       census = censusPreparedIntrinsics dataTyCons bindings
-      ownedSiblings = resolvePreparedSiblings bindings
   acquired <- if intrinsicFree census then pure Nothing else do
     environment <- maybe (timePhase timing "prepared_site_authority" (resolvePreparedSiteEnvironment env))
       pure selected
@@ -445,6 +567,7 @@ acquireTypedBindingsWithEntryScope entries workers defining selected coverage en
   -- executable projection retains precisely this same immutable resolver.
   emitCount timing (case coverage of
     CompleteSourceModule -> "identity_resolver_capture_source_module"
+    HomeComponent{} -> "identity_resolver_capture_home_component"
     ExactBodySubset | isHomeUnit (hsc_home_unit env) (moduleUnit owner) ->
       "identity_resolver_capture_recovered_home"
     ExactBodySubset -> "identity_resolver_capture_recovered_package") 1
@@ -458,7 +581,7 @@ acquireTypedBindingsWithEntryScope entries workers defining selected coverage en
       pure (bodies, yields, issued, types, failures, carrier, Just evidence)
   let subset = case coverage of
         CompleteSourceModule -> []
-        ExactBodySubset -> recoveredSubsetScope owner rewritten
+        _ -> recoveredSubsetScope owner rewritten
   acquireBindingsWithScope resolver timing subset entries env owner location dataTyCons
     rewritten coverage ownedSiblings sites preparedSites graph rejections carrier dependencies census
 
@@ -1170,7 +1293,7 @@ newPreparedComponentUnitsPreparerUsing packages env owners stable = do
               let unit = maybe ConstructorWorkers (OriginalComponent . fatComponentOrdinal) selected
                   bindings = maybe [] (IntMap.elems . fatComponentBindings) selected
                   workers = maybe IncludeConstructorWorkers (const OmitConstructorWorkers) selected
-                  spellings = maybe id issueComponentSpellings selected
+                  spellings = maybe id (issueComponentSpellings "$tp.package.") selected
                   inputs = workerTyCons workers (ownerInterfaceTyCons context)
               cached <- fmap completedFatUnit <$> Shared.lookupCompletedLoadCache bucket (key unit)
               let old = Map.lookup (key unit) reusable `orElse` cached
@@ -1213,10 +1336,10 @@ newPreparedComponentUnitsPreparerUsing packages env owners stable = do
           pure (PreparedComponentTask selection context siteScope
             (Map.fromList [known | Left known <- units]) [task | Right task <- units])
 
-issueComponentSpellings :: FatIfaceComponent -> PreparedModule -> PreparedModule
-issueComponentSpellings component prepared = prepared
+issueComponentSpellings :: String -> CoreComponent source -> PreparedModule -> PreparedModule
+issueComponentSpellings prefix component prepared = prepared
   { preparedStableTopSpellings = Map.fromList
-      [(varName binder, choose (Text.pack ("$tp.package."
+      [(varName binder, choose (Text.pack (prefix
           ++ show (fatComponentOrdinal component) ++ "." ++ show ordinal)))
       | (ordinal,binder) <- zip [0 :: Int ..] allTops
       , not (isExternalName (varName binder))] }
@@ -1233,6 +1356,42 @@ preparedTopBinders (StgTopStringLit identifier _) = [identifier]
 preparedTopBinders (StgTopLifted (StgNonRec identifier _)) = [identifier]
 preparedTopBinders (StgTopLifted (StgRec pairs)) = map fst pairs
 
+-- Rebound units must have been checked and attached to this receiver's
+-- actual original. Equal module names or disjoint coordinates alone cannot
+-- establish that they came from the same Core and interface.
+validateHomeUnits :: NonEmpty PreparedModule -> Bool
+validateHomeUnits (first :| rest) = case (pmCoverage first, preparedExpectedEntries first) of
+  (HomeComponent (HomeCoordinates _ width), HomeEntries original) ->
+    let agrees item = case (pmCoverage item, preparedExpectedEntries item) of
+          (HomeComponent (HomeCoordinates key otherWidth), HomeEntries other) ->
+            sameFinalizedInterfaceOwner original other && pmHasOriginalRoster item
+              && otherWidth == width && homeUnitSlot key < width
+              && (key /= ConstructorWorkers || constructorWorkerUnit item)
+          _ -> False
+        units = first : rest
+        owner = cg_module (finalizedTidyGuts original)
+    in all agrees units && distinct (map pmHomeUnit units) && disjointComponents owner units
+  _ -> False
+
+distinct :: Ord a => [a] -> Bool
+distinct xs = length xs == Set.size (Set.fromList xs)
+
+constructorWorkerUnit :: PreparedModule -> Bool
+constructorWorkerUnit workers = Map.null (pmStableTopSpellings workers)
+  && all (isJust . isDataConWorkId_maybe) (concatMap (preparedTopBinders . fst) (pmBindings workers))
+
+disjointComponents :: Module -> [PreparedModule] -> Bool
+disjointComponents owner prepared =
+  all ((== owner) . pmModule) prepared
+    && distinct [varName binder | item <- prepared, (binding,_) <- pmBindings item
+                               , binder <- preparedTopBinders binding]
+    && distinct (concatMap (Map.elems . pmStableTopSpellings) prepared)
+    && tagsDisjoint && isJust (mergeConsistentIds (map pmSitedSiblings prepared))
+  where
+    tagsDisjoint = snd (foldl' (\(known,valid) item ->
+        (plusNameEnv known (pmTagSigs item), valid && disjointNameEnv known (pmTagSigs item)))
+        (emptyNameEnv,True) prepared)
+
 -- Every component retains its own graph and provenance. Validation checks
 -- the disjoint original roster and declaring context without flattening arenas.
 checkComponentSelection :: FatOriginalVersion -> Int -> PreparedModule -> [([Int],PreparedModule)]
@@ -1244,32 +1403,20 @@ checkComponentSelection version expectedCount workers units = do
       rosters = map fst units
       supplied = concat rosters
       prepared = workers : map snd (sortOn (minimum . fst) units)
-      names = concatMap (concatMap (map varName . preparedTopBinders . fst) . pmBindings) prepared
-      spellings = concatMap (Map.elems . pmStableTopSpellings) prepared
-      tagsDisjoint = snd (foldl (\(known,valid) item ->
-        (plusNameEnv known (pmTagSigs item), valid && disjointNameEnv known (pmTagSigs item)))
-        (emptyNameEnv,True) prepared)
-      siblings = mergeConsistentIds (map pmSitedSiblings prepared)
       context = case preparedExpectedEntries workers of
         DeclaringEntries declared -> Just declared
-        ProvisionalEntries _ -> Nothing
+        _ -> Nothing
       consistentContext item = case (context, preparedExpectedEntries item) of
         (Just declared, DeclaringEntries other) -> sameOwnerInterfaceContext declared other
           && ownerInterfaceMatchesOriginal other version
         _ -> False
   unless (not (null units)
-      && all (isJust . isDataConWorkId_maybe)
-        (concatMap (preparedTopBinders . fst) (pmBindings workers))
-      && Map.null (pmStableTopSpellings workers)
-      && all ((== owner) . pmModule) prepared
+      && constructorWorkerUnit workers && disjointComponents owner prepared
       && all ((== ExactBodySubset) . pmCoverage) prepared
       -- finishPreparedComponentTask consumes each selected component directly.
       -- Duplicate anchors overwrite a row and duplicate ordinals shrink the set.
       && length supplied == expectedCount && Set.size (Set.fromList supplied) == expectedCount
-      && length names == Set.size (Set.fromList names)
-      && length spellings == Set.size (Set.fromList spellings)
-      && tagsDisjoint
-      && maybe False (const True) siblings && all consistentContext prepared)
+      && all consistentContext prepared)
     (ioError (userError "canonical fat component assembly has inconsistent or overlapping evidence"))
 
 -- Shared owner facts may occur in several units, but conflicting typed
@@ -1354,11 +1501,10 @@ acquireRecoveredWithSiteContext = acquireRecoveredWithWorkers IncludeConstructor
 acquireRecoveredWithWorkers :: ConstructorWorkerPolicy -> Maybe PreparedSiteEnvironment -> HscEnv -> Module
   -> OwnerInterfaceContext -> [CoreBind] -> IO (Either RecoveredModuleFailure PreparedModuleTask)
 acquireRecoveredWithWorkers workers environment hscEnv owner context bindings = do
-  prepared <- trySynchronous $ do
-    task <- acquireRecoveredModuleWithWorkers (Just (ownerInterfaceModIface context)) workers environment hscEnv
-      (RecoveredModuleInput owner (ownerInterfaceLocation context)
-        (ownerInterfaceTyCons context) bindings (ownerInterfaceEntries context))
-    pure (withPreparedEntries (DeclaringEntries context) task)
+  prepared <- trySynchronous $
+    acquireTypedBindings (DeclaringEntries context) workers (Just (ownerInterfaceModIface context))
+      environment ExactBodySubset hscEnv owner (ownerInterfaceLocation context)
+      (ownerInterfaceTyCons context) (resolvePreparedSiblings bindings) Map.empty bindings
   pure $ case prepared of
     Left reason -> Left (RecoveredModulePreparationFailure owner reason)
     Right value -> Right value
@@ -1436,7 +1582,7 @@ trySynchronous action = do
       Nothing -> pure (Left (displayException (exception :: SomeException)))
     Right value -> pure (Right value)
 
-acquireBindingsWithScope :: IdentityResolver -> Bool -> [Id] -> Map Name Id
+acquireBindingsWithScope :: IdentityResolver -> Bool -> [Id] -> PreparedEntryContext
   -> HscEnv -> Module -> ModLocation -> [TyCon] -> [CoreBind]
   -> PreparedCoverage -> Map String Id -> [YieldSite] -> [PreparedSite] -> TypeGraph
   -> [SiteRejection] -> Maybe TyCon -> Maybe PreparedSiteDependencies -> IntrinsicCensus -> IO PreparedModuleTask
@@ -1470,8 +1616,9 @@ acquireBindingsWithScope resolver timing subsetScope entries hscEnv thisModule l
         -- CorePrep can expose a different original reference through aliases
         -- or constructor wrappers. Select exact declaring facts after that
         -- transformation; supplied definitions keep their own analyzed facts.
-        externalScope <- if Map.null entries then pure [] else
-          mapM canonicalReference (recoveredSubsetScope thisModule preppedCore)
+        externalScope <- case entries of
+          ProvisionalEntries supplied | Map.null supplied -> pure []
+          _ -> mapM canonicalReference (recoveredSubsetScope thisModule preppedCore)
         -- CorePrep's configured end-pass performs the post-preparation Core lint.
         let (initialStg, _, _) =
               coreToStg (initCoreToStgOpts preparedFlags) thisModule location preppedCore
@@ -1496,12 +1643,12 @@ acquireBindingsWithScope resolver timing subsetScope entries hscEnv thisModule l
           , preparedAuthorityDependent = not (intrinsicFree census)
           , preparedSiteDependencies = dependencies
           , preparedIntrinsicNames = Set.fromList (intrinsicNames census)
-          , preparedExpectedEntries = ProvisionalEntries Map.empty
+          , preparedExpectedEntries = entries
           }
       -- Wired-in declarations are deliberately absent from interface files.
       -- Their exact Names carry GHC's canonical TyThing, including implicit
       -- constructor workers. All references retain the same owner/type check.
-      canonicalEntry name = case Map.lookup name entries of
+      canonicalEntry name = case expectedEntry entries name of
         Just original -> Just original
         Nothing -> case wiredInNameTyThing_maybe name of
           Just (AnId original) -> Just original

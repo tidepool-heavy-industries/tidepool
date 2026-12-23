@@ -292,14 +292,15 @@ verifyGroupSelection context prepared = do
   referred <- either (fail . show) pure (projectPreparedModuleGroups context referring)
   assert (map globalIdentity (projectedGlobals (projectedBody (head referred))) == [siblingSymbol])
     "singleton projection lost the original sibling import identity"
-  forM_ (preparedBindingGroups metadata) $ \(_, view) -> do
+  forM_ (preparedBindingGroups metadata) $ \(index, view) -> do
     (binding, free) <- case pmBindings view of
       [item] -> pure item
       _ -> fail "owning view did not contain exactly one original group"
     assert (sort (map unique (nonDetEltsUniqSet free)) == sort (map unique owners))
       "singleton view lost the original IdSet"
     assert (pmModule view == pmModule metadata && pmCoverage view == pmCoverage metadata
-      && preparedRoster view == BindingView
+      && preparedRoster view == BindingView [index]
+      && map fst (preparedBindingGroups view) == [index]
       && Map.map unique (pmSitedSiblings view) == Map.map unique (pmSitedSiblings metadata)
       && pmYieldSites view == pmYieldSites metadata
       && pmRequestSiteTyCon view == pmRequestSiteTyCon metadata

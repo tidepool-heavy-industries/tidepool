@@ -2,12 +2,14 @@
 -- inspect malformed IR here; this data issues no source or execution admission.
 module Tidepool.PreparedStg.Internal
   ( PreparedModule(..), PreparedCoverage(..), BindingRoster(..), PreparedEntryContext(..)
+  , FatPreparationUnit(..), HomeCoordinates(..)
   , PackageGroupDonor(..), PackageAuthorities(..), PackageSymbolUse(..)
   ) where
 
 import Data.Map.Strict (Map)
 import Data.Set (Set)
 import Data.Text (Text)
+import Data.Word (Word32, Word64)
 import GHC.Core.TyCon (TyCon)
 import GHC.Stg.Pipeline (StgCgInfos)
 import GHC.Stg.Syntax (CgStgTopBinding)
@@ -21,6 +23,7 @@ import Tidepool.ExecutionSchema (SymbolIdentity)
 import Tidepool.PreparedFormatting (FormattingAuthority)
 import Tidepool.PreparedTime (TimeAuthority)
 import Tidepool.FatIface (OwnerInterfaceContext)
+import Tidepool.FinalizedModule (FinalizedModule)
 import Tidepool.EffectSchema (YieldSite)
 import Tidepool.PreparedSites (PreparedSite, SiteRejection, PreparedSiteDependencies)
 import Tidepool.TypePolicy (TypeGraph)
@@ -39,21 +42,28 @@ data PackageAuthorities = PackageAuthorities !(Maybe FormattingAuthority)
 -- if the raw external spelling is identical.
 data PackageSymbolUse = PackageSymbolUse !Name !SymbolIdentity !(Maybe SymbolIdentity)
 
--- | A missing top in a complete source module is a producer defect. A package
--- body subset can still reference unavailable package bodies; those remain
--- explicit globals with recovery diagnostics, not fabricated home definitions.
-data PreparedCoverage = CompleteSourceModule | ExactBodySubset
+-- An anchor is the first Core group in a private component, before selection.
+data FatPreparationUnit = OriginalComponent !Int | ConstructorWorkers
+  deriving (Eq, Ord, Show)
+
+-- Numbering spans the defining Core, including groups omitted from the request.
+data HomeCoordinates = HomeCoordinates !FatPreparationUnit !Word64
   deriving (Eq, Show)
 
--- Source coverage governs missing-top diagnostics even on a filtered view.
--- Only the original STG roster can issue module-relative group ordinals.
-data BindingRoster = OriginalRoster | BindingView deriving (Eq)
+-- | Missing same-owner tops are defects in complete source. In a component
+-- they remain explicit globals for demand discovery at the original owner.
+data PreparedCoverage = CompleteSourceModule | ExactBodySubset | HomeComponent !HomeCoordinates
+  deriving (Eq, Show)
+
+-- A view retains the coordinates it was issued but cannot certify coverage.
+data BindingRoster = OriginalRoster | BindingView [Word32] deriving (Eq)
 
 -- Direct typed Core adapters may carry provisional entries. Canonical units
 -- retain their exact declaring owner; assembly never accepts provisional maps.
 data PreparedEntryContext
   = ProvisionalEntries (Map Name Id)
   | DeclaringEntries OwnerInterfaceContext
+  | HomeEntries !FinalizedModule
 
 -- | Prepared output and projection evidence for one defining module.
 data PreparedModule = PreparedModule
@@ -64,8 +74,7 @@ data PreparedModule = PreparedModule
   , preparedBindings :: [(CgStgTopBinding, IdSet)]
   -- | Exact top Names before CorePrep can introduce floated bindings.
   , preparedOriginalTopNames :: Set Name
-  -- | Canonical package-unit spellings issued before subset selection. Source
-  -- modules retain their normal compiler identity allocation.
+  -- | Component spellings issued against the unfiltered defining Core.
   , preparedStableTopSpellings :: Map Name Text
   , preparedTagSigs :: StgCgInfos
   -- | Defining-module sibling Ids only, replayed after memo validity checks.
@@ -80,7 +89,6 @@ data PreparedModule = PreparedModule
   , preparedAuthorityDependent :: Bool
   , preparedSiteDependencies :: Maybe PreparedSiteDependencies
   , preparedIntrinsicNames :: Set Name
-  -- | Exact package declaring Ids, separate from provisional STG shapes.
-  -- Recovery uses the latter to discover dependencies before final emission.
+  -- | Exact declaring Ids, separate from provisional STG shapes.
   , preparedExpectedEntries :: PreparedEntryContext
   }
