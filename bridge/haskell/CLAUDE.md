@@ -729,11 +729,14 @@ against the receipt; home Names must already exist in the admitted environment.
 The canonical activation witness remains a separate semantic equality contract:
 GHC binary bytes are not a canonical type fingerprint.
 
-Pure activation renderers use the nine-field `host-activation-renderer1`
+Pure activation renderers use the ten-field `host-activation-renderer2`
 authorization. It seals the original execution-context identity, budget,
 protected template digest, original native signature and canonical witness,
-complete original instance interface graph, its original target owner, and
-ordered include roots. It contains no mounted value interface, binder or child
+complete original instance interface graph, its original target owner, the
+issuing World's captured source-domain digest and ordered include roots.
+Independent compilations encode a null domain. A private target always requires
+a World. The domain narrows prepared-body reuse and grants no extra compiler
+or runtime authority. The request contains no mounted value interface, binder or child
 generation. Protected target/fingerprint edges expose that graph only to the
 renderer instance traversal; they grant no authored imports or lexical names.
 The target's canonical interface supplies its original orphan visibility census,

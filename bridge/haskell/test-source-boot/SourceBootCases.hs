@@ -13,7 +13,7 @@ import Tidepool.CompilerRequest
   , PreparedArtifactOutput(..), paProgram, paPackageTarget )
 import Tidepool.ExtractRequest ( AdmittedWorkerRequest, admitWorkerRequest, WorkerRequest,RequestField(..), workerArgv, workerRequestFromArgv)
 
-import Tidepool.ExactScope (newExactInputOwner, commitWorldInputRetention, emptyWorldPayloads, optionalInputByteLimit, exactInputRetentionLimits, reuseSupportEncoding, moduleRowRetention, freshOutputSealFacts, previewOriginalTarget)
+import Tidepool.ExactScope (newExactInputOwner, commitWorldInputRetention, emptyWorldPayloads, optionalInputByteLimit, exactInputRetentionLimits, reuseSupportEncoding, moduleRowRetention, freshOutputSealFacts, previewOriginalTarget, scopePreviewSourceDomain)
 import Tidepool.ArtifactBytes (captureArtifactBytes, artifactSha256, artifactBytes)
 import Tidepool.RequestInputs (captureRequestInputTokens, transferRequestInputBodies)
 import Tidepool.PreparedStg.Internal (PreparedModule(..), PreparedCoverage(..))
@@ -6411,14 +6411,30 @@ hostActivationPurposeTest destination = withScratch $ \work -> do
       missing = TList [text "main",text "MissingHome"]
       package = TList [text "base",text "Prelude"]
       private = [text "TPCWPRIVATE1",privateOwner,TBytes sourceDigest,empty,empty,empty]
-      renderer target = [text "host-activation-renderer1",sha,TInt 128,sha,signatureTerm
-        ,TBytes originalBytes,empty,target,empty]
-      admit target = decode (renderer (TList target))
+      domain = SHA.hash "original World"
+      renderer target origin = [text "host-activation-renderer2",sha,TInt 128,sha,signatureTerm
+        ,TBytes originalBytes,empty,TList target,origin,empty]
+      admit target = decode (renderer target (TBytes domain))
   accepted <- admit private >>= either fail pure
   unless (case scopePurpose accepted of
       ExactActivationPreviewPurpose preview [] -> previewOriginalTarget preview ==
         PrivatePreviewTarget ("main","HostActivationInput") sourceDigest [] [] []
       _ -> False) (fail "private preview lost its source or target identity")
+  unless (scopePreviewSourceDomain accepted == Just domain)
+    (fail "private preview lost its issuing World source domain")
+  let oldRenderer = text "host-activation-renderer1" : take 7 (tail (renderer private TNull)) ++ [empty]
+  forM_ [oldRenderer, renderer private TNull, renderer private (TBytes (BS.take 31 domain))] $ \invalid -> do
+    refused <- decode invalid
+    unless (case refused of Left _ -> True; Right _ -> False)
+      (fail "private preview admitted a missing or malformed source domain")
+  let otherDomain = SHA.hash "another World"
+  crossed <- decode (renderer private (TBytes otherDomain)) >>= either fail pure
+  unless (scopePreviewSourceDomain crossed == Just otherDomain
+        && scopeRequestSha256 crossed /= scopeRequestSha256 accepted)
+    (fail "World source domain did not participate in the preview request seal")
+  staleWorld <- revalidateExactScope (crHscEnv checked) accepted
+  unless (case staleWorld of Left reason -> "exact scope request changed" `isInfixOf` reason; Right _ -> False)
+    (fail "preview source domain change survived publication revalidation")
   changed <- admit (replace 2 (TBytes (SHA.hash "changed executable")) private) >>= either fail pure
   unless (scopeRequestSha256 changed /= scopeRequestSha256 accepted)
     (fail "private preview source did not participate in its request seal")

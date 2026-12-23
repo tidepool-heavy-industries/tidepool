@@ -343,6 +343,40 @@ fn prepare_checked_value_type_pair(
 }
 
 #[test]
+#[ignore = "requires the declared rooted compiler service"]
+fn execution_evidence_keeps_its_issuing_world_after_source_replacement() {
+    // Same requested value, different captured module outside its dependencies.
+    let capture = |module: &[u8]| {
+        let ((prepared, domain), admission) = settle(|| {
+            let (endpoint, world, source) = open_world_with_primary_and_module(None, module, None)?;
+            let checked = prepare_checked(
+                &endpoint,
+                &world,
+                &source,
+                "let supplied = (7 :: Int)",
+                None,
+                &[(41, "supplied")],
+            )?;
+            Ok((prepare_world_cell_program(checked)?, *source.sha256()))
+        });
+        let program = prepared.seal(&admission).unwrap();
+        let original = program.items()[0]
+            .native_products()
+            .unwrap()
+            .original_execution_evidence()
+            .unwrap();
+        (original, Value::Bytes(domain.to_vec()))
+    };
+    let (first, before) = capture(b"module Module where\n");
+    let (second, after) = capture(b"module Module where\n-- changed\n");
+    assert_ne!(before, after);
+    assert_eq!(first.preview_source_domain(), before);
+    assert_eq!(second.preview_source_domain(), after);
+    assert!(!first.same_recorded_facts(&second));
+    assert_ne!(first.identity(), second.identity());
+}
+
+#[test]
 #[ignore = "requires the declared rooted compiler service; toolchain_world_value_selection_test owns it"]
 fn real_world_value_selection_preserves_physical_owner_and_item_prefix() {
     let ((endpoint, world, source, prepared), admission) = settle(|| {

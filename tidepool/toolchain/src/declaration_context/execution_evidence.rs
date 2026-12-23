@@ -11,9 +11,77 @@ enum OriginalInstanceCensus {
 /// An execution-only root observes its exact imported interfaces without
 /// becoming one. Only this output's site provenance may lend it to preview.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct PrivateExecutionRoot {
-    pub(super) receipt: Arc<crate::compiler_world::PrivateWorldEntry>,
-    pub(super) imports: Vec<ExactModuleIdentity>,
+struct PrivateExecutionRoot {
+    receipt: Arc<crate::compiler_world::PrivateWorldEntry>,
+    imports: Vec<ExactModuleIdentity>,
+}
+
+/// A preview may borrow prepared support only from the source domain that
+/// issued the original output. This identity retains neither a World nor its
+/// physical inputs. Independent compilation has no such domain.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum OriginalExecutionOrigin {
+    Independent,
+    World(CapturedWorldOrigin),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct CapturedWorldOrigin {
+    domain: [u8; 32],
+    private: Option<PrivateExecutionRoot>,
+}
+
+impl OriginalExecutionOrigin {
+    pub(super) fn from_output(
+        admission: &ExactProductAdmission<'_>,
+        target: &ExactModuleIdentity,
+        receipt: Option<&Arc<crate::compiler_world::PrivateWorldEntry>>,
+    ) -> Result<Self, CompileError> {
+        let source = admission.source();
+        if source.private_world_stage() != receipt.is_some() {
+            return Err(failure(
+                "World entry and original source disagree about driver ownership",
+            ));
+        }
+        let ProductCompilationBinding::World(world) = admission.compilation_binding() else {
+            if receipt.is_some() {
+                return Err(failure("private entry lacks its World compilation"));
+            }
+            return Ok(Self::Independent);
+        };
+        let private = receipt
+            .map(|receipt| {
+                if &receipt.source != source.witness().source_sha256() || target.unit != "main" {
+                    return Err(failure(
+                        "private entry source differs from the actual generated stage",
+                    ));
+                }
+                let roots = source
+                    .consumed_home_adjacency()
+                    .get(target)
+                    .ok_or_else(|| failure("private target lacks its consumed source adjacency"))?;
+                Ok(PrivateExecutionRoot {
+                    receipt: Arc::clone(receipt),
+                    imports: roots.clone(),
+                })
+            })
+            .transpose()?;
+        Ok(Self::World(CapturedWorldOrigin {
+            domain: world.captured_source_domain,
+            private,
+        }))
+    }
+
+    pub(super) fn private_imports(&self) -> Option<&[ExactModuleIdentity]> {
+        self.private_root().map(|root| root.imports.as_slice())
+    }
+
+    fn private_root(&self) -> Option<&PrivateExecutionRoot> {
+        match self {
+            Self::Independent => None,
+            Self::World(world) => world.private.as_ref(),
+        }
+    }
 }
 
 /// One actual output's execution custody and instance census. Native custody is
@@ -22,7 +90,7 @@ pub(super) struct PrivateExecutionRoot {
 pub struct OriginalExecutionEvidence {
     context: Arc<ExactDeclarationContext>,
     target: ExactModuleIdentity,
-    private: Option<PrivateExecutionRoot>,
+    origin: OriginalExecutionOrigin,
     census: OriginalInstanceCensus,
     identity: OnceLock<[u8; 32]>,
 }
@@ -112,8 +180,14 @@ impl OriginalExecutionEvidence {
     pub fn target(&self) -> &ExactModuleIdentity {
         &self.target
     }
+    pub(crate) fn preview_source_domain(&self) -> Value {
+        match &self.origin {
+            OriginalExecutionOrigin::Independent => Value::Null,
+            OriginalExecutionOrigin::World(world) => Value::Bytes(world.domain.to_vec()),
+        }
+    }
     pub(crate) fn preview_root(&self) -> Value {
-        let Some(root) = &self.private else {
+        let Some(root) = self.origin.private_root() else {
             return module_value(&self.target);
         };
         let modules = |owners: &[ExactModuleIdentity]| {
@@ -132,7 +206,7 @@ impl OriginalExecutionEvidence {
         &self,
         context: &ExactDeclarationContext,
     ) -> Result<BTreeMap<ExactModuleIdentity, TemplateInterfaceNode>, CompileError> {
-        let Some(root) = &self.private else {
+        let Some(root) = self.origin.private_root() else {
             return context.preview_interface_graph_for_target(&self.target);
         };
         let graph = context.preview_interface_graph()?;
@@ -171,9 +245,10 @@ impl OriginalExecutionEvidence {
                 ]),
             };
             let facts = Value::Array(vec![
-                text("TPEXACTEXECUTION1"),
+                text("TPEXACTEXECUTION2"),
                 Value::Bytes(self.context.authenticated_observation_identity().to_vec()),
-                match &self.private {
+                self.preview_source_domain(),
+                match self.origin.private_root() {
                     None => module_value(&self.target),
                     Some(root) => Value::Array(vec![
                         self.preview_root(),
@@ -191,7 +266,7 @@ impl OriginalExecutionEvidence {
     pub fn same_recorded_facts(&self, other: &Self) -> bool {
         std::ptr::eq(self, other)
             || (self.target == other.target
-                && self.private == other.private
+                && self.origin == other.origin
                 && self.census == other.census
                 && self.context.same_recorded_facts(&other.context))
     }
@@ -199,7 +274,7 @@ impl OriginalExecutionEvidence {
     pub fn same_authenticated_execution(&self, other: &Self) -> bool {
         std::ptr::eq(self, other)
             || (self.target == other.target
-                && self.private == other.private
+                && self.origin == other.origin
                 && self.census == other.census
                 && self.context.same_authenticated_context(&other.context))
     }
@@ -268,7 +343,7 @@ impl<'a> CompletedOriginalExecution<'a> {
 pub(super) struct OriginalExecutionDraft {
     pub(super) context: ExactDeclarationContext,
     target: ExactModuleIdentity,
-    pub(super) private: Option<PrivateExecutionRoot>,
+    origin: OriginalExecutionOrigin,
     census: OriginalInstanceCensus,
 }
 impl OriginalExecutionDraft {
@@ -276,6 +351,7 @@ impl OriginalExecutionDraft {
         context: ExactDeclarationContext,
         target: ExactModuleIdentity,
         missing: Vec<ExactModuleIdentity>,
+        origin: OriginalExecutionOrigin,
     ) -> Self {
         let missing = missing.into_iter().collect::<BTreeSet<_>>();
         let census = if missing.is_empty() {
@@ -286,7 +362,7 @@ impl OriginalExecutionDraft {
         Self {
             context,
             target,
-            private: None,
+            origin,
             census,
         }
     }
@@ -323,7 +399,7 @@ impl OriginalExecutionDraft {
         Ok(Arc::new(OriginalExecutionEvidence {
             context,
             target: self.target,
-            private: self.private,
+            origin: self.origin,
             census: self.census,
             identity: OnceLock::new(),
         }))
@@ -342,6 +418,7 @@ mod tests {
             ExactDeclarationContext::empty(),
             identity("fixture", "Target"),
             vec![z.clone(), a.clone(), z.clone()],
+            OriginalExecutionOrigin::Independent,
         );
         assert_eq!(draft.missing_owners(), &[a, z]);
         assert!(draft

@@ -5,7 +5,7 @@
 module Tidepool.ExactScope
   ( ExactScope, scopeManifestPath, scopeRequestSha256, scopeProducerSha256, scopeSemanticSha256, scopeLexical, scopeProducts, scopeRecipeOriginals, scopeExecutionGraphs, scopeExecutionOwners, scopePurpose, scopeRequestTypes, scopeSourceSelectedOwners, scopePublishedSourceOriginals, scopeCompletedSourceOriginals, scopeInterfaces, scopeInterfaceEvidence
   , extendExactScopeInputs, extendExactScopeGeneration, ExactScopePurpose(..), ExactScopeOriginal(..), ExactProduct(..), ExactOriginalGroup(..), SourceSelectedOriginals(..), encodeSourceSelectedOriginals, writeWorldSourceSelection, revalidateSourceSelectedOriginals
-  , ActivationPreviewAdmission(..), scopeActivationPreview
+  , ActivationPreviewAdmission(..), scopeActivationPreview, previewOriginalTarget, scopePreviewSourceDomain
   , ExactInterfaceEvidence(..), CanonicalOrigin(..), CanonicalInterfaceProof, CanonicalSourceImport, bindCanonicalProofInputs, CanonicalCoreArtifact
   , CanonicalInterfaceAdmission(ModuleInterfaceAdmission, LocalInterfaceAdmission), scopeCanonicalInterfaces, scopeSourceOriginalInterfaces, scopeModuleInterfaceProofs
   , admittedInterfaceHomeUnits, admittedInterfaceSourceSha256, ShippedSources(..), resolveShippedHomeModule, resolveShippedHomeModuleWithEvidence, ShippedHomeModuleRefusal(..), ShippedHomeModuleOrigin(..), CanonicalAdmissionKind(..)
@@ -251,8 +251,25 @@ data ActivationPreviewAdmission = ActivationPreviewAdmission
   , previewInputSignature :: CheckedSignature
   , previewInputWitness :: BS.ByteString
   , previewOriginalInterfaces :: [CheckedTemplateInterface]
-  , previewOriginalTarget :: ActivationPreviewTarget
+  , previewOrigin :: !PreviewOrigin
   } deriving (Eq, Show)
+
+-- Only a World can issue a private driver. Its source domain can narrow
+-- prepared-body lookup, never extend the captured interface or native graph.
+data PreviewOrigin
+  = IndependentPreview (String,String)
+  | WorldPreview !BS.ByteString ActivationPreviewTarget
+  deriving (Eq, Show)
+
+previewOriginalTarget :: ActivationPreviewAdmission -> ActivationPreviewTarget
+previewOriginalTarget admission = case previewOrigin admission of
+  IndependentPreview owner -> InterfacePreviewTarget owner
+  WorldPreview _ target -> target
+
+scopePreviewSourceDomain :: ExactScope -> Maybe BS.ByteString
+scopePreviewSourceDomain scope = case previewOrigin <$> scopeActivationPreview scope of
+  Just (WorldPreview domain _) -> Just domain
+  _ -> Nothing
 
 scopeActivationPreview :: ExactScope -> Maybe ActivationPreviewAdmission
 scopeActivationPreview scope = case scopePurpose scope of
@@ -5055,8 +5072,8 @@ decodeScope = do
       unique ("exact native " ++ role ++ " ordinals") ordinals
       pure (NativeOrdinalSelection ordinals)
     decodePurpose authCount purpose = case purpose of
-      "host-activation-renderer1" -> do
-        unless (authCount == 9) (fail "invalid activation renderer admission")
+      "host-activation-renderer2" -> do
+        unless (authCount == 10) (fail "invalid activation renderer admission")
         originalDigest <- digestField
         budget <- decodeWord64
         templateSha <- digestField
@@ -5080,9 +5097,14 @@ decodeScope = do
               <*> bounded 65536 owner <*> bounded 65536 owner
           _ -> fail "invalid activation preview original target"
         either fail pure (validateActivationPreviewTarget originalInputs originalTarget)
+        origin <- peekTokenType >>= \case
+          TypeNull -> decodeNull >> case originalTarget of
+            InterfacePreviewTarget target -> pure (IndependentPreview target)
+            PrivatePreviewTarget{} -> fail "private activation preview lacks its World source domain"
+          _ -> WorldPreview <$> rawWorldDigest <*> pure originalTarget
         paths <- includePaths
         pure (ExactActivationPreviewPurpose (ActivationPreviewAdmission originalDigest budget
-          templateSha native witness originalInputs originalTarget) paths)
+          templateSha native witness originalInputs origin) paths)
       "inspection1" -> do
         unless (authCount == 4) (fail "invalid inspection admission")
         injected <- bounded 4096 nonempty

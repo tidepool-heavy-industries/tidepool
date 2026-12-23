@@ -1225,7 +1225,7 @@ impl CheckedPurpose {
         match self {
             Self::Inspection => "inspection1",
             Self::ReloadInspection => "reload-inspection1",
-            Self::ActivationPreview => "host-activation-renderer1",
+            Self::ActivationPreview => "host-activation-renderer2",
         }
     }
 }
@@ -7532,6 +7532,12 @@ mod module_product_tests {
                     display_context: retained_preview.display_context.clone(),
                 };
                 let exact = applied.exact.as_ref().unwrap().clone();
+                let manifest: Value =
+                    ciborium::de::from_reader(std::fs::read(&exact.manifest)?.as_slice()).unwrap();
+                let fields = manifest.as_array().unwrap()[8].as_array().unwrap();
+                assert_eq!(fields.len(), 10);
+                assert_eq!(fields[0].as_text(), Some("host-activation-renderer2"));
+                assert_eq!(fields[8], Value::Null, "ordinary outputs have no World");
                 let completed = applied.execute_admitted_turn(endpoint, settlement)?;
                 let output = completed.compiler_output();
                 crate::diag::decode_extract_result(
@@ -8211,6 +8217,20 @@ mod module_product_tests {
                 .seal(&admission)
                 .expect("same actual output after END");
             assert_eq!(program.items().len(), if mixed { 5 } else { 1 });
+            for products in program
+                .items()
+                .iter()
+                .filter_map(|item| item.native_products())
+            {
+                assert_eq!(
+                    products
+                        .original_execution()
+                        .unwrap()
+                        .preview_source_domain(),
+                    Value::Bytes(checked.source_domain().seal().to_vec()),
+                    "each preview retains the source domain of its issuing World"
+                );
+            }
             for (ordinal, (path, bytes, table, warnings)) in metadata_drift {
                 let native = program.items()[ordinal]
                     .native()

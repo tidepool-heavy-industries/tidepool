@@ -165,6 +165,7 @@ impl ActivationPreviewOffer {
     pub(crate) fn authorization(&self) -> Result<Value, CompileError> {
         self.validate()?;
         let witness = &self.display_context.witness;
+        let execution = self.display_context.execution_evidence();
         Ok(array([
             text(crate::artifacts::CheckedPurpose::ActivationPreview.wire_tag()),
             text(hex(&self.specification.original_context_digest)),
@@ -173,7 +174,8 @@ impl ActivationPreviewOffer {
             encode_signature(witness.signature()),
             Value::Bytes(witness.original_bytes().to_vec()),
             self.display_context.projection.interface_evidence(),
-            self.display_context.execution_evidence().preview_root(),
+            execution.preview_root(),
+            execution.preview_source_domain(),
         ]))
     }
 

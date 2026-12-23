@@ -74,7 +74,7 @@ import Tidepool.InspectionRunner
   ( runInspectionRequests )
 import Tidepool.ExactScope
   ( ExactScope, scopeRequestSha256, scopeSemanticSha256
-  , ActivationPreviewAdmission(..), scopeActivationPreview )
+  , ActivationPreviewAdmission(..), scopeActivationPreview, previewOriginalTarget )
 import Tidepool.CheckedCell (encodeCheckedSignature)
 import Tidepool.Session
   ( SessionScope(..), preparedScaffoldTargetName, SessionModule(..), SessionModuleKind(..), Generation(..)

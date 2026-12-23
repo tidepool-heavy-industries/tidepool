@@ -29,11 +29,11 @@ use crate::CompileError;
 
 mod execution_evidence;
 pub(crate) mod original_inputs;
-use execution_evidence::OriginalExecutionDraft;
 pub use execution_evidence::{
     CompletedOriginalExecution, IncompleteOriginalExecution, OriginalExecutionEvidence,
     OriginalExecutionSource,
 };
+use execution_evidence::{OriginalExecutionDraft, OriginalExecutionOrigin};
 mod published_source;
 mod source_admission;
 mod source_dependency;
@@ -12246,11 +12246,6 @@ impl<'a> ExactProductAdmission<'a> {
                 .target()
                 .entry()
                 .and_then(|entry| entry.private_receipt());
-            if self.source.private_world_stage() != private.is_some() {
-                return Err(failure(
-                    "World entry and original source disagree about driver ownership",
-                ));
-            }
             let draft =
                 self.prepare_execution_context(issued.output().compiler_inputs(), private)?;
             timing.advance("finalize_native_target");
@@ -12280,24 +12275,7 @@ impl<'a> ExactProductAdmission<'a> {
             let projection = support.projection();
             let imports = self.source.consumed_home_adjacency();
             let target = self.source.generated_source_owner();
-            let private = private
-                .map(|receipt| {
-                    if &receipt.source != self.source.witness().source_sha256()
-                        || target.unit != "main"
-                    {
-                        return Err(failure(
-                            "private entry source differs from the actual generated stage",
-                        ));
-                    }
-                    let roots = imports.get(&target).ok_or_else(|| {
-                        failure("private target lacks its consumed source adjacency")
-                    })?;
-                    Ok(execution_evidence::PrivateExecutionRoot {
-                        receipt: Arc::clone(receipt),
-                        imports: roots.clone(),
-                    })
-                })
-                .transpose()?;
+            let origin = OriginalExecutionOrigin::from_output(self, &target, private)?;
             let inherited = self.context().as_ref();
             let consumed = imports
                 .keys()
@@ -12452,7 +12430,7 @@ impl<'a> ExactProductAdmission<'a> {
                 lexical,
                 target,
                 &required.into_iter().collect::<Vec<_>>(),
-                private,
+                origin,
             )
         })();
         timing.finish(result.is_ok());
@@ -17481,7 +17459,7 @@ impl ExactDeclarationContext {
             lexical,
             target,
             required_instance_owners,
-            None,
+            OriginalExecutionOrigin::Independent,
         )
     }
 
@@ -17526,7 +17504,7 @@ impl ExactDeclarationContext {
             lexical,
             target,
             required_instance_owners,
-            None,
+            OriginalExecutionOrigin::Independent,
         )?
         .context)
     }
@@ -17538,13 +17516,14 @@ impl ExactDeclarationContext {
         mut lexical: Vec<ExactLexicalNode>,
         target: ExactModuleIdentity,
         required_instance_owners: &[ExactModuleIdentity],
-        private: Option<execution_evidence::PrivateExecutionRoot>,
+        origin: OriginalExecutionOrigin,
     ) -> Result<OriginalExecutionDraft, CompileError> {
-        if let Some(root) = &private {
+        let private = origin.private_imports();
+        if let Some(imports) = private {
             if lexical.iter().any(|node| node.imports.contains(&target))
                 || !lexical
                     .iter()
-                    .any(|node| node.owner == target && node.imports == root.imports)
+                    .any(|node| node.owner == target && node.imports == imports)
             {
                 return Err(failure("private execution root is not a terminal source"));
             }
@@ -17597,7 +17576,7 @@ impl ExactDeclarationContext {
             .iter()
             .chain(std::iter::once(&target))
             .filter(|owner| private.is_none() || *owner != &target)
-            .chain(private.iter().flat_map(|root| root.imports.iter()))
+            .chain(private.into_iter().flatten())
             .filter(|owner| !interfaces.contains(*owner) || !selected.contains(owner))
             .cloned()
             .chain((private.is_none() && !canonical_target).then_some(target.clone()))
@@ -17626,9 +17605,12 @@ impl ExactDeclarationContext {
             let updated = context.owner.facts.lexical.replace(lexical)?;
             context = context.rebuild(|facts| facts.lexical = updated);
         }
-        let mut draft = OriginalExecutionDraft::new(context.finish()?, target, missing);
-        draft.private = private;
-        Ok(draft)
+        Ok(OriginalExecutionDraft::new(
+            context.finish()?,
+            target,
+            missing,
+            origin,
+        ))
     }
 
     /// Select original type evidence through the issuing compiler roles. Names
@@ -24317,7 +24299,7 @@ mod tests {
                         lexical.clone(),
                         target.clone(),
                         &dependencies,
-                        None,
+                        OriginalExecutionOrigin::Independent,
                     )
                 })
                 .unwrap();
@@ -24348,7 +24330,7 @@ mod tests {
                         lexical,
                         target.clone(),
                         &dependencies,
-                        None,
+                        OriginalExecutionOrigin::Independent,
                     )
                     .is_err(),
                     "source scope must not be pruned to conceal missing authority"
