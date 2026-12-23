@@ -552,25 +552,40 @@ fn recovered_roles_require_exact_authenticated_original_and_type_closure() {
         CompilerInputProjection::restore(&view, &selected.roles()).unwrap(),
         selected
     );
-    assert_eq!(
+    let issued = crate::declaration_context::issue_fixture_compiler_support(
+        selected.clone(),
+        view.clone(),
+        &mut offer_validation,
+    )
+    .unwrap();
+    let facts = issued.native_fact_owner();
+    let mut restore = |roles: &_, availability: &_| {
         CompilerSourceSupport::authenticate_recorded_rows(
-            view.clone(),
-            selected.recorded_roles(),
-            &Default::default(),
-            &Default::default(),
-            &mut offer_validation
+            issued.artifacts().clone(),
+            roles,
+            &facts.offers,
+            availability,
+            &mut offer_validation,
         )
-        .unwrap()
-        .recorded_rows(),
-        selected.recorded_roles()
+    };
+    // Full permissions can accompany either an unissued role projection or
+    // the original input's exact choices. Recovery must preserve that distinction.
+    assert_ne!(selected.recorded_roles(), &facts.roles);
+    for roles in [selected.recorded_roles(), &facts.roles] {
+        let restored = restore(roles, &facts.native_availability).unwrap();
+        assert_eq!(restored.projection(), &selected);
+        assert_eq!(restored.recorded_rows(), roles);
+    }
+    let mut incomplete = facts.native_availability.clone();
+    assert!(incomplete
+        .remove(&catalog.original(0, 0).descriptor.id)
+        .is_some());
+    assert!(
+        restore(&facts.roles, &incomplete).is_err(),
+        "retained offers cannot supply an omitted Original permission row"
     );
-    let mut misowned = selected.recorded_roles().clone();
-    let (selected_owner, role) = misowned
-        .iter()
-        .next()
-        .map(|(owner, role)| (owner.clone(), role.clone()))
-        .unwrap();
-    misowned.remove(&selected_owner);
+    let mut misowned = facts.roles.clone();
+    let role = misowned.remove(&owner(0)).unwrap();
     misowned.insert(
         ExactModuleIdentity {
             unit: "foreign_unit".into(),
@@ -579,14 +594,7 @@ fn recovered_roles_require_exact_authenticated_original_and_type_closure() {
         role,
     );
     assert!(
-        CompilerSourceSupport::authenticate_recorded_rows(
-            view.clone(),
-            &misowned,
-            &Default::default(),
-            &Default::default(),
-            &mut offer_validation
-        )
-        .is_err(),
+        restore(&misowned, &facts.native_availability).is_err(),
         "recorded roles are authenticated by their retained owner key"
     );
     for role in selected.roles() {
