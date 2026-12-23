@@ -43,25 +43,6 @@ fn dependent_product(
     )
 }
 
-fn source_import(
-    product: &CertifiedRecoveryProduct,
-    ordinal: u32,
-) -> crate::certified_products::PendingImportOwner {
-    let definitions =
-        crate::certified_products::original_native_group_definitions(product, ordinal)
-            .expect("fixture native import names an issued original group");
-    let binding = match &definitions.bindings()[0] {
-        tidepool_repr::execution_schema::Group::NonRecursive(binding) => binding,
-        tidepool_repr::execution_schema::Group::Recursive(bindings) => &bindings[0],
-    };
-    let binder = binding.identity.clone();
-    crate::certified_products::PendingImportOwner::Source {
-        owner: product.owner().clone(),
-        original_ordinal: ordinal,
-        binder,
-    }
-}
-
 // Observe the production scope writer with literal wire positions, independently
 // of request selection and certificate construction.
 fn wire_rows(request: &ExactCompilationRequest) -> BTreeMap<String, (Vec<u32>, Value)> {
@@ -75,7 +56,7 @@ fn wire_rows(request: &ExactCompilationRequest) -> BTreeMap<String, (Vec<u32>, V
     for row in fields[6].as_array().unwrap() {
         let [_, module, _, _, _, _, ordinals, _, mode, _, _] = row.as_array().unwrap().as_slice()
         else {
-            panic!("native row has ten fields")
+            panic!("native row has eleven fields")
         };
         let ordinals = ordinals
             .as_array()
@@ -1256,11 +1237,11 @@ fn replay_native_transport_history(
     assert_dependent_offer(produced.compiler_inputs().native_offers());
     // The actual physical cohort owns this new RetainedCore completion. Its
     // TYPE projection does not make a later Input cohort its current producer.
-    let mut observations = source_target_observations(&[(&dependent, 7)]);
-    let ReceiptImportOwner::Source { module_version, .. } = &mut observations[0].owner else {
-        unreachable!()
-    };
-    *module_version = None;
+    let observations = [source_target_observation(
+        &dependent,
+        7,
+        ReceiptSourceVersion::RetainedCore,
+    )];
     let prepared = prepared_target_fixture(&observations);
     let observed =
         AuthenticatedTargetImports::issue(&prepared, &observations, &validation.inventory).unwrap();

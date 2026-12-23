@@ -18983,34 +18983,93 @@ pub(crate) mod tests {
         .unwrap()
     }
 
+    fn complete_original_without_target_demand(
+        inventory: &crate::artifact_inventory::ArtifactInventory,
+        entry: &Arc<crate::artifact_inventory::ArtifactEntry>,
+    ) -> crate::artifact_inventory::CompilerSourceSupport {
+        use crate::artifact_inventory::{
+            CompilerInputProjection, CompilerSourceSupport, NativeArtifactDemand,
+        };
+        let available = inventory
+            .admit_shared_with_demand(
+                &inventory.empty_view(),
+                vec![entry.clone()],
+                NativeArtifactDemand::ScopeInterfaces,
+            )
+            .unwrap();
+        let projection =
+            CompilerInputProjection::from_issued_entries(std::slice::from_ref(entry)).unwrap();
+        let mut validation = PackageInterfaceValidation::default();
+        let physical = CertifiedSourceSelection::from_compiler_projection(
+            &projection,
+            &available.metadata_snapshot(),
+            &validation.inventory,
+        )
+        .unwrap();
+        let completed = crate::declaration_context::CapturedCompilerStage::issue(
+            physical,
+            &inventory.empty_view(),
+            vec![entry.clone()],
+            &mut validation,
+        )
+        .unwrap();
+        let support =
+            CompilerSourceSupport::close_complete_output(completed.compiler_inputs()).unwrap();
+        assert!(support.artifacts().selected_native_groups().is_empty());
+        support
+    }
+
+    fn source_import(product: &CertifiedRecoveryProduct, ordinal: u32) -> PendingImportOwner {
+        let group = product.original_native().group(ordinal).unwrap();
+        let [binder] = group.group.binders() else {
+            panic!("source import fixture requires one exact binder")
+        };
+        PendingImportOwner::Source {
+            owner: product.owner().clone(),
+            original_ordinal: ordinal,
+            binder: binder.clone(),
+        }
+    }
+
     fn source_target_observations(
-        sources: &[(&crate::recovery_artifacts::CertifiedRecoveryProduct, u32)],
+        sources: &[(&CertifiedRecoveryProduct, u32)],
     ) -> Vec<AcceptedGlobal> {
         sources
             .iter()
             .map(|(product, ordinal)| {
-                let definitions = original_native_group_definitions(product, *ordinal).unwrap();
-                let mut exports = definitions.export_contracts();
-                let contract = exports.next().unwrap().unwrap();
-                assert!(
-                    exports.next().is_none(),
-                    "source target fixture requires one exact export"
-                );
-                AcceptedGlobal {
-                    identity: contract.identity.clone(),
-                    rep: contract.rep,
-                    entry_signature: contract.entry_signature.cloned(),
-                    required_evaluated: contract.evaluated,
-                    owner: ReceiptImportOwner::Source {
-                        unit: product.owner().unit.clone(),
-                        module: product.owner().module.clone(),
-                        module_version: Some(product.owner().module_version.clone()),
-                        original_ordinal: *ordinal,
-                        binder: contract.identity.clone(),
-                    },
-                }
+                source_target_observation(product, *ordinal, ReceiptSourceVersion::Original)
             })
             .collect()
+    }
+
+    fn source_target_observation(
+        product: &CertifiedRecoveryProduct,
+        ordinal: u32,
+        version: ReceiptSourceVersion,
+    ) -> AcceptedGlobal {
+        let definitions = original_native_group_definitions(product, ordinal).unwrap();
+        let mut exports = definitions.export_contracts();
+        let contract = exports.next().unwrap().unwrap();
+        assert!(
+            exports.next().is_none(),
+            "source target fixture requires one exact export"
+        );
+        AcceptedGlobal {
+            identity: contract.identity.clone(),
+            rep: contract.rep,
+            entry_signature: contract.entry_signature.cloned(),
+            required_evaluated: contract.evaluated,
+            owner: ReceiptImportOwner::Source {
+                unit: product.owner().unit.clone(),
+                module: product.owner().module.clone(),
+                module_version: match version {
+                    ReceiptSourceVersion::Original => Some(product.owner().module_version.clone()),
+                    ReceiptSourceVersion::Fresh | ReceiptSourceVersion::RetainedCore => None,
+                },
+                original_ordinal: ordinal,
+                binder: contract.identity.clone(),
+            },
+        }
     }
 
     // This fixture constructs validated syntax, not target admission or grants.
@@ -23679,11 +23738,6 @@ pub(crate) mod tests {
 
     #[test]
     fn completed_new_product_request_preserves_input_group_permissions() {
-        let offer_operation = std::sync::Arc::new(
-            tidepool_repr::execution_schema::InventoryOperation::new(Default::default()),
-        );
-        let mut offer_validation =
-            crate::recovery_artifacts::PackageInterfaceValidation::with_inventory(offer_operation);
         use crate::artifact_inventory::{
             ArtifactEntry, ArtifactInventory, CompilerInputProjection, NativeGroupKey,
         };
@@ -23707,14 +23761,7 @@ pub(crate) mod tests {
         let fresh = fixture_finalized_product(
             original_groups_fixture_with_interface(
                 "RequestFresh",
-                vec![(
-                    3,
-                    vec![PendingImportOwner::Source {
-                        owner: dependency.owner().clone(),
-                        original_ordinal: 7,
-                        binder: testing::identity("RequestInput", "entry_7"),
-                    }],
-                )],
+                vec![(3, vec![source_import(&dependency, 7)])],
                 22,
                 &BTreeMap::new(),
                 b"RequestFresh interface".to_vec(),
@@ -23793,7 +23840,7 @@ pub(crate) mod tests {
                 let full_support = crate::declaration_context::issue_fixture_compiler_support(
                     projection.clone(),
                     full,
-                    &mut offer_validation,
+                    &mut PackageInterfaceValidation::default(),
                 )
                 .unwrap();
                 let selected = ordinals
@@ -23957,7 +24004,11 @@ pub(crate) mod tests {
                             .unwrap()
                             .is_some());
                         let mut validation = PackageInterfaceValidation::default();
-                        let observations = source_target_observations(&[(fresh, 3)]);
+                        let observations = [source_target_observation(
+                            fresh,
+                            3,
+                            ReceiptSourceVersion::RetainedCore,
+                        )];
                         let prepared = prepared_target_fixture(&observations);
                         let observed = AuthenticatedTargetImports::issue(
                             &prepared,
@@ -24054,11 +24105,6 @@ pub(crate) mod tests {
 
     #[test]
     fn completed_request_keeps_two_input_permissions_separate_from_fresh_outputs() {
-        let offer_operation = std::sync::Arc::new(
-            tidepool_repr::execution_schema::InventoryOperation::new(Default::default()),
-        );
-        let mut offer_validation =
-            crate::recovery_artifacts::PackageInterfaceValidation::with_inventory(offer_operation);
         use crate::artifact_inventory::{
             ArtifactBindingNode, ArtifactEntry, ArtifactInventory, CanonicalProducerIdentity,
             CompilerInputProjection, ExactArtifactSelection, NativeGroupKey,
@@ -24081,21 +24127,11 @@ pub(crate) mod tests {
                 producer.sha256(),
             )
         };
-        let import = |product: &crate::recovery_artifacts::CertifiedRecoveryProduct, ordinal| {
-            let mut binder =
-                testing::identity(&product.owner().module, &format!("entry_{ordinal}"));
-            binder.unit = product.owner().unit.clone();
-            PendingImportOwner::Source {
-                owner: product.owner().clone(),
-                original_ordinal: ordinal,
-                binder,
-            }
-        };
         let unused = product("UnusedRequestInput", 31, vec![(7, vec![])]);
         let baseline = product(
             "FixedRequestInput",
             32,
-            vec![(7, vec![]), (9001, vec![import(&unused, 7)])],
+            vec![(7, vec![]), (9001, vec![source_import(&unused, 7)])],
         );
         let required = product(
             "VariableRequestInput",
@@ -24110,8 +24146,8 @@ pub(crate) mod tests {
                 "FreshRequestOutput",
                 35,
                 vec![
-                    (7, vec![import(&baseline, 7)]),
-                    (9001, vec![import(&required, demanded)]),
+                    (7, vec![source_import(&baseline, 7)]),
+                    (9001, vec![source_import(&required, demanded)]),
                 ],
             );
             let products = recovered_witness_fixtures(&[
@@ -24137,6 +24173,7 @@ pub(crate) mod tests {
                     for extra_output in [false, true] {
                         histories += 1;
                         let inventory = ArtifactInventory::default();
+                        let mut offer_validation = PackageInterfaceValidation::default();
                         let full_baseline = inventory
                             .admit_shared(
                                 &inventory.empty_view(),
@@ -24293,6 +24330,7 @@ pub(crate) mod tests {
                             .native_availability(entries[0].descriptor.id)
                             .is_none());
                         let required_row = input.native_availability(entries[2].descriptor.id);
+                        assert_eq!(required_row.is_some(), grant_full || selected.is_some());
                         for ordinal in [7, 9001] {
                             assert_eq!(
                                 required_row
@@ -24360,8 +24398,11 @@ pub(crate) mod tests {
                                 .unwrap()
                                 .is_some());
                             let mut validation = PackageInterfaceValidation::default();
-                            let observations =
-                                source_target_observations(&[(&products[3].product, 9001)]);
+                            let observations = [source_target_observation(
+                                &products[3].product,
+                                9001,
+                                ReceiptSourceVersion::RetainedCore,
+                            )];
                             let prepared = prepared_target_fixture(&observations);
                             let observed = AuthenticatedTargetImports::issue(
                                 &prepared,
@@ -24382,10 +24423,26 @@ pub(crate) mod tests {
                         });
                         let expected = grant_full || selected == Some(demanded);
                         if !expected {
-                            assert!(matches!(result, Err(crate::CompileError::CompilerEvidence(error))
-    if matches!(*error, CertificationError::OriginalAvailability(ref refusal)
-        if refusal.owner == *products[2].product.owner() && refusal.original_ordinal == demanded)),
-                                "demanded={demanded} selected={selected:?} full={grant_full} extra={extra_output}");
+                            let Err(crate::CompileError::CompilerEvidence(error)) = &result else {
+                                panic!("expected compiler refusal for demand {demanded}, selection {selected:?}, extra={extra_output}: {:?}", result.as_ref().err());
+                            };
+                            // TYPE alone has no selected source version. A selected
+                            // Original can instead deny this particular ordinal.
+                            let required_owner = products[2].product.owner();
+                            match (selected, error.as_ref()) {
+                                (None, CertificationError::SourceOutsideCompilerSelection {
+                                    owner, requested_version, original_ordinal,
+                                }) => {
+                                    assert_eq!(owner, &entries[2].descriptor.owner);
+                                    assert_eq!(requested_version, &required_owner.module_version);
+                                    assert_eq!(*original_ordinal, demanded);
+                                }
+                                (Some(_), CertificationError::OriginalAvailability(refusal)) => {
+                                    assert_eq!(&refusal.owner, required_owner);
+                                    assert_eq!(refusal.original_ordinal, demanded);
+                                }
+                                _ => panic!("demanded={demanded} selected={selected:?} extra={extra_output}: {error:?}"),
+                            }
                         } else {
                             accepted += 1;
                             let completed = result.unwrap_or_else(|error| panic!(
@@ -24422,7 +24479,7 @@ pub(crate) mod tests {
                                 let [unit, module, _, _, _, _, ordinals, _, mode, _, _] =
                                     value.as_array().unwrap().as_slice()
                                 else {
-                                    panic!("native row has ten fields")
+                                    panic!("native row has eleven fields")
                                 };
                                 assert_eq!(unit.as_text(), Some("fixture"));
                                 let ordinals = ordinals
@@ -25457,9 +25514,8 @@ pub(crate) mod tests {
             NativeArtifactDemand,
         };
         use crate::declaration_context::{
-            issue_fixture_compiler_support, recover_fixture_compiler_support, ExactCompileContext,
-            ExactDeclarationContext, NativeTransportMode, OriginalCompilerInputs,
-            RequestNativeAvailability,
+            issue_fixture_compiler_support, ExactCompileContext, ExactDeclarationContext,
+            NativeTransportMode,
         };
         use crate::declaration_join::ExactModuleIdentity;
         use crate::CompileError;
@@ -25583,42 +25639,17 @@ pub(crate) mod tests {
                 .iter()
                 .all(|(owner, edge)| owner == &support_owner
                     && matches!(edge, ArtifactDependency::NativeGroup { .. })));
-            let support_view = inventory
-                .admit_shared_with_demand(
-                    &inventory.empty_view(),
-                    vec![support_entry.clone()],
-                    NativeArtifactDemand::ScopeInterfaces,
-                )
-                .unwrap();
-            let support_projection =
-                CompilerInputProjection::from_issued_entries(&[support_entry.clone()]).unwrap();
-            let support_source = issue_fixture_compiler_support(
-                support_projection,
-                support_view,
-                &mut offer_validation,
-            )
-            .unwrap();
-            let support_output = OriginalCompilerInputs::from_issued_support(&support_source);
-            let issued_view = support_output.issued_artifacts();
+            // The completed producer issues Full even with no execution demand.
+            // Reopening the same physical view as a checked input grants only its
+            // selected group roots, so both cases retain identical byte custody.
+            let completed = complete_original_without_target_demand(&inventory, &support_entry);
+            let issued_view = completed.artifacts();
             let issued_graph = issued_view.capture_graph_selection();
-            let empty_offer = support_source
-                .issue_native_offer(&support_entry.descriptor.owner, None, &mut offer_validation)
-                .unwrap();
-            let empty_rows = RequestNativeAvailability::issue_checked(
-                support_source.compiler_roles(),
-                &support_source.compiler_metadata(),
-                issued_view,
-                std::slice::from_ref(&empty_offer),
-            )
-            .unwrap();
-            let empty_support = recover_fixture_compiler_support(
-                support_output.role_projection().clone(),
+            let empty_support = issue_fixture_compiler_support(
+                completed.projection().clone(),
                 issued_view.clone(),
-                [empty_offer],
                 &mut offer_validation,
             )
-            .unwrap()
-            .retain_normalized_availability(&empty_rows)
             .unwrap()
             .for_source_owners(&BTreeSet::new())
             .unwrap();
@@ -25657,14 +25688,20 @@ pub(crate) mod tests {
                 .artifacts()
                 .selected_native_groups()
                 .is_empty());
-            let issued_support =
-                crate::artifact_inventory::CompilerSourceSupport::close_complete_output(
-                    &support_output,
-                )
-                .unwrap()
-                .for_source_owners(&BTreeSet::new())
-                .unwrap();
-            assert_eq!(issued_support.projection().roles().len(), 1);
+            let issued_support = completed.for_source_owners(&BTreeSet::new()).unwrap();
+            assert_eq!(issued_support.projection(), empty_support.projection());
+            assert_eq!(
+                issued_support.artifacts().capture_graph_selection(),
+                empty_graph
+            );
+            assert_eq!(
+                issued_support
+                    .native_availability()
+                    .snapshot_facts()
+                    .unwrap()[&support_entry.descriptor.id]
+                    .mode,
+                NativeTransportMode::Full
+            );
             for (label, support, expected) in [
                 ("empty", empty_support, false),
                 ("issued", issued_support, true),
@@ -25809,23 +25846,11 @@ pub(crate) mod tests {
                 }
                 if !expected {
                     let ordinal = required_edges[0].0;
-                    let definitions =
-                        original_native_group_definitions(output_product, ordinal).unwrap();
-                    let mut exports = definitions.export_contracts();
-                    let contract = exports.next().unwrap().unwrap();
-                    let observations = vec![AcceptedGlobal {
-                        identity: contract.identity.clone(),
-                        rep: contract.rep,
-                        entry_signature: contract.entry_signature.cloned(),
-                        required_evaluated: contract.evaluated,
-                        owner: ReceiptImportOwner::Source {
-                            unit: output_product.owner().unit.clone(),
-                            module: output_product.owner().module.clone(),
-                            module_version: Some(output_product.owner().module_version.clone()),
-                            original_ordinal: ordinal,
-                            binder: contract.identity.clone(),
-                        },
-                    }];
+                    let observations = [source_target_observation(
+                        output_product,
+                        ordinal,
+                        ReceiptSourceVersion::RetainedCore,
+                    )];
                     let prepared = prepared_target_fixture(&observations);
                     let mut validation = PackageInterfaceValidation::default();
                     let observed = AuthenticatedTargetImports::issue(
@@ -26179,19 +26204,10 @@ pub(crate) mod tests {
             95,
             vec![(7, vec![]), (9001, vec![]), (42, vec![]), (43, vec![])],
         );
-        let mut binder = testing::identity("ObligationBaseline", "entry_7");
-        binder.unit = dependency.owner().unit.clone();
         let fresh = product(
             "ObligationFresh",
             96,
-            vec![(
-                3,
-                vec![PendingImportOwner::Source {
-                    owner: dependency.owner().clone(),
-                    original_ordinal: 7,
-                    binder,
-                }],
-            )],
+            vec![(3, vec![source_import(&dependency, 7)])],
         );
         let mut products = vec![dependency, fresh];
         products.extend((0..siblings).map(|index| {
@@ -26370,7 +26386,11 @@ pub(crate) mod tests {
                 .unwrap()
                 .is_some());
             let mut validation = PackageInterfaceValidation::default();
-            let observations = source_target_observations(&[(fresh, 3)]);
+            let observations = [source_target_observation(
+                fresh,
+                3,
+                ReceiptSourceVersion::RetainedCore,
+            )];
             let prepared = prepared_target_fixture(&observations);
             let observed =
                 AuthenticatedTargetImports::issue(&prepared, &observations, &validation.inventory)
@@ -28086,7 +28106,7 @@ pub(crate) mod tests {
             crate::recovery_artifacts::PackageInterfaceValidation::with_inventory(offer_operation);
         use crate::artifact_inventory::{
             ArtifactEntry, ArtifactInventory, CanonicalProducerIdentity, CompilerInputProjection,
-            NativeArtifactDemand, NativeGroupKey,
+            NativeGroupKey,
         };
         use crate::declaration_context::{
             ExactCompileContext, ExactDeclarationContext, OriginalCompilerInputs,
@@ -28184,34 +28204,8 @@ pub(crate) mod tests {
                         .unwrap()[8],
                     value_array([value_text("issued-groups"), value_array([])])
                 );
-                let available = inventory
-                    .admit_shared_with_demand(
-                        &inventory.empty_view(),
-                        vec![entry.clone()],
-                        NativeArtifactDemand::ScopeInterfaces,
-                    )
-                    .unwrap();
-                let physical = CertifiedSourceSelection::from_compiler_projection(
-                    &projection,
-                    &available.metadata_snapshot(),
-                    &PackageInterfaceValidation::default().inventory,
-                )
-                .unwrap();
-                let completed = crate::declaration_context::CapturedCompilerStage::issue(
-                    physical,
-                    &inventory.empty_view(),
-                    vec![entry.clone()],
-                    &mut crate::recovery_artifacts::PackageInterfaceValidation::default(),
-                )
-                .unwrap();
-                let private = completed.compiler_inputs();
-                let support =
-                    crate::artifact_inventory::CompilerSourceSupport::close_complete_output(
-                        &private,
-                    )
-                    .unwrap();
+                let support = complete_original_without_target_demand(&inventory, &entry);
                 let view = support.artifacts().clone();
-                assert!(view.selected_native_groups().is_empty());
                 full_support = Some(support);
                 view
             } else {
