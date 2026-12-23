@@ -44,6 +44,20 @@ fn identity(rows: &BindingRows, own: ArtifactSelectionId) -> ArtifactSelectionId
 }
 
 impl ScopeProofV3 {
+    /// Issued rows are sorted by source, target and edge label.
+    pub(super) fn outgoing(
+        &self,
+        node: ArtifactBindingNode,
+    ) -> impl Iterator<Item = (ArtifactBindingNode, &ArtifactDependency)> {
+        let start = self
+            .dependencies
+            .partition_point(|(from, _, _)| *from < node);
+        self.dependencies[start..]
+            .iter()
+            .take_while(move |(from, _, _)| *from == node)
+            .map(|(_, target, label)| (*target, label))
+    }
+
     pub fn scope_dependencies(&self) -> BTreeSet<ArtifactSelectionId> {
         crate::host_work::record_host_work(
             crate::host_work::HostWorkCounter::ScopeProofDependencyEdgeVisit,

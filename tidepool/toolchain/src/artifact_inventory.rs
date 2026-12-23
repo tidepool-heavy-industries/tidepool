@@ -3631,42 +3631,26 @@ struct SelectedInterfaces {
     interfaces: BTreeMap<ExactModuleIdentity, ArtifactId>,
 }
 
-/// A value extension may append new interface rows without revisiting existing
-/// native decisions only when their exact issuing bindings cannot be replaced.
-enum ValueInterfaceAdmission {
-    Append(CheckedValueInterfaceAppend),
-    General {
-        projection: CompilerInputProjection,
-        entries: Vec<Arc<ArtifactEntry>>,
-        reason: ValueInterfaceGeneralAdmission,
-    },
-}
-
-enum ValueInterfaceGeneralAdmission {
-    RetainedOwner(ExactModuleIdentity),
-    UnselectedRepeat(ArtifactId),
-    MissingNamespaceBinding(ArtifactId),
-    DifferentRequirementBindings(ArtifactId),
-}
-
+/// Only the submitted batch can introduce a new TYPE binding. All other
+/// references are exact, borrowed from the issuing compiler support.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
 enum ValueInterfaceTarget {
     Selected(ArtifactBinding),
-    Appended(ArtifactId),
+    Batch(ArtifactId),
 }
 
-/// Prepared by the inventory from one already-admitted compiler support owner.
-/// Existing scopes and roots stay with `parent`; only `entries` acquire rows.
+struct ValueInterfaceRow {
+    entry: Arc<ArtifactEntry>,
+    dependencies: BTreeSet<ValueInterfaceTarget>,
+}
+
+/// Only changed rows and their batch-local users acquire a new scope.
 struct CheckedValueInterfaceAppend {
     parent: ArtifactView,
-    projection: CompilerInputProjection,
-    entries: BTreeMap<ArtifactId, Arc<ArtifactEntry>>,
-    repeated: BTreeMap<ArtifactId, Arc<ArtifactEntry>>,
-    dependencies: BTreeMap<ArtifactId, BTreeSet<ValueInterfaceTarget>>,
+    changes: BTreeMap<ArtifactId, ValueInterfaceRow>,
 }
 
 struct AppendedValueInterfaces {
-    projection: CompilerInputProjection,
     artifacts: ArtifactView,
     selected: BTreeMap<ExactModuleIdentity, (ArtifactBinding, Arc<ArtifactEntry>)>,
 }
@@ -3674,89 +3658,73 @@ struct AppendedValueInterfaces {
 impl CheckedValueInterfaceAppend {
     fn issue(self) -> Result<AppendedValueInterfaces, CompileError> {
         let inventory = self.parent.inventory().clone();
-        let mut state = inventory.0.lock().expect("inventory lock");
-        let mut payloads = self.repeated;
-        for (id, entry) in self.entries {
-            payloads.insert(id, state.canonicalize(entry)?);
-        }
         let provisional = ArtifactSelectionId([0; 32]);
-        let node = |id, selection| {
+        let local = |artifact| {
             InventoryNodeKey::Artifact(ArtifactBinding {
-                artifact: id,
-                selection,
+                artifact,
+                selection: provisional,
             })
         };
-        let rows: BTreeMap<InventoryNodeKey, BTreeSet<(InventoryNodeKey, ArtifactDependency)>> =
-            self.dependencies
-                .iter()
-                .map(|(id, edges)| {
-                    (
-                        node(*id, provisional),
-                        edges
-                            .iter()
-                            .map(|target| {
-                                let target = match target {
-                                    ValueInterfaceTarget::Selected(binding) => {
-                                        InventoryNodeKey::Artifact(*binding)
-                                    }
-                                    ValueInterfaceTarget::Appended(id) => node(*id, provisional),
-                                };
-                                (target, ArtifactDependency::Interface)
-                            })
-                            .collect(),
-                    )
-                })
-                .collect();
-        let witness = ScopeProofV3::issue(&rows, provisional).map(Arc::new);
-        let mut namespace = self.parent.namespace();
-        let mut roots = Vec::new();
-        if let Some(proof) = &witness {
-            for id in self.dependencies.keys() {
-                let binding = ArtifactBinding {
-                    artifact: *id,
-                    selection: proof.selection,
-                };
-                namespace.insert(*id, binding);
-                roots.push(InventoryNodeKey::Artifact(binding));
-            }
-        }
-        let selected = payloads
-            .values()
-            .map(|entry| {
-                (
-                    entry.descriptor.owner.clone(),
-                    (namespace[&entry.descriptor.id], Arc::clone(entry)),
-                )
+        let rows = self
+            .changes
+            .iter()
+            .map(|(id, row)| {
+                let dependencies = row
+                    .dependencies
+                    .iter()
+                    .map(|target| {
+                        let target = match target {
+                            ValueInterfaceTarget::Selected(binding) => {
+                                InventoryNodeKey::Artifact(*binding)
+                            }
+                            ValueInterfaceTarget::Batch(id) => local(*id),
+                        };
+                        (target, ArtifactDependency::Interface)
+                    })
+                    .collect();
+                (local(*id), dependencies)
             })
             .collect();
-        let unchanged = roots.is_empty()
-            && payloads.iter().all(|(id, entry)| {
-                self.parent
-                    .lease
-                    .payloads
-                    .get(id)
-                    .is_some_and(|previous| Arc::ptr_eq(previous, entry))
-            });
-        if unchanged {
+        let Some(proof) = ScopeProofV3::issue(&rows, provisional) else {
             return Ok(AppendedValueInterfaces {
-                projection: self.projection,
                 artifacts: self.parent,
-                selected,
+                selected: BTreeMap::new(),
             });
+        };
+        let selection = proof.selection;
+        let mut state = inventory.0.lock().expect("inventory lock");
+        let mut payloads = BTreeMap::new();
+        let mut selected = BTreeMap::new();
+        let mut roots = Vec::with_capacity(self.changes.len());
+        for (id, row) in self.changes {
+            let binding = ArtifactBinding {
+                artifact: id,
+                selection,
+            };
+            let entry = state.canonicalize(row.entry)?;
+            selected.insert(
+                entry.descriptor.owner.clone(),
+                (binding, Arc::clone(&entry)),
+            );
+            payloads.insert(id, entry);
+            roots.push(InventoryNodeKey::Artifact(binding));
         }
         let prepared = scope_proof::prepare_issued_install(
             &state,
-            witness.map(ImmutableScopeProofRef::from_issued),
+            [ImmutableScopeProofRef::from_issued(Arc::new(proof))],
         )?;
         scope_proof::install(&mut state, prepared);
         let parents = vec![Arc::clone(&self.parent.lease)];
-        let selection = selection_snapshot_for_lease(&state, &namespace, &roots, &[], &parents);
+        let mut snapshot = extend_selection_snapshot(&state, &roots, &[], &parents);
         drop(state);
-        let introduced = self.dependencies.keys().copied().collect();
+        for (binding, _) in selected.values() {
+            snapshot.namespace.insert(binding.artifact, *binding);
+        }
+        let introduced = payloads.keys().copied().collect();
         let lease = ViewLease::from_admission(
             roots,
             ViewDraft {
-                selection,
+                selection: Arc::new(snapshot),
                 inventory,
                 parents,
                 issuing_payloads: payloads,
@@ -3765,10 +3733,8 @@ impl CheckedValueInterfaceAppend {
             },
             introduced,
         );
-        let artifacts = ArtifactView::from_custody(lease);
         Ok(AppendedValueInterfaces {
-            projection: self.projection,
-            artifacts,
+            artifacts: ArtifactView::from_custody(lease),
             selected,
         })
     }
@@ -4746,19 +4712,20 @@ impl ArtifactInventory {
         })
     }
 
-    /// Classify the transition before issuing any new binding. A collision uses
-    /// general admission; invalid facts remain errors rather than fallback.
+    /// Plan a simultaneous value declaration from the actual selected TYPE
+    /// bindings. Retaining another version in physical custody cannot select it.
     fn prepare_value_interface_append(
         &self,
         source: &CompilerSourceSupport,
         entries: Vec<Arc<ArtifactEntry>>,
-    ) -> Result<ValueInterfaceAdmission, CompileError> {
+    ) -> Result<CheckedValueInterfaceAppend, CompileError> {
         let parent = source.artifacts();
         if !Arc::ptr_eq(&self.0, &parent.lease.inventory.0) {
             return Err(failure("value interface belongs to another inventory"));
         }
+        let batch = CompilerInputProjection::from_issued_entries(&entries)?;
         let mut incoming = BTreeMap::new();
-        for entry in &entries {
+        for entry in entries {
             if !matches!(
                 &entry.payload,
                 ArtifactPayload::Interface(_, JoinedInterfaceRole::ValueInterface)
@@ -4767,157 +4734,155 @@ impl ArtifactInventory {
                     "value extension requires a certified value interface",
                 ));
             }
-            if let Some(previous) = incoming.insert(entry.descriptor.id, Arc::clone(entry)) {
-                if previous != *entry {
-                    return Err(metadata_conflict::refusal(&previous, entry));
+            let id = entry.descriptor.id;
+            // Requirements are not part of the interface ID. Equal bytes must
+            // still agree with every earlier acquisition of this certificate.
+            let entry = match parent.lease.payloads.get(&id).or_else(|| incoming.get(&id)) {
+                Some(held) => ArtifactEntry::retain_identical(held, &entry)?,
+                None => entry,
+            };
+            incoming.insert(id, entry);
+        }
+
+        let selected =
+            |owner: &ExactModuleIdentity| -> Result<Option<ArtifactBinding>, CompileError> {
+                let Some(row) = source.world_primary_type_row(owner) else {
+                    return Ok(None);
+                };
+                let expected = *row.interface_binding;
+                let selected = parent
+                    .lease
+                    .selection
+                    .namespace
+                    .get(&expected.artifact)
+                    .copied();
+                if selected != Some(expected) {
+                    return Err(admission_failure(
+                        ArtifactInventoryFailure::CheckedValueTypeBindingMismatch {
+                            owner: owner.clone(),
+                            expected,
+                            selected,
+                        },
+                    ));
                 }
+                Ok(Some(expected))
+            };
+
+        let mut reused = BTreeMap::new();
+        for (owner, role) in batch.snapshot_roles() {
+            if let Some(prior) = source.projection().snapshot_roles().get(owner) {
+                CompilerInputProjection::choose_role(owner, prior, role)?;
+                let binding = selected(owner)?
+                    .ok_or_else(|| failure("selected value lacks its TYPE binding"))?;
+                if binding.artifact != role.interface() || prior.original().is_some() {
+                    return Err(failure(
+                        "value certificate differs from its acquired TYPE role",
+                    ));
+                }
+                reused.insert(binding.artifact, binding);
             }
         }
-        let issued = CompilerInputProjection::from_issued_entries(&entries)?;
-        let projection = source.projection().merge(&issued)?;
-        let mut reason = None;
-        let mut appended = BTreeMap::new();
-        let mut repeated = BTreeMap::new();
-        let mut targets = BTreeMap::new();
+
+        let mut rows = BTreeMap::new();
+        let mut users = BTreeMap::<ArtifactId, Vec<ArtifactId>>::new();
+        let mut changed = Vec::new();
         for (id, entry) in &incoming {
-            if let Some(previous) = parent.lease.payloads.get(id) {
-                // Requirements are not part of the value payload ID. Repeated
-                // bytes cannot replace a previously issued dependency row.
-                let merged = ArtifactEntry::retain_identical(previous, entry)?;
-                if source
-                    .projection()
-                    .snapshot_roles()
-                    .get(&entry.descriptor.owner)
-                    .is_some_and(|role| role.interface() == *id)
-                {
-                    if let Some(binding) = parent.lease.selection.namespace.get(id) {
-                        targets.insert(
-                            entry.descriptor.owner.clone(),
-                            ValueInterfaceTarget::Selected(*binding),
-                        );
-                        repeated.insert(*id, merged);
-                        continue;
-                    }
-                }
-                reason.get_or_insert(ValueInterfaceGeneralAdmission::UnselectedRepeat(*id));
-            } else if parent.lease.has_acquired_owner(&entry.descriptor.owner) {
-                // Hidden canonical/native children can lack compiler roles.
-                // A projection-only freshness check cannot exclude them.
-                reason.get_or_insert_with(|| {
-                    ValueInterfaceGeneralAdmission::RetainedOwner(entry.descriptor.owner.clone())
-                });
-            } else {
-                appended.insert(*id, Arc::clone(entry));
-                targets.insert(
-                    entry.descriptor.owner.clone(),
-                    ValueInterfaceTarget::Appended(*id),
-                );
-            }
-        }
-        if let Some(reason) = reason {
-            return Ok(ValueInterfaceAdmission::General {
-                projection,
-                entries,
-                reason,
-            });
-        }
-        let mut dependencies = BTreeMap::new();
-        for (id, entry) in &incoming {
-            let mut row = BTreeSet::new();
-            let requirements = entry
+            crate::host_work::checkpoint()?;
+            let mut dependencies = BTreeSet::new();
+            for required in entry
                 .requirements
                 .iter()
                 .chain(entry.interface_seals.keys())
-                .collect::<BTreeSet<_>>();
-            for required in requirements {
-                let target = match targets.get(required) {
-                    Some(target) => *target,
-                    None => {
-                        let binding = source
-                            .projection()
-                            .snapshot_roles()
-                            .get(required)
-                            .and_then(|role| {
-                                parent.lease.selection.namespace.get(&role.interface())
-                            })
-                            .copied();
-                        let Some(binding) = binding else {
-                            // A closed support may still require namespace
-                            // finalization. Its existing checked path selects
-                            // that binding; this append never guesses one.
-                            if source.projection().snapshot_roles().contains_key(required) {
-                                return Ok(ValueInterfaceAdmission::General {
-                                    projection,
-                                    entries,
-                                    reason: ValueInterfaceGeneralAdmission::MissingNamespaceBinding(
-                                        source.projection().snapshot_roles()[required].interface(),
-                                    ),
-                                });
-                            }
-                            return Err(admission_failure(
-                                ArtifactInventoryFailure::MissingDependency {
-                                    artifact: *id,
-                                    dependent: entry.descriptor.owner.clone(),
-                                    required: required.clone(),
-                                    dependency: ArtifactDependency::Interface,
-                                },
-                            ));
-                        };
-                        ValueInterfaceTarget::Selected(binding)
+                .collect::<BTreeSet<_>>()
+            {
+                let (target, payload) = if let Some(role) = batch.snapshot_roles().get(required) {
+                    let child = role.interface();
+                    if entry.requirements.binary_search(required).is_ok() {
+                        users.entry(child).or_default().push(*id);
                     }
+                    (ValueInterfaceTarget::Batch(child), &incoming[&child])
+                } else {
+                    let binding = selected(required)?.ok_or_else(|| {
+                        admission_failure(ArtifactInventoryFailure::MissingDependency {
+                            artifact: *id,
+                            dependent: entry.descriptor.owner.clone(),
+                            required: required.clone(),
+                            dependency: ArtifactDependency::Interface,
+                        })
+                    })?;
+                    let payload = parent
+                        .lease
+                        .payloads
+                        .get(&binding.artifact)
+                        .ok_or_else(|| failure("selected value dependency lacks TYPE custody"))?;
+                    (ValueInterfaceTarget::Selected(binding), payload)
                 };
-                let target_entry = match target {
-                    ValueInterfaceTarget::Selected(binding) => {
-                        &parent.lease.payloads[&binding.artifact]
-                    }
-                    ValueInterfaceTarget::Appended(id) => &incoming[&id],
-                };
-                entry.validate_interface_seal(required, target_entry)?;
-                if entry.requirements.contains(required) {
-                    row.insert(target);
+                entry.validate_interface_seal(required, payload)?;
+                if entry.requirements.binary_search(required).is_ok() {
+                    dependencies.insert(target);
                 }
             }
-            if appended.contains_key(id) {
-                dependencies.insert(*id, row);
-            } else {
-                let ValueInterfaceTarget::Selected(binding) = targets[&entry.descriptor.owner]
-                else {
-                    unreachable!("repeated value has its selected binding")
-                };
-                let expected = row
+            if let Some(binding) = reused.get(id) {
+                let node = InventoryNodeKey::Artifact(*binding);
+                let proof = parent
+                    .lease
+                    .selection
+                    .scopes
+                    .get(&binding.selection)
+                    .ok_or_else(|| failure("selected value lacks its issuing scope"))?
+                    .proof();
+                let expected = dependencies
                     .iter()
-                    .map(|target| match target {
-                        ValueInterfaceTarget::Selected(target) => Some((
-                            InventoryNodeKey::Artifact(*target),
-                            ArtifactDependency::Interface,
-                        )),
-                        ValueInterfaceTarget::Appended(_) => None,
+                    .map(|target| {
+                        let binding = match target {
+                            ValueInterfaceTarget::Selected(binding) => *binding,
+                            ValueInterfaceTarget::Batch(id) => *reused.get(id)?,
+                        };
+                        Some((
+                            InventoryNodeKey::Artifact(binding),
+                            &ArtifactDependency::Interface,
+                        ))
                     })
                     .collect::<Option<BTreeSet<_>>>();
-                let state = self.0.lock().expect("inventory lock");
-                let actual = state
-                    .outgoing(InventoryNodeKey::Artifact(binding))
-                    .map(|(target, edge)| (target, edge.clone()))
-                    .collect::<BTreeSet<_>>();
-                drop(state);
-                if expected.as_ref() != Some(&actual) {
-                    return Ok(ValueInterfaceAdmission::General {
-                        projection,
-                        entries,
-                        reason: ValueInterfaceGeneralAdmission::DifferentRequirementBindings(*id),
-                    });
+                if proof.nodes.binary_search(&node).is_err() {
+                    return Err(failure("selected value lies outside its issuing scope"));
+                }
+                if !expected.is_some_and(|row| proof.outgoing(node).eq(row)) {
+                    changed.push(*id);
                 }
             }
+            rows.insert(
+                *id,
+                ValueInterfaceRow {
+                    entry: Arc::clone(entry),
+                    dependencies,
+                },
+            );
         }
-        Ok(ValueInterfaceAdmission::Append(
-            CheckedValueInterfaceAppend {
-                parent: parent.clone(),
-                projection,
-                entries: appended,
-                repeated,
-                dependencies,
-            },
-        ))
+
+        // A rebound child invalidates only its submitted users. Removing
+        // each reuse candidate once handles cycles without a topological order.
+        while let Some(id) = changed.pop() {
+            if reused.remove(&id).is_some() {
+                changed.extend(users.remove(&id).unwrap_or_default());
+            }
+        }
+        rows.retain(|id, _| !reused.contains_key(id));
+        for row in rows.values_mut() {
+            row.dependencies = std::mem::take(&mut row.dependencies)
+                .into_iter()
+                .map(|target| match target {
+                    ValueInterfaceTarget::Batch(id) if reused.contains_key(&id) => {
+                        ValueInterfaceTarget::Selected(reused[&id])
+                    }
+                    _ => target,
+                })
+                .collect();
+        }
+        Ok(CheckedValueInterfaceAppend {
+            parent: parent.clone(),
+            changes: rows,
+        })
     }
 
     /// The compiler-role owner supplies the exact namespace before adding
@@ -6847,6 +6812,19 @@ fn selection_snapshot_for_lease(
     custody: &[ArtifactBindingNode],
     parents: &[Arc<ViewLease>],
 ) -> Arc<ExactSelectionSnapshot> {
+    let mut snapshot = extend_selection_snapshot(state, roots, custody, parents);
+    replace_snapshot_namespace(&mut snapshot, namespace);
+    Arc::new(snapshot)
+}
+
+/// Inherit the first parent's namespace. A caller issuing only new bindings
+/// can apply that delta directly to the persistent map.
+fn extend_selection_snapshot(
+    state: &InventoryState,
+    roots: &[InventoryNodeKey],
+    custody: &[ArtifactBindingNode],
+    parents: &[Arc<ViewLease>],
+) -> ExactSelectionSnapshot {
     use crate::host_work::{HostWorkBatch, HostWorkCounter::*};
     let mut work = HostWorkBatch::new([
         ScopeProofWalkVisit,
@@ -6883,7 +6861,6 @@ fn selection_snapshot_for_lease(
             }
         }
     }
-    replace_snapshot_namespace(&mut snapshot, namespace);
     for root in roots {
         if !snapshot.roots.contains_key(root) {
             snapshot.roots.insert(*root, ());
@@ -6914,7 +6891,7 @@ fn selection_snapshot_for_lease(
         pending.extend(proof.direct_ancestors().iter().copied());
         snapshot.scopes.insert(scope, proof);
     }
-    Arc::new(snapshot)
+    snapshot
 }
 
 /// A consuming target chooses its own execution roots. Prior selections remain
@@ -12056,17 +12033,28 @@ mod tests {
         for view in [&broad, &canonical_only] {
             let source = CompilerSourceSupport::empty().retain_custody(view).unwrap();
             assert!(!source.projection().snapshot_roles().contains_key(&owner));
-            let incoming = Arc::new(ArtifactEntry::interface(
-                value.interface().clone(),
-                JoinedInterfaceRole::ValueInterface,
-                vec![],
-            ));
+            assert!(source.artifacts().has_observed_owner(&owner));
+            let historical = source.artifacts().artifact_ids();
             ACQUIRED_OWNER_INDEX_QUERIES.with(|count| count.set(0));
-            assert!(
-                matches!(source.artifacts().inventory().prepare_value_interface_append(&source, vec![incoming]).unwrap(),
-                ValueInterfaceAdmission::General { reason: ValueInterfaceGeneralAdmission::RetainedOwner(ref hidden), .. } if hidden == &owner)
+            let selected = source
+                .admit_value_interfaces(std::slice::from_ref(&value))
+                .unwrap();
+            assert_eq!(ACQUIRED_OWNER_INDEX_QUERIES.with(|count| count.get()), 0);
+            assert_eq!(
+                selected
+                    .compiler_primary_input(&owner)
+                    .unwrap()
+                    .unwrap()
+                    .interface()
+                    .artifact,
+                value.artifact_id()
             );
-            assert_eq!(ACQUIRED_OWNER_INDEX_QUERIES.with(|count| count.get()), 1);
+            assert!(selected
+                .compiler_roles()
+                .original_selection(&owner)
+                .is_none());
+            let acquired = selected.artifacts().artifact_ids();
+            assert!(historical.iter().all(|id| acquired.contains(id)));
         }
         let source = CompilerSourceSupport::empty()
             .retain_custody(&without_owner)
@@ -12153,18 +12141,12 @@ mod tests {
                     let actual = view.lease.acquired_owner_counts.iter().map(|(owner, counts)| (owner.clone(), *counts)).collect::<BTreeMap<_, _>>();
                     proptest::prop_assert_eq!(actual, acquired_owner_oracle(view));
                     let candidate = step % initial;
-                    let value = acquired_owner_value(&format!("Initial{candidate}"));
-                    let source = CompilerSourceSupport::empty().retain_custody(view).unwrap();
                     let owner = ExactModuleIdentity { unit: "unit".into(), module: format!("Initial{candidate}") };
                     let census = acquired_owner_oracle(view);
                     let acquired = census.get(&owner).is_some_and(AcquiredOwnerCounts::has_observed);
                     let home = census.get(&owner).is_some_and(AcquiredOwnerCounts::has_home);
                     proptest::prop_assert_eq!(view.lease.has_home_acquired_owner(&owner), home);
-                    let entry = Arc::new(ArtifactEntry::interface(value.interface().clone(), JoinedInterfaceRole::ValueInterface, vec![]));
-                    let admission = source.artifacts().inventory().prepare_value_interface_append(&source, vec![entry]).unwrap();
-                    proptest::prop_assert_eq!(matches!(admission, ValueInterfaceAdmission::General {
-                        reason: ValueInterfaceGeneralAdmission::RetainedOwner(_), ..
-                    }), acquired);
+                    proptest::prop_assert_eq!(view.has_observed_owner(&owner), acquired);
                 }
             }
             eprintln!("acquired-owner-history initial={initial} restrict_retain_fork_append={operations:?} dropped={dropped} surviving={}", views.len());
@@ -12227,21 +12209,21 @@ mod tests {
             .retain_custody(&replaced)
             .unwrap();
         let value = acquired_owner_value("AcquiredAgain");
-        let entry = Arc::new(ArtifactEntry::interface(
-            value.interface().clone(),
-            JoinedInterfaceRole::ValueInterface,
-            vec![],
-        ));
-        assert!(matches!(
-            source
-                .artifacts()
-                .inventory()
-                .prepare_value_interface_append(&source, vec![entry])
-                .unwrap(),
-            ValueInterfaceAdmission::General {
-                reason: ValueInterfaceGeneralAdmission::RetainedOwner(_),
-                ..
-            }
+        let selected = source
+            .admit_value_interfaces(std::slice::from_ref(&value))
+            .unwrap();
+        assert_eq!(
+            selected
+                .compiler_primary_input(&owner)
+                .unwrap()
+                .unwrap()
+                .interface()
+                .artifact,
+            value.artifact_id()
+        );
+        assert!(Arc::ptr_eq(
+            &selected.artifacts().lease.payloads[&id],
+            &replacement
         ));
         let empty = replaced.select_roots(vec![]).unwrap();
         assert!(!empty.lease.has_acquired_owner(&owner));
