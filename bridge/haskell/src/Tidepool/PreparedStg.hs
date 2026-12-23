@@ -15,7 +15,8 @@ module Tidepool.PreparedStg
   , HomeUnitFailure(..), acquireHomeUnit, pmHomeUnit, validateHomeUnits
   , prepareModule, PreparedModuleTask, acquirePreparedModule, runPreparedModuleTask
   , PreparedSiteEnvironment, resolvePreparedSiteEnvironment, preparedSiteDependenciesMatch, preparedSiteDependenciesEquivalent
-  , acquirePreparedModuleWithSiteEnvironment, prepareModuleWithSiteEnvironment, acquireDriverModule
+  , acquirePreparedModuleWithSiteEnvironment, prepareModuleWithSiteEnvironment
+  , SourcePreparation(..), preparedSourcePreparation, acquireSourceModule
   , PrivateDriver, tidyPrivateDriver, privateDriverGuts, privateDriverInstanceOwners, acquirePrivateDriver
   , RecoveredModuleInput(..)
   , RecoveredModuleFailure(..)
@@ -42,6 +43,7 @@ module Tidepool.PreparedStg
   , preparedComponentModules, preparedComponentVersion, includesPreparedComponents, preparedComponentInterfaceBody, capturePreparedPackageInterfaces, validatePreparedComponents
   ) where
 
+import Control.Applicative ((<|>))
 import Control.Exception
   ( Exception, SomeAsyncException, SomeException, displayException, fromException
   , throwIO, try, evaluate )
@@ -296,7 +298,7 @@ prepareModule env location siblings finalized =
 prepareModuleWithSiteEnvironment :: PreparedSiteEnvironment -> HscEnv -> ModLocation
   -> Map String Id -> FinalizedModule -> IO PreparedModule
 prepareModuleWithSiteEnvironment environment env location siblings finalized =
-  acquireDriverModule environment env location siblings finalized >>= runPreparedModuleTask
+  acquireDirectModule (Just environment) env location siblings finalized >>= runPreparedModuleTask
 
 -- | Acquired under the selected compiler context. The task retains typed
 -- lowering inputs. Its resolver stays lazy for modules needing no nominal
@@ -314,9 +316,20 @@ acquirePreparedModuleWithSiteEnvironment :: PreparedSiteEnvironment -> HscEnv ->
   -> Map String Id -> FinalizedModule -> IO PreparedModuleTask
 acquirePreparedModuleWithSiteEnvironment = acquireCompleteHome . Just
 
-acquireDriverModule :: PreparedSiteEnvironment -> HscEnv -> ModLocation
+-- Generated drivers and importable sources may have identical source and
+-- dependency fingerprints. Their preparation contracts are still distinct.
+data SourcePreparation = ReusableHome | GeneratedDriver deriving (Eq)
+
+preparedSourcePreparation :: PreparedModule -> Maybe SourcePreparation
+preparedSourcePreparation prepared = case (pmCoverage prepared,preparedRoster prepared) of
+  (CompleteSourceModule,CompleteHomeRoster{}) -> Just ReusableHome
+  (CompleteSourceModule,OriginalRoster) -> Just GeneratedDriver
+  _ -> Nothing
+
+acquireSourceModule :: SourcePreparation -> PreparedSiteEnvironment -> HscEnv -> ModLocation
   -> Map String Id -> FinalizedModule -> IO PreparedModuleTask
-acquireDriverModule = acquireDirectModule . Just
+acquireSourceModule ReusableHome = acquirePreparedModuleWithSiteEnvironment
+acquireSourceModule GeneratedDriver = acquireDirectModule . Just
 
 acquireDirectModule :: Maybe PreparedSiteEnvironment -> HscEnv -> ModLocation
   -> Map String Id -> FinalizedModule -> IO PreparedModuleTask
@@ -549,7 +562,7 @@ acquireHome :: Maybe PreparedSiteEnvironment -> HscEnv -> ModLocation -> Map Str
   -> HomeExtent -> IO PreparedModuleTask
 acquireHome sites env location imported extent = do
   let (plan,workers,bindings) = case extent of
-        EntireHome home -> (home,IncludeConstructorWorkers,cg_binds guts)
+        EntireHome home -> (home,IncludeConstructorWorkers,cg_binds (finalizedTidyGuts (homePlanOriginal home)))
         OneUnit (HomeWorkers home) -> (home,IncludeConstructorWorkers,[])
         OneUnit (HomeBindings home component) ->
           (home,OmitConstructorWorkers,IntMap.elems (fatComponentBindings component))
@@ -1060,6 +1073,15 @@ homeLowering :: HomeSharing -> OriginalLowering
 homeLowering PrivateHomes = IndependentOriginal
 homeLowering (SharedHomes _ strategy _ _) = strategy
 
+-- Two acquisitions of one original may have independent GHC allocations.
+-- After sharing STG, the receiver still supplies the declaring entry facts.
+attachHomeEntries :: FinalizedModule -> PreparedModule -> IO PreparedModule
+attachHomeEntries original prepared = case preparedExpectedEntries prepared of
+  HomeEntries previous
+    | sameFinalizedInterfaceOwner original previous -> pure prepared
+    | otherwise -> evaluate prepared {preparedExpectedEntries=HomeEntries original}
+  _ -> throwIO (HomeUnitOwnerMismatch (pmModule prepared))
+
 data HomeSupport = HomeSupport !HomePlan !(HomeUnit -> IO (PreparedBodyReuse, PreparedModuleTask))
 
 supportPlan :: HomeSupport -> HomePlan
@@ -1190,7 +1212,6 @@ prepareHomeSupport sites env location siblings cache sharing plan selected local
       ready body = PreparedModuleTask (pmIdentityResolver body) (pure body)
       alternatives part (HomePreparation _ units) =
         maybe [] Sites.orderedAlternatives (Map.lookup part units)
-      admit prepared = evaluate prepared {preparedExpectedEntries=HomeEntries original}
       -- A sibling has its own resolver even for an identical canonical key.
       -- Re-establish the receiver's type syntax and site carrier before use.
       borrow _ _ [] = pure Nothing
@@ -1200,7 +1221,7 @@ prepareHomeSupport sites env location siblings cache sharing plan selected local
         case rebound of
           Nothing -> borrow key part rest
           Just prepared -> do
-            current <- admit prepared
+            current <- attachHomeEntries original prepared
             unless disabled $ do
               keep key part current
               accept (ReboundOriginal token current)
@@ -1240,7 +1261,7 @@ prepareHomeSupport sites env location siblings cache sharing plan selected local
                     Just version -> do
                       let strategy = if disabled then IndependentOriginal else homeLowering sharing
                       issued <- lowerOriginal strategy (SelectedHome version part) sites siblings task
-                      body <- admit issued
+                      body <- attachHomeEntries original issued
                       keep version part body
                       pure body
             pure (observation,PreparedModuleTask resolver lower)
@@ -1299,16 +1320,21 @@ newPreparedOriginalTaskPreparer env cache inherit versionFor recover = do
     strategy <- maybe (pure IndependentOriginal) (inherit (OriginalReceiver env siteEnvironment siblings)) key
     alternatives <- maybe (pure Sites.emptyOrderedAlternatives) (\version -> fromMaybe Sites.emptyOrderedAlternatives . lookupOwnerEntry owner version
       <$> readMVar (cachedOriginalModules cache)) key
-    let previous = (,) <$> key <*> ((\(PreparedOriginalAlternative original _ _) -> original)
-          <$> listToMaybe (Sites.orderedAlternatives alternatives))
-        hit = listToMaybe [prepared | PreparedOriginalAlternative _ prepared _ <- Sites.orderedAlternatives alternatives
+    let rows = [(issued,prepared) | PreparedOriginalAlternative issued prepared _ <-
+          Sites.orderedAlternatives alternatives]
+        hit = listToMaybe [row | row@(_,prepared) <- rows
           , preparedSiteDependenciesMatch siteEnvironment siblings prepared]
+        -- Choose the declaring module and body together. Another alternative
+        -- may use the same original version with different site evidence.
+        previous = (,) <$> key <*> (fst <$> (hit <|> listToMaybe rows))
     original <- recover owner previous
     case original of
       Nothing -> pure Nothing
       Just (version,admitted) -> case hit of
-        Just prepared | not disabled ->
-          pure (Just (admitted,PreparedBodyReused,PreparedModuleTask (pmIdentityResolver prepared) (pure prepared)))
+        Just (issued,prepared)
+          | not disabled, key == Just version
+          , sameFinalizedInterfaceOwner issued (admittedOriginalModule admitted) ->
+            pure (Just (admitted,PreparedBodyReused,PreparedModuleTask (pmIdentityResolver prepared) (pure prepared)))
         _ -> do
           originalModule <- evaluate (admittedOriginalModule admitted)
           task@(PreparedModuleTask resolver _) <- acquirePreparedModuleWithSiteEnvironment siteEnvironment env
@@ -1320,6 +1346,7 @@ newPreparedOriginalTaskPreparer env cache inherit versionFor recover = do
                        | otherwise = strategy
           pure (Just (admitted,observation,PreparedModuleTask resolver $ do
             prepared <- lowerOriginal lowering (FullOriginal version) siteEnvironment siblings task
+              >>= attachHomeEntries originalModule
             allocation <- evaluate prepared >>= makeStableName
             modifyMVar_ (cachedOriginalModules cache)
               (pure . insertOriginalAlternative (originalVersionOwner version) version

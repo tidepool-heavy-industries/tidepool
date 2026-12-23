@@ -327,7 +327,8 @@ import Tidepool.PreparedRecovery
   ( PackageExpansions, emptyPackageExpansions, PackageExpansionWork, newPackageExpansionWork
   , freezePackageExpansions, rebasePackageExpansions )
 import Tidepool.PreparedStg (PackagePreparationContext, newPackagePreparationContext, packagePreparationEnvironment, samePackagePreparationContext,
-  PreparedBodySnapshot, freezePreparedBodyCache, thawPreparedBodyCache, restrictPreparedBodySnapshot, certifiedBodySnapshot, packagePreparedBodySnapshot, PreparedModule, PreparedModuleTask, pmModule, preparedUsesSiteAuthority, resolvePreparedSiteEnvironment, preparedSiteDependenciesMatch, preparedSiteDependenciesEquivalent, acquirePreparedModuleWithSiteEnvironment, acquireDriverModule, runPreparedModuleTask
+  PreparedBodySnapshot, freezePreparedBodyCache, thawPreparedBodyCache, restrictPreparedBodySnapshot, certifiedBodySnapshot, packagePreparedBodySnapshot, PreparedModule, PreparedModuleTask, pmModule, preparedUsesSiteAuthority, resolvePreparedSiteEnvironment, preparedSiteDependenciesMatch, preparedSiteDependenciesEquivalent, runPreparedModuleTask
+  , SourcePreparation(..), preparedSourcePreparation, acquireSourceModule
   , PrivateDriver, tidyPrivateDriver, privateDriverGuts, privateDriverInstanceOwners, acquirePrivateDriver
   , HomeSharing(..), HomeOffer(..), HomeSupport, HomeSource(..), prepareSourceHome, certifyHomePreparation, pmHasOriginalRoster, pmCoverage, PreparedCoverage(..)
   , ActiveOriginals, newActiveOriginals, OriginalLowering(IndependentOriginal), shareOriginalLowering
@@ -9219,12 +9220,18 @@ runCompileCycle selection cycleState retained incarnation timing requestIdentity
                 current <- getSession
                 known <- liftIO (readIORef preparedSiblingsRef)
                 liftIO (acquireFrozen siteEnvironment current known loaded)
+              -- A declaration uses a generated checking template but publishes
+              -- an importable original. Only the driver has transient code.
+              sourcePreparation owner
+                | owner == targetOwner
+                , let purpose = pvPurpose completedVariant
+                , isJust (generatedRecipe purpose)
+                , originalPurpose purpose /= OriginalDeclarationCompile = GeneratedDriver
+                | otherwise = ReusableHome
               acquireFrozen siteEnvironment current known loaded =
                 withFrozenSource current known loaded $ \env location siblings original ->
-                  let generated = ms_mod (loadedSummary loaded) == targetOwner
-                        && isJust (generatedRecipe (pvPurpose completedVariant))
-                      acquire = if generated then acquireDriverModule else acquirePreparedModuleWithSiteEnvironment
-                  in acquire siteEnvironment env location siblings original
+                  acquireSourceModule (sourcePreparation (ms_mod (loadedSummary loaded)))
+                    siteEnvironment env location siblings original
               withFrozenSource :: HscEnv -> Map.Map String Id -> LoadedModule
                 -> (HscEnv -> ModLocation -> Map.Map String Id -> FinalizedModule -> IO a) -> IO a
               withFrozenSource current known loaded use =
@@ -9311,8 +9318,10 @@ runCompileCycle selection cycleState retained incarnation timing requestIdentity
                 freezeSiblings env observations private
                 siteEnvironment <- liftIO (resolvePreparedSiteEnvironment env)
                 siblings <- liftIO (readIORef preparedSiblingsRef)
-                let preparedNormallyReusable _ product' = preparedSiteDependenciesMatch
-                      siteEnvironment siblings (productPrepared product')
+                let preparedNormallyReusable _ product' =
+                      let body = productPrepared product'
+                      in preparedSourcePreparation body == Just (sourcePreparation (pmModule body))
+                        && preparedSiteDependenciesMatch siteEnvironment siblings body
                     preparedReusable entry product' = not bodyReuseDisabled
                       && preparedNormallyReusable entry product'
                 selectedVersions <- liftIO (readIORef selectedVersionsRef)
@@ -12394,8 +12403,10 @@ mergeSourceVersion incoming previous
       | otherwise = previous
     addProduct existing product'
       | not (preparedSiteDependenciesEquivalent (productPrepared product') (productPrepared product')) = existing
-      | any (preparedSiteDependenciesEquivalent (productPrepared product') . productPrepared) existing = existing
+      | any (equivalent (productPrepared product') . productPrepared) existing = existing
       | otherwise = existing ++ [product']
+    equivalent a b = preparedSourcePreparation a == preparedSourcePreparation b
+      && preparedSiteDependenciesEquivalent a b
 
 preferOriginalVersion :: CompletedOriginalVersion -> CompletedOriginalVersion -> CompletedOriginalVersion
 preferOriginalVersion = mergeInLatestEpoch completedOriginalEpoch mergeOriginalRecovery
