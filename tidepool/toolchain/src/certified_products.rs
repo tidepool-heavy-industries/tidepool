@@ -1317,18 +1317,24 @@ pub(crate) fn reconcile_ordinary_package_interfaces(
     Ok(inherited)
 }
 
-/// A group whose retained globals still need an exact live binding or native
-/// export owner. Runtime resolves those through its binding table or owning
-/// machine's export ledger before constructing `CertifiedGroup`. Immutable
-/// decoded payloads are shared when request contexts append native groups.
+/// One authenticated HOME fragment at a particular stage of import resolution.
+/// Origin describes how this occurrence arrived, outside the immutable identity.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct PendingCertifiedGroup {
+pub struct ProductGroup<Import> {
     origin: ProductOrigin,
     owner: CachedHomeOwner,
     group: Arc<ProjectedGroup>,
-    imports: Arc<[PendingImportOwner]>,
+    imports: Arc<[Import]>,
     site_metadata: Option<Arc<TypedSiteCompanion>>,
 }
+
+/// Retained globals still require a live binding or native export owner.
+/// Runtime supplies those through its binding table or machine export ledger.
+pub type PendingCertifiedGroup = ProductGroup<PendingImportOwner>;
+
+/// Local facts authenticated from the receipt, before resolving any external
+/// group against a selected dependency graph.
+pub(crate) type AuthenticatedOriginalGroup = ProductGroup<ReceiptImportOwner>;
 
 /// Candidate rows and their exact original descriptors share one certification owner.
 #[derive(Clone)]
@@ -2380,20 +2386,43 @@ pub(crate) struct SelectedNativeImportsComparison {
     pub(crate) original_imports_equal: bool,
 }
 
+impl<Import> ProductGroup<Import> {
+    pub fn origin(&self) -> ProductOrigin {
+        self.origin
+    }
+
+    pub fn owner(&self) -> &CachedHomeOwner {
+        &self.owner
+    }
+
+    pub fn group(&self) -> &ProjectedGroup {
+        &self.group
+    }
+
+    pub fn imports(&self) -> &[Import] {
+        &self.imports
+    }
+
+    /// When an edge has been resolved, its selected destination is checked
+    /// separately from the underlying code and typed sites.
+    fn same_authenticated_group<Other>(&self, other: &ProductGroup<Other>) -> bool {
+        self.owner == other.owner
+            && self.site_metadata == other.site_metadata
+            && (Arc::ptr_eq(&self.group, &other.group) || self.group == other.group)
+    }
+
+    /// A recovered fragment can also be prepared from retained Core. Neither
+    /// acquisition can replace an already issued live occurrence.
+    pub(crate) fn same_immutable_product(&self, other: &Self) -> bool
+    where
+        Import: PartialEq,
+    {
+        self.same_authenticated_group(other)
+            && (Arc::ptr_eq(&self.imports, &other.imports) || self.imports == other.imports)
+    }
+}
+
 impl PendingCertifiedGroup {
-    fn same_authenticated_group(&self, original: &AuthenticatedOriginalGroup) -> bool {
-        self.origin == original.origin
-            && self.owner == original.owner
-            && self.site_metadata == original.site_metadata
-            && (Arc::ptr_eq(&self.group, &original.group) || self.group == original.group)
-    }
-
-    /// Flat source and product censuses may share immutable evidence across
-    /// occurrences. This comparison cannot authorize exchanging issued rows.
-    pub(crate) fn same_immutable_product(&self, other: &Self) -> bool {
-        self.same_issuance(other) || self == other
-    }
-
     pub(crate) fn same_issuance(&self, other: &Self) -> bool {
         self.origin == other.origin
             && self.owner == other.owner
@@ -2414,21 +2443,6 @@ impl PendingCertifiedGroup {
         }
     }
 
-    pub fn origin(&self) -> ProductOrigin {
-        self.origin
-    }
-    pub fn owner(&self) -> &CachedHomeOwner {
-        &self.owner
-    }
-
-    pub fn group(&self) -> &ProjectedGroup {
-        &self.group
-    }
-
-    pub fn imports(&self) -> &[PendingImportOwner] {
-        &self.imports
-    }
-
     pub fn into_parts(self) -> (CachedHomeOwner, ProjectedGroup, Vec<PendingImportOwner>) {
         (
             self.owner,
@@ -2436,17 +2450,6 @@ impl PendingCertifiedGroup {
             self.imports.to_vec(),
         )
     }
-}
-
-/// Complete local product facts authenticated from original bytes and headers.
-/// External group dependencies remain declarative until contextual admission.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct AuthenticatedOriginalGroup {
-    origin: ProductOrigin,
-    owner: CachedHomeOwner,
-    group: Arc<ProjectedGroup>,
-    imports: Arc<[ReceiptImportOwner]>,
-    site_metadata: Option<Arc<TypedSiteCompanion>>,
 }
 
 #[cfg(test)]
@@ -2457,21 +2460,6 @@ thread_local! {
 }
 
 impl AuthenticatedOriginalGroup {
-    pub(crate) fn owner(&self) -> &CachedHomeOwner {
-        &self.owner
-    }
-    pub(crate) fn origin(&self) -> ProductOrigin {
-        self.origin
-    }
-
-    pub(crate) fn group(&self) -> &ProjectedGroup {
-        &self.group
-    }
-
-    pub(crate) fn imports(&self) -> &[ReceiptImportOwner] {
-        &self.imports
-    }
-
     /// The caller has checked this group's selected dependency closure.
     fn admitted(&self, witness: &OriginalNativeWitness) -> CertResult<PendingCertifiedGroup> {
         #[cfg(test)]
@@ -2492,7 +2480,7 @@ impl AuthenticatedOriginalGroup {
         product
             .original_native()
             .group(self.group.original_ordinal())
-            .is_some_and(|issued| self == issued)
+            .is_some_and(|issued| self.same_immutable_product(issued))
     }
 
     fn source_imports(
@@ -21092,6 +21080,55 @@ pub(crate) mod tests {
             drop(retained);
             assert!(weak.upgrade().is_none());
             eprintln!("original_membership_history owners=2 groups={} overlay_calls={overlay_calls} recovered=2", ordinals.len());
+        }
+    }
+
+    #[test]
+    fn fragment_identity_survives_reacquisition_without_substituting_live_issuance() {
+        let product = fixture_finalized_product(
+            original_witness_fixture(
+                "Acquired",
+                Some(PendingImportOwner::Retained {
+                    identity: testing::identity("Value", "x"),
+                    generation: 71,
+                }),
+                1,
+                &BTreeMap::new(),
+            ),
+            [1; 32],
+        );
+        let native = product.original_native();
+        let original = native.group(7).unwrap();
+        let pending = original.admitted(native).unwrap();
+        assert!(authenticates_original_native_group(&product, 7, &pending));
+
+        for origin in [ProductOrigin::RetainedCore, ProductOrigin::Fresh] {
+            let mut current = original.clone();
+            current.origin = origin;
+            assert_ne!(current.origin, original.origin);
+            assert!(current.matches_original(&product));
+            let mut selected = current.admitted(native).unwrap();
+            assert!(selected.same_authenticated_group(original));
+            assert!(selected.same_immutable_product(&pending));
+            assert!(!selected.same_issuance(&pending));
+            assert!(!authenticates_original_native_group(&product, 7, &selected));
+
+            // Reacquisition may change provenance. Changing even one import
+            // changes the fragment's link evidence.
+            let ReceiptImportOwner::Retained { generation, .. } =
+                &mut Arc::make_mut(&mut current.imports)[0]
+            else {
+                panic!("expected retained import")
+            };
+            *generation += 1;
+            assert!(!current.matches_original(&product));
+            let PendingImportOwner::Retained { generation, .. } =
+                &mut Arc::make_mut(&mut selected.imports)[0]
+            else {
+                panic!("expected retained import")
+            };
+            *generation += 1;
+            assert!(!selected.same_immutable_product(&pending));
         }
     }
 
