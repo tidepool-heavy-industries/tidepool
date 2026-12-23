@@ -17,9 +17,10 @@ module Tidepool.NativeOriginalCensus
   ) where
 
 import Codec.CBOR.Decoding
-import Codec.CBOR.Encoding
+  ( Decoder, TokenType(TypeNull), decodeBool, decodeNull, peekTokenType
+  , decodeBytesCanonical, decodeListLenCanonical, decodeStringCanonical
+  , decodeWordCanonical, decodeWord64Canonical )
 import Codec.CBOR.Read (deserialiseFromBytes)
-import Codec.CBOR.Write (toStrictByteString)
 import Control.Monad (replicateM, unless, when, zipWithM)
 import Data.ByteString qualified as BS
 import Data.ByteString.Lazy qualified as BL
@@ -176,17 +177,6 @@ data ImportOwner
   | OriginalBindingImport String String (BS.ByteString,BS.ByteString) (BS.ByteString,BS.ByteString)
   deriving (Eq, Show)
 
-data ParsedCensus = ParsedCensus
-  { parsedCoverage :: !Coverage
-  , parsedOwner :: !HomeOwner
-  , parsedGroups :: ![NativeGroupObservation]
-  , parsedSources :: ![HomeOwner]
-  , parsedPackages :: !InterfaceSeals
-  , parsedExecutionSource :: !(Maybe String)
-  , parsedRequirements :: !InterfaceSeals
-  , parsedCanonicalCertificate :: !(Maybe String)
-  }
-
 readOriginalNativeCensus :: FilePath -> String -> IO OriginalNativeCensus
 readOriginalNativeCensus = readOriginalNativeCensusWith (\path bound -> readFileAtMost path (bound + 1))
 
@@ -203,12 +193,16 @@ decodeOriginalNativeCensusBody expectedSha body = do
   either fail pure (checkArtifactSeal expectedSha body)
   let bytes = artifactBytes body
   when (BS.length bytes > censusByteLimit) (fail "native original census exceeds 32 MiB")
-  case deserialiseFromBytes decodeCensus (BL.fromStrict bytes) of
-    Left failure -> fail ("invalid native original census: " ++ show failure)
-    Right (remaining, parsed) -> do
-      unless (BL.null remaining && encodeCensus parsed == bytes)
-        (fail "native original census must be canonical CBOR with no trailing bytes")
-      pure (project parsed)
+  decodeFrame "native original census" decodeCensus bytes
+
+-- Each CBOR frame must end exactly at its declared boundary. The grammar
+-- uses only canonical definite-length values, booleans and null. Check each
+-- token at ingress and check table ordering before constructing any map.
+decodeFrame :: MonadFail m => String -> (forall s. Decoder s a) -> BS.ByteString -> m a
+decodeFrame label decoder bytes = case deserialiseFromBytes decoder (BL.fromStrict bytes) of
+  Right (remaining, result) | BL.null remaining -> pure result
+  Left failure -> fail ("invalid " ++ label ++ ": " ++ show failure)
+  _ -> fail ("trailing bytes in " ++ label)
 
 censusByteLimit :: Int
 censusByteLimit = 32 * 1024 * 1024
@@ -216,23 +210,17 @@ censusByteLimit = 32 * 1024 * 1024
 censusVersion :: Word
 censusVersion = 9
 
-decodeCensus :: Decoder s ParsedCensus
+decodeCensus :: Decoder s OriginalNativeCensus
 decodeCensus = do
   array 4
   magic <- text
-  version <- decodeWord
+  version <- decodeWordCanonical
   unless (magic == "TPHOMEOWNERS" && version == censusVersion) (fail "unsupported TPHOMEOWNERS certificate")
-  header <- decodeBytes
-  leaves <- vector 65536 decodeBytes
-  nested (decodeHeader leaves) header
+  header <- decodeBytesCanonical
+  leaves <- vector 65536 decodeBytesCanonical
+  decodeFrame "native header" (decodeHeader leaves) header
 
-nested :: (forall r. Decoder r a) -> BS.ByteString -> Decoder s a
-nested decoder bytes = case deserialiseFromBytes decoder (BL.fromStrict bytes) of
-  Right (remaining, result) | BL.null remaining -> pure result
-  Left err -> fail (show err)
-  _ -> fail "trailing native fragment evidence"
-
-decodeHeader :: [BS.ByteString] -> Decoder s ParsedCensus
+decodeHeader :: [BS.ByteString] -> Decoder s OriginalNativeCensus
 decodeHeader leaves = do
   array 8
   owner <- homeOwner
@@ -243,20 +231,24 @@ decodeHeader leaves = do
     _ -> fail "invalid HOME coverage"
   sources <- vector 65536 homeOwner
   packages <- interfaceSeals 4096
-  executionSource <- optional nonzeroDigest
+  _ <- optional nonzeroDigest -- execution-source seal
   requirements <- interfaceSeals 65536
   canonical <- optional nonzeroDigest
   edges <- vector 65536 (array 2 >> ((,) <$> decodeU32 <*> vector 65536 decodeImportOwner))
   unless (length leaves == length edges) (fail "native fragment roster")
-  groups <- zipWithM (\edge -> nested (nativeGroup edge)) edges leaves
-  validateParsed owner groups sources packages requirements
-  pure (ParsedCensus coverage owner groups sources packages executionSource requirements canonical)
+  groups <- zipWithM (\edge -> decodeFrame "native fragment" (nativeGroup edge)) edges leaves
+  observed <- indexGroups owner groups sources packages requirements
+  pure OriginalNativeCensus
+    { censusCoverage = coverage, censusOwner = owner
+    , censusGroups = groups, censusObservedGroups = observed
+    , censusRequirements = requirements, censusCanonicalCertificate = canonical
+    , censusSourceOwners = sources }
 
 nativeGroup :: (Word,[ImportOwner]) -> Decoder s NativeGroupObservation
 nativeGroup (selected, imports) = do
   array 5
   ordinal <- decodeU32
-  digestBytes <- decodeBytes
+  digestBytes <- decodeBytesCanonical
   unless (ordinal == selected && BS.length digestBytes == 32)
     (fail "native fragment identity")
   binders <- vector 65536 identity
@@ -267,11 +259,14 @@ nativeGroup (selected, imports) = do
   let globals = zipWith ($) slots imports
       exact = ExactOriginalGroup ordinal binders
         [(nativeIdentity global, requiresDefinition global) | global <- globals]
-  NativeGroupObservation exact globals digestBytes <$> optional decodeBytes
+  sites <- optional decodeBytesCanonical
+  pure NativeGroupObservation
+    { nativeGroupExact = exact, nativeGroupGlobals = globals
+    , groupBodyDigest = digestBytes, groupSites = sites }
 
 decodeImportOwner :: Decoder s ImportOwner
 decodeImportOwner = do
-  count <- decodeListLen
+  count <- decodeListLenCanonical
   tag <- text
   case (tag, count) of
     ("source", 6) -> do
@@ -283,7 +278,7 @@ decodeImportOwner = do
       case version of
         Just value -> pure (SourceImport unit moduleName value ordinal binder)
         Nothing -> fail "stored home source owner lacks its module version"
-    ("retained", 3) -> RetainedImport <$> identity <*> decodeWord64
+    ("retained", 3) -> RetainedImport <$> identity <*> decodeWord64Canonical
     ("package", 5) -> PackageImport <$> text <*> text <*> digest <*> identity
     ("original-binding", 5) -> OriginalBindingImport <$> text <*> text <*> artifactBinding <*> artifactBinding
     _ -> fail "invalid native import owner tag or arity"
@@ -292,7 +287,7 @@ artifactBinding :: Decoder s (BS.ByteString,BS.ByteString)
 artifactBinding = array 2 >> ((,) <$> bindingDigest <*> bindingDigest)
   where
     bindingDigest = do
-      value <- decodeBytes
+      value <- decodeBytesCanonical
       unless (BS.length value == 32) (fail "invalid native artifact binding digest width")
       pure value
 
@@ -327,14 +322,14 @@ strictlyIncreasing values = and (zipWith (<) values (drop 1 values))
 identity :: Decoder s SymbolIdentity
 identity = do
   array 5
-  SymbolIdentity <$> (T.pack <$> text) <*> (T.pack <$> text) <*> (T.pack <$> text)
-    <*> (T.pack <$> text) <*> optional (T.pack <$> text)
+  SymbolIdentity <$> decodeStringCanonical <*> decodeStringCanonical <*> decodeStringCanonical
+    <*> decodeStringCanonical <*> optional decodeStringCanonical
 
 runtimeRep :: Decoder s RuntimeRep
 runtimeRep = do
   array 2
   tag <- text
-  bits <- decodeWord
+  bits <- decodeWordCanonical
   case (tag, bits) of
     ("void", 0) -> pure VoidRep
     ("lifted", 0) -> pure LiftedRefRep
@@ -359,18 +354,18 @@ decodeSignature = do
     _ -> fail "invalid native signature result contract"
   pure (Signature arguments contract)
 
-validateParsed :: HomeOwner -> [NativeGroupObservation] -> [HomeOwner] -> InterfaceSeals
-  -> InterfaceSeals -> Decoder s ()
-validateParsed owner groups sources packages requirements = do
+indexGroups :: HomeOwner -> [NativeGroupObservation] -> [HomeOwner] -> InterfaceSeals
+  -> InterfaceSeals -> Decoder s (Map.Map Word NativeGroupObservation)
+indexGroups owner groups sources packages requirements = do
   let ownerKey (unit, moduleName, _, _, _) = (unit, moduleName)
       sourceKey (unit, moduleName, version, _, _) = (unit, moduleName, version)
-      ordinals = map nativeGroupOrdinal groups
+      observed = Map.fromList [(nativeGroupOrdinal group,group) | group <- groups]
       binders = concatMap nativeGroupBinders groups
       sourceKeys = map sourceKey sources
       ownerBinders = Set.fromList binders
       sourceMap = Map.fromDistinctAscList (zip sourceKeys sources)
       (ownerUnit, ownerModule, _, _, _) = owner
-  unless (length ordinals == Set.size (Set.fromList ordinals))
+  unless (length groups == Map.size observed)
     (fail "duplicate native group ordinal")
   unless (all (not . null . nativeGroupBinders) groups
       && all (\binder ->
@@ -387,6 +382,7 @@ validateParsed owner groups sources packages requirements = do
   unless (sourceUses == Map.keysSet sourceMap && packageUses == Map.keysSet packages)
     (fail "unused or missing native source/package owner witness")
   mapM_ (validateGlobal sourceMap packages) globals
+  pure observed
 
 validateGlobal :: Map.Map (String, String, String) HomeOwner
   -> InterfaceSeals -> NativeGlobal -> Decoder s ()
@@ -413,19 +409,6 @@ validateGlobal sources packages global = case nativeImportOwner global of
         (fail "native package global disagrees with its owner")
       Nothing -> fail "native package global lacks its owner declaration"
 
-project :: ParsedCensus -> OriginalNativeCensus
-project parsed =
-  let groups = parsedGroups parsed
-  in OriginalNativeCensus
-  { censusCoverage = parsedCoverage parsed
-  , censusOwner = parsedOwner parsed
-  , censusGroups = groups
-  , censusObservedGroups = Map.fromList [(nativeGroupOrdinal group,group) | group <- groups]
-  , censusRequirements = parsedRequirements parsed
-  , censusCanonicalCertificate = parsedCanonicalCertificate parsed
-  , censusSourceOwners = parsedSources parsed
-  }
-
 requiresDefinition :: NativeGlobal -> Bool
 requiresDefinition global = case nativeImportOwner global of
   SourceImport{} -> True
@@ -433,109 +416,21 @@ requiresDefinition global = case nativeImportOwner global of
   RetainedImport{} -> False
   OriginalBindingImport{} -> True
 
-encodeCensus :: ParsedCensus -> BS.ByteString
-encodeCensus parsed = toStrictByteString $ encodeListLen 4
-  <> encodeString "TPHOMEOWNERS" <> encodeWord censusVersion
-  <> encodeBytes (toStrictByteString header)
-  <> encodeList (map (encodeBytes . toStrictByteString . encodeFragment) (parsedGroups parsed))
-  where
-    header = encodeListLen 8
-      <> encodeHome (parsedOwner parsed)
-      <> encodeString (case parsedCoverage parsed of
-           Complete -> "complete"
-           Selected -> "selected")
-      <> encodeList (map encodeHome (parsedSources parsed))
-      <> encodeInterfaceSeals (parsedPackages parsed)
-      <> encodeMaybe encodeText (parsedExecutionSource parsed)
-      <> encodeInterfaceSeals (parsedRequirements parsed)
-      <> encodeMaybe encodeText (parsedCanonicalCertificate parsed)
-      <> encodeList (map encodeEdges (parsedGroups parsed))
-    encodeEdges group = encodeListLen 2 <> encodeWord (nativeGroupOrdinal group)
-      <> encodeList (map (encodeImport . nativeImportOwner) (nativeGroupGlobals group))
-    encodeFragment group = encodeListLen 5
-      <> encodeWord (nativeGroupOrdinal group)
-      <> encodeBytes (groupBodyDigest group)
-      <> encodeList (map encodeIdentity (nativeGroupBinders group))
-      <> encodeList (map encodeSlot (nativeGroupGlobals group))
-      <> encodeMaybe encodeBytes (groupSites group)
-    encodeSlot global = encodeListLen 4 <> encodeIdentity (nativeIdentity global)
-      <> encodeRep (nativeRep global) <> maybe encodeNull encodeSignature (nativeSignature global)
-      <> encodeBool (nativeEvaluated global)
-
-encodeImport :: ImportOwner -> Encoding
-encodeImport owner = case owner of
-  SourceImport unit moduleName version ordinal binder -> encodeListLen 6 <> encodeString "source"
-    <> encodeText unit <> encodeText moduleName <> encodeText version
-    <> encodeWord (fromIntegral ordinal) <> encodeIdentity binder
-  RetainedImport binder generation -> encodeListLen 3 <> encodeString "retained"
-    <> encodeIdentity binder <> encodeWord64 generation
-  PackageImport unit moduleName sha binder -> encodeListLen 5 <> encodeString "package"
-    <> encodeText unit <> encodeText moduleName <> encodeText sha <> encodeIdentity binder
-  OriginalBindingImport unit moduleName interface original -> encodeListLen 5 <> encodeString "original-binding"
-    <> encodeText unit <> encodeText moduleName <> encodeBinding interface <> encodeBinding original
-  where
-    encodeBinding (artifact,selection) = encodeListLen 2 <> encodeBytes artifact <> encodeBytes selection
-
-encodeHome :: HomeOwner -> Encoding
-encodeHome (unit, moduleName, version, interfaceSha, productSha) = encodeListLen 5
-  <> encodeText unit <> encodeText moduleName <> encodeText version
-  <> encodeText interfaceSha <> encodeText productSha
-
-encodeInterfaceSeals :: InterfaceSeals -> Encoding
-encodeInterfaceSeals seals = encodeListLen (fromIntegral (Map.size seals)) <> Map.foldMapWithKey encode seals
-  where
-    encode (unit,moduleName) sha = encodeListLen 3 <> encodeText unit <> encodeText moduleName <> encodeText sha
-
-encodeIdentity :: SymbolIdentity -> Encoding
-encodeIdentity identityValue = encodeListLen 5
-  <> encodeString (symbolUnit identityValue) <> encodeString (symbolModule identityValue)
-  <> encodeString (symbolNamespace identityValue) <> encodeString (symbolOccurrence identityValue)
-  <> maybe encodeNull encodeString (symbolRecordParent identityValue)
-
-encodeRep :: RuntimeRep -> Encoding
-encodeRep rep = encodeListLen 2 <> encodeString tag <> encodeWord bits
-  where
-    (tag, bits) = case rep of
-      VoidRep -> ("void", 0)
-      LiftedRefRep -> ("lifted", 0)
-      UnliftedRefRep -> ("unlifted", 0)
-      AddressRep -> ("address", 0)
-      IntRep width -> ("int", fromIntegral width)
-      WordRep width -> ("word", fromIntegral width)
-      FloatRep width -> ("float", fromIntegral width)
-
-encodeSignature :: Signature -> Encoding
-encodeSignature signature = encodeListLen 2
-  <> encodeList (map encodeRep (signatureArguments signature))
-  <> encodeListLen 2 <> encodeString tag <> encodeList (map encodeRep results)
-  where
-    (tag, results) = case signatureResults signature of
-      Returns reps -> ("returns", reps)
-      NoSuccess -> ("no_success", [])
-      CallerResult -> ("caller_result", [])
-
-encodeList :: [Encoding] -> Encoding
-encodeList values = encodeListLen (fromIntegral (length values)) <> mconcat values
-
-encodeMaybe :: (a -> Encoding) -> Maybe a -> Encoding
-encodeMaybe _ Nothing = encodeNull
-encodeMaybe render (Just value) = render value
-
 array :: Int -> Decoder s ()
-array expected = decodeListLen >>= \actual -> unless (actual == expected) (fail "invalid native census row arity")
+array expected = decodeListLenCanonical >>= \actual -> unless (actual == expected) (fail "invalid native census row arity")
 
 text :: Decoder s String
-text = T.unpack <$> decodeString
+text = T.unpack <$> decodeStringCanonical
 
 vector :: Int -> Decoder s a -> Decoder s [a]
 vector limit item = do
-  count <- decodeListLen
+  count <- decodeListLenCanonical
   when (count > limit) (fail "native census row count exceeds bound")
   replicateM count item
 
 decodeU32 :: Decoder s Word
 decodeU32 = do
-  value <- decodeWord
+  value <- decodeWordCanonical
   when (value > fromIntegral (maxBound :: Word32)) (fail "native ordinal exceeds u32")
   pure value
 
@@ -558,6 +453,3 @@ canonicalDigest value = length value == 64 && all valid value
 
 zeroDigest :: String
 zeroDigest = replicate 64 '0'
-
-encodeText :: String -> Encoding
-encodeText = encodeString . T.pack

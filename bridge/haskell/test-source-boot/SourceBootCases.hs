@@ -4067,10 +4067,10 @@ nativePackageCensusDecoding = do
       ident = symbol unit name "sort"
       second = symbol unit (TString "Data.Maybe") "maybe"
       package n s identity = TList [TString "package",unit,n,s,identity]
+      imports recorded = [package name recorded ident,package (TString "Data.Maybe") (seal "2") second]
       certificate version changeHeader changeLeaf rows recorded =
-        let imports = [package name recorded ident,package (TString "Data.Maybe") (seal "2") second]
-            header = TList [TList [TString "main",TString "Decl.K",sha,sha,sha],TString "selected"
-              ,TList [],TList rows,TNull,TList [],TNull,TList [TList [TInt 0,TList imports]]]
+        let header = TList [TList [TString "main",TString "Decl.K",sha,sha,sha],TString "selected"
+              ,TList [],TList rows,TNull,TList [],TNull,TList [TList [TInt 0,TList (imports recorded)]]]
             group = TList [TInt 0,TBytes (BS.replicate 32 7),TList [binder],TList (map slot [ident,second]),TNull]
         in encode (TList [TString "TPHOMEOWNERS",TInt version,TBytes (changeHeader (encode header)),TList [TBytes (changeLeaf (encode group))]])
       decode bytes = Native.decodeOriginalNativeCensusBody (digest bytes) (captureArtifactBytes bytes)
@@ -4099,11 +4099,19 @@ nativePackageCensusDecoding = do
   refused "noncanonical header arity" (badHeader (alter [0x88] [0x98,8]))
   refused "noncanonical text length" (badHeader (alter [0x64,0x62] [0x78,4,0x62]))
   refused "noncanonical leaf arity" (badLeaf (alter [0x85] [0x98,5]))
+  refused "noncanonical binder count" (badLeaf (alter [0x81] [0x98,1]))
+  refused "invalid binder UTF-8" (badLeaf (alter [0x61,0x6b] [0x61,0xff]))
+  refused "short body digest" (badLeaf (alter [0x58,32,7] [0x58,31]))
+  let edgeBytes = BS.unpack . encode . TList
+  refused "reordered edges" (badHeader (alter (edgeBytes (imports sha)) (edgeBytes (reverse (imports sha)))))
   refused "noncanonical ordinal" (badLeaf (alter [0] [0x18,0]))
   refused "noncanonical body digest length" (badLeaf (alter [0x58,32] [0x59,0,32]))
   refused "noncanonical boolean" (badLeaf (alter [0xf4] [0xf8,20]))
   refused "noncanonical null" (badLeaf (alter [0xf6] [0xf8,22]))
   refused "ordinal differs from header" (badLeaf (alter [0] [1]))
+  refused "truncated envelope" (BS.init (current valid))
+  refused "truncated header" (badHeader BS.init)
+  refused "truncated leaf" (badLeaf BS.init)
   refused "trailing envelope bytes" (BS.snoc (current valid) 0)
   refused "trailing header bytes" (badHeader (`BS.snoc` 0))
   refused "trailing leaf bytes" (badLeaf (`BS.snoc` 0))
