@@ -57,6 +57,7 @@ import Data.IORef (IORef, mkWeakIORef, newIORef, readIORef, writeIORef, modifyIO
 import Crypto.Hash.SHA256 qualified as SHA
 import Data.ByteString qualified as BS
 import Data.ByteString.Char8 qualified as BSC
+import Data.List.NonEmpty qualified as NE
 import Data.List (intercalate, nub, isInfixOf, isPrefixOf, isSuffixOf, sort, sortOn, stripPrefix)
 import Data.Maybe (mapMaybe, catMaybes, isJust, isNothing, maybeToList)
 import Data.Map.Strict qualified as Map
@@ -172,7 +173,9 @@ import Tidepool.FinalizedModuleArtifacts
   , localFinalizedCore, localFinalizedSourceSha256, revalidateLocalFinalizedAdmissionWith, encodeFinalizedModuleArtifacts )
 import Tidepool.BoundedRead (withFileObservations, observeFile)
 import Tidepool.FinalizedModule (finalizedHomeModInfo, homeInterfaceUsageOwners, finalizedInterfaceNameCache, sameFinalizedInterfaceOwner)
-import Tidepool.ExecutionEncode (prepareModuleProductEncoding, encodeModuleProducts, encodeProjectedGroup, moduleProductInput, moduleProductBytes, moduleProductDigest, projectedGroupEncodingInput, projectedGroupEncodingBytes)
+import Tidepool.ExecutionEncode
+  ( prepareModuleProductEncoding, prepareModuleProductEncodingFromGroups, prepareProjectedGroupEncoding
+  , ModuleProductGroups(..), encodeModuleProducts, encodeProjectedGroup, moduleProductInput, moduleProductBytes, moduleProductDigest, projectedGroupEncodingInput, projectedGroupEncodingBytes)
 
 import Tidepool.ExecutionProjection
   ( ProjectionContext(..), ProjectionError(..), projectPreparedModuleGroups, projectPreparedModuleGroupsSelected
@@ -269,7 +272,7 @@ import Tidepool.ModuleCandidates (ModuleCandidate(..), CandidateGroup(..), Candi
   , readModuleCandidates, readModuleCandidatesWithGraphs, candidateExecutionSources, candidateOriginalIdentity
   , candidateNativeCensusPath, candidateNativeCensusSha256
   , candidateCoreDescriptor, captureCandidateManifest, readCapturedModuleCandidatesWithGraphs)
-import Tidepool.OriginalProductRoots (OriginalProduction(..), reconcileOriginalProducts, unrecoveredExactProducts)
+import Tidepool.OriginalProductRoots (reconcileOriginalProducts, extendReconciledCoverage, unrecoveredExactProducts)
 import Tidepool.PackageWitness (observationPackageSource, PackageImportEvidence(..), PackageImportRoot(..), encodePackageImports, emptyPackageImports, decodeCapturedPackageImports, readPackageImports, revalidatePackageImports
   , packageImportRoot, validatePackageImportRoot, withPackageRootObservations
   , packageImportRootWithin, validatePackageImportRootWithin)
@@ -289,7 +292,7 @@ import Tidepool.ImportAdmission
 import Tidepool.ExactScope
   ( ExactScope, scopeManifestPath, scopeRequestSha256, scopeProducerSha256
   , scopeLexical, scopeSourceSelectedOwners, scopeProducts, scopeRecipeOriginals, scopeExecutionGraphs, scopeExecutionOwners, scopePurpose, scopeRequestTypes
-  , scopeInterfaces, scopeInterfaceEvidence, scopeAvailableOriginalProducts, scopeWithheldNativeBinders, scopeAvailableNativeGroupObservations, scopeHistoricalNativeGroups, scopeNativeSourceRequirements, originalCarrier, scopeNativeOriginalResolution, scopeOriginalBytes, extendExactScopeInputs, extendExactScopeGeneration, ExactScopePurpose(..), ExactScopeOriginal(..), ExactProduct(..), ExactOriginalGroup(..)
+  , scopeInterfaces, scopeInterfaceEvidence, scopeAvailableOriginalProducts, nativeFragmentGroups, scopeWithheldNativeBinders, scopeAvailableNativeGroupObservations, scopeHistoricalNativeGroups, scopeNativeSourceRequirements, originalCarrier, scopeNativeOriginalResolution, scopeOriginalBytes, extendExactScopeInputs, extendExactScopeGeneration, ExactScopePurpose(..), ExactScopeOriginal(..), ExactProduct(..), ExactOriginalGroup(..)
   , scopeValueInterfaces, scopeIncludePaths, readExactScope, revalidateExactScope, scopeInterfaceBytes, readScopedInterfaceClosure, validateExactScopeEnvironment
   , ExactScopeRequestFailure(..)
   , CanonicalOrigin(..), canonicalOrigin, isSourceOriginal
@@ -3677,14 +3680,18 @@ originalGraphClosureProperties = do
             ++ ", actual=" ++ show (actualGroups,actualModules))
 
 originalNativeAvailabilityChecks
-  :: HscEnv -> ExactScope -> [(String, String, [ExactOriginalGroup])] -> IO ()
+  :: HscEnv -> ExactScope -> [(String, String, [ProjectedGroup])] -> IO ()
 originalNativeAvailabilityChecks environment scope emitted = do
   let owner = ("main", "ProjectionOwner")
       freshOwner = ("main", "ProjectionConsumer")
       productOwner value = (originalUnit value, originalModule value)
       available = scopeAvailableOriginalProducts scope
+      -- Reconciliation only uses the issuer's coverage and semantic groups.
       reconcileAgainst selected rows = reconcileOriginalProducts selected
-        [(unit,name,CompleteProduction groups) | (unit,name,groups) <- rows]
+        [prepareModuleProductEncoding (T.pack unit,T.pack name,BS.empty,groups) | (unit,name,groups) <- rows]
+      projectedOwnerKey = (T.pack (fst owner),T.pack (snd owner))
+      fragment groups = prepareModuleProductEncodingFromGroups (fst projectedOwnerKey) (snd projectedOwnerKey) BS.empty
+        (SelectedModuleGroups (fmap prepareProjectedGroupEncoding groups))
       reconcile selected = reconcileAgainst (Just selected)
       requireRefused selected rows = case reconcile selected rows of
         Left _ -> pure ()
@@ -3714,7 +3721,8 @@ originalNativeAvailabilityChecks environment scope emitted = do
       requireInvalid action = action >>= \case
         Left _ -> pure ()
         Right _ -> fail "altered native selection retained its admitted census"
-  full <- groupsOf owner
+  projected <- groupsOf owner
+  let full = map originalGroupFromProjected projected
   fullObservations <- either fail pure (scopeAvailableNativeGroupObservations scope)
   snapshot <- productOf owner
   unless (normalizedGroups full == normalizedGroups (originalGroups snapshot)
@@ -3836,14 +3844,34 @@ originalNativeAvailabilityChecks environment scope emitted = do
           _ -> entry | entry <- rows]
         _ -> field
       else field | (index,field) <- zip [0::Int ..] fields]))
-  -- Identical canonical provenance or group outlines never authorize a second
-  -- native production for the existing owner, including an empty selection.
+  -- Identical canonical provenance or group outlines never authorize a
+  -- second native production over a complete carrier.
+  let selectedRows = filter ((== originalOrdinal selected) . fromIntegral . projectedOriginalOrdinal) projected
   forM_ [selectedScope,zeroScope] $ \selection ->
-    forM_ [full,[selected],[]] $ \groups -> do
+    forM_ [projected,selectedRows,[]] $ \groups -> do
       requireRefused selection (row groups)
-      case reconcileOriginalProducts (Just selection) [(fst owner,snd owner,FragmentProduction groups)] of
-        Left _ -> pure ()
-        Right _ -> fail "a fresh fragment replaced a complete native carrier"
+      forM_ (NE.nonEmpty groups) $ \issuedGroups ->
+        case reconcileOriginalProducts (Just selection) [fragment issuedGroups] of
+          Left _ -> pure ()
+          Right _ -> fail "a fresh fragment replaced a complete native carrier"
+  -- Even issuing every physical group across stages leaves a partial
+  -- carrier. Reordering disjoint arrivals cannot change their ownership.
+  whole <- maybe (fail "empty emitted owner") pure (NE.nonEmpty projected)
+  rest <- maybe (fail "need a disjoint extension") pure (NE.nonEmpty (NE.tail whole))
+  let first = NE.singleton (NE.head whole)
+      append coverage groups = reconcileOriginalProducts Nothing [fragment groups]
+        >>= extendReconciledCoverage coverage
+      combine left right = append Map.empty left >>= (`append` right)
+      roster = Map.fromList [(projectedOriginalOrdinal group,projectedBinders group) | group <- projected]
+  split <- either fail pure (combine first rest)
+  reversed <- either fail pure (combine rest first)
+  together <- either fail pure (append Map.empty whole)
+  unless (split == reversed && split == together
+      && (nativeFragmentGroups =<< Map.lookup projectedOwnerKey split) == Just roster) $
+    fail "partitioning or reordering fragments changed physical coverage"
+  case append split first of
+    Left _ -> pure ()
+    Right _ -> fail "successive stages reissued a previously covered ordinal"
   freshGroups <- groupsOf freshOwner
   freshGroup <- case freshGroups of
     group : _ -> pure group
@@ -3856,7 +3884,7 @@ originalNativeAvailabilityChecks environment scope emitted = do
     fail "disjoint production replaced or lost an admitted original"
   requireRefused selectedScope (fresh ++ fresh)
   requireRefused selectedScope [(fst freshOwner,snd freshOwner,freshGroup:freshGroups)]
-  requireRefused selectedScope (fresh ++ row full)
+  requireRefused selectedScope (fresh ++ row projected)
   ordinary <- either fail pure (reconcileAgainst Nothing fresh)
   unless (null (unrecoveredExactProducts ordinary)) $
     fail "ordinary fresh compilation acquired a retained native carrier"
@@ -4861,7 +4889,7 @@ originalProjectionProductsWithRequest compiler work request = do
     ["ProjectionOwner","ProjectionUnavailableProvider","ProjectionIndependent"] work capturedFixture
   nativeScope <- readExactScope nativeScopePath >>= either fail pure
   originalNativeAvailabilityChecks pairedEnv nativeScope
-    [(unitString (moduleUnit owner),moduleNameString (moduleName owner),map originalGroupFromProjected groups)
+    [(unitString (moduleUnit owner),moduleNameString (moduleName owner),groups)
       | (owner,Right groups) <- preparedModuleProductOutcomes completeProducts]
   capturedScopePath <- writeGenuineCandidateLexicalScope []
     ["ProjectionOwner","ProjectionUnavailableProvider","ProjectionIndependent"] work capturedFixture
