@@ -2176,6 +2176,44 @@ fn compile_checked_binding(
     check_fixture_cell(resident, recipe, source, execution, 0).compile_binding(resident, 0)
 }
 
+fn run_checked_binding(
+    resident: &mut TestSession,
+    recipe: &InputRecipe,
+    execution: Arc<crate::session::PrivateExecutionAdmission>,
+    source: &str,
+    expected: Option<serde_json::Value>,
+) -> (BoundBinder, CompiledTurn) {
+    resident
+        .set_run_context(SessionRunContext {
+            lexical_scope: execution.private_scope(),
+            ..resident.public_context()
+        })
+        .unwrap();
+    let (bound, compiled, reservation) =
+        compile_checked_binding(resident, recipe, source, execution);
+    let [binder] = bound.as_slice() else {
+        panic!("one actual checked binding");
+    };
+    let ResidentOutcome::Completed { result, .. } =
+        source_action(resident, |resident, settlement| {
+            resident.run_bind_with_sites(
+                &binder.name,
+                compiled.code(),
+                binder,
+                reservation.value_generation().unwrap(),
+                settlement,
+            )
+        })
+        .unwrap()
+    else {
+        panic!("checked capture history completes");
+    };
+    if let Some(expected) = expected {
+        assert_eq!(result.to_json(), expected);
+    }
+    (binder.clone(), compiled)
+}
+
 fn publish_fixture_declaration(
     resident: &mut TestSession,
     recipe: &InputRecipe,
@@ -4762,16 +4800,11 @@ fn native_input_generation_retains_original_type_owner_after_source_readers_drop
     );
 }
 
-/// Compile an ordinary request whose home module owns a custom display dictionary.
-fn ordinary_home_display_fixture(session: SessionId) -> InputFixture {
+fn home_display_recipe(module: &str) -> (tempfile::TempDir, Arc<InputRecipe>) {
     let (root, recipe) = InputFixture::source_recipe(false);
     let home = root.path().join("display-home");
     std::fs::create_dir(&home).unwrap();
-    std::fs::write(
-        home.join("ActivationDisplayOriginal.hs"),
-        include_str!("fixtures/activation-input-display-original.hs"),
-    )
-    .unwrap();
+    std::fs::write(home.join("ActivationDisplayOriginal.hs"), module).unwrap();
     let mut include = recipe.include.clone();
     include.push(home);
     let recipe = Arc::new(InputRecipe::capture(
@@ -4781,6 +4814,14 @@ fn ordinary_home_display_fixture(session: SessionId) -> InputFixture {
         ),
         recipe.row.clone(),
         include,
+    ));
+    (root, recipe)
+}
+
+/// Compile an ordinary request whose home module owns a custom display dictionary.
+fn ordinary_home_display_fixture(session: SessionId) -> InputFixture {
+    let (root, recipe) = home_display_recipe(include_str!(
+        "fixtures/activation-input-display-original.hs"
     ));
     let library = SessionLib::open(session, root.path(), ModuleEnv::standalone_default())
         .unwrap()
@@ -5804,6 +5845,133 @@ fn activation_preview_failed_execution_admission_after_spend_stays_consumed() {
         "cached renderer reuse after the spend is refused"
     );
     drop(spent);
+}
+
+#[test]
+fn world_and_preview_share_exact_home_helpers_without_replaying_actions() {
+    // Measure overlap on actual execution grants. The declaration context also
+    // contains canonical inputs that this particular target may never call.
+    fn helpers(turn: &CompiledTurn) -> BTreeMap<String, [u8; 32]> {
+        let mut names = BTreeMap::new();
+        let target = turn
+            .certification
+            .as_ref()
+            .unwrap()
+            .linked_target()
+            .unwrap();
+        for (_, grant) in target.acquired_homes() {
+            let tidepool_repr::native_code::NativeCodeBody::Home(body) = grant.code().body() else {
+                unreachable!("HOME grant must have a HOME body")
+            };
+            let owner = body.owner();
+            if owner.unit == "main" && owner.module == "ActivationDisplayOriginal" {
+                for (id, _) in body.exported_values() {
+                    if matches!(id.occurrence.as_str(), "step" | "score") {
+                        assert!(names
+                            .insert(id.occurrence.clone(), owner.skinny_iface_sha256)
+                            .is_none());
+                    }
+                }
+            }
+        }
+        names
+    }
+
+    let session = SessionId(1946);
+    let (root, recipe) =
+        home_display_recipe(include_str!("fixtures/activation-display-overlap.hs"));
+    let mut resident = InputFixture::fresh_in(session, &root, &recipe);
+    let execution = begin_fixture_execution(&mut resident);
+    resident
+        .set_run_context(SessionRunContext {
+            lexical_scope: execution.private_scope(),
+            ..resident.public_context()
+        })
+        .unwrap();
+    let (bound, producer, _) = compile_checked_binding(
+        &mut resident,
+        &recipe,
+        include_str!("fixtures/activation-input-opaque.hs"),
+        execution.clone(),
+    );
+    assert!(bound.is_empty());
+    let selected = helpers(&producer);
+    let interface = selected["step"];
+    assert_eq!(selected, BTreeMap::from([("step".to_owned(), interface)]));
+    let original = producer
+        .code()
+        .original_source()
+        .unwrap()
+        .unwrap()
+        .execution()
+        .identity();
+    let fixture = InputFixture {
+        root,
+        session,
+        recipe,
+        producer,
+    };
+    let reservation = fixture.start(&mut resident);
+    let (submission, hole) = fixture.deliver(&mut resident, reservation, 1);
+    let site = parked_site(&mut resident, &hole);
+    let realm = resident.parked_realm(&hole).unwrap();
+    let input = resident
+        .capture_activation_input(&hole, realm, site)
+        .unwrap();
+    with_preview_receiver(&mut resident, input, |receiver, owner, witness| {
+        let admission = admit_mounted_input_preview(receiver, owner, witness);
+        let template = turn::assemble_activation_preview_module(512);
+        let turn::ActivationPreviewCompilation::Ready(preview) =
+            compile_activation_preview(admission, &template, 512, &fixture.recipe.include).unwrap()
+        else {
+            panic!("the original Task dictionary must render")
+        };
+        assert_eq!(
+            preview
+                .proof()
+                .original_display_context()
+                .execution_evidence()
+                .identity(),
+            original
+        );
+        assert_eq!(
+            helpers(&preview.renderer.compiled),
+            BTreeMap::from([
+                ("step".to_owned(), interface),
+                ("score".to_owned(), interface)
+            ])
+        );
+        let ResidentOutcome::Completed { result, .. } = run_preview(receiver, preview).unwrap()
+        else {
+            panic!("preview must finish without effects")
+        };
+        assert_eq!(result.to_json(), serde_json::json!(["96", false]));
+    });
+    assert_eq!(
+        resident.parked_holes(),
+        [submission.cont_id(), hole.cont_id()]
+    );
+    assert!(matches!(
+        fixture.resume_activation(&mut resident, hole),
+        ResidentOutcome::Completed { .. }
+    ));
+    assert!(matches!(
+        settle_request_submission(&mut resident, submission),
+        ResidentOutcome::Completed { .. }
+    ));
+
+    let (_, following) = run_checked_binding(
+        &mut resident,
+        &fixture.recipe,
+        execution,
+        "laterScore <- pure (Original.score 17)",
+        Some(serde_json::json!(34)),
+    );
+    assert_eq!(
+        helpers(&following),
+        BTreeMap::from([("score".to_owned(), interface)])
+    );
+    assert!(resident.parked_holes().is_empty());
 }
 
 #[test]
@@ -8322,44 +8490,6 @@ fn checked_binding_survives_export_and_executes_in_later_cell() {
     use tidepool_codegen::prepared_program::{GroupInstanceId, ScopedNativeExport};
     use tidepool_toolchain::certified_products::PendingImportOwner;
 
-    fn run_binding(
-        resident: &mut TestSession,
-        recipe: &InputRecipe,
-        execution: Arc<crate::session::PrivateExecutionAdmission>,
-        source: &str,
-        expected: Option<serde_json::Value>,
-    ) -> (BoundBinder, CompiledTurn) {
-        resident
-            .set_run_context(SessionRunContext {
-                lexical_scope: execution.private_scope(),
-                ..resident.public_context()
-            })
-            .unwrap();
-        let (bound, compiled, reservation) =
-            compile_checked_binding(resident, recipe, source, execution);
-        let [binder] = bound.as_slice() else {
-            panic!("one actual checked binding");
-        };
-        let ResidentOutcome::Completed { result, .. } =
-            source_action(resident, |resident, settlement| {
-                resident.run_bind_with_sites(
-                    &binder.name,
-                    compiled.code(),
-                    binder,
-                    reservation.value_generation().unwrap(),
-                    settlement,
-                )
-            })
-            .unwrap()
-        else {
-            panic!("checked capture history completes");
-        };
-        if let Some(expected) = expected {
-            assert_eq!(result.to_json(), expected);
-        }
-        (binder.clone(), compiled)
-    }
-
     fn selected_home(
         resident: &TestSession,
         scope: ScopeId,
@@ -8496,7 +8626,7 @@ fn checked_binding_survives_export_and_executes_in_later_cell() {
         0,
     );
     let a = begin_fixture_execution(&mut resident);
-    let (_, a_compiled) = run_binding(
+    let (_, a_compiled) = run_checked_binding(
         &mut resident,
         &recipe,
         a.clone(),
@@ -8535,7 +8665,7 @@ fn checked_binding_survives_export_and_executes_in_later_cell() {
     resident.set_run_context(resident.public_context()).unwrap();
 
     let shadow = begin_fixture_execution(&mut resident);
-    let (shadow_binder, shadow_compiled) = run_binding(
+    let (shadow_binder, shadow_compiled) = run_checked_binding(
         &mut resident,
         &recipe,
         shadow.clone(),
@@ -8575,7 +8705,7 @@ fn checked_binding_survives_export_and_executes_in_later_cell() {
             .any(|key| key.domain == f_key.domain && key.binding == f_key.binding),
         "B has no selected f anchor: the next install must use weak occupancy"
     );
-    let (fb, b_compiled) = run_binding(
+    let (fb, b_compiled) = run_checked_binding(
         &mut resident,
         &recipe,
         b.clone(),
@@ -8614,7 +8744,7 @@ fn checked_binding_survives_export_and_executes_in_later_cell() {
         "B's actual custody outlives the original private installer"
     );
 
-    let (_, after) = run_binding(
+    let (_, after) = run_checked_binding(
         &mut resident,
         &recipe,
         b.clone(),
