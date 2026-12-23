@@ -25,17 +25,6 @@ fn entry(name: &str, generation: u64) -> BindingEntry {
     }
 }
 
-fn alias_entry(
-    table: &BindingTable,
-    name: &str,
-    generation: u64,
-    source: SessionVarId,
-) -> BindingEntry {
-    let mut alias = entry(name, generation);
-    alias.value.handle = table.get(source).unwrap().value.handle;
-    alias
-}
-
 fn assert_indexes(table: &BindingTable) {
     let mut owned = HashMap::<ScopeId, HashSet<SessionVarId>>::new();
     let mut modules = HashMap::<SessionModule, usize>::new();
@@ -48,12 +37,7 @@ fn assert_indexes(table: &BindingTable) {
             owned.entry(entry.scope).or_default().insert(entry.id);
         } else {
             assert!(
-                table.lease_count(entry.id) > 0
-                    || table
-                        .aliases
-                        .by_id
-                        .values()
-                        .any(|alias| alias.source == entry.id),
+                table.lease_count(entry.id) > 0,
                 "detached storage still needs a reader"
             );
             assert!(table
@@ -62,16 +46,6 @@ fn assert_indexes(table: &BindingTable) {
                 .is_none_or(|frame| frame.get(&entry.name) != Some(&entry.id)));
         }
         *modules.entry(entry.module).or_default() += 1;
-    }
-    let mut incoming = HashMap::<SessionVarId, usize>::new();
-    for (id, alias) in &table.aliases.by_id {
-        let scope = table.live[id].scope;
-        assert_eq!(scope, table.live[&alias.source].scope);
-        *incoming.entry(alias.source).or_default() += 1;
-    }
-    assert_eq!(table.aliases.incoming.len(), incoming.len());
-    for (id, count) in incoming {
-        assert_eq!(table.aliases.incoming[&id].get(), count);
     }
     assert_eq!(table.owned, owned);
     assert_eq!(table.modules, modules);
@@ -86,50 +60,31 @@ fn assert_indexes(table: &BindingTable) {
 }
 
 #[test]
-fn alias_chains_and_overlap_follow_current_names_and_frozen_leases() {
+fn reservations_deduplicate_exact_ids_without_retaining_handle_peers() {
     let mut tree = ScopeTree::new();
     let scope = tree.mint_isolated();
-    let frozen = tree.mint_isolated();
     let mut table = BindingTable::new();
-    let source = table.bind_in(scope, entry("source", 1)).unwrap();
-    let first = table
-        .bind_alias_in(scope, alias_entry(&table, "first", 2, source), source)
-        .unwrap()
-        .0;
-    let second = table
-        .bind_alias_in(scope, alias_entry(&table, "second", 3, first), first)
-        .unwrap()
-        .0;
-    let overlap = table
-        .bind_alias_in(scope, alias_entry(&table, "overlap", 4, source), source)
-        .unwrap()
-        .0;
-    table.seed_detached_scope(&tree, scope, frozen);
-    assert_eq!(
-        table.scope_reachable_binding_ids(&tree, frozen),
-        vec![source, first, second, overlap],
-    );
-
-    table.remove_current_in(scope, "first");
-    assert!(table.collect_observations().evicted.is_empty());
-    assert!(
-        table.get(first).is_some(),
-        "dependent alias and frozen view retain first"
-    );
-    table.remove_current_in(scope, "second");
-    table.remove_current_in(scope, "overlap");
-    assert!(table.collect_observations().evicted.is_empty());
-    assert_eq!(table.scope_reachable_binding_ids(&tree, frozen).len(), 4);
-    tree.retire(frozen);
-    assert!(table.drain_scope(frozen).is_empty());
-    let released = table.collect_observations();
-    assert_eq!(released.scopes, HashSet::from([scope]));
-    assert_eq!(released.evicted.len(), 3);
-    assert!(released.evicted.iter().all(|entry| entry.id != source));
-    assert_eq!(table.resolve_in(&tree, scope, "source").unwrap().id, source);
-    tree.retire(scope);
-    assert_eq!(table.drain_scope(scope).len(), 1);
+    let first = table.bind_in(scope, entry("first", 1)).unwrap();
+    let mut peer = entry("peer", 2);
+    peer.value.handle = table.get(first).unwrap().value.handle;
+    let future = peer.id;
+    let cancelled = SessionVarId::from_extract(3);
+    let reservation = table.acquire_leases([future, future, cancelled]);
+    assert_eq!(reservation, HashSet::from([future, cancelled]));
+    assert_eq!(table.lease_count(future), 1);
+    assert_eq!(table.bind_in(scope, peer).unwrap(), future);
+    assert_eq!(table.lease_count(first), 0);
+    assert!(table.remove_live(future).is_none());
+    assert_eq!(table.remove_live(first).unwrap().evicted.unwrap().id, first);
+    assert!(table.retire_owner(future).unwrap().evicted.is_none());
+    assert!(table.scope_reachable_binding_ids(&tree, scope).is_empty());
+    assert!(table.get(future).is_some());
+    let released = table.release_leases(reservation);
+    assert_eq!(released.len(), 1);
+    assert_eq!(released[0].id, future);
+    assert_eq!(table.lease_count(cancelled), 0);
     assert!(table.is_empty());
+    assert_indexes(&table);
 }
 
 #[test]
@@ -148,7 +103,7 @@ fn host_owner_commit_snapshots_follow_leased_and_retired_bindings() {
         .retire_owner_with_scope_snapshot(&tree, scope, first)
         .unwrap();
     assert_eq!(cleanup.scope, scope);
-    assert!(cleanup.evicted.is_empty());
+    assert!(cleanup.evicted.is_none());
     assert!(table.get(first).is_some());
     assert_eq!(*leased, table.scope_snapshot(&tree, scope).unwrap());
     assert!(leased.dependencies.is_empty());
@@ -189,249 +144,77 @@ fn host_owner_commit_snapshots_follow_leased_and_retired_bindings() {
     let (cleanup, observed) = table
         .retire_owner_with_scope_snapshot(&tree, scope, second)
         .unwrap();
-    assert_eq!(cleanup.evicted.len(), 1);
-    assert_eq!(cleanup.evicted[0].id, second);
+    assert_eq!(cleanup.evicted.unwrap().id, second);
     assert!(table.get(second).is_none());
     assert_eq!(*observed, table.scope_snapshot(&tree, scope).unwrap());
     assert_indexes(&table);
 }
 
-#[test]
-fn rebuilding_alias_membership_restores_a_rebound_dependency() {
-    let mut tree = ScopeTree::new();
-    let owner = tree.mint_isolated();
-    let mut table = BindingTable::new();
-    for generation in [2, 3] {
-        let source = table.bind_in(owner, entry("x", 1)).unwrap();
-        let alias = table
-            .bind_alias_in(owner, alias_entry(&table, "it", generation, source), source)
-            .unwrap()
-            .0;
-        assert!(table.retire_owner(source).unwrap().evicted.is_empty());
-        let reader = tree.mint_isolated();
-        table.seed_detached_scope(&tree, owner, reader);
-        let expected = vec![source, alias];
-        assert_eq!(table.scope_reachable_binding_ids(&tree, owner), expected);
-        assert_eq!(table.scope_reachable_binding_ids(&tree, reader), expected);
-        tree.retire(reader);
-        assert!(table.drain_scope(reader).is_empty());
-        assert_eq!(table.retire_owner(alias).unwrap().evicted.len(), 2);
-        assert!(table.is_empty());
-    }
-}
-
-fn capture_observation(
-    table: &mut BindingTable,
-    tree: &ScopeTree,
-    scope: ScopeId,
-    id: SessionVarId,
-) {
-    let changes = table
-        .prepare_declaration_binding_changes_in(scope, &[id.var()], &[])
-        .unwrap();
-    table
-        .reserve_declaration(tree, None, changes)
-        .unwrap()
-        .commit();
-}
-
-#[test]
-fn mutable_aliases_in_separate_frames_have_independent_witnesses() {
-    let mut tree = ScopeTree::new();
-    let owner = tree.mint_isolated();
-    let sibling = tree.mint_isolated();
-    let child = tree.mint_child(owner).unwrap();
-    let mut table = BindingTable::new();
-    let x = table.bind_in(owner, entry("x", 1)).unwrap();
-    let alias = table
-        .bind_alias_in(owner, alias_entry(&table, "it", 2, x), x)
-        .unwrap()
-        .0;
-    let y = table.bind_in(sibling, entry("y", 3)).unwrap();
-    assert!(table
-        .bind_alias_in(sibling, alias_entry(&table, "foreign", 4, x), x)
-        .is_none());
-    let witnesses = |table: &BindingTable| {
-        [owner, child].map(|scope| table.scope_witness(&tree, scope).unwrap())
-    };
-    let before = witnesses(&table);
-    let other = table
-        .bind_alias_in(sibling, alias_entry(&table, "it", 4, y), y)
-        .unwrap()
-        .0;
-    assert_eq!(witnesses(&table), before);
-    capture_observation(&mut table, &tree, sibling, other);
-    assert_eq!(witnesses(&table), before);
-    capture_observation(&mut table, &tree, owner, alias);
-    for (old, new) in before.into_iter().zip(witnesses(&table)) {
-        assert_ne!(old, new, "an unfrozen reader follows its owner frame");
-    }
-}
-
-#[test]
-fn retiring_alias_sources_keeps_the_preleased_chain_until_its_last_observer() {
-    let mut tree = ScopeTree::new();
-    let scope = tree.mint_isolated();
-    let mut table = BindingTable::new();
-    let source = table.bind_in(scope, entry("source", 1)).unwrap();
-    let future = entry("latest", 3).id;
-    let reservation = table.acquire_leases([future]);
-    let middle = table
-        .bind_alias_in(scope, alias_entry(&table, "middle", 2, source), source)
-        .unwrap()
-        .0;
-    let latest = table
-        .bind_alias_in(scope, alias_entry(&table, "latest", 3, middle), middle)
-        .unwrap()
-        .0;
-    assert_eq!(future, latest);
-    assert_eq!(reservation, HashSet::from([latest]));
-    assert_eq!(table.lease_count(source), 0);
-    assert_eq!(table.lease_count(middle), 0);
-    for id in [source, middle] {
-        assert!(table.retire_owner(id).unwrap().evicted.is_empty());
-        assert!(
-            table.get(id).is_some(),
-            "the remaining alias still needs {id:?}"
-        );
-        assert_eq!(
-            table.scope_reachable_binding_ids(&tree, scope),
-            vec![source, middle, latest]
-        );
-        assert_eq!(table.scope_reachable_modules(&tree, scope).count(), 3);
-    }
-    let witness = table.scope_witness(&tree, scope);
-    let snapshot = table.scope_snapshot(&tree, scope).unwrap();
-    assert_eq!(snapshot.dependencies, vec![source, middle, latest]);
-    let captured = tree.mint_isolated();
-    table.seed_detached_scope(&tree, scope, captured);
-    assert_eq!(
-        table.scope_reachable_binding_ids(&tree, captured),
-        snapshot.dependencies
-    );
-    tree.retire(captured);
-    assert!(table.drain_scope(captured).is_empty());
-    assert_eq!(table.scope_witness(&tree, scope), witness);
-    assert!(table.retire_owner(latest).unwrap().evicted.is_empty());
-    assert!(table.scope_reachable_binding_ids(&tree, scope).is_empty());
-    assert_eq!(table.len(), 3);
-    let witness = table.scope_witness(&tree, scope);
-    let revision = table.mutation_revision();
-    let mut evicted = table.release_leases(reservation);
-    evicted.sort_by_key(|e| e.id.raw());
-    assert_eq!(
-        evicted.iter().map(|e| e.id).collect::<Vec<_>>(),
-        vec![source, middle, latest]
-    );
-    assert_eq!(table.scope_witness(&tree, scope), witness);
-    assert_eq!(table.mutation_revision(), revision);
-    assert!(table.is_empty());
-    assert_indexes(&table);
-}
-
-// A generated edge points strictly backwards. Closing the selected indices
-// in reverse creation order models the graph without using the table's edges,
-// reference counts, capture projection or release traversal.
-fn close_aliases(edges: &[Option<usize>], mut roots: HashSet<usize>) -> HashSet<usize> {
-    for (index, source) in edges.iter().enumerate().rev() {
-        if roots.contains(&index) {
-            roots.extend(source);
-        }
-    }
-    roots
-}
-
 proptest::proptest! {
     #![proptest_config(proptest::test_runner::Config::with_cases(128))]
     #[test]
-    fn leased_alias_retirement_matches_the_owner_and_storage_closures(
-        plan in proptest::collection::vec((proptest::option::of(0usize..12), 0u8..12, 0u8..12, proptest::option::of(0u8..12)), 1..=12),
+    fn interleaved_owner_and_lease_release_preserves_exact_frozen_membership(
+        plan in proptest::collection::vec((0u8..12, 0u8..12), 1..=12),
         captures in proptest::array::uniform2(0u8..12),
         reverse_readers in proptest::bool::ANY,
     ) {
         enum Action {
-            Withdraw(usize),
-            Release(usize),
-            Preserve(usize),
+            Withdraw(SessionVarId),
+            Release(SessionVarId),
             Capture,
         }
         let mut tree = ScopeTree::new();
         let scope = tree.mint_isolated();
         let mut table = BindingTable::new();
-        let mut edges = Vec::new();
         let mut events = Vec::new();
         let mut readers = Vec::new();
-        let mut owners: HashSet<_> = (0..plan.len()).collect();
-        let mut reservations = owners.clone();
-        let id = |i: usize| SessionVarId::from_extract(i as u64 + 1);
-        let ids = |roots: &HashSet<usize>| roots.iter().copied().map(id).collect::<HashSet<_>>();
-        for (index, &(parent, withdraw, release, preserve)) in plan.iter().enumerate() {
-            let name = format!("x{index}");
-            let generation = index as u64 + 1;
-            let source = parent.filter(|_| index > 0).map(|slot| slot % index);
-            edges.push(source);
-            assert_eq!(table.acquire_leases([id(index)]), HashSet::from([id(index)]));
-            if let Some(source) = source {
-                let alias = alias_entry(&table, &name, generation, id(source));
-                let (bound, changes) = table.bind_alias_in(scope, alias, id(source)).unwrap();
-                assert_eq!(bound, id(index));
-                assert!(changes.evicted.is_empty());
-            } else {
-                assert_eq!(table.bind_in(scope, entry(&name, generation)).unwrap(), id(index));
-            }
-            events.push((withdraw, Action::Withdraw(index)));
-            events.push((release, Action::Release(index)));
-            if let Some(rank) = preserve {
-                events.push((rank, Action::Preserve(index)));
-            }
+        let mut owners = HashSet::new();
+        for (index, &(withdraw, release)) in plan.iter().enumerate() {
+            // Shadowed names and repeated handles do not identify a binding.
+            let mut binding = entry("value", index as u64 + 1);
+            binding.value.handle = PreparedHandle::new(ValueHandle(1), RuntimeRep::LiftedRef);
+            let id = binding.id;
+            assert_eq!(table.acquire_leases([id]), HashSet::from([id]));
+            table.bind_in(scope, binding).unwrap();
+            owners.insert(id);
+            events.push((withdraw, Action::Withdraw(id)));
+            events.push((release, Action::Release(id)));
         }
         events.extend(captures.map(|rank| (rank, Action::Capture)));
         events.sort_by_key(|(rank, _)| *rank);
-        // Capturing an alias in persistent code freezes its observation.
-        // The physical dependency remains until the alias itself is evicted.
-        let mut observations = edges.clone();
-        let mut live = ids(&owners);
+        let mut reservations = owners.clone();
+        let mut live = owners.clone();
         for (_, action) in events {
             let before = table.scope_witness(&tree, scope);
             let evicted = match action {
-                Action::Withdraw(i) => {
-                    owners.remove(&i);
-                    let retired = table.retire_owner(id(i)).unwrap();
+                Action::Withdraw(id) => {
+                    owners.remove(&id);
+                    let retired = table.retire_owner(id).unwrap();
                     assert_eq!(retired.scope, scope);
-                    assert!(table.retire_owner(id(i)).is_none());
-                    retired.evicted
+                    assert!(table.retire_owner(id).is_none());
+                    retired.evicted.into_iter().collect::<Vec<_>>()
                 }
-                Action::Release(i) => {
-                    reservations.remove(&i);
-                    let evicted = table.release_leases([id(i)]);
+                Action::Release(id) => {
+                    reservations.remove(&id);
+                    let evicted = table.release_leases([id]);
                     assert_eq!(table.scope_witness(&tree, scope), before);
                     evicted
-                }
-                Action::Preserve(mut i) => {
-                    capture_observation(&mut table, &tree, scope, id(i));
-                    while owners.contains(&i) {
-                        let Some(source) = observations[i].take() else { break };
-                        i = source;
-                    }
-                    vec![]
                 }
                 Action::Capture => {
                     let child = tree.mint_isolated();
                     table.seed_detached_scope(&tree, scope, child);
-                    readers.push((child, close_aliases(&observations, owners.clone())));
+                    readers.push((child, owners.clone()));
                     vec![]
                 }
             };
-            let selected = ids(&close_aliases(&observations, owners.clone()));
-            assert_eq!(table.scope_snapshot(&tree, scope).unwrap().dependencies.into_iter().collect::<HashSet<_>>(), selected);
-            assert_eq!(table.scope_reachable_binding_ids(&tree, scope).into_iter().collect::<HashSet<_>>(), selected);
-            assert_eq!(table.owned.get(&scope).cloned().unwrap_or_default(), ids(&owners));
-            let mut retained: HashSet<_> = owners.union(&reservations).copied().collect();
+            let snapshot = table.scope_snapshot(&tree, scope).unwrap();
+            assert_eq!(snapshot.dependencies.iter().copied().collect::<HashSet<_>>(), owners);
+            assert_eq!(table.scope_reachable_binding_ids(&tree, scope).into_iter().collect::<HashSet<_>>(), owners);
+            let mut next: HashSet<_> = owners.union(&reservations).copied().collect();
             for (reader, frozen) in &readers {
-                assert_eq!(table.scope_reachable_binding_ids(&tree, *reader).into_iter().collect::<HashSet<_>>(), ids(frozen));
-                retained.extend(frozen);
+                assert_eq!(&table.scope_reachable_binding_ids(&tree, *reader).into_iter().collect::<HashSet<_>>(), frozen);
+                next.extend(frozen.iter().copied());
             }
-            let next = ids(&close_aliases(&edges, retained));
             let expected: HashSet<_> = live.difference(&next).copied().collect();
             assert_eq!(evicted.len(), expected.len());
             assert_eq!(evicted.iter().map(|entry| entry.id).collect::<HashSet<_>>(), expected);
@@ -442,11 +225,13 @@ proptest::proptest! {
         if reverse_readers {
             readers.reverse();
         }
-        for (reader, _) in readers {
+        while let Some((reader, _)) = readers.pop() {
             tree.retire(reader);
             for entry in table.drain_scope(reader) {
                 assert!(live.remove(&entry.id));
             }
+            let remaining = readers.iter().flat_map(|(_, frozen)| frozen.iter().copied()).collect::<HashSet<_>>();
+            assert_eq!(live, remaining);
             assert_indexes(&table);
         }
         assert!(table.is_empty() && live.is_empty());
@@ -454,15 +239,11 @@ proptest::proptest! {
 }
 
 #[test]
-fn host_owner_counter_refusal_preserves_aliases() {
+fn host_owner_counter_refusal_preserves_binding_and_snapshot() {
     let mut tree = ScopeTree::new();
     let scope = tree.mint_isolated();
     let mut table = BindingTable::new();
     let existing = table.bind_in(scope, entry("existing", 1)).unwrap();
-    let alias = table
-        .bind_alias_in(scope, alias_entry(&table, "alias", 2, existing), existing)
-        .unwrap()
-        .0;
     table.revision = u64::MAX;
     let before = table.scope_snapshot(&tree, scope).unwrap();
     let witness = table.scope_witness(&tree, scope);
@@ -478,7 +259,6 @@ fn host_owner_counter_refusal_preserves_aliases() {
         Err(BindingPromotionError::MutationWitnessExhausted { advances: 1, .. })
     ));
     assert!(table.get(existing).is_some());
-    assert!(table.aliases.observation(alias).is_some());
     assert_eq!(table.scope_witness(&tree, scope), witness);
     assert_eq!(table.scope_snapshot(&tree, scope).unwrap(), before);
     assert_indexes(&table);
@@ -613,8 +393,6 @@ fn witnesses_follow_owner_mutations_without_invalidating_frozen_siblings() {
     let hidden = table.scope_witness(&tree, child);
     table.remove_current_in(child, "answer");
     assert_eq!(table.scope_witness(&tree, child), hidden);
-    let alias = alias_entry(&table, "page", 4, first);
-    table.bind_alias_in(parent, alias, first).unwrap();
     let dependency_before = table.scope_witness(&tree, child);
     assert!(table.retain_scope_dependencies(&tree, parent, child));
     assert_ne!(table.scope_witness(&tree, child), dependency_before);
@@ -685,21 +463,12 @@ fn publication_validates_the_same_first_invalid_head_at_preflight_and_install() 
 }
 
 #[test]
-fn observation_promotion_and_final_release_keep_witnesses_and_indexes_complete() {
+fn promotion_and_final_release_keep_witnesses_and_indexes_complete() {
     let mut tree = ScopeTree::new();
     let scope = tree.mint_isolated();
     let target = tree.mint_isolated();
     let mut table = BindingTable::new();
-    let source = table.bind_in(scope, entry("source", 1)).unwrap();
-    let before = table.scope_witness(&tree, scope);
-    let id = table
-        .bind_alias_in(scope, alias_entry(&table, "observation", 2, source), source)
-        .unwrap()
-        .0;
-    assert_ne!(table.scope_witness(&tree, scope), before);
-    let before = table.scope_witness(&tree, scope);
-    capture_observation(&mut table, &tree, scope, id);
-    assert_ne!(table.scope_witness(&tree, scope), before);
+    let id = table.bind_in(scope, entry("source", 1)).unwrap();
     let before = table.scope_witness(&tree, target);
     let revision = table.mutation_revision();
     assert!(table
@@ -733,7 +502,7 @@ fn exhausted_revisions_disable_witnesses_without_reusing_an_identity() {
 }
 
 #[test]
-fn frozen_exact_ids_cannot_gain_later_ancestor_dependencies_or_sibling_aliases() {
+fn frozen_exact_ids_exclude_later_ancestor_and_sibling_bindings() {
     let mut tree = ScopeTree::new();
     let parent = tree.mint_isolated();
     let child = tree.mint_isolated();
@@ -754,10 +523,11 @@ fn frozen_exact_ids_cannot_gain_later_ancestor_dependencies_or_sibling_aliases()
     assert!(!table
         .scope_reachable_binding_ids(&tree, parent)
         .contains(&sibling_id));
-    let mut alias = entry("foreign_alias", 3);
-    alias.module = SessionModule::val(Generation(1));
-    alias.value.identity = sibling_identity.clone();
-    table.bind_in(sibling, alias).unwrap();
+    let mut foreign = entry("foreign", 3);
+    foreign.module = SessionModule::val(Generation(1));
+    foreign.value.identity = sibling_identity.clone();
+    table.bind_in(sibling, foreign).unwrap();
+    table.bind_in(parent, entry("later", 4)).unwrap();
     assert!(table
         .resolve_exact_prepared_in(&tree, child, &sibling_identity, 1)
         .is_none());
@@ -797,7 +567,6 @@ fn assert_projected_names(table: &BindingTable, tree: &ScopeTree, scope: ScopeId
     let expected = table
         .iter_current_in(tree, scope)
         .into_iter()
-        .filter(|(_, entry)| !table.aliases.by_id.contains_key(&entry.id))
         .map(|(name, entry)| (name.clone(), entry.id))
         .collect::<HashMap<_, _>>();
     let actual = table
@@ -811,7 +580,7 @@ fn assert_projected_names(table: &BindingTable, tree: &ScopeTree, scope: ScopeId
 }
 
 #[test]
-fn persistent_name_roots_keep_alias_masks_hiding_and_reader_winners_exact() {
+fn persistent_name_roots_keep_hiding_and_reader_winners_exact() {
     let mut tree = ScopeTree::new();
     let parent = tree.mint_isolated();
     let child = tree.mint_isolated();
@@ -827,15 +596,14 @@ fn persistent_name_roots_keep_alias_masks_hiding_and_reader_winners_exact() {
         .visible
         .ptr_eq(&table.tips[&child].visible));
 
-    let source = table.bind_in(child, entry("source", 3)).unwrap();
-    let mut alias = entry("answer", 4);
-    alias.value = table.get(source).unwrap().value.clone();
-    let alias = table.bind_alias_in(child, alias, source).unwrap().0;
-    assert_eq!(table.resolve_in(&tree, child, "answer").unwrap().id, alias);
+    let local = table.bind_in(child, entry("answer", 4)).unwrap();
     assert_projected_names(&table, &tree, child);
-    let masked = tree.mint_isolated();
-    table.seed_detached_scope(&tree, child, masked);
-    assert!(table.resolve_in(&tree, masked, "answer").is_none());
+    let shadowed = tree.mint_isolated();
+    table.seed_detached_scope(&tree, child, shadowed);
+    assert_eq!(
+        table.resolve_in(&tree, shadowed, "answer").unwrap().id,
+        local
+    );
     assert_eq!(
         table.resolve_in(&tree, unchanged, "answer").unwrap().id,
         original
@@ -852,10 +620,13 @@ fn persistent_name_roots_keep_alias_masks_hiding_and_reader_winners_exact() {
     let latest = tree.mint_isolated();
     table.seed_detached_scope(&tree, child, latest);
     assert_eq!(table.resolve_in(&tree, latest, "answer").unwrap().id, newer);
-    assert!(table.resolve_in(&tree, masked, "answer").is_none());
+    assert_eq!(
+        table.resolve_in(&tree, shadowed, "answer").unwrap().id,
+        local
+    );
     assert!(table.resolve_in(&tree, hidden, "answer").is_none());
     assert!(
-        table.retire_owner(newer).unwrap().evicted.is_empty(),
+        table.retire_owner(newer).unwrap().evicted.is_none(),
         "latest reader keeps its exact owner"
     );
     assert_projected_names(&table, &tree, child);
@@ -866,7 +637,7 @@ fn persistent_name_roots_keep_alias_masks_hiding_and_reader_winners_exact() {
         original
     );
     assert_eq!(table.resolve_in(&tree, latest, "answer").unwrap().id, newer);
-    for scope in [parent, child, unchanged, masked, hidden, latest, restored] {
+    for scope in [parent, child, unchanged, shadowed, hidden, latest, restored] {
         tree.retire(scope);
         table.drain_scope(scope);
     }
@@ -875,7 +646,7 @@ fn persistent_name_roots_keep_alias_masks_hiding_and_reader_winners_exact() {
 }
 
 #[test]
-fn persistent_names_follow_promotion_alias_replacement_and_legacy_ancestry() {
+fn persistent_names_follow_promotion_and_legacy_ancestry() {
     let mut tree = ScopeTree::new();
     let parent = tree.mint_isolated();
     let legacy = tree.mint_child(parent).unwrap();
@@ -939,35 +710,6 @@ fn persistent_names_follow_promotion_alias_replacement_and_legacy_ancestry() {
         promoted
     );
 
-    let first = table
-        .bind_alias_in(
-            target,
-            alias_entry(&table, "observation", 100, newer),
-            newer,
-        )
-        .unwrap()
-        .0;
-    let observed = tree.mint_isolated();
-    table.seed_detached_scope(&tree, target, observed);
-    let second = table
-        .bind_alias_in(
-            target,
-            alias_entry(&table, "observation", 101, newer),
-            newer,
-        )
-        .unwrap()
-        .0;
-    assert_projected_names(&table, &tree, target);
-    let expired = tree.mint_isolated();
-    table.seed_detached_scope(&tree, target, expired);
-    assert!(table.resolve_in(&tree, observed, "observation").is_none());
-    assert!(table.resolve_in(&tree, expired, "observation").is_none());
-    assert!(table
-        .scope_reachable_binding_ids(&tree, observed)
-        .contains(&first));
-    assert!(table
-        .scope_reachable_binding_ids(&tree, expired)
-        .contains(&second));
     for scope in [
         legacy,
         parent,
@@ -977,8 +719,6 @@ fn persistent_names_follow_promotion_alias_replacement_and_legacy_ancestry() {
         after,
         old_reader,
         promoted_reader,
-        observed,
-        expired,
     ] {
         tree.retire(scope);
         table.drain_scope(scope);

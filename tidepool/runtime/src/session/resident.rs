@@ -5,7 +5,7 @@
 //! rooted continuation while later turns and other resumptions remain usable.
 //! The machine moves to an evaluation thread only for the duration of an entry.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
@@ -2665,7 +2665,7 @@ pub struct BindingLease {
 }
 
 impl BindingLease {
-    /// Exact roots retained by the binding owner's dependency-closure admission.
+    /// Exact IDs held by this lease, including reservations awaiting capture.
     pub fn retained_bindings(&self) -> &[SessionVarId] {
         &self.retained
     }
@@ -2802,28 +2802,6 @@ impl Drop for PreparedStartupEntry {
         // The existing binding lease releases custody and signals cleanup
         // after the abandoned native program has entered the queue.
     }
-}
-
-#[derive(thiserror::Error, Debug)]
-pub enum BindingAliasError {
-    #[error("binding alias lease belongs to a different resident session")]
-    ForeignLease,
-    #[error("binding alias source {0:?} is not retained by its lease")]
-    SourceNotLeased(SessionVarId),
-    #[error("binding alias source {0:?} is not materialized")]
-    MissingSource(SessionVarId),
-    #[error("binding alias source {binding:?} belongs to scope {actual:?}, not {expected:?}")]
-    WrongScope {
-        binding: SessionVarId,
-        actual: ScopeId,
-        expected: ScopeId,
-    },
-    #[error("binding alias identity {0:?} is already materialized")]
-    IdentityInUse(SessionVarId),
-    #[error("binding alias compiler module does not match its reserved generation")]
-    WrongModule,
-    #[error("binding alias generation does not supersede the visible name")]
-    StaleGeneration,
 }
 
 impl Drop for BindingLease {
@@ -3208,8 +3186,6 @@ pub enum ResidentError {
     UnsupportedCheckedTurn,
     #[error("tool presentation requires the original plain protocol continuation")]
     InvalidPresentationContinuation,
-    #[error(transparent)]
-    BindingAlias(#[from] BindingAliasError),
     /// A rooted value minted by another resident session was presented to
     /// this machine. Handle ids are session-local and must never be resolved
     /// by numeric coincidence.
@@ -5985,84 +5961,6 @@ where
         Ok(self.state.validate_initial_lexical_scope(lease, target)?)
     }
 
-    /// Publish a GHC-typed alias of an already captured value in this actor's
-    /// lexical scope. The compiled alias interface supplies the new name,
-    /// identity, module and type; this path shares the source's registered
-    /// root slot and never evaluates or roots the value again. The source and
-    /// its dependencies remain leased until the caller drops `lease`, after
-    /// which the binding table's alias dependency tracks the current name.
-    pub fn publish_captured_alias_in(
-        &mut self,
-        scope: ScopeId,
-        source: SessionVarId,
-        alias: &BoundBinder,
-        generation: Generation,
-        lease: &BindingLease,
-        settlement: &mut dyn FnMut(crate::CompilerTransactionClose),
-    ) -> Result<super::ValuePlaneCommit, ResidentError> {
-        self.settle_dropped_custody();
-        if !self.state.scope_tree().is_live(scope) {
-            return Err(SessionError::DeadScope(scope).into());
-        }
-        if !Arc::ptr_eq(&lease.cleanup.0, &self.custody_cleanup) {
-            return Err(BindingAliasError::ForeignLease.into());
-        }
-        if !lease.retained.contains(&source) {
-            return Err(BindingAliasError::SourceNotLeased(source).into());
-        }
-        let source_entry = self
-            .state
-            .bindings()
-            .get(source)
-            .ok_or(BindingAliasError::MissingSource(source))?;
-        if source_entry.scope != scope {
-            return Err(BindingAliasError::WrongScope {
-                binding: source,
-                actual: source_entry.scope,
-                expected: scope,
-            }
-            .into());
-        }
-        let mut value = source_entry.value.clone();
-        // A prepared alias shares the source's handle, but a later
-        // turn imports it by ITS OWN thin value module and name, so the
-        // recorded identity is re-minted for the alias.
-        let BoundValue { identity, .. } = &mut value;
-        identity.module = alias.module.clone();
-        identity.occurrence = alias.name.clone();
-        let id = SessionVarId::from_extract(alias.var_id);
-        if self.state.bindings().get(id).is_some() {
-            return Err(BindingAliasError::IdentityInUse(id).into());
-        }
-        let module = SessionModule::val(generation);
-        if alias.module != module.module_name() {
-            return Err(BindingAliasError::WrongModule.into());
-        }
-        if self
-            .state
-            .resolve_in(scope, &alias.name)
-            .is_some_and(|entry| entry.module.gen().0 >= generation.0)
-        {
-            return Err(BindingAliasError::StaleGeneration.into());
-        }
-        let committed = self.state.publish_alias_in(
-            scope,
-            BindingEntry {
-                name: BindingName(alias.name.clone()),
-                id,
-                module,
-                value,
-                type_display: Some(alias.type_display.clone()),
-                defining_expr: None,
-                scope,
-            },
-            source,
-            settlement,
-        )?;
-        self.state.set_val_gen(generation);
-        Ok(committed)
-    }
-
     /// The live `Val.G<g>` module names to inject (`--inject-val`) so a turn can
     /// reference earlier value bindings — ALL live gens (incl. shadowed).
     pub fn inject_val_modules(&self) -> Vec<String> {
@@ -8052,7 +7950,7 @@ where
     /// [`super::persistent::PersistentSession::release_binding_roots`] has
     /// found fully unreferenced since the last reap (any eviction path: a
     /// request-carrier retire, a scope close, a declaration replacing a
-    /// same-scope name, an expired observation -- see
+    /// same-scope name -- see
     /// [`PersistentSession::take_retired_stub_sources`]). Best-effort: a
     /// generation with no file (already reaped, or never on this session
     /// incarnation -- see [`SessionLib::open`]'s stale-stub sweep) is not an

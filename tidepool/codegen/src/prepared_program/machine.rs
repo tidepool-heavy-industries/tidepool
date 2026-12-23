@@ -13504,7 +13504,7 @@ mod tests {
     }
 
     #[test]
-    fn importing_alias_does_not_double_lease_existing_dependency() {
+    fn checkpoint_import_leases_only_new_ids_even_with_a_shared_handle() {
         use crate::binding_table::BindingTable;
         use crate::scope::ScopeTree;
         use tidepool_repr::SessionVarId;
@@ -13513,7 +13513,7 @@ mod tests {
         let original = scopes.mint_isolated();
         let mut bindings = BindingTable::new();
         let value = SessionVarId::from_extract(21);
-        let alias = SessionVarId::from_extract(22);
+        let peer = SessionVarId::from_extract(22);
         bindings
             .bind_in(original, captured_binding("value", 21))
             .expect("fresh immutable binding");
@@ -13521,11 +13521,9 @@ mod tests {
         let receiver = scopes.mint_isolated();
         bindings.seed_detached_scope(&scopes, original, receiver);
         assert_eq!(bindings.lease_count(value), 1);
-        let mut alias_entry = captured_binding("alias", 22);
-        alias_entry.value.handle = bindings.get(value).unwrap().value.handle;
-        bindings
-            .bind_alias_in(original, alias_entry, value)
-            .expect("same-scope alias");
+        let mut second = captured_binding("peer", 22);
+        second.value.handle = bindings.get(value).unwrap().value.handle;
+        bindings.bind_in(original, second).unwrap();
         let source = scopes.mint_isolated();
         bindings.seed_detached_scope(&scopes, original, source);
         assert_eq!(
@@ -13533,22 +13531,27 @@ mod tests {
             1,
             "the source capture shares the receiver's existing value lease"
         );
-        assert_eq!(bindings.lease_count(alias), 1);
+        assert_eq!(bindings.lease_count(peer), 1);
 
         assert!(bindings.retain_scope_dependencies(&scopes, source, receiver));
         assert_eq!(
             bindings.lease_count(value),
             1,
-            "receiver shares the existing value lease through the alias"
+            "receiver already retains the original identity"
         );
-        assert_eq!(bindings.lease_count(alias), 2);
+        assert_eq!(bindings.lease_count(peer), 2);
         assert!(bindings.retain_scope_dependencies(&scopes, source, receiver));
         assert_eq!(
             bindings.lease_count(value),
             1,
             "repeat import keeps the shared value lease balanced"
         );
-        assert_eq!(bindings.lease_count(alias), 2);
+        assert_eq!(bindings.lease_count(peer), 2);
+        assert!(bindings.resolve_in(&scopes, receiver, "peer").is_none());
+        assert_eq!(
+            bindings.scope_reachable_binding_ids(&scopes, receiver),
+            vec![value, peer]
+        );
 
         for scope in scopes.retire(original) {
             bindings.drain_scope(scope);
@@ -13564,6 +13567,6 @@ mod tests {
             bindings.get(value).is_none(),
             "final target release frees the source root"
         );
-        assert!(bindings.get(alias).is_none());
+        assert!(bindings.get(peer).is_none());
     }
 }

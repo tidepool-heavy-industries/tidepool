@@ -17,8 +17,8 @@ use std::sync::{
 };
 
 use tidepool_codegen::binding_table::{
-    BindingChanges, BindingEntry, BindingRetirement, BindingScopeWitness, BindingTable,
-    BindingTipId, SourceLeaseKey, SourceLeaseKeys,
+    BindingEntry, BindingRetirement, BindingScopeWitness, BindingTable, BindingTipId,
+    SourceLeaseKey, SourceLeaseKeys,
 };
 use tidepool_codegen::machine::{CancelHandle, MachineDisposition};
 #[cfg(test)]
@@ -73,10 +73,6 @@ impl<'a> DeclarationBindings<'a> {
             }
         }
         Self { imported, replaced }
-    }
-
-    fn captures(&self) -> Vec<tidepool_repr::VarId> {
-        self.imported.iter().map(|value| value.id.var()).collect()
     }
 
     /// A generated module can export unpublished helpers alongside the
@@ -993,22 +989,12 @@ impl PersistentSession {
     }
 
     /// Final lease release can reclaim storage but cannot withdraw an owner.
-    /// A shadowed observation expiring in the same pass can do both.
     pub(super) fn settle_binding_leases(
         &mut self,
         leases: impl IntoIterator<Item = SessionVarId>,
     ) -> usize {
         let evicted = self.bindings.release_leases(leases);
-        let released = self.release_binding_roots(evicted);
-        let expired = self.bindings.collect_observations();
-        released + self.apply_binding_changes(expired)
-    }
-
-    fn apply_binding_changes(&mut self, changes: BindingChanges) -> usize {
-        for scope in changes.scopes {
-            self.advance_public_visibility(scope);
-        }
-        self.release_binding_roots(changes.evicted)
+        self.release_binding_roots(evicted)
     }
 
     /// One resolution pass over the exact scoped dependency closure. Sorted
@@ -1436,26 +1422,13 @@ impl PersistentSession {
         true
     }
 
-    fn release_binding_roots(&mut self, entries: Vec<BindingEntry>) -> usize {
+    fn release_binding_roots(&mut self, entries: impl IntoIterator<Item = BindingEntry>) -> usize {
         let mut released = 0usize;
         for entry in entries {
             self.binding_provenance.remove(&entry.id.raw());
             let module = entry.module;
-            // `on_evict` is the single point of truth for whether any OTHER
-            // live entry still shares this handle (an alias published by
-            // `bind_alias_in`, or a same-batch sibling evicted alongside
-            // this entry) -- replacing the old whole-table scan. It must run
-            // exactly once per entry that leaves `live`, which this is.
+            // Distinct binding identities can share a single machine root.
             let safe_to_release = self.binding_index.on_evict(&entry);
-            // This is THE single point where any binding -- from ANY
-            // eviction path (a request-carrier retire, a scope close, a
-            // declaration replacing same-scope names, an expired
-            // observation) -- leaves `live`. A stub generation whose module
-            // no longer resolves from any live entry is retired here,
-            // synchronously with the bookkeeping: it stops being excluded
-            // from `--inject-val`-style exclusion via `stub_generations` at
-            // the exact moment it stops being reachable, matching a real
-            // binding's eviction instead of lingering as a phantom stub.
             if self.is_stub_module(module)
                 && !self.binding_index.is_module_live(&module.module_name())
             {
@@ -2753,7 +2726,6 @@ impl PersistentSession {
             let replaced_names = staged.replaced_value_names();
             let visible_values = self.declaration_values_in(scope);
             let bindings = DeclarationBindings::new(&visible_values, &replaced_names);
-            let captured_values = bindings.captures();
             let evicted_values = bindings.replaced;
             let items = staged.items().to_vec();
             let mut source_origin = staged
@@ -2789,17 +2761,12 @@ impl PersistentSession {
                         &self.scopes,
                         scope,
                         origin,
-                        &captured_values,
                         &replaced_names,
                         retained_ids,
                     ),
-                None if retained_ids.is_empty() => {
-                    self.bindings.prepare_declaration_binding_changes_in(
-                        scope,
-                        &captured_values,
-                        &replaced_names,
-                    )
-                }
+                None if retained_ids.is_empty() => Ok(self
+                    .bindings
+                    .prepare_declaration_binding_changes_in(scope, &replaced_names)),
                 None => return Err(SessionError::StaleStagedDeclaration),
             }
             .map_err(SessionError::InvalidPublicBindingPromotion)?;
@@ -4967,49 +4934,6 @@ impl PersistentSession {
             .expect("one materialization receipt"))
     }
 
-    /// Publish a compiler-typed alias of an already registered binding root.
-    /// The handle belongs to the source binding, so a failed declaration retract
-    /// must never pass it through the new-root cleanup path used by a bind.
-    pub(crate) fn publish_alias_in(
-        &mut self,
-        scope: ScopeId,
-        entry: BindingEntry,
-        source: SessionVarId,
-        settlement: &mut dyn FnMut(crate::CompilerTransactionClose),
-    ) -> Result<ValuePlaneCommit, SessionError> {
-        if !self.scopes.is_live(scope) {
-            return Err(SessionError::DeadScope(scope));
-        }
-        let provenance = self.binding_provenance.get(&source.raw()).cloned();
-        let alias_id = entry.id;
-        let name = entry.name.0.clone();
-        self.bindings.validate_bind_in(scope, &entry)?;
-        self.retract_value_heads_in(scope, std::slice::from_ref(&name), settlement)?;
-        let receipt = ValuePlaneCommit {
-            name,
-            module: entry.module,
-        };
-        // Built from `entry` BEFORE the fallible `bind_alias_in` call
-        // consumes it, but only indexed after that call actually succeeds
-        // (below) -- an alias whose bind never happened must never appear
-        // in the index either.
-        let record = BindRecord::of(&entry);
-        #[allow(
-            clippy::expect_used,
-            reason = "source liveness and identity are checked by the sole caller, publish_captured_alias_in, and retract_many_in above touches only the decl plane, never source's value-plane entry"
-        )]
-        let (_, expired) = self
-            .bindings
-            .bind_alias_in(scope, entry, source)
-            .expect("source and alias identity validated before declaration retraction");
-        self.binding_index.on_bind_record(&record);
-        if let Some(provenance) = provenance {
-            self.record_binding_provenance(alias_id.raw(), provenance);
-        }
-        self.apply_binding_changes(expired);
-        Ok(receipt)
-    }
-
     /// Root-scope [`Self::bind_replacing_decl_in`].
     pub fn bind_replacing_decl(
         &mut self,
@@ -5280,7 +5204,6 @@ impl PersistentSession {
         let replaced_names = receipt.replaced_value_names();
         let visible_values = self.declaration_values_in(scope);
         let bindings = DeclarationBindings::new(&visible_values, &replaced_names);
-        let captured_values = bindings.captures();
         let import_modules = bindings.import_specs();
         let evicted_values = bindings.replaced;
         let inject_modules = self.live_val_modules();
@@ -5288,8 +5211,7 @@ impl PersistentSession {
         // A failed definition drops the reservation without changing any frame.
         let changes = self
             .bindings
-            .prepare_declaration_binding_changes_in(scope, &captured_values, &replaced_names)
-            .map_err(SessionError::InvalidPublicBindingPromotion)?;
+            .prepare_declaration_binding_changes_in(scope, &replaced_names);
         let reservation = self
             .bindings
             .reserve_declaration(&self.scopes, None, changes)
@@ -5479,10 +5401,8 @@ impl PersistentSession {
             source_instances.extend(drained.source_instances);
         }
         Self::settle_native_domain_retirements(&mut self.bindings, self.machine.as_mut());
-        let expired = self.bindings.collect_observations();
-        receipt.bindings_retired = retired.len() + expired.evicted.len();
+        receipt.bindings_retired = retired.len();
         receipt.roots_released = self.release_binding_roots(retired)
-            + self.apply_binding_changes(expired)
             + self.release_source_instance_roots(source_instances);
         debug_assert_eq!(
             roots_before - self.persistent_roots_count(),
@@ -6714,7 +6634,6 @@ pub(super) mod checkpoint_scope_tests {
                 scope,
                 &mut origin,
                 &[],
-                &[],
                 retained,
             )
             .unwrap();
@@ -7218,7 +7137,6 @@ pub(super) mod checkpoint_scope_tests {
                     &session.scopes,
                     private,
                     &mut foreign_origin,
-                    &[],
                     &[],
                     &[foreign_id],
                 ),
@@ -9148,767 +9066,724 @@ pub(super) mod checkpoint_scope_tests {
 
 #[cfg(test)]
 mod maintained_binding_lifetime_properties {
+    use super::super::admission::native_source_action;
+    use super::super::prepared::{tests::evaluated_publication_fixture, MajorCollectionOutcome};
+    use super::super::RuntimeLexicalScopeLease;
     use super::*;
     use proptest::prelude::*;
     use proptest::test_runner::{Config, FileFailurePersistence, TestRunner};
     use std::cell::RefCell;
-    use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+    use std::collections::{BTreeMap, BTreeSet, HashSet};
+    use tidepool_codegen::prepared_program::{PreparedHandle, PreparedOuter, PreparedResult};
+    use tidepool_repr::execution_schema::{testing, SymbolIdentity};
 
-    const SOURCE_GENERATION: u64 = 12_100;
-    const ALIAS_GENERATION: u64 = 12_101;
-    const SHADOW_GENERATION: u64 = 12_102;
-    const ROOTED_IDS: [u64; 3] = [12_100, 12_103, 12_104];
-    const ALIAS_ID: u64 = 12_105;
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+    enum Frame {
+        Owner,
+        Before,
+        Branch,
+        Grandchild,
+        After,
+        Fresh,
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+    enum Root {
+        Shared,
+        Replacement,
+    }
+
+    // Same handle across owners, same (symbol, generation) across IDs and
+    // same spelling across generations are three independent relationships.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+    enum Binding {
+        Original,
+        Pair,
+        BranchLocal,
+        Middle,
+        Newest,
+    }
+
+    impl Binding {
+        const ALL: [Self; 5] = [
+            Self::Original,
+            Self::Pair,
+            Self::BranchLocal,
+            Self::Middle,
+            Self::Newest,
+        ];
+
+        fn id(self) -> SessionVarId {
+            SessionVarId::from_extract(match self {
+                Self::Original => 12_100,
+                Self::Pair => 12_103,
+                Self::BranchLocal => 12_104,
+                Self::Middle => 12_101,
+                Self::Newest => 12_102,
+            })
+        }
+
+        fn owner(self) -> Frame {
+            match self {
+                Self::BranchLocal => Frame::Branch,
+                _ => Frame::Owner,
+            }
+        }
+
+        fn root(self) -> Root {
+            match self {
+                Self::Newest => Root::Replacement,
+                _ => Root::Shared,
+            }
+        }
+
+        fn name(self) -> &'static str {
+            match self {
+                Self::Pair => "pair",
+                _ => "answer",
+            }
+        }
+
+        fn module(self) -> SessionModule {
+            SessionModule::val(Generation(match self {
+                Self::Original | Self::Pair | Self::BranchLocal => 12_100,
+                Self::Middle => 12_101,
+                Self::Newest => 12_102,
+            }))
+        }
+
+        fn symbol(self) -> SymbolIdentity {
+            testing::identity(
+                "S4Session",
+                match self {
+                    Self::BranchLocal => "local",
+                    _ => "producer",
+                },
+            )
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+    enum Lease {
+        Single,
+        Overlapping,
+    }
+
+    impl Lease {
+        fn members(self) -> &'static [Binding] {
+            match self {
+                Self::Single => &[Binding::Original],
+                Self::Overlapping => &[Binding::Original, Binding::Newest],
+            }
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Action {
+        Bind(Binding),
+        Fork { from: Frame, to: Frame },
+        Acquire(Lease),
+        Withdraw(Binding),
+        Release(Lease),
+        Retire(Frame),
+        Collect,
+    }
 
     #[derive(Clone, Debug)]
     struct Plan {
-        chain_capture: bool,
-        guided_capture_first: Option<bool>,
-        release_ranks: Vec<u8>,
-        reads: Vec<(u8, u8)>,
+        late_middle: bool,
+        first: Binding,
+        extra: Vec<(usize, Binding)>,
+        cleanup: Vec<Action>,
     }
+
+    const CLEANUP: [Action; 8] = [
+        Action::Retire(Frame::Owner),
+        Action::Retire(Frame::Before),
+        Action::Retire(Frame::Branch),
+        Action::Retire(Frame::Grandchild),
+        Action::Retire(Frame::After),
+        Action::Retire(Frame::Fresh),
+        Action::Release(Lease::Single),
+        Action::Release(Lease::Overlapping),
+    ];
 
     fn plan() -> impl Strategy<Value = Plan> {
         (
             any::<bool>(),
-            proptest::collection::vec(any::<u8>(), 6),
-            proptest::collection::vec((0_u8..4, 0_u8..4), 1..20),
+            prop::sample::select(vec![
+                Binding::Original,
+                Binding::Pair,
+                Binding::Middle,
+                Binding::Newest,
+            ]),
+            prop::collection::vec(
+                (
+                    0..=CLEANUP.len(),
+                    prop::sample::select(Binding::ALL.to_vec()),
+                ),
+                0..12,
+            ),
+            Just(CLEANUP.to_vec()).prop_shuffle(),
         )
-            .prop_map(|(chain_capture, release_ranks, reads)| Plan {
-                chain_capture,
-                guided_capture_first: None,
-                release_ranks,
-                reads,
+            .prop_map(|(late_middle, first, extra, cleanup)| Plan {
+                late_middle,
+                first,
+                extra,
+                cleanup,
             })
     }
 
-    #[derive(Clone, Debug)]
-    struct ModelBinding {
-        id: SessionVarId,
-        name: String,
-        module: SessionModule,
-        identity: tidepool_repr::execution_schema::SymbolIdentity,
-        handle_group: u8,
-        owner: ScopeId,
-    }
-
-    #[derive(Clone, Debug, Default)]
-    struct ModelScope {
-        live: bool,
-        visible: BTreeMap<String, SessionVarId>,
-        custody: HashSet<SessionVarId>,
+    impl Plan {
+        fn actions(&self) -> Vec<Action> {
+            use Action::*;
+            use Binding::*;
+            use Frame::*;
+            let [a, b] = if self.late_middle {
+                [Newest, Middle]
+            } else {
+                [Middle, Newest]
+            };
+            let mut actions = vec![
+                Bind(Original),
+                Fork {
+                    from: Owner,
+                    to: Before,
+                },
+                Fork {
+                    from: Before,
+                    to: Branch,
+                },
+                Bind(BranchLocal),
+                Fork {
+                    from: Branch,
+                    to: Grandchild,
+                },
+                Bind(Pair),
+                Bind(a),
+                Bind(b),
+                Fork {
+                    from: Owner,
+                    to: After,
+                },
+                Acquire(Lease::Single),
+                Acquire(Lease::Overlapping),
+                Withdraw(BranchLocal),
+                Withdraw(self.first),
+                Withdraw(self.first),
+                Fork {
+                    from: Owner,
+                    to: Fresh,
+                },
+                Collect,
+            ];
+            // Shrinking removes individual withdrawal attempts while the
+            // lease/release pairs and all reader births stay well formed.
+            for turn in 0..=self.cleanup.len() {
+                for &(at, binding) in &self.extra {
+                    if at == turn {
+                        actions.push(Withdraw(binding));
+                    }
+                }
+                if turn == self.cleanup.len() / 2 {
+                    actions.push(Collect);
+                }
+                if let Some(&cleanup) = self.cleanup.get(turn) {
+                    actions.push(cleanup);
+                }
+            }
+            actions.push(Collect);
+            actions
+        }
     }
 
     #[derive(Debug, Default)]
+    struct View {
+        names: BTreeMap<&'static str, Binding>,
+        exact: BTreeSet<Binding>,
+    }
+
+    // Re-read the original history up to each fork. A withdrawal can
+    // reveal the inherited name, never an older shadow in the same frame.
+    // All materializations precede withdrawals for each name in this model.
+    fn view(history: &[Action], frame: Frame) -> Option<View> {
+        if history.contains(&Action::Retire(frame)) {
+            return None;
+        }
+        let mut result = if frame == Frame::Owner {
+            View::default()
+        } else {
+            let (at, from) = history
+                .iter()
+                .enumerate()
+                .find_map(|(at, action)| match *action {
+                    Action::Fork { from, to } if to == frame => Some((at, from)),
+                    _ => None,
+                })?;
+            view(&history[..at], from).expect("fork from a live frame")
+        };
+        let local = Binding::ALL.into_iter().filter(|&binding| {
+            binding.owner() == frame && history.contains(&Action::Bind(binding))
+        });
+        for binding in local.clone() {
+            if !history.contains(&Action::Withdraw(binding)) {
+                result.exact.insert(binding);
+            }
+        }
+        for name in ["answer", "pair"] {
+            let winner = local
+                .clone()
+                .filter(|b| b.name() == name)
+                .max_by_key(|b| b.module().gen());
+            if let Some(binding) = winner.filter(|b| result.exact.contains(b)) {
+                result.names.insert(name, binding);
+            }
+        }
+        Some(result)
+    }
+
+    #[derive(Debug)]
     struct Model {
-        bindings: Vec<ModelBinding>,
-        scopes: BTreeMap<ScopeId, ModelScope>,
-        explicit: Vec<Option<HashSet<SessionVarId>>>,
-        owner_retired: bool,
+        views: BTreeMap<Frame, View>,
+        live: BTreeSet<Binding>,
+        roots: BTreeSet<Root>,
+    }
+
+    impl Model {
+        fn read(history: &[Action]) -> Self {
+            let views: BTreeMap<_, _> = [
+                Frame::Owner,
+                Frame::Before,
+                Frame::Branch,
+                Frame::Grandchild,
+                Frame::After,
+                Frame::Fresh,
+            ]
+            .into_iter()
+            .filter_map(|frame| view(history, frame).map(|v| (frame, v)))
+            .collect();
+            let mut live: BTreeSet<_> = views
+                .values()
+                .flat_map(|v| v.exact.iter().copied())
+                .collect();
+            for lease in [Lease::Single, Lease::Overlapping] {
+                if history.contains(&Action::Acquire(lease))
+                    && !history.contains(&Action::Release(lease))
+                {
+                    live.extend(lease.members().iter().copied());
+                }
+            }
+            let roots = live.iter().map(|b| b.root()).collect();
+            Self { views, live, roots }
+        }
+    }
+
+    #[derive(Default)]
+    struct Fixture {
+        scopes: BTreeMap<Frame, ScopeId>,
+        writers: BTreeMap<Frame, Arc<RuntimeLexicalScopeLease>>,
+        handles: BTreeMap<Root, PreparedHandle>,
+        leases: BTreeMap<Lease, HashSet<SessionVarId>>,
+        interfaces: BTreeMap<Generation, Arc<[u8]>>,
+    }
+
+    impl Fixture {
+        fn bind(&mut self, state: &mut PersistentSession, binding: Binding) {
+            let scope = self.scopes[&binding.owner()];
+            let writer = &self.writers[&binding.owner()];
+            let module = binding.module();
+            native_source_action(state, writer, |state| {
+                let handle = *self.handles.entry(binding.root()).or_insert_with(|| {
+                    evaluated_publication_fixture(state, binding.name(), module.gen().0)
+                        .value
+                        .handle
+                });
+                state
+                    .bind_in(
+                        scope,
+                        BindingEntry {
+                            name: BindingName(binding.name().into()),
+                            id: binding.id(),
+                            module,
+                            value: BoundValue {
+                                handle,
+                                identity: binding.symbol(),
+                            },
+                            type_display: None,
+                            defining_expr: None,
+                            scope,
+                        },
+                    )
+                    .unwrap();
+            });
+            // The bytes witness module lifetime only. No checked-interface
+            // authority is required by the prepared value fixture.
+            self.interfaces.entry(module.gen()).or_insert_with(|| {
+                let bytes: Arc<[u8]> = Arc::from(module.gen().0.to_le_bytes());
+                state.retain_fixture_value_interface(module, bytes.clone());
+                bytes
+            });
+        }
+
+        fn fork(&mut self, state: &mut PersistentSession, from: Frame, to: Frame) {
+            let child = state.mint_detached_scope(self.scopes[&from]).unwrap();
+            assert!(!self.scopes.values().any(|&scope| scope == child));
+            assert!(self.scopes.insert(to, child).is_none());
+            if to == Frame::Branch {
+                let writer = state.prepared_lexical_scope_lease(child).unwrap();
+                self.writers.insert(to, writer);
+            }
+        }
+
+        fn acquire(&mut self, state: &mut PersistentSession, lease: Lease) {
+            let ids: HashSet<_> = lease.members().iter().map(|b| b.id()).collect();
+            let before = Binding::ALL.map(|b| state.bindings().lease_count(b.id()));
+            let actual = state.acquire_binding_leases(lease.members().iter().map(|b| b.id()));
+            assert_eq!(actual, ids);
+            for (binding, count) in Binding::ALL.into_iter().zip(before) {
+                assert_eq!(
+                    state.bindings().lease_count(binding.id()),
+                    count + usize::from(ids.contains(&binding.id()))
+                );
+            }
+            assert!(self.leases.insert(lease, actual).is_none());
+        }
+
+        fn collect(&self, state: &mut PersistentSession, model: &Model) {
+            let engine = state.prepared_mut().unwrap();
+            assert_eq!(
+                engine.quiesce_and_collect_now().unwrap(),
+                MajorCollectionOutcome::Collected
+            );
+            for root in &model.roots {
+                let value = engine.inspect_retained(self.handles[root].raw()).unwrap();
+                let PreparedOuter::Constructor { identity, fields } = value;
+                assert_eq!(identity, tidepool_repr::DataConId(980));
+                assert!(matches!(fields.as_slice(), [PreparedResult::Scalar(99)]));
+            }
+        }
+
+        fn check(&self, state: &PersistentSession, model: &Model) {
+            let table = state.bindings();
+            let expected_ids: HashSet<_> = model.live.iter().map(|b| b.id()).collect();
+            assert_eq!(expected_ids.len(), model.live.len());
+            assert_eq!(
+                table
+                    .iter_live()
+                    .map(|entry| entry.id)
+                    .collect::<HashSet<_>>(),
+                expected_ids
+            );
+            for binding in &model.live {
+                let entry = table.get(binding.id()).unwrap();
+                assert_eq!(entry.name.0, binding.name());
+                assert_eq!(entry.scope, self.scopes[&binding.owner()]);
+                assert_eq!(entry.module, binding.module());
+                assert_eq!(entry.value.identity, binding.symbol());
+                assert_eq!(entry.value.handle, self.handles[&binding.root()]);
+            }
+            for (&frame, &scope) in &self.scopes {
+                let expected = model.views.get(&frame);
+                assert_eq!(state.scope_tree().is_live(scope), expected.is_some());
+                let empty = View::default();
+                let expected = expected.unwrap_or(&empty);
+                let mut names = state
+                    .compiler_visible_bindings_in(scope)
+                    .map(|(name, entry)| (name.0.as_str(), entry.id))
+                    .collect::<Vec<_>>();
+                names.sort_by_key(|(name, _)| *name);
+                let expected_names = expected
+                    .names
+                    .iter()
+                    .map(|(&name, b)| (name, b.id()))
+                    .collect::<Vec<_>>();
+                assert_eq!(names, expected_names, "compiler view {frame:?}");
+                for name in ["answer", "pair"] {
+                    assert_eq!(
+                        state.resolve_in(scope, name).map(|entry| entry.id),
+                        expected.names.get(name).map(|b| b.id()),
+                        "name {frame:?}/{name}"
+                    );
+                }
+                let mut ids: Vec<_> = expected.exact.iter().map(|b| b.id()).collect();
+                ids.sort_by_key(|id| id.raw());
+                assert_eq!(
+                    table.scope_reachable_binding_ids(state.scope_tree(), scope),
+                    ids,
+                    "exact membership {frame:?}"
+                );
+                let scoped = state.scoped_prepared_bindings_in(scope);
+                let keys: BTreeSet<_> = expected
+                    .exact
+                    .iter()
+                    .map(|b| (b.symbol(), b.module().gen()))
+                    .collect();
+                assert_eq!(scoped.len(), keys.len());
+                for (symbol, generation) in keys {
+                    let id = expected
+                        .exact
+                        .iter()
+                        .filter(|b| b.symbol() == symbol && b.module().gen() == generation)
+                        .map(|b| b.id())
+                        .min_by_key(|id| id.raw())
+                        .unwrap();
+                    assert_eq!(
+                        scoped
+                            .get(&(&symbol, SessionModule::val(generation)))
+                            .map(|entry| entry.id),
+                        Some(id),
+                        "prepared import {frame:?} {symbol:?}/{generation:?}"
+                    );
+                }
+            }
+            let modules: BTreeSet<_> = model
+                .live
+                .iter()
+                .map(|b| b.module().module_name())
+                .collect();
+            assert_eq!(
+                state
+                    .live_val_modules()
+                    .into_iter()
+                    .collect::<BTreeSet<_>>(),
+                modules
+            );
+            for (&generation, bytes) in &self.interfaces {
+                let module = SessionModule::val(generation);
+                assert_eq!(
+                    state.retained_value_interface(module),
+                    modules.contains(&module.module_name()).then_some(bytes)
+                );
+            }
+            let pairs: BTreeSet<_> = model
+                .live
+                .iter()
+                .map(|b| (b.symbol(), b.module().gen().0))
+                .collect();
+            assert_eq!(
+                state
+                    .binding_index
+                    .prepared_retained()
+                    .into_iter()
+                    .collect::<BTreeSet<_>>(),
+                pairs
+            );
+            for binding in Binding::ALL {
+                let symbol = binding.symbol();
+                for pin in [None, Some(binding.module().gen().0)] {
+                    let eligible: Vec<_> = model
+                        .live
+                        .iter()
+                        .filter(|b| {
+                            b.symbol() == symbol
+                                && pin.is_none_or(|generation| b.module().gen().0 == generation)
+                        })
+                        .collect();
+                    let newest = eligible.iter().map(|b| b.module().gen()).max();
+                    let actual = state.binding_index.resolve_prepared(&symbol, pin);
+                    // Several physical IDs can satisfy the same global import.
+                    match actual {
+                        Some(id) => assert!(
+                            eligible
+                                .iter()
+                                .any(|b| { b.id() == id && Some(b.module().gen()) == newest }),
+                            "wrong prepared import for {symbol:?} at {pin:?}"
+                        ),
+                        None => assert!(
+                            eligible.is_empty(),
+                            "lost prepared import for {symbol:?} at {pin:?}"
+                        ),
+                    }
+                }
+            }
+            assert_eq!(state.value_handle_count(), model.roots.len());
+            for (root, &handle) in &self.handles {
+                assert_eq!(
+                    state.prepared().unwrap().prepared_handle_of(handle.raw()),
+                    model.roots.contains(root).then_some(handle),
+                    "physical handle {root:?}"
+                );
+            }
+        }
     }
 
     #[derive(Debug, Default, serde::Serialize)]
-    struct Support {
-        same_generation_originals: usize,
-        same_generation_identity_pair: usize,
-        shared_handle_bindings: usize,
-        aliases: usize,
-        shadows: usize,
-        captures_before_shadow: usize,
-        captures_after_shadow: usize,
-        chained_captures: usize,
-        explicit_alias_leases: usize,
-        capture_releases: usize,
-        explicit_releases: usize,
-        pending_owner_bindings: usize,
+    struct Coverage {
+        callbacks: usize,
+        completed: usize,
+        late_middle: usize,
+        withdrawals: usize,
+        redundant_withdrawals: usize,
+        shadow_withdrawn: usize,
+        winner_withdrawn: usize,
+        frozen_winner: usize,
+        restored_inherited: usize,
+        lease_only: usize,
+        partial_pair: usize,
+        owner_with_holders: usize,
+        owner_without_holders: usize,
+        chained_reader_outlived_issuer: usize,
+        surviving_roots_inspected: usize,
         released_handles: usize,
-        alias_hidden_from_capture: usize,
-        held_root_receipts: usize,
-        owner_retired_with_holders: usize,
-        owner_retired_without_holders: usize,
-        shared_pair_survived_member_eviction: usize,
-        interface_survived_single_member: usize,
-        capture_before_explicit_release: usize,
-        explicit_before_capture_release: usize,
-        chained_capture_outlived_issuer: usize,
-        reads: usize,
-        dead_scope_reads: usize,
     }
 
-    fn model_live_ids(model: &Model) -> HashSet<SessionVarId> {
-        let mut retained = HashSet::new();
-        for scope in model.scopes.values().filter(|scope| scope.live) {
-            retained.extend(scope.custody.iter().copied());
-        }
-        for lease in model.explicit.iter().flatten() {
-            retained.extend(lease.iter().copied());
-        }
-        model
-            .bindings
-            .iter()
-            .filter(|binding| !model.owner_retired || retained.contains(&binding.id))
-            .map(|binding| binding.id)
-            .collect()
-    }
-
-    fn model_handles(model: &Model, live: &HashSet<SessionVarId>) -> BTreeSet<u8> {
-        model
-            .bindings
-            .iter()
-            .filter(|binding| live.contains(&binding.id))
-            .map(|binding| binding.handle_group)
-            .collect()
-    }
-
-    fn alias_dependency_closure(
-        alias: SessionVarId,
-        source: SessionVarId,
-    ) -> HashSet<SessionVarId> {
-        HashSet::from([alias, source])
-    }
-
-    fn check_state(
-        state: &PersistentSession,
-        model: &Model,
-        handles: &BTreeMap<u8, tidepool_codegen::prepared_program::PreparedHandle>,
-        interfaces: &HashMap<SessionModule, Arc<[u8]>>,
-    ) -> HashSet<SessionVarId> {
-        let expected_live = model_live_ids(model);
-        let actual_live: HashSet<_> = state.bindings().iter_live().map(|entry| entry.id).collect();
-        assert_eq!(actual_live, expected_live, "live binding IDs");
-        for binding in &model.bindings {
-            match state.bindings().get(binding.id) {
-                Some(actual) => {
-                    assert!(expected_live.contains(&binding.id));
-                    assert_eq!(
-                        actual.name.0, binding.name,
-                        "binding name for {:?}",
-                        binding.id
-                    );
-                    assert_eq!(
-                        actual.module, binding.module,
-                        "binding module for {:?}",
-                        binding.id
-                    );
-                    assert_eq!(
-                        actual.value.identity, binding.identity,
-                        "binding identity for {:?}",
-                        binding.id
-                    );
-                    assert_eq!(
-                        actual.scope, binding.owner,
-                        "binding owner for {:?}",
-                        binding.id
-                    );
-                    assert_eq!(
-                        actual.value.handle, handles[&binding.handle_group],
-                        "actual adopted handle for {:?}",
-                        binding.id
-                    );
-                }
-                None => assert!(!expected_live.contains(&binding.id)),
-            }
-        }
-
-        assert_eq!(
-            state
-                .live_val_modules()
-                .into_iter()
-                .collect::<BTreeSet<_>>(),
-            model
-                .bindings
-                .iter()
-                .filter(|binding| expected_live.contains(&binding.id))
-                .map(|binding| binding.module.module_name())
-                .collect(),
-            "live interface modules"
-        );
-
-        let expected_pairs: BTreeSet<_> = model
-            .bindings
-            .iter()
-            .filter(|binding| expected_live.contains(&binding.id))
-            .map(|binding| (binding.identity.clone(), binding.module.gen().0))
-            .collect();
-        assert_eq!(
-            state
-                .binding_index
-                .prepared_retained()
-                .into_iter()
-                .collect::<BTreeSet<_>>(),
-            expected_pairs,
-            "prepared identity/generation pairs"
-        );
-        for binding in &model.bindings {
-            let eligible: Vec<_> = model
-                .bindings
-                .iter()
-                .filter(|candidate| {
-                    candidate.identity == binding.identity && expected_live.contains(&candidate.id)
-                })
-                .collect();
-            let newest = eligible
-                .iter()
-                .map(|candidate| candidate.module.gen().0)
-                .max();
-            match (
-                state
-                    .binding_index
-                    .resolve_prepared(&binding.identity, None),
-                newest,
-            ) {
-                (Some(id), Some(generation)) => assert!(eligible.iter().any(|candidate| {
-                    candidate.id == id && candidate.module.gen().0 == generation
-                })),
-                (None, None) => {}
-                (actual, expected) => panic!(
-                    "prepared resolution mismatch for {:?}: {actual:?}, newest {expected:?}",
-                    binding.identity
-                ),
-            }
-        }
-
-        for (scope_id, scope) in &model.scopes {
-            for name in ["source", "pair", "other", "alias"] {
-                let expected = scope
-                    .live
-                    .then(|| scope.visible.get(name).copied())
-                    .flatten()
-                    .filter(|id| expected_live.contains(id));
-                assert_eq!(
-                    state.resolve_in(*scope_id, name).map(|entry| entry.id),
-                    expected,
-                    "resolve_in({scope_id:?}, {name})"
-                );
-            }
-        }
-
-        for (module, bytes) in interfaces {
-            let is_live = model
-                .bindings
-                .iter()
-                .any(|binding| binding.module == *module && expected_live.contains(&binding.id));
-            assert_eq!(
-                state.retained_value_interface(*module),
-                is_live.then_some(bytes),
-                "retained test interface for {module:?}"
-            );
-        }
-
-        let expected_handles = model_handles(model, &expected_live);
-        assert_eq!(state.value_handle_count(), expected_handles.len());
-        for (group, handle) in handles {
-            let actual = state
-                .prepared()
-                .and_then(|engine| engine.prepared_handle_of(handle.raw()));
-            assert_eq!(
-                actual.is_some(),
-                expected_handles.contains(group),
-                "prepared handle group {group}"
-            );
-            if let Some(actual) = actual {
-                assert_eq!(actual, *handle);
-            }
-        }
-        expected_live
-    }
-
-    fn capture_model(
-        model: &mut Model,
-        capture: ScopeId,
-        parent: ScopeId,
-        visible: BTreeMap<String, SessionVarId>,
-    ) {
-        let parent_scope = model.scopes.get(&parent).expect("live parent modeled");
-        model.scopes.insert(
-            capture,
-            ModelScope {
-                live: true,
-                visible,
-                custody: parent_scope.custody.clone(),
-            },
-        );
-    }
-
-    fn captured_visible(
-        visible: &BTreeMap<String, SessionVarId>,
-    ) -> BTreeMap<String, SessionVarId> {
-        visible
-            .iter()
-            .filter(|(name, _)| name.as_str() != "alias")
-            .map(|(name, id)| (name.clone(), *id))
-            .collect()
-    }
-
-    fn owner_custody(model: &Model, owner: ScopeId) -> HashSet<SessionVarId> {
-        let mut custody: HashSet<_> = model
-            .bindings
-            .iter()
-            .filter(|binding| binding.owner == owner)
-            .map(|binding| binding.id)
-            .collect();
-        if let Some(alias) = model
-            .bindings
-            .iter()
-            .find(|binding| binding.name == "alias")
-        {
-            // This fixture publishes one alias whose sole dependency is source.
-            custody.insert(SessionVarId::from_extract(ROOTED_IDS[0]));
-            custody.insert(alias.id);
-        }
-        custody
-    }
-
-    fn run_history(plan: Plan) -> Support {
+    fn run_history(plan: Plan, coverage: &mut Coverage) {
         let mut state = PersistentSession::new(None, 64 * 1024);
-        let mut support = Support::default();
-        let owner = state.mint_isolated_scope();
-        let mut source_identity = super::super::prepared::tests::rooted_publication_fixture(
-            &mut state,
-            "source",
-            SOURCE_GENERATION,
-        );
-        let source_handle = source_identity.value.handle;
-        source_identity.value.identity.occurrence = "source".into();
-        let source_identity = source_identity.value.identity.clone();
-        source_identity_entry(&mut state, owner, source_identity.clone(), source_handle);
-        support.same_generation_originals += 1;
-        support.same_generation_identity_pair += 1;
-        support.shared_handle_bindings += 1;
-
-        let source_id = SessionVarId::from_extract(ROOTED_IDS[0]);
-        let source_value = tidepool_codegen::binding_table::BoundValue {
-            handle: source_handle,
-            identity: source_identity.clone(),
-        };
-        let alias_module = SessionModule::val(tidepool_repr::Generation(ALIAS_GENERATION));
-        let mut alias_identity = source_identity.clone();
-        alias_identity.module = alias_module.module_name();
-        alias_identity.occurrence = "alias".into();
-        let mut alias_value = source_value.clone();
-        alias_value.identity = alias_identity.clone();
-        let alias_shares_source_handle = alias_value.handle == source_handle;
-        let alias_id = SessionVarId::from_extract(ALIAS_ID);
-        tidepool_testing::with_settlement(|settlement| {
-            state.publish_alias_in(
-                owner,
-                BindingEntry {
-                    name: tidepool_repr::BindingName("alias".into()),
-                    id: alias_id,
-                    module: alias_module,
-                    value: alias_value,
-                    type_display: None,
-                    defining_expr: None,
-                    scope: owner,
-                },
-                source_id,
-                settlement,
-            )
-        })
-        .unwrap();
-        support.aliases += 1;
-        support.shared_handle_bindings += usize::from(alias_shares_source_handle);
-
-        let source_module = SessionModule::val(tidepool_repr::Generation(SOURCE_GENERATION));
-        let mut model = Model::default();
-        let source_model = ModelBinding {
-            id: source_id,
-            name: "source".into(),
-            module: source_module,
-            identity: source_identity.clone(),
-            handle_group: 0,
-            owner,
-        };
-        let alias_model = ModelBinding {
-            id: alias_id,
-            name: "alias".into(),
-            module: alias_module,
-            identity: alias_identity,
-            handle_group: 0,
-            owner,
-        };
-        model.bindings.extend([source_model, alias_model]);
-        let mut visible = BTreeMap::from([
-            ("source".to_owned(), source_id),
-            ("alias".to_owned(), alias_id),
-        ]);
-        model.scopes.insert(
-            owner,
-            ModelScope {
-                live: true,
-                visible: visible.clone(),
-                custody: owner_custody(&model, owner),
-            },
-        );
-
-        let before = state.mint_detached_scope(owner).unwrap();
-        capture_model(&mut model, before, owner, captured_visible(&visible));
-        assert!(state.resolve_in(before, "alias").is_none());
-        support.captures_before_shadow += 1;
-        support.alias_hidden_from_capture +=
-            usize::from(state.resolve_in(before, "alias").is_none());
-
-        let mut other_identity = source_identity.clone();
-        other_identity.occurrence = "other".into();
-        for (name, id, identity) in [
-            ("pair", ROOTED_IDS[1], source_identity.clone()),
-            ("other", ROOTED_IDS[2], other_identity.clone()),
-        ] {
-            let mut value = source_value.clone();
-            value.identity = identity.clone();
-            state
-                .bind_in(
-                    owner,
-                    BindingEntry {
-                        name: tidepool_repr::BindingName(name.into()),
-                        id: SessionVarId::from_extract(id),
-                        module: source_module,
-                        value,
-                        type_display: None,
-                        defining_expr: None,
-                        scope: owner,
-                    },
-                )
-                .unwrap();
-            support.same_generation_originals += 1;
-            let bound_handle = state
-                .bindings()
-                .get(SessionVarId::from_extract(id))
-                .unwrap()
-                .value
-                .handle;
-            support.shared_handle_bindings += usize::from(bound_handle == source_handle);
-            if identity == source_identity {
-                support.same_generation_identity_pair += 1;
-            }
-        }
-        model.bindings.extend([
-            ModelBinding {
-                id: SessionVarId::from_extract(ROOTED_IDS[1]),
-                name: "pair".into(),
-                module: source_module,
-                identity: source_identity.clone(),
-                handle_group: 0,
-                owner,
-            },
-            ModelBinding {
-                id: SessionVarId::from_extract(ROOTED_IDS[2]),
-                name: "other".into(),
-                module: source_module,
-                identity: other_identity,
-                handle_group: 0,
-                owner,
-            },
-        ]);
-        visible.insert("pair".into(), SessionVarId::from_extract(ROOTED_IDS[1]));
-        visible.insert("other".into(), SessionVarId::from_extract(ROOTED_IDS[2]));
-        model.scopes.get_mut(&owner).unwrap().visible = visible.clone();
-        model.scopes.get_mut(&owner).unwrap().custody = owner_custody(&model, owner);
-
-        let mut shadow = super::super::prepared::tests::rooted_publication_fixture(
-            &mut state,
-            "source",
-            SHADOW_GENERATION,
-        );
-        let shadow_handle = shadow.value.handle;
-        shadow.value.identity = source_identity.clone();
-        shadow.scope = owner;
-        state.bind_in(owner, shadow).unwrap();
-        support.shadows += 1;
-        let shadow_id = SessionVarId::from_extract(SHADOW_GENERATION);
-        let shadow_binding = ModelBinding {
-            id: shadow_id,
-            name: "source".into(),
-            module: SessionModule::val(tidepool_repr::Generation(SHADOW_GENERATION)),
-            identity: source_identity.clone(),
-            handle_group: 1,
-            owner,
-        };
-        model.bindings.push(shadow_binding.clone());
-        visible.insert("source".into(), shadow_id);
-        model.scopes.get_mut(&owner).unwrap().visible = visible.clone();
-        model.scopes.get_mut(&owner).unwrap().custody = owner_custody(&model, owner);
-
-        let after = state.mint_detached_scope(owner).unwrap();
-        capture_model(&mut model, after, owner, captured_visible(&visible));
-        support.captures_after_shadow += 1;
-        let chained = if plan.chain_capture {
-            let capture = state.mint_detached_scope(before).unwrap();
-            let chain_visible = model.scopes[&before].visible.clone();
-            capture_model(&mut model, capture, before, chain_visible);
-            support.chained_captures += 1;
-            Some(capture)
-        } else {
-            None
-        };
-
-        // These fixture bytes exercise generation/interface lifetime only; they
-        // are not Haskell compiler authority or checked-interface evidence.
-        let scope_ids = [owner, before, after]
-            .into_iter()
-            .chain(chained)
-            .collect::<BTreeSet<_>>();
-        assert_eq!(scope_ids.len(), 3 + usize::from(chained.is_some()));
-        for scope in &scope_ids {
-            assert!(state.scope_tree().is_live(*scope));
-            assert_eq!(state.scope_tree().parent_of(*scope), None);
-        }
-
-        let modules = [source_module, alias_module, shadow_binding.module];
-        let interfaces: HashMap<_, _> = modules
-            .into_iter()
-            .enumerate()
-            .map(|(index, module)| {
-                let bytes: Arc<[u8]> = Arc::from([index as u8 + 17]);
-                state.retain_fixture_value_interface(module, bytes.clone());
-                (module, bytes)
-            })
-            .collect();
-
-        let alias_lease_baseline = state.bindings().lease_count(alias_id);
-        let source_lease_baseline = state.bindings().lease_count(source_id);
-        let expected_lease = alias_dependency_closure(alias_id, source_id);
-        let first_lease = state.acquire_binding_leases([alias_id]);
-        assert_eq!(first_lease, expected_lease);
-        assert_eq!(
-            state.bindings().lease_count(alias_id),
-            alias_lease_baseline + 1
-        );
-        assert_eq!(
-            state.bindings().lease_count(source_id),
-            source_lease_baseline + 1
-        );
-        let second_lease = state.acquire_binding_leases([alias_id]);
-        assert_eq!(second_lease, expected_lease);
-        assert_eq!(
-            state.bindings().lease_count(alias_id),
-            alias_lease_baseline + 2
-        );
-        assert_eq!(
-            state.bindings().lease_count(source_id),
-            source_lease_baseline + 2
-        );
-        model.explicit = vec![Some(expected_lease.clone()), Some(expected_lease)];
-        support.explicit_alias_leases = 2;
-
-        let handles = BTreeMap::from([(0, source_handle), (1, shadow_handle)]);
-        let live = check_state(&state, &model, &handles, &interfaces);
-        assert_eq!(live.len(), 5);
-
-        let captures = [Some(before), Some(after), chained];
-        let mut explicit_sets = vec![Some(first_lease), Some(second_lease)];
-        let mut actions = (0_u8..6).collect::<Vec<_>>();
-        // Every generated action executes. An absent optional capture has no
-        // retirement action, and broad histories allow the owner to go last.
-        if chained.is_none() {
-            actions.retain(|action| *action != 3);
-        }
-        actions.sort_by_key(|action| {
-            let Some(capture_first) = plan.guided_capture_first else {
-                return (0, 0, 0, plan.release_ranks[usize::from(*action)], *action);
-            };
-            if *action == 0 {
-                (0_u8, 0_u8, 0_u8, 0_u8, *action)
-            } else {
-                let capture = (1..=3).contains(action);
-                let partition = if capture_first {
-                    if capture {
-                        1
-                    } else {
-                        2
-                    }
-                } else if capture {
-                    2
-                } else {
-                    1
-                };
-                let capture_tier = if capture { u8::from(*action == 1) } else { 0 };
-                (
-                    1,
-                    partition,
-                    capture_tier,
-                    plan.release_ranks[usize::from(*action)],
-                    *action,
-                )
-            }
-        });
-        let capture_position = actions
-            .iter()
-            .position(|action| (1..=3).contains(action))
-            .unwrap();
-        let explicit_position = actions.iter().position(|action| *action >= 4).unwrap();
-        if capture_position < explicit_position {
-            support.capture_before_explicit_release += 1;
-        } else {
-            support.explicit_before_capture_release += 1;
-        }
-        for action in actions {
-            let before_live = model_live_ids(&model);
-            let before_handles = model_handles(&model, &before_live);
-            let before_roots = state.persistent_roots_count();
-            let released_roots = match action {
-                0 => {
-                    let receipt = state.retire_scope(owner);
-                    model.owner_retired = true;
-                    model.scopes.get_mut(&owner).unwrap().live = false;
-                    let retained = model_live_ids(&model);
-                    support.pending_owner_bindings += retained.len();
-                    support.owner_retired_with_holders += usize::from(!retained.is_empty());
-                    support.owner_retired_without_holders += usize::from(retained.is_empty());
-                    receipt.roots_released
-                }
-                1..=3 => {
-                    let index = usize::from(action - 1);
-                    if let Some(scope) = captures[index] {
-                        let receipt = state.retire_scope(scope);
-                        model.scopes.get_mut(&scope).unwrap().live = false;
-                        support.capture_releases += 1;
-                        receipt.roots_released
-                    } else {
-                        0
-                    }
-                }
-                4..=5 => {
-                    let index = usize::from(action - 4);
-                    if let Some(lease) = explicit_sets[index].take() {
-                        let prior_counts: HashMap<_, _> = lease
-                            .iter()
-                            .map(|id| (*id, state.bindings().lease_count(*id)))
-                            .collect();
-                        let mut ids = lease.iter().copied().collect::<Vec<_>>();
-                        ids.sort_by_key(|id| id.raw());
-                        if plan.release_ranks[usize::from(action)] % 2 != 0 {
-                            ids.reverse();
+        let mut fixture = Fixture::default();
+        let owner = state.mint_isolated_scope_with_lease().unwrap();
+        fixture.scopes.insert(Frame::Owner, owner.scope());
+        fixture.writers.insert(Frame::Owner, owner);
+        let ids: HashSet<_> = Binding::ALL.into_iter().map(Binding::id).collect();
+        assert_eq!(ids.len(), Binding::ALL.len());
+        let actions = plan.actions();
+        let mut before = Model::read(&[]);
+        for (index, &action) in actions.iter().enumerate() {
+            let after = Model::read(&actions[..=index]);
+            let roots = state.persistent_roots_count();
+            let released = before.roots.difference(&after.roots).count();
+            match action {
+                Action::Bind(binding) => fixture.bind(&mut state, binding),
+                Action::Fork { from, to } => fixture.fork(&mut state, from, to),
+                Action::Acquire(lease) => fixture.acquire(&mut state, lease),
+                Action::Withdraw(binding) => {
+                    let owner = binding.owner();
+                    let owned = before
+                        .views
+                        .get(&owner)
+                        .is_some_and(|v| v.exact.contains(&binding));
+                    let scope = fixture.scopes[&owner];
+                    let witness = state.bindings().scope_witness(state.scope_tree(), scope);
+                    assert_eq!(
+                        state.retire_binding_owner(binding.id()),
+                        owned.then_some(scope),
+                        "withdrawal {binding:?}"
+                    );
+                    if owned {
+                        coverage.withdrawals += 1;
+                        let winner =
+                            before.views[&owner].names.get(binding.name()) == Some(&binding);
+                        match binding {
+                            Binding::BranchLocal => {
+                                assert_eq!(after.views[&owner].names["answer"], Binding::Original);
+                                assert_eq!(
+                                    after.views[&Frame::Grandchild].names["answer"],
+                                    binding
+                                );
+                                coverage.restored_inherited += 1;
+                            }
+                            Binding::Newest => {
+                                assert!(
+                                    winner && !after.views[&owner].names.contains_key("answer")
+                                );
+                                coverage.winner_withdrawn += 1;
+                                coverage.frozen_winner += usize::from(
+                                    after
+                                        .views
+                                        .get(&Frame::After)
+                                        .is_some_and(|view| view.names["answer"] == binding),
+                                );
+                            }
+                            Binding::Original | Binding::Middle if !winner => {
+                                coverage.shadow_withdrawn += 1
+                            }
+                            _ => {}
                         }
-                        let released_roots = state.settle_binding_leases(ids);
-                        model.explicit[index] = None;
-                        for id in lease {
-                            assert_eq!(
-                                state.bindings().lease_count(id),
-                                prior_counts[&id].saturating_sub(1),
-                                "explicit lease decrement for {id:?}"
-                            );
-                        }
-                        support.explicit_releases += 1;
-                        released_roots
                     } else {
-                        0
+                        assert_eq!(
+                            state.bindings().scope_witness(state.scope_tree(), scope),
+                            witness
+                        );
+                        coverage.redundant_withdrawals += 1;
                     }
                 }
-                _ => unreachable!(),
-            };
-            let after_live = model_live_ids(&model);
-            let after_handles = model_handles(&model, &after_live);
-            let expected_released = before_handles.difference(&after_handles).count();
-            assert_eq!(released_roots, expected_released, "release action {action}");
-            assert_eq!(
-                before_roots - state.persistent_roots_count(),
-                released_roots,
-                "GC-root ledger delta for action {action}"
-            );
-            support.held_root_receipts +=
-                usize::from(expected_released == 0 && !before_handles.is_empty());
-            support.released_handles += expected_released;
-            check_state(&state, &model, &handles, &interfaces);
-            if let Some(scope) = chained {
-                support.chained_capture_outlived_issuer +=
-                    usize::from(model.scopes[&scope].live && !model.scopes[&before].live);
-            }
-            let after_source = after_live.contains(&source_id);
-            let after_pair = after_live.contains(&SessionVarId::from_extract(ROOTED_IDS[1]));
-            if after_source && !after_pair {
-                support.shared_pair_survived_member_eviction += 1;
-                if state.retained_value_interface(source_module).is_some() {
-                    support.interface_survived_single_member += 1;
+                Action::Retire(frame) => {
+                    let receipt = state.retire_scope(fixture.scopes[&frame]);
+                    assert_eq!(receipt.scopes_retired, 1);
+                    assert_eq!(
+                        receipt.bindings_retired,
+                        before.live.difference(&after.live).count()
+                    );
+                    assert_eq!(receipt.roots_released, released);
+                    if frame == Frame::Owner {
+                        coverage.owner_with_holders += usize::from(!after.live.is_empty());
+                        coverage.owner_without_holders += usize::from(after.live.is_empty());
+                    }
+                }
+                Action::Release(lease) => {
+                    let ids = fixture.leases.remove(&lease).unwrap();
+                    let mut ordered = ids.iter().copied().collect::<Vec<_>>();
+                    ordered.sort_by_key(|id| id.raw());
+                    let counts = Binding::ALL.map(|b| state.bindings().lease_count(b.id()));
+                    assert_eq!(state.settle_binding_leases(ordered), released);
+                    for (binding, count) in Binding::ALL.into_iter().zip(counts) {
+                        assert_eq!(
+                            state.bindings().lease_count(binding.id())
+                                + usize::from(ids.contains(&binding.id())),
+                            count
+                        );
+                    }
+                }
+                Action::Collect => {
+                    fixture.collect(&mut state, &after);
+                    coverage.surviving_roots_inspected += after.roots.len();
                 }
             }
-
-            for &(scope_selector, name_selector) in &plan.reads {
-                let query_scopes = [owner, before, after, chained.unwrap_or(before)];
-                let query_names = ["source", "pair", "other", "alias"];
-                let scope = query_scopes[usize::from(scope_selector) % query_scopes.len()];
-                let name = query_names[usize::from(name_selector) % query_names.len()];
-                let scope_model = &model.scopes[&scope];
-                let expected = scope_model
-                    .live
-                    .then(|| scope_model.visible.get(name).copied())
-                    .flatten()
-                    .filter(|id| after_live.contains(id));
+            // Collection can also retire program root blocks. Measure the
+            // handle ledger around the sole release operation itself.
+            if matches!(
+                action,
+                Action::Retire(_) | Action::Release(_) | Action::Withdraw(_)
+            ) {
                 assert_eq!(
-                    state.resolve_in(scope, name).map(|entry| entry.id),
-                    expected,
-                    "generated read {scope:?}/{name} after action {action}"
+                    roots,
+                    state.persistent_roots_count() + released,
+                    "root ledger after {action:?}"
                 );
-                support.reads += 1;
-                support.dead_scope_reads += usize::from(!scope_model.live);
+                coverage.released_handles += released;
             }
+            fixture.check(&state, &after);
+            coverage.lease_only += usize::from(
+                after
+                    .live
+                    .iter()
+                    .any(|b| after.views.values().all(|view| !view.exact.contains(b))),
+            );
+            coverage.partial_pair += usize::from(
+                before.live.contains(&Binding::Pair)
+                    && !after.live.contains(&Binding::Pair)
+                    && after.live.contains(&Binding::Original),
+            );
+            coverage.chained_reader_outlived_issuer += usize::from(
+                after.views.contains_key(&Frame::Grandchild)
+                    && !after.views.contains_key(&Frame::Branch),
+            );
+            before = after;
         }
-
-        assert_eq!(support.same_generation_originals, 3);
-        assert_eq!(support.same_generation_identity_pair, 2);
-        assert_eq!(support.shared_handle_bindings, 4);
-        assert_eq!(support.aliases, 1);
-        assert_eq!(support.shadows, 1);
-        assert_eq!(support.captures_before_shadow, 1);
-        assert_eq!(support.captures_after_shadow, 1);
-        assert_eq!(support.explicit_alias_leases, 2);
-        assert_eq!(support.capture_releases, 2 + support.chained_captures);
-        assert_eq!(support.explicit_releases, 2);
-        assert_eq!(support.released_handles, 2);
-        assert_eq!(support.alias_hidden_from_capture, 1);
-        assert_eq!(
-            model_live_ids(&model),
-            HashSet::new(),
-            "support: {support:?}"
-        );
-        assert_eq!(state.value_handle_count(), 0, "support: {support:?}");
-        assert!(state.live_val_modules().is_empty());
-
-        let old_raw = source_handle.raw();
-        let fresh =
-            super::super::prepared::tests::rooted_publication_fixture(&mut state, "fresh", 12_200);
-        let fresh_handle = fresh.value.handle;
-        assert_ne!(
-            old_raw,
-            fresh_handle.raw(),
-            "released handle identity cannot revive"
-        );
-        assert!(state
-            .prepared()
-            .unwrap()
-            .prepared_handle_of(old_raw)
-            .is_none());
-        let fresh_scope = state.mint_isolated_scope();
-        assert!(
-            !scope_ids.contains(&fresh_scope),
-            "scope identity cannot revive"
-        );
-        state.bind_in(fresh_scope, fresh).unwrap();
-        assert_eq!(state.retire_scope(fresh_scope).roots_released, 1);
+        assert!(fixture.leases.is_empty());
+        assert!(before.live.is_empty());
+        assert!(before.views.is_empty());
+        assert_eq!(fixture.handles.len(), 2);
+        for binding in Binding::ALL {
+            assert_eq!(state.bindings().lease_count(binding.id()), 0);
+        }
+        let fresh = state.mint_isolated_scope_with_lease().unwrap();
+        assert!(!fixture.scopes.values().any(|&scope| scope == fresh.scope()));
+        native_source_action(&mut state, &fresh, |state| {
+            let entry = evaluated_publication_fixture(state, "fresh", 12_200);
+            for handle in fixture.handles.values() {
+                assert_ne!(entry.value.handle.raw(), handle.raw());
+                assert!(state
+                    .prepared()
+                    .unwrap()
+                    .prepared_handle_of(handle.raw())
+                    .is_none());
+            }
+            state.bind_in(fresh.scope(), entry).unwrap();
+        });
+        assert_eq!(state.retire_scope(fresh.scope()).roots_released, 1);
         assert_eq!(state.value_handle_count(), 0);
-        support
-    }
-
-    fn source_identity_entry(
-        state: &mut PersistentSession,
-        owner: ScopeId,
-        identity: tidepool_repr::execution_schema::SymbolIdentity,
-        handle: tidepool_codegen::prepared_program::PreparedHandle,
-    ) {
-        state
-            .bind_in(
-                owner,
-                BindingEntry {
-                    name: tidepool_repr::BindingName("source".into()),
-                    id: SessionVarId::from_extract(ROOTED_IDS[0]),
-                    module: SessionModule::val(tidepool_repr::Generation(SOURCE_GENERATION)),
-                    value: tidepool_codegen::binding_table::BoundValue { handle, identity },
-                    type_display: None,
-                    defining_expr: None,
-                    scope: owner,
-                },
-            )
-            .unwrap();
+        coverage.late_middle += usize::from(plan.late_middle);
+        coverage.completed += 1;
     }
 
     fn config() -> Config {
@@ -9922,22 +9797,8 @@ mod maintained_binding_lifetime_properties {
         config
     }
 
-    #[derive(Default, serde::Serialize)]
-    struct Observed {
-        callbacks: usize,
-        completed_histories: usize,
-        chained_histories: usize,
-        owner_with_holders: usize,
-        owner_without_holders: usize,
-        partial_generation_survival: usize,
-        chained_capture_outlived_issuer: usize,
-        reads: usize,
-        dead_scope_reads: usize,
-    }
-
     #[test]
     fn actual_binding_lifetime_histories_match_rooted_model() {
-        // Apply contextual campaign controls after selecting native persistence.
         let mut config = proptest::test_runner::contextualize_config(config());
         config.source_file = Some(file!());
         config.test_name = Some(concat!(
@@ -9946,23 +9807,13 @@ mod maintained_binding_lifetime_properties {
         ));
         let configuration = format!("{config:?}");
         let cases = config.cases;
-        let observed = RefCell::new(Observed::default());
+        let observed = RefCell::new(Coverage::default());
         let result = TestRunner::new(config).run(&plan(), |history| {
-            observed.borrow_mut().callbacks += 1;
-            let support = run_history(history);
-            let mut observed = observed.borrow_mut();
-            observed.completed_histories += 1;
-            observed.chained_histories += usize::from(support.chained_captures != 0);
-            observed.owner_with_holders += support.owner_retired_with_holders;
-            observed.owner_without_holders += support.owner_retired_without_holders;
-            observed.partial_generation_survival += support.interface_survived_single_member;
-            observed.chained_capture_outlived_issuer += support.chained_capture_outlived_issuer;
-            observed.reads += support.reads;
-            observed.dead_scope_reads += support.dead_scope_reads;
+            let mut coverage = observed.borrow_mut();
+            coverage.callbacks += 1;
+            run_history(history, &mut coverage);
             Ok(())
         });
-        // Callback counts include persisted replay and shrinking. Explicit
-        // cases=0 remains a valid replay setting; qualification checks counts.
         eprintln!(
             "binding_lifetime_campaign={}",
             serde_json::json!({
@@ -9978,52 +9829,63 @@ mod maintained_binding_lifetime_properties {
     }
 
     #[test]
-    fn guided_actual_release_partitions_retain_pair_and_alias_custody() {
-        for chain_capture in [false, true] {
-            for capture_first in [true, false] {
-                let support = run_history(Plan {
-                    chain_capture,
-                    guided_capture_first: Some(capture_first),
-                    release_ranks: if capture_first {
-                        vec![0, 4, 0, 2, 3, 4]
-                    } else {
-                        vec![0, 3, 2, 4, 0, 1]
-                    },
-                    reads: vec![(0, 0), (1, 3), (2, 1), (3, 2)],
-                });
-                assert_eq!(support.owner_retired_with_holders, 1, "{support:?}");
-                assert!(support.held_root_receipts > 0, "{support:?}");
-                assert!(
-                    support.shared_pair_survived_member_eviction > 0,
-                    "{support:?}"
-                );
-                assert!(support.interface_survived_single_member > 0, "{support:?}");
-                if capture_first {
-                    assert_eq!(support.capture_before_explicit_release, 1, "{support:?}");
-                    assert_eq!(support.explicit_before_capture_release, 0, "{support:?}");
-                } else {
-                    assert_eq!(support.explicit_before_capture_release, 1, "{support:?}");
-                    assert_eq!(support.capture_before_explicit_release, 0, "{support:?}");
+    fn guided_actual_release_partitions_keep_independent_owners_and_frozen_readers() {
+        let mut histories = 0;
+        for first in [Binding::Original, Binding::Newest] {
+            for late_middle in [false, true] {
+                for leases_first in [false, true] {
+                    let mut cleanup = CLEANUP.to_vec();
+                    if leases_first {
+                        cleanup.rotate_right(2);
+                    }
+                    let mut coverage = Coverage::default();
+                    run_history(
+                        Plan {
+                            late_middle,
+                            first,
+                            extra: vec![],
+                            cleanup,
+                        },
+                        &mut coverage,
+                    );
+                    histories += coverage.completed;
+                    assert_eq!(coverage.redundant_withdrawals, 1);
+                    assert_eq!(coverage.restored_inherited, 1);
+                    assert_eq!(coverage.owner_with_holders, 1);
+                    assert_eq!(
+                        coverage.winner_withdrawn,
+                        usize::from(first == Binding::Newest)
+                    );
+                    assert_eq!(coverage.frozen_winner, coverage.winner_withdrawn);
+                    assert_eq!(
+                        coverage.shadow_withdrawn,
+                        usize::from(first == Binding::Original)
+                    );
+                    assert!(coverage.chained_reader_outlived_issuer > 0);
+                    assert_eq!(coverage.lease_only > 0, !leases_first);
+                    assert_eq!(coverage.partial_pair, usize::from(!leases_first));
+                    assert!(coverage.surviving_roots_inspected >= 2);
+                    assert_eq!(coverage.released_handles, 2);
                 }
-                eprintln!(
-                    "actual binding lifetime partition chain={chain_capture} capture_first={capture_first}: {support:?}"
-                );
             }
         }
-        for release_ranks in [vec![0, 1, 4, 5, 2, 3], vec![5, 0, 1, 2, 3, 4]] {
-            let support = run_history(Plan {
-                chain_capture: true,
-                guided_capture_first: None,
-                release_ranks,
-                reads: vec![(0, 3), (1, 0), (3, 0)],
-            });
-            assert!(support.chained_capture_outlived_issuer > 0, "{support:?}");
-            assert!(
-                support.owner_retired_with_holders > 0 || support.owner_retired_without_holders > 0,
-                "{support:?}"
-            );
-            eprintln!("actual binding lifetime broad release partition: {support:?}");
-        }
+        let mut cleanup = CLEANUP.to_vec();
+        cleanup.rotate_left(1);
+        let mut coverage = Coverage::default();
+        run_history(
+            Plan {
+                late_middle: true,
+                first: Binding::Pair,
+                extra: vec![(CLEANUP.len(), Binding::Newest)],
+                cleanup,
+            },
+            &mut coverage,
+        );
+        assert_eq!(coverage.owner_without_holders, 1);
+        assert_eq!(coverage.partial_pair, 1);
+        assert_eq!(coverage.redundant_withdrawals, 2);
+        assert_eq!(coverage.released_handles, 2);
+        assert_eq!(histories + coverage.completed, 9);
     }
 }
 

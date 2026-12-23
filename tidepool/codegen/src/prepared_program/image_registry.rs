@@ -1543,7 +1543,6 @@ mod tests {
                     &mut origin,
                     &[],
                     &[],
-                    &[],
                 )
                 .unwrap();
             table

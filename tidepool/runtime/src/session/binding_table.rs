@@ -1,26 +1,9 @@
-//! Incremental indexes over the session's [`BindingTable`] persistent binding store.
+//! Physical indexes over the session's resident bindings.
 //!
-//! `tidepool_codegen::binding_table::BindingTable` is a flat, globally-keyed
-//! store; it answers "is this id live" in O(1) but has no cheap answer to
-//! "which prepared bindings does this import identity retain", "what is the
-//! live `Val.G<g>` module set", or "is this handle still aliased by
-//! another live binding" -- those were previously answered by scanning every
-//! live binding on EVERY turn ([`super::prepared`]'s `resolve_prepared_import`,
-//! and [`super::persistent`]'s `prepared_retained`, `live_val_modules`, and
-//! `release_binding_roots`).
-//!
-//! [`super::persistent::PersistentSession`] is the only place in this crate
-//! that ever inserts into or evicts from `live` (`bind`, `bind_in`,
-//! `bind_alias_in`, and the loop in `bind_replacing_decls_in` insert; every
-//! eviction path -- `collect_observations`,
-//! `release_leases`, `drain_scope` -- is funneled through
-//! `release_binding_roots`, including the one call site outside this file,
-//! `resident.rs`'s `settle_dropped_custody`, which reaches it only through
-//! `PersistentSession::release_binding_roots`). That makes it the only place
-//! that can keep these indexes in exact sync with the table: every mutating
-//! call is paired with [`BindingIndex::on_bind`] or [`BindingIndex::on_evict`]
-//! right alongside the underlying `BindingTable` call, so a turn's cost here
-//! is O(this turn's bindings), not O(session length).
+//! [`super::persistent::PersistentSession`] records one insertion and one
+//! eviction per stored identity. Losing a lexical name does not remove
+//! physical custody. Distinct identities can share a handle or module,
+//! which are released only on their last physical eviction.
 
 use super::HostInputVisibility;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -187,30 +170,17 @@ impl BindingIndex {
             .insert(module.module_name(), RetainedValueInterface::Fixture(bytes));
     }
 
-    /// Record a binding that just entered `live` (a fresh `bind`, `bind_in`,
-    /// `bind_alias_in`, or `bind_replacing_decls_in` entry). Must be called
-    /// exactly once per entry that enters `live`, with that same entry later
-    /// passed to [`Self::on_evict`] exactly once when it leaves.
+    #[cfg(test)]
     pub(super) fn on_bind(&mut self, entry: &BindingEntry) {
         self.on_bind_record(&BindRecord::of(entry));
     }
 
-    /// Record a binding that just left `live` (one entry
-    /// [`super::persistent::PersistentSession::release_binding_roots`] is
-    /// processing). Returns whether the underlying handle is now
-    /// unreferenced by any other still-live entry, replacing the old
-    /// `bindings.iter_live().any(..)` alias scan (and its `released.contains`
-    /// intra-batch dedup: two evicted entries sharing one handle each decrement
-    /// this refcount, so the LAST one to be processed is the one that
-    /// observes zero and actually releases).
+    /// True when the last binding sharing this handle leaves storage.
     pub(super) fn on_evict(&mut self, entry: &BindingEntry) -> bool {
         self.on_evict_record(&BindRecord::of(entry))
     }
 
-    /// [`Self::on_bind`] for a caller that must build the [`BindRecord`]
-    /// before consuming/moving the `BindingEntry` it came from (e.g. an
-    /// alias bind whose `BindingTable` call takes the entry by value and can
-    /// fail, in which case indexing must not happen at all).
+    /// Index a visible entry after the binding table accepts it.
     pub(super) fn on_bind_record(&mut self, record: &BindRecord) {
         self.on_bind_with_visibility(record, HostInputVisibility::Visible);
     }

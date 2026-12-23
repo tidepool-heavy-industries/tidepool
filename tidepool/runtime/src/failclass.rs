@@ -494,7 +494,6 @@ impl crate::session::ResidentError {
             | Self::ProvenanceCodeOwnerMismatch
             | Self::UnsupportedCheckedTurn
             | Self::InvalidPresentationContinuation
-            | Self::BindingAlias(_)
             | Self::ForeignCustody
             | Self::CleanupOwnerMismatch
             | Self::InvalidRequestReceiverSite { .. }

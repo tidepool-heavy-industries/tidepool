@@ -127,15 +127,13 @@ fn prepared_declaration_projection_cost_depends_on_delta_not_binding_inventory()
                 )
                 .unwrap();
         }
-        let removed = table
+        table
             .bind_in(target, super::promotion_tests::entry("removed", 1))
             .unwrap();
-        let _remaining = table
+        table
             .bind_in(target, super::promotion_tests::entry("remaining", 2))
             .unwrap();
-        let changes = table
-            .prepare_declaration_binding_changes_in(target, &[removed.var()], &["removed".into()])
-            .unwrap();
+        let changes = table.prepare_declaration_binding_changes_in(target, &["removed".into()]);
         let (_, counts) = measure(|| {
             let projection = table
                 .prepared_declaration_projection(&tree, None, &changes)
@@ -308,11 +306,7 @@ impl Scenario {
 
     fn bind(&mut self, scope: ScopeId, name: String) -> SessionVarId {
         let entry = self.entry(name);
-        let id = entry.id;
-        // Compatible with both the baseline return value and checked insertion.
-        let _ = self.table.bind_in(scope, entry);
-        assert!(self.table.get(id).is_some());
-        id
+        self.table.bind_in(scope, entry).unwrap()
     }
 
     fn empty() -> Self {
@@ -346,13 +340,6 @@ impl Scenario {
                 scenario.old = id;
             }
         }
-        let mut alias = scenario.entry("local_alias".into());
-        alias.value = scenario.table.get(scenario.old).unwrap().value.clone();
-        let (_, expired) = scenario
-            .table
-            .bind_alias_in(parent, alias, scenario.old)
-            .unwrap();
-        assert!(expired.evicted.is_empty());
         scenario.shadow = scenario.bind(parent, "value_000".into());
         for index in 0..baseline {
             scenario.bind(unrelated, format!("other_{index:03}"));
@@ -391,10 +378,6 @@ impl Scenario {
         scenario
             .table
             .seed_detached_scope(&scenario.tree, parent, child);
-        assert!(scenario
-            .table
-            .resolve_in(&scenario.tree, child, "local_alias")
-            .is_none());
         assert_eq!(
             scenario
                 .table
@@ -515,7 +498,7 @@ impl Scenario {
 }
 
 #[test]
-fn binding_scope_cost_matrix_preserves_shadow_alias_and_native_lifetimes() {
+fn binding_scope_cost_matrix_preserves_shadowed_and_native_lifetimes() {
     const REPETITIONS: usize = 128;
     // Compile once; scenario construction, native installation and first CAF
     // forcing are excluded from every timing/allocation measurement below.
@@ -524,10 +507,9 @@ fn binding_scope_cost_matrix_preserves_shadow_alias_and_native_lifetimes() {
         for baseline in [0, 100] {
             let mut scenario = Scenario::new(n, baseline, &image, &binder);
             for (scope, phase) in [(scenario.parent, "parent"), (scenario.child, "captured")] {
-                let expected_names = if scope == scenario.parent { n + 1 } else { n };
                 assert_eq!(
                     scenario.table.iter_current_in(&scenario.tree, scope).len(),
-                    expected_names
+                    n
                 );
                 let modules = scenario
                     .table
@@ -623,7 +605,7 @@ fn binding_scope_cost_matrix_preserves_shadow_alias_and_native_lifetimes() {
             let parent = scenario.table.drain_scope_with_sources(scenario.parent);
             assert!(
                 parent.bindings.is_empty(),
-                "captured aliases retain their source generation"
+                "an inherited reader retains the shadowed generation"
             );
             assert!(parent.source_instances.is_empty());
             assert!(scenario.table.get(scenario.old).is_some());
@@ -856,19 +838,13 @@ fn native_retraction_does_not_extend_last_owner_through_new_captures() {
 }
 
 #[test]
-fn publication_checks_one_head_without_materializing_its_dependency_history() {
+fn publication_checks_one_winner_without_copying_shadowed_generations() {
     let mut scenario = Scenario::empty();
     let (source, target) = (scenario.child, scenario.parent);
-    let mut head = scenario.bind(source, "original".into());
-    let mut history = vec![head];
-    for index in 0..128 {
-        let mut alias = scenario.entry(format!("alias_{index}"));
-        alias.value = scenario.table.get(head).unwrap().value.clone();
-        let (next, expired) = scenario.table.bind_alias_in(source, alias, head).unwrap();
-        assert!(expired.evicted.is_empty());
-        head = next;
-        history.push(head);
+    for _ in 0..128 {
+        scenario.bind(source, "value".into());
     }
+    let head = scenario.bind(source, "value".into());
     let table = &mut scenario.table;
     let tree = &scenario.tree;
     let (_, cost) = measure(|| {
@@ -879,11 +855,11 @@ fn publication_checks_one_head_without_materializing_its_dependency_history() {
     let prepared = table
         .prepare_exact_publication_in(tree, source, target, &[head], &[])
         .unwrap();
-    assert_eq!(prepared.plan.retained, history.into_iter().collect());
+    assert_eq!(prepared.plan.retained, HashSet::from([head]));
     assert_eq!(
         cost.requested_bytes(),
         0,
-        "admission expanded the dependency history: {cost:?}"
+        "admission copied shadowed bindings: {cost:?}"
     );
 }
 
@@ -1095,8 +1071,7 @@ fn declarations_and_captures_share_exact_native_handles_through_last_release() {
         .unwrap();
     let changes = scenario
         .table
-        .prepare_declaration_binding_changes_in(parent, &[], &["value_000".into()])
-        .unwrap();
+        .prepare_declaration_binding_changes_in(parent, &["value_000".into()]);
     for (key, count) in &before_shares {
         assert_eq!(scenario.table.source_instances[key].shares, *count);
     }

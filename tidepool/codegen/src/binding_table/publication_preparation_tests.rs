@@ -11,17 +11,6 @@ fn entry(name: &str, generation: u64) -> BindingEntry {
     super::promotion_tests::entry(name, generation)
 }
 
-fn alias_entry(
-    table: &BindingTable,
-    name: &str,
-    generation: u64,
-    source: SessionVarId,
-) -> BindingEntry {
-    let mut alias = entry(name, generation);
-    alias.value.handle = table.get(source).unwrap().value.handle;
-    alias
-}
-
 fn visible(table: &BindingTable, tree: &ScopeTree, scope: ScopeId) -> Vec<(String, SessionVarId)> {
     table
         .iter_current_in(tree, scope)
@@ -39,55 +28,13 @@ fn declaration_owner(certificate: u8) -> HomeCodeOwner {
 }
 
 #[test]
-fn declaration_custody_accepts_the_same_alias_closure_as_resolution() {
-    let mut tree = ScopeTree::new();
-    let scope = tree.mint_isolated();
-    let mut table = BindingTable::new();
-    let source = table.bind_in(scope, entry("source", 1)).unwrap();
-    let alias = table
-        .bind_alias_in(scope, alias_entry(&table, "alias", 2, source), source)
-        .unwrap()
-        .0;
-    assert!(table.retire_owner(source).unwrap().evicted.is_empty());
-    assert_eq!(
-        table.scope_reachable_binding_ids(&tree, scope),
-        vec![source, alias]
-    );
-    let mut origin = table
-        .prepare_source_owner_origin_in(&tree, scope, declaration_owner(1))
-        .unwrap();
-    let changes = table
-        .prepare_declaration_binding_changes_with_custody_in(
-            &tree,
-            scope,
-            &mut origin,
-            &[source.var()],
-            &[],
-            &[source],
-        )
-        .unwrap();
-    table
-        .reserve_declaration(&tree, Some(origin), changes)
-        .unwrap()
-        .commit();
-    assert_eq!(table.retire_owner(alias).unwrap().evicted.len(), 1);
-    assert_eq!(
-        table.scope_reachable_binding_ids(&tree, scope),
-        vec![source]
-    );
-    tree.retire(scope);
-    assert_eq!(table.drain_scope(scope).len(), 1);
-    assert!(table.is_empty());
-}
-
-#[test]
 fn retired_values_cannot_start_new_declaration_custody() {
     let mut tree = ScopeTree::new();
     let scope = tree.mint_isolated();
     let mut table = BindingTable::new();
     let input = table.bind_in(scope, entry("input", 200)).unwrap();
     let retained = table.acquire_leases([input]);
-    assert!(table.retire_owner(input).unwrap().evicted.is_empty());
+    assert!(table.retire_owner(input).unwrap().evicted.is_none());
     assert!(table.get(input).is_some());
     let mut origin = table
         .prepare_source_owner_origin_in(&tree, scope, declaration_owner(1))
@@ -98,7 +45,6 @@ fn retired_values_cannot_start_new_declaration_custody() {
             &tree,
             scope,
             &mut origin,
-            &[input.var()],
             &[],
             &[input],
         ),
@@ -116,15 +62,8 @@ fn declaration_hidden_custody_survives_guard_retirement_and_publication_without_
     let public = tree.mint_isolated();
     let mut table = BindingTable::new();
     let dependency = table.bind_in(private, entry("dependency", 200)).unwrap();
-    let input = table
-        .bind_alias_in(
-            private,
-            alias_entry(&table, "hidden_input", 201, dependency),
-            dependency,
-        )
-        .unwrap()
-        .0;
-    let guard = table.acquire_leases([input]);
+    let input = table.bind_in(private, entry("hidden_input", 201)).unwrap();
+    let guard = table.acquire_leases([input, dependency]);
     let before = table.scope_witness(&tree, private).unwrap();
     let owner = declaration_owner(1);
     let mut origin = table
@@ -135,9 +74,8 @@ fn declaration_hidden_custody_survives_guard_retirement_and_publication_without_
             &tree,
             private,
             &mut origin,
-            &[input.var()],
             &["hidden_input".into()],
-            &[input],
+            &[input, dependency],
         )
         .unwrap();
     let projected = table
@@ -160,7 +98,7 @@ fn declaration_hidden_custody_survives_guard_retirement_and_publication_without_
     assert_eq!(table.lease_count(input), 2);
     assert_eq!(table.lease_count(dependency), 2);
     assert!(table.resolve_in(&tree, private, "hidden_input").is_none());
-    assert!(table.retire_owner(input).unwrap().evicted.is_empty());
+    assert!(table.retire_owner(input).unwrap().evicted.is_none());
     assert!(table.release_leases(guard).is_empty());
     assert_eq!(table.lease_count(input), 1);
     assert_eq!(table.lease_count(dependency), 1);
@@ -174,9 +112,8 @@ fn declaration_hidden_custody_survives_guard_retirement_and_publication_without_
             &tree,
             private,
             &mut origin,
-            &[],
             &["missing_declaration".into()],
-            &[input],
+            &[input, dependency],
         )
         .unwrap();
     let before = table.scope_witness(&tree, private).unwrap();
@@ -226,14 +163,7 @@ fn declaration_custody_preparation_cancel_foreign_and_overflow_leave_roots_uncha
         .prepare_source_owner_origin_in(&tree, scope, declaration_owner(3))
         .unwrap();
     let changes = table
-        .prepare_declaration_binding_changes_with_custody_in(
-            &tree,
-            scope,
-            &mut origin,
-            &[],
-            &[],
-            &[id],
-        )
+        .prepare_declaration_binding_changes_with_custody_in(&tree, scope, &mut origin, &[], &[id])
         .unwrap();
     assert_eq!(table.lease_count(id), 0);
     drop(changes);
@@ -244,7 +174,6 @@ fn declaration_custody_preparation_cancel_foreign_and_overflow_leave_roots_uncha
                 &tree,
                 scope,
                 &mut origin,
-                &[],
                 &[],
                 &ids,
             ),
@@ -259,7 +188,6 @@ fn declaration_custody_preparation_cancel_foreign_and_overflow_leave_roots_uncha
             scope,
             &mut origin,
             &[],
-            &[],
             &[id],
         ),
         Err(BindingPromotionError::LeaseCountExhausted)
@@ -272,14 +200,7 @@ fn declaration_custody_preparation_cancel_foreign_and_overflow_leave_roots_uncha
         .prepare_source_owner_origin_in(&tree, scope, declaration_owner(3))
         .unwrap();
     let changes = table
-        .prepare_declaration_binding_changes_with_custody_in(
-            &tree,
-            scope,
-            &mut origin,
-            &[],
-            &[],
-            &[id],
-        )
+        .prepare_declaration_binding_changes_with_custody_in(&tree, scope, &mut origin, &[], &[id])
         .unwrap();
     assert!(matches!(
         table.prepared_declaration_projection(&tree, Some(&origin), &changes),
@@ -291,132 +212,52 @@ fn declaration_custody_preparation_cancel_foreign_and_overflow_leave_roots_uncha
 }
 
 #[test]
-fn declaration_using_promoted_alias_does_not_capture_its_owners_observation() {
-    let mut tree = ScopeTree::new();
-    let owner = tree.mint_isolated();
-    let receiver = tree.mint_isolated();
-    let mut table = BindingTable::new();
-    let value = entry("input", 220);
-    let identity = value.value.identity.clone();
-    let input = table.bind_in(owner, value).unwrap();
-    let alias = table
-        .bind_alias_in(owner, alias_entry(&table, "alias", 221, input), input)
-        .unwrap()
-        .0;
-    assert!(table.retire_owner(input).unwrap().evicted.is_empty());
-    table
-        .promote_exact_bindings_in(owner, receiver, &[alias])
-        .unwrap();
-    let lookup = |table: &BindingTable, scope| {
-        table
-            .resolve_exact_prepared_in(&tree, scope, &identity, 220)
-            .map(|entry| entry.id)
-    };
-    assert_eq!(lookup(&table, owner), Some(input));
-    assert_eq!(lookup(&table, receiver), Some(input));
-    assert_eq!(
-        table.resolve_in(&tree, receiver, "alias").unwrap().id,
-        alias
-    );
-    let before = table.scope_snapshot(&tree, owner).unwrap();
-    let witness = table.scope_witness(&tree, owner).unwrap();
-    let mut origin = table
-        .prepare_source_owner_origin_in(&tree, receiver, declaration_owner(77))
-        .unwrap();
-    let changes = table
-        .prepare_declaration_binding_changes_with_custody_in(
-            &tree,
-            receiver,
-            &mut origin,
-            &[alias.var()],
-            &[],
-            &[alias],
-        )
-        .unwrap();
-    let (predicted, snapshot) = table
-        .prepared_declaration_projection(&tree, Some(&origin), &changes)
-        .unwrap()
-        .into_scope_facts()
-        .unwrap();
-    table
-        .reserve_declaration(&tree, Some(origin), changes)
-        .unwrap()
-        .commit();
-    assert_eq!(lookup(&table, owner), Some(input));
-    assert_eq!(table.scope_snapshot(&tree, owner), Ok(before));
-    assert_eq!(table.scope_witness(&tree, owner), Some(witness));
-    assert_eq!(table.scope_witness(&tree, receiver), Some(predicted));
-    assert_eq!(table.scope_snapshot(&tree, receiver), Ok(snapshot));
-    assert_eq!(lookup(&table, receiver), Some(input));
-}
-
-#[test]
-fn promoted_alias_declaration_support_is_independent_of_later_owner_capture() {
-    fn publish(capture_at_owner: bool, explicit_source: bool) -> Option<SessionVarId> {
+fn declaration_republication_keeps_only_selected_promoted_bindings() {
+    for select_both in [false, true] {
         let mut tree = ScopeTree::new();
         let owner = tree.mint_isolated();
         let receiver = tree.mint_isolated();
         let reader = tree.mint_isolated();
         let mut table = BindingTable::new();
-        let value = entry("input", 220);
-        let identity = value.value.identity.clone();
-        let input = table.bind_in(owner, value).unwrap();
-        let alias = table
-            .bind_alias_in(owner, alias_entry(&table, "alias", 221, input), input)
-            .unwrap()
-            .0;
-        assert!(table.retire_owner(input).unwrap().evicted.is_empty());
+        let a = entry("a", 220);
+        let mut b = entry("b", 221);
+        b.value.handle = a.value.handle;
+        let a_identity = a.value.identity.clone();
+        let b_identity = b.value.identity.clone();
+        let a = table.bind_in(owner, a).unwrap();
+        let b = table.bind_in(owner, b).unwrap();
+        // The first value remains physically available in both histories.
+        let lease = table.acquire_leases([a]);
         table
-            .promote_exact_bindings_in(owner, receiver, &[alias])
+            .promote_exact_bindings_in(owner, receiver, &[a, b])
             .unwrap();
-
-        let before = table.scope_snapshot(&tree, receiver).unwrap();
-        let witness = table.scope_witness(&tree, receiver).unwrap();
-        if capture_at_owner {
-            let changes = table
-                .prepare_declaration_binding_changes_in(owner, &[alias.var()], &[])
-                .unwrap();
-            table
-                .reserve_declaration(&tree, None, changes)
-                .unwrap()
-                .commit();
-        }
-        assert_eq!(table.scope_snapshot(&tree, receiver), Ok(before));
-        assert_eq!(table.scope_witness(&tree, receiver), Some(witness));
-        assert_eq!(
-            table.resolve_in(&tree, receiver, "alias").unwrap().id,
-            alias
-        );
         assert_eq!(
             table.scope_reachable_binding_ids(&tree, receiver),
-            vec![input, alias]
+            vec![a, b]
         );
-
+        let owner_before = table.scope_snapshot(&tree, owner).unwrap();
+        let owner_witness = table.scope_witness(&tree, owner);
         let declaration = declaration_owner(78);
         let mut origin = table
             .prepare_source_owner_origin_in(&tree, receiver, declaration.clone())
             .unwrap();
-        let roots = if explicit_source {
-            vec![input, alias]
-        } else {
-            vec![alias]
-        };
+        let selected = if select_both { vec![a, b] } else { vec![b] };
         let changes = table
             .prepare_declaration_binding_changes_with_custody_in(
                 &tree,
                 receiver,
                 &mut origin,
-                &[alias.var()],
                 &[],
-                &roots,
+                &selected,
             )
             .unwrap();
         table
             .reserve_declaration(&tree, Some(origin), changes)
             .unwrap()
             .commit();
-
-        // Only the declaration carries support into the final scope.
+        assert_eq!(table.scope_snapshot(&tree, owner), Ok(owner_before));
+        assert_eq!(table.scope_witness(&tree, owner), owner_witness);
+        // The reader receives only the declaration, without value name writes.
         let publication = table
             .prepare_authored_source_publication_in(
                 &tree,
@@ -436,25 +277,36 @@ fn promoted_alias_declaration_support_is_independent_of_later_owner_capture() {
             assert!(table.drain_scope(scope).is_empty());
         }
         assert!(table.iter_current_in(&tree, reader).is_empty());
-        assert!(table
-            .scope_reachable_binding_ids(&tree, reader)
-            .contains(&alias));
-        assert!(table.get(input).is_some(), "the alias keeps storage alive");
-        let resolved = table
-            .resolve_exact_prepared_in(&tree, reader, &identity, 220)
-            .map(|entry| entry.id);
-        tree.retire(reader);
-        assert_eq!(table.drain_scope(reader).len(), 2);
-        assert!(table.is_empty());
-        resolved
-    }
-
-    for capture_at_owner in [false, true] {
-        assert_eq!(publish(capture_at_owner, false), None);
+        assert_eq!(table.scope_reachable_binding_ids(&tree, reader), selected);
+        assert!(table.get(a).is_some());
         assert_eq!(
-            publish(capture_at_owner, true),
-            Some(SessionVarId::from_extract(220))
+            table
+                .resolve_exact_prepared_in(&tree, reader, &b_identity, 221)
+                .unwrap()
+                .id,
+            b
         );
+        assert_eq!(
+            table
+                .resolve_exact_prepared_in(&tree, reader, &a_identity, 220)
+                .map(|entry| entry.id),
+            select_both.then_some(a)
+        );
+        let witness = table.scope_witness(&tree, reader);
+        let evicted = table.release_leases(lease);
+        assert_eq!(evicted.len(), usize::from(!select_both));
+        assert_eq!(table.get(a).is_some(), select_both);
+        assert_eq!(table.scope_witness(&tree, reader), witness);
+        tree.retire(reader);
+        assert_eq!(
+            table
+                .drain_scope(reader)
+                .into_iter()
+                .map(|entry| entry.id)
+                .collect::<Vec<_>>(),
+            selected
+        );
+        assert!(table.is_empty());
     }
 }
 
@@ -480,7 +332,6 @@ fn declaration_custody_accepts_exact_ancestor_frozen_and_promoted_support() {
                 &tree,
                 scope,
                 &mut origin,
-                &[],
                 &[],
                 &[id],
             )
@@ -523,24 +374,10 @@ fn declaration_frozen_support_pairs_and_cannot_be_overwritten() {
         .prepare_source_owner_origin_in(&tree, scope, owner.clone())
         .unwrap();
     let dx = table
-        .prepare_declaration_binding_changes_with_custody_in(
-            &tree,
-            scope,
-            &mut x,
-            &[],
-            &[],
-            &[first],
-        )
+        .prepare_declaration_binding_changes_with_custody_in(&tree, scope, &mut x, &[], &[first])
         .unwrap();
     let dy = table
-        .prepare_declaration_binding_changes_with_custody_in(
-            &tree,
-            scope,
-            &mut y,
-            &[],
-            &[],
-            &[second],
-        )
+        .prepare_declaration_binding_changes_with_custody_in(&tree, scope, &mut y, &[], &[second])
         .unwrap();
     let original = x.binding_support().unwrap().clone();
     for (origin, delta) in [(&x, &dy), (&y, &dx)] {
@@ -552,14 +389,7 @@ fn declaration_frozen_support_pairs_and_cannot_be_overwritten() {
         });
     }
     let repeated = table
-        .prepare_declaration_binding_changes_with_custody_in(
-            &tree,
-            scope,
-            &mut x,
-            &[],
-            &[],
-            &[first],
-        )
+        .prepare_declaration_binding_changes_with_custody_in(&tree, scope, &mut x, &[], &[first])
         .unwrap();
     assert!(Arc::ptr_eq(&original, repeated.support.as_ref().unwrap()));
     assert!(matches!(
@@ -567,7 +397,6 @@ fn declaration_frozen_support_pairs_and_cannot_be_overwritten() {
             &tree,
             scope,
             &mut x,
-            &[],
             &[],
             &[second]
         ),
@@ -595,14 +424,7 @@ fn declaration_frozen_support_pairs_and_cannot_be_overwritten() {
         .prepare_source_owner_origin_in(&tree, scope, owner)
         .unwrap();
     let delta = table
-        .prepare_declaration_binding_changes_with_custody_in(
-            &tree,
-            scope,
-            &mut same,
-            &[],
-            &[],
-            &[first],
-        )
+        .prepare_declaration_binding_changes_with_custody_in(&tree, scope, &mut same, &[], &[first])
         .unwrap();
     assert!(Arc::ptr_eq(&original, delta.support.as_ref().unwrap()));
     assert!(Arc::ptr_eq(&original, same.binding_support().unwrap()));
@@ -631,7 +453,6 @@ fn authored_promotion_exposes_only_issued_support_and_separate_writes_for_native
             &tree,
             source,
             &mut origin,
-            &[],
             &["hidden_selected".into()],
             &[selected],
         )
@@ -698,24 +519,10 @@ fn declaration_all_prospective_owners_require_same_issuance_even_for_equal_suppo
             .prepare_source_owner_origin_in(&tree, scope, owner)
             .unwrap();
         let dx = table
-            .prepare_declaration_binding_changes_with_custody_in(
-                &tree,
-                scope,
-                &mut x,
-                &[],
-                &[],
-                &roots,
-            )
+            .prepare_declaration_binding_changes_with_custody_in(&tree, scope, &mut x, &[], &roots)
             .unwrap();
         let dy = table
-            .prepare_declaration_binding_changes_with_custody_in(
-                &tree,
-                scope,
-                &mut y,
-                &[],
-                &[],
-                &roots,
-            )
+            .prepare_declaration_binding_changes_with_custody_in(&tree, scope, &mut y, &[], &roots)
             .unwrap();
         assert!(dx.custody.is_none() && dy.custody.is_none());
         assert_eq!(x.binding_support(), y.binding_support());
@@ -779,9 +586,7 @@ fn declaration_prospective_owners_refuse_foreign_or_stale_bare_preparations() {
     let origin = foreign
         .prepare_source_owner_origin_in(&tree, scope, declaration_owner(16))
         .unwrap();
-    let changes = foreign
-        .prepare_declaration_binding_changes_in(scope, &[], &[])
-        .unwrap();
+    let changes = foreign.prepare_declaration_binding_changes_in(scope, &[]);
     without_allocations(|| {
         assert!(matches!(
             table.prepared_scope_snapshot_in(&tree, scope, Some(&origin), Some(&changes)),
@@ -791,9 +596,7 @@ fn declaration_prospective_owners_refuse_foreign_or_stale_bare_preparations() {
     let origin = table
         .prepare_source_owner_origin_in(&tree, scope, declaration_owner(16))
         .unwrap();
-    let changes = table
-        .prepare_declaration_binding_changes_in(scope, &[], &[])
-        .unwrap();
+    let changes = table.prepare_declaration_binding_changes_in(scope, &[]);
     table.bind_in(scope, entry("new", 261)).unwrap();
     without_allocations(|| {
         assert!(matches!(
@@ -869,7 +672,6 @@ fn declaration_frozen_support_forks_exact_ids_and_excludes_unaccepted_owners() {
                 &tree,
                 source,
                 &mut origin,
-                &[],
                 &[],
                 &[id],
             )
@@ -947,9 +749,7 @@ fn declaration_missing_support_is_distinct_from_issued_empty_support() {
     let origin = table
         .prepare_source_owner_origin_in(&tree, source, missing.clone())
         .unwrap();
-    let changes = table
-        .prepare_declaration_binding_changes_in(source, &[], &[])
-        .unwrap();
+    let changes = table.prepare_declaration_binding_changes_in(source, &[]);
     table
         .reserve_declaration(&tree, Some(origin), changes)
         .unwrap()
@@ -963,14 +763,7 @@ fn declaration_missing_support_is_distinct_from_issued_empty_support() {
         .prepare_source_owner_origin_in(&tree, source, empty.clone())
         .unwrap();
     let changes = table
-        .prepare_declaration_binding_changes_with_custody_in(
-            &tree,
-            source,
-            &mut origin,
-            &[],
-            &[],
-            &[],
-        )
+        .prepare_declaration_binding_changes_with_custody_in(&tree, source, &mut origin, &[], &[])
         .unwrap();
     assert!(origin.binding_support().unwrap().roots.is_empty());
     assert!(table
@@ -991,92 +784,77 @@ fn declaration_missing_support_is_distinct_from_issued_empty_support() {
 }
 
 #[test]
-fn prepared_declaration_projection_matches_committed_observation_and_name_histories() {
+fn prepared_declaration_projection_matches_committed_name_histories() {
     // Include target, ancestor and unrelated owners. Only changes inside
     // the lookup chain can affect the projected witness.
     for seeded in [false, true] {
-        for captured in 0u8..16 {
-            for with_origin in [false, true] {
-                let mut tree = ScopeTree::new();
-                let target = tree.mint_child(ScopeId::ROOT).unwrap();
-                let outside = tree.mint_isolated();
-                let mut table = BindingTable::new();
-                let ancestor = table.bind_in(ScopeId::ROOT, entry("answer", 1)).unwrap();
-                if seeded {
-                    table.seed_scope(&tree, ScopeId::ROOT, target);
-                }
-                let local = table.bind_in(target, entry("answer", 2)).unwrap();
-                let alias = table
-                    .bind_alias_in(target, alias_entry(&table, "alias", 3, local), local)
-                    .unwrap()
-                    .0;
-                let unrelated = table.bind_in(outside, entry("unrelated", 4)).unwrap();
-                let ids = [ancestor, local, alias, unrelated];
-                let captures = ids
-                    .iter()
-                    .enumerate()
-                    .filter(|(slot, _)| captured & (1 << slot) != 0)
-                    .map(|(_, id)| id.var())
-                    .collect::<Vec<_>>();
-                // Repeated no-op, local removal/ancestor fallback, alias
-                // withdrawal, already-hidden name, and a different origin.
-                for (step, removals) in [
-                    vec!["missing", "missing"],
-                    vec!["answer", "alias", "answer"],
-                    vec!["answer"],
-                    vec![],
-                ]
-                .into_iter()
-                .enumerate()
-                {
-                    let removals = removals.into_iter().map(str::to_owned).collect::<Vec<_>>();
-                    let before = table.scope_snapshot(&tree, target).unwrap();
-                    let before_witness = table.scope_witness(&tree, target).unwrap();
-                    let before_revision = table.mutation_revision();
-                    let origin = with_origin.then(|| {
-                        table
-                            .prepare_source_owner_origin_in(
-                                &tree,
-                                target,
-                                declaration_owner(step as u8),
-                            )
-                            .unwrap()
-                    });
-                    let changes = table
-                        .prepare_declaration_binding_changes_in(target, &captures, &removals)
-                        .unwrap();
-                    let projection = table
-                        .prepared_declaration_projection(&tree, origin.as_ref(), &changes)
-                        .unwrap();
-                    assert_eq!(projection.target_scope(), target);
-                    let selections = projection
-                        .visible_changes()
-                        .map(|(name, entry)| {
-                            (name.0.clone(), entry.map(|entry| (entry.id, entry.scope)))
-                        })
-                        .collect::<BTreeMap<_, _>>();
+        for with_origin in [false, true] {
+            let mut tree = ScopeTree::new();
+            let target = tree.mint_child(ScopeId::ROOT).unwrap();
+            let outside = tree.mint_isolated();
+            let mut table = BindingTable::new();
+            table.bind_in(ScopeId::ROOT, entry("answer", 1)).unwrap();
+            if seeded {
+                table.seed_scope(&tree, ScopeId::ROOT, target);
+            }
+            table.bind_in(target, entry("answer", 2)).unwrap();
+            table.bind_in(target, entry("second", 3)).unwrap();
+            let unrelated = table.bind_in(outside, entry("unrelated", 4)).unwrap();
+            for (step, removals) in [
+                vec!["missing", "missing"],
+                vec!["answer", "second", "answer"],
+                vec!["answer"],
+                vec![],
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let removals = removals.into_iter().map(str::to_owned).collect::<Vec<_>>();
+                let before = table.scope_snapshot(&tree, target).unwrap();
+                let before_witness = table.scope_witness(&tree, target).unwrap();
+                let before_revision = table.mutation_revision();
+                let origin = with_origin.then(|| {
+                    table
+                        .prepare_source_owner_origin_in(
+                            &tree,
+                            target,
+                            declaration_owner(step as u8),
+                        )
+                        .unwrap()
+                });
+                let changes = table.prepare_declaration_binding_changes_in(target, &removals);
+                let projection = table
+                    .prepared_declaration_projection(&tree, origin.as_ref(), &changes)
+                    .unwrap();
+                assert_eq!(projection.target_scope(), target);
+                let selections = projection
+                    .visible_changes()
+                    .map(|(name, entry)| {
+                        (name.0.clone(), entry.map(|entry| (entry.id, entry.scope)))
+                    })
+                    .collect::<BTreeMap<_, _>>();
+                assert_eq!(
+                    selections.keys().cloned().collect::<BTreeSet<_>>(),
+                    removals.iter().cloned().collect()
+                );
+                let (predicted, projected_snapshot) = projection.into_scope_facts().unwrap();
+                assert!(!projected_snapshot.dependencies.contains(&unrelated));
+                assert_eq!(table.scope_snapshot(&tree, target).unwrap(), before);
+                assert_eq!(table.scope_witness(&tree, target).unwrap(), before_witness);
+                assert_eq!(table.mutation_revision(), before_revision);
+                let ready = table.reserve_declaration(&tree, origin, changes).unwrap();
+                without_allocations(|| {
+                    ready.commit();
+                });
+                assert_eq!(table.scope_witness(&tree, target), Some(predicted));
+                assert_eq!(table.scope_snapshot(&tree, target), Ok(projected_snapshot));
+                for (name, selected) in selections {
                     assert_eq!(
-                        selections.keys().cloned().collect::<BTreeSet<_>>(),
-                        removals.iter().cloned().collect()
+                        table
+                            .resolve_in(&tree, target, &name)
+                            .map(|entry| (entry.id, entry.scope)),
+                        selected
                     );
-                    let (predicted, projected_snapshot) = projection.into_scope_facts().unwrap();
-                    assert_eq!(table.scope_snapshot(&tree, target).unwrap(), before);
-                    assert_eq!(table.scope_witness(&tree, target).unwrap(), before_witness);
-                    assert_eq!(table.mutation_revision(), before_revision);
-                    let ready = table.reserve_declaration(&tree, origin, changes).unwrap();
-                    without_allocations(|| {
-                        ready.commit();
-                    });
-                    assert_eq!(table.scope_witness(&tree, target), Some(predicted));
-                    assert_eq!(table.scope_snapshot(&tree, target), Ok(projected_snapshot));
-                    for (name, selected) in selections {
-                        assert_eq!(
-                            table
-                                .resolve_in(&tree, target, &name)
-                                .map(|entry| (entry.id, entry.scope)),
-                            selected
-                        );
-                    }
                 }
             }
         }
@@ -1090,12 +868,8 @@ fn prepared_declaration_projection_refuses_foreign_stale_and_retired_before_muta
     let other_scope = tree.mint_isolated();
     let mut table = BindingTable::new();
     let mut foreign = BindingTable::new();
-    let changes = table
-        .prepare_declaration_binding_changes_in(scope, &[], &[])
-        .unwrap();
-    let foreign_changes = foreign
-        .prepare_declaration_binding_changes_in(scope, &[], &[])
-        .unwrap();
+    let changes = table.prepare_declaration_binding_changes_in(scope, &[]);
+    let foreign_changes = foreign.prepare_declaration_binding_changes_in(scope, &[]);
     let foreign_origin = foreign
         .prepare_source_owner_origin_in(&tree, scope, declaration_owner(0))
         .unwrap();
@@ -1126,9 +900,7 @@ fn prepared_declaration_projection_refuses_foreign_stale_and_retired_before_muta
     let origin = table
         .prepare_source_owner_origin_in(&tree, other_scope, declaration_owner(0))
         .unwrap();
-    let changes = table
-        .prepare_declaration_binding_changes_in(other_scope, &[], &[])
-        .unwrap();
+    let changes = table.prepare_declaration_binding_changes_in(other_scope, &[]);
     table.bind_in(other_scope, entry("changed", 1)).unwrap();
     let current = table.scope_snapshot(&tree, other_scope).unwrap();
     without_allocations(|| {
@@ -1140,29 +912,29 @@ fn prepared_declaration_projection_refuses_foreign_stale_and_retired_before_muta
     assert_eq!(table.scope_snapshot(&tree, other_scope).unwrap(), current);
     // The refusal did not publish either prepared origin.
     assert_eq!(table.source_selection.get(&scope), None);
-    assert!(before.observation_dependencies.is_empty());
+    assert!(before.dependencies.is_empty());
 }
 
 #[test]
 fn prepared_declaration_projection_refuses_revision_exhaustion_before_commit() {
-    for revision in [0, u64::MAX - 2, u64::MAX - 1, u64::MAX] {
+    for revision in [u64::MAX - 2, u64::MAX - 1, u64::MAX] {
         let tree = ScopeTree::new();
         let scope = ScopeId::ROOT;
         let mut table = BindingTable::new();
-        let source = table.bind_in(scope, entry("source", 1)).unwrap();
-        let id = table
-            .bind_alias_in(scope, alias_entry(&table, "value", 2, source), source)
-            .unwrap()
-            .0;
+        let id = table.bind_in(scope, entry("value", 2)).unwrap();
+        table.revision = revision;
         let mut origin = table
             .prepare_source_owner_origin_in(&tree, scope, declaration_owner(0))
             .unwrap();
-        table.revision = revision;
-        // Set the opaque baseline at the tested exhaustion boundary; genuine
-        // origin preparation already refuses a previously exhausted table.
-        origin.baseline.revision = revision;
+        // The origin, new custody and name removal each advance the witness.
         let changes = table
-            .prepare_declaration_binding_changes_in(scope, &[id.var()], &["value".into()])
+            .prepare_declaration_binding_changes_with_custody_in(
+                &tree,
+                scope,
+                &mut origin,
+                &["value".into()],
+                &[id],
+            )
             .unwrap();
         let before = table.scope_witness(&tree, scope);
         assert!(
@@ -1171,7 +943,7 @@ fn prepared_declaration_projection_refuses_revision_exhaustion_before_commit() {
         );
         assert_eq!(table.scope_witness(&tree, scope), before);
         assert_eq!(table.resolve_in(&tree, scope, "value").unwrap().id, id);
-        assert!(table.aliases.observation(id).is_some());
+        assert_eq!(table.lease_count(id), 0);
         assert_eq!(table.revision, revision);
     }
     let tree = ScopeTree::new();
@@ -1180,9 +952,7 @@ fn prepared_declaration_projection_refuses_revision_exhaustion_before_commit() {
     let origin = table
         .prepare_source_owner_origin_in(&tree, ScopeId::ROOT, declaration_owner(0))
         .unwrap();
-    let changes = table
-        .prepare_declaration_binding_changes_in(ScopeId::ROOT, &[], &[])
-        .unwrap();
+    let changes = table.prepare_declaration_binding_changes_in(ScopeId::ROOT, &[]);
     let predicted = table
         .prepared_declaration_projection(&tree, Some(&origin), &changes)
         .unwrap()
@@ -1199,91 +969,16 @@ fn prepared_declaration_projection_refuses_revision_exhaustion_before_commit() {
 }
 
 #[test]
-fn declaration_prepare_cancel_and_commit_preserve_exact_observation_history() {
-    let mut tree = ScopeTree::new();
-    let root = ScopeId::ROOT;
-    let child = tree.mint_child(root).unwrap();
-    let mut table = BindingTable::new();
-    let old = table.bind_in(root, entry("answer", 1)).unwrap();
-    table.seed_scope(&tree, root, child);
-    let source = table.bind_in(child, entry("source", 4)).unwrap();
-    let first = table
-        .bind_alias_in(child, alias_entry(&table, "first", 2, source), source)
-        .unwrap()
-        .0;
-    let second = table
-        .bind_alias_in(child, alias_entry(&table, "answer", 3, first), first)
-        .unwrap()
-        .0;
-    let owner = HomeCodeOwner {
-        unit: "unit".into(),
-        module: "Home".into(),
-        certificate: HomeCertificate([1; 32]),
-    };
-    let before = table.scope_snapshot(&tree, child).unwrap();
-    let before_visible = visible(&table, &tree, child);
-    let before_revision = table.mutation_revision();
-    let origin = table
-        .prepare_source_owner_origin_in(&tree, child, owner.clone())
-        .unwrap();
-    let changes = table
-        .prepare_declaration_binding_changes_in(
-            child,
-            &[first.var()],
-            &["answer".into(), "answer".into()],
-        )
-        .unwrap();
-    assert_eq!(before, table.scope_snapshot(&tree, child).unwrap());
-    assert_eq!(before_visible, visible(&table, &tree, child));
-    assert_eq!(before_revision, table.mutation_revision());
-    drop((origin, changes));
-    assert_eq!(table.aliases.observation(first), Some(source));
-    assert_eq!(table.aliases.observation(second), Some(first));
-    assert_eq!(before, table.scope_snapshot(&tree, child).unwrap());
-    let origin = table
-        .prepare_source_owner_origin_in(&tree, child, owner)
-        .unwrap();
-    let changes = table
-        .prepare_declaration_binding_changes_in(child, &[first.var()], &["answer".into()])
-        .unwrap();
-    let prospective = table
-        .prepared_scope_snapshot_in(&tree, child, Some(&origin), Some(&changes))
-        .unwrap();
-    let prospective_visible = vec![("first".to_owned(), first), ("source".to_owned(), source)];
-    let ready = table
-        .reserve_declaration(&tree, Some(origin), changes)
-        .unwrap();
-    without_allocations(|| {
-        ready.commit();
-    });
-    assert_eq!(prospective, table.scope_snapshot(&tree, child).unwrap());
-    assert_eq!(prospective_visible, visible(&table, &tree, child));
-    assert!(table.resolve_in(&tree, child, "answer").is_none());
-    assert_eq!(table.resolve_in(&tree, root, "answer").unwrap().id, old);
-    assert!(table.aliases.observation(first).is_none());
-    assert_eq!(table.aliases.observation(second), Some(first));
-    assert!(table.retire_owner(source).unwrap().evicted.is_empty());
-    assert!(
-        table.get(source).is_some(),
-        "captured alias still shares storage"
-    );
-    assert!(table.live.contains_key(&first) && table.live.contains_key(&second));
-}
-
-#[test]
 fn promotion_shadowing_keeps_hidden_dependency_custody_without_install_allocations() {
     let mut tree = ScopeTree::new();
     let source = tree.mint_isolated();
     let target = tree.mint_isolated();
     let mut table = BindingTable::new();
     let root = table.bind_in(source, entry("root", 1)).unwrap();
-    let alias = table
-        .bind_alias_in(source, alias_entry(&table, "answer", 2, root), root)
-        .unwrap()
-        .0;
+    let answer = table.bind_in(source, entry("answer", 2)).unwrap();
     let before = table.scope_snapshot(&tree, target).unwrap();
     let promotion = table
-        .prepare_exact_binding_promotion_in(source, target, &[alias])
+        .prepare_exact_binding_promotion_in(source, target, &[answer])
         .unwrap();
     let promotion = table
         .prepare_binding_publication_removals(promotion, &["answer".into()])
@@ -1291,9 +986,9 @@ fn promotion_shadowing_keeps_hidden_dependency_custody_without_install_allocatio
     assert_eq!(before, table.scope_snapshot(&tree, target).unwrap());
     assert_eq!(table.lease_count(root), 0);
     drop(promotion);
-    assert_eq!(table.lease_count(alias), 0);
+    assert_eq!(table.lease_count(answer), 0);
     let promotion = table
-        .prepare_exact_binding_promotion_in(source, target, &[alias])
+        .prepare_exact_binding_promotion_in(source, target, &[answer])
         .unwrap();
     let promotion = table
         .prepare_binding_publication_removals(promotion, &["answer".into()])
@@ -1303,13 +998,17 @@ fn promotion_shadowing_keeps_hidden_dependency_custody_without_install_allocatio
         ready.commit();
     });
     assert!(table.resolve_in(&tree, target, "answer").is_none());
-    assert_eq!(table.lease_count(root), 1);
-    assert_eq!(table.lease_count(alias), 1);
-    assert!(table.drain_scope(source).is_empty());
+    assert_eq!(table.lease_count(root), 0);
+    assert_eq!(table.lease_count(answer), 1);
+    let evicted = table.drain_scope(source);
+    assert_eq!(evicted.len(), 1);
+    assert_eq!(evicted[0].id, root);
     assert_eq!(
         table.scope_reachable_binding_ids(&tree, target),
-        vec![root, alias]
+        vec![answer]
     );
+    assert_eq!(table.drain_scope(target).len(), 1);
+    assert!(table.is_empty());
 }
 
 #[test]
@@ -1339,15 +1038,15 @@ fn exact_visibility_query_tracks_frozen_and_promoted_identities() {
         Ok(false)
     );
     assert_eq!(table.is_binding_visible_in(&tree, sibling, other), Ok(true));
-    let alias_binding = alias_entry(&table, "alias", 703, original);
-    let alias = alias_binding.id;
-    table.bind_alias_in(owner, alias_binding, original).unwrap();
+    let mut peer = entry("peer", 703);
+    peer.value.handle = table.get(original).unwrap().value.handle;
+    let peer = table.bind_in(owner, peer).unwrap();
     table.remove_current_in(owner, "x");
     assert_eq!(
         table.is_binding_visible_in(&tree, owner, original),
         Ok(false)
     );
-    assert_eq!(table.is_binding_visible_in(&tree, owner, alias), Ok(true));
+    assert_eq!(table.is_binding_visible_in(&tree, owner, peer), Ok(true));
     assert_eq!(
         table.is_binding_visible_in(&tree, frozen, original),
         Ok(true)
@@ -1356,7 +1055,7 @@ fn exact_visibility_query_tracks_frozen_and_promoted_identities() {
         table.is_binding_visible_in(&tree, public, original),
         Ok(true)
     );
-    let changed_name = entry("forged_alias", 701);
+    let changed_name = entry("changed_name", 701);
     assert!(table.bind_in(owner, changed_name).is_err());
     assert_eq!(
         table.is_binding_visible_in(&tree, sibling, original),
@@ -1576,14 +1275,6 @@ fn detached_capture_after_adoption_preserves_hidden_dependencies() {
     let mut table = BindingTable::new();
     let hidden = table.bind_in(parent, entry("answer", 1)).unwrap();
     let dependency = table.bind_in(parent, entry("dependency", 2)).unwrap();
-    let observation = table
-        .bind_alias_in(
-            parent,
-            alias_entry(&table, "observation", 3, dependency),
-            dependency,
-        )
-        .unwrap()
-        .0;
     table.seed_detached_scope(&tree, parent, older);
     assert!(table.tips[&older].retained.contains(&dependency));
     let owner = HomeCodeOwner {
@@ -1592,19 +1283,22 @@ fn detached_capture_after_adoption_preserves_hidden_dependencies() {
         certificate: HomeCertificate([4; 32]),
     };
     let before = table.scope_snapshot(&tree, parent).unwrap();
-    let counts = [hidden, dependency, observation].map(|id| table.lease_count(id));
+    let counts = [hidden, dependency].map(|id| table.lease_count(id));
     let next_tip = table.next_tip;
-    let origin = table
+    let mut origin = table
         .prepare_source_owner_origin_in(&tree, parent, owner.clone())
         .unwrap();
     let changes = table
-        .prepare_declaration_binding_changes_in(parent, &[observation.var()], &["answer".into()])
+        .prepare_declaration_binding_changes_with_custody_in(
+            &tree,
+            parent,
+            &mut origin,
+            &["answer".into()],
+            &[hidden],
+        )
         .unwrap();
     assert_eq!(before, table.scope_snapshot(&tree, parent).unwrap());
-    assert_eq!(
-        counts,
-        [hidden, dependency, observation].map(|id| table.lease_count(id))
-    );
+    assert_eq!(counts, [hidden, dependency].map(|id| table.lease_count(id)));
     assert_eq!(next_tip, table.next_tip);
     assert!(table.tip_id(child).is_none());
     let ready = table
@@ -1615,8 +1309,7 @@ fn detached_capture_after_adoption_preserves_hidden_dependencies() {
     });
     table.seed_detached_scope(&tree, parent, child);
     assert!(table.resolve_in(&tree, child, "answer").is_none());
-    assert!(table.resolve_in(&tree, child, "observation").is_none());
-    assert!(table.tips[&child].retained.contains(&observation));
+    assert_eq!(table.resolve_in(&tree, older, "answer").unwrap().id, hidden);
     assert!(table.tips[&child].retained.contains(&hidden));
     assert!(table.tips[&child].retained.contains(&dependency));
     let selection = table.source_domain_selection_in(&tree, child).unwrap();
@@ -1633,7 +1326,7 @@ fn detached_capture_after_adoption_preserves_hidden_dependencies() {
     table.drain_scope(older);
     assert!(table.lease_count(dependency) > 0);
     assert!(table.drain_scope(parent).is_empty());
-    assert_eq!(table.drain_scope(child).len(), 3);
+    assert_eq!(table.drain_scope(child).len(), 2);
     assert!(table.get(dependency).is_none());
 }
 
@@ -1658,7 +1351,7 @@ proptest! {
             let child = tree.mint_isolated();
             let origin = table.prepare_source_owner_origin_in(&tree, parent, owner).unwrap();
             let removals = if remove { vec![name] } else { Vec::new() };
-            let changes = table.prepare_declaration_binding_changes_in(parent, &[], &removals).unwrap();
+            let changes = table.prepare_declaration_binding_changes_in(parent, &removals);
             let before = table.scope_snapshot(&tree, parent).unwrap();
             let counts: Vec<_> = ids.iter().map(|id| table.lease_count(*id)).collect();
             let next_tip = table.next_tip;
@@ -1669,7 +1362,7 @@ proptest! {
                 let mut prospective = visible(&table, &tree, parent);
                 prospective.retain(|(n, _)| !removals.contains(n));
                 let ready = table.reserve_declaration(&tree, Some(origin), changes).unwrap();
-without_allocations(|| {ready.commit();});
+                without_allocations(|| { ready.commit(); });
                 table.seed_detached_scope(&tree, parent, child);
                 prop_assert_eq!(visible(&table, &tree, child), prospective);
                 captured.push(child);
@@ -1736,7 +1429,6 @@ fn declaration_install_reservation_tracks_independent_value_leases() {
                 &tree,
                 scope,
                 &mut origin,
-                &[],
                 &[],
                 &[value],
             )
