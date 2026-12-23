@@ -1796,6 +1796,7 @@ pub(crate) struct NativeTransportAvailability {
 }
 
 /// One exact acquisition choice and the contribution that grants it.
+#[derive(Clone, Debug)]
 pub(crate) struct ChosenNativeGroupSupport {
     binding: crate::artifact_inventory::NativeGroupBinding,
     contribution: Arc<crate::artifact_inventory::NativeOfferContribution>,
@@ -1816,6 +1817,57 @@ impl NativeGroupChoiceIdentity {
             Self::CompilerRole(canonical) => canonical,
             Self::OriginalPair { interface, .. } => interface.artifact,
         }
+    }
+}
+
+/// A direct compiler use is qualified by the effective role of this request.
+/// Restored availability can contain many old issuers for the same payload.
+#[derive(Clone, Copy)]
+enum NativeCarrierChoice {
+    Explicit,
+    Private(ArtifactBinding),
+    Pair {
+        original: ArtifactBinding,
+        interface: ArtifactBinding,
+    },
+}
+
+impl NativeCarrierChoice {
+    fn direct(
+        source: &crate::artifact_inventory::CompilerSourceSupport,
+        owner: &ExactModuleIdentity,
+        canonical: ArtifactId,
+    ) -> Option<Self> {
+        let role = source.compiler_roles().get(owner)?;
+        match role.original() {
+            Some(_) => Some(Self::Explicit),
+            None => source
+                .private_native_interface(owner, canonical)
+                .map(Self::Private),
+        }
+    }
+
+    fn accepts(
+        self,
+        contribution: &crate::artifact_inventory::NativeOfferContribution,
+        binding: crate::artifact_inventory::NativeGroupBinding,
+    ) -> Result<bool, CompileError> {
+        Ok(match self {
+            Self::Explicit => true,
+            Self::Private(interface) => {
+                contribution
+                    .group_carrier_pair(binding, interface.artifact)?
+                    .1
+                    == interface
+            }
+            Self::Pair {
+                original,
+                interface,
+            } => {
+                contribution.group_carrier_pair(binding, interface.artifact)?
+                    == (original, interface)
+            }
+        })
     }
 }
 
@@ -1950,6 +2002,34 @@ impl NativeTransportAvailability {
             })
     }
 
+    /// A parent supplies its exact child. A separately restored copy with
+    /// identical binding keys cannot grant or veto that acquisition.
+    fn permits_dependency(
+        &self,
+        group: crate::artifact_inventory::NativeGroupBinding,
+        parent: &crate::artifact_inventory::NativeOfferContribution,
+        budget: NativeDemandBudget<'_>,
+        work: &mut DemandNativeInputsWork,
+    ) -> Result<bool, CompileError> {
+        if group.binding.artifact() != self.original_artifact_id() {
+            return Ok(false);
+        }
+        let issued = parent.issued_group(group)?;
+        for permission in self.contributions.iter() {
+            budget.checkpoint()?;
+            work.group_lookups += 1;
+            if permission.contains_group(group)
+                && (permission.offer().same_issuance(parent.offer())
+                    || permission
+                        .issued_group(group)?
+                        .same_selected_issuance(issued))
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// Resolve an acquisition's recorded choice, or its unique genuine issuer.
     /// Only absent permission is unavailable; a broken recorded choice refuses.
     pub(crate) fn choose_group(
@@ -1989,21 +2069,29 @@ impl NativeTransportAvailability {
                 },
             ));
         }
+        let carrier = match choice {
+            NativeGroupChoiceIdentity::CompilerRole(_) => {
+                let Some(carrier) = NativeCarrierChoice::direct(source, &identity, canonical)
+                else {
+                    return Ok(None);
+                };
+                carrier
+            }
+            NativeGroupChoiceIdentity::OriginalPair {
+                original,
+                interface,
+            } => NativeCarrierChoice::Pair {
+                original,
+                interface,
+            },
+        };
         let mut candidates = BTreeMap::new();
         for contribution in self.contributions.iter() {
             budget.checkpoint()?;
             for binding in contribution.groups(key) {
                 budget.checkpoint()?;
-                if let NativeGroupChoiceIdentity::OriginalPair {
-                    interface,
-                    original,
-                } = choice
-                {
-                    if contribution.group_carrier_pair(binding, interface.artifact)?
-                        != (original, interface)
-                    {
-                        continue;
-                    }
+                if !carrier.accepts(contribution, binding)? {
+                    continue;
                 }
                 if let std::collections::btree_map::Entry::Vacant(slot) = candidates.entry(binding)
                 {
@@ -2028,10 +2116,9 @@ impl NativeTransportAvailability {
             candidates.keys().copied().collect(),
         )
         .map_err(compiler_evidence_failure)?;
-        if selected.is_empty() && matches!(choice, NativeGroupChoiceIdentity::OriginalPair { .. }) {
-            return Ok(None);
-        }
-        if !self.permits(key.original_ordinal) {
+        if selected.is_empty() && !matches!(carrier, NativeCarrierChoice::Explicit)
+            || !self.permits(key.original_ordinal)
+        {
             return Ok(None);
         }
         let mut selected = selected.into_iter();
@@ -3148,19 +3235,9 @@ impl RequestNativeAvailability {
                     for group in dependency.original_groups(id) {
                         budget.checkpoint()?;
                         work.group_visits += 1;
-                        for permission in row.contributions.iter() {
-                            budget.checkpoint()?;
-                            work.group_lookups += 1;
-                            if permission.contains_group(group)
-                                && (permission.offer().same_issuance(dependency.offer())
-                                    || permission
-                                        .issued_group(group)?
-                                        .same_selected_issuance(dependency.issued_group(group)?))
-                            {
-                                budget.reserve::<(crate::artifact_inventory::NativeGroupBinding, [usize; 4])>(1)?;
-                                roots.insert(group);
-                                break;
-                            }
+                        if row.permits_dependency(group, dependency, budget, work)? {
+                            budget.reserve::<(crate::artifact_inventory::NativeGroupBinding, [usize; 4])>(1)?;
+                            roots.insert(group);
                         }
                     }
                     if !roots.is_empty() {
@@ -3556,6 +3633,7 @@ impl AdvertisedNativeOriginals {
         Ok((row.classification == NativeInputClassification::PrivateInput).then_some(row.as_ref()))
     }
 
+    #[cfg(test)]
     pub(crate) fn receipt_original<'a>(
         &self,
         availability: &'a RequestNativeAvailability,
@@ -3590,15 +3668,28 @@ enum NativeRootDemand<'a> {
     },
 }
 
-#[derive(Clone)]
-struct SelectedNativeInputs {
-    /// A preview can render through one historical body while the retained
-    /// inventory still owns competing bodies for future requests.
-    preview_originals: Option<Arc<BTreeSet<ArtifactId>>>,
+/// How an advertised private input can be used by a target. World roots
+/// have their own exact demand receipts. A replay of available candidates
+/// can resolve dependencies, but cannot stand in for a compiler launch.
+#[derive(Clone, Debug, Default)]
+enum PrivateTargetUse {
+    #[default]
+    DependenciesOnly,
+    Compilation,
+    ActivationPreview {
+        originals: Arc<BTreeSet<ArtifactId>>,
+    },
+}
+
+/// The input rows and their advertised subset travel together, independent
+/// of any availability the output subsequently adds.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct SelectedNativeInputs {
+    private_targets: PrivateTargetUse,
     availability: RequestNativeAvailability,
     advertised: AdvertisedNativeOriginals,
-    /// Exact recorded dependency groups that supply no direct compiler binding.
-    historical: RequestNativeAvailability,
+    /// The physical groups sent to GHC, including only reached dependencies.
+    census: Arc<NativeCensus>,
 }
 
 /// The exact rows one demand owner narrowed from its own acquired cold
@@ -5060,10 +5151,10 @@ impl RequestCompilerInputs {
             cold: Arc::clone(self),
             demand,
             native_selection: SelectedNativeInputs {
-                preview_originals: None,
+                private_targets: PrivateTargetUse::DependenciesOnly,
                 availability,
                 advertised: AdvertisedNativeOriginals(Arc::new(advertised.into_iter().collect())),
-                historical: RequestNativeAvailability::default(),
+                census: Arc::default(),
             },
             permission_delta,
             work,
@@ -5080,37 +5171,327 @@ struct NativeInputSelection {
 }
 
 impl SelectedNativeInputs {
-    fn original_row(&self, id: ArtifactId) -> Result<&NativeTransportAvailability, CompileError> {
-        self.historical
-            .issued_row(id)
-            .or_else(|| self.availability.issued_row(id))
-            .map(AsRef::as_ref)
-            .ok_or_else(|| failure("transported census original lacks its availability"))
+    pub(crate) fn availability(&self) -> &RequestNativeAvailability {
+        &self.availability
     }
 
-    /// Project only the correspondence already certified by each native offer.
-    /// Availability is independent of executable demand, including Full with no roots.
+    pub(crate) fn historical_groups(
+        &self,
+        ordinal: u32,
+    ) -> impl Iterator<Item = &ChosenNativeGroupSupport> {
+        self.census
+            .0
+            .values()
+            .filter_map(move |row| {
+                let group = row.groups.get(&ordinal)?;
+                (group.exposure() == NativeExposure::Historical).then_some(&group.dependencies)
+            })
+            .flatten()
+    }
+
+    /// The worker can observe a single physical package annotation for a
+    /// directly visible group and its other, already-linked occurrences.
+    pub(crate) fn reached_dependencies(&self, key: NativeGroupKey) -> &[ChosenNativeGroupSupport] {
+        self.census
+            .0
+            .get(&key.artifact)
+            .and_then(|row| row.groups.get(&key.original_ordinal))
+            .map_or(&[], |group| group.dependencies.as_slice())
+    }
+
+    pub(crate) fn selected_original(
+        &self,
+        unit: &str,
+        module: &str,
+    ) -> Result<Option<&NativeTransportAvailability>, CompileError> {
+        self.advertised
+            .selected_original(&self.availability, unit, module)
+    }
+
+    pub(crate) fn advertised_group(
+        &self,
+        unit: &str,
+        module: &str,
+        ordinal: u32,
+    ) -> Result<Option<AdvertisedGroup<'_>>, CompileError> {
+        let Some(row) = self.selected_original(unit, module)? else {
+            return Ok(None);
+        };
+        let grant = match &self.private_targets {
+            PrivateTargetUse::DependenciesOnly if row.permits(ordinal) => {
+                AdvertisedGrant::Dependency
+            }
+            PrivateTargetUse::DependenciesOnly => AdvertisedGrant::Unavailable,
+            purpose => {
+                let body = self
+                    .census
+                    .0
+                    .get(&row.original_artifact_id())
+                    .ok_or_else(|| failure("advertised compiler input lacks its launch census"))?;
+                match body.groups.get(&ordinal) {
+                    Some(group) if group.exposure() == NativeExposure::Direct => {
+                        AdvertisedGrant::Direct { purpose, group }
+                    }
+                    _ => AdvertisedGrant::Unavailable,
+                }
+            }
+        };
+        Ok(Some(AdvertisedGroup { row, grant }))
+    }
+}
+
+/// A Source coordinate resolved against its actual request. The payload can
+/// establish binder membership even when the launch withheld the group.
+pub(crate) struct AdvertisedGroup<'a> {
+    row: &'a NativeTransportAvailability,
+    grant: AdvertisedGrant<'a>,
+}
+
+enum AdvertisedGrant<'a> {
+    Unavailable,
+    Dependency,
+    Direct {
+        purpose: &'a PrivateTargetUse,
+        group: &'a NativeCensusGroup,
+    },
+}
+
+impl<'a> AdvertisedGroup<'a> {
+    pub(crate) fn row(&self) -> &'a NativeTransportAvailability {
+        self.row
+    }
+
+    pub(crate) fn permitted(&self) -> bool {
+        !matches!(self.grant, AdvertisedGrant::Unavailable)
+    }
+
+    pub(crate) fn target(
+        &self,
+        preview: Option<&OriginalDisplayProjection>,
+    ) -> Result<Option<&'a ChosenNativeGroupSupport>, CompileError> {
+        let AdvertisedGrant::Direct { purpose, group } = self.grant else {
+            return Ok(None);
+        };
+        let eligible = match (purpose, preview) {
+            (PrivateTargetUse::Compilation, None) => true,
+            (PrivateTargetUse::ActivationPreview { .. }, Some(display)) => display
+                .interfaces()
+                .get(&self.row.original.descriptor.owner)
+                .is_some_and(|node| {
+                    node.interface_sha256 == self.row.original_owner().skinny_iface_sha256
+                }),
+            _ => false,
+        };
+        if !eligible {
+            return Ok(None);
+        }
+        let [issuer] = group.direct.as_slice() else {
+            return Err(admission_failure(
+                ArtifactInventoryFailure::BindingAmbiguity {
+                    artifact: self.row.original_artifact_id(),
+                },
+            ));
+        };
+        Ok(Some(issuer))
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NativeExposure {
+    Direct,
+    Historical,
+}
+
+/// A wire key is (Original artifact, ordinal). Keep its exact issuing bindings
+/// until a use selects one. A dependency never adds a second direct candidate.
+#[derive(Debug, Default)]
+struct NativeCensusGroup {
+    direct: Vec<ChosenNativeGroupSupport>,
+    dependencies: Vec<ChosenNativeGroupSupport>,
+}
+
+impl NativeCensusGroup {
+    fn exposure(&self) -> NativeExposure {
+        if self.direct.is_empty() {
+            NativeExposure::Historical
+        } else {
+            NativeExposure::Direct
+        }
+    }
+
+    fn issuers(&self) -> impl Iterator<Item = &ChosenNativeGroupSupport> {
+        self.direct.iter().chain(&self.dependencies)
+    }
+}
+
+#[derive(Debug)]
+struct NativeCensusRow {
+    input: Arc<NativeTransportAvailability>,
+    groups: BTreeMap<u32, NativeCensusGroup>,
+}
+
+impl NativeCensusRow {
+    fn ordinals(&self, exposure: NativeExposure) -> impl Iterator<Item = u32> + '_ {
+        self.groups
+            .iter()
+            .filter_map(move |(&ordinal, group)| (group.exposure() == exposure).then_some(ordinal))
+    }
+
+    fn insert(
+        &mut self,
+        support: ChosenNativeGroupSupport,
+        exposure: NativeExposure,
+        pending: &mut Vec<ChosenNativeGroupSupport>,
+        budget: NativeDemandBudget<'_>,
+    ) -> Result<(), CompileError> {
+        let ordinal = support.binding.original_ordinal;
+        let group = match self.groups.entry(ordinal) {
+            std::collections::btree_map::Entry::Occupied(slot) => slot.into_mut(),
+            std::collections::btree_map::Entry::Vacant(slot) => {
+                budget.reserve::<(u32, NativeCensusGroup, [usize; 4])>(1)?;
+                slot.insert(NativeCensusGroup::default())
+            }
+        };
+        // The same code can also be reached under a different interface.
+        // Share the wire key but retain each actually reached occurrence.
+        for prior in group.issuers() {
+            budget.checkpoint()?;
+            if prior.binding == support.binding {
+                if !prior
+                    .issued_group()?
+                    .same_selected_issuance(support.issued_group()?)
+                {
+                    return Err(failure("compiler group has competing selected issuers"));
+                }
+                return Ok(());
+            }
+        }
+        budget.reserve::<ChosenNativeGroupSupport>(2)?;
+        pending.push(support.clone());
+        match exposure {
+            NativeExposure::Direct => group.direct.push(support),
+            NativeExposure::Historical => group.dependencies.push(support),
+        }
+        Ok(())
+    }
+}
+
+/// One physical selection for the launch, its Original resolutions and HOME
+/// receipts. An artifact may supply both visible groups and historical groups.
+#[derive(Debug, Default)]
+struct NativeCensus(BTreeMap<ArtifactId, NativeCensusRow>);
+
+impl NativeCensus {
+    fn issue(
+        held: &RequestNativeAvailability,
+        source: &crate::artifact_inventory::CompilerSourceSupport,
+        roots: &BTreeSet<ArtifactId>,
+        operation: &tidepool_repr::execution_schema::InventoryOperation,
+    ) -> Result<Self, CompileError> {
+        let budget = NativeDemandBudget(Some(operation));
+        let mut census = Self::default();
+        let mut pending = Vec::new();
+        for &id in roots {
+            budget.checkpoint()?;
+            let row = held
+                .issued_row(id)
+                .ok_or_else(|| failure("compiler Original lacks issued availability"))?;
+            let carrier =
+                NativeCarrierChoice::direct(source, &row.original.descriptor.owner, row.canonical)
+                    .ok_or_else(|| failure("compiler Original lacks a direct carrier"))?;
+            let selected = census.row(row, budget)?;
+            for contribution in row.contributions.iter() {
+                for binding in contribution.original_groups(id) {
+                    budget.checkpoint()?;
+                    if carrier.accepts(contribution, binding)? {
+                        selected.insert(
+                            ChosenNativeGroupSupport {
+                                binding,
+                                contribution: Arc::clone(contribution),
+                            },
+                            NativeExposure::Direct,
+                            &mut pending,
+                            budget,
+                        )?;
+                    }
+                }
+            }
+            if row.mode == NativeTransportMode::Full
+                && selected.groups.len() != row.original.native_group_ordinals.len()
+            {
+                return Err(failure(
+                    "Full compiler carrier lacks directly issued groups",
+                ));
+            }
+        }
+        // Walk the selected import destinations. These immutable edges already
+        // identify the binding, even for two groups in one physical product.
+        while let Some(parent) = pending.pop() {
+            budget.checkpoint()?;
+            for import in parent.issued_group()?.imports() {
+                let crate::certified_products::SelectedNativeImport::Source { binding, .. } =
+                    import
+                else {
+                    continue;
+                };
+                budget.checkpoint()?;
+                let Some(row) = held.issued_row(binding.binding.artifact()) else {
+                    continue;
+                };
+                if !row.permits_dependency(
+                    *binding,
+                    parent.contribution(),
+                    budget,
+                    &mut Default::default(),
+                )? {
+                    continue;
+                }
+                census.row(row, budget)?.insert(
+                    ChosenNativeGroupSupport {
+                        binding: *binding,
+                        contribution: Arc::clone(parent.contribution()),
+                    },
+                    NativeExposure::Historical,
+                    &mut pending,
+                    budget,
+                )?;
+            }
+        }
+        Ok(census)
+    }
+
+    fn row(
+        &mut self,
+        input: &Arc<NativeTransportAvailability>,
+        budget: NativeDemandBudget<'_>,
+    ) -> Result<&mut NativeCensusRow, CompileError> {
+        Ok(match self.0.entry(input.original_artifact_id()) {
+            std::collections::btree_map::Entry::Occupied(slot) => slot.into_mut(),
+            std::collections::btree_map::Entry::Vacant(slot) => {
+                budget.reserve::<(ArtifactId, NativeCensusRow, [usize; 4])>(1)?;
+                slot.insert(NativeCensusRow {
+                    input: Arc::clone(input),
+                    groups: BTreeMap::new(),
+                })
+            }
+        })
+    }
+
     fn original_census_resolutions(
         &self,
-        metadata: &CompilerArtifactMetadata,
         operation: &tidepool_repr::execution_schema::InventoryOperation,
     ) -> Result<Value, CompileError> {
         use crate::certified_products::{PendingImportOwner, ReceiptImportOwner};
         let budget = NativeDemandBudget(Some(operation));
         let mut resolutions = BTreeMap::new();
-        let direct = metadata.entries.values().filter_map(|entry| {
-            matches!(&entry.payload, ArtifactPayload::Original(_)).then_some(&entry.descriptor.id)
-        });
-        for id in direct.chain(self.historical.0.keys()) {
-            let availability = self.original_row(*id)?;
-            // Normalized availability already owns complete Full coverage or
-            // exact IssuedGroups membership. Borrow those rows without reselecting.
-            for contribution in availability.contributions.iter() {
-                for binding in contribution.original_groups(availability.original_artifact_id()) {
+        for (id, row) in &self.0 {
+            for group in row.groups.values() {
+                for support in group.issuers() {
                     budget.checkpoint()?;
-                    let issued = contribution.issued_group(binding)?;
+                    let binding = support.binding();
+                    let issued = support.issued_group()?;
                     if binding.binding.artifact() != *id
-                        || issued.owner() != availability.original_owner()
+                        || issued.owner() != row.input.original_owner()
                         || issued.group().original_ordinal() != binding.original_ordinal
                     {
                         return Err(failure("census row differs from its physical original"));
@@ -5146,8 +5527,10 @@ impl SelectedNativeInputs {
                         }
                         // The reference names its target artifact. Other versions in
                         // cold custody have no bearing on this exact edge.
-                        let target = self.original_row(original.artifact)?;
-                        if target.original_owner() != owner || !target.permits(*original_ordinal) {
+                        if !self.0.get(&original.artifact).is_some_and(|target| {
+                            target.input.original_owner() == owner
+                                && target.groups.contains_key(original_ordinal)
+                        }) {
                             return Err(failure(
                                 "census Original is outside its issued target groups",
                             ));
@@ -5629,54 +6012,57 @@ impl NativeCompilerTransport {
             .collect::<BTreeSet<_>>();
         let held = &compiler.native_selection.availability;
         let preview = matches!(purpose, FiniteCompilerPurpose::ActivationPreview);
-        let mut historical = RequestNativeAvailability::default();
-        let mut availability = held.clone();
-        if preview || (!roots.is_empty() && held.0.keys().any(|id| !roots.contains(id))) {
-            let operation =
-                tidepool_repr::execution_schema::InventoryOperation::new(Default::default());
-            let reachable = held.for_compiler_roots(
+        // An activation may later carry only the support of its rendered roots.
+        // An ordinary compiler retains its own permissions for future requests.
+        let operation =
+            tidepool_repr::execution_schema::InventoryOperation::new(Default::default());
+        let availability = if preview {
+            held.for_compiler_roots(
                 compiler.compiler_source_support().compiler_roles(),
                 compiler.artifacts(),
                 &roots,
                 NativeDemandBudget(Some(&operation)),
                 &mut Default::default(),
-            )?;
-            for (id, row) in reachable.0.iter().filter(|(id, _)| !roots.contains(id)) {
-                Arc::make_mut(&mut historical.0).insert(*id, Arc::clone(row));
-                historical.1.insert(*id, reachable.1[id].clone());
-            }
-            // A preview selects its native support from its rendered roots. Ordinary
-            // consumers retain their separately issued capabilities for later use.
-            if preview {
-                availability = reachable;
-            }
-        }
+            )?
+        } else {
+            held.clone()
+        };
+        let census = NativeCensus::issue(
+            &availability,
+            compiler.compiler_source_support(),
+            &roots,
+            &operation,
+        )?;
         // A selected group can require its exact carrier without exposing
         // that carrier as a direct Original in the compiler namespace.
-        let preview_originals = preview.then(|| {
-            Arc::new(
-                availability
-                    .0
-                    .keys()
-                    .copied()
-                    .chain(
-                        compiler
-                            .metadata
-                            .retained
-                            .selected_native_groups
-                            .iter()
-                            .map(|key| key.artifact),
-                    )
-                    .collect(),
-            )
-        });
+        let private_targets = match purpose {
+            FiniteCompilerPurpose::Compilation => PrivateTargetUse::Compilation,
+            FiniteCompilerPurpose::Inspection => PrivateTargetUse::DependenciesOnly,
+            FiniteCompilerPurpose::ActivationPreview => PrivateTargetUse::ActivationPreview {
+                originals: Arc::new(
+                    availability
+                        .0
+                        .keys()
+                        .copied()
+                        .chain(
+                            compiler
+                                .metadata
+                                .retained
+                                .selected_native_groups
+                                .iter()
+                                .map(|key| key.artifact),
+                        )
+                        .collect(),
+                ),
+            },
+        };
         Ok(Self {
             inputs,
             selected_native: SelectedNativeInputs {
-                preview_originals,
+                private_targets,
                 availability,
                 advertised,
-                historical,
+                census: Arc::new(census),
             },
             metadata,
         })
@@ -11139,13 +11525,6 @@ impl ProductNativeInputs<'_> {
             Self::Selected(inputs) => &inputs.availability,
         }
     }
-
-    fn select_all(&self) -> Result<AdvertisedNativeOriginals, CompileError> {
-        match self {
-            Self::Candidates(inputs) => inputs.candidates.select_all(),
-            Self::Selected(inputs) => Ok(inputs.advertised.clone()),
-        }
-    }
 }
 
 /// The membership index and its reuse key must describe the same census.
@@ -11185,8 +11564,11 @@ impl<'a> ProductCompilerInputs<'a> {
         ExactOriginalMembership {
             metadata: self.metadata,
             preview: match self.native_selection {
-                ProductNativeInputs::Selected(selected) => selected.preview_originals.as_ref(),
-                ProductNativeInputs::Candidates(_) => None,
+                ProductNativeInputs::Selected(SelectedNativeInputs {
+                    private_targets: PrivateTargetUse::ActivationPreview { originals },
+                    ..
+                }) => Some(originals),
+                _ => None,
             },
         }
     }
@@ -11348,20 +11730,14 @@ impl<'a> ProductCompilerInputs<'a> {
             .cloned()
     }
 
-    pub(crate) fn private_native_availability(&self) -> RequestNativeAvailability {
-        self.native_selection.availability().clone()
-    }
-
-    pub(crate) fn advertised_native_originals(
-        &self,
-    ) -> Result<AdvertisedNativeOriginals, CompileError> {
-        self.native_selection.select_all()
-    }
-
-    pub(crate) fn historical_native_groups(&self) -> RequestNativeAvailability {
+    pub(crate) fn native_inputs(&self) -> Result<SelectedNativeInputs, CompileError> {
         match self.native_selection {
-            ProductNativeInputs::Candidates(_) => RequestNativeAvailability::default(),
-            ProductNativeInputs::Selected(inputs) => inputs.historical.clone(),
+            ProductNativeInputs::Candidates(inputs) => Ok(SelectedNativeInputs {
+                availability: inputs.availability.clone(),
+                advertised: inputs.candidates.select_all()?,
+                ..Default::default()
+            }),
+            ProductNativeInputs::Selected(inputs) => Ok(inputs.clone()),
         }
     }
 }
@@ -19499,7 +19875,8 @@ struct HistoricalCensusInputs {
 
 impl HistoricalCensusInputs {
     fn prepare(
-        historical: &RequestNativeAvailability,
+        census: &NativeCensus,
+        selected: &BTreeMap<ArtifactId, &RetainedArtifactRow>,
         root: &Path,
         _delivery: &RequestInputTransport,
         operation: &tidepool_repr::execution_schema::InventoryOperation,
@@ -19507,35 +19884,67 @@ impl HistoricalCensusInputs {
         let budget = NativeDemandBudget(Some(operation));
         let mut parts = BTreeMap::<_, Vec<_>>::new();
         let mut rows = Vec::new();
-        for availability in historical.rows() {
+        for (id, row) in &census.0 {
             budget.checkpoint()?;
-            let entry = &availability.original;
+            let ordinals: Vec<_> = row.ordinals(NativeExposure::Historical).collect();
+            if ordinals.is_empty() {
+                continue;
+            }
+            let entry = &row.input.original;
             let ArtifactPayload::Original(product) = &entry.payload else {
                 return Err(failure("historical group lacks its original owner census"));
             };
-            let ordinals = availability.issued_ordinals();
-            if availability.mode != NativeTransportMode::IssuedGroups || ordinals.is_empty() {
-                return Err(failure("historical census requires issued group ordinals"));
-            }
             budget.reserve::<Value>(ordinals.len())?;
             let digest = entry
                 .descriptor
                 .certification_sha256
                 .ok_or_else(|| failure("historical group lost its census seal"))?;
             let sha = hex(&digest);
-            let path = root.join(format!("{sha}.historical.owners"));
-            let bytes = product.original_byte_anchors()[3];
-            #[cfg(test)]
-            if matches!(_delivery, RequestInputTransport::DurableFiles) {
-                recovery_artifacts::materialize_copy_with_validation(
-                    &path,
-                    bytes,
-                    &digest,
-                    MaterializationMode::Scratch,
-                    &mut PackageInterfaceValidation::default(),
-                )
-                .map_err(materialization_failure)?;
-            }
+            // Direct and historical ordinals from the same Original share a
+            // single owned census part and therefore the same path and seal.
+            let path = if let Some(direct) = selected.get(id) {
+                let RetainedArtifactPayload::Native {
+                    certification_path,
+                    certification_sha256,
+                    ..
+                } = &direct.payload
+                else {
+                    return Err(failure("shared census lacks its original"));
+                };
+                if *certification_sha256 != digest {
+                    return Err(failure("shared census changed its seal"));
+                }
+                certification_path.clone()
+            } else {
+                let path = root.join(format!("{sha}.historical.owners"));
+                let bytes = product.original_byte_anchors()[3];
+                #[cfg(test)]
+                if matches!(_delivery, RequestInputTransport::DurableFiles) {
+                    recovery_artifacts::materialize_copy_with_validation(
+                        &path,
+                        bytes,
+                        &digest,
+                        MaterializationMode::Scratch,
+                        &mut PackageInterfaceValidation::default(),
+                    )
+                    .map_err(materialization_failure)?;
+                }
+                parts
+                    .entry(entry.descriptor.owner.clone())
+                    .or_default()
+                    .push(original_inputs::OriginalInputPart {
+                        kind: original_inputs::OriginalInputKind::Census,
+                        path: path.clone(),
+                        sha256: sha.clone(),
+                        bytes: bytes.len() as u64,
+                        transport:
+                            crate::owned_input_arena::OwnedInputPayload::from_verified_bytes(
+                                Arc::clone(bytes),
+                                digest,
+                            )?,
+                    });
+                path
+            };
             let owner = product.owner();
             rows.push(Value::Array(vec![
                 text(&owner.unit),
@@ -19552,19 +19961,6 @@ impl HistoricalCensusInputs {
                 ),
                 Value::Bytes(entry.descriptor.id.0.to_vec()),
             ]));
-            parts
-                .entry(entry.descriptor.owner.clone())
-                .or_default()
-                .push(original_inputs::OriginalInputPart {
-                    kind: original_inputs::OriginalInputKind::Census,
-                    path,
-                    sha256: sha,
-                    bytes: bytes.len() as u64,
-                    transport: crate::owned_input_arena::OwnedInputPayload::from_verified_bytes(
-                        Arc::clone(bytes),
-                        digest,
-                    )?,
-                });
         }
         Ok(Self {
             rows: Value::Array(rows),
@@ -19707,16 +20103,16 @@ impl PreparedNativeCompilerTransport {
                         else {
                             return Err(failure("original product anchor is missing"));
                         };
-                        let availability = &selected_native.availability.0[&entry.descriptor.id];
+                        let census = &selected_native.census.0[&entry.descriptor.id];
+                        let availability = &census.input;
                         NativeDemandBudget(Some(&operation)).reserve::<(Value, [u8; 32])>(1)?;
                         let mode = match &availability.mode {
                             NativeTransportMode::Full => Value::Array(vec![text("full-carrier")]),
                             NativeTransportMode::IssuedGroups => Value::Array(vec![
                                 text("issued-groups"),
                                 Value::Array(
-                                    availability
-                                        .issued_ordinals()
-                                        .into_iter()
+                                    census
+                                        .ordinals(NativeExposure::Direct)
                                         .map(|ordinal| Value::Integer(ordinal.into()))
                                         .collect(),
                                 ),
@@ -19769,7 +20165,8 @@ impl PreparedNativeCompilerTransport {
             rows: historical_census,
             mut parts,
         } = HistoricalCensusInputs::prepare(
-            &selected_native.historical,
+            &selected_native.census,
+            &selected_rows,
             &root,
             &delivery,
             &operation,
@@ -19819,8 +20216,9 @@ impl PreparedNativeCompilerTransport {
             }
         };
         let published = context.published_scope_value()?;
-        let original_resolutions =
-            selected_native.original_census_resolutions(metadata, &operation)?;
+        let original_resolutions = selected_native
+            .census
+            .original_census_resolutions(&operation)?;
         let generated_scaffold_imports = inputs
             .protected_scaffold
             .native

@@ -5808,6 +5808,24 @@ impl CompilerSourceSupport {
             .collect()
     }
 
+    /// A private body may accompany an interface-only row only on that
+    /// row's exact, originally issued canonical binding.
+    pub(crate) fn private_native_interface(
+        &self,
+        owner: &ExactModuleIdentity,
+        canonical: ArtifactId,
+    ) -> Option<ArtifactBinding> {
+        let row = self.selected.get(owner)?;
+        if row.original().is_some() {
+            return None;
+        }
+        self.artifacts
+            .lease
+            .selection
+            .implicit_native_interface(canonical)
+            .filter(|binding| *binding == row.interface().0)
+    }
+
     pub(crate) fn checked_native_input_decision(
         &self,
         original: ArtifactId,

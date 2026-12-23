@@ -134,7 +134,7 @@ pub struct AcceptedGlobal {
 pub(crate) struct AuthenticatedTargetImports {
     target: Arc<PreparedProgram>,
     owners: Arc<[ReceiptImportOwner]>,
-    preview_sources: Option<Arc<crate::activation_preview::PreviewSourceChoices>>,
+    preview_scope: Option<crate::activation_preview::PreviewSourceScope>,
 }
 
 impl AuthenticatedTargetImports {
@@ -168,7 +168,7 @@ impl AuthenticatedTargetImports {
         Ok(Self {
             target: Arc::clone(target),
             owners: owners.into(),
-            preview_sources: None,
+            preview_scope: None,
         })
     }
 
@@ -178,14 +178,14 @@ impl AuthenticatedTargetImports {
         selection: &CertifiedSourceSelection,
         operation: &Arc<InventoryOperation>,
     ) -> Result<Self, crate::CompileError> {
-        self.preview_sources = Some(preview.source_choices(&self, selection, operation)?);
+        self.preview_scope = Some(preview.source_scope(&self, selection, operation)?);
         Ok(self)
     }
 
-    pub(crate) fn take_preview_sources(
+    pub(crate) fn take_preview_scope(
         &mut self,
-    ) -> Option<Arc<crate::activation_preview::PreviewSourceChoices>> {
-        self.preview_sources.take()
+    ) -> Option<crate::activation_preview::PreviewSourceScope> {
+        self.preview_scope.take()
     }
 
     pub(crate) fn target(&self) -> &Arc<PreparedProgram> {
@@ -573,10 +573,15 @@ enum HomeMembership {
     PriorProgram {
         product_index: usize,
     },
-    InputOriginal {
-        binding: crate::artifact_inventory::NativeGroupBinding,
-        issued: Arc<IssuedSelectedNativeGroup>,
-    },
+    InputOriginal(Box<[InputHomeOccurrence]>),
+}
+
+/// A HOME package annotation describes physical slots. Its applicability
+/// remains tied to the exact occurrences that reached them in this request.
+#[derive(Debug)]
+struct InputHomeOccurrence {
+    binding: crate::artifact_inventory::NativeGroupBinding,
+    issued: Arc<IssuedSelectedNativeGroup>,
 }
 
 /// An annotation applicable to an already issued physical source row. This
@@ -591,6 +596,79 @@ impl ApplicableHomeContract<'_> {
 }
 
 impl ValidatedHomeContracts {
+    pub(crate) fn applicable_home_contract<'a>(
+        &'a self,
+        target: &str,
+        row: &crate::artifacts::ResolvedNativeSourceProduct<'_>,
+    ) -> CertResult<Option<ApplicableHomeContract<'a>>> {
+        let owner = row.group().owner();
+        let binding = row.binding();
+        for version in [Some(&owner.module_version), None] {
+            let coordinate = (
+                target,
+                owner.unit.as_str(),
+                owner.module.as_str(),
+                version,
+                binding.original_ordinal,
+            );
+            let Ok(index) = self.memberships.binary_search_by(|(key, _)| {
+                (
+                    key.target.as_str(),
+                    key.unit.as_str(),
+                    key.module.as_str(),
+                    key.version.as_ref(),
+                    key.original_ordinal,
+                )
+                    .cmp(&coordinate)
+            }) else {
+                continue;
+            };
+            let (key, membership) = &self.memberships[index];
+            let original = match membership {
+                HomeMembership::CurrentReceipt { original } => *original,
+                HomeMembership::InputOriginal(occurrences) => {
+                    if !matches!(
+                        row.source_association(),
+                        crate::artifact_inventory::ResolvedSourceAssociation::Historical
+                    ) {
+                        continue;
+                    }
+                    let Ok(index) =
+                        occurrences.binary_search_by_key(&binding, |occurrence| occurrence.binding)
+                    else {
+                        continue;
+                    };
+                    let occurrence = &occurrences[index];
+                    if !occurrence
+                        .issued
+                        .matches_selected_product(row.group(), row.imports())
+                    {
+                        return Err(CertificationError::Mismatch("HOME input selected issuance"));
+                    }
+                    occurrence.binding.binding.artifact()
+                }
+                HomeMembership::PriorProgram { product_index } => {
+                    let product = &self.prior_products[*product_index];
+                    product.row().original_artifact_id()
+                }
+            };
+            // A target can also select a historical Original through its own exact
+            // use/completion. An annotation for another physical product is unused.
+            if original != binding.binding.artifact() {
+                continue;
+            }
+            let links = self
+                .manifest
+                .home_roots
+                .get(key)
+                .ok_or(CertificationError::Mismatch(
+                    "HOME annotation lost its validated links",
+                ))?;
+            return Ok(Some(ApplicableHomeContract { links }));
+        }
+        Ok(None)
+    }
+
     fn issue(
         receipt: &CertifiedReceipt,
         source_selection: &CertifiedSourceSelection,
@@ -664,13 +742,13 @@ impl ValidatedHomeContracts {
                         &receipt.package_links.occurrences,
                     )?;
                     HomeMembership::PriorProgram { product_index }
-                } else if let Some((binding, issued)) = source_selection.input_home_group(
+                } else if let Some(input) = source_selection.input_home_group(
                     key,
                     roots,
                     &receipt.package_links.occurrences,
                     operation,
                 )? {
-                    HomeMembership::InputOriginal { binding, issued }
+                    input
                 } else {
                     return Err(CertificationError::Mismatch(
                         "prior HOME lacks its exact program issuer",
@@ -718,55 +796,84 @@ impl CertifiedSourceSelection {
         links: &[PackageLink],
         occurrences: &[PackageOccurrenceRow],
         operation: &InventoryOperation,
-    ) -> CertResult<
-        Option<(
-            crate::artifact_inventory::NativeGroupBinding,
-            Arc<IssuedSelectedNativeGroup>,
-        )>,
-    > {
+    ) -> CertResult<Option<HomeMembership>> {
+        let Some(request) = self.request.as_deref() else {
+            return Ok(None);
+        };
+        let bind = |binding: crate::artifact_inventory::NativeGroupBinding,
+                    issued: &Arc<IssuedSelectedNativeGroup>| {
+            let reached =
+                request
+                    .native
+                    .reached_dependencies(crate::artifact_inventory::NativeGroupKey {
+                        artifact: binding.binding.artifact(),
+                        original_ordinal: binding.original_ordinal,
+                    });
+            let capacity = reached.len().saturating_add(1);
+            operation.reserve::<InputHomeOccurrence>(capacity)?;
+            let mut members = Vec::with_capacity(capacity);
+            members.push(InputHomeOccurrence {
+                binding,
+                issued: Arc::clone(issued),
+            });
+            for other in reached {
+                operation.charge(1)?;
+                let row = other
+                    .issued_group()
+                    .map_err(|error| CertificationError::OriginalClosure(Box::new(error)))?;
+                if other.binding() == binding {
+                    if !issued.same_selected_issuance(row) {
+                        return Err(CertificationError::Mismatch("HOME input selected issuance"));
+                    }
+                    continue;
+                }
+                if row.owner() != issued.owner() || row.original_imports != issued.original_imports
+                {
+                    return Err(CertificationError::Mismatch("HOME input physical slots"));
+                }
+                members.push(InputHomeOccurrence {
+                    binding: other.binding(),
+                    issued: Arc::clone(row),
+                });
+            }
+            members.sort_unstable_by_key(|member| member.binding);
+            Ok(Some(HomeMembership::InputOriginal(
+                members.into_boxed_slice(),
+            )))
+        };
         if let Some(version) = &key.version {
             // Only dependency groups actually sent by this request can issue new
             // package links for historical backing. Direct lookup stays separate.
             let mut selected = None;
-            for row in self.historical_home.rows() {
+            for support in request.native.historical_groups(key.original_ordinal) {
                 operation.charge(1)?;
-                let owner = row.original_owner();
+                let issued = support
+                    .issued_group()
+                    .map_err(|error| CertificationError::OriginalClosure(Box::new(error)))?;
+                let owner = issued.owner();
                 if owner.unit != key.unit
                     || owner.module != key.module
                     || &owner.module_version != version
                 {
                     continue;
                 }
-                let group = crate::artifact_inventory::NativeGroupKey {
-                    artifact: row.original_artifact_id(),
-                    original_ordinal: key.original_ordinal,
-                };
-                if let Some(support) = row.dependency_support(group, owner) {
-                    for binding in support.groups() {
-                        operation.charge(1)?;
-                        if selected
-                            .replace(binding)
-                            .is_some_and(|prior| prior != binding)
-                        {
-                            return Err(CertificationError::Mismatch(
-                                "competing historical HOME group issuers",
-                            ));
-                        }
-                    }
+                let binding = support.binding();
+                if selected
+                    .replace((binding, issued))
+                    .is_some_and(|(prior, _)| {
+                        prior.binding.artifact() != binding.binding.artifact()
+                    })
+                {
+                    return Err(CertificationError::Mismatch(
+                        "competing historical HOME group issuers",
+                    ));
                 }
             }
-            let Some(binding) = selected else {
+            let Some((binding, issued)) = selected else {
                 return Ok(None);
             };
-            let rows = self
-                .historical_home
-                .issued_group_rows(&BTreeSet::from([binding]), operation)
-                .map_err(|error| CertificationError::OriginalClosure(Box::new(error)))?;
-            let issued = rows.get(&binding).ok_or(CertificationError::Mismatch(
-                "historical HOME group issuance",
-            ))?;
             check_ordered_home_package_links(issued.original_imports.iter(), links, occurrences)?;
-            return Ok(Some((binding, Arc::clone(issued))));
+            return bind(binding, issued);
         }
         let (row, owner, interface, original) =
             match self.modules.get(&(key.unit.clone(), key.module.clone())) {
@@ -791,9 +898,9 @@ impl CertifiedSourceSelection {
                     )
                 }
                 Some(ReceiptSourceSelection::InterfaceOnly { interface }) => {
-                    let Some(row) = self
-                        .private_advertised
-                        .selected_original(&self.private_native, &key.unit, &key.module)
+                    let Some(row) = request
+                        .native
+                        .selected_original(&key.unit, &key.module)
                         .map_err(|error| CertificationError::OriginalClosure(Box::new(error)))?
                     else {
                         return Ok(None);
@@ -807,11 +914,7 @@ impl CertifiedSourceSelection {
                 }
                 None => return Ok(None),
             };
-        let CertifiedInputOrigin::Continuation(source) = &self.input_origin else {
-            return Err(CertificationError::Mismatch(
-                "HOME input lacks request owner",
-            ));
-        };
+        let source = &request.source;
         let entry = row
             .target_original(owner)
             .ok_or(CertificationError::Mismatch("HOME input Original custody"))?;
@@ -848,11 +951,9 @@ impl CertifiedSourceSelection {
                 "HOME input ordinal permission",
             ))?;
         check_ordered_home_package_links(group.imports().iter(), links, occurrences)?;
-        let issued = Arc::clone(
-            support
-                .issued_group()
-                .map_err(|error| CertificationError::OriginalClosure(Box::new(error)))?,
-        );
+        let issued = support
+            .issued_group()
+            .map_err(|error| CertificationError::OriginalClosure(Box::new(error)))?;
         if issued.product().owner() != owner
             || issued.product().group().original_ordinal() != key.original_ordinal
         {
@@ -860,7 +961,7 @@ impl CertifiedSourceSelection {
                 "HOME input chosen product owner",
             ));
         }
-        Ok(Some((support.binding(), issued)))
+        bind(support.binding(), issued)
     }
 }
 
@@ -926,69 +1027,8 @@ impl BoundPackageSelection {
         &'a self,
         row: &crate::artifacts::ResolvedNativeSourceProduct<'_>,
     ) -> CertResult<Option<ApplicableHomeContract<'a>>> {
-        let contracts = self.contracts();
-        let owner = row.group().owner();
-        let binding = row.binding();
-        for version in [Some(&owner.module_version), None] {
-            let coordinate = (
-                self.target_name(),
-                owner.unit.as_str(),
-                owner.module.as_str(),
-                version,
-                binding.original_ordinal,
-            );
-            let Ok(index) = contracts.memberships.binary_search_by(|(key, _)| {
-                (
-                    key.target.as_str(),
-                    key.unit.as_str(),
-                    key.module.as_str(),
-                    key.version.as_ref(),
-                    key.original_ordinal,
-                )
-                    .cmp(&coordinate)
-            }) else {
-                continue;
-            };
-            let (key, membership) = &contracts.memberships[index];
-            let original = match membership {
-                HomeMembership::CurrentReceipt { original } => *original,
-                HomeMembership::InputOriginal {
-                    binding: selected,
-                    issued,
-                } => {
-                    if !matches!(
-                        row.source_association(),
-                        crate::artifact_inventory::ResolvedSourceAssociation::Historical
-                    ) || selected != &binding
-                    {
-                        continue;
-                    }
-                    if !issued.matches_selected_product(row.group(), row.imports()) {
-                        return Err(CertificationError::Mismatch("HOME input selected issuance"));
-                    }
-                    selected.binding.artifact()
-                }
-                HomeMembership::PriorProgram { product_index } => {
-                    let product = &contracts.prior_products[*product_index];
-                    product.row().original_artifact_id()
-                }
-            };
-            // A target can also select a historical Original through its own exact
-            // use/completion. An annotation for another physical product is unused.
-            if original != binding.binding.artifact() {
-                continue;
-            }
-            let links =
-                contracts
-                    .manifest
-                    .home_roots
-                    .get(key)
-                    .ok_or(CertificationError::Mismatch(
-                        "HOME annotation lost its validated links",
-                    ))?;
-            return Ok(Some(ApplicableHomeContract { links }));
-        }
-        Ok(None)
+        self.contracts()
+            .applicable_home_contract(self.target_name(), row)
     }
 
     pub(crate) fn occurrences(&self) -> &[PackageOccurrenceRow] {
@@ -5703,10 +5743,10 @@ pub(crate) struct CertifiedSourceSelection {
     compiler_rows: crate::artifact_inventory::CarriedCompilerSelection,
     modules: Arc<BTreeMap<(String, String), ReceiptSourceSelection>>,
     produced_types: Option<crate::checked_cell::ProducedValueTypeInterfaces>,
-    private_native: crate::declaration_context::RequestNativeAvailability,
-    private_advertised: crate::declaration_context::AdvertisedNativeOriginals,
-    historical_home: crate::declaration_context::RequestNativeAvailability,
-    input_origin: CertifiedInputOrigin,
+    /// Availability for subsequent consumers may grow with completed products.
+    /// A receipt for this request must use the exact input snapshot instead.
+    carried_native: crate::declaration_context::RequestNativeAvailability,
+    request: Option<Arc<CertifiedRequestInputs>>,
     original_bindings: Option<OriginalBindingSelection>,
     // Exact same-program producers consulted by this stage's metadata/target
     // contracts. Canonical compiler roles and executable choices stay separate.
@@ -5755,18 +5795,19 @@ pub(crate) enum TargetSourceOrigin<'a> {
     Current(CurrentProductRef<'a>),
     PriorProgram(CompletedTargetProductRef<'a>),
     SelectedInput,
+    Advertised(crate::declaration_context::AdvertisedGroup<'a>),
 }
 
 /// Exact target membership and its origin are issued together by Source resolution.
 pub(crate) struct ResolvedTargetSource<'a> {
-    entry: Arc<crate::artifact_inventory::ArtifactEntry>,
+    entry: &'a Arc<crate::artifact_inventory::ArtifactEntry>,
     ordinal: u32,
     origin: TargetSourceOrigin<'a>,
 }
 
 impl<'a> ResolvedTargetSource<'a> {
-    pub(crate) fn entry(&self) -> &Arc<crate::artifact_inventory::ArtifactEntry> {
-        &self.entry
+    pub(crate) fn entry(&self) -> &'a Arc<crate::artifact_inventory::ArtifactEntry> {
+        self.entry
     }
     pub(crate) fn ordinal(&self) -> u32 {
         self.ordinal
@@ -6121,10 +6162,7 @@ impl<'a> CurrentProductRef<'a> {
     pub(crate) fn request_inputs(
         &self,
     ) -> Option<&crate::artifact_inventory::CompilerSourceSupport> {
-        match &self.selection.input_origin {
-            CertifiedInputOrigin::Continuation(source) => Some(source),
-            CertifiedInputOrigin::NewProducts => None,
-        }
+        self.selection.request_source_support().map(Arc::as_ref)
     }
 
     pub(crate) fn entry(&self) -> &Arc<crate::artifact_inventory::ArtifactEntry> {
@@ -6180,9 +6218,9 @@ impl<'a> CurrentProductRef<'a> {
 }
 
 #[derive(Clone, Debug)]
-enum CertifiedInputOrigin {
-    Continuation(Arc<crate::artifact_inventory::CompilerSourceSupport>),
-    NewProducts,
+struct CertifiedRequestInputs {
+    source: Arc<crate::artifact_inventory::CompilerSourceSupport>,
+    native: crate::declaration_context::SelectedNativeInputs,
 }
 
 /// Native originals selected by one certified compiler namespace. Historical
@@ -6568,7 +6606,7 @@ enum SourceDemandPolicy {
 enum ResolvedSourceOwner<'a> {
     Selected(&'a ReceiptNativeSelection),
     Prior(crate::declaration_context::SelectedPriorProduct<'a>),
-    Advertised(&'a crate::declaration_context::NativeTransportAvailability),
+    Advertised(crate::declaration_context::AdvertisedGroup<'a>),
 }
 
 impl<'a> ResolvedSourceOwner<'a> {
@@ -6576,7 +6614,7 @@ impl<'a> ResolvedSourceOwner<'a> {
         match self {
             Self::Selected(native) => &native.owner,
             Self::Prior(prior) => prior.owner(),
-            Self::Advertised(row) => row.original_owner(),
+            Self::Advertised(group) => group.row().original_owner(),
         }
     }
     fn require_demand(
@@ -6589,7 +6627,7 @@ impl<'a> ResolvedSourceOwner<'a> {
         }
         let permitted = match self {
             Self::Selected(native) => native.state.permits(query.ordinal),
-            Self::Advertised(row) => row.permits(query.ordinal),
+            Self::Advertised(group) => group.permitted(),
             Self::Prior(_) => true,
         };
         if !permitted {
@@ -6607,7 +6645,7 @@ impl<'a> ResolvedSourceOwner<'a> {
         match self {
             Self::Selected(native) => native.state.issued_row().map(Arc::as_ref),
             Self::Prior(prior) => Some(prior.product().row()),
-            Self::Advertised(row) => Some(row),
+            Self::Advertised(group) => Some(group.row()),
         }
     }
 
@@ -6727,9 +6765,9 @@ impl CertifiedSourceSelection {
     ) -> Result<(), crate::CompileError> {
         self.compiler_rows
             .seed_native_group_rows(bindings, validation)?;
-        self.private_native
+        self.carried_native
             .seed_native_group_rows(bindings, validation)?;
-        if let CertifiedInputOrigin::Continuation(source) = &self.input_origin {
+        if let Some(source) = self.request_source_support() {
             source.seed_native_group_rows(bindings, validation)?;
         }
         for product in self.prior_program_products.iter() {
@@ -7205,80 +7243,7 @@ impl CertifiedSourceSelection {
     pub(crate) fn request_source_support(
         &self,
     ) -> Option<&Arc<crate::artifact_inventory::CompilerSourceSupport>> {
-        match &self.input_origin {
-            CertifiedInputOrigin::Continuation(source) => Some(source),
-            CertifiedInputOrigin::NewProducts => None,
-        }
-    }
-
-    /// The preview owner supplies its original instance graph. Explicit Original
-    /// roles keep their recorded root policy, including explicit-empty refusal.
-    pub(crate) fn choose_preview_source(
-        &self,
-        reference: &ReceiptImportOwner,
-        graph: &BTreeMap<
-            crate::declaration_join::ExactModuleIdentity,
-            crate::declaration_context::TemplateInterfaceNode,
-        >,
-        operation: &InventoryOperation,
-    ) -> Result<Option<crate::declaration_context::ChosenNativeGroupSupport>, crate::CompileError>
-    {
-        let failure = |message| {
-            crate::CompileError::CompilerEvidence(Box::new(CertificationError::Mismatch(message)))
-        };
-        let evidence = |error| crate::CompileError::CompilerEvidence(Box::new(error));
-        let ReceiptImportOwner::Source { unit, module, .. } = reference else {
-            return Ok(None);
-        };
-        let Some(ReceiptSourceSelection::InterfaceOnly { interface }) =
-            self.modules.get(&(unit.clone(), module.clone()))
-        else {
-            return Ok(None);
-        };
-        let query = SourceReceiptQuery::from_import(reference).map_err(evidence)?;
-        let resolved = self
-            .receipt_source_owner_with_demand(query, SourceDemandPolicy::NominalMetadataOnly)
-            .map_err(evidence)?;
-        let ResolvedSourceOwner::Advertised(row) = resolved else {
-            return Ok(None);
-        };
-        let owner = row.original_owner();
-        let entry = row
-            .target_original(owner)
-            .ok_or_else(|| failure("preview Source lost its issued Original"))?;
-        let crate::artifact_inventory::ArtifactPayload::Original(product) = &entry.payload else {
-            return Err(failure("preview Source lacks Original payload"));
-        };
-        let identity = crate::declaration_join::ExactModuleIdentity {
-            unit: unit.clone(),
-            module: module.clone(),
-        };
-        if !graph.get(&identity).is_some_and(|node| {
-            node.interface_sha256 == product.module_interface().interface_sha256()
-        }) || crate::artifact_inventory::ArtifactEntry::canonical_artifact_id(
-            product.module_interface(),
-        ) != *interface
-            || !source_entry_contains(entry, owner, query.ordinal, query.binder)
-        {
-            return Err(failure(
-                "preview Source differs from its original display graph or exact use",
-            ));
-        }
-        let source = self
-            .request_source_support()
-            .ok_or_else(|| failure("preview Source lacks its request owner"))?;
-        row.choose_group(
-            source,
-            crate::artifact_inventory::NativeGroupKey {
-                artifact: entry.descriptor.id,
-                original_ordinal: query.ordinal,
-            },
-            crate::declaration_context::NativeGroupChoiceIdentity::CompilerRole(*interface),
-            owner,
-            operation,
-        )?
-        .map(Some)
-        .ok_or_else(|| failure("preview Source exceeds its issued permission"))
+        self.request.as_deref().map(|request| &request.source)
     }
 
     pub(crate) fn continuation_input(
@@ -7310,7 +7275,7 @@ impl CertifiedSourceSelection {
         if !matches!(native.version(), ReceiptSourceVersion::Original) {
             return Err(refusal(InputDecisionRefusal::UnexpectedVersion));
         }
-        let CertifiedInputOrigin::Continuation(source) = &self.input_origin else {
+        let Some(source) = self.request_source_support() else {
             return Err(refusal(InputDecisionRefusal::MissingContinuationOwner));
         };
         Ok(Some((source, &native.owner)))
@@ -7321,10 +7286,8 @@ impl CertifiedSourceSelection {
             compiler_rows: crate::artifact_inventory::CarriedCompilerSelection::empty(),
             modules: Arc::new(BTreeMap::new()),
             produced_types: None,
-            private_native: Default::default(),
-            private_advertised: Default::default(),
-            historical_home: Default::default(),
-            input_origin: CertifiedInputOrigin::NewProducts,
+            carried_native: Default::default(),
+            request: None,
             original_bindings: None,
             prior_program_products: Arc::from([]),
             support: None,
@@ -7337,7 +7300,7 @@ impl CertifiedSourceSelection {
     ) -> CertResult<()> {
         let metadata = issued.artifacts().metadata_snapshot();
         let carried = self
-            .private_native
+            .carried_native
             .merge(issued.rows())
             .map_err(|error| CertificationError::OriginalClosure(Box::new(error)))?
             .into_rows();
@@ -7377,7 +7340,7 @@ impl CertifiedSourceSelection {
             };
         }
         self.modules = modules;
-        self.private_native = carried;
+        self.carried_native = carried;
         Ok(())
     }
 
@@ -7406,14 +7369,15 @@ impl CertifiedSourceSelection {
         let roles = support.compiler_roles();
         let mut selected = Self::new_product_ingress();
         selected.compiler_rows = support.carry_compiler_selection();
-        selected.input_origin =
-            CertifiedInputOrigin::Continuation(inputs.shared_compiler_source_support());
-        selected.original_bindings = inputs.original_bindings().cloned();
-        selected.private_native = inputs.private_native_availability();
-        selected.historical_home = inputs.historical_native_groups();
-        selected.private_advertised = inputs
-            .advertised_native_originals()
+        let native = inputs
+            .native_inputs()
             .map_err(|error| CertificationError::OriginalClosure(Box::new(error)))?;
+        selected.carried_native = native.availability().clone();
+        selected.request = Some(Arc::new(CertifiedRequestInputs {
+            source: inputs.shared_compiler_source_support(),
+            native,
+        }));
+        selected.original_bindings = inputs.original_bindings().cloned();
         let mut modules = BTreeMap::new();
         for (owner, role) in roles.iter() {
             operation.charge(
@@ -7465,7 +7429,7 @@ impl CertifiedSourceSelection {
     ) -> impl Iterator<Item = &Arc<crate::declaration_context::NativeTransportAvailability>> {
         self.native_selections()
             .filter_map(|native| native.state.issued_row())
-            .chain(self.private_native.issued())
+            .chain(self.carried_native.issued())
     }
 
     pub(crate) fn has_unissued_current_native_products(&self) -> bool {
@@ -7516,7 +7480,7 @@ impl CertifiedSourceSelection {
     ) -> impl Iterator<Item = &crate::artifact_inventory::NativeOriginalRequirement> {
         self.native_selections()
             .flat_map(|native| native.state.requirements())
-            .chain(self.private_native.requirements())
+            .chain(self.carried_native.requirements())
     }
 
     /// Only unfinished products carry raw dependency constraints. Issued
@@ -7554,24 +7518,31 @@ impl CertifiedSourceSelection {
             artifact: entry.descriptor.id,
             original_ordinal: query.ordinal,
         };
-        let origin = if let Some(receipt) = resolved.completed_prior() {
-            TargetSourceOrigin::PriorProgram(CompletedTargetProductRef { key, receipt })
-        } else if let ResolvedSourceOwner::Selected(native) = &resolved {
-            if matches!(native.origin(), ReceiptNativeOrigin::NewProduct) {
-                let current =
-                    self.current_product(key, entry)?
-                        .ok_or(CertificationError::Mismatch(
-                            "target Source outside output cohort",
-                        ))?;
-                TargetSourceOrigin::Current(current)
-            } else {
-                TargetSourceOrigin::SelectedInput
-            }
-        } else {
-            TargetSourceOrigin::SelectedInput
-        };
+        let origin =
+            match resolved {
+                ResolvedSourceOwner::Prior(prior) => {
+                    TargetSourceOrigin::PriorProgram(CompletedTargetProductRef {
+                        key,
+                        receipt: prior.product(),
+                    })
+                }
+                ResolvedSourceOwner::Selected(native) => match &native.state {
+                    ReceiptNativeState::Input(_) => TargetSourceOrigin::SelectedInput,
+                    ReceiptNativeState::CompletedPrior(receipt) => {
+                        TargetSourceOrigin::PriorProgram(CompletedTargetProductRef { key, receipt })
+                    }
+                    ReceiptNativeState::PendingCurrent { .. }
+                    | ReceiptNativeState::CompletedCurrent { .. } => {
+                        let current = self.current_product(key, entry)?.ok_or(
+                            CertificationError::Mismatch("target Source outside output cohort"),
+                        )?;
+                        TargetSourceOrigin::Current(current)
+                    }
+                },
+                ResolvedSourceOwner::Advertised(group) => TargetSourceOrigin::Advertised(group),
+            };
         Ok(ResolvedTargetSource {
-            entry: Arc::clone(entry),
+            entry,
             ordinal: query.ordinal,
             origin,
         })
@@ -7933,7 +7904,7 @@ impl CertifiedSourceSelection {
                 );
             }
         }
-        if let CertifiedInputOrigin::Continuation(source) = &self.input_origin {
+        if let Some(source) = self.request_source_support() {
             // Finished current products retain their producer origin even after
             // their availability becomes an issued row. They are not old inputs.
             let current_product = own
@@ -8008,7 +7979,7 @@ impl CertifiedSourceSelection {
                 ReceiptNativeState::PendingCurrent { .. } => selected.state.contains(ordinal),
             };
         }
-        if let Some(permitted) = self.private_native.permits(original, owner, ordinal) {
+        if let Some(permitted) = self.carried_native.permits(original, owner, ordinal) {
             return permitted;
         }
         let key = crate::artifact_inventory::NativeGroupKey {
@@ -8074,9 +8045,17 @@ impl CertifiedSourceSelection {
             "unversioned source lacks compiler selection",
         ))?;
         let original = self
-            .private_advertised
-            .receipt_original(&self.private_native, query.unit, query.module, version)
+            .request
+            .as_ref()
+            .map(|request| {
+                request
+                    .native
+                    .advertised_group(query.unit, query.module, query.ordinal)
+            })
+            .transpose()
             .map_err(|error| CertificationError::OriginalClosure(Box::new(error)))?
+            .flatten()
+            .filter(|group| &group.row().original_owner().module_version == version)
             .ok_or_else(|| CertificationError::SourceOutsideCompilerSelection {
                 owner: crate::declaration_join::ExactModuleIdentity {
                     unit: query.unit.to_owned(),
@@ -19142,8 +19121,11 @@ pub(crate) mod tests {
         let mut checked = 0;
         let mut reordered_count = 0;
         for (key, membership) in contracts.memberships.iter() {
-            let HomeMembership::InputOriginal { binding, issued } = membership else {
+            let HomeMembership::InputOriginal(members) = membership else {
                 continue;
+            };
+            let [InputHomeOccurrence { binding, issued }] = members.as_ref() else {
+                panic!("fixture has one reached input binding")
             };
             let links = &receipt.package_links.home_roots[key];
             assert_eq!(binding.original_ordinal, key.original_ordinal);
@@ -19356,6 +19338,131 @@ pub(crate) mod tests {
             }
         }
 
+        pub(crate) fn assert_unversioned_home_aliases(
+            &self,
+            child: &crate::recovery_artifacts::CertifiedRecoveryProduct,
+            request: &crate::declaration_context::ExactCompilationRequest,
+            parent: &crate::recovery_artifacts::CertifiedRecoveryProduct,
+            control: &crate::declaration_context::ExactCompilationRequest,
+            other_parent: &crate::recovery_artifacts::CertifiedRecoveryProduct,
+            [direct, reached, dormant]: [crate::artifact_inventory::NativeGroupBinding; 3],
+        ) {
+            use crate::artifacts::ResolvedNativeSourceProducts;
+            use crate::declaration_context::{
+                CapturedCompilerStage, CertifiedNativeGroupBaseline, ExactCompilationRequest,
+            };
+            use crate::recovery_artifacts::{CertifiedRecoveryProduct, PackageInterfaceValidation};
+
+            let demand = |request: &ExactCompilationRequest,
+                          sources: &[(&CertifiedRecoveryProduct, u32)]| {
+                let mut validation = PackageInterfaceValidation::default();
+                let operation = Arc::clone(&validation.inventory);
+                let selection = request.fixture_physical_source_selection(&operation);
+                let stage = CapturedCompilerStage::issue(
+                    selection,
+                    request.compiler_inputs().artifacts(),
+                    vec![],
+                    &mut validation,
+                )
+                .unwrap();
+                let observations = source_target_observations(sources);
+                let prepared = prepared_target_fixture(&observations);
+                let observed =
+                    AuthenticatedTargetImports::issue(&prepared, &observations, &operation)
+                        .unwrap();
+                let physical = stage.physical_cohort();
+                let target = physical
+                    .artifacts()
+                    .inventory()
+                    .select_native_target(
+                        physical,
+                        observed,
+                        None,
+                        None,
+                        &[],
+                        &self.packages,
+                        &mut validation,
+                    )
+                    .unwrap();
+                let certified = physical
+                    .certify_target_groups(
+                        &target,
+                        &IssuedGroupCandidates::empty(),
+                        Some(CertifiedNativeGroupBaseline::Target(
+                            request.receipt_admission().certified_groups(),
+                        )),
+                        &mut validation,
+                    )
+                    .unwrap();
+                (
+                    stage,
+                    operation,
+                    target.with_certified_groups(Arc::new(certified)).unwrap(),
+                )
+            };
+            let (stage, operation, target) = demand(request, &[(child, 7), (parent, 7)]);
+            let (_, _, alternative) = demand(control, &[(other_parent, 7)]);
+            let rows = ResolvedNativeSourceProducts::issue(
+                target.resolve_sources().unwrap(),
+                target.observed_imports().target(),
+            )
+            .unwrap();
+            let other_rows = ResolvedNativeSourceProducts::issue(
+                alternative.resolve_sources().unwrap(),
+                alternative.observed_imports().target(),
+            )
+            .unwrap();
+            let mut manifest = PackageLinks::empty_for_target("alias");
+            manifest.occurrences = self.occurrences.clone().into();
+            let key = PackageHomeRootKey {
+                target: "alias".into(),
+                unit: child.owner().unit.clone(),
+                module: child.owner().module.clone(),
+                version: None,
+                original_ordinal: 7,
+            };
+            let links = vec![
+                PackageLink::Local { occurrence: 0 },
+                PackageLink::Local { occurrence: 1 },
+            ];
+            Arc::make_mut(&mut manifest.home_roots).insert(key, links.clone());
+            let receipt = CertifiedReceipt {
+                package_links: manifest,
+                modules: Vec::new(),
+                targets: BTreeMap::new(),
+                packages: self.packages.clone(),
+                finalization: fixture_finalization(None, &[]),
+                source_recipe: WorkerExecutionSource::Ordinary,
+            };
+            let contracts = ValidatedHomeContracts::issue(
+                &receipt,
+                stage.source_selection(),
+                &IssuedGroupCandidates::empty(),
+                &operation,
+            )
+            .unwrap();
+            let other = other_rows
+                .groups()
+                .find(|row| row.binding() == dormant)
+                .unwrap();
+            assert!(
+                contracts
+                    .applicable_home_contract("alias", other)
+                    .unwrap()
+                    .is_none(),
+                "an unrelated held issuer has no annotation on this request"
+            );
+            for binding in [direct, reached] {
+                let row = rows.groups().find(|row| row.binding() == binding).unwrap();
+                assert_eq!(row.imports().len(), links.len());
+                let contract = contracts
+                    .applicable_home_contract("alias", row)
+                    .unwrap()
+                    .expect("the physical annotation must cover both reached issuers");
+                assert_eq!(contract.links(), links.as_slice());
+            }
+        }
+
         pub(crate) fn assert_preview_imports(
             self,
             selection: &CertifiedSourceSelection,
@@ -19397,10 +19504,12 @@ pub(crate) mod tests {
                 )
             };
             let contracts = issue(key.clone(), links.clone()).unwrap();
-            let [(_, HomeMembership::InputOriginal { binding, issued })] =
-                contracts.memberships.as_ref()
+            let [(_, HomeMembership::InputOriginal(members))] = contracts.memberships.as_ref()
             else {
                 panic!("historical HOME requires an issued physical group");
+            };
+            let [InputHomeOccurrence { binding, issued }] = members.as_ref() else {
+                panic!("fixture has one reached historical binding")
             };
             assert_eq!(issued.product().owner(), expected);
             assert_eq!(binding.original_ordinal, ordinal);
@@ -19576,7 +19685,7 @@ pub(crate) mod tests {
         );
         assert!(matches!(
             &contracts.memberships[0].1,
-            HomeMembership::InputOriginal { .. }
+            HomeMembership::InputOriginal(_)
         ));
         let key = receipt.package_links.home_roots.keys().next().unwrap();
         let mut unused = receipt.clone();
@@ -19638,7 +19747,7 @@ pub(crate) mod tests {
             ))
         ));
         let mut unchosen = private_selection.clone();
-        unchosen.private_advertised = Default::default();
+        Arc::make_mut(unchosen.request.as_mut().unwrap()).native = Default::default();
         assert!(
             matches!(
                 issue_private(&receipt, &unchosen),
@@ -30996,7 +31105,7 @@ pub(crate) mod tests {
                 let original = resolved.entry();
                 assert!(matches!(
                     resolved.origin(),
-                    TargetSourceOrigin::SelectedInput
+                    TargetSourceOrigin::Advertised(_)
                 ));
                 let key = NativeGroupKey {
                     artifact: original.descriptor.id,

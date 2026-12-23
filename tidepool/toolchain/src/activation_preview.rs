@@ -422,23 +422,19 @@ mod tests {
 #[path = "activation_preview/native_declaration_input_tests.rs"]
 pub(crate) mod native_declaration_input_tests;
 
-/// Direct private Source uses authorized by one sealed pure preview. Dependencies
-/// retained by each contribution remain custody, not additional executable roots.
-pub(crate) struct PreviewSourceChoices {
+/// The renderer may use only the interfaces in its original display graph.
+/// Target admission resolves each actual use against the launched inputs.
+#[derive(Clone)]
+pub(crate) struct PreviewSourceScope {
     target: Arc<PreparedProgram>,
     basis: Arc<crate::artifact_inventory::CompilerSourceSupport>,
     operation: Arc<tidepool_repr::execution_schema::InventoryOperation>,
-    roots: std::collections::BTreeMap<
-        crate::certified_products::ReceiptImportOwner,
-        crate::declaration_context::ChosenNativeGroupSupport,
-    >,
+    display: OriginalDisplayProjection,
 }
 
-impl std::fmt::Debug for PreviewSourceChoices {
+impl std::fmt::Debug for PreviewSourceScope {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("PreviewSourceChoices")
-            .field("direct_uses", &self.roots.len())
-            .finish_non_exhaustive()
+        f.debug_struct("PreviewSourceScope").finish_non_exhaustive()
     }
 }
 
@@ -473,53 +469,39 @@ impl SealedPreviewNativeAuthority {
         self.preview
     }
 
-    pub(crate) fn source_choices(
+    pub(crate) fn source_scope(
         &self,
         imports: &crate::certified_products::AuthenticatedTargetImports,
         selection: &crate::certified_products::CertifiedSourceSelection,
         operation: &Arc<tidepool_repr::execution_schema::InventoryOperation>,
-    ) -> Result<Arc<PreviewSourceChoices>, CompileError> {
+    ) -> Result<PreviewSourceScope, CompileError> {
         if !Arc::ptr_eq(&self.preview.target, imports.target()) {
-            return Err(failure("preview native choices belong to another target"));
+            return Err(failure("preview scope belongs to another target"));
         }
         let basis = selection
             .request_source_support()
-            .ok_or_else(|| failure("preview native choices lack request support"))?;
+            .ok_or_else(|| failure("preview scope lacks request support"))?;
         if !Arc::ptr_eq(basis, &self.basis) {
             return Err(failure(
-                "preview native choices differ from the sealed request owner",
+                "preview scope differs from the sealed request owner",
             ));
         }
-        let graph = self.preview.display_context.projection.interfaces();
-        let mut roots = std::collections::BTreeMap::new();
-        for reference in imports.owners() {
-            crate::host_work::checkpoint()?;
-            if let Some(chosen) = selection.choose_preview_source(reference, graph, operation)? {
-                operation
-                    .reserve::<(
-                        crate::certified_products::ReceiptImportOwner,
-                        crate::declaration_context::ChosenNativeGroupSupport,
-                    )>(1)
-                    .map_err(|error| CompileError::CompilerEvidence(Box::new(error.into())))?;
-                roots.insert(reference.clone(), chosen);
-            }
-        }
-        Ok(Arc::new(PreviewSourceChoices {
-            target: self.preview.target.clone(),
-            basis: basis.clone(),
-            operation: operation.clone(),
-            roots,
-        }))
+        Ok(PreviewSourceScope {
+            target: Arc::clone(&self.preview.target),
+            basis: Arc::clone(basis),
+            operation: Arc::clone(operation),
+            display: self.preview.display_context.projection.clone(),
+        })
     }
 }
 
-impl PreviewSourceChoices {
+impl PreviewSourceScope {
     pub(crate) fn require_owner(
         &self,
         imports: &crate::certified_products::AuthenticatedTargetImports,
         selection: &crate::certified_products::CertifiedSourceSelection,
         operation: &Arc<tidepool_repr::execution_schema::InventoryOperation>,
-    ) -> Result<(), CompileError> {
+    ) -> Result<&OriginalDisplayProjection, CompileError> {
         if !Arc::ptr_eq(&self.target, imports.target())
             || !Arc::ptr_eq(&self.operation, operation)
             || !selection
@@ -527,16 +509,9 @@ impl PreviewSourceChoices {
                 .is_some_and(|basis| Arc::ptr_eq(basis, &self.basis))
         {
             return Err(failure(
-                "preview native choices belong to another target or input operation",
+                "preview scope belongs to another target or input operation",
             ));
         }
-        Ok(())
-    }
-
-    pub(crate) fn get(
-        &self,
-        reference: &crate::certified_products::ReceiptImportOwner,
-    ) -> Option<&crate::declaration_context::ChosenNativeGroupSupport> {
-        self.roots.get(reference)
+        Ok(&self.display)
     }
 }

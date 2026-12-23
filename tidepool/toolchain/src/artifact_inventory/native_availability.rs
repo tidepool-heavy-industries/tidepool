@@ -133,7 +133,7 @@ pub(super) fn select_target_group(
     physical: &ArtifactView,
     selection: &crate::certified_products::CertifiedSourceSelection,
     reference: &crate::certified_products::ReceiptImportOwner,
-    preview_choice: Option<&crate::declaration_context::ChosenNativeGroupSupport>,
+    preview: Option<&crate::declaration_context::OriginalDisplayProjection>,
     operation: &tidepool_repr::execution_schema::InventoryOperation,
     incoming: &mut BTreeMap<ArtifactId, Arc<ArtifactEntry>>,
 ) -> Result<TargetGroupSelection, CompileError> {
@@ -159,6 +159,20 @@ pub(super) fn select_target_group(
                 artifact: entry.descriptor.id,
                 original_ordinal: ordinal,
             };
+            let denied = || {
+                native_admission_failure(
+                    key,
+                    NativeAdmissionRefusal::InputPermissionDenied {
+                        body_present: entry.native_group_ordinals.contains(&ordinal),
+                        selected_original: physical
+                            .lease
+                            .selection
+                            .namespace
+                            .get(&key.artifact)
+                            .copied(),
+                    },
+                )
+            };
             match source.origin() {
                 crate::certified_products::TargetSourceOrigin::Current(current) => {
                     let completed = current.completed_for_target(physical)?;
@@ -171,43 +185,34 @@ pub(super) fn select_target_group(
                 }
                 crate::certified_products::TargetSourceOrigin::SelectedInput => {
                     if !selection.permits_native_group(key.artifact, product.owner(), ordinal) {
-                        return Err(native_admission_failure(
+                        return Err(denied());
+                    }
+                    let choice = verified_root_choice(selection, key, product.owner(), entry)?;
+                    (
+                        choice.binding(),
+                        choice.offer().clone(),
+                        IssuedBindingOrigin::HistoricalSelected(SelectedNativeGroup::Acquired(
+                            choice.clone(),
+                        )),
+                    )
+                }
+                crate::certified_products::TargetSourceOrigin::Advertised(group) => {
+                    if !group.permitted() {
+                        return Err(denied());
+                    }
+                    let chosen = group.target(preview)?.ok_or_else(|| {
+                        root_refusal(
                             key,
-                            NativeAdmissionRefusal::InputPermissionDenied {
-                                body_present: entry.native_group_ordinals.contains(&ordinal),
-                                selected_original: physical
-                                    .lease
-                                    .selection
-                                    .namespace
-                                    .get(&key.artifact)
-                                    .copied(),
+                            NativeAdmissionRefusal::RootChoiceMissing {
+                                owner: entry.descriptor.owner.clone(),
                             },
-                        ));
-                    }
-                    if let Some(chosen) = preview_choice {
-                        let binding = chosen.binding();
-                        if binding.binding.artifact() != key.artifact
-                            || binding.original_ordinal != key.original_ordinal
-                        {
-                            return Err(failure(
-                                "preview native choice differs from its actual Source use",
-                            ));
-                        }
-                        (
-                            binding,
-                            chosen.contribution().offer().clone(),
-                            IssuedBindingOrigin::HistoricalOffer,
                         )
-                    } else {
-                        let choice = verified_root_choice(selection, key, product.owner(), &entry)?;
-                        (
-                            choice.binding(),
-                            choice.offer().clone(),
-                            IssuedBindingOrigin::HistoricalSelected(SelectedNativeGroup::Acquired(
-                                choice.clone(),
-                            )),
-                        )
-                    }
+                    })?;
+                    (
+                        chosen.binding(),
+                        chosen.contribution().offer().clone(),
+                        IssuedBindingOrigin::HistoricalOffer,
+                    )
                 }
             }
         }

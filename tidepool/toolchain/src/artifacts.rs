@@ -7409,7 +7409,7 @@ mod module_product_tests {
                 let selection = output.source_selection();
                 let mut imports = products.target.observed_imports().clone();
                 assert!(
-                    imports.take_preview_sources().is_none(),
+                    imports.take_preview_scope().is_none(),
                     "completed target must not retain transient preview authority"
                 );
                 let sealed = retained_preview.seal(
@@ -7437,7 +7437,7 @@ mod module_product_tests {
                 let operation = Arc::new(tidepool_repr::execution_schema::InventoryOperation::new(
                     Default::default(),
                 ));
-                let choices = sealed.source_choices(&imports, selection, &operation)?;
+                let choices = sealed.source_scope(&imports, selection, &operation)?;
                 choices.require_owner(&imports, selection, &operation)?;
                 let foreign_operation = Arc::new(
                     tidepool_repr::execution_schema::InventoryOperation::new(Default::default()),
@@ -7449,10 +7449,10 @@ mod module_product_tests {
                     // Same original display, but a different physical request and
                     // prepared target cannot borrow the first request's authority.
                     assert!(first_sealed
-                        .source_choices(first_imports, selection, &operation)
+                        .source_scope(first_imports, selection, &operation)
                         .is_err());
                     assert!(first_sealed
-                        .source_choices(&imports, first_selection, &operation)
+                        .source_scope(&imports, first_selection, &operation)
                         .is_err());
                     assert!(choices
                         .require_owner(first_imports, selection, &operation)
@@ -9145,6 +9145,116 @@ mod module_product_tests {
             .iter()
             .any(|group| group.owner().module == "PackageConsumer"
                 && group.origin() == ProductOrigin::Cached));
+    }
+
+    #[test]
+    #[ignore = "requires the matched Haskell worker and frontend"]
+    fn ordinary_target_imports_an_advertised_private_source_with_lexical_access() {
+        use crate::artifact_inventory::{CompilerInputRole, CompilerSourceSupport};
+        use crate::certified_products::{PendingImportOwner, SelectedNativeTargetImport};
+        use crate::declaration_join::{
+            ExactDeclarationContext, ExactLexicalNode, ExactModuleIdentity,
+        };
+        let dir = test_support::compiler_input_directory().unwrap();
+        let include = [dir.path().to_path_buf()];
+        let owner = ExactModuleIdentity {
+            unit: "main".into(),
+            module: "PrivateSourceProbe".into(),
+        };
+        let producer = test_support::compile_invocation(
+            &CompileInvocation {
+                source: "module PrivateSourceProbe where\n{-# NOINLINE provider #-}\nprovider :: Int\nprovider = 37\n",
+                targets: &["provider"],
+                include: &include,
+                fallback_module_name: "PrivateSourceProbe",
+            },
+            |_, _, _| {},
+        )
+        .unwrap();
+        let full = CompilerSourceSupport::close_complete_output(
+            producer.issued_output.as_ref().unwrap().compiler_inputs(),
+        )
+        .unwrap();
+        let types = full
+            .selected_interfaces()
+            .unwrap()
+            .support_for_owners(vec![owner.clone()])
+            .unwrap();
+        let private = types
+            .retain_normalized_availability(
+                &full
+                    .native_availability()
+                    .for_compiler_roles(types.compiler_roles(), full.artifacts())
+                    .unwrap(),
+            )
+            .unwrap();
+        let consumer = CompileInvocation {
+            source: "module PrivateSourceConsumer where\nimport PrivateSourceProbe (provider)\n{-# NOINLINE use #-}\nuse :: Int\nuse = provider\n",
+            targets: &["use"],
+            include: &include,
+            fallback_module_name: "PrivateSourceConsumer",
+        };
+        let compile = |context| {
+            test_support::compile_invocation_in_context(&consumer, Arc::new(context), |_, _, _| {})
+        };
+        let lexical = vec![ExactLexicalNode {
+            owner,
+            imports: vec![],
+        }];
+        let blank = ExactDeclarationContext::new(&[], &[], vec![]).unwrap();
+        let hidden = blank
+            .clone()
+            .extend_issued_compiler_support(&private)
+            .unwrap();
+        let visible = hidden.clone().extend(&[], &[], lexical.clone()).unwrap();
+        assert!(matches!(
+            compile(hidden),
+            Err(CompileError::InputRejected(_))
+        ));
+        let declared = blank
+            .extend_issued_compiler_support(&full)
+            .unwrap()
+            .extend(&[], &[], lexical)
+            .unwrap();
+        let [CompilerInputRole::ReusableOriginal {
+            interface,
+            original,
+        }] = declared.compiler_input_roles()[..]
+        else {
+            panic!("control selects the provider Original");
+        };
+        assert_eq!(
+            visible.compiler_input_roles(),
+            [CompilerInputRole::InterfaceOnly { interface }]
+        );
+        assert!(visible.artifact_view().selected_native_groups().is_empty());
+        let control = compile(declared).unwrap();
+        let expected = &control.targets["use"].pending_imports;
+        assert!(matches!(
+            expected.as_slice(),
+            [PendingImportOwner::Source { owner, binder, .. }]
+                if owner.module == "PrivateSourceProbe" && binder.occurrence == "provider"
+        ));
+        let links = |compiled: &CompiledArtifacts| {
+            let target = &compiled.targets["use"];
+            assert_eq!(&target.pending_imports, expected);
+            let native = target
+                .native_inputs
+                .as_ref()
+                .unwrap()
+                .resolve_sources()
+                .unwrap();
+            let [SelectedNativeTargetImport::Source { binding, value }] =
+                native.target_requirements()
+            else {
+                panic!("the provider must be a direct target import");
+            };
+            assert_eq!(binding.binding.artifact(), original);
+            (*binding, *value)
+        };
+        let expected_link = links(&control);
+        let actual = compile(visible).expect("the worker consumed the advertised provider");
+        assert_eq!(links(&actual), expected_link);
     }
 
     #[test]

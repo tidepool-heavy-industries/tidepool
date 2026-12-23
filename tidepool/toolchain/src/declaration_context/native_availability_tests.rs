@@ -222,7 +222,8 @@ fn census_transport_charges_projection_and_preflights_encoding() {
     assert_eq!(
         request
             .selected_native
-            .original_census_resolutions(&request.transport_metadata, &operation)
+            .census
+            .original_census_resolutions(&operation)
             .unwrap(),
         Value::Array(vec![])
     );
@@ -236,7 +237,8 @@ fn census_transport_charges_projection_and_preflights_encoding() {
     });
     assert!(request
         .selected_native
-        .original_census_resolutions(&request.transport_metadata, &exhausted)
+        .census
+        .original_census_resolutions(&exhausted)
         .is_err());
     let fields = scope(&request);
     let encode = |resolution, operation: &InventoryOperation| {
@@ -317,6 +319,40 @@ fn source_import(
         original_ordinal: ordinal,
         binder,
     }
+}
+
+fn launched_private_target(
+    request: &ExactCompilationRequest,
+    product: &CertifiedRecoveryProduct,
+    ordinal: u32,
+) -> Option<crate::artifact_inventory::NativeGroupBinding> {
+    use crate::certified_products::{PendingImportOwner, ReceiptImportOwner, TargetSourceOrigin};
+    let PendingImportOwner::Source {
+        owner,
+        original_ordinal,
+        binder,
+    } = source_import(product, ordinal)
+    else {
+        unreachable!()
+    };
+    let operation = tidepool_repr::execution_schema::InventoryOperation::new(Default::default());
+    let selection = request.fixture_physical_source_selection(&operation);
+    let source = selection
+        .target_source_entry(&ReceiptImportOwner::Source {
+            unit: owner.unit,
+            module: owner.module,
+            module_version: Some(owner.module_version),
+            original_ordinal,
+            binder,
+        })
+        .unwrap();
+    let TargetSourceOrigin::Advertised(group) = source.origin() else {
+        panic!("versioned binding must use its advertised input")
+    };
+    group
+        .target(None)
+        .unwrap()
+        .map(ChosenNativeGroupSupport::binding)
 }
 
 enum ChildSelection {
@@ -4415,7 +4451,7 @@ fn direct_native_advertisement_follows_canonical_binding_and_keeps_historical_pe
         );
         assert!(matches!(
             selected_source.origin(),
-            crate::certified_products::TargetSourceOrigin::SelectedInput
+            crate::certified_products::TargetSourceOrigin::Advertised(_)
         ));
         let canonical_only = ArtifactInventory::default();
         let canonical_entry = Arc::new(ArtifactEntry::canonical(
@@ -4485,6 +4521,361 @@ fn direct_native_advertisement_follows_canonical_binding_and_keeps_historical_pe
         );
         assert_eq!(joined.native_availability().rows().count(), 2);
     }
+}
+
+#[test]
+fn private_source_direct_demand_keeps_the_issued_group_interface_binding() {
+    let child = product("MixedPrivateSource", 57);
+    let owner = identity(&child.owner().unit, &child.owner().module);
+    let unused = product("UnusedPrivateSource", 58);
+    let issuer = |name, version, ordinal| {
+        let parent = dependent_product(
+            name,
+            version,
+            vec![(7, vec![source_import(&child, ordinal)])],
+        );
+        let issued = partial_context(
+            &parent,
+            &child,
+            &unused,
+            ChildSelection::Dependency(ordinal),
+        );
+        let support = issued.compiler_source_support();
+        let types = support
+            .selected_interfaces()
+            .unwrap()
+            .support_for_owners(vec![owner.clone()])
+            .unwrap();
+        types
+            .retain_normalized_availability(
+                &support
+                    .native_availability()
+                    .for_compiler_roles(types.compiler_roles(), support.artifacts())
+                    .unwrap(),
+            )
+            .unwrap()
+    };
+    let left = issuer("LeftPrivateParent", 59, 7);
+    let right = issuer("RightPrivateParent", 60, 9001);
+    let interface = |support: &crate::artifact_inventory::CompilerSourceSupport| {
+        *support
+            .world_primary_type_row(&owner)
+            .unwrap()
+            .interface_binding
+    };
+    assert_ne!(interface(&left), interface(&right));
+    for (winner, historical, selected, other) in
+        [(&left, &right, 7, 9001), (&right, &left, 9001, 7)]
+    {
+        let joined = winner.merge(historical).unwrap();
+        assert_eq!(interface(&joined), interface(winner));
+        let context = ExactDeclarationContext::new(&[], &[], vec![])
+            .unwrap()
+            .extend_issued_compiler_support(&joined)
+            .unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let mut resources = tidepool_extract_cmd::CompilerInputResources::default();
+        let request = ExactCompileContext::new(Arc::new(context))
+            .prepare_compilation(root.path(), PRODUCER)
+            .unwrap()
+            .materialize(&mut resources)
+            .unwrap();
+        let inputs = request.compiler_inputs();
+        let row = request
+            .selected_native
+            .advertised
+            .receipt_original(
+                &request.selected_native.availability,
+                &owner.unit,
+                &owner.module,
+                &child.owner().module_version,
+            )
+            .unwrap()
+            .expect("one advertised body under the received interface");
+        let operation =
+            tidepool_repr::execution_schema::InventoryOperation::new(Default::default());
+        let key = |original_ordinal| NativeGroupKey {
+            artifact: row.original_artifact_id(),
+            original_ordinal,
+        };
+        let choose = |ordinal| {
+            row.choose_group(
+                inputs.compiler_source_support(),
+                key(ordinal),
+                NativeGroupChoiceIdentity::CompilerRole(interface(winner).artifact),
+                child.owner(),
+                &operation,
+            )
+            .unwrap()
+            .map(|chosen| chosen.binding())
+        };
+        let issued_group = |support: &crate::artifact_inventory::CompilerSourceSupport, ordinal| {
+            let groups = support
+                .native_availability()
+                .dependency_support(key(ordinal), child.owner())
+                .unwrap()
+                .groups()
+                .collect::<Vec<_>>();
+            assert_eq!(groups.len(), 1);
+            let binding = groups[0];
+            let exact = inputs
+                .native_availability(key(ordinal).artifact)
+                .unwrap()
+                .exact_group_support(binding)
+                .expect("exact issued dependencies survive either interface choice");
+            assert_eq!(exact.binding(), binding);
+            assert_eq!(
+                exact
+                    .contribution()
+                    .group_carrier_pair(binding, interface(support).artifact)
+                    .unwrap()
+                    .1,
+                interface(support)
+            );
+            binding
+        };
+        let selected_group = issued_group(winner, selected);
+        issued_group(historical, other);
+        assert_eq!(choose(selected), Some(selected_group));
+        assert_eq!(
+            choose(other),
+            None,
+            "a historical contribution cannot supply a fresh direct demand"
+        );
+        assert_eq!(wire_mode(&request, &owner.module), issued_mode(&[selected]));
+        assert_eq!(
+            launched_private_target(&request, &child, selected),
+            Some(selected_group)
+        );
+        assert_eq!(launched_private_target(&request, &child, other), None);
+        assert!(
+            scope(&request)[12].as_array().unwrap().is_empty(),
+            "unused history stays in custody"
+        );
+    }
+}
+
+#[test]
+fn direct_and_reached_private_groups_share_one_census_without_sharing_their_grants() {
+    use crate::certified_products::SelectedNativeImport;
+    use sha2::Digest;
+    let child = product("SplitPrivateChild", 61);
+    let owner = identity(&child.owner().unit, &child.owner().module);
+    let unused = product("UnusedPrivateChild", 62);
+    let issue = |name, version, ordinal| {
+        let parent = dependent_product(
+            name,
+            version,
+            vec![(7, vec![source_import(&child, ordinal)])],
+        );
+        partial_context(
+            &parent,
+            &child,
+            &unused,
+            ChildSelection::Dependency(ordinal),
+        )
+    };
+    let left = issue("SplitDirectParent", 63, 7);
+    let right = issue("SplitHistoricalParent", 64, 9001);
+    let binding = |support: &crate::artifact_inventory::CompilerSourceSupport| {
+        *support
+            .world_primary_type_row(&owner)
+            .unwrap()
+            .interface_binding
+    };
+    let direct = left.compiler_source_support();
+    let historical = right.compiler_source_support();
+    assert_ne!(binding(direct), binding(historical));
+    let joined = direct.merge(historical).unwrap();
+    assert_eq!(binding(&joined), binding(direct));
+    let context = ExactDeclarationContext::new(&[], &[], vec![])
+        .unwrap()
+        .extend_issued_compiler_support(&joined)
+        .unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let mut resources = tidepool_extract_cmd::CompilerInputResources::default();
+    let request = ExactCompileContext::new(Arc::new(context))
+        .prepare_compilation(root.path(), PRODUCER)
+        .unwrap()
+        .materialize(&mut resources)
+        .unwrap();
+    let parent = wire_row(&request, "SplitHistoricalParent");
+    let private = wire_row(&request, &owner.module);
+    assert_eq!(parent.classification, text("compiler-original"));
+    assert_eq!(private.classification, text("private-native"));
+    assert!(private.selected_ordinals.is_empty());
+    let receipt = request.receipt_admission();
+    let selected_parent = receipt
+        .groups
+        .selected
+        .keys()
+        .find(|group| group.binding.artifact() == parent.artifact && group.original_ordinal == 7)
+        .expect("the advertised parent remains selected");
+    let [SelectedNativeImport::Source { binding: edge, .. }] =
+        receipt.groups.imports(*selected_parent).unwrap()
+    else {
+        panic!("parent must retain one exact dependency");
+    };
+    let key = NativeGroupKey {
+        artifact: private.artifact,
+        original_ordinal: 9001,
+    };
+    let expected = historical
+        .native_availability()
+        .dependency_support(key, child.owner())
+        .unwrap();
+    assert_eq!(expected.groups().collect::<Vec<_>>(), vec![*edge]);
+
+    let fields = scope(&request);
+    let direct_row = fields[6]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row.as_array().unwrap())
+        .find(|row| row[10] == Value::Bytes(private.artifact.0.to_vec()))
+        .unwrap();
+    let census = direct_row[7].as_array().unwrap();
+    let sha: [u8; 32] = sha2::Sha256::digest(child.certification_bytes()).into();
+    assert_eq!(census[1], text(hex(&sha)));
+    let acquisition = fields[10].as_array().unwrap();
+    assert_eq!(acquisition[0], text("continue-originals"));
+    assert!(resources.file_count() > 0);
+    let parts = acquisition[2]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row.as_array().unwrap())
+        .filter(|row| row[1] == text(&owner.unit) && row[2] == text(&owner.module))
+        .flat_map(|row| row[4].as_array().unwrap())
+        .map(|part| part.as_array().unwrap())
+        .filter(|part| part[0] == text("census"))
+        .collect::<Vec<_>>();
+    let [part] = parts.as_slice() else {
+        panic!("the child must own exactly one census")
+    };
+    assert_eq!(&part[1..3], census.as_slice());
+    assert_eq!(private.availability, issued_mode(&[7]));
+    assert!(launched_private_target(&request, &child, 7).is_some());
+    assert_eq!(launched_private_target(&request, &child, 9001), None);
+    let [record] = fields[12].as_array().unwrap().as_slice() else {
+        panic!("the second parent's child belongs in the historical selection");
+    };
+    let record = record.as_array().unwrap();
+    assert_eq!(record[..5], direct_row[..5]);
+    assert_eq!(record[5], direct_row[7]);
+    assert_eq!(record[6], Value::Array(vec![Value::Integer(9001.into())]));
+    assert_eq!(record[7], direct_row[10]);
+}
+
+#[test]
+fn one_package_annotation_covers_only_the_reached_issuers_of_a_private_group() {
+    let root = tempfile::tempdir().unwrap();
+    let slots = crate::certified_products::tests::HomePackageSlots::new(root.path());
+    let child = fixture_finalized_product(
+        original_groups_fixture_with_interface(
+            "AliasChild",
+            vec![(7, slots.imports.clone()), (9001, vec![])],
+            65,
+            &slots.packages,
+            b"AliasChild".to_vec(),
+        ),
+        CanonicalProducerIdentity::from_producer_bytes(PRODUCER).sha256(),
+    );
+    let owner = identity(&child.owner().unit, &child.owner().module);
+    let unused = product("UnusedAlias", 66);
+    let issue = |name, version| {
+        let parent = dependent_product(name, version, vec![(7, vec![source_import(&child, 7)])]);
+        let issued = partial_context(&parent, &child, &unused, ChildSelection::Dependency(7));
+        (parent, issued)
+    };
+    let (_, direct) = issue("AliasDirect", 67);
+    let (parent, reached) = issue("AliasReached", 68);
+    let (other_parent, dormant) = issue("AliasDormant", 69);
+    let permission = |context: &ExactDeclarationContext| {
+        let support = context.compiler_source_support();
+        let types = support
+            .selected_interfaces()
+            .unwrap()
+            .support_for_owners(vec![owner.clone()])
+            .unwrap();
+        types
+            .retain_normalized_availability(
+                &support
+                    .native_availability()
+                    .for_compiler_roles(types.compiler_roles(), support.artifacts())
+                    .unwrap(),
+            )
+            .unwrap()
+    };
+    let joined = permission(&direct)
+        .merge(&permission(&dormant))
+        .unwrap()
+        .merge(reached.compiler_source_support())
+        .unwrap();
+    assert_eq!(
+        joined
+            .world_primary_type_row(&owner)
+            .unwrap()
+            .interface_binding,
+        direct
+            .compiler_source_support()
+            .world_primary_type_row(&owner)
+            .unwrap()
+            .interface_binding
+    );
+    let context = ExactDeclarationContext::new(&[], &[], vec![])
+        .unwrap()
+        .extend_issued_compiler_support(&joined)
+        .unwrap();
+    let mut resources = tidepool_extract_cmd::CompilerInputResources::default();
+    let mut launch = |context| {
+        ExactCompileContext::new(context)
+            .prepare_compilation(root.path(), PRODUCER)
+            .unwrap()
+            .materialize(&mut resources)
+            .unwrap()
+    };
+    let request = launch(Arc::new(context));
+    let control = launch(Arc::clone(&dormant));
+    let private = wire_row(&request, &owner.module);
+    assert_eq!(private.classification, text("private-native"));
+    assert_eq!(private.availability, issued_mode(&[7]));
+    assert!(scope(&request)[12].as_array().unwrap().is_empty());
+    let key = NativeGroupKey {
+        artifact: private.artifact,
+        original_ordinal: 7,
+    };
+    let grants = [&direct, &reached, &dormant].map(|context| {
+        let available = context
+            .compiler_source_support()
+            .native_availability()
+            .dependency_support(key, child.owner())
+            .unwrap();
+        let mut issuers = available.groups();
+        let binding = issuers.next().unwrap();
+        assert!(issuers.next().is_none());
+        binding
+    });
+    assert_eq!(BTreeSet::from(grants).len(), 3);
+    let held = request
+        .compiler_inputs()
+        .native_availability(key.artifact)
+        .unwrap();
+    assert_eq!(
+        held.dependency_support(key, child.owner())
+            .unwrap()
+            .groups()
+            .collect::<BTreeSet<_>>(),
+        BTreeSet::from(grants)
+    );
+    slots.assert_unversioned_home_aliases(
+        &child,
+        &request,
+        &parent,
+        &control,
+        &other_parent,
+        grants,
+    );
 }
 
 #[test]

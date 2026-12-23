@@ -4370,10 +4370,11 @@ impl ArtifactInventory {
         let operation = operation_owner.as_ref();
         // The selected graph retains exact execution custody. The request's
         // authorization and operation budget end with this admission.
-        let preview_sources = observed.take_preview_sources();
-        if let Some(preview) = &preview_sources {
-            preview.require_owner(&observed, selection, &operation_owner)?;
-        }
+        let preview = observed.take_preview_scope();
+        let display = preview
+            .as_ref()
+            .map(|scope| scope.require_owner(&observed, selection, &operation_owner))
+            .transpose()?;
         let mut allowed = BTreeSet::new();
         for entry in visible_values {
             if !cohort.permits_visible_value(entry) {
@@ -4435,9 +4436,7 @@ impl ArtifactInventory {
                         physical,
                         selection,
                         reference,
-                        preview_sources
-                            .as_ref()
-                            .and_then(|preview| preview.get(reference)),
+                        display,
                         operation,
                         &mut incoming,
                     )?;
