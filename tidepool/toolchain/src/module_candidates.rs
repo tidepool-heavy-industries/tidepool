@@ -1924,6 +1924,28 @@ pub(crate) enum CandidateOrigin {
     Ordinary,
 }
 
+/// Only the exact compiler namespace and lexical context constrain new source
+/// suggestions. A retained native body can be absent from both. Use this same
+/// rule when a worker returns a candidate in a completed receipt.
+pub(crate) fn protected_candidate_owners(
+    context: &crate::declaration_join::ExactDeclarationContext,
+    selected: &crate::artifact_inventory::CompilerArtifactMetadata,
+) -> BTreeSet<(String, String)> {
+    let mut protected = BTreeSet::new();
+    let mut add = |owner: &crate::declaration_join::ExactModuleIdentity| {
+        protected.insert((owner.unit.clone(), owner.module.clone()));
+    };
+    for (owner, entry) in &selected.entries {
+        add(owner);
+        entry.requirements.iter().for_each(&mut add);
+    }
+    for node in context.lexical_graph() {
+        add(&node.owner);
+        node.imports.iter().for_each(&mut add);
+    }
+    protected
+}
+
 /// Exact owners and planned generated modules are issued by the owning compile
 /// request after its context and checked values have been admitted.
 #[derive(Debug)]
@@ -1932,23 +1954,45 @@ pub(crate) struct ExactCandidateContext {
     reserved: BTreeSet<String>,
     originals: Vec<crate::recovery_artifacts::CertifiedRecoveryProduct>,
     interface_seals: BTreeMap<(String, String), [u8; 32]>,
-    canonical_interfaces:
-        BTreeMap<(String, String), crate::certified_products::CertifiedModuleInterface>,
-    ambiguous_native_owners: BTreeSet<(String, String)>,
 }
 
 impl ExactCandidateContext {
+    pub(crate) fn capture(
+        context: &crate::declaration_join::ExactDeclarationContext,
+        reserved: BTreeSet<String>,
+    ) -> Result<Self, crate::CompileError> {
+        let selected = context.compiler_metadata_snapshot()?;
+        let protected = protected_candidate_owners(context, &selected);
+        let mut originals = Vec::new();
+        let mut interface_seals = BTreeMap::new();
+        for (owner, entry) in &selected.entries {
+            interface_seals.insert(
+                (owner.unit.clone(), owner.module.clone()),
+                entry.descriptor.interface_sha256,
+            );
+            if let crate::artifact_inventory::ArtifactPayload::Original(product) = &entry.payload {
+                originals.push(product.clone());
+            }
+        }
+        Ok(Self {
+            protected,
+            reserved,
+            originals,
+            interface_seals,
+        })
+    }
+
+    #[cfg(test)]
     pub(crate) fn new(protected: BTreeSet<(String, String)>, reserved: BTreeSet<String>) -> Self {
         Self {
             protected,
             reserved,
             originals: Vec::new(),
             interface_seals: BTreeMap::new(),
-            canonical_interfaces: BTreeMap::new(),
-            ambiguous_native_owners: BTreeSet::new(),
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn with_originals(
         mut self,
         originals: Vec<crate::recovery_artifacts::CertifiedRecoveryProduct>,
@@ -1957,47 +2001,13 @@ impl ExactCandidateContext {
         self
     }
 
+    #[cfg(test)]
     pub(crate) fn with_interface_seals(
         mut self,
         seals: BTreeMap<(String, String), [u8; 32]>,
     ) -> Self {
         self.interface_seals = seals;
         self
-    }
-
-    pub(crate) fn with_canonical_interfaces(
-        mut self,
-        interfaces: BTreeMap<(String, String), crate::certified_products::CertifiedModuleInterface>,
-        ambiguous: BTreeSet<(String, String)>,
-    ) -> Self {
-        self.canonical_interfaces = interfaces;
-        self.ambiguous_native_owners = ambiguous;
-        self
-    }
-
-    fn admits_canonical_original(
-        &self,
-        owner: &CachedHomeOwner,
-        canonical: &crate::certified_products::CertifiedModuleInterface,
-    ) -> bool {
-        let key = (owner.unit.clone(), owner.module.clone());
-        if self.reserved.contains(&owner.module) {
-            return false;
-        }
-        if self
-            .canonical_interfaces
-            .get(&key)
-            .is_some_and(|selected| selected != canonical)
-            || (self.protected.contains(&key) && !self.canonical_interfaces.contains_key(&key))
-        {
-            return false;
-        }
-        match self.originals.iter().find(|original| {
-            original.owner().unit == owner.unit && original.owner().module == owner.module
-        }) {
-            Some(original) => original.owner() == owner && original.module_interface() == canonical,
-            None => !self.ambiguous_native_owners.contains(&key),
-        }
     }
 }
 
@@ -2562,11 +2572,6 @@ fn prepare_records<R: Into<CandidateRecord>>(
             ) {
                 return None;
             }
-            continue;
-        }
-        if context.is_some_and(|context| {
-            !context.admits_canonical_original(&record.original_owner.owner(), &canonical)
-        }) {
             continue;
         }
         let owner_key = (record.unit.clone(), record.module.clone());
@@ -4468,6 +4473,103 @@ pub(crate) mod tests {
             Some(context),
         )
         .unwrap()
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn hidden_native_history_does_not_reserve_a_candidate_name() {
+        use crate::artifact_inventory::{
+            ArtifactEntry, ArtifactInventory, CanonicalProducerIdentity, CompilerInputProjection,
+            NativeArtifactDemand,
+        };
+        use crate::declaration_context::recover_fixture_compiler_support;
+        use crate::declaration_join::ExactDeclarationContext;
+        let root = tempfile::tempdir().unwrap();
+        let cache = tempfile::tempdir().unwrap();
+        let scratch = tempfile::tempdir().unwrap();
+        let record = candidate_fixture(root.path(), "History");
+        let producer = CanonicalProducerIdentity::from_producer_bytes(&record.endpoint).sha256();
+        let mut older_record = record.clone();
+        older_record.include.push(cache.path().to_owned());
+        let latest = finalized_candidate_fixture(&record);
+        let earlier = finalized_candidate_fixture(&older_record);
+        assert_eq!(latest.module_interface(), earlier.module_interface());
+        assert_ne!(latest.owner(), earlier.owner());
+        let entries = [latest.clone(), earlier]
+            .into_iter()
+            .map(|product| Arc::new(ArtifactEntry::original(producer, product).unwrap()))
+            .collect::<Vec<_>>();
+        let inventory = ArtifactInventory::default();
+        let view = inventory
+            .admit_shared_with_demand(
+                &inventory.empty_view(),
+                entries.clone(),
+                NativeArtifactDemand::ScopeInterfaces,
+            )
+            .unwrap();
+        let context = |projection| {
+            let support = recover_fixture_compiler_support(
+                projection,
+                view.clone(),
+                [],
+                &mut Default::default(),
+            )
+            .unwrap();
+            ExactDeclarationContext::empty()
+                .extend_issued_compiler_support(&support)
+                .unwrap()
+        };
+        let hidden = context(CompilerInputProjection::default());
+        assert!(hidden.compiler_input_roles().is_empty());
+        assert_eq!(
+            hidden
+                .artifact_view()
+                .metadata_snapshot()
+                .ambiguous_native_owners
+                .len(),
+            1
+        );
+        assert!(hidden.artifact_view().selected_native_groups().is_empty());
+        store_fixture(cache.path(), &record, "current");
+        std::env::set_var("TIDEPOOL_COMPILE_CACHE_DIR", cache.path());
+        let select_offer = |context, reserved| {
+            let context = ExactCandidateContext::capture(context, reserved).unwrap();
+            select(
+                &record.endpoint,
+                &record.include,
+                scratch.path(),
+                Some(&context),
+            )
+            .unwrap()
+            .unwrap()
+        };
+        let selected = select_offer(&hidden, BTreeSet::new());
+        let key = (record.unit.clone(), record.module.clone());
+        let offered = selected
+            .by_owner
+            .get(&key)
+            .expect("hidden custody cannot hide an independently issued ordinary candidate");
+        assert_eq!(&offered.owner, latest.owner());
+        assert_eq!(offered.native_census.bytes, latest.certification_bytes());
+        assert!(hidden.compiler_input_roles().is_empty());
+        assert!(hidden.artifact_view().selected_native_groups().is_empty());
+        assert!(
+            select_offer(&hidden, BTreeSet::from([record.module.clone()]))
+                .by_owner
+                .is_empty()
+        );
+        let original = CompilerInputProjection::from_issued_entries(&entries[1..]).unwrap();
+        let type_only = context(original.interface_only());
+        assert!(select_offer(&type_only, BTreeSet::new())
+            .by_owner
+            .is_empty());
+        assert!(type_only.compiler_input_roles()[0].original().is_none());
+        let explicit = context(original);
+        assert!(select_offer(&explicit, BTreeSet::new()).by_owner.is_empty());
+        assert_eq!(
+            explicit.compiler_input_roles()[0].original(),
+            Some(entries[1].descriptor.id)
+        );
     }
 
     #[test]

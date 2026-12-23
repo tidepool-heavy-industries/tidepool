@@ -1326,70 +1326,7 @@ fn immutable_candidates_in_context(
     scratch: &Path,
     reserved: BTreeSet<String>,
 ) -> Result<Option<Arc<module_candidates::CandidateSet>>, CompileError> {
-    let mut protected = BTreeSet::new();
-    for entry in context.interface_owners() {
-        protected.insert((entry.owner.unit, entry.owner.module));
-        protected.extend(
-            entry
-                .requirements
-                .into_iter()
-                .map(|owner| (owner.unit, owner.module)),
-        );
-    }
-    for node in context.lexical_graph() {
-        protected.insert((node.owner.unit.clone(), node.owner.module.clone()));
-        protected.extend(
-            node.imports
-                .iter()
-                .map(|owner| (owner.unit.clone(), owner.module.clone())),
-        );
-    }
-    let selected = context.compiler_metadata_snapshot()?;
-    let canonical_interfaces = selected
-        .entries
-        .values()
-        .filter_map(|entry| {
-            let canonical = match &entry.payload {
-                crate::artifact_inventory::ArtifactPayload::Canonical(interface) => interface,
-                crate::artifact_inventory::ArtifactPayload::Original(product) => {
-                    product.module_interface()
-                }
-                crate::artifact_inventory::ArtifactPayload::Interface(_, _)
-                | crate::artifact_inventory::ArtifactPayload::PackageCode(_) => return None,
-            };
-            Some((
-                (canonical.unit().to_owned(), canonical.module().to_owned()),
-                canonical.clone(),
-            ))
-        })
-        .collect();
-    let ambiguous = context
-        .artifact_view()
-        .metadata_snapshot()
-        .ambiguous_native_owners
-        .iter()
-        .cloned()
-        .map(|owner| (owner.unit, owner.module))
-        .collect();
-    let exclusions = module_candidates::ExactCandidateContext::new(protected, reserved)
-        .with_originals(context.compiler_original_products()?)
-        .with_canonical_interfaces(canonical_interfaces, ambiguous)
-        .with_interface_seals(
-            selected
-                .entries
-                .values()
-                .map(|entry| &entry.descriptor)
-                .map(|descriptor| {
-                    (
-                        (
-                            descriptor.owner.unit.clone(),
-                            descriptor.owner.module.clone(),
-                        ),
-                        descriptor.interface_sha256,
-                    )
-                })
-                .collect(),
-        );
+    let exclusions = module_candidates::ExactCandidateContext::capture(context, reserved)?;
     Ok(module_candidates::select(producer, include, scratch, Some(&exclusions))?.map(Arc::new))
 }
 

@@ -14751,24 +14751,7 @@ fn validate_exact_cached_closure_with_validation(
     {
         return Ok(());
     }
-    let mut protected = BTreeSet::new();
-    for entry in context.interface_owners() {
-        protected.insert((entry.owner.unit, entry.owner.module));
-        protected.extend(
-            entry
-                .requirements
-                .into_iter()
-                .map(|owner| (owner.unit, owner.module)),
-        );
-    }
-    for node in context.lexical_graph() {
-        protected.insert((node.owner.unit.clone(), node.owner.module.clone()));
-        protected.extend(
-            node.imports
-                .iter()
-                .map(|owner| (owner.unit.clone(), owner.module.clone())),
-        );
-    }
+    let mut protected = crate::module_candidates::protected_candidate_owners(context, metadata);
     // The current generated owner is not yet part of the admitted context.
     protected.extend(
         evidence
