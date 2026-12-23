@@ -18,6 +18,27 @@ pub(super) fn delivery_version(
     ModuleVersion(digest.finalize().into())
 }
 
+/// An incoming fragment may add code beside a direct Original without
+/// changing its compiler role. Test the entire physical roster, including
+/// old groups withheld by this request. Recovery has the same exact facts.
+pub(super) fn extends(
+    direct: &crate::artifact_inventory::ArtifactEntry,
+    owner: &CachedHomeOwner,
+    canonical: &CertifiedModuleInterface,
+    coverage: ModuleProductCoverage,
+    ordinals: &BTreeSet<u32>,
+) -> bool {
+    let crate::artifact_inventory::ArtifactPayload::Original(product) = &direct.payload else {
+        return false;
+    };
+    coverage == ModuleProductCoverage::Selected
+        && !product.original_native().is_complete()
+        && !ordinals.is_empty()
+        && direct.native_group_ordinals.is_disjoint(ordinals)
+        && product.module_interface() == canonical
+        && owner.module_version == delivery_version(canonical, &owner.product_sha256)
+}
+
 /// Search only for an already authenticated copy of the current issuance.
 /// Equal delivered bytes may occur with different inputs. All resolved
 /// observations must agree before the holder can lend its group arenas.

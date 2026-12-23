@@ -10144,19 +10144,6 @@ impl CompletedNativeProductAvailability {
                 .target_original(product.owner())
                 .is_some_and(|actual| actual.as_ref() == entry.as_ref())
     }
-
-    fn matches_domain_entry(&self, entry: &Arc<ArtifactEntry>) -> bool {
-        match &entry.payload {
-            ArtifactPayload::Canonical(interface) => {
-                interface.source_imports().is_some()
-                    && entry.descriptor.id == self.row().canonical
-                    && entry.descriptor.owner.unit == self.row().original_owner().unit
-                    && entry.descriptor.owner.module == self.row().original_owner().module
-            }
-            ArtifactPayload::Original(_) => self.matches_original_entry(entry),
-            _ => false,
-        }
-    }
 }
 
 impl ProgramSourceSupport {
@@ -10217,14 +10204,31 @@ impl ProgramSourceSupport {
                 let entry = incoming.implementation_entry(&owner).ok_or_else(|| {
                     failure("produced program source lacks its compiler support entry")
                 })?;
-                if !produced.matches_domain_entry(entry) {
-                    return Err(failure(&format!(
-                        "produced program source changed its physical entry; owner={owner:?}; incoming={:?}; incoming_kind={:?}; physical={:?}; physical_canonical={:?}",
-                        entry.descriptor.id,
-                        entry.descriptor.kind,
-                        produced.row().original_artifact_id(),
-                        produced.row().canonical,
-                    )));
+                // TYPE projection may narrow to the canonical interface. An
+                // Original must remain the exact compiler choice, even when
+                // this stage supplied additional code from retained Core.
+                let matches = match &entry.payload {
+                    ArtifactPayload::Canonical(interface) => {
+                        interface.source_imports().is_some()
+                            && entry.descriptor.id == produced.row().canonical
+                    }
+                    ArtifactPayload::Original(product) => {
+                        ArtifactEntry::canonical_artifact_id(product.module_interface())
+                            == produced.row().canonical
+                            && physical
+                                .physical_inputs
+                                .compiler_source_support()
+                                .implementation_entry(&owner)
+                                .is_some_and(|selected| {
+                                    selected == entry && selected.same_issuing_authority(entry)
+                                })
+                    }
+                    _ => false,
+                };
+                if !matches {
+                    return Err(failure(
+                        "produced program source changed its compiler selection",
+                    ));
                 }
             }
             Self::retain_imports(&mut retained, owner, requirements, Arc::clone(&admission))?;

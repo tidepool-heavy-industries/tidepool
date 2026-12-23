@@ -113,7 +113,7 @@ impl PreviewSources {
                 continue;
             }
             let Some(offer) = products
-                .completed_compiler_output_offer(owner)
+                .completed_original_offer(owner, id)
                 .map_err(compiler_evidence_failure)?
             else {
                 continue;

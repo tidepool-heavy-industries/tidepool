@@ -2441,6 +2441,220 @@ fn fresh_support_slices_link_distinct_exports_across_world_successors() {
 
 #[test]
 #[ignore = "requires the declared rooted compiler service"]
+fn direct_partial_original_and_new_retained_group_link_in_one_target() {
+    use crate::declaration_join::ExactModuleIdentity;
+    let owner = ExactModuleIdentity {
+        unit: "main".into(),
+        module: "Module".into(),
+    };
+    let template = include_str!("../../tests/fixtures/world-native/CellTemplate.hs").replace(
+        "{{CELL_IMPORTS}}",
+        "import qualified Module\n{{CELL_IMPORTS}}",
+    );
+    let module = include_bytes!("../../tests/fixtures/world-native/PriorSourceModule.hs");
+    // A user import supplies lexical scope. The separate template request
+    // supplies partial native code. Neither fact implies the other.
+    let (prepared, admission) = settle(|| {
+        let (endpoint, world, source) = open_world_with_primary_and_module(
+            None,
+            module,
+            Some(capture_declared_scaffold_sources()?),
+        )?;
+        let plan = crate::compiler_world::plan_cell(
+            &endpoint,
+            &world,
+            Arc::new(tidepool_extract_cmd::WorldCellRecipe {
+                source: "import qualified Module".into(),
+                environment: tidepool_extract_cmd::WorldCellEnvironment::Custom(
+                    include_str!("../../tests/fixtures/world-native/CellTemplate.hs").into(),
+                ),
+            }),
+            None,
+        )?;
+        let checked = admit_checked_plan(
+            &endpoint,
+            &plan,
+            &source,
+            Some(crate::cell_plan::WorldCellReservationRequest::Prologue { declaration: 150 }),
+            &[],
+        )?;
+        prepare_world_cell_program(checked)
+    });
+    let first = prepared.seal(&admission).unwrap();
+    let lexical = first.items()[0].compiler_context();
+    assert!(lexical.source_scope().admits(&owner));
+    let (prepared, admission) = settle(|| {
+        let (endpoint, world, source) = open_world_with_primary_and_module(
+            None,
+            module,
+            Some(capture_declared_scaffold_sources()?),
+        )?;
+        let checked = prepare_checked_with_template(
+            &endpoint,
+            &world,
+            &source,
+            "let firstResult = Module.plainNumber 7".into(),
+            None,
+            &[(153, "firstResult")],
+            template.clone(),
+        )?;
+        prepare_world_cell_program(checked)
+    });
+    let imported = prepared.seal(&admission).unwrap();
+    let initial = imported.items()[0].native_products().unwrap();
+    let original_context = initial.original_execution_context().unwrap();
+    assert!(!original_context.source_scope().admits(&owner));
+    assert!(lexical
+        .compiler_roles()
+        .original_selection(&owner)
+        .is_none());
+    let direct_support = original_context
+        .compiler_source_support()
+        .source_support(&BTreeSet::from([owner.clone()]))
+        .unwrap();
+    let primary = Arc::new(
+        lexical
+            .as_ref()
+            .clone()
+            .extend_issued_compiler_support(&direct_support)
+            .unwrap(),
+    );
+    assert!(primary.source_scope().admits(&owner));
+    let (direct, original) = primary
+        .compiler_roles()
+        .original_selection(&owner)
+        .expect("the first request must provide a direct Original");
+    let crate::artifact_inventory::ArtifactPayload::Original(product) = &original.payload else {
+        unreachable!()
+    };
+    assert_eq!(direct.artifact, product.artifact_id());
+    assert!(!product.original_native().is_complete());
+    let has = |product: &crate::recovery_artifacts::CertifiedRecoveryProduct, name: &str| {
+        product
+            .original_native()
+            .group_binders()
+            .flat_map(|(_, symbols)| symbols)
+            .any(|symbol| symbol.occurrence == name)
+    };
+    assert!(has(product, "plainNumber"));
+    assert!(!has(product, "textNumber"));
+    for file in ["Other.hs", "Module.hs"] {
+        let mut issued = None;
+        let (prepared, admission) = settle(|| {
+            let (endpoint, world, source) = open_world_with_named_module(
+                Some(primary.clone()),
+                file,
+                if file == "Module.hs" {
+                    module
+                } else {
+                    b"module Other where\n"
+                },
+                Some(capture_declared_scaffold_sources()?),
+            )?;
+            let checked = prepare_checked_with_template(
+                &endpoint,
+                &world,
+                &source,
+                r#"let combined = Module.plainNumber (Module.textNumber "two")"#.into(),
+                None,
+                &[(152, "combined")],
+                template.clone(),
+            )?;
+            assert_eq!(
+                checked
+                    .primary_context()
+                    .compiler_roles()
+                    .original_selection(&owner)
+                    .unwrap()
+                    .0,
+                direct
+            );
+
+            let [stage] = checked.stages() else {
+                panic!("one mixed stage")
+            };
+            let support = stage
+                .module_products()
+                .products()
+                .iter()
+                .find(|row| row.module == "Module")
+                .expect("new group delivered under the direct source");
+            assert_eq!(
+                support.coverage(),
+                tidepool_repr::execution_schema::ModuleProductCoverage::Selected
+            );
+            let delivered = support
+                .groups
+                .iter()
+                .flat_map(|group| group.binders())
+                .map(|symbol| symbol.occurrence.as_str())
+                .collect::<BTreeSet<_>>();
+            assert!(delivered.contains("textNumber"));
+            assert!(!delivered.contains("plainNumber") && !delivered.contains("unusedNumber"));
+            prepare_world_cell_program_observing_home_contracts(checked, &mut |_, originals| {
+                let receipt = originals
+                    .receipt()
+                    .modules
+                    .iter()
+                    .find(|row| row.module == "Module")
+                    .unwrap();
+                assert_eq!(
+                    receipt.origin,
+                    certified_products::ProductOrigin::RetainedCore
+                );
+                let next = originals.current_products().get("main", "Module").unwrap();
+                assert_eq!(product.module_interface(), next.module_interface());
+                assert!(!next.original_native().is_complete());
+                assert!(issued.replace(next.clone()).is_none());
+            })
+        });
+        let combined = prepared.seal(&admission).unwrap();
+        let issued = issued.unwrap();
+        assert_ne!(issued.artifact_id(), product.artifact_id());
+        let products = combined.items()[0].native_products().unwrap();
+        assert_first_demand_closure(products);
+        let mut grants = BTreeMap::new();
+        for (binding, acquired) in products.linked_native_target().unwrap().acquired_homes() {
+            let NativeCodeBody::Home(body) = acquired.code().body() else {
+                unreachable!()
+            };
+            if body.owner().module != "Module" {
+                continue;
+            }
+            for (symbol, _) in body.exported_values() {
+                if matches!(
+                    symbol.occurrence.as_str(),
+                    "plainNumber" | "textNumber" | "unusedNumber"
+                ) {
+                    assert!(grants
+                        .insert(symbol.occurrence.clone(), binding.binding.artifact())
+                        .is_none());
+                }
+            }
+        }
+        assert_eq!(
+            grants,
+            BTreeMap::from([
+                ("plainNumber".to_owned(), product.artifact_id()),
+                ("textNumber".to_owned(), issued.artifact_id()),
+            ])
+        );
+        let retained = products.original_execution_context().unwrap();
+        assert_eq!(
+            retained
+                .compiler_roles()
+                .original_selection(&owner)
+                .unwrap()
+                .0,
+            direct
+        );
+        assert!(product.is_retained_by(retained.artifact_view()));
+        assert!(issued.is_retained_by(retained.artifact_view()));
+    }
+}
+
+#[test]
+#[ignore = "requires the declared rooted compiler service"]
 fn prior_source_home_links_bind_first_packagefree_and_packageful_targets() {
     let mut ingress = Vec::new();
     let mut promoted = BTreeMap::new();
@@ -3191,8 +3405,8 @@ fn admit_checked_plan(
     prefix: Option<crate::cell_plan::WorldCellReservationRequest>,
     values: &[(u64, &str)],
 ) -> Result<Arc<CheckedWorldCellProgram>, CompileError> {
-    if values.is_empty() {
-        assert!(prefix.is_none());
+    let expressions = values.is_empty() && prefix.is_none();
+    if expressions {
         assert!(!plan.items().is_empty());
         assert!(plan
             .items()
@@ -3213,7 +3427,7 @@ fn admit_checked_plan(
         1,
         [b"compiler-only physical selection control".to_vec()],
     )?;
-    let requests: Vec<_> = if values.is_empty() {
+    let requests: Vec<_> = if expressions {
         plan.items()
             .iter()
             .map(|_| crate::cell_plan::WorldCellReservationRequest::Expression)

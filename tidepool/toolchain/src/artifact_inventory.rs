@@ -23737,7 +23737,7 @@ mod tests {
         .unwrap();
         let offer = stage
             .source_selection()
-            .completed_compiler_output_offer(&incoming.descriptor.owner)
+            .completed_original_offer(&incoming.descriptor.owner, incoming.descriptor.id)
             .unwrap()
             .unwrap();
         let producer = stage

@@ -1092,7 +1092,7 @@ fn assert_world_completed_output_keeps_actual_producer(
         );
         let offer = stage
             .source_selection()
-            .completed_compiler_output_offer(owner)
+            .completed_original_offer(owner, producer.descriptor.id)
             .unwrap()
             .expect("the actual physical B receipt retains its own contribution");
         assert_ne!(offer.original(), prior_offer.original());
@@ -1264,7 +1264,7 @@ fn assert_current_producer_excludes_historical_original(
     );
     let receipt = captured
         .source_selection()
-        .completed_compiler_output_offer(&current.descriptor.owner)
+        .completed_original_offer(&current.descriptor.owner, current.descriptor.id)
         .unwrap()
         .unwrap();
     assert!(receipt
@@ -1301,7 +1301,7 @@ fn assert_fresh_world_original_selection(
     };
     let offer = stage
         .source_selection()
-        .completed_compiler_output_offer(owner)
+        .completed_original_offer(owner, producer.descriptor.id)
         .unwrap()
         .expect("the actual fresh physical receipt owns the new Original's contribution");
     let actual = selected

@@ -778,7 +778,13 @@ impl CertifiedSourceSelection {
         }
         let (row, owner, interface, original) =
             match self.modules.get(&(key.unit.clone(), key.module.clone())) {
-                Some(ReceiptSourceSelection::Native { interface, native }) => {
+                Some(
+                    selection @ (ReceiptSourceSelection::Native { interface, .. }
+                    | ReceiptSourceSelection::Extended { interface, .. }),
+                ) => {
+                    let Some(native) = selection.compiler_namespace_row().original else {
+                        return Ok(None);
+                    };
                     let ReceiptNativeState::Input(row) = &native.state else {
                         return Ok(None);
                     };
@@ -1782,7 +1788,7 @@ impl CertifiedSegmentOriginals {
                 .source_selection()
                 .modules
                 .get(&(product.owner().unit.clone(), product.owner().module.clone()))
-                .and_then(ReceiptSourceSelection::native)
+                .and_then(ReceiptSourceSelection::delivery)
                 .expect("current product is issued");
             observe(
                 product,
@@ -5701,6 +5707,23 @@ fn validate_preview_archive_root(
     Ok(())
 }
 
+/// A private delivery never selects a second compiler Original.
+pub(crate) fn is_retained_extension(
+    direct: &crate::artifact_inventory::ArtifactEntry,
+    dependency: &crate::artifact_inventory::ArtifactEntry,
+) -> bool {
+    let crate::artifact_inventory::ArtifactPayload::Original(product) = &dependency.payload else {
+        return false;
+    };
+    retained_core::extends(
+        direct,
+        product.owner(),
+        product.module_interface(),
+        product.original_native().coverage,
+        &dependency.native_group_ordinals,
+    )
+}
+
 fn validate_retained_support_promotion(
     canonical: &CertifiedModuleInterface,
     accepted: &CertifiedModuleReceipt,
@@ -6434,10 +6457,11 @@ impl<'a> CurrentProductRef<'a> {
         entry: &'b Arc<crate::artifact_inventory::ArtifactEntry>,
     ) -> CertResult<Option<CurrentProductRef<'b>>> {
         let owner = &entry.descriptor.owner;
-        let Some(ReceiptSourceSelection::Native { native, .. }) = self
+        let Some(native) = self
             .selection
             .modules
             .get(&(owner.unit.clone(), owner.module.clone()))
+            .and_then(ReceiptSourceSelection::delivery)
         else {
             return Ok(None);
         };
@@ -6541,6 +6565,13 @@ enum ReceiptSourceSelection {
     Native {
         interface: crate::artifact_inventory::ArtifactId,
         native: ReceiptNativeSelection,
+    },
+    /// A partial Original remains the sole compiler choice. Retained Core
+    /// supplies only groups absent from its physical delivery.
+    Extended {
+        interface: crate::artifact_inventory::ArtifactId,
+        direct: Box<ReceiptNativeSelection>,
+        delivery: ReceiptNativeSelection,
     },
 }
 
@@ -6733,14 +6764,52 @@ impl ReceiptNativeState {
 impl ReceiptSourceSelection {
     fn interface(&self) -> crate::artifact_inventory::ArtifactId {
         match self {
-            Self::InterfaceOnly { interface } | Self::Native { interface, .. } => *interface,
+            Self::InterfaceOnly { interface }
+            | Self::Native { interface, .. }
+            | Self::Extended { interface, .. } => *interface,
         }
     }
-    fn native(&self) -> Option<&ReceiptNativeSelection> {
+
+    /// The receipt's physical body. An extension is private to this
+    /// delivery and cannot replace its input in the compiler namespace.
+    fn delivery(&self) -> Option<&ReceiptNativeSelection> {
         match self {
-            Self::Native { native, .. } => Some(native),
             Self::InterfaceOnly { .. } => None,
+            Self::Native { native, .. }
+            | Self::Extended {
+                delivery: native, ..
+            } => Some(native),
         }
+    }
+
+    fn delivery_mut(&mut self) -> Option<&mut ReceiptNativeSelection> {
+        match self {
+            Self::InterfaceOnly { .. } => None,
+            Self::Native { native, .. }
+            | Self::Extended {
+                delivery: native, ..
+            } => Some(native),
+        }
+    }
+
+    fn deliveries(&self) -> impl Iterator<Item = &ReceiptNativeSelection> {
+        let direct = match self {
+            Self::Extended { direct, .. } => Some(direct.as_ref()),
+            _ => None,
+        };
+        self.delivery().into_iter().chain(direct)
+    }
+
+    fn for_artifact(
+        &self,
+        id: crate::artifact_inventory::ArtifactId,
+    ) -> Option<&ReceiptNativeSelection> {
+        self.deliveries().find(|delivery| {
+            matches!(
+                delivery.original_identity(),
+                ReceiptOriginalIdentity::Bound(original) if original == id
+            )
+        })
     }
 
     fn compiler_namespace_row(&self) -> CompilerNamespaceRow<'_> {
@@ -6749,6 +6818,7 @@ impl ReceiptSourceSelection {
                 ReceiptSourceVersion::Original | ReceiptSourceVersion::Fresh => Some(native),
                 ReceiptSourceVersion::RetainedCore => None,
             },
+            Self::Extended { direct, .. } => Some(direct.as_ref()),
             Self::InterfaceOnly { .. } => None,
         };
         CompilerNamespaceRow {
@@ -6997,7 +7067,7 @@ impl CertifiedSourceSelection {
     ) -> Option<&ReceiptNativeSelection> {
         self.modules
             .get(&(unit.to_owned(), module.to_owned()))
-            .and_then(ReceiptSourceSelection::native)
+            .and_then(ReceiptSourceSelection::delivery)
             .filter(|selection| {
                 matches!(selection.origin(), ReceiptNativeOrigin::NewProduct)
                     && selection.state.contains(ordinal)
@@ -7146,8 +7216,10 @@ impl CertifiedSourceSelection {
         if !self.contains_module(&module) {
             return Ok(None);
         }
-        let Some(ReceiptSourceSelection::Native { interface, native }) = self.modules.get(&module)
-        else {
+        let Some(row) = self.modules.get(&module) else {
+            return Ok(None);
+        };
+        let Some(native) = row.delivery() else {
             return Ok(None);
         };
         if !matches!(native.origin(), ReceiptNativeOrigin::NewProduct) {
@@ -7163,7 +7235,7 @@ impl CertifiedSourceSelection {
             || original != entry.descriptor.id
             || native.original_artifact_id()? != original
             || &native.owner != owner
-            || *interface != ArtifactEntry::canonical_artifact_id(canonical)
+            || row.interface() != ArtifactEntry::canonical_artifact_id(canonical)
             || !entry.native_group_ordinals.contains(&key.original_ordinal)
         {
             return Err(CertificationError::Mismatch(
@@ -7214,14 +7286,18 @@ impl CertifiedSourceSelection {
 
     /// Fresh and prior-stage compiler rows borrow their exact physical issuer.
     /// Equal facts in private request availability do not compete with it.
-    pub(crate) fn completed_compiler_output_offer(
+    pub(crate) fn completed_original_offer(
         &self,
         owner: &crate::declaration_join::ExactModuleIdentity,
+        original: crate::artifact_inventory::ArtifactId,
     ) -> CertResult<Option<&crate::artifact_inventory::IssuedNativeOffer>> {
-        let Some(ReceiptSourceSelection::Native { interface, native }) = self
+        let Some(selection) = self
             .modules
             .get(&(owner.unit.clone(), owner.module.clone()))
         else {
+            return Ok(None);
+        };
+        let Some(native) = selection.for_artifact(original) else {
             return Ok(None);
         };
         if matches!(native.origin(), ReceiptNativeOrigin::Input) {
@@ -7245,7 +7321,7 @@ impl CertifiedSourceSelection {
             || product.owner() != &native.owner
             || crate::artifact_inventory::ArtifactEntry::canonical_artifact_id(
                 product.module_interface(),
-            ) != *interface
+            ) != selection.interface()
         {
             return Err(CertificationError::Mismatch(
                 "compiler output exact physical issuer",
@@ -7314,7 +7390,7 @@ impl CertifiedSourceSelection {
                     continue;
                 }
                 // Another native producer cannot be added by a TYPE edge.
-                if row.native().is_some() {
+                if row.delivery().is_some() {
                     encoding = None;
                     continue;
                 }
@@ -7536,7 +7612,7 @@ impl CertifiedSourceSelection {
         let Some(native) = self
             .modules
             .get(&(owner.unit.clone(), owner.module.clone()))
-            .and_then(ReceiptSourceSelection::native)
+            .and_then(|row| row.compiler_namespace_row().original)
         else {
             return Ok(None);
         };
@@ -7586,7 +7662,8 @@ impl CertifiedSourceSelection {
             .into_rows();
         let mut modules = Arc::clone(&self.modules);
         for selected in Arc::make_mut(&mut modules).values_mut() {
-            let ReceiptSourceSelection::Native { interface, native } = selected else {
+            let interface = selected.interface();
+            let Some(native) = selected.delivery_mut() else {
                 continue;
             };
             if !matches!(native.state, ReceiptNativeState::PendingCurrent { .. }) {
@@ -7599,7 +7676,7 @@ impl CertifiedSourceSelection {
                     "new product lacks exact issued native availability",
                 ))?;
             let original = completed.row();
-            let entry = native.original_entry(*interface, &metadata)?;
+            let entry = native.original_entry(interface, &metadata)?;
             let actual =
                 original
                     .target_original(&native.owner)
@@ -7723,15 +7800,11 @@ impl CertifiedSourceSelection {
             &ReceiptNativeSelection,
         ),
     > {
-        self.visible_modules()
-            .filter_map(|(_, selected)| match selected {
-                ReceiptSourceSelection::Native { interface, native }
-                    if matches!(native.state, ReceiptNativeState::PendingCurrent { .. }) =>
-                {
-                    Some((*interface, native))
-                }
-                _ => None,
-            })
+        self.visible_modules().filter_map(|(_, selected)| {
+            let delivery = selected.delivery()?;
+            matches!(delivery.state, ReceiptNativeState::PendingCurrent { .. })
+                .then_some((selected.interface(), delivery))
+        })
     }
 
     /// Retained Core can produce private code without selecting an Original
@@ -7831,10 +7904,13 @@ impl CertifiedSourceSelection {
         artifacts: &crate::artifact_inventory::ArtifactView,
     ) -> CertResult<Option<Arc<crate::declaration_context::CompletedNativeProductAvailability>>>
     {
-        let Some(ReceiptSourceSelection::Native { interface, native }) = self
+        let Some(selection) = self
             .modules
             .get(&(owner.unit.clone(), owner.module.clone()))
         else {
+            return Ok(None);
+        };
+        let Some(native) = selection.delivery() else {
             return Ok(None);
         };
         if !matches!(native.origin(), ReceiptNativeOrigin::NewProduct) {
@@ -7859,7 +7935,7 @@ impl CertifiedSourceSelection {
         if product.owner() != &native.owner
             || crate::artifact_inventory::ArtifactEntry::canonical_artifact_id(
                 product.module_interface(),
-            ) != *interface
+            ) != selection.interface()
             || receipt.row().original_artifact_id() != original
             || receipt
                 .row()
@@ -7900,7 +7976,7 @@ impl CertifiedSourceSelection {
                 if self
                     .modules
                     .get(&(unit.clone(), module.clone()))
-                    .and_then(ReceiptSourceSelection::native)
+                    .and_then(ReceiptSourceSelection::delivery)
                     .is_some()
                 {
                     return Err(CertificationError::Mismatch(
@@ -7929,10 +8005,7 @@ impl CertifiedSourceSelection {
         owner: &CachedHomeOwner,
         group: crate::artifact_inventory::NativeGroupBinding,
     ) -> Option<CertifiedNativeGroupSupport<'_>> {
-        if let Some(native) = self
-            .native_selections()
-            .find(|native| &native.owner == owner)
-        {
+        if let Some(native) = self.selected_body(owner, key.artifact) {
             if let Some(receipt) = native.state.completed() {
                 return receipt
                     .support(key, group)
@@ -8133,8 +8206,9 @@ impl CertifiedSourceSelection {
                 ));
             };
             let key = (product.owner().unit.clone(), product.owner().module.clone());
-            let Some(ReceiptSourceSelection::Native { native, .. }) =
-                Arc::make_mut(&mut self.modules).get_mut(&key)
+            let Some(native) = Arc::make_mut(&mut self.modules)
+                .get_mut(&key)
+                .and_then(ReceiptSourceSelection::delivery_mut)
             else {
                 return Err(CertificationError::Mismatch(
                     "native requirement compiler role",
@@ -8164,9 +8238,7 @@ impl CertifiedSourceSelection {
         key: crate::artifact_inventory::NativeGroupKey,
         owner: &CachedHomeOwner,
     ) -> CertResult<NativeGroupCandidates> {
-        let own = self
-            .native_selections()
-            .find(|native| &native.owner == owner);
+        let own = self.selected_body(owner, key.artifact);
         if let Some(native) = own {
             if let Some(receipt) = native.state.completed() {
                 return Ok(NativeGroupCandidates::IssuedAvailability(
@@ -8262,10 +8334,7 @@ impl CertifiedSourceSelection {
         owner: &CachedHomeOwner,
         ordinal: u32,
     ) -> bool {
-        if let Some(selected) = self
-            .native_selections()
-            .find(|selected| &selected.owner == owner)
-        {
+        if let Some(selected) = self.selected_body(owner, original) {
             return match &selected.state {
                 ReceiptNativeState::Input(availability) => availability
                     .dependency_support(
@@ -8329,11 +8398,14 @@ impl CertifiedSourceSelection {
         if let Some(selected) = self
             .modules
             .get(&(query.unit.to_owned(), query.module.to_owned()))
-            .and_then(ReceiptSourceSelection::native)
-            .filter(|selected| {
-                query
-                    .version
-                    .is_none_or(|version| version == &selected.owner.module_version)
+            .and_then(|row| match query.version {
+                Some(version) => row
+                    .deliveries()
+                    .find(|selected| version == &selected.owner.module_version),
+                None => row
+                    .deliveries()
+                    .find(|selected| selected.state.contains(query.ordinal))
+                    .or_else(|| row.delivery()),
             })
         {
             if query.version.is_none() && !selected.state.contains(query.ordinal) {
@@ -8414,10 +8486,23 @@ impl CertifiedSourceSelection {
         Ok(resolved)
     }
 
+    fn selected_body(
+        &self,
+        owner: &CachedHomeOwner,
+        original: crate::artifact_inventory::ArtifactId,
+    ) -> Option<&ReceiptNativeSelection> {
+        let key = (owner.unit.clone(), owner.module.clone());
+        if !self.contains_module(&key) {
+            return None;
+        }
+        self.modules
+            .get(&key)?
+            .for_artifact(original)
+            .filter(|body| &body.owner == owner)
+    }
+
     fn native_selections(&self) -> impl Iterator<Item = &ReceiptNativeSelection> {
-        self.visible_modules()
-            .map(|(_, row)| row)
-            .filter_map(ReceiptSourceSelection::native)
+        self.visible_modules().flat_map(|(_, row)| row.deliveries())
     }
 
     fn compiler_namespace_rows(
@@ -8590,7 +8675,7 @@ impl CertifiedSourceSelection {
 
     fn bind_produced_originals(&mut self, produced: &IssuedGroupCandidates) -> CertResult<()> {
         for selected in Arc::make_mut(&mut self.modules).values_mut() {
-            let ReceiptSourceSelection::Native { native, .. } = selected else {
+            let Some(native) = selected.delivery_mut() else {
                 continue;
             };
             if !matches!(
@@ -8668,6 +8753,7 @@ impl CertifiedSourceSelection {
             product.owner(),
             origin,
             canonical,
+            product.original_native().coverage,
             product
                 .original_native()
                 .group_binders()
@@ -8681,21 +8767,11 @@ impl CertifiedSourceSelection {
         owner: &CachedHomeOwner,
         origin: ProductOrigin,
         canonical: &CertifiedModuleInterface,
+        coverage: ModuleProductCoverage,
         ordinals: impl ExactSizeIterator<Item = u32>,
         operation: &InventoryOperation,
     ) -> CertResult<()> {
         let key = (owner.unit.clone(), owner.module.clone());
-        if let Some(previous) = self
-            .modules
-            .get(&key)
-            .and_then(ReceiptSourceSelection::native)
-        {
-            if previous.owner != *owner || origin != ProductOrigin::Cached {
-                return Err(CertificationError::Mismatch(
-                    "compiler original owner replaced",
-                ));
-            }
-        }
         if canonical.unit() != owner.unit
             || canonical.module() != owner.module
             || canonical.interface_sha256() != owner.skinny_iface_sha256
@@ -8705,14 +8781,23 @@ impl CertifiedSourceSelection {
             ));
         }
         let interface = crate::artifact_inventory::ArtifactEntry::canonical_artifact_id(canonical);
-        if let Some(previous) = self.modules.get(&key) {
+        let previous = self.modules.get(&key);
+        if let Some(previous) = previous {
             if previous.interface() != interface {
                 return Err(CertificationError::Mismatch(
                     "compiler selected interface replaced",
                 ));
             }
-            if previous.native().is_some() {
-                return Ok(());
+            if let Some(direct) = previous.delivery() {
+                match origin {
+                    ProductOrigin::Cached if direct.owner == *owner => return Ok(()),
+                    ProductOrigin::RetainedCore => {}
+                    _ => {
+                        return Err(CertificationError::Mismatch(
+                            "compiler original owner replaced",
+                        ))
+                    }
+                }
             }
         } else {
             operation.charge(
@@ -8721,27 +8806,54 @@ impl CertifiedSourceSelection {
             )?;
         }
         operation.reserve::<u32>(ordinals.len())?;
-        let physical_groups = Arc::new(ordinals.collect());
+        let physical_groups = Arc::new(ordinals.collect::<BTreeSet<_>>());
         let version = match origin {
             ProductOrigin::Cached => ReceiptSourceVersion::Original,
             ProductOrigin::Fresh => ReceiptSourceVersion::Fresh,
             ProductOrigin::RetainedCore => ReceiptSourceVersion::RetainedCore,
         };
-        Arc::make_mut(&mut self.modules).insert(
-            key,
-            ReceiptSourceSelection::Native {
-                interface,
-                native: ReceiptNativeSelection {
-                    owner: owner.clone(),
-                    state: ReceiptNativeState::PendingCurrent {
-                        original: ReceiptOriginalIdentity::PendingProduct,
-                        physical_groups,
-                        version,
-                        dependencies: Vec::new(),
-                    },
-                },
+        let direct = match previous.and_then(ReceiptSourceSelection::delivery) {
+            None => None,
+            Some(previous) => {
+                let refused = || CertificationError::RetainedCoreReplacesNativeOwner {
+                    owner: previous.owner.clone(),
+                };
+                let entry = previous
+                    .state
+                    .issued_row()
+                    .and_then(|row| row.target_original(&previous.owner))
+                    .ok_or_else(refused)?;
+                if !matches!(previous.version(), ReceiptSourceVersion::Original)
+                    || !retained_core::extends(entry, owner, canonical, coverage, &physical_groups)
+                {
+                    return Err(refused());
+                }
+                operation.reserve::<ReceiptNativeSelection>(1)?;
+                operation.charge(previous.owner.unit.len() + previous.owner.module.len())?;
+                Some(Box::new(previous.clone()))
+            }
+        };
+        let delivery = ReceiptNativeSelection {
+            owner: owner.clone(),
+            state: ReceiptNativeState::PendingCurrent {
+                original: ReceiptOriginalIdentity::PendingProduct,
+                physical_groups,
+                version,
+                dependencies: Vec::new(),
             },
-        );
+        };
+        let selected = match direct {
+            Some(direct) => ReceiptSourceSelection::Extended {
+                interface,
+                direct,
+                delivery,
+            },
+            None => ReceiptSourceSelection::Native {
+                interface,
+                native: delivery,
+            },
+        };
+        Arc::make_mut(&mut self.modules).insert(key, selected);
         Ok(())
     }
 }
@@ -15624,13 +15736,6 @@ fn certify_products_with_support(
                 exact.ok_or(CertificationError::Mismatch(
                     "retained core requires exact request",
                 ))?;
-                if let Some(original) = projected_originals.iter().find(|product| {
-                    product.owner().unit == key.0 && product.owner().module == key.1
-                }) {
-                    return Err(CertificationError::RetainedCoreReplacesNativeOwner {
-                        owner: original.owner().clone(),
-                    });
-                }
                 let canonical = inherited_module_interfaces
                     .iter()
                     .find(|interface| interface.unit() == key.0 && interface.module() == key.1)
@@ -15933,6 +16038,7 @@ fn certify_products_with_support(
     }
     for MatchedModule {
         owner,
+        coverage,
         receipt: accepted,
         ..
     } in &module_bytes
@@ -15949,6 +16055,7 @@ fn certify_products_with_support(
             owner,
             *origin,
             canonical,
+            *coverage,
             accepted.groups.iter().map(|group| group.original_ordinal),
             &validation.inventory,
         )?;
@@ -20002,7 +20109,7 @@ pub(crate) mod tests {
         assert!(private_selection
             .modules
             .values()
-            .all(|row| row.native().is_none()));
+            .all(|row| row.delivery().is_none()));
         let issue_private = |receipt: &CertifiedReceipt, selection: &CertifiedSourceSelection| {
             ValidatedHomeContracts::issue(
                 receipt,
@@ -23507,6 +23614,95 @@ pub(crate) mod tests {
                 .is_err(),
             "another artifact with equal CachedHomeOwner cannot replace the actual issued Original"
         );
+    }
+
+    #[test]
+    fn retained_extensions_only_fill_missing_physical_groups() {
+        use crate::declaration_context::ExactDeclarationContext;
+
+        let direct = fixture_slice_product("Mixed", &[7, 17], [1; 32]);
+        let support = issue_world_stage_choice(std::slice::from_ref(&direct), &direct);
+        let context = ExactDeclarationContext::new(&[], &[], vec![])
+            .unwrap()
+            .extend_issued_compiler_support(&support)
+            .unwrap();
+        let inputs = Arc::new(context).fixture_compiler_inputs().unwrap();
+        let operation = InventoryOperation::new(Default::default());
+        let initial = CertifiedSourceSelection::from_compiler_inputs(&inputs, &operation).unwrap();
+        let canonical = direct.module_interface();
+        let owner = direct.owner();
+        let key = (owner.unit.clone(), owner.module.clone());
+        let original = direct.artifact_id();
+        let original_id = |s: &CertifiedSourceSelection| {
+            s.modules[&key]
+                .compiler_namespace_row()
+                .original
+                .unwrap()
+                .original_artifact_id()
+                .unwrap()
+        };
+        assert_eq!(original_id(&initial), original);
+        let mut admitted = Vec::new();
+        // Exhaust every nonempty subset of two held and two missing groups.
+        for mask in 1u8..16 {
+            let ordinals = [7, 17, 19, 27]
+                .into_iter()
+                .enumerate()
+                .filter_map(|(bit, ordinal)| (mask & (1 << bit) != 0).then_some(ordinal))
+                .collect::<Vec<_>>();
+            let body = fixture_slice_product("Mixed", &ordinals, [1; 32]);
+            assert_eq!(body.module_interface(), canonical);
+            let mut delivery = body.owner().clone();
+            delivery.module_version =
+                retained_core::delivery_version(canonical, &delivery.product_sha256);
+            for (coverage, candidate) in [
+                (ModuleProductCoverage::Selected, &delivery),
+                (ModuleProductCoverage::Complete, &delivery),
+                (ModuleProductCoverage::Selected, body.owner()),
+            ] {
+                let mut selected = initial.clone();
+                let result = selected.admit_current(
+                    candidate,
+                    ProductOrigin::RetainedCore,
+                    canonical,
+                    coverage,
+                    ordinals.iter().copied(),
+                    &operation,
+                );
+                assert_eq!(original_id(&selected), original);
+                if mask & 3 == 0
+                    && candidate == &delivery
+                    && coverage == ModuleProductCoverage::Selected
+                {
+                    result.unwrap();
+                    assert_eq!(selected.modules[&key].deliveries().count(), 2);
+                    assert!(ordinals.iter().all(|&ordinal| selected
+                        .current_group(&owner.unit, &owner.module, ordinal)
+                        .is_some()));
+                    assert!(selected
+                        .current_group(&owner.unit, &owner.module, 7)
+                        .is_none());
+                    assert!(selected
+                        .admit_current(
+                            candidate,
+                            ProductOrigin::RetainedCore,
+                            canonical,
+                            coverage,
+                            ordinals.iter().copied(),
+                            &operation,
+                        )
+                        .is_err());
+                    admitted.push(mask);
+                } else {
+                    assert!(matches!(
+                        result,
+                        Err(CertificationError::RetainedCoreReplacesNativeOwner { .. })
+                    ));
+                    assert_eq!(selected.modules[&key].deliveries().count(), 1);
+                }
+            }
+        }
+        assert_eq!(admitted, [4, 8, 12]);
     }
 
     #[test]
@@ -27925,6 +28121,7 @@ pub(crate) mod tests {
                 &staged,
                 ProductOrigin::RetainedCore,
                 product.module_interface(),
+                product.original_native().coverage,
                 product
                     .original_native()
                     .group_binders()

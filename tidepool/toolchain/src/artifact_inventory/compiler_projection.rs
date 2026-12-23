@@ -3951,7 +3951,7 @@ impl CompilerSourceSupport {
                     continue;
                 };
                 let offer = selection
-                    .completed_compiler_output_offer(owner)
+                    .completed_original_offer(owner, original_id)
                     .map_err(|error| CompileError::CompilerEvidence(Box::new(error)))?;
                 let Some(offer) = offer else {
                     if !carried_matches {

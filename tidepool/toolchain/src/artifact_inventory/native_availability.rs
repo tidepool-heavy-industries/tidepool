@@ -2159,7 +2159,8 @@ pub(crate) fn validate_consumed_native_namespace(
     };
     if canonical != Some(product.module_interface())
         || (matches!(selected.payload, ArtifactPayload::Original(_))
-            && selected.descriptor.id != dependency.descriptor.id)
+            && selected.descriptor.id != dependency.descriptor.id
+            && !crate::certified_products::is_retained_extension(selected, dependency))
     {
         tracing::warn!(
             target: "tidepool::artifact_inventory::namespace_conflict",

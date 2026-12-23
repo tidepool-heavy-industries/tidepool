@@ -315,7 +315,7 @@ fn retained_core_promotion_rekeys_nonempty_source_import_history() {
             assert!(product.execution_source().is_none());
             let offer = stage
                 .source_selection()
-                .completed_compiler_output_offer(owner)
+                .completed_original_offer(owner, entry.descriptor.id)
                 .unwrap()
                 .unwrap();
             assert!(Arc::ptr_eq(offer.original_acquisition(), entry));
@@ -409,7 +409,7 @@ fn retained_core_promotion_rekeys_nonempty_source_import_history() {
         );
         let root_offer = root_stage
             .source_selection()
-            .completed_compiler_output_offer(&root_owner)
+            .completed_original_offer(&root_owner, actual[0].0.descriptor.id)
             .unwrap()
             .unwrap();
         let graph = root_offer
@@ -422,7 +422,7 @@ fn retained_core_promotion_rekeys_nonempty_source_import_history() {
         let helper_offer = actual[1]
             .1
             .source_selection()
-            .completed_compiler_output_offer(&helper_owner)
+            .completed_original_offer(&helper_owner, helper_id)
             .unwrap()
             .unwrap();
         let helper_groups = helper_offer
@@ -705,6 +705,10 @@ fn assert_actual_selected_native_refusal(
     assert_eq!(packet.modules.len(), 1);
     assert_eq!(packet.modules[0].origin, ProductOrigin::RetainedCore);
     packet.targets.clear();
+    // The retained row supplies no fresh modules or captured values. Those
+    // belong to the original World cell and would fail finalization first.
+    packet.finalization.modules.clear();
+    packet.finalization.value_interfaces.clear();
     let request = exact.request();
     let before = request
         .compiler_inputs()
