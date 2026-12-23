@@ -10,11 +10,11 @@ observations below retain their original revisions.
 `CompilerSourceSupport` now holds one persistent selected-row map. A row couples
 its actual canonical/Original acquisition, checked publication birth and native
 decision. Recorded roles and native decisions are derived indexes, updated at
-changed keys; equal records do not substitute for live acquisitions. Context10
-recovery authenticates recorded ownership separately. Fresh compiler-emitted
-dependency demand can acquire an available exact dependency; it cannot promote
-that dependency into an earlier explicitly empty root selection or repair a
-selected group's missing acquisition.
+changed keys. Equal records cannot substitute for live acquisitions. Exact
+context recovery authenticates recorded ownership separately. Fresh demand
+issued by the compiler can acquire an available exact dependency. It cannot
+promote that dependency into an earlier explicitly empty root selection or
+repair a selected group's missing acquisition.
 
 Runtime cell inputs and prepared evidence are World-only. The notebook retirement
 was extended across Rust and Haskell through `26244edfb3`: the old checked-cell
@@ -41,18 +41,21 @@ boundaries, not disjoint timing phases.
 | Captured output → physical cohort and target selection | [CapturedCompilerStage](../tidepool/toolchain/src/declaration_context.rs) owns the actual operation, captured facts, demanded-row issuer and whole-stage output. `CertifiedProducts` privately pairs that stage with its advancing prefix and authoritative selection. [World native-demand resolver](../tidepool/toolchain/src/compiler_world/native_demand.rs) retains initial request inputs and stage demand; `WorldProgramContinuation` advances source/TYPE inputs separately. | `PhysicalCohortInputs` borrows the issued bundle; `ArtifactInventory::select_native_target` consumes it with the actual ordered prepared-target imports. Item prefixes cannot issue physical capture. `stage_inputs` checks the request/stage/inventory owner; an empty prefix `ReceiptNativeInputDemand` does not reconstruct executable demand. `OriginalBindingSelection::from_world_stage` keeps nominal references separate. `CompiledArtifacts`, compile-input sealing and declaration joins carry `IssuedOriginalOutput` instead of reconstructing selection/view pairs. |
 | Selected target → linked code and acquisition | [NativeCodeComponent / NativeCodeRef](../tidepool/repr/src/native_code.rs) own immutable SCCs, canonical bodies and ordered edges. [LinkedNativeTarget / AcquiredNativeClosure](../tidepool/toolchain/src/linked_native.rs) pair the actual target with exact HOME grants, PACKAGE receipt occurrences and retained requirements. [link_native_target](../tidepool/toolchain/src/artifact_inventory/compiler_projection.rs) is the demand producer; unused availability does not become a code root. | HOME grants retain their certified scoped row; PACKAGE grants retain authenticated products and reached receipt/child occurrence choices. Pure `CodeId` equality permits immutable sharing, not acquisition or Current authority. `physical_current_for` checks the actual target, acquired closure and receiving source-map owner before lending Current. Restored prefix handles are historical. The old completion-row and executable package-scope graphs are removed. |
 | Linked target → runtime installation | [NativeInstantiationPlan](../tidepool/runtime/src/session/prepared/closed.rs) is a compiled-image projection of the same `LinkedNativeTarget`; it does not reconstruct HOME/PACKAGE topology. `ClosedInstantiationPlan` restricts that projection to code without retained imports. [PreparedMachine native slots](../tidepool/codegen/src/prepared_program/machine/native_slots.rs) reuse dependency instances by live source domain and closed `CodeId`; invocation targets stay fresh. Reuse keeps the original dependency `ProgramFacts`, prepared code owner and source custody. | `admit_turn_code_in` in [resident.rs](../tidepool/runtime/src/session/resident.rs) and `PreparedEngine::install_native_turn` retain the existing transaction/permit boundaries. Each actual acquired occurrence is source-authorized before code/domain reuse; historical absence cannot borrow Current from an equal-code sibling. [BindingTable](../tidepool/codegen/src/binding_table.rs) owns scoped instances. Retained captures still require actual type/generation/live custody; parcels preserve existing instances through their own route. Missing Ordinary issuance refuses before preparation. |
-| Successful item → successor/publication/recovery | [CellProgram::item_successor / declaration_item_successor](../tidepool/toolchain/src/compiler_world.rs) issue `CheckedWorldSuccessor` from the actual ordered item, predecessor and installed delta. [CompilerSourceSupport](../tidepool/toolchain/src/artifact_inventory/compiler_projection.rs) carries actual acquired closure owners through input transformations; these are compiler proofs, not an installed-state graph. Runtime [admission.rs](../tidepool/runtime/src/session/admission.rs) owns settlement; [persistent.rs](../tidepool/runtime/src/session/persistent.rs) owns public promotion. | `adopt_checked_world_successor_in` replaces `Tip.exact_context` and `Tip.inspection_world` together under source/target admission, then invalidates the cached compile view. Public promotion commits bindings and the prepared World with the manifest claim. [Exact-context writer/reader](../tidepool/toolchain/src/exact_context.rs) requires version 10 with recorded selected-row/native-decision facts and independent source-scope facts, shared linked components and exact acquired occurrence records. [Recovery hydration](../tidepool/runtime/src/session/recovery_hydration.rs) restores selected facts; graph observation supplies no execution/source authority. The integrated structures still need joined workflow qualification. |
+| Successful item → successor/publication/recovery | [CellProgram::item_successor / declaration_item_successor](../tidepool/toolchain/src/compiler_world.rs) issue `CheckedWorldSuccessor` from the actual ordered item, predecessor and installed delta. [CompilerSourceSupport](../tidepool/toolchain/src/artifact_inventory/compiler_projection.rs) carries actual acquired closure owners through input transformations; these are compiler proofs, not an installed-state graph. Runtime [admission.rs](../tidepool/runtime/src/session/admission.rs) owns settlement; [persistent.rs](../tidepool/runtime/src/session/persistent.rs) owns public promotion. | `adopt_checked_world_successor_in` replaces `Tip.exact_context` and `Tip.inspection_world` together under source/target admission, then invalidates the cached compile view. Public promotion commits bindings and the prepared World with the manifest claim. [Exact-context writer/reader](../tidepool/toolchain/src/exact_context.rs) requires version 11 with the acquired input rows and their selected native bindings, separate issued and imported TYPE scope proofs, shared linked components and exact acquired occurrence records. [Recovery hydration](../tidepool/runtime/src/session/recovery_hydration.rs) restores selected facts; graph observation supplies no execution/source authority. The integrated structures still need joined workflow qualification. |
 
 `PreparedOutputAuthority` obtains native provenance from the active
 `CompilerScope`'s process producer and validated service-package association;
 missing configuration refuses. [CanonicalProducerIdentity](../tidepool/toolchain/src/artifact_inventory.rs)
 is SHA-256 of stable producer bytes, distinct from endpoint identity. The current
-matched readers accept TPCERT versions 13, 14, 16 and 17 and TPHOMEOWNERS versions 6
-and 7. Live World preparation uses TPCWSOURCE8 and TPCWPREP12 over
-[worker request v35](../tidepool/extract-cmd/src/request.rs). The ordered stage
-manifest identifies each interface and projected group independently. The
-request pins the bytes the host can supply. The compiler writes each missing
-body once, in first-reference order, into a separately authenticated pack. A second offer pins finalized outputs, package
+matched readers accept TPCERT 13 and 14 for inline receipts and 16 and 17
+for World stages with external tables. [HOME receipts and exact scope](finalized-module-artifacts.md)
+separate the TPHOMEOWNERS 9 fragment evidence from the TPEXACTSCOPE 19
+selection of issued groups. Live World preparation uses TPCWSOURCE8 and
+TPCWPREP12 over [worker request v36](../tidepool/extract-cmd/src/request.rs).
+The ordered stage manifest identifies each interface and projected group
+independently. The request pins the bytes the host can supply. The compiler
+writes each missing body once, in first-reference order, into a separately
+authenticated pack. A second offer pins finalized outputs, package
 payloads, support tables and source evidence by digest and size. A common
 output receipt identifies physical files
 by path and digest, adding the offered length when the receiver supplies the
@@ -606,7 +609,7 @@ implementations are inspected through the completed target's
   is implemented in the joined source, including separate snapshot facts and
   restore validation against actual selected support. The selected facade import
   route requires its actual selected interface plus immutable adjacency; it does
-  not grant fresh SOURCE authority. Context9 restores native offers and acquired
+  not grant fresh SOURCE authority. Recovery restores native offers and acquired
   closures against the held exact selection and attaches the authenticated owners
   without repeating live custody-growth composition. Baseline rebinding follows
   the same rule: exact seeds and proof scopes must remain equal. The full staged

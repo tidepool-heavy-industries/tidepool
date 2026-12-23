@@ -37,8 +37,8 @@ family symbols. Regenerate internal artifacts from an authorized producer.
 | Haskell `ExecutionEncode` / repr delivery reader | TPFRAGMAN 1, TPFRAGPACK 1, TPFRAGARCH 1 | Manifests bind exact TPGRP 2 bytes and original ordinals. Portable and preview archives contain a full pack. |
 | Haskell `ExecutionEncode` / normalized module products | TPMOD 1, TPSLICE 1 | The normalized singleton commitment preserves complete or selected coverage from issuance through recovery. |
 | Repr type graph / enclosing commitment owners | Evidence/content domain v2 | Previously v1; explicit framing includes version tag, ABI bytes and constructor family identity |
-| `NativeOriginalCensus` / native original reader | TPHOMEOWNERS 5 unchanged | Binder/global identities are term-only SymbolIdentity; embedded prepared/metadata bytes retain strict inner admission |
-| Module candidates / candidate reader | TPMCAN 10 unchanged | Candidate binders/global identities are term-only; execution graph descriptors are opaque |
+| `NativeOriginalCensus` / native original reader | TPHOMEOWNERS 9 | Each [HOME fragment](finalized-module-artifacts.md) binds a TPGRP digest. Its binders and global slots use term-only `SymbolIdentity`. |
+| Module candidates / candidate reader | TPMCAN 12 | Candidate binders and globals use term identities. The candidate references the canonical module and native census separately. |
 | Compiler cache recipes | Exact producer identity | Producer changes with the emitter; readers independently reject obsolete inner payloads |
 | Durable JSONL and independent protocols | Unchanged | No direct constructor metadata grammar coupling |
 
