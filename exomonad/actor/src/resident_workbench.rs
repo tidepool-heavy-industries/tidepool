@@ -38084,7 +38084,6 @@ pub(crate) mod request_tests {
             let machines = Arc::new(ActorMachineRegistry::new());
             machines.insert_idle(context.placement.session, Box::new(session));
             let workbench = ResidentActorWorkbench::new(machines, (source).bind_preparation(preparation_client.clone()), None);
-            let submissions = tidepool_extract_cmd::extract_spawn_count();
             let mut bindings = std::collections::BTreeSet::new();
             let mut generations = std::collections::BTreeSet::new();
             let mut scopes = std::collections::BTreeSet::new();
@@ -38117,6 +38116,10 @@ pub(crate) mod request_tests {
                     }
                     Ok(())
                 }));
+                // Private World admission can load a new source or observation.
+                // Count just the interface and renderer work of this mount.
+                let submissions = tidepool_extract_cmd::extract_spawn_count();
+                let interfaces = tidepool_toolchain::artifacts::host_binding_interface_request_count();
                 let prepared = activation
                     .mount_activation_input(
                         private_context.clone(),
@@ -38132,11 +38135,13 @@ pub(crate) mod request_tests {
                 assert_eq!(tidepool_codegen::prepared_program::CompiledProgram::successful_image_compilations(), native_at_selection.load(std::sync::atomic::Ordering::SeqCst), "fresh preview installation must compile no native images");
                 assert!(bindings.insert(prepared.binding.raw()));
                 assert!(generations.insert(prepared.admission.generation()));
-                // Exactly one fresh interface request each; only the first
-                // activation additionally specializes the immutable renderer.
+                assert_eq!(
+                    tidepool_toolchain::artifacts::host_binding_interface_request_count(),
+                    interfaces + 1
+                );
                 assert_eq!(
                     tidepool_extract_cmd::extract_spawn_count(),
-                    submissions + index as u64 + 2
+                    submissions + 1 + u64::from(index == 0)
                 );
                 drop(prepared);
                 drop(activation);
