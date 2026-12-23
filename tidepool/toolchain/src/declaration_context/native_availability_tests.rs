@@ -279,8 +279,7 @@ fn inspection_resolves_direct_source_groups_only_from_its_own_launch() {
         .unwrap()
         .materialize(&mut tidepool_extract_cmd::CompilerInputResources::default())
         .unwrap();
-    let facts =
-        ProductInputFacts::from_exact(&request, &request.inputs, &request.program, &request.groups);
+    let facts = request.receipt_admission().facts();
     let native = facts.compiler.native_inputs().unwrap();
     let row = native.availability().0.values().next().unwrap().as_ref();
     let resolve = |row| {
@@ -3545,12 +3544,7 @@ fn renderer_keeps_parent_group_without_issuing_its_owner_a_compiler_role() {
         panic!("the parent must import one historical group");
     };
     let receipt = request.receipt_admission();
-    let facts = ProductInputFacts::from_exact(
-        receipt.physical,
-        receipt.inputs,
-        receipt.program,
-        receipt.groups,
-    );
+    let facts = receipt.facts();
     let selected = CertifiedSourceSelection::from_product_compiler_inputs(
         &facts.compiler,
         &tidepool_repr::execution_schema::InventoryOperation::new(Default::default()),
@@ -4834,13 +4828,15 @@ fn direct_and_reached_private_groups_share_one_census_without_sharing_their_gran
     assert!(private.selected_ordinals.is_empty());
     let receipt = request.receipt_admission();
     let selected_parent = receipt
-        .groups
+        .certified_groups()
         .selected
         .keys()
         .find(|group| group.binding.artifact() == parent.artifact && group.original_ordinal == 7)
         .expect("the advertised parent remains selected");
-    let [SelectedNativeImport::Source { binding: edge, .. }] =
-        receipt.groups.imports(*selected_parent).unwrap()
+    let [SelectedNativeImport::Source { binding: edge, .. }] = receipt
+        .certified_groups()
+        .imports(*selected_parent)
+        .unwrap()
     else {
         panic!("parent must retain one exact dependency");
     };
@@ -6400,12 +6396,7 @@ impl ExactCompilationRequest {
         operation: &tidepool_repr::execution_schema::InventoryOperation,
     ) -> crate::certified_products::CertifiedSourceSelection {
         let receipt = self.receipt_admission();
-        let facts = ProductInputFacts::from_exact(
-            receipt.physical,
-            receipt.inputs,
-            receipt.program,
-            receipt.groups,
-        );
+        let facts = receipt.facts();
         crate::certified_products::CertifiedSourceSelection::from_product_compiler_inputs(
             &facts.compiler,
             operation,
@@ -6640,12 +6631,7 @@ fn assert_preview_preserves_parent_source_dependency(select_alternative: bool) {
         Default::default(),
     ));
     let receipt = request.receipt_admission();
-    let facts = ProductInputFacts::from_exact(
-        receipt.physical,
-        receipt.inputs,
-        receipt.program,
-        receipt.groups,
-    );
+    let facts = receipt.facts();
     let membership = facts.compiler.exact_original_membership();
     let admitted = membership
         .entries()
@@ -6666,7 +6652,7 @@ fn assert_preview_preserves_parent_source_dependency(select_alternative: bool) {
         .contains_key(&historical_ids[1]));
     assert_eq!(
         receipt
-            .groups
+            .certified_groups()
             .selected
             .keys()
             .any(|key| key.binding.artifact() == historical_ids[1]),
@@ -6675,7 +6661,7 @@ fn assert_preview_preserves_parent_source_dependency(select_alternative: bool) {
     );
     assert_eq!(admitted.contains(&historical_ids[1]), select_alternative);
     assert!(receipt
-        .groups
+        .certified_groups()
         .selected
         .keys()
         .all(|key| admitted.contains(&key.binding.artifact())));

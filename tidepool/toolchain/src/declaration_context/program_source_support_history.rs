@@ -319,7 +319,7 @@ mod program_source_support_history {
                 &BTreeSet::from([excluded.owner().clone()]),
                 &public,
             );
-            let stable_inputs = Arc::clone(&continued.inputs.compiler);
+            let stable_inputs = Arc::clone(&continued.inputs().compiler);
             let stable_roles = continued.compiler_inputs().projection().roles();
             assert!(continued
                 .in_program_context_with_private_input(published.clone(), &wrong_input)

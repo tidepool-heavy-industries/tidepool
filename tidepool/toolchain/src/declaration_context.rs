@@ -6305,7 +6305,6 @@ impl NativeCompilerTransport {
                 "fixture delivery requires a fresh matched artifact owner",
             ));
         }
-        std::fs::create_dir_all(root)?;
         let mut reused = true;
         let materialize = |parents: Vec<Arc<RetainedArtifactMaterialization>>| {
             reused = false;
@@ -6320,6 +6319,7 @@ impl NativeCompilerTransport {
                             "fixture delivery cannot borrow process-local artifact owners",
                         ));
                     }
+                    std::fs::create_dir_all(root)?;
                     tempfile::Builder::new()
                         .prefix("tidepool-exact-artifacts-")
                         .tempdir_in(root)?
@@ -10547,34 +10547,6 @@ impl ExactRequestInputs {
         Ok(())
     }
 
-    fn in_program_context(
-        self: &Arc<Self>,
-        context: Arc<ExactDeclarationContext>,
-        producer_sha256: [u8; 32],
-    ) -> Result<Arc<Self>, CompileError> {
-        Self::check_program_context(&context, producer_sha256)?;
-        // Private inputs and the scaffold stay with this exact input owner.
-        // A structural match cannot prove an unchanged declaration selection.
-        if Arc::ptr_eq(&self.context.owner, &context.owner) {
-            return Ok(Arc::clone(self));
-        }
-        self.admit_program_context(
-            context,
-            self.private_compiler_input.clone(),
-            producer_sha256,
-        )
-    }
-
-    fn with_private_compiler_input(
-        &self,
-        context: Arc<ExactDeclarationContext>,
-        private: OriginalCompilerInputs,
-        producer_sha256: [u8; 32],
-    ) -> Result<Arc<Self>, CompileError> {
-        Self::check_program_context(&context, producer_sha256)?;
-        self.admit_program_context(context, Some(private), producer_sha256)
-    }
-
     /// Check a program's semantic input growth independently of compiler transport.
     fn admit_program_context(
         &self,
@@ -11945,30 +11917,6 @@ struct ProductInputFacts<'a> {
 }
 
 impl<'a> ProductInputFacts<'a> {
-    fn from_exact(
-        request: &'a ExactCompilationRequest,
-        inputs: &'a ExactRequestInputs,
-        program: &'a ProgramSourceSupportState,
-        groups: &'a CertifiedArtifactGroupBindings,
-    ) -> Self {
-        let compiler = if std::ptr::eq(request.inputs.as_ref(), inputs) {
-            ProductCompilerInputs::from_launch(request)
-        } else {
-            ProductCompilerInputs::from_candidates(inputs.compiler())
-        };
-        Self {
-            context: inputs.context(),
-            compiler,
-            groups: ProductInputGroups::Exact(groups),
-            program_support: program.program_support.as_ref(),
-            source_selected_support: program.source_selected_support.clone(),
-            source_search_include: request.source_search_include.as_deref(),
-            scaffold_imports: &request.generated_scaffold_imports,
-            checked_values: &request.checked_value_imports,
-            producer: request.producer_sha256,
-        }
-    }
-
     /// Initial executable choices and previously produced Source proofs travel
     /// through the same demanded World owner and remain separate authorities.
     fn from_demand(
@@ -12306,21 +12254,13 @@ impl ExactSourceAdmission {
         worker_bytes: &'a [u8],
         inventory: &'a tidepool_repr::execution_schema::InventoryOperation,
     ) -> Result<MatchedExactProductAdmission<'a>, CompileError> {
-        self.validate_request(request)?;
-        if !self.witness.matches_source(input_path, target_source) {
-            return Err(failure(
-                "product source differs from its exact source receipt",
-            ));
-        }
-        crate::artifacts::charge_source_evidence(inventory, worker_bytes.len())?;
-        self.validate_ineligible_evidence(worker_bytes)?;
-        Ok(MatchedExactProductAdmission {
-            exact: (request).product_admission(self),
-            worker_bytes,
+        request.receipt_admission().match_product(
+            self,
             input_path,
             target_source,
+            worker_bytes,
             inventory,
-        })
+        )
     }
 
     pub(crate) fn validate_request(
@@ -12821,8 +12761,7 @@ impl ExactCompilationRequest {
     pub(crate) fn program_admission(&self) -> ProgramAdmissionContinuation {
         ProgramAdmissionContinuation {
             physical: Arc::new(self.clone()),
-            inputs: Arc::clone(&self.inputs),
-            groups: Arc::clone(&self.groups),
+            readmitted: None,
             program: self.program.clone(),
         }
     }
@@ -12831,20 +12770,11 @@ impl ExactCompilationRequest {
         &'a self,
         source: &'a ExactSourceAdmission,
     ) -> ExactProductAdmission<'a> {
-        ExactProductAdmission {
-            compilation_binding: ProductCompilationBinding::Exact(self),
-            source,
-            facts: ProductInputFacts::from_exact(self, &self.inputs, &self.program, &self.groups),
-        }
+        self.receipt_admission().product_admission(source)
     }
 
     pub(crate) fn receipt_admission(&self) -> ExactReceiptAdmission<'_> {
-        ExactReceiptAdmission {
-            physical: self,
-            inputs: &self.inputs,
-            program: &self.program,
-            groups: &self.groups,
-        }
+        ExactReceiptAdmission::Launch(self)
     }
 
     /// Validate the issued request roles, including private native availability.
@@ -13145,9 +13075,16 @@ impl ExactCompilationRequest {
 #[derive(Clone)]
 pub(crate) struct ProgramAdmissionContinuation {
     physical: Arc<ExactCompilationRequest>,
+    program: ProgramSourceSupportState,
+    readmitted: Option<ReadmittedProgramInputs>,
+}
+
+/// A new declaration selection can change input permissions. Its group
+/// witnesses belong to that selection, even if some were shared at launch.
+#[derive(Clone)]
+struct ReadmittedProgramInputs {
     inputs: Arc<ExactRequestInputs>,
     groups: Arc<CertifiedArtifactGroupBindings>,
-    program: ProgramSourceSupportState,
 }
 
 impl ExactRequestFacts {
@@ -13233,53 +13170,69 @@ impl ProgramAdmissionContinuation {
         )
     }
 
+    fn inputs(&self) -> &Arc<ExactRequestInputs> {
+        self.readmitted
+            .as_ref()
+            .map_or(&self.physical.inputs, |new| &new.inputs)
+    }
+
+    fn group_bindings(&self) -> &Arc<CertifiedArtifactGroupBindings> {
+        self.readmitted
+            .as_ref()
+            .map_or(&self.physical.groups, |new| &new.groups)
+    }
+
     pub(crate) fn context(&self) -> &Arc<ExactDeclarationContext> {
-        &self.inputs.context
+        &self.inputs().context
     }
     pub(crate) fn compiler_inputs(&self) -> &RequestCompilerInputs {
-        &self.inputs.compiler
+        self.inputs().compiler()
     }
     pub(crate) fn groups(&self) -> &[PendingCertifiedGroup] {
-        &self.groups
+        self.group_bindings()
     }
     pub(crate) fn program_source_lexical(&self) -> &[ExactLexicalNode] {
         &self.program.program_source_lexical
     }
     pub(crate) fn receipt_admission(&self) -> ExactReceiptAdmission<'_> {
-        ExactReceiptAdmission {
-            physical: &self.physical,
-            inputs: &self.inputs,
-            program: &self.program,
-            groups: &self.groups,
-        }
+        ExactReceiptAdmission::Program(self)
     }
+
     pub(crate) fn in_program_context(
         &self,
         context: Arc<ExactDeclarationContext>,
     ) -> Result<Self, CompileError> {
-        let inputs = self
-            .inputs
-            .in_program_context(context, self.physical.producer_sha256)?;
-        self.with_admitted_inputs(inputs)
+        ExactRequestInputs::check_program_context(&context, self.physical.producer_sha256)?;
+        // The scaffold and any private inputs stay with this exact owner.
+        // Continuing a readmitted program cannot restore its launch choices.
+        if Arc::ptr_eq(&self.context().owner, &context.owner) {
+            return Ok(self.clone());
+        }
+        self.readmit(context, self.inputs().private_compiler_input.clone())
     }
+
     pub(crate) fn in_program_context_with_private_input(
         &self,
         context: Arc<ExactDeclarationContext>,
         input: &OriginalCompilerInputs,
     ) -> Result<Self, CompileError> {
-        let private = match &self.inputs.private_compiler_input {
+        ExactRequestInputs::check_program_context(&context, self.physical.producer_sha256)?;
+        let private = match &self.inputs().private_compiler_input {
             Some(previous) => previous.merge(input)?,
             None => input.clone(),
         };
-        let inputs = self.inputs.with_private_compiler_input(
-            context,
-            private,
-            self.physical.producer_sha256,
-        )?;
-        self.with_admitted_inputs(inputs)
+        self.readmit(context, Some(private))
     }
-    fn with_admitted_inputs(&self, inputs: Arc<ExactRequestInputs>) -> Result<Self, CompileError> {
-        let baseline = &self.inputs.compiler.metadata;
+
+    fn readmit(
+        &self,
+        context: Arc<ExactDeclarationContext>,
+        private: Option<OriginalCompilerInputs>,
+    ) -> Result<Self, CompileError> {
+        let inputs =
+            self.inputs()
+                .admit_program_context(context, private, self.physical.producer_sha256)?;
+        let baseline = &self.compiler_inputs().metadata;
         let current = &inputs.compiler.metadata;
         if current.entries.iter().any(|(owner, entry)| {
             baseline
@@ -13289,21 +13242,20 @@ impl ProgramAdmissionContinuation {
         }) {
             self.physical.validate_artifacts()?;
         }
-        let mut validation = PackageInterfaceValidation::default();
-        let groups = if self.groups.matches_view(inputs.compiler.artifacts()) {
-            Arc::clone(&self.groups)
+        let prior = self.group_bindings();
+        let groups = if prior.matches_view(inputs.compiler.artifacts()) {
+            Arc::clone(prior)
         } else {
             Arc::new(certify_selected_artifact_view_groups_with_validation(
                 inputs.compiler.artifacts(),
-                Some(&self.groups),
-                &mut validation,
+                Some(prior),
+                &mut PackageInterfaceValidation::default(),
             )?)
         };
         Ok(Self {
             physical: Arc::clone(&self.physical),
-            inputs,
-            groups,
             program: self.program.clone(),
+            readmitted: Some(ReadmittedProgramInputs { inputs, groups }),
         })
     }
     pub(crate) fn admit_program_segment(
@@ -13345,31 +13297,76 @@ impl ProgramAdmissionContinuation {
     }
 }
 
-/// Receipt validation borrows immutable physical observation and current semantic authority.
+/// A receipt belongs either to the original launch or to a continuation
+/// that owns its complete semantic state, including any readmission.
 #[derive(Clone, Copy)]
-pub(crate) struct ExactReceiptAdmission<'a> {
-    physical: &'a ExactCompilationRequest,
-    inputs: &'a ExactRequestInputs,
-    program: &'a ProgramSourceSupportState,
-    groups: &'a CertifiedArtifactGroupBindings,
+pub(crate) enum ExactReceiptAdmission<'a> {
+    Launch(&'a ExactCompilationRequest),
+    Program(&'a ProgramAdmissionContinuation),
 }
 
 impl<'a> ExactReceiptAdmission<'a> {
+    pub(crate) fn physical_request(&self) -> &'a ExactCompilationRequest {
+        match self {
+            Self::Launch(request) => request,
+            Self::Program(program) => &program.physical,
+        }
+    }
+
+    fn inputs(&self) -> &'a ExactRequestInputs {
+        match self {
+            Self::Launch(request) => &request.inputs,
+            Self::Program(program) => program.inputs(),
+        }
+    }
+
     pub(crate) fn context(&self) -> &'a Arc<ExactDeclarationContext> {
-        &self.inputs.context
+        self.inputs().context()
     }
 
     pub(crate) fn compiler_inputs(&self) -> &'a RequestCompilerInputs {
-        &self.inputs.compiler
+        self.inputs().compiler()
     }
+
     pub(crate) fn groups(&self) -> &'a [PendingCertifiedGroup] {
-        self.groups
+        self.certified_groups()
     }
+
     pub(crate) fn certified_groups(&self) -> &'a CertifiedArtifactGroupBindings {
-        self.groups
+        match self {
+            Self::Launch(request) => &request.groups,
+            Self::Program(program) => program.group_bindings(),
+        }
     }
-    pub(crate) fn physical_request(&self) -> &'a ExactCompilationRequest {
-        self.physical
+
+    fn facts(&self) -> ProductInputFacts<'a> {
+        let request = self.physical_request();
+        let (program, compiler) = match self {
+            Self::Launch(_) => (
+                &request.program,
+                ProductCompilerInputs::from_launch(request),
+            ),
+            Self::Program(continued) => {
+                let compiler = match &continued.readmitted {
+                    None => ProductCompilerInputs::from_launch(request),
+                    Some(admitted) => {
+                        ProductCompilerInputs::from_candidates(admitted.inputs.compiler())
+                    }
+                };
+                (&continued.program, compiler)
+            }
+        };
+        ProductInputFacts {
+            context: self.context(),
+            compiler,
+            groups: ProductInputGroups::Exact(self.certified_groups()),
+            program_support: program.program_support.as_ref(),
+            source_selected_support: program.source_selected_support.clone(),
+            source_search_include: request.source_search_include.as_deref(),
+            scaffold_imports: &request.generated_scaffold_imports,
+            checked_values: &request.checked_value_imports,
+            producer: request.producer_sha256,
+        }
     }
     pub(crate) fn admit_source_receipt_with_validation(
         &self,
@@ -13384,7 +13381,7 @@ impl<'a> ExactReceiptAdmission<'a> {
                 .parent()
                 .ok_or_else(|| failure("source has no directory"))?,
             None,
-            &self.inputs.context,
+            self.context(),
             validation,
         )?
         .into_iter()
@@ -13404,29 +13401,31 @@ impl<'a> ExactReceiptAdmission<'a> {
         worker_bytes: &'a [u8],
         inventory: &'a tidepool_repr::execution_schema::InventoryOperation,
     ) -> Result<MatchedExactProductAdmission<'a>, CompileError> {
-        let mut matched = source_admission.match_product(
-            self.physical,
-            input_path,
-            source,
+        source_admission.validate_request(self.physical_request())?;
+        if !source_admission.witness.matches_source(input_path, source) {
+            return Err(failure(
+                "product source differs from its exact source receipt",
+            ));
+        }
+        crate::artifacts::charge_source_evidence(inventory, worker_bytes.len())?;
+        source_admission.validate_ineligible_evidence(worker_bytes)?;
+        Ok(MatchedExactProductAdmission {
+            exact: self.product_admission(source_admission),
             worker_bytes,
+            input_path,
+            target_source: source,
             inventory,
-        )?;
-        matched.exact = self.product_admission(source_admission);
-        Ok(matched)
+        })
     }
 
     fn product_admission(&self, source: &'a ExactSourceAdmission) -> ExactProductAdmission<'a> {
         ExactProductAdmission {
-            compilation_binding: ProductCompilationBinding::Exact(self.physical),
+            compilation_binding: ProductCompilationBinding::Exact(self.physical_request()),
             source,
-            facts: ProductInputFacts::from_exact(
-                self.physical,
-                self.inputs,
-                self.program,
-                self.groups,
-            ),
+            facts: self.facts(),
         }
     }
+
     fn validate_outputs_selected_with_validation(
         &self,
         root: &Path,
@@ -13435,16 +13434,17 @@ impl<'a> ExactReceiptAdmission<'a> {
         validation: &mut PackageInterfaceValidation,
     ) -> Result<Vec<ExactSourceAdmission>, CompileError> {
         let context_validate_start = std::time::Instant::now();
-        self.physical.validate_artifacts()?;
-        self.physical.checked_value_imports.validate()?;
+        let physical = self.physical_request();
+        physical.validate_artifacts()?;
+        physical.checked_value_imports.validate()?;
         if sha256(
             &crate::certified_products::read_bounded_with_operation(
-                &self.physical.manifest,
+                &physical.manifest,
                 EXACT_SCOPE_BYTES_LIMIT as u64,
                 &validation.inventory,
             )
             .map_err(compiler_evidence_failure)?,
-        ) != self.physical.request_sha256
+        ) != physical.request_sha256
         {
             return Err(failure("scope request changed during compilation"));
         }
@@ -13509,20 +13509,20 @@ impl<'a> ExactReceiptAdmission<'a> {
         context: &ExactDeclarationContext,
         validation: &mut PackageInterfaceValidation,
     ) -> Result<ExactSourceAdmission, CompileError> {
+        let physical = self.physical_request();
         let decoded = decode_exact_compilation_receipt_with_operation(
             path,
-            Some((&self.physical.request_sha256, self.physical.semantic_sha256)),
+            Some((&physical.request_sha256, physical.semantic_sha256)),
             &validation.inventory,
         )?;
-        ProductInputFacts::from_exact(self.physical, self.inputs, self.program, self.groups)
-            .admit_source_facts(
-                SourceCompilationBinding::Exact(ExactRequestIdentity::from_request(self.physical)),
-                decoded,
-                planned,
-                context,
-                None,
-                validation,
-            )
+        self.facts().admit_source_facts(
+            SourceCompilationBinding::Exact(ExactRequestIdentity::from_request(physical)),
+            decoded,
+            planned,
+            context,
+            None,
+            validation,
+        )
     }
 }
 
@@ -20841,7 +20841,7 @@ fn certify_artifact_view_groups(
             }
         }
         Some(CertifiedNativeGroupBaseline::InitialRequest(request)) => {
-            for (binding, row) in &request.groups.selected {
+            for (binding, row) in &request.group_bindings().selected {
                 inherit_row(*binding, row)?;
             }
         }
@@ -38743,8 +38743,8 @@ let selection = crate::certified_products::CertifiedSourceSelection::from_compil
             before,
             "semantic admission must not create compiler transport files"
         );
-        let inputs = Arc::clone(&continued.inputs);
-        let groups = Arc::clone(&continued.groups);
+        let inputs = Arc::clone(continued.inputs());
+        let groups = Arc::clone(continued.group_bindings());
         let wrong_producer = Arc::new(
             ExactDeclarationContext::from_authenticated_interfaces(
                 CanonicalProducerIdentity::from_producer_bytes(b"foreign context producer")
@@ -38763,8 +38763,8 @@ let selection = crate::certified_products::CertifiedSourceSelection::from_compil
             if detail == "exact declaration context: program context has another producer"),
             "actual_error={refusal:?}"
         );
-        assert!(Arc::ptr_eq(&continued.inputs, &inputs));
-        assert!(Arc::ptr_eq(&continued.groups, &groups));
+        assert!(Arc::ptr_eq(continued.inputs(), &inputs));
+        assert!(Arc::ptr_eq(continued.group_bindings(), &groups));
 
         let receipt = import_receipt(directory.path(), &physical, "Unadmitted");
         let mut receipt = read_receipt(&receipt);
@@ -39146,17 +39146,32 @@ let selection = crate::certified_products::CertifiedSourceSelection::from_compil
         COMPILER_METADATA_SNAPSHOTS.with(|count| count.set(0));
         let same_owner = Arc::new(context.as_ref().clone());
         let repeated = baseline.in_program_context(same_owner).unwrap();
-        assert!(Arc::ptr_eq(&baseline.inputs, &repeated.inputs));
+        let native = |program: &ProgramAdmissionContinuation| {
+            program
+                .receipt_admission()
+                .facts()
+                .compiler
+                .native_inputs()
+                .unwrap()
+        };
+        assert!(
+            matches!(native(&repeated), SelectedNativeInputs::Launched(launch)
+            if Arc::ptr_eq(&launch, &physical.selected_native))
+        );
+        assert!(Arc::ptr_eq(baseline.inputs(), repeated.inputs()));
         assert!(Arc::ptr_eq(
-            &baseline.inputs.compiler,
-            &repeated.inputs.compiler
+            &baseline.inputs().compiler,
+            &repeated.inputs().compiler
         ));
         assert_eq!(
             REQUEST_COMPILER_INPUT_COMPUTATIONS.with(|count| count.get()),
             0
         );
         assert_eq!(COMPILER_METADATA_SNAPSHOTS.with(|count| count.get()), 0);
-        assert!(Arc::ptr_eq(&baseline.groups, &repeated.groups));
+        assert!(Arc::ptr_eq(
+            baseline.group_bindings(),
+            repeated.group_bindings()
+        ));
 
         let independent = Arc::new(ExactDeclarationContext::from_facts(
             context.owner.facts.clone(),
@@ -39164,7 +39179,19 @@ let selection = crate::certified_products::CertifiedSourceSelection::from_compil
         assert!(independent.same_authenticated_context(&context));
         assert!(!Arc::ptr_eq(&independent.owner, &context.owner));
         let checked = baseline.in_program_context(independent).unwrap();
-        assert!(!Arc::ptr_eq(&baseline.inputs, &checked.inputs));
+        assert!(!Arc::ptr_eq(baseline.inputs(), checked.inputs()));
+        assert!(matches!(
+            native(&checked),
+            SelectedNativeInputs::OnDemand(_)
+        ));
+        let resumed = checked
+            .in_program_context(Arc::clone(checked.context()))
+            .unwrap();
+        assert!(Arc::ptr_eq(checked.inputs(), resumed.inputs()));
+        assert!(matches!(
+            native(&resumed),
+            SelectedNativeInputs::OnDemand(_)
+        ));
         assert_eq!(
             REQUEST_COMPILER_INPUT_COMPUTATIONS.with(|count| count.replace(0)),
             1
@@ -39179,7 +39206,7 @@ let selection = crate::certified_products::CertifiedSourceSelection::from_compil
                 .unwrap();
         });
         let checked = baseline.in_program_context(Arc::new(lexical)).unwrap();
-        assert!(!Arc::ptr_eq(&baseline.inputs, &checked.inputs));
+        assert!(!Arc::ptr_eq(baseline.inputs(), checked.inputs()));
         assert_eq!(
             REQUEST_COMPILER_INPUT_COMPUTATIONS.with(|count| count.replace(0)),
             1
@@ -39216,7 +39243,11 @@ let selection = crate::certified_products::CertifiedSourceSelection::from_compil
         let private = baseline
             .in_program_context_with_private_input(context.clone(), &empty_private)
             .unwrap();
-        assert!(!Arc::ptr_eq(&baseline.inputs, &private.inputs));
+        assert!(!Arc::ptr_eq(baseline.inputs(), private.inputs()));
+        assert!(matches!(
+            native(&private),
+            SelectedNativeInputs::OnDemand(_)
+        ));
         assert_eq!(
             REQUEST_COMPILER_INPUT_COMPUTATIONS.with(|count| count.replace(0)),
             1
@@ -39224,7 +39255,7 @@ let selection = crate::certified_products::CertifiedSourceSelection::from_compil
         let another_private = private
             .in_program_context_with_private_input(context.clone(), &empty_private)
             .unwrap();
-        assert!(!Arc::ptr_eq(&private.inputs, &another_private.inputs));
+        assert!(!Arc::ptr_eq(private.inputs(), another_private.inputs()));
         assert_eq!(
             REQUEST_COMPILER_INPUT_COMPUTATIONS.with(|count| count.replace(0)),
             1
@@ -39469,7 +39500,10 @@ let selection = crate::certified_products::CertifiedSourceSelection::from_compil
             selected(repeated.compiler_inputs()),
             selected(continued.compiler_inputs())
         );
-        assert!(Arc::ptr_eq(&repeated.groups, &continued.groups));
+        assert!(Arc::ptr_eq(
+            repeated.group_bindings(),
+            continued.group_bindings()
+        ));
     }
 
     #[test]

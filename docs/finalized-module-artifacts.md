@@ -153,16 +153,28 @@ Three different decisions govern each group.
 * **Availability** is `["full-carrier"]` for a qualified complete carrier or
   `["issued-groups", ordinals]` for the exact grant. A withheld physical
   group cannot be prepared again to bypass that grant.
-* **Selection** names the available groups demanded by this request. Either
-  grant permits an empty selection. Retaining bytes grants no additional roots.
+* **Selection** names the available groups demanded by this request. A
+  pinned binding fixes which issuer would answer a demand. The manifest
+  lists its ordinal only when that exact binding is active. Either grant
+  permits an empty selection.
 
-The host builds one `NativeCensus` for the request. Starting with its direct
-carriers, it follows issued imports to the historical groups they reach.
-The wire writer, Source target lookup and HOME package checks use that
-selection. A group can be both directly visible and reached under a different
-binding. Its one wire annotation then covers the reached occurrences with
-the same ordered physical slots. Only the direct grant can supply a new
-target. Other bindings retained in the inventory stay out of the request.
+For compilation, inspection and activation preview, the host issues one
+`NativeLaunch`. It pairs the input rows and advertised Originals with a
+`NativeCensus` that follows their issued imports to historical groups.
+The wire writer, Source lookup and HOME checks use those same choices.
+The host builds `ActiveNativeGroups` once from the issuing view. It uses
+that index for materialization and certification, then passes the certified
+bindings to the writer.
+
+A group can be directly visible and also reached under another binding.
+One wire annotation covers the reached occurrences with the same ordered
+physical slots. Only the direct grant can supply a new target. Other
+bindings retained in the inventory stay out of the request.
+
+An empty launch still fixes the available groups. World requests and
+programs that admit new inputs after a launch resolve demands against
+their own rows. Continuing the same program without changing its inputs
+preserves its previous choices.
 
 The last field of a resolution identifies the importing artifact. The
 target artifact is in `originalBinding`. The worker matches every available
