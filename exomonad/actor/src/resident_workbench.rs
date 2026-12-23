@@ -6777,12 +6777,37 @@ impl ActorWorkbenchSource {
         context: &crate::ActorSessionContext,
         input: Option<&HostInputType>,
     ) -> Result<CapturedObservationScaffold, ResidentActorWorkbenchError> {
+        Ok(CapturedObservationScaffold {
+            scaffold: self.render_observation(context, ObservationTemplate::Workbench(input))?,
+            inspection: PrivateInspectionContext::capture(self, context)?,
+        })
+    }
+
+    fn render_observation(
+        &self,
+        context: &crate::ActorSessionContext,
+        template: ObservationTemplate<'_>,
+    ) -> Result<
+        Arc<tidepool_toolchain::compiler_world::WorldObservationScaffold>,
+        ResidentActorWorkbenchError,
+    > {
         use tidepool_toolchain::compiler_world::{
             WorldObservationProfile, WorldObservationScaffold,
         };
-        let source = self
-            .clone()
-            .with_helpers(context, PreambleBindings::TypeObservation);
+        let mut source = self.clone();
+        let (profile, effects, input) = match template {
+            ObservationTemplate::Workbench(input) => (
+                WorldObservationProfile::Workbench,
+                context.haskell_effects_alias.expression(),
+                input,
+            ),
+            ObservationTemplate::JsonCarrier => {
+                // A host-only constructor has neither reply slots nor a live input.
+                source.request = None;
+                (WorldObservationProfile::HostCarrier, "'[]", None)
+            }
+        };
+        let source = source.with_helpers(context, PreambleBindings::TypeObservation);
         let mut fragment = cell_module_preamble(
             &hide_preamble_exports(
                 &source.preamble,
@@ -6792,7 +6817,6 @@ impl ActorWorkbenchSource {
             ),
             "TidepoolWorldObservation",
         )?;
-        let effects = context.haskell_effects_alias.expression();
         let inert = PreambleBindings::TypeObservation.body(String::new);
         fragment.push_str(&format!("\n__tidepool_inspection_row :: Eff {effects} ()\n__tidepool_inspection_row = {inert}\n"));
         let request = source
@@ -6821,7 +6845,7 @@ impl ActorWorkbenchSource {
             })
             .collect::<Result<Vec<_>, _>>()?;
         let scaffold = WorldObservationScaffold::new(
-            WorldObservationProfile::Workbench,
+            profile,
             fragment.into(),
             imports.specs().to_vec(),
             request,
@@ -6829,10 +6853,7 @@ impl ActorWorkbenchSource {
         )
         .and_then(|scaffold| scaffold.with_declaration_projections(selected))
         .map_err(ResidentActorWorkbenchError::Compile)?;
-        Ok(CapturedObservationScaffold {
-            scaffold: Arc::new(scaffold),
-            inspection: PrivateInspectionContext::capture(self, context)?,
-        })
+        Ok(Arc::new(scaffold))
     }
 }
 
@@ -7103,9 +7124,23 @@ impl PrivateInspectionContext {
     }
 }
 
+enum ObservationTemplate<'a> {
+    Workbench(Option<&'a HostInputType>),
+    JsonCarrier,
+}
+
 pub(crate) struct CapturedObservationScaffold {
     scaffold: Arc<tidepool_toolchain::compiler_world::WorldObservationScaffold>,
     inspection: PrivateInspectionContext,
+}
+
+/// Fresh actor work always selects its own observation. Tests can also
+/// inspect a held World without replacing its lexical surface.
+enum ActorWorldCapture {
+    Invocation(Arc<tidepool_toolchain::compiler_world::WorldObservationScaffold>),
+    JsonCarrier,
+    #[cfg(test)]
+    Retained,
 }
 
 pub(crate) struct ExecutionPrivateScope {
@@ -11820,7 +11855,11 @@ where
                 Some(preparation) => preparation.world().clone(),
                 None => {
                     self.access
-                        .with_compiler_world(context.clone(), None, |_, _, world| Ok(world))
+                        .with_compiler_world(
+                            context.clone(),
+                            ActorWorldCapture::JsonCarrier,
+                            |_, _, world| Ok(world),
+                        )
                         .await?
                 }
             },
@@ -13550,8 +13589,9 @@ where
                 "observation scaffold differs from its admitted actor/source context".into(),
             ));
         }
+        let capture = ActorWorldCapture::Invocation(scaffold);
         self.access
-            .with_compiler_world(context, Some(scaffold), move |session, context, _world| {
+            .with_compiler_world(context, capture, move |session, context, _world| {
                 let public_scope = context.placement.lexical_scope;
                 if !owner.matches_context(&context) {
                     return Err(ResidentActorWorkbenchError::ActorProtocol(
@@ -17607,13 +17647,11 @@ where
     }
 
     /// Capture under checkout, acquire under compiler ownership, then install
-    /// against the same public/source base before admitting private execution.
-    /// An absent observation retains the installed lexical surface for a
-    /// carrier or an inspection. Every private birth supplies a fresh capture.
+    /// against the same public/source base before admitting a cell or carrier.
     async fn with_compiler_world<ResultValue>(
         &self,
         context: crate::ActorSessionContext,
-        observation: Option<Arc<tidepool_toolchain::compiler_world::WorldObservationScaffold>>,
+        capture: ActorWorldCapture,
         on_installed: impl FnOnce(
                 &mut ResidentSession<H, O>,
                 &crate::ActorSessionContext,
@@ -17651,9 +17689,15 @@ where
                     })
             })
             .await?;
-        let admitted = match observation {
-            Some(observation) => admitted.with_observation_scaffold(observation),
-            None => admitted,
+        let admitted = match capture {
+            ActorWorldCapture::Invocation(scaffold) => admitted.with_observation_scaffold(scaffold),
+            ActorWorldCapture::JsonCarrier => admitted.with_observation_scaffold(
+                self.source
+                    .config
+                    .render_observation(&context, ObservationTemplate::JsonCarrier)?,
+            ),
+            #[cfg(test)]
+            ActorWorldCapture::Retained => admitted,
         };
         let work = crate::capabilities::CompilerOwnerScope::current().and_then(|scope| {
             scope
@@ -22025,13 +22069,19 @@ pub(crate) mod request_tests {
         execution: &ExecutionPrivateScope,
         expected: Arc<tidepool_toolchain::compiler_world::WorldObservationScaffold>,
     ) {
-        let admitted = execution.admission.compiler_world().unwrap();
+        assert_world_observation(execution.admission.compiler_world().unwrap(), expected);
+    }
+
+    fn assert_world_observation(
+        admitted: &Arc<tidepool_toolchain::compiler_world::CompilerWorld>,
+        expected: Arc<tidepool_toolchain::compiler_world::WorldObservationScaffold>,
+    ) {
         let replayed = admitted
             .with_observation_scaffold(None, Some(expected))
             .unwrap();
         assert!(
             Arc::ptr_eq(admitted, &replayed),
-            "private admission must install the current observation"
+            "the compiler World must hold the selected observation"
         );
     }
 
@@ -23512,7 +23562,7 @@ pub(crate) mod request_tests {
             );
             workbench_runner_for_test(&workbench)
                 .adopt_final_source_scope(context.clone()).await.unwrap();
-            workbench.access.with_compiler_world(context.clone(), None, |_, _, _| Ok(())).await.unwrap();
+            workbench.access.with_compiler_world(context.clone(), ActorWorldCapture::Retained, |_, _, _| Ok(())).await.unwrap();
             let before = workbench.access.with_machine(context.clone(), |session, context, _| {
                 Ok((session.heap_stats(), session.workbench_bindings_in(context.placement.lexical_scope)))
             }).await.unwrap();
@@ -29286,7 +29336,7 @@ pub(crate) mod request_tests {
                         .access
                         .with_compiler_world(
                             replacement.context.clone(),
-                            None,
+                            ActorWorldCapture::Retained,
                             |session, context, world| {
                                 let scope = context.placement.lexical_scope;
                                 Ok((
@@ -29312,7 +29362,7 @@ pub(crate) mod request_tests {
                         .access
                         .with_compiler_world(
                             replacement.context.clone(),
-                            None,
+                            ActorWorldCapture::Retained,
                             move |session, context, world| {
                                 let scope = context.placement.lexical_scope;
                                 assert!(session
@@ -29738,7 +29788,7 @@ pub(crate) mod request_tests {
 
             let (before_import, before_import_visibility, before_import_world) = workbench
                 .access
-                .with_compiler_world(context.clone(), None, |session, context, world| {
+                .with_compiler_world(context.clone(), ActorWorldCapture::Retained, |session, context, world| {
                     let scope = context.placement.lexical_scope;
                     Ok((session.compile_view_in(scope).unwrap(),
                         session.public_visibility_snapshot_in(scope).unwrap(), world))
@@ -29751,7 +29801,7 @@ pub(crate) mod request_tests {
             ).await.err().expect("fresh quoted import must refuse"));
             assert_eq!(std::fs::read_to_string(quotation_input.with_extension("executions")).unwrap(),
                 completed_executions, "refused fresh import cannot replay the quoter");
-            workbench.access.with_compiler_world(context.clone(), None,
+            workbench.access.with_compiler_world(context.clone(), ActorWorldCapture::Retained,
                 move |session, context, world| {
                     let scope = context.placement.lexical_scope;
                     assert!(session.compile_view_in(scope).unwrap().is_current_for(&before_import));
@@ -30880,22 +30930,26 @@ pub(crate) mod request_tests {
         drop(tools);
         workbench
             .access
-            .with_compiler_world(context, None, move |session, context, _| {
-                assert_eq!(
-                    session.public_visibility_snapshot_in(context.placement.lexical_scope),
-                    Some(installed_public)
-                );
-                let _next = session
-                    .begin_durable_private_execution(
-                        &cleanup_owner,
-                        context.placement.lexical_scope,
-                    )
-                    .map_err(ResidentError::Session)?;
-                assert!(session
-                    .public_visibility_snapshot_in(installation_scope)
-                    .is_none());
-                Ok(())
-            })
+            .with_compiler_world(
+                context,
+                ActorWorldCapture::Retained,
+                move |session, context, _| {
+                    assert_eq!(
+                        session.public_visibility_snapshot_in(context.placement.lexical_scope),
+                        Some(installed_public)
+                    );
+                    let _next = session
+                        .begin_durable_private_execution(
+                            &cleanup_owner,
+                            context.placement.lexical_scope,
+                        )
+                        .map_err(ResidentError::Session)?;
+                    assert!(session
+                        .public_visibility_snapshot_in(installation_scope)
+                        .is_none());
+                    Ok(())
+                },
+            )
             .await
             .expect("installed implementation releases its lexical scope");
     }
@@ -36969,11 +37023,9 @@ pub(crate) mod request_tests {
                 assert!(Arc::ptr_eq(annotations.signatures(), &signatures));
                 assert_eq!(annotations.helper_recipe(), helper);
             }
-            let runner = workbench_runner_for_test(&ResidentActorWorkbench::new(
-                Arc::new(ActorMachineRegistry::new()),
-                source.bind_preparation(client),
-                None,
-            ));
+            let machines = Arc::new(ActorMachineRegistry::new());
+            machines.insert_idle(context.placement.session, Box::new(session));
+            let runner = ResidentActorRunner::new(machines, source.bind_preparation(client));
             let invocation = |id| {
                 runner.workbench(RequestWorkbenchScope {
                     request: crate::RequestId(id),
@@ -37041,6 +37093,102 @@ pub(crate) mod request_tests {
                 .capture_activation_observation_scaffold(&context, first)
                 .unwrap();
             assert_ne!(original.scaffold, ordinary.scaffold);
+
+            let descriptor = crate::ActorDescriptor::new("request scope", context.placement);
+            let owner =
+                crate::resident_actor::WorkbenchPublicOwner::issue(&context, &descriptor, None)
+                    .unwrap();
+            let (prior, _prior_guard) = runner
+                .begin_activation_private_execution(
+                    context.clone(),
+                    owner.clone(),
+                    tidepool_runtime::session::PublicationDecision::new(),
+                    original,
+                    crate::RetainedActorExit::new(),
+                )
+                .await
+                .unwrap();
+            assert_admitted_observation(&prior, repeated.scaffold);
+
+            // The pending activation has reply slots. Its first JSON carrier
+            // has none, even when a new invocation needs its own reply slots.
+            let authority =
+                crate::resident_actor::WorkbenchCompilationAuthority::for_test(context.clone());
+            let digest = authority.authority_digest();
+            let retained = runner
+                .access
+                .with_compiler_world(
+                    context.clone(),
+                    ActorWorldCapture::Retained,
+                    move |session, _, world| {
+                        assert!(session
+                            .host_binding_prototype(HostBindingType::JSON_VALUE, digest)
+                            .is_none());
+                        Ok(world)
+                    },
+                )
+                .await
+                .unwrap();
+            assert!(Arc::ptr_eq(
+                prior.admission.compiler_world().unwrap(),
+                &retained
+            ));
+            let next = invocation(42)
+                .with_compilation_authority(authority)
+                .with_json_input(Some(serde_json::json!(42)));
+            let fresh = next
+                .capture_observation_scaffold(&context)
+                .await
+                .expect("the pure JSON carrier has no request annotations");
+            assert!(fresh.inspection.matches(&other_id.inspection));
+            let (carrier, prototype) = runner
+                .access
+                .with_compiler_world(
+                    context.clone(),
+                    ActorWorldCapture::Retained,
+                    move |session, _, world| {
+                        let prototype = session
+                            .host_binding_prototype(HostBindingType::JSON_VALUE, digest)
+                            .expect("cold preparation retains the exact JSON TYPE owner");
+                        Ok((world, prototype.compiler().clone()))
+                    },
+                )
+                .await
+                .unwrap();
+            let mut source = application.access.source.config.clone();
+            source.workbench_imports = json_input_carrier_imports();
+            assert_world_observation(
+                &carrier,
+                source
+                    .render_observation(&context, ObservationTemplate::JsonCarrier)
+                    .unwrap(),
+            );
+            let expected = next
+                .access
+                .source
+                .config
+                .observation_scaffold(
+                    &context,
+                    Some(&HostInputType {
+                        binding: HostInputBinding::CellJson,
+                        prototype,
+                    }),
+                )
+                .unwrap()
+                .scaffold;
+            assert_ne!(expected, other_id.scaffold);
+            let (admitted, _guard) = runner
+                .begin_activation_private_execution(
+                    context,
+                    owner,
+                    tidepool_runtime::session::PublicationDecision::new(),
+                    fresh,
+                    crate::RetainedActorExit::new(),
+                )
+                .await
+                .unwrap();
+            assert_admitted_observation(&admitted, expected);
+            assert_admitted_observation(&prior, other_id.scaffold);
         })
         .await;
     }
@@ -37556,18 +37704,22 @@ pub(crate) mod request_tests {
         }
         workbench
             .access
-            .with_compiler_world(context, None, move |session, _, _| {
-                let _admission = session
-                    .begin_durable_private_execution(&durable_owner, public_scope)
-                    .map_err(ResidentError::Session)?;
-                assert!(session
-                    .render_retained_preview(&captured.unwrap(), 128)
-                    .is_some());
-                assert!(session
-                    .retain_binding_custody_in(public_scope, "sessionInput", previous.unwrap())?
-                    .is_some());
-                Ok(())
-            })
+            .with_compiler_world(
+                context,
+                ActorWorldCapture::Retained,
+                move |session, _, _| {
+                    let _admission = session
+                        .begin_durable_private_execution(&durable_owner, public_scope)
+                        .map_err(ResidentError::Session)?;
+                    assert!(session
+                        .render_retained_preview(&captured.unwrap(), 128)
+                        .is_some());
+                    assert!(session
+                        .retain_binding_custody_in(public_scope, "sessionInput", previous.unwrap())?
+                        .is_some());
+                    Ok(())
+                },
+            )
             .await
             .unwrap();
     }

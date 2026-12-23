@@ -354,7 +354,7 @@ async fn retained_display_runs_after_private_admission_settles_and_current_scope
         .access
         .with_compiler_world(
             fixture.public_context.clone(),
-            None,
+            ActorWorldCapture::Retained,
             |session, context, _| {
                 let _ = session
                     .begin_ephemeral_private_execution(context.placement.lexical_scope)
